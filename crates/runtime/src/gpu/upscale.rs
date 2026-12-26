@@ -483,7 +483,7 @@ fn load_lib(path: &Path, publisher: &str) -> Result<HMODULE, LoadError> {
 fn export(h: HMODULE, path: &Path, name: &CStr) -> Result<*const c_void, String> {
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     match unsafe { GetProcAddress(h, name.as_ptr() as *const u8) } {
-        Some(p) => Ok(p as *const c_void),
+        Some(p) => Ok(::platform::guestspace::host(p as u64) as *const c_void),
         None => Err(format!("{} has no {}", path.display(), name.to_string_lossy())),
     }
 }

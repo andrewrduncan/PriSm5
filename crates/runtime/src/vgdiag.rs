@@ -80,9 +80,9 @@ pub extern "sysv64" fn list_hook(regs: *const u64, _arg: u32) {
                 if let Some(v) = h.saved.take() {
                     // (Only the generation the hold began with: a reset since, or the scene's
                     // deactivation, stored its own value.)
-                    let generation = unsafe { *((ctx + 8) as *const u32) };
+                    let generation = unsafe { *(::platform::guestspace::host(((ctx + 8)) as u64) as *const u32) };
                     if generation == h.generation {
-                        unsafe { *((ctx + 1) as *mut u8) = v };
+                        unsafe { *(::platform::guestspace::host(((ctx + 1)) as u64) as *mut u8) = v };
                         let n = RELEASED.fetch_add(1, Ordering::Relaxed) + 1;
                         if n <= 3 || n <= diag_limit() {
                             crate::info!("vg scene: spawning resumed at flip {} ({} frame(s) after the reset)", flip(), h.since);
@@ -95,12 +95,12 @@ pub extern "sysv64" fn list_hook(regs: *const u64, _arg: u32) {
     if diag_limit() == 0 {
         return;
     }
-    let end = unsafe { *((rbp.wrapping_sub(0xd8)) as *const u64) };
+    let end = unsafe { *(::platform::guestspace::host(((rbp.wrapping_sub(0xd8))) as u64) as *const u64) };
     if end < rsi || end - rsi > 4 * 4096 || rsi == 0 {
         return;
     }
     let n = ((end - rsi) / 4) as usize;
-    let ids: Vec<u32> = (0..n).map(|k| unsafe { *((rsi + 4 * k as u64) as *const u32) }).collect();
+    let ids: Vec<u32> = (0..n).map(|k| unsafe { *(::platform::guestspace::host(((rsi + 4 * k as u64)) as u64) as *const u32) }).collect();
     let mut last = LAST.lock();
     if *last == ids {
         return;
@@ -137,7 +137,7 @@ pub extern "sysv64" fn reset_hook(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
     let ctx = r(14);
     let new = r(3) as u32;
-    let old = unsafe { *((ctx + 8) as *const u32) };
+    let old = unsafe { *(::platform::guestspace::host(((ctx + 8)) as u64) as *const u32) };
     let held = {
         let mut holds = HOLDS.lock();
         let on = holds.iter().any(|h| h.ctx == ctx && h.since < hold_frames());
@@ -158,11 +158,11 @@ pub extern "sysv64" fn reset_hook(regs: *const u64, _arg: u32) {
 }
 
 fn rd64(a: u64) -> u64 {
-    unsafe { (a as *const u64).read_volatile() }
+    unsafe { (::platform::guestspace::host(a as u64) as *const u64).read_volatile() }
 }
 
 fn rd32(a: u64) -> u32 {
-    unsafe { (a as *const u32).read_volatile() }
+    unsafe { (::platform::guestspace::host(a as u64) as *const u32).read_volatile() }
 }
 
 /// Diagnosis (`DS_VG_DIAG`): the spawn grid's centre (eboot+0xa5c37d, the branch of the
@@ -247,7 +247,7 @@ pub extern "sysv64" fn pool_hook(regs: *const u64, _arg: u32) {
         crate::warn!("vg pool: the constructor's pool size is {cur} (expected {TITLE_POOL}): left alone");
         return;
     }
-    unsafe { (at as *mut u32).write_volatile(want) };
+    unsafe { (::platform::guestspace::host(at as u64) as *mut u32).write_volatile(want) };
     POOL.store(want, Ordering::Relaxed);
     crate::info!("vg pool: instance pool {cur} -> {want} instances ({} -> {} MiB)", cur as u64 * 48 >> 20, want as u64 * 48 >> 20);
 }
@@ -258,7 +258,7 @@ guest! {
 /// title's value kept for `list_hook` to put back. (The hook trampoline restores the
 /// registers from the block the handler sees, so the change reaches the instruction.)
 pub extern "sysv64" fn enable_hook(regs: *const u64, _arg: u32) {
-    let regs = regs as *mut u64;
+    let regs = ::platform::guestspace::host(regs as u64) as *mut u64;
     let ctx = unsafe { *regs.add(15) };
     let rax = unsafe { *regs };
     let al = (rax & 0xff) as u8;

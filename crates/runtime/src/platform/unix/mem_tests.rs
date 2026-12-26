@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::mem::*;
+    use ::platform::guestspace::host;
     #[test]
     fn physical_aliases_remap_release_and_vma_splitting() {
         if std::env::var_os("PRISM5_SHARED_MEM_TEST").is_none() {
@@ -25,8 +26,8 @@ mod tests {
         reserve_guest_range().unwrap();
         let mut m = MEM.lock();
         let physical = m.dmem_allocate(0, DMEM_SIZE, 3 * PAGE, PAGE, 3).unwrap();
-        let a = MMAP_BASE;
-        let b = MMAP_BASE + 0x10_0000;
+        let a = m.find_free(MMAP_BASE, 0x20_0000, PAGE, TITLE_END).unwrap();
+        let b = a + 0x10_0000;
         m.map(a, 3 * PAGE, VmaKind::Direct, 3, physical, 0, "test-a")
             .unwrap();
         assert!(m.has_unique_section_backing(a + PAGE - 4, 8));
@@ -35,9 +36,9 @@ mod tests {
         assert!(!m.has_unique_section_backing(a + PAGE - 4, 8));
         assert!(!m.has_unique_section_backing(b + PAGE, 4));
         unsafe {
-            *((a + PAGE) as *mut u64) = 0xcafe;
+            *(host(a + PAGE) as *mut u64) = 0xcafe;
         }
-        assert_eq!(unsafe { *((b + PAGE) as *const u64) }, 0xcafe);
+        assert_eq!(unsafe { *(host(b + PAGE) as *const u64) }, 0xcafe);
         m.protect(a + PAGE, a + 2 * PAGE, PROT_CPU_READ).unwrap();
         assert_eq!(m.find(a + PAGE).unwrap().prot, PROT_CPU_READ);
         assert_eq!(m.find(a + PAGE).unwrap().phys, physical + PAGE);
@@ -45,7 +46,7 @@ mod tests {
         m.unmap_range(a, a + 3 * PAGE);
         m.map(a, 3 * PAGE, VmaKind::Direct, 3, physical, 0, "remapped")
             .unwrap();
-        assert_eq!(unsafe { *((a + PAGE) as *const u64) }, 0xcafe);
+        assert_eq!(unsafe { *(host(a + PAGE) as *const u64) }, 0xcafe);
         assert_eq!(m.direct_release_ranges(physical, 3 * PAGE), [(a, a + 3 * PAGE), (b, b + 3 * PAGE)]);
         m.dmem_release(physical, 3 * PAGE);
         assert!(m.find(a).is_none() && m.find(b).is_none());
@@ -60,7 +61,7 @@ mod tests {
         m.map(a + PAGE, PAGE, VmaKind::Direct, 3, physical, 0, "alias within one access")
             .unwrap();
         assert!(!m.has_unique_section_backing(a, 2 * PAGE));
-        assert_eq!(unsafe { *((a + PAGE) as *const u64) }, 0);
+        assert_eq!(unsafe { *(host(a + PAGE) as *const u64) }, 0);
         m.dmem_release(physical, 3 * PAGE);
         m.map(a, 3 * PAGE, VmaKind::Flexible, 3, 0, 0, "flex")
             .unwrap();
@@ -99,10 +100,10 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         reserve_guest_range().unwrap();
         crate::platform::signals::ensure_installed().unwrap();
-        let at = MMAP_BASE + 0x1000000;
+        let at = MEM.lock().find_free(MMAP_BASE, PAGE, PAGE, TITLE_END).unwrap();
         sec::map_view(at, PAGE, Sec::Dmem, 0, PAGE_READWRITE).unwrap();
         unsafe {
-            std::ptr::write_volatile(at as *mut u64, 0x12345678);
+            std::ptr::write_volatile(host(at) as *mut u64, 0x12345678);
         }
         let stop = AtomicBool::new(false);
         let ready = std::sync::Barrier::new(2);
@@ -112,7 +113,7 @@ mod tests {
                 ready.wait();
                 while !stop.load(Ordering::Acquire) {
                     assert_eq!(
-                        unsafe { std::ptr::read_volatile(at as *const u64) },
+                        unsafe { std::ptr::read_volatile(host(at) as *const u64) },
                         0x12345678
                     );
                 }

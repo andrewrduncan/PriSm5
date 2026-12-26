@@ -731,7 +731,7 @@ fn note_memory_write(user: i32, slot: u32, size: u64, offset: i64) {
 sysv! {
     fn sceSaveDataMount(m: *const u8, result: *mut u8) -> i32 {
         if m.is_null() || result.is_null() { return ERR_PARAMETER; }
-        let user = *(m as *const i32);
+        let user = *(::platform::guestspace::host(m as u64) as *const i32);
         let title = *(m.add(8) as *const u64) as *const u8;
         let dir = *(m.add(16) as *const u64) as *const u8;
         let blocks = *(m.add(32) as *const u64);
@@ -769,7 +769,7 @@ sysv! {
     }
     fn sceSaveDataDirNameSearch(cond: *const u8, result: *mut u8) -> i32 {
         if cond.is_null() || result.is_null() { return ERR_PARAMETER; }
-        let user = *(cond as *const i32);
+        let user = *(::platform::guestspace::host(cond as u64) as *const i32);
         let title = *(cond.add(8) as *const u64) as *const u8;
         let pattern = *(cond.add(16) as *const u64) as *const u8;
         let pat = if pattern.is_null() { String::new() } else { cstr(pattern).to_string() };
@@ -810,7 +810,7 @@ sysv! {
                 *infos.add(i * 6 + 1) = b;
             }
         }
-        *(result as *mut u32) = names.len() as u32;
+        *(::platform::guestspace::host(result as u64) as *mut u32) = names.len() as u32;
         *(result.add(20) as *mut u32) = set as u32;
         crate::info!("sceSaveDataDirNameSearch '{pat}': {} hit(s)", names.len());
         0
@@ -827,7 +827,7 @@ sysv! {
             1 => crate::hle::write_cstr(p.title.as_mut_ptr(), 128, cstr(buf)),
             2 => crate::hle::write_cstr(p.sub_title.as_mut_ptr(), 128, cstr(buf)),
             3 => crate::hle::write_cstr(p.detail.as_mut_ptr(), 1024, cstr(buf)),
-            4 => p.user_param = *(buf as *const u32),
+            4 => p.user_param = *(::platform::guestspace::host(buf as u64) as *const u32),
             _ => return ERR_PARAMETER,
         }
         p.mtime = (super::rtc::now_tick() / 1_000_000) as i64 - 62_135_596_800;
@@ -877,7 +877,7 @@ sysv! {
     }
     fn sceSaveDataDelete(del: *const u8) -> i32 {
         if del.is_null() { return ERR_PARAMETER; }
-        let user = *(del as *const i32);
+        let user = *(::platform::guestspace::host(del as u64) as *const i32);
         let title = *(del.add(8) as *const u64) as *const u8;
         let dir = *(del.add(16) as *const u64) as *const u8;
         if dir.is_null() { return ERR_PARAMETER; }
@@ -911,7 +911,7 @@ sysv! {
         let slot = *(setup.add(40) as *const u32);
         match memory_setup(user, slot, size) {
             Ok(had) => {
-                if !result.is_null() { *(result as *mut u64) = had; }
+                if !result.is_null() { *(::platform::guestspace::host(result as u64) as *mut u64) = had; }
                 0
             }
             Err(e) => {
@@ -922,7 +922,7 @@ sysv! {
     }
     fn sceSaveDataGetSaveDataMemory2(get: *const u8) -> i32 {
         if get.is_null() { return ERR_PARAMETER; }
-        let user = *(get as *const i32);
+        let user = *(::platform::guestspace::host(get as u64) as *const i32);
         let data = *(get.add(8) as *const u64) as *const u8;
         let slot = *(get.add(32) as *const u32);
         if data.is_null() { return 0; }
@@ -940,7 +940,7 @@ sysv! {
     }
     fn sceSaveDataSetSaveDataMemory2(set: *const u8) -> i32 {
         if set.is_null() { return ERR_PARAMETER; }
-        let user = *(set as *const i32);
+        let user = *(::platform::guestspace::host(set as u64) as *const i32);
         let data = *(set.add(8) as *const u64) as *const u8;
         let data_num = *(set.add(32) as *const u32);
         let slot = *(set.add(36) as *const u32);
@@ -971,7 +971,7 @@ sysv! {
         if param.is_null() { return ERR_PARAMETER; }
         static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            crate::info!("sceSaveDataConvert (user {}): no save in an older format -> not found", *(param as *const i32));
+            crate::info!("sceSaveDataConvert (user {}): no save in an older format -> not found", *(::platform::guestspace::host(param as u64) as *const i32));
         }
         ERR_NOT_FOUND
     }
@@ -989,7 +989,7 @@ sysv! {
     // u32 mount_status @28 (1 = created), reserved} (64 bytes).
     fn sceSaveDataMount3(m: *const u8, result: *mut u8) -> i32 {
         if m.is_null() || result.is_null() { return ERR_PARAMETER; }
-        let user = *(m as *const i32);
+        let user = *(::platform::guestspace::host(m as u64) as *const i32);
         let dir = *(m.add(8) as *const u64) as *const u8;
         let blocks = *(m.add(16) as *const u64);
         let mode = *(m.add(32) as *const u32);
@@ -1056,7 +1056,7 @@ sysv! {
     /// the save copied as the system's backup, an event at the end.
     fn sceSaveDataBackup(b: *const u8) -> i32 {
         if b.is_null() { return ERR_PARAMETER; }
-        let user = *(b as *const i32);
+        let user = *(::platform::guestspace::host(b as u64) as *const i32);
         let title = *(b.add(8) as *const u64) as *const u8;
         let dir = *(b.add(16) as *const u64) as *const u8;
         if dir.is_null() { return ERR_PARAMETER; }
@@ -1089,7 +1089,7 @@ sysv! {
     fn sceSaveDataPrepare(mp: *const u8, param: *const u8) -> i32 {
         if mp.is_null() || param.is_null() { return ERR_PARAMETER; }
         let Some(i) = mount_point_index(mp) else { return ERR_NOT_MOUNTED };
-        let resource = *(param as *const i32);
+        let resource = *(::platform::guestspace::host(param as u64) as *const i32);
         let mode = *(param.add(4) as *const u32);
         let mut mounts = MOUNTS.lock();
         let Some(m) = mounts[i].as_mut() else { return ERR_NOT_MOUNTED };
@@ -1114,7 +1114,7 @@ sysv! {
     /// mounts the resource prepared become the save data.
     fn sceSaveDataCommit(param: *const u8) -> i32 {
         if param.is_null() { return ERR_PARAMETER; }
-        let resource = *(param as *const i32);
+        let resource = *(::platform::guestspace::host(param as u64) as *const i32);
         let mode = *(param.add(4) as *const u32);
         let mut mounts = MOUNTS.lock();
         let mut done = Vec::new();
@@ -1147,7 +1147,7 @@ sysv! {
         if mp.is_null() || info.is_null() { return ERR_PARAMETER; }
         let Some(dir) = mounted_dir(mp) else { return ERR_NOT_MOUNTED };
         let b = read_blocks(&dir);
-        std::ptr::write_bytes(info as *mut u8, 0, 48);
+        std::ptr::write_bytes(::platform::guestspace::host(info as u64) as *mut u8, 0, 48);
         *info = b;
         *info.add(1) = b;
         0
@@ -1541,13 +1541,13 @@ sysv! {
         let mut desc = format!("mode {mode} type {disp}");
         let mut has_buttons = true;
         if mode == MODE_USER_MSG && !user_msg.is_null() {
-            let buttons = *(user_msg as *const i32);
+            let buttons = *(::platform::guestspace::host(user_msg as u64) as *const i32);
             let msg = *(user_msg.add(8) as *const u64) as *const u8;
             desc.push_str(&format!(" user message (buttons {buttons}) {:?}", if msg.is_null() { "" } else { cstr(msg) }));
             has_buttons = buttons != USER_BUTTONS_NONE;
         }
         if mode == MODE_SYSTEM_MSG && !sys_msg.is_null() {
-            let t = *(sys_msg as *const i32);
+            let t = *(::platform::guestspace::host(sys_msg as u64) as *const i32);
             desc.push_str(&format!(" system message {t}"));
             has_buttons = t != SYSMSG_PROGRESS;
         }
@@ -1658,7 +1658,7 @@ sysv! {
         if r.is_null() { return ERR_PARAMETER; }
         let d = DIALOG.lock();
         if d.status != DLG_FINISHED { return ERR_DIALOG_NOT_FINISHED; }
-        *(r as *mut i32) = d.mode;
+        *(::platform::guestspace::host(r as u64) as *mut i32) = d.mode;
         *(r.add(4) as *mut i32) = d.result;
         *(r.add(8) as *mut i32) = d.button;
         let dn = *(r.add(16) as *const u64) as *mut u8;

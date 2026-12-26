@@ -4658,14 +4658,14 @@ fn self_test() -> Result<String, String> {
         let faults = STATS[S_FAULTS].load(Ordering::Relaxed);
         // Writes to pages 0 and 3 (armed) fault and disarm them; page 9 is not armed.
         for i in [0u64, 3, 9] {
-            unsafe { std::ptr::write_volatile((a + i * PAGE + 8) as *mut u64, 0x5EED_0000 + i) };
+            unsafe { std::ptr::write_volatile(::platform::guestspace::host(((a + i * PAGE + 8)) as u64) as *mut u64, 0x5EED_0000 + i) };
         }
         let taken = STATS[S_FAULTS].load(Ordering::Relaxed) - faults;
         let st: Vec<u8> = (0..10).map(|i| state(a + i * PAGE)).collect();
         if taken != 2 || st[0] != 0 || st[3] != 0 || st[1] != ST_ARMED | ST_VALID || st[9] != 0 {
             return Err(format!("{taken} faults, states {st:?}"));
         }
-        if (0..3u64).map(|i| unsafe { std::ptr::read_volatile((a + i * PAGE * 3 + 8) as *const u64) }).collect::<Vec<_>>() != [0x5EED_0000, 0x5EED_0003, 0] {
+        if (0..3u64).map(|i| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + i * PAGE * 3 + 8)) as u64) as *const u64) }).collect::<Vec<_>>() != [0x5EED_0000, 0x5EED_0003, 0] {
             return Err("written values".into());
         }
         Ok(())
@@ -4761,7 +4761,7 @@ fn mixed_test() -> Result<String, String> {
             let r = (|| -> Result<(), String> {
                 // GPU fills across the boundary.
                 one_off(|cmd| hal::Cmd::raw(cmd).fill_buffer(buf, m as u64 - (1 << 20), 2 << 20, 0x5A5A_5A5A))?;
-                let p = b0 as *const u32;
+                let p = ::platform::guestspace::host(b0 as u64) as *const u32;
                 let seen = (0..(1 << 19)).step_by(997).all(|i| std::ptr::read_volatile(p.add((m - (1 << 20)) / 4 + i)) == 0x5A5A_5A5A);
                 if !seen {
                     return Err("the CPU does not see the GPU's fill across the allocations".into());
@@ -4778,8 +4778,8 @@ fn mixed_test() -> Result<String, String> {
                 crate::info!("mixed-range test: write watching after the first GPU fill (the import's first use) {} and {} pages, after the second none (the import itself left {i0} and {i1})", g0.len(), g1.len());
                 out.push("write watching reports no GPU write once the import is in use");
                 // A CPU write in each part is reported in its own.
-                std::ptr::write_volatile((b0 + 0x3000) as *mut u32, 1);
-                std::ptr::write_volatile((b0 + m as u64 + 0x7000) as *mut u32, 2);
+                std::ptr::write_volatile(::platform::guestspace::host(((b0 + 0x3000)) as u64) as *mut u32, 1);
+                std::ptr::write_volatile(::platform::guestspace::host(((b0 + m as u64 + 0x7000)) as u64) as *mut u32, 2);
                 let (g0, g1) = (take(b0)?, take(b0 + m as u64)?);
                 if g0 != vec![0x3000] || g1 != vec![0x7000] {
                     return Err(format!("CPU writes reported as {g0:x?} and {g1:x?}"));
@@ -4822,7 +4822,7 @@ fn section_test() -> Result<String, String> {
         if a.Value.is_null() || b.Value.is_null() {
             return Err(format!("MapViewOfFile3: {}", GetLastError()));
         }
-        let (pa, pb) = (a.Value as *mut u32, b.Value as *mut u32);
+        let (pa, pb) = (::platform::guestspace::host(a.Value as u64) as *mut u32, ::platform::guestspace::host(b.Value as u64) as *mut u32);
         let r = (|| -> Result<String, String> {
             // The two views share their pages.
             std::ptr::write_volatile(pa.add(7), 0x1234_5678);
@@ -4903,7 +4903,7 @@ fn section_test() -> Result<String, String> {
                 });
                 hal::free_buffer(buf, mem);
                 r?;
-                if !(0..4usize).all(|i| std::ptr::read_volatile(((at + i * piece) + 4092) as *const u32) == 0xC0DE_0000 + i as u32) {
+                if !(0..4usize).all(|i| std::ptr::read_volatile(::platform::guestspace::host((((at + i * piece) + 4092)) as u64) as *const u32) == 0xC0DE_0000 + i as u32) {
                     return Err("GPU fills across views landed wrong".into());
                 }
                 Ok("one import spans adjacent views of scattered section offsets")
@@ -4962,7 +4962,7 @@ fn protect_test() -> Result<String, String> {
     if base == 0 {
         return Err("VirtualAlloc failed".into());
     }
-    let part = |p: usize| unsafe { std::slice::from_raw_parts_mut((base + p * PART) as *mut u32, PART / 4) };
+    let part = |p: usize| unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(((base + p * PART)) as u64) as *mut u32, PART / 4) };
     for p in 0..PARTS {
         part(p).fill(0x1000_0000 + p as u32);
     }
@@ -5441,7 +5441,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
                 let mut mm = unsafe { *masks.add(w) };
                 while mm != 0 {
                     let d = w * 32 + mm.trailing_zeros() as usize;
-                    unsafe { std::ptr::write_volatile((pg + 4 * d as u64) as *mut u32, *src.add(d)) };
+                    unsafe { std::ptr::write_volatile(::platform::guestspace::host(((pg + 4 * d as u64)) as u64) as *mut u32, *src.add(d)) };
                     n_dw += 1;
                     mm &= mm - 1;
                 }
@@ -5819,7 +5819,7 @@ static BASE_N: AtomicU64 = AtomicU64::new(0);
 /// Takes page `page`'s baseline from its guest bytes unless it has one.
 fn baseline_snap(page: u64) {
     let mut b = Box::new([0u32; 1024]);
-    unsafe { std::ptr::copy_nonoverlapping(page as *const u32, b.as_mut_ptr(), 1024) };
+    unsafe { std::ptr::copy_nonoverlapping(::platform::guestspace::host(page as u64) as *const u32, b.as_mut_ptr(), 1024) };
     let mut g = BASE.lock();
     let m = g.get_or_insert_with(Default::default);
     if !m.contains_key(&page) {
@@ -6063,7 +6063,7 @@ fn release_dirty(page: u64, fault: bool) -> bool {
             if traced(q) {
                 let rip = FAULT_RIP.with(|r| r.get());
                 let at = if !fault { "explicit".to_string() } else if rip >= crate::mem::GUEST_BASE && rip < crate::mem::GUEST_END { crate::exception::describe_guest(rip) } else { crate::exception::host_symbol(rip) };
-                trace_event(q, format_args!("released dwords {} (access at {at}); first dwords now {:08x} {:08x}, mirror {:08x} {:08x}", mask_runs(&d.masks), unsafe { *(q as *const u32) }, unsafe { *((q + 4) as *const u32) }, unsafe { *src }, unsafe { *src.add(1) }));
+                trace_event(q, format_args!("released dwords {} (access at {at}); first dwords now {:08x} {:08x}, mirror {:08x} {:08x}", mask_runs(&d.masks), unsafe { *(::platform::guestspace::host(q as u64) as *const u32) }, unsafe { *(::platform::guestspace::host(((q + 4)) as u64) as *const u32) }, unsafe { *src }, unsafe { *src.add(1) }));
             }
             baseline_merge(q, &d.masks, src);
             note_writeback(q, 0, &d.masks);
@@ -6071,7 +6071,7 @@ fn release_dirty(page: u64, fault: bool) -> bool {
                 let mut mm = mw;
                 while mm != 0 {
                     let k = w * 32 + mm.trailing_zeros() as usize;
-                    unsafe { std::ptr::write_volatile((q + 4 * k as u64) as *mut u32, *src.add(k)) };
+                    unsafe { std::ptr::write_volatile(::platform::guestspace::host(((q + 4 * k as u64)) as u64) as *mut u32, *src.add(k)) };
                     dwords += 1;
                     mm &= mm - 1;
                 }
@@ -6820,11 +6820,11 @@ mod tests {
         crate::platform::signals::ensure_installed().unwrap();
         let _stack = crate::platform::signals::SignalStack::new().unwrap();
         init_linux_faults();
-        let a = commit_at(MIRROR_END - (16 << 20), PAGE).unwrap();
+        let a = commit_at(16 << 20, PAGE);
         let take = || { let mut out = Vec::new(); take_written(a, PAGE, &mut out).unwrap(); out };
         assert_eq!(take(), vec![a]);
         for value in 1..=2 {
-            unsafe { std::ptr::write_volatile(a as *mut u64, value); }
+            unsafe { std::ptr::write_volatile(::platform::guestspace::host(a as u64) as *mut u64, value); }
             assert_eq!(take(), vec![a]);
         }
         let direct = crate::platform::signals::DIRECT.load(Ordering::Relaxed);
@@ -6837,28 +6837,34 @@ mod tests {
         assert_eq!(redundant, if policy == "1" { 64 } else { 0 });
         // Kernel/host writes still invalidate a clean page, without relying on a fault.
         host_write_begin(a, 8);
-        unsafe { std::ptr::write_volatile(a as *mut u64, 3); }
+        unsafe { std::ptr::write_volatile(::platform::guestspace::host(a as u64) as *mut u64, 3); }
         host_write_end(a, 8);
         super::super::precache::end_scope(0);
         assert_eq!(take(), vec![a]);
-        assert_eq!(unsafe { std::ptr::read_volatile(a as *const u64) }, 3);
+        assert_eq!(unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u64) }, 3);
         disarm_range(a, a + PAGE);
         unsafe { VirtualFree(a as _, PAGE as usize, MEM_DECOMMIT) };
     }
 
-    /// Commits [want, want+n) inside the mirror's span: in the guest range,
-    /// which the first heap allocation reserved (tests too), or reserved
-    /// here when it was not. None when that fails (the test is skipped).
-    fn commit_at(want: u64, n: u64) -> Option<u64> {
-        let mut a = unsafe { VirtualAlloc(want as _, n as usize, MEM_COMMIT, PAGE_READWRITE) } as u64;
-        if a == 0 {
-            a = unsafe { VirtualAlloc(want as _, n as usize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as u64;
+    /// Commits `n` bytes inside the mirror's span: in the guest range, which the first heap
+    /// allocation reserved (tests too), or reserved here when it was not. At `MIRROR_END - below`,
+    /// or where that is taken (macOS's allocator holds parts of the span, others in each process)
+    /// as far below a 64 MiB border further down: tests with other `below` never meet.
+    fn commit_at(below: u64, n: u64) -> u64 {
+        let mut want = MIRROR_END - below;
+        while want >= MIRROR_BASE {
+            // (Reserved first, with room behind it as in the guest range: what follows is
+            // uncommitted, not free. Refused when the range is reserved already, or taken.)
+            let a = unsafe { VirtualAlloc(want as _, n.next_multiple_of(0x1_0000) as usize, MEM_RESERVE, PAGE_READWRITE) } as u64;
+            if (a == 0 || a == want) && unsafe { VirtualAlloc(want as _, n as usize, MEM_COMMIT, PAGE_READWRITE) } as u64 == want {
+                return want;
+            }
+            if a != 0 {
+                unsafe { VirtualFree(a as _, 0, MEM_RELEASE) };
+            }
+            want -= 64 << 20;
         }
-        if a != want {
-            eprintln!("{want:#x}+{n:#x} could not be committed: test skipped");
-            return None;
-        }
-        Some(a)
+        panic!("no free memory for {n:#x} bytes in the mirror's span");
     }
 
     /// Arming, a simulated write fault and disarming, without the handler.
@@ -6870,7 +6876,7 @@ mod tests {
         let a = unsafe { VirtualAlloc(std::ptr::null(), n as usize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as u64;
         // Linux mmap(NULL) normally lives above the guest tracking table's span.
         #[cfg(unix)]
-        let a = commit_at(MIRROR_END - (8 << 20), n).expect("test memory inside the tracked guest span");
+        let a = commit_at(8 << 20, n);
         assert_ne!(a, 0);
         assert_eq!(arm(a + 10, 2 * PAGE), 3);
         assert_eq!(state(a), ST_ARMED | ST_VALID);
@@ -6880,7 +6886,7 @@ mod tests {
         assert!(on_fault(a + PAGE + 5, true));
         assert_eq!(state(a + PAGE), 0);
         assert!(plain_rw(a + PAGE, PAGE));
-        unsafe { std::ptr::write_volatile((a + PAGE) as *mut u32, 7) };
+        unsafe { std::ptr::write_volatile(::platform::guestspace::host(((a + PAGE)) as u64) as *mut u32, 7) };
         // Reads are not ours, nor pages never armed.
         assert!(!on_fault(a, false));
         assert!(on_fault(a + 3 * PAGE, true), "a writable page: retried as a race");
@@ -6899,9 +6905,9 @@ mod tests {
             assert_eq!(arm(a + 4 * PAGE, PAGE), 1);
             // A real SIGSEGV passes through the Linux service, updates the shared resident
             // state, and resumes the interrupted store without touching the guest red zone.
-            unsafe { std::ptr::write_volatile((a + 4 * PAGE) as *mut u32, 123); }
+            unsafe { std::ptr::write_volatile(::platform::guestspace::host(((a + 4 * PAGE)) as u64) as *mut u32, 123); }
             assert_eq!(state(a + 4 * PAGE) & ST_ARMED, 0);
-            assert_eq!(unsafe { std::ptr::read_volatile((a + 4 * PAGE) as *const u32) }, 123);
+            assert_eq!(unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * PAGE)) as u64) as *const u32) }, 123);
         }
         disarm_range(a, a + n);
         unsafe { VirtualFree(a as _, 0, MEM_RELEASE) };
@@ -6910,12 +6916,12 @@ mod tests {
     /// Takes report pages written since their last take once: new pages,
     /// a write fault (simulated), a remap, a file read; uncommitted pages
     /// are skipped until committed (inside the mirror's span: file reads
-    /// count there with residency on; skipped when that address is taken).
+    /// count there with residency on).
     #[test]
     fn takes_report_writes() {
         ON.store(true, Ordering::Release);
         let n = 16 * PAGE;
-        let Some(a) = commit_at(MIRROR_END - (4 << 20), 8 * PAGE) else { return };
+        let a = commit_at(4 << 20, 8 * PAGE);
         let pages = |v: &[u64]| v.iter().map(|i| a + i * PAGE).collect::<Vec<_>>();
         let take = || {
             let mut out = Vec::new();
@@ -6927,7 +6933,7 @@ mod tests {
         assert!(!plain_rw(a, 8 * PAGE), "armed");
         // A write to page 3 (the handler's work, then the write).
         assert!(on_fault(a + 3 * PAGE + 8, true));
-        unsafe { std::ptr::write_volatile((a + 3 * PAGE) as *mut u32, 1) };
+        unsafe { std::ptr::write_volatile(::platform::guestspace::host(((a + 3 * PAGE)) as u64) as *mut u32, 1) };
         assert_eq!(take(), pages(&[3]));
         // A remap of pages 5..7 and a file read over page 1.
         remapped(a + 5 * PAGE, 2 * PAGE);
@@ -6972,12 +6978,12 @@ mod tests {
     }
 
     /// Claims, submission, and a write that cannot fault, on pages inside
-    /// the mirror's span (skipped when that address is taken).
+    /// the mirror's span.
     #[test]
     fn claim_submit_host_write() {
         ON.store(true, Ordering::Release);
         let n = 8 * PAGE;
-        let Some(a) = commit_at(MIRROR_END - (1 << 20), n) else { return };
+        let a = commit_at(1 << 20, n);
         let pages: Vec<u64> = (0..4).map(|i| a + i * PAGE).collect();
         assert_eq!(page(a), Page::Upload);
         assert_eq!(claim_pages(&pages), 4);

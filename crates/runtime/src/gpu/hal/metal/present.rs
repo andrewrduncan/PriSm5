@@ -345,7 +345,7 @@ static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
 impl Presenter {
     fn new(layer: *mut c_void) -> Result<Presenter, String> {
         let d = device();
-        let l = unsafe { &*(layer as *const AnyObject) };
+        let l = unsafe { &*(::platform::guestspace::host(layer as u64) as *const AnyObject) };
         let mut layer_rs: Option<Mtl<dyn MTLResidencySet>> = None;
         unsafe {
             let _: () = msg_send![l, setDevice: &*d.dev];
@@ -401,7 +401,7 @@ impl Presenter {
     }
 
     fn layer(&self) -> &'static AnyObject {
-        unsafe { &*(self.layer as *const AnyObject) }
+        unsafe { &*(::platform::guestspace::host(self.layer as u64) as *const AnyObject) }
     }
 
     /// The layer in the format for SDR or HDR frames.

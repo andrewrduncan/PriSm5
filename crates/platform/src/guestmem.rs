@@ -259,6 +259,22 @@ impl MappingTable {
         if cand + size <= limit { Some(cand) } else { None }
     }
 
+    /// Takes [start, end) out of the windows the host held at the start (`HOST_HOLE_NAME`):
+    /// they were relocated (`guestspace`) and are the title's to map now. The parts of those
+    /// entries outside the range stay. Holes have no host mapping: nothing else changes.
+    pub fn forget_host_holes(&mut self, start: u64, end: u64) {
+        let holes: Vec<Vma> = self.vmas_over(start, end).filter(|v| v.host_hole()).cloned().collect();
+        for v in holes {
+            self.vmas.remove(&v.start);
+            if v.start < start {
+                self.vmas.insert(v.start, Vma { size: start - v.start, ..v.clone() });
+            }
+            if v.end() > end {
+                self.vmas.insert(end, Vma { start: end, size: v.end() - end, ..v.clone() });
+            }
+        }
+    }
+
     /// The mappings overlapping [a, e), ascending.
     #[inline]
     pub fn vmas_over(&self, a: u64, e: u64) -> impl Iterator<Item = &Vma> {
@@ -1271,7 +1287,7 @@ const FILE_PIECE: usize = 4 << 20;
 #[cfg(target_os = "linux")]
 fn kernel_copy(from: &[u8], dest: u64) -> std::io::Result<usize> {
     let local = libc::iovec { iov_base: from.as_ptr() as *mut _, iov_len: from.len() };
-    let remote = libc::iovec { iov_base: dest as *mut _, iov_len: from.len() };
+    let remote = libc::iovec { iov_base: crate::guestspace::host((dest) as u64) as *mut _, iov_len: from.len() };
     // SAFETY: `local` is `from`; the kernel checks the pages at `remote`.
     let n = unsafe { libc::process_vm_writev(libc::getpid(), &local, 1, &remote, 1, 0) };
     if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }

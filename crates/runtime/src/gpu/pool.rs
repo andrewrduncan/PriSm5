@@ -131,7 +131,7 @@ pub fn for_each_chunk_mut(dst: &mut [u8], size: usize, f: &(dyn Fn(usize, &mut [
         let n = size.min(len - start);
         // SAFETY: the chunks are disjoint parts of `dst`, which stays
         // borrowed until `for_each` returns.
-        let chunk = unsafe { std::slice::from_raw_parts_mut((ptr as *mut u8).add(start), n) };
+        let chunk = unsafe { std::slice::from_raw_parts_mut((::platform::guestspace::host(ptr as u64) as *mut u8).add(start), n) };
         f(k, chunk);
     });
 }

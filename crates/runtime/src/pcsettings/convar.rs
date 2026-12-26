@@ -99,7 +99,7 @@ const DATA: std::ops::Range<u64> = 0x26dc000..0x33717c1;
 /// The variable's value fields: its own (+0x68) and, when it has one in the executable's
 /// data, its storage (what the renderer reads).
 fn fields(base: u64, obj: u64) -> (u64, Option<u64>) {
-    let storage = unsafe { ((obj + STORAGE) as *const u64).read_volatile() };
+    let storage = unsafe { (::platform::guestspace::host(((obj + STORAGE)) as u64) as *const u64).read_volatile() };
     let valid = storage >= base + DATA.start && storage + 4 <= base + DATA.end;
     (obj + VALUE, valid.then_some(storage))
 }
@@ -107,8 +107,8 @@ fn fields(base: u64, obj: u64) -> (u64, Option<u64>) {
 unsafe fn read(kind: Kind, at: u64) -> u32 {
     unsafe {
         match kind {
-            Kind::Bool => (at as *const u8).read_volatile() as u32,
-            _ => (at as *const u32).read_volatile(),
+            Kind::Bool => (::platform::guestspace::host(at as u64) as *const u8).read_volatile() as u32,
+            _ => (::platform::guestspace::host(at as u64) as *const u32).read_volatile(),
         }
     }
 }
@@ -116,8 +116,8 @@ unsafe fn read(kind: Kind, at: u64) -> u32 {
 unsafe fn write(kind: Kind, at: u64, bits: u32) {
     unsafe {
         match kind {
-            Kind::Bool => (at as *mut u8).write_volatile((bits & 0xff) as u8),
-            _ => (at as *mut u32).write_volatile(bits),
+            Kind::Bool => (::platform::guestspace::host(at as u64) as *mut u8).write_volatile((bits & 0xff) as u8),
+            _ => (::platform::guestspace::host(at as u64) as *mut u32).write_volatile(bits),
         }
     }
 }
@@ -260,7 +260,7 @@ pub fn tick() {
             continue;
         }
         let obj = base + var.obj;
-        let built = unsafe { (obj as *const u64).read_volatile() } != 0;
+        let built = unsafe { (::platform::guestspace::host(obj as u64) as *const u64).read_volatile() } != 0;
         let scaled = var.kind == Kind::Float && s.want[i].is_none() && s.scale[i].is_some();
         let capped = var.kind == Kind::Float && s.want[i].is_none() && !scaled && s.cap[i].is_some();
         if s.want[i].is_none() && !scaled && !capped && s.wrote[i].is_none() {
@@ -336,7 +336,7 @@ pub fn report() {
         .map(|(i, var)| {
             let obj = base + var.obj;
             let ok = OK[i].load(Ordering::Relaxed);
-            let built = ok && base != 0 && unsafe { (obj as *const u64).read_volatile() } != 0;
+            let built = ok && base != 0 && unsafe { (::platform::guestspace::host(obj as u64) as *const u64).read_volatile() } != 0;
             let cur = built.then(|| {
                 let (own, storage) = fields(base, obj);
                 unsafe { read(var.kind, storage.unwrap_or(own)) }

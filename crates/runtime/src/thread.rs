@@ -523,7 +523,7 @@ mod stack_tests {
                 let (lo, size) = super::current_stack().expect("a guest thread's stack");
                 let mut sum = 0u64;
                 for at in (0..size / 8).rev().map(|k| lo + k * 8) {
-                    sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(at as *const u64) });
+                    sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(::platform::guestspace::host(at as u64) as *const u64) });
                 }
                 std::hint::black_box(sum);
                 let _ = tx.send(size);
@@ -570,7 +570,7 @@ pub fn spawn(t: &'static GuestThread) -> std::io::Result<()> {
 
 pub fn join(t: &'static GuestThread) -> u64 {
     let mut g = t.exited.lock();
-    let _w = if g.is_none() { Some(waiting("join", t.handle(), Some(|h| format!("thread {}", unsafe { &*(h as *const GuestThread) }.name())))) } else { None };
+    let _w = if g.is_none() { Some(waiting("join", t.handle(), Some(|h| format!("thread {}", unsafe { &*(::platform::guestspace::host(h as u64) as *const GuestThread) }.name())))) } else { None };
     while g.is_none() {
         crate::hle::kernel::guest_exception::wait(&t.exit_cv, &mut g);
     }

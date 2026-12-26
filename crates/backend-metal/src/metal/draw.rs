@@ -971,7 +971,14 @@ impl MetalGpu {
             } else {
                 guest_gpu::shader_metadata::instance_offset_slot(gs, || true).map_or(0, |slot| 0x8c + slot)
             };
-            for register in [locations.base_vertex, instance_register] {
+            // (The slot of a program that adds the base vertex itself: 0 where the packet names no
+            // register, as the vertex ids have it from the draw.)
+            let vertex_register = if locations.base_vertex != 0 {
+                locations.base_vertex
+            } else {
+                guest_gpu::shader_metadata::base_vertex_slot(gs, || true).map_or(0, |slot| 0x8c + slot)
+            };
+            for register in [vertex_register, instance_register] {
                 deferred_values.remove(&register);
             }
 
@@ -985,7 +992,7 @@ impl MetalGpu {
             let base_vertex = word(if indexed { 3 } else { 2 });
             let start_instance = word(if indexed { 4 } else { 3 });
             let mut overrides = Vec::new();
-            for (register, value) in [(locations.base_vertex, base_vertex), (instance_register, start_instance)] {
+            for (register, value) in [(vertex_register, if locations.base_vertex != 0 { base_vertex } else { 0 }), (instance_register, start_instance)] {
                 if register != 0 {
                     deferred_values.insert(register, value);
                     overrides.push((register, value));

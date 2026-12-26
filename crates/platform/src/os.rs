@@ -150,6 +150,18 @@ fn bounds(a: usize, n: usize) -> Option<(usize, usize)> {
 fn failure() -> *mut c_void {
     std::ptr::null_mut()
 }
+/// The host address of guest address `a` (`guestspace`: the base view's for a relocated window).
+/// Every host call on a range goes through it; records stay at the guest addresses. A range of
+/// one call never mixes relocated and other windows (relocated windows are allocations of their
+/// own), so its start says where all of it is.
+#[inline]
+fn h(a: usize) -> usize {
+    crate::guestspace::host(a as u64) as usize
+}
+#[inline]
+fn hp(p: *const c_void) -> *mut c_void {
+    h(p as usize) as *mut c_void
+}
 pub unsafe fn GetLastError() -> u32 {
     std::io::Error::last_os_error()
         .raw_os_error()
@@ -190,7 +202,7 @@ pub unsafe fn VirtualAlloc(
             } else {
                 0
             };
-            if unsafe { libc::mprotect(s as *mut _, r.end - s, access) } != 0 {
+            if unsafe { libc::mprotect(h(s) as *mut _, r.end - s, access) } != 0 {
                 return failure();
             }
             r.committed = commit;
@@ -206,7 +218,7 @@ pub unsafe fn VirtualAlloc(
     };
     let p = unsafe {
         libc::mmap(
-            a as *mut _,
+            h(a) as *mut _,
             e - a,
             access,
             libc::MAP_PRIVATE
@@ -220,13 +232,13 @@ pub unsafe fn VirtualAlloc(
     if p == libc::MAP_FAILED {
         return failure();
     }
-    if a != 0 && p as usize != a {
+    if a != 0 && p as usize != h(a) {
         unsafe {
             libc::munmap(p, e - a);
         }
         return failure();
     }
-    let at = p as usize;
+    let at = if a != 0 { a } else { p as usize };
     maps.regions.insert(
         at,
         Region {
@@ -239,7 +251,7 @@ pub unsafe fn VirtualAlloc(
             backing: None,
         },
     );
-    p
+    at as *mut c_void
 }
 pub unsafe fn VirtualAlloc2(
     _process: HANDLE,
@@ -285,7 +297,7 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
         }
         let p = unsafe {
             libc::mmap(
-                address,
+                hp(address),
                 end - a,
                 0,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE,
@@ -356,16 +368,16 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
             maps.split(end);
             let private: Vec<(usize, usize)> = maps.regions.range(a..end).filter(|(_, r)| r.committed && r.backing.is_none()).map(|(&s, r)| (s, r.end)).collect();
             for (s, e) in private {
-                if unsafe { libc::mprotect(s as *mut c_void, e - s, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
+                if unsafe { libc::mprotect(h(s) as *mut c_void, e - s, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
                     return 0;
                 }
-                unsafe { crate::reservation::zero_kept_pages(s as *mut c_void, e - s) };
+                unsafe { crate::reservation::zero_kept_pages(h(s) as *mut c_void, e - s) };
             }
         }
-        if unsafe { libc::mprotect(address, end - a, 0) } != 0 {
+        if unsafe { libc::mprotect(hp(address), end - a, 0) } != 0 {
             return 0;
         }
-        if unsafe { libc::madvise(address, end - a, libc::MADV_DONTNEED) } != 0 {
+        if unsafe { libc::madvise(hp(address), end - a, libc::MADV_DONTNEED) } != 0 {
             return 0;
         }
         maps.split(a);
@@ -377,7 +389,7 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
         maps.dirty.retain(|&p| p < a || p >= end);
         return 1;
     }
-    if flags & MEM_RELEASE != 0 && unsafe { libc::munmap(address, end - a) } == 0 {
+    if flags & MEM_RELEASE != 0 && unsafe { libc::munmap(hp(address), end - a) } == 0 {
         maps.remove(a, end);
         1
     } else {
@@ -400,7 +412,7 @@ pub unsafe fn VirtualProtect(
                 *old = PAGE_READWRITE;
             }
         }
-        return (unsafe { libc::mprotect(a as *mut _, e - a, prot(protection)) } == 0) as i32;
+        return (unsafe { libc::mprotect(h(a) as *mut _, e - a, prot(protection)) } == 0) as i32;
     }
     if !old.is_null() {
         unsafe {
@@ -411,7 +423,7 @@ pub unsafe fn VirtualProtect(
     maps.split(e);
     for (&s, r) in maps.regions.range_mut(a..e) {
         let want = prot(protection) & if r.watch { !libc::PROT_WRITE } else { -1 };
-        if unsafe { libc::mprotect(s as *mut _, r.end - s, want) } != 0 {
+        if unsafe { libc::mprotect(h(s) as *mut _, r.end - s, want) } != 0 {
             return 0;
         }
         r.protection = protection;
@@ -557,7 +569,7 @@ pub unsafe fn MapViewOfFile3(
     };
     let p = unsafe {
         libc::mmap(
-            a as _,
+            h(a) as _,
             size,
             prot(protection),
             libc::MAP_SHARED | fixed,
@@ -570,11 +582,11 @@ pub unsafe fn MapViewOfFile3(
     }
     // Here or nowhere: macOS has no MAP_FIXED_NOREPLACE, so the address was only a hint and the
     // view may have landed elsewhere (a guest range left unmapped behind it).
-    if a != 0 && p as usize != a {
+    if a != 0 && p as usize != h(a) {
         unsafe { libc::munmap(p, size) };
         return MEMORY_MAPPED_VIEW_ADDRESS { Value: failure() };
     }
-    let s = p as usize;
+    let s = if a != 0 { a } else { p as usize };
     // (Its own: the title may close the section handle while the view lives.)
     let backing = section_descriptor(section as i32 - 1).map(|fd| Backing { fd, base: s, off });
     maps.remove(s, s + size);
@@ -590,7 +602,7 @@ pub unsafe fn MapViewOfFile3(
             backing,
         },
     );
-    MEMORY_MAPPED_VIEW_ADDRESS { Value: p }
+    MEMORY_MAPPED_VIEW_ADDRESS { Value: s as *mut c_void }
 }
 /// A descriptor of the section open at `fd`, apart from the title's own handle: one for all its
 /// views. (One a view reached the open-file limit in titles that map direct memory in many small
@@ -694,7 +706,7 @@ unsafe fn empty_view(a: usize, end: usize) {
     }
     for x in (a..end).step_by(PIECE) {
         // (A failure leaves the entries to the unmap.)
-        unsafe { libc::madvise(x as *mut c_void, PIECE.min(end - x), libc::MADV_DONTNEED) };
+        unsafe { libc::madvise(h(x) as *mut c_void, PIECE.min(end - x), libc::MADV_DONTNEED) };
     }
 }
 
@@ -733,7 +745,7 @@ pub unsafe fn UnmapViewOfFile2(
     if flags & MEM_PRESERVE_PLACEHOLDER != 0 {
         let p = unsafe {
             libc::mmap(
-                view.Value,
+                hp(view.Value),
                 r.end - a,
                 0,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE,
@@ -757,7 +769,7 @@ pub unsafe fn UnmapViewOfFile2(
         );
         1
     } else {
-        if unsafe { libc::munmap(view.Value, r.end - a) } != 0 {
+        if unsafe { libc::munmap(hp(view.Value), r.end - a) } != 0 {
             return 0;
         }
         maps.remove(a, r.end);
@@ -794,7 +806,7 @@ pub fn write_watch_fault(address: usize) -> bool {
         return false;
     }
     let access = prot(r.protection);
-    if unsafe { libc::mprotect(page as _, PAGE, access) } != 0 {
+    if unsafe { libc::mprotect(h(page) as _, PAGE, access) } != 0 {
         return false;
     }
     maps.dirty.insert(page);
@@ -844,7 +856,7 @@ pub unsafe fn GetWriteWatch(
         for (&s, r) in maps.regions.range(a..e) {
             if r.committed
                 && unsafe {
-                    libc::mprotect(s as _, r.end - s, prot(r.protection) & !libc::PROT_WRITE)
+                    libc::mprotect(h(s) as _, r.end - s, prot(r.protection) & !libc::PROT_WRITE)
                 } != 0
             {
                 return unsafe { GetLastError() };
@@ -905,6 +917,8 @@ pub unsafe fn WaitOnAddress(
 }
 
 unsafe fn wait_on_address(address: *const c_void, compare: *const c_void, size: usize, ms: u32, return_on_wake: bool) -> i32 {
+    // (A guest word: its host address, `guestspace`.)
+    let address = hp(address) as *const c_void;
     if !matches!(size, 1 | 2 | 4 | 8) {
         return 0;
     }
@@ -941,7 +955,7 @@ unsafe fn wait_on_address(address: *const c_void, compare: *const c_void, size: 
     }
 }
 pub unsafe fn WakeByAddressAll(address: *const c_void) {
-    unsafe { crate::sys::futex_wake(address, true) }
+    unsafe { crate::sys::futex_wake(hp(address), true) }
 }
 pub const THREAD_PRIORITY_NORMAL: i32 = 0;
 pub const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
@@ -980,7 +994,7 @@ pub unsafe fn ReadProcessMemory(
     size: usize,
     read: *mut usize,
 ) -> i32 {
-    let n = unsafe { crate::sys::read_memory(base as u64, to, size) };
+    let n = unsafe { crate::sys::read_memory(h(base as usize) as u64, to, size) };
     if !read.is_null() {
         unsafe {
             *read = n.max(0) as usize;

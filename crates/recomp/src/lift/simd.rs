@@ -377,6 +377,10 @@ impl Lifter<'_> {
             // Fused multiply-add.
             m if is_fma(m) && matches!(&format!("{m:?}")[..], n if n.ends_with("ss") || n.ends_with("sd")) => self.fma_scalar(i),
             m if is_fma(m) => self.fma_packed(i),
+            m if is_fma_alternating(m) => self.fma_alternating(i),
+            M::Vaesenc | M::Vaesenclast | M::Vaesdec | M::Vaesdeclast => self.aes_round(i),
+            M::Vaesimc => self.unop(i, |a, d, x| a.aesimc(d, x)),
+            M::Vaeskeygenassist => self.aes_keygen(i),
             // Conversions.
             M::Vcvtdq2ps => self.unop(i, |a, d, x| a.scvtf_v(true, false, d, x)),
             M::Vcvttps2dq => self.vcvt_ps2dq(i, true),
@@ -768,6 +772,78 @@ impl Lifter<'_> {
             }
             self.vdst(i, h, V3)?;
         }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// vfmaddsub: a*b - c in the even lanes, + c in the odd ones; vfmsubadd the other way round.
+    fn fma_alternating(&mut self, i: &Instruction) -> R<()> {
+        let name = format!("{:?}", i.mnemonic());
+        let dbl = name.ends_with("pd");
+        let first = if name.starts_with("Vfmaddsub") { 0 } else { 1 };
+        let (ka, kb, kc) = Self::fma_order(i.mnemonic());
+        let (size, lanes) = if dbl { (3, 2) } else { (2, 4) };
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let srcs = [self.vsrc(i, 0, h, V0)?, self.vsrc(i, 1, h, V1)?, self.vsrc(i, 2, h, V2)?];
+            let (x, y, z) = (srcs[ka as usize], srcs[kb as usize], srcs[kc as usize]);
+            let a = &mut *self.a;
+            // The addend, negated in the subtracting lanes.
+            a.mov_v(V3, z);
+            a.fneg_v(true, dbl, V4, z);
+            for lane in (first..lanes).step_by(2) {
+                a.ins_elem(size, V3, lane, V4, lane);
+            }
+            a.fmla_v(true, dbl, V3, x, y);
+            self.vdst(i, h, V3)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// vaesenc/vaesdec and their last rounds: arm64's aese/aesd add their key before the round,
+    /// x86's after it, so the round runs with a zero key and the key is added at the end.
+    fn aes_round(&mut self, i: &Instruction) -> R<()> {
+        let m = i.mnemonic();
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let k = self.vsrc(i, 2, h, V1)?;
+            let a = &mut *self.a;
+            a.mov_v(V2, x);
+            a.zero_v(V3);
+            if matches!(m, Mnemonic::Vaesenc | Mnemonic::Vaesenclast) { a.aese(V2, V3) } else { a.aesd(V2, V3) }
+            match m {
+                Mnemonic::Vaesenc => a.aesmc(V2, V2),
+                Mnemonic::Vaesdec => a.aesimc(V2, V2),
+                _ => {}
+            }
+            a.eor_v(true, V2, V2, k);
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// vaeskeygenassist: SubWord of dwords 1 and 3, each followed by itself rotated and with
+    /// the round constant added.
+    fn aes_keygen(&mut self, i: &Instruction) -> R<()> {
+        let rcon = i.immediate(2) & 0xff;
+        let x = self.vsrc(i, 1, 0, V0)?;
+        let a = &mut *self.a;
+        a.mov_v(V2, x);
+        a.zero_v(V3);
+        a.aese(V2, V3);
+        // The bytes wanted, where aese's ShiftRows left them.
+        a.mov_imm(true, T0, 0x040b_0e01_0b0e_0104);
+        a.ins_gen(3, V3, 0, T0);
+        a.mov_imm(true, T0, 0x0c03_0609_0306_090c);
+        a.ins_gen(3, V3, 1, T0);
+        a.tbl(true, 1, V2, V2, V3);
+        a.mov_imm(true, T0, rcon << 32);
+        a.dup_gen(true, 3, V3, T0);
+        a.eor_v(true, V2, V2, V3);
+        self.vdst(i, 0, V2)?;
         self.clear_upper(i);
         Ok(())
     }
@@ -1923,6 +1999,12 @@ impl Lifter<'_> {
 fn is_fma(m: Mnemonic) -> bool {
     let n = format!("{m:?}");
     ["Vfmadd", "Vfmsub", "Vfnmadd", "Vfnmsub"].iter().any(|p| n.starts_with(p)) && !n.starts_with("Vfmaddsub") && !n.starts_with("Vfmsubadd")
+}
+
+/// The alternating forms: vfmaddsub/vfmsubadd.
+fn is_fma_alternating(m: Mnemonic) -> bool {
+    let n = format!("{m:?}");
+    n.starts_with("Vfmaddsub") || n.starts_with("Vfmsubadd")
 }
 
 /// A legacy SSE instruction as its VEX form, operands rearranged: the two-source forms

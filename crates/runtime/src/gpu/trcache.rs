@@ -925,9 +925,11 @@ fn encode(o: &Output, plan_key: u64, spec_hash: u64) -> Vec<u8> {
     u32s(&mut w, o.bindings.len() as u32);
     for b in &o.bindings {
         let (tag, i) = kind_code(b.kind);
+        // (A learned table that has grown: its length above the resource, 0 the kind's own.)
+        let count = if b.count == Binding::new(b.binding, b.kind).count { 0 } else { b.count };
         u32s(&mut w, b.binding);
         w.push(tag);
-        w.extend_from_slice(&(i as u64).to_le_bytes());
+        w.extend_from_slice(&(i as u64 | (count as u64) << 32).to_le_bytes());
     }
     u32s(&mut w, o.params);
     u32s(&mut w, o.mrt_mask);
@@ -1015,8 +1017,12 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
     for _ in 0..nb {
         let binding = r.u32()?;
         let tag = r.u8()?;
-        let i = r.u64()? as usize;
-        bindings.push(Binding { binding, kind: kind_of(tag, i)? });
+        let i = r.u64()?;
+        let mut b = Binding::new(binding, kind_of(tag, i as u32 as usize)?);
+        if i >> 32 != 0 {
+            b.count = (i >> 32) as u32;
+        }
+        bindings.push(b);
     }
     let params = r.u32()?;
     let mrt_mask = r.u32()?;
@@ -1090,7 +1096,7 @@ mod tests {
     fn round_trip() {
         let o = Output {
             spirv: vec![0x0723_0203, 1, 2, 3, 0xFFFF_FFFF],
-            bindings: vec![Binding { binding: 0, kind: BindingKind::SgprData }, Binding { binding: 3, kind: BindingKind::Buffer(7) }, Binding { binding: 9, kind: BindingKind::CompareSampler(2) }, Binding { binding: 10, kind: BindingKind::CubeFaces(4) }],
+            bindings: vec![Binding::new(0, BindingKind::SgprData), Binding::new(3, BindingKind::Buffer(7)), Binding::new(9, BindingKind::CompareSampler(2)), Binding::new(10, BindingKind::CubeFaces(4)), Binding { count: 256, ..Binding::new(11, BindingKind::ImageArray(5)) }],
             params: 4,
             mrt_mask: 0b101,
             param_mask: 0xF0,

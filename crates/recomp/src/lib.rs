@@ -24,6 +24,7 @@ pub mod patches;
 pub mod progress;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod rt;
+pub mod reloc;
 #[cfg(target_os = "macos")]
 pub mod dirty;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

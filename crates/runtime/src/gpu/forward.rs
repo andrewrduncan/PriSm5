@@ -823,7 +823,7 @@ fn complete_trials(done: u64) {
             continue;
         }
         // SAFETY: readable just now; a race with a writer shows as a difference.
-        let same = x.words.iter().enumerate().all(|(k, &w)| unsafe { std::ptr::read_volatile((x.base + 4 * k as u64) as *const u32) } == w);
+        let same = x.words.iter().enumerate().all(|(k, &w)| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((x.base + 4 * k as u64)) as u64) as *const u32) } == w);
         if !same && x.mixed {
             CLAIM_STATS[3].fetch_add(1, Ordering::Relaxed);
             continue;
@@ -1079,16 +1079,16 @@ unsafe fn read_words(a: u64, out: &mut [u32]) {
     let mut k = 0usize;
     // (To a 16-byte boundary first: aligned vector loads.)
     while k < out.len() && (a + 4 * k as u64) % 16 != 0 {
-        out[k] = unsafe { std::ptr::read_volatile((a + 4 * k as u64) as *const u32) };
+        out[k] = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * k as u64)) as u64) as *const u32) };
         k += 1;
     }
     while k + 4 <= out.len() {
-        let q = unsafe { std::ptr::read_volatile((a + 4 * k as u64) as *const [u32; 4]) };
+        let q = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * k as u64)) as u64) as *const [u32; 4]) };
         out[k..k + 4].copy_from_slice(&q);
         k += 4;
     }
     while k < out.len() {
-        out[k] = unsafe { std::ptr::read_volatile((a + 4 * k as u64) as *const u32) };
+        out[k] = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * k as u64)) as u64) as *const u32) };
         k += 1;
     }
 }
@@ -1117,8 +1117,8 @@ pub fn compute(p: &Prepared, groups: [u32; 3], local: [u32; 3], busy: impl Fn(&[
     if !super::cp::guest_readable(cb.base, 8) {
         return refuse();
     }
-    let n = unsafe { std::ptr::read_volatile(cb.base as *const u32) } as u64;
-    let m = unsafe { std::ptr::read_volatile((cb.base + 4) as *const u32) } as u64;
+    let n = unsafe { std::ptr::read_volatile(::platform::guestspace::host(cb.base as u64) as *const u32) } as u64;
+    let m = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((cb.base + 4)) as u64) as *const u32) } as u64;
     let count = n.min(groups[0] as u64 * 64).min(dst.num_records as u64);
     let in_src = m.min(src.num_records as u64);
     if m == 0 || count == 0 || count > 1 << 16 || in_src > 1 << 16 {
@@ -1135,7 +1135,7 @@ pub fn compute(p: &Prepared, groups: [u32; 3], local: [u32; 3], busy: impl Fn(&[
         unsafe { read_words(src.base, &mut v) };
         v
     } else {
-        (0..in_src).map(|j| unsafe { std::ptr::read_volatile((src.base + j * src.stride as u64) as *const u32) }).collect()
+        (0..in_src).map(|j| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((src.base + j * src.stride as u64)) as u64) as *const u32) }).collect()
     };
     // dst[i] = src[i % m], zero past the source's records: the source's
     // words a period at a time (a division per word was most of this).
@@ -1328,7 +1328,7 @@ fn add_held(id: u64, base: u64, words: Vec<u32>, program: u64, hash: u64, from: 
 pub fn add_check(base: u64, words: Vec<u32>, what: &'static str, queue: &str) -> u64 {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let n = words.len() as u64;
-    let old: Vec<u32> = if super::cp::guest_readable(base, 4 * n) { (0..n).map(|k| unsafe { std::ptr::read_volatile((base + 4 * k) as *const u32) }).collect() } else { Vec::new() };
+    let old: Vec<u32> = if super::cp::guest_readable(base, 4 * n) { (0..n).map(|k| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((base + 4 * k)) as u64) as *const u32) }).collect() } else { Vec::new() };
     CHECK_STATS[0].fetch_add(1, Ordering::Relaxed);
     CHECK_STATS[1].fetch_add(n, Ordering::Relaxed);
     let mut g = CHECKS.lock();
@@ -1458,7 +1458,7 @@ pub fn completed(done: u64) {
         let mut rewritten = 0u64;
         let mut first = None;
         for (k, &w) in e.words.iter().enumerate() {
-            let now = unsafe { std::ptr::read_volatile((e.base + 4 * k as u64) as *const u32) };
+            let now = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((e.base + 4 * k as u64)) as u64) as *const u32) };
             if now == w {
                 continue;
             }
@@ -1478,12 +1478,12 @@ pub fn completed(done: u64) {
             // destination, or the GPU copied other words).
             let f = &e.from;
             let src_now: Vec<u32> = if super::cp::guest_readable(f.src, (f.src_words.len() as u64).saturating_sub(1) * f.stride + 4) {
-                (0..f.src_words.len() as u64).map(|j| unsafe { std::ptr::read_volatile((f.src + j * f.stride) as *const u32) }).collect()
+                (0..f.src_words.len() as u64).map(|j| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((f.src + j * f.stride)) as u64) as *const u32) }).collect()
             } else {
                 Vec::new()
             };
             let src_changed = src_now.iter().zip(&f.src_words).filter(|(a, b)| a != b).count();
-            let cb_now = if super::cp::guest_readable(f.cb, 8) { unsafe { [std::ptr::read_volatile(f.cb as *const u32), std::ptr::read_volatile((f.cb + 4) as *const u32)] } } else { [0, 0] };
+            let cb_now = if super::cp::guest_readable(f.cb, 8) { unsafe { [std::ptr::read_volatile(::platform::guestspace::host(f.cb as u64) as *const u32), std::ptr::read_volatile(::platform::guestspace::host(((f.cb + 4)) as u64) as *const u32)] } } else { [0, 0] };
             // A few words (at most 2, or 1 in 512) as before, or any number
             // with the copy's source and control block as when it was
             // recorded: memory missed them, not the forwarded result (the GPU
@@ -1622,7 +1622,7 @@ fn complete_checks(done: u64) {
         }
         let (mut equal, mut stale, mut other) = (0u64, 0u64, 0u64);
         for (k, &w) in c.words.iter().enumerate() {
-            let now = unsafe { std::ptr::read_volatile((c.base + 4 * k as u64) as *const u32) };
+            let now = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((c.base + 4 * k as u64)) as u64) as *const u32) };
             if now == w {
                 equal += 1;
             } else if c.old.get(k) == Some(&now) {

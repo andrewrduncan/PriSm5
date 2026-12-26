@@ -270,7 +270,7 @@ impl Fns {
     /// cache (right after that pipeline was made): each one's key and data
     /// (`prism5 --pb-test`).
     pub fn probe(&self, create_info: *const c_void) -> Result<Vec<(Vec<u8>, Vec<u8>)>, vk::Result> {
-        let pci = PipelineCreateInfo { s_type: ST_PIPELINE_CREATE_INFO, p_next: create_info as *mut c_void };
+        let pci = PipelineCreateInfo { s_type: ST_PIPELINE_CREATE_INFO, p_next: ::platform::guestspace::host(create_info as u64) as *mut c_void };
         let ci = CreateInfo { s_type: ST_CREATE_INFO, p_next: std::ptr::null(), p_keys_and_data: std::ptr::null(), pipeline: vk::Pipeline::null(), p_pipeline_create_info: &pci };
         self.binaries_of(&ci, None, &|_| false)
     }

@@ -100,7 +100,7 @@ impl GMutex {
             }
         };
         if let Some(p) = old {
-            let m: &'static GMutex = unsafe { &*(p as *const GMutex) };
+            let m: &'static GMutex = unsafe { &*(::platform::guestspace::host(p as u64) as *const GMutex) };
             let idle = m.state.try_lock().is_some_and(|s| s.0 == 0);
             // (One still held stays out of use for good, as every destroyed one did before.)
             if idle {
@@ -211,7 +211,7 @@ impl GMutex {
 }
 
 fn mutex_detail(p: u64) -> String {
-    let m = unsafe { &*(p as *const GMutex) };
+    let m = unsafe { &*(::platform::guestspace::host(p as u64) as *const GMutex) };
     let name = m.name.try_lock().map_or("?".to_string(), |n| n.clone());
     match m.state.try_lock() {
         Some(s) if s.0 != 0 => format!("'{name}' owned by thread {} (depth {})", crate::thread::name_of(s.0), s.1),
@@ -233,7 +233,7 @@ pub static MUTEXES_REUSED: AtomicU64 = AtomicU64::new(0);
 /// The title destroyed the mutex at `v` (a second destroy through a copy of the handle finds it
 /// retired and does nothing).
 fn retire_mutex(v: u64) {
-    let m = unsafe { &*(v as *const GMutex) };
+    let m = unsafe { &*(::platform::guestspace::host(v as u64) as *const GMutex) };
     if !m.retired.swap(true, Ordering::AcqRel) {
         RETIRED.lock().push_back((Instant::now(), v));
     }
@@ -246,13 +246,13 @@ unsafe fn mutex_from(slot: *mut u64) -> Result<&'static GMutex, i32> {
     let a = unsafe { AtomicU64::from_ptr(slot) };
     let v = a.load(Ordering::Acquire);
     if v > 0x10 {
-        let m = unsafe { &*(v as *const GMutex) };
+        let m = unsafe { &*(::platform::guestspace::host(v as u64) as *const GMutex) };
         return if m.magic == MUTEX_MAGIC { Ok(m) } else { Err(EINVAL) };
     }
     let _g = INIT_LOCK.lock();
     let v = a.load(Ordering::Acquire);
     if v > 0x10 {
-        return Ok(unsafe { &*(v as *const GMutex) });
+        return Ok(unsafe { &*(::platform::guestspace::host(v as u64) as *const GMutex) });
     }
     let kind = match v {
         0 => MUTEX_ERRORCHECK,
@@ -326,7 +326,7 @@ pub struct GCond {
 /// "condvar at <guest address>: mutex ..., N waiting, N signals and N broadcasts, the latest by
 /// thread T at X s (Y s ago)": what a guest stuck in a condvar wait waits for (freeze reports).
 fn cond_detail(p: u64) -> String {
-    let c = unsafe { &*(p as *const GCond) };
+    let c = unsafe { &*(::platform::guestspace::host(p as u64) as *const GCond) };
     let m = c.mutex.load(Ordering::Relaxed);
     let mutex = if m == 0 { "no mutex yet".to_string() } else { format!("mutex {m:#x} {}", mutex_detail(m)) };
     let (n, b) = (c.signals.load(Ordering::Relaxed), c.broadcasts.load(Ordering::Relaxed));
@@ -352,13 +352,13 @@ unsafe fn cond_from(slot: *mut u64) -> Result<&'static GCond, i32> {
     let a = unsafe { AtomicU64::from_ptr(slot) };
     let v = a.load(Ordering::Acquire);
     if v > 0x10 {
-        let c = unsafe { &*(v as *const GCond) };
+        let c = unsafe { &*(::platform::guestspace::host(v as u64) as *const GCond) };
         return if c.magic == COND_MAGIC { Ok(c) } else { Err(EINVAL) };
     }
     let _g = INIT_LOCK.lock();
     let v = a.load(Ordering::Acquire);
     if v > 0x10 {
-        return Ok(unsafe { &*(v as *const GCond) });
+        return Ok(unsafe { &*(::platform::guestspace::host(v as u64) as *const GCond) });
     }
     let c: &'static GCond = Box::leak(Box::new(GCond {
         magic: COND_MAGIC,
@@ -446,7 +446,7 @@ pub struct GRwLock {
 }
 
 fn rw_detail(p: u64) -> String {
-    let l = unsafe { &*(p as *const GRwLock) };
+    let l = unsafe { &*(::platform::guestspace::host(p as u64) as *const GRwLock) };
     match l.state.try_lock() {
         Some(s) if s.1 != 0 => format!("write-locked by thread {}", crate::thread::name_of(s.1)),
         Some(s) => format!("{} reader(s)", s.0),
@@ -461,13 +461,13 @@ unsafe fn rw_from(slot: *mut u64) -> Result<&'static GRwLock, i32> {
     let a = unsafe { AtomicU64::from_ptr(slot) };
     let v = a.load(Ordering::Acquire);
     if v > 0x10 {
-        let c = unsafe { &*(v as *const GRwLock) };
+        let c = unsafe { &*(::platform::guestspace::host(v as u64) as *const GRwLock) };
         return if c.magic == RW_MAGIC { Ok(c) } else { Err(EINVAL) };
     }
     let _g = INIT_LOCK.lock();
     let v = a.load(Ordering::Acquire);
     if v > 0x10 {
-        return Ok(unsafe { &*(v as *const GRwLock) });
+        return Ok(unsafe { &*(::platform::guestspace::host(v as u64) as *const GRwLock) });
     }
     let c: &'static GRwLock = Box::leak(Box::new(GRwLock { magic: RW_MAGIC, title: TitleWords::default(), state: Mutex::new((0, 0)), cv: Condvar::new() }));
     a.store(c as *const _ as u64, Ordering::Release);
@@ -576,7 +576,7 @@ impl GSema {
 }
 
 fn sema_detail(p: u64) -> String {
-    let s = unsafe { &*(p as *const GSema) };
+    let s = unsafe { &*(::platform::guestspace::host(p as u64) as *const GSema) };
     match s.count.try_lock() {
         Some(c) => format!("'{}' count {}/{}", s.name, *c, s.max),
         None => format!("'{}'", s.name),
@@ -587,7 +587,7 @@ unsafe fn sema_from<'a>(h: u64) -> Option<&'a GSema> {
     if h == 0 {
         return None;
     }
-    let s = unsafe { &*(h as *const GSema) };
+    let s = unsafe { &*(::platform::guestspace::host(h as u64) as *const GSema) };
     if s.magic == SEMA_MAGIC { Some(s) } else { None }
 }
 
@@ -643,7 +643,7 @@ const EVF_WAITMODE_CLEAR_ALL: u32 = 0x10;
 const EVF_WAITMODE_CLEAR_PAT: u32 = 0x20;
 
 fn ef_detail(p: u64) -> String {
-    let e = unsafe { &*(p as *const GEventFlag) };
+    let e = unsafe { &*(::platform::guestspace::host(p as u64) as *const GEventFlag) };
     match e.bits.try_lock() {
         Some(b) => format!("'{}' bits {:#x}", e.name, *b),
         None => format!("'{}'", e.name),
@@ -654,7 +654,7 @@ unsafe fn ef_from<'a>(h: u64) -> Option<&'a GEventFlag> {
     if h == 0 {
         return None;
     }
-    let s = unsafe { &*(h as *const GEventFlag) };
+    let s = unsafe { &*(::platform::guestspace::host(h as u64) as *const GEventFlag) };
     if s.magic == EF_MAGIC { Some(s) } else { None }
 }
 
@@ -691,7 +691,7 @@ sysv! {
     fn scePthreadMutexDestroy(m: *mut u64) -> i32 {
         if m.is_null() { return sce(EINVAL); }
         let v = std::mem::replace(&mut *m, 0);
-        if v > 0x10 && (*(v as *const GMutex)).magic == MUTEX_MAGIC {
+        if v > 0x10 && (*(::platform::guestspace::host(v as u64) as *const GMutex)).magic == MUTEX_MAGIC {
             retire_mutex(v);
         }
         0
@@ -1036,7 +1036,7 @@ fn umtx_wait(addr: u64, expected: u64, wide: bool, deadline: Option<Instant>) ->
     let b = umtx_bucket(addr);
     let mut w = b.waiters.lock();
     // (Read under the bucket's lock: a waker stores the word before it wakes, under that lock.)
-    let now = unsafe { if wide { *(addr as *const u64) } else { *(addr as *const u32) as u64 } };
+    let now = unsafe { if wide { *(::platform::guestspace::host(addr as u64) as *const u64) } else { *(::platform::guestspace::host(addr as u64) as *const u32) as u64 } };
     if now != if wide { expected } else { expected as u32 as u64 } {
         return 0;
     }
@@ -1094,7 +1094,7 @@ sysv! {
             3 | 16 => { umtx_wake(obj, val.min(i32::MAX as u64)); 0 }
             21 => {
                 if obj == 0 { return fail(EFAULT); }
-                for i in 0..val.min(128) { umtx_wake(*(obj as *const u64).add(i as usize), i32::MAX as u64); }
+                for i in 0..val.min(128) { umtx_wake(*(::platform::guestspace::host(obj as u64) as *const u64).add(i as usize), i32::MAX as u64); }
                 0
             }
             _ => {
@@ -1167,7 +1167,7 @@ mod title_words_tests {
         let mut slot = 0u64;
         unsafe {
             assert_eq!(mutex_init(&mut slot, std::ptr::null_mut(), "heap"), 0);
-            *((slot + 0x20) as *mut u32) |= 0x100;
+            *(::platform::guestspace::host(((slot + 0x20)) as u64) as *mut u32) |= 0x100;
             let m = mutex_from(&mut slot).expect("still a mutex");
             assert_eq!(m.lock(None, false), 0);
             assert_eq!(m.unlock(), 0);

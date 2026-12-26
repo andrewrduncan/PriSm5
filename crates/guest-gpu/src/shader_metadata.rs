@@ -3,9 +3,17 @@
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 
+/// The user-data slots (counted from the stage's first user SGPR) in which a program takes a draw's
+/// base vertex and start instance, where it has them. It adds them to its vertex and instance ids.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawSlots {
+    pub base_vertex: Option<u8>,
+    pub start_instance: Option<u8>,
+}
+
 struct ShaderRegistry {
-    /// Program address -> (stage, code bytes, instance-offset slot, registration number).
-    programs: BTreeMap<u64, (u8, usize, Option<u8>, u64)>,
+    /// Program address -> (stage, code bytes, draw slots, registration number).
+    programs: BTreeMap<u64, (u8, usize, DrawSlots, u64)>,
     /// A monotonic upper bound allows overlap searches to skip earlier entries.
     largest_extent: u64,
 }
@@ -31,7 +39,7 @@ pub fn registered_shader_code_extent(size: usize) -> u64 {
 /// programs stay valid while it is unchanged.
 static REGISTRATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Bumped after each insert into SHADERS: the recording threads' copies of
-/// instance-offset slots (`instance_offset_slot`) hold while it is unchanged.
+/// draw slots (`draw_slots`) hold while it is unchanged.
 static SHADERS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Code size of the program at `addr` (from its shader object), if known.
@@ -58,13 +66,25 @@ pub fn writes_registered_shader_code(writes: &[(u64, u64)]) -> bool {
 /// program at `addr` expects a draw's start instance, if it has one.
 #[inline]
 pub fn instance_offset_slot(addr: u64, plan_fast: impl FnOnce() -> bool) -> Option<u32> {
+    draw_slots(addr, plan_fast).start_instance.map(u32::from)
+}
+
+/// The same for a draw's base vertex.
+#[inline]
+pub fn base_vertex_slot(addr: u64, plan_fast: impl FnOnce() -> bool) -> Option<u32> {
+    draw_slots(addr, plan_fast).base_vertex.map(u32::from)
+}
+
+/// The draw slots of the program at `addr` (none: not registered).
+#[inline]
+pub fn draw_slots(addr: u64, plan_fast: impl FnOnce() -> bool) -> DrawSlots {
     // From this thread's copy: indirect draws ask for every draw, and the
     // registry's lock is shared by all recording threads. Consecutive draws
     // mostly keep their shader: the last answer is checked first (the map
     // lookup was ~10% of the graphics CP's busy time at a vista).
     thread_local! {
-        static LAST: std::cell::Cell<(u64, u64, Option<u32>)> = const { std::cell::Cell::new((u64::MAX, u64::MAX, None)) };
-        static MEMO: std::cell::RefCell<(u64, prism_util::fx::Map<u64, Option<u32>>)> = std::cell::RefCell::new((u64::MAX, Default::default()));
+        static LAST: std::cell::Cell<(u64, u64, DrawSlots)> = const { std::cell::Cell::new((u64::MAX, u64::MAX, DrawSlots { base_vertex: None, start_instance: None })) };
+        static MEMO: std::cell::RefCell<(u64, prism_util::fx::Map<u64, DrawSlots>)> = std::cell::RefCell::new((u64::MAX, Default::default()));
     }
     let g = SHADERS_GEN.load(std::sync::atomic::Ordering::Acquire);
     let (lg, la, lv) = LAST.get();
@@ -80,7 +100,7 @@ pub fn instance_offset_slot(addr: u64, plan_fast: impl FnOnce() -> bool) -> Opti
         if let Some(&v) = m.1.get(&addr) {
             return v;
         }
-        let v = SHADERS.lock().programs.get(&addr).and_then(|&(_, _, s, _)| s).map(u32::from);
+        let v = SHADERS.lock().programs.get(&addr).map(|&(_, _, s, _)| s).unwrap_or_default();
         m.1.insert(addr, v);
         v
     });
@@ -106,8 +126,8 @@ pub fn shader_registration(addr: u64) -> Option<u64> {
 }
 
 /// Publish a shader object and invalidate the recording threads’ memoized slots.
-pub fn register_shader(addr: u64, stage: u8, size: usize, instance_offset: impl FnOnce() -> Option<u8>) {
-    let slot = instance_offset();
+pub fn register_shader(addr: u64, stage: u8, size: usize, slots: impl FnOnce() -> DrawSlots) {
+    let slot = slots();
     let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let mut shaders = SHADERS.lock();
     shaders.largest_extent = shaders.largest_extent.max(registered_shader_code_extent(size));
@@ -121,17 +141,17 @@ mod tests {
     #[test]
     fn native_write_overlap_checks_half_open_ranges_and_enclosing_code() {
         let base = 0x2300_0000;
-        register_shader(base, 0, 256, || None);
-        register_shader(base + 32, 0, 16, || None);
+        register_shader(base, 0, 256, DrawSlots::default);
+        register_shader(base + 32, 0, 16, DrawSlots::default);
         assert!(!writes_registered_shader_code(&[(base - 8, 8), (base + 256, 1), (base, 0)]));
         assert!(writes_registered_shader_code(&[(base - 8, 9)]));
         assert!(writes_registered_shader_code(&[(base + 64, 1)]));
         assert!(writes_registered_shader_code(&[(base + 255, 2)]));
-        register_shader(base, 0, 48, || None);
+        register_shader(base, 0, 48, DrawSlots::default);
         assert!(!writes_registered_shader_code(&[(base + 48, 1)]));
 
         let unknown_size = base + 0x100000;
-        register_shader(unknown_size, 0, 0, || None);
+        register_shader(unknown_size, 0, 0, DrawSlots::default);
         assert!(writes_registered_shader_code(&[(unknown_size + MAX_SCANNED_SHADER_CODE_BYTES as u64 - 1, 1)]));
         assert!(!writes_registered_shader_code(&[(unknown_size + MAX_SCANNED_SHADER_CODE_BYTES as u64, 1)]));
     }
@@ -141,18 +161,20 @@ mod tests {
         let addr = 0x1234_5600;
         let fast = || true;
         assert_eq!(instance_offset_slot(addr, fast), None);
-        register_shader(addr, 2, 32, || Some(5));
+        register_shader(addr, 2, 32, || DrawSlots { base_vertex: Some(4), start_instance: Some(5) });
         let registration = shader_registration(addr).unwrap();
         assert_eq!(shader_code_size(addr), Some(32));
+        assert_eq!(base_vertex_slot(addr, fast), Some(4));
         assert_eq!(instance_offset_slot(addr, fast), Some(5));
         assert_eq!(instance_offset_slot(addr, fast), Some(5));
-        std::thread::spawn(move || register_shader(addr, 2, 64, || Some(7)))
+        std::thread::spawn(move || register_shader(addr, 2, 64, || DrawSlots { base_vertex: None, start_instance: Some(7) }))
             .join().unwrap();
         assert!(shader_registration(addr).unwrap() > registration);
         assert_eq!(shader_code_size(addr), Some(64));
         assert_eq!(instance_offset_slot(addr, fast), Some(7));
         assert_eq!(instance_offset_slot(addr, || false), Some(7));
-        register_shader(addr, 1, 0, || None);
+        assert_eq!(base_vertex_slot(addr, fast), None);
+        register_shader(addr, 1, 0, DrawSlots::default);
         assert_eq!(shader_code_size(addr), None);
         assert_eq!(instance_offset_slot(addr, fast), None);
     }

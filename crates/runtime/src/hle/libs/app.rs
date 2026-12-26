@@ -262,7 +262,7 @@ sysv! {
     fn sceUserServiceGetGamePresets(user: i32, presets: *mut u64) -> i32 {
         if presets.is_null() { return 0x8096_0003u32 as i32; }
         let size = (*presets).clamp(8, 0x100);
-        std::ptr::write_bytes((presets as *mut u8).add(8), 0, size as usize - 8);
+        std::ptr::write_bytes((::platform::guestspace::host(presets as u64) as *mut u8).add(8), 0, size as usize - 8);
         0
     }
     fn sceUserServiceGetEvent(ev: *mut i32) -> i32 {
@@ -306,7 +306,7 @@ sysv! {
     /// whole display is safe (the console default).
     fn sceSystemServiceGetDisplaySafeAreaInfo(info: *mut f32) -> i32 {
         if info.is_null() { return 0x80A1_0002u32 as i32; }
-        std::ptr::write_bytes(info as *mut u8, 0, 4 + 128);
+        std::ptr::write_bytes(::platform::guestspace::host(info as u64) as *mut u8, 0, 4 + 128);
         *info = safe_area_ratio();
         0
     }

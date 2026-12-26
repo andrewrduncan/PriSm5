@@ -415,7 +415,7 @@ impl Voice {
                 for c in 0..ch {
                     let s = if fb != 0 && (frame + 1) * fb <= b.size {
                         // SAFETY: within the block, as the caller promises.
-                        unsafe { pcm_sample(self.format.ty, (b.at as *const u8).add(frame * fb + c * pcm_bytes(self.format.ty))) }
+                        unsafe { pcm_sample(self.format.ty, (::platform::guestspace::host(b.at as u64) as *const u8).add(frame * fb + c * pcm_bytes(self.format.ty))) }
                     } else {
                         0.0
                     };
@@ -472,7 +472,7 @@ impl Voice {
                     continue;
                 }
                 // SAFETY: mapped (checked above), within the block.
-                self.carry.extend_from_slice(unsafe { std::slice::from_raw_parts(p as *const u8, take) });
+                self.carry.extend_from_slice(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(p as u64) as *const u8, take) });
                 self.block_byte += take;
                 self.decoded_bytes += take as u64;
             }
@@ -681,7 +681,7 @@ impl Mixer {
         for b in buffers {
             if b.at != 0 {
                 // SAFETY: the caller's.
-                unsafe { std::ptr::write_bytes(b.at as *mut u8, 0, b.size) };
+                unsafe { std::ptr::write_bytes(::platform::guestspace::host(b.at as u64) as *mut u8, 0, b.size) };
             }
         }
         for v in self.voices.values_mut() {
@@ -946,7 +946,7 @@ unsafe fn write_buffer(b: &Buffer, out: &[f32], ch: usize, grain: usize) {
             } else {
                 0.0
             };
-            let p = (b.at as *mut u8).wrapping_add((n * bc + d) * bytes);
+            let p = (::platform::guestspace::host(b.at as u64) as *mut u8).wrapping_add((n * bc + d) * bytes);
             // SAFETY: within the buffer's size (checked above).
             unsafe {
                 match b.ty {

@@ -385,6 +385,16 @@ fn difftest(a: &[String]) -> Result<(), String> {
         eprintln!("{m}: {} instructions", n.len());
         insns.extend(n);
     }
+    // `--hex <bytes>,<bytes>...`: these instructions instead of the title's.
+    if let Some(list) = opt("--hex") {
+        insns = list
+            .split(',')
+            .map(|h| {
+                let bytes: Vec<u8> = (0..h.len() / 2).filter_map(|k| u8::from_str_radix(&h[2 * k..2 * k + 2], 16).ok()).collect();
+                iced_x86::Decoder::with_ip(64, &bytes, recomp::state::TEST_RIP, iced_x86::DecoderOptions::NONE).decode()
+            })
+            .collect();
+    }
     let mut o = recomp::difftest::Oracle::spawn(&oracle).map_err(|e| format!("{}: {e}", oracle.display()))?;
     let t = std::time::Instant::now();
     let tally = recomp::difftest::run_tests(&mut o, &insns, per, states, opt("--only").as_deref(), seed);

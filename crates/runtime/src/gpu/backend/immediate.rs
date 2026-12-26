@@ -256,10 +256,10 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, name: &str) {
                 // Bink decode command buffers: their counter (dword 272) and
                 // dword 159 at submission and now, and the label the first
                 // packet waits for.
-                let rd = |k: u64| if cp::guest_readable(addr + 4 * k, 4) { unsafe { *((addr + 4 * k) as *const u32) } } else { 0 };
+                let rd = |k: u64| if cp::guest_readable(addr + 4 * k, 4) { unsafe { *(::platform::guestspace::host(((addr + 4 * k)) as u64) as *const u32) } } else { 0 };
                 let sub = batch.copies.get(i).map(|w| (w.get(271).copied().unwrap_or(0), w.get(158).copied().unwrap_or(0))).unwrap_or((0, 0));
                 let label = (rd(8) as u64) | ((rd(9) as u64) << 32);
-                let lv = if cp::guest_readable(label, 8) { unsafe { *(label as *const u64) } } else { 0 };
+                let lv = if cp::guest_readable(label, 8) { unsafe { *(::platform::guestspace::host(label as u64) as *const u64) } } else { 0 };
                 crate::info!("bink trace: {addr:#x} start: [272] {:#x} (submitted {:#x}) [159] {:#x} (submitted {:#x}), waits [{label:#x}] >= {:#x} (now {lv:#x}), {} ms after submission", rd(272), sub.0, rd(159), sub.1, rd(10), batch.at.elapsed().as_millis());
             }
             if let Some(&h) = batch.hashes.get(i) {

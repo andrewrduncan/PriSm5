@@ -124,9 +124,9 @@ mod tests {
         assert_eq!(f.addr_info, 46);
         assert!(!f.marks && !f.address && !f.storage_image && !f.uniform);
         for (i, kind) in [B::Marks, B::Address(2), B::StorageImageMips(3), B::SgprUniform].into_iter().enumerate() {
-            let f = BindingFacts::new(&plan, &[Binding { binding: 7, kind }]);
+            let f = BindingFacts::new(&plan, &[Binding::new(7, kind)]);
             assert_eq!([f.marks, f.address, f.storage_image, f.uniform], std::array::from_fn(|j| i == j));
         }
-        assert!(!BindingFacts::new(&plan, &[Binding { binding: 0, kind: B::CubeFaces(0) }]).storage_image);
+        assert!(!BindingFacts::new(&plan, &[Binding::new(0, B::CubeFaces(0))]).storage_image);
     }
 }

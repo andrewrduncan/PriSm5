@@ -104,9 +104,9 @@ fn fill_info_ex(m: &LoadedModule, out: *mut ModuleInfoEx) {
     info.segment_count = n;
     info.ref_count = 1;
     // Honor the caller-declared structure size.
-    let want = unsafe { *(out as *const u64) } as usize;
+    let want = unsafe { *(::platform::guestspace::host(out as u64) as *const u64) } as usize;
     let n = want.min(std::mem::size_of::<ModuleInfoEx>());
-    unsafe { std::ptr::copy_nonoverlapping(&info as *const ModuleInfoEx as *const u8, out as *mut u8, n) };
+    unsafe { std::ptr::copy_nonoverlapping(&info as *const ModuleInfoEx as *const u8, ::platform::guestspace::host(out as u64) as *mut u8, n) };
 }
 
 /// SceKernelModuleInfoForUnwind: {size, name[256], eh_frame_hdr, eh_frame,
@@ -117,7 +117,7 @@ pub fn module_info_for_unwind(addr: u64, info: *mut u8) -> i32 {
     }
     let Some(m) = loader::module_at(addr) else { return sce(ESRCH) };
     unsafe {
-        let size = *(info as *const u64);
+        let size = *(::platform::guestspace::host(info as u64) as *const u64);
         if size < 0x130 {
             return sce(EINVAL);
         }
@@ -207,7 +207,7 @@ sysv! {
         let phnum = *(info.add(3) as *const u16);
         for i in 0..phnum as usize {
             let p = phdr.add(i * 56);
-            let ptype = *(p as *const u32);
+            let ptype = *(::platform::guestspace::host(p as u64) as *const u32);
             let vaddr = *(p.add(16) as *const u64);
             let memsz = *(p.add(40) as *const u64);
             if ptype == sce_elf::PT_LOAD && addr >= base + vaddr && addr < base + vaddr + memsz { return 1; }
@@ -279,7 +279,7 @@ sysv! {
     }
     fn getrusage(who: i32, ru: *mut i64) -> i32 {
         if ru.is_null() { return -1; }
-        std::ptr::write_bytes(ru as *mut u8, 0, 144);
+        std::ptr::write_bytes(::platform::guestspace::host(ru as u64) as *mut u8, 0, 144);
         let us = super::time::process_time_us();
         *ru = (us / 1_000_000) as i64;
         *ru.add(1) = (us % 1_000_000) as i64;
@@ -290,7 +290,7 @@ sysv! {
         match mib.as_slice() {
             [6, 7] => {
                 // hw.pagesize
-                if !oldp.is_null() { *(oldp as *mut i32) = crate::mem::PAGE as i32; }
+                if !oldp.is_null() { *(::platform::guestspace::host(oldp as u64) as *mut i32) = crate::mem::PAGE as i32; }
                 if !oldlenp.is_null() { *oldlenp = 4; }
                 0
             }
@@ -338,15 +338,15 @@ pub fn register(r: &mut Registry) {
     ]);
     // Data exports.
     let guard = crate::mem::arena_alloc(8, 8);
-    unsafe { *(guard as *mut u64) = 0x2B99_2DDF_A232_49D6 ^ (crate::hle::kernel::time::process_time_us() << 17) };
+    unsafe { *(::platform::guestspace::host(guard as u64) as *mut u64) = 0x2B99_2DDF_A232_49D6 ^ (crate::hle::kernel::time::process_time_us() << 17) };
     r.data("libkernel", "__stack_chk_guard", guard);
     let name = crate::mem::arena_cstr("eboot.bin");
     let progname = crate::mem::arena_alloc(8, 8);
-    unsafe { *(progname as *mut u64) = name };
+    unsafe { *(::platform::guestspace::host(progname as u64) as *mut u64) = name };
     r.data("libkernel", "__progname", progname);
     let env = crate::mem::arena_alloc(16, 8);
     let environ = crate::mem::arena_alloc(8, 8);
-    unsafe { *(environ as *mut u64) = env };
+    unsafe { *(::platform::guestspace::host(environ as u64) as *mut u64) = env };
     r.data("libkernel", "environ", environ);
     r.data("libkernel", "_environ", environ);
 }

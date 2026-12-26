@@ -56,9 +56,9 @@ unsafe fn run(r: &RwRequest, write: bool) {
     let done = if r.offset < 0 {
         Err(EINVAL)
     } else if write {
-        pwrite_fd(r.fd, unsafe { std::slice::from_raw_parts(r.buf as *const u8, n) }, Some(r.offset as u64))
+        pwrite_fd(r.fd, unsafe { std::slice::from_raw_parts(::platform::guestspace::host(r.buf as u64) as *const u8, n) }, Some(r.offset as u64))
     } else {
-        pread_fd(r.fd, unsafe { std::slice::from_raw_parts_mut(r.buf as *mut u8, n) }, r.offset as u64)
+        pread_fd(r.fd, unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(r.buf as u64) as *mut u8, n) }, r.offset as u64)
     };
     let value = match done { Ok(n) => n as i64, Err(e) => sce(e) as i64 };
     unsafe { r.result.write(AioResult { value, state: COMPLETED as u32 }) };

@@ -427,7 +427,7 @@ pub fn note_camera(frame: u64, vc: u64) {
         return;
     }
     // SAFETY: readable guest memory (checked above).
-    let f = |o: u64| unsafe { ((vc + o) as *const f32).read_unaligned() };
+    let f = |o: u64| unsafe { (::platform::guestspace::host(((vc + o)) as u64) as *const f32).read_unaligned() };
     let mut proj = IDENTITY;
     for (i, row) in proj.iter_mut().enumerate() {
         for (j, v) in row.iter_mut().enumerate() {
@@ -1241,7 +1241,7 @@ pub fn finish_shot(fence: vk::Fence) {
     let n = (r.w * r.h) as usize;
     let dir = crate::run_dir();
     for (k, &(buf, mem, ptr)) in r.bufs.iter().enumerate() {
-        let raw = unsafe { std::slice::from_raw_parts(ptr as *const u8, n * 4) }.to_vec();
+        let raw = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(ptr as u64) as *const u8, n * 4) }.to_vec();
         let rgba = if k == 0 {
             crate::gpu::images::to_rgba8(crate::gpu::hal::vulkan::from_vk_format(r.format), &raw)
         } else {

@@ -630,7 +630,7 @@ pub fn read_constants(user: u64, size: (u32,u32)) -> Result<FrameConstants, Stri
         if addr == 0 || addr & 3 != 0 || !crate::gpu::cp::guest_readable(addr, bytes) {
             return Err(format!("unreadable FG constants {addr:#x}+{bytes:#x}"));
         }
-        Ok((0..bytes/4).map(|i| unsafe { ((addr+4*i) as *const u32).read_volatile() }).collect())
+        Ok((0..bytes/4).map(|i| unsafe { (::platform::guestspace::host(((addr+4*i)) as u64) as *const u32).read_volatile() }).collect())
     };
     let table = words(user,16)?;
     let ptr = |i| table[i] as u64 | (table[i+1] as u64) << 32;

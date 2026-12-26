@@ -303,7 +303,7 @@ pub unsafe fn write_measured(buf: u64, words: &[u32], slot: usize, carry: Option
         } else {
             15u64 << 56
         };
-        unsafe { ((buf + ENTRIES + 8 * bank as u64) as *mut u64).write_unaligned(entry) };
+        unsafe { (::platform::guestspace::host(((buf + ENTRIES + 8 * bank as u64)) as u64) as *mut u64).write_unaligned(entry) };
     }
     SLOT_BUSY[slot % RING].store(false, Ordering::Release);
     TOTALS[0].fetch_add(1, Ordering::Relaxed);
@@ -351,7 +351,7 @@ pub unsafe fn report(buf: u64, mode: u64, reset: bool) -> u32 {
         } else {
             15u64 << 56
         };
-        unsafe { ((buf + ENTRIES + 8 * bank as u64) as *mut u64).write_unaligned(entry) };
+        unsafe { (::platform::guestspace::host(((buf + ENTRIES + 8 * bank as u64)) as u64) as *mut u64).write_unaligned(entry) };
     }
     sampled
 }

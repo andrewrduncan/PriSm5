@@ -370,6 +370,14 @@ pub unsafe fn image_object(i: Image) -> Option<&'static ProtocolObject<dyn MTLTe
     unsafe { IMAGES.object(i.0) }
 }
 
+/// The depth plane of each target view of a 3D texture (`create_view`).
+static VIEW_PLANES: parking_lot::Mutex<std::collections::BTreeMap<u64, u32>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// The depth plane target view `v` stands for (0 for other views').
+pub fn view_plane(v: ImageView) -> usize {
+    VIEW_PLANES.lock().get(&v.0).map_or(0, |&p| p as usize)
+}
+
 /// # Safety
 /// `v` must stay alive while the reference is used.
 pub unsafe fn view_object(v: ImageView) -> Option<&'static ProtocolObject<dyn MTLTexture>> {
@@ -501,6 +509,10 @@ impl Backend for Metal {
         // infinity, as V_CVT_F16_F32 does; the fp16 conformance cases check it). Metal has no
         // f64 arithmetic, no 64-bit image atomics but min and max, and no device clock in
         // shaders, so those stay off.
+        if let Some(n) = std::env::var("DS_WAIT_IDLE").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) {
+            rdna::translate::set_wait_idle(n);
+            crate::info!("gpu: waves leave a loop that waits for others after {n} idle passes (DS_WAIT_IDLE)");
+        }
         if let Some(n) = std::env::var("DS_LOOP_LIMIT").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) {
             rdna::translate::set_loop_limit(n);
             crate::info!("gpu: loop watchdog limit {n} blocks per invocation (DS_LOOP_LIMIT)");
@@ -615,9 +627,9 @@ impl Backend for Metal {
         let opts = MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeDefaultCache | MTLResourceOptions::HazardTrackingModeUntracked;
         // SAFETY: the caller hands over a live, page-aligned range of guest memory that outlives
         // the buffer; no deallocator (the guest owns the pages).
-        let buf = unsafe { device().dev.newBufferWithBytesNoCopy_length_options_deallocator(NonNull::new(ptr as *mut c_void).unwrap(), size as usize, opts, None) }
+        let buf = unsafe { device().dev.newBufferWithBytesNoCopy_length_options_deallocator(NonNull::new(::platform::guestspace::host(ptr as u64) as *mut c_void).unwrap(), size as usize, opts, None) }
             .ok_or_else(|| format!("newBufferWithBytesNoCopy refused {ptr:#x}+{size:#x}"))?;
-        let o = insert_buffer(buf, true, ptr as *mut u8, size)?;
+        let o = insert_buffer(buf, true, ::platform::guestspace::host(ptr as u64) as *mut u8, size)?;
         IMPORTED.lock().insert(o.buffer.0, size);
         IMPORTED_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
         Ok(o)
@@ -715,6 +727,10 @@ impl Backend for Metal {
     fn set_purgeable(image: Image, volatile: bool) -> Option<bool> {
         // SAFETY: the core keeps the image alive while it changes its state.
         let tex = unsafe { IMAGES.object(image.0) }?;
+        // (Not while its first clear is to come: that needs it resident.)
+        if volatile && gpu::zeroing_pending(tex) {
+            return None;
+        }
         // (Out of the residency set while volatile: a resource the set keeps resident is not one
         // the OS can take back. Back in before it is used again: the set is committed before
         // the next command buffers.)
@@ -743,7 +759,7 @@ impl Backend for Metal {
             if block.is_some() {
                 gpu::forget_zeroing(&tex);
             }
-            resident_remove(ProtocolObject::from_retained(tex));
+            gpu::remove_after_zeroing(tex);
         }
         if let Some(block) = block {
             gpu::sparse_free_block(block);
@@ -756,7 +772,19 @@ impl Backend for Metal {
         let tex = unsafe { IMAGES.object(image.0) }.ok_or("view of a null or destroyed image")?;
         let r = d.range;
         let levels = range(r.base_level, r.levels, info.levels, "levels")?;
-        let slices = range(r.base_layer, r.layers, info.layers, "layers")?;
+        // A depth slice of a 3D texture as a target (Vulkan's 2D-array view of one, which Metal
+        // refuses): a 3D view, attached at its plane (`view_plane`).
+        let is3d = info.ty == MTLTextureType::Type3D;
+        let plane = if is3d && matches!(d.usage, ViewUsage::ColorTarget) && matches!(d.dim, ViewDim::D2 | ViewDim::D2Array) {
+            Some(range(r.base_layer, r.layers, (tex.depth() as u32 >> r.base_level).max(1), "planes")?.location as u32)
+        } else {
+            None
+        };
+        if plane.is_none() && is3d != (d.dim == ViewDim::D3) {
+            return Err(format!("Metal has no {:?} view of a {:?} texture", d.dim, info.ty));
+        }
+        let slices = if is3d { NSRange::new(0, 1) } else { range(r.base_layer, r.layers, info.layers, "layers")? };
+        let ty = if is3d { MTLTextureType::Type3D } else { view_type(d.dim) };
         let (ipf, _) = pixel_format(info.format).ok_or("image format")?;
         let (pf, alpha_one) = if is_depth_stencil(ipf) {
             if r.aspects.contains(Aspects::STENCIL) && !r.aspects.contains(Aspects::DEPTH) {
@@ -780,13 +808,18 @@ impl Backend for Metal {
         };
         let swizzle = MTLTextureSwizzleChannels { red: state::swizzle(sw[0]), green: state::swizzle(sw[1]), blue: state::swizzle(sw[2]), alpha: state::swizzle(sw[3]) };
         // `min_lod`: Metal views have none (`Caps::view_min_lod` is false).
-        let view = unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(pf, view_type(d.dim), levels, slices, swizzle) }
+        let view = unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(pf, ty, levels, slices, swizzle) }
             .ok_or_else(|| format!("Metal refused the view {d:?} of {info:?}"))?;
         let rid = view.gpuResourceID().to_raw();
-        VIEWS.insert(view, [rid, image.0]).map(ImageView).map_err(|_| "too many views".to_string())
+        let v = VIEWS.insert(view, [rid, image.0]).map(ImageView).map_err(|_| "too many views".to_string())?;
+        if let Some(p) = plane {
+            VIEW_PLANES.lock().insert(v.0, p);
+        }
+        Ok(v)
     }
 
     fn destroy_view(v: ImageView) {
+        VIEW_PLANES.lock().remove(&v.0);
         drop(VIEWS.remove(v.0));
     }
 

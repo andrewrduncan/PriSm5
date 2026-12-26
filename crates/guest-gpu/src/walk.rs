@@ -122,6 +122,10 @@ pub trait Host {
     /// The shader register where the bound vertex program wants the start instance, for draws that
     /// name none.
     fn start_instance_register(&self, state: &GuestState<TrackedRegisters>) -> Option<u32>;
+    /// The one where it adds a base vertex itself: written (0) by draws that name none.
+    fn base_vertex_register(&self, _state: &GuestState<TrackedRegisters>) -> Option<u32> {
+        None
+    }
     /// Takes a list; may give an old one back for its allocations.
     fn submit(&mut self, list: WorkList, why: Seal) -> Option<WorkList>;
     fn problem(&mut self, p: Problem);
@@ -402,7 +406,11 @@ impl Walk {
                     0 => host.start_instance_register(self.builder.state()).unwrap_or(0),
                     named => named,
                 };
-                self.builder.defer(by, &[locations.base_vertex, start, number.map_or(0, |n| n.0)]);
+                let base = match locations.base_vertex {
+                    0 => host.base_vertex_register(self.builder.state()).unwrap_or(0),
+                    named => named,
+                };
+                self.builder.defer(by, &[base, start, number.map_or(0, |n| n.0)]);
             }
             Op::Dispatch(_) => self.shaders = true,
             Op::Release(r) if r.data_kind() != 0 => writes(r.address, 8),

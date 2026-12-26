@@ -93,7 +93,7 @@ pub const COMMANDS: &[&str] = &[
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
-    "vmas", "memscan", "panel", "fds", "quit",
+    "vmas", "memscan", "panel", "fds", "peek", "quit",
 ];
 
 fn dispatch(line: &str, flip: u64) -> Result<(), String> {
@@ -205,7 +205,11 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 crate::pcsettings::convar::set_for_test(name, value)
             }
             "shot" => {
-                let name: String = parts.next().unwrap_or("x").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+                // `shot <name> [<hex guest address>]`: the display buffer, or the image rendered there.
+                let mut name: String = parts.next().unwrap_or("x").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+                if let Some(at) = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+                    name = format!("{name}@{at:x}");
+                }
                 *hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
                 Ok(())
             }
@@ -318,7 +322,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         for (lo, hi, name) in &spans {
                             let mut a = (*lo + 7) & !7;
                             while a + 8 <= *hi && hits.len() < 64 {
-                                let v = unsafe { *(a as *const u64) };
+                                let v = unsafe { *(::platform::guestspace::host(a as u64) as *const u64) };
                                 if (vlo..vhi).contains(&v) {
                                     hits.push(if vhi - vlo > 1 { format!("{a:#x} ({name}) = {v:#x}") } else { format!("{a:#x} ({name})") });
                                 }
@@ -410,7 +414,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         for (lo, hi, name) in &spans {
                             let mut a = (*lo + 3) & !3;
                             while a + 4 <= *hi && hits.len() < 64 {
-                                let v = unsafe { *(a as *const u32) };
+                                let v = unsafe { *(::platform::guestspace::host(a as u64) as *const u32) };
                                 if (vlo..vhi).contains(&v) {
                                     hits.push(format!("{a:#x} ({name}) = {v:#x} ({})", f32::from_bits(v)));
                                 }
@@ -446,7 +450,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 match (hex(parts.next()), hex(parts.next())) {
                     (Some(a), Some(v)) if a % 8 == 0 && gpu::cp::guest_readable(a, 8) => {
                         let mask = hex(parts.next()).unwrap_or(u64::MAX);
-                        let p = a as *mut u64;
+                        let p = ::platform::guestspace::host(a as u64) as *mut u64;
                         let old = unsafe { p.read_volatile() };
                         let new = (old & !mask) | (v & mask);
                         unsafe { p.write_volatile(new) };
@@ -825,7 +829,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                                 let ok = unsafe { crate::platform::sys::read_memory(a, v.as_mut_ptr() as _, v.len()) } == v.len() as isize;
                                 #[cfg(not(unix))]
                                 let ok = gpu::cp::guest_readable(a, n) && {
-                                    unsafe { std::ptr::copy_nonoverlapping(a as *const u8, v.as_mut_ptr(), v.len()) };
+                                    unsafe { std::ptr::copy_nonoverlapping(::platform::guestspace::host(a as u64) as *const u8, v.as_mut_ptr(), v.len()) };
                                     true
                                 };
                                 if ok { Ok(v) } else { Err(format!("{a:#x}+{n:#x} was unmapped meanwhile")) }
@@ -1021,7 +1025,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 let n = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(8).clamp(1, 0x100);
                 match debug_addr(spec) {
                     Ok(a) if gpu::cp::guest_readable(a, n) || mem::os_readable(a, n) => {
-                        let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
+                        let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u8, n as usize) };
                         let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
                         info!("control: peek {spec} = {a:#x}: {}", hex.join(" "));
                         Ok(())
@@ -1041,7 +1045,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         if !gpu::cp::guest_readable(a, n) && !mem::os_readable(a, n) {
                             Err(format!("{a:#x}+{n:#x} is not readable memory"))
                         } else if let Some(dir) = crate::run_dir() {
-                            let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
+                            let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u8, n as usize) };
                             std::fs::write(dir.join(format!("mem-{a:x}.bin")), bytes).map_err(|e| e.to_string())
                         } else {
                             Err("no run directory".into())
@@ -1366,7 +1370,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         let mut a = *lo & !(page - 1);
                         while a < *hi {
                             let n = (((*hi - a) + page - 1) / page).min(vec.len() as u64);
-                            let ok_ = unsafe { libc::mincore(a as *mut libc::c_void, (n * page) as usize, vec.as_mut_ptr() as *mut _) } == 0;
+                            let ok_ = unsafe { libc::mincore(::platform::guestspace::host(a as u64) as *mut libc::c_void, (n * page) as usize, vec.as_mut_ptr() as *mut _) } == 0;
                             for k in 0..n {
                                 e[0] += page;
                                 if !ok_ {
@@ -1377,7 +1381,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                                 // MINCORE_INCORE, which Linux's libc does not define.)
                                 if f & 1 != 0 {
                                     e[1] += page;
-                                    let w = unsafe { std::slice::from_raw_parts((a + k * page) as *const u64, (page / 8) as usize) };
+                                    let w = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(((a + k * page)) as u64) as *const u64, (page / 8) as usize) };
                                     if w.iter().all(|&x| x == 0) {
                                         e[2] += page;
                                     }
@@ -1476,13 +1480,13 @@ fn debug_addr(spec: &str) -> Result<u64, String> {
         if !(gpu::cp::guest_readable(a, 8) || mem::os_readable(a, 8)) {
             return Err(format!("{a:#x} is not readable"));
         }
-        a = unsafe { (a as *const u64).read_unaligned() }.wrapping_add(hex(s)?);
+        a = unsafe { (::platform::guestspace::host(a as u64) as *const u64).read_unaligned() }.wrapping_add(hex(s)?);
     }
     Ok(a)
 }
 
 fn page_hash(a: u64) -> u64 {
-    let p = a as *const u64;
+    let p = ::platform::guestspace::host(a as u64) as *const u64;
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for i in 0..512 {
         h = (h ^ unsafe { p.add(i).read_volatile() }).wrapping_mul(0x100_0000_01b3);
@@ -1498,7 +1502,7 @@ fn page_hash(a: u64) -> u64 {
 fn fmat() -> Result<(), String> {
     let t0 = Instant::now();
     let spans: Vec<(u64, u64)> = mem::MEM.lock().vmas.values().filter(|m| m.kind == mem::VmaKind::Flexible && m.prot & 3 == 3).map(|m| (m.start, m.end())).collect();
-    let rd = |a: u64| f32::from_bits(unsafe { (a as *const u32).read_volatile() });
+    let rd = |a: u64| f32::from_bits(unsafe { (::platform::guestspace::host(a as u64) as *const u32).read_volatile() });
     let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
     let mut found: Vec<String> = Vec::new();
     let mut n = 0usize;
@@ -1550,7 +1554,7 @@ fn fscan(cmd: &str, arg: &str) -> Result<(), String> {
             let prev = st.cand.take().unwrap_or_else(|| st.pages.iter().map(|p| p.0).collect());
             let next: Vec<u64> = prev.into_iter().filter(|a| changed.contains(a) == (cmd == "changed")).collect();
             if next.len() <= FSCAN_COPY_PAGES {
-                st.copy = next.iter().map(|&a| (a, unsafe { std::slice::from_raw_parts(a as *const u8, 4096) }.to_vec())).collect();
+                st.copy = next.iter().map(|&a| (a, unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u8, 4096) }.to_vec())).collect();
             }
             let listed = if next.len() <= 16 { format!(": {}", next.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" ")) } else { String::new() };
             info!("fscan {cmd}: {} pages changed, {} candidate pages{} ({} ms){listed}", changed.len(), next.len(), if next.len() <= FSCAN_COPY_PAGES { " (copied)" } else { "" }, t0.elapsed().as_millis());
@@ -1563,7 +1567,7 @@ fn fscan(cmd: &str, arg: &str) -> Result<(), String> {
             }
             let mut found: Vec<(u64, f32, f32)> = Vec::new();
             for (&a, old) in st.copy.iter_mut() {
-                let now = unsafe { std::slice::from_raw_parts(a as *const u8, 4096) };
+                let now = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u8, 4096) };
                 for i in (0..4096).step_by(4) {
                     let (o, n) = (f32::from_le_bytes(old[i..i + 4].try_into().unwrap()), f32::from_le_bytes(now[i..i + 4].try_into().unwrap()));
                     let addr = a + i as u64;

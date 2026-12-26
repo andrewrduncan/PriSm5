@@ -42,6 +42,13 @@ pub fn map_alias_in(va: u64, n: u64, sec: Sec, off: u64, slot: u8) -> Result<(),
 
 #[cfg(test)]
 mod tests {
+    /// The unit write watching reports in: the host's page (16 KiB on Apple silicon).
+    const WATCH_PAGE: u64 = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { 0x4000 } else { 0x1000 };
+    /// The watched page an offset is in.
+    fn watched(offset: u64) -> u64 {
+        offset & !(WATCH_PAGE - 1)
+    }
+
     use super::*;
     use crate::platform::os::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE};
     // (These tests are of the host's calls themselves, Win32's semantics as Windows and the
@@ -74,9 +81,9 @@ mod tests {
         let k = 0x10000u64;
         reserve(base, 1 << 30, 64 << 20, 64 << 20).unwrap();
         map_view(base, 2 * k, Sec::Dmem, 0, PAGE_READWRITE).unwrap();
-        unsafe { *((base + k) as *mut u32) = 0x5EED };
+        unsafe { *(::platform::guestspace::host(((base + k)) as u64) as *mut u32) = 0x5EED };
         let slot = map_alias(base, 2 * k, Sec::Dmem, 0).unwrap();
-        assert_eq!(unsafe { *((alias_of(base, slot) + k) as *const u32) }, 0x5EED);
+        assert_eq!(unsafe { *(::platform::guestspace::host(((alias_of(base, slot) + k)) as u64) as *const u32) }, 0x5EED);
         #[cfg(unix)]
         let generation = split_generation();
         split_begin(base, base + 2 * k, SPLIT_UNMAP);
@@ -98,12 +105,12 @@ mod tests {
         use crate::platform::os::Win32::System::Memory::GetWriteWatch;
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
         const WRITE_WATCH_FLAG_RESET: u32 = 1;
-        let base = 0x6100_0000_0000u64;
         let m = 4u64 << 20;
         unsafe {
             // Three placeholders: [private][private][view].
-            let p = VirtualAlloc2(std::ptr::null_mut(), base as _, (3 * m) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
+            let p = VirtualAlloc2(std::ptr::null_mut(), std::ptr::null(), (3 * m) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
             assert!(!p.is_null(), "placeholder: error {}", GetLastError());
+            let base = p as u64;
             assert!(VirtualFree(base as _, m as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0, "split 1: error {}", GetLastError());
             assert!(VirtualFree((base + m) as _, m as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0, "split 2: error {}", GetLastError());
             for k in 0..2 {
@@ -115,22 +122,17 @@ mod tests {
             let v = MapViewOfFile3(sec, GetCurrentProcess(), (base + 2 * m) as _, 0, m as usize, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0);
             assert!(!v.Value.is_null(), "view: error {}", GetLastError());
             // Writes in the first private part are reported there alone.
-            std::ptr::write_volatile((base + 0x1000) as *mut u32, 1);
-            std::ptr::write_volatile((base + 0x5000) as *mut u32, 2);
-            std::ptr::write_volatile((base + m + 0x3000) as *mut u32, 3);
-            std::ptr::write_volatile((base + 2 * m + 0x2000) as *mut u32, 4);
+            std::ptr::write_volatile(::platform::guestspace::host(((base + 0x1000)) as u64) as *mut u32, 1);
+            std::ptr::write_volatile(::platform::guestspace::host(((base + 0x5000)) as u64) as *mut u32, 2);
+            std::ptr::write_volatile(::platform::guestspace::host(((base + m + 0x3000)) as u64) as *mut u32, 3);
+            std::ptr::write_volatile(::platform::guestspace::host(((base + 2 * m + 0x2000)) as u64) as *mut u32, 4);
             let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 16];
             let (mut count, mut gran) = (addrs.len(), 0u32);
             let r = GetWriteWatch(WRITE_WATCH_FLAG_RESET, base as _, m as usize, addrs.as_mut_ptr(), &mut count, &mut gran);
             assert_eq!(r, 0, "query of the first part: error {}", GetLastError());
             let got: Vec<u64> = addrs[..count].iter().map(|&a| a as u64 - base).collect();
-            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
-            {
-                assert_eq!(gran, 0x4000);
-                assert_eq!(got, vec![0, 0x4000], "host pages written in the first part");
-            }
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native")))]
-            assert_eq!(got, vec![0x1000, 0x5000], "pages written in the first part");
+            assert_eq!(u64::from(gran), WATCH_PAGE);
+            assert_eq!(got, [0x1000, 0x5000].map(watched), "pages written in the first part");
             // The second part on its own.
             let (mut count, mut gran) = (addrs.len(), 0u32);
             let r = GetWriteWatch(WRITE_WATCH_FLAG_RESET, (base + m) as _, m as usize, addrs.as_mut_ptr(), &mut count, &mut gran);
@@ -138,7 +140,7 @@ mod tests {
             assert_eq!(count, 1);
             // A query across both private parts (two allocations): whether
             // one query may span them (takes would otherwise split).
-            std::ptr::write_volatile((base + 0x2000) as *mut u32, 5);
+            std::ptr::write_volatile(::platform::guestspace::host(((base + 0x2000)) as u64) as *mut u32, 5);
             let (mut count, mut gran) = (addrs.len(), 0u32);
             let r = GetWriteWatch(0, base as _, (2 * m) as usize, addrs.as_mut_ptr(), &mut count, &mut gran);
             eprintln!("write_watch_beside_views: a query across two write-watched allocations returned {r} (error {}), {count} pages", if r != 0 { GetLastError() } else { 0 });
@@ -162,11 +164,11 @@ mod tests {
     fn write_watch_at_16k() {
         use crate::platform::os::Win32::System::Memory::GetWriteWatch;
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
-        let base = 0x6200_0000_0000u64;
         let k = 16u64 << 10;
         unsafe {
-            let p = VirtualAlloc2(std::ptr::null_mut(), base as _, (4 * k) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
+            let p = VirtualAlloc2(std::ptr::null_mut(), std::ptr::null(), (4 * k) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
             assert!(!p.is_null(), "placeholder: error {}", GetLastError());
+            let base = p as u64;
             for i in 0..3 {
                 assert!(VirtualFree((base + i * k) as _, k as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0, "split at {i}: error {}", GetLastError());
             }
@@ -175,17 +177,12 @@ mod tests {
             let sec = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, k as u32, std::ptr::null());
             let v = MapViewOfFile3(sec, GetCurrentProcess(), (base + 2 * k) as _, 0, k as usize, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0);
             assert!(!v.Value.is_null(), "a 16 KiB view: error {}", GetLastError());
-            std::ptr::write_volatile((base + k + 0x2000) as *mut u32, 1);
+            std::ptr::write_volatile(::platform::guestspace::host(((base + k + 0x2000)) as u64) as *mut u32, 1);
             let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 8];
             let (mut count, mut gran) = (addrs.len(), 0u32);
             assert_eq!(GetWriteWatch(1, (base + k) as _, k as usize, addrs.as_mut_ptr(), &mut count, &mut gran), 0, "query: error {}", GetLastError());
-            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
-            {
-                assert_eq!(u64::from(gran), k);
-                assert_eq!((count, addrs[0] as u64), (1, base + k));
-            }
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native")))]
-            assert_eq!((count, addrs[0] as u64), (1, base + k + 0x2000));
+            assert_eq!(u64::from(gran), WATCH_PAGE);
+            assert_eq!((count, addrs[0] as u64), (1, base + k + watched(0x2000)));
             // Unmapped: back to a placeholder, coalesced with its neighbour.
             assert!(VirtualFree((base + k) as _, k as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0, "release to a placeholder: error {}", GetLastError());
             assert!(VirtualFree(base as _, (2 * k) as usize, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0, "coalesce: error {}", GetLastError());
@@ -206,11 +203,11 @@ mod tests {
     fn windowed_private_allocations() {
         use crate::platform::os::Win32::System::Memory::{GetWriteWatch, MEM_DECOMMIT, PAGE_READONLY};
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
-        let base = 0x6300_0000_0000u64;
         let w = 1u64 << 20;
         unsafe {
-            let p = VirtualAlloc2(std::ptr::null_mut(), base as _, (3 * w) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
+            let p = VirtualAlloc2(std::ptr::null_mut(), std::ptr::null(), (3 * w) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
             assert!(!p.is_null(), "placeholder: error {}", GetLastError());
+            let base = p as u64;
             for k in 0..2 {
                 isolate(base + k * w, w).expect("isolating a window");
                 let q = VirtualAlloc2(std::ptr::null_mut(), (base + k * w) as _, w as usize, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH, PAGE_NOACCESS, std::ptr::null_mut(), 0);
@@ -239,9 +236,9 @@ mod tests {
                 addrs[..count].iter().map(|&x| x as u64 - at).collect()
             };
             assert_eq!((take(base), take(base + w)), (vec![], vec![]), "marks after committing");
-            std::ptr::write_volatile((a + 0x1000) as *mut u32, 1);
-            std::ptr::write_volatile((a + 0x5000) as *mut u32, 2);
-            assert_eq!((take(base), take(base + w)), (vec![w - 0x3000], vec![0x1000]), "pages written");
+            std::ptr::write_volatile(::platform::guestspace::host(((a + 0x1000)) as u64) as *mut u32, 1);
+            std::ptr::write_volatile(::platform::guestspace::host(((a + 0x5000)) as u64) as *mut u32, 2);
+            assert_eq!((take(base), take(base + w)), (vec![watched(w - 0x3000)], vec![watched(0x1000)]), "pages written");
             let decommit = VirtualFree(a as _, n, MEM_DECOMMIT) != 0;
             let decommit_err = if decommit { 0 } else { GetLastError() };
             eprintln!("windowed_private_allocations: across two allocations commit {commit} (error {commit_err}), protect {protect} (error {protect_err}), decommit {decommit} (error {decommit_err})");
@@ -251,7 +248,7 @@ mod tests {
             }
             // Committed again: zeros, and no marks.
             assert!(!VirtualAlloc((a + 0x4000) as _, 0x4000, MEM_COMMIT, PAGE_READWRITE).is_null());
-            assert_eq!(std::ptr::read_volatile((a + 0x5000) as *const u32), 0, "a decommitted page committed again");
+            assert_eq!(std::ptr::read_volatile(::platform::guestspace::host(((a + 0x5000)) as u64) as *const u32), 0, "a decommitted page committed again");
             let again = take(base + w);
             eprintln!("windowed_private_allocations: marks after decommitting and committing again {again:x?}");
             // A partly committed allocation back to a placeholder, coalesced

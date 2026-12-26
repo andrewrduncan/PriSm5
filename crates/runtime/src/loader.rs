@@ -205,7 +205,7 @@ pub fn load_bytes(bytes: Vec<u8>, path: &Path, is_main: bool) -> Result<Arc<Load
                         return Err(format!("{}: segment {i} is larger than its memory", path.display()));
                     }
                     unsafe {
-                        std::ptr::copy_nonoverlapping(data.as_ptr(), (base + ph.p_vaddr) as *mut u8, data.len());
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), ::platform::guestspace::host(((base + ph.p_vaddr)) as u64) as *mut u8, data.len());
                     }
                 }
                 if ph.p_flags & PF_X != 0 {
@@ -282,16 +282,16 @@ pub fn load_bytes(bytes: Vec<u8>, path: &Path, is_main: bool) -> Result<Arc<Load
 /// Finds the address and size of `.eh_frame` from the header's pointer.
 fn eh_frame_extent(hdr: u64) -> Option<(u64, u64)> {
     unsafe {
-        let enc = *((hdr + 1) as *const u8);
+        let enc = *(::platform::guestspace::host(((hdr + 1)) as u64) as *const u8);
         let ptr = match enc {
-            0x1B => (hdr + 4).wrapping_add(*((hdr + 4) as *const i32) as i64 as u64),
-            0x03 => *((hdr + 4) as *const u32) as u64,
+            0x1B => (hdr + 4).wrapping_add(*(::platform::guestspace::host(((hdr + 4)) as u64) as *const i32) as i64 as u64),
+            0x03 => *(::platform::guestspace::host(((hdr + 4)) as u64) as *const u32) as u64,
             _ => return None,
         };
         // Walk records until the zero terminator.
         let mut p = ptr;
         for _ in 0..10_000_000u32 {
-            let len = *(p as *const u32) as u64;
+            let len = *(::platform::guestspace::host(p as u64) as *const u32) as u64;
             if len == 0 {
                 return Some((ptr, p + 4 - ptr));
             }
@@ -364,7 +364,7 @@ impl Stubs {
             assert!(self.code_used <= self.code_cap);
             crate::hle::UNRESOLVED_STUBS.write().push(self.code_base + self.code_used - 32);
             let code = crate::hle::unresolved_stub_code(index);
-            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), a as *mut u8, code.len()) };
+            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), ::platform::guestspace::host(a as u64) as *mut u8, code.len()) };
             self.labels.push((a, 32, label));
             a
         };
@@ -496,7 +496,7 @@ pub fn relocate(m: &LoadedModule) -> Result<LinkStats, String> {
             }
             t => return Err(format!("{}: unsupported relocation type {t}", m.name)),
         };
-        unsafe { std::ptr::write_unaligned(target as *mut u64, value) };
+        unsafe { std::ptr::write_unaligned(::platform::guestspace::host(target as u64) as *mut u64, value) };
     }
     Ok(stats)
 }
@@ -525,7 +525,7 @@ pub fn rebind(new: &LoadedModule) -> usize {
             let Some(&a) = new.exports.get(&(lib.name.clone(), nid.to_string())) else { continue };
             let value = if r.r_type() == reloc::R64 { a.wrapping_add(r.addend as u64) } else { a };
             let slot = m.base + r.offset;
-            if unsafe { std::ptr::read_unaligned(slot as *const u64) } == value {
+            if unsafe { std::ptr::read_unaligned(::platform::guestspace::host(slot as u64) as *const u64) } == value {
                 continue;
             }
             write_slot(slot, value);
@@ -544,7 +544,7 @@ fn write_slot(slot: u64, value: u64) {
     if lend {
         let _ = st.protect(lo, hi, prot | mem::PROT_CPU_WRITE);
     }
-    unsafe { std::ptr::write_unaligned(slot as *mut u64, value) };
+    unsafe { std::ptr::write_unaligned(::platform::guestspace::host(slot as u64) as *mut u64, value) };
     if lend {
         let _ = st.protect(lo, hi, prot);
     }
@@ -553,11 +553,11 @@ fn write_slot(slot: u64, value: u64) {
 /// Patches TLS/syscall sites, then applies final protections.
 pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
     let mut stats = PatchStats::default();
-    let image = unsafe { std::slice::from_raw_parts_mut(m.base as *mut u8, m.size as usize) };
+    let image = unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(m.base as u64) as *mut u8, m.size as usize) };
     let (img, tramp) = image.split_at_mut(m.image_size as usize);
     let ranges = match m.eh_frame_hdr {
         Some((hdr, _)) => {
-            let view = crate::ehframe::Image { base: m.base, bytes: unsafe { std::slice::from_raw_parts(m.base as *const u8, m.image_size as usize) } };
+            let view = crate::ehframe::Image { base: m.base, bytes: unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m.base as u64) as *const u8, m.image_size as usize) } };
             crate::ehframe::function_ranges(&view, hdr - m.base).map_err(|e| format!("{}: eh_frame: {e}", m.name))?
         }
         None => Vec::new(),

@@ -221,6 +221,10 @@ jobs:
         run: |
           rustup target add aarch64-apple-darwin
           rustc --version
+      # (Here and not in runtime.yml: they need a Mac with a real GPU, and a failure holds back the
+      # Mac's package alone.)
+      - name: Tests on the Mac, its GPU's too (scripts/test-mac.sh)
+        run: scripts/test-mac.sh --target-dir target-package
       - name: Signing (a release or a developer build, with the Mac mini's Developer ID keychain when it has one)
         if: env.IS_TAG == 'true' || needs.prepare.outputs.publish-dev == 'true'
         run: |

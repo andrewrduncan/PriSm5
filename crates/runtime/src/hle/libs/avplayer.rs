@@ -726,10 +726,11 @@ impl Player {
                     break;
                 }
                 LIVE_BUFFERS.fetch_add(1, Ordering::Relaxed);
+                crate::info!("avplayer: frame buffer {p:#x}+{size:#x} (pitch {pitch}, {h} rows)");
                 let luma = pitch as usize * h as usize;
                 unsafe {
-                    std::ptr::write_bytes(p as *mut u8, 16, luma);
-                    std::ptr::write_bytes((p as *mut u8).add(luma), 128, size as usize - luma);
+                    std::ptr::write_bytes(::platform::guestspace::host(p as u64) as *mut u8, 16, luma);
+                    std::ptr::write_bytes((::platform::guestspace::host(p as u64) as *mut u8).add(luma), 128, size as usize - luma);
                 }
                 b.video.push(p);
             }
@@ -745,7 +746,7 @@ impl Player {
                     break;
                 }
                 LIVE_BUFFERS.fetch_add(1, Ordering::Relaxed);
-                unsafe { std::ptr::write_bytes(p as *mut u8, 0, AUDIO_BUFFER_BYTES as usize) };
+                unsafe { std::ptr::write_bytes(::platform::guestspace::host(p as u64) as *mut u8, 0, AUDIO_BUFFER_BYTES as usize) };
                 b.audio.push(p);
             }
         }
@@ -874,7 +875,7 @@ guest! {
 /// and may call back into the player): delivers queued events in order, and ends the stream when
 /// its time is up, until the player closes.
 unsafe extern "sysv64" fn event_thread(arg: u64, _unused: u64) -> u64 {
-    let p = unsafe { Arc::from_raw(arg as *const Player) };
+    let p = unsafe { Arc::from_raw(::platform::guestspace::host(arg as u64) as *const Player) };
     loop {
         let mut g = p.inner.lock().unwrap();
         let ev = loop {
@@ -921,6 +922,41 @@ fn source_data(path: &str) -> Option<Data> {
         Some((Found::Host(h), m)) if !m.is_dir => Some(Data::Host(h)),
         Some((Found::Zar(a, node), m)) if !m.is_dir => Some(Data::Zar(a, node)),
         _ => None,
+    })
+}
+
+/// A source the game's files don't have, read whole through the title's file callbacks (it
+/// names a file inside its own archive: RE Requiem's title movie), on the title's thread; at
+/// most `TITLE_BYTES_MAX`.
+const TITLE_BYTES_MAX: u64 = 1 << 30;
+fn title_bytes(p: &Player, path: &str) -> Option<Data> {
+    if p.file[1..].contains(&0) {
+        return None;
+    }
+    let c = std::ffi::CString::new(path).ok()?;
+    let r = unsafe { crate::hle::call_guest(p.file[1], &[p.file[0], c.as_ptr() as u64]) } as i32;
+    if r < 0 {
+        return None;
+    }
+    let size = unsafe { crate::hle::call_guest(p.file[4], &[p.file[0]]) };
+    let mut v = Vec::new();
+    if size > 0 && size <= TITLE_BYTES_MAX {
+        v = vec![0u8; size as usize];
+        let mut n = 0usize;
+        while n < v.len() {
+            let len = (v.len() - n).min(1 << 20) as u64;
+            let r = unsafe { crate::hle::call_guest(p.file[3], &[p.file[0], v[n..].as_mut_ptr() as u64, n as u64, len]) } as i32;
+            if r <= 0 {
+                break;
+            }
+            n += (r as usize).min(len as usize);
+        }
+        v.truncate(n);
+    }
+    unsafe { crate::hle::call_guest(p.file[2], &[p.file[0]]) };
+    (v.len() as u64 == size && size > 0).then(|| {
+        crate::info!("avplayer: '{path}' read through the title's file callbacks ({size} bytes)");
+        Data::Bytes(Arc::new(v))
     })
 }
 
@@ -1089,7 +1125,7 @@ fn get_video(h: u64, info: *mut u8, ex: bool) -> bool {
     let dec = p.inner.lock().unwrap().dec.clone();
     if let Some(f) = dec.and_then(|d| d.frame(k, std::time::Duration::from_millis(25))) {
         let size = Player::layout(v).3 as usize;
-        unsafe { std::ptr::copy_nonoverlapping(f.as_ptr(), buf as *mut u8, size.min(f.len())) };
+        unsafe { std::ptr::copy_nonoverlapping(f.as_ptr(), ::platform::guestspace::host(buf as u64) as *mut u8, size.min(f.len())) };
     }
     unsafe { video_info(info, ex, buf, stamp, v) };
     true
@@ -1213,7 +1249,7 @@ sysv! {
             };
             crate::info!("avplayer: source '{s}': {:.3} s, {v}, {a} ({d})", media.duration_us as f64 / 1e6);
         }
-        let data = source_data(&s).map(|d| (s.clone(), d));
+        let data = source_data(&s).or_else(|| title_bytes(&p, &s)).map(|d| (s.clone(), d));
         if data.is_none() && media.video.as_ref().is_some_and(|v| v.avc.is_some()) {
             crate::warn!("avplayer: '{s}' not found among the game's files: its video plays black");
         }
@@ -1242,7 +1278,7 @@ sysv! {
     /// A source by its details ({const char* uri; u32 length; ...}): files (uri type 0) only.
     fn sceAvPlayerAddSourceEx(h: u64, uri_type: u32, details: *const u8) -> i32 {
         if details.is_null() { return ERROR_INVALID_PARAMS; }
-        let name = *(details as *const *const u8);
+        let name = *(::platform::guestspace::host(details as u64) as *const *const u8);
         let len = *(details.add(8) as *const u32) as usize;
         if name.is_null() { return ERROR_INVALID_PARAMS; }
         if uri_type != 0 {
@@ -1454,6 +1490,8 @@ pub fn register(r: &mut Registry) {
 pub enum Data {
     Host(std::path::PathBuf),
     Zar(Arc<dsconfig::zar::Archive>, u32),
+    /// Read whole through the title's file callbacks (a source inside the title's own archive).
+    Bytes(Arc<Vec<u8>>),
 }
 
 pub mod decode {
@@ -1563,6 +1601,11 @@ pub mod decode {
                 Ok(n) => Err(format!("read: {n} of {} bytes", buf.len())),
                 Err(e) => Err(format!("read: {e}")),
             },
+            Data::Bytes(b) => {
+                let at = usize::try_from(off).ok().filter(|&o| o.checked_add(buf.len()).is_some_and(|e| e <= b.len())).ok_or("read past the source's end")?;
+                buf.copy_from_slice(&b[at..at + buf.len()]);
+                Ok(())
+            }
         }
     }
 

@@ -937,6 +937,20 @@ impl Asm {
     pub fn orn_v(&mut self, q: bool, d: u32, n: u32, m: u32) {
         self.v3(0x0ee0_1c00, q, 0, d, n, m);
     }
+    /// `aese d, n`: d = SubBytes(ShiftRows(d ^ n)); `aesd` the inverse steps.
+    pub fn aese(&mut self, d: u32, n: u32) {
+        self.emit(0x4e28_4800 | n << 5 | d);
+    }
+    pub fn aesd(&mut self, d: u32, n: u32) {
+        self.emit(0x4e28_5800 | n << 5 | d);
+    }
+    /// `aesmc d, n`: MixColumns; `aesimc` its inverse.
+    pub fn aesmc(&mut self, d: u32, n: u32) {
+        self.emit(0x4e28_6800 | n << 5 | d);
+    }
+    pub fn aesimc(&mut self, d: u32, n: u32) {
+        self.emit(0x4e28_7800 | n << 5 | d);
+    }
     pub fn eor_v(&mut self, q: bool, d: u32, n: u32, m: u32) {
         self.v3(0x2e20_1c00, q, 0, d, n, m);
     }
@@ -1674,6 +1688,10 @@ mod tests {
         t(&mut a, &|a| a.trn1(true, 2, 1, 2, 3), "trn1 v1.4s, v2.4s, v3.4s");
         t(&mut a, &|a| a.trn2(true, 0, 1, 2, 3), "trn2 v1.16b, v2.16b, v3.16b");
         t(&mut a, &|a| a.tbl(true, 1, 1, 2, 3), "tbl v1.16b, {v2.16b}, v3.16b");
+        t(&mut a, &|a| a.aese(1, 2), "aese v1.16b, v2.16b");
+        t(&mut a, &|a| a.aesd(1, 2), "aesd v1.16b, v2.16b");
+        t(&mut a, &|a| a.aesmc(1, 2), "aesmc v1.16b, v2.16b");
+        t(&mut a, &|a| a.aesimc(1, 2), "aesimc v1.16b, v2.16b");
         t(&mut a, &|a| a.tbl(true, 2, 1, 30, 3), "tbl v1.16b, {v30.16b, v31.16b}, v3.16b");
         t(&mut a, &|a| a.ext(true, 1, 2, 3, 4), "ext v1.16b, v2.16b, v3.16b, #4");
         t(&mut a, &|a| a.dup_elem(true, 2, 1, 2, 3), "dup v1.4s, v2.s[3]");

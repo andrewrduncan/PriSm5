@@ -334,7 +334,7 @@ pub fn status_line() -> String {
     if s[0] == 0 && s[5] == 0 {
         return String::new();
     }
-    let g: Vec<u32> = (0..rdna::kernels::ZERO_STORE_COUNTERS as usize).map(|i| unsafe { std::ptr::read_volatile((z.readback_ptr as *const u32).add(i)) }).collect();
+    let g: Vec<u32> = (0..rdna::kernels::ZERO_STORE_COUNTERS as usize).map(|i| unsafe { std::ptr::read_volatile((::platform::guestspace::host(z.readback_ptr as u64) as *const u32).add(i)) }).collect();
     let all = (g[0] as u64 + g[1] as u64).max(1);
     format!(
         "    zero-known pages (`tune zk` {}): {} zero stores of eligible fills ({} MiB), the GPU's count as of its last copy: pages stored {}, left out as zero {} ({:.1}%){}; bits cleared before stores for CPU writes or mapping changes {} pages (CPU writes the fills' queries found {}), clears recorded for other writers {}; fills stored whole as before (not eligible) {}\n",
