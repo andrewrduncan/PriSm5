@@ -248,7 +248,13 @@ fn traced_image(base: u64) -> bool {
 }
 
 /// `traced_image`, or an image of the traced width (`DS_TRACE_IMAGE=w<width>`).
+///
+/// `DS_TRACE_IMAGE_CAPTURE=1`: only while a frame is being captured.
 fn traced_key(base: u64, width: u32) -> bool {
+    static CAPTURED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if trace_image_watch() != 0 && *CAPTURED.get_or_init(|| std::env::var("DS_TRACE_IMAGE_CAPTURE").is_ok_and(|v| v == "1")) && !super::capture::capturing() {
+        return false;
+    }
     let w = trace_image_watch();
     traced_image(base) || w & 1 << 63 != 0 && w & 0xffff_ffff == width as u64
 }
@@ -17523,7 +17529,7 @@ impl Images {
             }
             self.note_array_copy(c);
             if traced_key(c.key.base, c.key.width) {
-                trace_image_event(&c.key, format_args!("block copy into it, mips {:?} layers {}", c.mips, c.layers));
+                trace_image_event(&c.key, format_args!("block copy into it, mips {:?} layers {}, from {:x?}", c.mips, c.layers, c.from.map(|f| (f.base, f.width, f.height))));
             }
             // The views' blocks are this texture's from now on (`Pack::into`).
             for v in [c.from.filter(|_| !c.mips.is_empty()), c.tail_from].into_iter().flatten() {
@@ -20886,6 +20892,9 @@ impl Images {
     fn write_back_card_content(&mut self, img: &Image) {
         use std::sync::atomic::Ordering::Relaxed;
         let k = img.key;
+        if traced_key(k.base, k.width) {
+            trace_image_event(&k, format_args!("asked to be written back to its memory before it goes"));
+        }
         let base_line = self.card_bytes.remove(&k);
         self.card_no.remove(&k);
         let t = img.layout.filter(|t| Self::key_of(t) == Some(k));
@@ -21933,6 +21942,18 @@ impl Images {
             }
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             super::capture::note_new_target(key.width);
+            if traced_key(key.base, key.width) {
+                let span = self.map.get(&key).map_or(0, |i| i.span);
+                let mut over = Vec::new();
+                self.spans.overlapping(key.base, span, |k| over.push(k));
+                over.retain(|k| *k != key);
+                let list: Vec<String> = over
+                    .iter()
+                    .filter_map(|k| self.map.get(k).map(|i| (k, i)))
+                    .map(|(k, i)| format!("{:#x}+{:#x} {}x{}x{} {:?}{}{}", k.base, i.span, k.width, k.height, k.layers, k.format, if i.gpu_written { " gpu" } else { "" }, if i.overwritten { " overwritten" } else { "" }))
+                    .collect();
+                trace_image_event(&key, format_args!("made as a render target, span {span:#x}, over: [{}]", list.join("; ")));
+            }
             // DS_CAPTURE_NEW_RT=<hex base>: capture the frame after a render
             // target at or above that address is created.
             static TRIGGER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();

@@ -67,6 +67,8 @@ pub fn arm_at(n: u64) {
 /// the last, with its images.
 static UNTIL_NEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static NEW_TARGETS: AtomicU64 = AtomicU64::new(0);
+/// `DS_CAPTURE_NEW_TARGETS=1`: that frame and those after it save their render targets.
+static NEW_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn until_new_targets() {
     NEW_TARGETS.store(0, Ordering::SeqCst);
@@ -81,6 +83,7 @@ pub fn note_new_target(width: u32) {
         // several frames.)
         let more = std::env::var("DS_CAPTURE_NEW_MORE").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         MORE.store(more, Ordering::SeqCst);
+        NEW_SEEN.store(std::env::var("DS_CAPTURE_NEW_TARGETS").is_ok_and(|v| v == "1"), Ordering::SeqCst);
         crate::info!("capture: this frame makes new targets: the last{}", if more > 0 { format!(" but {more}") } else { String::new() });
     }
 }
@@ -181,7 +184,8 @@ fn finish(c: Capture, dumps: bool) {
     // of the frame completed before its flip.
     let frame_targets = scene_probe || std::env::var("DS_CAPTURE_TARGETS_FRAME").ok().as_deref() == Some("1");
     let target_dir = if frame_targets { dir.join(format!("targets-{}", c.flip)) } else { dir.join("targets") };
-    let rts = if dumps && super::exec::enabled() {
+    let seen = if dumps { NEW_SEEN.swap(false, Ordering::SeqCst) } else { NEW_SEEN.load(Ordering::SeqCst) };
+    let rts = if (dumps || seen) && super::exec::enabled() {
         super::images::with(|im| if frame_targets { im.dump_frame_targets(&target_dir, &c.targets) } else { im.dump_targets(&target_dir) })
     } else { 0 };
     crate::info!("capture: {} event(s) -> {} ({dumped} shader binaries in shaders/, {tex} texture(s) in textures/, {rts} color render target(s) plus depth/stencil in {})", c.events, path.display(), target_dir.display());
