@@ -959,6 +959,87 @@ mod tests {
         register_dump_case(true, 1024, true);
     }
 
+    /// A solver loop's shape as the hair physics' first stage has it, in a group of 1024 waves of
+    /// 64: its pass count a byte of a register taken by SDWA (`v_mov_b32` src0_sel BYTE_2 of
+    /// 0x00090000: 9), then at the top `v_cmp_le_i32 vcc, 0, v37` and `s_cbranch_vccz` out, a
+    /// barrier in the body, `v37 -= 1`, back. Every invocation counts its passes: 10, and the
+    /// byte 9. Once without LDS, once with LDS around the barrier (translated in lockstep, as the
+    /// hair's programs are); the interpreter ran that program's loop 10 times, the card once.
+    fn solver_loop_case(lds: bool) {
+        use rdna::asm::{Asm, Src};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        const AT: u64 = 0x2_0000;
+        let threads = 1024u32;
+        let mut a = Asm::new();
+        a.vop2("v_lshlrev_b32", 1, Src::I(3), 0); // v1 = 8 * index
+        a.vop1("v_mov_b32", 3, Src::L(0x0009_0000));
+        // v_mov_b32 v37, v3 SDWA: src0_sel BYTE_2, dst_sel DWORD.
+        a.raw(&[0x7E00_0000 | 37 << 17 | 1 << 9 | 0xF9, 0x0002_0603]);
+        a.vop1("v_mov_b32", 4, Src::V(37));
+        a.vop1("v_mov_b32", 2, Src::I(0));
+        if lds {
+            a.vop2("v_lshlrev_b32", 5, Src::I(2), 0); // v5 = 4 * index
+        }
+        let top = a.words().len();
+        a.vopc("v_cmp_le_i32", Src::I(0), 37);
+        let exit_at = a.words().len();
+        a.sopp("s_cbranch_vccz", 0); // patched below
+        if lds {
+            a.ds("ds_write_b32", 0, 5, 2, 0, 0);
+            a.sopp("s_waitcnt", 0);
+        }
+        a.sopp("s_barrier", 0);
+        if lds {
+            a.ds("ds_read_b32", 6, 5, 0, 0, 0);
+            a.sopp("s_waitcnt", 0);
+        }
+        a.vop2("v_add_u32", 2, Src::I(1), 2);
+        a.vop2("v_add_u32", 37, Src::I(-1), 37);
+        let back_at = a.words().len();
+        a.sopp("s_branch", (top as i32 - (back_at as i32 + 1)) as i16 as u16);
+        let exit = a.words().len();
+        // buffer_store_dword v2, v1, s[0:3], 0 offen; offset 4: v4.
+        a.raw(&[0xE070_1000, 0x8000_0201, 0xE070_1004, 0x8000_0401]);
+        a.end();
+        let mut code = a.words();
+        code[exit_at] = (code[exit_at] & 0xFFFF_0000) | ((exit as i32 - (exit_at as i32 + 1)) as i16 as u16 as u32);
+        let d = super::Dispatch {
+            wave64: true,
+            rsrc1: super::RSRC1_TITLE,
+            rsrc2: 4 << 1,
+            threads: [threads, 1, 1],
+            groups: [1, 1, 1],
+            sized: None,
+            lds: if lds { threads * 4 } else { 0 },
+            code_orig: 0,
+            code,
+            user: rdna::conformance::raw_buffer(AT, threads * 8).to_vec(),
+            buffers: vec![(AT, vec![0xEE; threads as usize * 8])],
+            computes_addresses: false,
+            from: None,
+        };
+        let bytes = d.run().unwrap();
+        let got = super::words(&bytes[0]);
+        let passes: Vec<u32> = got.iter().step_by(2).copied().collect();
+        let byte: Vec<u32> = got.iter().skip(1).step_by(2).copied().collect();
+        let odd = |v: &[u32], want: u32| v.iter().enumerate().filter(|(_, x)| **x != want).take(4).map(|(i, x)| format!("{i}: {x:#x}")).collect::<Vec<_>>();
+        assert!(byte.iter().all(|&x| x == 9), "SDWA BYTE_2 of 0x00090000 (lds {lds}): {:?}", odd(&byte, 9));
+        assert!(passes.iter().all(|&x| x == 10), "passes (lds {lds}): {:?}", odd(&passes, 10));
+    }
+
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_wave64_solver_loop_runs_its_byte_counted_passes() {
+        solver_loop_case(false);
+    }
+
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_wave64_solver_loop_in_lockstep_runs_its_byte_counted_passes() {
+        solver_loop_case(true);
+    }
+
     fn register_dump_case(wave64: bool, threads: u32, lds: bool) {
         use rdna::asm::{Asm, Src};
         let mut a = Asm::new();
