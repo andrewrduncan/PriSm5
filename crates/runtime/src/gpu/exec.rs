@@ -31121,7 +31121,16 @@ impl Exec {
                         bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.gds, offset: 0, range: (rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as u64 }))
                     }
                     BindingKind::LdsSlices => bound.bufs.push((b.binding, hal::BufferRange { buffer: lds_slices(), offset: 0, range: rdna::translate::LDS_SLICES_BYTES })),
-                    BindingKind::Debug => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.debug, offset: 0, range: rdna::translate::DUMP_DWORDS as u64 * 4 })),
+                    BindingKind::Debug => {
+                        // (Diagnosis, `DS_DUMP`: which program's pipeline really binds the debug
+                        // buffer, on which queue; the first 16. A dump that comes back empty
+                        // without this line was never in the program that ran.)
+                        static N: AtomicU64 = AtomicU64::new(0);
+                        if N.fetch_add(1, Ordering::Relaxed) < 16 {
+                            crate::info!("dump: debug buffer bound for {:?} shader {:#x} on {}{}", p.stage, p.addr, self.name, if self.deferred { " (deferred worker)" } else { "" });
+                        }
+                        bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.debug, offset: 0, range: rdna::translate::DUMP_DWORDS as u64 * 4 }))
+                    }
                     BindingKind::Watchdog => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.watchdog, offset: 0, range: rdna::translate::WATCHDOG_DWORDS as u64 * 4 })),
                     BindingKind::LodStats => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.lodstats, offset: 0, range: super::lodstats::SLOT_BYTES })),
                     BindingKind::Missed => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.missed, offset: 0, range: super::tablelearn::BYTES })),
