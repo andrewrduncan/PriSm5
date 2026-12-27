@@ -94,7 +94,7 @@ pub const COMMANDS: &[&str] = &[
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
-    "vmas", "memscan", "panel", "fds", "peek", "quit",
+    "vmas", "memscan", "panel", "fds", "peek", "fe2trace", "quit",
 ];
 
 fn dispatch(line: &str, flip: u64) -> Result<(), String> {
@@ -610,6 +610,20 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // Diagnosis: `probe <shader>:<pc>:<v<k>|s<k>>[u|i][:<frames>]` / `probe off`.
                 let rest = line.trim_start().strip_prefix("probe").unwrap_or("").trim();
                 gpu::shaders::set_probe(rest)
+            }
+            "fe2trace" => {
+                // Diagnosis: `fe2trace <hex address>[,<hex address>]` / `fe2trace off`: front end 2's
+                // events on the pages holding those addresses logged from now on (the next 4,000;
+                // `DS_FE2_TRACE_PAGE` at boot).
+                let arg = parts.next().unwrap_or("");
+                let ps: Vec<u64> = if arg == "off" { vec![] } else { arg.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect() };
+                if arg != "off" && (ps.is_empty() || ps.len() > 2) {
+                    Err("usage: fe2trace <hex address>[,<hex address>]|off".into())
+                } else {
+                    gpu::fe2::set_trace_pages([ps.first().copied().unwrap_or(0), ps.get(1).copied().unwrap_or(0)]);
+                    info!("control: fe2trace {}", if ps.is_empty() { "off".to_string() } else { ps.iter().map(|p| format!("{p:#x}")).collect::<Vec<_>>().join(", ") });
+                    Ok(())
+                }
             }
             "csdump" => {
                 // Diagnosis: `csdump <hex compute shader address>`: its next dispatch writes

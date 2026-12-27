@@ -1710,6 +1710,17 @@ fn guarded_as(c: &Chunk, w: usize, of: u64, taken: bool, host: impl FnOnce() -> 
 
 #[cfg(test)]
 #[test]
+fn pages_set_to_trace_at_run_time_are_found_in_ranges_holding_them() {
+    set_trace_pages([0x2002_9b91_70, 0x2009_6b93_b0]);
+    assert_eq!(traced(0x2002_9b90_00, 0x2002_9ba0_00), Some(0x2002_9b90_00));
+    assert_eq!(traced(0x2009_6b80_00, 0x2009_6bc0_00), Some(0x2009_6b90_00));
+    assert_eq!(traced(0x2002_9ba0_00, 0x2009_6b90_00), None);
+    set_trace_pages([0, 0]);
+    assert_eq!(traced(0, u64::MAX), None);
+}
+
+#[cfg(test)]
+#[test]
 fn armed_pages_are_trusted_once_taken() {
     let c = make_chunk(Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut()))));
     let trusted = |host: u64| guarded_as(c, 1, u64::MAX, true, || host);
@@ -4889,23 +4900,47 @@ pub fn marks_taken(r: Option<()>, base: u64, size: u64, pages: &[u64]) {
 
 /// `DS_FE2_TRACE_PAGE=<hex page>` (diagnosis, boot; 2026-11-21): front end 2's events on that
 /// guest page logged with its state (the first 4,000): takes and what they found, writes found,
-/// invalidations, uploads recorded and validated, run claims, armings, faults.
+/// invalidations, uploads recorded and validated, run claims, armings, faults. `fe2trace` sets up
+/// to two pages at run time and starts the count again (`set_trace_pages`).
+static TRACE_PAGES: [AtomicU64; 2] = [const { AtomicU64::new(u64::MAX) }, const { AtomicU64::new(0) }];
+/// Events logged since the pages were last set.
+static TRACE_EVENTS: AtomicU64 = AtomicU64::new(0);
+
 pub fn trace_page() -> u64 {
-    static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *P.get_or_init(|| std::env::var("DS_FE2_TRACE_PAGE").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).map_or(0, |p| p & !(PAGE - 1)))
+    let p = TRACE_PAGES[0].load(Ordering::Relaxed);
+    if p != u64::MAX {
+        return p;
+    }
+    let p = std::env::var("DS_FE2_TRACE_PAGE").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).map_or(0, |p| p & !(PAGE - 1));
+    // (A page set at run time meanwhile stays.)
+    match TRACE_PAGES[0].compare_exchange(u64::MAX, p, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => p,
+        Err(now) => now,
+    }
+}
+
+/// Traces the pages holding `pages` (0: none) from now on, the next 4,000 events.
+pub fn set_trace_pages(pages: [u64; 2]) {
+    for (cell, p) in TRACE_PAGES.iter().zip(pages) {
+        cell.store(p & !(PAGE - 1), Ordering::Relaxed);
+    }
+    TRACE_EVENTS.store(0, Ordering::Relaxed);
 }
 
 /// The traced page when it lies in [a, b).
 #[inline]
 pub fn traced(a: u64, b: u64) -> Option<u64> {
     let p = trace_page();
-    (p != 0 && a <= p && p < b).then_some(p)
+    if p != 0 && a <= p && p < b {
+        return Some(p);
+    }
+    let q = TRACE_PAGES[1].load(Ordering::Relaxed);
+    (q != 0 && a <= q && q < b).then_some(q)
 }
 
 /// Logs an event on the traced page `p` with its state.
 pub fn trace_event(p: u64, what: &str) {
-    static N: AtomicU64 = AtomicU64::new(0);
-    if N.fetch_add(1, Ordering::Relaxed) >= 4000 {
+    if TRACE_EVENTS.fetch_add(1, Ordering::Relaxed) >= 4000 {
         return;
     }
     let st = match chunk(p, false) {
