@@ -313,6 +313,33 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         }
     }
     let prepared = super::shaders::prepare_compute(cp, initiator & (1 << 15) == 0);
+    // `DS_EMU_SYNC_ALL=1` (diagnosis): before interpreting, the latest unfinished batch of ANY queue
+    // that writes one of the dispatch's buffers completes (the caller waited for this queue's own
+    // work only: an input another queue still writes would read old here and new on the card).
+    // Logged either way; waited for at most 2 s (a batch of another queue may wait for this one).
+    if let (Ok(p), true) = (prepared.as_ref(), std::env::var("DS_EMU_SYNC_ALL").ok().as_deref() == Some("1")) {
+        let pending: Vec<(usize, u64, u64)> = p
+            .resources
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, r)| match r {
+                super::shaders::Resolved::Buffer(v) if v.extent() > 0 => super::exec::pending_writes(v.base, v.extent()).map(|seq| (slot, v.base, seq)),
+                _ => None,
+            })
+            .collect();
+        let last = pending.iter().map(|x| x.2).max();
+        let waited = last.map(|seq| super::exec::wait_done_for(seq, std::time::Duration::from_secs(2)));
+        let list: Vec<String> = pending.iter().map(|(slot, base, seq)| format!("res{slot} {base:#x} #{seq}")).collect();
+        crate::info!(
+            "emu check: cs {addr:#x}: inputs still written by unfinished batches before interpreting: {}{}",
+            if list.is_empty() { "none".to_string() } else { list.join(", ") },
+            match waited {
+                Some(true) => " (waited: done)",
+                Some(false) => " (waited 2 s: NOT done)",
+                None => "",
+            }
+        );
+    }
     // `DS_EMU_RES_DUMP=1`: each buffer the dispatch binds, as it reads before the GPU runs, to
     // emucheck_<shader>_<n>_res<slot>_<address>.bin (up to 64 MiB each).
     if let (Ok(p), Some(dir)) = (prepared.as_ref(), crate::run_dir()) {
