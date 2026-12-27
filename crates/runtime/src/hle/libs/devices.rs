@@ -300,7 +300,7 @@ fn read_pad() -> PadData {
     d.l2 = st.l2;
     d.r2 = st.r2;
     d.orientation = [0.0, 0.0, 0.0, 1.0];
-    d.timestamp = crate::hle::kernel::time::process_time_us();
+    d.timestamp = crate::hle::kernel::time::guest_time_us();
     (d.acceleration, d.angular_velocity) = motion_of(st.buttons & crate::input::SHAKE != 0, d.timestamp);
     d.connected = 1;
     d.connected_count = 1;

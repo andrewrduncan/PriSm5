@@ -221,7 +221,8 @@ sysv! {
         if ts.is_null() { return sce(EINVAL); }
         let [s, ns] = *ts;
         if s < 0 || !(0..1_000_000_000).contains(&ns) { return sce(EINVAL); }
-        let Some(at) = Instant::now().checked_add(Duration::new(s as u64, ns as u32)) else { return sce(EINVAL) };
+        // (Its time is the title's: `time::clock_div`.)
+        let Some(at) = Instant::now().checked_add(super::time::real_span(Duration::new(s as u64, ns as u32))) else { return sce(EINVAL) };
         let (lock, cv) = &*HR_TIMERS;
         let mut t = lock.lock();
         q.add_once(id as u64, EVFILT_HRTIMER, EV_CLEAR, udata);
@@ -244,7 +245,7 @@ sysv! {
         if usec == 0 { return sce(EINVAL); }
         // (A floor: a period of a few microseconds would keep the timer thread busy, and a wait
         // takes all expirations as one event anyway.)
-        let p = Duration::from_micros(usec.max(100) as u64);
+        let p = super::time::real_span(Duration::from_micros(usec.max(100) as u64));
         let (lock, cv) = &*HR_TIMERS;
         let mut t = lock.lock();
         q.add(id as u64, EVFILT_TIMER, EV_CLEAR, udata);
