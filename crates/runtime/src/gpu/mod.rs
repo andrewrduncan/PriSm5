@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 306] = [
+    static ALL: [Tunable; 307] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -359,6 +359,7 @@ pub mod tune {
         Tunable { name: "first_clears", env: "DS_FIRST_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "one_depth", env: "DS_ONE_DEPTH", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "htile_block", env: "DS_HTILE_BLOCK", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "clear_each", env: "DS_CLEAR_EACH", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1238,6 +1239,16 @@ pub mod tune {
 
     const ONE_DEPTH: usize = 304;
 
+    /// A clear of unknown value over several layers of a depth array is decided layer by layer
+    /// (`images::clear_runs`). 0: consecutive layers together, by the first one's metadata, as
+    /// before. Live.
+    #[inline]
+    pub fn clear_each() -> bool {
+        get(CLEAR_EACH) != 0
+    }
+
+    const CLEAR_EACH: usize = 306;
+
     /// A depth surface's HTILE takes whole blocks of 1024x512 pixels (`images::htile_bytes`), as the
     /// hardware lays it out; 0: blocks of 512x512, as before 2026-12-27 (a 1528x864 surface's last
     /// 32 KiB was never marked expanded and kept the title's clear code: a quarter of the screen
@@ -1807,6 +1818,7 @@ pub mod tune {
         assert_eq!(ALL[BASE_WORD].name, "base_word");
         assert_eq!(ALL[FIRST_CLEARS].name, "first_clears");
         assert_eq!(ALL[ONE_DEPTH].name, "one_depth");
+        assert_eq!(ALL[CLEAR_EACH].name, "clear_each");
         assert_eq!(ALL[ADOPT_WRITTEN].name, "adopt_written");
         assert_eq!(ALL[FORWARD_CP].name, "forward_cp");
         assert_eq!(ALL[CLEARED_READS].name, "cleared_reads");
