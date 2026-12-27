@@ -3275,11 +3275,15 @@ impl MirrorSeen {
 /// elsewhere those GPU work wrote, whose newest contents may be in the mirror alone. The rest is
 /// left to guest memory: checking every page valid took a third of a recording thread's time.
 ///
+/// Of these the ones only GPU work has placed whose upload is not queued yet are told apart: until the
+/// batch with that upload runs, the mirror does not hold them, so a batch before it must still read
+/// guest memory. They count for the asking command's batch alone.
+///
 /// `seen(chunk address, its changes, the host's)`: the newest view for which what the caller has of
 /// the chunk is current at those counts, None when it is not; `f(chunk address, what it has now, the
-/// bits, 64 pages a word)` for those that may have changed. `ep`: the epoch now, read before the
+/// bits, 64 pages a word, and those of its pages told apart)` for those that may have changed. `ep`: the epoch now, read before the
 /// call. (Takes, pages taken, the newest view all of this holds for.)
-pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl Fn(u64, u32, u64) -> Option<u32>, mut f: impl FnMut(u64, MirrorSeen, &[u64; WORDS])) -> (u64, u64, u32) {
+pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl Fn(u64, u32, u64) -> Option<u32>, mut f: impl FnMut(u64, MirrorSeen, &[u64; WORDS], &[u64; WORDS])) -> (u64, u64, u32) {
     // (The pages of word `w` to read in the mirror, and those of them to check.)
     let word = |c: &Chunk, base: u64, w: usize| -> (u64, u64) {
         // (What GPU work writes counts before the page is valid: it is that only once the batch
@@ -3411,17 +3415,28 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
         // (Read before the bits: a change after them shows the next time.)
         let (changes, host) = (c.vgen.load(Ordering::Acquire), crate::hosted::leaf_events(base));
         let mut any = false;
+        let mut early = [0u64; WORDS];
         let bits: [u64; WORDS] = std::array::from_fn(|w| {
+            // (Valid read first: a page whose upload is queued between the two reads is still told
+            // apart, and the change shows the next time.)
+            let v = c.valid[w].load(Ordering::Acquire);
             let (all, loose) = word(c, base, w);
             any |= loose != 0;
-            all
+            early[w] = all & !v;
+            all & v
         });
         if any {
             holds = holds.min(upto);
         }
-        f(base, MirrorSeen { changes, host, loose: any.then_some(upto) }, &bits);
+        f(base, MirrorSeen { changes, host, loose: any.then_some(upto) }, &bits, &early);
     }
     (runs.len() as u64, runs.iter().map(|r| (r.1 - r.0) / PAGE).sum(), holds)
+}
+
+/// Of the 64 pages from `a` (a word's first), those the mirror holds or a batch's queued work puts
+/// there: a batch being submitted may read them there (`pagetable::own_flags`).
+pub fn mirror_word(a: u64) -> u64 {
+    chunk(a, false).map_or(0, |c| c.valid[idx(a) / 64].load(Ordering::Acquire) | c.ours[idx(a) / 64].load(Ordering::Acquire))
 }
 
 /// Whether every page of [a, a+n) is armed now (front end 2's bit and the

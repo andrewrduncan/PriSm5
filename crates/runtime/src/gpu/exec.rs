@@ -8020,6 +8020,9 @@ pub(super) struct SubmitSpec {
     pre_reads: bool,
     /// Its executor waits for it as soon as it is queued (`Exec::flush`): the last of its group.
     awaited: bool,
+    /// Pages it reads in the mirror through the page table, and no batch before it may
+    /// (`pagetable::own_flags`): their flags go right ahead of it, so it begins its group.
+    own: super::pagetable::OwnFlags,
     xwait: u64,
     /// The batch whose deferred effects must have run first (0: none;
     /// `Exec::order_after_cpu`).
@@ -8680,21 +8683,24 @@ fn plain(s: &SubmitSpec) -> bool {
 
 /// Whether a batch can go behind another in one submission. Not one whose prologue reads what
 /// earlier batches write (`SubmitSpec::pre_reads`): a fused group's prologues all run first
-/// (`seamless_replay`), and its first barrier may be cut there. `clamp_place` relies on it.
+/// (`seamless_replay`), and its first barrier may be cut there. `clamp_place` relies on it. Nor one
+/// with page table flags of its own: a group has one table update, ahead of all of it.
 fn joins_group(s: &SubmitSpec) -> bool {
-    plain(s) && !s.pre_reads
+    plain(s) && !s.pre_reads && s.own.is_empty()
 }
 
 #[test]
 fn a_batch_whose_prologue_reads_is_not_fused_behind_another() {
     let spec = |pre_reads| SubmitSpec {
         xpre: None, pre: None, cmd: hal::CmdBuffer::default(), lists: None, wait: 0, on_c: false, pre_on_c: false,
-        pre_reads, awaited: false, xwait: 0, cpu_wait: 0, name: String::new(),
+        pre_reads, awaited: false, own: Vec::new(), xwait: 0, cpu_wait: 0, name: String::new(),
     };
     assert!(joins_group(&spec(false)));
     assert!(!joins_group(&spec(true)));
     // (It can begin a group.)
     assert!(plain(&spec(true)));
+    let flags = SubmitSpec { own: vec![(64, 1)], ..spec(false) };
+    assert!(plain(&flags) && !joins_group(&flags));
 }
 
 /// Submits batches in sequence order: consecutive ones on the main queue
@@ -8732,6 +8738,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 j += 1;
             }
         }
+        // (Queued now, with what earlier batches queued: `pending_for` below takes both.)
+        super::pagetable::own_flags(&specs[i].1.own);
         if j - i == 1 {
             if let Some(l) = specs[i].1.lists.take() {
                 if !specs[i].1.on_c {
@@ -19265,6 +19273,11 @@ pub struct Exec {
     res_mine: super::fx::Set<u64>,
     res_need: Vec<u64>,
     stage_used: u64,
+    /// The pages the batch being recorded reads in the mirror through the page table, and no batch
+    /// before it may (`pagetable::point_at_mirror`): words of 64 by their first page.
+    own_pages: std::collections::BTreeMap<u64, u64>,
+    /// The list they were last taken from.
+    own_seen: Option<std::sync::Arc<super::pagetable::OwnFlags>>,
     /// Front end 2 (`fe2`): the batch's uploads into the mirror (runs, and
     /// their pages as a set: current for the batch's work), whether GPU
     /// work recorded since the last write-back marks dwords, and the word
@@ -21022,6 +21035,8 @@ struct Closed {
     /// A held executor's label writes in it (address, value, bytes):
     /// promised when it is submitted.
     promises: Vec<(u64, u64, u8)>,
+    /// Its page table flags (`SubmitSpec::own`).
+    own: super::pagetable::OwnFlags,
     /// Front end 2: its uploads into the mirror (`Exec::fe2_up`), valid for
     /// other batches once it is queued, and the imports they read
     /// (`Exec::fe2_spans`).
@@ -21377,6 +21392,8 @@ impl Exec {
                 res_mine: Default::default(),
                 res_need: Vec::new(),
                 stage_used: 0,
+                own_pages: std::collections::BTreeMap::new(),
+                own_seen: None,
                 fe2_up: Vec::new(),
                 fe2_run: (0, 0),
                 fe2_spans: Vec::new(),
@@ -22343,7 +22360,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, own: self.take_own(), fe2_up: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
@@ -22423,6 +22440,7 @@ impl Exec {
         }
         // (Texture uploads handed to the helpers are committed first: `images::handed_wait`.)
         super::images::handed_wait();
+        let own = self.take_own();
         // (Pushed and its writes noted under the note gate: `NOTE_GATE`.)
         let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
         let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, native_handoff_tracks(&self.pending), move |seq| {
@@ -22431,7 +22449,7 @@ impl Exec {
             }
             // (Deferred recording: `submit_specs` plays the lists.)
             let _ = seq;
-            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited, xwait: 0, cpu_wait, name })
+            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited, own, xwait: 0, cpu_wait, name })
         });
         note_batch_disp(&self.name, seq, std::mem::take(&mut self.batch_disp));
         if !self.watch_tags.is_empty() {
@@ -22606,6 +22624,7 @@ impl Exec {
         self.resident.clear();
         super::resident::dropped(&std::mem::take(&mut self.res_pages));
         self.fe2_up.clear();
+        self.take_own();
         self.fe2_spans.clear();
         self.fe2_mine.clear();
         self.f3_placed.clear();
@@ -29547,6 +29566,12 @@ impl Exec {
     }
 
 
+    /// The page table flags of the batch being closed (`SubmitSpec::own`).
+    fn take_own(&mut self) -> super::pagetable::OwnFlags {
+        self.own_seen = None;
+        std::mem::take(&mut self.own_pages).into_iter().collect()
+    }
+
     /// Makes this a deferred executor (`gpu::par` workers).
     pub fn set_deferred(&mut self) {
         self.deferred = true;
@@ -30348,6 +30373,7 @@ impl Exec {
                 (b.xq.0, b.xq.1)
             };
             super::images::handed_wait();
+            let own = b.own;
             let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &b.writes, ups: &b.fe2_up, dep: xdep, why: xwhy, images: b.xq.2, pre_on_c });
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             let mut acts: Vec<Action> = b.eager_action.into_iter().collect();
@@ -30367,7 +30393,7 @@ impl Exec {
                     return None;
                 }
                 // (Deferred recording: `submit_specs` plays the lists.)
-                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited: false, xwait: 0, cpu_wait, name })
+                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited: false, own, xwait: 0, cpu_wait, name })
             });
             if !b.watch_tags.is_empty() {
                 crate::info!("watch batch #{seq} [{}] (closed): {}", self.name, b.watch_tags.join("; "));
@@ -30608,7 +30634,15 @@ impl Exec {
                     let ep = super::precache::epoch() as u32;
                     let want = self.fe2_want(ep);
                     self.fe2_min_want = self.fe2_min_want.min(want);
-                    super::pagetable::point_at_mirror(want, ep);
+                    // (Pages for this batch and those behind it; the list is the same until something changes.)
+                    if let Some(own) = super::pagetable::point_at_mirror(want, ep)
+                        && !self.own_seen.as_ref().is_some_and(|x| std::sync::Arc::ptr_eq(x, &own))
+                    {
+                        for &(first, bits) in own.iter() {
+                            *self.own_pages.entry(first).or_default() |= bits;
+                        }
+                        self.own_seen = Some(own);
+                    }
                 }
                 p.sgpr_data[addr_at + 2] = pt as u32;
                 p.sgpr_data[addr_at + 3] = (pt >> 32) as u32;
