@@ -939,6 +939,18 @@ mod tests {
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn a_register_dump_reaches_the_debug_buffer() {
+        register_dump_case(false, 64);
+    }
+
+    /// The same as wave64 in a group of 1024 (16 waves), as the hair's physics programs run: the
+    /// game's dumps of those came back empty on their compute queue.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_wave64_register_dump_of_a_group_of_1024_reaches_the_debug_buffer() {
+        register_dump_case(true, 1024);
+    }
+
+    fn register_dump_case(wave64: bool, threads: u32) {
         use rdna::asm::{Asm, Src};
         let mut a = Asm::new();
         a.vop2("v_add_u32", 1, Src::L(0x100), 0);
@@ -959,10 +971,10 @@ mod tests {
         crate::mem::reserve_guest_range().unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
         let d = super::Dispatch {
-            wave64: false,
+            wave64,
             rsrc1: super::RSRC1_TITLE,
             rsrc2: 0,
-            threads: [64, 1, 1],
+            threads: [threads, 1, 1],
             groups: [1, 1, 1],
             sized: None,
             lds: 0,
@@ -989,10 +1001,11 @@ mod tests {
             let dump = super::super::exec::debug_dump(false);
             let stride = rdna::translate::DUMP_STRIDE as usize;
             let slot = |l: usize| (dump[l * stride], dump[l * stride + 1], dump[l * stride + 385]);
-            let got: Vec<(u32, u32, u32)> = (0..64).map(slot).collect();
-            let want: Vec<(u32, u32, u32)> = (0..64).map(|l| (l, l + 0x100, 1)).collect();
-            println!("queue {}: invocation 0 slot {:?}", queue.unwrap_or("gfx"), got[0]);
-            assert_eq!(got, want, "queue {}: slots of invocations 0-63 (v0, v1, count)", queue.unwrap_or("gfx"));
+            let got: Vec<(u32, u32, u32)> = (0..threads as usize).map(slot).collect();
+            let want: Vec<(u32, u32, u32)> = (0..threads).map(|l| (l, l + 0x100, 1)).collect();
+            let wrong = got.iter().zip(&want).filter(|(g, w)| g != w).count();
+            println!("queue {}: invocation 0 slot {:?}, {wrong} of {threads} slots wrong", queue.unwrap_or("gfx"), got[0]);
+            assert_eq!(got, want, "queue {}: slots of the group's invocations (v0, v1, count)", queue.unwrap_or("gfx"));
         }
     }
 
