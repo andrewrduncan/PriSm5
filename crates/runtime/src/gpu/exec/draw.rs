@@ -1939,9 +1939,9 @@ pub(crate) fn ms_fill(cp: &Cp, ps: bool) -> u8 {
         #[cfg(not(gpu_vulkan))]
         let copies = 0;
         crate::info!(
-            "msaa_real: {k} multisampled draws ({} of them shaded once a sample), {} left single-sampled (a format without the count), {} calls single-sampled for 1x targets; images made {} ({} without storage); copies left {}; resolves {} done, {} left; not written back {}",
+            "msaa_real: {k} multisampled draws ({} of them shaded once a sample), {} left single-sampled (a format without the count), {} calls single-sampled for 1x targets; images made {} ({} without storage); copies left {}; resolves {} done, {} left; not written back {}; table entries of other samples {}, kept out of the heap {}",
             r(&MS_SAMPLE_RATE), r(&MS_DRAWS[1]), r(&MS_DRAWS[2]), r(&images::MS_IMAGES_MADE), r(&images::MS_NO_STORAGE),
-            copies, r(&MS_RESOLVES[0]), r(&MS_RESOLVES[1]), r(&images::MS_NOT_WRITTEN_BACK)
+            copies, r(&MS_RESOLVES[0]), r(&MS_RESOLVES[1]), r(&images::MS_NOT_WRITTEN_BACK), r(&images::MS_TABLE_MISMATCH), r(&images::MS_HEAP_LEFT)
         );
     }
     (n.trailing_zeros() as u8) << 4 | (per_sample as u8) << 7
