@@ -823,14 +823,16 @@ mod odd_format_tests {
 mod iter_samples_tests {
     use super::*;
 
-    /// A draw iterates its samples by PA_SC_MODE_CNTL_1 bit 16 or DB_EQAA bits 4-6; nothing else
-    /// in either register; and only an iterating draw's ANCILLARY carries the sample.
+    /// A draw iterates its samples by PA_SC_MODE_CNTL_1 bit 16 with DB_EQAA bits 4-6 not 0;
+    /// nothing else in either register (MW4's two 4x states: 0x6020000 / 0x6030000 with 0x100222).
     #[test]
     fn a_draw_iterates_its_samples_only_by_its_registers() {
         assert!(!iterates_samples(0, 0));
-        assert!(iterates_samples(1 << 16, 0));
-        assert!(iterates_samples(0, 2 << 4));
-        assert!(iterates_samples(0, 7 << 4));
+        assert!(!iterates_samples(1 << 16, 0));
+        assert!(!iterates_samples(0, 2 << 4));
+        assert!(!iterates_samples(0x602_0000, 0x10_0222));
+        assert!(iterates_samples(0x603_0000, 0x10_0222));
+        assert!(iterates_samples(1 << 16, 7 << 4));
         assert!(!iterates_samples(!(1 << 16), !(7 << 4)));
         assert_eq!(translate::PS_ITER_SAMPLES & (0xFFFF | translate::PS_LAYER | translate::PS_FRONT_FACE_ALL_BITS), 0);
     }
@@ -10777,10 +10779,11 @@ fn ps_input_addr(ctx: &dyn Fn(u32) -> u32) -> u32 {
 const PA_SC_MODE_CNTL_1: u32 = 0x28A4C;
 const DB_EQAA: u32 = 0x28804;
 
-/// Whether a draw's pixel programs run once a sample: PA_SC_MODE_CNTL_1 PS_ITER_SAMPLE (bit 16)
-/// or DB_EQAA PS_ITER_SAMPLES (bits 4-6, log2 of the samples iterated) not 0.
+/// Whether a draw's pixel programs run once a sample: PA_SC_MODE_CNTL_1 PS_ITER_SAMPLE (bit 16,
+/// the switch) with DB_EQAA PS_ITER_SAMPLES (bits 4-6, log2 of the samples iterated) not 0. (MW4
+/// keeps PS_ITER_SAMPLES at 2 in every 4x draw and turns the switch on and off by draw.)
 pub(crate) fn iterates_samples(mode_cntl_1: u32, eqaa: u32) -> bool {
-    mode_cntl_1 >> 16 & 1 != 0 || eqaa >> 4 & 7 != 0
+    mode_cntl_1 >> 16 & 1 != 0 && eqaa >> 4 & 7 != 0
 }
 
 /// Pixel-program preparations reading ANCILLARY with `tune msaa_real`, [once a pixel, once a

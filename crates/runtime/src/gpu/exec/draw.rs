@@ -1977,7 +1977,7 @@ pub(crate) static MS_SAMPLE_NO_ITER: std::sync::atomic::AtomicU64 = std::sync::a
 
 /// The multisampling part of a pipeline key's `fill` byte (`tune msaa_real`): bits 4-5 log2 of
 /// the draw's samples (`draw_samples`), bit 7 set when the draw iterates its samples
-/// (`shaders::iterates_samples`: PA_SC_MODE_CNTL_1 PS_ITER_SAMPLE, DB_EQAA PS_ITER_SAMPLES) and
+/// (`shaders::iterates_samples`: PA_SC_MODE_CNTL_1 PS_ITER_SAMPLE with DB_EQAA PS_ITER_SAMPLES) and
 /// its pixel program interpolates at the sample (SPI_PS_INPUT_ENA PERSP_SAMPLE or
 /// LINEAR_SAMPLE): it then runs once a sample, as on the console. Without iteration the console
 /// runs it once a pixel; such draws are counted (`MS_SAMPLE_NO_ITER`). (A program that reads the
