@@ -298,7 +298,8 @@ pub fn conformance() -> i32 {
     let mut failed = 0;
     let whole = c::cases().into_iter().map(|c| (c, None));
     let cases: Vec<_> = whole.chain(c::sized_cases().into_iter().map(|(c, n)| (c, Some([n, 1, 1])))).collect();
-    for (case, sized) in &cases {
+    let total = cases.len();
+    for (at, (case, sized)) in cases.iter().enumerate() {
         let d = Dispatch {
             wave64: case.wave64,
             rsrc1: RSRC1_TITLE,
@@ -319,14 +320,20 @@ pub fn conformance() -> i32 {
         };
         // (Per case: PASS, or FAIL and each differing instruction with its count and first
         // difference.)
-        match d.run().map(|b| c::summary(case, &words(&b[1]))) {
-            Ok(diffs) if diffs.is_empty() => println!("PASS {}", case.name),
-            Ok(diffs) => {
+        match d.run_placed().map(|(b, at_mem)| (c::summary(case, &words(&b[1])), at_mem, b[1].len())) {
+            Ok((diffs, _, _)) if diffs.is_empty() => println!("PASS {}", case.name),
+            Ok((diffs, at_mem, len)) => {
                 failed += 1;
-                println!("FAIL {}", case.name);
+                println!("FAIL {} (case {} of {total})", case.name, at + 1);
                 for x in diffs {
                     println!("  {x}");
                 }
+                // The output read again 100 ms later: whether the results came late (right now),
+                // never (still as before) or changed otherwise.
+                std::thread::sleep(Duration::from_millis(100));
+                let again = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(at_mem[1]) as *const u8, len) }.to_vec();
+                let later = c::summary(case, &words(&again));
+                println!("  read again after 100 ms: {}", if later.is_empty() { "right (the results came late)".to_string() } else { format!("{} differences", later.len()) });
                 // (`DS_CONF_DUMP=1`: the case's code, for a disassembler.)
                 if std::env::var("DS_CONF_DUMP").is_ok_and(|v| v == "1") {
                     println!("  code {}", case.code.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" "));
