@@ -3969,11 +3969,32 @@ fn gated_parts(k: &ImageKey, layers: u128) -> Option<Vec<(u64, u32, u32)>> {
     if k.ty3d {
         return None;
     }
-    let parts = match (layers, meta_layer_bytes(k)) {
+    let parts = match (clear_mask(k, layers, false), meta_layer_bytes(k)) {
         (0, _) | (_, None) => vec![(0, 0, k.layers)],
         (mask, Some(per)) => clear_runs(mask, k.layers, false).into_iter().map(|(first, n)| (first as u64 * per, first, n)).collect(),
     };
     (k.levels * parts.iter().map(|p| p.2).sum::<u32>() <= GATED_VIEWS_MAX).then_some(parts)
+}
+
+/// The layers a pending clear of `k` is recorded for one by one, given its mask `layers`; 0: the
+/// image as a whole. A whole-image clear of unknown value over an array whose metadata lies layer
+/// by layer is one of every layer, each to be decided by its own (`clear_runs`).
+pub fn clear_mask(k: &ImageKey, layers: u128, known: bool) -> u128 {
+    if layers == 0 && !known && super::tune::clear_each() && meta_layer_bytes(k).is_some() {
+        return u128::MAX >> (128 - k.layers.clamp(1, 128));
+    }
+    layers
+}
+
+/// Clear `e`, pending on image `from`, as it goes to image `to` (`from` remade with more layers, or
+/// another target with its metadata). A whole-image clear of an image without per-layer metadata
+/// says nothing of the later layers of an array it goes to, also with its value known: the value
+/// is dropped, and each layer's own metadata decides (`clear_mask`).
+pub fn moved_clear(e: PendingClear, from: &ImageKey, to: &ImageKey) -> PendingClear {
+    if e.3 == 0 && meta_layer_bytes(from).is_none() && meta_layer_bytes(to).is_some() && super::tune::clear_each() {
+        return (e.0, None, None, 0);
+    }
+    e
 }
 
 /// `layer_runs` for a clear of the layers in `mask`. One of unknown value (`known` false) is
@@ -12482,6 +12503,17 @@ fn gated_clears_reach_every_level_and_layer() {
     let per = meta_layer_bytes(&depth).expect("laid out layer by layer");
     assert_eq!(gated_parts(&depth, 0b1101), Some(vec![(0, 0, 1), (2 * per, 2, 1), (3 * per, 3, 1)]));
     assert_eq!(clear_runs(0b1101, 4, true), [(0, 1), (2, 2)], "one value for all of them: together");
+    assert_eq!(gated_parts(&depth, 0), Some((0..4).map(|l| (l as u64 * per, l, 1)).collect()), "the whole array, no value known: each layer");
+    assert_eq!(clear_mask(&depth, 0, true), 0, "a known value for the whole array: as a whole");
+    let most = ImageKey { layers: 128, ..depth };
+    assert_eq!(clear_mask(&most, 0, false), u128::MAX);
+    assert_eq!(gated_parts(&most, 0), None, "too many clears: the CPU decides, each layer as well");
+    // One layer's clear goes to an array: its value isn't the later layers'.
+    let single = ImageKey { layers: 1, ..depth };
+    assert_eq!(moved_clear((0x9000, Some(0), None, 0), &single, &depth), (0x9000, None, None, 0));
+    assert_eq!(moved_clear((0x9000, Some(0), None, 0), &depth, &most), (0x9000, Some(0), None, 0));
+    assert_eq!(moved_clear((0x9000, Some(0), None, 0b10), &depth, &most), (0x9000, Some(0), None, 0b10));
+    assert_eq!(moved_clear((0x9000, Some(0), None, 0), &single, &single), (0x9000, Some(0), None, 0));
 }
 
 #[test]
@@ -16830,7 +16862,7 @@ impl Images {
             self.first_clears.insert(new_key);
         }
         if let Some(n) = self.pending_clears.remove(&old) {
-            self.pending_clears.insert(new_key, n);
+            self.pending_clears.insert(new_key, moved_clear(n, &old, &new_key));
             stamp_clear(&mut self.clear_stamps, new_key);
             match self.meta_watch.remove(&old) {
                 Some(w) => self.meta_watch.insert(new_key, w),
@@ -18254,7 +18286,7 @@ impl Images {
                 if trace_clears() {
                     crate::info!("trace clears: claim transfer {o:?} -> {key:?}, metadata {meta:#x}, pending {e:?}, previous binding {:?}, destination words {clear:08x?}", self.meta_of.get(&meta));
                 }
-                merge_pending(&mut self.pending_clears, key, e);
+                merge_pending(&mut self.pending_clears, key, moved_clear(e, &o, &key));
                 stamp_clear(&mut self.clear_stamps, key);
                 self.meta_watch.remove(&o);
                 self.meta_watch.remove(&key);
@@ -18598,7 +18630,7 @@ impl Images {
                         views.push((self.attachment_view(*k, k.format, level, layer).ok()?, (k.width >> level).max(1), (k.height >> level).max(1)));
                     }
                 }
-                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, run: (layers != 0).then_some(count), kept, stamp, counter, before });
+                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, run: (clear_mask(k, layers, false) != 0).then_some(count), kept, stamp, counter, before });
             }
         }
         Some(out)
@@ -24231,7 +24263,7 @@ mod promote_tests {
             unsafe { std::ptr::write_volatile(::platform::guestspace::host(meta + 4 * i) as *mut u32, word) };
         }
         let mut exec = super::super::exec::Exec::new("layer-clear-test").unwrap();
-        for (each, want) in [(1, [0.0, 0.5, 0.5, 0.5]), (0, [0.0; LAYERS])] {
+        for (each, whole, want) in [(1, false, [0.0, 0.5, 0.5, 0.5]), (1, true, [0.0, 0.5, 0.5, 0.5]), (0, false, [0.0; LAYERS])] {
             assert!(super::super::tune::set("clear_each", each));
             host.fill(0.5);
             with(|im| im.one_shot(|cmd| {
@@ -24241,6 +24273,10 @@ mod promote_tests {
             }));
             with(|im| im.note_meta_writes(&[(meta, bytes)]));
             assert_eq!(with(|im| im.pending_clears.get(&image.key).copied()), Some((meta, None, None, 0b1111)), "each layer noted, no value known");
+            if whole {
+                // (As one that came from an image without layers: `moved_clear`.)
+                with(|im| im.pending_clears.insert(image.key, (meta, None, None, 0)));
+            }
             exec.resolve_fast_clears(&[image.key]);
             exec.flush_for("layer clear test");
             assert!(!exec.stopped && !with(|im| im.clears_pending(&[image.key])));
@@ -24253,7 +24289,7 @@ mod promote_tests {
             }));
             for (layer, w) in want.iter().enumerate() {
                 let odd = host[layer * n..(layer + 1) * n].iter().filter(|v| *v != w).count();
-                assert_eq!(odd, 0, "clear_each {each}, layer {layer}: texels that are not {w}");
+                assert_eq!(odd, 0, "clear_each {each}, whole {whole}, layer {layer}: texels that are not {w}");
             }
         }
         assert!(super::super::tune::set("clear_each", 1));

@@ -25807,7 +25807,7 @@ impl Exec {
                         if super::images::trace_clears() {
                             crate::info!("trace clears: held claim transfer {o:?} -> {key:?}, metadata {meta:#x}, pending {e:?}, destination words {clear:08x?} [{}]", self.name);
                         }
-                        super::images::merge_pending(&mut self.held_clears, key, e);
+                        super::images::merge_pending(&mut self.held_clears, key, super::images::moved_clear(e, &o, &key));
                         super::images::META_CLAIMS[1].fetch_add(1, Ordering::Relaxed);
                         self.held_claimed.insert(meta, (key, clear));
                     }
@@ -25848,7 +25848,7 @@ impl Exec {
         // cleared alone; of unknown value each layer is, by its own metadata (`images::clear_runs`).
         let mut runs: Vec<(super::images::FastClear, Option<(u32, u32)>)> = Vec::with_capacity(clears.len());
         for c in clears {
-            match (c.layers, super::images::meta_layer_bytes(&c.key)) {
+            match (super::images::clear_mask(&c.key, c.layers, c.known.is_some()), super::images::meta_layer_bytes(&c.key)) {
                 (0, _) | (_, None) => runs.push((c, None)),
                 (mask, Some(per)) => {
                     for (start, count) in super::images::clear_runs(mask, c.key.layers, c.known.is_some()) {
