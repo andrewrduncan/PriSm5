@@ -46,6 +46,26 @@ pub fn ms_real() -> bool {
 /// Multisampled images made (`tune msaa_real`), and of them those made without storage use.
 pub static MS_IMAGES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MS_NO_STORAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Table entries (`tune msaa_real`) whose image has other samples than the table's declaration:
+/// a dummy of the declaration's kind bound in their place.
+pub static MS_TABLE_MISMATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Multisampled colour images read back through a resolve (captures, pixel watches).
+pub static MS_READ_RESOLVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Multisampled images kept out of the run-time heap (its arrays are single-sampled).
+pub static MS_HEAP_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a table entry's image has the samples the table's declaration (`dim`) has: a
+/// multisampled image in a multisampled table, a single-sampled one in any other.
+pub fn table_entry_fits(t: &Tsharp, dim: rdna::translate::ImageDim) -> bool {
+    let declared = ms_dummy(dim);
+    let entry = Images::key_of(t).is_some_and(|k| k.samples > 1);
+    let fits = declared == entry;
+    if !fits {
+        MS_TABLE_MISMATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fits
+}
+
 /// Multisampled images dropped without their contents written back to guest memory.
 pub static MS_NOT_WRITTEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Changes when the GPU-written images (render targets, storage images,
@@ -22558,19 +22578,53 @@ impl Images {
             texel_bytes(format) as u64
         };
         let size = bpp * width as u64 * height as u64 * depth as u64 * layers as u64;
+        // A multisampled image (`tune msaa_real`) takes no copy to a buffer: its colour is resolved
+        // first (the samples averaged, as the hardware's resolve does: a 0 stays 0, a NaN NaN) into
+        // a single-sampled image of its format, read from there. Depth and stencil are not.
+        #[cfg(gpu_vulkan)]
+        let resolved = if hal::vulkan::image_samples(image) > 1 {
+            if aspect != hal::Aspects::COLOR || level != 0 || depth != 1 {
+                return Err("a multisampled depth or stencil image is not read back (no resolve of it)".into());
+            }
+            let d = hal::ImageDesc { format, dim: hal::ImageDim::D2, width, height, depth_or_layers: layer + layers, levels: 1, usage: hal::ImageUsage::TRANSFER_DST | hal::ImageUsage::TRANSFER_SRC, cube: false, mutable_format: false, block_views: false, samples: 1 };
+            let (img, mem, _) = hal::B::create_image(&d, false)?;
+            MS_READ_RESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some((img, mem))
+        } else {
+            None
+        };
+        #[cfg(not(gpu_vulkan))]
+        let resolved: Option<(hal::Image, hal::ImageMemory)> = None;
+        let src = resolved.as_ref().map_or(image, |r| r.0);
         let (buf, ptr) = readback_locked(readback, size)?;
         if flush { flush_uploads(); }
         self.one_shot_after_flush(None, |cmd| {
+            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+            #[cfg(gpu_vulkan)]
+            if let Some(&(img, _)) = resolved.as_ref() {
+                use ash::vk;
+                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: layer + layers };
+                let mut ib = hal::ImageBarrier::new(img, range, hal::Layout::Undefined, hal::Layout::General);
+                ib.dst = hal::Access::TRANSFER_WRITE;
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[ib]);
+                let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: layer, layer_count: layers };
+                let region = vk::ImageResolve { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width, height, depth: 1 } };
+                crate::gpu::vk::defer::resolve_image(cmd, image, vk::ImageLayout::GENERAL, img, vk::ImageLayout::GENERAL, &[region]);
+            }
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let region = hal::BufferImageCopy::default()
                 .image_subresource(hal::ImageLayers { aspect_mask: aspect, mip_level: level, base_array_layer: layer, layer_count: layers })
                 .image_extent(hal::Extent3D { width, height, depth });
-            hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, buf, &[region]);
+            hal::Cmd::raw(cmd).copy_image_to_buffer(src, hal::Layout::General, buf, &[region]);
             let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
         let out = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
+        // (The one-shot has completed: the resolve image is free to go.)
+        if let Some((img, mem)) = resolved {
+            hal::B::destroy_image(img, mem);
+        }
         Ok(out)
     }
 
