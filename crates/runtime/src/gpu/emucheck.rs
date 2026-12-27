@@ -120,7 +120,7 @@ pub fn wanted(cp: &Cp) -> bool {
     (c.addrs.contains(&a) || (c.ordered && super::shaders::uses_ordered_count(a)) || starts_with_code(a, &c.codes)) && DONE.lock().unwrap().get_or_insert_with(HashMap::new).get(&a).copied().unwrap_or(0) < checks_per_shader()
 }
 
-/// A CPU copy of an image (mip 0, layer 0) in its Vulkan format.
+/// A CPU copy of one layer (or 3D slice) of an image's level in its Vulkan format.
 struct Img {
     data: Vec<u8>,
     width: u32,
@@ -131,10 +131,10 @@ struct Img {
 struct Env {
     /// Bytes written by the interpreter (guest memory is not modified).
     writes: BTreeMap<u64, u8>,
-    /// Images read, by (base, mip level).
-    images: HashMap<(u64, u32), Option<Img>>,
-    /// Texels written: (image base, x, y) -> raw value.
-    texels: HashMap<(u64, u32, u32), [u32; 4]>,
+    /// Images read, by (base, mip level, layer or 3D slice).
+    images: HashMap<(u64, u32, u32), Option<Img>>,
+    /// Texels written: (image base, x, y, layer or 3D slice) -> raw value.
+    texels: HashMap<(u64, u32, u32, u32), [u32; 4]>,
     /// T# of each written image.
     written_images: HashMap<u64, [u32; 8]>,
     unmapped: u32,
@@ -142,12 +142,36 @@ struct Env {
 }
 
 impl Env {
-    fn image(&mut self, t: &[u32; 8], level: u32) -> Option<&Img> {
+    fn image(&mut self, t: &[u32; 8], level: u32, z: u32) -> Option<&Img> {
         let ts = Tsharp::decode(t);
-        self.images
-            .entry((ts.base, level))
-            .or_insert_with(|| super::images::with(|im| im.snapshot_raw_level(&ts, level)).ok().map(|(data, width, height, texel)| Img { data, width, height, texel }))
-            .as_ref()
+        if !self.images.contains_key(&(ts.base, level, z)) {
+            // (Past layer 0 of level 0: the layer of the image the binding is bound to, or a 3D
+            // image's slice, read whole once; froxel volumes and shadow arrays.)
+            if z != 0 && level == 0 && ts.ty == 10 {
+                let vol = super::images::with(|im| im.snapshot_volume(&ts)).ok();
+                let n = vol.as_ref().map_or(1, |(k, _)| k.layers.max(1));
+                for s in 0..n {
+                    let img = vol.as_ref().map(|(k, raw)| {
+                        let tb = super::images::texel_bytes(k.format);
+                        let per = (k.width * k.height * tb) as usize;
+                        Img { data: raw[s as usize * per..(s as usize + 1) * per].to_vec(), width: k.width, height: k.height, texel: tb }
+                    });
+                    self.images.insert((ts.base, level, s), img);
+                }
+                self.images.entry((ts.base, level, z)).or_insert(None);
+            } else if z != 0 || (level == 0 && ts.ty == 13) {
+                let frame = super::FRAMES.load(Ordering::Relaxed);
+                let img = super::images::with(|im| im.bound_layer(&ts, None, frame, z)).ok().map(|(k, _, data)| {
+                    let texel = if super::images::is_depth(k.format) { 4 } else { super::images::texel_bytes(k.format) };
+                    Img { data, width: k.width, height: k.height, texel }
+                });
+                self.images.insert((ts.base, level, z), img);
+            } else {
+                let img = super::images::with(|im| im.snapshot_raw_level(&ts, level)).ok().map(|(data, width, height, texel)| Img { data, width, height, texel });
+                self.images.insert((ts.base, level, z), img);
+            }
+        }
+        self.images[&(ts.base, level, z)].as_ref()
     }
 }
 
@@ -178,15 +202,12 @@ impl rdna::emu::Env for Env {
     fn texel(&mut self, t: &[u32; 8], x: u32, y: u32, z: u32, level: u32) -> Option<[u32; 4]> {
         let base = Tsharp::decode(t).base;
         if level == 0 {
-            if let Some(v) = self.texels.get(&(base, x, y)) {
+            if let Some(v) = self.texels.get(&(base, x, y, z)) {
                 return Some(*v);
             }
         }
         // (Mip levels past 0 as the GPU holds them: depth pyramids the culls sample.)
-        if z != 0 {
-            return None;
-        }
-        let Some(img) = self.image(t, level) else {
+        let Some(img) = self.image(t, level, z) else {
             self.missing_images += 1;
             return None;
         };
@@ -202,12 +223,12 @@ impl rdna::emu::Env for Env {
     }
 
     fn store_texel(&mut self, t: &[u32; 8], x: u32, y: u32, z: u32, level: u32, raw: [u32; 4]) {
-        if z != 0 || level != 0 {
+        if level != 0 {
             return;
         }
         let base = Tsharp::decode(t).base;
         self.written_images.insert(base, *t);
-        self.texels.insert((base, x, y), raw);
+        self.texels.insert((base, x, y, z), raw);
     }
 }
 
@@ -480,8 +501,32 @@ pub fn compare(p: Pending) {
     // Texels.
     for (&base, t) in &p.env.written_images {
         let ts = Tsharp::decode(t);
-        let gpu = super::images::with(|im| im.snapshot_raw(&ts));
-        let (data, width, _height, texel) = match gpu {
+        // (The GPU's result by layer or 3D slice: a volume whole, an array's layers each.)
+        let deep = p.env.texels.keys().any(|k| k.0 == base && k.3 != 0);
+        let gpu = if deep && ts.ty == 10 {
+            super::images::with(|im| im.snapshot_volume(&ts)).map(|(k, raw)| (raw, k.width, k.height, super::images::texel_bytes(k.format)))
+        } else if deep {
+            let n = ts.depth.max(1);
+            let frame = super::FRAMES.load(Ordering::Relaxed);
+            let mut all = Vec::new();
+            let mut dims = Err("no layer".to_string());
+            for l in 0..n {
+                match super::images::with(|im| im.bound_layer(&ts, None, frame, l)) {
+                    Ok((k, _, raw)) => {
+                        all.extend_from_slice(&raw);
+                        dims = Ok((k.width, k.height, super::images::texel_bytes(k.format)));
+                    }
+                    Err(e) => {
+                        dims = Err(e);
+                        break;
+                    }
+                }
+            }
+            dims.map(|(w, h, tb)| (all, w, h, tb))
+        } else {
+            super::images::with(|im| im.snapshot_raw(&ts))
+        };
+        let (data, width, height, texel) = match gpu {
             Ok(x) => x,
             Err(e) => {
                 crate::warn!("emu check: cs {addr:#x}: image {base:#x} unreadable: {e}");
@@ -495,11 +540,11 @@ pub fn compare(p: Pending) {
         let (mut n, mut bad) = (0u64, 0u64);
         let mut first = Vec::new();
         let mut keys: Vec<_> = p.env.texels.keys().filter(|k| k.0 == base).copied().collect();
-        keys.sort_by_key(|k| (k.2, k.1));
+        keys.sort_by_key(|k| (k.3, k.2, k.1));
         for key in keys {
             let want = p.env.texels[&key];
-            let (x, y) = (key.1, key.2);
-            let o = ((y * width + x) * texel) as usize;
+            let (x, y, z) = (key.1, key.2, key.3);
+            let o = (((z * height + y) * width + x) * texel) as usize;
             let mut got = [0u32; 4];
             for k in 0..texel as usize {
                 got[k / 4] |= (data.get(o + k).copied().unwrap_or(0) as u32) << (8 * (k % 4));
@@ -509,7 +554,7 @@ pub fn compare(p: Pending) {
             if differs {
                 bad += 1;
                 if first.len() < 12 {
-                    first.push(format!("({x},{y}) cpu {:x} gpu {:x}", want[0] & mask(0), got[0] & mask(0)));
+                    first.push(format!("({x},{y},{z}) cpu {:x} gpu {:x}", want[0] & mask(0), got[0] & mask(0)));
                 }
             }
         }
