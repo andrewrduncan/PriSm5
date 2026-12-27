@@ -2378,13 +2378,13 @@ struct LayerStore {
 /// after `taken`: (the view's image, the layers it stored last, a bit each). A title
 /// that stores one layer at a time binds a view that ends at that layer, so the array has colour
 /// images of several layer counts here, and each holds only its own stores. None when the newest
-/// write (`newest`) is not one of these stores, or for more layers than a mask holds: the newest
+/// write (`newest`) is not one of these stores, or for more layers than a set holds: the newest
 /// image is taken whole.
-fn layer_sources(stores: &[Option<LayerStore>], layers: u32, taken: u64, newest: u64) -> Vec<(ImageKey, LayerSet)> {
-    let mut out: Vec<(ImageKey, LayerSet)> = Vec::new();
+fn layer_sources(stores: &[Option<LayerStore>], layers: u32, taken: u64, newest: u64) -> Option<Vec<(ImageKey, LayerSet)>> {
     if layers <= 1 || layers > LayerSet::MOST || !stores.iter().flatten().any(|s| s.seq == newest) {
-        return out;
+        return None;
     }
+    let mut out: Vec<(ImageKey, LayerSet)> = Vec::new();
     for (l, s) in stores.iter().enumerate().take(layers as usize) {
         let Some(s) = s.filter(|s| s.seq > taken) else { continue };
         match out.iter_mut().find(|o| o.0 == s.by) {
@@ -2392,7 +2392,7 @@ fn layer_sources(stores: &[Option<LayerStore>], layers: u32, taken: u64, newest:
             None => out.push((s.by, LayerSet::of(&[l as u32]))),
         }
     }
-    out
+    Some(out)
 }
 
 #[test]
@@ -2402,16 +2402,27 @@ fn a_depth_array_takes_each_layer_from_the_view_that_stored_it_last() {
     // Layer 1 through a view of two layers, then layer 2 through one of three.
     let stores = [None, s(2, 7), s(3, 8)];
     let set = LayerSet::of;
-    assert_eq!(layer_sources(&stores, 32, 5, 8), [(view(2), set(&[1])), (view(3), set(&[2]))], "each from its own image");
-    assert_eq!(layer_sources(&stores, 32, 7, 8), [(view(3), set(&[2]))], "one taken already stays as the array has it");
-    assert_eq!(layer_sources(&stores, 2, 5, 8), [(view(2), set(&[1]))], "an array of two layers has no third");
-    assert!(layer_sources(&stores, 32, 5, 9).is_empty(), "written otherwise since: the newest image whole");
+    assert_eq!(layer_sources(&stores, 32, 5, 8), Some(vec![(view(2), set(&[1])), (view(3), set(&[2]))]), "each from its own image");
+    assert_eq!(layer_sources(&stores, 32, 7, 8), Some(vec![(view(3), set(&[2]))]), "one taken already stays as the array has it");
+    assert_eq!(layer_sources(&stores, 2, 5, 8), Some(vec![(view(2), set(&[1]))]), "an array of two layers has no third");
+    assert!(layer_sources(&stores, 32, 5, 9).is_none(), "written otherwise since: the newest image whole");
+    assert_eq!(layer_sources(&[None, None, s(3, 8)], 2, 5, 8), Some(vec![]), "the newest store is past its layers");
     let mut many = vec![None; 256];
     (many[70], many[255]) = (s(71, 7), s(256, 8));
-    assert_eq!(layer_sources(&many, 256, 5, 8), [(view(71), set(&[70])), (view(256), set(&[255]))], "as many layers as an atlas has");
+    assert_eq!(layer_sources(&many, 256, 5, 8), Some(vec![(view(71), set(&[70])), (view(256), set(&[255]))]), "as many layers as an atlas has");
     assert!(set(&[70, 255]).has(255) && !set(&[70, 255]).has(6) && LayerSet::ALL.has(300));
-    assert!(layer_sources(&many, 300, 5, 8).is_empty());
-    assert!(layer_sources(&stores, 1, 5, 8).is_empty());
+    assert!(layer_sources(&many, 300, 5, 8).is_none());
+    assert!(layer_sources(&stores, 1, 5, 8).is_none());
+    // A view dropped takes its notes with it, the last one the array's; one remade hands them on.
+    let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+    let at = (0x1000_0000, 1024, 1024);
+    im.layer_stores.insert(at, stores.to_vec());
+    im.layer_stores_moved(&view(2), &view(4));
+    assert_eq!(im.layer_stores[&at], [None, s(4, 7), s(3, 8)]);
+    im.layer_stores_dropped(&view(4));
+    assert_eq!(im.layer_stores[&at], [None, None, s(3, 8)]);
+    im.layer_stores_dropped(&view(3));
+    assert!(im.layer_stores.is_empty());
 }
 
 /// The color format GPU work writes a depth surface's depth plane through
@@ -16926,6 +16937,18 @@ impl Images {
         }
     }
 
+    /// Colour view `k` is dropped: the layers it stored last are no view's.
+    fn layer_stores_dropped(&mut self, k: &ImageKey) {
+        let at = (k.base, k.width, k.height);
+        let Some(stores) = self.layer_stores.get_mut(&at) else { return };
+        for s in stores.iter_mut().filter(|s| s.is_some_and(|s| s.by == *k)) {
+            *s = None;
+        }
+        if stores.iter().all(Option::is_none) {
+            self.layer_stores.remove(&at);
+        }
+    }
+
     /// What names image `old` names `new_key`, which holds its contents: its stencil plane's and
     /// metadata's owner, and the clears pending on it.
     fn replaced(&mut self, old: ImageKey, new_key: ImageKey) {
@@ -17841,16 +17864,16 @@ impl Images {
                 stencil: None,
             };
             let stores = if super::tune::depth_layers() { self.layer_stores.get(&(k.base, k.width, k.height)) } else { None };
-            let from = stores.map_or(Vec::new(), |s| layer_sources(s, k.layers, dst.block_gen, src.write_gen));
-            if from.is_empty() {
+            let Some(from) = stores.and_then(|s| layer_sources(s, k.layers, dst.block_gen, src.write_gen)) else {
                 out.push(copy(src, LayerSet::ALL, src.write_gen));
                 continue;
-            }
-            // (One no longer in the cache: its layers are as they were, as before.)
-            for (by, only) in &from {
-                if let Some(i) = self.map.get(by) {
-                    out.push(copy(i, *only, src.write_gen));
-                }
+            };
+            let had = out.len();
+            out.extend(from.iter().filter_map(|(by, only)| Some(copy(self.map.get(by)?, *only, src.write_gen))));
+            if out.len() == had {
+                // (The stores are of layers this array has not: nothing to take, but settled, or
+                // each of its binds would look again.)
+                out.push(copy(src, LayerSet::of(&[]), src.write_gen));
             }
         }
         out
@@ -20606,6 +20629,7 @@ impl Images {
             ("marked only", self.marked_only.len()),
             ("metadata watches", self.meta_watch.len()),
             ("depth feeds", self.depth_feeds.len()),
+            ("layer stores", self.layer_stores.len()),
             ("CMASKs", self.cmask_meta.len()),
             ("CMASKs expanded", self.cmask_expanded.len()),
             ("zero clears", self.zero_clears.len()),
@@ -20910,6 +20934,7 @@ impl Images {
             self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
         }
         self.marked_only.remove(k);
+        self.layer_stores_dropped(k);
         self.pending_clears.remove(k);
         self.pending_change += 1;
         self.stencil_of.retain(|_, v| *v != *k);
