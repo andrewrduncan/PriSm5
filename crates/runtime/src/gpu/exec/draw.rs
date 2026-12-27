@@ -5349,9 +5349,11 @@ impl Exec {
                 // depth writes pass a little in front of the stored depth instead
                 // (reversed Z when the depth clear value is 0); `always`: they
                 // always pass (do the draw's fragments exist at all?).
-                // (`tune equal_test` bit 0: the same with one unit, live.)
+                // (`tune equal_test` bit 0: the same with one unit, live; bit 2: always.)
                 let eq_test = super::super::tune::equal_test();
-                let eq_bias = equal_bias().or((eq_test & 1 != 0).then_some(1.0)).filter(|_| z_test && !z_write && (dctl >> 4) & 7 == 2);
+                // (Bit 2: such a test always passes: depths that differ by more than a rounding.)
+                let eq_bias = if eq_test & 4 != 0 { Some(f32::INFINITY) } else { equal_bias().or((eq_test & 1 != 0).then_some(1.0)) };
+                let eq_bias = eq_bias.filter(|_| z_test && !z_write && (dctl >> 4) & 7 == 2);
                 let reversed = f32r(reg(0x2802C)) == 0.0;
                 let z_always = z_test && ztest_always(ps_addr).is_some();
                 let zop = match eq_bias {
