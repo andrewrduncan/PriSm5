@@ -29,9 +29,8 @@ A frame rate belongs to its machine and scene. Don't compare it with another row
 
 The screenshots are captures of PriSm5's own game window.
 
-**Which build.** Unmarked games were tested with what is in the current release, 0.2.2, or older builds.
+**Which build.** Unmarked games were tested with what is in the current release, 0.2.3, or older builds.
 
-- **‡** needs a build newer than 0.2.2. It is in `main`: choose the Developer channel in the app, or wait for the next release.
 - **†** was tested on development builds that are ahead of `main`. Until their fixes reach `main`, these games may not get as far for you.
 
 ## Games
@@ -47,12 +46,12 @@ The screenshots are captures of PriSm5's own game window.
 | [Ratchet & Clank: Rift Apart](#ratchet--clank-rift-apart) | PPSA01474 | 01.005.003 | **In game** | 2026-12-26 | RX 9070 XT | About 33, city street (RX 9070 XT) |
 | [Marvel's Wolverine](#marvels-wolverine) | PPSA03671 | 01.001.005 | **In game** | 2026-12-26 | RX 9070 XT, Radeon 8060S | About 16, Trask Outpost (RX 9070 XT) |
 | [Grand Theft Auto VI](#grand-theft-auto-vi) | PPSA38500 | 01.002.001 | **In game** | 2026-12-26 | RX 9070 XT | About 12 with ray tracing, boat scene; up to 15 in the cell (RX 9070 XT) |
-| [Gran Turismo 7](#gran-turismo-7) ‡ | PPSA01317 | 01.710.000 | **In game** | 2026-12-26 | RX 9070 XT | 25 to 34, driving in Music Rally (RX 9070 XT) |
+| [Gran Turismo 7](#gran-turismo-7) | PPSA01317 | 01.710.000 | **In game** | 2026-12-26 | RX 9070 XT | 25 to 34, driving in Music Rally (RX 9070 XT) |
 | [SILENT HILL: The Short Message](#silent-hill-the-short-message) † | PPSA10112 | 01.000.001 | **In game** | 2026-12-23 | RX 9070 XT, Radeon 8060S | About 39, first room, with a setting still being tested; about 14 without it (RX 9070 XT) |
 | [Marvel's Spider-Man 2](#marvels-spider-man-2) † | PPSA08338 | 01.005.001 | **In game** | 2026-12-23 | RX 9070 XT | About 18, street (RX 9070 XT) |
-| [Resident Evil Requiem](#resident-evil-requiem) ‡ | PPSA31246 | 01.310.000 | **In game** | 2026-12-26 | M4 Max | About 11, city street (M4 Max) |
-| [Call of Duty: Modern Warfare 4](#call-of-duty-modern-warfare-4) ‡ | PPSA01649 | 01.113.000 | **In game** | 2026-12-26 | Radeon 8060S, RX 9070 XT | About 8, start of the first mission, with test options on (Radeon 8060S) |
-| [Ghost of Yōtei](#ghost-of-yōtei) ‡ | PPSA26344 | 02.002.000 | **Menus** | 2026-12-26 | RX 9070 XT, Radeon 8060S | About 14, opening scenes (RX 9070 XT) |
+| [Resident Evil Requiem](#resident-evil-requiem) | PPSA31246 | 01.310.000 | **In game** | 2026-12-26 | M4 Max | About 11, city street (M4 Max) |
+| [Call of Duty: Modern Warfare 4](#call-of-duty-modern-warfare-4) | PPSA01649 | 01.113.000 | **In game** | 2026-12-26 | Radeon 8060S, RX 9070 XT | About 8, start of the first mission, with test options on (Radeon 8060S) |
+| [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-26 | RX 9070 XT, Radeon 8060S | About 14, opening scenes (RX 9070 XT) |
 | [SAROS](#saros) † | PPSA07631 | 01.005.002 | **Menus** | 2026-12-23 | RX 9070 XT | 60, language screen (RX 9070 XT) |
 
 Any other PS5 game can be chosen, but it is untested.
@@ -98,7 +97,7 @@ Any other PS5 game can be chosen, but it is untested.
 - **Saves:** progress is kept since 2026-12-22 (`12e83f9f`). Before that a finished level was not saved.
 - **Known problems:** short hitches now and then.
 - **Builds:** `910e1d63` (2026-12-23), `5e5bdd99` (2026-12-16).
-- **macOS:** the desert after the intro runs at 36 to 38 fps on the M4 Max (2026-12-26). ‡
+- **macOS:** the desert after the intro runs at 36 to 38 fps on the M4 Max (2026-12-26).
 
 ### Ratchet & Clank: Rift Apart
 
@@ -146,7 +145,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 <img src="images/games/gran-turismo-7-1.jpg" alt="Gran Turismo 7: driving a Porsche 356 in Music Rally" width="400"> <img src="images/games/gran-turismo-7-2.jpg" alt="Gran Turismo 7: the Alsace track before the drive" width="400">
 
-- **How far it gets:** the title, the World Map, Used Cars and Music Rally, where the car drives with the controller. Release 0.2.2 only reaches the title; the rest needs a newer build.
+- **How far it gets:** the title, the World Map, Used Cars and Music Rally, where the car drives with the controller.
 - **Frame rate:** 25 to 34 fps driving on the RX 9070 XT (2026-12-26).
 - **What has improved:** the sky, the light, the trees, the signs, the course map and all text are drawn now.
 - **Known problems:** the driver's hands and gloves are black. The first drive stutters while its shaders are prepared.
@@ -187,7 +186,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 - **How far it gets:** on the Mac, the opening's city street, in play. It is new here and has only just started to draw correctly.
 - **Frame rate:** about 11 fps in that street on the M4 Max (2026-12-26).
 - **Known problems:** a few coloured specks in the picture, and the hair and the wet ground do not match a PS5 yet.
-- **Linux and Windows:** the first start on Linux (Radeon 8060S, 2026-12-26) ran through the first setup screens, with garbled letters. Gameplay has not been reached there. Windows has not been tried.
+- **Linux and Windows:** on Linux (Radeon 8060S, 2026-12-27) the setup screens and the main menu are drawn with clean text, and a new game starts. The street has not been reached there yet. Windows has not been tried.
 - **Build:** `c609a9f4`.
 
 ### Call of Duty: Modern Warfare 4
