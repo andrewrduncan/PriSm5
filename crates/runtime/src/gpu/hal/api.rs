@@ -441,6 +441,14 @@ pub fn free_buffer(buffer: Buffer, memory: Memory) {
     super::B::destroy_buffer(OwnedBuffer { buffer, memory, ptr: std::ptr::null_mut(), address: 0, size: 0 });
 }
 
+/// `device_buffer` as on a card without room: in system memory where the backend has that (tests).
+#[track_caller]
+pub fn device_buffer_in_system(size: u64, usage: BufUsage) -> Result<(Buffer, Memory), String> {
+    #[cfg(gpu_vulkan)]
+    let _full = crate::gpu::vk::AsFull::new();
+    device_buffer(size, usage)
+}
+
 /// Whether a buffer asked for in video memory got system memory, that being full (`free_buffer`'s
 /// `memory`). Only the Vulkan backend places one so.
 pub fn buffer_in_system(memory: &Memory) -> bool {

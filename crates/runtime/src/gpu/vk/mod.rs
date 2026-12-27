@@ -2165,6 +2165,27 @@ const SYSTEM_BUFFERS: &str = "buffers past the video memory limit";
 /// Those buffers: (the place in the code that asked, bytes), by memory.
 static SYSTEM_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (&'static str, u32, u64)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
+std::thread_local! {
+    /// `AsFull`s alive on this thread.
+    static AS_FULL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While it lives, this thread's video-memory buffers are placed as if the card were full (tests).
+pub struct AsFull(());
+
+impl AsFull {
+    pub fn new() -> Self {
+        AS_FULL.with(|n| n.set(n.get() + 1));
+        AsFull(())
+    }
+}
+
+impl Drop for AsFull {
+    fn drop(&mut self) {
+        AS_FULL.with(|n| n.set(n.get() - 1));
+    }
+}
+
 /// Whether `mem`, asked for in video memory, is one of them.
 pub fn buffer_in_system(mem: vk::DeviceMemory) -> bool {
     SYSTEM_BY.lock().contains_key(&vk::Handle::as_raw(mem))
@@ -3592,7 +3613,7 @@ impl Ctx {
         }
         let ty = self.memory_type(req.memory_type_bits, want).ok_or("no suitable memory type")?;
         let at = std::panic::Location::caller();
-        if self.refuse_alloc(ty, req.size, limit::Class::Frame) || self.limit_refuses(ty, req.size) {
+        if AS_FULL.with(|n| n.get()) > 0 || self.refuse_alloc(ty, req.size, limit::Class::Frame) || self.limit_refuses(ty, req.size) {
             // (Slower to read, but the frame has its buffer: `limit`.)
             if let Some(m) = self.system_buffer(req, want, at) {
                 return Ok(m);

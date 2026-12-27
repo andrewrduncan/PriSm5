@@ -23,12 +23,20 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| cfg!(gpu_vulkan) && std::env::var("DS_WORK_BUFFERS").map_or(true, |v| v != "0"))
 }
 
+/// `DS_WORK_BUFFERS_SYSTEM=1` (tests): what is made for a request, at first or grown, comes from
+/// system memory, as on a full card; only a move asks for video memory.
+fn made_in_system() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_WORK_BUFFERS_SYSTEM").is_ok_and(|v| v == "1"))
+}
+
 /// A buffer made: itself, its memory, whether that is system memory.
 type Made<B, M> = (B, M, bool);
 
 /// Where the buffers come from and go to (the device; a test's own).
 trait Source<B, M> {
-    fn make(&mut self, bytes: u64) -> Option<Made<B, M>>;
+    /// `moving`: for one in system memory.
+    fn make(&mut self, bytes: u64, moving: bool) -> Option<Made<B, M>>;
     /// Whether video memory has room for `bytes` more that nobody else is short of.
     fn room(&self, bytes: u64) -> bool;
     /// Batches may still name it. Returns whether it will be freed.
@@ -64,7 +72,7 @@ impl<B: Copy, M> Slot<B, M> {
             }
         }
         let bytes = self.0.as_ref().map_or(0, |h| h.bytes).max(need.next_power_of_two());
-        let made = s.make(bytes);
+        let made = s.make(bytes, fits);
         match made {
             Some((buf, mem, true)) if fits => {
                 // (Refused video memory after all: the one there is as good.)
@@ -102,8 +110,8 @@ static GRAVE: Mutex<Vec<(hal::Buffer, hal::Memory, u64, super::exec::QuietTicket
 struct Device(hal::BufUsage);
 
 impl Source<hal::Buffer, hal::Memory> for Device {
-    fn make(&mut self, bytes: u64) -> Option<Made<hal::Buffer, hal::Memory>> {
-        let (buf, mem) = hal::device_buffer(bytes, self.0).ok()?;
+    fn make(&mut self, bytes: u64, moving: bool) -> Option<Made<hal::Buffer, hal::Memory>> {
+        let (buf, mem) = if made_in_system() && !moving { hal::device_buffer_in_system(bytes, self.0) } else { hal::device_buffer(bytes, self.0) }.ok()?;
         let system = hal::buffer_in_system(&mem);
         Some((buf, mem, system))
     }
@@ -215,7 +223,7 @@ mod tests {
     }
 
     impl Source<u32, ()> for Card {
-        fn make(&mut self, bytes: u64) -> Option<Made<u32, ()>> {
+        fn make(&mut self, bytes: u64, _: bool) -> Option<Made<u32, ()>> {
             self.made.push(bytes);
             Some((self.made.len() as u32, (), self.full || self.lies))
         }
@@ -266,7 +274,7 @@ mod tests {
         assert_eq!(c.retired, [(1, 64 << 20)]);
         struct Broken;
         impl Source<u32, ()> for Broken {
-            fn make(&mut self, _: u64) -> Option<Made<u32, ()>> { None }
+            fn make(&mut self, _: u64, _: bool) -> Option<Made<u32, ()>> { None }
             fn room(&self, _: u64) -> bool { true }
             fn retire(&mut self, _: u32, _: (), _: u64) -> bool { panic!("nothing replaced it") }
             fn free(&mut self, _: u32, _: ()) {}
