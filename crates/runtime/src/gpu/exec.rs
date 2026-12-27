@@ -10735,6 +10735,51 @@ static FIX_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// it blocks.)
 const FIX_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// `DS_COUNT_TAKEN=0`: `TAKEN` is not kept.
+fn count_taken() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_COUNT_TAKEN").map_or(true, |v| v != "0"))
+}
+
+/// Images whose due copy or clear an executor took off the cache's list and records in a batch not
+/// submitted yet, without announcing it as `OPEN_FIXES`: with its submit request and the kind
+/// (`TAKEN_STATS`). Another executor finds nothing due and may be submitted first. Counted only.
+static TAKEN: Mutex<Vec<(super::images::ImageKey, std::sync::Arc<std::sync::atomic::AtomicBool>, usize)>> = Mutex::new(Vec::new());
+/// `TAKEN`'s length, read without its lock.
+static TAKEN_N: AtomicU64 = AtomicU64::new(0);
+/// For block copies, depth copies and clears by a fill: [images taken, used by another queue before
+/// the batch was submitted, taken by a recorder that submits nothing itself].
+static TAKEN_STATS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+
+/// Of `taken` those of `keys` that an executor other than `mine` took: counted by kind and dropped,
+/// so each is told once.
+fn used_early<K: PartialEq>(taken: &mut Vec<(K, std::sync::Arc<std::sync::atomic::AtomicBool>, usize)>, keys: &[K], mine: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> [u64; 3] {
+    let mut by = [0; 3];
+    taken.retain(|(k, o, kind)| {
+        let hit = !std::sync::Arc::ptr_eq(o, mine) && keys.contains(k);
+        by[*kind] += hit as u64;
+        !hit
+    });
+    by
+}
+
+#[test]
+fn an_image_taken_by_another_queue_is_told_once_and_never_its_own() {
+    let (a, b) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let mut t = vec![(1, a.clone(), 0), (2, a.clone(), 2), (3, b.clone(), 1)];
+    assert_eq!(used_early(&mut t, &[1, 2, 3], &a), [0, 1, 0]);
+    assert_eq!(used_early(&mut t, &[2], &b), [0, 0, 1]);
+    assert_eq!(used_early(&mut t, &[2], &b), [0, 0, 0]);
+    assert_eq!(t.len(), 1);
+}
+
+/// Status line of `TAKEN_STATS`.
+fn taken_line() -> String {
+    let v: Vec<String> = ["block copies", "depth copies", "clears by a fill"].iter().zip(&TAKEN_STATS)
+        .map(|(n, c)| format!("{n} {} of {} ({} by a recorder)", c[1].load(Ordering::Relaxed), c[0].load(Ordering::Relaxed), c[2].load(Ordering::Relaxed))).collect();
+    format!("    images whose copy or clear stood in an open batch when another queue used them (`DS_COUNT_TAKEN` {}): {}\n", count_taken() as u8, v.join(", "))
+}
+
 /// Overwritten images an executor reloads now, with its submit request (its identity): from
 /// before it looks at their marks until the reload is submitted and the marks are off. Two that
 /// found the same mark both reloaded, and the later reload could cover what the other had drawn
@@ -19153,6 +19198,8 @@ pub struct Exec {
     submit_request: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The batch being recorded holds image fixes other executors may ask for (`OPEN_FIXES`).
     fixes_here: bool,
+    /// The batch being recorded holds copies or clears counted in `TAKEN`.
+    taken_here: bool,
     /// Guest ranges written by the batch being recorded, and in write order
     /// for the self-checks (`verify`, only when enabled).
     pending: super::ranges::Ranges,
@@ -21213,6 +21260,7 @@ impl Exec {
                 passed_labels: Vec::new(),
                 submit_request: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fixes_here: false,
+                taken_here: false,
                 pending: Default::default(),
                 pending_log: Vec::new(),
                 actions: Vec::new(),
@@ -22332,6 +22380,7 @@ impl Exec {
         }
         self.submit_request.store(false, Ordering::SeqCst);
         self.fixes_queued();
+        self.taken_queued();
         st.mark(7);
         // Shared copies made by batches submitted before this one precede
         // its writes on the GPU (see `precache`).
@@ -22375,6 +22424,7 @@ impl Exec {
     fn discard(&mut self) {
         self.label_close();
         self.fixes_queued();
+        self.taken_queued();
         if self.closed.is_empty() {
             self.open_gen.none_left();
         }
@@ -25204,6 +25254,47 @@ impl Exec {
         self.fixes_here
     }
 
+    /// The batch with what this executor took is queued (or dropped).
+    fn taken_queued(&mut self) {
+        if !std::mem::take(&mut self.taken_here) {
+            return;
+        }
+        let mut g = TAKEN.lock();
+        g.retain(|(_, o, _)| !std::sync::Arc::ptr_eq(o, &self.submit_request));
+        TAKEN_N.store(g.len() as u64, Ordering::SeqCst);
+    }
+
+    /// The due copies or clears (`kind`: `TAKEN_STATS`) of the images `keys` were taken and are
+    /// recorded in the open batch.
+    fn note_taken(&mut self, keys: impl Iterator<Item = super::images::ImageKey>, kind: usize) {
+        if !count_taken() || !self.recording {
+            return;
+        }
+        if self.held || self.deferred {
+            TAKEN_STATS[kind][2].fetch_add(keys.count() as u64, Ordering::Relaxed);
+            return;
+        }
+        let mut g = TAKEN.lock();
+        let was = g.len();
+        g.extend(keys.map(|k| (k, self.submit_request.clone(), kind)));
+        TAKEN_STATS[kind][0].fetch_add((g.len() - was) as u64, Ordering::Relaxed);
+        TAKEN_N.store(g.len() as u64, Ordering::SeqCst);
+        self.taken_here = true;
+    }
+
+    /// Counts what of `keys` another queue took and has not submitted (`TAKEN`).
+    fn see_taken(&self, keys: &[super::images::ImageKey]) {
+        if TAKEN_N.load(Ordering::SeqCst) == 0 || keys.is_empty() {
+            return;
+        }
+        let mut g = TAKEN.lock();
+        let by = used_early(&mut g, keys, &self.submit_request);
+        TAKEN_N.store(g.len() as u64, Ordering::SeqCst);
+        for (c, n) in TAKEN_STATS.iter().zip(by) {
+            c[1].fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
     /// The batch with this executor's fixes is queued (or dropped).
     fn fixes_queued(&mut self) {
         if !std::mem::take(&mut self.fixes_here) {
@@ -25225,6 +25316,7 @@ impl Exec {
     /// Before a use of the images `keys`: those another executor fixed in a batch it still records
     /// are waited for until that batch is queued (what is submitted here then follows it).
     fn await_fixes(&mut self, keys: &[super::images::ImageKey]) {
+        self.see_taken(keys);
         if OPEN_FIXES_N.load(Ordering::SeqCst) == 0 || keys.is_empty() {
             return;
         }
@@ -26412,6 +26504,7 @@ impl Exec {
             return;
         }
         self.begin();
+        self.note_taken(copies.iter().filter(|c| !c.placed).map(|c| c.key), 0);
         self.end_rendering_then_barrier();
         let cmd = self.cmd();
         for b in &copies {
@@ -26483,6 +26576,7 @@ impl Exec {
         let copies = super::images::with(|im| im.take_depth_copies(keys));
         if !copies.is_empty() {
             self.copy_depth_planes(&copies, false);
+            self.note_taken(copies.iter().map(|c| c.key), 1);
         }
     }
 
@@ -33155,6 +33249,8 @@ impl Exec {
                     };
                     if !zeroed.is_empty() {
                         self.clear_images(&zeroed);
+                        let keys = super::images::with(|im| im.filled_images(base, len));
+                        self.note_taken(keys.into_iter(), 2);
                     }
                     self.note_write(base, len);
                     if lazy_barriers() {
@@ -34197,6 +34293,7 @@ pub fn status() -> String {
         + &format!("    batch slots' {}\n", seg_pool_part())
         + &clear_pass_line()
         + &super::images::note_order_line()
+        + &taken_line()
         + &super::images::pressure_line()
         + &clock_line()
         + &super::upmerge::status_line()
