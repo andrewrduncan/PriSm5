@@ -1760,11 +1760,9 @@ pub fn first_contents_line() -> String {
     format!("    new colour targets' first contents: loaded {} (card wrote since our last image there) + {} (nothing of ours there), {:.1} MiB, {rate:.2} MiB/s; made empty {} (our older image may be newer than memory), {} (DCC)\n", c[0], c[1], bytes as f64 / (1 << 20) as f64, c[2], c[3])
 }
 
-/// New colour targets take their first contents from memory (`DS_RT_FIRST_CONTENTS=0`: made
-/// empty, as before).
+/// New colour targets take their first contents from memory (`tune rt_first_contents`).
 fn first_contents_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_RT_FIRST_CONTENTS").map_or(true, |v| v.trim() != "0"))
+    super::tune::rt_first_contents()
 }
 
 /// After a draw's lookup of colour target `k` (`target`): a target that lookup made takes its
@@ -18695,7 +18693,7 @@ impl Images {
             super::exec::lose_device();
             return;
         }
-        if first_contents_on() && !writes.is_empty() {
+        if !writes.is_empty() {
             let n = TARGET_STAMP.load(std::sync::atomic::Ordering::Relaxed);
             for &(b, len) in writes.iter().filter(|w| w.1 != 0 && w.1 <= 256 << 20) {
                 if self.recent_writes.len() >= RECENT_WRITES {
@@ -21360,7 +21358,7 @@ impl Images {
             }
             key
         };
-        if first_contents_on() && !is_depth(k.format) {
+        if !is_depth(k.format) {
             let n = TARGET_STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if self.target_drawn.len() >= 1 << 20 {
                 self.target_drawn.clear();
