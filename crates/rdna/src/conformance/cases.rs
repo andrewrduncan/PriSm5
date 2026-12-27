@@ -454,6 +454,7 @@ pub(super) fn all() -> Vec<Case> {
     for waves in [1, 4] {
         v.extend([swaps_between_lanes(false, waves), swaps_between_lanes(true, waves)]);
     }
+    v.extend([waterfall_in_a_counting_wave(false), waterfall_in_a_counting_wave(true)]);
     for parts in [0b001, 0b010, 0b100, 0b111] {
         for mask in [0x7u64, 0x6, 0xF000_0000_0000_0000, 0] {
             v.push(stores_under_a_loaded_mask(mask, parts));
@@ -511,6 +512,65 @@ fn stores_under_a_loaded_mask(mask: u64, parts: u32) -> Case {
     let mut want = unwritten(2, lanes);
     for (k, l) in (0..64).filter(|l| mask >> l & 1 != 0).enumerate() {
         want[5 + k] = 0x100 | l;
+    }
+    assert_eq!(c.expect, want, "{}: the interpreter against the rule", c.name);
+    c
+}
+
+/// A waterfall in a program that also reads lane masks as values (so it runs with whole masks):
+/// the first lane left gives an index (`v_readfirstlane`), the lanes holding it take it
+/// (`v_cmpx_eq`), read a register by it (`v_movrels`), and clear themselves from a saved mask
+/// (`s_andn2`, then EXEC from it, the loop on SCC); then each lane adds what it read to a counter
+/// per index (`buffer_atomic_add`), and a compare's mask is ranked (`v_mbcnt`) and counted
+/// (`s_bcnt1`). Table entry `i` holds 100 x input + i; the index is input & 3. Slots: the value
+/// read, the rank among lanes with input < 50, their count; the four counters after them
+/// (starting at UNWRITTEN). The interpreter gives the output, checked against those rules.
+fn waterfall_in_a_counting_wave(wave64: bool) -> Case {
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let (exec, vcc) = (crate::OP_EXEC_LO, crate::OP_VCC_LO);
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.vop3("v_mul_lo_u32", 3, &[L(100), V(2)], Mods::default());
+    for k in 0..4 {
+        a.vop2("v_add_u32", 10 + k, I(k as i32), 3);
+    }
+    a.vop2("v_and_b32", 4, I(3), 2);
+    a.sop1(&mask_op("s_mov", wave64), 24, S(exec));
+    a.sop1(&mask_op("s_mov", wave64), 26, S(exec));
+    let top = a.words().len();
+    a.vop1("v_readfirstlane_b32", 28, V(4));
+    a.vopc("v_cmpx_eq_u32", S(28), 4);
+    a.sop1("s_mov_b32", 124, S(28));
+    a.vop1("v_movrels_b32", 7, V(10));
+    a.sop2(&mask_op("s_andn2", wave64), 26, S(26), S(exec));
+    a.sop1(&mask_op("s_mov", wave64), exec, S(26));
+    let back = top as i32 - (a.words().len() as i32 + 1);
+    a.sopp("s_cbranch_scc1", back as i16 as u16);
+    a.sop1(&mask_op("s_mov", wave64), exec, S(24));
+    a.vop2("v_lshlrev_b32", 3, I(2), 4);
+    a.vop2("v_add_u32", 3, L(3 * lanes * 4), 3);
+    a.mubuf("buffer_atomic_add", 7, 3, 4, I(0), 0, true, false);
+    a.vopc("v_cmp_gt_u32", I(50), 2);
+    rank(&mut a, 5, vcc, wave64);
+    a.sop1(if wave64 { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" }, 30, S(vcc));
+    a.vop1("v_mov_b32", 6, S(30));
+    a.sop1(&mask_op("s_mov", wave64), exec, I(-1));
+    for (slot, v) in [7, 5, 6].into_iter().enumerate() {
+        store(&mut a, v, slot as u32, lanes);
+    }
+    a.end();
+    let input: Vec<u32> = (0..lanes).map(|l| (l * 37 + 5) % 101).collect();
+    let mut c = Case { name: format!("a waterfall in a wave that counts masks, wave{lanes}"), wave64, waves: 1, lds: 0, code: a.words(), input: input.clone(), expect: unwritten(4, lanes), slots: vec![] };
+    c.expect = super::run_emu(&c).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+    let mut want = unwritten(4, lanes);
+    let small: Vec<u32> = (0..lanes).filter(|&l| input[l as usize] < 50).collect();
+    for l in 0..lanes as usize {
+        let x = input[l];
+        want[l] = 100 * x + (x & 3);
+        want[lanes as usize + l] = small.iter().filter(|&&m| (m as usize) < l).count() as u32;
+        want[2 * lanes as usize + l] = small.len() as u32;
+        let k = 3 * lanes as usize + (x & 3) as usize;
+        want[k] = want[k].wrapping_add(100 * x + (x & 3));
     }
     assert_eq!(c.expect, want, "{}: the interpreter against the rule", c.name);
     c
