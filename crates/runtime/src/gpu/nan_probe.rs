@@ -119,7 +119,7 @@ struct ImageRef { key: ImageKey, level: u32, slice: u32, attachment: bool, stora
 impl ImageRef {
     fn surface(s: super::images::Surface) -> Self {
         Self { key: ImageKey { base: s.base, format: s.format, width: s.width, height: s.height,
-            layers: s.layers.max(1), levels: s.levels.max(1), ty3d: s.ty3d, cube: false },
+            layers: s.layers.max(1), levels: s.levels.max(1), ty3d: s.ty3d, cube: false, samples: 1 },
             level: s.mip, slice: s.slice, attachment: true, storage: false }
     }
     fn read(&self) -> Result<(ImageKey, Vec<u8>), String> {
@@ -352,7 +352,7 @@ mod tests {
     fn first_use_budget_rearms_for_level_transition_and_layout_changes() {
         let mut budget = Budget::default();
         let key = ImageKey { base: 0x1000, width: 214, height: 120, layers: 72, levels: 1,
-            format: crate::gpu::hal::Format::R16G16B16A16_SFLOAT, ty3d: true, cube: false };
+            format: crate::gpu::hal::Format::R16G16B16A16_SFLOAT, ty3d: true, cube: false, samples: 1 };
         assert!(!budget.take(0, 1, vec![]));
         assert!(budget.take(0, 1, vec![(key, 0, 0)]));
         assert!(budget.take(0, 1, vec![(key, 0, 0)]));

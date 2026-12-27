@@ -66,7 +66,7 @@ struct Target {
 fn target(format: Format, w: u32, h: u32) -> Target {
     let ds = format.is_depth() || format == Format::S8_UINT;
     let usage = if ds { ImageUsage::DEPTH_TARGET } else { ImageUsage::COLOR_TARGET } | ImageUsage::TRANSFER_SRC | ImageUsage::SAMPLED;
-    let d = ImageDesc { format, dim: ImageDim::D2, width: w, height: h, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false, block_views: false };
+    let d = ImageDesc { format, dim: ImageDim::D2, width: w, height: h, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false, block_views: false, samples: 1 };
     let (image, _, _) = M::create_image(&d, false).unwrap();
     let aspects = if ds { format.aspects() } else { Aspects::COLOR };
     let vd = ViewDesc {
@@ -1142,7 +1142,7 @@ fn triangle_arguments_on_the_gpu() {
 /// slice is cleared, the others are not; a sampled view of that kind is refused, not fatal.
 #[test]
 fn slice_of_a_3d_target() {
-    let d = ImageDesc { format: Format::R8G8B8A8_UNORM, dim: ImageDim::D3, width: 4, height: 4, depth_or_layers: 4, levels: 1, usage: ImageUsage::COLOR_TARGET | ImageUsage::TRANSFER_SRC | ImageUsage::SAMPLED, cube: false, mutable_format: false, block_views: false };
+    let d = ImageDesc { format: Format::R8G8B8A8_UNORM, dim: ImageDim::D3, width: 4, height: 4, depth_or_layers: 4, levels: 1, usage: ImageUsage::COLOR_TARGET | ImageUsage::TRANSFER_SRC | ImageUsage::SAMPLED, cube: false, mutable_format: false, block_views: false, samples: 1 };
     let (image, _, _) = M::create_image(&d, false).unwrap();
     let vd = |layer, usage| ViewDesc { format: d.format, dim: ViewDim::D2Array, swizzle: [Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A], range: Subresources { aspects: Aspects::COLOR, base_level: 0, levels: 1, base_layer: layer, layers: 1 }, usage, min_lod: 0.0 };
     assert!(M::create_view(image, &vd(0, ViewUsage::Sampled)).is_err());
