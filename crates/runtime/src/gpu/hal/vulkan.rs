@@ -1189,6 +1189,50 @@ static MS_IMAGES: std::sync::Mutex<Option<std::collections::HashMap<u64, u8>>> =
 static MS_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Copies, blits and buffer transfers of multisampled images left out.
 pub static MS_COPIES_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// What the image cache made each multisampled image for (`name_ms_image`): its surface (base,
+/// format, width, height), so that a copy left out names it.
+static MS_NAMES: std::sync::Mutex<Option<std::collections::HashMap<u64, MsSurface>>> = std::sync::Mutex::new(None);
+/// Copies left out by surface: [buffer to image, image to buffer, image copy, blit].
+static MS_REFUSED: std::sync::Mutex<Option<std::collections::HashMap<MsSurface, [u64; 4]>>> = std::sync::Mutex::new(None);
+
+/// A multisampled image's surface; base 0: an image the cache did not name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct MsSurface {
+    pub base: u64,
+    pub format: Format,
+    pub width: u32,
+    pub height: u32,
+    pub samples: u8,
+}
+
+/// Names a multisampled image by its surface (the image cache, as it keeps it).
+pub fn name_ms_image(image: vk::Image, s: MsSurface) {
+    use ash::vk::Handle;
+    MS_NAMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(image.as_raw(), s);
+}
+
+fn ms_surface(image: vk::Image, samples: u8) -> MsSurface {
+    use ash::vk::Handle;
+    MS_NAMES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&image.as_raw()).copied()).unwrap_or(MsSurface { samples, ..Default::default() })
+}
+
+/// Copies left out, by surface, the most first (at most `n`): "base format WxH sN: count
+/// (kinds)"; "" before any.
+pub fn ms_refused_line(n: usize) -> String {
+    let g = MS_REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = g.as_ref() else { return String::new() };
+    let mut v: Vec<(&MsSurface, &[u64; 4])> = m.iter().collect();
+    v.sort_by_key(|(s, c)| (std::cmp::Reverse(c.iter().sum::<u64>()), s.base));
+    let kinds = ["buffer to image", "image to buffer", "image copy", "blit"];
+    v.iter()
+        .take(n)
+        .map(|(s, c)| {
+            let k: Vec<String> = c.iter().zip(kinds).filter(|(x, _)| **x != 0).map(|(x, k)| format!("{x} {k}")).collect();
+            format!("{:#x} {:?} {}x{} {}x: {}", s.base, s.format, s.width, s.height, s.samples, k.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
 
 fn note_ms_image(image: vk::Image, samples: u8) {
     use ash::vk::Handle;
@@ -1206,6 +1250,10 @@ fn forget_ms_image(image: vk::Image) {
     let mut g = MS_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
     if g.as_mut().is_some_and(|m| m.remove(&image.as_raw()).is_some()) {
         MS_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    drop(g);
+    if let Some(m) = MS_NAMES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.remove(&image.as_raw());
     }
 }
 
@@ -1227,16 +1275,23 @@ pub fn ms_copy_refused(src: Option<vk::Image>, dst: Option<vk::Image>, blit: boo
     let (a, b) = (src.map_or(1, image_samples), dst.map_or(1, image_samples));
     let refused = if blit || src.is_none() || dst.is_none() { a > 1 || b > 1 } else { a != b };
     if refused {
-        let k = MS_COPIES_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // The first few named: which kind and which thread (the caller's work).
-        if k < 12 {
-            let kind = match (blit, src.is_some(), dst.is_some()) {
-                (true, ..) => "blit",
-                (_, true, true) => "image copy",
-                (_, false, _) => "buffer to image",
-                _ => "image to buffer",
-            };
-            crate::info!("msaa_real: a {kind} left out ({a} samples to {b}) on {}", std::thread::current().name().unwrap_or("?"));
+        MS_COPIES_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (ki, kind) = match (blit, src.is_some(), dst.is_some()) {
+            (true, ..) => (3, "blit"),
+            (_, true, true) => (2, "image copy"),
+            (_, false, _) => (0, "buffer to image"),
+            _ => (1, "image to buffer"),
+        };
+        // Counted by the surface of each multisampled side; each surface named at its first.
+        let sides = [src.filter(|_| a > 1).map(|i| ms_surface(i, a)), dst.filter(|_| b > 1).map(|i| ms_surface(i, b))];
+        let mut g = MS_REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(Default::default);
+        for s in sides.into_iter().flatten() {
+            let c = m.entry(s).or_default();
+            if c.iter().all(|&x| x == 0) {
+                crate::info!("msaa_real: a {kind} left out ({a} samples to {b}) at {:#x} {:?} {}x{} ({}x) on {} (first at this surface; counted by surface in the msaa_real line)", s.base, s.format, s.width, s.height, s.samples, std::thread::current().name().unwrap_or("?"));
+            }
+            c[ki] += 1;
         }
     }
     refused
@@ -1281,6 +1336,8 @@ mod tests {
         note_ms_image(ms4, 4);
         note_ms_image(ms4b, 4);
         note_ms_image(ms2, 2);
+        let named = MsSurface { base: 0x7a_0000_0000, format: Format::D32_SFLOAT_S8_UINT, width: 64, height: 32, samples: 4 };
+        name_ms_image(ms4, named);
         assert_eq!((image_samples(ms4), image_samples(ms2), image_samples(one)), (4, 2, 1));
         assert!(ms_copy_refused(None, Some(ms4), false), "buffer to a multisampled image");
         assert!(ms_copy_refused(Some(ms4), None, false), "a multisampled image to a buffer");
@@ -1288,10 +1345,17 @@ mod tests {
         assert!(!ms_copy_refused(Some(ms4), Some(ms4b), false), "as many samples");
         assert!(ms_copy_refused(Some(ms4), Some(ms4b), true), "a blit");
         assert!(!ms_copy_refused(None, Some(one), false) && !ms_copy_refused(Some(one), Some(one), true));
+        // Each refusal counted by the surface of its multisampled sides, the named one by name
+        // (other tests may add their own surfaces: only this one's entry is read).
+        let line = ms_refused_line(usize::MAX);
+        let entry = line.split("; ").find(|e| e.starts_with("0x7a00000000 ")).unwrap_or_else(|| panic!("named surface missing: {line}"));
+        assert_eq!(entry, "0x7a00000000 D32_SFLOAT_S8_UINT 64x32 4x: 1 buffer to image, 1 image to buffer, 2 image copy, 1 blit", "{line}");
+        assert_eq!(MS_REFUSED.lock().unwrap().as_ref().unwrap()[&named], [1, 1, 2, 1]);
         for i in [ms4, ms4b, ms2] {
             forget_ms_image(i);
         }
         assert_eq!(image_samples(ms4), 1);
+        assert!(MS_NAMES.lock().unwrap().as_ref().is_none_or(|m| !m.contains_key(&ms4.as_raw())), "a destroyed image's name forgotten");
         assert_eq!((sample_count(4), sample_count(1), sample_count(3)), (vk::SampleCountFlags::TYPE_4, vk::SampleCountFlags::TYPE_1, vk::SampleCountFlags::TYPE_1));
     }
 
