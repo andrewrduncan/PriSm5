@@ -356,10 +356,47 @@ fn to_component(v: u32, w: u32, num: Num) -> u32 {
         Num::Float => match w {
             32 => v,
             16 => f32_to_half(f(v)) as u32,
+            11 | 10 => f32_to_ufloat(f(v), w - 5, false),
             _ => v,
         },
     };
     r & mask
+}
+
+/// An unsigned small float (5-bit exponent, bias 15, `mb` mantissa bits: 6 for the 11-bit and
+/// 5 for the 10-bit components of R11G11B10-style formats): negatives and -0 store 0, NaN a NaN,
+/// values past the largest finite one infinity (round toward zero: the largest finite one).
+/// Nearest-even, or toward zero (`rtz`, the image store's rule as for halves).
+fn f32_to_ufloat(x: f32, mb: u32, rtz: bool) -> u32 {
+    let inf = 31u32 << mb;
+    if x.is_nan() {
+        return inf | 1 << (mb - 1);
+    }
+    if x <= 0.0 {
+        return 0;
+    }
+    if x.is_infinite() {
+        return inf;
+    }
+    let b = x.to_bits();
+    let e = ((b >> 23) & 0xFF) as i32 - 127 + 15;
+    let man = (b & 0x7F_FFFF) | if (b >> 23) & 0xFF != 0 { 0x80_0000 } else { 0 };
+    // The value is man * 2^(e - 15 - 23); the result keeps mb bits below the leading one
+    // (normal) or the fixed scale 2^(-14 - mb) (denormal, e <= 0).
+    let (base, shift) = if e >= 1 { ((e as u32) << mb, 23 - mb as i32) } else { (0, 23 - mb as i32 + 1 - e) };
+    let m = if e >= 1 { man & 0x7F_FFFF } else { man };
+    if shift >= 32 {
+        return 0;
+    }
+    let kept = m >> shift;
+    let rest = m & ((1u32 << shift) - 1);
+    let half = 1u32 << (shift - 1);
+    let up = !rtz && (rest > half || rest == half && kept & 1 != 0);
+    let r = base + kept + up as u32;
+    if r >= inf {
+        return if rtz { inf - 1 } else { inf };
+    }
+    r
 }
 
 /// Splits a raw element (dwords) into register values per format: (values,
@@ -394,6 +431,8 @@ fn pack(fmt: u16, vals: &[u32; 4], image_store: bool) -> Option<([u32; 4], u32)>
         // Keep the formatted-buffer and VALU conversion rules separate.
         let x = if image_store && w == 16 && matches!(fm.num, Num::Float) {
             u32::from(f32_to_half_rtz(f(vals[c])))
+        } else if image_store && (w == 11 || w == 10) && matches!(fm.num, Num::Float) {
+            f32_to_ufloat(f(vals[c]), w - 5, true)
         } else {
             to_component(vals[c], w, fm.num)
         };
@@ -3101,6 +3140,30 @@ fn guest_plain_vector_buffer_bounds() {
 
 #[cfg(test)]
 mod volume_tests {
+    #[test]
+    fn small_float_components_pack_as_the_hardware_reads_them() {
+        // R11G11B10's 11-bit (6 mantissa bits) and 10-bit (5) floats.
+        assert_eq!(super::f32_to_ufloat(1.0, 6, false), 15 << 6);
+        assert_eq!(super::f32_to_ufloat(1.0, 5, true), 15 << 5);
+        assert_eq!(super::f32_to_ufloat(0.01953125, 6, false), 0x250); // (1 + 16/64) * 2^-6
+        assert_eq!(super::f32_to_ufloat(-3.0, 6, false), 0);
+        assert_eq!(super::f32_to_ufloat(1.0e9, 6, false), 31 << 6);
+        assert_eq!(super::f32_to_ufloat(1.0e9, 6, true), (31 << 6) - 1);
+        assert!(super::f32_to_ufloat(f32::NAN, 5, false) > 31 << 5);
+        // 1 + 1/128 lies halfway between two 6-bit mantissas: even stays, toward zero drops.
+        assert_eq!(super::f32_to_ufloat(1.0 + 1.0 / 128.0, 6, false), 15 << 6);
+        assert_eq!(super::f32_to_ufloat(1.0 + 3.0 / 128.0, 6, false), (15 << 6) + 2);
+        assert_eq!(super::f32_to_ufloat(1.0 + 3.0 / 128.0, 6, true), (15 << 6) + 1);
+        // A denormal: 2^-16 = 16 * 2^-20 (the 6-bit scale 2^(-14-6)).
+        assert_eq!(super::f32_to_ufloat(2f32.powi(-16), 6, false), 16);
+        // Every finite 11-bit value comes back unchanged through the reader.
+        for raw in 0u32..(31 << 6) {
+            let v = super::from_component(raw, 11, super::Num::Float);
+            assert_eq!(super::f32_to_ufloat(super::f(v), 6, true), raw, "{raw:#x}");
+            assert_eq!(super::f32_to_ufloat(super::f(v), 6, false), raw, "{raw:#x}");
+        }
+    }
+
     use super::*;
     struct Volume {
         nan: bool,
