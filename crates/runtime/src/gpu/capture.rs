@@ -1365,9 +1365,9 @@ pub fn dispatch(cp: &Cp, what: &str) {
                     let _ = std::fs::create_dir_all(&dir);
                     let name = format!("{}_{:04}_{:010x}_{:010x}.png", c.flip, c.events, p.addr, t.base);
                     if buffer_dump_limit(p.addr).is_some() || !only.is_empty() {
-                        // Raw texels as well (mip 0, layer 0; e.g. probed values).
-                        if let Ok((raw, w, h, texel)) = super::images::with(|im| im.snapshot_raw(t)) {
-                            let _ = std::fs::write(dir.join(name.replace(".png", &format!("_{w}x{h}x{texel}.raw"))), raw);
+                        // Raw texels as well (mip 0; a volume with every slice; e.g. probed values).
+                        if let Ok((suffix, raw)) = raw_dump(t) {
+                            let _ = std::fs::write(dir.join(name.replace(".png", &suffix)), raw);
                         }
                     }
                     // The watched pixel (scaled from the presented image's size).
@@ -1390,6 +1390,18 @@ pub fn dispatch(cp: &Cp, what: &str) {
         }
     }
     c.text.push_str(&s);
+}
+
+/// The raw texels of the image a T# resolves to after a dispatch, with the file name's ending: mip 0
+/// of layer 0 as `_<w>x<h>x<bytes per texel>.raw`, or a volume (3D) with all its slices in order as
+/// `_v<slices>_<w>x<h>x<bytes per texel>.raw`, as the inputs' dumps name theirs.
+pub(crate) fn raw_dump(t: &super::desc::Tsharp) -> Result<(String, Vec<u8>), String> {
+    if t.ty == 10 {
+        let (k, raw) = super::images::with(|im| im.snapshot_volume(t))?;
+        return Ok((format!("_v{}_{}x{}x{}.raw", k.layers, k.width, k.height, super::images::texel_bytes(k.format)), raw));
+    }
+    let (raw, w, h, texel) = super::images::with(|im| im.snapshot_raw(t))?;
+    Ok((format!("_{w}x{h}x{texel}.raw"), raw))
 }
 
 #[cfg(test)]
@@ -1421,5 +1433,68 @@ mod saved_tests {
         assert!(super::more_than_saved(&mut saved, 0x1000, 1 << 20));
         assert!(!super::more_than_saved(&mut saved, 0x1000, 4096));
         assert!(super::more_than_saved(&mut saved, 0x2000, 16));
+    }
+
+    /// A volume written after a dispatch is dumped whole: every slice in order, with its slice count
+    /// and bytes per texel in the name (before, only slice 0 was written).
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_volume_is_dumped_with_every_slice() {
+        use super::super::{desc::Tsharp, hal, images};
+        const W: u32 = 8;
+        const H: u32 = 8;
+        const D: u32 = 4;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let base = crate::mem::GUEST_BASE + 0x0400_0000;
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel) = (base, 75, 10, W, H, D, 0, 0xfac);
+        let k = images::Images::key_of(&t).unwrap();
+        assert!(k.ty3d);
+        assert_eq!((k.layers, images::texel_bytes(k.format)), (D, 16));
+        let len = images::guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "volume dump test").unwrap();
+        // Slice z holds 100 + z in every texel, stored as a dispatch would (a storage view).
+        let n = (W * H * 4) as usize;
+        let size = (n * 4 * D as usize) as u64;
+        let (src, _m, at) = hal::host_buffer(size, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
+        let words = unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(at as u64) as *mut u32, n * D as usize) };
+        for z in 0..D as usize {
+            words[z * n..(z + 1) * n].fill(100 + z as u32);
+        }
+        images::with(|im| {
+            let (_, image) = im.view_as(&t, true, 1, None).unwrap();
+            im.one_shot(|cmd| {
+                let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                let region = hal::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                    image_offset: hal::Offset3D::default(),
+                    image_extent: hal::Extent3D { width: W, height: H, depth: D },
+                };
+                hal::Cmd::raw(cmd).copy_buffer_to_image(src, image, hal::Layout::General, &[region]);
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
+            });
+        });
+        let (suffix, raw) = super::raw_dump(&t).unwrap();
+        assert_eq!(suffix, format!("_v{D}_{W}x{H}x16.raw"));
+        assert_eq!(raw.len(), (W * H * D * 16) as usize, "every slice");
+        let got: Vec<u32> = raw.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        for z in 0..D as usize {
+            assert!(got[z * n..(z + 1) * n].iter().all(|&v| v == 100 + z as u32), "slice {z} holds {}", got[z * n]);
+        }
+        // A flat image keeps its old name: mip 0, layer 0.
+        let flat = Tsharp { ty: 9, depth: 0, base: base + 0x10_0000, ..t };
+        crate::mem::MEM.lock().map(flat.base, images::guest_size(&flat).unwrap().next_multiple_of(crate::mem::PAGE), crate::mem::VmaKind::Internal, prot, 0, 0, "flat dump test").unwrap();
+        images::with(|im| im.view_as(&flat, true, 1, None).unwrap());
+        let (suffix, raw) = super::raw_dump(&flat).unwrap();
+        assert_eq!((suffix.as_str(), raw.len()), (format!("_{W}x{H}x16.raw").as_str(), (W * H * 16) as usize));
     }
 }
