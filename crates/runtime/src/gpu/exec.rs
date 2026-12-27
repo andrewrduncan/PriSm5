@@ -30712,10 +30712,13 @@ impl Exec {
                                 // preparation on, `holes`.)
                                 if read_only && end > base && i < 64 && !super::holes::known(p.addr, p.code_hash, i)
                                     && found.tr.spec.gpu_res & (1 << i) == 0
-                                    && matches!(res_i, Resolved::Buffer(_))
+                                    && let Resolved::Buffer(v) = res_i
                                     && found.tr.plan.resources.get(i).is_some_and(|r| r.kind == rdna::analysis::ResKind::Buffer && !r.written && !r.runtime)
                                     && super::pagetable::address() != 0
-                                    && super::holes::guest_mapped_behind(end, base + size, maps_generation())
+                                    // (Not in the bytes we bind past the length the program reads itself.)
+                                    && let Some(n) = shaders::named_bytes(p.addr, &found.tr.plan, i, &p.user, v)
+                                    && base + n.min(size) > end
+                                    && super::holes::guest_mapped_behind(end, base + n.min(size), maps_generation())
                                 {
                                     // (Also a stage that reads nothing else through the page table: its
                                     // translation then loads the table's address itself. Keeping

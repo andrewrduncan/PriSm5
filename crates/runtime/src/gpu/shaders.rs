@@ -7351,6 +7351,36 @@ fn open_records(addr: u64, plan: &Plan, i: usize, user: &[u32], stride: u32) -> 
     n
 }
 
+/// Of a buffer of `bytes` bound for a program that reads its length itself: those up to `there` records,
+/// the length the words in memory name. 0 for a length past `OPEN_MOST`: words not written yet.
+fn named_part(bytes: u64, there: u32, stride: u32) -> u64 {
+    let named = there as u64 * stride.max(1) as u64;
+    if named > OPEN_MOST { 0 } else { named.min(bytes) }
+}
+
+#[cfg(test)]
+#[test]
+fn a_hole_counts_only_up_to_the_length_memory_names() {
+    // (16880 records of 4 bytes, bound with the least of 4 MiB.)
+    assert_eq!(named_part(4 << 20, 16_880, 4), 67_520);
+    assert_eq!(named_part(4 << 20, 1 << 20, 4), 4 << 20);
+    assert_eq!(named_part(4 << 20, 1 << 23, 4), 4 << 20, "no more than is bound");
+    assert_eq!(named_part(4 << 20, 0xBF8C_C07F, 4), 0, "a word not written yet");
+    assert_eq!(named_part(4 << 20, 300, 0), 300, "a raw buffer's records are bytes");
+}
+
+/// The bytes of buffer `i` that may matter for a hole in the guest's mappings (`holes`): all of `v`'s,
+/// but of a buffer whose length the program reads itself (`Resource::open`) only those the words in
+/// memory name now. It is bound with `open_bytes` at least, and a hole in what we added there is
+/// none the program meets: noted, it sent the buffer through the page table in every later start.
+pub(super) fn named_bytes(addr: u64, plan: &Plan, i: usize, user: &[u32], v: &Vsharp) -> Option<u64> {
+    let bytes = v.byte_size()?;
+    if !plan.resources.get(i).is_some_and(|r| r.open) {
+        return Some(bytes);
+    }
+    open_length_at(addr, plan, i, user).map(|(there, _)| named_part(bytes, there, v.stride as u32))
+}
+
 /// V#s bound with `OPEN_MOST` because their count, from a word of memory, was past belief (status).
 pub(crate) static COUNT_CAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -8640,7 +8670,7 @@ fn stored_holes(spec: &mut Spec, plan_key: u64, plan: &Plan) {
 /// Notes the buffers of a stage being prepared whose ranges go on past a hole in the guest's
 /// mappings (`holes`), as their binding would after the pipeline was made, and adds their bits to
 /// `spec`: whether there were any. From scanned registers the bits alone (`holes::scanned`).
-fn holes_ahead(spec: &mut Spec, plan_key: u64, code_hash: u64, addr: u64, plan: &Plan, resources: &[Resolved]) -> bool {
+fn holes_ahead(spec: &mut Spec, plan_key: u64, code_hash: u64, addr: u64, plan: &Plan, user: &[u32], resources: &[Resolved]) -> bool {
     if super::pagetable::address() == 0 {
         return false;
     }
@@ -8651,7 +8681,7 @@ fn holes_ahead(spec: &mut Spec, plan_key: u64, code_hash: u64, addr: u64, plan: 
             // (One the mirror serves is placed there up to the hole by its binding, which notes
             // nothing. Noted here, a program read a buffer through the page table that no binding
             // had ever sent there.)
-            if v.byte_size().is_some_and(|n| super::exec::goes_past_a_hole(v.base, n) && {
+            if named_bytes(addr, plan, i, user, v).is_some_and(|n| super::exec::goes_past_a_hole(v.base, n) && {
                 let mirror = super::exec::bound_from_mirror(v.base, n);
                 static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
@@ -10313,7 +10343,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     // Another spec than the plan's last one, so maybe one nothing is made for yet: a buffer with a
     // hole now is read through the page table from this pipeline on. Found by the binding alone
     // (which still finds the holes that come later) the pipeline made here was used once.
-    if !from_last && holes_ahead(spec, plan_key, code_hash, addr, &plan, &resources) {
+    if !from_last && holes_ahead(spec, plan_key, code_hash, addr, &plan, user, &resources) {
         // (Not what the template says any more.)
         tmpl = 0;
     }
