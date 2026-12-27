@@ -25400,8 +25400,7 @@ impl Exec {
         if check || !super::images::with(|im| im.clears_known(keys)) {
             if !check && self.clear_on_gpu(keys) {
                 // (Those whose value a fill gave.)
-                let clears = super::images::with(|im| im.take_clears(keys));
-                self.record_fast_clears(clears, false);
+                self.take_and_clear(keys, false);
                 return;
             }
             if self.stopped {
@@ -25412,9 +25411,44 @@ impl Exec {
                 return;
             }
         }
-        let clears = super::images::with(|im| im.take_clears(keys));
         CLEAR_VIA.with(|v| v.set(RESOLVE_SITE.with(|s| s.get())));
+        self.take_and_clear(keys, check);
+    }
+
+    /// Takes the clears pending for `keys` and records them. They are announced (`fixed_here`)
+    /// before they stop counting as pending: a queue that takes one keeps it in the batch it still
+    /// records, and another queue's draw into the image, with nothing pending to see, was
+    /// submitted before it; the clear then wiped what the draw had written.
+    fn take_and_clear(&mut self, keys: &[super::images::ImageKey], check: bool) {
+        let mut told = None;
+        if super::images::clear_order() {
+            let pending: Vec<super::images::ImageKey> = super::images::with(|im| keys.iter().filter(|k| im.clears_pending(std::slice::from_ref(k))).copied().collect());
+            if !pending.is_empty() && (self.held || self.deferred) {
+                // (A recorder's batches wait for the main command processor: not announced.)
+                CLEARS_TOLD[1].fetch_add(1, Ordering::Relaxed);
+            } else if !pending.is_empty() && fixes_open() {
+                // (A submission takes the announcement back: what may end the batch, or needs one
+                // open, comes before it. From here to the last clear nothing submits.)
+                self.xq_image_work();
+                self.begin();
+                if self.recording {
+                    told = Some((self.fixes_here, self.batch_count));
+                    self.fixed_here(pending.into_iter(), "fast clear");
+                    CLEARS_TOLD[0].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let clears = super::images::with(|im| im.take_clears(keys));
+        let none = clears.is_empty();
         self.record_fast_clears(clears, check);
+        let Some((had, batch)) = told else { return };
+        if !self.recording || self.batch_count != batch {
+            CLEARS_TOLD[2].fetch_add(1, Ordering::Relaxed);
+            self.report("a batch ended between a fast clear's announcement and the clear".into());
+        } else if none && !had {
+            // (Another queue took them in between: nobody has to wait for this batch.)
+            self.fixes_queued();
+        }
     }
 
     /// Records the fast clears pending for `keys` by shader writes that may have reached their
@@ -34083,6 +34117,10 @@ impl Drop for Exec {
 /// pricing the clears' breaks (FINDINGS.md 2026-11-21 night).
 static CLEAR_RESOLVES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Clears a queue took: [announced to the others, by a parallel or held recorder (not announced),
+/// a batch ended before the clear was in it (never meant)] (`Exec::take_and_clear`).
+static CLEARS_TOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 fn note_clear_resolve(rendering: bool) {
     CLEAR_RESOLVES[0].fetch_add(1, Ordering::Relaxed);
     if rendering {
@@ -34092,9 +34130,13 @@ fn note_clear_resolve(rendering: bool) {
 
 fn clear_pass_line() -> String {
     format!(
-        "    fast-clear resolutions: {}, {} of them ending a rendering instance\n",
+        "    fast-clear resolutions: {}, {} of them ending a rendering instance; clears noted while the image's earlier one was decided, left pending {}; clears announced to the other queues {}, taken by a recorder {}, their batch ended before {}\n",
         CLEAR_RESOLVES[0].load(Ordering::Relaxed),
-        CLEAR_RESOLVES[1].load(Ordering::Relaxed)
+        CLEAR_RESOLVES[1].load(Ordering::Relaxed),
+        super::images::CLEARS_NOTED_SINCE.load(Ordering::Relaxed),
+        CLEARS_TOLD[0].load(Ordering::Relaxed),
+        CLEARS_TOLD[1].load(Ordering::Relaxed),
+        CLEARS_TOLD[2].load(Ordering::Relaxed)
     )
 }
 
