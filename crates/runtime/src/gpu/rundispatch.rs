@@ -1014,6 +1014,82 @@ mod tests {
         assert_eq!(mirror(), before, "a store went to where the mirror would be");
     }
 
+    /// A wave64 program's reduction over its whole wave, as a title's compute programs make it: the
+    /// inactive lanes set to +inf (s_orn2_saveexec_b64 turns every lane on), v_min_f32 with DPP
+    /// row_shr:1/2/4/8 (each row of 16 its running minimum), v_permlanex16_b32 (the other row of
+    /// each half), then v_readlane_b32 of lanes 31 and 63: the minimum of each half of the wave.
+    /// The words between are the title's own (three values at once). 16 waves of 64 in one group of
+    /// 1024, a pattern of active lanes; each wave's six minima against the CPU's.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_wave64_minimum_over_dpp_rows_and_both_halves_is_the_waves_minimum() {
+        use rdna::asm::{Asm, Src};
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe { std::env::set_var("DS_GPU", "1") };
+        crate::mem::reserve_guest_range().unwrap();
+        const AT: u64 = 0x1_0000;
+        const WAVES: u32 = 16;
+        const MASK: u64 = 0x8000_FF0F_F0F0_F0F1;
+        // From s_mov_b64 exec, s28 to the last v_readlane_b32: inputs v10, v8, v7, the active
+        // lanes in s[28:29]; minima of the halves in s4/s5 (of v10), s6/s7 (v8), s10/s11 (v7).
+        const REDUCE: [u32; 57] = [
+            0xbefe041c, 0xbf800000, 0xbeea281c, 0x80881c80, 0x020814ff, 0x7f800000, 0x021010ff, 0x7f800000, 0x02180eff, 0x7f800000, 0x82891d80,
+            0x1e0808fa, 0xff011104, 0x1e1010fa, 0xff011108, 0x1e1818fa, 0xff01110c, 0x1e0808fa, 0xff011204, 0x1e1010fa, 0xff011208, 0x1e1818fa,
+            0xff01120c, 0x1e0808fa, 0xff011404, 0x1e1010fa, 0xff011408, 0x1e1818fa, 0xff01140c, 0x1e0808fa, 0xff011804, 0x1e1010fa, 0xff011808,
+            0x1e1818fa, 0xff01180c, 0xd7781003, 0x03058304, 0xd778100a, 0x03058308, 0xd7781007, 0x0305830c, 0x1e080704, 0x1e101508, 0x1e180f0c,
+            0xbefe046a, 0xd7600004, 0x00013f04, 0xd7600005, 0x00017f04, 0xd7600006, 0x00013f08, 0xd7600007, 0x00017f08, 0xd760000a, 0x00013f0c,
+            0xd760000b, 0x00017f0c,
+        ];
+        let mut a = Asm::new();
+        a.vop2("v_xor_b32", 1, Src::L(0x155), 0);
+        a.vop1("v_cvt_f32_u32", 10, Src::V(1)); // v10 = t ^ 0x155
+        a.vop2("v_sub_f32", 8, Src::I(0), 10); // v8 = -v10 (its minimum is minus the maximum)
+        a.vop2("v_xor_b32", 1, Src::L(0x2AA), 0);
+        a.vop1("v_cvt_f32_u32", 7, Src::V(1)); // v7 = t ^ 0x2AA
+        a.sop1("s_mov_b32", 28, Src::L(MASK as u32));
+        a.sop1("s_mov_b32", 29, Src::L((MASK >> 32) as u32));
+        a.raw(&REDUCE);
+        a.vop2("v_lshrrev_b32", 21, Src::I(6), 0);
+        a.vop2("v_mul_u32_u24", 21, Src::I(24), 21); // the wave's six words
+        for (k, s) in [4u16, 5, 6, 7, 10, 11].into_iter().enumerate() {
+            a.vop1("v_mov_b32", 20, Src::S(s));
+            a.mubuf("buffer_store_dword", 20, 21, 0, Src::I(0), 4 * k as u16, true, false);
+        }
+        a.end();
+        let n = (WAVES * 6) as usize;
+        let d = super::Dispatch {
+            wave64: true,
+            rsrc1: super::RSRC1_TITLE,
+            rsrc2: 4 << 1,
+            threads: [64 * WAVES, 1, 1],
+            groups: [1, 1, 1],
+            sized: None,
+            lds: 0,
+            code_orig: 0,
+            code: a.words(),
+            user: rdna::conformance::raw_buffer(AT, (n * 4) as u32).to_vec(),
+            buffers: vec![(AT, vec![0xEE; n * 4])],
+            computes_addresses: false,
+            from: None,
+        };
+        let got: Vec<f32> = super::words(&d.run().unwrap()[0]).into_iter().map(f32::from_bits).collect();
+        let f = |t: u32, k: usize| match k {
+            0 => (t ^ 0x155) as f32,
+            1 => -((t ^ 0x155) as f32),
+            _ => (t ^ 0x2AA) as f32,
+        };
+        let mut want = Vec::new();
+        for w in 0..WAVES {
+            for k in 0..3 {
+                for half in 0..2 {
+                    let m = (32 * half..32 * half + 32).filter(|l| MASK >> l & 1 != 0).map(|l| f(64 * w + l, k)).fold(f32::INFINITY, f32::min);
+                    want.push(m);
+                }
+            }
+        }
+        assert_eq!(got, want);
+    }
+
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn stores_reach_guest_memory_from_both_areas_of_the_small_block() {
