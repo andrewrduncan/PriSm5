@@ -207,7 +207,7 @@ sysv! {
         if timeout_us > 0 { std::thread::sleep(std::time::Duration::from_micros(timeout_us.min(100_000) as u64)); }
         0
     }
-    // ---- sockets: the local network (`DS_LOCAL_NET=1`, local_net.rs), else refused as before.
+    // ---- sockets: the local network (on unless `DS_LOCAL_NET=0`, local_net.rs), else refused.
     fn sceNetEpollCreate(name: *const u8, flags: i32) -> i32 {
         if local_net::on() { local_net::epoll_create() } else { 1 }
     }

@@ -1,5 +1,6 @@
-//! A local network inside the process (`DS_LOCAL_NET=1`, default 0): sockets of the title reach
-//! each other on 127.0.0.0/8, as on a console that is offline but still has its loopback;
+//! A local network inside the process (`DS_LOCAL_NET`, default on; `0` refuses every socket):
+//! sockets of the title reach each other on 127.0.0.0/8, as on a console that is offline but still
+//! has its loopback;
 //! everything else is unreachable. No socket of the host is made, nothing leaves the process.
 //!
 //! A title's session (2026-12-25) binds 127.0.0.1:3074 when it plays locally; refusing the socket
@@ -428,16 +429,21 @@ impl Net {
 pub static NET: Mutex<Option<Net>> = Mutex::new(None);
 pub static WAKE: Condvar = Condvar::new();
 
-/// `DS_LOCAL_NET=1`: the local network is on (default off: every socket is refused, as before).
+/// The local network is on unless `DS_LOCAL_NET=0` (which refuses every socket, as a console with
+/// no network never does: making a socket and binding the loopback or any address does not need a
+/// link there). A session that wants its game port and is refused is left half made, and its
+/// teardown read a null member (a title, 2026-12-25 and 2026-12-27, started as a player starts it).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("DS_LOCAL_NET").ok().as_deref() == Some("1");
-        if on {
-            crate::info!("local net: on (DS_LOCAL_NET=1): loopback sockets inside the process, nothing outside");
-        }
+        let on = on_by(std::env::var("DS_LOCAL_NET").ok().as_deref());
+        crate::info!("local net: {} (DS_LOCAL_NET): loopback sockets inside the process, nothing outside", if on { "on" } else { "off, every socket refused" });
         on
     })
+}
+
+fn on_by(set: Option<&str>) -> bool {
+    set != Some("0")
 }
 
 /// Runs `f` on the network (made at first use) and wakes the waiters.
@@ -558,6 +564,13 @@ pub fn epoll_wait(eid: i32, max: usize, timeout_us: i64) -> Result<Vec<(u32, u32
 
 #[cfg(test)]
 mod tests {
+    /// On by default and with any value but 0; `DS_LOCAL_NET=0` refuses sockets as before.
+    #[test]
+    fn the_local_network_is_on_unless_switched_off() {
+        assert!(super::on_by(None) && super::on_by(Some("1")) && super::on_by(Some("")));
+        assert!(!super::on_by(Some("0")));
+    }
+
     use super::*;
     const LO: [u8; 4] = [127, 0, 0, 1];
 
