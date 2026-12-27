@@ -13117,9 +13117,34 @@ mod float_modes_tests {
     }
 }
 
+/// Clears of targets first bound inside a parallel run that a recorder met: [applied there
+/// (`tune first_clears` 0), left to the main command processor (the chunk stopped)].
+pub(crate) static FIRST_CLEARS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 #[cfg(all(test, gpu_vulkan))]
 mod span_lookup_tests {
     use super::*;
+
+    /// A clear found when its target was first bound, inside a parallel run, is not the
+    /// recorder's to apply, whichever binds the target first: its chunk stops and the clear stays
+    /// pending for the main command processor, which records the chunk again in command order.
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_clear_found_inside_a_run_is_left_to_the_main_command_processor() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let key = super::super::images::ImageKey { base: 0x20_02f2_0000, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false };
+        let pending = || super::super::images::with(|im| im.clears_pending(&[key]));
+        let mut worker = super::Exec::new("first-clear-worker").unwrap();
+        worker.set_deferred();
+        super::super::images::with(|im| im.note_first_clear(key, 0x20_0379_0000));
+        worker.resolve_fast_clears(&[key]);
+        assert!(worker.stopped, "the chunk stops at the target");
+        assert!(pending(), "and leaves the clear");
+        let mut main = super::Exec::new("first-clear-main").unwrap();
+        main.resolve_fast_clears(&[key]);
+        assert!(!main.stopped && !pending(), "the main command processor takes it");
+    }
 
     /// A fast clear resolved outside any draw (`Cp::par_plan`) by an executor with no batch open
     /// looks its images up with the executor's number published (`OpenGen`): an image buried
@@ -25443,6 +25468,16 @@ impl Exec {
         }
         if keys.is_empty() || !pending_for(keys) || !super::images::with(|im| im.clears_pending(keys)) {
             return;
+        }
+        // (A parallel recorder: a clear found inside its run belongs to the run's first use of the
+        // image in command order, which only the main command processor knows.)
+        if self.deferred && super::images::with(|im| im.first_clear_pending(keys)) {
+            let stop = super::tune::first_clears();
+            FIRST_CLEARS[stop as usize].fetch_add(1, Ordering::Relaxed);
+            if stop {
+                self.stop("fast clear (of a target first bound in the run)");
+                return;
+            }
         }
         note_clear_resolve(self.rendering.is_some());
         self.end_rendering();

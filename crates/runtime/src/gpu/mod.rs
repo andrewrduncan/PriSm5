@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 303] = [
+    static ALL: [Tunable; 304] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -356,6 +356,7 @@ pub mod tune {
         Tunable { name: "rt_first_contents", env: "DS_RT_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "record_firsts", env: "DS_RECORD_FIRSTS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "base_word", env: "DS_BASE_WORD", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "first_clears", env: "DS_FIRST_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1216,6 +1217,16 @@ pub mod tune {
 
     const BASE_WORD: usize = 302;
 
+    /// A fast clear found when its target is first bound (`Images::first_clears`) is left to the
+    /// main command processor: a parallel recorder that meets it stops its chunk. 0: whoever
+    /// binds the target first applies it, as before. Live.
+    #[inline]
+    pub fn first_clears() -> bool {
+        get(FIRST_CLEARS) != 0
+    }
+
+    const FIRST_CLEARS: usize = 303;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1773,6 +1784,7 @@ pub mod tune {
         assert_eq!(ALL[DRAW_ARGS_GPU].name, "draw_args_gpu");
         assert_eq!(ALL[RECORD_FIRSTS].name, "record_firsts");
         assert_eq!(ALL[BASE_WORD].name, "base_word");
+        assert_eq!(ALL[FIRST_CLEARS].name, "first_clears");
         assert_eq!(ALL[ADOPT_WRITTEN].name, "adopt_written");
         assert_eq!(ALL[FORWARD_CP].name, "forward_cp");
         assert_eq!(ALL[CLEARED_READS].name, "cleared_reads");
