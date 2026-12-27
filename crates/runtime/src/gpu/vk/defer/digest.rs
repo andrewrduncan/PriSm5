@@ -468,6 +468,7 @@ fn emitted_active(cb: vk::CommandBuffer, op: &Op, list: &List, skip: u8) {
 /// orders them. A command buffer may be submitted more than once.
 #[inline]
 pub(crate) fn submitted(queue: usize, buffers: &[vk::CommandBuffer], has_sync: bool) {
+    super::passwatch::submitted(queue, buffers);
     if active() {
         submitted_active(queue, buffers, has_sync);
     }
@@ -533,7 +534,7 @@ fn descriptor_span<T>(list: &List, pointer: *const T, count: u32) -> Option<Span
 
 fn encode(stream: &mut Stream, op: &Op, list: &List) {
     // Debug-only markers do not change the work recorded for the guest.
-    if matches!(op, Op::LabelBegin(_) | Op::LabelEnd | Op::Checkpoint(_)) {
+    if matches!(op, Op::LabelBegin(_) | Op::LabelEnd | Op::Checkpoint(_) | Op::Note(_)) {
         return;
     }
     stream.commands += 1;
@@ -802,7 +803,7 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
             tag!("External");
             unresolved!("external recording callback");
         }
-        Op::LabelBegin(_) | Op::LabelEnd | Op::Checkpoint(_) => unreachable!(),
+        Op::LabelBegin(_) | Op::LabelEnd | Op::Checkpoint(_) | Op::Note(_) => unreachable!(),
     }
     if !incomplete.is_empty() {
         stream.incomplete_commands += 1;

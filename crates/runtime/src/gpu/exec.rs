@@ -24510,7 +24510,7 @@ impl Exec {
             clamp_written(cmd);
         }
         CLAMPED[0].fetch_add(1, Ordering::Relaxed);
-        if verify::args_watch_on() && self.recording {
+        if (verify::args_watch_on() || super::defer::passwatch::on()) && self.recording {
             let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
             self.checks.push(verify::card_args(a, cs, ptr as u64 + slot as u64 * 16, local.is_some(), flip));
         }
@@ -34020,6 +34020,9 @@ impl Exec {
             }
         }
         lap.mark(19);
+        super::defer::passwatch::dispatch(self.cmd(), p.addr, &bound.stored, &bound.images, indirect.is_some(), || {
+            format!("{groups:?}{} [{}] batch {} place {} after {} barriers, run {:?}{}{}", if indirect.is_some() { " indirect" } else { "" }, self.name, self.batch_count, self.batch_shaders.len(), self.bars, self.fe2_run, if self.held { " held" } else { "" }, if self.batch_lists { "" } else { " direct" })
+        });
         if verify::args_watch_on() {
             let how = format!("{groups:?}{}{}", if indirect.is_some() { " indirect" } else { "" }, if fill_here { " as a fill" } else { "" });
             let place = format!("batch {} place {} after {} barriers, run {:?}{}{}", self.batch_count, self.batch_shaders.len(), self.bars, self.fe2_run, if self.held { " held" } else { "" }, if self.deferred { " worker" } else { "" });

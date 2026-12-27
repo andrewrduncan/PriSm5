@@ -24,6 +24,7 @@
 //! port's.
 
 pub(crate) mod digest;
+pub mod passwatch;
 
 use ash::vk;
 use ash::vk::Handle;
@@ -150,6 +151,8 @@ enum Op {
     LabelBegin(Span),
     LabelEnd,
     Checkpoint(u64),
+    /// Text for `passwatch` (diagnosis; nothing for the driver).
+    Note(Span),
     /// Host code that records into the command buffer itself (`external`: the upscalers'
     /// libraries), by its index in `List::externals`.
     External(u32),
@@ -271,13 +274,14 @@ fn claimed(cb: vk::CommandBuffer) -> Option<usize> {
 #[inline(always)]
 fn record(cb: vk::CommandBuffer, f: impl FnOnce(&mut List)) -> bool {
     let Some(i) = claimed(cb) else {
-        if digest::active() {
+        if digest::active() || passwatch::on() {
             // Encode direct commands from the same typed arguments. This
             // scratch list has just this command, so no deferred merging occurs.
             let mut list = List::default();
             f(&mut list);
             for op in &list.ops {
                 digest::emitted(cb, op, &list, 0);
+                passwatch::emitted(cb, op, &list);
             }
         }
         return false;
@@ -907,7 +911,7 @@ fn between(op: &Op) -> Between {
                 Between::Compute
             }
         }
-        Op::Dispatch(..) | Op::DispatchBase(..) | Op::DispatchIndirect(..) | Op::BindPipeline(..) | Op::BindSets(..) | Op::PushDescriptors(..) | Op::PushConstants(..) | Op::LabelBegin(..) | Op::LabelEnd | Op::Checkpoint(..) | Op::WriteTimestamp(..) => Between::Compute,
+        Op::Note(..) | Op::Dispatch(..) | Op::DispatchBase(..) | Op::DispatchIndirect(..) | Op::BindPipeline(..) | Op::BindSets(..) | Op::PushDescriptors(..) | Op::PushConstants(..) | Op::LabelBegin(..) | Op::LabelEnd | Op::Checkpoint(..) | Op::WriteTimestamp(..) => Between::Compute,
         // (State of draws; the draws themselves are in a rendering instance, `Other`.)
         Op::Viewports(..) | Op::Scissors(..) | Op::LineWidth(..) | Op::DepthBias(..) | Op::DepthBounds(..) | Op::BlendConstants(..) | Op::StencilCompareMask(..) | Op::StencilWriteMask(..) | Op::StencilReference(..) | Op::BindIndexBuffer(..) | Op::BindVertexBuffers(..) => Between::Compute,
         Op::CullMode(..) | Op::FrontFace(..) | Op::Topology(..) | Op::DepthTestEnable(..) | Op::DepthWriteEnable(..) | Op::DepthCompareOp(..) | Op::DepthBoundsTestEnable(..) | Op::StencilTestEnable(..) | Op::StencilOp(..) | Op::RasterizerDiscardEnable(..) | Op::DepthBiasEnable(..) | Op::PrimitiveRestartEnable(..) => Between::Compute,
@@ -1061,6 +1065,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
             }
         }
         digest::emitted(cb, op, l, skip);
+        passwatch::emitted(cb, op, l);
         let class = if profile { record_class(op) } else { 0 };
         let sampled = profile && k & 63 == phase;
         let start = sampled.then(|| (std::time::Instant::now(), crate::platform::thread_times::own_ns()));
@@ -1175,6 +1180,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                         lb.cmd_begin_debug_utils_label(cb, &vk::DebugUtilsLabelEXT::default().label_name(CStr::from_ptr(at(s).cast::<c_char>())));
                     }
                 }
+                Op::Note(_) => {}
                 Op::LabelEnd => {
                     if let Some(lb) = &c.labels {
                         lb.cmd_end_debug_utils_label(cb);

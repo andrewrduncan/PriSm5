@@ -249,6 +249,10 @@ fn traced_image(base: u64) -> bool {
 
 /// `traced_image`, or an image of the traced width (`DS_TRACE_IMAGE=w<width>`).
 fn traced_key(base: u64, width: u32) -> bool {
+    #[cfg(gpu_vulkan)]
+    if super::vk::defer::passwatch::base(base) {
+        return true;
+    }
     let w = trace_image_watch();
     traced_image(base) || w & 1 << 63 != 0 && w & 0xffff_ffff == width as u64
 }
@@ -270,6 +274,11 @@ fn trace_image_watch() -> u64 {
 static TRACE_FIRST_OVERWRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn trace_image_event(k: &ImageKey, what: std::fmt::Arguments) {
+    #[cfg(gpu_vulkan)]
+    if super::vk::defer::passwatch::base(k.base) {
+        super::vk::defer::passwatch::event(format_args!("cache {:#x} ({}x{} {:?}): {what} at frame {}", k.base, k.width, k.height, k.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)));
+        return;
+    }
     crate::info!("images: trace {:#x} ({}x{}x{} {:?}): {what} at frame {} [{}]", k.base, k.width, k.height, k.layers, k.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), std::thread::current().name().unwrap_or("?"));
 }
 
@@ -20976,6 +20985,8 @@ impl Images {
             super::exec::bury_images(vec![Evicted { image: img.image, mem: img.mem, views: img.views.values().copied().collect(), bytes: img.bytes }]);
             return;
         }
+        #[cfg(gpu_vulkan)]
+        super::vk::defer::passwatch::image(img.image, key.base, || format!("{}x{} {:?} levels {}", key.width, key.height, key.format, key.levels));
         // DS_TRACE_IMAGE=<hex base> (diagnosis): each host image made at that base, how
         // (GPU-written target or texture from guest memory) and by which program's binding.
         {

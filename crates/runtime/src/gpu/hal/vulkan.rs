@@ -844,6 +844,7 @@ impl super::Backend for Vulkan {
         let ci = with_view_min_lod(ci, &mut ml, crate::gpu::vk::ctx().view_min_lod);
         let view = unsafe { crate::gpu::vk::ctx().device.create_image_view(&ci, None) }.map_err(|e| format!("image view: {e}"))?;
         crate::gpu::vk::defer::digest::register_view(view, image, d);
+        crate::gpu::vk::defer::passwatch::view(view, image);
         Ok(view)
     }
 
