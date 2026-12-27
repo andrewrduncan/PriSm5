@@ -462,6 +462,35 @@ pub fn merge_clear<S: std::hash::BuildHasher>(map: &mut std::collections::HashMa
     map.insert(key, (meta, v, kept, layers));
 }
 
+/// `DS_CLEAR_ORDER=0`: a clear decided on the GPU takes any pending one of its image with it, and
+/// one a queue records is not announced to the others, as until 2026-12-27 (comparison).
+pub(super) fn clear_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CLEAR_ORDER").map_or(true, |v| v != "0"))
+}
+
+/// Clears noted while an earlier one of their image was being decided on the GPU: they stay pending.
+pub static CLEARS_NOTED_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A clear of `key` was noted just now: its number, never one given before.
+fn stamp_clear<S: std::hash::BuildHasher>(stamps: &mut std::collections::HashMap<ImageKey, u64, S>, key: ImageKey) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    stamps.insert(key, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+}
+
+/// The pending clear of `key` numbered `stamp` is decided: no longer pending. One noted since
+/// stays, and false: another command processor may note the image's next clear while the commands
+/// deciding this one are recorded; dropped with it, that clear was never made, and the next pass
+/// was tested against the depth of the one before.
+fn settle_clear<S: std::hash::BuildHasher>(pending: &mut std::collections::HashMap<ImageKey, PendingClear, S>, stamps: &mut std::collections::HashMap<ImageKey, u64, S>, key: &ImageKey, stamp: u64) -> bool {
+    if pending.contains_key(key) && stamps.get(key).copied().unwrap_or(0) != stamp {
+        return false;
+    }
+    pending.remove(key);
+    stamps.remove(key);
+    true
+}
+
 /// Merges a pending clear `e` noted later (a held stretch's, a chunk's) into `map`: its own
 /// fill or kept fill wins; with neither, it is an unknown write over what `map` holds. The
 /// layers add up.
@@ -924,6 +953,30 @@ mod clear_tests {
         w[9] = 0x8080_8000;
         assert_eq!(uniform_word(&w), None);
         assert_eq!(uniform_word(&[]), None);
+    }
+
+    #[test]
+    fn a_clear_noted_while_an_earlier_one_is_decided_stays_pending() {
+        let k = key(0x7_0000_0000);
+        let (mut p, mut st) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+        let mut note = |p: &mut std::collections::HashMap<_, _>, st: &mut std::collections::HashMap<_, _>, meta, v| {
+            merge_clear(p, k, meta, v, 0);
+            stamp_clear(st, k);
+            st[&k]
+        };
+        // Listed, then the next clear is noted on other metadata: only that one is left, whole.
+        let first = note(&mut p, &mut st, 0x2000, None);
+        let second = note(&mut p, &mut st, 0x3000, Some(0));
+        assert!(!settle_clear(&mut p, &mut st, &k, first));
+        assert_eq!(p[&k], (0x3000, Some(0), None, 0));
+        // The same entry again by another write is a clear of its own too.
+        assert!(settle_clear(&mut p, &mut st, &k, second) && p.is_empty() && st.is_empty());
+        let first = note(&mut p, &mut st, 0x2000, None);
+        note(&mut p, &mut st, 0x2000, None);
+        assert!(!settle_clear(&mut p, &mut st, &k, first) && p.len() == 1);
+        // Taken by another executor meanwhile: nothing is left to settle.
+        p.clear();
+        assert!(settle_clear(&mut p, &mut st, &k, first));
     }
 
     #[test]
@@ -3629,6 +3682,8 @@ pub struct GatedClear {
     pub run: Option<u32>,
     /// The value of the fill the writes may have replaced.
     pub kept: Option<u32>,
+    /// The pending clear's number when it was listed (`settle_clear`).
+    pub stamp: u64,
     /// The counter of its metadata's page in the write-back's record (buffer, byte offset) and
     /// what it was before the writes. None without front end 2 (macOS): no counter is kept, the
     /// gate takes the metadata's words as written, as the read-back after a drain does.
@@ -6015,6 +6070,13 @@ fn marks(budget: u64) -> (u64, u64) {
     (budget / 100 * super::tune::vram_high(), budget / 100 * super::tune::vram_low())
 }
 
+/// Whether video memory has room for `bytes` more that nobody is short of: no request refused
+/// lately, and the clean-up would not start with them.
+pub(super) fn room_unasked(bytes: u64) -> bool {
+    let Some((used, budget)) = hal::device_budget().filter(|b| b.1 > 0) else { return false };
+    !under_pressure() && used.saturating_sub(hal::idle_image_bytes()).saturating_add(bytes) <= marks(budget).0
+}
+
 /// Where the clean-up starts under the video memory limit; None without one.
 fn limit_start(budget: u64) -> Option<u64> {
     #[cfg(gpu_vulkan)]
@@ -6263,7 +6325,7 @@ pub static BINDINGS_FALLBACK: [std::sync::atomic::AtomicU64; 2] = [const { std::
 
 /// The status line of video-memory pressure (`PRESSURE_SPELLS`).
 pub fn pressure_line() -> String {
-    let split = video_memory_line() + &memory_order_line() + "    " + &hal::memory_status_lines()[3] + "\n";
+    let split = video_memory_line() + &super::workbufs::status() + &memory_order_line() + "    " + &hal::memory_status_lines()[3] + "\n";
     #[cfg(target_os = "linux")]
     let split = split + &super::vk::image_export::status_line();
     let n = PRESSURE_SPELLS.load(std::sync::atomic::Ordering::Relaxed);
@@ -8264,6 +8326,8 @@ pub struct Images {
     /// Images whose fast-clear metadata was written: (metadata address, its
     /// first word when the writer's value is known: `note_meta_fill`).
     pending_clears: HashMap<ImageKey, PendingClear>,
+    /// The number of each one's latest note (`stamp_clear`).
+    clear_stamps: HashMap<ImageKey, u64>,
     /// Images the presenter was given (`rendered_at`): it uses them after the lock is let go, with no
     /// batch open and none counted, so none may be replaced under it (`promote_image`).
     shown: super::fx::Set<ImageKey>,
@@ -12923,9 +12987,22 @@ impl GpuReload {
         Ok((gb, 4 * GATE_OPEN_AT as u64))
     }
 
-    /// Bytes its tiled data and its rows take.
-    pub fn buffer_sizes(&self) -> (u64, u64) {
-        (self.plan.t_total.max(256), self.plan.l_total.max(16))
+    /// Bytes its tiled data, copied from the source at `at`, and its rows take (0 for the first:
+    /// it reads them where they are; both for a clear).
+    pub fn buffer_sizes(&self, at: u64) -> (u64, u64) {
+        if !super::workbufs::on() {
+            return (self.plan.t_total.max(256), self.plan.l_total.max(16));
+        }
+        if self.clear.is_some() {
+            return (0, 0);
+        }
+        let copied = self.tiled_there(at).is_none();
+        (if copied { self.plan.t_total.max(256) } else { 0 }, self.plan.l_total.max(16))
+    }
+
+    /// The bytes the detiling reads at `at` in the source, when it can read them where they are.
+    fn tiled_there(&self, at: u64) -> Option<u64> {
+        self.plan.in_place(self.base).filter(|&n| reload_in_place() && at % hal::caps().min_storage_align.max(4) == 0 && n % 4 == 0 && n <= self.size)
     }
 
     /// Records the reload: the image's tiled bytes from `src` (`at`: where `base` lies in it),
@@ -12945,7 +13022,7 @@ impl GpuReload {
         let pipe = detile_pipe()?;
         hal::checkpoint(cmd, hal::mark::UPLOAD, self.base);
         // (Read where they are: a gate left closed then reads nothing either.)
-        let there = self.plan.in_place(self.base).filter(|&n| reload_in_place() && at % hal::caps().min_storage_align.max(4) == 0 && n % 4 == 0 && n <= self.size).map(|n| hal::buffer_range(src, at, n));
+        let there = self.tiled_there(at).map(|n| hal::buffer_range(src, at, n));
         if let (Some(g), Some(store), Some(tiled)) = (self.unless_unwritten, self.store, there) {
             return self.record_stored(cmd, pipe, tiled, g, store, gb, lb);
         }
@@ -14213,7 +14290,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default() }
+        Images { qp, clear_stamps: HashMap::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -16305,6 +16382,7 @@ impl Images {
         self.dcc_extents.retain(|&(_, key), _| key != old && key != new_key);
         if let Some(n) = self.pending_clears.remove(&old) {
             self.pending_clears.insert(new_key, n);
+            stamp_clear(&mut self.clear_stamps, new_key);
             match self.meta_watch.remove(&old) {
                 Some(w) => self.meta_watch.insert(new_key, w),
                 None => self.meta_watch.remove(&new_key),
@@ -16582,9 +16660,11 @@ impl Images {
             return count(3);
         }
         merge_clear(&mut self.pending_clears, key, meta, Some(word), 0);
+        stamp_clear(&mut self.clear_stamps, key);
         self.note_clear_epoch(key);
         if doubted {
             merge_clear(&mut self.pending_clears, key, meta, None, 0);
+            stamp_clear(&mut self.clear_stamps, key);
             CLEARED_READS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.pending_change += 1;
@@ -17548,6 +17628,7 @@ impl Images {
                 }
                 // (A fill's value it replaces is kept for the use: `merge_clear`.)
                 merge_clear(&mut self.pending_clears, key, meta, None, layers);
+                stamp_clear(&mut self.clear_stamps, key);
                 self.note_clear_epoch(key);
                 self.pending_change += 1;
                 if trace_clears() {
@@ -17580,6 +17661,7 @@ impl Images {
                     continue;
                 }
                 merge_clear(&mut self.pending_clears, key, meta, None, layers);
+                stamp_clear(&mut self.clear_stamps, key);
                 self.note_clear_epoch(key);
                 self.pending_change += 1;
                 if trace_clears() {
@@ -17657,6 +17739,7 @@ impl Images {
         for (k, &e) in clears {
             self.native_dcc_unknown.remove(&e.0);
             merge_pending(&mut self.pending_clears, *k, e);
+            stamp_clear(&mut self.clear_stamps, *k);
             self.meta_watch.remove(k);
             self.pending_change += 1;
         }
@@ -17696,6 +17779,7 @@ impl Images {
                     crate::info!("trace clears: claim transfer {o:?} -> {key:?}, metadata {meta:#x}, pending {e:?}, previous binding {:?}, destination words {clear:08x?}", self.meta_of.get(&meta));
                 }
                 merge_pending(&mut self.pending_clears, key, e);
+                stamp_clear(&mut self.clear_stamps, key);
                 self.meta_watch.remove(&o);
                 self.meta_watch.remove(&key);
                 META_CLAIMS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -17785,6 +17869,7 @@ impl Images {
             }
             self.native_dcc_unknown.remove(&meta);
             merge_clear(&mut self.pending_clears, key, meta, Some(v), layers);
+            stamp_clear(&mut self.clear_stamps, key);
             // Published for the draws' check without the lock (`pending_hit`). A fill's entry
             // with no write noted before it in the same `with` (`fill_note_mode` 1 and 2) was
             // missing from the published set: draws passed the image by, and the next parallel
@@ -18007,6 +18092,7 @@ impl Images {
                 None => return left(4),
             };
             let cmask = self.is_cmask(meta);
+            let stamp = self.clear_stamps.get(k).copied().unwrap_or(0);
             for (skip, first, count) in parts {
                 let mut views = Vec::with_capacity((k.levels * count) as usize);
                 for level in 0..k.levels {
@@ -18014,7 +18100,7 @@ impl Images {
                         views.push((self.attachment_view(*k, k.format, level, layer).ok()?, (k.width >> level).max(1), (k.height >> level).max(1)));
                     }
                 }
-                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, run: (layers != 0).then_some(count), kept, counter, before });
+                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, run: (layers != 0).then_some(count), kept, stamp, counter, before });
             }
         }
         Some(out)
@@ -18023,8 +18109,16 @@ impl Images {
     /// The clears `gated_clears` gave are recorded: no longer pending.
     pub fn gated_done(&mut self, done: &[GatedClear]) {
         for g in done {
-            self.pending_clears.remove(&g.key);
-            self.meta_watch.remove(&g.key);
+            let stamp = if clear_order() { g.stamp } else { self.clear_stamps.get(&g.key).copied().unwrap_or(0) };
+            if settle_clear(&mut self.pending_clears, &mut self.clear_stamps, &g.key, stamp) {
+                self.meta_watch.remove(&g.key);
+            } else if self.pending_clears.get(&g.key).is_some_and(|p| p.0 == g.meta || g.run.is_some()) {
+                // (Noted since on the same metadata: what stands there is that one's.)
+                CLEARS_NOTED_SINCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            } else {
+                CLEARS_NOTED_SINCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             // (It may hold clear codes again: marked drawn at the next draw, as after a clear.)
             if g.cmask {
                 self.cmask_cleared(g.meta);
@@ -18050,6 +18144,7 @@ impl Images {
         for k in keys {
             let Some((meta, mut known, kept, layers)) = self.pending_clears.remove(k) else { continue };
             let watch = self.meta_watch.remove(k);
+            self.clear_stamps.remove(k);
             self.pending_change += 1;
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -21195,8 +21290,10 @@ impl Images {
             && meta_layer_bytes(&k).is_none()
         {
             merge_clear(&mut self.pending_clears, k, s.meta, Some(f.word), 0);
+            stamp_clear(&mut self.clear_stamps, k);
             if f.doubted {
                 merge_clear(&mut self.pending_clears, k, s.meta, None, 0);
+                stamp_clear(&mut self.clear_stamps, k);
             }
             self.pending_change += 1;
             if trace_clears() {
@@ -21210,6 +21307,7 @@ impl Images {
         {
             self.zero_clears.remove(&s.meta);
             merge_clear(&mut self.pending_clears, k, s.meta, Some(0), 0);
+            stamp_clear(&mut self.clear_stamps, k);
             self.pending_change += 1;
             if trace_clears() {
                 crate::info!("trace clears: {:#x} ({:?} {}x{}) bound with clear words {:08x?} after its clear was applied with others: cleared again", k.base, k.format, k.width, k.height, s.clear);

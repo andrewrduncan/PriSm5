@@ -1180,6 +1180,7 @@ fn reap_spans() {
     give_back_guest();
     let t_spans = t.elapsed();
     reap_dead_images();
+    super::workbufs::reap();
     reap_dead_pipes();
     maybe_evict_pipes();
     let t_images = t.elapsed();
@@ -19476,9 +19477,9 @@ pub struct Exec {
     /// The metadata its commands' textures and targets name (`metas_filled`).
     held_metas: HashSet<u64>,
     /// `clear_on_gpu`'s buffers with their sizes.
-    clear_bufs: Vec<(hal::Buffer, u64)>,
+    clear_bufs: super::workbufs::WorkBuffer,
     /// `reload_on_gpu`'s buffers with their sizes: the tiled bytes', the rows', the gate's.
-    reload_bufs: [Vec<(hal::Buffer, u64)>; 3],
+    reload_bufs: [super::workbufs::WorkBuffer; 3],
     /// The images its commands used.
     held_keys: HashSet<super::images::ImageKey>,
     /// A held executor's stretch: what the held runs' chunks it collected write (their batches
@@ -21371,7 +21372,7 @@ impl Exec {
                 held_singles: Default::default(),
                 held_later: Vec::new(),
                 held_metas: HashSet::new(),
-                clear_bufs: Vec::new(),
+                clear_bufs: Default::default(),
                 reload_bufs: Default::default(),
                 held_keys: HashSet::new(),
                 held_extra: super::ranges::Ranges::new(),
@@ -25400,8 +25401,7 @@ impl Exec {
         if check || !super::images::with(|im| im.clears_known(keys)) {
             if !check && self.clear_on_gpu(keys) {
                 // (Those whose value a fill gave.)
-                let clears = super::images::with(|im| im.take_clears(keys));
-                self.record_fast_clears(clears, false);
+                self.take_and_clear(keys, false);
                 return;
             }
             if self.stopped {
@@ -25412,9 +25412,44 @@ impl Exec {
                 return;
             }
         }
-        let clears = super::images::with(|im| im.take_clears(keys));
         CLEAR_VIA.with(|v| v.set(RESOLVE_SITE.with(|s| s.get())));
+        self.take_and_clear(keys, check);
+    }
+
+    /// Takes the clears pending for `keys` and records them. They are announced (`fixed_here`)
+    /// before they stop counting as pending: a queue that takes one keeps it in the batch it still
+    /// records, and another queue's draw into the image, with nothing pending to see, was
+    /// submitted before it; the clear then wiped what the draw had written.
+    fn take_and_clear(&mut self, keys: &[super::images::ImageKey], check: bool) {
+        let mut told = None;
+        if super::images::clear_order() {
+            let pending: Vec<super::images::ImageKey> = super::images::with(|im| keys.iter().filter(|k| im.clears_pending(std::slice::from_ref(k))).copied().collect());
+            if !pending.is_empty() && (self.held || self.deferred) {
+                // (A recorder's batches wait for the main command processor: not announced.)
+                CLEARS_TOLD[1].fetch_add(1, Ordering::Relaxed);
+            } else if !pending.is_empty() && fixes_open() {
+                // (A submission takes the announcement back: what may end the batch, or needs one
+                // open, comes before it. From here to the last clear nothing submits.)
+                self.xq_image_work();
+                self.begin();
+                if self.recording {
+                    told = Some((self.fixes_here, self.batch_count));
+                    self.fixed_here(pending.into_iter(), "fast clear");
+                    CLEARS_TOLD[0].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let clears = super::images::with(|im| im.take_clears(keys));
+        let none = clears.is_empty();
         self.record_fast_clears(clears, check);
+        let Some((had, batch)) = told else { return };
+        if !self.recording || self.batch_count != batch {
+            CLEARS_TOLD[2].fetch_add(1, Ordering::Relaxed);
+            self.report("a batch ended between a fast clear's announcement and the clear".into());
+        } else if none && !had {
+            // (Another queue took them in between: nobody has to wait for this batch.)
+            self.fixes_queued();
+        }
     }
 
     /// Records the fast clears pending for `keys` by shader writes that may have reached their
@@ -25651,16 +25686,9 @@ impl Exec {
         (start <= base && end >= base.checked_add(size)?).then_some((buf, base - start))
     }
 
-    /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions; outgrown ones stay, as
-    /// `reload_buffers`'s do.
+    /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions, as `reload_buffers`'s.
     fn clear_regions(&mut self, need: u64) -> Option<hal::Buffer> {
-        if let Some(&(b, _)) = self.clear_bufs.last().filter(|b| b.1 >= need) {
-            return Some(b);
-        }
-        let n = need.next_power_of_two().max(64 << 10);
-        let (b, _) = hal::device_buffer(n, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::PREDICATE).ok()?;
-        self.clear_bufs.push((b, n));
-        Some(b)
+        self.clear_bufs.get(need.max(64 << 10), hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::PREDICATE)
     }
 
     /// A target bound now with metadata `meta` (a draw's colour or depth target): a fast clear
@@ -26099,7 +26127,7 @@ impl Exec {
                     _ => return no(4),
                 }
             }
-            let (t, l) = r.buffer_sizes();
+            let (t, l) = r.buffer_sizes(from.last().map_or(0, |f| f.1));
             need = [need[0].max(t), need[1].max(l), need[2].max(r.gate_size())];
         }
         let Some(bufs) = self.reload_buffers(need) else { return no(5) };
@@ -26250,19 +26278,14 @@ impl Exec {
     }
 
     /// Video-memory buffers of at least `need` bytes for `reload_on_gpu`: this executor's, used by
-    /// one reload after the other. Outgrown ones stay (batches under way use them; sizes double).
+    /// one reload after the other (`workbufs`). The first is a stand-in when nothing is copied
+    /// there (`GpuReload::buffer_sizes`).
     fn reload_buffers(&mut self, need: [u64; 3]) -> Option<[hal::Buffer; 3]> {
-        let get = |v: &mut Vec<(hal::Buffer, u64)>, n: u64| {
-            if let Some(&(b, _)) = v.last().filter(|b| b.1 >= n) {
-                return Some(b);
-            }
-            let n = n.next_power_of_two().max(1 << 20);
-            let (b, _) = hal::device_buffer(n, hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).ok()?;
-            v.push((b, n));
-            Some(b)
-        };
+        let usage = hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
         let [t, l, g] = &mut self.reload_bufs;
-        Some([get(t, need[0])?, get(l, need[1])?, get(g, need[2])?])
+        let gate = g.get(need[2].max(1 << 20), usage)?;
+        let tiled = if need[0] == 0 { gate } else { t.get(need[0].max(1 << 20), usage)? };
+        Some([tiled, l.get(need[1].max(1 << 20), usage)?, gate])
     }
 
     /// Reloads images among `keys` whose guest bytes GPU buffer writes or CP
@@ -34083,6 +34106,10 @@ impl Drop for Exec {
 /// pricing the clears' breaks (FINDINGS.md 2026-11-21 night).
 static CLEAR_RESOLVES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Clears a queue took: [announced to the others, by a parallel or held recorder (not announced),
+/// a batch ended before the clear was in it (never meant)] (`Exec::take_and_clear`).
+static CLEARS_TOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 fn note_clear_resolve(rendering: bool) {
     CLEAR_RESOLVES[0].fetch_add(1, Ordering::Relaxed);
     if rendering {
@@ -34092,9 +34119,13 @@ fn note_clear_resolve(rendering: bool) {
 
 fn clear_pass_line() -> String {
     format!(
-        "    fast-clear resolutions: {}, {} of them ending a rendering instance\n",
+        "    fast-clear resolutions: {}, {} of them ending a rendering instance; clears noted while the image's earlier one was decided, left pending {}; clears announced to the other queues {}, taken by a recorder {}, their batch ended before {}\n",
         CLEAR_RESOLVES[0].load(Ordering::Relaxed),
-        CLEAR_RESOLVES[1].load(Ordering::Relaxed)
+        CLEAR_RESOLVES[1].load(Ordering::Relaxed),
+        super::images::CLEARS_NOTED_SINCE.load(Ordering::Relaxed),
+        CLEARS_TOLD[0].load(Ordering::Relaxed),
+        CLEARS_TOLD[1].load(Ordering::Relaxed),
+        CLEARS_TOLD[2].load(Ordering::Relaxed)
     )
 }
 
