@@ -131,6 +131,7 @@ pub fn on_flip(flip: u64) {
         finish(c, last);
         if !last {
             MORE.store(more - 1, Ordering::SeqCst);
+            watch_reset();
             *g = Some(Capture { flip, text: format!("# frame after flip {flip}\n"), shaders: BTreeSet::new(), events: 0, textures: Default::default(), targets: Default::default(), regsets: Vec::new(), regset_ids: Default::default() });
         }
         return;
@@ -139,6 +140,7 @@ pub fn on_flip(flip: u64) {
     if armed != u64::MAX && flip >= armed {
         ARMED.store(u64::MAX, Ordering::SeqCst);
         MORE.store(if SCENE_PROBE.load(Ordering::Acquire) { 0 } else if UNTIL_NEW.load(Ordering::Acquire) { 120 } else { std::env::var("DS_CAPTURE_COUNT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).saturating_sub(1) }, Ordering::SeqCst);
+        watch_reset();
         *g = Some(Capture { flip, text: format!("# frame after flip {flip}\n"), shaders: BTreeSet::new(), events: 0, textures: Default::default(), targets: Default::default(), regsets: Vec::new(), regset_ids: Default::default() });
         CAPTURE_ON.store(true, Ordering::SeqCst);
         crate::info!("capture: recording the frame after flip {flip}");
@@ -710,29 +712,41 @@ fn texel_hex(b: &[u8]) -> String {
     }
 }
 
-/// The watched pixel of an image a dispatch wrote, against its value after
-/// the previous dispatch that wrote it: " px(x,y) before -> after" (None
-/// when unchanged and `only_changes`).
+/// The watched pixel of an image a dispatch bound, against its value at the
+/// same pixel after the previous dispatch of this capture that bound it:
+/// " px(x,y) before -> after" (None when unchanged and `only_changes`; the
+/// first sighting in a capture says so instead of naming a before-value).
 fn watch_image(t: &super::desc::Tsharp, x: u32, y: u32, only_changes: bool) -> Option<String> {
     let (sx, sy) = scaled(x, y, t.width, t.height);
     let (now, w, h, fmt) = super::images::with(|im| im.texel_of(t, sx, sy)).ok()?;
-    let mut g = LAST_PIXEL.lock();
-    let before = g.get_or_insert_with(Default::default).insert(t.base, now.clone());
-    match before {
+    match previous_texel(t.base, sx, sy, &now) {
         Some(b) if b != now => Some(format!(" px({sx},{sy}) of {w}x{h} {fmt:?} {} -> {}", texel_hex(&b), texel_hex(&now))),
         Some(_) if only_changes => None,
         Some(_) => Some(format!(" px({sx},{sy}) unchanged {}", texel_hex(&now))),
-        None => Some(format!(" px({sx},{sy}) of {w}x{h} {fmt:?} {}", texel_hex(&now))),
+        None => Some(format!(" px({sx},{sy}) of {w}x{h} {fmt:?} {} (first seen in this capture)", texel_hex(&now))),
     }
+}
+
+/// Remembers `now` as the texel at (`base`, `x`, `y`) and returns the one
+/// remembered before, if this capture saw that pixel of that image already.
+fn previous_texel(base: u64, x: u32, y: u32, now: &[u8]) -> Option<Vec<u8>> {
+    LAST_PIXEL.lock().get_or_insert_with(Default::default).insert((base, x, y), now.to_vec())
+}
+
+/// Forgets the remembered texels: a new capture, or another watched pixel,
+/// compares only with what it saw itself.
+fn watch_reset() {
+    *LAST_PIXEL.lock() = None;
 }
 
 pub fn set_watch_pixel(p: Option<(u32, u32)>) {
     *WATCH_PIXEL.lock() = p;
+    watch_reset();
     *WATCH_TEXELS.lock() = None;
 }
 
-/// Last watched-pixel value per image written by dispatches.
-static LAST_PIXEL: Mutex<Option<std::collections::HashMap<u64, Vec<u8>>>> = Mutex::new(None);
+/// Watched-pixel value per (image base, pixel) seen by the current capture's dispatches.
+static LAST_PIXEL: Mutex<Option<std::collections::HashMap<(u64, u32, u32), Vec<u8>>>> = Mutex::new(None);
 
 /// Previous contents of dumped images (changed-pixel counts).
 static LAST_DUMP: Mutex<Option<std::collections::HashMap<(u64, bool), Vec<u8>>>> = Mutex::new(None);
@@ -1364,6 +1378,18 @@ pub fn dispatch(cp: &Cp, what: &str) {
 
 #[cfg(test)]
 mod saved_tests {
+    #[test]
+    fn watched_texels_compare_per_pixel_and_per_capture() {
+        super::watch_reset();
+        // Another pixel of the same image has no before-value of its own yet.
+        assert_eq!(super::previous_texel(0xabc0000, 3, 4, &[1]), None);
+        assert_eq!(super::previous_texel(0xabc0000, 5, 6, &[2]), None);
+        assert_eq!(super::previous_texel(0xabc0000, 3, 4, &[7]), Some(vec![1]));
+        // A new capture (or watched pixel) starts without before-values.
+        super::watch_reset();
+        assert_eq!(super::previous_texel(0xabc0000, 3, 4, &[9]), None);
+    }
+
     #[test]
     fn shader_capture_without_a_run_directory_is_skipped() {
         assert!(crate::run_dir().is_none());
