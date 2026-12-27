@@ -63,7 +63,7 @@ const OTHERS: [&str; 12] = ["rax", "rcx", "rdx", "rbp", "r8", "r9", "r10", "r11"
 /// For every register that points into the guest's memory: the words there and the GPU work that
 /// wrote them (`DS_WRITE_HIST=1`). A pointer or a vtable changed under the title's code shows as a
 /// value of another kind among its neighbours.
-pub(super) fn written(pointers: [u64; 4], others: [u64; 12]) {
+pub(super) fn written(fault: u64, pointers: [u64; 4], others: [u64; 12]) {
     if !crate::gpu::writehist::on() {
         return;
     }
@@ -79,10 +79,76 @@ pub(super) fn written(pointers: [u64; 4], others: [u64; 12]) {
         }
         crate::error!("fault words {name} {at:#x}: from {from:#x} {words:x?}; GPU writes over them {}", crate::gpu::writehist::near(from, 96));
     }
+    let read = |at: u64, words: &mut [u64]| (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&at) && read_words(::platform::guestspace::host(at), words);
+    let roots: Vec<u64> = pointers.into_iter().chain(others).collect();
+    let held = holders(fault, &roots, &read);
+    if held.is_empty() {
+        crate::error!("fault value {fault:#x}: in no memory near what the registers point to");
+    }
+    for (at, path) in held {
+        let from = at.saturating_sub(0x40);
+        let mut words = [0u64; 16];
+        read(from, &mut words);
+        crate::error!(
+            "fault value {fault:#x} held at {at:#x} (reached by {path:x?}): from {from:#x} {words:x?}; GPU writes over it {}; unmaps {:?}",
+            crate::gpu::writehist::near(at, 8),
+            crate::mem::unmaps_covering(at)
+        );
+    }
+}
+
+/// Where the faulting address came from: words that hold it, or one up to a page before it (the
+/// access added a field's offset), in what the registers point to and what that points to, up to
+/// eight pointers away (a list's links), with the way there. The first four, the nearest first.
+fn holders(fault: u64, roots: &[u64], read: &dyn Fn(u64, &mut [u64]) -> bool) -> Vec<(u64, Vec<u64>)> {
+    const OBJECTS: usize = 1 << 14;
+    let mut seen: std::collections::HashSet<u64> = Default::default();
+    let mut queue: std::collections::VecDeque<(u64, Vec<u64>)> = roots.iter().map(|&r| (r & !7, Vec::new())).collect();
+    let mut found = Vec::new();
+    while let Some((at, path)) = queue.pop_front() {
+        if seen.len() >= OBJECTS || found.len() >= 4 {
+            break;
+        }
+        if !seen.insert(at) {
+            continue;
+        }
+        // (A register may point into a table: more of it than of an object a link leads to.)
+        let mut words = [0u64; 256];
+        let n = if path.is_empty() && read(at, &mut words) { 256 } else { 16 };
+        if n == 16 && !read(at, &mut words[..16]) {
+            continue;
+        }
+        let mut way = path.clone();
+        way.push(at);
+        for (k, &w) in words[..n].iter().enumerate() {
+            if w != 0 && w <= fault && fault - w < 0x1000 && fault >= 0x1000 {
+                found.push((at + 8 * k as u64, way.clone()));
+            } else if way.len() < 8 && w & 7 == 0 {
+                queue.push_back((w, way.clone()));
+            }
+        }
+    }
+    found
 }
 
 #[cfg(test)]
 mod tests {
+    /// A list whose third link was written over: the link is found from the table's register.
+    #[test]
+    fn the_word_that_held_a_bad_link_is_found() {
+        let mem: std::collections::HashMap<u64, u64> = [(0x10_0040, 0x20_0000), (0x20_0010, 0x30_0000), (0x30_0010, 0x1_0000_0003)].into();
+        let read = |at: u64, words: &mut [u64]| {
+            let there = (0x10_0000..0x40_0000).contains(&at);
+            if there {
+                words.iter_mut().enumerate().for_each(|(k, w)| *w = mem.get(&(at + 8 * k as u64)).copied().unwrap_or(0));
+            }
+            there
+        };
+        let held = super::holders(0x1_0000_0003, &[5, 0x10_0000], &read);
+        assert_eq!(held, [(0x30_0010, vec![0x10_0000, 0x20_0000, 0x30_0000])]);
+        assert!(super::holders(0x7777_0000, &[0x10_0000], &read).is_empty());
+    }
+
     use super::*;
 
     #[test]

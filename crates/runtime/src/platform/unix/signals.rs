@@ -1431,7 +1431,7 @@ fn answer(pointer: usize) {
             crate::mem::describe_host(r.address, 1)
         );
         fault_report::unrecovered(r.address, r.rip, r.pointers);
-        fault_report::written(r.pointers, r.others);
+        fault_report::written(r.address, r.pointers, r.others);
         if let Some(dir) = crate::run_dir() {
             if let Ok(maps) = std::fs::read("/proc/self/maps") {
                 let _ = std::fs::write(dir.join("fault-maps.txt"), maps);
