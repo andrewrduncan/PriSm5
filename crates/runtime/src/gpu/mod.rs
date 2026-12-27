@@ -4019,6 +4019,8 @@ pub mod hal;
 pub mod vk;
 #[cfg(gpu_vulkan)]
 pub mod rtimages;
+#[cfg(gpu_vulkan)]
+pub mod residenttables;
 /// The game window and its input (SDL on Unix, Win32 on Windows).
 #[cfg_attr(unix, path = "../platform/unix/window.rs")]
 #[cfg_attr(windows, path = "vk/window.rs")]
