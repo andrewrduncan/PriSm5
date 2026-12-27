@@ -33,6 +33,17 @@ const OUTPUT_RESOLUTION: u32 = 1;
 /// The vblank rate while the frame rate is uncapped (`tune uncapped`, the PC tab's Frame Rate
 /// Limit): well above what the title renders at, so a frame is shown as soon as it is done.
 pub const UNCAPPED_HZ: f64 = 240.0;
+/// `DS_VRR_STATUS_RANGE=1` (diagnosis): the variable-refresh status block's word 1 carries the
+/// output status's dynamic range instead of 0.
+fn vrr_status_range() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| vrr_status_range_from(std::env::var("DS_VRR_STATUS_RANGE").ok().as_deref()))
+}
+
+fn vrr_status_range_from(v: Option<&str>) -> bool {
+    v.map(str::trim) == Some("1")
+}
+
 /// Dynamic range values of the output status: SDR, and HDR (HDR10).
 const RANGE_SDR: u32 = 1;
 const RANGE_HDR: u32 = 2;
@@ -766,6 +777,11 @@ sysv! {
         if st.is_null() { return ERR_INVALID_ADDRESS; }
         port(h, |_| {
             std::ptr::write_bytes(st, 0, 0x38);
+            // (Diagnosis, `DS_VRR_STATUS_RANGE=1`: word 1 answers the dynamic range reported by
+            // the output status, 2 = HDR; off by default.)
+            if vrr_status_range() {
+                *(st.add(4) as *mut u32) = dynamic_range();
+            }
             0
         }).unwrap_or_else(|e| e)
     }
@@ -1323,6 +1339,16 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     }
 }
 
+
+#[cfg(test)]
+mod vrr_status_tests {
+    #[test]
+    fn the_range_answer_is_off_unless_switched_on() {
+        assert!(!super::vrr_status_range_from(None));
+        assert!(!super::vrr_status_range_from(Some("0")));
+        assert!(super::vrr_status_range_from(Some(" 1")));
+    }
+}
 
 #[cfg(all(test, unix))]
 mod close_tests {
