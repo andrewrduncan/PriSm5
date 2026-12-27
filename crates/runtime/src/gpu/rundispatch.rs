@@ -973,6 +973,8 @@ mod tests {
             computes_addresses: false,
             from: None,
         };
+        // (A first run brings the device up: the debug buffer is the device's.)
+        d.run().unwrap();
         // On the graphics queue, then on a compute queue (the voids were all on compute queues).
         for queue in [None, Some("51")] {
             // SAFETY: as above; no other thread reads the variable between runs.
