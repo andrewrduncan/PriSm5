@@ -836,6 +836,27 @@ mod iter_samples_tests {
         assert!(!iterates_samples(!(1 << 16), !(7 << 4)));
         assert_eq!(translate::PS_ITER_SAMPLES & (0xFFFF | translate::PS_LAYER | translate::PS_FRONT_FACE_ALL_BITS), 0);
     }
+
+    /// Every register `ps_input_addr` reads is one whose write invalidates a cached pixel
+    /// preparation (`reg_lists`), with and without `tune msaa_real`: else a preparation outlives a
+    /// change of that register alone (MW4 switches PS_ITER_SAMPLE draw by draw, one program).
+    #[test]
+    fn every_register_the_pixel_input_word_reads_invalidates_a_cached_preparation() {
+        for ms in [false, true] {
+            let read = std::cell::RefCell::new(Vec::new());
+            // (Every input bit set: each branch reads its registers.)
+            let ctx = |r: u32| {
+                read.borrow_mut().push(r);
+                u32::MAX
+            };
+            let _ = ps_input_addr_with(&ctx, ms);
+            let list = ps_ctx_list(false, ms);
+            for r in read.borrow().iter() {
+                assert!(list.contains(r), "register {r:#x} read with ms_real {ms} is not in the pixel preparation's list");
+            }
+            assert_eq!(list.contains(&PA_SC_MODE_CNTL_1) && list.contains(&DB_EQAA), ms);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2760,18 +2781,7 @@ pub(super) fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         let joined = super::tune::gs_mesh() || super::tune::tess();
         let vs_sh: Vec<u32> = [ES_PGM_LO, ES_PGM_LO + 1, GS_PGM_LO, GS_PGM_LO + 1, GS_RSRC2].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).chain(merged_sh(joined)).collect();
         let ps_sh: Vec<u32> = [PS_PGM_LO, PS_PGM_LO + 1, PS_RSRC2].into_iter().chain(PS_USER_DATA..PS_USER_DATA + 32).collect();
-        // (The depth and stencil state `early_ok` and `ps_key` read: without them every pixel
-        // stage prepared from a snapshot missed, 2026-11-19.)
-        let mut ps_ctx: Vec<u32> = vec![SPI_PS_IN_CONTROL, SPI_PS_INPUT_ADDR, SPI_BARYC_CNTL, SPI_SHADER_COL_FORMAT, CB_SHADER_MASK, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_ALPHA_TO_MASK];
-        ps_ctx.extend((0..32).map(|n| SPI_PS_INPUT_CNTL_0 + 4 * n));
-        ps_ctx.extend((0..8).map(|m| CB_COLOR0_INFO + 0x3C * m));
-        // (Target 0's blend, which `MrtSpec::apply_dual_source` reads: without it a pixel stage
-        // prepared ahead missed, and a cached preparation outlived a change of the blend alone,
-        // its MRT1 export at location 1 where the pipeline blends with source 1.)
-        // (Only where that is on: elsewhere each blend state would prepare the stage again.)
-        if cfg!(gpu_metal) || dual_source_on() {
-            ps_ctx.push(CB_BLEND0_CONTROL);
-        }
+        let ps_ctx = ps_ctx_list(cfg!(gpu_metal) || dual_source_on(), super::images::ms_real());
         // (The clip and viewport state `pos_xform` reads: without it every vertex stage prepared
         // from a snapshot missed, and no draw's pipeline was ever made ahead, 2026-12-17.)
         let vs_ctx: Vec<u32> = [VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C, PA_CL_VS_OUT_CNTL].into_iter().chain(joined_ctx(joined)).collect();
@@ -2785,6 +2795,31 @@ pub(super) fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
     });
     let e = &l[kind as usize];
     (&e.0, &e.1)
+}
+
+/// The context registers a pixel stage's preparation reads (`reg_lists`), with target 0's blend
+/// where dual-source blending is on (`blend0`) and the sample iteration with `tune msaa_real`
+/// (`ms`).
+fn ps_ctx_list(blend0: bool, ms: bool) -> Vec<u32> {
+    // (The depth and stencil state `early_ok` and `ps_key` read: without them every pixel
+    // stage prepared from a snapshot missed, 2026-11-19.)
+    let mut ps_ctx: Vec<u32> = vec![SPI_PS_IN_CONTROL, SPI_PS_INPUT_ADDR, SPI_BARYC_CNTL, SPI_SHADER_COL_FORMAT, CB_SHADER_MASK, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_ALPHA_TO_MASK];
+    ps_ctx.extend((0..32).map(|n| SPI_PS_INPUT_CNTL_0 + 4 * n));
+    ps_ctx.extend((0..8).map(|m| CB_COLOR0_INFO + 0x3C * m));
+    // (Target 0's blend, which `MrtSpec::apply_dual_source` reads: without it a pixel stage
+    // prepared ahead missed, and a cached preparation outlived a change of the blend alone,
+    // its MRT1 export at location 1 where the pipeline blends with source 1.)
+    // (Only where that is on: elsewhere each blend state would prepare the stage again.)
+    if blend0 {
+        ps_ctx.push(CB_BLEND0_CONTROL);
+    }
+    // (The sample iteration `ps_input_addr` reads with `tune msaa_real`, `iterates_samples`:
+    // without it a cached preparation outlived a change of PS_ITER_SAMPLE alone, MW4's draw
+    // by draw with one program. Only where that is on: elsewhere they change nothing.)
+    if ms {
+        ps_ctx.extend([PA_SC_MODE_CNTL_1, DB_EQAA]);
+    }
+    ps_ctx
 }
 
 /// Register writes that invalidate a cached vertex or pixel preparation.
@@ -10765,11 +10800,16 @@ fn a_vertex_snapshot_holds_what_its_preparation_reads() {
 /// `Spec::ps_input_addr` from the context registers: SPI_PS_INPUT_ADDR with the front-face input's
 /// form beside it (`translate::PS_FRONT_FACE_ALL_BITS`), where the input is read.
 fn ps_input_addr(ctx: &dyn Fn(u32) -> u32) -> u32 {
+    ps_input_addr_with(ctx, super::images::ms_real())
+}
+
+/// `ps_input_addr` with `tune msaa_real` given (`ms`).
+fn ps_input_addr_with(ctx: &dyn Fn(u32) -> u32, ms: bool) -> u32 {
     let addr = ctx(SPI_PS_INPUT_ADDR);
     let addr = if addr & 1 << 12 != 0 && ctx(SPI_BARYC_CNTL) & 1 << 24 != 0 { addr | translate::PS_FRONT_FACE_ALL_BITS } else { addr };
     // (With `tune msaa_real`, a program reading ANCILLARY gets the sample only where the draw
     // iterates its samples, `translate::PS_ITER_SAMPLES`: otherwise once a pixel, sample 0.)
-    if addr & 1 << 13 != 0 && super::images::ms_real() {
+    if addr & 1 << 13 != 0 && ms {
         let iter = iterates_samples(ctx(PA_SC_MODE_CNTL_1), ctx(DB_EQAA));
         PS_ANCILLARY_ITER[iter as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if iter {
