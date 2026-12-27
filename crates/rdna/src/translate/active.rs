@@ -95,6 +95,15 @@ impl V {
     fn join(self, b: V) -> V {
         self.map2(b, Tri::join)
     }
+    /// Its quads with any bit set made whole (`s_wqm`): a set bit stays set, and only a mask
+    /// known empty stays empty.
+    fn quads(self) -> V {
+        if self == ZERO {
+            return ZERO;
+        }
+        let set = |t: Tri| if t == Tri::O { Tri::O } else { Tri::U };
+        V { b0: set(self.b0), rest: set(self.rest) }
+    }
     /// A bitwise op by the translator's stem names (`alu::bitop`: a, b).
     fn op(stem: &str, a: V, b: V) -> Option<V> {
         Some(match stem {
@@ -131,6 +140,8 @@ struct Masks<'a> {
     wide: bool,
     /// The wave's lanes (subgroup waves), not this invocation's bit alone.
     whole: bool,
+    /// A scalar write of EXEC keeps this invocation's bit alone (`super::own_lane_exec`).
+    own: bool,
     sg: &'a Appends,
 }
 
@@ -177,6 +188,17 @@ fn clobber(st: &mut State, ins: &Inst) {
 /// One instruction's effect; false where the analysis cannot follow the
 /// program (relative SGPR addressing, calls and computed jumps).
 fn step(st: &mut State, ins: &Inst, m: Masks) -> bool {
+    if !effect(st, ins, m) {
+        return false;
+    }
+    if m.own && matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk) && (writes_sgpr(ins, OP_EXEC_LO) || writes_sgpr(ins, OP_EXEC_HI)) {
+        st[OP_EXEC_LO as usize].rest = Tri::Z;
+        st[OP_EXEC_HI as usize] = ZERO;
+    }
+    true
+}
+
+fn effect(st: &mut State, ins: &Inst, m: Masks) -> bool {
     let sg = m.sg;
     let name = ins.base_name().unwrap_or("");
     if name.starts_with("s_movrel") || name.starts_with("s_subvector_loop") || matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_rfe_b64" | "s_call_b64" | "s_cbranch_join" | "s_cbranch_g_fork" | "s_cbranch_i_fork") {
@@ -230,6 +252,11 @@ fn step(st: &mut State, ins: &Inst, m: Masks) -> bool {
                 "s_not_b64" => {
                     set(st, d, slo.not());
                     set(st, d + 1, shi.not());
+                }
+                "s_wqm_b32" => set(st, d, slo.quads()),
+                "s_wqm_b64" => {
+                    set(st, d, slo.quads());
+                    set(st, d + 1, shi.quads());
                 }
                 "s_cmov_b32" => set(st, d, st[d.min(127) as usize].join(slo)),
                 "s_cmov_b64" => {
@@ -328,15 +355,16 @@ fn exec_zero(st: &mut State) {
 /// Pcs of the instructions at whose start this invocation's EXEC bit is
 /// known set (per-invocation translations only: not lockstep, not
 /// wave-mask mode, not lane votes). Empty where the program uses relative
-/// SGPR addressing or computed jumps.
-pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::HashSet<u32> {
-    follow(code, Masks { wide: wave64, whole: false, sg })
+/// SGPR addressing or computed jumps. `own`: scalar writes of EXEC keep the invocation's bit
+/// alone (`super::own_lane_exec`: not subgroup waves).
+pub(crate) fn known_active(code: &[Inst], wave64: bool, own: bool, sg: &Appends) -> crate::HashSet<u32> {
+    follow(code, Masks { wide: wave64, whole: false, own, sg })
 }
 
 /// Pcs of the instructions at whose start every lane of the wave is known on, for subgroup waves
 /// in workgroups that fill their waves.
 pub(crate) fn wave_active(code: &[Inst], wave64: bool) -> crate::HashSet<u32> {
-    follow(code, Masks { wide: wave64, whole: true, sg: &Appends::default() })
+    follow(code, Masks { wide: wave64, whole: true, own: false, sg: &Appends::default() })
 }
 
 fn follow(code: &[Inst], m: Masks) -> crate::HashSet<u32> {
@@ -461,7 +489,7 @@ mod tests {
 
     fn known(words: &[u32]) -> Vec<u32> {
         let code = crate::decode_program(words).unwrap();
-        let mut v: Vec<u32> = known_active(&code, true, &Appends::default()).into_iter().collect();
+        let mut v: Vec<u32> = known_active(&code, true, true, &Appends::default()).into_iter().collect();
         v.sort();
         v
     }
@@ -504,7 +532,7 @@ mod tests {
         assert_eq!(v, vec![0x00, 0x04, 0x14, 0x18, 0x24]);
     }
 
-    /// EXEC from a lane read is not known, nor after an execz past it; the
+    /// EXEC from a lane read is not known until an execz past it; the
     /// all-lanes idiom (EXEC | ~EXEC) is.
     #[test]
     fn unknown_mask_and_all_lanes() {
@@ -512,12 +540,35 @@ mod tests {
             0x7E100500, // 0x00 v_readfirstlane_b32 s8, v0
             0xBEFE0408, // 0x04 s_mov_b64 exec, s[8:9]
             0xBF880001, // 0x08 s_cbranch_execz 0x10
-            0x7E0402F2, // 0x0c v_mov_b32 v2, 1.0      (not known: EXEC's other bits)
+            0x7E0402F2, // 0x0c v_mov_b32 v2, 1.0      (known: EXEC keeps the own bit alone)
             0xBE8A287E, // 0x10 s_orn2_saveexec_b64 s[10:11], exec
             0x7E060280, // 0x14 v_mov_b32 v3, 0        (known: every lane)
             0xBF810000, // 0x18 s_endpgm
         ];
-        assert_eq!(known(&words), vec![0x00, 0x04, 0x14, 0x18]);
+        assert_eq!(known(&words), vec![0x00, 0x04, 0x0c, 0x14, 0x18]);
+        // Where such a write keeps other lanes' bits, the execz tells nothing of this one's.
+        let code = crate::decode_program(&words).unwrap();
+        assert!(!known_active(&code, true, false, &Appends::default()).contains(&0x0c));
+    }
+
+    /// Whole quads (s_wqm) keep a lane that is on; one that may be off is not known after it, as
+    /// a neighbour may have switched it on or not.
+    #[test]
+    fn whole_quads() {
+        let words = [
+            0xBE88047E, // 0x00 s_mov_b64 s[8:9], exec
+            0xBEFE0A7E, // 0x04 s_wqm_b64 exec, exec
+            0x7E060280, // 0x08 v_mov_b32 v3, 0        (known)
+            0x7C020280, // 0x0c v_cmp_lt_f32 vcc, 0, v1
+            0xBEFE046A, // 0x10 s_mov_b64 exec, vcc
+            0xBEFE0A7E, // 0x14 s_wqm_b64 exec, exec
+            0x7E060280, // 0x18 v_mov_b32 v3, 0        (not known)
+            0xBEFE0408, // 0x1c s_mov_b64 exec, s[8:9]
+            0xBF810000, // 0x20 s_endpgm               (known: restored)
+        ];
+        let names: Vec<_> = crate::decode_program(&words).unwrap().iter().filter_map(|i| i.name().map(str::to_string)).collect();
+        assert_eq!(names[1], "s_wqm_b64");
+        assert_eq!(known(&words), vec![0x00, 0x04, 0x08, 0x0c, 0x10, 0x20]);
     }
 
     /// A loop whose body narrows EXEC: the header's state is the join of

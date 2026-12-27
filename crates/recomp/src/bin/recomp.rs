@@ -221,6 +221,23 @@ fn imm(a: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `refs <game> <module> <address>...`: the instructions of the module's functions with a memory
+/// operand at one of the addresses (relative to the instruction), and their functions.
+fn refs(a: &[String]) -> Result<(), String> {
+    let img = recomp::image::Image::from_file(read_module(Path::new(&a[0]), &a[1])?)?;
+    let at: Vec<u64> = a[2..].iter().map(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
+    for f in img.functions()? {
+        let mut d = iced_x86::Decoder::with_ip(64, &img.bytes[f.0 as usize..f.1 as usize], f.0, iced_x86::DecoderOptions::NONE);
+        while d.can_decode() {
+            let i = d.decode();
+            if i.is_ip_rel_memory_operand() && at.contains(&i.ip_rel_memory_address()) {
+                println!("{:#x} reads {:#x} (function {:#x}..{:#x})  {i}", i.ip(), i.ip_rel_memory_address(), f.0, f.1);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `guestpc <game> <module> <hex offset>...`: the guest address each offset of the module's
 /// translated code (from the image base, as loaded: a host pc minus the base) comes from.
 fn guestpc(a: &[String]) -> Result<(), String> {
@@ -316,6 +333,7 @@ fn main() {
         Some("translate") if a.len() >= 2 => translate(&a[1..]),
         Some("dis") if a.len() >= 4 => dis(&a[1..]),
         Some("imm") if a.len() >= 5 => imm(&a[1..]),
+        Some("refs") if a.len() >= 4 => refs(&a[1..]),
         Some("hostdis") if a.len() >= 4 => hostdis(&a[1..]),
         Some("guestpc") if a.len() >= 4 => guestpc(&a[1..]),
         Some("symbols") if a.len() >= 3 => symbols(&a[1..]),
@@ -343,6 +361,7 @@ fn main() {
             "       recomp fntest <game> [--module M] [--skip N] [--limit N] [--states N] [--seed N] [--only ADDR]",
             "       recomp dis <game> <module> <hex address> [count] [back]",
             "       recomp imm <game> <module> <hex mask> <hex value>  (instructions with an immediate i: i & mask == value)",
+            "       recomp refs <game> <module> <hex address>...  (instructions with a memory operand there)",
             "       recomp hostdis <game> <module> <hex address> [count]",
             "       recomp guestpc <game> <module> <hex offset of translated code>...",
             "       recomp relocs <game> <module> [hex offset]",

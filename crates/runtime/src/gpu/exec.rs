@@ -18487,6 +18487,40 @@ fn note_batch_by(queue: &str, shaders: &[u64], ns: u64) {
     e[2] += shaders.len() as u64;
 }
 
+/// `gputimes on|off` (control command): the GPU time of every batch that ends meanwhile, by its
+/// contents: (the last batch's end in ticks, [batches, ns, commands] by key). A batch counts from
+/// the end of the one before where they overlap, so the sum is the GPU's busy time. With `tune
+/// split_every 1` a graphics batch is one command: exact for dispatches, while a draw then also
+/// pays for its pass's loads and stores.
+static GPU_TIMES: Mutex<Option<(u64, u64, HashMap<u64, [u64; 3]>)>> = Mutex::new(None);
+static GPU_TIMES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn note_gpu_time(shaders: &[u64], start: u64, end: u64) {
+    let mut g = GPU_TIMES.lock();
+    let Some((_, last, by)) = g.as_mut() else { return };
+    let ns = (end.saturating_sub(start.max(*last)) as f64 * hal::timestamp_period() as f64) as u64;
+    *last = end.max(*last);
+    let e = by.entry(batch_key(shaders)).or_insert([0; 3]);
+    *e = [e[0] + 1, e[1] + ns, e[2] + shaders.len() as u64];
+}
+
+/// Starts counting `GPU_TIMES`, or ends it and returns the table (ms a frame, the longest first).
+pub fn gpu_times(on: bool) -> Option<String> {
+    let flips = super::FRAMES.load(Ordering::Relaxed);
+    GPU_TIMES_ON.store(on, Ordering::Relaxed);
+    let was = std::mem::replace(&mut *GPU_TIMES.lock(), on.then(|| (flips, 0, HashMap::new())));
+    let (from, _, by) = was.filter(|_| !on)?;
+    let n = flips.saturating_sub(from).max(1) as f64;
+    let mut v: Vec<_> = by.into_iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1[1]));
+    let all: u64 = v.iter().map(|x| x.1[1]).sum();
+    let mut s = format!("{:.2} ms a frame over {n} frames\n", all as f64 / 1e6 / n);
+    for (k, [batches, ns, commands]) in v {
+        s.push_str(&format!("{:.3} ms  {:.1} batches  {:.1} commands  {}\n", ns as f64 / 1e6 / n, batches as f64 / n, commands as f64 / n, batch_key_name(k)));
+    }
+    Some(s)
+}
+
 fn batch_by_lines() -> String {
     let g = BATCH_BY.lock();
     let Some(m) = g.as_ref() else { return String::new() };
@@ -18534,6 +18568,9 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
     super::titlestamps::batch_done(bq, seq, got_be.then_some(be), shaders.len() as u32);
     if got_be {
         let start = if got_pre && pre[0] != 0 && pre[0] < be[0] { pre[0] } else { be[0] };
+        if GPU_TIMES_ON.load(Ordering::Relaxed) {
+            note_gpu_time(shaders, start, be[1]);
+        }
         super::hitch::gpu_batch(queue, seq, start, be[1], shaders.len() as u32, batch_key(shaders), || {
             // Its leading commands and its other operations (copies, fills,
             // merges and their sizes).

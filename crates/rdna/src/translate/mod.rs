@@ -6608,7 +6608,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // Lockstep mode (see the module documentation).
     tr.lockstep = lockstep;
     if spec.known_active && !spec.partial && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
-        tr.known_active = active::known_active(code, spec.wave64, &tr.sg);
+        tr.known_active = active::known_active(code, spec.wave64, !tr.sg_waves, &tr.sg);
     }
     // Subgroup waves the workgroup fills: where every lane is on.
     let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();

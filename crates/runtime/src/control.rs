@@ -92,7 +92,7 @@ pub const COMMANDS: &[&str] = &[
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
-    "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
+    "findsize", "setsize", "frametimes", "gputimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "memscan", "panel", "fds", "peek", "quit",
 ];
@@ -975,6 +975,35 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 info!("frame times at flip {flip}: {}", gpu::pacing::report_and_reset());
                 Ok(())
             }
+            "findsize" => {
+                // `findsize <w> <h>`: every place in the title's memory holding that size (two u32,
+                // two f32 or two u16 in a row), to `sizes.txt` in the run's directory, numbered.
+                match (parts.next().and_then(|v| v.parse().ok()), parts.next().and_then(|v| v.parse().ok())) {
+                    #[cfg(unix)]
+                    (Some(w), Some(h)) => find_size(w, h),
+                    _ => Err("usage: findsize <w> <h>".into()),
+                }
+            }
+            "setsize" => {
+                // `setsize <from> <to> <w> <h>`: places `from` up to `to` of the last `findsize`
+                // given another size, where they still hold the one found.
+                let v: Vec<u32> = parts.by_ref().map_while(|v| v.parse().ok()).collect();
+                match v[..] {
+                    [from, to, w, h] => set_size(from as usize, to as usize, w, h),
+                    _ => Err("usage: setsize <from> <to> <w> <h>".into()),
+                }
+            }
+            "gputimes" => {
+                // `gputimes on`, `gputimes off`: the GPU's time by shader between the two, a table in
+                // the run's directory (`gpu::exec::gpu_times`).
+                if let Some(t) = gpu::exec::gpu_times(parts.next() != Some("off")) {
+                    info!("gpu times at flip {flip}: {}", t.lines().next().unwrap_or(""));
+                    if let Some(d) = crate::run_dir() {
+                        let _ = std::fs::write(d.join("gputimes.txt"), t);
+                    }
+                }
+                Ok(())
+            }
             "traceclears" => {
                 // `traceclears on|off`: the fast-clear trace (`DS_TRACE_CLEARS`) from now on, or
                 // no longer (diagnosis of one scene without tracing the way there).
@@ -1484,6 +1513,106 @@ const FSCAN_COPY_PAGES: usize = 16384;
 /// executable's load address plus an offset), then `,<hex>` steps that each read the 8 bytes at
 /// the address so far and add the offset: `eboot+330ccb0,720,e8` is a field of an object a field
 /// of the object a global points to points to.
+/// How `find_size` found a size written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SizeAs {
+    U32,
+    F32,
+    U16,
+}
+
+impl SizeAs {
+    /// The size's words (one u16 pair: the first alone).
+    fn words(self, w: u32, h: u32) -> (u32, Option<u32>) {
+        match self {
+            SizeAs::U32 => (w, Some(h)),
+            SizeAs::F32 => ((w as f32).to_bits(), Some((h as f32).to_bits())),
+            SizeAs::U16 => (w & 0xFFFF | h << 16, None),
+        }
+    }
+}
+
+/// The places of the last `findsize`, and the size they hold.
+static SIZES: parking_lot::Mutex<(Vec<(u64, SizeAs)>, (u32, u32))> = parking_lot::Mutex::new((Vec::new(), (0, 0)));
+
+/// `findsize`: resident pages only (none is brought in), at most 4096 places.
+#[cfg(unix)]
+fn find_size(w: u32, h: u32) -> Result<(), String> {
+    let t0 = Instant::now();
+    // (Readable: a page the title may write it may read.)
+    let spans: Vec<(u64, u64)> = mem::MEM.lock().vmas.values().filter(|m| m.kind != mem::VmaKind::Reserved && m.prot & 3 != 0).map(|m| (m.start, m.end())).collect();
+    let page = 4096u64;
+    let host = |a: u64| ::platform::guestspace::host(a);
+    let (mut hits, mut out, mut bytes) = (Vec::new(), String::new(), 0u64);
+    let mut vec = vec![0u8; 1024];
+    for &(lo, hi) in &spans {
+        let mut a = lo & !(page - 1);
+        while a < hi {
+            // (Held while these pages are read: the title unmaps memory of its own accord.)
+            let g = mem::MEM.lock();
+            let end = g.vmas.values().find(|m| m.start <= a && a < m.end() && m.kind != mem::VmaKind::Reserved && m.prot & 3 != 0).map_or(a, |m| m.end().min(hi));
+            if end == a {
+                break;
+            }
+            let n = (end - a).div_ceil(page).min(1024);
+            let known = unsafe { libc::mincore(host(a) as *mut libc::c_void, (n * page) as usize, vec.as_mut_ptr() as *mut _) } == 0;
+            for k in (0..n).filter(|&k| known && vec[k as usize] & 1 != 0) {
+                let at = a + k * page;
+                let words = unsafe { std::slice::from_raw_parts(host(at) as *const u32, (page / 4) as usize) };
+                bytes += page;
+                for (i, &x) in words.iter().enumerate() {
+                    for how in [SizeAs::U32, SizeAs::F32, SizeAs::U16] {
+                        let (first, second) = how.words(w, h);
+                        // (A pair across two pages is not looked for.)
+                        if x == first && second.is_none_or(|y| words.get(i + 1) == Some(&y)) && hits.len() < 4096 {
+                            let near: Vec<String> = words[i.saturating_sub(6)..(i + 10).min(words.len())].iter().map(|v| format!("{v:x}")).collect();
+                            out.push_str(&format!("{} {:#x} {how:?} {}\n", hits.len(), at + 4 * i as u64, near.join(" ")));
+                            hits.push((at + 4 * i as u64, how));
+                        }
+                    }
+                }
+            }
+            drop(g);
+            a += n * page;
+        }
+    }
+    info!("findsize {w}x{h}: {} place(s) in {} MiB ({} ms)", hits.len(), bytes >> 20, t0.elapsed().as_millis());
+    *SIZES.lock() = (hits, (w, h));
+    let d = crate::run_dir().ok_or("no run directory")?;
+    std::fs::write(d.join("sizes.txt"), out).map_err(|e| e.to_string())
+}
+
+/// `setsize`: a place that no longer holds the size found there is left alone.
+fn set_size(from: usize, to: usize, w: u32, h: u32) -> Result<(), String> {
+    let g = SIZES.lock();
+    let (mut set, mut other) = (0, 0);
+    for &(a, how) in g.0.iter().take(to).skip(from) {
+        let (Some(was), new) = (size_at(a, how), how.words(w, h)) else { continue };
+        if was != how.words(g.1.0, g.1.1) {
+            other += 1;
+            continue;
+        }
+        let p = ::platform::guestspace::host(a) as *mut u32;
+        unsafe {
+            p.write_volatile(new.0);
+            if let Some(y) = new.1 {
+                p.add(1).write_volatile(y);
+            }
+        }
+        set += 1;
+    }
+    info!("setsize {from}..{to} {w}x{h}: {set} set, {other} no longer hold {}x{}", g.1.0, g.1.1);
+    Ok(())
+}
+
+fn size_at(a: u64, how: SizeAs) -> Option<(u32, Option<u32>)> {
+    if !(gpu::cp::guest_readable(a, 8) || mem::os_readable(a, 8)) {
+        return None;
+    }
+    let p = ::platform::guestspace::host(a) as *const u32;
+    Some(unsafe { (p.read_volatile(), (how != SizeAs::U16).then(|| p.add(1).read_volatile())) })
+}
+
 fn debug_addr(spec: &str) -> Result<u64, String> {
     let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).map_err(|_| format!("{s}: not hex"));
     let mut steps = spec.split(',');
