@@ -25,7 +25,7 @@ use parking_lot::Mutex;
 #[cfg(gpu_vulkan)]
 use rdna::translate::{block_table, block_zero};
 use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
 const PAGES: u64 = (PT_END - PT_BASE) >> PT_PAGE_SHIFT;
@@ -789,11 +789,30 @@ static OWN: Mutex<Option<std::sync::Arc<OwnFlags>>> = Mutex::new(None);
 /// Batches submitted with flags of their own, and the pages of those.
 pub static OWN_FLAGGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// `DS_PT_OWN=0`: such pages are flagged for all batches at once, as before 2026-12-27 (a batch
+/// `tune pt_own` (0: such pages are flagged for all batches at once, as before 2026-12-27; a batch
 /// submitted before the one with their upload then read what the mirror held).
 fn own_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_PT_OWN").ok().as_deref() != Some("0"))
+    super::tune::pt_own()
+}
+
+/// After a change of `own_on` all chunks are looked at again: the pages told apart are kept by the
+/// other rule.
+fn own_changed() {
+    static WAS: AtomicU32 = AtomicU32::new(2);
+    let now = own_on() as u32;
+    if WAS.load(Ordering::Acquire) == now {
+        return;
+    }
+    let mut m = MIRRORED.lock();
+    if WAS.swap(now, Ordering::AcqRel) == now {
+        return;
+    }
+    for (&at, x) in m.iter_mut() {
+        x.seen = None;
+        seen_at(at).store(0, Ordering::Release);
+    }
+    drop(m);
+    super::fe2::any_changed();
 }
 
 /// Of `own` the pages the mirror holds once the batch about to be queued runs: those a batch queued
@@ -819,7 +838,8 @@ pub(super) fn own_queued(own: OwnFlags, up: &[(u64, u64)], writes: &super::range
 
 /// A batch that uploads `up` and writes `writes` was queued (`fe2::work_queued`).
 pub(super) fn work_queued(up: &[(u64, u64)], writes: &super::ranges::Ranges) {
-    if !own_on() || !super::fe2::on() || !made() {
+    // (Also with `pt_own` 0: switched on later, it needs what was queued before.)
+    if !super::fe2::on() || !made() {
         return;
     }
     for (a, b) in up.iter().copied().chain(writes.iter().map(|(a, n)| (a, a + n))) {
@@ -963,6 +983,7 @@ pub fn point_at_mirror(want: u32, ep: u32) -> Option<std::sync::Arc<OwnFlags>> {
     if !made() || va == 0 || va != MIRROR_AT.load(Ordering::Relaxed) || !mirror_entries() || !super::fe2::on() {
         return None;
     }
+    own_changed();
     // (Read before anything looked at: a change during the look makes the next one look again.)
     let stamp = super::fe2::mirror_stamp();
     if super::tune::mirror_still() && still(LOOKED.load(Ordering::Acquire), stamp, want) {
@@ -998,6 +1019,7 @@ pub fn point_at_mirror(want: u32, ep: u32) -> Option<std::sync::Arc<OwnFlags>> {
 /// bits, and the pages left to the batches that read them (`Mirrored::early`).
 #[allow(clippy::type_complexity)]
 fn flag_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS], [u64; super::fe2::WORDS])]) {
+    let apart = own_on();
     let mut p = PENDING.lock();
     let mut m = MIRRORED.lock();
     // (Runs of pages to change, joined across words: (first page, pages, into the mirror).)
@@ -1011,8 +1033,8 @@ fn flag_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS], [u
         m.seen = Some(*seen);
         for (w, (had, &now)) in m.bits.iter_mut().zip(bits).enumerate() {
             // (A page told apart keeps the flag it has: on, a batch submitted with it wants it.)
-            let now = if own_on() { now | *had & early[w] } else { now | early[w] };
-            m.early[w] = if own_on() { early[w] & !now } else { 0 };
+            let now = if apart { now | *had & early[w] } else { now | early[w] };
+            m.early[w] = if apart { early[w] & !now } else { 0 };
             let mut diff = *had ^ now;
             *had = now;
             while diff != 0 {
