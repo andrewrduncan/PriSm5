@@ -29,7 +29,7 @@ A frame rate belongs to its machine and scene. Don't compare it with another row
 
 The screenshots are captures of PriSm5's own game window.
 
-**Which build.** Unmarked games were tested with what is in the current release, 0.2.3, or older builds.
+**Which build.** Unmarked games were tested with what is in the current release, 0.2.4, or older builds.
 
 - **†** was tested on development builds that are ahead of `main`. Until their fixes reach `main`, these games may not get as far for you.
 
@@ -49,7 +49,7 @@ The screenshots are captures of PriSm5's own game window.
 | [Gran Turismo 7](#gran-turismo-7) | PPSA01317 | 01.710.000 | **In game** | 2026-12-26 | RX 9070 XT | 25 to 34, driving in Music Rally (RX 9070 XT) |
 | [SILENT HILL: The Short Message](#silent-hill-the-short-message) † | PPSA10112 | 01.000.001 | **In game** | 2026-12-23 | RX 9070 XT, Radeon 8060S | About 39, first room, with a setting still being tested; about 14 without it (RX 9070 XT) |
 | [Marvel's Spider-Man 2](#marvels-spider-man-2) † | PPSA08338 | 01.005.001 | **In game** | 2026-12-23 | RX 9070 XT | About 18, street (RX 9070 XT) |
-| [Resident Evil Requiem](#resident-evil-requiem) | PPSA31246 | 01.310.000 | **In game** | 2026-12-26 | M4 Max | About 11, city street (M4 Max) |
+| [Resident Evil Requiem](#resident-evil-requiem) | PPSA31246 | 01.310.000 | **In game** | 2026-12-27 | RX 9070 XT, M4 Max | About 14 to 17, city street (RX 9070 XT) |
 | [Call of Duty: Modern Warfare 4](#call-of-duty-modern-warfare-4) | PPSA01649 | 01.113.000 | **In game** | 2026-12-26 | Radeon 8060S, RX 9070 XT | About 8, start of the first mission, with test options on (Radeon 8060S) |
 | [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-26 | RX 9070 XT, Radeon 8060S | About 14, opening scenes (RX 9070 XT) |
 | [SAROS](#saros) † | PPSA07631 | 01.005.002 | **Menus** | 2026-12-23 | RX 9070 XT | 60, language screen (RX 9070 XT) |
@@ -147,9 +147,9 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the title, the World Map, Used Cars and Music Rally, where the car drives with the controller.
 - **Frame rate:** 25 to 34 fps driving on the RX 9070 XT (2026-12-26).
-- **What has improved:** the sky, the light, the trees, the signs, the course map and all text are drawn now.
+- **What has improved:** the sky, the light, the trees, the signs, the course map and all text are drawn now, and the windscreen's frame and the mirror's rim are whole.
 - **Known problems:** the driver's hands and gloves are black. The first drive stutters while its shaders are prepared.
-- **Builds:** `172a2f0b`, `c609a9f4`.
+- **Builds:** `172a2f0b`, `c609a9f4`, `27d6feaa`.
 
 ### SILENT HILL: The Short Message
 
@@ -183,11 +183,11 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 <img src="images/games/resident-evil-requiem-1.jpg" alt="Resident Evil Requiem on a Mac: a street in the rain" width="400">
 
-- **How far it gets:** on the Mac, the opening's city street, in play. It is new here and has only just started to draw correctly.
-- **Frame rate:** about 11 fps in that street on the M4 Max (2026-12-26).
-- **Known problems:** a few coloured specks in the picture, and the hair and the wet ground do not match a PS5 yet.
-- **Linux and Windows:** on Linux (Radeon 8060S, 2026-12-27) the setup screens and the main menu are drawn with clean text, and a new game starts. The street has not been reached there yet. Windows has not been tried.
-- **Build:** `c609a9f4`.
+- **How far it gets:** the opening's city street, in play, on Linux and on the Mac.
+- **Frame rate:** in that street about 14 fps in third person and 16 to 17 in first person on the RX 9070 XT, about 9 on the Radeon 8060S (Linux, 2026-12-27), and about 11 on the M4 Max (2026-12-26).
+- **Known problems:** on Linux one person or object is torn into long spikes for a single picture now and then. The hair and the wet ground do not match a PS5 yet; on the Mac a few coloured specks remain.
+- **Windows:** not tried yet.
+- **Builds:** `27d6feaa` on Linux, `c609a9f4` on the Mac.
 
 ### Call of Duty: Modern Warfare 4
 
@@ -195,8 +195,9 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the campaign menu, the opening film and the first mission, offline and without signing in.
 - **Frame rate:** about 8 fps at the start of the first mission on the Radeon 8060S, with test options on (2026-12-26). It has not been measured without them.
-- **Known problems:** in the mission giant pieces cover much of the picture and change from frame to frame, so it can't really be played yet ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)). On a first start it can stop once the mission has loaded; a second start runs. It has lost the graphics card in some test runs.
-- **Builds:** development builds of 2026-12-25 and 2026-12-26.
+- **Known problems:** some objects in the mission are black, and it is too slow to really be played yet ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)). On a first start it can stop once the mission has loaded; a second start runs. It has lost the graphics card in some test runs.
+- **What has improved:** the giant pieces that covered the picture are gone, and many black objects have their colours.
+- **Builds:** `27d6feaa` (2026-12-27).
 
 ### Ghost of Yōtei
 
@@ -204,9 +205,9 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the setup screens, the title with its burning tree, the opening scene, the ink film and the scene where you write names on cloth with the touchpad. The touchpad works, but that scene can't be finished yet. Free play has not been reached.
 - **Frame rate:** about 14 fps in the opening scenes on the RX 9070 XT, and 4 to 8 in the heaviest ones (2026-12-26).
-- **What has improved:** fire, torches and clothes are drawn, and skin takes the light around it.
-- **Known problems:** faces and hair look furry, dark shapes cross the picture, and it can stand still for up to 24 seconds in the opening.
-- **Builds:** `172a2f0b` and development builds of 2026-12-26. It needs its base edition marked as owned in its options in the PriSm5 app ([Linux guide](linux.md)).
+- **What has improved:** faces look like skin instead of fur, the ground is drawn, and so are fire, torches and clothes.
+- **Known problems:** hair comes loose from the head for a moment in motion ([#73](https://github.com/andrewrduncan/PriSm5/issues/73)), the picture flickers in places, one scene lacks its flowers and firelight, and it can stand still for up to 24 seconds in the opening.
+- **Builds:** `27d6feaa` (2026-12-27). It needs its base edition marked as owned in its options in the PriSm5 app ([Linux guide](linux.md)).
 
 ### SAROS
 
