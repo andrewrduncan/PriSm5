@@ -14418,6 +14418,11 @@ pub static FOREIGN_WAITS: AtomicU64 = AtomicU64::new(0);
 /// a label held back does (or the writer completed meanwhile)].
 pub static OWN_NARROW: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// The latest batch submitted by any queue with a dispatch that stores where only the GPU knows
+/// (`Exec::blind`), and how many such dispatches there were.
+static BLIND_SEQ: AtomicU64 = AtomicU64::new(0);
+static BLIND_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+
 /// What a read of memory its own queue's work still writes waits for with `tune own_narrow`:
 /// the batch `latest`, the last submitted one that writes it, when neither the batch being
 /// recorded (`open`) nor one closed and not submitted or a label held back (`unsent`) writes
@@ -19674,6 +19679,10 @@ pub struct Exec {
     /// a batch of its own (`reserve`). What it needs of guest memory is copied into the mirror at
     /// its batch's start, which has to be after those stores.
     rt_stored: bool,
+    /// The open batch, and the latest submitted one, with a dispatch that stores where only the GPU
+    /// knows (`shaders::stores_blind`): `blind`.
+    blind_open: bool,
+    blind_seq: u64,
     /// The source line of the last `cmd()` (what was recorded after an open
     /// batched dispatch: `BATCH_MISS_SITES`).
     last_cmd_line: std::cell::Cell<u32>,
@@ -21471,6 +21480,8 @@ impl Exec {
                 title_orders: 0,
                 stretch: 0,
                 rt_stored: false,
+                blind_open: false,
+                blind_seq: 0,
                 last_cmd_line: std::cell::Cell::new(0),
                 cs_streak: (0, 0),
                 cs_peeked: HashSet::new(),
@@ -22426,6 +22437,10 @@ impl Exec {
         self.own_gen += 1;
         self.clean_evict(writes.iter());
         self.last_seq = seq;
+        if std::mem::take(&mut self.blind_open) {
+            self.blind_seq = seq;
+            BLIND_SEQ.fetch_max(seq, Ordering::AcqRel);
+        }
         if has_actions {
             self.last_action_seq = seq;
         }
@@ -22479,6 +22494,7 @@ impl Exec {
             self.clear_open_writes(None);
         }
         self.pending.clear();
+        self.blind_open = false;
         self.open_writes_now();
         self.pending_log.clear();
         self.pending_promises.clear();
@@ -27473,7 +27489,7 @@ impl Exec {
     /// run: it cost ~0.75-0.9 us a stage, every one of its steps paid even when all was clean.
     #[inline]
     fn sync_quick(&self, reads: &[(u64, u64)]) -> bool {
-        if !super::tune::lane() || !super::tune::clean_pages() || !self.run_writes.is_empty() || self.held_run_writes.is_some() || sync_hooks_on() || super::tune::get_trace_sync() {
+        if self.blind() || !super::tune::lane() || !super::tune::clean_pages() || !self.run_writes.is_empty() || self.held_run_writes.is_some() || sync_hooks_on() || super::tune::get_trace_sync() {
             return false;
         }
         // (By region: `tune lane` is on here.)
@@ -27734,7 +27750,7 @@ impl Exec {
         // skip the checks; the others are checked as before.
         let mut dirty = std::mem::take(&mut self.dirty_reads);
         dirty.clear();
-        let reads: &[(u64, u64)] = if super::tune::clean_pages() {
+        let reads: &[(u64, u64)] = if super::tune::clean_pages() && !self.blind() {
             // (This executor's own writes drop their pages from the memo as they are noted,
             // `clean_evict`; stale homes empty it, and any queue's writes in flight do too, or
             // with `tune lane` only the entries of the regions they touch, `RangeLog::regions`.)
@@ -27840,7 +27856,7 @@ impl Exec {
         sync_part(4, &mut tp);
         if self.overlaps_pending(reads) {
             waited.get_or_insert_with(std::time::Instant::now);
-            if self.past_grow && !(self.pending.overlaps_any(reads) || self.closed_overlap(reads)) {
+            if self.past_grow && !(self.blind() || self.pending.overlaps_any(reads) || self.closed_overlap(reads)) {
                 // Held past a label wait, and only batches of its own
                 // submitted before write them: waited for as another queue's
                 // would be.
@@ -28078,7 +28094,7 @@ impl Exec {
     /// None: wait for all as before. A label held back (`late_label`) is in no batch yet, and
     /// a recorder of a parallel run or of a held stretch stops instead of waiting.
     fn own_writer_alone(&self, reads: &[(u64, u64)]) -> Option<u64> {
-        if !super::tune::own_narrow() || self.deferred || self.held || self.past_grow {
+        if !super::tune::own_narrow() || self.deferred || self.held || self.past_grow || self.blind() {
             return None;
         }
         let late = self.late_labels_overlap(reads);
@@ -28091,9 +28107,17 @@ impl Exec {
         }
     }
 
+    /// Whether unfinished work before what is recorded now stores where only the GPU knows
+    /// (`shaders::stores_blind`): anything the CPU reads may be stale until it is done, so every
+    /// read counts as written by it. This queue's own; for work recorded past a label not reached
+    /// yet, any queue's. (Behind a label that was reached, another queue's is complete.)
+    fn blind(&self) -> bool {
+        self.blind_open || self.blind_seq > done_seq() || (self.past_grow || self.held || self.deferred) && BLIND_SEQ.load(Ordering::Acquire) > done_seq()
+    }
+
     /// `overlaps_pending` without pruning (a shared borrow).
     fn overlaps_pending_ro(&self, reads: &[(u64, u64)]) -> bool {
-        self.pending.overlaps_any(reads) || self.inflight.latest(reads, done_seq()).is_some() || self.closed_overlap(reads)
+        self.blind() || self.pending.overlaps_any(reads) || self.inflight.latest(reads, done_seq()).is_some() || self.closed_overlap(reads)
     }
 
     /// Whether work recorded here, or unfinished on any queue, writes into [a, a+n), or its
@@ -28110,7 +28134,7 @@ impl Exec {
     fn overlaps_pending(&mut self, reads: &[(u64, u64)]) -> bool {
         let done = done_seq();
         self.inflight.prune(done);
-        self.pending.overlaps_any(reads) || self.inflight.latest(reads, done).is_some() || self.closed_overlap(reads)
+        self.blind() || self.pending.overlaps_any(reads) || self.inflight.latest(reads, done).is_some() || self.closed_overlap(reads)
     }
 
     /// Whether a closed batch not yet submitted (a deferred executor's)
@@ -32930,6 +32954,11 @@ impl Exec {
                 }
             }
         }
+        if (self.deferred || self.held) && shaders::stores_blind(&p) {
+            // (Whoever takes this executor's batches over would not learn of its stores.)
+            self.stop("stores where only the GPU knows");
+            return Err(STOPPED.into());
+        }
         cull_census(&p);
         pcopy_census(&p, groups, indirect.is_some());
         lap.mark(1);
@@ -33886,6 +33915,10 @@ impl Exec {
         }
         self.unseen.recorded(why);
         self.rt_stored |= p.tr.plan.resources.iter().any(|r| r.runtime && r.written);
+        if shaders::stores_blind(&p) {
+            self.blind_open = true;
+            BLIND_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        }
         trace_cs_images(&self.name, &p, &bound);
         self.tap_cs(&p, &bound);
         self.tap_all(&p, &bound);
@@ -34142,7 +34175,7 @@ fn runtime_writes_line() -> String {
     if run + refused == 0 {
         return String::new();
     }
-    format!("    programs writing through a descriptor only known when they run: {run} translations run (barriers kept around them), {refused} refused (`DS_RUNTIME_BUFFER_WRITES`)\n")
+    format!("    programs writing through a descriptor only known when they run: {run} translations run (barriers kept around them), {refused} refused (`DS_RUNTIME_BUFFER_WRITES`); {} dispatches stored through V#s the GPU made (`DS_GPU_VSHARPS`)\n", BLIND_DISPATCHES.load(Relaxed))
 }
 
 /// Status line of the buffers over a whole heap read through the guest page table

@@ -5,7 +5,7 @@
 use super::cp::{Cp, Space};
 use super::desc::{Tsharp, Vsharp};
 use parking_lot::Mutex;
-use rdna::analysis::{Plan, Prov, Ptr, ResKind};
+use rdna::analysis::{GpuLoads, Plan, Prov, Ptr, ResKind};
 use rdna::translate::{self, ImageDim, MrtSpec, NumClass, Output, PsInput, ResSpec, Spec, Stage};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -533,6 +533,44 @@ fn data_loads_mode() -> Option<bool> {
 /// their data loads are read on the GPU from then on.
 static DATA_WAITERS: parking_lot::RwLock<std::collections::BTreeMap<u64, u64>> = parking_lot::RwLock::new(std::collections::BTreeMap::new());
 static DATA_WAITERS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Those of [`DATA_WAITERS`] that waited for words of buffers' V#s: the GPU takes these too
+/// (`rdna::analysis::GpuLoads::Vsharps`). `DS_GPU_VSHARPS=1` (off without): their dispatches write
+/// where the executor cannot know, so its queue's CPU reads wait for them (`Exec::blind`).
+static VSHARP_WAITERS: parking_lot::RwLock<std::collections::BTreeSet<u64>> = parking_lot::RwLock::new(std::collections::BTreeSet::new());
+
+fn gpu_vsharps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GPU_VSHARPS").is_ok_and(|v| v == "1"))
+}
+
+/// Which loads of the program with code hash `code` the GPU reads.
+pub(crate) fn gpu_loads(code: u64) -> GpuLoads {
+    if !gpu_data_loads(code) {
+        GpuLoads::Cpu
+    } else if gpu_vsharps() && VSHARP_WAITERS.read().contains(&code) {
+        GpuLoads::Vsharps
+    } else {
+        GpuLoads::Data
+    }
+}
+
+/// Whether the translation of `p` was made so ([`GpuLoads::Vsharps`]) and stores through such a V#.
+pub(crate) fn stores_blind(p: &Prepared) -> bool {
+    gpu_vsharps() && gpu_loads(p.code_hash) == GpuLoads::Vsharps && p.tr.plan.resources.iter().any(|r| r.runtime && r.written)
+}
+
+/// Whether the program of `p` may take its buffers' V#s on the GPU: a compute program of buffers
+/// alone, none used with atomics (`refused`: a loop that waits on what other lanes count could
+/// then run without end), with a buffer the CPU resolves from loaded words.
+fn vsharps_fit(p: &Prepared) -> bool {
+    let plan = &p.tr.plan;
+    gpu_vsharps()
+        && p.stage == Stage::Compute
+        && super::pagetable::address() != 0
+        && plan.resources.iter().all(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global) && !r.atomic && !r.picked)
+        && plan.loads.len() > plan.load_data.iter().filter(|&&d| d).count()
+}
+
 /// Waits for a program's data before it counts as one: a wait now and then costs less than the
 /// second translation. (Compute programs only: a draw's pipelines are kept for the next session by
 /// specs its plan then would not have.)
@@ -541,7 +579,8 @@ const DATA_WAITS: u32 = 8;
 /// The recording of `p` waited for GPU work writing [c.0, c.0+c.1), which it read. Counted when
 /// only its data loads read it (a descriptor or pointer there is needed on the CPU as before).
 pub(crate) fn note_data_wait(p: &Prepared, c: (u64, u64)) {
-    if data_loads_mode().is_some() || gpu_data_loads(p.code_hash) {
+    let now = gpu_loads(p.code_hash);
+    if data_loads_mode().is_some() || now == GpuLoads::Vsharps || now == GpuLoads::Data && !vsharps_fit(p) {
         return;
     }
     let hit = |a: u64, n: u64| a < c.0 + c.1 && c.0 < a + n;
@@ -557,6 +596,21 @@ pub(crate) fn note_data_wait(p: &Prepared, c: (u64, u64)) {
     if data == 0 || loads > data {
         if !std::mem::replace(&mut w.1, true) {
             crate::info!("gpu: {:?} shader {:#x} waits for GPU-written descriptors or pointers at {:#x}+{:#x} ({data} data loads of {loads} reads)", p.stage, p.addr, c.0, c.1);
+        }
+        if !vsharps_fit(p) {
+            return;
+        }
+        w.0 += 1;
+        if w.0 < DATA_WAITS {
+            return;
+        }
+        drop(g);
+        // (The set first: whoever finds the program in the map finds it here too.)
+        if VSHARP_WAITERS.write().insert(p.code_hash) {
+            DATA_WAITERS.write().insert(p.code_hash, p.addr);
+            DATA_WAITERS_ANY.store(true, std::sync::atomic::Ordering::Release);
+            BATCH_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            crate::info!("gpu: {:?} shader {:#x} waited {DATA_WAITS} times for V#s GPU work writes ({:#x}+{:#x}): the GPU takes them from now on", p.stage, p.addr, c.0, c.1);
         }
         return;
     }
@@ -576,7 +630,15 @@ pub(crate) fn note_data_wait(p: &Prepared, c: (u64, u64)) {
 /// Salt of the plan keys (and so of the translation cache) of the program with code hash `code` for
 /// `gpu_data_loads`: the two kinds of plan translate to different programs.
 pub(crate) fn plan_mode(code: u64) -> u64 {
-    if gpu_data_loads(code) { loads_salt() } else { 0 }
+    salt_of(gpu_loads(code))
+}
+
+fn salt_of(how: GpuLoads) -> u64 {
+    match how {
+        GpuLoads::Cpu => 0,
+        GpuLoads::Data => loads_salt(),
+        GpuLoads::Vsharps => loads_salt().rotate_left(17),
+    }
 }
 
 /// (Another with `gpu_lengths`: other plans.)
@@ -591,15 +653,19 @@ pub(crate) fn gpu_lengths() -> bool {
     *ON.get_or_init(|| std::env::var("DS_GPU_LENGTHS").ok().as_deref() != Some("0"))
 }
 
-/// Whether `plan_key` was made with `plan_mode`'s salt: the plan made for it goes by its key (a
-/// program can be found waiting between the two).
-fn salted(plan_key: u64, code: u64, user_sgprs: u16, user_base: u16) -> bool {
-    plan_key != code ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56
+/// The mode whose salt (`plan_mode`) `plan_key` was made with: the plan made for it goes by its key
+/// (a program can be found waiting between the two).
+fn salted(plan_key: u64, code: u64, user_sgprs: u16, user_base: u16) -> GpuLoads {
+    match plan_key ^ code ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 {
+        0 => GpuLoads::Cpu,
+        s if s == salt_of(GpuLoads::Vsharps) => GpuLoads::Vsharps,
+        _ => GpuLoads::Data,
+    }
 }
 
 /// The code hash in `k`, a plan key without its user-data bits: with or without the salt.
 pub(crate) fn unsalted(k: u64) -> u64 {
-    if gpu_data_loads(k ^ loads_salt()) { k ^ loads_salt() } else { k }
+    [GpuLoads::Vsharps, GpuLoads::Data].into_iter().map(|how| (how, k ^ salt_of(how))).find(|&(how, code)| gpu_loads(code) == how).map_or(k, |x| x.1)
 }
 
 /// Whether the program found waiting (`note_data_wait`) is `code`: its specs then are not those of
@@ -8499,7 +8565,7 @@ fn a_translations_kept_key_follows_from_its_own() {
     let spec = Spec { user_sgprs: 13, user_base: 8, ..Spec::compute([8, 8, 1]) };
     let code = [0xBF81_0000u32]; // s_endpgm
     let insts = rdna::decode_program(&code).expect("decodes");
-    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, Default::default(), gpu_lengths()));
+    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, GpuLoads::Cpu, gpu_lengths()));
     let out = translate::translate(&insts, &plan, &spec).expect("translates");
     let (plan_key, spec_hash) = (0x1234_5678_9ABC_DEF0, 0x8FED_CBA9_8765_4321);
     let t = translated(&insts, out, &plan, plan_key, spec_hash, spec);
@@ -10761,8 +10827,9 @@ fn pc_census(addr: u64, stage: impl std::fmt::Debug, insts: &[rdna::Inst]) {
 fn a_plan_goes_by_its_key() {
     let (code, users, base) = (0x1234_5678_9abc_def0u64, 16u16, 8u16);
     let key = code ^ (users as u64) << 48 ^ (base as u64) << 56;
-    assert!(!salted(key, code, users, base));
-    assert!(salted(key ^ loads_salt(), code, users, base));
+    assert_eq!(salted(key, code, users, base), GpuLoads::Cpu);
+    assert_eq!(salted(key ^ salt_of(GpuLoads::Vsharps), code, users, base), GpuLoads::Vsharps);
+    assert_eq!(salted(key ^ loads_salt(), code, users, base), GpuLoads::Data);
     // (No program waits here: a hash comes back as it is.)
     assert_eq!(unsalted(code), code);
 }

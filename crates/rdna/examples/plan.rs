@@ -1,4 +1,4 @@
-//! What a program's analysis finds: `plan <program.bin> <user SGPRs> [their first SGPR]` prints
+//! What a program's analysis finds: `plan <program.bin> <user SGPRs> [their first SGPR] [data|vsharps]` (the loads the GPU reads) prints
 //! each resource with its descriptor's words, the errors and notes, the values it wants from the
 //! vertex program (`rdna::flat`), and the upper bits of its own outputs that are the same all over
 //! a draw.
@@ -11,7 +11,13 @@ fn main() {
     let code = rdna::decode_program(&words).expect("a program");
     let users: u16 = a[2].parse().expect("a number");
     let base: u16 = a.get(3).map_or(0, |b| b.parse().expect("a number"));
-    let plan = analysis::analyze(&code, users, base);
+    let how = match a.get(4).map(String::as_str) {
+        Some("data") => analysis::GpuLoads::Data,
+        Some("vsharps") => analysis::GpuLoads::Vsharps,
+        _ => analysis::GpuLoads::Cpu,
+    };
+    let plan = analysis::analyze_opts(&code, users, base, how, true);
+    println!("{} loads resolved when recorded", plan.loads.len());
     for (i, r) in plan.resources.iter().enumerate() {
         println!("{i} {:?}{}{}{}{}", r.kind, if r.read { " read" } else { "" }, if r.written { " written" } else { "" }, if r.runtime { " KNOWN ONLY AT RUN TIME" } else { "" }, if r.open { " length known only at run time" } else { "" });
         for d in &r.dwords {
