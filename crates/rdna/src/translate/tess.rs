@@ -170,10 +170,11 @@ impl Tess {
     }
 
     /// The (u, v) of corner `c` of a patch's triangles, wound as VGT_TF_PARAM says. The
-    /// hardware's TRIANGLE_CCW is a negative signed area in (u, v) and TRIANGLE_CW a positive one:
-    /// the other way round from the API's names, which drivers swap when they set the register
-    /// (an API's ccw domain is the hardware's CW). Wound the other way, every triangle of a
-    /// patch that faces the camera is culled as a back face.
+    /// hardware's TRIANGLE_CCW is counter-clockwise with v pointing down (the domain's origin in
+    /// its upper left), a negative signed area in (u, v) with v up; TRIANGLE_CW a positive one.
+    /// (A Vulkan driver sets TRIANGLE_CCW for a ccw domain with the upper-left origin and the other
+    /// one with the lower-left origin.) Wound the other way, every triangle of a patch that faces
+    /// the camera is culled as a back face.
     pub fn corners(&self) -> Vec<(f32, f32)> {
         let mut v: Vec<(f32, f32)> = if self.domain == DOMAIN_TRI {
             vec![(1.0, 0.0), (0.0, 1.0), (0.0, 0.0)]

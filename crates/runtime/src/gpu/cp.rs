@@ -12480,8 +12480,8 @@ fn group_patches(hw: u32, cap: u32) -> u32 {
     if cap == 0 { hw } else { hw.min(cap) }
 }
 
-/// Whether a VGT_LS_HS_CONFIG value, VGT_TF_PARAM and hull program are met together for the first time
-/// once each, the first 32).
+/// Whether a VGT_LS_HS_CONFIG value, VGT_TF_PARAM and hull program are met together for the first
+/// time (logged once each, the first 32).
 fn tess_new_config(ls_hs: u32, tf: u32, hull: u64) -> bool {
     static SEEN: std::sync::Mutex<Vec<(u32, u32, u64)>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
