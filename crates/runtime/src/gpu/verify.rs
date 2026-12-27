@@ -168,8 +168,8 @@ fn card(name: &str, c: &Check) {
     let slot = c.user[0] as u64 | (c.user[1] as u64) << 32;
     // SAFETY: a slot of a host-visible buffer that lives as long as its executor; the batch completed.
     let took: [u32; 3] = std::array::from_fn(|k| unsafe { std::ptr::read_volatile((::platform::guestspace::host(slot) as *const u32).add(k)) });
-    if super::defer::passwatch::on() {
-        super::defer::passwatch::took(c.addr, c.threads, took[0], c.expected.as_ref().map_or(0, |e| e.0));
+    if super::vk::defer::passwatch::on() {
+        super::vk::defer::passwatch::took(c.addr, c.threads, took[0], c.expected.as_ref().map_or(0, |e| e.0));
     }
     if !args_watch_on() {
         return;
