@@ -32,21 +32,35 @@ enum Vertices {
     Indexed(Vec<u32>, u32),
 }
 
+/// What the pixel stage does.
+#[derive(Clone, Copy, PartialEq)]
+enum Pix {
+    /// Stores the primitive's numbers and its layer.
+    Store,
+    /// Makes a word as visibility passes do (a flag constant chosen by an SDWA select of two
+    /// inline constants, ORed with the XOR of the three vertices' flat values), stores it, and
+    /// exports it to a 32-bit integer target; `mask`: with a sample-mask export before it.
+    Word { mask: bool },
+}
+
 struct Case {
     name: &'static str,
     /// VGT_PRIMITIVE_TYPE: 4 triangle list, 6 strip.
     prim: u32,
     vertices: Vertices,
+    pix: Pix,
 }
 
 fn cases() -> Vec<Case> {
     // Seven triangles in subgroups of four; the layers of the first vertices (low three bits) all differ, one is left out.
     let indices: Vec<u32> = [5u32, 0, 3, 7, 2, 6, 1].iter().enumerate().flat_map(|(p, l)| [(11 * p as u32 + 3) * 8 + l, 1000 - 7 * p as u32, 40 + p as u32]).collect();
     vec![
-        Case { name: "geometry stage: triangle list", prim: 4, vertices: Vertices::Count(21) },
-        Case { name: "geometry stage: triangle strip", prim: 6, vertices: Vertices::Count(9) },
-        Case { name: "geometry stage: 16-bit indices", prim: 4, vertices: Vertices::Indexed(indices.clone(), 2) },
-        Case { name: "geometry stage: 32-bit indices", prim: 4, vertices: Vertices::Indexed(indices.iter().map(|i| i + 0x2_0000).collect(), 4) },
+        Case { name: "geometry stage: triangle list", prim: 4, vertices: Vertices::Count(21), pix: Pix::Store },
+        Case { name: "geometry stage: triangle strip", prim: 6, vertices: Vertices::Count(9), pix: Pix::Store },
+        Case { name: "geometry stage: 16-bit indices", prim: 4, vertices: Vertices::Indexed(indices.clone(), 2), pix: Pix::Store },
+        Case { name: "geometry stage: 32-bit indices", prim: 4, vertices: Vertices::Indexed(indices.iter().map(|i| i + 0x2_0000).collect(), 4), pix: Pix::Store },
+        Case { name: "pixel stage: a select of two inline constants ORed into an exported integer word", prim: 4, vertices: Vertices::Count(21), pix: Pix::Word { mask: false } },
+        Case { name: "pixel stage: the same word after a sample-mask export", prim: 4, vertices: Vertices::Count(21), pix: Pix::Word { mask: true } },
     ]
 }
 
@@ -64,11 +78,21 @@ fn expected(case: &Case) -> Vec<u32> {
     let mut out = vec![UNWRITTEN; LAYERS * SIDE * SIDE * 4];
     for t in primitives(case) {
         let layer = (t[0] & 7) as usize;
+        let px_want = match case.pix {
+            Pix::Store => [t[0], t[1], t[2], layer as u32],
+            Pix::Word { .. } => [word_of(t), t[0], t[0], layer as u32],
+        };
         for px in out[layer * SIDE * SIDE * 4..][..SIDE * SIDE * 4].chunks_exact_mut(4) {
-            px.copy_from_slice(&[t[0], t[1], t[2], layer as u32]);
+            px.copy_from_slice(&px_want);
         }
     }
     out
+}
+
+/// The word `Pix::Word` makes for primitive `t`: 48 or 32 by the low bit of its first number, ORed
+/// with the XOR of its vertices' flat values (all three are its first number).
+fn word_of(t: [u32; 3]) -> u32 {
+    (if t[0] & 1 != 0 { 48 } else { 32 }) | (t[0] ^ t[0] ^ t[0])
 }
 
 /// EXP of v[`v`] to `target`.
@@ -169,6 +193,42 @@ fn pixel() -> Vec<u32> {
     a.words()
 }
 
+/// `pixel`'s address and layer, then the word of `Pix::Word` (v12), stored with the XOR (v13), the
+/// first number and the layer, and exported to MRT0 (with `mask`, a sample-mask export first).
+fn pixel_word(mask: bool) -> Vec<u32> {
+    let mut a = Asm::new();
+    let m = Mods::default();
+    a.sop1("s_mov_b32", M0, S(4));
+    // v_interp_mov_f32 v8 / v9 / v10, p0 / p10 / p20, attr0.x
+    for (k, param) in [(0u32, 2u32), (1, 0), (2, 1)] {
+        a.raw(&[0xC800_0000 | (8 + k) << 18 | 2 << 16 | param]);
+    }
+    a.vop3("v_bfe_u32", 11, &[V(4), I(16), I(11)], m);
+    a.vop1("v_cvt_u32_f32", 6, V(2));
+    a.vop1("v_cvt_u32_f32", 7, V(3));
+    a.vop3("v_lshl_add_u32", 7, &[V(7), I(4), V(6)], m);
+    a.vop3("v_lshl_add_u32", 7, &[V(11), I(8), V(7)], m);
+    a.vop2("v_lshlrev_b32", 7, I(4), 7);
+    a.vop3("v_xor3_b32", 13, &[V(8), V(9), V(10)], m);
+    a.vop2("v_and_b32", 14, I(1), 8);
+    a.vopc("v_cmp_lg_u32", I(0), 14);
+    // v_cndmask_b32 v0, 32, 48 (SDWA, both sources inline constants), as the title has it.
+    a.raw(&[0x0201_60F9, 0x8686_06A0]);
+    a.vop2("v_or_b32", 12, V(0), 13);
+    a.vop1("v_mov_b32", 14, V(8));
+    a.vop1("v_mov_b32", 15, V(11));
+    a.mubuf("buffer_store_dwordx4", 12, 7, 0, I(0), 0, true, false);
+    if mask {
+        // exp mrtz, off, off, v16 (all four samples), off
+        a.vop1("v_mov_b32", 16, I(15));
+        a.raw(&[0xF800_0084, 16 << 16]);
+    }
+    // exp mrt0, v12 done vm
+    a.raw(&[0xF800_1801, 12]);
+    a.end();
+    a.words()
+}
+
 /// A PM4 type-3 packet.
 fn packet(cb: &mut Vec<u32>, op: u32, body: &[u32]) {
     cb.push(3 << 30 | (body.len() as u32 - 1) << 16 | op << 8);
@@ -206,7 +266,8 @@ fn run_with(case: &Case, multi: Option<[u64; 2]>) -> Result<Vec<u32>, String> {
     pair.extend(back());
     let es = copy(&pair, "run-draw program")?;
     let gs = es + back_at;
-    let ps = copy(&pixel(), "run-draw pixel program")?;
+    let ps = copy(&match case.pix { Pix::Store => pixel(), Pix::Word { mask } => pixel_word(mask) }, "run-draw pixel program")?;
+    let word = matches!(case.pix, Pix::Word { .. });
     let size = LAYERS * SIDE * SIDE * 4;
     let out = copy(&vec![UNWRITTEN; size], "run-draw output")?;
     // (Room for any pitch and layer alignment.)
@@ -221,8 +282,8 @@ fn run_with(case: &Case, multi: Option<[u64; 2]>) -> Result<Vec<u32>, String> {
         (0x28C60, (target >> 8) as u32),
         (0x28E40, (target >> 40) as u32),
         (0x28C6C, (LAYERS as u32 - 1) << 13),
-        // 8_8_8_8 UNORM; linear, 2D.
-        (0x28C70, 10 << 2),
+        // 8_8_8_8 UNORM, or 32 UINT for `Pix::Word`; linear, 2D.
+        (0x28C70, if word { 4 << 2 | 4 << 8 } else { 10 << 2 }),
         (0x28C74, 0),
         (0x28EC0, (SIDE as u32 - 1) << 14 | (SIDE as u32 - 1)),
         (0x28EE0, (LAYERS as u32 - 1) | 1 << 24),
@@ -231,10 +292,12 @@ fn run_with(case: &Case, multi: Option<[u64; 2]>) -> Result<Vec<u32>, String> {
         (0x28808, 0xCC_0010),
         (0x28780, 0),
         (0x28800, 0),
-        (0x2880C, 0),
+        // (`Pix::Word { mask }`: MASK_EXPORT_ENABLE and KILL_ENABLE, as the title's pass has them.)
+        (0x2880C, if matches!(case.pix, Pix::Word { mask: true }) { 0x950 } else { 0 }),
         (0x28040, 0),
         (0x28044, 0),
-        (0x28714, 4),
+        // SPI_SHADER_COL_FORMAT: 32_R for the word.
+        (0x28714, if word { 1 } else { 4 }),
         (0x286CC, PS_INPUTS),
         (0x286D0, PS_INPUTS),
         (0x286D8, 1),
@@ -336,7 +399,30 @@ fn run_with(case: &Case, multi: Option<[u64; 2]>) -> Result<Vec<u32>, String> {
     super::submit(super::GFX, vec![(cb_mem, dwords)]);
     super::enqueue(super::GFX, Vec::new(), Some(super::Ctl::Finish));
     wait_label(label, cb_mem, dwords)?;
-    Ok(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(out) as *const u32, size) }.to_vec())
+    let stored = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(out) as *const u32, size) }.to_vec();
+    if word {
+        // The target's layer 0 as the GPU holds it, against the word layer 0's primitive stored.
+        let t = super::desc::Tsharp::decode(&[
+            (target >> 8) as u32,
+            (target >> 40) as u32 | 20 << 20 | ((SIDE as u32 - 1) & 3) << 30,
+            (SIDE as u32 - 1) >> 2 | (SIDE as u32 - 1) << 14,
+            0x204 | 13 << 28,
+            LAYERS as u32 - 1,
+            0,
+            0,
+            0,
+        ]);
+        let (raw, w, h, texel) = super::images::with(|im| im.snapshot_raw(&t)).map_err(|e| format!("target: {e}"))?;
+        let want = stored[0];
+        let got: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        if texel != 4 || w as usize != SIDE || h as usize != SIDE {
+            return Err(format!("target: {w}x{h}, {texel} bytes a texel"));
+        }
+        if let Some(p) = got.iter().position(|&g| g != want) {
+            return Err(format!("target: {} of {} pixels differ from the stored word; at ({}, {}) want {want:#x} got {:#x}", got.iter().filter(|&&g| g != want).count(), got.len(), p % SIDE, p / SIDE, got[p]));
+        }
+    }
+    Ok(stored)
 }
 
 /// Per layer, what differs (`x, y`: the first pixel that does).
@@ -424,11 +510,12 @@ mod tests {
 
     #[test]
     fn programs_decode_and_layers_differ() {
-        for (words, last) in [(front(), "s_setpc_b64"), (back(), "s_endpgm"), (pixel(), "s_endpgm")] {
+        for (words, last) in [(front(), "s_setpc_b64"), (back(), "s_endpgm"), (pixel(), "s_endpgm"), (pixel_word(false), "s_endpgm"), (pixel_word(true), "s_endpgm")] {
             let code = rdna::decode_program(&words).unwrap();
             assert!(code.iter().all(|i| i.name().is_some()));
             assert_eq!(code.last().unwrap().name(), Some(last));
         }
+        assert_eq!((super::word_of([8, 9, 10]), super::word_of([11, 12, 13])), (0x28, 0x3B));
         for case in cases() {
             let mut layers: Vec<u32> = primitives(&case).iter().map(|t| t[0] & 7).collect();
             assert_eq!(layers.len(), 7, "{}", case.name);
