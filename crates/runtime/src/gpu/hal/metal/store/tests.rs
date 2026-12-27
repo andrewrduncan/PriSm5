@@ -139,3 +139,31 @@ fn msl_file_round_trip() {
     flipped[b.len() / 2] ^= 0x40;
     assert!(decode_msl(&flipped).is_none(), "a flipped bit");
 }
+
+/// A library is taken from its file by a store opened later (as a new process), its function in
+/// it and its pipeline found in the archive; a damaged file is compiled again and replaced.
+#[test]
+fn libraries_are_kept() {
+    let src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void kept(device uint* b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = i * 7u; }";
+    let o = MTLCompileOptions::new();
+    let dir = temp_dir("lib");
+    let build = |s: &Store| {
+        let l = s.library(src, "kept", &o).unwrap();
+        let f = l.newFunctionWithName(&NSString::from_str("kept")).unwrap();
+        s.compute_pipeline(hash_bytes(&[src.as_bytes(), b"kept"]), &f).unwrap();
+    };
+    let a = Store::open(Some(&dir), false);
+    build(&a);
+    a.flush();
+    let file = a.dir().unwrap().join("lib").join(format!("{:016x}", hash_bytes(&[src.as_bytes()])));
+    let saved = std::fs::read(&file).expect("the library's file");
+    let b = Store::open(Some(&dir), false);
+    build(&b);
+    assert_eq!((n(&b, ARCHIVE_HIT), n(&b, ARCHIVE_MISS), n(&b, WRITTEN), n(&b, BAD_FILES)), (1, 0, 0, 0), "library from its file, pipeline from the archive");
+    std::fs::write(&file, b"not a library").unwrap();
+    let c = Store::open(Some(&dir), false);
+    build(&c);
+    assert_eq!((n(&c, BAD_FILES), n(&c, WRITTEN)), (1, 1));
+    assert_eq!(std::fs::read(&file).unwrap().len(), saved.len(), "written again");
+    let _ = std::fs::remove_dir_all(&dir);
+}

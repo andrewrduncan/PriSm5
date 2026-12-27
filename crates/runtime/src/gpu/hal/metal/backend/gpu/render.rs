@@ -95,7 +95,7 @@ fn msl(words: &[u32]) -> Result<shader::Msl, String> {
 /// stage combination and state (`compile`), and every new combination compiled its stages again
 /// (newLibraryWithSource on the recording thread: ~10% of the graphics command processor's time in
 /// steady play at the Outpost, 2026-12-09).
-fn lib(source: &str, what: &str) -> Result<Mtl<dyn MTLLibrary>, String> {
+fn lib(source: &str, entry: &str, what: &str) -> Result<Mtl<dyn MTLLibrary>, String> {
     static LIBS: Mutex<Option<HashMap<u64, Shared<Mtl<dyn MTLLibrary>>>>> = Mutex::new(None);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut h);
@@ -104,7 +104,7 @@ fn lib(source: &str, what: &str) -> Result<Mtl<dyn MTLLibrary>, String> {
         LIB_HITS.fetch_add(1, Ordering::Relaxed);
         return Ok(l.0.clone());
     }
-    let l = device().dev.newLibraryWithSource_options_error(&NSString::from_str(source), Some(&compile_options_for(source))).map_err(|e| format!("Metal compile of the {what}: {}", e.localizedDescription()))?;
+    let l = super::super::super::store::global().library(source, entry, &compile_options_for(source)).map_err(|e| format!("Metal compile of the {what}: {e}"))?;
     LIB_MISSES.fetch_add(1, Ordering::Relaxed);
     LIBS.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Shared(l.clone()));
     Ok(l)
@@ -389,10 +389,10 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
         }
     };
     let fmsl = fs_spirv.map(msl).transpose()?;
-    let vlib = lib(&vmsl.source, &vs.name)?;
+    let vlib = lib(&vmsl.source, &vmsl.entry, &vs.name)?;
     let vf = function(&vlib, &vmsl.entry)?;
     let ff = match (&fmsl, fs) {
-        (Some(m), Some(f)) => Some(function(&*lib(&m.source, &f.name)?, &m.entry)?),
+        (Some(m), Some(f)) => Some(function(&*lib(&m.source, &m.entry, &f.name)?, &m.entry)?),
         _ => None,
     };
     let (dpf, spf) = ds_formats(b.depth);
@@ -982,7 +982,7 @@ fn clear_pipeline(colors: &[MTLPixelFormat], mask: u32, depth: MTLPixelFormat, s
          \x20   VOut o; o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, v.depth, 1.0); return o;\n}}\n{fragment}"
     );
     let dev = &device().dev;
-    let l = lib(&src, "clear quad")?;
+    let l = lib(&src, "clear_vs", "clear quad")?;
     let vf = function(&l, "clear_vs")?;
     let ff = function(&l, "clear_fs")?;
     let d = MTLRenderPipelineDescriptor::new();
@@ -1252,7 +1252,7 @@ fn draw_kernels() -> Result<&'static [Compiled; 6], String> {
                 dst[g * 3u + 1u] = fan_index(idx, p[1].z, at + t + 2u);\n\
                 dst[g * 3u + 2u] = fan_index(idx, p[1].z, at);\n\
             }\n";
-        let l = lib(src, "draw kernels")?;
+        let l = lib(src, "count_args", "draw kernels")?;
         let k = |name: &str| -> Result<Compiled, String> {
             let state = device().dev.newComputePipelineStateWithFunction_error(&*function(&l, name)?).map_err(|e| format!("{name}: {}", e.localizedDescription()))?;
             Ok(Compiled { simd: 32, state, layout: Default::default(), local: MTLSize { width: 64, height: 1, depth: 1 }, push_constants: false, dispatch_base: false })

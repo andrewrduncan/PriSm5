@@ -838,7 +838,7 @@ fn title_graphics_stages() {
                 let spec = rdna::translate::mesh::MeshSpec { io: &io, ps_in_mask: 1 | (1 << 20) | (1 << 21) | (1 << 24) | (1 << 25), batch: false, draw_binding: 60 };
                 let mesh = rdna::translate::mesh::vertex_to_mesh(&w, &spec)?;
                 let m = shader::to_msl(&mesh)?;
-                function(&*lib(&m.source, "mesh stage")?, &m.entry)?;
+                function(&*lib(&m.source, &m.entry, "mesh stage")?, &m.entry)?;
                 mesh_ok += 1;
                 Ok::<(), String>(())
             })(),
@@ -850,7 +850,7 @@ fn title_graphics_stages() {
             }
             shader::Stage::Fragment => (|| {
                 let m = shader::to_msl(&w)?;
-                function(&*lib(&m.source, "pixel stage")?, &m.entry)?;
+                function(&*lib(&m.source, &m.entry, "pixel stage")?, &m.entry)?;
                 fs_ok += 1;
                 Ok(())
             })(),
