@@ -110,6 +110,24 @@ mod tests {
         }
     }
 
+    /// This pack only limits optional scratch buffers and turns off an automatic screenshot
+    /// diagnostic. The rendering and executable workarounds stay explicit, and other titles
+    /// retain their own defaults.
+    #[test]
+    fn scratch_limits_and_picture_diagnostics_are_scoped_to_the_pack() {
+        let expected = [("DS_CHANNEL_CHECK", "0"), ("DS_SLOT_VRAM_MIB", "1536")];
+        for mac in [false, true] {
+            let mut settings = defaults("PPSA38500", mac);
+            settings.sort_unstable();
+            assert_eq!(settings, expected);
+            for file in named("env.defaults").filter(|f| f.pack != "PPSA38500") {
+                let settings = defaults(file.pack, mac);
+                assert!(expected.iter().all(|(key, _)| !settings.iter().any(|(k, _)| k == key)), "{}", file.pack);
+            }
+            assert!(defaults("PPSA99999", mac).is_empty());
+        }
+    }
+
     #[test]
     fn packs_are_named_by_a_title_id() {
         assert!(!super::FILES.is_empty());
