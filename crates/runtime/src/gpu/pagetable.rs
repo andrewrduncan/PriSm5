@@ -773,7 +773,7 @@ impl Leads {
             return;
         }
         // (Disjoint and in order: going down from `e`, the ends fall too.)
-        let over: Vec<(u64, u64, u64)> = self.by_guest.range(..e).rev().take_while(|(_, &(end, _))| end > s).map(|(&a, &(end, d))| (a, end, d)).collect();
+        let over: Vec<(u64, u64, u64)> = self.by_guest.range(..e).rev().take_while(|&(_, &(end, _))| end > s).map(|(&a, &(end, d))| (a, end, d)).collect();
         for (a, end, d) in over {
             self.by_guest.remove(&a);
             self.by_dev.remove(&(d, a));
