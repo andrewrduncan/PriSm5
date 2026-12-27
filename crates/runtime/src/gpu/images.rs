@@ -835,6 +835,84 @@ mod first_contents_tests {
     }
 }
 
+/// On the card: a target's memory filled through a buffer ((0, 0, 0, 1) in half floats over its
+/// tiled span), then the target made by a lookup and its first draw's steps (`first_contents`,
+/// `Exec::resolve_overwrites`): a pixel reads (0, 0, 0, 1). With `tune rt_first_contents 0` the
+/// same steps leave it as made, without the fill (zeros: what the particle layer showed at its
+/// new size).
+#[cfg(all(test, target_os = "linux", gpu_vulkan))]
+mod first_contents_card_tests {
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_target_made_after_a_buffer_fill_starts_with_the_fill() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::super::vk::init().unwrap();
+        let (w, h) = (832u32, 468u32);
+        let len = 0x80_0000u64;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len, PAGE, 3).unwrap();
+        let base = crate::mem::MMAP_BASE + 0xA000_0000;
+        MEM.lock().map(base, len, VmaKind::Direct, prot, phys, 0, "first contents test").unwrap();
+        let one = 0x3C00u16;
+        let pixel = |on: u64, at: u64| -> [u16; 4] {
+            assert!(super::super::tune::set("rt_first_contents", on));
+            let s = super::Surface {
+                base: at,
+                format: super::hal::Format::R16G16B16A16_SFLOAT,
+                width: w,
+                height: h,
+                layers: 1,
+                levels: 1,
+                ty3d: false,
+                mip: 0,
+                slice: 0,
+                stencil_base: 0,
+                planes: [None; 2],
+                meta: 0,
+                meta_extent: None,
+                cmask: false,
+                clear: [0, 0],
+            };
+            let span = super::target_tsharp(&super::Images::key_of(&super::Tsharp::decode(&[(at >> 8) as u32, ((at >> 40) & 0xFF) as u32 | 0xc4700000, 0x0074c0cf, 0x91b00fac, 0, 0, 0, 0])).unwrap(), 27).and_then(|t| super::guest_size(&t)).unwrap();
+            assert!(span <= len / 2);
+            // The fill: (0, 0, 0, 1) over the whole span, noted as a GPU buffer write of it.
+            let words = ::platform::guestspace::host(at) as *mut u16;
+            for i in 0..(span / 2) as usize {
+                unsafe { words.add(i).write_volatile(if i % 4 == 3 { one } else { 0 }) };
+            }
+            super::with(|im| im.note_recent_writes(&[(at, span)]));
+            let t = super::target(&s).unwrap();
+            super::first_contents(t.key, 27, false);
+            let mut e = super::super::exec::Exec::new("first-contents").unwrap();
+            e.begin();
+            e.resolve_overwrites(&[t.key]);
+            e.submit_for("first contents test");
+            e.wait_own();
+            let bytes = super::with(|im| {
+                let image = im.map[&t.key].image;
+                im.read_back_level(image, t.key.format, super::aspects(t.key.format), w, h, 0)
+            })
+            .unwrap();
+            let px = |x: usize, y: usize| -> [u16; 4] {
+                let o = (y * w as usize + x) * 8;
+                std::array::from_fn(|c| u16::from_le_bytes([bytes[o + 2 * c], bytes[o + 2 * c + 1]]))
+            };
+            // (Every pixel as the first: the fill is uniform, the image detiled or not.)
+            let first = px(0, 0);
+            for (x, y) in [(w as usize - 1, 0), (0, h as usize - 1), (417, 233), (w as usize - 1, h as usize - 1)] {
+                assert_eq!(px(x, y), first, "pixel ({x}, {y})");
+            }
+            first
+        };
+        // Two bases inside the mapping, a new target at each.
+        assert_eq!(pixel(1, base), [0, 0, 0, one], "with first contents");
+        assert_ne!(pixel(0, base + 0x40_0000), [0, 0, 0, one], "without: made empty");
+        MEM.lock().unmap_range(base, base + len);
+    }
+}
+
 #[cfg(test)]
 mod comeback_tests {
     /// Textures back within 10 s are named by kind, the most bytes first, at most 10.
