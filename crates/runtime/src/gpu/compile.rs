@@ -269,6 +269,22 @@ fn regs_hash(r: &shaders::StageRegs) -> u64 {
     r.ctx.hash(&mut h);
     h.finish()
 }
+/// Scanned draws whose tables named formats that do not exist (`tune::odd_formats`): [left to
+/// their draw, pipelines queued all the same], and with `odd_formats` 2 the keys draws used that
+/// name one: [distinct, those of them made at the draw].
+pub(crate) static ODD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A draw's pipeline key that names such a format (`odd_formats` 2; `created`: made at the draw).
+pub(crate) fn note_odd_draw(hkey: u64, created: bool) {
+    static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
+    if SEEN.lock().get_or_insert_with(Default::default).insert(hkey) {
+        ODD[2].fetch_add(1, Ordering::Relaxed);
+        if created {
+            ODD[3].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// At most this many new draws a scan, but for those of new programs or state (`DrawsSeen::pick`;
 /// 64 left 89 of 305 out in a first boot's 240 s).
 const MAX_DRAW_JOBS: usize = 128;
@@ -360,7 +376,16 @@ fn run_draw(vs: &Slot, ps: Option<&Slot>, g: &super::exec::GfxRegs) {
         None => None,
     };
     GFX[3].fetch_add(1, Ordering::Relaxed);
+    // (Its tables are not written yet, as `scanned_fits` for dispatches: the draw will bind others.)
+    let odd = shaders::odd_formats(&v.tr.spec.resources) || p.as_ref().is_some_and(|p| shaders::odd_formats(&p.tr.spec.resources));
+    if odd && super::tune::odd_formats() == 1 {
+        ODD[0].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let q = super::exec::queue_gfx_ahead(g, &v, p.as_ref());
+    if odd && q == Some(true) {
+        ODD[1].fetch_add(1, Ordering::Relaxed);
+    }
     if q.is_none() && super::exec::compile_trace_on() {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 12 {
@@ -726,7 +751,7 @@ pub fn status() -> String {
     let g: Vec<u64> = GFX.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let gfx = big_status() + &if g[0] > 0 {
         format!(
-            "    graphics pipelines queued ahead at draws that waited: {} scans ({} ms; {}; {} buffers gone on into and {} scans past a CLEAR_STATE, dispatches' scans included), {} draws found, {} handed over ({} over the per-scan limit), {} prepared, {} pipelines queued, {} made or queued already, {} recording nothing, {} not prepared\n",
+            "    graphics pipelines queued ahead at draws that waited: {} scans ({} ms; {}; {} buffers gone on into and {} scans past a CLEAR_STATE, dispatches' scans included), {} draws found, {} handed over ({} over the per-scan limit), {} prepared, {} pipelines queued, {} made or queued already, {} recording nothing, {} not prepared; naming formats that do not exist: {} left to their draw, {} queued, {} keys draws used ({} made there)\n",
             g[0],
             g[9] / 1_000_000,
             scan_ends(true),
@@ -739,7 +764,11 @@ pub fn status() -> String {
             g[4],
             g[5],
             g[6],
-            g[7]
+            g[7],
+            ODD[0].load(Ordering::Relaxed),
+            ODD[1].load(Ordering::Relaxed),
+            ODD[2].load(Ordering::Relaxed),
+            ODD[3].load(Ordering::Relaxed)
         )
     } else {
         String::new()

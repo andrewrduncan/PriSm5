@@ -437,6 +437,10 @@ fn load() {
                         GFX_DEAD[1].fetch_add(1, Ordering::Relaxed);
                     } else if !super::tablelearn::serves_here(r.vs_seen.learn) || r.ps_seen.as_ref().is_some_and(|p| !super::tablelearn::serves_here(p.learn)) {
                         // (Made ahead it would be a pipeline no draw asks for.)
+                    } else if super::tune::odd_formats() == 1 && (super::shaders::odd_formats(&r.vs_seen.resources) || r.ps_seen.as_ref().is_some_and(|p| super::shaders::odd_formats(&p.resources))) {
+                        // (Known, so that a draw making it does not write it again.)
+                        g.set.insert(r);
+                        GFX_ODD.fetch_add(1, Ordering::Relaxed);
                     } else if g.set.insert(r.clone()) {
                         add_recipe(&mut g, rank, r);
                         STATS[LOADED].fetch_add(1, Ordering::Relaxed);
@@ -2379,6 +2383,10 @@ fn gfx_rules(line: &str) -> Option<u32> {
 /// plan mode in recipes is worth it.
 pub(crate) static GFX_DEAD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Loaded recipes passed over because a stage names a format that does not exist
+/// (`tune::odd_formats`).
+static GFX_ODD: AtomicU64 = AtomicU64::new(0);
+
 /// The digests of loaded recipes written without a rules number (before 2026-12-25), the only
 /// ones `mark_if_unfit` marks dead.
 static UNNUMBERED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
@@ -2628,7 +2636,7 @@ pub fn status() -> String {
     let made = if super::tune::precompile() >= 2 {
         let g: Vec<u64> = GFX_DONE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         format!(
-            "{made}; graphics pipelines made from objects: {} ({:.1} s), {} present already, {} failed ({} created for draws measuring LOD statistics in rotation); recipes whose resources no plan of their programs takes: {} marked dead now, {} passed as marked, {} of other preparation rules passed, {} of today's rules failed fitting no plan (not marked); objects' jobs queued again ahead of the start-up ones: {} compute, {} graphics",
+            "{made}; graphics pipelines made from objects: {} ({:.1} s), {} present already, {} failed ({} created for draws measuring LOD statistics in rotation); recipes whose resources no plan of their programs takes: {} marked dead now, {} passed as marked, {} of other preparation rules passed, {} of today's rules failed fitting no plan (not marked), {} passed naming formats that do not exist; objects' jobs queued again ahead of the start-up ones: {} compute, {} graphics",
             g[0],
             g[1] as f64 / 1e9,
             g[2],
@@ -2638,6 +2646,7 @@ pub fn status() -> String {
             GFX_DEAD[1].load(Ordering::Relaxed),
             GFX_DEAD[2].load(Ordering::Relaxed),
             GFX_DEAD[3].load(Ordering::Relaxed),
+            GFX_ODD.load(Ordering::Relaxed),
             URGENT[0].load(Ordering::Relaxed),
             URGENT[1].load(Ordering::Relaxed)
         )

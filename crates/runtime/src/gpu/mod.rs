@@ -352,6 +352,7 @@ pub mod tune {
         Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "seam_note", env: "DS_SEAM_NOTE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "odd_formats", env: "DS_ODD_FORMATS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1171,6 +1172,17 @@ pub mod tune {
     const GS_MESH: usize = 297;
     const SEAM_NOTE: usize = 298;
 
+    /// Graphics stages prepared ahead of their draws whose vertex or typed buffers name formats
+    /// that do not exist (`shaders::odd_formats`: their tables are not written yet). 1: no
+    /// pipeline is made ahead for them, and learned recipes that hold one are passed over (they
+    /// stay in the store); the draw itself makes what it binds, as ever. 0: made and learned like
+    /// any other. 2: as 0, counting the keys that scans queue and that draws use.
+    pub fn odd_formats() -> u64 {
+        get(ODD_FORMATS)
+    }
+
+    const ODD_FORMATS: usize = 299;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1817,6 +1829,7 @@ pub mod tune {
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
         assert_eq!(ALL[SEAM_NOTE].name, "seam_note");
+        assert_eq!(ALL[ODD_FORMATS].name, "odd_formats");
     }
 
     #[cfg(test)]
