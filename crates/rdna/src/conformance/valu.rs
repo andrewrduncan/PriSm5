@@ -433,6 +433,37 @@ fn dot_ops() -> Vec<Op> {
 }
 
 /// The generated VALU cases.
+// RDNA2 ISA's frexp/ldexp descriptions: frexp returns a signed significand
+// and integer exponent; ldexp scales directly, without a separately rounded
+// f32 power of two. Float mode 0xC0 flushes inputs and results.
+fn ldexp_reference(a: u32, b: u32) -> u32 {
+    let x = fi(a);
+    if x == 0.0 || !x.is_finite() { return x.to_bits(); }
+    // Beyond these bounds every finite nonzero f32 already becomes zero or infinity.
+    fo((x as f64 * 2f64.powi((b as i32).clamp(-1024, 1024))) as f32)
+}
+
+fn rare_float_cases() -> Vec<Case> {
+    let mut scaling = f32_grid();
+    scaling.extend([1, 2, 126, 127, 128, 149, 150, 255, 256, i32::MAX as u32]);
+    scaling.extend([-1i32, -2, -126, -127, -128, -149, -150, -255, -256, i32::MIN].map(|x| x as u32));
+    let mant = op("v_frexp_mant_f32", Form::Vop1, |a, _, _| {
+        let x = fi(a).to_bits();
+        if x & 0x7fff_ffff == 0 || x & 0x7f80_0000 == 0x7f80_0000 { x }
+        else { (x & 0x807f_ffff) | 0x3f00_0000 }
+    });
+    let exponent = op("v_frexp_exp_i32_f32", Form::Vop1, |a, _, _| {
+        let e = fi(a).to_bits() >> 23 & 255;
+        if e == 0 || e == 255 { 0 } else { (e as i32 - 126) as u32 }
+    });
+    vec![
+        family("ldexp f32 edge exponents", &scaling, &[op("v_ldexp_f32", Form::Vop3(2), |a, b, _| ldexp_reference(a, b))], false),
+        family("frexp f32 significand", &f32_grid(), &[mant], false),
+        // Integer bits must be exact, even when a negative exponent looks like a NaN.
+        family("frexp f32 exponent", &f32_grid(), &[exponent], true),
+    ]
+}
+
 pub fn cases() -> Vec<Case> {
     let dot = super::BEYOND_MSL.then(|| family("f16 dot", &dot_grid(), &dot_ops(), false));
     let mut v = vec![
@@ -442,5 +473,6 @@ pub fn cases() -> Vec<Case> {
         family("integer compares", &int_grid(), &int_cmp_ops(), true),
     ];
     v.extend(dot);
+    if super::BEYOND_MSL { v.extend(rare_float_cases()); }
     v
 }

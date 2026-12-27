@@ -1923,7 +1923,15 @@ impl<'a, E: Env> Group<'a, E> {
                 "v_sqrt_f32" => Self::fres(&v, fs(0)?.sqrt()),
                 "v_sin_f32" => Self::fres(&v, (fs(0)? * std::f32::consts::TAU).sin()),
                 "v_cos_f32" => Self::fres(&v, (fs(0)? * std::f32::consts::TAU).cos()),
-                "v_ldexp_f32" => Self::fres(&v, fs(0)? * 2f32.powi(us(1)? as i32)),
+                "v_ldexp_f32" => {
+                    let x = fs(0)?;
+                    let exponent = (us(1)? as i32).clamp(-1024, 1024);
+                    // Scale before rounding to f32. A separately rounded f32 power
+                    // over/underflows even when the scaled result is representable.
+                    let r = if x == 0.0 || !x.is_finite() { x }
+                        else { (x as f64 * 2f64.powi(exponent)) as f32 };
+                    Self::fres(&v, r)
+                },
                 "v_frexp_exp_i32_f32" => {
                     let x = fs(0)?;
                     if x == 0.0 || !x.is_finite() { 0 } else { ((x.to_bits() >> 23 & 0xFF) as i32 - 126) as u32 }
@@ -3415,6 +3423,34 @@ mod volume_tests {
         assert_eq!([v(6), v(7), v(8)], [0x1234_9234, 0x9234_56AB, 0x1234_FFF0]);
         drop(g);
         assert_eq!(env.m[8..16], [8, 0xAB, 10, 11, 12, 0xAB, 0x56, 15]);
+    }
+
+    #[test]
+    fn ldexp_scales_before_rounding_and_keeps_special_values() {
+        use crate::asm::Src::*;
+        // Exact powers of two, including cases where the scale alone is outside f32.
+        for (input, exponent, expected) in [
+            (0x0080_0000, 128i32, 0x4080_0000),
+            (0x0080_0000, 149, 0x4b00_0000),
+            (0x7f00_0000, -150, 0x3400_0000),
+            (0x7f7f_ffff, -128, 0x3f7f_ffff),
+            (0x8000_0000, i32::MAX, 0x8000_0000),
+            (0x7f80_0000, i32::MIN, 0x7f80_0000),
+            (0xff80_0000, i32::MIN, 0xff80_0000),
+            (0x3f80_0000, -149, 0), // f32 denormal result flushed in mode 0xC0
+        ] {
+            let mut a = crate::asm::Asm::new();
+            a.vop1("v_mov_b32", 3, L(input));
+            a.vop3("v_ldexp_f32", 5, &[V(3), L(exponent as u32)], crate::asm::Mods::default());
+            a.end();
+            let prog = crate::decode_program(&a.words()).unwrap();
+            let mut env = Volume { nan: false };
+            let mut l = launch();
+            l.float_mode = crate::conformance::FLOAT_MODE;
+            let mut g = Group::new(&prog, &mut env, l);
+            g.run(100).unwrap();
+            assert_eq!(g.waves[0].v[5][0], expected, "{input:08x} scaled by {exponent}");
+        }
     }
 
     // RDNA2 ISA §12.3, printed p111: expand nonempty nibbles and set SCC.
