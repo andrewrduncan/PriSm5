@@ -7840,6 +7840,29 @@ fn odd_null() -> bool {
     *ON.get_or_init(|| std::env::var("DS_ODD_NULL").is_ok_and(|v| v == "1"))
 }
 const MANY_RESOURCES: usize = 32;
+
+/// Whether a compute program of `resources` resources decodes its buffers' formats as it runs
+/// (`odd`: `odd_null`), whatever its V#s hold. Asked by the full preparation and the lean one: with
+/// different answers the lean one would never find the translation.
+fn formats_at_run_time(resources: usize, odd: bool) -> bool {
+    odd && resources >= MANY_RESOURCES
+}
+
+/// Whether the run-time decoder takes `format`. Format 0 and those past 77, images' alone, have no
+/// entry in its table: they read 0.
+fn decodes_at_run_time(format: u8) -> bool {
+    format == 0 || format > 77 || translate::rt_format_entry(format as u16) != 0
+}
+
+#[cfg(test)]
+#[test]
+fn junk_formats_of_large_programs_make_no_variants() {
+    assert!(formats_at_run_time(32, true) && !formats_at_run_time(31, true) && !formats_at_run_time(140, false));
+    // (Those GTA VI's slots held, the real ones and what lay there before them.)
+    for f in [5, 11, 13, 20, 0, 80, 112, 116, 127] {
+        assert!(decodes_at_run_time(f), "{f}");
+    }
+}
 /// Textures bound as none by `odd_null`.
 pub static ODD_NULLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -10055,7 +10078,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let mut growth = 0;
     let mut bound_whole: Vec<usize> = Vec::new();
     spec.learn = translate::Learn::No;
-    let many = plan.resources.len() >= MANY_RESOURCES && odd_null();
+    let many = formats_at_run_time(plan.resources.len(), odd_null());
     for (i, res) in plan.resources.iter().enumerate() {
         let mut w = [0u32; 8];
         let src = match res.dwords.first() {
@@ -10132,9 +10155,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     if res.formatted { (translate::FORMAT_RT, 0) } else { (0, 0) }
                 } else if fmt_mask & (1 << i.min(63)) == 0 {
                     (0, 0)
-                } else if many && spec.stage == Stage::Compute && (v.format == 0 || v.format > 77 || translate::rt_format_entry(v.format as u16) != 0) {
-                    // (Format 0 and those past 77, images' alone, have no entry in the decoder's
-                    // table: they read 0.)
+                } else if many && spec.stage == Stage::Compute && decodes_at_run_time(v.format) {
                     (translate::FORMAT_RT, 0)
                 } else if spec.stage == Stage::Compute && translate::rt_format_entry(v.format as u16) != 0 {
                     if fmt_census_on() {
