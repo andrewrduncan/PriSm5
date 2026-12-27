@@ -312,7 +312,7 @@ fn leads_follow_maps_and_clears() {
     l.set(0x14 * p, 0x16 * p, 0x2000_0000);
     l.set(0x1e * p, 0x22 * p, 0);
     assert_eq!(l.len(), 3);
-    let into = |va, len| l.into(va, len).into_iter().map(|(a, b, _)| (a / p, b / p)).collect::<Vec<_>>();
+    let into = |va, len| l.toward(va, len).into_iter().map(|(a, b, _)| (a / p, b / p)).collect::<Vec<_>>();
     // The first import: its pages before and after the later map, less the cleared tail.
     assert_eq!(into(0x1000_0000, 0x10 * p), [(0x10, 0x14), (0x16, 0x1e)]);
     // Only the part of it that a device range covers.
@@ -361,9 +361,9 @@ fn a_map_between_look_and_clear_keeps_its_new_entries() {
             });
         });
         let l = list.lock().unwrap();
-        let into_new: Vec<(u64, u64)> = l.into(new, 2 * p).into_iter().map(|(a, b, _)| (a / p, b / p)).collect();
+        let into_new: Vec<(u64, u64)> = l.toward(new, 2 * p).into_iter().map(|(a, b, _)| (a / p, b / p)).collect();
         assert_eq!(into_new, [(0x12, 0x14)], "the new import's entries were cleared");
-        assert!(l.into(old, 8 * p).is_empty(), "the old import still has entries");
+        assert!(l.toward(old, 8 * p).is_empty(), "the old import still has entries");
     }
 }
 
@@ -751,7 +751,7 @@ pub(crate) struct Leads {
     by_guest: std::collections::BTreeMap<u64, (u64, u64)>,
     /// (dev, start), for the ranges leading into a device range.
     by_dev: std::collections::BTreeSet<(u64, u64)>,
-    /// The longest range ever kept: where `into` starts looking.
+    /// The longest range ever kept: where `toward` starts looking.
     longest: u64,
 }
 
@@ -791,7 +791,7 @@ impl Leads {
 
     /// The guest pieces whose entries lead into device [va, va+len): (start, end, device address of
     /// start), in device order.
-    pub(crate) fn into(&self, va: u64, len: u64) -> Vec<(u64, u64, u64)> {
+    pub(crate) fn toward(&self, va: u64, len: u64) -> Vec<(u64, u64, u64)> {
         let end = va.saturating_add(len);
         let mut out = Vec::new();
         for &(d, s) in self.by_dev.range((va.saturating_sub(self.longest), 0)..(end, 0)) {
@@ -817,7 +817,7 @@ static LEADS: Mutex<Leads> = Mutex::new(Leads::new());
 /// window holding a guest address, (start, end, device address of start), `exec::window_of`).
 pub(crate) fn leading_ranges_with(leads: &Leads, va: u64, len: u64, on_purpose: impl Fn(u64) -> Option<(u64, u64, u64)>) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = Vec::new();
-    for (g0, g1, d0) in leads.into(va, len) {
+    for (g0, g1, d0) in leads.toward(va, len) {
         let mut a = g0;
         while a < g1 {
             match on_purpose(a) {
