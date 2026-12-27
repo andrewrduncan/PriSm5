@@ -825,7 +825,7 @@ pub fn clip_bits(vs_out_cntl: u32) -> u32 {
 pub const POS_LAYER: u32 = 1 << 26;
 
 /// `Spec::ps_input_addr` beside the register's bits, with `Spec::ms_real`: the draw iterates its
-/// samples (PA_SC_MODE_CNTL_1 PS_ITER_SAMPLE, DB_EQAA PS_ITER_SAMPLES): the ancillary input carries
+/// samples (PA_SC_MODE_CNTL_1 PS_ITER_SAMPLE with DB_EQAA PS_ITER_SAMPLES): the ancillary input carries
 /// the sample (the program then runs once a sample); without it the sample there is 0 and the
 /// program runs once a pixel, as on the console.
 pub const PS_ITER_SAMPLES: u32 = 1 << 29;
