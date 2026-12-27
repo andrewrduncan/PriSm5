@@ -335,6 +335,31 @@ pub fn commit_residency() {
     }
 }
 
+/// `DS_METAL_ADDR_LOG=1` (diagnosis, off by default): every buffer made (`+`) and destroyed (`-`)
+/// with its GPU address and size, in the run directory's `gpu-buffers.txt`: macOS's report of a GPU
+/// restart (`gpuEvent-*.ips`) gives a page fault's address and nothing else. Milliseconds of the
+/// wall clock, as the report's time.
+fn addr_log(made: bool, gpu: u64, size: u64) {
+    use std::io::Write;
+    type Log = (std::io::BufWriter<std::fs::File>, std::time::Instant);
+    static LOG: OnceLock<Option<Mutex<Log>>> = OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        if std::env::var("DS_METAL_ADDR_LOG").ok().as_deref() != Some("1") {
+            return None;
+        }
+        let f = std::fs::File::create(crate::run_dir()?.join("gpu-buffers.txt")).ok()?;
+        Some(Mutex::new((std::io::BufWriter::new(f), std::time::Instant::now())))
+    });
+    let Some(log) = log else { return };
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let mut g = log.lock().unwrap();
+    let _ = writeln!(g.0, "{ms} {} {gpu:#x} {size:#x}", if made { '+' } else { '-' });
+    if g.1.elapsed().as_millis() >= 200 {
+        let _ = g.0.flush();
+        g.1 = std::time::Instant::now();
+    }
+}
+
 // ---- accessors for the rest of the backend ---------------------------------------------------
 
 /// The `gpuResourceID` of a texture (0: null or destroyed).
@@ -653,6 +678,7 @@ impl Backend for Metal {
             IMPORTED_BYTES.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(buf) = BUFFERS.remove(b.buffer.0) {
+            addr_log(false, buf.gpuAddress(), buf.length() as u64);
             resident_remove(ProtocolObject::from_retained(buf));
         }
     }
@@ -1053,6 +1079,7 @@ fn insert_buffer(buf: Mtl<dyn MTLBuffer>, addressed: bool, ptr: *mut u8, size: u
     let gpu = buf.gpuAddress();
     let address = if addressed { gpu } else { 0 };
     resident_add(buf.as_ref());
+    addr_log(true, gpu, size);
     match BUFFERS.insert(buf, [gpu, ptr as u64 | addressed as u64]) {
         Ok(id) => Ok(OwnedBuffer { buffer: Buffer(id), memory: NoMemory, ptr, address, size }),
         Err(buf) => {
