@@ -2740,20 +2740,48 @@ fn upload_scan_cap() -> u64 {
 }
 
 /// Diagnosis (`DS_POISON_FIRST=<value>`, `nan` or a number; `DS_POISON_FROM=<flip>`, default 0;
-/// `DS_POISON_ONLY=<width>x<height>`): float images made for the GPU to write start out full of
+/// `DS_POISON_ONLY=<width>x<height>[,..]`): float images made for the GPU to write start out full of
 /// `value` instead of what guest memory held, so a title that reads one before writing it shows it
 /// in every run and not by what happened to lie there.
 fn poison_first(key: &ImageKey) -> Option<f32> {
-    static SET: std::sync::OnceLock<Option<(f32, u64, Option<(u32, u32)>)>> = std::sync::OnceLock::new();
-    let (value, from, only) = (*SET.get_or_init(|| {
+    if poison_targets() {
+        return None;
+    }
+    poison_value(key)
+}
+
+/// Diagnosis (`DS_POISON_TARGETS=1`): `DS_POISON_FIRST` fills new float render targets, in the
+/// clear that would fill them with zeros (no wait of its own), and no storage images.
+fn poison_targets() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_POISON_TARGETS").is_ok_and(|v| v == "1"))
+}
+
+/// The colour a new render target starts with (`poison_targets`): 3840 wide and wider green, 1920
+/// red, smaller blue.
+fn target_poison(key: &ImageKey) -> Option<[f32; 4]> {
+    if !poison_targets() {
+        return None;
+    }
+    let v = poison_value(key)?;
+    Some(match key.width {
+        3840.. => [0.0, v, 0.0, 1.0],
+        1920.. => [v, 0.0, 0.0, 1.0],
+        _ => [0.0, 0.0, v, 1.0],
+    })
+}
+
+fn poison_value(key: &ImageKey) -> Option<f32> {
+    static SET: std::sync::OnceLock<Option<(f32, u64, Option<Vec<(u32, u32)>>)>> = std::sync::OnceLock::new();
+    let (value, from, only) = SET.get_or_init(|| {
         let var = |n: &str| std::env::var(n).ok();
         let value = var("DS_POISON_FIRST")?.trim().to_ascii_lowercase().parse::<f32>().ok()?;
-        let only = var("DS_POISON_ONLY").and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?))));
+        let only = var("DS_POISON_ONLY").map(|v| v.split(',').filter_map(|s| s.split_once('x').and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))).collect());
         Some((value, var("DS_POISON_FROM").and_then(|v| v.trim().parse().ok()).unwrap_or(0), only))
-    }))?;
+    }).as_ref()?;
     let float = format!("{:?}", key.format).contains("FLOAT") && !is_compressed(key.format) && !is_depth(key.format);
-    let asked = float && super::FRAMES.load(std::sync::atomic::Ordering::Relaxed) >= from && only.is_none_or(|o| o == (key.width, key.height));
-    asked.then_some(value)
+    let asked = float && super::FRAMES.load(std::sync::atomic::Ordering::Relaxed) >= *from && only.as_ref().is_none_or(|o| o.contains(&(key.width, key.height)));
+    asked.then_some(*value)
 }
 
 fn first_upload_float_check(key: &ImageKey, t: &Tsharp) -> Option<(String, u64)> {
@@ -15697,14 +15725,14 @@ impl Images {
 
     /// Moves a new image to GENERAL and zero-fills it (depth: 0, stencil: 0).
     fn to_general(&mut self, image: hal::Image, format: hal::Format) {
-        self.to_general_as(image, format, (0.0, 0));
+        self.to_general_as(image, format, (0.0, 0), [0.0; 4]);
     }
 
     /// `to_general`, a depth image's contents `depth` and `stencil`. Submitted ahead of the next
     /// batch with the batched uploads (`tune upload_batch`): the image is new, so only what is
     /// recorded from here on uses it. (Waiting for it was waiting for all the card had queued,
     /// 5 to 56 ms in each frame whose transient targets moved.)
-    fn to_general_as(&mut self, image: hal::Image, format: hal::Format, (depth, stencil): (f32, u32)) {
+    fn to_general_as(&mut self, image: hal::Image, format: hal::Format, (depth, stencil): (f32, u32), color: [f32; 4]) {
         let record = |cmd: hal::CmdBuffer| {
             let range = hal::Subresources { aspects: aspects(format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
             let b = hal::ImageBarrier::new(image, range, hal::Layout::Undefined, hal::Layout::General)
@@ -15713,7 +15741,7 @@ impl Images {
             if is_depth(format) {
                 hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, depth, stencil, &[range]);
             } else if !is_compressed(format) {
-                hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[range]);
+                hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float(color), &[range]);
             }
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
@@ -21885,7 +21913,11 @@ impl Images {
         } else {
             let (image, mem, bytes) = self.create_in(key, big_on_small_card(&key))?;
             let first = self.first_depth(s);
-            self.to_general_as(image, key.format, first);
+            let poison = target_poison(&key);
+            if let Some(c) = poison {
+                crate::info!("images: render target {:#x} {}x{} {:?} starts full of {c:?} at flip {} (DS_POISON_TARGETS)", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            self.to_general_as(image, key.format, first, poison.unwrap_or([0.0; 4]));
             self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
             if key.format != s.format {
