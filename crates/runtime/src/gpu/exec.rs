@@ -13534,6 +13534,144 @@ mod span_lookup_tests {
         assert_eq!(missed(true), 0, "read through the table ahead of a label: old data, and the check did not find it");
     }
 
+    /// Bound buffers read on parallel recorders keep the submission's order, whatever the order of
+    /// recording. Three chunks on one page: the first writes it, the second reads it bound, the third
+    /// writes it again; recorded in all six orders and submitted in turn, the reader must see the
+    /// first one's word, or its check at its turn (`par::commit`) must find the chunk stale. The page
+    /// is the title's CPU's (`fresh`) or was last written by GPU work, as a skinned mesh's is.
+    /// Then the writer on another queue, submitted after the reader was recorded and before its turn:
+    /// the check at the turn asks for the run's own earlier writes alone, so this is only told.
+    #[cfg(target_os = "linux")]
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn bound_reads_keep_the_order_of_parallel_chunks() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::default_on();
+        assert!(super::enabled(), "no GPU execution");
+        let len = 0x1_0000u64.next_multiple_of(PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        const PAGES: u64 = 20;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, (PAGES + 3) * len, PAGE, 3).unwrap();
+        let at = crate::mem::MMAP_BASE + 0xF000_0000;
+        let (code, src, out, mid) = (at, at + 0x1000_0000, at + 0x2000_0000, at + 0x3000_0000);
+        let maps = [(code, len), (src, len), (out, len), (mid, PAGES * len)];
+        let mut p = phys;
+        for (a, n) in maps {
+            MEM.lock().map(a, n, VmaKind::Direct, prot, p, 0, "bound order test").unwrap();
+            p += n;
+        }
+        let word = |a: u64| ::platform::guestspace::host(a as u64) as *mut u32;
+        let put = |a: u64, v: u32| unsafe { word(a).write_volatile(v) };
+        let get = |a: u64| unsafe { word(a).read_volatile() };
+        // s_buffer_load_dword s8, s[0:3], 0; s_waitcnt 0; v_mov_b32 v1, s8;
+        // buffer_store_dword v1, off, s[4:7], 0; s_endpgm: copies one word.
+        for (k, w) in [0xF420_0200u32, 0xFA00_0000, 0xBF8C_0000, 0x7E02_0208, 0xE070_0000, 0x8001_0100, 0xBF81_0000].into_iter().enumerate() {
+            put(code + 4 * k as u64, w);
+        }
+        let raw = |a: u64| [a as u32, (a >> 32) as u32, 0x100, 3 << 28 | 20 << 12 | 0xFAC];
+        let copy = |from: u64, to: u64| {
+            let mut cp = super::super::cp::Cp::new("bound-order", true);
+            for (r, v) in [(0x20C, (code >> 8) as u32), (0x20D, (code >> 40) as u32), (0x212, 0), (0x213, 8 << 1), (0x207, 1), (0x208, 1), (0x209, 1)] {
+                cp.write_reg(Space::Sh, r, v);
+            }
+            for (k, v) in raw(from).into_iter().chain(raw(to)).enumerate() {
+                cp.write_reg(Space::Sh, 0x240 + k as u32, v);
+            }
+            cp
+        };
+        let page = |k: u64| mid + k * len;
+        let now = |e: &mut super::Exec, cp: &super::super::cp::Cp| {
+            e.begin();
+            e.dispatch(cp, [1, 1, 1], 1 | 1 << 15);
+            e.submit_for("bound order test");
+            e.wait_own();
+        };
+        let mut main = super::Exec::new("gpu-gfx").unwrap();
+        // Until the pipeline is made.
+        put(src, 0x0D);
+        let t0 = std::time::Instant::now();
+        while get(out) != 0x0D {
+            assert!(t0.elapsed().as_secs() < 30, "the copy never ran: {:#x}", get(out));
+            now(&mut main, &copy(src, out));
+        }
+        let mut workers = ["bound-w1", "bound-w2", "bound-w3"].map(|n| {
+            let mut e = super::Exec::new(n).unwrap();
+            e.set_deferred();
+            e.set_par_worker();
+            e
+        });
+        let record = |e: &mut super::Exec, cp: &super::super::cp::Cp, run: u64, i: u32| {
+            e.fe2_run = (run, i);
+            e.begin();
+            e.dispatch(cp, [1, 1, 1], 1 | 1 << 15);
+            assert!(!e.stopped, "chunk {i} stopped: {}", e.stop_why);
+            e.close();
+            e.fe2_run = (0, 0);
+        };
+        // The words of page `k`: before, the first writer's, the last writer's.
+        let words = |k: u64| [0x1100 + k as u32, 0x2200 + k as u32, 0x3300 + k as u32];
+        let prepare = |main: &mut super::Exec, k: u64, fresh: bool| {
+            let w = words(k);
+            put(src, w[1]);
+            put(src + 0x100, w[2]);
+            put(src + 0x200, w[0]);
+            put(page(k), if fresh { w[0] } else { 0 });
+            put(out, 0xDEAD);
+            super::super::precache::end_scope(1);
+            if !fresh {
+                now(main, &copy(src + 0x200, page(k)));
+            }
+        };
+        let stale = |e: &super::Exec, writes: &super::super::ranges::Ranges| e.closed_uploads_over(writes) || e.closed_copies_over(writes);
+        let mut bad = Vec::new();
+        for (n, order) in [[0usize, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]].into_iter().enumerate() {
+            for fresh in [true, false] {
+                let k = 2 * n as u64 + fresh as u64;
+                prepare(&mut main, k, fresh);
+                let cps = [copy(src, page(k)), copy(page(k), out), copy(src + 0x100, page(k))];
+                for i in order {
+                    record(&mut workers[i], &cps[i], 0xE_0000 + k, i as u32 + 1);
+                }
+                let found = stale(&workers[1], &workers[0].closed_writes());
+                for e in &mut workers {
+                    assert!(e.submit_closed().is_some());
+                }
+                workers.iter_mut().for_each(|e| e.wait_own());
+                let (got, want) = (get(out), words(k)[1]);
+                eprintln!("bound order: recorded {order:?}, page {}: read {got:#x}, wanted {want:#x}, found stale: {found}", if fresh { "the CPU's" } else { "GPU work's" });
+                if got != want && !found {
+                    bad.push((order, fresh, got, want));
+                }
+            }
+        }
+        // The writer on another queue, between the reader's recording and its turn.
+        let mut acb = super::Exec::new("gpu-acb0x38").unwrap();
+        for k in 12..16 {
+            let fresh = k & 1 == 1;
+            prepare(&mut main, k, fresh);
+            record(&mut workers[1], &copy(page(k), out), 0xF_0000 + k, 2);
+            acb.begin();
+            acb.dispatch(&copy(src, page(k)), [1, 1, 1], 1 | 1 << 15);
+            acb.submit_for("bound order test");
+            // (What the turn asks: the run has no earlier chunk's writes.)
+            let found = stale(&workers[1], &Default::default());
+            assert!(workers[1].submit_closed().is_some());
+            workers[1].wait_own();
+            acb.wait_own();
+            let (got, want) = (get(out), words(k)[1]);
+            eprintln!("bound order, another queue's writer, page {}: read {got:#x}, wanted {want:#x}, found stale: {found}: {}", if fresh { "the CPU's" } else { "GPU work's" }, if got == want { "right" } else { "WRONG" });
+        }
+        for (a, n) in maps {
+            MEM.lock().unmap_range(a, a + n);
+        }
+        assert!(bad.is_empty(), "a bound read out of order, and its chunk's check did not find it: {bad:x?}");
+    }
+
     /// Two chunks of a parallel run read the same page: the first uploads it, the second leaves it to
     /// that upload. The first is dropped at its turn: without `Exec::upload_dropped` the second reads
     /// what the mirror held before; with it, the title's words. A page current by then is left as it is.
