@@ -7,7 +7,8 @@
 //! jobs wait, the title's clock stops (`time::stop_clock`: process time, clocks, the TSC,
 //! translated `rdtsc` included) and the mixer is silent; both go on from where they stood at the
 //! next frame, or once no shader has waited for `QUIET`. The shader box says so (`shaderprog`).
-//! `=2`: for every late frame, whatever it waits for.
+//! (Not for every late frame: GTA VI's loading screen waits for its clock before it shows the next
+//! one, and stood still until the bound.)
 //!
 //! The title's threads are not stopped: the one that makes frames waits for the GPU by itself
 //! then. (Stopping it at `sceAgcSuspendPoint` never happened: GTA VI waits for its last frame
@@ -34,9 +35,9 @@ pub fn paused() -> bool {
     PAUSED.load(Ordering::Acquire)
 }
 
-fn mode() -> u32 {
-    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| std::env::var("DS_SHADER_PAUSE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SHADER_PAUSE").is_ok_and(|v| v == "1"))
 }
 
 #[derive(Default)]
@@ -84,11 +85,10 @@ impl Pause {
 pub fn tick(since_frame: Duration) {
     static PAUSE: parking_lot::Mutex<Pause> = parking_lot::Mutex::new(Pause { since: None, needed: None, rest_until: None });
     static TOTAL: parking_lot::Mutex<(u32, Duration)> = parking_lot::Mutex::new((0, Duration::ZERO));
-    let mode = mode();
-    if mode == 0 || since_frame < LATE && !paused() {
+    if !on() || since_frame < LATE && !paused() {
         return;
     }
-    match PAUSE.lock().step(Instant::now(), since_frame, mode == 2 || crate::shaderprog::waiting() > 0) {
+    match PAUSE.lock().step(Instant::now(), since_frame, crate::shaderprog::waiting() > 0) {
         Some(Turn::Stop) => {
             crate::hle::kernel::time::stop_clock();
             PAUSED.store(true, Ordering::Release);
