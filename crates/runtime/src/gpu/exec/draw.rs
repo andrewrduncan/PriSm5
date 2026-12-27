@@ -5697,6 +5697,11 @@ impl Exec {
                 // the hitch reports; slow and lost batches name them).
                 self.batch_shaders.push(super::DRAW_KEY | if ps_addr != 0 { ps_addr } else { vs.addr });
             }
+            if super::super::images::trace_new_open() {
+                if let (Some(p), Some(b)) = (ps.as_ref(), bounds.get(1)) {
+                    self.block_tap_draw(p, b);
+                }
+            }
             let why = super::unseen_draw([Some(&vs), ps.as_ref()].into_iter().flatten().zip(bounds.iter()).map(|(p, b)| super::unseen_by(&p.tr, b)));
             self.unseen.recorded(why);
             // (The draws appended to its run use its programs and bindings.)

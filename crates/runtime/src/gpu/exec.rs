@@ -9273,6 +9273,11 @@ static BLOCK_TAP: Mutex<Option<BlockTap>> = Mutex::new(None);
 static BLOCK_TAP_PENDING: AtomicU64 = AtomicU64::new(0);
 const BLOCK_TAP_SLOTS: u64 = 4096;
 const BLOCK_TAP_SLOT: u64 = 2048;
+thread_local! {
+    /// The images sampled by the draws of the pass being recorded on this thread, to be looked at
+    /// once it has ended: (image, base, bytes a texel, scale).
+    static BLOCK_TAP_IN: std::cell::RefCell<Vec<(hal::Image, u64, u64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 /// 50.0 in red alone, as B10G11R11 keeps it.
 const BLOCK_TAP_RED: u32 = 0x524;
 
@@ -9299,7 +9304,17 @@ impl Exec {
                 if e == 0 { m * 2f32.powi(-14) } else { (1.0 + m) * 2f32.powi(e as i32 - 15) }
             };
             let row = |y: u64| (0..15).map(|x| format!("{:.3}", value(15 * y + x))).collect::<Vec<_>>().join(" ");
-            let what = format!("{what} top {} bottom {}", row(0), row(8));
+            // (The green of the top row; the half-float formats keep it in the same word.)
+            let green = (0..15u64)
+                .map(|k| {
+                    let w = at(k);
+                    let (e, m) = ((w >> 17) & 31, ((w >> 11) & 63) as f32 / 64.0);
+                    let v = if texel == 8 { super::images::half_to_f32((w >> 16) as u16) } else if e == 0 { m * 2f32.powi(-14) } else { (1.0 + m) * 2f32.powi(e as i32 - 15) };
+                    format!("{v:.3}")
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let what = format!("{what} green {green} top {} bottom {}", row(0), row(8));
             let red: Vec<(u64, u64)> = (0..135).filter(|&k| at(k) == BLOCK_TAP_RED).map(|k| (k % 15, k / 15)).collect();
             let zero = (0..135).filter(|&k| at(k) == 0).count();
             if red.len() > 40 {
@@ -9311,7 +9326,7 @@ impl Exec {
     }
 
     fn block_tap(&mut self, image: hal::Image, base: u64, texel: u64, scale: u32, by: std::fmt::Arguments) {
-        let what = format!("{base:#x} x{scale} {by} packet {:#x} run {:?} batch {} [{}]", CUR_PACKET.with(|c| c.get()), self.fe2_run, self.batch_count, self.name);
+        let what = format!("{base:#x} x{scale} {by} image {image:?} packet {:#x} run {:?} batch {} [{}]", CUR_PACKET.with(|c| c.get()), self.fe2_run, self.batch_count, self.name);
         let slot = {
             let mut g = BLOCK_TAP.lock();
             if g.is_none() {
@@ -9343,6 +9358,38 @@ impl Exec {
         self.barrier();
     }
 
+    /// A draw just recorded into a 1920x1080 B10G11R11 target that samples few images: names them,
+    /// the images it really has bound beside those the cache gives for its descriptors now.
+    fn block_tap_draw(&mut self, ps: &Prepared, bound: &Bound) {
+        let Some(target) = self.rendering.as_ref().and_then(|r| r.colors[0]) else { return };
+        if (target.width, target.height, target.format) != (1920, 1080, hal::Format::B10G11R11_UFLOAT_PACK32) {
+            return;
+        }
+        let textures: Vec<&super::desc::Tsharp> = ps.resources.iter().filter_map(|r| if let Resolved::Image(t) = r { Some(t) } else { None }).collect();
+        if textures.len() > 8 || !textures.iter().any(|t| t.format == 36 && t.width == 1920) {
+            return;
+        }
+        let frame = super::FRAMES.load(Ordering::Relaxed);
+        let mut names = Vec::new();
+        for t in textures {
+            let Ok((view, image)) = super::images::with(|im| im.view(t, false, frame)) else { continue };
+            let viewed = bound.imgs.iter().any(|b| hal::binding_view(&b.2) == view);
+            names.push(format!("{:#x} fmt {} {}x{} image {image:?} bound {} view {viewed}", t.base, t.format, t.width, t.height, bound.images.contains(&image)));
+            let texel = match t.format {
+                20 | 36 => 4,
+                71 => 8,
+                _ => continue,
+            };
+            if t.ty == 9 && t.base_level == 0 && matches!((t.width, t.height), (1920, 1080) | (3840, 2160)) {
+                BLOCK_TAP_IN.with(|v| v.borrow_mut().push((image, t.base, texel, t.width / 1920)));
+            }
+        }
+        crate::info!(
+            "block tap draw flip {frame} ps {:#x} packet {:#x} into {:#x} image {:?}: {names:?}; all bound {:?} [{}]",
+            ps.addr, CUR_PACKET.with(|c| c.get()), target.key.base, target.image, bound.images, self.name
+        );
+    }
+
     /// The block taps of a pass that has just ended.
     fn block_tap_pass(&mut self, r: &draw::Rendering) {
         self.block_tap_print();
@@ -9350,6 +9397,9 @@ impl Exec {
             return;
         }
         let ps = self.batch_shaders.last().copied().unwrap_or(0) & !DRAW_KEY;
+        for (image, base, texel, scale) in BLOCK_TAP_IN.with(|v| std::mem::take(&mut *v.borrow_mut())) {
+            self.block_tap(image, base, texel, scale, format_args!("sampled by pass (last {ps:#x})"));
+        }
         for t in r.colors.iter().flatten() {
             let texel = match t.format {
                 hal::Format::B10G11R11_UFLOAT_PACK32 => 4,
