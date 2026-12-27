@@ -88,7 +88,7 @@ pub fn run_line(line: &str) -> Result<Vec<String>, (String, Vec<String>)> {
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "uinodes", "uistack",
-    "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "aliases", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
+    "convars", "convar", "age", "bench", "shot", "framewatch", "burst", "dump", "aliases", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
@@ -339,6 +339,14 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             "fmat" => fmat(),
             "bench" => {
                 if crate::bench::control(line) { Ok(()) } else { Err("usage: bench record start|go|stop".into()) }
+            }
+            "age" => {
+                // Diagnosis: `age on|off`: the age lines (gpu::age, DS_AGE_PROGS) from now on, or not.
+                match parts.next() {
+                    Some("on") => { crate::gpu::age::set_open(true); Ok(()) }
+                    Some("off") => { crate::gpu::age::set_open(false); Ok(()) }
+                    _ => Err("age on|off".into()),
+                }
             }
             "note" => {
                 // A marker in the log for scripted runs.

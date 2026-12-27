@@ -24,7 +24,10 @@ fn hex_list(var: &str) -> Vec<u64> {
 
 fn progs() -> &'static [u64] {
     static P: OnceLock<Vec<u64>> = OnceLock::new();
-    P.get_or_init(|| hex_list("DS_AGE_PROGS"))
+    P.get_or_init(|| {
+        init_gate();
+        hex_list("DS_AGE_PROGS")
+    })
 }
 
 fn bones() -> &'static [u64] {
@@ -35,7 +38,26 @@ fn bones() -> &'static [u64] {
 /// Whether any program is listed (one load once set: called for every command).
 #[inline]
 pub fn on() -> bool {
-    !progs().is_empty()
+    !progs().is_empty() && OPEN.load(Ordering::Relaxed)
+}
+
+/// `DS_AGE_WAIT=1`: no age lines until the control `age on` (`age off` stops them again), so a
+/// start logs only the moment it is aimed at and the line limit isn't spent from boot.
+static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// At the program list's first reading: closed when `DS_AGE_WAIT=1`.
+fn init_gate() {
+    OPEN.store(!wait_of(std::env::var("DS_AGE_WAIT").ok().as_deref()), Ordering::Relaxed);
+}
+
+fn wait_of(v: Option<&str>) -> bool {
+    v.map(str::trim) == Some("1")
+}
+
+/// The control `age on|off`.
+pub fn set_open(on: bool) {
+    OPEN.store(on, Ordering::Relaxed);
+    crate::info!("age: lines {} at {}", if on { "on" } else { "off" }, stamp());
 }
 
 static LINES: AtomicU64 = AtomicU64::new(0);
@@ -280,5 +302,13 @@ mod tests {
         let note = "es 0x803585b300 [6:0x20096b9170r,10:0x200a2b6470r rec6=0x20096b9170 rec10=0x200a2b6470] on gpu-gfx";
         let t: Vec<_> = note.split_whitespace().filter_map(rec_token).collect();
         assert_eq!(t, vec![(6, 0x20096b9170), (10, 0x200a2b6470)]);
+    }
+
+    #[test]
+    fn the_wait_switch_is_only_one() {
+        assert!(super::wait_of(Some("1")));
+        assert!(super::wait_of(Some(" 1 ")));
+        assert!(!super::wait_of(Some("0")));
+        assert!(!super::wait_of(None));
     }
 }
