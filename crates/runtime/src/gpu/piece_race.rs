@@ -1,7 +1,7 @@
 //! Timestamped isolated shader-piece races. No title or translated-program state.
 use super::vk::{ctx, FreeTracked};
 use ash::vk;
-use rdna::kernels::races::{self, Bounds};
+use rdna::kernels::races::{self, Bounds, Piece};
 
 /// Invoked only by `DS_PIECE_RACE=1 prism5 --dispatch-bench`.
 pub(super) fn run() -> Result<(), String> {
@@ -11,9 +11,28 @@ pub(super) fn run() -> Result<(), String> {
             return Ok(());
         }
     }
+    let piece = match std::env::var("DS_RACE_PIECE").ok().as_deref() {
+        None | Some("span") => Piece::Span,
+        Some("directory") => Piece::Directory,
+        _ => return Err("DS_RACE_PIECE must be span or directory".into()),
+    };
+    let (piece_name, biased_mask) = match piece {
+        Piece::Span => ("span_bounds", 0x1f_ffff_ffffu64),
+        Piece::Directory => (
+            "directory_bounds",
+            rdna::translate::PT_SPACE.next_power_of_two() - 1,
+        ),
+    };
     let c = ctx();
     let d = &c.device;
-    const ITERATIONS: u32 = 1024;
+    let iterations = match std::env::var("DS_RACE_ITERS") {
+        Ok(v) => v
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (1..=16384).contains(n))
+            .ok_or("DS_RACE_ITERS must be 1..16384")?,
+        Err(_) => 4096,
+    };
     const MAX_GROUPS: u32 = 64;
     let bytes = MAX_GROUPS as u64 * races::RACE_LOCAL as u64 * 4 * 8;
     let (buffer, memory, mapped) = c.host_buffer(
@@ -105,6 +124,7 @@ pub(super) fn run() -> Result<(), String> {
             .get_physical_device_properties(c.pdev)
             .limits
             .timestamp_period as f64;
+        println!("race_parameters iterations={iterations} local={} bulk_groups={MAX_GROUPS} pieces_per_iteration={}", races::RACE_LOCAL, races::RACE_STEPS);
         println!("piece,mode,groups,mask,round,variant,raw_ns,empty_ns,ns_per_piece,checksum");
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -114,7 +134,7 @@ pub(super) fn run() -> Result<(), String> {
             let mode = if dependent { "latency" } else { "throughput" };
             let mut pipelines = Vec::new();
             for variant in [Bounds::Empty, Bounds::Relative64, Bounds::High32] {
-                let code = races::bounds(variant, dependent);
+                let code = races::bounds(variant, dependent, piece);
                 let module = d
                     .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
                     .map_err(|e| e.to_string())?;
@@ -130,13 +150,13 @@ pub(super) fn run() -> Result<(), String> {
                     .create_compute_pipelines(vk::PipelineCache::null(), &[ci], None)
                     .map_err(|(_, e)| e.to_string())?[0];
                 d.destroy_shader_module(module, None);
-                super::pstats::report(pipeline, &format!("race-bounds-{mode}-{variant:?}"));
+                super::pstats::report(pipeline, &format!("race-{piece_name}-{mode}-{variant:?}"));
                 pipelines.push(pipeline);
             }
             for groups in [if dependent { 1 } else { MAX_GROUPS }] {
                 let threads = groups * races::RACE_LOCAL;
                 let words = threads as usize * 4;
-                for mask in [0x1f_ffff_ffffu64, u64::MAX] {
+                for mask in [biased_mask, u64::MAX] {
                     for round in 0..24u32 {
                         let seed = nonce.wrapping_add(round.wrapping_mul(747796405));
                         let mut results = Vec::new();
@@ -170,7 +190,7 @@ pub(super) fn run() -> Result<(), String> {
                                 &[],
                             );
                             let mut pcs = Vec::new();
-                            pcs.extend(ITERATIONS.to_le_bytes());
+                            pcs.extend(iterations.to_le_bytes());
                             pcs.extend(seed.to_le_bytes());
                             pcs.extend(mask.to_le_bytes());
                             d.cmd_push_constants(
@@ -184,7 +204,7 @@ pub(super) fn run() -> Result<(), String> {
                             // A different warm-up seed and a transfer fill prevent its stores
                             // from satisfying the correctness check of the timed dispatch.
                             let mut warm = Vec::new();
-                            warm.extend((ITERATIONS * 128).to_le_bytes());
+                            warm.extend((iterations * 128).to_le_bytes());
                             warm.extend((seed ^ 0x5a5a5a5a).to_le_bytes());
                             warm.extend(mask.to_le_bytes());
                             d.cmd_push_constants(
@@ -286,9 +306,10 @@ pub(super) fn run() -> Result<(), String> {
                                         id,
                                         seed,
                                         mask,
-                                        ITERATIONS,
+                                        iterations,
                                         dependent,
                                         index == 0,
+                                        piece,
                                     );
                                     if output[id as usize * 4..id as usize * 4 + 4] != expected {
                                         return Err(format!("{mode} groups={groups} round={round} variant={index} lane={id}: {:?} != {expected:?}", &output[id as usize * 4..id as usize * 4 + 4]));
@@ -306,14 +327,14 @@ pub(super) fn run() -> Result<(), String> {
                         if round < 4 {
                             continue;
                         }
-                        let denominator = (ITERATIONS * races::RACE_STEPS) as f64
+                        let denominator = (iterations * races::RACE_STEPS) as f64
                             * if dependent { 1.0 } else { threads as f64 };
                         for index in 1..3 {
                             let checksum = results[index]
                                 .1
                                 .iter()
                                 .fold(0u64, |a, &b| a.wrapping_add(b));
-                            println!("bounds,{mode},{groups},{mask:016x},{},{},{:.3},{:.3},{:.8},{checksum:016x}", round-4, if index == 1 { "relative64" } else { "high32" }, results[index].0, results[0].0, (results[index].0-results[0].0)/denominator);
+                            println!("{piece_name},{mode},{groups},{mask:016x},{},{},{:.3},{:.3},{:.8},{checksum:016x}", round-4, if index == 1 { "relative64" } else { "high32" }, results[index].0, results[0].0, (results[index].0-results[0].0)/denominator);
                         }
                     }
                 }

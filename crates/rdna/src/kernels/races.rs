@@ -10,6 +10,20 @@ pub enum Bounds {
     High32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum Piece {
+    Span,
+    Directory,
+}
+impl Piece {
+    fn endpoints(self) -> (u64, u64) {
+        match self {
+            Self::Span => (crate::translate::PT_BASE, crate::translate::PT_END),
+            Self::Directory => (0, crate::translate::PT_SPACE),
+        }
+    }
+}
+
 pub const RACE_LOCAL: u32 = 64;
 pub const RACE_STEPS: u32 = 4;
 pub const RACE_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -17,10 +31,10 @@ pub const RACE_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
 /// Four dependent pieces per loop, or four independent chains. Push constants are
 /// `{iterations: u32, seed: u32, address_mask: u64}`; binding 0 holds four u64s per
 /// invocation. Inputs and iteration count are supplied after pipeline compilation.
-pub fn bounds(which: Bounds, dependent: bool) -> Vec<u32> {
-    build(which, dependent).expect("bounds race kernel")
+pub fn bounds(which: Bounds, dependent: bool, piece: Piece) -> Vec<u32> {
+    build(which, dependent, piece).expect("bounds race kernel")
 }
-fn build(which: Bounds, dependent: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
+fn build(which: Bounds, dependent: bool, piece: Piece) -> Result<Vec<u32>, rspirv::dr::Error> {
     let lit = Operand::LiteralBit32;
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -74,22 +88,16 @@ fn build(which: Bounds, dependent: bool) -> Result<Vec<u32>, rspirv::dr::Error> 
         b.constant_bit64(wide, RACE_MIX),
         b.constant_bit64(wide, 32),
     );
-    let (base, span) = (
-        b.constant_bit64(wide, crate::translate::PT_BASE),
-        b.constant_bit64(wide, crate::translate::PT_END - crate::translate::PT_BASE),
-    );
-    const {
-        assert!(
-            crate::translate::PT_BASE & 0xffff_ffff == 0
-                && crate::translate::PT_END & 0xffff_ffff == 0
-        )
-    };
-    let (hi_base, hi_span) = (
-        b.constant_bit32(u, (crate::translate::PT_BASE >> 32) as u32),
-        b.constant_bit32(
-            u,
-            ((crate::translate::PT_END - crate::translate::PT_BASE) >> 32) as u32,
-        ),
+    let (first, end) = piece.endpoints();
+    assert!(first & 0xffff_ffff == 0 && end & 0xffff_ffff == 0);
+    let base = b.constant_bit64(wide, first);
+    let span = b.constant_bit64(wide, end - first);
+    let hi_base = b.constant_bit32(u, (first >> 32) as u32);
+    let hi_span = b.constant_bit32(u, ((end - first) >> 32) as u32);
+    let dir_shift = b.constant_bit64(wide, crate::translate::PT_DIR_SHIFT as u64);
+    let blocks = b.constant_bit64(
+        wide,
+        crate::translate::PT_SPACE >> crate::translate::PT_DIR_SHIFT,
     );
     let salts: Vec<_> = (0..4u64)
         .map(|i| b.constant_bit64(wide, i.wrapping_mul(RACE_MIX)))
@@ -138,8 +146,16 @@ fn build(which: Bounds, dependent: bool) -> Result<Vec<u32>, rspirv::dr::Error> 
         let flag = match which {
             Bounds::Empty => empty_flag,
             Bounds::Relative64 => {
-                let rel = b.i_sub(wide, None, a, base)?;
-                let inside = b.u_less_than(boolean, None, rel, span)?;
+                let inside = match piece {
+                    Piece::Span => {
+                        let rel = b.i_sub(wide, None, a, base)?;
+                        b.u_less_than(boolean, None, rel, span)?
+                    }
+                    Piece::Directory => {
+                        let block = b.shift_right_logical(wide, None, a, dir_shift)?;
+                        b.u_less_than(boolean, None, block, blocks)?
+                    }
+                };
                 b.select(wide, None, inside, mix, z64)?
             }
             Bounds::High32 => {
@@ -192,6 +208,7 @@ pub fn reference(
     iterations: u32,
     dependent: bool,
     empty: bool,
+    piece: Piece,
 ) -> [u64; 4] {
     let mut states =
         std::array::from_fn(|k| (id ^ seed) as u64 ^ (k as u64).wrapping_mul(RACE_MIX));
@@ -204,7 +221,8 @@ pub fn reference(
         for state in &mut states {
             let x = if dependent { previous } else { *state };
             let a = x & mask;
-            let inside = (crate::translate::PT_BASE..crate::translate::PT_END).contains(&a);
+            let (first, end) = piece.endpoints();
+            let inside = (first..end).contains(&a);
             *state = x.wrapping_mul(1664525).wrapping_add(1013904223)
                 ^ if empty {
                     (seed as u64).wrapping_mul(RACE_MIX)
@@ -237,6 +255,22 @@ mod tests {
                 let narrow = (high as u32).wrapping_sub((PT_BASE >> 32) as u32)
                     < ((PT_END - PT_BASE) >> 32) as u32;
                 assert_eq!(relative, reference, "{a:#x}");
+                assert_eq!(narrow, reference, "{a:#x}");
+            }
+        }
+    }
+    #[test]
+    fn directory_bounds_high_word_is_exact() {
+        use crate::translate::{PT_DIR_SHIFT, PT_SPACE};
+        assert_eq!(PT_SPACE & 0xffff_ffff, 0);
+        let high_end = PT_SPACE >> 32;
+        for high in (0..=high_end + 2).chain([1 << 21, u32::MAX as u64]) {
+            for low in [0, 1, 0x7fff_ffff, 0xffff_ffff] {
+                let a = high << 32 | low;
+                let reference = a < PT_SPACE;
+                let original = (a >> PT_DIR_SHIFT) < (PT_SPACE >> PT_DIR_SHIFT);
+                let narrow = ((a >> 32) as u32) < (PT_SPACE >> 32) as u32;
+                assert_eq!(original, reference, "{a:#x}");
                 assert_eq!(narrow, reference, "{a:#x}");
             }
         }
