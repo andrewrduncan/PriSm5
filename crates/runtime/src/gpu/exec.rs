@@ -25368,8 +25368,12 @@ impl Exec {
         if super::images::clear_order() {
             let pending: Vec<super::images::ImageKey> = super::images::with(|im| keys.iter().filter(|k| im.clears_pending(std::slice::from_ref(k))).copied().collect());
             if !pending.is_empty() && (self.held || self.deferred) {
-                // (A recorder's batches wait for the main command processor: not announced.)
+                // (A recorder's batches wait for the main command processor, and no other queue
+                // could ask for them: the clear stays pending, and that processor makes it, and
+                // the command with it, after the chunks before this one.)
                 CLEARS_TOLD[1].fetch_add(1, Ordering::Relaxed);
+                self.stop("fast clear (another queue may use the image)");
+                return;
             } else if !pending.is_empty() && fixes_open() {
                 // (A submission takes the announcement back: what may end the batch, or needs one
                 // open, comes before it. From here to the last clear nothing submits.)
@@ -34066,7 +34070,7 @@ fn note_clear_resolve(rendering: bool) {
 
 fn clear_pass_line() -> String {
     format!(
-        "    fast-clear resolutions: {}, {} of them ending a rendering instance; clears noted while the image's earlier one was decided, left pending {}; clears announced to the other queues {}, taken by a recorder {}, their batch ended before {}\n",
+        "    fast-clear resolutions: {}, {} of them ending a rendering instance; clears noted while the image's earlier one was decided, left pending {}; clears announced to the other queues {}, left to the main command processor by a recorder {}, their batch ended before {}\n",
         CLEAR_RESOLVES[0].load(Ordering::Relaxed),
         CLEAR_RESOLVES[1].load(Ordering::Relaxed),
         super::images::CLEARS_NOTED_SINCE.load(Ordering::Relaxed),

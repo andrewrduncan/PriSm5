@@ -24286,6 +24286,38 @@ mod promote_tests {
         assert!(super::super::tune::set("single_clears", 0));
     }
 
+    /// A parallel recorder leaves a pending fast clear alone and stops its chunk: its batch waits
+    /// for the main command processor, so another queue that used the image meanwhile would find
+    /// nothing pending and nobody to ask for the clear. The main command processor takes it.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_recorder_leaves_a_pending_clear_to_the_main_processor() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        assert!(clear_order(), "run without DS_CLEAR_ORDER=0");
+        let (base, meta) = (0x7c10_0000, 0x7c80_0000);
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0, 0] };
+        let key = with(|im| {
+            let key = im.surface_image(&surface).unwrap();
+            im.note_meta_fill(meta, 0x1000, 0);
+            key
+        });
+        let pending = || with(|im| im.clears_pending(&[key]));
+        assert!(pending(), "the fill left a clear");
+        let mut recorder = super::super::exec::Exec::new("clear-recorder").unwrap();
+        recorder.set_deferred();
+        recorder.resolve_fast_clears(&[key]);
+        assert!(recorder.stopped, "the chunk goes on without the clear");
+        assert!(pending(), "the recorder took the clear");
+        recorder.discard_closed();
+        let mut main = super::super::exec::Exec::new("clear-main").unwrap();
+        main.resolve_fast_clears(&[key]);
+        assert!(!main.stopped && !pending(), "the main command processor makes it");
+        main.flush();
+        main.wait_own();
+    }
+
     /// Two colour targets on one base and one DCC block (a 32-bit float image and a
     /// 16-bit-per-channel one, as a title's lighting pass and its strand cards use them): a
     /// whole fill of the block clears the one bound with it next, whichever was bound with it
