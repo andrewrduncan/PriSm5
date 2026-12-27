@@ -23561,7 +23561,9 @@ impl Exec {
         let t2 = tsc();
         // (Read before any take: what its pages are stamped with.)
         let ep = super::precache::epoch() as u32;
-        let want = self.fe2_want(ep);
+        // (A compute queue's written range over pages the CPU writes too: as of the epoch now,
+        // `tune view_shared`.)
+        let want = super::fe2::shared_want(lo, hi, self.fe2_want(ep), ep, self.compute_cp, written);
         self.fe2_min_want = self.fe2_min_want.min(want);
         if self.past_grow {
             self.past_want_min = self.past_want_min.min(want);

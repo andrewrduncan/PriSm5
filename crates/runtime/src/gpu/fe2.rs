@@ -399,6 +399,50 @@ static VIEW_SYNCS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// graphics command processor's, the compute queues' (`status`).
 static VIEW_RAISES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Compute queues' checks of written ranges raised to the epoch now by `shared_want` (`status`).
+static SHARED_RAISES: AtomicU64 = AtomicU64::new(0);
+
+/// Pages of [lo, hi) scanned at most for `shared_want` (16 MiB): larger written ranges keep the
+/// queue's view.
+const SHARED_SCAN_PAGES: u64 = 4096;
+
+/// Whether a CPU write was ever found on a page of [lo, hi) (page-aligned): its `pgen` moved (a
+/// take found it written, or it was invalidated). At most SHARED_SCAN_PAGES pages; false beyond.
+fn cpu_wrote_any(lo: u64, hi: u64) -> bool {
+    if hi <= lo || (hi - lo) / PAGE > SHARED_SCAN_PAGES {
+        return false;
+    }
+    let mut p = lo;
+    while p < hi {
+        if let Some(c) = chunk(p, false) {
+            if c.pgen[idx(p)].load(Ordering::Acquire) != 0 {
+                return true;
+            }
+        }
+        p += PAGE;
+    }
+    false
+}
+
+/// The requirement for a check of [lo, hi) with the queue's requirement `want` and the epoch now
+/// `ep` (`tune view_shared`; `views_on`): a compute queue's binding its GPU work writes, over pages
+/// a CPU write was found on before, needs the epoch now: the queue's view (its last
+/// synchronization) can predate the CPU's newest writes there, and its work would read the
+/// mirror's older copy and write results from it (a physics pass reading a bone palette the CPU
+/// filled after the queue last synchronized). Every other check keeps `want`.
+pub fn shared_want(lo: u64, hi: u64, want: u32, ep: u32, compute: bool, written: bool) -> u32 {
+    shared_want_of(super::tune::view_shared() != 0, compute, written, want, ep, || cpu_wrote_any(lo, hi))
+}
+
+/// `shared_want`'s rule, with the page lookup asked last (only when it can matter).
+fn shared_want_of(on: bool, compute: bool, written: bool, want: u32, ep: u32, cpu_wrote: impl FnOnce() -> bool) -> u32 {
+    if !on || !compute || !written || want >= ep || !cpu_wrote() {
+        return want;
+    }
+    SHARED_RAISES.fetch_add(1, Ordering::Relaxed);
+    ep
+}
+
 /// Queue `name`'s own synchronization raised its view (`status`).
 pub fn note_raise(compute: bool) {
     VIEW_RAISES[compute as usize].fetch_add(1, Ordering::Relaxed);
@@ -1706,6 +1750,24 @@ fn guarded_as(c: &Chunk, w: usize, of: u64, taken: bool, host: impl FnOnce() -> 
         set &= c.varmed[w].load(Ordering::Acquire);
     }
     if set != 0 { set & host() } else { 0 }
+}
+
+#[cfg(test)]
+#[test]
+fn a_compute_queues_written_range_over_cpu_written_pages_needs_the_epoch_now() {
+    let ask = |on, compute, written, want, ep, wrote| shared_want_of(on, compute, written, want, ep, || wrote);
+    // The rule: switch on, a compute queue, a range its work writes, an older view, pages the CPU wrote.
+    assert_eq!(ask(true, true, true, 5, 9, true), 9);
+    // Anything else keeps the queue's requirement.
+    assert_eq!(ask(false, true, true, 5, 9, true), 5, "switch off");
+    assert_eq!(ask(true, false, true, 5, 9, true), 5, "the graphics queue");
+    assert_eq!(ask(true, true, false, 5, 9, true), 5, "a range only read");
+    assert_eq!(ask(true, true, true, 9, 9, true), 9, "the view is the epoch now");
+    assert_eq!(ask(true, true, true, 5, 9, false), 5, "no CPU write found there");
+    // The pages are looked up only when the rest of the rule holds.
+    let mut asked = false;
+    assert_eq!(shared_want_of(true, false, true, 5, 9, || { asked = true; true }), 5);
+    assert!(!asked, "looked up pages for the graphics queue");
 }
 
 #[cfg(test)]
@@ -6758,7 +6820,7 @@ pub fn status() -> String {
         .collect();
     let w: Vec<u64> = WB64.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!(
-        "    front end 2: {} placement checks ({} pages; {} needed nothing; {} chunks passed by their summary, {} placements by the range cache), {} takes ({} pages written, {} failed; {:.1} ms), checking {:.1} ms; uploads {} ({} pages, {} MiB; runs written lately, without a take: {}, {} pages), {} failed, {} pages valid once queued ({} raced a write); hosted arming: {} pages in {} runs ({} failed; {} view pages armed at the residency's takes adopted), {} armings ended by writes, {} writes found on pages armed and taken since (holes); checks that followed another's take {} ({} pages uploaded without a take of their own, {} took anyway); faults read {} ({} ending an arming of ours, {} outside the span, {} ring overflows), {} chunk bursts ({} pages disarmed), {} more pages unarmed with a faulted page's word; invalidated: {} ranges, {} pages by takes; write-backs recorded {}: {} pages, {} dwords, {} pages unmapped (lost to the write-back, their marks kept{}), {} lists past their capacity (before GPU-performed CP writes {}, at batch closes {}, {} of them with no label write and no completion action; CP writes with work to write back {} of labels a CP of ours waits on, {} left to the batch's close, {} with their guest-memory copy at the close); CP writes also into the mirror {}, pages copied by the CPU {}, written bindings without an import {}; imports {} live ({} uploaded from, {} settled for arming); views synchronized {} times ({} raised; by the graphics CP's own synchronization {}, the compute queues' {}; epochs ended by {} title submissions, {} waits the CPU released, {} REWIND, {} waits passed on GPU writes ended none, {} passed again on a counter's value, {} gone past ended none); the mirror's video memory {} MiB (no placement in the last 1,800 flips: {} MiB; unbound since boot {} MiB, {} blocks made, {} freed, {} emptied kept as the spare, {} cold words kept by placements, longest unbind {:.1} ms), its written-bit maps' {} MiB\n    front end 2's placement checks by size: {}\n    front end 2's pages taken but not armed: {}\n",
+        "    front end 2: {} placement checks ({} pages; {} needed nothing; {} chunks passed by their summary, {} placements by the range cache), {} takes ({} pages written, {} failed; {:.1} ms), checking {:.1} ms; uploads {} ({} pages, {} MiB; runs written lately, without a take: {}, {} pages), {} failed, {} pages valid once queued ({} raced a write); hosted arming: {} pages in {} runs ({} failed; {} view pages armed at the residency's takes adopted), {} armings ended by writes, {} writes found on pages armed and taken since (holes); checks that followed another's take {} ({} pages uploaded without a take of their own, {} took anyway); faults read {} ({} ending an arming of ours, {} outside the span, {} ring overflows), {} chunk bursts ({} pages disarmed), {} more pages unarmed with a faulted page's word; invalidated: {} ranges, {} pages by takes; write-backs recorded {}: {} pages, {} dwords, {} pages unmapped (lost to the write-back, their marks kept{}), {} lists past their capacity (before GPU-performed CP writes {}, at batch closes {}, {} of them with no label write and no completion action; CP writes with work to write back {} of labels a CP of ours waits on, {} left to the batch's close, {} with their guest-memory copy at the close); CP writes also into the mirror {}, pages copied by the CPU {}, written bindings without an import {}; imports {} live ({} uploaded from, {} settled for arming); views synchronized {} times ({} raised; by the graphics CP's own synchronization {}, the compute queues' {}; compute queues' written ranges over pages the CPU writes checked as of the epoch now {} (`tune view_shared`); epochs ended by {} title submissions, {} waits the CPU released, {} REWIND, {} waits passed on GPU writes ended none, {} passed again on a counter's value, {} gone past ended none); the mirror's video memory {} MiB (no placement in the last 1,800 flips: {} MiB; unbound since boot {} MiB, {} blocks made, {} freed, {} emptied kept as the spare, {} cold words kept by placements, longest unbind {:.1} ms), its written-bit maps' {} MiB\n    front end 2's placement checks by size: {}\n    front end 2's pages taken but not armed: {}\n",
         s[S_ENSURES],
         s[S_ENSURE_PAGES],
         s[S_FAST],
@@ -6817,6 +6879,7 @@ pub fn status() -> String {
         VIEW_SYNCS[1].load(Ordering::Relaxed),
         VIEW_RAISES[0].load(Ordering::Relaxed),
         VIEW_RAISES[1].load(Ordering::Relaxed),
+        SHARED_RAISES.load(Ordering::Relaxed),
         ends[0],
         ends[1],
         ends[2],

@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 298] = [
+    static ALL: [Tunable; 300] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -351,6 +351,8 @@ pub mod tune {
         Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_298", env: "DS_RESERVED_298", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "view_shared", env: "DS_FE2_VIEW_SHARED", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1162,6 +1164,19 @@ pub mod tune {
 
     const GS_MESH: usize = 297;
 
+    /// Front end 2 (`fe2::views_on`): a compute queue's binding that its GPU work writes, over pages
+    /// a CPU write was found on before (memory both the title's CPU and the card write, such as a
+    /// bone palette the CPU fills and a physics pass completes), is checked as of the epoch now
+    /// instead of the queue's view: the CPU's latest writes there are uploaded before the work
+    /// reads them (`fe2::shared_want`). 0: the queue's view, as before. Live. (298 held for another
+    /// branch's switch.)
+    #[inline]
+    pub fn view_shared() -> u64 {
+        get(VIEW_SHARED)
+    }
+
+    const VIEW_SHARED: usize = 299;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1769,6 +1784,7 @@ pub mod tune {
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
         assert_eq!(ALL[MULTI_SHARE].name, "multi_share");
         assert_eq!((ALL[TESS].name, ALL[GS_MESH].name), ("tess", "gs_mesh"));
+        assert_eq!((ALL[VIEW_SHARED].name, ALL[VIEW_SHARED].default), ("view_shared", 0));
         assert_eq!((ALL[TESS].default, ALL[GS_MESH].default), if cfg!(gpu_metal) { (0, 0) } else { (1, 1) });
         assert_eq!(ALL[TEXTURES_BACK].name, "textures_back");
         assert_eq!(ALL[EMPTY_SLABS].name, "empty_slabs");
