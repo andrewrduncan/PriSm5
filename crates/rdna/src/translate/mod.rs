@@ -366,6 +366,9 @@ pub enum ResSpec {
     TexelSampler,
     /// Base address of GLOBAL instructions (bound like a raw buffer).
     Global,
+    /// A read-only descriptor table published before its first use in the shared image heap.
+    /// Its instructions look up their actual T# words; no per-program image array is bound.
+    ResidentImage { dim: ImageDim, class: NumClass },
 }
 
 /// On which side of the interpolated depth a pixel program's own lies (`Spec::depth_side`).
@@ -5925,6 +5928,24 @@ fn push_block(tr: &mut T, word: Option<u32>) -> R<Option<Word>> {
 }
 
 fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<Output> {
+    let resident: BTreeSet<usize> = spec.resources.iter().enumerate().filter_map(|(i, s)| matches!(s, ResSpec::ResidentImage { .. }).then_some(i)).collect();
+    let mut normalized;
+    let spec = if resident.is_empty() {
+        spec
+    } else {
+        normalized = spec.clone();
+        for &i in &resident {
+            let r = plan.resources.get(i).ok_or("resident image resource is absent")?;
+            if r.kind != ResKind::ImageTable || r.written || spec.learn != Learn::No {
+                return Err("resident image requires a read-only table without miss learning".into());
+            }
+            if let ResSpec::ResidentImage { dim, class } = spec.resources[i] {
+                normalized.resources[i] = ResSpec::Image { dim, class, depth: false, order: 0 };
+            }
+        }
+        &normalized
+    };
+
     if code.is_empty() {
         return Err("empty program".into());
     }
@@ -6376,7 +6397,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         .collect();
     // Resource bindings in plan order.
     for (i, r) in plan.resources.iter().enumerate() {
-        match (r.kind, spec.resources.get(i)) {
+        let kind = if resident.contains(&i) { ResKind::RuntimeImage } else { r.kind };
+        match (kind, spec.resources.get(i)) {
             (ResKind::RuntimeImage, sp) => {
                 // The heap array of its class, in `RUNTIME_SET` (one variable a class for every
                 // such resource), and the directory. Dimension: the instructions' own (a T# the
@@ -10058,6 +10080,7 @@ impl Spec {
                     ResSpec::Sampler => "s".into(),
                     ResSpec::TexelSampler => "t".into(),
                     ResSpec::Global => "g".into(),
+                    ResSpec::ResidentImage { dim: d, class: c } => format!("h{}.{}", dim(*d), class(*c)),
                 })
                 .collect::<Vec<_>>()
                 .join(",")
@@ -10219,6 +10242,10 @@ impl Spec {
                         let (a, d) = b.split_once('.')?;
                         return Some(ResSpec::Buffer { format: a.parse().ok()?, dst_sel: d.parse().ok()? });
                     }
+                    if let Some(h) = w.strip_prefix('h') {
+                        let (d, c) = h.split_once('.')?;
+                        return Some(ResSpec::ResidentImage { dim: dim(d.parse().ok()?)?, class: class(c.parse().ok()?)? });
+                    }
                     let i = w.strip_prefix('i')?;
                     let n = i.split('.').map(|v| v.parse::<u32>().ok()).collect::<Option<Vec<u32>>>()?;
                     if !matches!(n.len(), 3 | 4) {
@@ -10348,6 +10375,7 @@ pub(crate) mod tests {
             ResSpec::Buffer { format: 20, dst_sel: 4 },
             ResSpec::Image { dim: ImageDim::D2Array, class: NumClass::Uint, depth: true, order: 0 },
             ResSpec::Image { dim: ImageDim::D3OrD2, class: NumClass::Sint, depth: false, order: 0 },
+            ResSpec::ResidentImage { dim: ImageDim::Cube, class: NumClass::Float },
             ResSpec::Sampler,
             ResSpec::Global,
         ];
@@ -12953,6 +12981,40 @@ pub(crate) mod tests {
         spirv_val(&out.spirv).unwrap();
         let m = rspirv::dr::load_words(&out.spirv).unwrap();
         assert_eq!(m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ImageFetch).count(), 1);
+    }
+
+    #[test]
+    fn resident_tables_use_the_shared_heap_before_any_miss() {
+        let words = [0x7e18_0508, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000, 0xf000_0708, 0x0005_1e26, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = plan.resources.iter().map(|r| match r.kind {
+            ResKind::ImageTable => ResSpec::ResidentImage { dim: ImageDim::D2, class: NumClass::Float },
+            _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+        }).collect();
+        let shared = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(shared.runtime_heaps, 1 | 1 << (1 + runtime_heap_class(ImageDim::D2, NumClass::Float)));
+        assert!(!shared.bindings.iter().any(|b| matches!(b.kind, BindingKind::ImageArray(_) | BindingKind::Missed)));
+        assert!(uses_runtime_set(&shared.spirv));
+        spirv_val(&shared.spirv).unwrap();
+        let mut old = spec.clone();
+        old.resources[r] = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 };
+        let hash = |s: &Spec| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        assert_ne!(hash(&spec), hash(&old));
+        spec.learn = Learn::Tables(0);
+        assert!(translate(&code, &plan, &spec).is_err());
+        let mut written = plan.clone();
+        written.resources[r].written = true;
+        spec.learn = Learn::No;
+        assert!(translate(&code, &written, &spec).is_err());
     }
 
     /// Under `Spec::learn` a table without a list compares the offset with the learned ones and
