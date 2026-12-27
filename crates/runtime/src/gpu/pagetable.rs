@@ -1295,7 +1295,7 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
         return Ok(None);
     }
     // (A failure past this point must not lose the runs: a lost clear leaves the card an entry into
-    // memory that is freed later, and the GPUVM fault that follows names a freed import (MW4,
+    // memory that is freed later, and the GPUVM fault that follows names a freed import (a title,
     // 2026-12-27). They go back in front of what was queued meanwhile, and are recorded next time;
     // writing an entry twice is harmless.)
     match record_runs(u, &runs) {

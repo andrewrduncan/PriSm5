@@ -1562,7 +1562,7 @@ fn reap_dead_spans() {
     for (span, rounds) in free {
         // Nothing may lead into it now: entries that still do are cleared (to the zero page) and
         // it is buried again (`bury_again`). A card that read one once the memory was gone lost
-        // the device (GPUVM fault in a freed import, MW4 2026-12-27).
+        // the device (GPUVM fault in a freed import, a title, 2026-12-27).
         // (Looked up and cleared in one step: `pagetable::clear_leading`.)
         let (leads, stamp) = super::pagetable::clear_leading(hal::buffer_address(span.buffer), span.end - span.start);
         if !leads.is_empty() {
@@ -3101,8 +3101,6 @@ fn note_table_reader(addr: u64, tr: &super::shaders::Translated) {
     }
 }
 
-/// The valid import window over guest address `a`: (start, end, device
-/// address, buffer, the flip it was imported at), without importing.
 /// `f` with the windows listed now, looked up by guest address as `window_of` does, under the list's
 /// read lock (held throughout: `pagetable::clear_leading`).
 pub(super) fn with_windows<R>(f: impl FnOnce(&dyn Fn(u64) -> Option<(u64, u64, u64)>) -> R) -> R {
@@ -3111,6 +3109,8 @@ pub(super) fn with_windows<R>(f: impl FnOnce(&dyn Fn(u64) -> Option<(u64, u64, u
     f(&look)
 }
 
+/// The valid import window over guest address `a`: (start, end, device
+/// address, buffer, the flip it was imported at), without importing.
 pub(super) fn window_buffer_of(a: u64) -> Option<(u64, u64, u64, hal::Buffer, u64)> {
     spans_read().iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, hal::buffer_address(s.buffer), s.buffer, s.born))
 }
