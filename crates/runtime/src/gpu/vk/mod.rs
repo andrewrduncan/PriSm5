@@ -4018,6 +4018,9 @@ impl Ctx {
         if r.is_ok() { defer::digest::submitted(0, cmds, !waits.is_empty() || !signals.is_empty() || !px.is_empty()); }
         drop(q);
         note_submit("vkQueueSubmit2", t0, t1);
+        if r.is_ok() {
+            self.batch_wait(signals.iter().filter(|s| s.0 == self.batches).map(|s| s.1).max().unwrap_or(0));
+        }
         if log && t0.elapsed().as_micros() >= 2000 {
             crate::info!("gpu: the slow submission had {} command buffers, {} waits ({} not signalled when made: {})", cmds.len(), waits.len(), unsignalled.len(), unsignalled.join(", "));
         }
@@ -4037,6 +4040,19 @@ impl Ctx {
     /// on the compute family's queue waits for it).
     pub fn g_progress_value(&self) -> u64 {
         self.g_count.load(Ordering::Acquire)
+    }
+
+    /// `replay ... phases=` with `batch_wait:1` (diagnosis): after a submission of batches the
+    /// caller waits until the card has completed them (2 s at most), so no batch runs beside or
+    /// into the next one. [waits, timed out].
+    fn batch_wait(&self, seq: u64) {
+        if !BATCH_WAIT.load(Ordering::Relaxed) || seq == 0 {
+            return;
+        }
+        BATCH_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        if !self.wait_batch(seq, 2_000_000_000) {
+            BATCH_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Submits batches to the main queue in one call, in order: each its
@@ -4095,6 +4111,9 @@ impl Ctx {
         }
         drop(q);
         note_submit("vkQueueSubmit2 (batches)", t0, t1);
+        if r.is_ok() {
+            self.batch_wait(batches.last().map_or(0, |b| b.2));
+        }
         r
     }
 
@@ -4150,6 +4169,9 @@ impl Ctx {
         result
     }
 }
+
+pub static BATCH_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static BATCH_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether cross-backend edges wait on the GPU (M7a, `DS_COMPOSITE_EDGES=gpu`): the batch
 /// timeline is exported and other APIs' timelines are waited for by main-queue submissions.

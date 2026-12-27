@@ -736,10 +736,18 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // the timeline of the last k iterations (`gpu::replay`).
                 let n = parts.next().and_then(|v| v.parse::<u32>().ok()).filter(|n| (1..=200).contains(n));
                 let mut rest: Vec<&str> = parts.by_ref().collect();
+                let mut return_phases: Option<String> = None;
                 let mut timeline = 0u32;
                 if let Some(k) = rest.last().and_then(|t| t.strip_prefix("timeline=")).and_then(|k| k.parse().ok()) {
                     timeline = k;
                     rest.pop();
+                }
+                // `phases=<switch>:<value>[+...]/...` (`default`: none): each phase runs n iterations
+                // of the same held frame with its switches (`batch_wait:1`: the card completes
+                // every batch before the next is submitted), a half-size picture after each.
+                if let Some(p) = rest.first().and_then(|r| r.strip_prefix("phases=")) {
+                    return_phases = Some(p.to_string());
+                    rest.clear();
                 }
                 let ab = match rest.as_slice() {
                     [] => Ok(None),
@@ -750,6 +758,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     _ => Err(()),
                 };
                 match (n, ab) {
+                    (Some(n), Ok(_)) if return_phases.is_some() => gpu::replay::start_phases(n, &return_phases.unwrap()),
                     (Some(n), Ok(ab)) => gpu::replay::start(n, ab, timeline),
                     _ => Err("usage: replay <iterations 1-200> [<switch> <a> <b>] [timeline=<k>]".into()),
                 }

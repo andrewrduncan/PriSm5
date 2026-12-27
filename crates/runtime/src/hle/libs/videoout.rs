@@ -963,6 +963,23 @@ pub(crate) fn shown_picture(name: Option<&str>) -> Result<(u64, u32, u32), Strin
     Ok((hash, w, h))
 }
 
+/// The display buffer shown last at half size (every second pixel), written as `<name>` + its size
+/// as raw RGB in the run directory: a picture of each of many iterations without a PNG's time.
+pub(crate) fn shown_small(name: &str) -> Result<(), String> {
+    let (addr, set) = (*LAST_SHOWN.lock()).ok_or("no buffer shown yet")?;
+    let readback = crate::gpu::present::read_guest_buffer(addr, || display_size(set), display_red_high(set))?;
+    let (rgba, w, h) = readback.rgba8(display_hdr(set))?;
+    let mut out = Vec::with_capacity((w * h) as usize);
+    for y in (0..h as usize).step_by(2) {
+        for x in (0..w as usize).step_by(2) {
+            let o = (y * w as usize + x) * 4;
+            out.extend_from_slice(&rgba[o..o + 3]);
+        }
+    }
+    let dir = crate::run_dir().ok_or("no run folder")?;
+    std::fs::write(dir.join(format!("{name}-{}x{}.rgb", w.div_ceil(2), h.div_ceil(2))), out).map_err(|e| e.to_string())
+}
+
 /// The size display buffer `b` is registered with (its set's attribute).
 fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
     display_size(b.set)

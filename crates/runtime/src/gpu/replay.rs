@@ -526,6 +526,44 @@ impl Run {
     }
 }
 
+/// The phases of the armed replay: (its text, its switches), and the iterations of each.
+static PHASES: Mutex<(Vec<(String, Vec<(String, u64)>)>, u32)> = Mutex::new((Vec::new(), 0));
+
+/// Sets one phase switch: a `tune` one, or `batch_wait`. Its value before.
+fn phase_set(name: &str, v: u64) -> Option<u64> {
+    #[cfg(gpu_vulkan)]
+    if name == "batch_wait" {
+        return Some(super::vk::BATCH_WAIT.swap(v != 0, Ordering::SeqCst) as u64);
+    }
+    let old = super::tune::value(name)?;
+    super::tune::set(name, v);
+    Some(old)
+}
+
+/// `replay <n> phases=<switch>:<value>[+...]/default/...`: n iterations of the same held frame
+/// per phase, each phase with its switches alone.
+pub fn start_phases(n: u32, text: &str) -> Result<(), String> {
+    let mut phases = Vec::new();
+    for p in text.split('/') {
+        let mut v = Vec::new();
+        for s in p.split('+').filter(|s| *s != "default") {
+            let (name, value) = s.split_once(':').and_then(|(a, b)| Some((a, b.parse::<u64>().ok()?))).ok_or("usage: replay <n> phases=<switch>:<value>[+...]/default/...")?;
+            if name != "batch_wait" && super::tune::value(name).is_none() {
+                return Err(format!("unknown switch '{name}'"));
+            }
+            v.push((name.to_string(), value));
+        }
+        phases.push((p.to_string(), v));
+    }
+    let all = n * phases.len() as u32;
+    if all > 1000 {
+        return Err("usage: at most 1000 iterations in all".into());
+    }
+    start(all, None, 0)?;
+    *PHASES.lock() = (phases, n);
+    Ok(())
+}
+
 /// Arms a replay of `iterations` iterations (see the module documentation).
 pub fn start(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) -> Result<(), String> {
     if !super::exec::enabled() {
@@ -543,6 +581,7 @@ pub fn start(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) -> 
         }
         g.phase = Phase::Armed;
         g.frame.clear();
+        *PHASES.lock() = (Vec::new(), 0);
     }
     ACTIVE.store(true, Ordering::SeqCst);
     let r = crate::thread::spawn_host(
@@ -671,10 +710,24 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
             Err(e) => crate::warn!("replay picture 0: {e}"),
         }
     }
+    let (phases, each) = PHASES.lock().clone();
+    let mut undo: Vec<(String, u64)> = Vec::new();
     super::shaders::prep_memo_clear();
     REPLAYING.store(true, Ordering::SeqCst);
     for i in 0..iterations {
         ITERATION.store(i as u64 + 1, Ordering::SeqCst);
+        if each > 0 && i % each == 0 {
+            for (name, v) in undo.drain(..).rev() {
+                phase_set(&name, v);
+            }
+            let (text, set) = &phases[(i / each) as usize];
+            undo.extend(set.iter().filter_map(|(name, v)| Some((name.clone(), phase_set(name, *v)?))));
+            #[cfg(gpu_vulkan)]
+            let waits = super::vk::BATCH_WAITS.each_ref().map(|c| c.load(Ordering::Relaxed));
+            #[cfg(not(gpu_vulkan))]
+            let waits = [0u64; 2];
+            crate::info!("replay phase {} from iteration {}: {text}; batches waited for so far {}, timed out {}", i / each + 1, i + 1, waits[0], waits[1]);
+        }
         let value = ab.as_ref().map(|(name, a, b)| {
             let v = if i % 2 == 0 { *a } else { *b };
             super::tune::set(name, v);
@@ -738,7 +791,11 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
             format!("; waits passed on CPU-written labels {}, forced {}, passed as forced before {}", s1.cpu_passed - s0.cpu_passed, s1.forced - s0.forced, s1.passed - s0.passed)
         );
         runs.push(r);
-        if picture_enabled() {
+        if each > 0 {
+            if let Err(e) = crate::hle::libs::videoout::shown_small(&format!("rp-{}-{}", i / each + 1, i + 1)) {
+                crate::warn!("replay picture {}: {e}", i + 1);
+            }
+        } else if picture_enabled() {
             let name = format!("replay-{}", i + 1);
             match crate::hle::libs::videoout::shown_picture(None) {
                 Ok((h, w, hh)) => {
@@ -757,6 +814,13 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
     }
     if picture_enabled() {
         crate::info!("replay pictures: {} distinct over {} iterations and the recorded frame", pictures.len(), runs.len());
+    }
+    for (name, v) in undo.drain(..).rev() {
+        phase_set(&name, v);
+    }
+    if each > 0 {
+        #[cfg(gpu_vulkan)]
+        crate::info!("replay phases done: {} iterations; batches waited for {}, timed out {}", runs.len(), super::vk::BATCH_WAITS[0].load(Ordering::Relaxed), super::vk::BATCH_WAITS[1].load(Ordering::Relaxed));
     }
     REPLAYING.store(false, Ordering::SeqCst);
     ITERATION.store(0, Ordering::SeqCst);
