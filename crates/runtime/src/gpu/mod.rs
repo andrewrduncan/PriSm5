@@ -361,7 +361,7 @@ pub mod tune {
         Tunable { name: "htile_block", env: "DS_HTILE_BLOCK", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_each", env: "DS_CLEAR_EACH", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "depth_layers", env: "DS_DEPTH_LAYERS", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "depth_first_contents", env: "DS_DEPTH_FIRST_CONTENTS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "depth_first_contents", env: "DS_DEPTH_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1263,7 +1263,8 @@ pub mod tune {
     /// The layers of a depth image that no draw or clear of ours wrote start with what their guest
     /// memory holds, as the console's surface does: taken when the image is made or grown, and
     /// again after a CPU write, a host write or a mapping change over them
-    /// (`Images::depth_from_memory`). 0: they start with the plane's fill, as before. Live.
+    /// (`Images::depth_from_memory`). Default 1 since 27 Dec (Demon's Souls tunnel light, #28).
+    /// 0: they start with the plane's fill, as before. Live.
     pub fn depth_first_contents() -> bool {
         get(DEPTH_FIRST_CONTENTS) != 0
     }
