@@ -3610,6 +3610,9 @@ thread_local! {
 
 #[path = "shaders_lean.rs"]
 mod lean;
+#[cfg(test)]
+#[path = "shaders_prep_profile.rs"]
+mod prep_profile;
 pub use lean::{memo_line as lean_memo_line, memo_window as lean_memo_window};
 
 /// `DS_LEAN_POS=1`: the positional lean census is on (`lean::pos_on`).
@@ -9870,6 +9873,10 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
 }
 
 fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
+    #[cfg(test)]
+    let _prep_total = prep_profile::Scope::new(0);
+    #[cfg(test)]
+    let prep_plan = prep_profile::Scope::new(7);
     let (insts, code_hash) = link_calls(addr, insts, code_hash, user, spec);
     // (Only the programs that trace: every other key stays as it was.)
     let tracing = traces(code_hash, &insts);
@@ -9914,6 +9921,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         None => {
             let p = plan_once(plan_key, || {
                 let t0 = std::time::Instant::now();
+                #[cfg(test)]
+                let _analysis = prep_profile::Scope::new(6);
                 let p = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), gpu_lengths());
                 let ms = t0.elapsed().as_millis();
                 if ms >= 100 {
@@ -9974,6 +9983,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     if rec.get().is_some() {
         rd.load_spans();
     }
+    #[cfg(test)]
+    drop(prep_plan);
+    #[cfg(test)]
+    let prep_descriptors = prep_profile::Scope::new(8);
     let mut resources = pool::resolved(plan.resources.len());
     let mut res_addrs = pool::addrs(plan.resources.len());
     spec.resources.clear();
@@ -10388,6 +10401,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     if let (Some(Some((key, hash))), Some(walked), false) = (group_key, rd.walked.take(), group_new.is_empty()) {
         group_put(key, hash, walked, group_new);
     }
+    #[cfg(test)]
+    drop(prep_descriptors);
+    #[cfg(test)]
+    let prep_depth = prep_profile::Scope::new(9);
     prep_lap(5);
     let res_reads = rd.reads.len();
     // Depth views keep the hardware comparison, color views emulate it: the
@@ -10418,6 +10435,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
         }
     }
+    #[cfg(test)]
+    drop(prep_depth);
+    #[cfg(test)]
+    let prep_translation = prep_profile::Scope::new(10);
     prep_lap(6);
     // Translations do not depend on the program's address (see
     // translate::code_base_offset): copies of a program share one, and its
@@ -10548,6 +10569,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
         }
     }
+    #[cfg(test)]
+    drop(prep_translation);
+    #[cfg(test)]
+    let _prep_result = prep_profile::Scope::new(11);
     prep_lap(7);
     // Scalar-load data, resolved now.
     let mut sgpr_data = pool::words((translate::sgpr_data_dwords(&tr.plan) as usize).max(translate::SGPR_DATA_USER as usize));
