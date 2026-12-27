@@ -423,7 +423,7 @@ fn sload(a: &mut Asm, op: u32, sdata: u32, at: u32) {
     a.raw(&[0xF400_0000 | op << 18 | sdata << 6, 0xFA00_0000 | at * 4]);
 }
 
-/// A table writer's shape (MW4's record table: whole groups lost when lane 0 was off): EXEC set
+/// A table writer's shape (whole groups were lost where the mask had lane 0 off): EXEC set
 /// from a 64-bit mask the group loads with a scalar load, then, by `parts`, (a, bit 0) a branch
 /// over the rest when EXEC is 0, (b, bit 1) the base offset loaded with a scalar load after the
 /// EXEC write, (c, bit 2) the store's descriptor copied after it; each lane of the mask stores
