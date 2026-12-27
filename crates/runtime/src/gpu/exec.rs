@@ -34020,7 +34020,8 @@ impl Exec {
             }
         }
         lap.mark(19);
-        super::vk::defer::passwatch::dispatch(self.cmd(), p.addr, &bound.stored, &bound.images, indirect.is_some(), || {
+        let read_here = CPU_INDIRECT.with(|c| c.get()).then_some(groups[0]);
+        super::vk::defer::passwatch::dispatch(self.cmd(), p.addr, &bound.stored, &bound.images, indirect.is_some(), read_here, || {
             format!("{groups:?}{} [{}] batch {} place {} after {} barriers, run {:?}{}{}", if indirect.is_some() { " indirect" } else { "" }, self.name, self.batch_count, self.batch_shaders.len(), self.bars, self.fe2_run, if self.held { " held" } else { "" }, if self.batch_lists { "" } else { " direct" })
         });
         if verify::args_watch_on() {

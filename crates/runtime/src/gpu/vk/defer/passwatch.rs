@@ -6,9 +6,11 @@
 //! image cache's own events (`images::trace_image_event`) and the submissions stand between.
 //!
 //! Kept in a ring and written only when the answer is there: the first base is filled twice a
-//! frame by one indirect dispatch, the second time with few groups. Its group counts come back
-//! with the batch (`verify::card_args`), so nothing waits here. A second fill of more than `MANY`
-//! groups writes the ring to `passwatch-<flip>.txt` in the run's directory.
+//! frame by one indirect dispatch, the second time with few groups. Its group counts are the ones
+//! the command processor read, or come back with the batch (`verify::card_args`): nothing waits
+//! here. A second fill of more than `MANY` groups writes the ring to `passwatch-<flip>.txt` in the
+//! run's directory, once the frames recorded until then have reached the driver (`AFTER`); one
+//! ring of usual frames is written early (`passwatch-usual.txt`).
 
 use super::*;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -17,6 +19,10 @@ const KEEP: usize = 20_000;
 const MANY: u32 = 2_000;
 /// Files written at most.
 const FILES: u32 = 12;
+/// Clears of the first base still to reach the driver before a ring is written.
+const AFTER: u64 = 3;
+/// The clear at which the usual ring is written.
+const USUAL: u64 = 300;
 
 fn bases() -> &'static [u64] {
     static BASES: OnceLock<Vec<u64>> = OnceLock::new();
@@ -53,6 +59,13 @@ struct State {
     took: HashMap<u64, VecDeque<u32>>,
     fills: u64,
     files: u32,
+    /// Fills recorded since the last clear recorded: a fill's place in its frame.
+    place: u64,
+    /// Clears that reached the driver, and the rings to write: (at which clear, the file).
+    clears: u64,
+    due: Vec<(u64, String)>,
+    /// Rings are written (`passwatch on`): camera cuts on the way to the scene fill much too.
+    armed: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -81,6 +94,39 @@ impl State {
 
     fn view(&self, v: vk::ImageView) -> Option<String> {
         self.image(vk::Image::from_raw(*self.views.get(&v.as_raw())?))
+    }
+
+    /// A fill's group count: `at` its place in its frame, or its arguments' address.
+    fn count(&mut self, at: u64, n: u32, flip: u64) {
+        self.fills += 1;
+        let usual = self.usual(at, n);
+        self.push(0, format!("COUNT flip {flip}: fill {at:#x} has {n} groups (usual {usual:?})"));
+        if self.fills <= 4 || self.fills % 1024 == 0 {
+            crate::info!("pass watch: {} fills seen; flip {flip}, fill {at:#x}: {n} groups, usual {usual:?}", self.fills);
+        }
+        if self.armed && unusual(usual, n) && self.files < FILES {
+            self.files += 1;
+            let other: Vec<String> = self.took.iter().filter(|(a, _)| **a != at).map(|(a, q)| format!("{a:#x} {:?}", q.iter().rev().take(4).collect::<Vec<_>>())).collect();
+            let name = format!("passwatch-{flip}.txt");
+            crate::info!("pass watch: HOLE at flip {flip}: fill {at:#x} has {n} groups, usual {usual:?}; the others' last (newest first): {}; to {name}", other.join(", "));
+            self.due.push((self.clears + AFTER, name));
+        }
+    }
+
+    /// A clear reached the driver: the rings to write now.
+    fn clear_came(&mut self) -> Vec<(String, String)> {
+        self.clears += 1;
+        if self.armed && self.clears == USUAL {
+            self.due.push((USUAL, "passwatch-usual.txt".into()));
+        }
+        let clears = self.clears;
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.due).into_iter().partition(|d| d.0 <= clears);
+        self.due = later;
+        if now.is_empty() {
+            return Vec::new();
+        }
+        let text: String = self.ring.iter().map(|(at, t)| format!("{at} {t}\n")).collect();
+        now.into_iter().map(|(_, n)| (n, text.clone())).collect()
     }
 
     /// The usual count at `addr` (the middle one of the last), before `n` joins them.
@@ -119,6 +165,15 @@ pub fn view(view: vk::ImageView, image: vk::Image) {
     }
 }
 
+/// `passwatch on`: rings are written from here on.
+pub fn arm() {
+    with(|s| {
+        s.armed = true;
+        s.clears = 0;
+        s.due.clear();
+    });
+}
+
 /// An event of the CPU's side (no command of a buffer).
 pub fn event(text: std::fmt::Arguments) {
     if on() {
@@ -128,7 +183,7 @@ pub fn event(text: std::fmt::Arguments) {
 }
 
 /// A dispatch of `cs` just recorded into `cb`: which watched images it stores to and reads.
-pub fn dispatch(cb: vk::CommandBuffer, cs: u64, stored: &[vk::Image], bound: &[vk::Image], indirect: bool, how: impl FnOnce() -> String) {
+pub fn dispatch(cb: vk::CommandBuffer, cs: u64, stored: &[vk::Image], bound: &[vk::Image], indirect: bool, read_here: Option<u32>, how: impl FnOnce() -> String) {
     if !on() {
         return;
     }
@@ -139,10 +194,18 @@ pub fn dispatch(cb: vk::CommandBuffer, cs: u64, stored: &[vk::Image], bound: &[v
             return None;
         }
         let first = stored.iter().any(|i| s.images.get(&i.as_raw()).is_some_and(|x| x.0 == bases()[0]));
-        if first && indirect {
+        let sized = indirect || read_here.is_some();
+        if first && sized {
             s.fill = cs;
+            s.place += 1;
+            if let Some(n) = read_here {
+                let (flip, place) = (crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, s.place);
+                s.count(place, n, flip);
+            }
+        } else if first {
+            s.place = 0;
         }
-        let kind = match (first, indirect) {
+        let kind = match (first, sized) {
             (true, true) => "FILL",
             (true, false) => "STORE",
             _ => "dispatch",
@@ -161,12 +224,20 @@ pub fn dispatch(cb: vk::CommandBuffer, cs: u64, stored: &[vk::Image], bound: &[v
 
 /// A note reached its place in the driver's order.
 fn noted(cb: vk::CommandBuffer, text: &str) {
-    if text.starts_with("STORE") {
+    let clear = text.starts_with("STORE");
+    if clear {
         WINDOW.store(2, Ordering::Relaxed);
     } else if text.starts_with("FILL") {
         let _ = WINDOW.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
     }
-    with(|s| s.push(cb.as_raw(), text.to_string()));
+    let due = with(|s| {
+        s.push(cb.as_raw(), text.to_string());
+        if clear { s.clear_came() } else { Vec::new() }
+    });
+    for (name, text) in due {
+        let done = crate::run_dir().map(|d| std::fs::write(d.join(&name), text));
+        crate::info!("pass watch: {name} written: {done:?}");
+    }
 }
 
 /// What a command buffer has open, on the thread that hands its commands over.
@@ -324,29 +395,11 @@ pub(super) fn submitted(queue: usize, buffers: &[vk::CommandBuffer]) {
 /// The group counts the card took for the indirect dispatch of `cs` with its arguments at `addr`,
 /// recorded at `flip`; its batch has completed.
 pub fn took(addr: u64, cs: u64, n: u32, flip: u64) {
-    let write = with(|s| {
-        if cs != s.fill {
-            return None;
+    with(|s| {
+        if cs == s.fill {
+            s.count(addr, n, flip);
         }
-        s.fills += 1;
-        let usual = s.usual(addr, n);
-        s.push(0, format!("COUNT flip {flip}: the fill at {addr:#x} took {n} groups (usual {usual:?})"));
-        if s.fills <= 4 || s.fills % 1024 == 0 {
-            crate::info!("pass watch: {} fills seen; flip {flip}, at {addr:#x}: {n} groups, usual {usual:?}", s.fills);
-        }
-        if !unusual(usual, n) || s.files >= FILES {
-            return None;
-        }
-        s.files += 1;
-        let other: Vec<String> = s.took.iter().filter(|(a, _)| **a != addr).map(|(a, q)| format!("{a:#x} {:?}", q.iter().rev().take(4).collect::<Vec<_>>())).collect();
-        let text: String = s.ring.iter().map(|(at, t)| format!("{at} {t}\n")).collect();
-        Some((text, usual, other.join(", ")))
     });
-    if let Some((text, usual, other)) = write {
-        let name = format!("passwatch-{flip}.txt");
-        let done = crate::run_dir().map(|d| std::fs::write(d.join(&name), text));
-        crate::info!("pass watch: HOLE at flip {flip}: the fill at {addr:#x} took {n} groups, usual {usual:?}; the others' last (newest first): {other}; {name}: {done:?}");
-    }
 }
 
 fn unusual(usual: Option<u32>, n: u32) -> bool {
@@ -371,6 +424,23 @@ mod tests {
         assert_eq!(hits, [(30, 2)]);
         // (Too few to know what is usual: no answer.)
         assert_eq!(State::default().usual(0x50, 9000), None);
+    }
+
+    #[test]
+    fn a_ring_is_written_some_clears_after_its_hole() {
+        let mut s = State::default();
+        for flip in 0..12 {
+            s.count(2, 100, flip);
+        }
+        s.count(2, 14_634, 11);
+        assert!(s.due.is_empty());
+        s.armed = true;
+        s.count(1, 14_634, 12);
+        assert!(s.due.is_empty());
+        s.count(2, 14_634, 12);
+        assert_eq!(s.due, [(AFTER, "passwatch-12.txt".to_string())]);
+        let n: Vec<usize> = (0..AFTER + 1).map(|_| s.clear_came().len()).collect();
+        assert_eq!(n, [0, 0, 1, 0]);
     }
 
     #[test]

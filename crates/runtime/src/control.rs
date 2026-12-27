@@ -1014,6 +1014,14 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 }
                 Ok(())
             }
+            #[cfg(gpu_vulkan)]
+            "passwatch" => {
+                // `passwatch on`: the image watch (`DS_PASS_WATCH`) writes what it finds from now
+                // on (diagnosis).
+                gpu::vk::defer::passwatch::arm();
+                info!("pass watch armed at flip {flip}");
+                Ok(())
+            }
             "traceclears" => {
                 // `traceclears on|off`: the fast-clear trace (`DS_TRACE_CLEARS`) from now on, or
                 // no longer (diagnosis of one scene without tracing the way there).
