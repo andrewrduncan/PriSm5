@@ -6276,6 +6276,8 @@ impl Cp {
             Some("shutdown")
         } else if conflict {
             Some("read what other queues wrote")
+        } else if e.held_uploads_over(&writes) {
+            Some("uploads over what other queues wrote")
         } else if super::exec::metas_filled(e.held_metas(), &writes) {
             Some("metadata other queues wrote, of no image known")
         } else if !e.held_keys().is_empty() && super::images::any_pending() && {
@@ -6452,7 +6454,7 @@ impl Cp {
     /// Recording past a run stopped (`HeldCp::stop`): the run's chunks are
     /// collected as `par_collect` does and checked: no chunk stopped, the
     /// end state the same as walked, no CPU read past the run of what the
-    /// chunks wrote, no image used past it with a fast clear or reload
+    /// chunks wrote nor a page of it copied into the mirror, no image used past it with a fast clear or reload
     /// pending (the chunks note theirs while they record). Then what was
     /// recorded past the run goes to the GPU after the chunks
     /// (`Exec::past_commit`) and execution goes on at the stop; else it is
@@ -6507,6 +6509,8 @@ impl Cp {
             Some("end state")
         } else if writes.overlaps_any(e.held_reads()) {
             Some("read the run's writes")
+        } else if e.held_uploads_over(&writes) {
+            Some("uploads over the run's writes")
         } else if super::exec::metas_filled(e.held_metas(), &writes) {
             Some("metadata the run wrote, of no image known")
         } else if !e.held_keys().is_empty() && super::images::any_pending() && {
