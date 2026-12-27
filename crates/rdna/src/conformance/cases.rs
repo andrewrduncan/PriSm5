@@ -460,7 +460,84 @@ pub(super) fn all() -> Vec<Case> {
             v.push(stores_under_a_loaded_mask(mask, parts));
         }
     }
+    for masks in STRAND_MASKS {
+        v.extend([strand_mask(false, masks), strand_mask(true, masks)]);
+    }
     v
+}
+
+/// Mask-word pairs of `strand_mask`: bits below and above 32 in each word.
+const STRAND_MASKS: [[u64; 2]; 4] = [
+    [0x8000_0001_8000_0001, 0x0000_0002_4000_0004],
+    [u64::MAX, 0],
+    [0, u64::MAX],
+    [0xAAAA_AAAA_5555_5555, 0x0F0F_F0F0_00FF_FF00],
+];
+
+/// A hair solver's strand mask (the passes a title runs only in some frames): strand `s` goes on
+/// when bit `s & 63` of mask word `s >> 6` is set. The word comes from a table by address (a
+/// `global_load_dwordx2` off s[0:1] at offset 280, the word's byte offset in VADDR), the bit by a
+/// 64-bit shift of 1 by the strand (`v_lshlrev_b64`, the count taken & 63), the halves ANDed, then
+/// `v_cmp_eq_u64 vcc, 0` and a select into v21. Three passes: strands = lanes, lanes + 64, and the
+/// input's. Slots per pass: the select, the AND's low and high halves, VCC_LO and VCC_HI as values
+/// (VCC_HI preset to 0x5A5A: in wave32 the compare writes VCC_LO alone). The table sits at dword 70.
+fn strand_mask(wave64: bool, masks: [u64; 2]) -> Case {
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let vcc = crate::OP_VCC_LO;
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.vop1("v_mov_b32", 4, I(0));
+    for pass in 0..3u32 {
+        match pass {
+            0 => a.vop1("v_mov_b32", 19, V(0)),
+            1 => a.vop2("v_add_u32", 19, I(64), 0),
+            _ => a.vop1("v_mov_b32", 19, V(2)),
+        }
+        a.vop2("v_lshrrev_b32", 10, I(6), 19);
+        a.vop3("v_lshlrev_b64", 8, &[V(19), I(1)], Mods::default());
+        a.vop2("v_lshlrev_b32", 10, I(3), 10);
+        a.global("global_load_dwordx2", 10, 10, 0, Some(0), 280);
+        a.sopp("s_waitcnt", 0);
+        a.vop2("v_and_b32", 8, V(10), 8);
+        a.vop2("v_and_b32", 9, V(11), 9);
+        a.sop1("s_mov_b32", vcc + 1, L(0x5A5A));
+        a.vopc("v_cmp_eq_u64", I(0), 8);
+        a.vop2("v_cndmask_b32", 21, I(1), 4); // vcc ? 0 : 1
+        a.vop1("v_mov_b32", 22, Code(vcc));
+        a.vop1("v_mov_b32", 23, Code(vcc + 1));
+        for (k, r) in [21u16, 8, 9, 22, 23].into_iter().enumerate() {
+            store(&mut a, r, pass * 5 + k as u32, lanes);
+        }
+    }
+    a.end();
+    let strands: Vec<u32> = (0..lanes).map(|l| (l * 37 + 5) % 128).collect();
+    let mut input = vec![0u32; 74];
+    input[..lanes as usize].copy_from_slice(&strands);
+    for (k, m) in masks.iter().enumerate() {
+        (input[70 + 2 * k], input[71 + 2 * k]) = (*m as u32, (*m >> 32) as u32);
+    }
+    // The rule.
+    let mut expect = unwritten(15, lanes);
+    for pass in 0..3u32 {
+        let of = |l: u32| match pass {
+            0 => l,
+            1 => l + 64,
+            _ => strands[l as usize],
+        };
+        let and = |l: u32| masks[(of(l) >> 6) as usize] & 1u64 << (of(l) & 63);
+        let vmask: u64 = (0..lanes).filter(|&l| and(l) == 0).fold(0, |m, l| m | 1 << l);
+        for l in 0..lanes {
+            let at = |slot: u32| ((pass * 5 + slot) * lanes + l) as usize;
+            let x = and(l);
+            expect[at(0)] = (x != 0) as u32;
+            expect[at(1)] = x as u32;
+            expect[at(2)] = (x >> 32) as u32;
+            expect[at(3)] = vmask as u32;
+            expect[at(4)] = if wave64 { (vmask >> 32) as u32 } else { 0x5A5A };
+        }
+    }
+    let name = format!("strand mask {:#x}/{:#x} (64-bit shift, AND, v_cmp_eq_u64), wave{lanes}", masks[0], masks[1]);
+    Case { name, wave64, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
 }
 
 /// `s_buffer_load_dwordx2 s[8:9]` from the input, `n` dwords at dword `at`: the SMEM encoding

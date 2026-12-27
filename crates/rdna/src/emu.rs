@@ -1550,6 +1550,11 @@ impl<'a, E: Env> Group<'a, E> {
                         let (a, b) = if ty == "i16" { (sext(a, 16), sext(b, 16)) } else { (a, b) };
                         int_cmp(cmp, a, b, ty == "i16").ok_or_else(|| format!("{:#x}: {name} not emulated", ins.pc))?
                     }
+                    "i64" | "u64" => {
+                        let a = self.src64(w, ins, &v, 0, l)?;
+                        let b = self.src64(w, ins, &v, 1, l)?;
+                        int_cmp64(cmp, a, b, ty == "i64").ok_or_else(|| format!("{:#x}: {name} not emulated", ins.pc))?
+                    }
                     "f64" if cmp != "class" => {
                         let a = self.fsrc64(w, ins, &v, 0, l)?;
                         let b = self.fsrc64(w, ins, &v, 1, l)?;
@@ -3173,6 +3178,23 @@ fn int_cmp(cmp: &str, a: u32, b: u32, signed: bool) -> Option<bool> {
     })
 }
 
+/// `int_cmp` of 64-bit operands (v_cmp*_u64, v_cmp*_i64).
+fn int_cmp64(cmp: &str, a: u64, b: u64, signed: bool) -> Option<bool> {
+    let o = if signed { (a as i64).cmp(&(b as i64)) } else { a.cmp(&b) };
+    use std::cmp::Ordering::*;
+    Some(match cmp {
+        "f" => false,
+        "lt" => o == Less,
+        "eq" => o == Equal,
+        "le" => o != Greater,
+        "gt" => o == Greater,
+        "lg" | "ne" => o != Equal,
+        "ge" => o != Less,
+        "t" | "tru" => true,
+        _ => return None,
+    })
+}
+
 fn fcmp<F: PartialOrd>(c: &str, a: F, b: F) -> Option<bool> {
     let un = a.partial_cmp(&b).is_none();
     Some(match c {
@@ -3649,6 +3671,47 @@ mod volume_tests {
             g.waves[0].set_exec(if wave64 { u64::MAX } else { 0xFFFF_FFFF });
             g.run(100).unwrap();
             assert_eq!((g.waves[0].s[10], g.waves[0].s[11]), (8, if wave64 { 1 << 8 } else { 0x1234 }));
+        }
+    }
+
+    /// 64-bit vector compares (a hair solver's strand mask: `v_cmp_eq_u64 vcc, 0, v[8:9]`) look at
+    /// both halves, signed ones at the high bit; in wave32 the mask is VCC_LO alone, VCC_HI kept, and
+    /// v_cmpx writes EXEC_LO alone.
+    #[test]
+    fn sixty_four_bit_compares_take_both_halves() {
+        use crate::asm::{Asm, Src::*};
+        let pairs: [(u64, u64); 6] = [(0, 0), (1 << 32, 0), (1, 1 << 32), (u64::MAX, 1), (0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF), (0xFFFF_FFFF, 0x1_0000_0000)];
+        for (name, signed, want) in [("v_cmp_eq_u64", false, std::cmp::Ordering::is_eq as fn(std::cmp::Ordering) -> bool), ("v_cmp_lt_u64", false, std::cmp::Ordering::is_lt), ("v_cmp_lt_i64", true, std::cmp::Ordering::is_lt), ("v_cmpx_lg_u64", false, std::cmp::Ordering::is_ne)] {
+            for wave64 in [false, true] {
+                let mut a = Asm::new();
+                a.vopc(name, V(2), 4);
+                a.end();
+                let p = crate::decode_program(&a.words()).unwrap();
+                let mut e = Volume { nan: false };
+                let mut g = Group::new(&p, &mut e, Launch { wave64, ..launch() });
+                let lanes = if wave64 { 64 } else { 32 };
+                for l in 0..lanes {
+                    let (x, y) = pairs[l % pairs.len()];
+                    (g.waves[0].v[2][l], g.waves[0].v[3][l], g.waves[0].v[4][l], g.waves[0].v[5][l]) = (x as u32, (x >> 32) as u32, y as u32, (y >> 32) as u32);
+                }
+                g.waves[0].s[crate::OP_VCC_LO as usize + 1] = 0x5A5A;
+                g.waves[0].set_exec(if wave64 { u64::MAX } else { 0xFFFF_FFFF });
+                g.run(10).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let mut mask = 0u64;
+                for l in 0..lanes {
+                    let (x, y) = pairs[l % pairs.len()];
+                    if want(if signed { (x as i64).cmp(&(y as i64)) } else { x.cmp(&y) }) {
+                        mask |= 1 << l;
+                    }
+                }
+                let wv = &g.waves[0];
+                if name.starts_with("v_cmpx") {
+                    assert_eq!(wv.exec(), mask, "{name} wave64 {wave64}");
+                } else {
+                    let got = wv.s[crate::OP_VCC_LO as usize] as u64 | (wv.s[crate::OP_VCC_LO as usize + 1] as u64) << 32;
+                    assert_eq!(got, if wave64 { mask } else { mask | 0x5A5A << 32 }, "{name} wave64 {wave64}");
+                }
+            }
         }
     }
 
