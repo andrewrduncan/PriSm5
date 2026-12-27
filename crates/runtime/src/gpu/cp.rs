@@ -7759,7 +7759,9 @@ impl Cp {
             c.draw(&args);
         }
         if super::age::on() {
-            if let Some(note) = super::age::recorded(&self.name, "es", super::shaders::ngg_addr(self)) {
+            let es = super::shaders::ngg_addr(self);
+            let pal = if super::age::listed(es) { super::shaders::prepare_ngg(self).map(|p| super::age::palettes(&p)).unwrap_or_default() } else { String::new() };
+            if let Some(note) = super::age::recorded(&self.name, "es", es, &pal) {
                 if let Some(e) = self.exec.as_mut() {
                     e.age_note(note);
                 }
@@ -9833,7 +9835,8 @@ impl Cp {
                 // DS_AGE_PROGS: the dispatch's recording, submission and completion logged.
                 if super::age::on() {
                     let cs = ((self.reg(Space::Sh, 0x20C) as u64) | ((self.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8;
-                    if let Some(note) = super::age::recorded(&self.name, "cs", cs) {
+                    let pal = if super::age::listed(cs) { super::shaders::prepare_compute(self, true).map(|p| super::age::palettes(&p)).unwrap_or_default() } else { String::new() };
+                    if let Some(note) = super::age::recorded(&self.name, "cs", cs, &pal) {
                         if let Some(e) = self.exec.as_mut() {
                             e.age_note(note);
                         }
