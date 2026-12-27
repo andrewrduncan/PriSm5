@@ -22779,7 +22779,7 @@ impl Images {
                 return Err("a multisampled depth or stencil image is not read back (no resolve of it)".into());
             }
             let d = hal::ImageDesc { format, dim: hal::ImageDim::D2, width, height, depth_or_layers: layer + layers, levels: 1, usage: hal::ImageUsage::TRANSFER_DST | hal::ImageUsage::TRANSFER_SRC, cube: false, mutable_format: false, block_views: false, samples: 1 };
-            let (img, mem, _) = hal::B::create_image(&d, false)?;
+            let (img, mem, _) = <hal::B as hal::Backend>::create_image(&d, false)?;
             MS_READ_RESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Some((img, mem))
         } else {
@@ -22815,7 +22815,7 @@ impl Images {
         let out = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
         // (The one-shot has completed: the resolve image is free to go.)
         if let Some((img, mem)) = resolved {
-            hal::B::destroy_image(img, mem);
+            <hal::B as hal::Backend>::destroy_image(img, mem);
         }
         Ok(out)
     }
