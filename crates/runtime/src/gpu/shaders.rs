@@ -4570,6 +4570,17 @@ fn a_spec_difference_is_named_by_its_field() {
     assert!(d.contains("gpu_loads") && d.contains("code_base 4096 -> 8192"), "{d}");
 }
 
+/// `DS_WATCHDOG_REGS=<cs hex>[,...]` (diagnosis): the loop watchdog's record of these compute
+/// programs keeps the stopped invocation's registers (`tr_set::WATCHDOG_REGS`).
+fn watchdog_regs(addr: u64) -> u32 {
+    static L: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let list = L.get_or_init(|| {
+        let v = std::env::var("DS_WATCHDOG_REGS").unwrap_or_default();
+        v.split([',', ';']).filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()
+    });
+    if list.contains(&addr) { rdna::translate::tr_set::WATCHDOG_REGS } else { 0 }
+}
+
 /// The specialization of compute program `addr` (code hash `code_hash`)
 /// for its registers, before its resources (`prepare` adds them).
 fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64, holes: u64) -> Spec {
@@ -4608,7 +4619,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64,
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
-        tr_set: tr_set_in_force(),
+        tr_set: tr_set_in_force() | watchdog_regs(addr),
         sg_waves: false,
         sg_appends: false,
         known_active: true,

@@ -57,6 +57,30 @@ pub(super) fn unrecovered(address: u64, rip: u64, pointers: [u64; 4]) {
     }
 }
 
+/// The names of a request's further registers.
+const OTHERS: [&str; 12] = ["rax", "rcx", "rdx", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+
+/// For every register that points into the guest's memory: the words there and the GPU work that
+/// wrote them (`DS_WRITE_HIST=1`). A pointer or a vtable changed under the title's code shows as a
+/// value of another kind among its neighbours.
+pub(super) fn written(pointers: [u64; 4], others: [u64; 12]) {
+    if !crate::gpu::writehist::on() {
+        return;
+    }
+    let named = ["rbx", "rsi", "rdi", "rsp"].into_iter().zip(pointers).chain(OTHERS.into_iter().zip(others));
+    for (name, at) in named {
+        if !(crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&at) {
+            continue;
+        }
+        let from = (at & !7).saturating_sub(0x20);
+        let mut words = [0u64; 12];
+        if !read_words(::platform::guestspace::host(from), &mut words) {
+            continue;
+        }
+        crate::error!("fault words {name} {at:#x}: from {from:#x} {words:x?}; GPU writes over them {}", crate::gpu::writehist::near(from, 96));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

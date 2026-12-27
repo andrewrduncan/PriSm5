@@ -1199,6 +1199,10 @@ pub mod tr_set {
     pub const MARK_RUNS: u32 = 1024;
     /// [`super::info_once`].
     pub const INFO_ONCE: u32 = 2048;
+    /// This program's watchdog record keeps the stopped invocation's SGPRs and VGPRs
+    /// (`DS_WATCHDOG_REGS`, the runtime's), with a given set or without: diagnosis of one program,
+    /// which leaves every other one's translation as it is.
+    pub const WATCHDOG_REGS: u32 = 4096;
 }
 
 thread_local! {
@@ -1387,6 +1391,9 @@ impl Spec {
         }
         if info_once() {
             0x494e_464f_u32.hash(state);
+        }
+        if self.tr_set & tr_set::WATCHDOG_REGS != 0 {
+            0x5744_5247_u32.hash(state);
         }
         if native_waves() {
             0x0a71_4e3a_u32.hash(state);
@@ -2166,6 +2173,9 @@ pub const WATCHDOG_VGPRS: u32 = 128;
 /// VGPRs (a loop bound or step held per lane). Off by default: reading every VGPR after the
 /// program keeps them all live through it.
 pub fn watchdog_vgprs() -> bool {
+    if tr_set_now() & tr_set::WATCHDOG_REGS != 0 {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_WATCHDOG_VGPRS").ok().as_deref() == Some("1"))
 }
@@ -2175,6 +2185,9 @@ pub fn watchdog_vgprs() -> bool {
 /// program is done with fill the card's, and where lanes branch on their own each takes a VGPR and
 /// moves around the branches. Part of every spec's hash.
 pub fn watchdog_sgprs() -> bool {
+    if tr_set_now() & tr_set::WATCHDOG_REGS != 0 {
+        return true;
+    }
     if let Some(v) = tr_set_says(tr_set::NO_WATCHDOG_SGPRS) {
         return !v;
     }

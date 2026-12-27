@@ -15505,7 +15505,7 @@ fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
     let at = unsafe { std::ptr::read_volatile(p.add(rdna::translate::WATCHDOG_PC_AT as usize)) };
     let sgprs: Vec<u32> = (0..rdna::translate::WATCHDOG_SGPRS).map(|k| unsafe { std::ptr::read_volatile(p.add((rdna::translate::WATCHDOG_SGPRS_AT + k) as usize)) }).collect();
     // Its VGPRs too with `DS_WATCHDOG_VGPRS=1` (`rdna::translate::watchdog_vgprs`).
-    let vgprs: Vec<u32> = if rdna::translate::watchdog_vgprs() {
+    let vgprs: Vec<u32> = if rdna::translate::watchdog_vgprs() || std::env::var_os("DS_WATCHDOG_REGS").is_some() {
         (0..rdna::translate::WATCHDOG_VGPRS).map(|k| unsafe { std::ptr::read_volatile(p.add((rdna::translate::WATCHDOG_VGPRS_AT + k) as usize)) }).collect()
     } else {
         Vec::new()
@@ -27958,6 +27958,7 @@ impl Exec {
                 crate::info!("gpu[{}]: note_write {a:#x}+{n:#x} overlaps {at:#x}..{at_end:#x} at {}:{} (writer {:#x}, last shader {:#x}, {} commands in the batch, flip {})", self.name, l.file(), l.line(), self.noting, self.batch_shaders.last().copied().unwrap_or(0), self.batch_shaders.len(), super::FRAMES.load(Ordering::Relaxed));
             }
         }
+        super::writehist::note(a, n, self.noting);
         super::precache::invalidate_gpu(a, n);
         super::resident::slots_written(a, n);
         self.forward_ids.extend(super::forward::claimed(self.noting, a, n));
@@ -33939,6 +33940,7 @@ impl Exec {
             self.own_gen += 1;
             self.clean_evict(writes_here.iter().copied());
             for &(b, n) in &writes_here {
+                super::writehist::note(b, n, p.addr);
                 self.forward_ids.extend(super::forward::claimed(p.addr, b, n));
                 if super::tune::race_checks() {
                     self.note_open_write(b, n);

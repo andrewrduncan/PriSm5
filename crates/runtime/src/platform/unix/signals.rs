@@ -1310,6 +1310,7 @@ struct Request {
     write: bool,
     rip: u64,
     pointers: [u64; 4], // rbx (stream object), rsi, rdi, rsp
+    others: [u64; 12],  // `fault_report::OTHERS`
     done: AtomicI32,
 }
 
@@ -1337,6 +1338,10 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
         rip,
         pointers: [crate::platform::sys::REG_RBX, crate::platform::sys::REG_RSI, crate::platform::sys::REG_RDI, crate::platform::sys::REG_RSP]
             .map(|r| registers[r as usize] as u64),
+        others: {
+            use crate::platform::sys as r;
+            [r::REG_RAX, r::REG_RCX, r::REG_RDX, r::REG_RBP, r::REG_R8, r::REG_R9, r::REG_R10, r::REG_R11, r::REG_R12, r::REG_R13, r::REG_R14, r::REG_R15].map(|x| registers[x as usize] as u64)
+        },
         done: AtomicI32::new(0),
     };
     let pointer = &request as *const Request as usize;
@@ -1426,6 +1431,7 @@ fn answer(pointer: usize) {
             crate::mem::describe_host(r.address, 1)
         );
         fault_report::unrecovered(r.address, r.rip, r.pointers);
+        fault_report::written(r.pointers, r.others);
         if let Some(dir) = crate::run_dir() {
             if let Ok(maps) = std::fs::read("/proc/self/maps") {
                 let _ = std::fs::write(dir.join("fault-maps.txt"), maps);
