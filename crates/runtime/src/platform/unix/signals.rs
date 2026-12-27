@@ -725,6 +725,15 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
             return;
         }
     }
+    // (An assertion of the title's, `int 41h` in GTA VI: who wrote what it found wrong.)
+    if signal == libc::SIGTRAP && !context.is_null() && crate::gpu::writehist::on() {
+        let uc = unsafe { &*(context as *const libc::ucontext_t) };
+        let g = unsafe { crate::platform::sys::gregs(uc) };
+        let rip = g[crate::platform::sys::REG_RIP as usize] as u64;
+        if MODULES.get().is_some_and(|m| m.iter().any(|(base, end, _)| (*base..*end).contains(&rip))) {
+            unsafe { ask(g[crate::platform::sys::REG_RDI as usize] as u64, false, true, uc) };
+        }
+    }
     let mut line = Line {
         bytes: [0; 2048],
         used: 0,
@@ -1308,6 +1317,9 @@ pub static RECOVERED: AtomicU64 = AtomicU64::new(0);
 struct Request {
     address: u64,
     write: bool,
+    /// Stopped by a trap of its own (an assertion of the title's): nothing to recover, `address`
+    /// is what its first argument points to.
+    trap: bool,
     rip: u64,
     pointers: [u64; 4], // rbx (stream object), rsi, rdi, rsp
     others: [u64; 12],  // `fault_report::OTHERS`
@@ -1324,6 +1336,11 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
     // (A fault in the base view is one at the guest address it serves: the services' records
     // are by guest address.)
     let address = ::platform::guestspace::guest_of(address).unwrap_or(address);
+    unsafe { ask(address, write, false, context) }
+}
+
+/// Has the fault service answer for a thread stopped at `address`, and waits for it.
+unsafe fn ask(address: u64, write: bool, trap: bool, context: &libc::ucontext_t) -> bool {
     let registers = unsafe { crate::platform::sys::gregs(context) };
     let rip = registers[crate::platform::sys::REG_RIP as usize] as u64;
     let fd = REQUEST_FD.load(Ordering::Acquire);
@@ -1335,6 +1352,7 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
     let request = Request {
         address,
         write,
+        trap,
         rip,
         pointers: [crate::platform::sys::REG_RBX, crate::platform::sys::REG_RSI, crate::platform::sys::REG_RDI, crate::platform::sys::REG_RSP]
             .map(|r| registers[r as usize] as u64),
@@ -1394,6 +1412,16 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
 }
 fn answer(pointer: usize) {
     let r = unsafe { &*(pointer as *const Request) };
+    if r.trap {
+        crate::error!("the title stopped itself at {}: its first argument is {:#x}", crate::loader::describe_addr(r.rip), r.address);
+        fault_report::unrecovered(r.address, r.rip, r.pointers);
+        fault_report::written(r.address, r.pointers, r.others);
+        crate::log::flush();
+        let done = r.done.as_ptr();
+        r.done.store(2, Ordering::Release);
+        unsafe { crate::platform::sys::futex_wake(done.cast(), false) }
+        return;
+    }
     crate::gpu::resident::FAULT_RIP.with(|v| v.set(r.rip));
     let generation = crate::sections::split_generation();
     let split = crate::sections::wait_split(r.address);
