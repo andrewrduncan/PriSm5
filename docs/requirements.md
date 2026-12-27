@@ -27,7 +27,7 @@ The card needs Vulkan 1.3. On Windows, only an RTX 4090 was tested. Smaller card
 Graphics features, from the cards' published Vulkan support (not tested):
 
 - NVIDIA GTX 900 series and newer have everything the game uses. The GTX 10 series and older lack fragment shader barycentrics. The game draws some surfaces through an extra shader stage there, which costs some speed. Intel Arc A-series, Meteor Lake and Arrow Lake graphics lack them too. This was only simulated on an NVIDIA card.
-- AMD and Intel graphics cards have not been tested on Windows. Older AMD cards (RX 400 and 500 series, Vega) run the game's shaders in groups of 64, not the 32 the game was written for. Some effects may look wrong there.
+- On Windows, only a Radeon RX 9070 XT is tested so far. Intel graphics cards have not been tested. Older AMD cards (RX 400 and 500 series, Vega) run the game's shaders in groups of 64, not the 32 the game was written for. Some effects may look wrong there.
 
 ## Processor
 
