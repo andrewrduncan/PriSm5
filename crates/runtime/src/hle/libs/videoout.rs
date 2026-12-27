@@ -223,9 +223,13 @@ fn vblank_thread() {
     // a vblank (the title flips at every vblank, `sceVideoOutSetFlipRate(0)`;
     // it may pace or time its frames by them: not for behavior checks).
     let hz = std::env::var("DS_VBLANK_HZ").ok().and_then(|v| v.parse::<f64>().ok()).filter(|h| (30.0..=1000.0).contains(h));
+    // (The title's clock slowed, `time::clock_div`: its 59.94 vblanks a second of its own time,
+    // on the thread's own timer.)
+    let div = crate::hle::kernel::time::clock_div();
+    let hz = hz.or((div > 1).then(|| 59.94 / div as f64));
     let base = match hz {
         Some(h) => {
-            crate::info!("vblank at {h} Hz (DS_VBLANK_HZ, diagnosis)");
+            crate::info!("vblank at {h:.3} Hz ({})", if div > 1 { "the title's clock slowed, DS_GUEST_CLOCK_DIV" } else { "DS_VBLANK_HZ, diagnosis" });
             Duration::from_nanos((1e9 / h) as u64)
         }
         None => Duration::from_nanos(16_683_333), // 59.94 Hz
@@ -392,7 +396,7 @@ fn vblank_thread() {
             let Some(p) = g.as_mut() else { continue };
             if tick {
                 p.vblanks += 1;
-                p.vblank_time = crate::hle::kernel::time::process_time_us();
+                p.vblank_time = crate::hle::kernel::time::guest_time_us();
                 p.vblank_tsc = crate::hostarch::cycles();
                 super::missing::vblank_events(p.vblanks);
             }
@@ -450,7 +454,7 @@ fn vblank_thread() {
                     p.process_time = p.vblank_time;
                     p.tsc = p.vblank_tsc;
                 } else {
-                    p.process_time = crate::hle::kernel::time::process_time_us();
+                    p.process_time = crate::hle::kernel::time::guest_time_us();
                     p.tsc = crate::hostarch::cycles();
                 }
                 p.last_flip_vblank = p.vblanks;
