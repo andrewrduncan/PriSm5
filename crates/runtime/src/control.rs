@@ -1004,6 +1004,16 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 }
                 Ok(())
             }
+            "drawlog" => {
+                // `drawlog on|off`: every draw and dispatch as recorded between the two, a file in
+                // the run's directory (`gpu::drawlog`; diagnosis).
+                let on = parts.next() != Some("off");
+                match gpu::drawlog::switch(on, flip) {
+                    Some(t) => info!("draw log off at flip {flip}: {t}"),
+                    None => info!("draw log {} at flip {flip}", if on { "on" } else { "off, nothing written" }),
+                }
+                Ok(())
+            }
             "traceclears" => {
                 // `traceclears on|off`: the fast-clear trace (`DS_TRACE_CLEARS`) from now on, or
                 // no longer (diagnosis of one scene without tracing the way there).
