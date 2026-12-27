@@ -1757,3 +1757,63 @@ fn pair_waves_that_part_meet_at_barriers() {
     times.sort();
     assert!(times[10].as_millis() < 100, "{times:?}");
 }
+
+/// A branch on VCC in a wave of 32 looks at VCC_LO alone: VCC_HI is a scalar register like any
+/// other there. Counted in, a value left in it kept GTA VI's sky lookup (2026-12-27) in a loop of 20
+/// turns until the watchdog stopped it. Synthetic code, no title data.
+#[test]
+fn a_wave_of_32_branches_on_vcc_lo_alone() {
+    use rdna::translate::{self as tr, BindingKind as B};
+    let w: [u32; 14] = [
+        0xBEEB_03C1, // s_mov_b32 vcc_hi, -1
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x3604_0083, // v_and_b32 v2, 3, v0
+        0x7D88_0302, // v_cmp_gt_u32 vcc, v2, v1
+        0xBF86_0002, // s_cbranch_vccz +2
+        0x4A02_0281, // v_add_u32 v1, 1, v1
+        0xBF82_FFFC, // s_branch -4
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xD834_0000, 0x0000_0104, // ds_write_b32 v4, v1 (LDS: the wave decides its branches as one)
+        0xBF8A_0000, // s_barrier
+        0x7E06_0301, // v_mov_b32 v3, v1
+        0xBF80_0000, // s_nop
+        0xBF81_0000, // s_endpgm
+    ];
+    let code = rdna::decode_program(&w).unwrap();
+    let text: Vec<String> = code.iter().map(rdna::disasm).collect();
+    assert!(text[0].contains("vcc_hi") && text[3].contains("v_cmp_gt_u32") && text[4].contains("s_cbranch_vccz") && text[6].contains("s_branch") && text[8].contains("ds_write_b32"), "{text:#?}");
+    let plan = rdna::analysis::analyze(&code, 2, 0);
+    let mut spec = lds_spec(4 * (w.len() as u32 - 2));
+    spec.wave64 = false;
+    spec.cs_local_size = [64, 1, 1];
+    let o = tr::translate(&code, &plan, &spec).unwrap();
+    let bindings: Vec<BindingDesc> = o.bindings.iter().map(|b| BindingDesc { binding: b.binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE }).collect();
+    let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 }];
+    let push_constants: &[PushRange] = if o.sgpr_pc.is_some() { &pc } else { &[] };
+    let p = M::build_compute(&ComputeBuild { spirv: &o.spirv, bindings: &bindings, push_mode: true, push_constants, cache_key: None, program_hash: None, temporary: None }).unwrap();
+    let (sgpr, debug, other) = (host(1 << 16), host(tr::DUMP_DWORDS as u64 * 4), host(1 << 16));
+    let binds: Vec<(u32, DescKind, BufferRange)> = o
+        .bindings
+        .iter()
+        .map(|b| {
+            let buf = match b.kind {
+                B::SgprData => &sgpr,
+                B::Debug => &debug,
+                _ => &other,
+            };
+            (b.binding, DescKind::StorageBuffer, M::buffer_range(buf.buffer, 0, buf.size))
+        })
+        .collect();
+    one_shot(|c| {
+        M::bind_pipeline(c, BindPoint::Compute, p.pipeline);
+        M::push_bindings(c, BindPoint::Compute, p.layout, &binds, &[]);
+        if o.sgpr_pc.is_some() {
+            M::push_constants(c, p.layout, ShaderStages::COMPUTE, 0, &[0; 4]);
+        }
+        M::dispatch(c, 1, 1, 1);
+    });
+    for l in 0..64u32 {
+        let v = &u32s(&debug)[l as usize * tr::DUMP_STRIDE as usize..][..4];
+        assert_eq!((v[0], v[1], v[3]), (l, 3, 3), "lane {l}: its wave's turns");
+    }
+}

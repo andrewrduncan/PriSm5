@@ -8338,7 +8338,8 @@ fn branch_cond(tr: &mut T, ins: &Inst, before: &[Inst]) -> R<Option<Word>> {
             "s_cbranch_vccz" | "s_cbranch_vccnz" | "s_cbranch_execz" | "s_cbranch_execnz" => {
                 let src = if name.contains("vcc") { crate::OP_VCC_LO } else { crate::OP_EXEC_LO } as u32;
                 let lo = tr.sreg(src)?;
-                let hi = tr.sreg(src + 1)?;
+                // (A wave of 32 has VCC_HI for a scalar register of its own.)
+                let hi = if tr.spec.wave64 { tr.sreg(src + 1)? } else { tr.u(0) };
                 let o = e(tr.b.bitwise_or(tr.t.u32, None, lo, hi))?;
                 let z = tr.u(0);
                 (e(tr.b.i_not_equal(bt, None, o, z))?, false)
