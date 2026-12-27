@@ -20798,7 +20798,7 @@ impl Images {
                 let _ = super::precache::take_written_for(b, n, &mut Vec::new(), None, 3);
             }
         }
-        if let Some((why, parts)) = super::track::take_dirty(region) {
+        if let Some((why, parts)) = super::track::take_dirty_read(region) {
             if matches!(why, super::track::Why::Fault(_) | super::track::Why::Written(_) | super::track::Why::Sampled) {
                 self.rewritten.entry(key).or_default().note(frame);
             }
@@ -24108,7 +24108,7 @@ mod promote_tests {
         crate::mem::reserve_guest_range().unwrap();
         let base = crate::mem::GUEST_BASE + 0x0400_0000;
         let mut t = Tsharp::decode(&[0; 8]);
-        (t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel) = (base, 75, 9, 32, 32, 1, 9, 0xfac);
+        (t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel) = (base, 56, 9, 32, 32, 1, 9, 0xfac);
         let len = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "read test").unwrap();
@@ -24143,6 +24143,9 @@ mod promote_tests {
         let read = super::super::track::host_write(base, bytes);
         put(0, bytes / 2, 0x22);
         assert_eq!(used([0x11, 0x22]), [N, 0], "during the read");
+        // (Found written by the scrubbing meanwhile as well.)
+        super::super::track::cpu_range(base, bytes, None);
+        assert_eq!(used([0x11, 0x22]), [N, 0], "during the read, its pages seen as written");
         put(bytes / 2, bytes, 0x22);
         drop(read);
         assert_eq!(used([0x11, 0x22]), [0, N], "after it");
