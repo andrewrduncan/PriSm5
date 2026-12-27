@@ -7750,7 +7750,8 @@ impl Cp {
             None => TESS_LAYOUT_UNKNOWN.fetch_add(1, Ordering::Relaxed),
         };
         let ppt = group_patches(fit.map_or(hw_ppt, |n| n.min(hw_ppt)), tess_ppt());
-        if tess_new_config(ls_hs, tf, sh_addr(0x108)) {
+        let new_config = tess_new_config(ls_hs, tf, sh_addr(0x108));
+        if new_config {
             let how = fit.map_or("its slot's addresses not followed".to_string(), |n| format!("{n} fit its slot"));
             crate::info!("gpu[{}]: tessellated draws with VGT_LS_HS_CONFIG {ls_hs:#x}, VGT_TF_PARAM {tf:#x} and hull {:#x} ({hw_ppt} patches a threadgroup, {in_cp} control points in, {out_cp} out; {how}): {ppt} a workgroup (`DS_TESS_PPT`)", self.name, sh_addr(0x108));
         }
@@ -7826,9 +7827,10 @@ impl Cp {
         // USER_DATA_ADDR_HS, which a fused back half reloads its user SGPRs from.)
         if std::env::var_os("DS_TESS_TRACE").is_some() {
             static N: AtomicU64 = AtomicU64::new(0);
-            if N.fetch_add(1, Ordering::Relaxed) < 6 {
+            // (The first 6, and the first of each configuration, `tess_new_config`.)
+            if N.fetch_add(1, Ordering::Relaxed) < 6 || new_config {
                 let a = (self.reg(Space::Sh, 0x102) as u64) | (self.reg(Space::Sh, 0x103) as u64) << 32;
-                let regs: Vec<String> = (0..12).map(|i| format!("{:08x}", self.reg(Space::Sh, 0x10C + i))).collect();
+                let regs: Vec<String> = (0..hs_user.clamp(12, 32)).map(|i| format!("{:08x}", self.reg(Space::Sh, 0x10C + i))).collect();
                 let ls: Vec<String> = (0..12).map(|i| format!("{:08x}", self.reg(Space::Sh, 0x14C + i))).collect();
                 let mem: Vec<String> = if a >= 1 << 32 && crate::mem::mapped(a, 48) {
                     (0..12).map(|i| format!("{:08x}", unsafe { std::ptr::read_volatile(::platform::guestspace::host(a + 4 * i) as *const u32) })).collect()
@@ -7836,6 +7838,15 @@ impl Cp {
                     Vec::new()
                 };
                 crate::info!("gpu[{}]: tessellated draw: HS user regs {} | LS user regs {} | at USER_DATA_ADDR_HS {a:#x}: {}", self.name, regs.join(" "), ls.join(" "), mem.join(" "));
+                // (The 64 words at each address pair of its user words, where they are guest
+                // memory: tables of descriptors and vertex buffers its program reads.)
+                for i in (0..hs_user.min(32)).step_by(2) {
+                    let p = (self.reg(Space::Sh, 0x10C + i) as u64) | ((self.reg(Space::Sh, 0x10D + i) & 0xFFFF) as u64) << 32;
+                    if p >= 1 << 32 && crate::mem::mapped(p, 256) {
+                        let w: Vec<String> = (0..64).map(|k| format!("{:08x}", unsafe { std::ptr::read_volatile(::platform::guestspace::host(p + 4 * k) as *const u32) })).collect();
+                        crate::info!("gpu[{}]: tessellated draw: HS user words {i}-{}: {p:#x}: {}", self.name, i + 1, w.join(" "));
+                    }
+                }
                 // (The ring table that its words 2-3 name.)
                 if crate::mem::mapped(a, 16) {
                     let t = unsafe { std::ptr::read_volatile(::platform::guestspace::host(a + 8) as *const u64) };
@@ -12480,8 +12491,8 @@ fn group_patches(hw: u32, cap: u32) -> u32 {
     if cap == 0 { hw } else { hw.min(cap) }
 }
 
-/// Whether a VGT_LS_HS_CONFIG value, VGT_TF_PARAM and hull program are met together for the first time
-/// once each, the first 32).
+/// Whether a VGT_LS_HS_CONFIG value, VGT_TF_PARAM and hull program are met together for the first
+/// time (logged once each, the first 32).
 fn tess_new_config(ls_hs: u32, tf: u32, hull: u64) -> bool {
     static SEEN: std::sync::Mutex<Vec<(u32, u32, u64)>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
