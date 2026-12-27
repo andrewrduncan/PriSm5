@@ -302,8 +302,13 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
         let svar = tr.sampler_var(sidx, compare)?;
         e(tr.b.load(tr.sampler_ty, None, svar, None, []))?
     };
-    let si_ty = tr.b.type_sampled_image(img_ty);
-    let simg = e(tr.b.sampled_image(si_ty, None, image, sampler))?;
+    // (A multisampled host image is only fetched from, `ms_fetch`: no sampled image of it.)
+    let simg = if ms_host {
+        image
+    } else {
+        let si_ty = tr.b.type_sampled_image(img_ty);
+        e(tr.b.sampled_image(si_ty, None, image, sampler))?
+    };
     let runtime_image = tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| tr.runtime_images.contains_key(&r));
     if runtime_sampler || runtime_image || tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| tr.image_tables.contains_key(&r)) {
         tr.b.decorate(simg, Decoration::NonUniform, []);
@@ -672,7 +677,7 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
     };
     // After the sample (its sampled image is consumed in this block; the
     // statistics open blocks of their own).
-    if tr.lod_stats_var.is_some() && !gather && !has_c {
+    if tr.lod_stats_var.is_some() && !gather && !has_c && !ms_host {
         let how = match (&derivs, cube) {
             (Some((dx, dy)), _) => LodHow::Grad(dx.clone(), dy.clone()),
             _ if has_l => LodHow::Explicit(lod_or_clamp.unwrap()),

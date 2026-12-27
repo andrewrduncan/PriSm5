@@ -580,7 +580,7 @@ mod tests {
             usage: hal::ImageUsage::COLOR_TARGET | hal::ImageUsage::SAMPLED | hal::ImageUsage::STORAGE | hal::ImageUsage::TRANSFER_SRC | hal::ImageUsage::TRANSFER_DST,
             cube: false,
             mutable_format: true,
-            block_views: false,
+            block_views: false, samples: 1,
         };
         let (image, mem, bytes) = hal::B::create_guest_image(&desc, false, hal::GuestImageUse::Target).unwrap();
         let exported = backing(c, image, mem).expect("guest colour image was not exportable");

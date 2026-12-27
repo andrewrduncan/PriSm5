@@ -173,7 +173,7 @@ mod tests {
     use super::*;
 
     fn key(base: u64, layers: u32) -> ImageKey {
-        ImageKey { base, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1024, height: 1024, layers, levels: 1, ty3d: false, cube: false }
+        ImageKey { base, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1024, height: 1024, layers, levels: 1, ty3d: false, cube: false, samples: 1 }
     }
     const Z: PlaneTiling = PlaneTiling { sw: 24, elem_log2: 2 };
     const S: PlaneTiling = PlaneTiling { sw: 24, elem_log2: 0 };
