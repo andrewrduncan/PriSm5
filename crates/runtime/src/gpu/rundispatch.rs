@@ -870,6 +870,55 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// A register dump at a pass (`DS_DUMP=…:<pass>`): in a loop of five passes that counts v1 up by
+    /// one, the card and the interpreter both keep the third pass's registers (v1 = 3), not the
+    /// last one's (5).
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_dump_at_a_pass_keeps_that_pass() {
+        use rdna::asm::{Asm, Src::*};
+        let mut a = Asm::new();
+        a.vop1("v_mov_b32", 1, I(0)); // 0x0
+        a.sop1("s_mov_b32", 20, I(0)); // 0x4
+        a.vop2("v_add_u32", 1, I(1), 1); // 0x8: dumped
+        a.sop2("s_add_u32", 20, S(20), I(1)); // 0xc
+        a.sopc("s_cmp_lt_u32", S(20), I(5)); // 0x10
+        a.sopp("s_cbranch_scc1", 0xFFFC); // 0x14: to 0x8
+        a.end(); // 0x18
+        let s = crate::gpu::emucheck::SavedDispatch {
+            wave64: true,
+            rsrc1: 0x0000_0042,
+            rsrc2: 0,
+            local: [64, 1, 1],
+            groups: [1, 1, 1],
+            sized: None,
+            user: vec![0; 16],
+            code_orig: 0x80_0010_0000,
+            code: a.words(),
+            pages: vec![],
+        };
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_EMU_CHECK", "8000100000:1"), ("DS_EMU_CHECK_N", "1"), ("DS_DUMP", "8000100000:8:0,0,0:3"), ("DS_DUMP_V", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::log::tap_on();
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        let d = super::Dispatch::from_saved(&s);
+        d.run_original().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let lines: Vec<String> = crate::log::tap_read(0).0.into_iter().filter(|l| l.contains("emu check")).collect();
+        for l in &lines {
+            eprintln!("{l}");
+        }
+        let v1 = |who: &str| lines.iter().find(|l| l.contains(&format!("{who} v1 of wave 0")) || (who == "GPU" && l.contains("GPU v1 of wave 0"))).cloned().unwrap_or_default();
+        assert!(v1("interpreter").contains("00000003 00000003"), "the interpreter kept pass 3: {}", v1("interpreter"));
+        assert!(v1("GPU").contains("00000003 00000003"), "the card kept pass 3: {}", v1("GPU"));
+        assert!(lines.iter().any(|l| l.contains("after 0x8 match")), "card and interpreter agree at pass 3");
+    }
+
     /// A saved dispatch's pages become runs of whole guest pages at their own addresses, the gaps
     /// zeros, neighbours joined.
     #[test]

@@ -474,7 +474,9 @@ pub struct Spec {
     /// the first one do (8192 / n slots per instance; n 0 counts as 1). With
     /// [`DUMP_POS`] in n, at a position export: only the exported position,
     /// four dwords per slot, 64 vertex slots per instance (n & !DUMP_POS
-    /// instances, up to 16384).
+    /// instances, up to 16384). Compute: a pass number n in pc's top byte (`DUMP_PASS_SHIFT`)
+    /// writes the registers at the n-th time an invocation reaches pc (in a loop: that pass);
+    /// 0 at every pass, the last one remaining.
     pub dump: Option<(u32, [u32; 3])>,
     /// The loop-and-switch dispatcher instead of structured control flow:
     /// for every program, or for programs with loops only (A/B comparisons).
@@ -1723,6 +1725,8 @@ pub const PROBE_SINT: u32 = 1 << 14;
 /// Dwords per invocation in the debug binding: VGPRs 0..256, SGPRs at 256
 /// (128), SCC at 384, execution count at 385.
 pub const DUMP_STRIDE: u32 = 512;
+/// A compute dump's pass number sits in its pc above this bit (`Spec::dump`).
+pub const DUMP_PASS_SHIFT: u32 = 24;
 /// Size of the debug binding in dwords (up to 8192 invocations: a vertex
 /// of each of thousands of instances).
 pub const DUMP_DWORDS: u32 = 8192 * DUMP_STRIDE;
@@ -9662,12 +9666,13 @@ fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
             tr.guarded(act, &mut |tr| ok(tr.b.store(var, v, None, [])))?;
         }
     }
-    if let Some((pc, g)) = tr.spec.dump {
+    if let Some((at, g)) = tr.spec.dump {
+        let (pc, pass) = (at & ((1 << DUMP_PASS_SHIFT) - 1), at >> DUMP_PASS_SHIFT);
         if ins.pc == pc {
             if g[2] & DUMP_POS != 0 && ins.enc == Enc::Exp {
                 emit_pos_dump(tr, ins, g)?;
             } else {
-                emit_dump(tr, g)?;
+                emit_dump(tr, g, pass)?;
             }
         }
     }
@@ -9709,7 +9714,7 @@ fn emit_pos_dump(tr: &mut T, ins: &Inst, g: [u32; 3]) -> R<()> {
 
 /// Register dump of the invocations of workgroup `g`, or of a range of
 /// vertices (see `Spec::dump`).
-fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
+fn emit_dump(tr: &mut T, g: [u32; 3], pass: u32) -> R<()> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let (buf, li, cond) = match (tr.dump_buf, tr.wg_id, tr.local_index, tr.vertex_ids) {
@@ -9745,30 +9750,39 @@ fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
         let stride = tr.u(DUMP_STRIDE);
         let base = e(tr.b.i_mul(u, None, li, stride))?;
         let z = tr.u(0);
-        let put = |tr: &mut T, k: u32, v: Word| -> R<()> {
-            let kk = tr.u(k);
-            let i = e(tr.b.i_add(u, None, base, kk))?;
-            let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
-            ok(tr.b.store(p, v, None, []))
-        };
-        for k in 0..256 {
-            let v = tr.vreg(k)?;
-            put(tr, k, v)?;
-        }
-        for k in 0..128 {
-            let v = tr.sreg(k)?;
-            put(tr, 256 + k, v)?;
-        }
-        let s = tr.get_scc()?;
-        let s = tr.bool_to_u(s)?;
-        put(tr, 384, s)?;
         let k385 = tr.u(385);
         let i = e(tr.b.i_add(u, None, base, k385))?;
-        let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
-        let n = e(tr.b.load(u, None, p, None, []))?;
+        let count = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
+        let n = e(tr.b.load(u, None, count, None, []))?;
+        // (A pass number: the registers of that pass alone; else of every pass, the last kept.)
+        let write = if pass == 0 {
+            tr.bool_c(true)
+        } else {
+            let want = tr.u(pass - 1);
+            e(tr.b.i_equal(bt, None, n, want))?
+        };
+        tr.guarded(write, &mut |tr| {
+            let put = |tr: &mut T, k: u32, v: Word| -> R<()> {
+                let kk = tr.u(k);
+                let i = e(tr.b.i_add(u, None, base, kk))?;
+                let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
+                ok(tr.b.store(p, v, None, []))
+            };
+            for k in 0..256 {
+                let v = tr.vreg(k)?;
+                put(tr, k, v)?;
+            }
+            for k in 0..128 {
+                let v = tr.sreg(k)?;
+                put(tr, 256 + k, v)?;
+            }
+            let s = tr.get_scc()?;
+            let s = tr.bool_to_u(s)?;
+            put(tr, 384, s)
+        })?;
         let one = tr.u(1);
         let n1 = e(tr.b.i_add(u, None, n, one))?;
-        ok(tr.b.store(p, n1, None, []))
+        ok(tr.b.store(count, n1, None, []))
     })
 }
 

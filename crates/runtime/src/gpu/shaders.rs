@@ -5936,10 +5936,12 @@ fn outlier_named(h: u64, addr: u64) -> u64 {
     h
 }
 
-/// `DS_DUMP=<shader>:<pc>:<x>,<y>,<z>` (hex shader address, `ordered` or `=<hex>`, the hash of
-/// the program's start as `emucheck` takes it, and pc; decimal
-/// workgroup id): that compute shader's workgroup dumps its registers after
-/// the instruction at pc (`DS_EMU_CHECK` compares them with the interpreter).
+/// `DS_DUMP=<shader>:<pc>:<x>,<y>,<z>[:<pass>]` (hex shader address, `ordered` or `=<hex>`, the
+/// hash of the program's start as `emucheck` takes it, and pc; decimal workgroup id; decimal
+/// pass): that compute shader's workgroup dumps its registers after the instruction at pc
+/// (`DS_EMU_CHECK` compares them with the interpreter), at its pass-th time there (in a loop:
+/// that pass; none: the last). The pass rides in the returned pc's top byte
+/// (`rdna::translate::DUMP_PASS_SHIFT`).
 pub(crate) fn dump_for(addr: u64) -> Option<(u32, [u32; 3])> {
     static D: std::sync::OnceLock<Option<(u64, u64, u32, [u32; 3])>> = std::sync::OnceLock::new();
     let d = D.get_or_init(|| {
@@ -5955,6 +5957,8 @@ pub(crate) fn dump_for(addr: u64) -> Option<(u32, [u32; 3])> {
         let pc = u32::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
         // ('.' too: the run scripts split variables at commas.)
         let g: Vec<u32> = it.next()?.split([',', '.']).filter_map(|x| x.parse().ok()).collect();
+        let pass = it.next().and_then(|p| p.trim().parse::<u32>().ok()).unwrap_or(0).min(255);
+        let pc = pc & ((1 << rdna::translate::DUMP_PASS_SHIFT) - 1) | pass << rdna::translate::DUMP_PASS_SHIFT;
         Some((a, code, pc, [g.first().copied().unwrap_or(0), g.get(1).copied().unwrap_or(0), g.get(2).copied().unwrap_or(0)]))
     });
     d.and_then(|(a, code, pc, g)| {

@@ -487,7 +487,9 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
     let t0 = std::time::Instant::now();
     // Register dump of one group (DS_DUMP): interpreted with a trace hook;
     // the GPU writes its dump into the cleared debug buffer.
-    let dump = super::shaders::dump_for(addr).map(|(pc, g)| {
+    let dump = super::shaders::dump_for(addr).map(|(at, g)| {
+        // (A pass number in the top byte: that pass's registers, as the GPU keeps them.)
+        let (pc, pass) = (at & ((1 << rdna::translate::DUMP_PASS_SHIFT) - 1), at >> rdna::translate::DUMP_PASS_SHIFT);
         let _ = super::exec::debug_dump(true);
         let mut l = launch.clone();
         l.group = g;
@@ -500,8 +502,10 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
             grp.trace = Some(Box::new(move |w, ins: &rdna::Inst, s: &[u32; 128], v: &[[u32; 64]]| {
                 if ins.pc == pc {
                     let e = r.entry(w).or_insert_with(|| (Vec::new(), [0; 128], 0));
-                    e.0 = v.to_vec();
-                    e.1 = *s;
+                    if pass == 0 || e.2 + 1 == pass {
+                        e.0 = v.to_vec();
+                        e.1 = *s;
+                    }
                     e.2 += 1;
                 }
             }));
@@ -548,6 +552,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         grp.order = wave_order();
         if let (true, Some((pc, _)), false) = (dump_all, super::shaders::dump_for(addr), dump_v.is_empty()) {
             let (seen, dump_v) = (seen.clone(), dump_v.clone());
+            let pc = pc & ((1 << rdna::translate::DUMP_PASS_SHIFT) - 1);
             grp.trace = Some(Box::new(move |w, ins: &rdna::Inst, _s: &[u32; 128], v: &[[u32; 64]]| {
                 if ins.pc == pc {
                     seen.lock().unwrap().push((w as usize, dump_v.iter().map(|&r| v.get(r).map(|x| x[..lanes].to_vec()).unwrap_or_default()).collect()));
