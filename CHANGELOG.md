@@ -29,7 +29,8 @@ the corner shows how far along it is.
 
 - On the Mac: the opening's city street, in play, at about 11 frames per second on an M4 Max. A few coloured specks
   remain, and hair and wet ground do not match a PS5 yet.
-- On Linux only the first setup screens have been reached so far.
+- On Linux: all setup screens and the main menu, with clean text, and a new game starts. The street has not been reached
+  there yet.
 
 ### Call of Duty: Modern Warfare 4
 

@@ -186,7 +186,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 - **How far it gets:** on the Mac, the opening's city street, in play. It is new here and has only just started to draw correctly.
 - **Frame rate:** about 11 fps in that street on the M4 Max (2026-12-26).
 - **Known problems:** a few coloured specks in the picture, and the hair and the wet ground do not match a PS5 yet.
-- **Linux and Windows:** the first start on Linux (Radeon 8060S, 2026-12-26) ran through the first setup screens, with garbled letters. Gameplay has not been reached there. Windows has not been tried.
+- **Linux and Windows:** on Linux (Radeon 8060S, 2026-12-27) the setup screens and the main menu are drawn with clean text, and a new game starts. The street has not been reached there yet. Windows has not been tried.
 - **Build:** `c609a9f4`.
 
 ### Call of Duty: Modern Warfare 4
