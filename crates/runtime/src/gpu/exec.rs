@@ -9276,7 +9276,7 @@ static BLOCK_TAP_PENDING: AtomicU64 = AtomicU64::new(0);
 const BLOCK_TAP_SLOTS: u64 = 4096;
 const BLOCK_TAP_SLOT: u64 = 2048;
 const BLOCK_TAP_WHOLE: u64 = 2 * 128 * 128 * 4;
-const BLOCK_TAP_WHOLES: u64 = 1024;
+const BLOCK_TAP_WHOLES: u64 = 2048;
 thread_local! {
     /// The images sampled by the draws of the pass being recorded on this thread, to be looked at
     /// once it has ended: (image, base, bytes a texel, scale).
@@ -9298,6 +9298,30 @@ impl Exec {
             let (n, flip, what, texel) = t.pending.pop_front().unwrap();
             BLOCK_TAP_PENDING.fetch_sub(1, Ordering::Relaxed);
             let at = |k: u64| unsafe { std::ptr::read_volatile(t.ptr.add(((n % BLOCK_TAP_SLOTS) * BLOCK_TAP_SLOT + texel * k) as usize) as *const u32) };
+            if what.contains(" STENCIL ") {
+                let Some((_, p)) = t.whole else { continue };
+                let from = p as u64 + (n % BLOCK_TAP_WHOLES) * BLOCK_TAP_WHOLE;
+                let byte = |b: u64, k: u64| unsafe { std::ptr::read_volatile((from + b * 16384 + k) as *const u8) };
+                let part = |b: u64| {
+                    let mut of = [HashMap::<u8, u32>::new(), HashMap::new()];
+                    for k in 0..16384 {
+                        *of[(k & 1) as usize].entry(byte(b, k)).or_default() += 1;
+                    }
+                    let unlike = (0..8192).filter(|&k| byte(b, 2 * k) != byte(b, 2 * k + 1)).count();
+                    let top = of.map(|m| {
+                        let mut v: Vec<(u8, u32)> = m.into_iter().collect();
+                        v.sort_by_key(|x| std::cmp::Reverse(x.1));
+                        v.truncate(4);
+                        v
+                    });
+                    format!("even {:x?} odd {:x?} unlike {unlike}", top[0], top[1])
+                };
+                let depth = |k: u64| f32::from_bits(unsafe { std::ptr::read_volatile((from + 32768 + 4 * k) as *const u32) });
+                let zero = [0u64, 1].map(|c| (0..8192).filter(|&k| depth(2 * k + c) == 0.0).count());
+                let far = (0..8192).filter(|&k| (depth(2 * k) - depth(2 * k + 1)).abs() > 0.1 * depth(2 * k).abs().max(1e-6)).count();
+                crate::info!("block stencil {n} flip {flip} {what}: block1 {} ; block7 {} ; depth of block1 zero even {} odd {}, pairs apart {far}", part(0), part(1), zero[0], zero[1]);
+                continue;
+            }
             // The red of the top and the bottom row of blocks.
             let value = |k: u64| {
                 let w = at(k);
@@ -9353,6 +9377,7 @@ impl Exec {
     }
 
     fn block_tap(&mut self, image: hal::Image, base: u64, texel: u64, scale: u32, by: std::fmt::Arguments) {
+        let stencil = texel == 1;
         let what = format!("{base:#x} x{scale} {by} image {image:?} packet {:#x} run {:?} batch {} [{}]", CUR_PACKET.with(|c| c.get()), self.fe2_run, self.batch_count, self.name);
         let slot = {
             let mut g = BLOCK_TAP.lock();
@@ -9371,6 +9396,22 @@ impl Exec {
             BLOCK_TAP_PENDING.fetch_add(1, Ordering::Relaxed);
             (t.buf, (n % BLOCK_TAP_SLOTS) * BLOCK_TAP_SLOT, t.whole.map(|w| (w.0, (n % BLOCK_TAP_WHOLES) * BLOCK_TAP_WHOLE)))
         };
+        if stencil {
+            let Some((buf, at)) = slot.2 else { return };
+            let region = |aspect: hal::Aspects, x: i32, offset: u64| hal::BufferImageCopy {
+                buffer_offset: at + offset,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                image_offset: hal::Offset3D { x: 128 * x, y: 0, z: 0 },
+                image_extent: hal::Extent3D { width: 128, height: 128, depth: 1 },
+            };
+            let regions = [region(hal::Aspects::STENCIL, 1, 0), region(hal::Aspects::STENCIL, 7, 16384), region(hal::Aspects::DEPTH, 1, 32768)];
+            self.barrier();
+            hal::Cmd::raw(self.cmd()).copy_image_to_buffer(image, hal::Layout::General, buf, &regions);
+            self.barrier();
+            return;
+        }
         let regions: Vec<hal::BufferImageCopy> = (0..135u32)
             .map(|k| hal::BufferImageCopy {
                 buffer_offset: slot.1 + texel * k as u64,
@@ -9452,6 +9493,9 @@ impl Exec {
         let ps = self.batch_shaders.last().copied().unwrap_or(0) & !DRAW_KEY;
         for (image, base, texel, scale) in BLOCK_TAP_IN.with(|v| std::mem::take(&mut *v.borrow_mut())) {
             self.block_tap(image, base, texel, scale, format_args!("sampled by pass (last {ps:#x})"));
+        }
+        if let Some(t) = r.depth.as_ref().filter(|t| (t.width, t.height, t.format) == (1920, 1080, hal::Format::D32_SFLOAT_S8_UINT)) {
+            self.block_tap(t.image, t.key.base, 1, 1, format_args!("STENCIL after pass (last {ps:#x}, written depth {} stencil {})", r.ds_written[0], r.ds_written[1]));
         }
         for t in r.colors.iter().flatten() {
             let texel = match t.format {
