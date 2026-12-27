@@ -25814,7 +25814,7 @@ impl Exec {
                 if self.held {
                     self.held_over.remove(&k);
                 }
-                super::images::with(|im| im.clear_supersedes_overwrite(&k));
+                super::images::with(|im| im.supersedes_overwrite_noted(&k, c.notes, super::images::Settles::Clear));
             }
             if super::images::trace_clears() {
                 crate::info!("trace clears: {:#x} ({:?} {}x{}) applied, metadata {:#x} = {v:#x}{} clear words {:08x?} layers {:#x} (for flip {}, [{}] before programs {:#x}/{:#x}; held {}, via {})", k.base, k.format, k.width, k.height, c.meta, if c.known.is_some() { " (from the fill)" } else { " (read)" }, c.clear, c.layers, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name, self.sync_readers[0], self.sync_readers[1], self.held, CLEAR_VIA.with(|v| v.get()));
@@ -25852,7 +25852,7 @@ impl Exec {
                 super::images::with(|im| {
                     im.htile_applied(k, c.meta, run.map(|r| r.1));
                     if aspects.contains(hal::Aspects::STENCIL) {
-                        im.stencil_cleared(&k, true);
+                        im.stencil_fast_cleared(&k, c.epoch);
                         im.stencil_written(&k);
                     }
                 });
@@ -26316,6 +26316,7 @@ impl Exec {
         if self.stop_image == 0 && super::tune::cp_classes() {
             self.stop_image = keys.iter().find(|k| super::images::with(|im| im.overwrites_pending(std::slice::from_ref(k)))).map_or(keys[0].base, |k| k.base);
         }
+        let notes: Vec<u64> = keys.iter().map(|k| super::images::over_notes(k.base)).collect();
         self.flush_for("overwritten image");
         if self.stopped {
             return;
@@ -26332,7 +26333,7 @@ impl Exec {
             reload_log(&ks, "on the CPU after a drain", &self.name, self.batch_count);
         }
         let t = std::time::Instant::now();
-        super::images::with(|im| im.reload_overwritten(keys));
+        super::images::with(|im| im.reload_overwritten(keys, &notes));
         RELOAD_CPU[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         RELOAD_CPU[1].fetch_add(1, Ordering::Relaxed);
         if !old_way.is_empty() {
@@ -29683,8 +29684,9 @@ impl Exec {
         // (Single-colour clears settled before the overwrites: a write after one still reloads.)
         // (Those whose image was replaced since go back into the overwrites.)
         let singles = self.held_singles.take();
+        let notes = self.held_singles.take_notes();
         if !singles.is_empty() {
-            let back = super::images::with(|im| im.single_settled_held(&singles));
+            let back = super::images::with(|im| im.single_settled_held(&singles, &notes));
             self.held_over.extend(back);
         }
         if !self.held_clears.is_empty() || !self.held_over.is_empty() {
@@ -29749,6 +29751,7 @@ impl Exec {
         self.held_fills.clear();
         let dropped = (self.held_singles.take().len() + std::mem::take(&mut self.held_later).len()) as u64;
         super::images::SINGLE_ROADS[4].fetch_add(dropped, Ordering::Relaxed);
+        self.held_singles.take_notes();
         self.held_metas.clear();
         self.held_promises.clear();
         self.held_reads.clear();
@@ -29771,7 +29774,7 @@ impl Exec {
         self.held_clears.clear();
         self.held_over.clear();
         self.held_fills.clear();
-        self.held_singles.take();
+        self.held_singles = Default::default();
         self.held_later.clear();
         self.held_metas.clear();
         self.held_keys.clear();
@@ -32886,7 +32889,8 @@ impl Exec {
             let local = [0x207, 0x208, 0x209].map(|r| cp.reg(Space::Sh, r) & 0xFFFF);
             let whole = initiator & (1 << 5) == 0;
             if let Some((src, dst, bytes)) = verify::word_copy(&p, groups, local).filter(|c| whole && c.2 >= COPIED_IMAGE_MIN && copied_images_on()) {
-                followed = self.follow_images(src, dst, bytes);
+                // (Each with the writes noted over it so far, `images::over_notes`.)
+                followed = self.follow_images(src, dst, bytes).into_iter().map(|k| (k, super::images::over_notes(k.base))).collect::<Vec<_>>();
                 if self.stopped {
                     return Err(STOPPED.into());
                 }
@@ -33271,23 +33275,30 @@ impl Exec {
                     note_reload_writer(b, n, &self.name, self.batch_count, p.addr);
                 }
             }
-            super::images::with(|im| match fill {
-                // (The fill's own range noted as the fill alone: `note_meta_writes_but_fill`.)
-                Some(((base, len), v)) => {
-                    im.note_meta_writes_but_fill(&writes_here, base, len);
-                    im.note_overwrites(&sized_here);
-                    im.note_meta_fill(base, len, v);
+            super::images::with(|im| {
+                let unrenewed: Vec<bool> = followed.iter().map(|&(k, n)| super::images::over_notes(k.base) == n).collect();
+                match fill {
+                    // (The fill's own range noted as the fill alone: `note_meta_writes_but_fill`.)
+                    Some(((base, len), v)) => {
+                        im.note_meta_writes_but_fill(&writes_here, base, len);
+                        im.note_overwrites(&sized_here);
+                        im.note_meta_fill(base, len, v);
+                    }
+                    None => im.note_writes(&writes_here, &sized_here, &marked_here),
                 }
-                None => im.note_writes(&writes_here, &sized_here, &marked_here),
+                // (The copy's own write is no renewal.)
+                for ((k, n), _) in followed.iter_mut().zip(unrenewed).filter(|x| x.1) {
+                    *n = super::images::over_notes(k.base);
+                }
             });
         }
         if !followed.is_empty() {
             // (The copy's own write covers them in guest memory: their content is not there.)
-            for k in &followed {
+            for (k, _) in &followed {
                 self.held_over.remove(k);
             }
             if !self.held {
-                super::images::with(|im| followed.iter().for_each(|k| im.clear_supersedes_overwrite(k)));
+                super::images::with(|im| followed.iter().for_each(|&(k, n)| im.supersedes_overwrite_noted(&k, n, super::images::Settles::Copy)));
             }
         }
         if let Some((base, bytes, element)) = &block_pass {
@@ -34185,6 +34196,7 @@ pub fn status() -> String {
         + &slot_mem_line()
         + &format!("    batch slots' {}\n", seg_pool_part())
         + &clear_pass_line()
+        + &super::images::note_order_line()
         + &super::images::pressure_line()
         + &clock_line()
         + &super::upmerge::status_line()

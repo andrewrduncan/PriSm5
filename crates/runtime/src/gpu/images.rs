@@ -2931,7 +2931,7 @@ fn host_fields(f: hal::Format) -> Option<[(u32, u32); 4]> {
 /// Each is recorded with the Vulkan image cleared: one replaced by the commit is not settled but
 /// marked overwritten (`Images::single_settled_held`).
 #[derive(Default, Debug)]
-pub struct HeldSingles(pub Vec<(ImageKey, hal::Image)>);
+pub struct HeldSingles(pub Vec<(ImageKey, hal::Image)>, pub Vec<(ImageKey, u64)>);
 
 impl HeldSingles {
     /// A clear of `k` (Vulkan image `image`) recorded in the stretch.
@@ -2940,6 +2940,9 @@ impl HeldSingles {
         if !self.0.contains(&(k, image)) {
             self.0.push((k, image));
         }
+        // (What was noted over it before this clear is covered by it.)
+        self.1.retain(|n| n.0 != k);
+        self.1.push((k, over_notes(k.base)));
     }
 
     /// Another chunk's clears (`Exec::merge_held_chunk`).
@@ -2949,6 +2952,16 @@ impl HeldSingles {
                 self.0.push(e);
             }
         }
+        // (`other` is the later chunk: its number is the later clear's.)
+        for &e in &other.1 {
+            self.1.retain(|n| n.0 != e.0);
+            self.1.push(e);
+        }
+    }
+
+    /// The writes noted over each image when the stretch cleared it last (`over_notes`); empty after.
+    pub fn take_notes(&mut self) -> Vec<(ImageKey, u64)> {
+        std::mem::take(&mut self.1)
     }
 
     /// The images to settle at the commit, before the overwrites; empty after.
@@ -3026,9 +3039,12 @@ mod held_singles_tests {
         let (settled, marked) = commit(&mut s, &mut over);
         assert_eq!(settled, vec![(key(1), img(1)), (key(2), img(2))]);
         assert_eq!(marked, HashSet::from([key(2)]));
-        let mut a = HeldSingles(vec![(key(1), img(1))]);
-        a.merge(&HeldSingles(vec![(key(1), img(1)), (key(3), img(3))]));
+        let mut a = HeldSingles(vec![(key(1), img(1))], vec![(key(1), 4)]);
+        a.merge(&HeldSingles(vec![(key(1), img(1)), (key(3), img(3))], vec![(key(1), 6)]));
         assert_eq!(a.0, vec![(key(1), img(1)), (key(3), img(3))]);
+        // (The later chunk's clear covers what was noted before it.)
+        assert_eq!(a.take_notes(), vec![(key(1), 6)]);
+        assert!(a.take_notes().is_empty());
     }
 }
 
@@ -3058,7 +3074,7 @@ mod held_single_images_tests {
         let a = add(&mut im, 0x1000_0000, 1, true);
         let b = add(&mut im, 0x2000_0000, 2, true);
         let cleared = [(a, im.image_of(&a).unwrap()), (b, <hal::Image as hal::AsRaw>::from_raw(9))];
-        let back = im.single_settled_held(&cleared);
+        let back = im.single_settled_held(&cleared, &[(a, over_notes(a.base))]);
         assert_eq!(back, vec![b], "b holds another Vulkan image now");
         assert!(!im.map[&a].overwritten && !im.overwritten_keys.contains(&a), "a: the reload of the pass's bytes is not needed");
         assert!(im.map[&b].overwritten && im.overwritten_keys.contains(&b), "b untouched");
@@ -3066,7 +3082,26 @@ mod held_single_images_tests {
         let c = add(&mut im, 0x3000_0000, 3, false);
         let ci = im.image_of(&c).unwrap();
         im.map.remove(&c);
-        assert_eq!(im.single_settled_held(&[(c, ci)]), vec![c]);
+        assert_eq!(im.single_settled_held(&[(c, ci)], &[]), vec![c]);
+        // One another processor wrote over since the clear was recorded keeps its mark.
+        let d = add(&mut im, 0x7e_3000_0000, 5, true);
+        let (di, then) = (im.image_of(&d).unwrap(), over_notes(d.base));
+        *OVER_NOTES.lock().entry(d.base).or_default() += 1;
+        assert!(im.single_settled_held(&[(d, di)], &[(d, then)]).is_empty() && im.map[&d].overwritten);
+    }
+
+    #[test]
+    fn a_write_noted_since_a_clear_was_taken_keeps_its_reload() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let (old, new) = (add(&mut im, 0x7e_1000_0000, 11, true), add(&mut im, 0x7e_2000_0000, 12, true));
+        let then = [over_notes(old.base), over_notes(new.base)];
+        *OVER_NOTES.lock().entry(new.base).or_default() += 1;
+        im.supersedes_overwrite_noted(&old, then[0], Settles::Clear);
+        im.supersedes_overwrite_noted(&new, then[1], Settles::Clear);
+        assert!(!im.overwrites_pending(&[old]) && im.overwrites_pending(&[new]));
+        // Taken after that write, the clear covers it.
+        im.supersedes_overwrite_noted(&new, over_notes(new.base), Settles::Clear);
+        assert!(!im.overwrites_pending(&[new]));
     }
 
     /// Point 1: a block view placed on another image, or copied into one, is refused on a held
@@ -3631,6 +3666,10 @@ pub struct FastClear {
     pub kept: Option<u32>,
     /// The layers to clear, a bit a layer (`PendingClear`'s fourth field); 0: the whole image.
     pub layers: u128,
+    /// The writes noted over its memory when it was taken (`over_notes`), and its own number
+    /// among the stencil's writes and clears (`note_clear_epoch`).
+    pub notes: u64,
+    pub epoch: Option<u64>,
 }
 
 /// Uses with such clears left to the CPU: by a parallel recorder, on the compute queue, off;
@@ -17137,6 +17176,19 @@ impl Images {
         }
     }
 
+    /// The fast clear numbered `epoch` (`FastClear::epoch`) of `depth` was recorded, its stencil
+    /// with it. A clear noted since keeps its number for its own turn.
+    pub fn stencil_fast_cleared(&mut self, depth: &ImageKey, epoch: Option<u64>) {
+        let now = self.clear_noted.get(depth).copied();
+        if now.is_some() && note_stays(Settles::Stencil, epoch.unwrap_or(0), now.unwrap_or(0), note_order()) {
+            if self.stencil_due.get(depth).is_some_and(|&(_, w)| epoch.is_some_and(|c| c > w)) {
+                self.drop_stencil_feed(depth);
+            }
+            return;
+        }
+        self.stencil_cleared(depth, true);
+    }
+
     /// The depth keys of image `image` with a feed due (`clear_images` knows images only).
     pub fn stencil_due_of_image(&self, image: hal::Image) -> Vec<ImageKey> {
         if self.stencil_due.is_empty() {
@@ -17814,7 +17866,7 @@ impl Images {
     pub fn fast_clear_of(&self, k: ImageKey, meta: u64, known: Option<u32>, kept: Option<u32>, layers: u128) -> Option<FastClear> {
         super::exec::handed_out("fast_clear_of");
         let (Some(img), Some(&(_, clear))) = (self.map.get(&k), self.meta_of.get(&meta)) else { return None };
-        Some(FastClear { key: k, image: img.image, meta, clear, known, kept, layers })
+        Some(FastClear { key: k, image: img.image, meta, clear, known, kept, layers, notes: over_notes(k.base), epoch: self.clear_noted.get(&k).copied() })
     }
 
     /// The fill kernel stored `v` in every word of [base, base+len): the fast
@@ -18159,7 +18211,7 @@ impl Images {
             if traced_key(k.base, k.width) {
                 trace_image_event(k, format_args!("fast clear from metadata {meta:#x} to {clear:08x?}"));
             }
-            out.push(FastClear { key: *k, image: img.image, meta, clear, known, kept, layers });
+            out.push(FastClear { key: *k, image: img.image, meta, clear, known, kept, layers, notes: over_notes(k.base), epoch: self.clear_noted.get(k).copied() });
         }
         for c in &out {
             self.note_filled(&c.key);
@@ -18480,7 +18532,7 @@ impl Images {
     }
 
     /// The GPU-owned images, volumes among them, whose guest bytes a fill of [base, base+len) covers.
-    fn filled_images(&self, base: u64, len: u64) -> Vec<ImageKey> {
+    pub(super) fn filled_images(&self, base: u64, len: u64) -> Vec<ImageKey> {
         let mut keys = Vec::new();
         if len != 0 {
             self.owned.covered(base, len, |k| keys.push(k));
@@ -18852,9 +18904,14 @@ impl Images {
     /// one cleared is settled (`single_settled`); the keys of those replaced since (another
     /// Vulkan image now, or none) are given back, to be marked overwritten like the stretch's
     /// other writes (the clear reached an image that is gone).
-    pub fn single_settled_held(&mut self, cleared: &[(ImageKey, hal::Image)]) -> Vec<ImageKey> {
+    pub fn single_settled_held(&mut self, cleared: &[(ImageKey, hal::Image)], notes: &[(ImageKey, u64)]) -> Vec<ImageKey> {
         let (same, gone): (Vec<_>, Vec<_>) = cleared.iter().partition(|(k, i)| self.image_of(k) == Some(*i));
-        let same: Vec<ImageKey> = same.into_iter().map(|(k, _)| k).collect();
+        // (A write another processor noted since the clear was recorded keeps its reload.)
+        let same: Vec<ImageKey> = same.into_iter().map(|(k, _)| k).filter(|k| {
+            let now = over_notes(k.base);
+            let then = notes.iter().find(|n| n.0 == *k).map_or(now, |n| n.1);
+            !self.map.get(k).is_some_and(|i| i.overwritten) || !note_stays(Settles::HeldClear, then, now, note_order())
+        }).collect();
         self.single_settled(&same);
         if !gone.is_empty() {
             SINGLE_ROADS[5].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -20365,6 +20422,14 @@ impl Images {
         self.marked_only.remove(k);
     }
 
+    /// `clear_supersedes_overwrite` for work recorded since `notes` writes were noted over `k`'s
+    /// memory (`over_notes`): one noted since is not covered by it, its mark stays.
+    pub fn supersedes_overwrite_noted(&mut self, k: &ImageKey, notes: u64, at: Settles) {
+        if self.map.get(k).is_some_and(|i| i.overwritten) && !note_stays(at, notes, over_notes(k.base), note_order()) {
+            self.clear_supersedes_overwrite(k);
+        }
+    }
+
     /// The images a GPU copy of guest bytes [src, src + bytes) to `dst` moves whole. On the console
     /// a rendered image is its memory, so copying the bytes copies the image; here the GPU's
     /// images are apart from guest memory, which still holds what was there before them. Resident
@@ -20577,9 +20642,27 @@ impl Images {
     /// Gives the images among `keys` that `note_overwrites` marked their
     /// guest contents (the writers have completed): all-zero bytes clear the
     /// image, other contents are uploaded with the layout of its T#.
-    pub fn reload_overwritten(&mut self, keys: &[ImageKey]) {
+    /// `notes`: each one's `over_notes` before that flush; a write noted since may not be complete,
+    /// its image is reloaded again at the next use.
+    pub fn reload_overwritten(&mut self, keys: &[ImageKey], notes: &[u64]) {
         #[cfg(target_os = "linux")]
         if reserved_image_access(keys) { return; }
+        let renewed: Vec<ImageKey> = first_mentions(keys).filter(|k| self.map.get(k).is_some_and(|i| i.overwritten)).filter(|k| {
+            let then = keys.iter().position(|x| x == *k).and_then(|i| notes.get(i)).copied();
+            let now = over_notes(k.base);
+            note_stays(Settles::CpuReload, then.unwrap_or(now), now, note_order())
+        }).copied().collect();
+        self.reload_marked(keys);
+        for k in &renewed {
+            let Some(img) = self.map.get_mut(k).filter(|i| !i.overwritten) else { continue };
+            img.overwritten = true;
+            self.overwritten_keys.insert(*k);
+            self.pending_change += 1;
+            self.pending_overwrites += 1;
+        }
+    }
+
+    fn reload_marked(&mut self, keys: &[ImageKey]) {
         if trace_clears() {
             for k in keys.iter().filter(|k| self.map.get(k).is_some_and(|i| i.overwritten)) {
                 crate::info!("trace clears: {:#x} ({:?} {}x{}) reloaded from guest memory (overwritten; for flip {}, {})", k.base, k.format, k.width, k.height, crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1, std::thread::current().name().unwrap_or("?"));
@@ -24814,6 +24897,57 @@ fn mark_taken_by(k: &ImageKey) -> String {
     MARK_TAKEN.lock().iter().find(|x| x.0 == *k).map_or("its mark was taken off meanwhile".into(), |x| format!("its mark was taken off meanwhile, {:.2} ms ago by {} on {}", x.3.elapsed().as_secs_f64() * 1e3, x.1, x.2))
 }
 
+/// `DS_NOTE_ORDER=0`: a mark or number is taken off an image as until 2026-12-27, also when
+/// another command processor renewed it while the work that settles it was recorded (comparison;
+/// `NOTES_RENEWED` counts either way).
+fn note_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NOTE_ORDER").map_or(true, |v| v != "0"))
+}
+
+/// Where work settles an image's note after recording without the cache's lock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Settles {
+    Clear,
+    Copy,
+    CpuReload,
+    HeldClear,
+    Stencil,
+}
+
+/// For each of `Settles`: [notes settled, renewed by another processor meanwhile].
+pub static NOTES_RENEWED: [[std::sync::atomic::AtomicU64; 2]; 5] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 5];
+
+/// The note listed as `then` is settled at `at`, and is `now`: whether it stays, having been
+/// renewed. Counted either way.
+fn note_stays(at: Settles, then: u64, now: u64, order: bool) -> bool {
+    let c = &NOTES_RENEWED[at as usize];
+    c[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if then == now {
+        return false;
+    }
+    c[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    order
+}
+
+#[test]
+fn a_renewed_note_stays_and_is_counted_with_the_order_off_too() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c = &NOTES_RENEWED[Settles::Copy as usize];
+    let before = [c[0].load(Relaxed), c[1].load(Relaxed)];
+    assert!(!note_stays(Settles::Copy, 4, 4, true));
+    assert!(note_stays(Settles::Copy, 4, 5, true));
+    assert!(!note_stays(Settles::Copy, 4, 5, false));
+    assert!(c[0].load(Relaxed) >= before[0] + 3 && c[1].load(Relaxed) >= before[1] + 2);
+}
+
+/// Status line of `NOTES_RENEWED`.
+pub fn note_order_line() -> String {
+    let v: Vec<String> = ["fast clears", "copied images", "reloads through the CPU", "held clears", "stencil clears"].iter().zip(&NOTES_RENEWED)
+        .map(|(n, c)| format!("{n} {} of {}", c[1].load(std::sync::atomic::Ordering::Relaxed), c[0].load(std::sync::atomic::Ordering::Relaxed))).collect();
+    format!("    notes renewed by another processor before they were settled (`DS_NOTE_ORDER` {}): {}\n", note_order() as u8, v.join(", "))
+}
+
 /// How often a buffer write covered the GPU-owned images at a base (`note_overwrites_marked`).
 static OVER_NOTES: parking_lot::Mutex<std::collections::BTreeMap<u64, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 /// Reloads in the command stream whose image's mark was no longer theirs when it was taken off:
@@ -24821,7 +24955,7 @@ static OVER_NOTES: parking_lot::Mutex<std::collections::BTreeMap<u64, u64>> = pa
 /// contents)].
 static RELOAD_RACES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-fn over_notes(base: u64) -> u64 {
+pub(super) fn over_notes(base: u64) -> u64 {
     OVER_NOTES.lock().get(&base).copied().unwrap_or(0)
 }
 
