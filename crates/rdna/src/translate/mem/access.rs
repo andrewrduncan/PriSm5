@@ -160,6 +160,49 @@ pub(super) fn vec_access(tr: &mut T, var: Word, addr: Word, n: u32) -> R<Option<
     Ok(tr.vec_view(var, n).map(VecAccess::View))
 }
 
+/// Whether the dwords of a load of buffer `var` that is not one access are loaded in a loop: in long
+/// programs whose addresses are checked (`checked_address`), through a V# only known when the program
+/// runs. Each dword looks its page up with every address on the way checked; four copies of that behind each load, for the case
+/// that it lies across the range's end or off its 16 bytes, were 43 % of a program whose pipeline
+/// took 8 s to compile.
+fn looped(tr: &T, var: Word) -> bool {
+    tr.check_addresses && crate::translate::high_addresses() && tr.rt_span.is_none() && addressed(tr, var).is_some_and(|r| tr.rt_vsharp.is_some_and(|v| v.r == r))
+}
+
+/// The `n` dwords from the one at byte address `addr` on, one after the other in a loop: what
+/// [`load_dword`] gives for each. (No variable takes them: every turn moves the values one place
+/// down, and after the last they stand in order.)
+fn load_dwords_in_turn(tr: &mut T, var: Word, addr: Word, n: u32) -> R<Vec<Word>> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let (two, zero, one, end) = (tr.u(2), tr.u(0), tr.u(1), tr.u(n));
+    let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
+    let before = tr.current_label()?;
+    let (head, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.branch(head))?;
+    e(tr.b.begin_block(Some(head)))?;
+    let (next_k, x) = (tr.b.id(), tr.b.id());
+    let k = e(tr.b.phi(u, None, [(zero, before), (next_k, cont)]))?;
+    // (Place j takes what stood at j + 1, the last one the dword loaded.)
+    let places: Vec<Word> = (1..n).map(|_| tr.b.id()).collect();
+    for (j, &p) in places.iter().enumerate() {
+        let from = places.get(j + 1).copied().unwrap_or(x);
+        e(tr.b.phi(u, Some(p), [(zero, before), (from, cont)]))?;
+    }
+    ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::DONT_UNROLL, []))?;
+    ok(tr.b.branch(body))?;
+    e(tr.b.begin_block(Some(body)))?;
+    let i = e(tr.b.i_add(u, None, idx, k))?;
+    let v = load_dword(tr, var, i)?;
+    e(tr.b.copy_object(u, Some(x), v))?;
+    ok(tr.b.branch(cont))?;
+    e(tr.b.begin_block(Some(cont)))?;
+    e(tr.b.i_add(u, Some(next_k), k, one))?;
+    let more = e(tr.b.u_less_than(bt, None, next_k, end))?;
+    ok(tr.b.branch_conditional(more, head, merge, []))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    Ok(places.into_iter().chain([x]).collect())
+}
+
 /// Loads `n` dwords at byte address `addr`: one 8/16-byte access when the
 /// address is aligned to it (n = 2 or 4), else dword by dword (`bytes`:
 /// unaligned-safe byte loads instead of dword-truncated addresses).
@@ -173,6 +216,8 @@ pub(super) fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: bool
                 let a = e(tr.b.i_add(u, None, addr, o))?;
                 v.push(load_bytes(tr, var, a, 4)?);
             }
+        } else if n == 4 && looped(tr, var) {
+            v = load_dwords_in_turn(tr, var, addr, n)?;
         } else {
             let two = tr.u(2);
             let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
