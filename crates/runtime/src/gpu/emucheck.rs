@@ -251,6 +251,8 @@ pub struct Pending {
     steps: u64,
     addr: u64,
     dump: Option<(u32, [u32; 3], Dump, usize)>,
+    /// The workgroup's size in threads (texel differences are listed by group).
+    local: [u32; 3],
     /// The dispatch's resources as the translation binds them (reported
     /// with differences).
     resources: Vec<String>,
@@ -411,16 +413,32 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         // only where an earlier pc shows the group running.
         let control = std::env::var("DS_DUMP_CONTROL").ok().and_then(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok());
         let mut passed = (0u32, 0u32);
+        let mut odd_results: Vec<(u32, usize, usize, u32, &'static str)> = Vec::new();
         {
             let mut grp = rdna::emu::Group::new(&insts, &mut env, l);
             let r = &mut regs;
             let c = &mut passed;
+            let odd = &mut odd_results;
+            let odd_on = std::env::var("DS_DUMP_ODD").is_ok_and(|v| v == "1");
             grp.trace = Some(Box::new(move |w, ins: &rdna::Inst, s: &[u32; 128], v: &[[u32; 64]]| {
                 if ins.pc == pc {
                     let e = r.entry(w).or_insert_with(|| (Vec::new(), [0; 128], 0));
                     e.0 = v.to_vec();
                     e.1 = *s;
                     e.2 += 1;
+                }
+                if odd.len() < 12 && ins.name().is_some_and(|n| n.starts_with("v_") && !n.starts_with("v_cmp") && !n.contains("readlane") && !n.contains("readfirstlane")) {
+                    // (DS_DUMP_ODD=1: the first results of the dumped group that are no float
+                    // light could be: not finite, or past the largest half float.)
+                    let d = ins.vdst() as usize;
+                    if odd_on && d < v.len() {
+                        let exec = s[126] as u64 | (s[127] as u64) << 32;
+                        if let Some(l) = (0..lanes).find(|&l| exec >> l & 1 != 0 && { let f = f32::from_bits(v[d][l]); !f.is_finite() || f.abs() > 65504.0 }) {
+                            if !odd.iter().any(|(pc, ..)| *pc == ins.pc) {
+                                odd.push((ins.pc, w, l, v[d][l], ins.name().unwrap_or("?")));
+                            }
+                        }
+                    }
                 }
                 if Some(ins.pc) == control {
                     c.0 += 1;
@@ -448,6 +466,9 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
                     crate::info!("emu check: cs {addr:#x}: {n:#x} bytes at s[{r}:{}] = {a:#x} written (dump {k})", r + 1);
                 }
             }
+        }
+        for (pc, w, l, x, name) in &odd_results {
+            crate::info!("emu check: cs {addr:#x}: group {g:?} odd result at {pc:#x} {name}: wave {w} lane {l} = {x:#010x} ({}) (interpreter)", f32::from_bits(*x));
         }
         if let Some(cp) = control {
             crate::info!("emu check: cs {addr:#x}: group {g:?} passes control pc {cp:#x} in {} wave step(s), {} active lane(s) in all (interpreter)", passed.0, passed.1);
@@ -510,7 +531,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
     if stop == "interp" {
         return None;
     }
-    Some(Pending { env, groups: n as usize, errors, steps, addr, dump, resources })
+    Some(Pending { env, groups: n as usize, errors, steps, addr, dump, local, resources })
 }
 
 /// Texel (x, y) of slice `z` in slices stored one after another; None outside them.
@@ -524,6 +545,15 @@ fn slice_texel(img: &Img, n: u32, x: u32, y: u32, z: u32) -> Option<[u32; 4]> {
         raw[k / 4] |= (*img.data.get(o + k)? as u32) << (8 * (k % 4));
     }
     Some(raw)
+}
+
+/// Groups as "[x,y]" items, at most 96 of them.
+fn group_list(g: &std::collections::BTreeSet<(u32, u32)>) -> String {
+    let mut v: Vec<String> = g.iter().take(96).map(|(y, x)| format!("[{x},{y}]")).collect();
+    if g.len() > 96 {
+        v.push(format!("... {} more", g.len() - 96));
+    }
+    v.join(" ")
 }
 
 /// The most bytes of slices one image's level may take when the interpreter reads past slice 0
@@ -574,6 +604,8 @@ pub fn compare(p: Pending) {
         };
         let (mut n, mut bad) = (0u64, 0u64);
         let mut first = Vec::new();
+        // (Groups by (y, x) of the texels, for a 2D dispatch over the image.)
+        let mut bad_groups = std::collections::BTreeSet::new();
         let mut keys: Vec<_> = p.env.texels.keys().filter(|k| k.0 == base).copied().collect();
         keys.sort_by_key(|k| (k.2, k.1));
         for key in keys {
@@ -588,6 +620,7 @@ pub fn compare(p: Pending) {
             let differs = (0..4).any(|k| (want[k] ^ got[k]) & mask(k) != 0);
             if differs {
                 bad += 1;
+                bad_groups.insert((y / p.local[1].max(1), x / p.local[0].max(1)));
                 if first.len() < 12 {
                     first.push(format!("({x},{y}) cpu {:x} gpu {:x}", want[0] & mask(0), got[0] & mask(0)));
                 }
@@ -595,6 +628,9 @@ pub fn compare(p: Pending) {
         }
         let level = if bad == 0 { "I" } else { "W" };
         let msg = format!("emu check: cs {addr:#x}: image {base:#x}: {n} texels from {} groups, {bad} differ{}", p.groups, if first.is_empty() { String::new() } else { format!(": {}", first.join(" ")) });
+        if !bad_groups.is_empty() {
+            crate::info!("emu check: cs {addr:#x}: image {base:#x}: texels differ in {} group(s) [x, y]: {}", bad_groups.len(), group_list(&bad_groups));
+        }
         if level == "I" {
             crate::info!("{msg}");
         } else {
@@ -886,6 +922,16 @@ mod undefined_tests {
         u.insert("unmapped guest memory".to_string(), 40);
         let line = super::undefined_line(&u).unwrap();
         assert!(line.starts_with("unmapped guest memory x40, 0x1b59b2a000"), "{line}");
+    }
+
+    #[test]
+    fn differing_groups_are_listed_by_x_and_y_and_cut_after_96() {
+        let mut g = std::collections::BTreeSet::new();
+        g.insert((39u32, 83u32));
+        g.insert((32, 70));
+        assert_eq!(super::group_list(&g), "[70,32] [83,39]");
+        let many: std::collections::BTreeSet<(u32, u32)> = (0..100).map(|i| (0, i)).collect();
+        assert!(super::group_list(&many).ends_with("... 4 more"));
     }
 
     #[test]
