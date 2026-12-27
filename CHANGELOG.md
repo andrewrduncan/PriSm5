@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.7
+
+The flickering strip on Resident Evil Requiem's title screen is gone, and Ghost of Yōtei shows its proper colours on an HDR screen.
+
+### Updating
+
+Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. Settings and
+saves stay where they are.
+
+Coming from 0.2.6, the translated shaders are kept, but the first start of a game can stutter more than usual:
+part of the preparation is done again. Coming from an older version, the first start is slower, because all of
+a game's shaders are prepared again.
+
+### Resident Evil Requiem
+
+- On the title screen, the shadows on the pinboard beside the menu text no longer flicker ([#85](https://github.com/andrewrduncan/PriSm5/issues/85)).
+- Still wrong in the opening office scene: one white picture in the first close-up, and right after a camera cut single
+  pictures can lack a few parts or show a dark rectangle at the top left. Leaves on the street blur
+  ([#83](https://github.com/andrewrduncan/PriSm5/issues/83)).
+
+### Ghost of Yōtei
+
+- On an HDR screen the game now sees that HDR is on and uses it. The grey veil over the picture is gone.
+- Still wrong: hair comes loose from the head in motion ([#73](https://github.com/andrewrduncan/PriSm5/issues/73)). We are working on it now.
+
 ## 0.2.6
 
 Resident Evil Requiem's opening office scene flickers far less, faces show in close-ups, and Call of Duty: Modern Warfare 4

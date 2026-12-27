@@ -29,7 +29,7 @@ A frame rate belongs to its machine and scene. Don't compare it with another row
 
 The screenshots are captures of PriSm5's own game window.
 
-**Which build.** Unmarked games were tested with what is in the current release, 0.2.6, or older builds.
+**Which build.** Unmarked games were tested with what is in the current release, 0.2.7, or older builds.
 
 - **†** was tested on development builds that are ahead of `main`. Until their fixes reach `main`, these games may not get as far for you.
 
@@ -51,7 +51,7 @@ The screenshots are captures of PriSm5's own game window.
 | [Marvel's Spider-Man 2](#marvels-spider-man-2) † | PPSA08338 | 01.005.001 | **In game** | 2026-12-23 | RX 9070 XT | About 18, street (RX 9070 XT) |
 | [Resident Evil Requiem](#resident-evil-requiem) | PPSA31246 | 01.310.000 | **In game** | 2026-12-27 | RX 9070 XT, M4 Max | About 14 to 17, city street (RX 9070 XT) |
 | [Call of Duty: Modern Warfare 4](#call-of-duty-modern-warfare-4) | PPSA01649 | 01.113.000 | **In game** | 2026-12-27 | Radeon 8060S, RX 9070 XT | About 6, first mission (RX 9070 XT) |
-| [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-26 | RX 9070 XT, Radeon 8060S | About 14, opening scenes (RX 9070 XT) |
+| [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-27 | RX 9070 XT, Radeon 8060S | About 14, opening scenes (RX 9070 XT) |
 | [SAROS](#saros) † | PPSA07631 | 01.005.002 | **Menus** | 2026-12-23 | RX 9070 XT | 60, language screen (RX 9070 XT) |
 
 Any other PS5 game can be chosen, but it is untested.
@@ -185,10 +185,10 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the opening's city street, in play, on Linux and on the Mac.
 - **Frame rate:** in that street about 14 fps in third person and 16 to 17 in first person on the RX 9070 XT, about 9 on the Radeon 8060S (Linux, 2026-12-27), and about 11 on the M4 Max (2026-12-26).
-- **Known problems:** a strip beside the menu text flickers on the title screen, the first close-up in the office starts with one white picture, and leaves on the street blur ([#83](https://github.com/andrewrduncan/PriSm5/issues/83)). On Linux a person's clothing is torn into long spikes for a single picture now and then ([#81](https://github.com/andrewrduncan/PriSm5/issues/81)). The hair and the wet ground do not match a PS5 yet; on the Mac a few coloured specks remain.
+- **Known problems:** the first close-up in the office starts with one white picture, single pictures right after a camera cut can lack a few parts or show a dark rectangle at the top left, and leaves on the street blur ([#83](https://github.com/andrewrduncan/PriSm5/issues/83)). On Linux a person's clothing is torn into long spikes for a single picture now and then ([#81](https://github.com/andrewrduncan/PriSm5/issues/81)). The hair and the wet ground do not match a PS5 yet; on the Mac a few coloured specks remain.
 - **Windows:** not tried yet.
-- **What has improved:** the opening office scene keeps its floor, its objects and its rooms at camera cuts, faces show in close-ups, and parts of the street no longer go missing for single pictures.
-- **Builds:** `71b44509` on Linux, `c609a9f4` on the Mac.
+- **What has improved:** the shadows on the title screen no longer flicker, the opening office scene keeps its floor, its objects and its rooms at camera cuts, faces show in close-ups, and parts of the street no longer go missing for single pictures.
+- **Builds:** `19c884b2` on Linux, `c609a9f4` on the Mac.
 
 ### Call of Duty: Modern Warfare 4
 
@@ -206,9 +206,9 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the setup screens, the title with its burning tree, the opening scene, the ink film and the scene where you write names on cloth with the touchpad. The touchpad works, but that scene can't be finished yet. Free play has not been reached.
 - **Frame rate:** about 14 fps in the opening scenes on the RX 9070 XT, and 4 to 8 in the heaviest ones (2026-12-26).
-- **What has improved:** faces look like skin instead of fur, the ground is drawn, and so are fire, torches and clothes, and people no longer vanish for a single picture when the fire and smoke layer changes its size.
+- **What has improved:** faces look like skin instead of fur, the ground is drawn, and so are fire, torches and clothes, and people no longer vanish for a single picture when the fire and smoke layer changes its size. On an HDR screen the game uses HDR, and the grey veil over the picture is gone.
 - **Known problems:** hair trails behind the head in motion ([#73](https://github.com/andrewrduncan/PriSm5/issues/73)), dark blotches can show in smoke, one scene lacks its flowers and firelight, and it can stand still for up to 24 seconds in the opening.
-- **Builds:** `783d4069` (2026-12-27). It needs its base edition marked as owned in its options in the PriSm5 app ([Linux guide](linux.md)).
+- **Builds:** `19c884b2` (2026-12-27). It needs its base edition marked as owned in its options in the PriSm5 app ([Linux guide](linux.md)).
 
 ### SAROS
 
