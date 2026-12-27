@@ -1250,8 +1250,8 @@ pub mod tune {
 
     const CLEAR_EACH: usize = 306;
 
-    /// A depth array takes from its colour view only the layers stored through it since the last
-    /// copy (`DepthCopy::only`). 0: all of them, as before. Live.
+    /// A depth array takes each layer from the colour view that stored it last
+    /// (`images::layer_sources`). 0: all from the newest view, as before. Live.
     #[inline]
     pub fn depth_layers() -> bool {
         get(DEPTH_LAYERS) != 0
