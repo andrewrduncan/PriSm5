@@ -30013,6 +30013,7 @@ impl Exec {
     /// the bounded ones) and of a fill (`Images::notes_for`).
     fn held_note(&mut self, writes: &[(u64, u64)], sized: &[(u64, u64)], fill: Option<((u64, u64), u32)>) {
         let (clears, over, loose) = super::images::with(|im| {
+            im.note_recent_writes(sized);
             let (c, o) = im.notes_for(writes, sized, fill);
             (c, o, fill.filter(|&((base, len), _)| im.fill_is_loose(base, len)))
         });

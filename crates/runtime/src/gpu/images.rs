@@ -817,6 +817,22 @@ mod first_contents_tests {
         // A fill with padding past the span counts.
         assert_eq!(r(&[(base, span + 0x1_0000, 12)], Some(10)), 0);
     }
+
+    /// A new target keeps what it was made with when another lookup came at its base since the
+    /// one that made it (made by a clear, a resolve or a copy, then drawn into), when a fast clear
+    /// is pending for it, and with DCC; the lookup that made it, with none of these, goes on.
+    #[test]
+    fn a_new_target_is_left_alone_after_another_lookup_or_with_a_clear_pending() {
+        let k = super::first_contents_kept;
+        assert_eq!(k(7, Some(7), false, false), None);
+        assert_eq!(k(7, Some(9), false, false), Some(5));
+        assert_eq!(k(7, None, false, false), Some(5));
+        assert_eq!(k(0, Some(7), false, false), Some(5));
+        assert_eq!(k(7, Some(7), true, false), Some(4));
+        assert_eq!(k(7, Some(7), false, true), Some(3));
+        // (Another lookup since outweighs the rest.)
+        assert_eq!(k(7, Some(8), true, true), Some(5));
+    }
 }
 
 #[cfg(test)]
@@ -1728,14 +1744,14 @@ pub fn target_layers(s: &Surface, layers: u32) -> Result<Target, String> {
     with(|im| im.target_layers(s, layers))
 }
 
-/// `Images::target`, from this thread's memo when it holds.
 /// Colour targets waiting for their first contents (`Images::first_contents`), read without the
 /// cache's lock.
 static FRESH_TARGETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// New colour targets by `Images::first_contents`' reason: loaded, the card wrote their memory
 /// since our last image there; loaded, nothing of ours was there; made empty, memory not newer
-/// than our last image there; made empty, DCC.
-pub static FIRST_CONTENTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// than our last image there; made empty, DCC; made empty, a fast clear pending (its first
+/// contents); passed over, looked up again since it was made (by another path).
+pub static FIRST_CONTENTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 /// Bytes loaded so (`FIRST_CONTENTS` 0 and 1).
 static FIRST_CONTENTS_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A count of colour target lookups, the stamps of `Images::target_drawn` and `recent_writes`.
@@ -1757,7 +1773,7 @@ pub fn first_contents_line() -> String {
     let now = std::time::Instant::now();
     let rate = g.map_or(0.0, |(t, b)| (bytes - b) as f64 / (1 << 20) as f64 / now.duration_since(t).as_secs_f64().max(1e-3));
     *g = Some((now, bytes));
-    format!("    new colour targets' first contents: loaded {} (card wrote since our last image there) + {} (nothing of ours there), {:.1} MiB, {rate:.2} MiB/s; made empty {} (our older image may be newer than memory), {} (DCC)\n", c[0], c[1], bytes as f64 / (1 << 20) as f64, c[2], c[3])
+    format!("    new colour targets' first contents: loaded {} (card wrote since our last image there) + {} (nothing of ours there), {:.1} MiB, {rate:.2} MiB/s; made empty {} (our older image may be newer than memory), {} (DCC), {} (fast clear pending); {} made by another lookup\n", c[0], c[1], bytes as f64 / (1 << 20) as f64, c[2], c[3], c[4], c[5])
 }
 
 /// New colour targets take their first contents from memory (`tune rt_first_contents`).
@@ -1771,6 +1787,24 @@ fn first_contents_on() -> bool {
 pub fn first_contents(k: ImageKey, sw_mode: u32, dcc: bool) {
     if FRESH_TARGETS.load(std::sync::atomic::Ordering::Acquire) != 0 {
         with(|im| im.first_contents(k, sw_mode, dcc));
+    }
+}
+
+/// Why `Images::first_contents` leaves a new target as made (None: it goes on to decide by its
+/// memory): 5, a lookup came at its base since the one that made it (`made`; `last`, the base's
+/// latest): made by another path (a clear, a resolve, a copy) and looked up again, it may hold
+/// contents of ours already, which memory must not replace; 4, a fast clear is pending for it:
+/// the clear is its first contents (the draw resolves fast clears before overwrites, so a reload
+/// would land over the clear); 3, DCC: its memory holds compressed bytes.
+fn first_contents_kept(made: u64, last: Option<u64>, clear: bool, dcc: bool) -> Option<usize> {
+    if last != Some(made) {
+        Some(5)
+    } else if clear {
+        Some(4)
+    } else if dcc {
+        Some(3)
+    } else {
+        None
     }
 }
 
@@ -1811,6 +1845,7 @@ fn target_tsharp(k: &ImageKey, sw_mode: u32) -> Option<Tsharp> {
     (Images::key_of(&t) == Some(*k)).then_some(t)
 }
 
+/// `Images::target`, from this thread's memo when it holds.
 pub fn target(s: &Surface) -> Result<Target, String> {
     #[cfg(target_os = "linux")]
     if reserved_surface(s) {
@@ -8504,7 +8539,7 @@ pub struct Images {
     borrowed: HashMap<ImageKey, Borrowed>,
     /// Colour targets made by a lookup whose draw has not given them their first contents yet
     /// (`Images::first_contents`).
-    fresh_targets: HashMap<ImageKey, Option<u64>>,
+    fresh_targets: HashMap<ImageKey, (Option<u64>, u64)>,
     /// The last draw into any colour target at each base (`target_stamp`), for `first_contents`:
     /// whether one of our images lay there, and since when memory could be newer than it.
     target_drawn: HashMap<u64, u64>,
@@ -18693,15 +18728,7 @@ impl Images {
             super::exec::lose_device();
             return;
         }
-        if !writes.is_empty() {
-            let n = TARGET_STAMP.load(std::sync::atomic::Ordering::Relaxed);
-            for &(b, len) in writes.iter().filter(|w| w.1 != 0 && w.1 <= 256 << 20) {
-                if self.recent_writes.len() >= RECENT_WRITES {
-                    self.recent_writes.pop_front();
-                }
-                self.recent_writes.push_back((b, len, n));
-            }
-        }
+        self.note_recent_writes(writes);
         if writes.is_empty() || self.owned.is_empty() {
             return;
         }
@@ -21343,7 +21370,11 @@ impl Images {
             self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
             if !is_depth(key.format) && !key.ty3d && key.layers == 1 && key.levels == 1 && first_contents_on() {
-                self.fresh_targets.insert(key, self.target_drawn.get(&key.base).copied());
+                if self.fresh_targets.len() >= 4096 {
+                    self.fresh_targets.clear();
+                }
+                // (The stamp of the lookup that makes it is set below, with the base's.)
+                self.fresh_targets.insert(key, (self.target_drawn.get(&key.base).copied(), 0));
                 FRESH_TARGETS.store(self.fresh_targets.len(), std::sync::atomic::Ordering::Release);
             }
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
@@ -21364,6 +21395,9 @@ impl Images {
                 self.target_drawn.clear();
             }
             self.target_drawn.insert(k.base, n);
+            if let Some(f) = self.fresh_targets.get_mut(&k).filter(|f| f.1 == 0) {
+                f.1 = n;
+            }
         }
         if traced_key(k.base, k.width) {
             // (Once a frame: the frames it is drawn into.)
@@ -21488,6 +21522,20 @@ impl Images {
         self.target_lookup(s, LookupMode::Real)
     }
 
+    /// Keeps GPU buffer writes (sized ranges) with the stamp of the last target lookup, for
+    /// `first_contents`: from `note_overwrites_marked`, and from a held recorder's notes when it
+    /// notes them (`Exec::held_note`), in its own command order, so that a fill and the first
+    /// draw of a target it made in the same held stretch are seen in their order.
+    pub(super) fn note_recent_writes(&mut self, writes: &[(u64, u64)]) {
+        let n = TARGET_STAMP.load(std::sync::atomic::Ordering::Relaxed);
+        for &(b, len) in writes.iter().filter(|w| w.1 != 0 && w.1 <= 256 << 20) {
+            if self.recent_writes.len() >= RECENT_WRITES {
+                self.recent_writes.pop_front();
+            }
+            self.recent_writes.push_back((b, len, n));
+        }
+    }
+
     /// A colour target its draw's lookup just made (`fresh_targets`) takes its first contents from
     /// its memory, as the hardware's target shows what its memory holds: its exact span and a T#
     /// from the target's registers (`target_tsharp`), and marked overwritten, so the draw's own
@@ -21498,10 +21546,11 @@ impl Images {
     /// and covered the whole picture. `sw_mode`: CB_COLORn_ATTRIB3.COLOR_SW_MODE.
     fn first_contents(&mut self, k: ImageKey, sw_mode: u32, dcc: bool) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
-        let Some(drawn) = self.fresh_targets.remove(&k) else { return };
+        let Some((drawn, made)) = self.fresh_targets.remove(&k) else { return };
         FRESH_TARGETS.store(self.fresh_targets.len(), Release);
-        if dcc {
-            FIRST_CONTENTS[3].fetch_add(1, Relaxed);
+        let (last, clear) = (self.target_drawn.get(&k.base).copied(), self.clears_pending(&[k]));
+        if let Some(r) = first_contents_kept(made, last, clear, dcc) {
+            FIRST_CONTENTS[r].fetch_add(1, Relaxed);
             return;
         }
         let Some(t) = target_tsharp(&k, sw_mode) else { return };
