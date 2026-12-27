@@ -13213,6 +13213,148 @@ mod span_lookup_tests {
         }
     }
 
+    /// Reads through the page table on parallel recorders. The table says of a page whether it is
+    /// read in the mirror, for all commands alike, as of the last recording that looked
+    /// (`pagetable::point_at_mirror`), and its change goes ahead of whichever batch is submitted
+    /// next. Three orders on pages no GPU work had touched, each reader's result compared with what
+    /// the commands in their order leave: a reader submitted before the next ones are recorded (the
+    /// control); a reader whose page a later chunk writes and a third one reads, both recorded
+    /// before the first is submitted; a reader recorded before the earlier chunk that writes its page.
+    #[cfg(target_os = "linux")]
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn reads_through_the_page_table_keep_the_order_of_parallel_chunks() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::default_on();
+        assert!(super::enabled(), "no GPU execution");
+        assert!(super::super::pagetable::address() != 0, "a device without the guest page table");
+        let len = 0x1_0000u64.next_multiple_of(PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        const PAGES: u64 = 8;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, (PAGES + 4) * len, PAGE, 3).unwrap();
+        let at = crate::mem::MMAP_BASE + 0xF000_0000;
+        let (code, src, out, mid) = (at, at + 0x1000_0000, at + 0x2000_0000, at + 0x3000_0000);
+        // (A hole behind the pages, then memory again: a buffer over all of it is read through the table.)
+        let behind = mid + (PAGES + 1) * len;
+        let mut p = phys;
+        for (a, n) in [(code, len), (src, len), (out, len), (mid, PAGES * len), (behind, len)] {
+            MEM.lock().map(a, n, VmaKind::Direct, prot, p, 0, "table order test").unwrap();
+            p += n;
+        }
+        let word = |a: u64| ::platform::guestspace::host(a as u64) as *mut u32;
+        let put = |a: u64, v: u32| unsafe { word(a).write_volatile(v) };
+        let get = |a: u64| unsafe { word(a).read_volatile() };
+        // s_buffer_load_dword s8, s[0:3], 0; s_waitcnt 0; v_mov_b32 v1, s8;
+        // buffer_store_dword v1, off, s[4:7], 0; s_endpgm. Twice: the writer's and the reader's.
+        let (writer, reader) = (code, code + 0x400);
+        for at in [writer, reader] {
+            for (k, w) in [0xF420_0200u32, 0xFA00_0000, 0xBF8C_0000, 0x7E02_0208, 0xE070_0000, 0x8001_0100, 0xBF81_0000].into_iter().enumerate() {
+                put(at + 4 * k as u64, w);
+            }
+        }
+        let raw = |a: u64| [a as u32, (a >> 32) as u32, 0x100, 3 << 28 | 20 << 12 | 0xFAC];
+        let whole = |a: u64| [a as u32, (a >> 32) as u32 | 32 << 16, 1 << 30, 0x1204];
+        let command = |program: u64, from: [u32; 4], to: u64| {
+            let mut cp = super::super::cp::Cp::new("table-order", true);
+            for (r, v) in [(0x20C, (program >> 8) as u32), (0x20D, (program >> 40) as u32), (0x212, 0), (0x213, 8 << 1), (0x207, 1), (0x208, 1), (0x209, 1)] {
+                cp.write_reg(Space::Sh, r, v);
+            }
+            for (k, v) in from.into_iter().chain(raw(to)).enumerate() {
+                cp.write_reg(Space::Sh, 0x240 + k as u32, v);
+            }
+            cp
+        };
+        let page = |k: u64| mid + k * len;
+        let mut main = super::Exec::new("order-main").unwrap();
+        assert!(super::super::fe2::on() && super::super::resident::holds(mid), "front end 2 off, or the pages outside the mirror");
+        // Until both pipelines are made, on page 0 alone.
+        put(src, 0x0D);
+        let (w0, r0) = (command(writer, raw(src), page(0)), command(reader, whole(page(0)), out));
+        let t0 = std::time::Instant::now();
+        while get(out) != 0x0D || super::super::holes::at(reader) == 0 {
+            assert!(t0.elapsed().as_secs() < 30, "never read through the table: {:#x}, holes {:#x}", get(out), super::super::holes::at(reader));
+            for cp in [&w0, &r0] {
+                main.begin();
+                main.dispatch(cp, [1, 1, 1], 1 | 1 << 15);
+                main.submit_for("table order test");
+                main.wait_own();
+            }
+        }
+        let mut workers = ["order-w1", "order-w2", "order-w3"].map(|n| {
+            let mut e = super::Exec::new(n).unwrap();
+            e.set_deferred();
+            e.set_par_worker();
+            e
+        });
+        let mut run = 0x9_0000u64;
+        // Page `k`: the title's word 0x1100+k; the writer puts 0x2200+k there. `now`: the first
+        // reader is submitted before the others are recorded.
+        let mut first_reader = |k: u64, now: bool| {
+            put(page(k), 0x1100 + k as u32);
+            put(src, 0x2200 + k as u32);
+            (0..2).for_each(|i| put(out + 0x100 * i, 0xDEAD));
+            super::super::precache::end_scope(1);
+            run += 1;
+            let cps = [command(reader, whole(page(k)), out), command(writer, raw(src), page(k)), command(reader, whole(page(k)), out + 0x100)];
+            for (i, cp) in cps.iter().enumerate() {
+                let e = &mut workers[i];
+                e.fe2_run = (run, i as u32 + 1);
+                e.begin();
+                e.dispatch(cp, [1, 1, 1], 1 | 1 << 15);
+                assert!(!e.stopped, "chunk {} stopped: {}", i + 1, e.stop_why);
+                e.close();
+                e.fe2_run = (0, 0);
+                if now {
+                    assert!(e.submit_closed().is_some());
+                    e.wait_own();
+                }
+            }
+            for e in workers.iter_mut().filter(|_| !now) {
+                assert!(e.submit_closed().is_some());
+            }
+            workers.iter_mut().for_each(|e| e.wait_own());
+            ([get(out), get(out + 0x100)], [0x1100 + k as u32, 0x2200 + k as u32])
+        };
+        let (control, control_want) = first_reader(1, true);
+        assert_eq!(control, control_want, "one chunk after the other: the test itself is wrong");
+        let found: Vec<_> = (2..5).map(|k| first_reader(k, false)).collect();
+        // The reader recorded first, the writer before it in order.
+        let late: Vec<_> = (5..PAGES)
+            .map(|k| {
+                put(page(k), 0x1100 + k as u32);
+                put(src, 0x2200 + k as u32);
+                put(out, 0xDEAD);
+                super::super::precache::end_scope(1);
+                let cps = [command(writer, raw(src), page(k)), command(reader, whole(page(k)), out)];
+                for i in [1, 0] {
+                    let e = &mut workers[i];
+                    e.fe2_run = (0xA_0000 + k, i as u32 + 1);
+                    e.begin();
+                    e.dispatch(&cps[i], [1, 1, 1], 1 | 1 << 15);
+                    assert!(!e.stopped, "chunk {} stopped: {}", i + 1, e.stop_why);
+                    e.close();
+                    e.fe2_run = (0, 0);
+                }
+                for e in &mut workers[..2] {
+                    assert!(e.submit_closed().is_some());
+                }
+                workers[..2].iter_mut().for_each(|e| e.wait_own());
+                (get(out), 0x2200 + k as u32)
+            })
+            .collect();
+        eprintln!("table order: read before a later chunk's write [first, last reader], wanted: {found:x?}; recorded before the earlier writer (read, wanted): {late:x?}");
+        for (a, n) in [(code, len), (src, len), (out, len), (mid, PAGES * len), (behind, len)] {
+            MEM.lock().unmap_range(a, a + n);
+        }
+        assert!(found.iter().all(|x| x.0 == x.1), "a reader saw its page as a later chunk's recording left the table");
+        assert!(late.iter().all(|x| x.0 == x.1), "a reader recorded before the writer did not see its write");
+    }
+
     /// Two chunks of a parallel run read the same page: the first uploads it, the second leaves it to
     /// that upload. The first is dropped at its turn: without `Exec::upload_dropped` the second reads
     /// what the mirror held before; with it, the title's words. A page current by then is left as it is.
