@@ -31760,18 +31760,25 @@ impl Exec {
                     // (A written table, `shaders::prepare`: views of one image, each at its entry's
                     // place. The shader writes to none past them; the first stands there.)
                     (BindingKind::StorageImageArray(i), Some(Resolved::ImageTable(entries))) => {
-                        let mut infos = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
-                        // (Entries of other samples than the declaration are left out, counted.)
+                        // (Each entry at its own index, as the shader's places name them: one of other
+                        // samples than the declaration, or none, holds the first that fits instead;
+                        // `shaders::prepare` keeps a written table's entries all present and alike.)
                         let sdim = spec_image(&found.tr.spec, i).map(|d| d.0);
-                        for t in entries.iter().flatten().filter(|t| sdim.is_none_or(|d| super::images::table_entry_fits(t, d))).take(rdna::translate::IMAGE_TABLE_LEN as usize) {
+                        let mut views: Vec<Option<hal::ImageBinding>> = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
+                        for t in entries.iter().take(rdna::translate::IMAGE_TABLE_LEN as usize) {
+                            let Some(t) = t.as_ref().filter(|t| sdim.is_none_or(|d| super::images::table_entry_fits(t, d))) else {
+                                views.push(None);
+                                continue;
+                            };
                             let (view, image) = im.view(t, true, frame)?;
                             if !bound.stored.contains(&image) {
                                 bound.images.push(image);
                                 bound.stored.push(image);
                             }
-                            infos.push(hal::image_binding(view));
+                            views.push(Some(hal::image_binding(view)));
                         }
-                        let Some(&lead) = infos.first() else { return Err("written image table without entries".into()) };
+                        let Some(lead) = views.iter().flatten().next().copied() else { return Err("written image table without entries".into()) };
+                        let mut infos: Vec<_> = views.iter().map(|v| v.unwrap_or(lead)).collect();
                         infos.resize(rdna::translate::IMAGE_TABLE_LEN as usize, lead);
                         bound.img_arrays.push((b.binding, hal::DescKind::StorageImage, infos));
                     }

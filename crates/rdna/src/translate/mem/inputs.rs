@@ -130,9 +130,10 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                             }
                         }
                         // ANCILLARY: the render target's layer in [26:16] (a colour table drawn slice by slice: each
-                        // layer's blue is worked out from it), and with `Spec::ms_real` the sample in [11:8]
-                        // (the program then runs once a sample); no other part.
-                        13 if addr & crate::translate::PS_LAYER != 0 || tr.spec.ms_real => {
+                        // layer's blue is worked out from it), and with `Spec::ms_real` in a draw that iterates
+                        // its samples (`PS_ITER_SAMPLES`) the sample in [11:8] (the program then runs once a
+                        // sample; otherwise sample 0, once a pixel); no other part.
+                        13 if addr & crate::translate::PS_LAYER != 0 || (tr.spec.ms_real && addr & crate::translate::PS_ITER_SAMPLES != 0) => {
                             let mut v = tr.u(0);
                             if addr & crate::translate::PS_LAYER != 0 {
                                 tr.b.capability(spirv::Capability::Geometry);
@@ -144,7 +145,7 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                                 let l = e(tr.b.bitwise_and(tr.t.u32, None, l, mask))?;
                                 v = e(tr.b.shift_left_logical(tr.t.u32, None, l, by))?;
                             }
-                            if tr.spec.ms_real {
+                            if tr.spec.ms_real && addr & crate::translate::PS_ITER_SAMPLES != 0 {
                                 tr.b.capability(spirv::Capability::SampleRateShading);
                                 let sid = tr.input(tr.t.i32, Some(BuiltIn::SampleId), None);
                                 tr.b.decorate(sid, Decoration::Flat, []);
