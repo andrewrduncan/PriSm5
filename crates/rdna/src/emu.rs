@@ -2425,13 +2425,30 @@ impl<'a, E: Env> Group<'a, E> {
                     continue;
                 }
                 let glc = ins.glc();
-                let x64 = op.ends_with("_x2");
-                if x64 {
-                    return Err(format!("{:#x}: {name} not emulated", ins.pc));
+                if let Some(op) = op.strip_suffix("_x2") {
+                    // (64-bit: the data in vd, vd+1, a cmpswap's compare value in vd+2, vd+3.)
+                    let old = u64::from_le_bytes(self.rd(a, 8)[..8].try_into().unwrap());
+                    let v = &self.waves[w].v;
+                    let x = v[vd][l] as u64 | (v[vd + 1][l] as u64) << 32;
+                    let cmp = if op.ends_with("cmpswap") { v[vd + 2][l] as u64 | (v[vd + 3][l] as u64) << 32 } else { 0 };
+                    let new = atomic64(op, old, x, cmp).ok_or_else(|| format!("{:#x}: {name} not emulated", ins.pc))?;
+                    self.env.write(a, &new.to_le_bytes());
+                    if glc {
+                        self.waves[w].v[vd][l] = old as u32;
+                        self.waves[w].v[vd + 1][l] = (old >> 32) as u32;
+                    }
+                    continue;
                 }
                 let old = u32::from_le_bytes(self.rd(a, 4)[..4].try_into().unwrap());
                 let x = self.waves[w].v[vd][l];
                 let new = match op {
+                    "fmin" => fmin32(old, x),
+                    "fmax" => fmax32(old, x),
+                    "fcmpswap" => {
+                        // (Compared as floats: -0 equals +0, NaN equals nothing.)
+                        let cmp = self.waves[w].v[vd + 1][l];
+                        if f32::from_bits(old) == f32::from_bits(cmp) { x } else { old }
+                    }
                     "add" => old.wrapping_add(x),
                     "sub" => old.wrapping_sub(x),
                     "smin" => (old as i32).min(x as i32) as u32,
@@ -2826,25 +2843,42 @@ impl<'a, E: Env> Group<'a, E> {
                         self.waves[w].v[vd + k][l] = *x;
                     }
                 }
-                "image_sample_l" | "image_sample_lz" | "image_sample" => {
+                n if sample_mods(n).is_some() => {
                     // 2D, 3D and 2D-array sampling at an explicit LOD (`_l`) or LOD 0 (`_lz`, and
                     // plain sampling: no derivatives in compute), as the sampler filters: point
                     // or bilinear texels, no, nearest or linear mips, its LOD clamp and wrap
-                    // modes (the check of the spawn programs, 2026-11-14).
+                    // modes (the check of the spawn programs, 2026-11-14). `_o`: texel offsets
+                    // (the first address, 6 signed bits per axis at bits 0, 8 and 16; none on an
+                    // array's slice). `_c`: each texel's first component compared with the
+                    // reference (the next address) by the S#'s DEPTH_COMPARE_FUNC (word0[14:12],
+                    // `ref func texel`), the results filtered as the texels would be (PCF), the
+                    // result (r, 0, 0, 1). Integer formats: the nearest texel of the nearest
+                    // level, its bits unconverted.
+                    let mods = sample_mods(n).unwrap_or_default();
                     if dim != 1 && dim != 2 && dim != 5 {
                         return Err(format!("{:#x}: {name} (dim {dim}) not emulated", ins.pc));
                     }
-                    if !float {
+                    if mods.compare && !float {
                         return Err(format!("{:#x}: {name} of an integer format not emulated", ins.pc));
                     }
-                    let (uu, vv) = (f(ar(0)), f(ar(1)));
-                    let slice = if dim == 5 { f(ar(2)).round().max(0.0) as u32 } else { 0 };
-                    let lod_in = if name == "image_sample_l" { f(ar(if dim == 5 || dim == 2 { 3 } else { 2 })) } else { 0.0 };
+                    let k0 = mods.offset as usize + mods.compare as usize;
+                    let (ox, oy, oz) = if mods.offset {
+                        let o = ar(0);
+                        (sext(o & 0x3F, 6) as i32, sext((o >> 8) & 0x3F, 6) as i32, sext((o >> 16) & 0x3F, 6) as i32)
+                    } else {
+                        (0, 0, 0)
+                    };
+                    let zref = if mods.compare { f(ar(mods.offset as usize)) } else { 0.0 };
+                    let (uu, vv) = (f(ar(k0)), f(ar(k0 + 1)));
+                    let slice = if dim == 5 { f(ar(k0 + 2)).round().max(0.0) as u32 } else { 0 };
+                    let lod_in = if mods.lod { f(ar(k0 + if dim == 5 || dim == 2 { 3 } else { 2 })) } else { 0.0 };
                     let span = t.last_level.saturating_sub(t.base_level);
                     let (min_lod, max_lod) = (bits(samp[1], 0, 12) as f32 / 256.0, bits(samp[1], 12, 12) as f32 / 256.0);
                     let lod = lod_in.max(min_lod).min(max_lod).clamp(0.0, span as f32);
-                    let xy_filter = bits(samp[2], if lod > 0.0 { 22 } else { 20 }, 2);
-                    let mips: [(u32, f32); 2] = match bits(samp[2], 26, 2) {
+                    // (Integer formats: point texels of the nearest level.)
+                    let xy_filter = if float { bits(samp[2], if lod > 0.0 { 22 } else { 20 }, 2) } else { 0 };
+                    let mip_filter = if float { bits(samp[2], 26, 2) } else { 1 };
+                    let mips: [(u32, f32); 2] = match mip_filter {
                         0 => [(0, 1.0), (0, 0.0)],
                         2 => {
                             let m0 = lod.floor();
@@ -2866,7 +2900,21 @@ impl<'a, E: Env> Group<'a, E> {
                             _ => (i >= 0 && i < n).then_some(i as u32),
                         }
                     };
+                    let compare = |t: f32| -> f32 {
+                        let pass = match bits(samp[0], 12, 3) {
+                            1 => zref < t,
+                            2 => zref == t,
+                            3 => zref <= t,
+                            4 => zref > t,
+                            5 => zref != t,
+                            6 => zref >= t,
+                            7 => true,
+                            _ => false,
+                        };
+                        if pass { 1.0 } else { 0.0 }
+                    };
                     let mut acc = [0f32; 4];
+                    let mut raw_out = [0u32; 4];
                     for &(m, weight) in &mips {
                         if weight == 0.0 {
                             continue;
@@ -2874,6 +2922,7 @@ impl<'a, E: Env> Group<'a, E> {
                         let level = t.base_level + m;
                         let (wl, hl) = ((t.width >> level).max(1), (t.height >> level).max(1));
                         let (fx, fy) = if unnorm { (uu, vv) } else { (uu * wl as f32, vv * hl as f32) };
+                        let (fx, fy) = (fx + ox as f32, fy + oy as f32);
                         let taps: Vec<(i32, i32, f32)> = if xy_filter & 1 == 0 {
                             vec![(fx.floor() as i32, fy.floor() as i32, 1.0)]
                         } else {
@@ -2885,7 +2934,7 @@ impl<'a, E: Env> Group<'a, E> {
                         };
                         let dl = (t.depth >> level).max(1);
                         let ztaps = if dim == 2 {
-                            let fz = f(ar(2)) * if unnorm { 1.0 } else { dl as f32 };
+                            let fz = f(ar(k0 + 2)) * if unnorm { 1.0 } else { dl as f32 } + oz as f32;
                             if xy_filter & 1 == 0 {
                                 vec![(fz.floor() as i32, 1.0)]
                             } else {
@@ -2911,16 +2960,28 @@ impl<'a, E: Env> Group<'a, E> {
                                     }
                                     None => [0; 4],
                                 };
+                                if !float {
+                                    raw_out = vals;
+                                    continue;
+                                }
+                                if mods.compare {
+                                    acc[0] += weight * tap * zw * compare(f(vals[0]));
+                                    continue;
+                                }
                                 for (a, v) in acc.iter_mut().zip(vals) {
                                     *a += weight * tap * zw * f(v);
                                 }
                             }
                         }
                     }
+                    if mods.compare {
+                        acc[3] = 1.0;
+                    }
+                    let out: [u32; 4] = if float { acc.map(u) } else { raw_out };
                     let mut k = 0;
-                    for (c, a) in acc.iter().enumerate() {
+                    for (c, x) in out.iter().enumerate() {
                         if dmask >> c & 1 != 0 {
-                            self.waves[w].v[vd + k][l] = u(*a);
+                            self.waves[w].v[vd + k][l] = *x;
                             k += 1;
                         }
                     }
@@ -2942,6 +3003,81 @@ impl<'a, E: Env> Group<'a, E> {
         let _ = (ncomp, t.base_array);
         Ok(())
     }
+}
+
+/// A float atomic's minimum and maximum of two f32 bit patterns: a NaN operand yields the other
+/// (IEEE minNum/maxNum), and -0 orders below +0.
+fn fmin32(a: u32, b: u32) -> u32 {
+    let (x, y) = (f32::from_bits(a), f32::from_bits(b));
+    if x.is_nan() {
+        b
+    } else if y.is_nan() || x < y || (x == y && a >> 31 != 0) {
+        a
+    } else {
+        b
+    }
+}
+
+fn fmax32(a: u32, b: u32) -> u32 {
+    let (x, y) = (f32::from_bits(a), f32::from_bits(b));
+    if x.is_nan() {
+        b
+    } else if y.is_nan() || x > y || (x == y && a >> 31 == 0) {
+        a
+    } else {
+        b
+    }
+}
+
+/// A 64-bit buffer atomic's new value from the old one, the data `x` and a cmpswap's compare
+/// value (`_x2` forms; the float ones on f64). None: not emulated.
+fn atomic64(op: &str, old: u64, x: u64, cmp: u64) -> Option<u64> {
+    let (fo, fx) = (f64::from_bits(old), f64::from_bits(x));
+    Some(match op {
+        "add" => old.wrapping_add(x),
+        "sub" => old.wrapping_sub(x),
+        "smin" => (old as i64).min(x as i64) as u64,
+        "umin" => old.min(x),
+        "smax" => (old as i64).max(x as i64) as u64,
+        "umax" => old.max(x),
+        "and" => old & x,
+        "or" => old | x,
+        "xor" => old ^ x,
+        "inc" => if old >= x { 0 } else { old + 1 },
+        "dec" => if old == 0 || old > x { x } else { old - 1 },
+        "swap" => x,
+        "cmpswap" => if old == cmp { x } else { old },
+        "fcmpswap" => if fo == f64::from_bits(cmp) { x } else { old },
+        "fmin" => if fo.is_nan() { x } else if fx.is_nan() || fo < fx || (fo == fx && old >> 63 != 0) { old } else { x },
+        "fmax" => if fo.is_nan() { x } else if fx.is_nan() || fo > fx || (fo == fx && old >> 63 == 0) { old } else { x },
+        _ => return None,
+    })
+}
+
+/// The modifiers of an `image_sample` form the interpreter samples (`Emu::image`): an explicit
+/// LOD (`_l`), LOD 0 (`_lz`), texel offsets (`_o`), a depth comparison (`_c`). None for other
+/// forms (bias, derivatives, LOD clamp, gathers).
+#[derive(Default, Clone, Copy)]
+struct SampleMods {
+    lod: bool,
+    offset: bool,
+    compare: bool,
+}
+
+fn sample_mods(name: &str) -> Option<SampleMods> {
+    let rest = name.strip_prefix("image_sample")?;
+    let mut m = SampleMods::default();
+    let mut lz = false;
+    for p in rest.split('_').filter(|p| !p.is_empty()) {
+        match p {
+            "l" if !m.lod && !lz => m.lod = true,
+            "lz" if !m.lod && !lz => lz = true,
+            "o" if !m.offset => m.offset = true,
+            "c" if !m.compare => m.compare = true,
+            _ => return None,
+        }
+    }
+    Some(m)
 }
 
 fn int_cmp(cmp: &str, a: u32, b: u32, signed: bool) -> Option<bool> {
@@ -3227,6 +3363,80 @@ mod volume_tests {
         // One selected channel, D16. The synthetic texel at z=0 is 2.0.
         g.image(0, &ins(Enc::Mimg, (2 << 3) | (1 << 8), (4 << 8) | (1 << 31)), "image_load").unwrap();
         assert_eq!(g.waves[0].v[4][0], 0xabcd_4000);
+    }
+
+    /// A 4x4 2D image whose texel (x, y) holds x + 10y: as an R32_FLOAT value, or as R32_UINT bits.
+    struct Flat {
+        int: bool,
+    }
+    impl Env for Flat {
+        fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+            false
+        }
+        fn write(&mut self, _: u64, _: &[u8]) {
+            panic!("unexpected write")
+        }
+        fn texel(&mut self, _: &[u32; 8], x: u32, y: u32, _: u32, _: u32) -> Option<[u32; 4]> {
+            let v = x + 10 * y;
+            Some([if self.int { v } else { (v as f32).to_bits() }, 0, 0, 0])
+        }
+        fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {
+            panic!("unexpected image write")
+        }
+    }
+
+    /// One lane's image_sample of the 4x4 `Flat` image (T# s[0..8], S# s[12..16], 2D, point
+    /// filter, clamp), the addresses from v0 on, the result from v4 (dmask `dmask`).
+    fn sample_flat(int: bool, name: &str, addr: &[u32], func: u32, dmask: u32) -> [u32; 4] {
+        let mut e = Flat { int };
+        let mut g = Group::new(&[], &mut e, launch());
+        // 4x4 (width-1 in w1[31:30], height-1 in w2[27:14]), format 22 (32_FLOAT) or 20 (32_UINT), type 9 (2D), R selected.
+        let format = if int { 20 } else { 22 };
+        g.waves[0].s[..8].copy_from_slice(&[0, (format << 20) | (3 << 30), 3 << 14, (9 << 28) | 0x924, 0, 0, 0, 0]);
+        g.waves[0].s[12] = 2 | (2 << 3) | (2 << 6) | (func << 12);
+        for (k, a) in addr.iter().enumerate() {
+            g.waves[0].v[k] = [*a; 64];
+        }
+        g.image(0, &ins(Enc::Mimg, (1 << 3) | (dmask << 8), (3 << 21) | (4 << 8)), name).unwrap();
+        [g.waves[0].v[4][0], g.waves[0].v[5][0], g.waves[0].v[6][0], g.waves[0].v[7][0]]
+    }
+
+    #[test]
+    fn sampling_with_offsets_comparison_and_integer_formats() {
+        let c = 1.5f32 / 4.0; // the centre of texel (1, 1) = 11
+        assert_eq!(f32::from_bits(sample_flat(false, "image_sample_lz", &[c.to_bits(), c.to_bits()], 0, 1)[0]), 11.0);
+        // `_o`: x +1, y -1 (6-bit fields at bits 0 and 8): texel (2, 0) = 2.
+        let o = 1 | (0x3F << 8);
+        assert_eq!(f32::from_bits(sample_flat(false, "image_sample_lz_o", &[o, c.to_bits(), c.to_bits()], 0, 1)[0]), 2.0);
+        // `_c`: the reference 5 against 11; LESS (1) passes, GREATER (4) fails; the result (r, 0, 0, 1).
+        let less = sample_flat(false, "image_sample_c_lz", &[5f32.to_bits(), c.to_bits(), c.to_bits()], 1, 0xF);
+        assert_eq!(less.map(f32::from_bits), [1.0, 0.0, 0.0, 1.0]);
+        let greater = sample_flat(false, "image_sample_c_lz", &[5f32.to_bits(), c.to_bits(), c.to_bits()], 4, 1);
+        assert_eq!(f32::from_bits(greater[0]), 0.0);
+        // `_c_lz_o`: the offset first, then the reference: texel (2, 0) = 2 < 5 for GREATER.
+        let both = sample_flat(false, "image_sample_c_lz_o", &[o, 5f32.to_bits(), c.to_bits(), c.to_bits()], 4, 1);
+        assert_eq!(f32::from_bits(both[0]), 1.0);
+        // An integer format: the nearest texel's bits, unconverted.
+        assert_eq!(sample_flat(true, "image_sample_lz", &[c.to_bits(), c.to_bits()], 0, 1)[0], 11);
+        // Forms not sampled stay refused.
+        assert!(sample_mods("image_sample_b").is_none() && sample_mods("image_sample_l_lz").is_none());
+        assert!(sample_mods("image_sample_c_lz_o").is_some_and(|m| m.compare && m.offset && !m.lod));
+    }
+
+    #[test]
+    fn float_atomics_order_nan_and_signed_zero() {
+        let (one, two, nan) = (1f32.to_bits(), 2f32.to_bits(), f32::NAN.to_bits());
+        let (pz, nz) = (0f32.to_bits(), (-0f32).to_bits());
+        assert_eq!((fmin32(one, two), fmax32(one, two)), (one, two));
+        assert_eq!((fmin32(nan, two), fmax32(two, nan)), (two, two), "a NaN yields the other operand");
+        assert_eq!((fmin32(pz, nz), fmax32(nz, pz)), (nz, pz), "-0 below +0");
+        let (a, b) = (1f64.to_bits(), (-3f64).to_bits());
+        assert_eq!(atomic64("fmin", a, b, 0), Some(b));
+        assert_eq!(atomic64("fmax", a, b, 0), Some(a));
+        assert_eq!(atomic64("fcmpswap", a, b, 1f64.to_bits()), Some(b));
+        assert_eq!(atomic64("add", u64::MAX, 2, 0), Some(1));
+        assert_eq!(atomic64("cmpswap", 7, 9, 8), Some(7));
+        assert_eq!(atomic64("csub", 7, 9, 8), None);
     }
 
     #[test]
