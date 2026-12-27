@@ -1053,9 +1053,11 @@ pub mod tune {
     /// prologue right before its own commands, every barrier kept (`exec::fused_in_place`).
     /// 0: all the group's prologues first, the barriers between them cut
     /// (`exec::seamless_replay`), which let a later batch's uploads, fills and copies run ahead
-    /// of earlier batches' commands: whole frames drawn dark in one game (2026-12-26).
-    pub fn fuse_in_place() -> bool {
-        get(FUSE_IN_PLACE) != 0
+    /// of earlier batches' commands: whole frames drawn dark in one game (2026-12-26). 2: in
+    /// place, but consecutive pure parts of one parallel run stay together, their prologues
+    /// first and the barriers between them cut (`exec::fused_by_runs`).
+    pub fn fuse_in_place() -> u64 {
+        get(FUSE_IN_PLACE)
     }
 
     /// `DS_LFE_FOLD=1` (live, default 0): an 8-channel bed port's LFE channel reaches stereo

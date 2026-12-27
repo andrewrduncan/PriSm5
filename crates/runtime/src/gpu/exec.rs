@@ -8036,8 +8036,9 @@ pub static FUSED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), Atomic
 pub static SEAMS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// Fused groups and their later batches' prologues (`tune fuse_in_place`): [groups replayed in
 /// place, groups with a later batch's prologue (one that hoisting puts ahead of an earlier
-/// batch's commands), such prologues]. Counted in both modes.
-pub static FUSE_HOIST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// batch's commands), such prologues], counted in every mode; [3] prologues moved to the start
+/// of their run's parts (mode 2).
+pub static FUSE_HOIST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Of a fused group's batches (`true`: it has a prologue), those whose prologue hoisting would
 /// put ahead of an earlier batch's commands: every one after the first batch.
@@ -8072,6 +8073,187 @@ mod fuse_hoist_tests {
     }
 }
 
+/// A piece of a fused group's replay by runs (`unit_plan`): batch `k`'s prologue without its
+/// leading or trailing barrier, or its commands without its write-back, its host barrier or its
+/// leading barrier (an attachment-only barrier by region in the last one's place).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Piece {
+    Pre { k: usize, lead: bool, tail: bool },
+    Cmds { k: usize, wb: bool, tail: bool, lead: bool },
+}
+
+/// The order of a fused group by runs (`tune fuse_in_place` 2), and how many pieces at its start
+/// go into a prologue buffer of their own. Consecutive pure parts of one parallel run are a unit:
+/// their prologues first (merged), then their commands with the seams between them cut, as
+/// `seamless_replay` does for a whole group. Any other batch is a unit by itself. No prologue
+/// passes a command of another unit and nothing is cut between units. (Inside a unit it may: a
+/// run's part that writes what a later part's prologue copies or uploads stops the run,
+/// `Exec::closed_copies_over`, `Exec::closed_uploads_over`.) `seams`: the batches' (`Seams`);
+/// `pre`: their prologues' marked barriers, None without a prologue; `cross`: the first batch
+/// meets its run's previous part, submitted before, without a barrier (`cross_seam`).
+fn unit_plan(seams: &[super::defer::Seams], pre: &[Option<[bool; 3]>], cross: bool) -> (Vec<Piece>, usize) {
+    use super::defer::{SEAM_LEAD, SEAM_TAIL, SEAM_WB};
+    let n = seams.len();
+    let (mut out, mut own) = (Vec::with_capacity(2 * n), 0);
+    let mut a = 0;
+    while a < n {
+        let run = seams[a].pure_run;
+        let mut b = a + 1;
+        while run != 0 && b < n && seams[b].pure_run == run {
+            b += 1;
+        }
+        let pres: Vec<(usize, [bool; 3])> = (a..b).filter_map(|k| pre[k].map(|m| (k, m))).collect();
+        // (Merged: neither the earlier one's trailing barrier nor the later one's leading one.)
+        let merged = |j: usize| j + 1 < pres.len() && pres[j].1[SEAM_TAIL] && pres[j + 1].1[SEAM_LEAD];
+        for (j, &(k, _)) in pres.iter().enumerate() {
+            out.push(Piece::Pre { k, lead: j > 0 && merged(j - 1), tail: merged(j) });
+        }
+        if a == 0 {
+            own = pres.len();
+        }
+        // The write-backs left to the unit's last one (the list of written pages is one for
+        // all: the last write-back stores them all).
+        let last_wb = (a..b).rev().find(|&k| seams[k].has[SEAM_WB]);
+        let cut_wb = |k: usize| seams[k].has[SEAM_WB] && last_wb.is_some_and(|w| w > k);
+        let seam = |k: usize| k + 1 < b && seams[k + 1].has[SEAM_LEAD] && (!seams[k].has[SEAM_WB] || cut_wb(k));
+        for k in a..b {
+            let lead = if k > a { seam(k - 1) } else { k == 0 && cross && pres.is_empty() };
+            out.push(Piece::Cmds { k, wb: cut_wb(k), tail: seams[k].has[SEAM_TAIL] && seam(k), lead });
+        }
+        a = b;
+    }
+    (out, own)
+}
+
+/// A fused group replayed by runs (`tune fuse_in_place` 2, `unit_plan`): as `fused_in_place`,
+/// but consecutive pure parts of one run stay seamless.
+fn fused_by_runs(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffer) -> Option<hal::CmdBuffer> {
+    use super::defer::{Cut, SEAM_LEAD, SEAM_TAIL, SEAM_WB, SKIP_BEGIN, SKIP_END, end_fused};
+    SEAMS[0].fetch_add(1, Ordering::Relaxed);
+    note_hoist(&lists, true);
+    let seams: Vec<super::defer::Seams> = lists.iter().map(|l| l.seams()).collect();
+    let pre: Vec<Option<[bool; 3]>> = lists.iter().map(|l| (l.pre_raw() != 0).then(|| l.pre_seams())).collect();
+    let cross = cross_seam(&seams[0]);
+    note_run_order(&seams);
+    SEAMS[4].fetch_add(seams.iter().filter(|s| s.pure_run != 0).count() as u64, Ordering::Relaxed);
+    let (plan, own) = unit_plan(&seams, &pre, cross);
+    let mut pre_cb = None;
+    for (i, piece) in plan.iter().enumerate() {
+        let mut cuts: Vec<Cut> = Vec::with_capacity(3);
+        match *piece {
+            Piece::Pre { k, lead, tail } => {
+                if tail {
+                    cuts.push(Cut { kind: SEAM_TAIL, light: false });
+                    SEAMS[7].fetch_add(1, Ordering::Relaxed);
+                }
+                if lead {
+                    cuts.push(Cut { kind: SEAM_LEAD, light: false });
+                }
+                if i > 0 && matches!(plan[i - 1], Piece::Pre { .. }) {
+                    FUSE_HOIST[3].fetch_add(1, Ordering::Relaxed);
+                }
+                if i == 0 {
+                    pre_cb = Some(super::defer::cmd_from_raw(lists[k].pre_raw()));
+                    lists[k].play_part(1, None, SKIP_END, &cuts);
+                } else {
+                    let into = if i < own { pre_cb.expect("the first prologue's buffer") } else { first_cmd };
+                    lists[k].play_part(1, Some(into), SKIP_BEGIN | SKIP_END, &cuts);
+                }
+                if i + 1 == own {
+                    end_fused(pre_cb.expect("the first prologue's buffer"));
+                }
+            }
+            Piece::Cmds { k, wb, tail, lead } => {
+                if wb {
+                    cuts.push(Cut { kind: SEAM_WB, light: false });
+                    SEAMS[3].fetch_add(1, Ordering::Relaxed);
+                }
+                if tail {
+                    cuts.push(Cut { kind: SEAM_TAIL, light: false });
+                }
+                if lead {
+                    cuts.push(Cut { kind: SEAM_LEAD, light: true });
+                    SEAMS[if k == 0 { 5 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+                }
+                if k == 0 {
+                    lists[k].play_part(0, None, SKIP_END, &cuts);
+                } else {
+                    lists[k].play_part(0, Some(first_cmd), SKIP_BEGIN | SKIP_END, &cuts);
+                }
+            }
+        }
+    }
+    end_fused(first_cmd);
+    pre_cb
+}
+
+#[cfg(test)]
+mod unit_plan_tests {
+    use super::super::defer::Seams;
+    use super::{Piece, unit_plan};
+
+    /// (run, pure, write-back, has a prologue), every barrier marked.
+    fn plan(b: &[(u64, bool, bool, bool)], cross: bool) -> (Vec<Piece>, usize) {
+        let s: Vec<Seams> = b.iter().map(|&(run, pure, wb, _)| Seams { has: [wb, true, true], pure_run: if pure { run } else { 0 }, run }).collect();
+        let p: Vec<Option<[bool; 3]>> = b.iter().map(|x| x.3.then_some([false, true, true])).collect();
+        unit_plan(&s, &p, cross)
+    }
+    fn pre(k: usize, lead: bool, tail: bool) -> Piece {
+        Piece::Pre { k, lead, tail }
+    }
+    fn cmds(k: usize, wb: bool, tail: bool, lead: bool) -> Piece {
+        Piece::Cmds { k, wb, tail, lead }
+    }
+
+    /// One run alone: its prologues first and merged, its seams cut, one write-back.
+    #[test]
+    fn the_parts_of_one_run_stay_seamless() {
+        let (p, own) = plan(&[(7, true, true, true), (7, true, true, true), (7, true, true, true)], false);
+        assert_eq!(own, 3);
+        assert_eq!(p, [pre(0, false, true), pre(1, true, true), pre(2, true, false), cmds(0, true, true, false), cmds(1, true, true, true), cmds(2, false, false, true)]);
+    }
+
+    /// Batches of no run: each prologue right before its own commands, nothing cut.
+    #[test]
+    fn other_batches_are_replayed_in_place() {
+        let (p, own) = plan(&[(0, false, true, true), (0, false, true, true), (0, false, false, true)], false);
+        assert_eq!(own, 1);
+        assert_eq!(p, [pre(0, false, false), cmds(0, false, false, false), pre(1, false, false), cmds(1, false, false, false), pre(2, false, false), cmds(2, false, false, false)]);
+    }
+
+    /// Two runs and a part that is not pure: no prologue passes another unit's commands, the
+    /// write-back of a unit is not left to another one, nothing is cut between units.
+    #[test]
+    fn nothing_passes_or_is_cut_between_units() {
+        let g = [(7, true, true, false), (7, true, false, true), (7, false, true, true), (9, true, true, true), (9, true, false, false), (9, true, true, true)];
+        let (p, own) = plan(&g, false);
+        assert_eq!(own, 1);
+        assert_eq!(
+            p,
+            [
+                pre(1, false, false),
+                // (Its write-back is the unit's last: kept, and with it the barrier behind it.)
+                cmds(0, false, false, false),
+                cmds(1, false, false, false),
+                pre(2, false, false),
+                cmds(2, false, false, false),
+                pre(3, false, true),
+                pre(5, true, false),
+                cmds(3, true, true, false),
+                cmds(4, false, true, true),
+                cmds(5, false, false, true),
+            ]
+        );
+    }
+
+    /// The seam to a part submitted before is cut only when no prologue comes between.
+    #[test]
+    fn a_seam_across_submissions_needs_no_prologue_between() {
+        assert_eq!(plan(&[(7, true, false, false), (0, false, false, true)], true), (vec![cmds(0, false, false, true), pre(1, false, false), cmds(1, false, false, false)], 0));
+        assert_eq!(plan(&[(7, true, false, true)], true), (vec![pre(0, false, false), cmds(0, false, false, false)], 1));
+    }
+}
+
 /// A fused group replayed in place (`tune fuse_in_place`, the default): the first batch's
 /// prologue in its own buffer (returned: it goes ahead of the group), then each batch's commands
 /// into `first_cmd`, a later batch's prologue right before its own commands; nothing cut, so
@@ -8081,6 +8263,8 @@ fn fused_in_place(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffer
     use super::defer::{SKIP_BEGIN, SKIP_END, end_fused};
     SEAMS[0].fetch_add(1, Ordering::Relaxed);
     note_hoist(&lists, true);
+    // (The next batch handed over alone asks what came last: `cross_seam`.)
+    note_run_order(&lists.iter().map(|l| l.seams()).collect::<Vec<_>>());
     let mut pre_cb = None;
     for (k, l) in lists.iter_mut().enumerate() {
         if k == 0 {
@@ -8111,10 +8295,12 @@ fn fused_in_place(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffer
 /// barrier cut (the last batch's covers the submission), and the later one's
 /// leading full barrier cut (`light`: an attachment-only barrier by region
 /// in its place). The group's prologue buffer returned (None: none).
-/// With `tune fuse_in_place` (the default) `fused_in_place` instead.
+/// With `tune fuse_in_place` 1 (the default) `fused_in_place` instead, with 2 `fused_by_runs`.
 fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffer) -> Option<hal::CmdBuffer> {
-    if super::tune::fuse_in_place() {
-        return fused_in_place(lists, first_cmd);
+    match super::tune::fuse_in_place() {
+        0 => {}
+        2 => return fused_by_runs(lists, first_cmd),
+        _ => return fused_in_place(lists, first_cmd),
     }
     let light = true;
     use super::defer::{Cut, SEAM_LEAD, SEAM_TAIL, SEAM_WB, SKIP_BEGIN, SKIP_END, end_fused};
@@ -34170,11 +34356,12 @@ pub fn status() -> String {
             SEAM_ORDER[3].load(Ordering::Relaxed)
         )
         + &format!(
-            "    fused groups in place (`tune fuse_in_place` {}): {} replayed so; {} groups with {} later batches' prologues (ahead of earlier commands when hoisted)\n",
-            super::tune::fuse_in_place() as u8,
+            "    fused groups in place (`tune fuse_in_place` {}): {} replayed so; {} groups with {} later batches' prologues (ahead of earlier commands when hoisted), {} moved to the start of their run's parts\n",
+            super::tune::fuse_in_place(),
             FUSE_HOIST[0].load(Ordering::Relaxed),
             FUSE_HOIST[1].load(Ordering::Relaxed),
-            FUSE_HOIST[2].load(Ordering::Relaxed)
+            FUSE_HOIST[2].load(Ordering::Relaxed),
+            FUSE_HOIST[3].load(Ordering::Relaxed)
         )
         + &format!(
             "    end-of-pipe writes without a full barrier: {} labels, {} of them written by the GPU once the work before had ended; {} waits ordered the work after them; {} CP writes right after front end 2's write-back with no barrier before them; CP writes without end of pipe the GPU performed, graphics / compute queues, by (neither, after a flush or acquire, held past a label wait, both): {:?} / {:?}; after a flush by what asked for it: graphics {}; compute queues {}{}\n",
