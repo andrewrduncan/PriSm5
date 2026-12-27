@@ -3618,6 +3618,8 @@ impl Ctx {
 
     /// Usage flags for a buffer that shaders may address (`Spec::addresses`).
     pub fn addressable(&self, usage: vk::BufferUsageFlags) -> vk::BufferUsageFlags {
+        // (Diagnosis branch: `passdata` copies from whatever a draw binds, snapshots and rings too.)
+        let usage = usage | vk::BufferUsageFlags::TRANSFER_SRC;
         if self.device_addresses { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage }
     }
 
@@ -3640,7 +3642,7 @@ impl Ctx {
             return Ok((b, m, 0));
         }
         unsafe {
-            let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS));
+            let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
             let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
             let req = self.device.get_buffer_memory_requirements(buf);
             let mem = match self.alloc_buffer_mem(req, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
@@ -3699,7 +3701,7 @@ impl Ctx {
     /// buffer (VK_EXT_external_memory_host): the GPU reads and writes it in place.
     /// The third value is the buffer's GPU address (0 without bufferDeviceAddress).
     pub fn import_host(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
-        let usage = if self.device_addresses { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage };
+        let usage = self.addressable(usage);
         hostmem::import(self, ptr, size, usage)
     }
 
