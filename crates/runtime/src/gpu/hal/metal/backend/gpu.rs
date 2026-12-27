@@ -820,11 +820,15 @@ fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, 
         return Ok(c.clone());
     }
     // (Big programs a few at a time, and `DS_COMPILE_WORKERS`, as on Vulkan: `compile::big_permit`.)
-    let _big = crate::gpu::compile::big_permit(spirv.len());
+    // One the store holds whole is only read: it takes no turn.
+    let store = super::super::store::global();
+    let mut big = (!store.has_msl(spirv, dispatch_base)).then(|| crate::gpu::compile::big_permit(spirv.len()));
+    let msl = store.to_msl(spirv, dispatch_base)?;
+    if big.is_none() && !store.holds(&msl.source, &msl.entry) {
+        big = Some(crate::gpu::compile::big_permit(spirv.len()));
+    }
     let _permit = crate::gpu::compile::driver_permit();
     let _making = crate::gpu::pcache::making();
-    let store = super::super::store::global();
-    let msl = store.to_msl(spirv, dispatch_base)?;
     if msl.stage != shader::Stage::Compute {
         return Err(format!("compute pipeline from a {:?} stage", msl.stage));
     }

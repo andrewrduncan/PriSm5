@@ -158,6 +158,7 @@ fn libraries_are_kept() {
     let file = a.dir().unwrap().join("lib").join(format!("{:016x}", hash_bytes(&[src.as_bytes()])));
     let saved = std::fs::read(&file).expect("the library's file");
     let b = Store::open(Some(&dir), false);
+    assert!(b.holds(src, "kept") && !b.holds("another", "kept"));
     build(&b);
     assert_eq!((n(&b, ARCHIVE_HIT), n(&b, ARCHIVE_MISS), n(&b, WRITTEN), n(&b, BAD_FILES)), (1, 0, 0, 0), "library from its file, pipeline from the archive");
     std::fs::write(&file, b"not a library").unwrap();

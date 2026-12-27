@@ -485,9 +485,27 @@ impl Store {
         self.dir.as_deref()
     }
 
+    fn msl_key(words: &[u32], dispatch_base: bool) -> u64 {
+        hash(&[words, &[dispatch_base as u32, shader::MSL_VERSION.0, shader::MSL_VERSION.1, shader::msl_variant(words)]])
+    }
+
+    /// Whether `to_msl` has these words' MSL already, in memory or as a file.
+    pub fn has_msl(&self, words: &[u32], dispatch_base: bool) -> bool {
+        let key = Self::msl_key(words, dispatch_base);
+        self.msl.lock().unwrap().get(key).is_some() || self.dir.as_ref().is_some_and(|d| d.join("msl").join(format!("{key:016x}")).exists())
+    }
+
+    /// Whether the compute program of `source` needs no compiler: its library is a file and its
+    /// pipeline in the archive.
+    pub fn holds(&self, source: &str, entry: &str) -> bool {
+        !archive_off()
+            && self.archive.lock().unwrap().index.contains_key(&hash_bytes(&[source.as_bytes(), entry.as_bytes()]))
+            && self.dir.as_ref().is_some_and(|d| d.join("lib").join(format!("{:016x}", hash_bytes(&[source.as_bytes()]))).exists())
+    }
+
     /// The MSL of a SPIR-V stage (`shader::to_msl_with`), from memory, its file, or converted.
     pub fn to_msl(&self, words: &[u32], dispatch_base: bool) -> Result<Arc<Msl>, String> {
-        let key = hash(&[words, &[dispatch_base as u32, shader::MSL_VERSION.0, shader::MSL_VERSION.1, shader::msl_variant(words)]]);
+        let key = Self::msl_key(words, dispatch_base);
         if let Some(m) = self.msl.lock().unwrap().get(key) {
             self.count(MSL_MEM, 1);
             return Ok(m);
