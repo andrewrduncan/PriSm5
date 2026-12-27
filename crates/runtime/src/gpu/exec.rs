@@ -27399,6 +27399,11 @@ impl Exec {
             self.held_reads.extend(textures.iter().map(|x| x.0));
             self.note_kinds(1, textures.len());
         }
+        // (Depth arrays with layers still their memory's: a write there since is taken, once a
+        // frame: `Images::check_depth_waiting`.)
+        if !self.held && super::images::maybe_depth_waiting(textures.iter().map(|x| &x.1)) {
+            super::images::with(|im| im.check_depth_waiting(textures.iter().map(|x| &x.1)));
+        }
         if textures.is_empty() || super::tune::skip_steps() & 1 != 0 {
             return false;
         }
@@ -34509,6 +34514,7 @@ pub fn status() -> String {
         + &super::images::helpers_status()
         + &super::firsttex::status_line()
         + &super::images::first_contents_line()
+        + &super::images::depth_from_memory_line()
         + &super::images::lockfree_due_line()
         + &super::images::fill_index_line()
         + &bind_census_line()
