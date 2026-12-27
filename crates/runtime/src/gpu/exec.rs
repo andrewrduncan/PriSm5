@@ -9266,13 +9266,13 @@ struct BlockTap {
     buf: hal::Buffer,
     ptr: *mut u8,
     next: u64,
-    pending: std::collections::VecDeque<(u64, u64, String)>,
+    pending: std::collections::VecDeque<(u64, u64, String, u64)>,
 }
 unsafe impl Send for BlockTap {}
 static BLOCK_TAP: Mutex<Option<BlockTap>> = Mutex::new(None);
 static BLOCK_TAP_PENDING: AtomicU64 = AtomicU64::new(0);
 const BLOCK_TAP_SLOTS: u64 = 4096;
-const BLOCK_TAP_SLOT: u64 = 1024;
+const BLOCK_TAP_SLOT: u64 = 2048;
 /// 50.0 in red alone, as B10G11R11 keeps it.
 const BLOCK_TAP_RED: u32 = 0x524;
 
@@ -9286,9 +9286,20 @@ impl Exec {
         let mut g = BLOCK_TAP.lock();
         let Some(t) = g.as_mut() else { return };
         while t.pending.front().is_some_and(|p| now >= p.1 + 10) {
-            let (n, flip, what) = t.pending.pop_front().unwrap();
+            let (n, flip, what, texel) = t.pending.pop_front().unwrap();
             BLOCK_TAP_PENDING.fetch_sub(1, Ordering::Relaxed);
-            let at = |k: u64| unsafe { std::ptr::read_volatile(t.ptr.add(((n % BLOCK_TAP_SLOTS) * BLOCK_TAP_SLOT + 4 * k) as usize) as *const u32) };
+            let at = |k: u64| unsafe { std::ptr::read_volatile(t.ptr.add(((n % BLOCK_TAP_SLOTS) * BLOCK_TAP_SLOT + texel * k) as usize) as *const u32) };
+            // The red of the top and the bottom row of blocks.
+            let value = |k: u64| {
+                let w = at(k);
+                if texel == 8 {
+                    return super::images::half_to_f32(w as u16);
+                }
+                let (e, m) = ((w >> 6) & 31, (w & 63) as f32 / 64.0);
+                if e == 0 { m * 2f32.powi(-14) } else { (1.0 + m) * 2f32.powi(e as i32 - 15) }
+            };
+            let row = |y: u64| (0..15).map(|x| format!("{:.3}", value(15 * y + x))).collect::<Vec<_>>().join(" ");
+            let what = format!("{what} top {} bottom {}", row(0), row(8));
             let red: Vec<(u64, u64)> = (0..135).filter(|&k| at(k) == BLOCK_TAP_RED).map(|k| (k % 15, k / 15)).collect();
             let zero = (0..135).filter(|&k| at(k) == 0).count();
             if red.len() > 40 {
@@ -9299,8 +9310,8 @@ impl Exec {
         }
     }
 
-    fn block_tap(&mut self, image: hal::Image, base: u64, by: std::fmt::Arguments) {
-        let what = format!("{base:#x} after {by} packet {:#x} run {:?} batch {} [{}]", CUR_PACKET.with(|c| c.get()), self.fe2_run, self.batch_count, self.name);
+    fn block_tap(&mut self, image: hal::Image, base: u64, texel: u64, scale: u32, by: std::fmt::Arguments) {
+        let what = format!("{base:#x} x{scale} {by} packet {:#x} run {:?} batch {} [{}]", CUR_PACKET.with(|c| c.get()), self.fe2_run, self.batch_count, self.name);
         let slot = {
             let mut g = BLOCK_TAP.lock();
             if g.is_none() {
@@ -9313,17 +9324,17 @@ impl Exec {
             }
             let n = t.next;
             t.next += 1;
-            t.pending.push_back((n, super::FRAMES.load(Ordering::Relaxed), what));
+            t.pending.push_back((n, super::FRAMES.load(Ordering::Relaxed), what, texel));
             BLOCK_TAP_PENDING.fetch_add(1, Ordering::Relaxed);
             (t.buf, (n % BLOCK_TAP_SLOTS) * BLOCK_TAP_SLOT)
         };
         let regions: Vec<hal::BufferImageCopy> = (0..135u32)
             .map(|k| hal::BufferImageCopy {
-                buffer_offset: slot.1 + 4 * k as u64,
+                buffer_offset: slot.1 + texel * k as u64,
                 buffer_row_length: 0,
                 buffer_image_height: 0,
                 image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
-                image_offset: hal::Offset3D { x: (64 + 128 * (k % 15)) as i32, y: (28 + 128 * (k / 15)) as i32, z: 0 },
+                image_offset: hal::Offset3D { x: (scale * (64 + 128 * (k % 15))) as i32, y: (scale * (28 + 128 * (k / 15))) as i32, z: 0 },
                 image_extent: hal::Extent3D { width: 1, height: 1, depth: 1 },
             })
             .collect();
@@ -9340,9 +9351,14 @@ impl Exec {
         }
         let ps = self.batch_shaders.last().copied().unwrap_or(0) & !DRAW_KEY;
         for t in r.colors.iter().flatten() {
-            if (t.width, t.height, t.format) == (1920, 1080, hal::Format::B10G11R11_UFLOAT_PACK32) {
+            let texel = match t.format {
+                hal::Format::B10G11R11_UFLOAT_PACK32 => 4,
+                hal::Format::R16G16B16A16_SFLOAT => 8,
+                _ => continue,
+            };
+            if matches!((t.width, t.height), (1920, 1080) | (3840, 2160)) {
                 let wrote = r.written.contains(&t.image);
-                self.block_tap(t.image, t.key.base, format_args!("pass (last {ps:#x}, written {wrote})"));
+                self.block_tap(t.image, t.key.base, texel, t.width / 1920, format_args!("after pass (last {ps:#x}, written {wrote})"));
             }
         }
     }
@@ -9354,12 +9370,18 @@ impl Exec {
         }
         for (i, r) in p.resources.iter().enumerate() {
             let Resolved::Image(t) = r else { continue };
-            if !matches!(t.format, 20 | 36) || (t.width, t.height) != (1920, 1080) || !p.tr.plan.resources.get(i).is_some_and(|x| x.written) {
+            let texel = match t.format {
+                20 | 36 => 4,
+                71 => 8,
+                _ => continue,
+            };
+            if !matches!((t.width, t.height), (1920, 1080) | (3840, 2160)) || t.ty != 9 || t.base_level != 0 {
                 continue;
             }
+            let how = if p.tr.plan.resources.get(i).is_some_and(|x| x.written) { "after" } else { "read by" };
             let frame = super::FRAMES.load(Ordering::Relaxed);
             let Ok((_, image)) = super::images::with(|im| im.view(t, false, frame)) else { continue };
-            self.block_tap(image, t.base, format_args!("dispatch {:#x} groups {groups:?} indirect {indirect:x?}", p.addr));
+            self.block_tap(image, t.base, texel, t.width / 1920, format_args!("{how} dispatch {:#x} groups {groups:?} indirect {indirect:x?}", p.addr));
         }
     }
 
