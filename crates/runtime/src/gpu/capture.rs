@@ -614,7 +614,8 @@ fn vs_dump_env() -> Option<(u32, u32, u32)> {
         let inst = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
         let count = it.next().and_then(|x| x.trim().parse::<u32>().ok()).unwrap_or(1);
         // `:pos`: positions only (64 vertex slots per instance, up to 16384
-        // instances; draws/<event>_pos.txt).
+        // instances; draws/<flip>_<event>_pos.txt: a series of captures numbers its draws again
+        // each frame).
         let pos = it.next().is_some_and(|x| x.trim() == "pos");
         let count = if pos {
             count.clamp(1, rdna::translate::DUMP_DWORDS / 4 / rdna::translate::DUMP_POS_VERTICES) | rdna::translate::DUMP_POS
@@ -629,6 +630,12 @@ fn vs_dump_env() -> Option<(u32, u32, u32)> {
 pub fn vs_dump_pc() -> Option<u32> {
     static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *V.get_or_init(|| u32::from_str_radix(std::env::var("DS_VS_DUMP_PC").ok()?.trim().trim_start_matches("0x"), 16).ok())
+}
+
+/// The file a draw's vertex positions go to (`vs_dump_report`): the flip first, since a series
+/// of captures numbers its draws again each frame.
+fn pos_file_name(flip: u64, event: u64) -> String {
+    format!("{flip}_{event:04}_pos.txt")
 }
 
 fn vs_dump_report(cp: &Cp, event: u64) -> Option<String> {
@@ -652,7 +659,8 @@ fn vs_dump_report(cp: &Cp, event: u64) -> Option<String> {
         }
         let dir = crate::run_dir()?.join("draws");
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join(format!("{event:04}_pos.txt")), out);
+        let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1;
+        let _ = std::fs::write(dir.join(pos_file_name(flip, event)), out);
         return Some(format!("{n} vertex positions dumped"));
     }
     let per = (rdna::translate::DUMP_DWORDS / rdna::translate::DUMP_STRIDE / count) as usize;
@@ -1421,5 +1429,14 @@ mod saved_tests {
         assert!(super::more_than_saved(&mut saved, 0x1000, 1 << 20));
         assert!(!super::more_than_saved(&mut saved, 0x1000, 4096));
         assert!(super::more_than_saved(&mut saved, 0x2000, 16));
+    }
+}
+
+#[cfg(test)]
+mod pos_file_tests {
+    #[test]
+    fn a_draws_vertex_positions_file_names_its_flip_and_its_event() {
+        assert_eq!(super::pos_file_name(2772, 1459), "2772_1459_pos.txt");
+        assert_ne!(super::pos_file_name(2772, 1459), super::pos_file_name(2773, 1459));
     }
 }

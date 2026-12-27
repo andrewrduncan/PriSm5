@@ -10052,6 +10052,7 @@ impl Cp {
                     return;
                 }
                 let vals: Vec<u32> = (0..count).map(|i| p(i)).collect();
+                super::orderlog::counter(a, vals[0] as u64);
                 let (name, at) = (self.name.clone(), self.cur_packet);
                 let len = if no_incr { 4 } else { 4 * count };
                 let label = match (count, no_incr) {

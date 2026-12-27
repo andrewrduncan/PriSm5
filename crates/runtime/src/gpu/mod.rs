@@ -13,6 +13,7 @@
 pub mod cpu_profile;
 pub mod record_opts;
 pub mod capture;
+pub mod orderlog;
 pub mod nan_probe;
 pub mod planes;
 pub mod cp;
@@ -44,7 +45,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 301] = [
+    static ALL: [Tunable; 302] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -354,6 +355,7 @@ pub mod tune {
         Tunable { name: "seam_note", env: "DS_SEAM_NOTE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "odd_formats", env: "DS_ODD_FORMATS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "rt_first_contents", env: "DS_RT_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "gfx_after_compute", env: "DS_GFX_AFTER_COMPUTE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1193,6 +1195,16 @@ pub mod tune {
 
     const RT_FIRST_CONTENTS: usize = 300;
 
+    /// Trial: a graphics submission starts only once every compute queue processed what was
+    /// submitted to it before this submission (by submission count; at most 100 ms, and not while
+    /// that queue polls a label, which may wait for graphics), the order a console nearly always
+    /// sees, its compute being quick against its frame. 0: no such wait, as before. Live.
+    pub fn gfx_after_compute() -> bool {
+        get(GFX_AFTER_COMPUTE) != 0
+    }
+
+    const GFX_AFTER_COMPUTE: usize = 301;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1842,6 +1854,7 @@ pub mod tune {
         assert_eq!(ALL[SEAM_NOTE].name, "seam_note");
         assert_eq!(ALL[ODD_FORMATS].name, "odd_formats");
         assert_eq!(ALL[RT_FIRST_CONTENTS].name, "rt_first_contents");
+        assert_eq!(ALL[GFX_AFTER_COMPUTE].name, "gfx_after_compute");
     }
 
     #[cfg(test)]
@@ -3956,6 +3969,9 @@ struct Submission {
     ctl: Option<Ctl>,
     /// The queue's submission count when it was queued (its number).
     index: u64,
+    /// A graphics submission under `tune gfx_after_compute`: each compute queue's submission
+    /// count when it was queued (`wait_compute_before`).
+    after: Vec<(&'static Queue, u64)>,
 }
 
 /// Work for a queue's command processor besides command buffers (frame
@@ -3976,7 +3992,7 @@ pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
     let q = queue(queue_id);
     let mut g = q.pending.lock();
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
-    g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index });
+    g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index, after: Vec::new() });
     drop(g);
     q.cv.notify_one();
 }
@@ -4465,6 +4481,62 @@ fn queue(id: u32) -> &'static Queue {
     q
 }
 
+/// Each compute queue's submission count now (`Submission::after`).
+fn compute_counts() -> Vec<(&'static Queue, u64)> {
+    QUEUES.lock().iter().filter(|q| q.id != GFX).map(|q| (*q, q.submitted.load(Ordering::SeqCst))).collect()
+}
+
+/// `tune gfx_after_compute`: graphics submissions that waited for a compute queue, those that
+/// gave up after `GFX_AFTER_COMPUTE_MAX`, and the time waited, ns.
+static GFX_AFTER_COMPUTE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const GFX_AFTER_COMPUTE_MAX: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether graphics work queued after compute submissions may start: each compute queue named
+/// in `after` has processed them, has given up its turn polling a label (it may wait for
+/// graphics), or `max` passed (counted). Returns (waited, gave up).
+fn compute_caught_up(after: &[(&'static Queue, u64)], max: std::time::Duration) -> (bool, bool) {
+    let t0 = std::time::Instant::now();
+    let mut waited = false;
+    for &(c, n) in after {
+        let mut g = c.pending.lock();
+        while c.done.load(Ordering::SeqCst) < n && !c.cp_waiting.load(Ordering::SeqCst) {
+            let left = max.saturating_sub(t0.elapsed());
+            if left.is_zero() {
+                return (true, true);
+            }
+            waited = true;
+            c.done_cv.wait_for(&mut g, left.min(std::time::Duration::from_millis(2)));
+        }
+    }
+    (waited, false)
+}
+
+/// Before a graphics submission's commands (`tune gfx_after_compute`): `compute_caught_up`, counted.
+pub(in crate::gpu) fn wait_compute_before(after: &[(&'static Queue, u64)]) {
+    if after.is_empty() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let (waited, gave_up) = compute_caught_up(after, GFX_AFTER_COMPUTE_MAX);
+    if waited {
+        GFX_AFTER_COMPUTE[0].fetch_add(1, Ordering::Relaxed);
+        GFX_AFTER_COMPUTE[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if gave_up {
+        GFX_AFTER_COMPUTE[1].fetch_add(1, Ordering::Relaxed);
+    }
+    GFX_AFTER_COMPUTE[3].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The status line of `tune gfx_after_compute` (empty while it never applied).
+pub(crate) fn gfx_after_compute_line() -> String {
+    let v: Vec<u64> = GFX_AFTER_COMPUTE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if v[3] == 0 {
+        return String::new();
+    }
+    format!("    graphics after compute (`tune gfx_after_compute`): {} graphics submissions checked, {} waited ({:.1} ms in all), {} gave up after {} ms\n", v[3], v[0], v[2] as f64 / 1e6, v[1], GFX_AFTER_COMPUTE_MAX.as_millis())
+}
+
 fn worker(q: &'static Queue, name: &str) {
     crate::log::set_thread_name(name);
     q.tid.store(unsafe { crate::platform::os::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
@@ -4504,6 +4576,7 @@ fn walk_worker(q: &'static Queue, name: &str) {
             Some(c) => crate::error!("gpu[{name}]: {c:?}: frame replay needs the immediate path (DS_WORK_LISTS=0)"),
             None => {
                 if q.id == GFX {
+                    wait_compute_before(&batch.after);
                     pace::started(batch.at.elapsed());
                 }
                 front.begin_submission(batch.index, batch.at);
@@ -4693,6 +4766,8 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     let q = queue(queue_id);
     let hashes = if check_submit() { buffers.iter().map(|&(a, n)| buffer_hash(a, n)).collect() } else { Vec::new() };
     let copies = if check_submit() || trace_submit() { buffers.iter().map(|&(a, n)| buffer_copy(a, n)).collect() } else { Vec::new() };
+    // (Taken before the graphics queue's lock: `queue` takes the registry's lock first.)
+    let after = if queue_id == GFX && tune::gfx_after_compute() { compute_counts() } else { Vec::new() };
     let mut g = q.pending.lock();
     if throttle() {
         let t0 = std::time::Instant::now();
@@ -4741,7 +4816,7 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     }
     // In queue order (under the queue's lock): the replay keeps each queue's.
     replay::note_submitted(queue_id, &buffers);
-    g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index });
+    g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index, after });
     q.cv.notify_one();
     // DS_SUBMIT_SYNC=small (up to SMALL_SUBMIT dwords) or =1 (all),
     // diagnostic: the submit returns once its work completed (no CPU/GPU
@@ -5382,3 +5457,48 @@ pub mod framegen;
 #[cfg(gpu_metal)]
 #[path = "hal/metal/framegen.rs"]
 pub mod framegen;
+
+#[cfg(test)]
+mod gfx_after_compute_tests {
+    use super::*;
+
+    fn idle_queue(done: u64) -> &'static Queue {
+        // (A queue with no command processor thread: `queue` would start one.)
+        Box::leak(Box::new(Queue {
+            id: 0x51,
+            pending: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            done: AtomicU64::new(done),
+            submitted: AtomicU64::new(done),
+            done_cv: Condvar::new(),
+            cp_waiting: std::sync::atomic::AtomicBool::new(false),
+            tid: std::sync::atomic::AtomicU32::new(0),
+        }))
+    }
+
+    #[test]
+    fn graphics_waits_until_the_compute_queued_before_it_is_processed() {
+        let c = idle_queue(4);
+        assert_eq!(compute_caught_up(&[(c, 4)], std::time::Duration::from_millis(100)), (false, false), "caught up already");
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _g = c.pending.lock();
+            c.done.store(6, Ordering::SeqCst);
+            c.done_cv.notify_all();
+        });
+        let t0 = std::time::Instant::now();
+        assert_eq!(compute_caught_up(&[(c, 6)], std::time::Duration::from_secs(5)), (true, false));
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(15));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn graphics_gives_up_after_the_limit_and_never_waits_on_a_queue_polling_a_label() {
+        let c = idle_queue(1);
+        assert_eq!(compute_caught_up(&[(c, 3)], std::time::Duration::from_millis(30)), (true, true), "gave up");
+        c.cp_waiting.store(true, Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        assert_eq!(compute_caught_up(&[(c, 3)], std::time::Duration::from_secs(5)), (false, false), "a label poll may wait for graphics");
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+    }
+}

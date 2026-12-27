@@ -5044,6 +5044,10 @@ impl Exec {
             #[cfg(not(gpu_metal))]
             let mut b = self.bind_stage(p, false)?;
             notes[k] = self.bind_note.take();
+            super::super::orderlog::program(p.addr, |i| match p.found.resources.get(i) {
+                Some(Resolved::Buffer(v)) => Some(v.base),
+                _ => None,
+            });
             if draw_traces() {
                 trace_ps_binding(p, &b, notes[k], a);
             } else if k == 0 && vs_dump_take(p.addr) {

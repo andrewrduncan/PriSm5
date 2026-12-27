@@ -120,6 +120,9 @@ pub(in crate::gpu) fn run(q: &'static Queue, name: &str) {
             pace::started(batch.at.elapsed());
         }
         let snap = (q.id == GFX && snap_range().is_some()).then(|| (SNAP.lock().as_mut().and_then(|m| m.remove(&batch.index)), snap_hash()));
+        if q.id == GFX {
+            crate::gpu::wait_compute_before(&batch.after);
+        }
         run_submission(&mut cp, &batch, name);
         labelhold::sub_done(name, batch.index);
         if let Some((Some(h_sub), h_begin)) = snap {

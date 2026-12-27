@@ -14886,6 +14886,7 @@ fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, ac
     });
     let mut q = BATCHES.lock();
     let seq = NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
+    super::orderlog::stamp(name, seq);
     #[cfg(target_os = "linux")]
     if _native_tracked_effect || !actions.is_empty() || !checks.is_empty() || !gpu_labels.is_empty() {
         note_native_handoff_effect(seq);
@@ -33888,6 +33889,10 @@ impl Exec {
         self.unseen.recorded(why);
         self.rt_stored |= p.tr.plan.resources.iter().any(|r| r.runtime && r.written);
         trace_cs_images(&self.name, &p, &bound);
+        super::orderlog::program(p.addr, |i| match p.resources.get(i) {
+            Some(Resolved::Buffer(v)) => Some(v.base),
+            _ => None,
+        });
         self.tap_cs(&p, &bound);
         self.tap_recs(&p, &bound);
         self.tap_hist(&p, &bound);
@@ -34411,6 +34416,8 @@ pub fn status() -> String {
         + &super::images::helpers_status()
         + &super::firsttex::status_line()
         + &super::images::first_contents_line()
+        + &super::gfx_after_compute_line()
+        + &super::orderlog::line()
         + &super::images::lockfree_due_line()
         + &super::images::fill_index_line()
         + &bind_census_line()
