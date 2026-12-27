@@ -77,8 +77,9 @@ pub fn listed(prog: u64) -> bool {
 /// as `base` and r/w.
 pub fn palettes(p: &super::shaders::Prepared) -> String {
     let mut out = Vec::new();
-    // (`DS_AGE_ALL=1`: every buffer, with its stride, and the first 64 dwords of each constant
-    // block: a frame's time step and reset flags sit there.)
+    // (`DS_AGE_ALL=1`: every buffer, with its stride, and the first 72 dwords of each constant
+    // block (a frame's time step and flags sit up to +0x10c there), and the contents of
+    // buffers of at most 64 bytes.)
     static ALL: OnceLock<bool> = OnceLock::new();
     let all = *ALL.get_or_init(|| std::env::var("DS_AGE_ALL").ok().as_deref() == Some("1"));
     for (i, r) in p.resources.iter().enumerate() {
@@ -86,9 +87,21 @@ pub fn palettes(p: &super::shaders::Prepared) -> String {
         let rw = format!("{}{}", if used.read { "r" } else { "" }, if used.written { "w" } else { "" });
         match r {
             super::shaders::Resolved::Buffer(v) if v.stride == 48 && !all => out.push(format!("{i}:{:#x}{rw}", v.base)),
-            super::shaders::Resolved::Buffer(v) if all => out.push(format!("{i}:{:#x}/{}{rw}", v.base, v.stride)),
+            super::shaders::Resolved::Buffer(v) if all => {
+                let bytes = v.stride as u64 * v.num_records as u64;
+                let words: Vec<String> = if bytes > 0 && bytes <= 64 {
+                    (0..bytes / 4)
+                        .filter(|k| super::cp::guest_readable(v.base + 4 * k, 4))
+                        .map(|k| format!("{:08x}", unsafe { std::ptr::read_volatile(::platform::guestspace::host(v.base + 4 * k) as *const u32) }))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let shown = if words.is_empty() { String::new() } else { format!("{{{}}}", words.join(" ")) };
+                out.push(format!("{i}:{:#x}/{}x{}{rw}{shown}", v.base, v.stride, v.num_records));
+            }
             super::shaders::Resolved::Global(a, _) if all => {
-                let words: Vec<String> = (0..64u64)
+                let words: Vec<String> = (0..72u64)
                     .filter(|k| super::cp::guest_readable(a + 4 * k, 4))
                     .map(|k| format!("{:08x}", unsafe { std::ptr::read_volatile(::platform::guestspace::host(a + 4 * k) as *const u32) }))
                     .collect();
