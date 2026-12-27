@@ -243,8 +243,19 @@ pub(crate) static CLEAR_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic
 fn traced_image(base: u64) -> bool {
     let w = trace_image_watch();
     // `DS_TRACE_IMAGE=overwritten`: the first image uploaded again after a buffer write covered
-    // it (addresses move from run to run).
-    w != 0 && w & 1 << 63 == 0 && base == w || TRACE_FIRST_OVERWRITTEN.load(std::sync::atomic::Ordering::Relaxed) == base && base != 0
+    // it (addresses move from run to run). (A list `<hex>,<hex>..`: each of those bases.)
+    w != 0 && w & 1 << 63 == 0 && (base == w || trace_image_more().contains(&base)) || TRACE_FIRST_OVERWRITTEN.load(std::sync::atomic::Ordering::Relaxed) == base && base != 0
+}
+
+/// `DS_TRACE_IMAGE`'s bases after the first (a list `<hex>,<hex>..`).
+fn trace_image_more() -> &'static [u64] {
+    static MORE: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    MORE.get_or_init(|| trace_image_list(&std::env::var("DS_TRACE_IMAGE").unwrap_or_default()).into_iter().skip(1).collect())
+}
+
+/// The hex bases of a `DS_TRACE_IMAGE` list (none for `w<width>` or `overwritten`).
+fn trace_image_list(v: &str) -> Vec<u64> {
+    v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()
 }
 
 /// `traced_image`, or an image of the traced width (`DS_TRACE_IMAGE=w<width>`).
@@ -261,7 +272,7 @@ fn trace_image_watch() -> u64 {
         let v = v.trim();
         match v.strip_prefix('w') {
             Some(n) => n.parse::<u64>().map_or(0, |n| 1 << 63 | n),
-            None => u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0),
+            None => trace_image_list(v).first().copied().unwrap_or(0),
         }
     })
 }
@@ -863,6 +874,13 @@ mod clear_tests {
         assert!(bind_claim_metadata(&mut metadata, surface.meta, (a, [0; 2]), true));
         assert!(tls(|m| m.targets.get(&surface_key(&surface)).is_none()));
         assert_eq!(metadata[&surface.meta], (a, [0; 2]));
+    }
+
+    #[test]
+    fn a_trace_list_names_each_base() {
+        assert_eq!(super::trace_image_list("5068c90000,0x505cd70000"), vec![0x5068c90000, 0x505cd70000]);
+        assert_eq!(super::trace_image_list("5068c90000"), vec![0x5068c90000]);
+        assert!(super::trace_image_list("w8000").is_empty());
     }
 
     #[test]
