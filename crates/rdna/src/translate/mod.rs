@@ -6581,7 +6581,16 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 tr.b.extension("SPV_EXT_descriptor_indexing");
                 tr.b.capability(Capability::ShaderNonUniform);
                 tr.b.capability(if storage { Capability::StorageImageArrayNonUniformIndexing } else { Capability::SampledImageArrayNonUniformIndexing });
-                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
+                // (With `ms_real` a table of multisampled resources holds multisampled images, as a
+                // single one is: the runtime binds each entry's image or a multisampled dummy.)
+                let ms = (tr.spec.ms_real && matches!(dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray)) as u32;
+                if ms == 1 && storage {
+                    tr.b.capability(Capability::StorageImageMultisample);
+                    if arrayed == 1 {
+                        tr.b.capability(Capability::ImageMSArray);
+                    }
+                }
+                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
                 let n = tr.u(if storage { IMAGE_TABLE_LEN } else { table_len(&tr.plan, i, spec.learn) });
                 let arr = tr.b.type_array(img_ty, n);
                 let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, arr);
