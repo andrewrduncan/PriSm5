@@ -147,6 +147,22 @@ pub fn on_flip(flip: u64) {
     }
 }
 
+/// `--conformance`: records the work submitted from now as a captured frame with the pixel
+/// `(x, y)` watched, without flips; `test_end` gives its text back instead of writing it.
+pub fn test_begin(x: u32, y: u32) {
+    set_watch_pixel(Some((x, y)));
+    *ACTIVE.lock() = Some(Capture { flip: 0, text: String::new(), shaders: BTreeSet::new(), events: 0, textures: Default::default(), targets: Default::default(), regsets: Vec::new(), regset_ids: Default::default() });
+    CAPTURE_ON.store(true, Ordering::SeqCst);
+}
+
+/// Ends `test_begin`'s capture: its text.
+pub fn test_end() -> String {
+    CAPTURE_ON.store(false, Ordering::SeqCst);
+    let text = ACTIVE.lock().take().map(|c| c.text).unwrap_or_default();
+    set_watch_pixel(None);
+    text
+}
+
 fn finish(c: Capture, dumps: bool) {
     let Some(dir) = crate::run_dir() else { return };
     let path = dir.join(format!("capture-{}.txt", c.flip));

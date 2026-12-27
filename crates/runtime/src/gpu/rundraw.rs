@@ -175,7 +175,25 @@ fn packet(cb: &mut Vec<u32>, op: u32, body: &[u32]) {
     cb.extend_from_slice(body);
 }
 
+/// A pixel program exporting the constant colour `rgba` (each 0 or 1) to colour target 0.
+fn constant_pixel(rgba: [bool; 4]) -> Vec<u32> {
+    let mut a = Asm::new();
+    for (k, &one) in rgba.iter().enumerate() {
+        a.vop1("v_mov_b32", k as u16, if one { ONE_F } else { I(0) });
+    }
+    // exp mrt0 v0, v1, v2, v3 done vm
+    a.raw(&[0xF800_180F, 0x0302_0100]);
+    a.end();
+    a.words()
+}
+
 fn run(case: &Case) -> Result<Vec<u32>, String> {
+    run_with(case, None)
+}
+
+/// `run`, or with `multi` two DRAW_INDIRECT_MULTI packets of the case's first primitive, each
+/// with its own pixel program (32-bit colour exports) in place of the case's draw.
+fn run_with(case: &Case, multi: Option<[u64; 2]>) -> Result<Vec<u32>, String> {
     let copy = |w: &[u32], name: &str| -> Result<u64, String> {
         let at = guest(w.len() as u64 * 4, name)?;
         unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), ::platform::guestspace::host(at) as *mut u32, w.len()) };
@@ -249,6 +267,10 @@ fn run(case: &Case) -> Result<Vec<u32>, String> {
     for &(at, v) in context {
         packet(&mut cb, 0x69, &[(at - 0x28000) / 4, v]);
     }
+    if multi.is_some() {
+        // SPI_SHADER_COL_FORMAT 32_ABGR.
+        packet(&mut cb, 0x69, &[(0x28714 - 0x28000) / 4, 9]);
+    }
     let v = rdna::conformance::raw_buffer(out, size as u32 * 4);
     let shader: &[(u32, u32)] = &[
         (0xC8, (es >> 8) as u32),
@@ -275,6 +297,16 @@ fn run(case: &Case) -> Result<Vec<u32>, String> {
         packet(&mut cb, 0x79, &[at, v]);
     }
     packet(&mut cb, 0x2F, &[1]);
+    if let Some(programs) = multi {
+        // One record: three vertices (one primitive), one instance.
+        let args = copy(&[3, 1, 0, 0], "run-draw indirect arguments")?;
+        packet(&mut cb, 0x11, &[1, args as u32, (args >> 32) as u32]);
+        for at in programs {
+            packet(&mut cb, 0x76, &[0x08, (at >> 8) as u32]);
+            packet(&mut cb, 0x76, &[0x09, (at >> 40) as u32]);
+            packet(&mut cb, 0x2C, &[0, 0, 0, 0, 1, 0, 0, 16, 2]);
+        }
+    } else {
     match &case.vertices {
         Vertices::Count(n) => packet(&mut cb, 0x2D, &[*n, 2]),
         Vertices::Indexed(indices, bytes) => {
@@ -288,6 +320,7 @@ fn run(case: &Case) -> Result<Vec<u32>, String> {
             packet(&mut cb, 0x2A, &[(*bytes == 4) as u32]);
             packet(&mut cb, 0x27, &[indices.len() as u32, at as u32, (at >> 32) as u32, indices.len() as u32, 0]);
         }
+    }
     }
     let used = cb.len();
     // The end-of-pipe label, by the library's writer (its cursor as in `Dispatch::run`).
@@ -335,7 +368,54 @@ pub fn conformance() -> (usize, usize) {
             println!("  {b}");
         }
     }
-    (failed, all.len())
+    let bad = capture_reads_own_draw();
+    println!("{} {CAPTURE_CASE}", if bad.is_empty() { "PASS" } else { "FAIL" });
+    for b in &bad {
+        println!("  {b}");
+    }
+    (failed + !bad.is_empty() as usize, all.len() + 1)
+}
+
+const CAPTURE_CASE: &str = "capture: each per-draw read of a watched pixel shows its own multi-draw";
+
+/// Two multi-draws into the same pixel, red then green, in one captured frame with that pixel
+/// watched: the read after each must show that draw's colour (a draw recorded inside a
+/// multi-draw packet completes before the capture reads its target).
+fn capture_reads_own_draw() -> Vec<String> {
+    let copy = |w: &[u32], name: &str| -> Result<u64, String> {
+        let at = guest(w.len() as u64 * 4, name)?;
+        unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), ::platform::guestspace::host(at) as *mut u32, w.len()) };
+        Ok(at)
+    };
+    let programs = match (copy(&constant_pixel([true, false, false, true]), "run-draw red"), copy(&constant_pixel([false, true, false, true]), "run-draw green")) {
+        (Ok(r), Ok(g)) => [r, g],
+        (Err(e), _) | (_, Err(e)) => return vec![e],
+    };
+    let at = (SIDE / 2) as u32;
+    super::capture::test_begin(at, at);
+    let ran = run_with(&cases()[0], Some(programs));
+    let text = super::capture::test_end();
+    if let Err(e) = ran {
+        return vec![e];
+    }
+    let reads: Vec<String> = text.lines().filter(|l| l.contains("target after draw:")).map(|l| l.trim().to_string()).collect();
+    let words: Vec<Option<String>> = reads.iter().map(|l| l.split(&format!("px({at},{at}) ")).nth(1).map(|r| r.split(['(', ';']).next().unwrap_or("").trim().to_string())).collect();
+    let mut bad = check_own_reads(&words);
+    if !bad.is_empty() {
+        bad.extend(reads.into_iter().map(|r| format!("read: {r}")));
+    }
+    bad
+}
+
+/// What `capture_reads_own_draw` read after each draw (`<now>` or `<before> -> <now>`; None: no
+/// change printed): red (ff0000ff as the capture prints RGBA8 words) then green (ff00ff00).
+fn check_own_reads(words: &[Option<String>]) -> Vec<String> {
+    let now = |w: &Option<String>| w.as_ref().map(|s| s.rsplit(" -> ").next().unwrap_or("").to_string());
+    match words {
+        [a, b] if now(a).as_deref() == Some("ff0000ff") && now(b).as_deref() == Some("ff00ff00") => Vec::new(),
+        [a, b] => vec![format!("after the red draw {:?}, after the green draw {:?} (want ff0000ff, then ff00ff00)", now(a), now(b))],
+        _ => vec![format!("{} reads of the target, want 2", words.len())],
+    }
 }
 
 #[cfg(test)]
@@ -356,6 +436,15 @@ mod tests {
             layers.dedup();
             assert_eq!(layers.len(), 7, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn a_read_of_the_draw_before_is_told() {
+        let w = |s: &str| Some(s.to_string());
+        assert!(check_own_reads(&[w("ff0000ff"), w("ff0000ff -> ff00ff00")]).is_empty());
+        // One draw late: the first read still holds the target before, the second the red draw.
+        assert_eq!(check_own_reads(&[w("00000000"), w("00000000 -> ff0000ff")]).len(), 1);
+        assert_eq!(check_own_reads(&[w("ff0000ff")]).len(), 1);
     }
 
     #[test]
