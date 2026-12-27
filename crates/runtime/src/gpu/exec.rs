@@ -31541,7 +31541,8 @@ impl Exec {
                         // cubes' faces: its entries as 2D arrays.)
                         let (dim, class) = b.kind_resource().and_then(|i| spec_image(&found.tr.spec, i)).ok_or("image table without a dimension")?;
                         // (From this thread's memos when all its entries are there, as above.)
-                        if memo_in_lock && super::tune::table_views() {
+                        // (Not with `msaa_real`: each entry's samples are checked below.)
+                        if memo_in_lock && super::tune::table_views() && !super::images::ms_real() {
                             if let Some(infos) = b.kind_resource().and_then(|i| table_hits(&found.tr.spec, i, matches!(b.kind, BindingKind::CubeFacesArray(_)), b.count, entries, frame, &mut bound.images, &mut seen_in_lock)) {
                                 if profiling_on() {
                                     LOCKED_MEMO_HITS[1].fetch_add(1, Ordering::Relaxed);
@@ -31554,6 +31555,8 @@ impl Exec {
                         let mut infos = Vec::with_capacity(b.count as usize);
                         for k in 0..b.count as usize {
                             let view = match entries.get(k).copied().flatten() {
+                                // (An entry of other samples than the table's declaration: the dummy.)
+                                Some(t) if !super::images::table_entry_fits(&t, dim) => None,
                                 // (A table keyed by its instructions' dimension, `shaders::table_keyed`:
                                 // 2D textures and 2D arrays in the keyed view.)
                                 Some(t) => match im.view_as(&t, false, frame, table_view_dim(dim, &t)) {
@@ -31578,9 +31581,11 @@ impl Exec {
                     }
                     // (A written table, `shaders::prepare`: views of one image, each at its entry's
                     // place. The shader writes to none past them; the first stands there.)
-                    (BindingKind::StorageImageArray(_), Some(Resolved::ImageTable(entries))) => {
+                    (BindingKind::StorageImageArray(i), Some(Resolved::ImageTable(entries))) => {
                         let mut infos = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
-                        for t in entries.iter().flatten().take(rdna::translate::IMAGE_TABLE_LEN as usize) {
+                        // (Entries of other samples than the declaration are left out, counted.)
+                        let sdim = spec_image(&found.tr.spec, i).map(|d| d.0);
+                        for t in entries.iter().flatten().filter(|t| sdim.is_none_or(|d| super::images::table_entry_fits(t, d))).take(rdna::translate::IMAGE_TABLE_LEN as usize) {
                             let (view, image) = im.view(t, true, frame)?;
                             if !bound.stored.contains(&image) {
                                 bound.images.push(image);
