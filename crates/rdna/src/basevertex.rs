@@ -57,7 +57,8 @@ fn touches_index(i: &Inst) -> bool {
 
 /// Conservative: whether `i` may read `s`, a scalar buffer load's whole descriptor included.
 fn reads(i: &Inst, s: u16) -> bool {
-    crate::wavered::reads_sgpr(i, s) || i.enc == Enc::Smem && i.smem_sbase() <= s && s < i.smem_sbase() + 4
+    // (A plain scalar load reads the pair `reads_sgpr` knows of; the word often follows it directly.)
+    crate::wavered::reads_sgpr(i, s) || i.enc == Enc::Smem && !i.base_name().is_some_and(|n| n.starts_with("s_load_")) && i.smem_sbase() <= s && s < i.smem_sbase() + 4
 }
 
 /// Whether `i` surely writes all of `s`, whatever EXEC and SCC are.
@@ -87,6 +88,11 @@ mod tests {
     const SKIP: [u32; 1] = [0xBF84_0001];
     const SET: [u32; 1] = [0xBE98_0300];
 
+    /// `s_load_dword s6, s[22:23], 0`; `s_buffer_load_dword s6, s[24:27], 0` and `.., s[20:23], 0`.
+    const POINTER: [u32; 2] = [0xF400_0000 | 6 << 6 | 11, 0xFA00_0000];
+    const BUFFER: [u32; 2] = [0xF420_0000 | 6 << 6 | 12, 0xFA00_0000];
+    const BUFFER_BEFORE: [u32; 2] = [0xF420_0000 | 6 << 6 | 10, 0xFA00_0000];
+
     fn plain(parts: &[&[u32]]) -> bool {
         added_only(&crate::decode_program(&parts.concat()).unwrap(), 24)
     }
@@ -106,6 +112,11 @@ mod tests {
         assert!(!plain(&[&SKIP, &ADD, &END]), "the add passed over");
         assert!(!plain(&[&ADD, &SKIP, &SET, &MASK, &END]), "overwritten on one way only");
         assert!(!plain(&[&LOAD, &ADD, &END]), "another value added");
+        let names: Vec<_> = crate::decode_program(&[&POINTER[..], &BUFFER, &BUFFER_BEFORE, &END].concat()).unwrap().iter().map(|i| (i.base_name().unwrap(), i.smem_sbase())).collect();
+        assert_eq!(names[..3], [("s_load_dword", 22), ("s_buffer_load_dword", 24), ("s_buffer_load_dword", 20)]);
+        assert!(plain(&[&ADD, &POINTER, &END]), "the pointer in the two registers before it");
+        assert!(!plain(&[&ADD, &BUFFER, &END]), "part of a buffer's descriptor");
+        assert!(plain(&[&ADD, &BUFFER_BEFORE, &END]), "a descriptor that ends before it");
     }
 
     /// `RDNA_PROGRAMS=<directory>,...`: of the saved programs (`*.bin`) that add an SGPR to the
