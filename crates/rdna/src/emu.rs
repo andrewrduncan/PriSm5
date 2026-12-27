@@ -1550,6 +1550,11 @@ impl<'a, E: Env> Group<'a, E> {
                         let (a, b) = if ty == "i16" { (sext(a, 16), sext(b, 16)) } else { (a, b) };
                         int_cmp(cmp, a, b, ty == "i16").ok_or_else(|| format!("{:#x}: {name} not emulated", ins.pc))?
                     }
+                    "i64" | "u64" => {
+                        let a = self.src64(w, ins, &v, 0, l)?;
+                        let b = self.src64(w, ins, &v, 1, l)?;
+                        int_cmp64(cmp, a, b, ty == "i64").ok_or_else(|| format!("{:#x}: {name} not emulated", ins.pc))?
+                    }
                     "f64" if cmp != "class" => {
                         let a = self.fsrc64(w, ins, &v, 0, l)?;
                         let b = self.fsrc64(w, ins, &v, 1, l)?;
@@ -2994,6 +2999,23 @@ impl<'a, E: Env> Group<'a, E> {
     }
 }
 
+/// `int_cmp` of 64-bit operands (v_cmp_*_u64 / _i64: address compares among them).
+fn int_cmp64(cmp: &str, a: u64, b: u64, signed: bool) -> Option<bool> {
+    let ord = if signed { (a as i64).cmp(&(b as i64)) } else { a.cmp(&b) };
+    use std::cmp::Ordering::*;
+    Some(match cmp {
+        "f" => false,
+        "lt" => ord == Less,
+        "eq" => ord == Equal,
+        "le" => ord != Greater,
+        "gt" => ord == Greater,
+        "lg" | "ne" => ord != Equal,
+        "ge" => ord != Less,
+        "t" | "tru" => true,
+        _ => return None,
+    })
+}
+
 fn int_cmp(cmp: &str, a: u32, b: u32, signed: bool) -> Option<bool> {
     Some(if signed {
         let (a, b) = (a as i32, b as i32);
@@ -3253,6 +3275,38 @@ mod volume_tests {
         assert_eq!([v(6), v(7), v(8)], [0x1234_9234, 0x9234_56AB, 0x1234_FFF0]);
         drop(g);
         assert_eq!(env.m[8..16], [8, 0xAB, 10, 11, 12, 0xAB, 0x56, 15]);
+    }
+
+    /// v_cmp_*_u64 / _i64 compare the whole 64 bits: operands equal in one dword and not the
+    /// other, and of opposite sign as i64.
+    #[test]
+    fn sixty_four_bit_compares_see_both_dwords() {
+        use crate::asm::{Mods, Src};
+        let mut a = crate::asm::Asm::new();
+        // s[0:1] = 0x0000_0020_1000_0000; v[0:1] = 0x0000_0021_1000_0000 (same low dword).
+        a.sop1("s_mov_b32", 0, Src::L(0x1000_0000));
+        a.sop1("s_mov_b32", 1, Src::L(0x20));
+        a.vop1("v_mov_b32", 0, Src::L(0x1000_0000));
+        a.vop1("v_mov_b32", 1, Src::L(0x21));
+        // s[2:3] = -1 as i64 (all ones), against v[0:1] positive.
+        a.sop1("s_mov_b32", 2, Src::I(-1));
+        a.sop1("s_mov_b32", 3, Src::I(-1));
+        let m = Mods::default();
+        a.vop3("v_cmp_eq_u64", 10, &[Src::S(0), Src::V(0)], m);
+        a.vop3("v_cmp_lt_u64", 12, &[Src::S(0), Src::V(0)], m);
+        a.vop3("v_cmp_lg_u64", 14, &[Src::S(0), Src::V(0)], m);
+        a.vop3("v_cmp_lt_i64", 16, &[Src::S(2), Src::V(0)], m);
+        a.vop3("v_cmp_lt_u64", 18, &[Src::S(2), Src::V(0)], m);
+        a.vop3("v_cmp_eq_u64", 20, &[Src::S(0), Src::S(0)], m);
+        a.end();
+        let prog = crate::decode_program(&a.words()).unwrap();
+        let mut env = Volume { nan: false };
+        let mut l = launch();
+        l.local_size = [1, 1, 1];
+        let mut g = Group::new(&prog, &mut env, l);
+        g.run(100).unwrap();
+        let s = |k: usize| g.waves[0].s[k] & 1;
+        assert_eq!([s(10), s(12), s(14), s(16), s(18), s(20)], [0, 1, 1, 1, 0, 1]);
     }
 
     /// s_bitreplicate_b64_b32: bit i of the source into bits 2i and 2i+1 (the masks of a wave64 scan's steps).
