@@ -34,7 +34,7 @@ pub(super) fn lod_coord(tr: &mut T, coord: Word, rdim: ImageDim) -> R<Word> {
 pub(super) fn grad_lod(tr: &mut T, image: Word, rdim: ImageDim, dx: &[Word], dy: &[Word]) -> R<Word> {
     let f = tr.t.f32;
     let sty = match rdim {
-        ImageDim::D1Array | ImageDim::D2Array | ImageDim::D3 | ImageDim::CubeArray => tr.t.v3i,
+        ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray | ImageDim::D3 | ImageDim::CubeArray => tr.t.v3i,
         _ => tr.t.v2i,
     };
     let z = tr.i(0);
@@ -244,12 +244,9 @@ fn texels_to_unit(tr: &mut T, image: Word, rdim: ImageDim, v: &mut [Word]) -> R<
         ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray => (tr.t.v3i, 2),
         _ => (tr.t.v2i, 2),
     };
-    let size = if matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray) {
-        e(tr.b.image_query_size(sty, None, image))?
-    } else {
-        let z = tr.i(0);
-        e(tr.b.image_query_size_lod(sty, None, image, z))?
-    };
+    // (Multisampled resources are single-sampled host images: their level 0.)
+    let z = tr.i(0);
+    let size = e(tr.b.image_query_size_lod(sty, None, image, z))?;
     for (j, c) in v.iter_mut().take(axes).enumerate() {
         let s = e(tr.b.composite_extract(i32t, None, size, [j as u32]))?;
         let s = e(tr.b.convert_s_to_f(f, None, s))?;

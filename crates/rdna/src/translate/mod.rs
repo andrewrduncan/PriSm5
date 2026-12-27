@@ -3850,9 +3850,9 @@ impl<'a> T<'a> {
                     2 => self.t.v2u,
                     _ => self.t.v4u,
                 };
-                let n = if n == U64_VIEW { 2 } else { n };
+                let words = if n == U64_VIEW { 2 } else { n };
                 let rta = self.b.type_runtime_array(vt);
-                self.b.decorate(rta, Decoration::ArrayStride, [Operand::LiteralBit32(4 * n)]);
+                self.b.decorate(rta, Decoration::ArrayStride, [Operand::LiteralBit32(4 * words)]);
                 let st = self.b.type_struct([rta]);
                 self.b.decorate(st, Decoration::Block, []);
                 self.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
@@ -11662,7 +11662,7 @@ pub(crate) mod tests {
         let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
         let count = |unorm: u32, sampler: ResSpec, dim: ImageDim| {
             // image_sample_lz v[4:7], v[0:2], s[0:7], s[8:11]; buffer_store_dwordx4 v[4:7], off, s[12:15].
-            let d = if dim == ImageDim::D2Array { 5 } else { 1 };
+            let d = if matches!(dim, ImageDim::D2Array | ImageDim::D2MsaaArray) { 5 } else { 1 };
             let words = vec![
                 (0x3C << 26) | (op(MIMG, "image_sample_lz") << 18) | unorm << 12 | (0xF << 8) | (d << 3),
                 4 << 8 | 2 << 21,
@@ -11685,13 +11685,54 @@ pub(crate) mod tests {
             let n = |o: Op| m.functions.iter().flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter())).filter(|i| i.class.opcode == o).count();
             (n(Op::ImageQuerySizeLod), n(Op::FDiv))
         };
-        for dim in [ImageDim::D2, ImageDim::D2Array] {
+        // (A multisampled one is a single-sampled image to the host.)
+        for dim in [ImageDim::D2, ImageDim::D2Array, ImageDim::D2Msaa, ImageDim::D2MsaaArray] {
             let plain = count(0, ResSpec::Sampler, dim);
             for (unorm, sampler) in [(0, ResSpec::TexelSampler), (1, ResSpec::Sampler)] {
                 // (x and y; never the layer.)
                 assert_eq!(count(unorm, sampler, dim), (plain.0 + 1, plain.1 + 2), "{dim:?}");
             }
         }
+    }
+
+    /// The level a sample with gradients is counted at (`Spec::lod_stats`) is asked of the image as
+    /// it is declared, one with layers and samples too.
+    #[test]
+    fn counted_gradients_know_every_kind_of_image() {
+        use crate::tables::*;
+        let g = MIMG.iter().find(|(_, x)| x.split('/').next() == Some("image_sample_d")).unwrap().0 as u32;
+        for (d, dim) in [(1, ImageDim::D2), (5, ImageDim::D2Array), (1, ImageDim::D2Msaa), (5, ImageDim::D2MsaaArray), (2, ImageDim::D3)] {
+            let words = [(0x3C << 26) | (g << 18) | (0xF << 8) | (d << 3), 4 << 8 | 2 << 21, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 12, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 12;
+            spec.lod_stats = true;
+            spec.resources = plan.resources.iter().map(|r| match r.kind {
+                ResKind::Image => ResSpec::Image { dim, class: NumClass::Float, depth: false, order: 0 },
+                _ => ResSpec::Sampler,
+            }).collect();
+            let out = translate(&code, &plan, &spec).unwrap_or_else(|e| panic!("{dim:?}: {e}"));
+            assert!(wellformed::ops(&out.spirv).any(|(op, _)| op == 103), "{dim:?}: OpImageQuerySizeLod");
+            spirv_val(&out.spirv).unwrap();
+        }
+    }
+
+    /// A buffer read in pairs after a 64-bit atomic on it: each through a view of its own type.
+    #[test]
+    fn a_pair_is_read_beside_a_64_bit_atomic() {
+        // buffer_atomic_or_x2 v[9:10], v19, s[0:3], 0 idxen glc; buffer_load_dwordx2 v[4:5], v19, s[0:3], 0 idxen
+        let words = [0xe1686000, 0x80000913, 0xe0342000, 0x80000413, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code.iter().filter_map(|i| i.name()).collect::<Vec<_>>(), ["buffer_atomic_or_x2", "buffer_load_dwordx2", "s_endpgm"]);
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 4;
+        spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; plan.resources.len()];
+        set_buffer_int64_atomics(true);
+        let out = translate(&code, &plan, &spec);
+        set_buffer_int64_atomics(false);
+        spirv_val(&out.unwrap().spirv).unwrap();
     }
 
     /// A gather that names its level (`image_gather4_l`, the occlusion tests against a depth
