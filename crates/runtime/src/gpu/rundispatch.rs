@@ -1334,4 +1334,127 @@ mod tests {
             assert!(e == 0 || Some(e) == now, "step {step}: entry {e:#x} of {at:#x}, its window now at {now:x?}");
         }
     }
+
+    /// Four dwords at a time through V#s from a table, in a program long enough to load them one by
+    /// one in a loop where they are not one access: at every offset off 16 bytes, over the end of
+    /// the V#'s range, over a page's end, around 4 GiB, into memory nobody mapped; the V#'s base at
+    /// every dword of its 16 bytes, its range down to less than one load. Every dword as the rules
+    /// say. The same by an index too, of a V# with stride 0 and with stride 12: all of it what a
+    /// short program gives, which loads the four side by side.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn four_dwords_loaded_one_by_one_are_the_same_at_every_edge() {
+        use rdna::asm::{Asm, Src::*};
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_RUNTIME_BUFFER_WRITES", "1"), ("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled() && crate::gpu::fe2::on(), "front end 2");
+        const LANES: usize = 64;
+        const DATA: usize = crate::mem::PAGE as usize * 2;
+        const LENS: [usize; 6] = [DATA - 16, 5000, 1004, 20, 8, 2 * DATA];
+        const CASES: usize = LENS.len() * 4;
+        const PAGE4K: u32 = 4096;
+        // s[0:1] the table (a V# to load through, one for the lanes' offsets), s[4:7] what is loaded,
+        // s8 the group.
+        let program = |indexed: bool, long: bool| {
+            let mut a = Asm::new();
+            a.sop2("s_lshl_b32", 12, S(8), I(5));
+            a.sop2("s_add_u32", 12, S(0), S(12));
+            a.sop2("s_addc_u32", 13, S(1), I(0));
+            a.raw(&[0xF40C_0406, 0xFA00_0000]); // s_load_dwordx8 s[16:23], s[12:13], 0
+            a.sopp("s_waitcnt", 0);
+            a.sop2("s_lshl_b32", 14, S(8), I(10));
+            a.vop2("v_lshlrev_b32", 20, I(4), 0);
+            a.vop2("v_lshlrev_b32", 21, I(2), 0);
+            a.mubuf("buffer_load_dword", 1, 21, 20, I(0), 0, true, false);
+            a.sopp("s_waitcnt", 0);
+            // (By index: the lane's number, and the offset behind it.)
+            a.vop1("v_mov_b32", 24, V(0));
+            a.vop1("v_mov_b32", 25, V(1));
+            a.mubuf("buffer_load_dwordx4", 2, if indexed { 24 } else { 1 }, 16, I(0), 0, true, indexed);
+            a.sopp("s_waitcnt", 0);
+            for k in 0..4 {
+                a.mubuf("buffer_store_dword", 2 + k, 20, 4, S(14), 4 * k, true, false);
+            }
+            a.raw(&vec![0x7E00_0000; if long { 3000 } else { 1 }]); // v_nop
+            a.end();
+            a.words()
+        };
+        let mut sums = Vec::new();
+        for from in [rdna::translate::PT_BASE + (1 << 30), 0x50_0000_0000] {
+            for (indexed, stride) in [(false, 0u32), (true, 0), (true, 12)] {
+                let mut both = Vec::new();
+                for long in [false, true] {
+                    let code = program(indexed, long);
+                    let [table, out, offsets, data]: [u64; 4] = [0x10_0000, 0x1000_0000, 0x2000_0000, 0x3000_0000];
+                    let bytes: Vec<u8> = (0..DATA as u32 / 4).flat_map(|i| (i.wrapping_mul(0x9E37_79B1) | 1).to_le_bytes()).collect();
+                    let d = super::Dispatch {
+                        wave64: false,
+                        rsrc1: super::RSRC1_TITLE,
+                        rsrc2: 8 << 1 | 1 << 7,
+                        threads: [LANES as u32, 1, 1],
+                        groups: [CASES as u32, 1, 1],
+                        sized: None,
+                        lds: 0,
+                        code_orig: 0,
+                        code: code.clone(),
+                        user: [table as u32, 0, 0, 0].into_iter().chain(rdna::conformance::raw_buffer(out, (CASES * LANES * 16) as u32)).collect(),
+                        // (The data last: there is no memory after it.)
+                        buffers: vec![(table, vec![0; CASES * 32]), (out, vec![0xEE; CASES * LANES * 16]), (offsets, vec![0; CASES * LANES * 4]), (data, bytes.clone())],
+                        computes_addresses: true,
+                        from: Some(from),
+                    };
+                    let placed = d.place().unwrap();
+                    // SAFETY: the table and the offsets placed above, dwords inside them.
+                    let put = |k: usize, i: usize, w: u32| unsafe { (::platform::guestspace::host(placed[k].at) as *mut u32).add(i).write_volatile(w) };
+                    let of = |case: usize, lane: usize| {
+                        let (shift, len, l) = ((case % 4 * 4) as u32, LENS[case / 4] as u32, lane as u32 % 16 * 4);
+                        match lane / 16 {
+                            0 => l,
+                            1 => len.min(DATA as u32 - shift).wrapping_sub(32).wrapping_add(l),
+                            2 => PAGE4K - 32 - shift + l,
+                            _ => 0xFFFF_FFE0u32.wrapping_add(l),
+                        }
+                    };
+                    for case in 0..CASES {
+                        let mut through = rdna::conformance::raw_buffer(placed[3].at + (case % 4 * 4) as u64, LENS[case / 4] as u32);
+                        through[1] |= stride << 16;
+                        let lanes = rdna::conformance::raw_buffer(placed[2].at + (case * LANES * 4) as u64, LANES as u32 * 4);
+                        through.into_iter().chain(lanes).enumerate().for_each(|(i, w)| put(0, 8 * case + i, w));
+                        (0..LANES).for_each(|lane| put(2, case * LANES + lane, of(case, lane)));
+                    }
+                    let got = super::words(&d.send(&placed).unwrap().0[1]);
+                    let mut wrong = Vec::new();
+                    for (i, &g) in got.iter().enumerate() {
+                        let (case, lane, k) = (i / 4 / LANES, i / 4 % LANES, i as u32 % 4);
+                        let (shift, o) = ((case % 4 * 4) as u32, of(case, lane).wrapping_add(4 * k));
+                        // (By index, and where an offset wraps to less than the base, as they count from the
+                        // base's 16 bytes on: the comparison with the short program alone.)
+                        if indexed || shift != 0 && o >= 0u32.wrapping_sub(shift) {
+                            continue;
+                        }
+                        let at = shift as usize + o as usize;
+                        let want = if o as u64 + 4 <= LENS[case / 4] as u64 && at + 4 <= DATA { u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) } else { 0 };
+                        if g != want {
+                            wrong.push(format!("base +{shift}, {} bytes, offset {:#x}, dword {k}: {g:#x}, not {want:#x}", LENS[case / 4], of(case, lane)));
+                        }
+                    }
+                    let sum = got.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &w| (h ^ w as u64).wrapping_mul(0x100_0000_01B3));
+                    println!("four dwords, memory from {from:#x}, by index {indexed}, stride {stride}, long {long}: {} loads, {} dwords not 0, {} wrong, sum {sum:#x}", got.len() / 4, got.iter().filter(|&&w| w != 0).count(), wrong.len());
+                    assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(12)]);
+                    both.push(got);
+                    sums.push(sum);
+                }
+                let apart = both[0].iter().zip(&both[1]).position(|(x, y)| x != y);
+                assert_eq!(apart, None, "by index {indexed}, stride {stride}: the first dword that differs between the short and the long program");
+            }
+        }
+        println!("sums {sums:x?}");
+    }
 }
