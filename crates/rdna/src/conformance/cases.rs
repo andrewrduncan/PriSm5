@@ -409,7 +409,66 @@ pub(super) fn all() -> Vec<Case> {
     for waves in [1, 4] {
         v.extend([swaps_between_lanes(false, waves), swaps_between_lanes(true, waves)]);
     }
+    for parts in [0b001, 0b010, 0b100, 0b111] {
+        for mask in [0x7u64, 0x6, 0xF000_0000_0000_0000, 0] {
+            v.push(stores_under_a_loaded_mask(mask, parts));
+        }
+    }
     v
+}
+
+/// `s_buffer_load_dwordx2 s[8:9]` from the input, `n` dwords at dword `at`: the SMEM encoding
+/// (SDATA s8.., SBASE s[0:3], no SOFFSET).
+fn sload(a: &mut Asm, op: u32, sdata: u32, at: u32) {
+    a.raw(&[0xF400_0000 | op << 18 | sdata << 6, 0xFA00_0000 | at * 4]);
+}
+
+/// A table writer's shape (MW4's record table: whole groups lost when lane 0 was off): EXEC set
+/// from a 64-bit mask the group loads with a scalar load, then, by `parts`, (a, bit 0) a branch
+/// over the rest when EXEC is 0, (b, bit 1) the base offset loaded with a scalar load after the
+/// EXEC write, (c, bit 2) the store's descriptor copied after it; each lane of the mask stores
+/// `0x100 | lane` at dword base + its rank. Wave64; the interpreter gives the expected output.
+fn stores_under_a_loaded_mask(mask: u64, parts: u32) -> Case {
+    let lanes = 64;
+    let mut a = Asm::new();
+    sload(&mut a, 9, 8, 0); // s_buffer_load_dwordx2 s[8:9], s[0:3], 0
+    a.sopp("s_waitcnt", 0);
+    a.sop1("s_mov_b64", crate::OP_EXEC_LO, S(8));
+    let mut tail = Asm::new();
+    if parts & 2 != 0 {
+        sload(&mut tail, 8, 10, 2); // s_buffer_load_dword s10, s[0:3], 8
+        tail.sopp("s_waitcnt", 0);
+    } else {
+        tail.sop1("s_mov_b32", 10, I(5));
+    }
+    let desc = if parts & 4 != 0 {
+        tail.sop1("s_mov_b64", 20, S(4));
+        tail.sop1("s_mov_b64", 22, S(6));
+        20
+    } else {
+        4
+    };
+    rank(&mut tail, 1, 8, true);
+    tail.vop2("v_add_u32", 1, S(10), 1);
+    tail.vop2("v_lshlrev_b32", 1, I(2), 1);
+    tail.vop2("v_or_b32", 3, L(0x100), 0);
+    tail.mubuf("buffer_store_dword", 3, 1, desc, I(0), 0, true, false);
+    if parts & 1 != 0 {
+        a.sopp("s_cbranch_execz", tail.words().len() as u16);
+    }
+    a.raw(&tail.words());
+    a.end();
+    let input = vec![mask as u32, (mask >> 32) as u32, 5, 0];
+    let name = format!("stores under a loaded mask {mask:#x}, {}{}{}", if parts & 1 != 0 { "execz " } else { "" }, if parts & 2 != 0 { "loaded offset " } else { "" }, if parts & 4 != 0 { "copied descriptor" } else { "" });
+    let mut c = Case { name, wave64: true, waves: 1, lds: 0, code: a.words(), input, expect: unwritten(2, lanes), slots: vec![] };
+    c.expect = super::run_emu(&c).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+    // The rule itself, beside the interpreter: lane l of the mask at dword 5 + its rank.
+    let mut want = unwritten(2, lanes);
+    for (k, l) in (0..64).filter(|l| mask >> l & 1 != 0).enumerate() {
+        want[5 + k] = 0x100 | l;
+    }
+    assert_eq!(c.expect, want, "{}: the interpreter against the rule", c.name);
+    c
 }
 
 /// SCRATCH memory is each lane's own: dwords, bytes and shorts (signed, D16 into either half)
