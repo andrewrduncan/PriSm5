@@ -9,8 +9,10 @@ Gran Turismo 7 drives, Ghost of Yōtei plays its opening, and Resident Evil Requ
 Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. Settings and
 saves stay where they are.
 
-**The first start of a game after this update is slower.** PriSm5 has to prepare the game's shaders again; a small box in
-the corner shows how far along it is.
+**The first two starts of a game after this update are slower.** PriSm5 has to prepare the game's shaders again; a small
+box in the corner shows that it is at work. Big games take longest: NBA 2K27 on Windows can stand still for one to three
+minutes at a time, and its first start may take more than 15 minutes to reach a match. Let it finish: what is prepared is
+kept. Making this much shorter is what we work on next.
 
 ### Gran Turismo 7
 
