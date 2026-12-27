@@ -255,6 +255,9 @@ pub struct Pending {
     /// The dispatch's resources as the translation binds them (reported
     /// with differences).
     resources: Vec<String>,
+    /// The written bytes as memory held them before the GPU dispatch (in `env.writes` order;
+    /// 0 where unreadable): whether the card wrote them at all by the comparison.
+    before: Vec<u8>,
 }
 
 /// Interprets a sample of the dispatch's workgroups (call before the GPU
@@ -551,7 +554,22 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
     if stop == "interp" {
         return None;
     }
-    Some(Pending { env, groups: n as usize, errors, steps, addr, dump, resources })
+    let before = read_bytes(env.writes.keys().copied());
+    Some(Pending { env, groups: n as usize, errors, steps, addr, dump, resources, before })
+}
+
+/// Guest bytes at these addresses (0 where unreadable).
+fn read_bytes(addrs: impl Iterator<Item = u64>) -> Vec<u8> {
+    addrs.map(|a| if super::cp::guest_readable(a, 1) { unsafe { *(::platform::guestspace::host(a) as *const u8) } } else { 0 }).collect()
+}
+
+/// (card bytes equal to those before, interpreter bytes equal to those before, card bytes
+/// that differ from the interpreter's).
+fn before_counts(before: &[u8], cpu: &[u8], card: &[u8]) -> (usize, usize, usize) {
+    let same = before.iter().zip(card).filter(|(b, c)| b == c).count();
+    let cpu_same = before.iter().zip(cpu).filter(|(b, c)| b == c).count();
+    let differ = cpu.iter().zip(card).filter(|(a, c)| a != c).count();
+    (same, cpu_same, differ)
 }
 
 /// Compares the interpreter's writes with the GPU's (after the dispatch completed).
@@ -630,6 +648,20 @@ pub fn compare(p: Pending) {
                 first.push(format!("{a:#x}: cpu {b:02x} gpu {g:02x}"));
             }
         }
+    }
+    // Whether the card wrote at all by now: its bytes against those from before the dispatch,
+    // and again 200 ms later (a dispatch not yet run, or never, leaves them as they were).
+    if n > 0 && !p.before.is_empty() {
+        let cpu: Vec<u8> = p.env.writes.values().copied().collect();
+        let now = read_bytes(p.env.writes.keys().copied());
+        let (same, cpu_same, differ) = before_counts(&p.before, &cpu, &now);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let later = read_bytes(p.env.writes.keys().copied());
+        let (same2, _, differ2) = before_counts(&p.before, &cpu, &later);
+        crate::info!(
+            "emu check: cs {addr:#x}: card bytes as before the dispatch: {same} of {} (the interpreter's: {cpu_same}); {differ} differ from the interpreter; 200 ms later: {same2} as before, {differ2} differ",
+            cpu.len()
+        );
     }
     if n > 0 {
         let msg = format!("emu check: cs {addr:#x}: {n} buffer bytes from {} groups, {bad} differ{}", p.groups, if first.is_empty() { String::new() } else { format!(": {}", first.join(" ")) });
@@ -906,6 +938,16 @@ mod tests {
         let b: BTreeMap<u64, u8> = [(0x10, 1), (0x11, 9), (0x13, 4)].into_iter().collect();
         assert_eq!(order_differences(&a, &b), (3, Some((0x11, 2, 9))));
         assert_eq!(order_differences(&a, &a), (0, None));
+    }
+
+    #[test]
+    fn before_counts_tell_an_unwritten_card_from_a_wrong_one() {
+        let before = [1u8, 2, 3, 4];
+        let cpu = [9u8, 2, 8, 7];
+        // The card did not write: all as before, 3 differ from the interpreter.
+        assert_eq!(before_counts(&before, &cpu, &before), (4, 1, 3));
+        // The card wrote what the interpreter did.
+        assert_eq!(before_counts(&before, &cpu, &cpu), (1, 1, 0));
     }
 
     #[test]
