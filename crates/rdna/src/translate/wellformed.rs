@@ -13,7 +13,7 @@ pub fn ops(module: &[u32]) -> impl Iterator<Item = (u32, &[u32])> {
 }
 
 /// Variables of a function come first in its first block, and the phis of a block first in it. The
-/// float minimum and maximum take operands of their own type.
+/// float minimum and maximum take operands of their own type. A fragment stage has no position.
 pub fn check(module: &[u32]) -> Result<(), String> {
     const FUNCTION: u32 = 54;
     const VARIABLE: u32 = 59;
@@ -24,6 +24,11 @@ pub fn check(module: &[u32]) -> Result<(), String> {
     const EXT_INST: u32 = 12;
     // (GLSL.std.450's FMin, FMax, NMin and NMax.)
     const FLOAT_MIN_MAX: [u32; 4] = [37, 40, 79, 80];
+    // (OpEntryPoint, OpDecorate; execution model Fragment, decoration BuiltIn, built-in Position.)
+    let fragment = ops(module).any(|(op, w)| op == 15 && w.get(1) == Some(&4));
+    if fragment && ops(module).any(|(op, w)| op == 71 && w.get(2..4) == Some(&[11, 0][..])) {
+        return Err("SPIR-V: a fragment stage with a position".into());
+    }
     // The types of the constants, the loads and the results of conversions and arithmetic.
     let mut types = std::collections::HashMap::new();
     // Blocks begun in the function, and whether something else came before in the block.

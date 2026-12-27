@@ -2795,10 +2795,8 @@ fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, pu
     let ms = t0.elapsed().as_millis();
     if ms >= 200 {
         crate::info!("gpu: graphics pipeline for vs {:#x} ps {:#x} took {ms} ms", vs.1, ps.map_or(0, |p| p.1));
-        let ps_code = ps.map_or(Ok(0), |p| super::super::shaders::program_hash(p.1));
-        if let (Ok(v), Ok(p)) = (super::super::shaders::program_hash(vs.1), ps_code) {
-            super::super::ctimes::note_gfx(v, p, ms);
-        }
+        let code = |t: &super::super::shaders::Translated| super::super::shaders::unsalted(t.program_hash);
+        super::super::ctimes::note_gfx(code(vs.0), ps.map_or(0, |p| code(p.0)), ms);
     }
     Ok(keep_gfx_pipe(hkey, p))
 }

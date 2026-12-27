@@ -71,6 +71,7 @@ pub mod gs;
 pub mod link;
 pub mod mesh;
 mod mem;
+pub use mem::exports_fit;
 pub mod tess;
 pub mod native;
 pub(crate) mod relative;
@@ -13265,6 +13266,26 @@ pub(crate) mod tests {
         let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
         wellformed::check(&out.spirv).unwrap();
         spirv_val(&out.spirv).unwrap();
+    }
+
+    /// A program of another stage is refused: a vertex program (its primitive, position or
+    /// parameter export) as a pixel stage, a pixel program (colour, depth) as a vertex stage.
+    #[test]
+    fn a_program_of_another_stage_is_refused() {
+        // exp <target>, v0, v1, v2, v3 (done, vm); s_endpgm
+        for (target, vertex) in [(20, true), (12, true), (13, true), (32, true), (0, false), (7, false), (8, false)] {
+            let code = crate::decode_program(&[0xF800_180F | target << 4, 0x0302_0100, 0xBF81_0000]).unwrap();
+            assert_eq!((code[0].name(), code[0].exp_target()), (Some("exp"), target));
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            for stage in [Stage::Vertex, Stage::Fragment] {
+                let own = vertex == (stage == Stage::Vertex);
+                let mut spec = cs_spec([64, 1, 1]);
+                spec.stage = stage;
+                let r = translate(&code, &plan, &spec);
+                assert_eq!(r.is_ok(), own, "target {target} in {stage:?}: {:?}", r.err());
+                assert_eq!(exports_fit(&code, stage), own, "target {target} in {stage:?}");
+            }
+        }
     }
 
     /// The conversions to integers left to the device say they are exact: a driver may otherwise

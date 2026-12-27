@@ -8473,6 +8473,11 @@ pub(crate) fn spec_fits_code(code: &[u32], code_hash: u64, spec: &Spec) -> bool 
     resources_fit(plan.resources.iter().map(|r| r.kind), &spec.resources)
 }
 
+/// Whether stored program words `code` are a program of `stage` by their exports.
+pub(crate) fn exports_fit_code(code: &[u32], stage: Stage) -> bool {
+    rdna::decode_program(code).map_or(true, |i| translate::exports_fit(&i, stage))
+}
+
 /// Whether a plan's resource kinds and a spec's resources go together one by one.
 fn resources_fit(kinds: impl ExactSizeIterator<Item = ResKind>, res: &[ResSpec]) -> bool {
     kinds.len() == res.len()
