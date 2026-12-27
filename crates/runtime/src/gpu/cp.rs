@@ -1893,6 +1893,12 @@ fn trace_cs_list() -> &'static [u64] {
     L.get_or_init(|| std::env::var("DS_TRACE_CS").map(|v| v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
 }
 
+/// Compute shaders whose every dispatch `DS_TRACE_CS_GROUPS` logs with its group counts.
+fn trace_cs_groups_list() -> &'static [u64] {
+    static L: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    L.get_or_init(|| std::env::var("DS_TRACE_CS_GROUPS").map(|v| v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
+}
+
 /// The title's timestamp at `a` written now by the CPU (its page never
 /// held by front end 4; the store is a CPU write front end 2's takes find).
 /// Returns the value written; `Exec::title_stamp` has it replaced by the GPU's time.
@@ -9784,6 +9790,20 @@ impl Cp {
                                 lines.join("\n    ")
                             );
                         }
+                    }
+                }
+                // DS_TRACE_CS_GROUPS=<shader>[,<shader>..] (diagnosis): every dispatch of those
+                // compute shaders, one line each: flip and the group counts it ran with (an
+                // indirect one's as read on the CPU, or that the GPU read them).
+                if !trace_cs_groups_list().is_empty() {
+                    let cs = ((self.reg(Space::Sh, 0x20C) as u64) | ((self.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8;
+                    if trace_cs_groups_list().contains(&cs) {
+                        let groups = if opcode == op::DISPATCH_DIRECT {
+                            format!("direct {}x{}x{}", p(0), p(1), p(2))
+                        } else {
+                            indirect_groups.map(|g| format!("indirect {}x{}x{}", g[0], g[1], g[2])).unwrap_or_else(|| if gpu_read { "indirect, read by the GPU".into() } else { "indirect, skipped".into() })
+                        };
+                        crate::info!("gpu[{}]: cs groups {cs:#x} flip {}: {groups}", self.name, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1);
                     }
                 }
                 if super::capture::dispatch_dumps() || super::capture::watching() || super::capture::wants_inputs(super::emucheck::cs_addr(self)) {

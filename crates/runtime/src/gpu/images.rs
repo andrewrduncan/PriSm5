@@ -244,7 +244,7 @@ fn traced_image(base: u64) -> bool {
     let w = trace_image_watch();
     // `DS_TRACE_IMAGE=overwritten`: the first image uploaded again after a buffer write covered
     // it (addresses move from run to run).
-    w != 0 && w & 1 << 63 == 0 && base == w || TRACE_FIRST_OVERWRITTEN.load(std::sync::atomic::Ordering::Relaxed) == base && base != 0
+    w != 0 && w & 1 << 63 == 0 && (base == w || trace_image_more().contains(&base)) || TRACE_FIRST_OVERWRITTEN.load(std::sync::atomic::Ordering::Relaxed) == base && base != 0
 }
 
 /// `traced_image`, or an image of the traced width (`DS_TRACE_IMAGE=w<width>`).
@@ -253,12 +253,22 @@ fn traced_key(base: u64, width: u32) -> bool {
     traced_image(base) || w & 1 << 63 != 0 && w & 0xffff_ffff == width as u64
 }
 
-/// `DS_TRACE_IMAGE` parsed: a base, or 1 << 63 | width for `w<width>`; 0 off.
+/// The bases after the first of `DS_TRACE_IMAGE=<hex>,<hex>..` (a cache and the images it
+/// feeds traced in one start).
+fn trace_image_more() -> &'static [u64] {
+    static MORE: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    MORE.get_or_init(|| {
+        let v = std::env::var("DS_TRACE_IMAGE").unwrap_or_default();
+        v.split(',').skip(1).filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()
+    })
+}
+
+/// `DS_TRACE_IMAGE` parsed (its first entry): a base, or 1 << 63 | width for `w<width>`; 0 off.
 fn trace_image_watch() -> u64 {
     static WATCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *WATCH.get_or_init(|| {
         let v = std::env::var("DS_TRACE_IMAGE").unwrap_or_default();
-        let v = v.trim();
+        let v = v.split(',').next().unwrap_or("").trim();
         match v.strip_prefix('w') {
             Some(n) => n.parse::<u64>().map_or(0, |n| 1 << 63 | n),
             None => u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0),
