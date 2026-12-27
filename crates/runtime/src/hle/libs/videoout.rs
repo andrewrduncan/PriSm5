@@ -867,7 +867,7 @@ sysv! {
             // overran Ratchet & Clank's stack buffer into its stack protector.
             std::ptr::write_bytes(st, 0, 0x80);
             *(::platform::guestspace::host(st as u64) as *mut u64) = p.count;
-            *(st.add(0x08) as *mut u64) = p.process_time;
+            *(st.add(0x08) as *mut u64) = crate::hle::kernel::time::guest_us(p.process_time);
             *(st.add(0x18) as *mut i64) = p.flip_arg;
             *(st.add(0x28) as *mut u64) = p.tsc;
             *(st.add(0x30) as *mut i32) = 0; // gcQueueNum
@@ -886,7 +886,7 @@ sysv! {
         port(h, |p| {
             std::ptr::write_bytes(st, 0, 0x28);
             *(::platform::guestspace::host(st as u64) as *mut u64) = p.vblanks;
-            *(st.add(0x08) as *mut u64) = p.vblank_time;
+            *(st.add(0x08) as *mut u64) = crate::hle::kernel::time::guest_us(p.vblank_time);
             *(st.add(0x18) as *mut u64) = p.vblank_tsc;
             0
         }).unwrap_or_else(|e| e)
