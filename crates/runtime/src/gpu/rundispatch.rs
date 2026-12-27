@@ -1264,6 +1264,70 @@ mod tests {
         }
     }
 
+    /// A vertex program's bone indices from a 16_16_16_16_SINT record: the format load sign-extends
+    /// each component, a word-sign-extended SDWA compare takes indices of -1 and up as palette
+    /// entries and maps -k (k >= 2) to base + k - 2 (`s8 - idx - 2`), the rest selected with
+    /// v_cndmask. The chain's words are a title's vertex program's, as it has them; the values
+    /// expected are worked out from the instruction set's text.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn signed_short_indices_map_negative_ones_past_a_base() {
+        use rdna::asm::{Asm, Src::*};
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        const LANES: usize = 64;
+        const BASE: u32 = 8655;
+        let mut a = Asm::new();
+        // buffer_load_format_xyzw v[9:12], v0, s[0:3], 0 idxen
+        a.raw(&[0xE00C_2000, 0x8000_0900]);
+        a.sopp("s_waitcnt", 0);
+        // From the vertex program: v14, v13, v10, v9 = the four indices mapped (s8 the base).
+        a.raw(&[
+            0x4C1C_1208, 0x7D08_12F9, 0x0686_B8C1, 0x4C1E_1408, 0x7D08_14F9, 0x0686_B4C1, 0x4C1A_1608, 0x4A1C_1CC2, 0x7D08_16F9, 0x0686_B6C1,
+            0x4A22_1EC2, 0x4C1E_1808, 0x4A20_1AC2, 0xD501_000E, 0x00E2_1D09, 0x7D08_18F9, 0x0686_B8C1, 0xD501_000D, 0x00D2_230A, 0x4A12_1EC2,
+            0xD501_000A, 0x00DA_210B, 0xD501_0009, 0x00E2_130C,
+        ]);
+        a.vop2("v_lshlrev_b32", 20, I(4), 0);
+        for (k, v) in [14u16, 13, 10, 9].into_iter().enumerate() {
+            a.mubuf("buffer_store_dword", v, 20, 4, I(0), 4 * k as u16, true, false);
+        }
+        a.end();
+        let code = a.words();
+        // Lane l's record: l, -2 - l, -1, 32767.
+        let records: Vec<u8> = (0..LANES as i16).flat_map(|l| [l, -2 - l, -1, i16::MAX]).flat_map(|x| x.to_le_bytes()).collect();
+        let [data, out]: [u64; 2] = [0x3000_0000, 0x1000_0000];
+        // 16_16_16_16_SINT (70), identity selects, stride 8, records checked by index.
+        let vsharp = [data as u32, (data >> 32) as u32 & 0xFFFF | 8 << 16, LANES as u32, 0xFAC | 70 << 12];
+        let mut d = super::Dispatch {
+            wave64: true,
+            rsrc1: super::RSRC1_TITLE,
+            rsrc2: 9 << 1,
+            threads: [LANES as u32, 1, 1],
+            groups: [1, 1, 1],
+            sized: None,
+            lds: 0,
+            code_orig: 0,
+            code,
+            user: vsharp.into_iter().chain(rdna::conformance::raw_buffer(out, (LANES * 16) as u32)).chain([BASE]).collect(),
+            buffers: vec![(out, vec![0; LANES * 16]), (data, records)],
+            computes_addresses: false,
+            from: None,
+        };
+        d.user.truncate(9);
+        let placed = d.place().unwrap();
+        let (after, _) = d.send(&placed).unwrap();
+        for l in 0..LANES {
+            let got: Vec<u32> = after[0][l * 16..][..16].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            assert_eq!(got, [l as u32, BASE + l as u32, u32::MAX, 32767], "lane {l}: x, y = -2 - lane, z = -1, w");
+        }
+    }
+
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn stores_reach_guest_memory_from_both_areas_of_the_small_block() {
