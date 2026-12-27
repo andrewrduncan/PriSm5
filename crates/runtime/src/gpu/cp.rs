@@ -6972,6 +6972,9 @@ impl Cp {
                 // (A copy by the command processor and its wait for the ones before change no
                 // state the scan keeps.)
                 Op::Sync(IrSync::PfpSyncMe) | Op::Memory(Memory::Dma(_)) if whole => sync = true,
+                // (So does its copy of a word, but to a register: a title's timestamps ended one scan
+                // in four at a cold start.)
+                Op::Memory(Memory::Copy { destination, .. }) if whole && destination != 0 => sync = true,
                 // As the command processor goes: into the buffer, and after a called one back.
                 Op::Control(Control::Buffer { address, words, chain }) if goes_on.is_some() => {
                     match path.enter(address, words, (!chain).then_some((next, end))) {
@@ -7747,9 +7750,9 @@ impl Cp {
             None => TESS_LAYOUT_UNKNOWN.fetch_add(1, Ordering::Relaxed),
         };
         let ppt = group_patches(fit.map_or(hw_ppt, |n| n.min(hw_ppt)), tess_ppt());
-        if tess_new_config(ls_hs, sh_addr(0x108)) {
+        if tess_new_config(ls_hs, tf, sh_addr(0x108)) {
             let how = fit.map_or("its slot's addresses not followed".to_string(), |n| format!("{n} fit its slot"));
-            crate::info!("gpu[{}]: tessellated draws with VGT_LS_HS_CONFIG {ls_hs:#x} and hull {:#x} ({hw_ppt} patches a threadgroup, {in_cp} control points in, {out_cp} out; {how}): {ppt} a workgroup (`DS_TESS_PPT`)", self.name, sh_addr(0x108));
+            crate::info!("gpu[{}]: tessellated draws with VGT_LS_HS_CONFIG {ls_hs:#x}, VGT_TF_PARAM {tf:#x} and hull {:#x} ({hw_ppt} patches a threadgroup, {in_cp} control points in, {out_cp} out; {how}): {ppt} a workgroup (`DS_TESS_PPT`)", self.name, sh_addr(0x108));
         }
         let domain = tf & 3;
         let topology = (tf >> 5) & 7;
@@ -12481,15 +12484,15 @@ fn group_patches(hw: u32, cap: u32) -> u32 {
     if cap == 0 { hw } else { hw.min(cap) }
 }
 
-/// Whether a VGT_LS_HS_CONFIG value and hull program are met together for the first time (logged
-/// once each, the first 32).
-fn tess_new_config(ls_hs: u32, hull: u64) -> bool {
-    static SEEN: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+/// Whether a VGT_LS_HS_CONFIG value, VGT_TF_PARAM and hull program are met together for the first
+/// time (logged once each, the first 32).
+fn tess_new_config(ls_hs: u32, tf: u32, hull: u64) -> bool {
+    static SEEN: std::sync::Mutex<Vec<(u32, u32, u64)>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.len() >= 32 || seen.contains(&(ls_hs, hull)) {
+    if seen.len() >= 32 || seen.contains(&(ls_hs, tf, hull)) {
         return false;
     }
-    seen.push((ls_hs, hull));
+    seen.push((ls_hs, tf, hull));
     true
 }
 

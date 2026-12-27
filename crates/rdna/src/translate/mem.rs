@@ -37,6 +37,7 @@ use sample::*;
 // The entry points: one per encoding, and what starts a stage.
 pub(super) use buffer::buffer;
 pub(super) use export::export;
+pub use export::exports_fit;
 pub(super) use global::{global, guest_global, scratch};
 pub(super) use image::image;
 pub(super) use inputs::stage_inputs;

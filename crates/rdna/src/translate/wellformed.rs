@@ -13,7 +13,8 @@ pub fn ops(module: &[u32]) -> impl Iterator<Item = (u32, &[u32])> {
 }
 
 /// Variables of a function come first in its first block, and the phis of a block first in it. The
-/// float minimum and maximum take operands of their own type.
+/// float minimum and maximum take operands of their own type. A fragment stage has no position.
+/// The size of an image has its dimensions, and an array is accessed by its elements' type.
 pub fn check(module: &[u32]) -> Result<(), String> {
     const FUNCTION: u32 = 54;
     const VARIABLE: u32 = 59;
@@ -24,14 +25,44 @@ pub fn check(module: &[u32]) -> Result<(), String> {
     const EXT_INST: u32 = 12;
     // (GLSL.std.450's FMin, FMax, NMin and NMax.)
     const FLOAT_MIN_MAX: [u32; 4] = [37, 40, 79, 80];
+    // (OpEntryPoint, OpDecorate; execution model Fragment, decoration BuiltIn, built-in Position.)
+    let fragment = ops(module).any(|(op, w)| op == 15 && w.get(1) == Some(&4));
+    if fragment && ops(module).any(|(op, w)| op == 71 && w.get(2..4) == Some(&[11, 0][..])) {
+        return Err("SPIR-V: a fragment stage with a position".into());
+    }
     // The types of the constants, the loads and the results of conversions and arithmetic.
     let mut types = std::collections::HashMap::new();
+    // The declared types by id: their words.
+    let decl: std::collections::HashMap<u32, &[u32]> = ops(module).filter(|(op, w)| (19..=32).contains(op) && w.len() > 1).map(|(_, w)| (w[1], w)).collect();
+    let is = |t: u32, op: u32| decl.get(&t).copied().filter(|w| w[0] & 0xFFFF == op);
+    // (OpTypePointer, OpTypeStruct of one member, OpTypeRuntimeArray: the element behind a pointer.)
+    let behind = |p: u32| is(p, 32).map(|w| w[3]);
+    let element = |p: u32| is(is(behind(p)?, 30).filter(|w| w.len() == 3)?[2], 29).map(|w| w[2]);
+    // (OpTypeImage: Dim 3D is 2; arrayed.)
+    let size_of = |t: u32| is(t, 25).map(|w| 2 + (w[3] == 2) as u32 + w[5]);
+    let mut variables = std::collections::HashMap::new();
     // Blocks begun in the function, and whether something else came before in the block.
     let (mut blocks, mut vars_over, mut phis_over) = (0, false, false);
     for (op, w) in ops(module) {
         if op == EXT_INST && w.len() == 7 && FLOAT_MIN_MAX.contains(&w[4]) {
             if let Some(a) = w[5..].iter().find(|a| types.get(*a).is_some_and(|t| *t != w[1])) {
                 return Err(format!("SPIR-V: %{} takes %{a}, which is of another type", w[2]));
+            }
+        }
+        if op == VARIABLE {
+            variables.insert(w[2], w[1]);
+        }
+        // (OpAccessChain of the block's member 0 and an index.)
+        if op == 65 && w.len() == 6 {
+            if let Some(el) = variables.get(&w[3]).and_then(|&p| element(p)).filter(|&el| behind(w[1]) != Some(el)) {
+                return Err(format!("SPIR-V: %{} reads an array of %{el} as another type", w[2]));
+            }
+        }
+        // (OpImageQuerySizeLod.)
+        if op == 103 {
+            let (n, got) = (types.get(&w[3]).and_then(|&t| size_of(t)), is(w[1], 23).map(|v| v[3]));
+            if n.is_some() && got.is_some() && n != got {
+                return Err(format!("SPIR-V: %{} asks an image of {n:?} dimensions for {got:?}", w[2]));
             }
         }
         if matches!(op, EXT_INST | 43 | 61 | 109..=148) && w.len() > 2 {

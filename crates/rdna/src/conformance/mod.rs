@@ -315,7 +315,8 @@ mod tests {
                     if partial && !out.sg_waves {
                         failures.push(format!("{}: a started-in-part wave not as a subgroup: {:?}", c.name, out.warnings));
                     }
-                    if native && (c.name.starts_with("spills") || c.name.starts_with("relative")) && !out.warnings.iter().any(|w| w.contains("not in lockstep")) {
+                    // (The loop's counter needs no whole masks: neither lockstep nor the note.)
+                    if native && (c.name.starts_with("spills") || c.name.starts_with("relative reads in a waterfall")) && !out.warnings.iter().any(|w| w.contains("not in lockstep")) {
                         let show = |pc: u32| code.iter().find(|i| i.pc == pc).map(|i| format!("{pc:#x} {}", crate::disasm(i))).unwrap_or_default();
                         let reads: Vec<String> = crate::wavemask::mask_value_reads(&code, c.wave64).into_iter().map(|(w, r)| format!("{} -> {}", show(w), r.map(show).unwrap_or_default())).collect();
                         failures.push(format!("{}: in lockstep: {} {reads:?}", c.name, crate::translate::lockstep_census(&spec, &code)));

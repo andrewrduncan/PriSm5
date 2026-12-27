@@ -355,6 +355,51 @@ fn relative_reads(wave64: bool) -> Case {
     Case { name: format!("relative reads in a waterfall, wave{lanes}"), wave64, waves: 1, lds: 1024, code: a.words(), input, expect, slots: vec![] }
 }
 
+/// Registers read by a loop's counter shifted (`v_movrels_b32` with M0 = counter x 4), as lighting
+/// programs walk a table of four registers an entry, its length not a constant of the program. One
+/// entry is written between two reads with the same M0: the second read finds the new value.
+fn relative_reads_in_a_loop(wave64: bool) -> Case {
+    const ENTRIES: u32 = 5;
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.vop3("v_mul_lo_u32", 3, &[L(100), V(2)], Mods::default());
+    for k in 0..4 * ENTRIES as u16 {
+        a.vop2("v_add_u32", 10 + k, I(k as i32), 3);
+    }
+    a.vop1("v_mov_b32", 5, I(ENTRIES as i32));
+    a.vop1("v_readfirstlane_b32", 9, V(5));
+    for d in 40..43 {
+        a.vop1("v_mov_b32", d, I(0));
+    }
+    a.sop1("s_mov_b32", 8, I(0));
+    let top = a.words().len();
+    a.sop2("s_lshl_b32", 10, S(8), I(2));
+    a.sop1("s_mov_b32", 124, S(10));
+    a.vop1("v_movrels_b32", 30, V(10));
+    a.vop1("v_movrels_b32", 31, V(13));
+    a.vop2("v_add_u32", 13, L(1000), 13); // (entry 0's last register, in every round)
+    a.vop1("v_movrels_b32", 32, V(13));
+    for k in 0..3 {
+        a.vop3("v_mul_lo_u32", 40 + k, &[I(3), V(40 + k)], Mods::default());
+        a.vop2("v_add_u32", 40 + k, V(30 + k), 40 + k);
+    }
+    a.sop2("s_add_u32", 8, S(8), I(1));
+    a.sopc("s_cmp_lt_u32", S(8), S(9));
+    let back = top as i32 - (a.words().len() as i32 + 1);
+    a.sopp("s_cbranch_scc1", back as i16 as u16);
+    for k in 0..3 {
+        store(&mut a, 40 + k, k as u32, lanes);
+    }
+    a.end();
+    let input: Vec<u32> = (0..lanes).map(|l| (l * 37 + 5) % 101).collect();
+    let sum = |f: &dyn Fn(u32) -> u32| (0..ENTRIES).fold(0u32, |s, i| s * 3 + f(i));
+    let mut expect: Vec<u32> = input.iter().map(|&x| sum(&|i| 100 * x + 4 * i)).collect();
+    expect.extend(input.iter().map(|&x| sum(&|i| 100 * x + 4 * i + 3)));
+    expect.extend(input.iter().map(|&x| sum(&|i| 100 * x + 4 * i + 3 + if i == 0 { 1000 } else { 0 })));
+    Case { name: format!("relative reads by a loop's counter, wave{lanes}"), wave64, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
+}
+
 /// Scalar code between vector code that some lanes skip, in a program that counts a lane mask
 /// (whole masks: lockstep or the wave as a subgroup): a scalar written between two vector
 /// instructions is seen by the second and not by the first, and every lane sees it after.
@@ -405,11 +450,130 @@ pub(super) fn all() -> Vec<Case> {
     v.extend([lanes_of_both_halves(false), lanes_of_both_halves(true)]);
     v.push(sum_of_a_wave_in_part());
     v.extend([spills_and_waterfall(false), spills_and_waterfall(true)]);
-    v.extend([relative_reads(false), relative_reads(true), scalars_between(false), scalars_between(true)]);
+    v.extend([relative_reads(false), relative_reads(true), relative_reads_in_a_loop(false), relative_reads_in_a_loop(true), scalars_between(false), scalars_between(true)]);
     for waves in [1, 4] {
         v.extend([swaps_between_lanes(false, waves), swaps_between_lanes(true, waves)]);
     }
+    v.extend([waterfall_in_a_counting_wave(false), waterfall_in_a_counting_wave(true)]);
+    for parts in [0b001, 0b010, 0b100, 0b111] {
+        for mask in [0x7u64, 0x6, 0xF000_0000_0000_0000, 0] {
+            v.push(stores_under_a_loaded_mask(mask, parts));
+        }
+    }
     v
+}
+
+/// `s_buffer_load_dwordx2 s[8:9]` from the input, `n` dwords at dword `at`: the SMEM encoding
+/// (SDATA s8.., SBASE s[0:3], no SOFFSET).
+fn sload(a: &mut Asm, op: u32, sdata: u32, at: u32) {
+    a.raw(&[0xF400_0000 | op << 18 | sdata << 6, 0xFA00_0000 | at * 4]);
+}
+
+/// A table writer's shape (whole groups were lost where the mask had lane 0 off): EXEC set
+/// from a 64-bit mask the group loads with a scalar load, then, by `parts`, (a, bit 0) a branch
+/// over the rest when EXEC is 0, (b, bit 1) the base offset loaded with a scalar load after the
+/// EXEC write, (c, bit 2) the store's descriptor copied after it; each lane of the mask stores
+/// `0x100 | lane` at dword base + its rank. Wave64; the interpreter gives the expected output.
+fn stores_under_a_loaded_mask(mask: u64, parts: u32) -> Case {
+    let lanes = 64;
+    let mut a = Asm::new();
+    sload(&mut a, 9, 8, 0); // s_buffer_load_dwordx2 s[8:9], s[0:3], 0
+    a.sopp("s_waitcnt", 0);
+    a.sop1("s_mov_b64", crate::OP_EXEC_LO, S(8));
+    let mut tail = Asm::new();
+    if parts & 2 != 0 {
+        sload(&mut tail, 8, 10, 2); // s_buffer_load_dword s10, s[0:3], 8
+        tail.sopp("s_waitcnt", 0);
+    } else {
+        tail.sop1("s_mov_b32", 10, I(5));
+    }
+    let desc = if parts & 4 != 0 {
+        tail.sop1("s_mov_b64", 20, S(4));
+        tail.sop1("s_mov_b64", 22, S(6));
+        20
+    } else {
+        4
+    };
+    rank(&mut tail, 1, 8, true);
+    tail.vop2("v_add_u32", 1, S(10), 1);
+    tail.vop2("v_lshlrev_b32", 1, I(2), 1);
+    tail.vop2("v_or_b32", 3, L(0x100), 0);
+    tail.mubuf("buffer_store_dword", 3, 1, desc, I(0), 0, true, false);
+    if parts & 1 != 0 {
+        a.sopp("s_cbranch_execz", tail.words().len() as u16);
+    }
+    a.raw(&tail.words());
+    a.end();
+    let input = vec![mask as u32, (mask >> 32) as u32, 5, 0];
+    let name = format!("stores under a loaded mask {mask:#x}, {}{}{}", if parts & 1 != 0 { "execz " } else { "" }, if parts & 2 != 0 { "loaded offset " } else { "" }, if parts & 4 != 0 { "copied descriptor" } else { "" });
+    let mut c = Case { name, wave64: true, waves: 1, lds: 0, code: a.words(), input, expect: unwritten(2, lanes), slots: vec![] };
+    c.expect = super::run_emu(&c).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+    // The rule itself, beside the interpreter: lane l of the mask at dword 5 + its rank.
+    let mut want = unwritten(2, lanes);
+    for (k, l) in (0..64).filter(|l| mask >> l & 1 != 0).enumerate() {
+        want[5 + k] = 0x100 | l;
+    }
+    assert_eq!(c.expect, want, "{}: the interpreter against the rule", c.name);
+    c
+}
+
+/// A waterfall in a program that also reads lane masks as values (so it runs with whole masks):
+/// the first lane left gives an index (`v_readfirstlane`), the lanes holding it take it
+/// (`v_cmpx_eq`), read a register by it (`v_movrels`), and clear themselves from a saved mask
+/// (`s_andn2`, then EXEC from it, the loop on SCC); then each lane adds what it read to a counter
+/// per index (`buffer_atomic_add`), and a compare's mask is ranked (`v_mbcnt`) and counted
+/// (`s_bcnt1`). Table entry `i` holds 100 x input + i; the index is input & 3. Slots: the value
+/// read, the rank among lanes with input < 50, their count; the four counters after them
+/// (starting at UNWRITTEN). The interpreter gives the output, checked against those rules.
+fn waterfall_in_a_counting_wave(wave64: bool) -> Case {
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let (exec, vcc) = (crate::OP_EXEC_LO, crate::OP_VCC_LO);
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.vop3("v_mul_lo_u32", 3, &[L(100), V(2)], Mods::default());
+    for k in 0..4 {
+        a.vop2("v_add_u32", 10 + k, I(k as i32), 3);
+    }
+    a.vop2("v_and_b32", 4, I(3), 2);
+    a.sop1(&mask_op("s_mov", wave64), 24, S(exec));
+    a.sop1(&mask_op("s_mov", wave64), 26, S(exec));
+    let top = a.words().len();
+    a.vop1("v_readfirstlane_b32", 28, V(4));
+    a.vopc("v_cmpx_eq_u32", S(28), 4);
+    a.sop1("s_mov_b32", 124, S(28));
+    a.vop1("v_movrels_b32", 7, V(10));
+    a.sop2(&mask_op("s_andn2", wave64), 26, S(26), S(exec));
+    a.sop1(&mask_op("s_mov", wave64), exec, S(26));
+    let back = top as i32 - (a.words().len() as i32 + 1);
+    a.sopp("s_cbranch_scc1", back as i16 as u16);
+    a.sop1(&mask_op("s_mov", wave64), exec, S(24));
+    a.vop2("v_lshlrev_b32", 3, I(2), 4);
+    a.vop2("v_add_u32", 3, L(3 * lanes * 4), 3);
+    a.mubuf("buffer_atomic_add", 7, 3, 4, I(0), 0, true, false);
+    a.vopc("v_cmp_gt_u32", I(50), 2);
+    rank(&mut a, 5, vcc, wave64);
+    a.sop1(if wave64 { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" }, 30, S(vcc));
+    a.vop1("v_mov_b32", 6, S(30));
+    a.sop1(&mask_op("s_mov", wave64), exec, I(-1));
+    for (slot, v) in [7, 5, 6].into_iter().enumerate() {
+        store(&mut a, v, slot as u32, lanes);
+    }
+    a.end();
+    let input: Vec<u32> = (0..lanes).map(|l| (l * 37 + 5) % 101).collect();
+    let mut c = Case { name: format!("a waterfall in a wave that counts masks, wave{lanes}"), wave64, waves: 1, lds: 0, code: a.words(), input: input.clone(), expect: unwritten(4, lanes), slots: vec![] };
+    c.expect = super::run_emu(&c).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+    let mut want = unwritten(4, lanes);
+    let small: Vec<u32> = (0..lanes).filter(|&l| input[l as usize] < 50).collect();
+    for l in 0..lanes as usize {
+        let x = input[l];
+        want[l] = 100 * x + (x & 3);
+        want[lanes as usize + l] = small.iter().filter(|&&m| (m as usize) < l).count() as u32;
+        want[2 * lanes as usize + l] = small.len() as u32;
+        let k = 3 * lanes as usize + (x & 3) as usize;
+        want[k] = want[k].wrapping_add(100 * x + (x & 3));
+    }
+    assert_eq!(c.expect, want, "{}: the interpreter against the rule", c.name);
+    c
 }
 
 /// SCRATCH memory is each lane's own: dwords, bytes and shorts (signed, D16 into either half)

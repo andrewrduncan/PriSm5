@@ -65,8 +65,8 @@ Captured from PriSm5's own game window. Click a game to see how far it gets, its
 <td align="center"><a href="docs/compatibility.md#madden-nfl-27"><img src="docs/images/games/madden-nfl-27-1.jpg" alt="Madden NFL 27 running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#madden-nfl-27">Madden NFL 27</a></b><br>40 to 50 fps</td>
 </tr>
 <tr>
-<td align="center"><a href="docs/compatibility.md#resident-evil-requiem"><img src="docs/images/games/resident-evil-requiem-1.jpg" alt="Resident Evil Requiem running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#resident-evil-requiem">Resident Evil Requiem</a></b><br>new: about 11 fps on an M4 Max Mac</td>
-<td align="center"><a href="docs/compatibility.md#call-of-duty-modern-warfare-4"><img src="docs/images/games/call-of-duty-modern-warfare-4-1.jpg" alt="Call of Duty: Modern Warfare 4 running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#call-of-duty-modern-warfare-4">Call of Duty: Modern Warfare 4</a></b><br>new: menus work, the first mission has heavy picture faults</td>
+<td align="center"><a href="docs/compatibility.md#resident-evil-requiem"><img src="docs/images/games/resident-evil-requiem-1.jpg" alt="Resident Evil Requiem running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#resident-evil-requiem">Resident Evil Requiem</a></b><br>new: about 14 to 17 fps, about 11 on an M4 Max Mac</td>
+<td align="center"><a href="docs/compatibility.md#call-of-duty-modern-warfare-4"><img src="docs/images/games/call-of-duty-modern-warfare-4-1.jpg" alt="Call of Duty: Modern Warfare 4 running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#call-of-duty-modern-warfare-4">Call of Duty: Modern Warfare 4</a></b><br>new: the first mission starts; slow, some objects black</td>
 </tr>
 <tr>
 <td align="center"><a href="docs/compatibility.md#gran-turismo-7"><img src="docs/images/games/gran-turismo-7-1.jpg" alt="Gran Turismo 7 running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#gran-turismo-7">Gran Turismo 7</a></b><br>25 to 34 fps</td>
@@ -86,7 +86,7 @@ Captured from PriSm5's own game window. Click a game to see how far it gets, its
 </tr>
 </table>
 
-The speeds are the latest we measured, on a Ryzen 7 9800X3D with a Radeon RX 9070 XT unless a Mac is named, and only for the scenes we tested. The pictures are single moments, not a promise of how a whole game looks or runs: several of these games are still slow or have picture faults. Gran Turismo 7, Ghost of Yōtei, Resident Evil Requiem and Call of Duty: Modern Warfare 4 need a build newer than 0.2.2 (the app's Developer channel). Marvel's Spider-Man 2, SILENT HILL: The Short Message and SAROS are shown on development builds that are ahead of `main`.
+The speeds are the latest we measured, on a Ryzen 7 9800X3D with a Radeon RX 9070 XT unless a Mac is named, and only for the scenes we tested. The pictures are single moments, not a promise of how a whole game looks or runs: several of these games are still slow or have picture faults. Marvel's Spider-Man 2, SILENT HILL: The Short Message and SAROS are shown on development builds that are ahead of `main`.
 
 The [GPU coverage page](docs/gpu-coverage.md) shows which of the PS5's GPU instructions and features PriSm5 handles.
 

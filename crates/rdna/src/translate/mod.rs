@@ -71,6 +71,7 @@ pub mod gs;
 pub mod link;
 pub mod mesh;
 mod mem;
+pub use mem::exports_fit;
 pub mod tess;
 pub mod native;
 pub(crate) mod relative;
@@ -2567,7 +2568,7 @@ pub(crate) struct T<'a> {
     pub m0_sets: std::collections::HashMap<u32, Vec<u32>>,
     /// The registers relative reads at unknown offsets select among, ascending
     /// (`relative::read_candidates`), where those files stay variables too.
-    pub rel_reads: Vec<u32>,
+    pub rel_reads: relative::Reads,
     /// This lane's EXEC bit as computed in a block (function, block): reused
     /// there until EXEC is written (it was recomputed for every VGPR write).
     active_cache: Option<((usize, usize), Word)>,
@@ -3931,9 +3932,9 @@ impl<'a> T<'a> {
                     2 => self.t.v2u,
                     _ => self.t.v4u,
                 };
-                let n = if n == U64_VIEW { 2 } else { n };
+                let words = if n == U64_VIEW { 2 } else { n };
                 let rta = self.b.type_runtime_array(vt);
-                self.b.decorate(rta, Decoration::ArrayStride, [Operand::LiteralBit32(4 * n)]);
+                self.b.decorate(rta, Decoration::ArrayStride, [Operand::LiteralBit32(4 * words)]);
                 let st = self.b.type_struct([rta]);
                 self.b.decorate(st, Decoration::Block, []);
                 self.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
@@ -6134,7 +6135,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         sregs: Vec::new(),
         vregs: Vec::new(),
         m0_sets: Default::default(),
-        rel_reads: Vec::new(),
+        rel_reads: Default::default(),
         active_cache: None,
         scc: 0,
         consts: HashMap::default(),
@@ -6635,19 +6636,22 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     };
     let p_arr_s = tr.b.type_pointer(None, StorageClass::Function, arr_s);
     let p_arr_v = tr.b.type_pointer(None, StorageClass::Function, arr_v);
-    // Relative register addressing needs the files as arrays; otherwise
-    // one variable per register (zero).
-    let relative = code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("s_movrel") || n.starts_with("v_movrel")));
+    // A file addressed relatively needs to be an array; otherwise one variable per register (zero).
+    let relative = |file: &str| code.iter().any(|i| i.name().is_some_and(|n| n.starts_with(file)));
+    let (rel_s, rel_v) = (relative("s_movrel"), relative("v_movrel"));
     // (Unless each relative move's M0 has few known values: then they select among their
     // candidate registers, `relative::m0_sets`; arrays went to scratch memory.)
-    let sets = if relative && spec.reg_vars { relative::m0_sets(code) } else { None };
-    let reads = if relative && spec.reg_vars && sets.is_none() { relative::read_candidates(code) } else { None };
-    if (relative && sets.is_none() && reads.is_none()) || !spec.reg_vars {
+    let sets = if rel_v && spec.reg_vars { relative::m0_sets(code) } else { None };
+    let reads = if rel_v && spec.reg_vars && sets.is_none() { relative::read_candidates(code) } else { None };
+    let z = tr.u(0);
+    if rel_s || !spec.reg_vars {
         tr.sgpr = tr.b.variable(p_arr_s, None, StorageClass::Function, None);
+    } else {
+        tr.sregs = (0..128).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
+    }
+    if (rel_v && sets.is_none() && reads.is_none()) || !spec.reg_vars {
         tr.vgpr = tr.b.variable(p_arr_v, None, StorageClass::Function, None);
     } else {
-        let z = tr.u(0);
-        tr.sregs = (0..128).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
         let unset = (!(undef_regs() && spec.stage == Stage::Compute)).then_some(z);
         tr.vregs = (0..256).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, unset)).collect();
         tr.m0_sets = sets.unwrap_or_default();
@@ -6835,6 +6839,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if tr.sregs.is_empty() {
         let zs = tr.b.constant_null(arr_s);
         ok(tr.b.store(tr.sgpr, zs, None, []))?;
+    }
+    if tr.vregs.is_empty() {
         let zv = tr.b.constant_null(arr_v);
         ok(tr.b.store(tr.vgpr, zv, None, []))?;
     }
@@ -11759,7 +11765,7 @@ pub(crate) mod tests {
         let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
         let count = |unorm: u32, sampler: ResSpec, dim: ImageDim| {
             // image_sample_lz v[4:7], v[0:2], s[0:7], s[8:11]; buffer_store_dwordx4 v[4:7], off, s[12:15].
-            let d = if dim == ImageDim::D2Array { 5 } else { 1 };
+            let d = if matches!(dim, ImageDim::D2Array | ImageDim::D2MsaaArray) { 5 } else { 1 };
             let words = vec![
                 (0x3C << 26) | (op(MIMG, "image_sample_lz") << 18) | unorm << 12 | (0xF << 8) | (d << 3),
                 4 << 8 | 2 << 21,
@@ -11782,13 +11788,54 @@ pub(crate) mod tests {
             let n = |o: Op| m.functions.iter().flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter())).filter(|i| i.class.opcode == o).count();
             (n(Op::ImageQuerySizeLod), n(Op::FDiv))
         };
-        for dim in [ImageDim::D2, ImageDim::D2Array] {
+        // (A multisampled one is a single-sampled image to the host.)
+        for dim in [ImageDim::D2, ImageDim::D2Array, ImageDim::D2Msaa, ImageDim::D2MsaaArray] {
             let plain = count(0, ResSpec::Sampler, dim);
             for (unorm, sampler) in [(0, ResSpec::TexelSampler), (1, ResSpec::Sampler)] {
                 // (x and y; never the layer.)
                 assert_eq!(count(unorm, sampler, dim), (plain.0 + 1, plain.1 + 2), "{dim:?}");
             }
         }
+    }
+
+    /// The level a sample with gradients is counted at (`Spec::lod_stats`) is asked of the image as
+    /// it is declared, one with layers and samples too.
+    #[test]
+    fn counted_gradients_know_every_kind_of_image() {
+        use crate::tables::*;
+        let g = MIMG.iter().find(|(_, x)| x.split('/').next() == Some("image_sample_d")).unwrap().0 as u32;
+        for (d, dim) in [(1, ImageDim::D2), (5, ImageDim::D2Array), (1, ImageDim::D2Msaa), (5, ImageDim::D2MsaaArray), (2, ImageDim::D3)] {
+            let words = [(0x3C << 26) | (g << 18) | (0xF << 8) | (d << 3), 4 << 8 | 2 << 21, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 12, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 12;
+            spec.lod_stats = true;
+            spec.resources = plan.resources.iter().map(|r| match r.kind {
+                ResKind::Image => ResSpec::Image { dim, class: NumClass::Float, depth: false, order: 0 },
+                _ => ResSpec::Sampler,
+            }).collect();
+            let out = translate(&code, &plan, &spec).unwrap_or_else(|e| panic!("{dim:?}: {e}"));
+            assert!(wellformed::ops(&out.spirv).any(|(op, _)| op == 103), "{dim:?}: OpImageQuerySizeLod");
+            spirv_val(&out.spirv).unwrap();
+        }
+    }
+
+    /// A buffer read in pairs after a 64-bit atomic on it: each through a view of its own type.
+    #[test]
+    fn a_pair_is_read_beside_a_64_bit_atomic() {
+        // buffer_atomic_or_x2 v[9:10], v19, s[0:3], 0 idxen glc; buffer_load_dwordx2 v[4:5], v19, s[0:3], 0 idxen
+        let words = [0xe1686000, 0x80000913, 0xe0342000, 0x80000413, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code.iter().filter_map(|i| i.name()).collect::<Vec<_>>(), ["buffer_atomic_or_x2", "buffer_load_dwordx2", "s_endpgm"]);
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 4;
+        spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; plan.resources.len()];
+        set_buffer_int64_atomics(true);
+        let out = translate(&code, &plan, &spec);
+        set_buffer_int64_atomics(false);
+        spirv_val(&out.unwrap().spirv).unwrap();
     }
 
     /// A gather that names its level (`image_gather4_l`, the occlusion tests against a depth
@@ -12152,7 +12199,7 @@ pub(crate) mod tests {
         let code = crate::decode_program(&words).unwrap();
         let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
         assert_eq!(names, ["s_mov_b32", "v_mov_b32", "v_mov_b32", "v_movrels_b32", "v_mov_b32", "s_endpgm"]);
-        let regs = relative::read_candidates(&code).unwrap();
+        let regs = relative::read_candidates(&code).unwrap().regs;
         assert!(regs.contains(&40) && regs.contains(&41) && !regs.contains(&60), "{regs:?}");
         let plan = crate::analysis::analyze(&code, 0, 0);
         let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
@@ -12161,6 +12208,78 @@ pub(crate) mod tests {
         let arrays = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::TypeArray).count();
         let vars = m.functions[0].blocks[0].instructions.iter().filter(|i| i.class.opcode == spirv::Op::Variable).count();
         assert!(vars > 256, "{vars} variables, {arrays} arrays");
+    }
+
+    /// The arrays and register variables of a translation's function.
+    fn register_files(out: &Output) -> (Vec<u32>, usize) {
+        let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        let types = &m.types_global_values;
+        let len = |ty: spirv::Word| {
+            let pointee = types.iter().find(|i| i.result_id == Some(ty)).unwrap().operands[1].unwrap_id_ref();
+            let array = types.iter().find(|i| i.result_id == Some(pointee) && i.class.opcode == spirv::Op::TypeArray)?;
+            let n = types.iter().find(|i| i.result_id == Some(array.operands[1].unwrap_id_ref())).unwrap();
+            Some(n.operands[0].unwrap_literal_bit32())
+        };
+        let vars: Vec<_> = m.functions[0].blocks[0].instructions.iter().filter(|i| i.class.opcode == spirv::Op::Variable).collect();
+        (vars.iter().filter_map(|v| len(v.result_type.unwrap())).collect(), vars.len())
+    }
+
+    /// A big program's relative reads by a loop's counter (47 of them, 150 registers written: its
+    /// kind compiled for a minute with the register files as arrays) keep the registers, each read
+    /// selecting among those its M0, a multiple of 4, can name.
+    #[test]
+    fn many_relative_reads_keep_registers() {
+        use crate::asm::{Asm, Mods, Src::*};
+        let mut a = Asm::new();
+        for v in 0..150 {
+            a.vop2("v_add_u32", v, S(1), 0);
+        }
+        a.sop2("s_lshl_b32", 10, S(0), I(2));
+        a.sop1("s_mov_b32", 124, S(10));
+        for k in 0..47 {
+            a.vop1("v_movrels_b32", 40, V(6 + k));
+            a.vop3("v_mul_lo_u32", 41, &[V(40), V(41)], Mods::default());
+        }
+        a.end();
+        let code = crate::decode_program(&a.words()).unwrap();
+        let reads = relative::read_candidates(&code).expect("within the selects allowed");
+        let pc = code.iter().find(|i| i.name() == Some("v_movrels_b32")).unwrap().pc;
+        assert_eq!(reads.zeros.get(&pc), Some(&2));
+        // (v0..v149 are written; an instruction counts for up to eight registers from its first.)
+        assert_eq!(reads.at(pc, 6), (0..157).filter(|r| r % 4 == 2).collect::<Vec<_>>());
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 2;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        let (arrays, vars) = register_files(&out);
+        assert!(!arrays.contains(&256) && !arrays.contains(&128) && vars > 384, "{arrays:?}, {vars} variables");
+    }
+
+    /// Only the file a program addresses relatively becomes an array: a relative VGPR write at an
+    /// unknown offset leaves the scalar registers variables, a relative scalar read the VGPRs.
+    #[test]
+    fn only_the_file_addressed_becomes_an_array() {
+        use crate::asm::{Asm, Src::*};
+        for (vector, want) in [(true, 256), (false, 128)] {
+            let mut a = Asm::new();
+            a.sop1("s_mov_b32", 124, S(0));
+            if vector {
+                a.vop1("v_movreld_b32", 8, V(0));
+            } else {
+                a.sop1("s_movrels_b32", 8, S(1));
+            }
+            a.end();
+            let code = crate::decode_program(&a.words()).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 2;
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let (arrays, vars) = register_files(&out);
+            assert_eq!(arrays, [want]);
+            assert!(vars > 384 - want as usize, "{vars} variables");
+        }
     }
 
     /// A traversal stack that runs from LDS over into scratch: FLAT stores through the apertures'
@@ -13363,6 +13482,26 @@ pub(crate) mod tests {
         let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
         wellformed::check(&out.spirv).unwrap();
         spirv_val(&out.spirv).unwrap();
+    }
+
+    /// A program of another stage is refused: a vertex program (its primitive, position or
+    /// parameter export) as a pixel stage, a pixel program (colour, depth) as a vertex stage.
+    #[test]
+    fn a_program_of_another_stage_is_refused() {
+        // exp <target>, v0, v1, v2, v3 (done, vm); s_endpgm
+        for (target, vertex) in [(20, true), (12, true), (13, true), (32, true), (0, false), (7, false), (8, false)] {
+            let code = crate::decode_program(&[0xF800_180F | target << 4, 0x0302_0100, 0xBF81_0000]).unwrap();
+            assert_eq!((code[0].name(), code[0].exp_target()), (Some("exp"), target));
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            for stage in [Stage::Vertex, Stage::Fragment] {
+                let own = vertex == (stage == Stage::Vertex);
+                let mut spec = cs_spec([64, 1, 1]);
+                spec.stage = stage;
+                let r = translate(&code, &plan, &spec);
+                assert_eq!(r.is_ok(), own, "target {target} in {stage:?}: {:?}", r.err());
+                assert_eq!(exports_fit(&code, stage), own, "target {target} in {stage:?}");
+            }
+        }
     }
 
     /// The conversions to integers left to the device say they are exact: a driver may otherwise

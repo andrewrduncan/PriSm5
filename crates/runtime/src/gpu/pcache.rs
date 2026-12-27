@@ -145,6 +145,31 @@ fn pb_read(path: &Path) -> std::io::Result<Vec<u8>> {
 fn variant_name(kind: char, key: u64, fp: u64) -> String {
     format!("{kind}{key:016x}.{fp:016x}.pb")
 }
+
+/// Whether `head`, the start of a pipeline binary file, was written on this driver and card
+/// with other device features or extensions enabled (`Fns::global`: the last eight bytes
+/// name them).
+fn other_contract(head: &[u8], global: &[u8]) -> bool {
+    let Some(g) = head.get(12..12 + global.len()) else { return false };
+    let device = global.len().saturating_sub(8);
+    head[..8] == PB_MAGIC[..] && head[8..12] == (global.len() as u32).to_le_bytes() && g != global && g[..device] == global[..device]
+}
+
+/// The file beside `p` for what this session's device features make, where `p` holds a
+/// pipeline made with others (`other_contract`): both stay. (One name for both had sessions
+/// that differ in an enabled feature replace each other's files, every pipeline compiled
+/// again in each.)
+fn contract_path(p: &Path, global: &[u8]) -> PathBuf {
+    p.with_extension(format!("x{}.pb", hex(&global[global.len().saturating_sub(8)..])))
+}
+
+/// `p`, or its `contract_path` where `p` is another feature set's.
+fn own_path(p: PathBuf, global: &[u8]) -> PathBuf {
+    let mut head = vec![0u8; 12 + global.len()];
+    let read = std::fs::File::open(&p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
+    if read.is_ok() && other_contract(&head, global) { contract_path(&p, global) } else { p }
+}
+
 fn reuse_record(kind: char, key: u64, fp: u64, outcome: &str, ms: f64) {
     let mut rows = PB_LEDGER.lock();
     if rows.len() < 32768 {
@@ -759,7 +784,8 @@ fn with_cache_mode<T>(kind: char, key: u64, probe: bool, create: impl FnOnce(vk:
 pub fn stored_cheap(kind: char, key: u64) -> bool {
     if let Some(pb) = &ctx().pbin {
         BIN_DIR.get().is_some_and(|dir| {
-            std::fs::File::open(dir.join(format!("{kind}{key:016x}.pb"))).is_ok_and(|file| compatible_pb_header(file, &pb.global))
+            let p = own_path(dir.join(format!("{kind}{key:016x}.pb")), &pb.global);
+            std::fs::File::open(p).is_ok_and(|file| compatible_pb_header(file, &pb.global))
         })
     } else {
         DIR.get().is_some_and(|dir| dir.join(format!("{kind}{key:016x}.bin")).exists())
@@ -1589,7 +1615,7 @@ fn create_pipeline_now(
     let Some(pb) = ctx().pbin.as_ref() else {
         return with_cache_mode(kind, key, probe, |cache| create(Via { cache, capture: false, binaries: None, fail_on_compile: false }));
     };
-    let path = BIN_DIR.get().map(|dir| dir.join(format!("{kind}{key:016x}.pb")));
+    let mut path = BIN_DIR.get().map(|dir| dir.join(format!("{kind}{key:016x}.pb")));
     // The cheaper live form first, for a pipeline the store holds (`cheap_first`).
     if cheap_first() && !NO_CHEAP.load(Ordering::Relaxed) && path.as_ref().is_some_and(|p| p.exists()) && !sim_refuse() {
         let t = std::time::Instant::now();
@@ -1622,16 +1648,24 @@ fn create_pipeline_now(
     // guessed bindings against a session's own, 49 particle programs in a session of
     // 2026-11-26, up to 6.9 s each) lives beside the key's file, named by its fingerprint,
     // instead of replacing it: each kind of session found the other's file and compiled again.
-    let variant = BIN_DIR.get().map(|dir| dir.join(variant_name(kind, key, fp)));
+    let variant = || BIN_DIR.get().map(|dir| own_path(dir.join(variant_name(kind, key, fp)), &pb.global));
+    // (The key's file, or the one beside it where that is another feature set's.)
+    let mut first = path.as_ref().map(|p| pb_read(p));
+    if let (Some(p), Some(Ok(b))) = (&path, &first) {
+        if other_contract(b, &pb.global) {
+            let own = contract_path(p, &pb.global);
+            first = Some(pb_read(&own));
+            path = Some(own);
+        }
+    }
     // (The file the stored binaries came from, and whether the key's file holds another
     // variant: a capture goes to `variant` then.)
     let mut used = path.clone();
     let mut collided = false;
-    if let Some(p) = &path {
+    if let Some(read) = first {
         let t = std::time::Instant::now();
         let from_variant = |reason: &str| -> Option<Vec<super::vk::pbin::Part>> {
-            let v = variant.as_ref()?;
-            let b = pb_read(v).ok()?;
+            let b = pb_read(&variant()?).ok()?;
             let d = decode_pb(&b, &pb.global, fp);
             if d.is_none() && reason == "other_code_or_contract" {
                 // (Damaged or older than the driver: made again below.)
@@ -1639,14 +1673,14 @@ fn create_pipeline_now(
             }
             d
         };
-        let stored = match pb_read(p) {
+        let stored = match read {
             Ok(b) => {
                 let mut decoded = decode_pb(&b, &pb.global, fp);
                 if decoded.is_none() && pb_rejection(&b, &pb.global, fp) == "other_code_or_contract" {
                     collided = true;
                     decoded = from_variant("other_code_or_contract");
                     if decoded.is_some() {
-                        used = variant.clone();
+                        used = variant();
                         STATS_VARIANT[0].fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -1666,7 +1700,7 @@ fn create_pipeline_now(
             }
             // (A key's file pruned before its variant's: the variant still serves.)
             Err(e) => match from_variant("") {
-                Some(d) => { used = variant.clone(); STATS_VARIANT[0].fetch_add(1, Ordering::Relaxed); Some(d) }
+                Some(d) => { used = variant(); STATS_VARIANT[0].fetch_add(1, Ordering::Relaxed); Some(d) }
                 None => { PB_MISSING.fetch_add(1, Ordering::Relaxed); reuse_event(kind, key, fp, &format!("read: {e}")); None }
             },
         };
@@ -1742,8 +1776,8 @@ fn create_pipeline_now(
     if stepped {
         crate::warn!("pipeline cache: {kind}{key:016x}'s binaries not kept: its compile had a driver debug break stepped over");
     }
-    let target = if collided { &variant } else { &path };
-    if let (Ok(pipe), Some(p), false) = (&r, target, stepped) {
+    let target = if collided { variant() } else { path.clone() };
+    if let (Ok(pipe), Some(p), false) = (&r, &target, stepped) {
         let t = std::time::Instant::now();
         // (Every capture fetches its shared binaries' data: their key does not name their
         // content, `pbin::Part`; the record names the hash of the data it was captured with.)
@@ -2150,6 +2184,40 @@ mod tests {
         assert_ne!(v, format!("c{:016x}.pb", 0x5621aff4786e5be5u64));
         // (`write_file`'s temporary name keeps the variant apart from the key's own.)
         assert!(p.with_extension("1-2.tmp").to_string_lossy().starts_with("c5621aff4786e5be5.511f94b333b57ffd."));
+    }
+
+    #[test]
+    fn another_feature_sets_binaries_stay_beside_ours() {
+        // Two sessions on one card and driver, a device feature apart, as each finds the store:
+        // the second's capture leaves the first's file, and each reads its own back.
+        let root = std::env::temp_dir().join(format!("prism5-pb-contract-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (a, mut b) = ([1u8; 36], [1u8; 36]);
+        b[30] = 2;
+        let key = || root.join("c0000000000000123.pb");
+        let bins = |n: u8| vec![(vec![2; 8], vec![n; 32])];
+        for (global, n) in [(&a, 5), (&b, 6), (&a, 5), (&b, 6)] {
+            let p = own_path(key(), global);
+            if !p.exists() {
+                assert!(write_file(&p, &encode_pb(global, 42, &bins(n)).unwrap()));
+            }
+        }
+        assert_eq!(own_path(key(), &a), key());
+        for (global, n) in [(&a, 5), (&b, 6)] {
+            let bytes = std::fs::read(own_path(key(), global)).unwrap();
+            assert!(compatible_pb_header(&bytes[..], global));
+            let parts = decode_pb(&bytes, global, 42).expect("this feature set's own file");
+            assert!(matches!(&parts[0], super::super::vk::pbin::Part::Own(_, d) if d[..] == [n; 32]));
+        }
+        // Pruned with the others, and apart from the key's variants of other code.
+        let p = own_path(key(), &b);
+        assert_eq!(p.extension().and_then(|x| x.to_str()), Some("pb"));
+        assert_ne!(p, root.join(variant_name('c', 0x123, 42)));
+        // Another driver's file is of no more use: replaced under its own name, as before.
+        let mut updated = a;
+        updated[3] = 9;
+        assert_eq!(own_path(key(), &updated), key());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

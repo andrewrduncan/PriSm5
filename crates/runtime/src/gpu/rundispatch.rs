@@ -77,12 +77,16 @@ fn title_memory(len: u64, name: &str) -> Result<u64, String> {
     Ok(at)
 }
 
-/// The first free guest memory from `from` on that the table's flat part covers.
+/// The first free guest memory from `from` on that the table covers (its flat part, or from PT_END
+/// on its directory's).
 fn memory_from(from: u64, len: u64, name: &str) -> Result<u64, String> {
     let prot = mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
     let len = len.next_multiple_of(mem::PAGE);
     let mut m = mem::MEM.lock();
-    let at = m.find_free(from, len, mem::PAGE, rdna::translate::PT_END).ok_or_else(|| format!("no guest addresses for {name}"))?;
+    // (From PT_END on: memory the table reaches through its directory and leaves, as a title's
+    // fixed mappings above the span are.)
+    let end = if from >= rdna::translate::PT_END { rdna::translate::PT_SPACE } else { rdna::translate::PT_END };
+    let at = m.find_free(from, len, mem::PAGE, end).ok_or_else(|| format!("no guest addresses for {name}"))?;
     m.map(at, len, mem::VmaKind::Internal, prot, 0, 0, name).map_err(|e| format!("guest memory for {name}: {e:?}"))?;
     Ok(at)
 }
@@ -927,13 +931,16 @@ mod tests {
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn stores_through_run_time_descriptors_reach_memory_and_mirror() {
         // SAFETY: a test run alone, before any thread of the runtime's.
+        // (DS_TRACK: without write tracking the test's own writes into the table (`put`) end the
+        // process with SIGSEGV.)
         unsafe {
-            for (k, v) in [("DS_RUNTIME_BUFFER_WRITES", "1"), ("DS_GPU", "1"), ("DS_FE2", "1")] {
+            for (k, v) in [("DS_RUNTIME_BUFFER_WRITES", "1"), ("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_TRACK", "1")] {
                 std::env::set_var(k, v);
             }
         }
         crate::mem::reserve_guest_range().unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::track::protected(), "write tracking (DS_TRACK=1)");
         assert!(crate::gpu::exec::enabled() && crate::gpu::fe2::on(), "front end 2");
         let [table, input, pad, out, behind, copy]: [u64; 6] = [0x10_0000, 0x20_0000, 0x30_0000, 0x40_0000, 0x50_0000, 0x60_0000];
         const N: u32 = 64;
@@ -1046,6 +1053,210 @@ mod tests {
                 eprintln!("{}", failure_evidence(placed[0], 80 * 4));
             }
             assert_eq!(got, want, "buffer from {from:#x}");
+        }
+    }
+
+    /// An import above the table's span (reached through the directory and a leaf) dropped as its
+    /// pages change and imported again: a program that reads it at an address it computes reads
+    /// the bytes now there after each drop, and at the free of each dropped import no entry leads
+    /// into it any more (`DS_PT_FREE_CHECK`). Two GPUVM faults of 2026-12-26 read imports there
+    /// freed seconds before. First one page of the window changes (the rest kept in pieces), then
+    /// the whole window.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn an_import_above_the_span_dropped_and_imported_again_leaves_no_entry_behind() {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_PT_FREE_CHECK", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled() && crate::gpu::pagetable::free_check_on(), "a GPU, the check on");
+        const N: u32 = 64;
+        let [table, index_at, out, data]: [u64; 4] = [0x10_0000, 0x20_0000, 0x30_0000, 0x40_0000];
+        let d = super::Dispatch {
+            wave64: false,
+            rsrc1: super::RSRC1_TITLE,
+            rsrc2: 12 << 1,
+            threads: [N, 1, 1],
+            groups: [1, 1, 1],
+            sized: None,
+            lds: 0,
+            code_orig: 0,
+            code: vec![
+                0xE030_0000, 0x8001_0200, // buffer_load_dword v2, off, s[4:7] (the index)
+                0xBF8C_0000,              // s_waitcnt 0
+                0x7E18_0502,              // v_readfirstlane_b32 s12, v2
+                0x8F0C_840C,              // s_lshl_b32 s12, s12, 4
+                0x800C_0C00,              // s_add_u32 s12, s0, s12
+                0x820D_8001,              // s_addc_u32 s13, s1, 0
+                0xF408_0406, 0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0 (the V# only the program knows)
+                0xBF8C_0000,              // s_waitcnt 0
+                0x3406_0082,              // v_lshlrev_b32 v3, 2, v0
+                0xE030_1000, 0x8004_0403, // buffer_load_dword v4, v3, s[16:19] offen
+                0xBF8C_0000,              // s_waitcnt 0
+                0xE070_1000, 0x8002_0403, // buffer_store_dword v4, v3, s[8:11] offen
+                0xBF81_0000,              // s_endpgm
+            ],
+            user: [table as u32, 0, 0, 0].into_iter().chain(rdna::conformance::raw_buffer(index_at, 4)).chain(rdna::conformance::raw_buffer(out, 4 * N)).collect(),
+            buffers: vec![(table, vec![0; 64]), (index_at, vec![0; 4]), (out, vec![0; 4 * N as usize]), (data, vec![0; 4 * N as usize])],
+            computes_addresses: true,
+            from: Some(0x1b_0000_0000),
+        };
+        let placed = d.place().unwrap();
+        let at = placed[3].at;
+        assert!(at >= rdna::translate::PT_END && at < rdna::translate::PT_SPACE, "above the span: {at:#x}");
+        // SAFETY: each buffer placed above, dwords inside it.
+        let put = |k: usize, i: usize, w: u32| unsafe { (::platform::guestspace::host(placed[k].at) as *mut u32).add(i).write_volatile(w) };
+        rdna::conformance::raw_buffer(at, 4 * N).iter().enumerate().for_each(|(i, &w)| put(0, i, w));
+        let fill = |tag: u32| (0..N).for_each(|i| put(3, i as usize, tag << 16 | i));
+        let want = |tag: u32| (0..N).map(|i| tag << 16 | i).collect::<Vec<u32>>();
+        let run = || super::words(&d.send(&placed).unwrap().0[2]);
+        let stale = || crate::gpu::pagetable::STALE_AT_FREE[0].load(Relaxed);
+        fill(1);
+        assert_eq!(run(), want(1), "before any drop");
+        let window = crate::gpu::exec::window_of(at).expect("the data's page imported");
+        for (step, (lo, hi)) in [(at & !0xFFF, (at & !0xFFF) + 0x1000), (window.0, window.1)].into_iter().enumerate() {
+            let tag = 2 + step as u32;
+            let freed = crate::gpu::exec::SPANS_FREED[0].load(Relaxed);
+            fill(tag);
+            ::platform::guestmem::repaged(lo, hi - lo);
+            assert_eq!(run(), want(tag), "step {step}: after the drop of {lo:#x}..{hi:#x}");
+            // (Freed once no batch can use it: on the completion thread, after later batches.)
+            for _ in 0..100 {
+                if crate::gpu::exec::SPANS_FREED[0].load(Relaxed) > freed {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert_eq!(run(), want(tag), "step {step}: while the dropped import waits for its free");
+            }
+            assert!(crate::gpu::exec::SPANS_FREED[0].load(Relaxed) > freed, "step {step}: the dropped import was freed");
+            assert_eq!(stale(), 0, "step {step}: entries leading into a freed import{}", crate::gpu::pagetable::status());
+            eprintln!("step {step}: at the frees, queued {} and not yet run {}", crate::gpu::pagetable::STALE_AT_FREE[1].load(Relaxed), crate::gpu::pagetable::STALE_AT_FREE[2].load(Relaxed));
+            let e = crate::gpu::pagetable::read_entry(at).expect("its entry");
+            let now = crate::gpu::exec::window_of(at).map(|(s, _, va)| va + (at & !0xFFF) - s);
+            assert!(e == 0 || Some(e) == now, "step {step}: entry {e:#x} of {at:#x}, its window now at {now:x?}");
+        }
+    }
+
+    /// A tessellated draw's hull pass with its parameters (first patch, patches, index buffer
+    /// address, base vertex) appended to its data, as a hull stage with 12 user SGPRs has them
+    /// (12 + 5 > the 16 compute user registers), and one with 4 that has them in registers: two
+    /// draws in a row with the same registers, program and user words, only the index buffer,
+    /// the count and the base vertex changed. Each LS thread stores the vertex id it is given
+    /// (its control point's index plus the base vertex): every thread of every patch the second
+    /// draw's own, nothing of the first one's.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_hull_pass_with_its_parameters_appended_reads_each_draws_own() {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        // (DS_TESS_PASSES=1: the hull pass alone; there is no domain program or target. DS_TRACK:
+        // without write tracking the test's own writes into memory the GPU has imported (the
+        // index buffers, the output's reset) end the process with SIGSEGV.)
+        unsafe {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_TRACK", "1"), ("DS_TESS", "1"), ("DS_TESS_PASSES", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled(), "the GPU path");
+        assert!(crate::gpu::track::protected(), "write tracking (DS_TRACK=1)");
+        // 4 patches a threadgroup of 3 control points in and out; triangle domain.
+        const PPT: u32 = 4;
+        const CP: u32 = 3;
+        const SLOT: u64 = 1024;
+        const MOST: u32 = 8;
+        let alloc = |len: u64, name: &str| -> u64 {
+            let at = super::title_memory(len, name).unwrap();
+            for page in (at..at + len).step_by(0x1000) {
+                super::super::exec::import_missed(page);
+            }
+            at
+        };
+        let host = |at: u64| ::platform::guestspace::host(at) as *mut u32;
+        // v_mov_b32 v8, s2 (the threadgroup's slot, tgx << 15); v_lshrrev_b32 v8, 5, v8 (tgx * 1024);
+        // v_lshlrev_b32 v6, 2, v3 (the thread's word); v_add_nc_u32 v6, v8, v6;
+        // buffer_store_dword v2, v6, s[8:11] offen (v2: the LS thread's vertex id); s_endpgm
+        let code: [u32; 7] = [0x7E10_0202, 0x2C10_1085, 0x340C_0682, 0x4A0C_0D08, 0xE070_1000, 0x8002_0206, 0xBF81_0000];
+        let code_at = super::guest(4 * code.len() as u64, "hull program").unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), host(code_at), code.len()) };
+        let out = alloc(SLOT * MOST.div_ceil(PPT) as u64, "hull output");
+        for (users, appended) in [(4u32, false), (12, true)] {
+            let mut prev: Option<Vec<u32>> = None;
+            for (round, (patches, base_vertex, step)) in [(6u32, 100u32, 7u32), (8, 2000, 5)].into_iter().enumerate() {
+                let count = patches * CP;
+                let ib = alloc(2 * count as u64, "index buffer");
+                let index: Vec<u32> = (0..count).map(|i| (i * step + 1 + round as u32) & 0xFFFF).collect();
+                for (i, &x) in index.iter().enumerate() {
+                    unsafe { (host(ib) as *mut u16).add(i).write_volatile(x as u16) };
+                }
+                for w in 0..(SLOT as usize / 4) * MOST.div_ceil(PPT) as usize {
+                    unsafe { host(out).add(w).write_volatile(0xDEAD) };
+                }
+                let label = super::guest(crate::mem::PAGE, "hull label").unwrap();
+                unsafe { std::ptr::write_volatile(host(label), 0) };
+                let cb_len = 64 * 1024u64;
+                let cb_mem = super::guest(cb_len, "hull command buffer").unwrap();
+                let mut cb = [cb_mem, cb_mem + cb_len, cb_mem, cb_mem + cb_len, 0, 0, 0u64, 0];
+                let cbp = cb.as_mut_ptr() as u64;
+                let sh = |offset: u32, values: &[u32]| unsafe { super::agc_cmd::sceAgcCbSetShRegisterRangeDirect(cbp, offset, values.as_ptr(), values.len() as u32) != 0 };
+                let uc = |offset: u32, values: &[u32]| unsafe { super::agc_cmd::sceAgcCbSetUcRegisterRangeDirect(cbp, offset, values.as_ptr(), values.len() as u32) != 0 };
+                let cx = |offset: u32, value: u32| unsafe { super::agc_cmd::sceAgcDcbSetCxRegisterDirect(cbp, offset as u64 | (value as u64) << 32) != 0 };
+                // The user words: the output's V#, then words the program does not read.
+                let mut user: Vec<u32> = rdna::conformance::raw_buffer(out, (SLOT * MOST.div_ceil(PPT) as u64) as u32).to_vec();
+                user.resize(users as usize, 0x5EED);
+                // SPI_SHADER_PGM_LO_LS (the merged program), PGM_LO_HS 0 (no second half),
+                // SPI_SHADER_PGM_RSRC1/2_HS, SPI_SHADER_USER_DATA_HS_0.., the domain stage's RSRC2.
+                let mut ok = sh(0x148, &[(code_at >> 8) as u32, (code_at >> 40) as u32]);
+                ok &= sh(0x108, &[0, 0]);
+                ok &= sh(0x10A, &[super::RSRC1_TITLE, users << 1]);
+                ok &= sh(0x10C, &user);
+                ok &= sh(0x8B, &[0]);
+                // VGT_LS_HS_CONFIG, VGT_TF_PARAM (triangles), VGT_SHADER_STAGES_EN (HS on, wave64),
+                // VGT_INDX_OFFSET (the base vertex), VGT_PRIMITIVE_TYPE (patches).
+                ok &= cx(0x2D6, PPT | CP << 8 | CP << 14);
+                ok &= cx(0x2DB, 1 | 3 << 5);
+                ok &= cx(0x2D5, 4);
+                ok &= cx(0x102, base_vertex);
+                ok &= uc(0x242, &[9]);
+                ok &= unsafe { super::agc_cmd::sceAgcDcbSetIndexSize(cbp, 0, 0) } != 0;
+                ok &= unsafe { super::agc_cmd::sceAgcDcbDrawIndex(cbp, count, ib, 0) } != 0;
+                ok &= unsafe { super::agc_cmd::sceAgcCbReleaseMem(cbp, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) } != 0;
+                assert!(ok, "command buffer writers");
+                let dwords = ((unsafe { std::ptr::read_volatile(::platform::guestspace::host(cbp + 16) as *const u64) } - cb_mem) / 4) as u32;
+                let (d0, a0) = (crate::gpu::cp::TESS_DRAWS.load(Relaxed), crate::gpu::cp::TESS_APPENDED.load(Relaxed));
+                super::super::submit(super::super::GFX, vec![(cb_mem, dwords)]);
+                super::super::enqueue(super::super::GFX, Vec::new(), Some(super::super::Ctl::Finish));
+                super::wait_label(label, cb_mem, dwords).unwrap();
+                assert_eq!(crate::gpu::cp::TESS_DRAWS.load(Relaxed), d0 + 1, "{users} user SGPRs, round {round}: drawn tessellated");
+                assert_eq!(crate::gpu::cp::TESS_APPENDED.load(Relaxed), a0 + appended as u64, "{users} user SGPRs, round {round}: parameters appended");
+                let got: Vec<u32> = (0..(SLOT as usize / 4) * MOST.div_ceil(PPT) as usize).map(|w| unsafe { host(out).add(w).read_volatile() }).collect();
+                // Thread t of threadgroup g: control point t % 3 of patch g * 4 + t / 3, where that
+                // patch is one of the draw's.
+                let mut want = Vec::new();
+                let mut seen = Vec::new();
+                for g in 0..patches.div_ceil(PPT) {
+                    for t in 0..PPT * CP {
+                        let patch = g * PPT + t / CP;
+                        if patch < patches {
+                            want.push(index[(patch * CP + t % CP) as usize] + base_vertex);
+                            seen.push(got[(g as u64 * SLOT / 4) as usize + t as usize]);
+                        }
+                    }
+                }
+                assert_eq!(seen, want, "{users} user SGPRs (appended {appended}), round {round}: the vertex ids the hull pass was given");
+                if let Some(p) = &prev {
+                    assert_ne!(&seen, p, "{users} user SGPRs: the second draw read the first one's parameters");
+                }
+                prev = Some(seen);
+            }
         }
     }
 }

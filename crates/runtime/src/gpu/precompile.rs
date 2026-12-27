@@ -435,6 +435,8 @@ fn load() {
                 } else if let Some(r) = line.strip_prefix("G ").and_then(parse_gfx) {
                     if dead.contains(&recipe_digest(&r)) {
                         GFX_DEAD[1].fetch_add(1, Ordering::Relaxed);
+                    } else if !super::tablelearn::serves_here(r.vs_seen.learn) || r.ps_seen.as_ref().is_some_and(|p| !super::tablelearn::serves_here(p.learn)) {
+                        // (Made ahead it would be a pipeline no draw asks for.)
                     } else if g.set.insert(r.clone()) {
                         add_recipe(&mut g, rank, r);
                         STATS[LOADED].fetch_add(1, Ordering::Relaxed);
@@ -447,6 +449,7 @@ fn load() {
                     // preparation is made again), kept under the hash its words give; one
                     // recorded under another counted, a sign that the hasher changed.)
                     match parse_exact(rest) {
+                        Some(Ok((_, _, spec))) if !super::tablelearn::serves_here(spec.learn) => {}
                         Some(Ok((h, sh, spec))) => {
                             let got = spec_hash_of(&spec);
                             if got != sh {
@@ -463,7 +466,7 @@ fn load() {
                             EXACT_STATS[3].fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                } else if let Some((h, s)) = parse(line).filter(|(_, s)| local_ok(s.local)) {
+                } else if let Some((h, s)) = parse(line).filter(|(_, s)| local_ok(s.local) && super::tablelearn::serves_here(s.learn)) {
                     let v = &mut m.entry(h).or_insert_with(|| (rank, Vec::new())).1;
                     if !v.contains(&s) {
                         v.push(s);
@@ -1511,14 +1514,11 @@ pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&sup
     if vs.0.spec.ngg_mesh {
         return;
     }
-    let Ok(vs_hash) = super::shaders::program_hash(vs.1) else { return };
-    let ps_hash = match ps {
-        Some(p) => match super::shaders::program_hash(p.1) {
-            Ok(h) => h,
-            Err(_) => return,
-        },
-        None => 0,
-    };
+    // (The hash of the code the stage was translated from, not of what its address holds by now: a
+    // title may load another program there while the pipeline is made. The list then named a
+    // vertex program as a pixel stage, which every later start made ahead.)
+    let code = |t: &super::shaders::Translated| super::shaders::unsalted(t.program_hash);
+    let (vs_hash, ps_hash) = (code(vs.0), ps.map_or(0, |p| code(p.0)));
     let r = GfxRecipe { vs: vs_hash, vs_seen: StageSeen::of(&vs.0.spec), ps: ps_hash, ps_seen: ps.map(|p| StageSeen::of(&p.0.spec)), state: *state };
     let new = gfx_learned(|g| {
         if g.set.contains(&r) {
@@ -2427,7 +2427,8 @@ fn dead_recipes(text: &str) -> std::collections::HashSet<u64> {
     last.into_iter().filter(|(_, (g, d))| d > g).map(|(d, _)| d).collect()
 }
 
-/// A recipe that failed: marked dead in the store, once, only when it was written without a rules
+/// A recipe that failed: marked dead in the store, once, only when a stage's kept code is a program
+/// of another stage, or when it was written without a rules
 /// number and a stage's recorded resources fit no plan of its kept code (an older analysis wrote
 /// it; it would fail at every start). The
 /// plan is made again here, so a failure of another kind (the store unreadable, the work
@@ -2439,7 +2440,10 @@ fn mark_if_unfit(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) {
     let unfit = |h: u64, s: &Spec| code_of(h).is_some_and(|c| !super::shaders::spec_fits_code(&c, h, s));
     let d = recipe_digest(r);
     let unnumbered = UNNUMBERED.lock().as_ref().is_some_and(|u| u.contains(&d));
-    match unfit_verdict(!(unfit(r.vs, &vs) || ps.as_ref().is_some_and(|p| unfit(r.ps, p))), unnumbered) {
+    // (A program of another stage fits under no rules: `learn_gfx`.)
+    let other = |h: u64, s: &Spec| code_of(h).is_some_and(|c| !super::shaders::exports_fit_code(&c, s.stage));
+    let wrong = other(r.vs, &vs) || ps.as_ref().is_some_and(|p| other(r.ps, p));
+    match unfit_verdict(!(wrong || unfit(r.vs, &vs) || ps.as_ref().is_some_and(|p| unfit(r.ps, p))), unnumbered || wrong) {
         Unfit::Fits => return,
         Unfit::TodaysRules => {
             GFX_DEAD[3].fetch_add(1, Ordering::Relaxed);

@@ -273,8 +273,10 @@ fn render(s: &Shown, frame_h: u32) -> (Vec<u8>, u32, u32) {
     let dh = if missing.is_some() { H_MISSING } else { H };
     let (w, h) = ((W * scale).round() as u32, (dh * scale).round() as u32);
     let mut c = Canvas { pixels: [BACK[2], BACK[1], BACK[0], 255].repeat((w * h) as usize), w: w as usize, h: h as usize, scale };
-    c.label(&title, (14.0, 8.0, W - 130.0, 26.0), 19.0, TEXT, Align::Left);
-    c.label(&count, (W - 124.0, 8.0, 110.0, 26.0), 19.0, DIM, Align::Right);
+    // (The count as wide as it is, five-digit counts included; the title has the rest.)
+    let cw = (c.label_width(&count, 19.0) + 2.0).min(W - 28.0);
+    c.label(&count, (W - 14.0 - cw, 8.0, cw, 26.0), 19.0, DIM, Align::Right);
+    c.label(&title, (14.0, 8.0, (W - 28.0 - cw - 12.0).max(0.0), 26.0), 19.0, TEXT, Align::Left);
     let bar = (14.0, 40.0, W - 28.0, 6.0);
     c.fill_round(bar, 3.0, TRACK);
     let f = if s.total > 0 { s.done as f32 / s.total as f32 } else { 0.0 };
@@ -338,8 +340,14 @@ fn render(s: &Shown, frame_h: u32) -> (Vec<u8>, u32, u32) {
         };
         let big = font(19.0, 600);
         let old_font = SelectObject(dc, big as _);
-        text(&title, RECT { left: px(14.0), top: px(8.0), right: px(W - 116.0), bottom: px(34.0) }, TEXT, DT_LEFT);
-        text(&count, RECT { left: px(W - 124.0), top: px(8.0), right: px(W - 14.0), bottom: px(34.0) }, DIM, DT_RIGHT);
+        // (The count as wide as it is, five-digit counts included; the title has the rest.)
+        let wide: Vec<u16> = count.encode_utf16().collect();
+        let mut size = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
+        GetTextExtentPoint32W(dc, wide.as_ptr(), wide.len() as i32, &mut size);
+        let cw = (size.cx + px(2.0)).min(px(W - 28.0));
+        let count_left = px(W - 14.0) - cw;
+        text(&count, RECT { left: count_left, top: px(8.0), right: px(W - 14.0), bottom: px(34.0) }, DIM, DT_RIGHT);
+        text(&title, RECT { left: px(14.0), top: px(8.0), right: (count_left - px(12.0)).max(px(14.0)), bottom: px(34.0) }, TEXT, DT_LEFT);
         let small = font(17.0, 400);
         SelectObject(dc, small as _);
         text(&left, RECT { left: px(14.0), top: px(52.0), right: px(W - 14.0), bottom: px(76.0) }, DIM, DT_LEFT);

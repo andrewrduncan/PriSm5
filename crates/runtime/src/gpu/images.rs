@@ -298,12 +298,17 @@ fn meta_claim_kind(mask: u8, format: hal::Format) -> bool {
 pub(crate) fn meta_claim_enabled(format: hal::Format) -> bool {
     static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let mask = *MASK.get_or_init(|| {
-        // On Linux the colour handoff overexposed the scene (mean brightness of the saved
-        // tunnel scene 0.60 with it, 0.07 without; depth handoff alone is fine), so Linux
-        // claims depth only until the colour case is understood. Windows keeps upstream's 3.
-        let default = if cfg!(unix) { 2 } else { 3 };
+        // Colour and depth on every system. Several colour targets can share one base and one
+        // DCC block in a frame (a 32-bit float image, an 11/11/10 one and a 16-bit-per-channel
+        // one, each bound with the same metadata address): a fill of that block clears the one
+        // bound with it next, and without a colour claim the clear stayed with the image bound
+        // with it last, so the target drawn into kept the previous frame's picture, and passes
+        // that blend onto it ("under" blending of strand cards) built on stale contents.
+        // (Linux claimed depth only from 24 Nov, after one scene came out overexposed with
+        // colour claims on an older tree; the mask stays for bisection.)
+        let default = 3;
         let mask = std::env::var("DS_META_CLAIMS").ok().and_then(|v| v.parse::<u8>().ok()).filter(|&v| v <= 3).unwrap_or(default);
-        crate::info!("images: metadata claim mask {mask} (1 colour, 2 depth; 3 upstream default, 2 the Linux default); claim rebind invalidation {}", meta_claim_rebind());
+        crate::info!("images: metadata claim mask {mask} (1 colour, 2 depth; 3 the default); claim rebind invalidation {}", meta_claim_rebind());
         mask
     });
     meta_claim_kind(mask, format)
@@ -17710,7 +17715,12 @@ impl Images {
                 }
             }
         }
-        if bind_claim_metadata(&mut self.meta_of, meta, (key, clear), meta_claim_rebind()) {
+        // A claim that moved a clear ends the attachment memos as a bind does (`bind_clear_metadata`):
+        // a memoized target skips the bind's own `meta_of` update, so a draw later in the same frame
+        // through a memo made before the claim left the block with the claimer, and the next fill's
+        // clear went to it, not to the image drawn into (`fractional_ui_clear_after_metadata_rebind`).
+        // Claims that move one are a few a frame. One that moves none follows `meta_claim_rebind`.
+        if bind_claim_metadata(&mut self.meta_of, meta, (key, clear), !others.is_empty() || meta_claim_rebind()) {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -24196,6 +24206,84 @@ mod promote_tests {
             im.map_remove(&k);
         });
         assert!(super::super::tune::set("single_clears", 0));
+    }
+
+    /// Two colour targets on one base and one DCC block (a 32-bit float image and a
+    /// 16-bit-per-channel one, as a title's lighting pass and its strand cards use them): a
+    /// whole fill of the block clears the one bound with it next, whichever was bound with it
+    /// last before the fill (`claim_meta`), and the other keeps its pixels. The other order: a
+    /// draw to the last bound one after the fill takes the clear itself, and what it drew stays
+    /// when the other target is bound next.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_dcc_fill_clears_the_view_bound_with_it_next() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let (base, meta) = (0x7b10_0000, 0x7b80_0000);
+        let wide = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0, 0] };
+        let narrow = Surface { format: hal::Format::R32_SFLOAT, ..wide };
+        assert!(meta_claim_enabled(wide.format), "colour claims are on by default");
+        let full = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+        with(|im| {
+            let w = im.surface_image(&wide).unwrap();
+            // (Bound last: the block's image when the fill comes.)
+            let n = im.surface_image(&narrow).unwrap();
+            assert_ne!(w, n);
+            let fill = |im: &mut Images, k: &ImageKey, v: f32| {
+                let image = im.map[k].image;
+                im.one_shot(|cmd| hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([v; 4]), &[full]));
+            };
+            // What the texels are: the first channel of the first and the last.
+            let texels = |im: &mut Images, k: &ImageKey| -> [f32; 2] {
+                let raw = im.read_back(im.map[k].image, k.format, k.width, k.height).unwrap();
+                // (Half floats: the whole numbers written here are normal ones.)
+                let half = |h: u32| if h & 0x7fff == 0 { 0.0 } else { f32::from_bits((h & 0x8000) << 16 | (((h >> 10) & 0x1f) + 112) << 23 | (h & 0x3ff) << 13) };
+                let at = |o: usize| if k.format == hal::Format::R32_SFLOAT {
+                    f32::from_le_bytes(raw[o * 4..o * 4 + 4].try_into().unwrap())
+                } else {
+                    half(u16::from_le_bytes(raw[o * 8..o * 8 + 2].try_into().unwrap()) as u32)
+                };
+                let last = (k.width * k.height) as usize - 1;
+                [at(0), at(last)]
+            };
+            // The clears `take_clears` hands out for `k`, recorded as the executor records a
+            // code-0 fill's clear (clear words 0: transparent black).
+            let apply = |im: &mut Images, k: &ImageKey| -> usize {
+                let clears = im.take_clears(&[*k]);
+                for c in &clears {
+                    assert_eq!((c.key, c.meta, c.known), (*k, meta, Some(0)));
+                    let image = c.image;
+                    im.one_shot(|cmd| hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[full]));
+                }
+                clears.len()
+            };
+            fill(im, &w, 1.0);
+            fill(im, &n, 7.0);
+            im.note_meta_fill(meta, 0x1000, 0);
+            // The wide target's bind takes the clear the fill left with the narrow one.
+            let generation = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
+            assert!(im.claim_meta(w, meta, [0, 0]), "the clear changes hands");
+            // (The memos of attachments made before it are no longer used: `claim_meta`.)
+            assert!(LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire) > generation, "a claim that moved a clear ends the memos");
+            assert_eq!(apply(im, &n), 0, "nothing left for the image bound last");
+            assert_eq!(apply(im, &w), 1);
+            assert_eq!(texels(im, &w), [0.0; 2], "the target drawn into is cleared");
+            assert_eq!(texels(im, &n), [7.0; 2], "the other view keeps its texels");
+            // The other order: a draw to the narrow one after the fill clears it, then writes.
+            assert!(im.surface_image(&narrow).unwrap() == n);
+            im.note_meta_fill(meta, 0x1000, 0);
+            assert_eq!(apply(im, &n), 1, "its own draw takes the clear");
+            fill(im, &n, 2.0);
+            assert!(!im.claim_meta(w, meta, [0, 0]), "nothing pends for the wide one");
+            assert_eq!(apply(im, &w), 0);
+            assert_eq!(texels(im, &n), [2.0; 2], "the draw after the fill stays");
+            fill(im, &w, 3.0);
+            assert_eq!(texels(im, &w), [3.0; 2]);
+            for k in [w, n] {
+                im.map_remove(&k);
+            }
+        });
     }
 
     /// A block view whose stores go into its texture (`placed`) is moved out of video memory and

@@ -964,7 +964,7 @@ pub fn import_diag(guest: u64) -> String {
     )
 }
 /// Imports freed after remapping: [count, bytes].
-static SPANS_FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub(crate) static SPANS_FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Per executor, SPAN_GEN when its oldest batch not yet submitted began
 /// (u64::MAX: none). Imports are looked up only while a batch records, so a
@@ -1554,6 +1554,8 @@ fn reap_dead_spans() {
         return;
     }
     for span in &free {
+        // (Nothing may lead into it now: GPUVM faults in freed imports, `DS_PT_FREE_CHECK`.)
+        super::pagetable::check_at_free(span.start, span.end, hal::buffer_address(span.buffer), span.end - span.start);
         hal::note_gpu_freed(span.buffer);
         let t = std::time::Instant::now();
         hal::free_buffer(span.buffer, span.mem);
@@ -1845,6 +1847,19 @@ fn what_a_program_reads_beside_its_stores_counts() {
     // Only written, or written whole: its writes say all.
     assert!(!read_beside(false, record, (0x10a0, 12)));
     assert!(!read_beside(true, record, record));
+}
+
+/// Whether [base, base+size) goes on past a hole in the guest's mappings now (`holes`): bound, it
+/// would be cut at the first one with more of the guest's memory behind.
+pub(super) fn goes_past_a_hole(base: u64, size: u64) -> bool {
+    let Some(end) = base.checked_add(size).filter(|_| base != 0 && size != 0) else { return false };
+    matches!(mapped_short(base, end), Some(Some(run)) if run > base && super::holes::guest_mapped_behind(run, end, maps_generation()))
+}
+
+/// Whether a read-only binding of [base, base+size) is one the mirror serves (`fe2_place`), in its
+/// span or in slots: asked before the binding, so nothing is placed or given a slot by it.
+pub(super) fn bound_from_mirror(base: u64, size: u64) -> bool {
+    super::fe2::on() && (super::fe2::in_span(base, size) || super::resident::slot_fits(base, size))
 }
 
 /// Where the mapped run at `base` ends when it ends before `end`, so that no import can cover
@@ -13206,7 +13221,10 @@ mod span_lookup_tests {
             0xE078_0000, 0x8001_0100, 0xBF81_0000,
         ];
         for (k, w) in words.into_iter().enumerate() {
-            unsafe { (::platform::guestspace::host(code as u64) as *mut u32).add(k).write_volatile(w) };
+            // (And two copies of it, first prepared once the hole is there.)
+            for at in [code, code + 0x400, code + 0x800] {
+                unsafe { (::platform::guestspace::host(at as u64) as *mut u32).add(k).write_volatile(w) };
+            }
         }
         let mut cp = super::super::cp::Cp::new("large-table", true);
         let raw = |a: u64, bytes: u64| [a as u32, (a >> 32) as u32, bytes as u32, 3 << 28 | 20 << 12 | 0xFAC];
@@ -13246,6 +13264,24 @@ mod span_lookup_tests {
         reads("with a hole");
         assert_ne!(super::super::holes::at(code), 0, "the hole was never noted");
         reads("through the page table");
+        // Prepared from scanned registers a program gets the bit, and nothing is noted for it.
+        cp.write_reg(Space::Sh, 0x20C, ((code + 0x800) >> 8) as u32);
+        let p = super::super::holes::scanned(|| shaders::prepare_compute(&cp, false)).unwrap();
+        assert_ne!(p.tr.spec.gpu_res, 0, "a scanned command's hole was not found");
+        assert_eq!(super::super::holes::at(code + 0x800), 0, "a scanned command's hole was noted");
+        // A program that meets the hole at its first command: known before its pipeline is made.
+        let before = super::super::holes::AHEAD.load(Ordering::Relaxed);
+        cp.write_reg(Space::Sh, 0x20C, ((code + 0x400) >> 8) as u32);
+        (0..4).for_each(|k| unsafe { out_w.add(k).write_volatile(0xDEAD) });
+        exec.begin();
+        exec.dispatch(&cp, [1, 1, 1], 1 | 1 << 15);
+        exec.submit_for("large table test");
+        exec.wait_own();
+        assert_ne!(super::super::holes::at(code + 0x400), 0, "the hole was not noted");
+        assert_eq!(super::super::holes::AHEAD.load(Ordering::Relaxed), before + 1, "found by the binding, after the pipeline was made");
+        // Only one no binding takes from the mirror: such a one is cut at the hole and never noted.
+        assert!(super::goes_past_a_hole(table, 1 << 35), "the hole is gone");
+        assert!(!super::bound_from_mirror(table, 1 << 35), "a table of 32 GiB is not placed in the mirror");
         for a in [table, behind, code, out] {
             MEM.lock().unmap_range(a, a + len);
         }

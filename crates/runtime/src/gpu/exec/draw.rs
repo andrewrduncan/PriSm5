@@ -1012,6 +1012,23 @@ fn indx_offset(cp: &Cp) -> i32 {
     cp.reg(Space::Uc, 0x24A).wrapping_add(ctx_reg(cp, 0x28408)) as i32
 }
 
+/// Indexed strips and fans drawn: whole, and with the all-ones index cutting them (`strip_restart`).
+static STRIPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The status line for `STRIPS`.
+pub fn strips_line() -> String {
+    let [whole, cut] = [0, 1].map(|k| STRIPS[k].load(Ordering::Relaxed));
+    format!("    indexed strips and fans drawn: {cut} with the all-ones index cutting them, {whole} without\n")
+}
+
+/// Whether a draw's all-ones index cuts its strip or fan. RDNA keeps RESET_EN in
+/// GE_MULTI_PRIM_IB_RESET_EN (uconfig 0x3092C); GCN's VGT_MULTI_PRIM_IB_RESET_EN (context 0x28A94)
+/// is read as well. A list has nothing to cut. (Text drawn as one strip a letter, five indices
+/// each, had every letter joined to the next by triangles.)
+fn strip_restart(ge: u32, vgt: u32, prim: u32, indexed: bool) -> bool {
+    (ge | vgt) & 1 != 0 && matches!(prim, 3 | 5 | 6) && indexed
+}
+
 fn f32r(v: u32) -> f32 {
     f32::from_bits(v)
 }
@@ -2778,10 +2795,8 @@ fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, pu
     let ms = t0.elapsed().as_millis();
     if ms >= 200 {
         crate::info!("gpu: graphics pipeline for vs {:#x} ps {:#x} took {ms} ms", vs.1, ps.map_or(0, |p| p.1));
-        let ps_code = ps.map_or(Ok(0), |p| super::super::shaders::program_hash(p.1));
-        if let (Ok(v), Ok(p)) = (super::super::shaders::program_hash(vs.1), ps_code) {
-            super::super::ctimes::note_gfx(v, p, ms);
-        }
+        let code = |t: &super::super::shaders::Translated| super::super::shaders::unsalted(t.program_hash);
+        super::super::ctimes::note_gfx(code(vs.0), ps.map_or(0, |p| code(p.0)), ms);
     }
     Ok(keep_gfx_pipe(hkey, p))
 }
@@ -5309,7 +5324,7 @@ impl Exec {
                 let front = if mode & 4 != 0 { hal::FrontFace::Clockwise } else { hal::FrontFace::CounterClockwise };
                 // (A tessellation pipeline's draws are patches, `TESS_PIPELINES`.)
                 let tess = c.bary_tess && TESS_PIPELINES.lock().contains(&hal::AsRaw::as_raw(pipeline));
-                let restart = reg(0x28A94) & 1 != 0 && matches!(prim, 3 | 5 | 6) && a.index.is_some();
+                let restart = strip_restart(cp.reg(Space::Uc, 0x24B), reg(0x28A94), prim, a.index.is_some());
                 if tess && (topology != hal::Topology::TriangleList || restart) {
                     let n = TESS_NON_LIST.fetch_add(1, Ordering::Relaxed);
                     if n.is_power_of_two() {
@@ -5318,6 +5333,9 @@ impl Exec {
                 }
                 let topology = if tess { hal::Topology::PatchList } else { topology };
                 let restart = restart && !tess;
+                if matches!(prim, 3 | 5 | 6) && a.index.is_some() {
+                    STRIPS[restart as usize].fetch_add(1, Ordering::Relaxed);
+                }
                 // DS_DEPTH_EQUAL_BIAS=<units> (diagnosis): EQUAL tests without
                 // depth writes pass a little in front of the stored depth instead
                 // (reversed Z when the depth clear value is 0); `always`: they
@@ -7025,5 +7043,21 @@ mod stencil_tests {
         assert!(step_gap(0x050, 0x04ff_ff00));
         assert!(step_gap(0x900, 0x00ff_ff00));
         assert!(!step_gap(0x040, 0x04ff_ff00));
+    }
+}
+
+#[cfg(test)]
+mod strip_restart_tests {
+    use super::strip_restart;
+
+    /// Either register's RESET_EN cuts an indexed strip or fan; not MATCH_ALL_BITS alone, a list,
+    /// or a draw without indices.
+    #[test]
+    fn an_indexed_strip_is_cut_by_either_register() {
+        for prim in [3, 5, 6] {
+            assert!(strip_restart(1, 0, prim, true) && strip_restart(0, 1, prim, true) && strip_restart(3, 0, prim, true));
+            assert!(!strip_restart(0, 0, prim, true) && !strip_restart(2, 0, prim, true) && !strip_restart(1, 1, prim, false));
+        }
+        assert!(!strip_restart(1, 1, 4, true) && !strip_restart(1, 1, 0x11, true));
     }
 }

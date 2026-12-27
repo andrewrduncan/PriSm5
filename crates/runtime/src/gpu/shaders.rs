@@ -8529,6 +8529,11 @@ pub(crate) fn spec_fits_code(code: &[u32], code_hash: u64, spec: &Spec) -> bool 
     resources_fit(plan.resources.iter().map(|r| r.kind), &spec.resources)
 }
 
+/// Whether stored program words `code` are a program of `stage` by their exports.
+pub(crate) fn exports_fit_code(code: &[u32], stage: Stage) -> bool {
+    rdna::decode_program(code).map_or(true, |i| translate::exports_fit(&i, stage))
+}
+
 /// Whether a plan's resource kinds and a spec's resources go together one by one.
 fn resources_fit(kinds: impl ExactSizeIterator<Item = ResKind>, res: &[ResSpec]) -> bool {
     kinds.len() == res.len()
@@ -8686,6 +8691,48 @@ fn stored_holes(spec: &mut Spec, plan_key: u64, plan: &Plan) {
             super::holes::note_stored(plan_key, file);
         }
     }
+}
+
+/// Notes the buffers of a stage being prepared whose ranges go on past a hole in the guest's
+/// mappings (`holes`), as their binding would after the pipeline was made, and adds their bits to
+/// `spec`: whether there were any. From scanned registers the bits alone (`holes::scanned`).
+fn holes_ahead(spec: &mut Spec, plan_key: u64, code_hash: u64, addr: u64, plan: &Plan, resources: &[Resolved]) -> bool {
+    if super::pagetable::address() == 0 {
+        return false;
+    }
+    let fits = super::holes::fitting(plan.resources.iter().map(|r| r.kind == ResKind::Buffer && !r.written && !r.runtime)) & !spec.gpu_res;
+    let mut add = 0;
+    for (i, r) in resources.iter().enumerate().take(64).filter(|(i, _)| fits >> i & 1 != 0) {
+        if let Resolved::Buffer(v) = r {
+            // (One the mirror serves is placed there up to the hole by its binding, which notes
+            // nothing. Noted here, a program read a buffer through the page table that no binding
+            // had ever sent there.)
+            if v.byte_size().is_some_and(|n| super::exec::goes_past_a_hole(v.base, n) && {
+                let mirror = super::exec::bound_from_mirror(v.base, n);
+                static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                    crate::info!("gpu: program {addr:#x}: resource {i}, {:#x}+{n:#x}, has a hole before its pipeline is made: {}", v.base, if mirror { "the mirror serves it" } else { "read through the page table" });
+                }
+                !mirror
+            }) {
+                add |= 1 << i;
+                if super::holes::is_scanned() {
+                    continue;
+                }
+                // (Whether the program reads anything else through the page table isn't known
+                // before its translation: only a count of the status line.)
+                super::holes::note(addr, code_hash, i, true);
+                super::holes::keep(plan_key, code_hash, i);
+            }
+        }
+    }
+    if add == 0 {
+        return false;
+    }
+    super::holes::AHEAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    spec.gpu_res |= add;
+    spec.pt_linear = false;
+    true
 }
 
 /// [`stored_holes`]'s bits: those of `stored` that fit the plan and `gpu_res` lacks, none
@@ -10371,6 +10418,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     }
     // (Under R2 a spec from the template the latest translation's spec came
     // from equals it but for its resources: those alone are compared.)
+    let mut tmpl = tmpl;
     let last_hit = match rec.get() {
         Some(r) => r
             .last_tr
@@ -10393,6 +10441,13 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         None => LAST_TRANSLATIONS.with(|c| c.borrow().get(&plan_key).filter(|t| t.spec == *spec).cloned()),
     };
     let from_last = last_hit.is_some();
+    // Another spec than the plan's last one, so maybe one nothing is made for yet: a buffer with a
+    // hole now is read through the page table from this pipeline on. Found by the binding alone
+    // (which still finds the holes that come later) the pipeline made here was used once.
+    if !from_last && holes_ahead(spec, plan_key, code_hash, addr, &plan, &resources) {
+        // (Not what the template says any more.)
+        tmpl = 0;
+    }
     let (fast, fast_hit) = match last_hit {
         Some(t) => (0, Some(t)),
         None => {
