@@ -337,7 +337,9 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
         return Ok(c.0.clone());
     }
     // (Big programs a few at a time, and `DS_COMPILE_WORKERS`, as on Vulkan: `compile::big_permit`.)
-    let _big = crate::gpu::compile::big_permit(b.stages.iter().map(|s| s.spirv.len()).sum());
+    // (One made before is only read from the store: it takes no turn, as in `compile_compute_new`.)
+    let store = super::super::super::store::global();
+    let _big = (!store.has('G', key)).then(|| crate::gpu::compile::big_permit(b.stages.iter().map(|s| s.spirv.len()).sum()));
     let _permit = crate::gpu::compile::driver_permit();
     let find = |k: StageKind| b.stages.iter().find(|s| s.kind == k);
     if b.patches || find(StageKind::TessControl).is_some() || find(StageKind::TessEval).is_some() {
@@ -460,6 +462,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
     let (flayout, fpush) = fmsl.map_or((shader::Layout::default(), false), |m| (m.layout, m.push_constants));
     let g = Arc::new(Gfx { state, route, vlayout: vmsl.layout, vpush: vmsl.push_constants, flayout, fpush, class: b.topology_class, depth_clamp: b.depth_clamp, fill: b.fill });
     CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Cached(g.clone()));
+    store.note('G', key);
     Ok(g)
 }
 

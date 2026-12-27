@@ -723,7 +723,8 @@ impl Store {
         )
     }
 
-    /// The core built pipeline `key` of `kind` (`gpu::pcache`'s kinds: 'c' compute, 'g' graphics).
+    /// The core built pipeline `key` of `kind` (`gpu::pcache`'s kinds: 'c' compute, 'g' graphics; 'G':
+    /// this backend's own key of a graphics pipeline, `render::compile`).
     pub fn note(&self, kind: char, key: u64) {
         if self.keys.lock().unwrap().insert((kind as u8, made_by(key, rdna::SOURCE_HASH))) {
             self.keys_dirty.store(true, Ordering::Release);
