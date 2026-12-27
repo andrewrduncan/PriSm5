@@ -139,6 +139,10 @@ struct Env {
     written_images: HashMap<u64, [u32; 8]>,
     unmapped: u32,
     missing_images: u32,
+    /// Reads the interpreter cannot answer as the GPU would (a 3D image's slice, an image with
+    /// no GPU copy, unmapped memory): what was read, counted. A dispatch with any is not
+    /// compared: its interpreted values are then not the program's.
+    undefined: BTreeMap<String, u32>,
 }
 
 impl Env {
@@ -157,6 +161,7 @@ impl rdna::emu::Env for Env {
             // (Read as zeros, counted: programs probe fixed system addresses, a debug hook
             // table say, whose zero skips the hook.)
             self.unmapped += 1;
+            *self.undefined.entry("unmapped guest memory".into()).or_insert(0) += 1;
             out.fill(0);
             return true;
         }
@@ -184,10 +189,14 @@ impl rdna::emu::Env for Env {
         }
         // (Mip levels past 0 as the GPU holds them: depth pyramids the culls sample.)
         if z != 0 {
+            let ts = Tsharp::decode(t);
+            *self.undefined.entry(format!("{:#x} format {} slice/layer {z} (3D or array: not read)", ts.base, ts.format)).or_insert(0) += 1;
             return None;
         }
         let Some(img) = self.image(t, level) else {
             self.missing_images += 1;
+            let ts = Tsharp::decode(t);
+            *self.undefined.entry(format!("{:#x} format {} level {level} (no GPU copy)", ts.base, ts.format)).or_insert(0) += 1;
             return None;
         };
         if x >= img.width || y >= img.height {
@@ -364,7 +373,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         probe: super::shaders::probe_for(addr),
     };
     let n = (c.groups as u64).min(total).max(1);
-    let mut env = Env { writes: BTreeMap::new(), images: HashMap::new(), texels: HashMap::new(), written_images: HashMap::new(), unmapped: 0, missing_images: 0 };
+    let mut env = Env { writes: BTreeMap::new(), images: HashMap::new(), texels: HashMap::new(), written_images: HashMap::new(), unmapped: 0, missing_images: 0, undefined: BTreeMap::new() };
     let mut errors = Vec::new();
     let mut steps = 0;
     let mut per_group: Vec<(u64, [u32; 3])> = Vec::new();
@@ -377,15 +386,25 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         l.group = g;
         let lanes = if l.wave64 { 64 } else { 32 };
         let mut regs: Dump = HashMap::new();
+        // `DS_DUMP_CONTROL=<hex pc>` (diagnosis): the waves of the dumped group that pass that pc
+        // and their active lanes (EXEC): '0 invocations dumped' at DS_DUMP's pc means 'not taken'
+        // only where an earlier pc shows the group running.
+        let control = std::env::var("DS_DUMP_CONTROL").ok().and_then(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok());
+        let mut passed = (0u32, 0u32);
         {
             let mut grp = rdna::emu::Group::new(&insts, &mut env, l);
             let r = &mut regs;
+            let c = &mut passed;
             grp.trace = Some(Box::new(move |w, ins: &rdna::Inst, s: &[u32; 128], v: &[[u32; 64]]| {
                 if ins.pc == pc {
                     let e = r.entry(w).or_insert_with(|| (Vec::new(), [0; 128], 0));
                     e.0 = v.to_vec();
                     e.1 = *s;
                     e.2 += 1;
+                }
+                if Some(ins.pc) == control {
+                    c.0 += 1;
+                    c.1 += s[126].count_ones() + if lanes == 64 { s[127].count_ones() } else { 0 };
                 }
             }));
             if let Err(e) = grp.run(50_000_000) {
@@ -409,6 +428,9 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
                     crate::info!("emu check: cs {addr:#x}: {n:#x} bytes at s[{r}:{}] = {a:#x} written (dump {k})", r + 1);
                 }
             }
+        }
+        if let Some(cp) = control {
+            crate::info!("emu check: cs {addr:#x}: group {g:?} passes control pc {cp:#x} in {} wave step(s), {} active lane(s) in all (interpreter)", passed.0, passed.1);
         }
         (pc, g, regs, lanes)
     });
@@ -471,14 +493,33 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
     Some(Pending { env, groups: n as usize, errors, steps, addr, dump, resources })
 }
 
+/// The reads a dispatch's interpretation could not answer, most first, or None.
+fn undefined_line(u: &BTreeMap<String, u32>) -> Option<String> {
+    if u.is_empty() {
+        return None;
+    }
+    let mut v: Vec<_> = u.iter().collect();
+    v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    Some(v.iter().take(6).map(|(k, n)| format!("{k} x{n}")).collect::<Vec<_>>().join(", "))
+}
+
 /// Compares the interpreter's writes with the GPU's (after the dispatch completed).
 pub fn compare(p: Pending) {
     let addr = p.addr;
     for e in p.errors.iter().take(5) {
         crate::warn!("emu check: cs {addr:#x}: {e}");
     }
+    // (A difference there would be none: the interpreter went on with zeros. The register dump
+    // below still runs: its own group may not reach those reads.)
+    let undefined = undefined_line(&p.env.undefined);
+    if let Some(line) = &undefined {
+        crate::warn!("emu check: cs {addr:#x}: writes not compared: reads the interpreter cannot answer: {line}");
+    }
+    let (no_images, no_writes): (HashMap<u64, [u32; 8]>, BTreeMap<u64, u8>) = (HashMap::new(), BTreeMap::new());
+    let written_images = if undefined.is_some() { &no_images } else { &p.env.written_images };
+    let writes = if undefined.is_some() { &no_writes } else { &p.env.writes };
     // Texels.
-    for (&base, t) in &p.env.written_images {
+    for (&base, t) in written_images {
         let ts = Tsharp::decode(t);
         let gpu = super::images::with(|im| im.snapshot_raw(&ts));
         let (data, width, _height, texel) = match gpu {
@@ -524,7 +565,7 @@ pub fn compare(p: Pending) {
     // Buffer bytes.
     let (mut n, mut bad) = (0u64, 0u64);
     let mut first = Vec::new();
-    for (&a, &b) in &p.env.writes {
+    for (&a, &b) in writes {
         if !super::cp::guest_readable(a, 1) {
             continue;
         }
@@ -793,5 +834,18 @@ pub fn race_check(cp: &Cp, initiator: u32) {
         if !changed.is_empty() {
             crate::warn!("race check: cs {addr:#x} resource {i} ({b:#x}, {n} bytes): {} of {} chunks changed within 30 ms of the dispatch (first at +{:#x})", changed.len(), n.div_ceil(CHUNK), changed[0] * CHUNK);
         }
+    }
+}
+
+#[cfg(test)]
+mod undefined_tests {
+    #[test]
+    fn reads_without_an_answer_are_named_most_first_and_stop_the_comparison() {
+        let mut u = std::collections::BTreeMap::new();
+        assert_eq!(super::undefined_line(&u), None);
+        u.insert("0x1b59b2a000 format 175 slice/layer 3 (3D or array: not read)".to_string(), 7);
+        u.insert("unmapped guest memory".to_string(), 40);
+        let line = super::undefined_line(&u).unwrap();
+        assert!(line.starts_with("unmapped guest memory x40, 0x1b59b2a000"), "{line}");
     }
 }
