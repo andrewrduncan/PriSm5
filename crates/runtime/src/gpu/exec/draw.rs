@@ -879,7 +879,7 @@ impl super::Exec {
                 // (The counts, and the record's, by the batch's prologue.)
                 use rdna::kernels::{ARGS_RECORD, ARGS_TRIS, ARGS_TRIS_INDEXED};
                 let (kind, indices) = if size == 0 { (ARGS_TRIS, 0) } else { (ARGS_TRIS_INDEXED, a.count) };
-                let (buf, at, _) = self.args_record(args, kind, group, indices, (size | ((prim == 4) as u32) << 8, va))?;
+                let (buf, at, _) = self.args_record(args, kind, cp.args_flags(), group, indices, (size | ((prim == 4) as u32) << 8, va))?;
                 hal::Cmd::raw(cmd).draw_mesh_tasks_indirect(buf, at, 1, 4 * ARGS_RECORD);
             }
             None => hal::Cmd::raw(cmd).draw_mesh_tasks(tris.div_ceil(group), a.instances, 1),
@@ -4977,9 +4977,9 @@ impl Exec {
         let gpu_args = match a.gpu {
             // (With the draw's record: `draw_triangle_subgroups`.)
             Some(_) if tri_mesh => None,
-            Some(at) if vs.tr.spec.ngg_mesh => Some(self.args_record(at, rdna::kernels::ARGS_MESH, mesh_group, 0, (0, 0))?),
-            Some(at) if a.index.is_some() => Some(self.args_record(at, rdna::kernels::ARGS_INDEXED, 0, a.count, (0, 0))?),
-            Some(at) => Some(self.args_record(at, rdna::kernels::ARGS_PLAIN, 0, 0, (0, 0))?),
+            Some(at) if vs.tr.spec.ngg_mesh => Some(self.args_record(at, rdna::kernels::ARGS_MESH, cp.args_flags(), mesh_group, 0, (0, 0))?),
+            Some(at) if a.index.is_some() => Some(self.args_record(at, rdna::kernels::ARGS_INDEXED, cp.args_flags(), 0, a.count, (0, 0))?),
+            Some(at) => Some(self.args_record(at, rdna::kernels::ARGS_PLAIN, cp.args_flags(), 0, 0, (0, 0))?),
             None => None,
         };
         // Indices in guest memory that a resident shadow holds newer data for.

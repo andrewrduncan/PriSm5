@@ -2570,6 +2570,10 @@ pub const ARGS_MESH: u32 = 2;
 /// draw's own record filled in ([`crate::translate::mesh::NGG_TRI_RECORD`]).
 pub const ARGS_TRIS: u32 = 3;
 pub const ARGS_TRIS_INDEXED: u32 = 4;
+/// Added to the kind: the draw leaves out its record's base vertex (a plain draw's first vertex),
+/// or its first instance.
+pub const ARGS_NO_BASE: u32 = 16;
+pub const ARGS_NO_INSTANCE: u32 = 32;
 /// Dwords of its push constants and of the record it writes; where in the record a mesh draw's
 /// [point count, first vertex, first instance] is (dwords).
 pub const ARGS_PC_WORDS: u32 = 10;
@@ -2633,7 +2637,9 @@ fn build_draw_args() -> Result<Vec<u32>, rspirv::dr::Error> {
     };
     let src = join(&mut b, w[0], w[1])?;
     let dst = join(&mut b, w[2], w[3])?;
-    let (kind, group, indices) = (w[4], w[5], w[6]);
+    let (flags, group, indices) = (w[4], w[5], w[6]);
+    let k15 = b.constant_bit32(u32t, 15);
+    let kind = b.bitwise_and(u32t, None, flags, k15)?;
     let at = |b: &mut Builder, base: Word, k: u32| -> Result<Word, rspirv::dr::Error> {
         let o = b.constant_bit64(u64t, 4 * k as u64);
         let a = b.i_add(u64t, None, base, o)?;
@@ -2658,6 +2664,19 @@ fn build_draw_args() -> Result<Vec<u32>, rspirv::dr::Error> {
     let p4 = b.i_add(u64t, None, src, o4)?;
     let p4 = b.convert_u_to_ptr(p_dev, None, p4)?;
     a[4] = b.load(u32t, None, p4, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    // (Words that no register of the program takes: left out.)
+    let mut keeps = [0; 2];
+    for (keep, flag) in keeps.iter_mut().zip([ARGS_NO_BASE, ARGS_NO_INSTANCE]) {
+        let flag = b.constant_bit32(u32t, flag);
+        let set = b.bitwise_and(u32t, None, flags, flag)?;
+        *keep = b.i_equal(bool_, None, set, c[0])?;
+    }
+    let base = b.select(u32t, None, keeps[0], a[2], c[0])?;
+    let third = b.select(u32t, None, indexed, a[2], base)?;
+    let fourth_kept = b.select(bool_, None, indexed, keeps[0], keeps[1])?;
+    let fourth = b.select(u32t, None, fourth_kept, a[3], c[0])?;
+    let fifth = b.select(u32t, None, keeps[1], a[4], c[0])?;
+    a[2..].copy_from_slice(&[third, fourth, fifth]);
     let (count, inst) = (a[0], a[1]);
     let none = b.i_equal(bool_, None, inst, c[0])?;
     let each = b.select(u32t, None, none, c[1], inst)?;
