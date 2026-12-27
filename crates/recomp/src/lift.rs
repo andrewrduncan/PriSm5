@@ -567,6 +567,16 @@ impl<'a> Lifter<'a> {
                 }
                 Ok(())
             }
+            // (Cache line write-backs: memory is coherent here.)
+            M::Clflush | M::Clflushopt | M::Clwb => Ok(()),
+            // clzero: the 64-byte line rax points into, zeroed. (Weakly ordered on x86 too.)
+            M::Clzero => {
+                self.a.and_imm(true, TA, host::gpr(0), !63);
+                for k in 0..4 {
+                    self.a.stp(ZR, ZR, TA, k * 16);
+                }
+                Ok(())
+            }
             // (movnti: a store without caching hints, a plain store here.)
             M::Mov | M::Movnti => self.mov(i),
             M::Movzx => self.movx(i, false),
@@ -1248,8 +1258,8 @@ impl<'a> Lifter<'a> {
     /// a count of 1) whether the sign changed; SF, ZF, PF from the result; AF cleared.
     fn double_shift(&mut self, i: &Instruction) -> R<()> {
         let bits = Self::op_bits(i, 0);
-        if bits != 32 && bits != 64 {
-            return unsupported(i, "16-bit double shift");
+        if bits == 16 {
+            return self.double_shift16(i);
         }
         let x64 = bits == 64;
         let left = i.mnemonic() == Mnemonic::Shld;
@@ -1316,6 +1326,52 @@ impl<'a> Lifter<'a> {
         self.write(i, 0, ad, T2)?;
         self.a.bind(skip);
         Ok(())
+    }
+
+    /// `double_shift` at 16 bits, by an immediate below 16 (past it x86 leaves the result undefined).
+    fn double_shift16(&mut self, i: &Instruction) -> R<()> {
+        if i.op_kind(2) != OpKind::Immediate8 {
+            return unsupported(i, "16-bit double shift by cl");
+        }
+        let n = (i.immediate(2) as u32) & 31;
+        if n == 0 {
+            return Ok(());
+        }
+        if n >= 16 {
+            return unsupported(i, "16-bit double shift past its width");
+        }
+        let left = i.mnemonic() == Mnemonic::Shld;
+        let ad = self.mem_addr_if_any(i)?;
+        let v = self.read(i, 0, ad, T0)?;
+        self.a.uxth(T1, v);
+        let src = gpr(i.op_register(1)).ok_or_else(|| Unsupported("double shift source".into()))?;
+        let s = self.read_reg(src, T5);
+        self.a.uxth(T3, s);
+        // The two halves side by side, then the 16 bits the shift leaves in place.
+        if left {
+            self.a.orr_sh(false, T2, T3, T1, Shift::Lsl, 16);
+            self.a.ubfx(false, T2, T2, 16 - n, 16);
+        } else {
+            self.a.orr_sh(false, T2, T1, T3, Shift::Lsl, 16);
+            self.a.ubfx(false, T2, T2, n, 16);
+        }
+        if self.live & flag::ARITH != 0 {
+            // T4 = CF, the last bit shifted out; T3 = OF, whether the sign changed.
+            self.a.ubfx(false, T4, T1, if left { 16 - n } else { n - 1 }, 1);
+            self.a.eor(false, T3, T2, T1);
+            self.a.ubfx(false, T3, T3, 15, 1);
+            // N, Z from the result at the top of a word; then C = !CF and V = OF.
+            self.a.lsl_imm(false, T0, T2, 16);
+            self.a.tst(false, T0, T0);
+            self.a.eor_imm(false, T4, T4, 1);
+            self.a.orr_sh(false, T3, T3, T4, Shift::Lsl, 1);
+            self.a.rmif(T3, 0, 3);
+            self.set_pf(T2, 0);
+            if self.live(flag::AF) {
+                self.a.bfi(true, PFAF, ZR, 4, 1);
+            }
+        }
+        self.write(i, 0, ad, T2)
     }
 
     /// `v` (holding `bits` bits) sign-extended to 64 bits, in T0.
