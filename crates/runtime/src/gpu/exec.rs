@@ -26822,6 +26822,9 @@ impl Exec {
                 (true, true) => (FLOATS_AT, 0),
             };
             for layer in 0..d.layers {
+                if !d.only.has(layer) {
+                    continue;
+                }
                 let mut y = 0;
                 while y < d.height {
                     let h = band.min(d.height - y);
