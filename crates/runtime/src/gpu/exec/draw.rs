@@ -1610,6 +1610,22 @@ fn equal_bias() -> Option<f32> {
     Some(f32::from_bits(EQUAL_BIAS.load(Ordering::Relaxed))).filter(|v| !v.is_nan())
 }
 
+/// Draws whose depth compare / stencil compare `tune equal_test` changed, logged at each power of
+/// two: the switch is seen to reach the draws it is meant for.
+static EQUAL_TEST_DRAWS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn note_equal_test(depth: bool, stencil: bool) {
+    for (i, on) in [depth, stencil].into_iter().enumerate() {
+        if !on {
+            continue;
+        }
+        let n = EQUAL_TEST_DRAWS[i].fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            crate::info!("equal_test: {n} draws with the {} compare changed (tune equal_test {})", ["depth", "stencil"][i], super::super::tune::equal_test());
+        }
+    }
+}
+
 /// Resolve passes done (`Exec::resolve_msaa`).
 pub(crate) static MSAA_RESOLVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -5354,9 +5370,16 @@ impl Exec {
                 // (Bit 2: such a test always passes: depths that differ by more than a rounding.)
                 let eq_bias = if eq_test & 4 != 0 { Some(f32::INFINITY) } else { equal_bias().or((eq_test & 1 != 0).then_some(1.0)) };
                 let eq_bias = eq_bias.filter(|_| z_test && !z_write && (dctl >> 4) & 7 == 2);
+                // (Bit 3: such a test never passes: does the switch reach these draws at all?)
+                let eq_never = eq_test & 8 != 0 && z_test && !z_write && (dctl >> 4) & 7 == 2;
+                let eq_stencil = eq_test & 2 != 0 && s_test && ((dctl >> 8) & 7 == 2 || (dctl & (1 << 7) != 0 && (dctl >> 20) & 7 == 2));
+                if eq_test != 0 {
+                    note_equal_test(eq_bias.is_some() || eq_never, eq_stencil);
+                }
                 let reversed = f32r(reg(0x2802C)) == 0.0;
                 let z_always = z_test && ztest_always(ps_addr).is_some();
                 let zop = match eq_bias {
+                    _ if eq_never => hal::CompareOp::Never,
                     _ if z_always => hal::CompareOp::Always,
                     Some(b) if b.is_infinite() => hal::CompareOp::Always,
                     Some(_) => {

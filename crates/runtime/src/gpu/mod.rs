@@ -1209,7 +1209,9 @@ pub mod tune {
     /// or in front of the stored depth (the side of the depth clear value) with a bias of one unit
     /// towards the viewer, as `eqbias 1`; bit 1: a stencil EQUAL test always passes; bit 2: that
     /// depth EQUAL test always passes (as `eqbias always`: depths that differ by more than a
-    /// rounding). 0: as the title asks. (Which of them drops a draw that should have drawn.)
+    /// rounding); bit 3: that depth test never passes (the switch reaches these draws at all?).
+    /// 0: as the title asks. (Which of them drops a draw that should have drawn.) Draws changed
+    /// are counted in the log at each power of two (`equal_test: N draws with the ... changed`).
     pub fn equal_test() -> u64 {
         get(EQUAL_TEST)
     }
