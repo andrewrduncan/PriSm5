@@ -250,7 +250,12 @@ fn traced_image(base: u64) -> bool {
 /// `traced_image`, or an image of the traced width (`DS_TRACE_IMAGE=w<width>`).
 ///
 /// `DS_TRACE_IMAGE_CAPTURE=1`: only while a frame is being captured.
+/// `DS_TRACE_IMAGE_NEW=<flip>`: from that flip on, only from the making of a new 1920-wide target
+/// until two flips later, with no capture and so no wait for the card.
 fn traced_key(base: u64, width: u32) -> bool {
+    if trace_image_watch() != 0 && trace_new_from() != u64::MAX && super::FRAMES.load(std::sync::atomic::Ordering::Relaxed) > TRACE_NEW_UNTIL.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     static CAPTURED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if trace_image_watch() != 0 && *CAPTURED.get_or_init(|| std::env::var("DS_TRACE_IMAGE_CAPTURE").is_ok_and(|v| v == "1")) && !super::capture::capturing() {
         return false;
@@ -275,8 +280,24 @@ fn trace_image_watch() -> u64 {
 /// `traced_image`'s base under `DS_TRACE_IMAGE=overwritten` (0: none yet).
 static TRACE_FIRST_OVERWRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+static TRACE_NEW_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn trace_new_from() -> u64 {
+    static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| std::env::var("DS_TRACE_IMAGE_NEW").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(u64::MAX))
+}
+
+/// A target was made: the image trace is on for this flip and the two after it (`traced_key`).
+fn trace_new_target(width: u32) {
+    let flip = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    if width == 1920 && flip >= trace_new_from() {
+        TRACE_NEW_UNTIL.store(flip + 2, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn trace_image_event(k: &ImageKey, what: std::fmt::Arguments) {
-    crate::info!("images: trace {:#x} ({}x{}x{} {:?}): {what} at frame {} [{}]", k.base, k.width, k.height, k.layers, k.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), std::thread::current().name().unwrap_or("?"));
+    let packet = super::exec::CUR_PACKET.with(|p| p.get());
+    crate::info!("images: trace {:#x} ({}x{}x{} {:?}): {what}, packet {packet:#x}, at frame {} [{}]", k.base, k.width, k.height, k.layers, k.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), std::thread::current().name().unwrap_or("?"));
 }
 
 pub fn trace_clears() -> bool {
@@ -21946,6 +21967,7 @@ impl Images {
             }
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             super::capture::note_new_target(key.width);
+            trace_new_target(key.width);
             if traced_key(key.base, key.width) {
                 let span = self.map.get(&key).map_or(0, |i| i.span);
                 let mut over = Vec::new();
@@ -21985,7 +22007,7 @@ impl Images {
             // (Once a frame: the frames it is drawn into.)
             static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
             let f = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-            if LAST.swap(f, std::sync::atomic::Ordering::Relaxed) != f {
+            if LAST.swap(f, std::sync::atomic::Ordering::Relaxed) != f || trace_new_from() != u64::MAX {
                 trace_image_event(&k, format_args!("bound as a render target (surface {}x{} {:?})", s.width, s.height, s.format));
             }
         }
