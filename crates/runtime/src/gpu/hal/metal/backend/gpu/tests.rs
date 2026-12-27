@@ -1672,3 +1672,88 @@ fn waves_of_64_as_pairs_exchange_between_their_halves() {
         }
     }
 }
+
+/// Pair waves of one workgroup go their own ways between barriers: each of four takes a ballot in a
+/// loop it leaves after 1, 5, 9 or 13 turns, writes its count to LDS, and past an s_barrier reads the
+/// next wave's. With many workgroups at once, as halves that polled for each other then kept each
+/// other off the GPU until they gave up (2026-12-27, GTA VI's tile sort: 416 ms). Synthetic code, no
+/// title data.
+#[test]
+fn pair_waves_that_part_meet_at_barriers() {
+    use rdna::translate::{self as tr, BindingKind as B};
+    let w: [u32; 29] = [
+        0x2C02_0086, // v_lshrrev_b32 v1, 6, v0
+        0x7E08_0501, // v_readfirstlane_b32 s4, v1
+        0x8F05_8204, // s_lshl_b32 s5, s4, 2
+        0x8005_8105, // s_add_u32 s5, s5, 1
+        0xBE86_0380, // s_mov_b32 s6, 0
+        0x7D86_0080, // v_cmp_le_u32 vcc, 0, v0
+        0xBE87_106A, // s_bcnt1_i32_b64 s7, vcc
+        0x8006_0706, // s_add_u32 s6, s6, s7
+        0x8085_8105, // s_sub_u32 s5, s5, 1
+        0xBF07_8005, // s_cmp_lg_u32 s5, 0
+        0xBF85_FFFA, // s_cbranch_scc1 -6
+        0x7E06_0206, // v_mov_b32 v3, s6
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0xD834_0000, 0x0000_0302, // ds_write_b32 v2, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x4A08_04FF, 0x0000_0100, // v_add_u32 v4, 256, v2
+        0x3608_08FF, 0x0000_03FC, // v_and_b32 v4, 1020, v4
+        0xD8D8_0000, 0x0500_0004, // ds_read_b32 v5, v4
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x7E0C_0305, // v_mov_b32 v6, v5
+        0x7E0E_0280, // v_mov_b32 v7, 0
+        0xBF80_0000, // s_nop
+        0xBF81_0000, // s_endpgm
+    ];
+    let code = rdna::decode_program(&w).unwrap();
+    let text: Vec<String> = code.iter().map(rdna::disasm).collect();
+    assert!(text[1].contains("v_readfirstlane_b32") && text[10].contains("s_cbranch_scc1") && text[13].contains("ds_write_b32") && text[18].contains("ds_read_b32"), "{text:#?}");
+    let plan = rdna::analysis::analyze(&code, 2, 0);
+    let mut spec = lds_spec(4 * (w.len() as u32 - 2));
+    spec.cs_local_size = [256, 1, 1];
+    spec.cs_rsrc2 = 2 << 15;
+    spec.pair_waves = true;
+    let o = tr::translate(&code, &plan, &spec).unwrap();
+    assert!(o.pair_waves && o.warnings.is_empty(), "pairs {}, {:?}", o.pair_waves, o.warnings);
+    let bindings: Vec<BindingDesc> = o.bindings.iter().map(|b| BindingDesc { binding: b.binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE }).collect();
+    let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 }];
+    let push_constants: &[PushRange] = if o.sgpr_pc.is_some() { &pc } else { &[] };
+    let p = M::build_compute(&ComputeBuild { spirv: &o.spirv, bindings: &bindings, push_mode: true, push_constants, cache_key: None, program_hash: None, temporary: None }).unwrap();
+    let (sgpr, debug, other) = (host(1 << 16), host(tr::DUMP_DWORDS as u64 * 4), host(1 << 16));
+    let binds: Vec<(u32, DescKind, BufferRange)> = o
+        .bindings
+        .iter()
+        .map(|b| {
+            let buf = match b.kind {
+                B::SgprData => &sgpr,
+                B::Debug => &debug,
+                _ => &other,
+            };
+            (b.binding, DescKind::StorageBuffer, M::buffer_range(buf.buffer, 0, buf.size))
+        })
+        .collect();
+    let mut times = Vec::new();
+    for round in 0..20 {
+        u32s(&debug).fill(0);
+        let t = std::time::Instant::now();
+        one_shot(|c| {
+            M::bind_pipeline(c, BindPoint::Compute, p.pipeline);
+            M::push_bindings(c, BindPoint::Compute, p.layout, &binds, &[]);
+            if o.sgpr_pc.is_some() {
+                M::push_constants(c, p.layout, ShaderStages::COMPUTE, 0, &[0; 4]);
+            }
+            M::dispatch(c, 1024, 1, 1);
+        });
+        times.push(t.elapsed());
+        for l in 0..64u32 {
+            let v = &u32s(&debug)[l as usize * tr::DUMP_STRIDE as usize..][..7];
+            assert_eq!((v[0], v[3], v[5], v[6]), (l, 64, 5 * 64, 5 * 64), "round {round}, lane {l}: its count and the next wave's");
+        }
+    }
+    // (About a millisecond; halves that gave up on each other took hundreds.)
+    times.sort();
+    assert!(times[10].as_millis() < 100, "{times:?}");
+}
