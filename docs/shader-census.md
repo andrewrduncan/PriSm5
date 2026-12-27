@@ -33,3 +33,7 @@ in child processes because a release panic can abort rather than unwind;
 `probe-crashed` is inconclusive. Disable core dumps when scanning a large corpus.
 Pixel-only instructions are n/a. A successful census is not a card correctness
 check or a dynamic frequency measurement.
+
+Pass `--users=s_wqm_b32,s_wqm_b64` before the input paths to list each
+distinct matching program by hash, operation and first input path instead of
+producing form rows. This mode skips the interpreter probes.

@@ -104,7 +104,17 @@ fn key(i: &Inst) -> (String, u16, String, String) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let paths: Vec<_> = std::env::args().skip(1).collect();
+    let mut paths: Vec<_> = std::env::args().skip(1).collect();
+    let users: BTreeSet<String> = if paths.first().is_some_and(|s| s.starts_with("--users=")) {
+        paths
+            .remove(0)
+            .trim_start_matches("--users=")
+            .split(',')
+            .map(str::to_string)
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     if paths.first().is_some_and(|s| s == "--emu") {
         let r = coverage::reference()
             .into_iter()
@@ -166,7 +176,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Release builds may abort on panic. Isolate the existing base-form probe
     // so one unsupported instruction cannot terminate the entire inventory.
     let mut emu = BTreeMap::new();
-    for r in coverage::reference() {
+    for r in coverage::reference()
+        .into_iter()
+        .filter(|_| users.is_empty())
+    {
         let status = std::process::Command::new(std::env::current_exe()?)
             .args(["--emu", coverage::enc_label(r.enc), &r.op.to_string()])
             .stdout(std::process::Stdio::null())
@@ -228,6 +241,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match rdna::decode_program(&words) {
                 Ok(insts) => {
                     decoded += 1;
+                    for name in insts
+                        .iter()
+                        .filter_map(Inst::base_name)
+                        .filter(|n| users.contains(*n))
+                        .collect::<BTreeSet<_>>()
+                    {
+                        println!("{h:016x}\t{name}\t{path}");
+                    }
                     for k in insts.iter().map(key).collect::<BTreeSet<_>>() {
                         let c = counts.entry(k).or_default();
                         c[0] += 1;
@@ -246,6 +267,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     eprintln!("records={records} unique={} decoded={decoded} decode_failed={failed}; wave metadata from sibling .txt recipes only; interpreter column probes base form only", hashes.len());
+    if !users.is_empty() {
+        return Ok(());
+    }
     println!("encoding\topcode\tname\tform\tprograms\twave32\twave64\twave_unknown\topcode_in_case\tform_in_case\tinterpreter");
     let mut rows: Vec<_> = counts.into_iter().collect();
     rows.sort_by(|a, b| b.1[0].cmp(&a.1[0]).then(a.0.cmp(&b.0)));
