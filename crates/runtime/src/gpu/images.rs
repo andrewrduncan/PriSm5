@@ -25499,6 +25499,17 @@ fn trace_reupload(t: &Tsharp, why: &str, frame: u64, parts: usize, gpu_parts: bo
 #[cfg(test)]
 mod htile_tests {
     use super::htile_clears;
+    /// Pending independent stencil-state case. Captured nonzero words with zero stencil
+    /// bits belong to Z-only targets; validate mixed depth/stencil encoding on hardware.
+    #[test]
+    #[ignore = "mixed depth/stencil HTILE encoding is unverified in captures"]
+    fn htile_stencil_clear_with_compressed_depth() {
+        for word in [0x0000_0004, 0x0000_000f, 0xfffc_000f] {
+            assert_eq!(htile_clears(word, false), (false, true), "word {word:#010x}");
+        }
+        assert_eq!(htile_clears(0x0000_0004, true), (false, false));
+    }
+
     #[test]
     fn htile_clear_words_by_layout() {
         // Z-only: ZMASK 0 with the range at its top (a clear to 1.0), stencil untouched.
