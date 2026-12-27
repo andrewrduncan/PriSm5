@@ -607,16 +607,14 @@ pub unsafe fn MapViewOfFile3(
 /// A descriptor of the section open at `fd`, apart from the title's own handle: one for all its
 /// views. (One a view reached the open-file limit in titles that map direct memory in many small
 /// pieces: Ghost of Yotei 65,536, 2026-12-22.)
-#[cfg(target_os = "linux")]
 fn section_descriptor(fd: i32) -> Option<std::sync::Arc<std::os::fd::OwnedFd>> {
     use std::sync::{Arc, Weak};
-    /// By the file's device and inode, which stay its own while a descriptor of it is open.
+    /// By the section's identity (`section_id`), its own while a descriptor of it is open.
     static OPEN: Mutex<BTreeMap<(u64, u64), Weak<std::os::fd::OwnedFd>>> = Mutex::new(BTreeMap::new());
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0 {
-        return None;
-    }
-    let key = (st.st_dev as u64, st.st_ino as u64);
+    let Some(key) = section_id(fd) else {
+        // (Not known by anything: one of the view's own.)
+        return duplicate(fd).map(Arc::new);
+    };
     let mut open = OPEN.lock();
     if let Some(d) = open.get(&key).and_then(Weak::upgrade) {
         return Some(d);
@@ -627,10 +625,36 @@ fn section_descriptor(fd: i32) -> Option<std::sync::Arc<std::os::fd::OwnedFd>> {
     Some(d)
 }
 
-/// (macOS: one a view. Its shared-memory objects have no inode number to know them by.)
-#[cfg(not(target_os = "linux"))]
-fn section_descriptor(fd: i32) -> Option<std::sync::Arc<std::os::fd::OwnedFd>> {
-    duplicate(fd).map(std::sync::Arc::new)
+/// What tells the section open at `fd` from every other: the file's device and inode.
+#[cfg(target_os = "linux")]
+fn section_id(fd: i32) -> Option<(u64, u64)> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev as u64, st.st_ino as u64))
+}
+
+/// What tells the section open at `fd` from every other: the process and number in the name
+/// `sys::shared_memory_file` gave it, never given twice (macOS's shared-memory objects have no
+/// inode number, but keep their name once unlinked).
+#[cfg(target_os = "macos")]
+fn section_id(fd: i32) -> Option<(u64, u64)> {
+    unsafe extern "C" {
+        fn proc_pidfdinfo(pid: i32, fd: i32, flavor: i32, buffer: *mut c_void, size: i32) -> i32;
+    }
+    /// `struct pshm_fdinfo` (<sys/proc_info.h>).
+    #[repr(C, align(8))]
+    struct Info {
+        file_stat_and_address: [u8; 168],
+        name: [u8; 1024],
+    }
+    const PROC_PIDFDPSHMINFO: i32 = 5;
+    let mut i: Info = unsafe { std::mem::zeroed() };
+    let size = size_of::<Info>() as i32;
+    if unsafe { proc_pidfdinfo(libc::getpid(), fd, PROC_PIDFDPSHMINFO, (&raw mut i).cast(), size) } != size {
+        return None;
+    }
+    let name = std::ffi::CStr::from_bytes_until_nul(&i.name).ok()?.to_str().ok()?;
+    let (pid, n) = name.strip_prefix("/rgx.")?.split_once('.')?;
+    Some((pid.parse().ok()?, n.parse().ok()?))
 }
 
 fn duplicate(fd: i32) -> Option<std::os::fd::OwnedFd> {
@@ -1466,20 +1490,14 @@ mod tests {
 
 
 
-    /// Descriptors of this process open on the file of `fd`.
-    #[cfg(target_os = "linux")]
+    /// Descriptors of this process open on the section of `fd`.
     fn open_on_the_file_of(fd: i32) -> usize {
-        let id = |fd: i32| {
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev, st.st_ino))
-        };
-        let file = id(fd).expect("an open file");
-        std::fs::read_dir("/proc/self/fd").unwrap()
+        let section = section_id(fd).expect("a section");
+        std::fs::read_dir(if cfg!(target_os = "linux") { "/proc/self/fd" } else { "/dev/fd" }).unwrap()
             .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-            .filter(|&d: &i32| id(d) == Some(file)).count()
+            .filter(|&d: &i32| section_id(d) == Some(section)).count()
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn the_views_of_a_section_share_one_descriptor() {
         const VIEWS: usize = 1000;
@@ -1530,7 +1548,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn neighbouring_views_of_one_section_are_one_piece() {
         unsafe {

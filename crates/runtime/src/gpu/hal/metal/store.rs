@@ -518,6 +518,12 @@ impl Store {
                 }
                 Some(a)
             }
+            // (Not the file's fault: no descriptor left to open it with, as GTA VI ran out of
+            // them on 2026-12-26 and good segments were removed for it. It stays.)
+            Err(e) if std::fs::File::open(&path).is_err_and(|o| o.kind() != std::io::ErrorKind::NotFound) => {
+                crate::warn!("metal pipeline store: {} not opened ({e}); kept", path.display());
+                None
+            }
             Err(e) => {
                 crate::warn!("metal pipeline store: {} unreadable ({e}); ignored", path.display());
                 self.count(BAD_FILES, 1);
