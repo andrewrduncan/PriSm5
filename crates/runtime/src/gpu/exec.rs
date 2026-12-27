@@ -34077,6 +34077,17 @@ impl Exec {
         bound.sized_writes = sized_here;
         bound.marked_writes = marked_here;
         self.recycle(bound);
+        if super::filmimg::on() && !self.stopped {
+            for t in super::filmimg::wanted(p.addr, &p) {
+                let Some((check, buf)) = verify::film_check(t.bytes, t.film) else { continue };
+                let cmd = self.cmd();
+                let all = hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE;
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ)], &[]);
+                hal::Cmd::raw(cmd).copy_image_to_buffer(t.image, hal::Layout::General, buf, &t.regions);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL | hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, all | hal::Access::HOST_READ)], &[]);
+                self.checks.push(check);
+            }
+        }
         if verify::source_check_on() && indirect.is_none() {
             if let Some(mut ch) = verify::source_check(&p, &self.name) {
                 ch.writes_mark = self.pending_log.len();

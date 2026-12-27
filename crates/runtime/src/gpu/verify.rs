@@ -50,6 +50,8 @@ enum Kind {
     Args,
     /// A buffer copied whole into another (`DS_SOURCE_CHECK=1`, `source_check`).
     Source,
+    /// A copy of an image for `filmimg`, to be written out (its `staging`).
+    Film,
 }
 
 /// `DS_ARGS_CHECK=1` (diagnosis): indirect draws' arguments checked after their batch.
@@ -167,7 +169,7 @@ fn source(name: &str, c: &Check) {
 }
 
 /// The flip being recorded; in a frame replay with its iteration as the last three digits.
-fn check_flip() -> u64 {
+pub fn check_flip() -> u64 {
     let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
     match super::replay::iteration() {
         0 => flip,
@@ -249,6 +251,7 @@ pub struct Staging {
     ptr: usize,
     len: u64,
     window: (u64, u64),
+    film: Option<super::filmimg::Film>,
 }
 
 impl Drop for Staging {
@@ -264,12 +267,19 @@ pub fn share_check_every() -> u64 {
     *N.get_or_init(|| std::env::var("DS_SHADOW_SHARE_CHECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+/// The read-back buffer of a `filmimg` copy and the check that writes it out once its batch is done.
+pub fn film_check(bytes: u64, film: super::filmimg::Film) -> Option<(Check, crate::gpu::hal::Buffer)> {
+    let (buf, mem, ptr) = crate::gpu::hal::host_buffer(bytes, crate::gpu::hal::BufUsage::TRANSFER_DST).ok()?;
+    let staging = Staging { buf, mem, ptr: ptr as usize, len: bytes, window: (0, 0), film: Some(film) };
+    Some((Check { kind: Kind::Film, addr: 0, threads: 0, user: Vec::new(), expected: None, writes_mark: 0, overwritten: false, staging: Some(staging) }, buf))
+}
+
 /// A check of a shared copy of `window` (`len` bytes): the caller records
 /// copies of guest memory to `buf` [0, len) and of the shared copy to [len,
 /// 2 len), then a barrier for the host's reads. None: no readback memory.
 pub fn shared_check(window: (u64, u64), len: u64) -> Option<(Check, crate::gpu::hal::Buffer)> {
     let (buf, mem, ptr) = crate::gpu::hal::host_buffer(2 * len, crate::gpu::hal::BufUsage::TRANSFER_DST).ok()?;
-    let staging = Staging { buf, mem, ptr: ptr as usize, len, window };
+    let staging = Staging { buf, mem, ptr: ptr as usize, len, window, film: None };
     Some((Check { kind: Kind::Shared, addr: window.0, threads: 0, user: Vec::new(), expected: None, writes_mark: 0, overwritten: false, staging: Some(staging) }, buf))
 }
 
@@ -969,7 +979,7 @@ pub fn dest_range(c: &Check) -> (u64, u64) {
         Kind::Fill => Vsharp::decode(&c.user[0..4]),
         Kind::Copy => Vsharp::decode(&c.user[4..8]),
         // Compared where the GPU copied both: later writes do not matter.
-        Kind::Shared => return (0, 0),
+        Kind::Shared | Kind::Film => return (0, 0),
         Kind::Args => return (c.addr, 4 * c.user.len() as u64),
         Kind::Source => return (c.threads, 4 * c.user[0] as u64),
     };
@@ -980,7 +990,7 @@ pub fn dest_range(c: &Check) -> (u64, u64) {
 /// constant buffer).
 pub fn source_ranges(c: &Check) -> Vec<(u64, u64)> {
     match c.kind {
-        Kind::Fill | Kind::Shared | Kind::Args | Kind::Source => Vec::new(),
+        Kind::Fill | Kind::Shared | Kind::Args | Kind::Source | Kind::Film => Vec::new(),
         Kind::Copy => {
             let src = Vsharp::decode(&c.user[0..4]);
             let cb = Vsharp::decode(&c.user[8..12]);
@@ -1068,6 +1078,12 @@ pub fn run(name: &str, c: &Check) {
         source(name, c);
         return;
     }
+    if let (Kind::Film, Some(s)) = (c.kind, c.staging.as_ref()) {
+        if let Some(f) = &s.film {
+            super::filmimg::written(f, ::platform::guestspace::host(s.ptr as u64) as *const u8);
+        }
+        return;
+    }
     if c.overwritten {
         outcome(name, c, Err("unverifiable: destination written again by later work".into()));
         return;
@@ -1080,7 +1096,7 @@ pub fn run(name: &str, c: &Check) {
         Kind::Fill => fill(c),
         Kind::Copy => copy(c),
         Kind::Shared => shared(c),
-        Kind::Args | Kind::Source => unreachable!(),
+        Kind::Args | Kind::Source | Kind::Film => unreachable!(),
     };
     outcome(name, c, r);
 }

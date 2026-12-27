@@ -22672,6 +22672,16 @@ impl Images {
     }
 
     /// `snapshot_raw` of one mip level (absolute; color images only past level 0).
+    /// The cached image a T# reads, as it is: nothing is made or uploaded (`filmimg`).
+    pub fn cached_of(&mut self, t: &Tsharp) -> Option<(hal::Image, ImageKey)> {
+        let want = Self::key_of(t)?;
+        let key = match self.lookup(&want, false) {
+            Some((k, _)) => k,
+            None => self.alias(&want, false)?,
+        };
+        Some((self.map[&key].image, key))
+    }
+
     pub fn snapshot_raw_level(&mut self, t: &Tsharp, level: u32) -> Result<(Vec<u8>, u32, u32, u32), String> {
         let want = Self::key_of(t).ok_or("unsupported format")?;
         let key = match self.lookup(&want, false) {

@@ -3900,6 +3900,7 @@ pub mod passmap;
 #[cfg_attr(gpu_metal, path = "hal/metal/uiscale.rs")]
 pub mod uiscale;
 pub mod verify;
+pub mod filmimg;
 #[cfg(all(unix, gpu_vulkan))]
 pub mod scatter_check;
 pub mod hal;
