@@ -41,6 +41,8 @@ struct Region {
     /// or more than `MAX_PARTS`).
     parts: Vec<(u64, u64)>,
     whole: bool,
+    /// Since when a use left its writes for the end of a file read over it (`take_dirty_read`).
+    waits: Option<std::time::Instant>,
 }
 
 /// Written ranges kept per region before it counts as written all over.
@@ -237,7 +239,7 @@ impl Tracker {
         let id = self.regions.len() as u32;
         // (Its generation's counter is leaked: 4 bytes per region ever made, read without the lock.)
         let generation = Box::leak(Box::new(std::sync::atomic::AtomicU32::new(0)));
-        self.regions.push(Some(Region { base, size, generation, dirty: false, gpu: false, why: Why::None, parts: Vec::new(), whole: false }));
+        self.regions.push(Some(Region { base, size, generation, dirty: false, gpu: false, why: Why::None, parts: Vec::new(), whole: false, waits: None }));
         self.by_base.entry(base).or_default().push(id);
         self.max_size = self.max_size.max(size);
         for b in bucket_span(base, size) {
@@ -454,6 +456,25 @@ pub fn take_dirty(id: u32) -> Option<(Why, Option<Vec<(u64, u64)>>)> {
     take_dirty_if(id, |_| true)
 }
 
+/// The longest a use leaves a texture's writes for the end of the file reads over it: reads that
+/// follow each other without a gap would keep its old contents for good.
+const READ_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// `take_dirty` for an image that holds contents: none while a file read into its bytes is under
+/// way (`tune read_mark_end`), whoever marked it: the read's pages count as written from its
+/// beginning, and half of its bytes would be uploaded. The marks stay, and the read's end adds its own.
+pub fn take_dirty_read(id: u32) -> Option<(Why, Option<Vec<(u64, u64)>>)> {
+    if !protected() && super::tune::read_mark_end() {
+        let mut g = TRACK.lock();
+        let Tracker { regions, busy, .. } = g.as_mut()?;
+        let r = regions.get_mut(id as usize)?.as_mut()?;
+        if r.dirty && busy.iter().any(|&(_, b, n)| b < r.base + r.size && r.base < b + n) && r.waits.get_or_insert_with(std::time::Instant::now).elapsed() < READ_WAIT {
+            return None;
+        }
+    }
+    take_dirty(id)
+}
+
 // A newer overlapping remap, recorded after the original job took its marks.
 // Test and take under one lock. Leave GPU writes for their full-image check.
 pub(super) fn take_pending_remap(id: u32) -> Option<(Why, Option<Vec<(u64, u64)>>)> {
@@ -467,6 +488,7 @@ fn take_dirty_if(id: u32, eligible: impl FnOnce(&Region) -> bool) -> Option<(Why
         Some(r) if r.dirty && eligible(r) => {
             r.dirty = false;
             r.gpu = false;
+            r.waits = None;
             RESET_GEN.fetch_add(1, Ordering::Release);
             let whole = std::mem::replace(&mut r.whole, false);
             let parts = std::mem::take(&mut r.parts);
@@ -829,6 +851,20 @@ fn a_read_marks_textures_when_its_bytes_are_there() {
     };
     assert!(failing().is_err());
     assert_eq!(take_dirty(at_start).unwrap().1.unwrap(), [(base, 256)]);
+    // Written by the CPU as well while a read is under way: left for its end by a use, for
+    // `READ_WAIT` at most.
+    let read = host_write(base, 64);
+    cpu_range(base + 512, 64, None);
+    assert!(take_dirty_read(at_start).is_none() && is_dirty(at_start));
+    drop(read);
+    assert_eq!(take_dirty_read(at_start).unwrap().1.unwrap(), [(base + 512, 64), (base, 64)]);
+    let read = host_write(base, 64);
+    cpu_range(base, 64, None);
+    assert!(take_dirty_read(at_start).is_none());
+    std::thread::sleep(READ_WAIT + std::time::Duration::from_millis(5));
+    assert!(take_dirty_read(at_start).is_some(), "not for good");
+    drop(read);
+    assert!(take_dirty_read(at_start).is_some());
     // Off: marked as the read begins, not again as it ends.
     let _ = take_dirty(during);
     super::tune::set("read_mark_end", 0);
