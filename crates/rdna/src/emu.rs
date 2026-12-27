@@ -3348,7 +3348,7 @@ mod volume_tests {
         let words = [0xBEEA_0380u32, 0xBEEB_03C1, 0xBF86_0001, 0xBE80_0381, 0xBF87_0001, 0xBE81_0381, 0xBF81_0000];
         let p = crate::decode_program(&words).unwrap();
         for (wave64, s0, s1) in [(false, 0, 1), (true, 1, 0)] {
-            let mut e = NoMem;
+            let mut e = Volume { nan: false };
             let mut g = Group::new(&p, &mut e, Launch { wave64, ..launch() });
             g.run(100).unwrap();
             assert_eq!((g.waves[0].s[0], g.waves[0].s[1]), (s0, s1), "wave64 {wave64}");
