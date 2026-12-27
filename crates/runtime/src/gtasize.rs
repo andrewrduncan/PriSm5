@@ -11,7 +11,8 @@
 //! `<w>x<h>` sets both sizes: the title's own path, smaller, its last upscale to 3840x2160 doing more.
 //! `<w>x<h>/<W>x<H>` (experiment) renders at the first and has the temporal pass give out the second:
 //! the title then takes its effect "TAA2U" instead of "TAA2", which a base PS5 does not use.
-//! Sizes have the output's shape (16:9). Applied on Linux only (`platform/unix/loader_hooks.rs`).
+//! Sizes have the output's shape (16:9). Applied by
+//! `platform/unix/loader_hooks.rs`; in translated code (native arm64) `scales_set` does the same.
 
 /// The output the title scales from.
 const OUTPUT: (u32, u32) = (3840, 2160);
@@ -61,6 +62,31 @@ fn edit(image: &mut [u8], (render, out): (f32, f32)) -> bool {
     code[6..10].copy_from_slice(&out.to_le_bytes());
     code[10..].copy_from_slice(&[0x48, 0x89, 0x87, 0x90, 0, 0, 0, 0xC3]);
     true
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+guest! {
+/// eboot+0x62eadd1 in translated code (`cpu.patches`), after the title stored its scales in the
+/// object rdi points to: the scales of the size asked for.
+pub extern "sysv64" fn scales_set(regs: *const u64, _arg: u32) {
+    static SCALES: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+    let wanted = SCALES.get_or_init(|| {
+        let value = std::env::var("DS_GTA_RENDER_SIZE").ok().filter(|v| !matches!(v.trim(), "" | "0"))?;
+        let s = scales(value.trim());
+        match s {
+            Some(s) => crate::info!("GTA render size: {value} of a 3840x2160 output, scales {} and {} instead of 2/3 (DS_GTA_RENDER_SIZE)", s.0, s.1),
+            None => crate::warn!("GTA render size: DS_GTA_RENDER_SIZE={value} is not a size it can take: left as it is"),
+        }
+        s
+    });
+    if let Some((render, out)) = *wanted {
+        let at = ::platform::guestspace::host(unsafe { *regs.add(7) } + 0x90) as *mut f32;
+        unsafe {
+            at.write_unaligned(render);
+            at.add(1).write_unaligned(out);
+        }
+    }
+}
 }
 
 pub fn apply(image: &mut [u8]) {

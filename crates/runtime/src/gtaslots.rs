@@ -5,7 +5,8 @@
 //! table of streamed items. Each "not there" path clears r11 and goes on to read `[r11 + 0x2c]`:
 //! the title crashed at 45 s, after the press at its title screen, in 3 of 8 runs of 2026-12-18.
 //! An entry without data (that byte 0) makes the function return with nothing done; now a missing
-//! one does too. Applied on Linux only (`platform/unix/loader_hooks.rs`). The three ways to the crash jump to, or are, a `ret`; nothing else changes.
+//! one does too. Applied by `platform/unix/loader_hooks.rs`; in translated code (native
+//! arm64) `missing_item` does the same. The three ways to the crash jump to, or are, a `ret`; nothing else changes.
 
 /// What is expected where, and what replaces it (module-relative).
 const EDITS: [(usize, &[u8], &[u8]); 3] = [
@@ -31,8 +32,28 @@ fn edit(image: &mut [u8]) -> bool {
     true
 }
 
+fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GTA_SLOT_FIX").is_ok_and(|v| v == "1"))
+}
+
+/// What the translated title's lookup reads for an item that is not there: no data.
+#[cfg(not(target_arch = "x86_64"))]
+static NO_ITEM: [u64; 32] = [0; 32];
+
+#[cfg(not(target_arch = "x86_64"))]
+guest! {
+/// eboot+0x25c57e7 in translated code (`cpu.patches`): a null item (r11) becomes one without data.
+pub extern "sysv64" fn missing_item(regs: *const u64, _arg: u32) {
+    let r11 = unsafe { &mut *(regs as *mut u64).add(11) };
+    if *r11 == 0 && on() {
+        *r11 = NO_ITEM.as_ptr() as u64;
+    }
+}
+}
+
 pub fn apply(image: &mut [u8]) {
-    if !std::env::var("DS_GTA_SLOT_FIX").is_ok_and(|v| v == "1") {
+    if !on() {
         return;
     }
     if edit(image) {
