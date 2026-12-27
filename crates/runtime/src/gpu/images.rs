@@ -21629,6 +21629,9 @@ impl Images {
         let (last, clear) = (self.target_drawn.get(&k.base).copied(), self.clears_pending(&[k]));
         if let Some(r) = first_contents_kept(made, last, clear, dcc) {
             FIRST_CONTENTS[r].fetch_add(1, Relaxed);
+            if traced_key(k.base, k.width) {
+                trace_image_event(&k, format_args!("new render target: left as made ({})", ["", "", "", "DCC", "a fast clear pending", "looked up again since it was made"][r]));
+            }
             return;
         }
         let Some(t) = target_tsharp(&k, sw_mode) else { return };
