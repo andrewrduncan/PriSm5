@@ -1336,6 +1336,14 @@ pub fn dispatch(cp: &Cp, what: &str) {
                         let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(at) as *const u8, len as usize) };
                         let _ = std::fs::write(dir.join(&name), bytes);
                         let _ = writeln!(s, "      user table: {name} ({len} bytes)");
+                        // A table that starts with a pointer: the constants it points to.
+                        let to = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                        if to != 0 && to & 3 == 0 && super::cp::guest_readable(to, 256) {
+                            let name = format!("{}_{:04}_{:010x}_const_{to:010x}.bin", c.flip, c.events, p.addr);
+                            let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(to) as *const u8, 256) };
+                            let _ = std::fs::write(dir.join(&name), bytes);
+                            let _ = writeln!(s, "      constants: {name}");
+                        }
                     }
                 }
             }
