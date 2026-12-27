@@ -20,20 +20,33 @@ pub fn added_only(code: &[Inst], s: u16) -> bool {
     if code[..at].iter().any(|i| i.branch_target().is_some() || crate::pcflow::is_pc_op(i) || reads(i, s) || crate::translate::may_write_sgpr(i, s) || touches_index(i)) {
         return false;
     }
-    // After it the word is dead: overwritten before any read, on the one way there is.
-    for i in &code[at + 1..] {
-        if reads(i, s) {
-            return false;
-        }
-        if overwrites(i, s) {
-            return true;
-        }
-        if i.branch_target().is_some() || crate::pcflow::is_pc_op(i) {
-            break;
+    // After it the word is dead: on every way on, overwritten before any read.
+    let mut seen = vec![false; code.len()];
+    let mut ways = vec![at + 1];
+    while let Some(mut k) = ways.pop() {
+        loop {
+            // (Past the last instruction, or into the middle of one: not a program this knows.)
+            let Some(i) = code.get(k) else { return false };
+            if std::mem::replace(&mut seen[k], true) || i.is_endpgm() {
+                break;
+            }
+            if reads(i, s) || crate::pcflow::is_pc_op(i) {
+                return false;
+            }
+            if overwrites(i, s) {
+                break;
+            }
+            if let Some(to) = i.branch_target() {
+                let Ok(to) = code.binary_search_by_key(&to, |x| x.pc) else { return false };
+                ways.push(to);
+                if i.base_name() == Some("s_branch") {
+                    break;
+                }
+            }
+            k += 1;
         }
     }
-    // (Not overwritten before the first branch: no read anywhere.)
-    code[at + 1..].iter().all(|i| !reads(i, s))
+    true
 }
 
 /// `v_sad_u32 v5, s, 0, v5` or `v_add_u32 v5, s, v5`, plain.
@@ -63,12 +76,20 @@ fn reads(i: &Inst, s: u16) -> bool {
 
 /// Whether `i` surely writes all of `s`, whatever EXEC and SCC are.
 fn overwrites(i: &Inst, s: u16) -> bool {
-    let n = match i.base_name() {
-        Some("s_load_dword" | "s_buffer_load_dword" | "s_mov_b32" | "s_movk_i32") => 1,
-        Some("s_load_dwordx2" | "s_buffer_load_dwordx2" | "s_mov_b64") => 2,
-        Some("s_load_dwordx4" | "s_buffer_load_dwordx4") => 4,
-        Some("s_load_dwordx8" | "s_buffer_load_dwordx8") => 8,
-        Some("s_load_dwordx16" | "s_buffer_load_dwordx16") => 16,
+    let Some(name) = i.base_name() else { return false };
+    let wide = if name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64") { 2 } else { 1 };
+    let n = match i.enc {
+        Enc::Smem if name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword") => match name.rsplit_once("dword").unwrap().1 {
+            "" => 1,
+            "x2" => 2,
+            "x4" => 4,
+            "x8" => 8,
+            "x16" => 16,
+            _ => return false,
+        },
+        Enc::Sop2 => wide,
+        Enc::Sop1 if matches!(name, "s_mov_b32" | "s_mov_b64") => wide,
+        Enc::Sopk if name == "s_movk_i32" => 1,
         _ => return false,
     };
     i.sdst() <= s && s < i.sdst() + n
@@ -87,6 +108,8 @@ mod tests {
     const COPY: [u32; 1] = [0x7E00_0200 | 1 << 17 | (256 + 5)];
     const SKIP: [u32; 1] = [0xBF84_0001];
     const SET: [u32; 1] = [0xBE98_0300];
+    /// `s_cbranch_scc0 -2`: to the instruction before it.
+    const BACK: [u32; 1] = [0xBF84_FFFE];
 
     /// `s_load_dword s6, s[22:23], 0`; `s_buffer_load_dword s6, s[24:27], 0` and `.., s[20:23], 0`.
     const POINTER: [u32; 2] = [0xF400_0000 | 6 << 6 | 11, 0xFA00_0000];
@@ -111,6 +134,11 @@ mod tests {
         assert!(!plain(&[&COPY, &ADD, &END]), "the index without the word read as well");
         assert!(!plain(&[&SKIP, &ADD, &END]), "the add passed over");
         assert!(!plain(&[&ADD, &SKIP, &SET, &MASK, &END]), "overwritten on one way only");
+        assert!(plain(&[&ADD, &SKIP, &END, &SET, &MASK, &END]), "one way ends, the other overwrites it");
+        assert!(plain(&[&ADD, &SKIP, &SET, &SET, &MASK, &END]), "overwritten on both ways");
+        assert!(!plain(&[&ADD, &SKIP, &END, &MASK, &END]), "read on the way the branch takes");
+        assert!(!plain(&[&ADD, &SKIP]), "a way out of the program");
+        assert!(plain(&[&ADD, &COPY, &BACK, &END]) && !plain(&[&ADD, &COPY, &MASK, &BACK, &END]), "a loop");
         assert!(!plain(&[&LOAD, &ADD, &END]), "another value added");
         let names: Vec<_> = crate::decode_program(&[&POINTER[..], &BUFFER, &BUFFER_BEFORE, &END].concat()).unwrap().iter().map(|i| (i.base_name().unwrap(), i.smem_sbase())).collect();
         assert_eq!(names[..3], [("s_load_dword", 22), ("s_buffer_load_dword", 24), ("s_buffer_load_dword", 20)]);
