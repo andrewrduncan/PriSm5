@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.2.3
+
+Gran Turismo 7 drives, Ghost of Yōtei plays its opening, and Resident Evil Requiem reaches its first street on the Mac.
+
+### Updating
+
+Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. Settings and
+saves stay where they are.
+
+**The first start of a game after this update is slower.** PriSm5 has to prepare the game's shaders again; a small box in
+the corner shows how far along it is.
+
+### Gran Turismo 7
+
+- Music Rally can be driven, at about 25 to 34 frames per second on a Radeon RX 9070 XT. 0.2.2 only reached the title.
+- The sky, the light, the trees, the signs, the course map and all text are drawn.
+- Still wrong: the driver's hands and gloves are black.
+
+### Ghost of Yōtei
+
+- Plays through its opening, at about 14 frames per second on a Radeon RX 9070 XT. Fire, torches and clothes are drawn.
+- The touchpad works. The game uses it to write names on cloth; that scene can't be finished yet, so free play is not
+  reached.
+- Still wrong: faces and hair look furry, and dark shapes cross the picture.
+
+### Resident Evil Requiem
+
+- On the Mac: the opening's city street, in play, at about 11 frames per second on an M4 Max. A few coloured specks
+  remain, and hair and wet ground do not match a PS5 yet.
+- On Linux: all setup screens and the main menu, with clean text, and a new game starts. The street has not been reached
+  there yet.
+
+### Call of Duty: Modern Warfare 4
+
+- The campaign menu, the opening film and the first mission start, offline. In the mission giant pieces still cover much
+  of the picture, so it can't really be played yet ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)).
+
+### Every game
+
+- Prepared shaders are kept when a setting of the graphics card changes. Before, such a change threw them away and the
+  next start prepared them all again.
+- The graphics card is lost less easily: some reads past the end of our graphics memory now give zeros instead. If it is
+  still lost, the log says more clearly where.
+- Demon's Souls: the bright specks in the picture have a likely cause and a fix ([#29](https://github.com/andrewrduncan/PriSm5/issues/29)). Tell us if you still see
+  them.
+
 ## 0.2.2
 
 NBA 2K27 has sound, a repaired arena and a much better frame rate. Games also make better use of video memory.
