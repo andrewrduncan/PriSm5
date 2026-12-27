@@ -3,7 +3,8 @@
 //! running title, without the title's CPU work and with the same commands in
 //! every measurement.
 //!
-//! 1. After a submission with a flip (a frame's end), the title's next
+//! 1. After a submission with a flip (a frame's end; for a title that flips
+//!    from the CPU, `sceVideoOutSubmitFlip`, `note_cpu_flip`), the title's next
 //!    submission is held (its submit call waits) until every queue has
 //!    completed its work, GPU work and deferred effects included
 //!    (`Ctl::Finish`).
@@ -257,6 +258,15 @@ mod digest_tests {
     use super::*;
 
     #[test]
+    fn a_flip_starts_the_frame_when_armed_and_ends_it_when_recording() {
+        assert_eq!(after_flip(Phase::Armed), Phase::Start);
+        assert_eq!(after_flip(Phase::Recording), Phase::End);
+        for p in [Phase::Off, Phase::Start, Phase::End] {
+            assert_eq!(after_flip(p), p);
+        }
+    }
+
+    #[test]
     fn replay_input_fingerprint_preserves_order_within_queue() {
         let a = (1, vec![(0x1000, 1)], vec![vec![1, 0, 0, 0]]);
         let b = (2, vec![(0x2000, 1)], vec![vec![2, 0, 0, 0]]);
@@ -316,7 +326,7 @@ pub fn note_submitted(queue: u32, bufs: &[(u64, u32)]) {
     match g.phase {
         Phase::Armed => {
             if super::has_flip(bufs) {
-                g.phase = Phase::Start;
+                g.phase = after_flip(g.phase);
                 CV.notify_all();
             }
         }
@@ -325,11 +335,36 @@ pub fn note_submitted(queue: u32, bufs: &[(u64, u32)]) {
             let copies = bufs.iter().map(|&(a, n)| if super::cp::guest_readable(a, 4 * n as u64) { read(a, 4 * n as usize) } else { Vec::new() }).collect();
             g.frame.push((queue, bufs.to_vec(), copies));
             if g.phase == Phase::Recording && super::has_flip(bufs) {
-                g.phase = Phase::End;
+                g.phase = after_flip(g.phase);
                 CV.notify_all();
             }
         }
         _ => {}
+    }
+}
+
+/// Where a flip moves the capture: armed, the next submission of any queue
+/// starts the frame; recording, the frame ends there. Other phases stay.
+fn after_flip(p: Phase) -> Phase {
+    match p {
+        Phase::Armed => Phase::Start,
+        Phase::Recording => Phase::End,
+        p => p,
+    }
+}
+
+/// A flip the title submits from the CPU (`sceVideoOutSubmitFlip`): its
+/// frames carry no flip packet, and the submissions before the call are the
+/// frame's GPU work, so the call is the frame's end as a flip packet is.
+pub fn note_cpu_flip() {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut g = ST.lock();
+    let next = after_flip(g.phase);
+    if next != g.phase {
+        g.phase = next;
+        CV.notify_all();
     }
 }
 
@@ -590,7 +625,7 @@ pub fn start(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) -> 
 fn record() -> bool {
     for attempt in 1..=3 {
         if !wait_held(Phase::Start, Duration::from_secs(30)) {
-            crate::warn!("replay: no flip followed by a submission within 30 s: stopped");
+            crate::warn!("replay: no flip (packet or CPU) followed by a submission within 30 s: stopped");
             return false;
         }
         if !quiesce(QUIET) {

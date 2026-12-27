@@ -4086,29 +4086,72 @@ pub(crate) fn cpu_threads() -> Vec<(&'static str, u32)> {
 }
 
 /// Whether one of the command buffers (address, dwords) holds a flip (the
-/// private FLIP packet) in its top level.
+/// private FLIP packet), in its top level or in a buffer its INDIRECT_BUFFER
+/// packets call (two levels: a title that builds its frame in buffers it
+/// calls from the one it submits flips there).
 pub(crate) fn has_flip(bufs: &[(u64, u32)]) -> bool {
-    use guest_gpu::opcodes::{pop, DS_MAGIC};
-    bufs.iter().any(|&(addr, size)| {
-        let mut i = 0u64;
-        while i < size as u64 {
-            let a = addr + 4 * i;
-            if !cp::guest_readable(a, 12) {
-                return false;
-            }
-            let h = unsafe { *(::platform::guestspace::host(a as u64) as *const u32) };
-            if h >> 30 != 3 {
-                i += 1;
-                continue;
-            }
-            let n = ((h >> 16) & 0x3FFF) as u64 + 1;
-            if (h >> 8) & 0xFF == 0x10 && n >= 2 && unsafe { *(::platform::guestspace::host(((a + 4)) as u64) as *const u32) } == DS_MAGIC && unsafe { *(::platform::guestspace::host(((a + 8)) as u64) as *const u32) } == pop::FLIP {
-                return true;
-            }
-            i += n + 1;
+    let read = |addr: u64, size: u32| -> Option<&'static [u32]> {
+        if !cp::guest_readable(addr, 4 * size as u64) {
+            return None;
         }
-        false
-    })
+        Some(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u32, size as usize) })
+    };
+    bufs.iter().any(|&(addr, size)| read(addr, size).is_some_and(|w| words_have_flip(w, 2, &read)))
+}
+
+/// [`has_flip`] over one buffer's dwords; `read` gives a called buffer's.
+fn words_have_flip<'a>(w: &[u32], depth: u32, read: &dyn Fn(u64, u32) -> Option<&'a [u32]>) -> bool {
+    use guest_gpu::opcodes::{pop, DS_MAGIC};
+    let mut i = 0usize;
+    while i < w.len() {
+        let h = w[i];
+        if h >> 30 != 3 {
+            i += 1;
+            continue;
+        }
+        let n = ((h >> 16) & 0x3FFF) as usize + 1;
+        match (h >> 8) & 0xFF {
+            0x10 if n >= 2 && w.get(i + 1) == Some(&DS_MAGIC) && w.get(i + 2) == Some(&pop::FLIP) => return true,
+            0x3F if depth > 0 && i + 3 < w.len() => {
+                let target = (w[i + 1] & !3) as u64 | ((w[i + 2] as u64 & 0xFFFF) << 32);
+                let dw = w[i + 3] & 0xF_FFFF;
+                if target != 0 && dw != 0 && read(target, dw).is_some_and(|c| words_have_flip(c, depth - 1, read)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += n + 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod flip_scan_tests {
+    use super::words_have_flip;
+    use guest_gpu::opcodes::{pop, DS_MAGIC};
+
+    /// A flip packet is found in the submitted buffer, in a buffer it calls and in one that
+    /// calls, two levels down; not three levels down, and not in a NOP of other words.
+    #[test]
+    fn flips_in_called_buffers_are_found() {
+        let nop = |words: &[u32]| [&[0xC000_1000 | ((words.len() as u32 - 1) << 16)][..], words].concat();
+        let flip = nop(&[DS_MAGIC, pop::FLIP, 0, 1, 0, 0, 0]);
+        let call = |addr: u64, dw: u32| vec![0xC002_3F00, addr as u32, (addr >> 32) as u32, dw];
+        let other = nop(&[DS_MAGIC, pop::FLIP + 7, 0]);
+        let a = flip.clone();
+        let b = call(0x1000, a.len() as u32);
+        let c = call(0x2000, b.len() as u32);
+        let d = call(0x3000, c.len() as u32);
+        let mem = [(0x1000u64, a.clone()), (0x2000, b.clone()), (0x3000, c.clone())];
+        let read = |addr: u64, dw: u32| mem.iter().find(|m| m.0 == addr && m.1.len() == dw as usize).map(|m| &m.1[..]);
+        assert!(words_have_flip(&a, 2, &read));
+        assert!(words_have_flip(&[other.clone(), b.clone()].concat(), 2, &read));
+        assert!(words_have_flip(&c, 2, &read));
+        assert!(!words_have_flip(&d, 2, &read));
+        assert!(!words_have_flip(&other, 2, &read));
+        assert!(!words_have_flip(&b, 0, &read));
+    }
 }
 
 fn buffer_copy(addr: u64, size: u32) -> Vec<u32> {

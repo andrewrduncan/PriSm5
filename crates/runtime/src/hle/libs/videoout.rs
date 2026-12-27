@@ -843,6 +843,7 @@ sysv! {
         if r == 0 {
             let n = (crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) + 1).max(crate::gpu::capture::flips() + 1);
             crate::gpu::capture::on_flip(n);
+            crate::gpu::replay::note_cpu_flip();
         }
         r
     }
