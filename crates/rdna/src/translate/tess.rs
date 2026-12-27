@@ -169,14 +169,18 @@ impl Tess {
         n.div_ceil(wave) * wave
     }
 
-    /// The (u, v) of corner `c` of a patch's triangles, wound as VGT_TF_PARAM says.
+    /// The (u, v) of corner `c` of a patch's triangles, wound as VGT_TF_PARAM says. The
+    /// hardware's TRIANGLE_CCW is a negative signed area in (u, v) and TRIANGLE_CW a positive one:
+    /// the other way round from the API's names, which drivers swap when they set the register
+    /// (an API's ccw domain is the hardware's CW). Wound the other way, every triangle of a
+    /// patch that faces the camera is culled as a back face.
     pub fn corners(&self) -> Vec<(f32, f32)> {
         let mut v: Vec<(f32, f32)> = if self.domain == DOMAIN_TRI {
             vec![(1.0, 0.0), (0.0, 1.0), (0.0, 0.0)]
         } else {
             vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)]
         };
-        if !self.ccw {
+        if self.ccw {
             for t in v.chunks_mut(3) {
                 t.swap(1, 2);
             }
@@ -227,9 +231,17 @@ mod tests {
         assert_eq!(Tess { level: 9, cull: true, ..q }.verts_per_patch(), 486);
         assert_eq!(Tess { level: 9, ..q }.verts_per_patch(), 6);
         assert_eq!(Tess { level: 9, cull: true, domain: DOMAIN_TRI, ..q }.verts_per_patch(), 3);
-        assert_eq!(q.corners()[..3], [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]);
+        assert_eq!(q.corners()[..3], [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0)]);
         let cw = Tess { ccw: false, ..q };
-        assert_eq!(cw.corners()[..3], [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0)]);
+        assert_eq!(cw.corners()[..3], [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]);
+        // Every triangle of either domain: TRIANGLE_CCW (topology 3) negative in (u, v), CW positive.
+        let area = |t: &[(f32, f32)]| (t[1].0 - t[0].0) * (t[2].1 - t[0].1) - (t[2].0 - t[0].0) * (t[1].1 - t[0].1);
+        for domain in [DOMAIN_TRI, DOMAIN_QUAD] {
+            for ccw in [true, false] {
+                let c = Tess { domain, ccw, ..q }.corners();
+                assert!(c.chunks(3).all(|t| (area(t) < 0.0) == ccw), "domain {domain}, ccw {ccw}: {c:?}");
+            }
+        }
         assert_eq!(q.threads(64), 128);
         let t = Tess { domain: DOMAIN_TRI, ..q };
         assert_eq!(t.corners().len(), 3);
