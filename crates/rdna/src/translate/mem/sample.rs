@@ -277,7 +277,7 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
     // (`ms_fetch`); it takes no level, so no size of a level is asked for on the way.
     let ms_host = tr.spec.ms_real
         && matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray)
-        && tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| !tr.runtime_images.contains_key(&r) && !tr.image_tables.contains_key(&r));
+        && tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| !tr.runtime_images.contains_key(&r));
     // Vulkan compares only on depth formats (on the RTX 4090 not R16_UNORM,
     // R16/R32_SFLOAT): comparisons on color views are emulated with a plain
     // sampler (`compare_texels`).
