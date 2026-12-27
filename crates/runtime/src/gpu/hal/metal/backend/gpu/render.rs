@@ -915,7 +915,7 @@ fn open(r: &mut Rec) -> Option<Mtl<dyn MTL4RenderCommandEncoder>> {
         e.setLabel(Some(l));
     }
     if !r.scoped_in(&*e, RENDER_STAGES) && !r.barred.is_empty() {
-        e.barrierAfterQueueStages_beforeStages_visibilityOptions(r.barred, RENDER_STAGES, MTL4VisibilityOptions::Device);
+        e.barrierAfterQueueStages_beforeStages_visibilityOptions(r.barred, RENDER_STAGES, super::visibility());
         if !super::sticky_barrier() {
             r.barred = MTLStages::empty();
         }

@@ -577,6 +577,19 @@ fn sticky_barrier() -> bool {
     *ON.get_or_init(|| std::env::var("METAL_STICKY_BARRIER").ok().as_deref() != Some("0"))
 }
 
+/// What the barriers make visible: also between GPU addresses of the same memory (guest memory
+/// imported by more than one buffer), which `Device` alone does not promise. Without it GTA VI's
+/// ray tree passes read old data left by an earlier pass of the same command buffer, and walked in
+/// circles (2026-12-26: the loop watchdog stopped ~51,000 threads of cs 0xf40a4f5600 in most runs,
+/// none in five with it). `METAL_ALIAS_BARRIER=0` turns it off.
+fn visibility() -> MTL4VisibilityOptions {
+    static V: OnceLock<MTL4VisibilityOptions> = OnceLock::new();
+    *V.get_or_init(|| match std::env::var("METAL_ALIAS_BARRIER").ok().as_deref() {
+        Some("0") => MTL4VisibilityOptions::Device,
+        _ => MTL4VisibilityOptions::Device | MTL4VisibilityOptions::ResourceAlias,
+    })
+}
+
 const COMPUTE_STAGES: MTLStages = MTLStages::Dispatch.union(MTLStages::Blit);
 const RENDER_STAGES: MTLStages = MTLStages::Vertex.union(MTLStages::Fragment).union(MTLStages::Object).union(MTLStages::Mesh);
 const ALL_STAGES: MTLStages = COMPUTE_STAGES.union(RENDER_STAGES);
@@ -702,7 +715,7 @@ impl Rec {
         self.close();
         let e = encoder(|| self.cb.computeCommandEncoder()).expect("Metal: compute encoder");
         if !self.scoped_in(&*e, COMPUTE_STAGES) && !self.barred.is_empty() {
-            e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, COMPUTE_STAGES, MTL4VisibilityOptions::Device);
+            e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, COMPUTE_STAGES, visibility());
             if !sticky_barrier() {
                 self.barred = MTLStages::empty();
             }
@@ -724,7 +737,7 @@ impl Rec {
             e.setLabel(Some(l));
         }
         if !self.scoped_in(&*e, RENDER_STAGES) && !self.barred.is_empty() {
-            e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, RENDER_STAGES, MTL4VisibilityOptions::Device);
+            e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, RENDER_STAGES, visibility());
             if !sticky_barrier() {
                 self.barred = MTLStages::empty();
             }
@@ -1474,10 +1487,10 @@ impl GpuBackend for Metal {
                 let inner = after & COMPUTE_STAGES;
                 let b = if (before & COMPUTE_STAGES).is_empty() { COMPUTE_STAGES } else { before & COMPUTE_STAGES };
                 if !inner.is_empty() {
-                    e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, MTL4VisibilityOptions::Device);
+                    e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, visibility());
                 }
                 if !scoped {
-                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, MTL4VisibilityOptions::Device);
+                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, visibility());
                 }
             }
             Enc::Render(e) => {
@@ -1485,10 +1498,10 @@ impl GpuBackend for Metal {
                 let inner = after & RENDER_STAGES;
                 let b = if (before & RENDER_STAGES).is_empty() { RENDER_STAGES } else { before & RENDER_STAGES };
                 if !inner.is_empty() {
-                    e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, MTL4VisibilityOptions::Device);
+                    e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, visibility());
                 }
                 if !scoped {
-                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, MTL4VisibilityOptions::Device);
+                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, visibility());
                 }
             }
             Enc::None => {}
@@ -1604,7 +1617,7 @@ impl GpuBackend for Metal {
             sub.layer_count = layers;
             let from = BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub, image_offset: c.src_offset, image_extent: c.extent };
             buffer_image(&e, tb, st, &si, &from, false);
-            e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Blit, MTLStages::Blit, MTL4VisibilityOptions::Device);
+            e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Blit, MTLStages::Blit, visibility());
             let conv = |v: u32| v.div_ceil(sb) * db;
             let mut dsub = c.dst_subresource;
             dsub.layer_count = layers;
@@ -2558,7 +2571,7 @@ pub fn encode_external(cmd: Cmd, f: impl FnOnce(&ProtocolObject<dyn MTL4CommandB
     let mut r = rec(cmd);
     r.close();
     let e = encoder(|| r.cb.computeCommandEncoder()).expect("Metal: compute encoder");
-    e.barrierAfterQueueStages_beforeStages_visibilityOptions(ALL_STAGES, COMPUTE_STAGES, MTL4VisibilityOptions::Device);
+    e.barrierAfterQueueStages_beforeStages_visibilityOptions(ALL_STAGES, COMPUTE_STAGES, visibility());
     e.setComputePipelineState(&one.1);
     e.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
     e.updateFence_afterEncoderStages(&one.0, MTLStages::Dispatch);
@@ -2789,7 +2802,7 @@ fn dispatch_at(cmd: Cmd, base: [u32; 3], count: [u32; 3], indirect: Option<u64>)
         once!("metal: dispatch_base on a pipeline made without dispatch_base; base ignored");
     }
     if dispatch_barrier() {
-        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(COMPUTE_STAGES, COMPUTE_STAGES, MTL4VisibilityOptions::Device);
+        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(COMPUTE_STAGES, COMPUTE_STAGES, visibility());
     }
     e.setComputePipelineState(&p.state);
     match indirect {
