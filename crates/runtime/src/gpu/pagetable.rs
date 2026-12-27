@@ -775,6 +775,78 @@ fn apply(entries: &mut [u64], first: u64, dev: u64) {
 struct Mirrored {
     seen: Option<super::fe2::MirrorSeen>,
     bits: Vec<u64>,
+    /// Pages placed for GPU work whose upload is not queued yet: flagged with the batch of each
+    /// command that reads through the table (`OWN`), not for the batches before it.
+    early: Vec<u64>,
+}
+
+/// Words of 64 pages (the first page's number, the pages).
+pub type OwnFlags = Vec<(u64, u64)>;
+
+/// All chunks' `Mirrored::early` as of the last look, for the batch being recorded of whoever asks.
+static OWN: Mutex<Option<std::sync::Arc<OwnFlags>>> = Mutex::new(None);
+
+/// Batches submitted with flags of their own, and the pages of those.
+pub static OWN_FLAGGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `DS_PT_OWN=0`: such pages are flagged for all batches at once, as before 2026-12-27 (a batch
+/// submitted before the one with their upload then read what the mirror held).
+fn own_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PT_OWN").ok().as_deref() != Some("0"))
+}
+
+/// The batch about to be submitted reads through the table with the pages `own` in the mirror
+/// (`point_at_mirror`): their flags are queued, to go ahead of it. Called in submission order, before
+/// the batch's `pending_for`. A page the mirror lost meanwhile (the title's CPU wrote it) stays with
+/// guest memory.
+pub(super) fn own_flags(own: &[(u64, u64)]) {
+    if own.is_empty() || !made() {
+        return;
+    }
+    let mut p = PENDING.lock();
+    let mut m = MIRRORED.lock();
+    let mut pages = 0u64;
+    for &(first, bits) in own {
+        let Some((&at, x)) = m.range_mut(..=first).next_back().filter(|(at, x)| first < **at + 64 * x.bits.len() as u64) else { continue };
+        let w = ((first - at) / 64) as usize;
+        let new = bits & !x.bits[w] & super::fe2::mirror_word(PT_BASE + (first << PT_PAGE_SHIFT));
+        if new == 0 {
+            continue;
+        }
+        // (Ours from here on: the next look at the chunk takes them back if they are no longer there.)
+        x.bits[w] |= new;
+        x.seen = None;
+        seen_at(at).store(0, Ordering::Release);
+        pages += new.count_ones() as u64;
+        p.extend(runs_of(new).map(|(k, n)| Run::table(first + k, n, FLAG_ON)));
+    }
+    drop(m);
+    drop(p);
+    if pages != 0 {
+        super::fe2::any_changed();
+        OWN_FLAGGED[0].fetch_add(1, Ordering::Relaxed);
+        OWN_FLAGGED[1].fetch_add(pages, Ordering::Relaxed);
+    }
+}
+
+/// The runs of set bits of a word: (first, how many).
+fn runs_of(mut bits: u64) -> impl Iterator<Item = (u64, u64)> {
+    std::iter::from_fn(move || {
+        (bits != 0).then(|| {
+            let k = bits.trailing_zeros() as u64;
+            let n = (!(bits >> k)).trailing_zeros().min(64 - k as u32) as u64;
+            bits &= !((u64::MAX >> (64 - n)) << k);
+            (k, n)
+        })
+    })
+}
+
+#[test]
+fn a_words_runs() {
+    assert_eq!(runs_of(0).count(), 0);
+    assert_eq!(runs_of(u64::MAX).collect::<Vec<_>>(), [(0, 64)]);
+    assert_eq!(runs_of(0b1011 | 1 << 63).collect::<Vec<_>>(), [(0, 2), (3, 1), (63, 1)]);
 }
 
 /// By the chunk's first page (`point_at_mirror`). Locked after `PENDING`.
@@ -816,6 +888,7 @@ fn not_mirrored(first: u64, n: u64) {
             let base = at + 64 * w;
             let (a, b) = (first.max(base) - base, end.min(base + 64) - base);
             m.bits[w as usize] &= !((u64::MAX >> (64 - (b - a))) << a);
+            m.early[w as usize] &= !((u64::MAX >> (64 - (b - a))) << a);
         }
     }
     super::fe2::any_changed();
@@ -832,23 +905,27 @@ fn mirror_entries() -> bool {
 /// in the mirror (`fe2::mirror_pages`) are flagged so, the others not. A ray walks hundreds of tree
 /// nodes; from system memory each is a transfer over the bus, and what earlier commands of the
 /// batch built is in the mirror alone.
-pub fn point_at_mirror(want: u32, ep: u32) {
+///
+/// The answer: pages to flag for the command's own batch and those after it (`own_flags`), as their
+/// upload is in a batch not queued yet. Flagged at once, for all, a batch recorded before that one and
+/// submitted before it read a mirror page nothing had been copied to (parallel recorders, 2026-12-27).
+pub fn point_at_mirror(want: u32, ep: u32) -> Option<std::sync::Arc<OwnFlags>> {
     let va = super::resident::mirror_address();
     if !made() || va == 0 || va != MIRROR_AT.load(Ordering::Relaxed) || !mirror_entries() || !super::fe2::on() {
-        return;
+        return None;
     }
     // (Read before anything looked at: a change during the look makes the next one look again.)
     let stamp = super::fe2::mirror_stamp();
     if super::tune::mirror_still() && still(LOOKED.load(Ordering::Acquire), stamp, want) {
         MIRROR_STATS[7].fetch_add(1, Ordering::Relaxed);
-        return;
+        return OWN.lock().clone();
     }
     let t0 = std::time::Instant::now();
     let first_of = |at: u64| (at - PT_BASE) >> PT_PAGE_SHIFT;
     // (Chunks whose pages changed, with their bits: looked up without the locks, which the takes
     // would hold for long.)
     let mut news = Vec::new();
-    let (takes, pages, holds) = super::fe2::mirror_pages(want, ep, |a| known((a - PT_BASE) >> PT_PAGE_SHIFT), |at, changes, host| super::fe2::seen_view(SEEN[super::fe2::chunk_no(at)].load(Ordering::Acquire), changes, host), |at, seen, bits| news.push((first_of(at), seen, *bits)));
+    let (takes, pages, holds) = super::fe2::mirror_pages(want, ep, |a| known((a - PT_BASE) >> PT_PAGE_SHIFT), |at, changes, host| super::fe2::seen_view(SEEN[super::fe2::chunk_no(at)].load(Ordering::Acquire), changes, host), |at, seen, bits, early| news.push((first_of(at), seen, *bits, *early)));
     let checked = t0.elapsed();
     if !news.is_empty() {
         flag_pages(&news);
@@ -865,23 +942,28 @@ pub fn point_at_mirror(want: u32, ep: u32) {
     for (k, v) in [1, 0, 0, (t0.elapsed() - checked).as_micros() as u64, takes, pages, checked.as_micros() as u64].into_iter().enumerate() {
         MIRROR_STATS[k].fetch_add(v, Ordering::Relaxed);
     }
+    OWN.lock().clone()
 }
 
 /// Queues the flags of the pages that changed: per chunk its first page, what its bits reflect, the
-/// bits.
-fn flag_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS])]) {
+/// bits, and the pages left to the batches that read them (`Mirrored::early`).
+#[allow(clippy::type_complexity)]
+fn flag_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS], [u64; super::fe2::WORDS])]) {
     let mut p = PENDING.lock();
     let mut m = MIRRORED.lock();
     // (Runs of pages to change, joined across words: (first page, pages, into the mirror).)
     let mut runs: Vec<(u64, u64, bool)> = Vec::new();
-    for (first, seen, bits) in news {
-        let m = m.entry(*first).or_insert_with(|| Mirrored { seen: None, bits: vec![0; bits.len()] });
+    for (first, seen, bits, early) in news {
+        let m = m.entry(*first).or_insert_with(|| Mirrored { seen: None, bits: vec![0; bits.len()], early: vec![0; bits.len()] });
         // (Another recorder looked at the chunk later and was here first.)
         if m.seen.is_some_and(|s| s.newer_than(seen)) {
             continue;
         }
         m.seen = Some(*seen);
         for (w, (had, &now)) in m.bits.iter_mut().zip(bits).enumerate() {
+            // (A page told apart keeps the flag it has: on, a batch submitted with it wants it.)
+            let now = if own_on() { now | *had & early[w] } else { now | early[w] };
+            m.early[w] = if own_on() { early[w] & !now } else { 0 };
             let mut diff = *had ^ now;
             *had = now;
             while diff != 0 {
@@ -899,6 +981,9 @@ fn flag_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS])]) 
         }
     }
     p.extend(runs.iter().map(|&(first, n, on)| Run::table(first, n, if on { FLAG_ON } else { FLAG_OFF })));
+    // (Before `seen` says these chunks are looked at: who finds that takes this list.)
+    let own: OwnFlags = m.iter().flat_map(|(&at, m)| m.early.iter().enumerate().filter(|x| *x.1 != 0).map(move |(w, &b)| (at + 64 * w as u64, b))).collect();
+    *OWN.lock() = (!own.is_empty()).then(|| std::sync::Arc::new(own));
     // (Who finds these needs the flags queued: after them.)
     for (first, ..) in news {
         if let Some(s) = m.get(first).and_then(|m| m.seen) {
