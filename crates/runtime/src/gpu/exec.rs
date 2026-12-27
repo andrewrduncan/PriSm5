@@ -11883,6 +11883,59 @@ fn args_pipe() -> Result<&'static super::images::DetilePipe, String> {
     .map_err(|e| e.clone())
 }
 
+/// `rdna::kernels::draw_args` on the card: the words its flags name are left out of plain, indexed,
+/// mesh and triangle draws; everything else is as without them.
+#[cfg(gpu_vulkan)]
+#[test]
+#[ignore = "needs a GPU"]
+fn a_record_read_on_the_card_leaves_out_untaken_words() {
+    use rdna::kernels::{ARGS_INDEXED, ARGS_MESH, ARGS_NO_BASE, ARGS_NO_INSTANCE, ARGS_PLAIN, ARGS_TRIS, ARGS_TRIS_INDEXED};
+    crate::hle::kernel::time::init();
+    super::vk::init().unwrap();
+    let (buf, _m, p) = hal::host_buffer(4096, hal::BufUsage::STORAGE | hal::BufUsage::ADDRESS).unwrap();
+    let at = hal::buffer_address(buf);
+    let p = p as *mut u32;
+    let pipe = args_pipe().unwrap();
+    let run = |kind: u32, record: [u32; 5]| -> ([u32; 8], [u32; 8]) {
+        // The arguments at 0, the draw's at 64, a triangle draw's record at 128 (its indices' address first).
+        unsafe {
+            std::slice::from_raw_parts_mut(p, 64).fill(0xDEAD_BEEF);
+            std::slice::from_raw_parts_mut(p, 5).copy_from_slice(&record);
+            std::slice::from_raw_parts_mut(p.add(32), 2).copy_from_slice(&[0x1000, 0]);
+        }
+        let (dst, rec) = (at + 64, at + 128);
+        let pc = [at as u32, (at >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, 64, 0, 2 | 256, rec as u32, (rec >> 32) as u32];
+        super::images::with(|im| {
+            im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+                cmd.push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &pc.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+                cmd.dispatch(1, 1, 1);
+                let host = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::HOST_READ);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::HOST, &[host], &[]);
+            })
+        });
+        unsafe { (p.add(16).cast::<[u32; 8]>().read_volatile(), p.add(32).cast::<[u32; 8]>().read_volatile()) }
+    };
+    for flags in 0..4 {
+        let (no_base, no_first) = (flags & 1 != 0, flags & 2 != 0);
+        let f = no_base as u32 * ARGS_NO_BASE | no_first as u32 * ARGS_NO_INSTANCE;
+        let base = |v: u32| if no_base { 0 } else { v };
+        let first = |v: u32| if no_first { 0 } else { v };
+        // Plain: count, instances, first vertex, first instance.
+        assert_eq!(run(ARGS_PLAIN | f, [1138, 1, 1, 7, 9]).0[..4], [1138, 1, base(1), first(7)], "plain, flags {f}");
+        // Indexed: count, instances, first index, base vertex, first instance.
+        assert_eq!(run(ARGS_INDEXED | f, [36, 2, 30, 40, 50]).0[..5], [36, 2, 30, base(40), first(50)], "indexed, flags {f}");
+        // Points as workgroups of 64: what the stage reads lies behind the counts.
+        assert_eq!(run(ARGS_MESH | f, [130, 2, 1, 7, 9]).0[..7], [3, 2, 1, 0, 130, base(1), first(7)], "mesh, flags {f}");
+        // Triangles: the record's index address, count, start, vertex offset and first instance.
+        let (groups, record) = run(ARGS_TRIS | f, [300, 1, 6, 7, 9]);
+        assert_eq!((groups[0], &record[4..]), (2, &[300, base(6), 0, first(7)][..]), "triangles, flags {f}");
+        let (groups, record) = run(ARGS_TRIS_INDEXED | f, [300, 1, 30, 40, 50]);
+        assert_eq!((groups[0], record[0], &record[4..]), (2, 0x1000 + 60, &[300, 0, base(40), first(50)][..]), "indexed triangles, flags {f}");
+    }
+}
+
 /// Slots of `Exec::clamp_args` (16 bytes each, one more for sizes no program reads), used in turn: far more than the indirect dispatches
 /// clamped in the batches a slot's frames have in flight.
 const CLAMP_SLOTS: u32 = 4096;
