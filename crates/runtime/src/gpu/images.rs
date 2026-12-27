@@ -4581,6 +4581,14 @@ impl Drop for Unsent {
 pub static UPLOADS_UNDER: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 fn count_upload_under(used: &UseStamp) {
+    #[cfg(test)]
+    eprintln!(
+        "upload under: looked up last by {} and {}, recording {}, unsent {:?}",
+        used.0.batch.load(std::sync::atomic::Ordering::Relaxed),
+        used.0.batch_before.load(std::sync::atomic::Ordering::Relaxed),
+        RECORDS.with(|r| r.get()),
+        UNSENT.lock()
+    );
     let mut last = used.0.batch.load(std::sync::atomic::Ordering::Relaxed);
     if last == RECORDS.with(|r| r.get()) {
         last = used.0.batch_before.load(std::sync::atomic::Ordering::Relaxed);
