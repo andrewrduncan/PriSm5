@@ -2379,13 +2379,16 @@ struct LayerStore {
 /// that stores one layer at a time binds a view that ends at that layer, so the array has colour
 /// images of several layer counts here, and each holds only its own stores. None when the newest
 /// write (`newest`) is not one of these stores, or for more layers than a set holds: the newest
-/// image is taken whole.
-fn layer_sources(stores: &[Option<LayerStore>], layers: u32, taken: u64, newest: u64) -> Option<Vec<(ImageKey, LayerSet)>> {
-    if layers <= 1 || layers > LayerSet::MOST || !stores.iter().flatten().any(|s| s.seq == newest) {
+/// image is taken whole. `flat`: the last store through a view of one layer, which `stores` leaves
+/// out (its image says it).
+fn layer_sources(stores: &[Option<LayerStore>], flat: Option<LayerStore>, layers: u32, taken: u64, newest: u64) -> Option<Vec<(ImageKey, LayerSet)>> {
+    let first = [stores.first().copied().flatten(), flat].into_iter().flatten().max_by_key(|s| s.seq);
+    let stores = || std::iter::once(first).chain(stores.iter().skip(1).copied());
+    if layers <= 1 || layers > LayerSet::MOST || !stores().flatten().any(|s| s.seq == newest) {
         return None;
     }
     let mut out: Vec<(ImageKey, LayerSet)> = Vec::new();
-    for (l, s) in stores.iter().enumerate().take(layers as usize) {
+    for (l, s) in stores().enumerate().take(layers as usize) {
         let Some(s) = s.filter(|s| s.seq > taken) else { continue };
         match out.iter_mut().find(|o| o.0 == s.by) {
             Some(o) => o.1.add(l as u32),
@@ -2402,27 +2405,32 @@ fn a_depth_array_takes_each_layer_from_the_view_that_stored_it_last() {
     // Layer 1 through a view of two layers, then layer 2 through one of three.
     let stores = [None, s(2, 7), s(3, 8)];
     let set = LayerSet::of;
-    assert_eq!(layer_sources(&stores, 32, 5, 8), Some(vec![(view(2), set(&[1])), (view(3), set(&[2]))]), "each from its own image");
-    assert_eq!(layer_sources(&stores, 32, 7, 8), Some(vec![(view(3), set(&[2]))]), "one taken already stays as the array has it");
-    assert_eq!(layer_sources(&stores, 2, 5, 8), Some(vec![(view(2), set(&[1]))]), "an array of two layers has no third");
-    assert!(layer_sources(&stores, 32, 5, 9).is_none(), "written otherwise since: the newest image whole");
-    assert_eq!(layer_sources(&[None, None, s(3, 8)], 2, 5, 8), Some(vec![]), "the newest store is past its layers");
+    assert_eq!(layer_sources(&stores, None, 32, 5, 8), Some(vec![(view(2), set(&[1])), (view(3), set(&[2]))]), "each from its own image");
+    assert_eq!(layer_sources(&stores, None, 32, 7, 8), Some(vec![(view(3), set(&[2]))]), "one taken already stays as the array has it");
+    assert_eq!(layer_sources(&stores, None, 2, 5, 8), Some(vec![(view(2), set(&[1]))]), "an array of two layers has no third");
+    assert!(layer_sources(&stores, None, 32, 5, 9).is_none(), "written otherwise since: the newest image whole");
+    assert_eq!(layer_sources(&[None, None, s(3, 8)], None, 2, 5, 8), Some(vec![]), "the newest store is past its layers");
+    assert_eq!(layer_sources(&stores, s(1, 6), 32, 5, 8), Some(vec![(view(1), set(&[0])), (view(2), set(&[1])), (view(3), set(&[2]))]), "the first from a view of one layer");
+    assert_eq!(layer_sources(&stores, s(1, 9), 32, 7, 9), Some(vec![(view(1), set(&[0])), (view(3), set(&[2]))]), "also as the newest of all");
+    assert_eq!(layer_sources(&[s(3, 8)], s(1, 6), 32, 5, 8), Some(vec![(view(3), set(&[0]))]), "stored through a larger view since");
     let mut many = vec![None; 256];
     (many[70], many[255]) = (s(71, 7), s(256, 8));
-    assert_eq!(layer_sources(&many, 256, 5, 8), Some(vec![(view(71), set(&[70])), (view(256), set(&[255]))]), "as many layers as an atlas has");
+    assert_eq!(layer_sources(&many, None, 256, 5, 8), Some(vec![(view(71), set(&[70])), (view(256), set(&[255]))]), "as many layers as an atlas has");
     assert!(set(&[70, 255]).has(255) && !set(&[70, 255]).has(6) && LayerSet::ALL.has(300));
-    assert!(layer_sources(&many, 300, 5, 8).is_none());
-    assert!(layer_sources(&stores, 1, 5, 8).is_none());
+    assert!(layer_sources(&many, None, 300, 5, 8).is_none());
+    assert!(layer_sources(&stores, None, 1, 5, 8).is_none());
     // A view dropped takes its notes with it, the last one the array's; one remade hands them on.
     let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
     let at = (0x1000_0000, 1024, 1024);
     im.layer_stores.insert(at, stores.to_vec());
-    im.layer_stores_moved(&view(2), &view(4));
+    im.layer_stores_moved(&view(2), &view(4), 7);
     assert_eq!(im.layer_stores[&at], [None, s(4, 7), s(3, 8)]);
     im.layer_stores_dropped(&view(4));
     assert_eq!(im.layer_stores[&at], [None, None, s(3, 8)]);
     im.layer_stores_dropped(&view(3));
     assert!(im.layer_stores.is_empty());
+    im.layer_stores_moved(&view(1), &view(4), 9);
+    assert_eq!(im.layer_stores[&at], [s(4, 9)], "one of one layer remade with more: noted from here on");
 }
 
 /// The color format GPU work writes a depth surface's depth plane through
@@ -16872,7 +16880,7 @@ impl Images {
             Some(g)
         });
         let Some(prev) = self.map_remove(&old) else { return Err("merge_layers: image gone".into()) };
-        self.layer_stores_moved(&old, &into);
+        self.layer_stores_moved(&old, &into, prev.write_gen);
         let aspect = aspects(old.format);
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
@@ -16930,8 +16938,18 @@ impl Images {
         self.remake(old, layers, big_on_small_card(&ImageKey { layers, ..old }), false)
     }
 
-    /// The layers colour view `old` stored last are `new`'s, which holds them.
-    fn layer_stores_moved(&mut self, old: &ImageKey, new: &ImageKey) {
+    /// The layers colour view `old` stored last are `new`'s, which holds them. `seq`: `old`'s last
+    /// store (one of a view of one layer is in no note before: `layer_sources`).
+    fn layer_stores_moved(&mut self, old: &ImageKey, new: &ImageKey, seq: u64) {
+        if old.layers == 1 && new.layers > 1 && seq != 0 && !old.ty3d && matches!(old.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) {
+            let stores = self.layer_stores.entry((old.base, old.width, old.height)).or_default();
+            if stores.is_empty() {
+                stores.push(None);
+            }
+            if stores[0].is_none_or(|s| s.seq < seq) {
+                stores[0] = Some(LayerStore { by: *new, seq });
+            }
+        }
         for s in self.layer_stores.get_mut(&(old.base, old.width, old.height)).into_iter().flatten().flatten().filter(|s| s.by == *old) {
             s.by = *new;
         }
@@ -16952,7 +16970,8 @@ impl Images {
     /// What names image `old` names `new_key`, which holds its contents: its stencil plane's and
     /// metadata's owner, and the clears pending on it.
     fn replaced(&mut self, old: ImageKey, new_key: ImageKey) {
-        self.layer_stores_moved(&old, &new_key);
+        let stored = self.map.get(&new_key).or_else(|| self.map.get(&old)).map_or(0, |i| i.write_gen);
+        self.layer_stores_moved(&old, &new_key, stored);
         // (Its planes are noted again at its next bind as a target.)
         self.planes.drop_image(&old);
         for v in self.stencil_of.values_mut() {
@@ -17841,15 +17860,15 @@ impl Images {
                 continue;
             }
             let Some(dst) = self.map.get(k) else { continue };
-            let src = self
-                .by_base
-                .get(&k.base)
-                .into_iter()
-                .flatten()
-                .filter_map(|kk| self.map.get(kk))
-                .filter(|i| i.gpu_written && i.key.format == feed && !i.key.ty3d && i.key.width == k.width && i.key.height == k.height && i.write_gen > dst.block_gen)
-                .max_by_key(|i| i.write_gen);
-            let Some(src) = src else { continue };
+            let newer = || {
+                self.by_base
+                    .get(&k.base)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|kk| self.map.get(kk))
+                    .filter(|i| i.gpu_written && i.key.format == feed && !i.key.ty3d && i.key.width == k.width && i.key.height == k.height && i.write_gen > dst.block_gen)
+            };
+            let Some(src) = newer().max_by_key(|i| i.write_gen) else { continue };
             let copy = |src: &Image, only: LayerSet, seq: u64| DepthCopy {
                 key: *k,
                 dst: dst.image,
@@ -17864,7 +17883,8 @@ impl Images {
                 stencil: None,
             };
             let stores = if super::tune::depth_layers() { self.layer_stores.get(&(k.base, k.width, k.height)) } else { None };
-            let Some(from) = stores.and_then(|s| layer_sources(s, k.layers, dst.block_gen, src.write_gen)) else {
+            let flat = || newer().filter(|i| i.key.layers == 1).max_by_key(|i| i.write_gen).map(|i| LayerStore { by: i.key, seq: i.write_gen });
+            let Some(from) = stores.and_then(|s| layer_sources(s, flat(), k.layers, dst.block_gen, src.write_gen)) else {
                 out.push(copy(src, LayerSet::ALL, src.write_gen));
                 continue;
             };
@@ -23558,8 +23578,8 @@ impl Images {
         let img = self.map.get_mut(&key).unwrap();
         let mut again = false;
         if mark_storage {
-            // (Also a view of one layer: an array here takes its first layer from it.)
-            if matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && !key.ty3d {
+            // (Not a view of one layer, as most targets here are: its image's `write_gen` says it.)
+            if matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && key.layers > 1 && !key.ty3d {
                 let stores = self.layer_stores.entry((key.base, key.width, key.height)).or_default();
                 if stores.len() < (base_layer + layer_count) as usize {
                     stores.resize((base_layer + layer_count) as usize, None);
