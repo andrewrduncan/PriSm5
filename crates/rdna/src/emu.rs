@@ -785,6 +785,18 @@ impl<'a, E: Env> Group<'a, E> {
                 wv.set_s64(d, x);
                 wv.scc = x != 0;
             }
+            "s_wqm_b32" | "s_wqm_b64" => {
+                // RDNA2 ISA §12.3, printed p111: each nonempty quad becomes full.
+                let wide = name.ends_with("b64");
+                let x = if wide { self.sop64(w, ins, s)? } else { a32()? as u64 };
+                let mut result = 0u64;
+                for bit in (0..if wide { 64 } else { 32 }).step_by(4) {
+                    if (x >> bit) & 15 != 0 { result |= 15u64 << bit; }
+                }
+                let wv = &mut self.waves[w];
+                if wide { wv.set_s64(d, result); } else { wv.set_s(d, result as u32); }
+                wv.scc = result != 0;
+            }
             "s_brev_b32" => {
                 let x = a32()?.reverse_bits();
                 self.waves[w].set_s(d, x);
@@ -3403,6 +3415,40 @@ mod volume_tests {
         assert_eq!([v(6), v(7), v(8)], [0x1234_9234, 0x9234_56AB, 0x1234_FFF0]);
         drop(g);
         assert_eq!(env.m[8..16], [8, 0xAB, 10, 11, 12, 0xAB, 0x56, 15]);
+    }
+
+    // RDNA2 ISA §12.3, printed p111: expand nonempty nibbles and set SCC.
+    #[test]
+    fn whole_quad_masks_cover_both_halves_and_update_scc() {
+        for wave64 in [false, true] {
+            for wide in [false, true] {
+                for (input, expected) in [
+                    (0u64, 0u64),
+                    (1, 15),
+                    (0x8000_0000, 0xf000_0000),
+                    (0x1_0000_0000, 0xf_0000_0000),
+                    (0x8000_0000_0000_0000, 0xf000_0000_0000_0000),
+                    (0x0124_8000_0000_8421, 0x0fff_f000_0000_ffff),
+                ] {
+                    let mut a = crate::asm::Asm::new();
+                    a.sop1(if wide { "s_wqm_b64" } else { "s_wqm_b32" }, 8, crate::asm::Src::S(12));
+                    a.end();
+                    let prog = crate::decode_program(&a.words()).unwrap();
+                    let mut env = Volume { nan: false };
+                    let mut l = launch();
+                    l.wave64 = wave64;
+                    let mut g = Group::new(&prog, &mut env, l);
+                    g.waves[0].set_s64(12, input);
+                    g.waves[0].set_s64(8, 0x1234_5678_aaaa_aaaa);
+                    g.waves[0].scc = input == 0;
+                    g.run(100).unwrap();
+                    let w = &g.waves[0];
+                    assert_eq!(w.s[8], expected as u32);
+                    assert_eq!(w.s[9], if wide { (expected >> 32) as u32 } else { 0x1234_5678 });
+                    assert_eq!(w.scc, if wide { expected != 0 } else { expected as u32 != 0 });
+                }
+            }
+        }
     }
 
     /// s_bitreplicate_b64_b32: bit i of the source into bits 2i and 2i+1 (the masks of a wave64 scan's steps).

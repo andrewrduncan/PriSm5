@@ -441,11 +441,41 @@ fn scalars_between(wave64: bool) -> Case {
     Case { name: format!("scalars between vector code, wave{lanes}"), wave64, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
 }
 
+/// RDNA2 ISA §12.3, printed p111: quad expansion and SCC, including bits 31/32/63.
+fn whole_quad_mask(wave64: bool, wide: bool) -> Case {
+    let lanes = if wave64 { 64 } else { 32 };
+    let values = [
+        (0u64, 0u64), (1, 15), (0x8000_0000, 0xf000_0000),
+        (0x1_0000_0000, 0xf_0000_0000),
+        (0x8000_0000_0000_0000, 0xf000_0000_0000_0000),
+    ];
+    let mut a = Asm::new();
+    prologue(&mut a);
+    let mut expect = Vec::new();
+    for (k, (input, result)) in values.into_iter().enumerate() {
+        a.sop1("s_mov_b32", 12, L(input as u32));
+        a.sop1("s_mov_b32", 13, L((input >> 32) as u32));
+        a.sop1("s_mov_b32", 9, L(0x1234_5678));
+        a.sop1(if wide { "s_wqm_b64" } else { "s_wqm_b32" }, 8, S(12));
+        a.sop2("s_cselect_b32", 10, I(1), I(0));
+        let high = if wide { (result >> 32) as u32 } else { 0x1234_5678 };
+        let nz = if wide { result != 0 } else { result as u32 != 0 };
+        for (j, expected) in [result as u32, high, nz as u32].into_iter().enumerate() {
+            a.vop1("v_mov_b32", 3, S(8 + j as u16));
+            store(&mut a, 3, (k * 3 + j) as u32, lanes);
+            expect.extend(std::iter::repeat_n(expected, lanes as usize));
+        }
+    }
+    a.end();
+    Case { name: format!("s_wqm_b{} mask and SCC wave{lanes}", if wide { 64 } else { 32 }), wave64, waves: 1, lds: 0, code: a.words(), input: vec![0; lanes as usize], expect, slots: vec![] }
+}
+
 pub(super) fn all() -> Vec<Case> {
     let mut v = vec![swizzle(false), swizzle(true), writelane(), packed_constant(), compare_lg(), formatted_store(), early_end(), scratch()];
     v.extend([append_of_several_waves(false), append_of_several_waves(true), lds_between_waves(false), lds_between_waves(true)]);
     v.extend([scattered_stores(false), scattered_stores(true)]);
     v.push(exec_halves());
+    for wave64 in [false, true] { for wide in [false, true] { v.push(whole_quad_mask(wave64, wide)); } }
     v.extend([first_bit_of_a_number(false), first_bit_of_a_number(true)]);
     v.extend([lanes_of_both_halves(false), lanes_of_both_halves(true)]);
     v.push(sum_of_a_wave_in_part());
