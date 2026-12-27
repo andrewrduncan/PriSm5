@@ -68,15 +68,35 @@ fn stamp() -> String {
     format!("flip {} t {:.3}", super::FRAMES.load(Ordering::Relaxed), crate::log::elapsed_ms())
 }
 
-/// A command of program `prog` (`kind`: "cs" or "es") recorded on `queue`: logged with the
-/// bones' values, and its note returned for the batch's submission and completion. None: not
-/// listed, or the line budget spent.
-pub fn recorded(queue: &str, kind: &str, prog: u64) -> Option<String> {
-    if !progs().contains(&prog) || !room() {
+/// Whether `prog` is listed.
+pub fn listed(prog: u64) -> bool {
+    progs().contains(&prog)
+}
+
+/// The bone palettes among a command's resources: buffers of 48-byte records (3x4 floats),
+/// as `base` and r/w.
+pub fn palettes(p: &super::shaders::Prepared) -> String {
+    let mut out = Vec::new();
+    for (i, r) in p.resources.iter().enumerate() {
+        if let super::shaders::Resolved::Buffer(v) = r {
+            if v.stride == 48 {
+                let used = &p.tr.plan.resources[i];
+                out.push(format!("{i}:{:#x}{}{}", v.base, if used.read { "r" } else { "" }, if used.written { "w" } else { "" }));
+            }
+        }
+    }
+    out.join(",")
+}
+
+/// A command of program `prog` (`kind`: "cs" or "es") recorded on `queue`, reading the
+/// palettes `pal` (`palettes`): logged with the bones' values, and its note returned for the
+/// batch's submission and completion. None: not listed, or the line budget spent.
+pub fn recorded(queue: &str, kind: &str, prog: u64, pal: &str) -> Option<String> {
+    if !listed(prog) || !room() {
         return None;
     }
-    let note = format!("{kind} {prog:#x} on {queue} (recorded {})", stamp());
-    crate::info!("age: recorded {kind} {prog:#x} on {queue} at {} {}", stamp(), values());
+    let note = format!("{kind} {prog:#x} [{pal}] on {queue} (recorded {})", stamp());
+    crate::info!("age: recorded {kind} {prog:#x} [{pal}] on {queue} at {} {}", stamp(), values());
     Some(note)
 }
 
