@@ -66,7 +66,7 @@
 mod active;
 mod alu;
 mod bvh;
-pub use alu::{native_f16, native_float, native_float_session, set_native_f16, set_native_float};
+pub use alu::{med3_forms, native_f16, native_float, native_float_session, set_native_f16, set_native_float};
 pub mod gs;
 pub mod link;
 pub mod mesh;

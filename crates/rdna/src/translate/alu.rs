@@ -2098,6 +2098,14 @@ fn native(part: Native) -> bool {
     native_float() & part as u32 != 0
 }
 
+/// `DS_MED3_FORMS` (diagnosis): the other form of the native medians, bit 0 those of halves (as
+/// pairs of min and max), bit 1 those of f32 (AMD's instruction). Translations differ and the
+/// stores do not know: only with a home of its own for each value.
+pub fn med3_forms() -> u32 {
+    static FORMS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FORMS.get_or_init(|| std::env::var("DS_MED3_FORMS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 /// Three-operand min, max and median.
 #[derive(Clone, Copy)]
 enum Trinary {
@@ -2152,7 +2160,9 @@ fn fma(tr: &mut T, ty: Word, a: Word, b: Word, c: Word) -> R<Word> {
 /// driver makes of them among a program's other instructions.
 fn native_med3(tr: &mut T, ty: Word, a: Word, b: Word, c: Word) -> R<Word> {
     let bt = tr.t.bool_;
-    let mid = if ty == tr.t.f32 {
+    // (`med3_forms`: the other form, for each width alone.)
+    let pairs = (ty == tr.t.f32) != (med3_forms() & if ty == tr.t.f32 { 2 } else { 1 } != 0);
+    let mid = if pairs {
         trinary(tr, ty, Trinary::Mid, a, b, c)?
     } else {
         const FMID3_AMD: u32 = 7;
