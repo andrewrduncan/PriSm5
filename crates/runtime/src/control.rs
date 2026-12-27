@@ -90,7 +90,7 @@ pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "aliases", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
-    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
+    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "prog", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "findsize", "setsize", "frametimes", "gputimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
@@ -632,6 +632,24 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         Ok(())
                     }
                     None => Err("usage: skipcs <hex address>".into()),
+                }
+            }
+            "prog" => {
+                // Diagnosis: `prog <code hash> skip|barrier|off`: a compute program's dispatches left
+                // out, or with a full barrier on both sides.
+                let hash = parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
+                let mode = match parts.next() {
+                    Some("skip") => Some(gpu::exec::LIVE_SKIP),
+                    Some("barrier") => Some(gpu::exec::LIVE_BARRIER),
+                    Some("off") => Some(0),
+                    _ => None,
+                };
+                match (hash, mode) {
+                    (Some(h), Some(m)) => {
+                        gpu::exec::live_prog(h, m);
+                        Ok(())
+                    }
+                    _ => Err("usage: prog <code hash> skip|barrier|off".into()),
                 }
             }
             "gpucapture" => {
