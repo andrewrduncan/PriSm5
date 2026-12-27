@@ -796,6 +796,55 @@ fn own_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_PT_OWN").ok().as_deref() != Some("0"))
 }
 
+/// Of `own` the pages the mirror holds once the batch about to be queued runs: those a batch queued
+/// before it brings there (`fe2::queued_word`; this one's own work counts as queued only after it,
+/// `work_queued`), and those it uploads (`up`) or writes itself. A page placed for work of a batch
+/// behind it is neither: it stays with guest memory.
+pub(super) fn own_queued(own: OwnFlags, up: &[(u64, u64)], writes: &super::ranges::Ranges) -> OwnFlags {
+    own.into_iter()
+        .filter_map(|(first, bits)| {
+            let base = PT_BASE + (first << PT_PAGE_SHIFT);
+            let mut keep = bits & super::fe2::queued_word(base);
+            if keep != bits {
+                keep |= bits & word_of(first, up);
+            }
+            if keep != bits {
+                let w: Vec<_> = writes.intersect(base, 64 << PT_PAGE_SHIFT).into_iter().map(|(a, n)| (a, a + n)).collect();
+                keep |= bits & word_of(first, &w);
+            }
+            (keep != 0).then_some((first, keep))
+        })
+        .collect()
+}
+
+/// A batch that uploads `up` and writes `writes` was queued (`fe2::work_queued`).
+pub(super) fn work_queued(up: &[(u64, u64)], writes: &super::ranges::Ranges) {
+    if !own_on() || !super::fe2::on() || !made() {
+        return;
+    }
+    for (a, b) in up.iter().copied().chain(writes.iter().map(|(a, n)| (a, a + n))) {
+        super::fe2::work_queued(a & !(PAGE - 1), b.next_multiple_of(PAGE));
+    }
+}
+
+/// The pages of the 64 from page number `first` that one of `up` (guest [a, b)) touches.
+fn word_of(first: u64, up: &[(u64, u64)]) -> u64 {
+    let (lo, hi) = (PT_BASE + (first << PT_PAGE_SHIFT), PT_BASE + ((first + 64) << PT_PAGE_SHIFT));
+    up.iter().filter(|&&(a, b)| a < hi && lo < b && a < b).fold(0, |w, &(a, b)| {
+        let (k, e) = ((a.max(lo) - lo) >> PT_PAGE_SHIFT, (b.min(hi) - lo).div_ceil(PAGE));
+        w | (u64::MAX >> (64 - (e - k))) << k
+    })
+}
+
+#[test]
+fn a_batchs_own_uploads_as_a_word() {
+    let at = |p: u64| PT_BASE + (p << PT_PAGE_SHIFT);
+    assert_eq!(word_of(64, &[]), 0);
+    assert_eq!(word_of(64, &[(at(0), at(64)), (at(128), at(130))]), 0);
+    assert_eq!(word_of(64, &[(at(60), at(66)), (at(127), at(140))]), 0b11 | 1 << 63);
+    assert_eq!(word_of(64, &[(at(0), at(200))]), u64::MAX);
+}
+
 /// The batch about to be submitted reads through the table with the pages `own` in the mirror
 /// (`point_at_mirror`): their flags are queued, to go ahead of it. Called in submission order, before
 /// the batch's `pending_for`. A page the mirror lost meanwhile (the title's CPU wrote it) stays with
@@ -1607,7 +1656,7 @@ pub fn status() -> String {
         ),
     };
     let line = format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), kept in pieces {} ({} MiB kept, {} MiB of changed pages imported again; pieces joined again once settled {}, {} MiB), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), kept in pieces {} ({} MiB kept, {} MiB of changed pages imported again; pieces joined again once settled {}, {} MiB), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it); batches with entries of their own {} ({} pages)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
@@ -1645,7 +1694,9 @@ pub fn status() -> String {
         super::fe2::LOOSE[5].load(Ordering::Relaxed),
         super::fe2::SHARED_CHECKS[0].load(Ordering::Relaxed),
         super::fe2::SHARED_CHECKS[1].load(Ordering::Relaxed),
-        super::fe2::SHARED_CHECKS[2].load(Ordering::Relaxed) / 1000
+        super::fe2::SHARED_CHECKS[2].load(Ordering::Relaxed) / 1000,
+        OWN_FLAGGED[0].load(Ordering::Relaxed),
+        OWN_FLAGGED[1].load(Ordering::Relaxed),
     );
     line + &stale
 }

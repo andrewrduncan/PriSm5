@@ -270,6 +270,11 @@ struct Chunk {
     /// Placed for GPU work that writes it since a CPU write to it was last found (`gpu_wrote`):
     /// until that work's write-back, guest memory may lack what the mirror holds.
     ours: [AtomicU64; WORDS],
+    /// Of `ours`, the pages with such work, or their upload, in a batch queued already
+    /// (`work_queued`): work queued behind it finds them in the mirror. Not every such page becomes
+    /// `valid`: a fill of the mirror alone uploads none, and an upload on the compute queue counts
+    /// only once it completed.
+    queued: [AtomicU64; WORDS],
     /// The chunk's summary: every page of it needed no check as of (`cgen`
     /// << 32 | the requirement it met (`ensure`'s `want`: met for any lower
     /// one too), or SUM_ARMED for every page armed: any) and the host's
@@ -1475,6 +1480,7 @@ fn make_chunk(slot: &'static AtomicPtr<Chunk>) -> &'static Chunk {
         cgen: Line(AtomicU32::new(0)),
         vgen: Line(AtomicU32::new(0)),
         ours: std::array::from_fn(|_| AtomicU64::new(0)),
+        queued: std::array::from_fn(|_| AtomicU64::new(0)),
         sum: AtomicU64::new(0),
         sum_host: AtomicU64::new(0),
         hold_until: AtomicU64::new(0),
@@ -3178,7 +3184,10 @@ pub fn gpu_wrote(lo: u64, hi: u64) {
 #[inline]
 fn mark_ours(c: &Chunk, w: usize, m: u64) {
     // (Read first: the same pools are placed over and over, by many threads.)
-    if c.ours[w].load(Ordering::Acquire) & m != m {
+    let had = c.ours[w].load(Ordering::Acquire);
+    if had & m != m {
+        // (Placed anew since a CPU write: what was queued before that no longer counts.)
+        c.queued[w].fetch_and(!(m & !had), Ordering::AcqRel);
         c.ours[w].fetch_or(m, Ordering::AcqRel);
         // (The word's generation too: a memo's answer for a range it only reads, given before this
         // GPU write was placed, stands no longer, as after a CPU write found: `Exec::fe2_place_memo`,
@@ -3431,6 +3440,30 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
         f(base, MirrorSeen { changes, host, loose: any.then_some(upto) }, &bits, &early);
     }
     (runs.len() as u64, runs.iter().map(|r| (r.1 - r.0) / PAGE).sum(), holds)
+}
+
+/// Of the 64 pages from `a` (a word's first), those a batch queued already brings into the mirror.
+pub fn queued_word(a: u64) -> u64 {
+    chunk(a, false).map_or(0, |c| {
+        let w = idx(a) / 64;
+        c.valid[w].load(Ordering::Acquire) | c.queued[w].load(Ordering::Acquire) & c.ours[w].load(Ordering::Acquire)
+    })
+}
+
+/// A batch was queued that writes or uploads guest [lo, hi) (whole pages): `Chunk::queued`.
+pub fn work_queued(lo: u64, hi: u64) {
+    let mut a = lo;
+    while a < hi {
+        let e = word_end(a, hi);
+        if let Some(c) = chunk(a, false) {
+            let w = idx(a) / 64;
+            let m = word_mask(a, e) & c.ours[w].load(Ordering::Acquire);
+            if m & !c.queued[w].load(Ordering::Acquire) != 0 {
+                c.queued[w].fetch_or(m, Ordering::AcqRel);
+            }
+        }
+        a = e;
+    }
 }
 
 /// Of the 64 pages from `a` (a word's first), those the mirror holds or a batch's queued work puts
