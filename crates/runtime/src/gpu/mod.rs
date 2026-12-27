@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 309] = [
+    static ALL: [Tunable; 310] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -362,6 +362,7 @@ pub mod tune {
         Tunable { name: "clear_each", env: "DS_CLEAR_EACH", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "depth_layers", env: "DS_DEPTH_LAYERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "depth_first_contents", env: "DS_DEPTH_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "applied_fills", env: "DS_APPLIED_FILLS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1270,6 +1271,16 @@ pub mod tune {
 
     const DEPTH_FIRST_CONTENTS: usize = 308;
 
+    /// A metadata fill already applied as the clear of the image last bound with that metadata is
+    /// kept for the next image that uses the block, until something is written to one of them
+    /// (`Images::applied_fills`). 0: forgotten with the clear, as before. Live.
+    #[inline]
+    pub fn applied_fills() -> bool {
+        get(APPLIED_FILLS) != 0
+    }
+
+    const APPLIED_FILLS: usize = 309;
+
     /// A depth surface's HTILE takes whole blocks of 1024x512 pixels (`images::htile_bytes`), as the
     /// hardware lays it out; 0: blocks of 512x512, as before 2026-12-27 (a 1528x864 surface's last
     /// 32 KiB was never marked expanded and kept the title's clear code: a quarter of the screen
@@ -1842,6 +1853,7 @@ pub mod tune {
         assert_eq!(ALL[CLEAR_EACH].name, "clear_each");
         assert_eq!(ALL[DEPTH_LAYERS].name, "depth_layers");
         assert_eq!(ALL[DEPTH_FIRST_CONTENTS].name, "depth_first_contents");
+        assert_eq!(ALL[APPLIED_FILLS].name, "applied_fills");
         assert_eq!(ALL[ADOPT_WRITTEN].name, "adopt_written");
         assert_eq!(ALL[FORWARD_CP].name, "forward_cp");
         assert_eq!(ALL[CLEARED_READS].name, "cleared_reads");
