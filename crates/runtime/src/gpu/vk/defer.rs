@@ -1003,10 +1003,12 @@ fn note_watched(cb: vk::CommandBuffer, op: &Op, k: usize, at: &dyn Fn(Span) -> *
             crate::info!("pipe log: replay binds pipeline {:#x} into cb {cbr:#x} (op {k}) on {who}, rendering into view {view:#x} ({w}x{h}, layers {layers})", p.as_raw());
         }
         Op::CopyImage(s, _, d, _, _) | Op::BlitImage(s, _, d, _, _, _) if (watched_image(s.as_raw()) || watched_image(d.as_raw())) && say() => {
-            crate::info!("pipe log: replay {} image {:#x} -> {:#x} in cb {cbr:#x} (op {k}) on {who}", op_name(op), s.as_raw(), d.as_raw());
+            let what = if matches!(*op, Op::CopyImage(..)) { "copy" } else { "blit" };
+            crate::info!("pipe log: replay {what} image {:#x} -> {:#x} in cb {cbr:#x} (op {k}) on {who}", s.as_raw(), d.as_raw());
         }
         Op::CopyBufferToImage(_, d, _, _) | Op::ClearColorImage(d, _, _, _) if watched_image(d.as_raw()) && say() => {
-            crate::info!("pipe log: replay {} into image {:#x} in cb {cbr:#x} (op {k}) on {who}", op_name(op), d.as_raw());
+            let what = if matches!(*op, Op::ClearColorImage(..)) { "clear" } else { "buffer upload" };
+            crate::info!("pipe log: replay {what} into image {:#x} in cb {cbr:#x} (op {k}) on {who}", d.as_raw());
         }
         _ => {}
     }

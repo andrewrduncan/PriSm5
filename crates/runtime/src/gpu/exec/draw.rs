@@ -3223,8 +3223,8 @@ fn pipe_log_ps() -> Option<u64> {
 /// Handles `pipe_log_ps` follows where the deferred lists are replayed (`vk::defer`): the
 /// pipelines made with that pixel program, and the image objects held at its draws' first
 /// target's address. Empty while it is off.
-static PIPE_WATCH: parking_lot::Mutex<(std::collections::HashSet<u64>, std::collections::HashSet<u64>)> =
-    parking_lot::Mutex::new((std::collections::HashSet::new(), std::collections::HashSet::new()));
+static PIPE_WATCH: parking_lot::Mutex<(std::collections::BTreeSet<u64>, std::collections::BTreeSet<u64>)> =
+    parking_lot::Mutex::new((std::collections::BTreeSet::new(), std::collections::BTreeSet::new()));
 static PIPE_WATCH_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether anything is followed (`PIPE_WATCH`), without the lock.
