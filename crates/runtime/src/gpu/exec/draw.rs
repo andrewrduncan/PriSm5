@@ -5247,6 +5247,27 @@ impl Exec {
                     *super::FEEDBACK_PS.lock().get_or_insert_with(std::collections::HashMap::new).entry(ps_addr).or_default() += 1;
                 }
             }
+            // (Diagnosis, `traceclears`: draws into small one-channel targets in order, whether each
+            // goes on in the open pass, and the images it samples.)
+            if images::trace_clears() {
+                if let Some(t) = colors[0].as_ref().filter(|t| t.key.format == hal::Format::R8_UNORM && t.key.width <= 1024) {
+                    crate::info!(
+                        "trace small: draw into {:#x} {}x{} ({:?}) by {:#x}/{ps_addr:#x}, {} {} instances, {}, reads {:?} (for flip {}, [{}] batch {})",
+                        t.key.base,
+                        t.key.width,
+                        t.key.height,
+                        t.image,
+                        vs.addr,
+                        a.count,
+                        a.instances,
+                        if same && !feedback { "same pass" } else { "new pass" },
+                        bounds.iter().flat_map(|b| b.images.iter()).collect::<Vec<_>>(),
+                        crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1,
+                        self.name,
+                        super::next_seq()
+                    );
+                }
+            }
             if !same || feedback {
                 if feedback {
                     self.end_rendering();
