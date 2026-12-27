@@ -1895,6 +1895,8 @@ fn first_contents_on() -> bool {
 #[derive(Clone, Copy, Debug)]
 struct DepthMem {
     tiling: PlaneTiling,
+    /// The width and height of its image (another surface there: its layers are memory's again).
+    size: (u32, u32),
     ours: u128,
     pending: u128,
     /// Some layer is not ours: counted in `DEPTH_WAIT_BUCKETS` (with a region or not yet one).
@@ -1909,8 +1911,9 @@ struct DepthMem {
 /// frame: the fill is the first contents), taken again after a write (of the first two), the
 /// bytes uploaded; then the looks (`check_depth_waiting`): their time in all and the longest
 /// (ns), their number; and layers passed over at their first bind as a target, a fast clear
-/// pending on them (the clear is their first contents).
-static DEPTH_FROM_MEMORY: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+/// pending on them (the clear is their first contents); layers of ours a mapping change made
+/// memory's again.
+static DEPTH_FROM_MEMORY: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 /// A depth image was made or grown since the last look: its layers are taken at the next one,
 /// in this frame too.
 static DEPTH_FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1969,7 +1972,7 @@ pub fn depth_from_memory_line() -> String {
     if c[..6].iter().sum::<u64>() + c[9] + c[10] == 0 {
         return String::new();
     }
-    format!("    depth layers' first contents from memory: uploaded {} ({:.1} MiB), cleared {} (zeros), {} again after a write; passed over {} (drawn by us), {} (not mapped yet), {} (a fill in the last frame), {} (a fast clear pending at the first bind); {} looks, {:.1} ms in all, longest {:.2} ms\n", c[0], c[6] as f64 / (1 << 20) as f64, c[1], c[5], c[2], c[3], c[4], c[10], c[9], c[7] as f64 / 1e6, c[8] as f64 / 1e6)
+    format!("    depth layers' first contents from memory: uploaded {} ({:.1} MiB), cleared {} (zeros), {} again after a write; passed over {} (drawn by us), {} (not mapped yet), {} (a fill in the last frame), {} (a fast clear pending at the first bind); {} of ours memory's again after a mapping change; {} looks, {:.1} ms in all, longest {:.2} ms\n", c[0], c[6] as f64 / (1 << 20) as f64, c[1], c[5], c[2], c[3], c[4], c[10], c[11], c[9], c[7] as f64 / 1e6, c[8] as f64 / 1e6)
 }
 
 /// After a draw's lookup of colour target `k` (`target`): a target that lookup made takes its
@@ -22228,8 +22231,14 @@ impl Images {
             return;
         }
         let Some(tiling) = s.planes[0] else { return };
-        let d = self.depth_mem.entry(key.base).or_insert(DepthMem { tiling, ours: 0, pending: 0, waiting: false, region: None, checked: u64::MAX });
-        d.tiling = tiling;
+        let size = (key.width, key.height);
+        let d = self.depth_mem.entry(key.base).or_insert(DepthMem { tiling, size, ours: 0, pending: 0, waiting: false, region: None, checked: u64::MAX });
+        // (Another surface over the memory: what we drew there was another's layers, never
+        // written back. The last writer is memory's.)
+        if (d.tiling, d.size) != (tiling, size) {
+            d.ours = 0;
+        }
+        (d.tiling, d.size) = (tiling, size);
         d.pending |= layer_mask(0, key.layers, key.layers);
         self.depth_grown(key);
     }
@@ -22507,8 +22516,23 @@ impl Images {
                     let _ = super::precache::take_written_for(base + first as u64 * slice, n as u64 * slice, &mut Vec::new(), None, 3);
                 }
                 if super::track::is_dirty(region) {
-                    let parts = super::track::take_dirty(region).and_then(|(_, p)| p);
+                    let (why, parts) = super::track::take_dirty(region).unwrap_or((super::track::Why::None, None));
                     super::track::rearm(region);
+                    // A mapping change over layers drawn by us: the memory there is new (a level's
+                    // atlas put in its place), the last writer's; they are memory's again. (Only
+                    // the region's last cause is told: a mapping change followed by a write before
+                    // the look counts as a write.)
+                    let remapped = match why {
+                        super::track::Why::Remap(b, n, _) => layers_written(base, slice, key.layers, Some(&[(b, n)])),
+                        super::track::Why::Unmapped => layer_mask(0, key.layers, key.layers),
+                        _ => 0,
+                    };
+                    if remapped & ours != 0 {
+                        DEPTH_FROM_MEMORY[11].fetch_add((remapped & ours).count_ones() as u64, Relaxed);
+                        if let Some(e) = self.depth_mem.get_mut(&base) {
+                            e.ours &= !remapped;
+                        }
+                    }
                     written = layers_written(base, slice, key.layers, parts.as_deref()) & !pending;
                 }
             }
@@ -25022,7 +25046,12 @@ mod promote_tests {
             super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             with(|im| im.check_depth_waiting());
             assert_eq!(read(22), pattern(22), "layer 22 taken once mapped and written");
-            assert!(read(3).iter().all(|&x| x == 0.25), "layer 3 is ours: never taken again");
+            assert!(read(3).iter().all(|&x| x == 0.25), "layer 3 is ours: not taken again after a write");
+            // A mapping change over layer 3: its memory is the last writer's, taken again.
+            super::super::track::remapped(base + 3 * slice, slice, super::super::track::REMAP_COMMIT);
+            super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            with(|im| im.check_depth_waiting());
+            assert_eq!(read(3), pattern(3), "layer 3 memory's again after a mapping change over it");
             assert!(read(0).iter().all(|&x| x == 0.5), "layer 0 is ours");
             assert_eq!(read(17), pattern(17));
         }
