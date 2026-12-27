@@ -295,6 +295,7 @@ pub fn drain(name: &str) {
     for p in pending {
         let b = unsafe { std::slice::from_raw_parts(ptr.add(p.at as usize), p.len as usize) };
         let (h, s) = hashes(b);
+        dump_range(it, &p.key, &p.what, b);
         if p.key.queue.ends_with(DRAWS_SUFFIX) {
             let e = d.entry(p.key.clone()).or_default();
             if e.it != it {
@@ -309,6 +310,49 @@ pub fn drain(name: &str) {
         }
         r.entry(p.key).or_default().entry(it).or_default().push((p.what, h, s));
     }
+}
+
+/// `DS_REPLAY_HASH_DUMP=<hex address>[,..]` (default: none): every copied range that contains one
+/// of these addresses is also written, as the card copied it, to the run directory
+/// (`hashdump-i<iteration>-<queue>-<index>-<before|after>-r<res>-<base>.bin`), at most
+/// `DUMP_MAX` files a run. Diagnosis: the card's own copy of a buffer at a command, for buffers
+/// guest memory does not show at that moment.
+fn dump_addresses() -> &'static [u64] {
+    static A: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    A.get_or_init(|| std::env::var("DS_REPLAY_HASH_DUMP").map(|v| parse_set(&v)).unwrap_or_default())
+}
+const DUMP_MAX: u32 = 64;
+static DUMPED: AtomicU32 = AtomicU32::new(0);
+
+/// The file name a copied range is dumped under when it contains one of `addrs` (`None`: not dumped).
+fn dump_name(addrs: &[u64], it: u32, key: &Key, r: &Range) -> Option<String> {
+    addrs.iter().any(|&a| a >= r.base && a < r.base + r.len).then(|| {
+        let q: String = key.queue.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        format!("hashdump-i{it}-{q}-{}-{}-r{}-{:x}.bin", key.index, if r.after { "after" } else { "before" }, r.res, r.base)
+    })
+}
+
+fn dump_range(it: u32, key: &Key, r: &Range, b: &[u8]) {
+    let addrs = dump_addresses();
+    if addrs.is_empty() {
+        return;
+    }
+    if let (Some(name), Some(dir)) = (dump_name(addrs, it, key, r), crate::run_dir()) {
+        if DUMPED.fetch_add(1, Ordering::Relaxed) < DUMP_MAX {
+            let _ = std::fs::write(dir.join(&name), b);
+            crate::info!("replay hash: dumped {name} ({} bytes, {} {:#x})", b.len(), if r.after { "written by" } else { "read by" }, r.cs);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_range_holding_a_dump_address_is_named() {
+    let key = Key { queue: "gpu-gfx draws".into(), index: 37 };
+    let r = Range { res: 3, base: 0x185e150000, len: 0x100000, after: false, placement: String::new(), cs: 0, code: 0, ps: 0 };
+    assert_eq!(dump_name(&[0x185e150000], 2, &key, &r).as_deref(), Some("hashdump-i2-gpu_gfx_draws-37-before-r3-185e150000.bin"));
+    assert_eq!(dump_name(&[0x185e250000], 2, &key, &r), None, "one past the end");
+    assert_eq!(dump_name(&[], 2, &key, &r), None);
 }
 
 /// The key suffix of a draw's copies (`Key::queue` is the executor's name and this).
