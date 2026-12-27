@@ -313,11 +313,33 @@ fn vector_values(code: &[Inst], start: usize, at: usize, operand: u16, depth: u3
     }
 }
 
-/// Selects a program's relative reads may emit in all before its register files become arrays.
-const MAX_SELECTS: usize = 4096;
+/// Selects a program's relative reads may emit in all before its VGPRs become an array.
+const MAX_SELECTS: usize = 8192;
 
 /// VGPRs the hardware may fill before a program starts: part of `read_candidates`, written or not.
 const INITIAL: u32 = 32;
+
+/// The most low zero bits of an M0 made use of: every read keeps candidates among the `INITIAL`
+/// registers.
+const MAX_ZEROS: u32 = 4;
+
+/// What a program's relative reads can find (`read_candidates`).
+#[derive(Default)]
+pub struct Reads {
+    /// The registers, ascending.
+    pub regs: Vec<u32>,
+    /// By the read's pc: the low bits its M0 always has clear (where any).
+    pub zeros: HashMap<u32, u32>,
+}
+
+impl Reads {
+    /// The registers a read at `pc` of `v[base + M0]` can find something in: with M0 a multiple of
+    /// 4 (a loop's counter shifted, an array of four registers an entry) every fourth.
+    pub fn at(&self, pc: u32, base: u32) -> Vec<u32> {
+        let low = mask(self.zeros.get(&pc).copied().unwrap_or(0));
+        self.regs.iter().copied().filter(|r| (r ^ base) & low == 0).collect()
+    }
+}
 
 /// For a program whose relative addressing only reads VGPRs (`v_movrels_b32`), at offsets not
 /// known (`m0_sets` gave none): the registers such a read can find something in, those some
@@ -325,17 +347,59 @@ const INITIAL: u32 = 32;
 /// stays a variable of its own; an array of the register file goes to scratch memory, all of it,
 /// and with it each access to any register. None: too many selects, or relative writes, whose
 /// targets no instruction names.
-pub(crate) fn read_candidates(code: &[Inst]) -> Option<Vec<u32>> {
-    let relative = |n: &str| n.contains("movrel");
-    let mut sites = 0;
-    for n in code.iter().filter_map(|i| i.name()).filter(|n| relative(n)) {
-        if n != "v_movrels_b32" {
-            return None;
-        }
-        sites += 1;
+pub(crate) fn read_candidates(code: &[Inst]) -> Option<Reads> {
+    let names: Vec<&str> = code.iter().map(|i| i.name().unwrap_or("")).collect();
+    let sites: Vec<usize> = (0..code.len()).filter(|&k| names[k].contains("movrel")).collect();
+    if sites.iter().any(|&k| names[k] != "v_movrels_b32") {
+        return None;
     }
     let regs: Vec<u32> = (0..256).filter(|&v| v < INITIAL || code.iter().any(|i| super::may_write_vgpr(i, v as u16))).collect();
-    (sites * regs.len() <= MAX_SELECTS).then_some(regs)
+    // (Jumps to computed addresses could enter any block, as for `m0_sets`.)
+    let known = !names.iter().any(|n| n.starts_with("s_setpc") || n.starts_with("s_swappc") || n.starts_with("s_call") || n.starts_with("s_cbranch_join"));
+    let targets = jumps(code);
+    let zeros: HashMap<u32, u32> = sites
+        .iter()
+        .filter(|_| known)
+        .map(|&k| (code[k].pc, low_zeros(code, &names, &targets, k, OP_M0, 0).min(MAX_ZEROS)))
+        .filter(|&(_, z)| z != 0)
+        .collect();
+    let selects: usize = sites.iter().map(|&k| regs.len() >> zeros.get(&code[k].pc).copied().unwrap_or(0)).sum();
+    (selects <= MAX_SELECTS).then_some(Reads { regs, zeros })
+}
+
+/// How many low bits of scalar register `reg` are clear just before `code[at]`, whatever its value:
+/// by its one definition on the only way there (`pred`: no merge crossed), 0 where that says nothing.
+fn low_zeros(code: &[Inst], names: &[&str], targets: &Jumps, at: usize, reg: u16, depth: u32) -> u32 {
+    if depth > MAX_DEPTH {
+        return 0;
+    }
+    let mut k = at;
+    for _ in 0..MAX_SCAN {
+        let Some(p) = pred(code, names, targets, k) else { return 0 };
+        k = p;
+        if !writes(&code[k], names[k], reg) {
+            continue;
+        }
+        let ins = &code[k];
+        // (A pair's second register, SCC-only results and the like: not looked into.)
+        if ins.sdst() != reg {
+            return 0;
+        }
+        let of = |op: u16| match constant(ins, op) {
+            Some(c) => c.trailing_zeros(),
+            None if op < 128 && op != crate::OP_NULL => low_zeros(code, names, targets, k, op, depth + 1),
+            None => 0,
+        };
+        return match (ins.enc, names[k]) {
+            (crate::Enc::Sop1, "s_mov_b32") => of(ins.ssrc0()),
+            (crate::Enc::Sop2, "s_lshl_b32") => constant(ins, ins.ssrc1()).map_or(0, |n| (of(ins.ssrc0()) + (n & 31)).min(32)),
+            (crate::Enc::Sop2, "s_mul_i32") => (of(ins.ssrc0()) + of(ins.ssrc1())).min(32),
+            (crate::Enc::Sop2, "s_and_b32") => of(ins.ssrc0()).max(of(ins.ssrc1())),
+            (crate::Enc::Sop2, "s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32" | "s_or_b32") => of(ins.ssrc0()).min(of(ins.ssrc1())),
+            _ => 0,
+        };
+    }
+    0
 }
 
 /// The branches to each target pc (their indices).

@@ -183,7 +183,7 @@ fn worker() {
                 QUEUED.lock().retain(|&k| k != p.tr.key);
             }
             Job::Batched(slot) => run_batched(&slot),
-            Job::Draw(d) => run_draw(&d.0, d.1.as_deref(), &d.2),
+            Job::Draw(d) => super::holes::scanned(|| run_draw(&d.0, d.1.as_deref(), &d.2)),
         }));
         FINISHED.fetch_add(1, Ordering::Relaxed);
         RUNNING.fetch_sub(1, Ordering::Relaxed);
@@ -208,7 +208,7 @@ const DRAWS_SEEN_MAX: usize = 200_000;
 /// What tells a scanned draw's pipeline from others, from the surest sign to the weakest.
 #[derive(Clone, Copy)]
 struct DrawKey {
-    /// The programs' addresses.
+    /// The programs' addresses, with what `holes` noted for them.
     programs: (u64, u64),
     /// The baked-state registers.
     state: u64,
@@ -224,9 +224,10 @@ struct DrawsSeen {
 }
 
 impl DrawsSeen {
-    /// Which of a scan's draws to hand over, at most `max`, and how many new ones are left for a
-    /// later scan: first those with programs none had yet, then with other baked state, then those
-    /// that differ in their registers alone, whose pipeline is mostly there. (In the scan's order,
+    /// Which of a scan's draws to hand over, and how many new ones are left for a later scan: first
+    /// those with programs none had yet, then with other baked state, all of them, as each is likely
+    /// a pipeline to make; then, up to `max` in all, those that differ in their registers alone,
+    /// whose pipeline is mostly there. (In the scan's order,
     /// the limit went to the last kind: of 6,449 handed over 359 queued a pipeline, 9,567 were over
     /// it, and 26 of the 28 pipelines the command processor made itself in the longest frame were
     /// of programs never handed over; 2026-12-23.)
@@ -246,6 +247,7 @@ impl DrawsSeen {
             let new_state = here.states.insert(state(k)) && !self.states.contains(&state(k));
             ranked[if new_programs { 0 } else if new_state { 1 } else { 2 }].push(i);
         }
+        let max = max.max(ranked[0].len() + ranked[1].len());
         let mut picked = ranked.concat();
         let over = picked.len().saturating_sub(max);
         picked.truncate(max);
@@ -267,7 +269,8 @@ fn regs_hash(r: &shaders::StageRegs) -> u64 {
     r.ctx.hash(&mut h);
     h.finish()
 }
-/// At most this many new draws a scan (64 left 89 of 305 out in a first boot's 240 s).
+/// At most this many new draws a scan, but for those of new programs or state (`DrawsSeen::pick`;
+/// 64 left 89 of 305 out in a first boot's 240 s).
 const MAX_DRAW_JOBS: usize = 128;
 /// [scans, draws found, handed over, prepared, pipelines queued, made or queued already,
 /// recording nothing, not prepared, over the per-scan limit, scan ns].
@@ -281,10 +284,15 @@ pub fn submit_draws(draws: Vec<(Arc<Slot>, Option<Arc<Slot>>, super::exec::GfxRe
     GFX[9].fetch_add(ns, Ordering::Relaxed);
     let keys: Vec<DrawKey> = draws
         .iter()
-        .map(|(vs, ps, regs)| DrawKey {
-            programs: (shaders::ngg_addr_of(vs.regs()), ps.as_ref().map_or(0, |p| shaders::ps_addr_of(p.regs()))),
-            state: regs.hash64(),
-            regs: (regs_hash(vs.regs()), ps.as_ref().map_or(0, |p| regs_hash(p.regs()))),
+        .map(|(vs, ps, regs)| {
+            let (v, p) = (shaders::ngg_addr_of(vs.regs()), ps.as_ref().map_or(0, |p| shaders::ps_addr_of(p.regs())));
+            // (With the holes noted for a program its pipelines are others: its draws are new again.)
+            let noted = (super::holes::at(v), super::holes::at(p));
+            DrawKey {
+                programs: (v ^ noted.0, p ^ noted.1),
+                state: regs.hash64(),
+                regs: (regs_hash(vs.regs()) ^ noted.0, ps.as_ref().map_or(0, |p| regs_hash(p.regs())) ^ noted.1),
+            }
         })
         .collect();
     let (picked, over) = DRAWS_SEEN.lock().get_or_insert_with(Default::default).pick(&keys, MAX_DRAW_JOBS);
@@ -500,7 +508,7 @@ pub fn submit_batched(regs: shaders::StageRegs, wave64: bool) {
 
 fn run(slot: &Slot) {
     let regs = slot.regs();
-    let p = match shaders::with_scanned(|| shaders::prepare_compute(regs, slot.wave64())) {
+    let p = match super::holes::scanned(|| shaders::with_scanned(|| shaders::prepare_compute(regs, slot.wave64()))) {
         Ok(p) if !regs.missed.load(Ordering::Relaxed) => p,
         r => {
             STATS[FAILED].fetch_add(1, Ordering::Relaxed);
@@ -940,21 +948,21 @@ fn big_status() -> String {
 #[cfg(test)]
 mod compile_limit_tests {
     use super::*;
-    /// The limit of a scan goes to new programs first, then new state, then other descriptors.
+    /// New programs first, then new state, whatever the limit; then other descriptors up to it.
     #[test]
     fn a_scan_hands_over_new_programs_first() {
         let d = |program: u64, state: u64, descriptors: u64| DrawKey { programs: (program, 9), state, regs: (program << 32 | descriptors, 0) };
         // Three draws of one pair, a repeat, another state of it, then two other pairs; no program.
         let keys = [d(1, 0, 0), d(1, 0, 1), d(1, 0, 2), d(1, 0, 1), d(1, 5, 0), d(2, 0, 0), d(3, 0, 0), d(0, 0, 0)];
         let mut seen = DrawsSeen::default();
-        assert_eq!(seen.pick(&keys, 4), (vec![0, 5, 6, 4], 2));
+        assert_eq!(seen.pick(&keys, 2), (vec![0, 5, 6, 4], 2));
         // The ones left over come with the next scan, and each draw once.
         assert_eq!(seen.pick(&keys, 4), (vec![1, 2], 0));
         assert_eq!(seen.pick(&keys, 4), (vec![], 0));
-        // New programs left over are still new to the next scan.
+        // The limit holds back other descriptors alone, and those left over are still new later.
         let more = [d(4, 0, 0), d(5, 0, 0), d(5, 0, 1)];
-        assert_eq!(seen.pick(&more, 1), (vec![0], 2));
-        assert_eq!(seen.pick(&[d(4, 0, 1), d(5, 0, 1), d(5, 0, 0)], 1), (vec![1], 2));
+        assert_eq!(seen.pick(&more, 1), (vec![0, 1], 1));
+        assert_eq!(seen.pick(&[d(4, 0, 1), d(5, 0, 1), d(5, 0, 0)], 1), (vec![0], 1));
     }
     /// Large compiles run beside each other while the memory lasts, and one always runs.
     #[test]

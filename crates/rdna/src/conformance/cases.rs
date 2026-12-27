@@ -355,6 +355,51 @@ fn relative_reads(wave64: bool) -> Case {
     Case { name: format!("relative reads in a waterfall, wave{lanes}"), wave64, waves: 1, lds: 1024, code: a.words(), input, expect, slots: vec![] }
 }
 
+/// Registers read by a loop's counter shifted (`v_movrels_b32` with M0 = counter x 4), as lighting
+/// programs walk a table of four registers an entry, its length not a constant of the program. One
+/// entry is written between two reads with the same M0: the second read finds the new value.
+fn relative_reads_in_a_loop(wave64: bool) -> Case {
+    const ENTRIES: u32 = 5;
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.vop3("v_mul_lo_u32", 3, &[L(100), V(2)], Mods::default());
+    for k in 0..4 * ENTRIES as u16 {
+        a.vop2("v_add_u32", 10 + k, I(k as i32), 3);
+    }
+    a.vop1("v_mov_b32", 5, I(ENTRIES as i32));
+    a.vop1("v_readfirstlane_b32", 9, V(5));
+    for d in 40..43 {
+        a.vop1("v_mov_b32", d, I(0));
+    }
+    a.sop1("s_mov_b32", 8, I(0));
+    let top = a.words().len();
+    a.sop2("s_lshl_b32", 10, S(8), I(2));
+    a.sop1("s_mov_b32", 124, S(10));
+    a.vop1("v_movrels_b32", 30, V(10));
+    a.vop1("v_movrels_b32", 31, V(13));
+    a.vop2("v_add_u32", 13, L(1000), 13); // (entry 0's last register, in every round)
+    a.vop1("v_movrels_b32", 32, V(13));
+    for k in 0..3 {
+        a.vop3("v_mul_lo_u32", 40 + k, &[I(3), V(40 + k)], Mods::default());
+        a.vop2("v_add_u32", 40 + k, V(30 + k), 40 + k);
+    }
+    a.sop2("s_add_u32", 8, S(8), I(1));
+    a.sopc("s_cmp_lt_u32", S(8), S(9));
+    let back = top as i32 - (a.words().len() as i32 + 1);
+    a.sopp("s_cbranch_scc1", back as i16 as u16);
+    for k in 0..3 {
+        store(&mut a, 40 + k, k as u32, lanes);
+    }
+    a.end();
+    let input: Vec<u32> = (0..lanes).map(|l| (l * 37 + 5) % 101).collect();
+    let sum = |f: &dyn Fn(u32) -> u32| (0..ENTRIES).fold(0u32, |s, i| s * 3 + f(i));
+    let mut expect: Vec<u32> = input.iter().map(|&x| sum(&|i| 100 * x + 4 * i)).collect();
+    expect.extend(input.iter().map(|&x| sum(&|i| 100 * x + 4 * i + 3)));
+    expect.extend(input.iter().map(|&x| sum(&|i| 100 * x + 4 * i + 3 + if i == 0 { 1000 } else { 0 })));
+    Case { name: format!("relative reads by a loop's counter, wave{lanes}"), wave64, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
+}
+
 /// Scalar code between vector code that some lanes skip, in a program that counts a lane mask
 /// (whole masks: lockstep or the wave as a subgroup): a scalar written between two vector
 /// instructions is seen by the second and not by the first, and every lane sees it after.
@@ -405,7 +450,7 @@ pub(super) fn all() -> Vec<Case> {
     v.extend([lanes_of_both_halves(false), lanes_of_both_halves(true)]);
     v.push(sum_of_a_wave_in_part());
     v.extend([spills_and_waterfall(false), spills_and_waterfall(true)]);
-    v.extend([relative_reads(false), relative_reads(true), scalars_between(false), scalars_between(true)]);
+    v.extend([relative_reads(false), relative_reads(true), relative_reads_in_a_loop(false), relative_reads_in_a_loop(true), scalars_between(false), scalars_between(true)]);
     for waves in [1, 4] {
         v.extend([swaps_between_lanes(false, waves), swaps_between_lanes(true, waves)]);
     }
