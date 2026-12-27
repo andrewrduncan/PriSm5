@@ -978,7 +978,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             "findsize" => {
                 // `findsize <w> <h>`: every place in the title's memory holding that size (two u32,
                 // two f32 or two u16 in a row), to `sizes.txt` in the run's directory, numbered.
-                match (parts.next().and_then(|v| v.parse().ok()), parts.next().and_then(|v| v.parse().ok())) {
+                match (parts.next().and_then(|v| v.parse::<u32>().ok()), parts.next().and_then(|v| v.parse::<u32>().ok())) {
                     #[cfg(unix)]
                     (Some(w), Some(h)) => find_size(w, h),
                     _ => Err("usage: findsize <w> <h>".into()),
@@ -1509,11 +1509,8 @@ static FSCAN: parking_lot::Mutex<Option<FScan>> = parking_lot::Mutex::new(None);
 /// Candidate pages copied for `fscan floats` (64 MiB) at most.
 const FSCAN_COPY_PAGES: usize = 16384;
 
-/// An address for the debug commands (`peek`, `watch`): hex, or `eboot+<hex>` (the main
-/// executable's load address plus an offset), then `,<hex>` steps that each read the 8 bytes at
-/// the address so far and add the offset: `eboot+330ccb0,720,e8` is a field of an object a field
-/// of the object a global points to points to.
 /// How `find_size` found a size written.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SizeAs {
     U32,
@@ -1613,6 +1610,10 @@ fn size_at(a: u64, how: SizeAs) -> Option<(u32, Option<u32>)> {
     Some(unsafe { (p.read_volatile(), (how != SizeAs::U16).then(|| p.add(1).read_volatile())) })
 }
 
+/// An address for the debug commands (`peek`, `watch`): hex, or `eboot+<hex>` (the main
+/// executable's load address plus an offset), then `,<hex>` steps that each read the 8 bytes at
+/// the address so far and add the offset: `eboot+330ccb0,720,e8` is a field of an object a field
+/// of the object a global points to points to.
 fn debug_addr(spec: &str) -> Result<u64, String> {
     let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).map_err(|_| format!("{s}: not hex"));
     let mut steps = spec.split(',');
