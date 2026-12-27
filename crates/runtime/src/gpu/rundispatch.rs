@@ -931,13 +931,16 @@ mod tests {
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn stores_through_run_time_descriptors_reach_memory_and_mirror() {
         // SAFETY: a test run alone, before any thread of the runtime's.
+        // (DS_TRACK: without write tracking the test's own writes into the table (`put`) end the
+        // process with SIGSEGV.)
         unsafe {
-            for (k, v) in [("DS_RUNTIME_BUFFER_WRITES", "1"), ("DS_GPU", "1"), ("DS_FE2", "1")] {
+            for (k, v) in [("DS_RUNTIME_BUFFER_WRITES", "1"), ("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_TRACK", "1")] {
                 std::env::set_var(k, v);
             }
         }
         crate::mem::reserve_guest_range().unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::track::protected(), "write tracking (DS_TRACK=1)");
         assert!(crate::gpu::exec::enabled() && crate::gpu::fe2::on(), "front end 2");
         let [table, input, pad, out, behind, copy]: [u64; 6] = [0x10_0000, 0x20_0000, 0x30_0000, 0x40_0000, 0x50_0000, 0x60_0000];
         const N: u32 = 64;
