@@ -254,6 +254,12 @@ pub fn instance_offset_slot(addr: u64) -> Option<u32> {
     guest_gpu::shader_metadata::instance_offset_slot(addr, crate::gpu::tune::plan_fast)
 }
 
+/// Both slots of the program at `addr`, and whether its shader object named them.
+#[inline]
+pub fn draw_slots(addr: u64) -> guest_gpu::shader_metadata::DrawSlots {
+    guest_gpu::shader_metadata::draw_slots(addr, crate::gpu::tune::plan_fast)
+}
+
 #[inline]
 pub fn base_vertex_slot(addr: u64) -> Option<u32> {
     guest_gpu::shader_metadata::base_vertex_slot(addr, crate::gpu::tune::plan_fast)
@@ -331,7 +337,7 @@ unsafe fn draw_slots_of(h: u64, stage: u8) -> guest_gpu::shader_metadata::DrawSl
     if SEEN.lock().get_or_insert_with(Default::default).insert((modifier, slot)) {
         crate::info!("agc: primitive shaders with draw modifier {modifier:#x}: base vertex in user-data slot {base_vertex:?}, start instance in {slot:?} (shader {h:#x})");
     }
-    guest_gpu::shader_metadata::DrawSlots { base_vertex, start_instance: slot }
+    guest_gpu::shader_metadata::DrawSlots { base_vertex, start_instance: slot, known: modifier != 0 }
 }
 
 pub mod shader {

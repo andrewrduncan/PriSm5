@@ -10425,7 +10425,7 @@ fn own_waits_line(flips: u64) -> String {
 
 /// The status line for indirect draws' arguments (`ARGS_ON_GPU`, `ARGS_REFUSED`).
 pub fn draw_args_line() -> String {
-    format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}), triangles the program culls {:?}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), pair(&ARGS_REFUSED[5]))
+    format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
 }
 
 fn flush_for_line(flips: u64) -> String {
@@ -11883,6 +11883,59 @@ fn args_pipe() -> Result<&'static super::images::DetilePipe, String> {
     .map_err(|e| e.clone())
 }
 
+/// `rdna::kernels::draw_args` on the card: the words its flags name are left out of plain, indexed,
+/// mesh and triangle draws; everything else is as without them.
+#[cfg(gpu_vulkan)]
+#[test]
+#[ignore = "needs a GPU"]
+fn a_record_read_on_the_card_leaves_out_untaken_words() {
+    use rdna::kernels::{ARGS_INDEXED, ARGS_MESH, ARGS_NO_BASE, ARGS_NO_INSTANCE, ARGS_PLAIN, ARGS_TRIS, ARGS_TRIS_INDEXED};
+    crate::hle::kernel::time::init();
+    super::vk::init().unwrap();
+    let (buf, _m, p) = hal::host_buffer(4096, hal::BufUsage::STORAGE | hal::BufUsage::ADDRESS).unwrap();
+    let at = hal::buffer_address(buf);
+    let p = p as *mut u32;
+    let pipe = args_pipe().unwrap();
+    let run = |kind: u32, record: [u32; 5]| -> ([u32; 8], [u32; 8]) {
+        // The arguments at 0, the draw's at 64, a triangle draw's record at 128 (its indices' address first).
+        unsafe {
+            std::slice::from_raw_parts_mut(p, 64).fill(0xDEAD_BEEF);
+            std::slice::from_raw_parts_mut(p, 5).copy_from_slice(&record);
+            std::slice::from_raw_parts_mut(p.add(32), 2).copy_from_slice(&[0x1000, 0]);
+        }
+        let (dst, rec) = (at + 64, at + 128);
+        let pc = [at as u32, (at >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, 64, 0, 2 | 256, rec as u32, (rec >> 32) as u32];
+        super::images::with(|im| {
+            im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+                cmd.push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &pc.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+                cmd.dispatch(1, 1, 1);
+                let host = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::HOST_READ);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::HOST, &[host], &[]);
+            })
+        });
+        unsafe { (p.add(16).cast::<[u32; 8]>().read_volatile(), p.add(32).cast::<[u32; 8]>().read_volatile()) }
+    };
+    for flags in 0..4 {
+        let (no_base, no_first) = (flags & 1 != 0, flags & 2 != 0);
+        let f = no_base as u32 * ARGS_NO_BASE | no_first as u32 * ARGS_NO_INSTANCE;
+        let base = |v: u32| if no_base { 0 } else { v };
+        let first = |v: u32| if no_first { 0 } else { v };
+        // Plain: count, instances, first vertex, first instance.
+        assert_eq!(run(ARGS_PLAIN | f, [1138, 1, 1, 7, 9]).0[..4], [1138, 1, base(1), first(7)], "plain, flags {f}");
+        // Indexed: count, instances, first index, base vertex, first instance.
+        assert_eq!(run(ARGS_INDEXED | f, [36, 2, 30, 40, 50]).0[..5], [36, 2, 30, base(40), first(50)], "indexed, flags {f}");
+        // Points as workgroups of 64: what the stage reads lies behind the counts.
+        assert_eq!(run(ARGS_MESH | f, [130, 2, 1, 7, 9]).0[..7], [3, 2, 1, 0, 130, base(1), first(7)], "mesh, flags {f}");
+        // Triangles: the record's index address, count, start, vertex offset and first instance.
+        let (groups, record) = run(ARGS_TRIS | f, [300, 1, 6, 7, 9]);
+        assert_eq!((groups[0], &record[4..]), (2, &[300, base(6), 0, first(7)][..]), "triangles, flags {f}");
+        let (groups, record) = run(ARGS_TRIS_INDEXED | f, [300, 1, 30, 40, 50]);
+        assert_eq!((groups[0], record[0], &record[4..]), (2, 0x1000 + 60, &[300, 0, base(40), first(50)][..]), "indexed triangles, flags {f}");
+    }
+}
+
 /// Slots of `Exec::clamp_args` (16 bytes each, one more for sizes no program reads), used in turn: far more than the indirect dispatches
 /// clamped in the batches a slot's frames have in flight.
 const CLAMP_SLOTS: u32 = 4096;
@@ -13064,9 +13117,34 @@ mod float_modes_tests {
     }
 }
 
+/// Clears of targets first bound inside a parallel run that a recorder met: [applied there
+/// (`tune first_clears` 0), left to the main command processor (the chunk stopped)].
+pub(crate) static FIRST_CLEARS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 #[cfg(all(test, gpu_vulkan))]
 mod span_lookup_tests {
     use super::*;
+
+    /// A clear found when its target was first bound, inside a parallel run, is not the
+    /// recorder's to apply, whichever binds the target first: its chunk stops and the clear stays
+    /// pending for the main command processor, which records the chunk again in command order.
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_clear_found_inside_a_run_is_left_to_the_main_command_processor() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let key = super::super::images::ImageKey { base: 0x20_02f2_0000, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false };
+        let pending = || super::super::images::with(|im| im.clears_pending(&[key]));
+        let mut worker = super::Exec::new("first-clear-worker").unwrap();
+        worker.set_deferred();
+        super::super::images::with(|im| im.note_first_clear(key, 0x20_0379_0000));
+        worker.resolve_fast_clears(&[key]);
+        assert!(worker.stopped, "the chunk stops at the target");
+        assert!(pending(), "and leaves the clear");
+        let mut main = super::Exec::new("first-clear-main").unwrap();
+        main.resolve_fast_clears(&[key]);
+        assert!(!main.stopped && !pending(), "the main command processor takes it");
+    }
 
     /// A fast clear resolved outside any draw (`Cp::par_plan`) by an executor with no batch open
     /// looks its images up with the executor's number published (`OpenGen`): an image buried
@@ -16147,6 +16225,8 @@ pub(super) fn profiling() -> bool {
 /// goes to the command processor's held executor (`Exec::merge_held_chunk`).
 #[derive(Default)]
 pub struct HeldChunk {
+    /// `images::IMAGES_REPLACED` when it began.
+    pub images_at: u64,
     /// Its batches (the last ones its executor closed).
     pub batches: usize,
     /// What they write.
@@ -19447,6 +19527,8 @@ pub struct Exec {
     /// A parallel worker's executor: the guest memory the CPU read for its chunk's commands
     /// (descriptors, constants, sizes), checked at the chunk's turn (`par::commit`).
     pub chunk_reads: Vec<(u64, u64)>,
+    /// A parallel worker's executor: `images::IMAGES_REPLACED` when its chunk began.
+    pub images_at: u64,
     /// A parallel worker's executor: the ranges its chunk's commands read from slots (chunk table
     /// step 3), checked at the chunk's turn against the earlier chunks' writes: a write recorded
     /// later by another worker throws the slot out only for what is placed after it.
@@ -21361,6 +21443,7 @@ impl Exec {
                 past_up: HashSet::new(),
                 par_writes: None,
                 chunk_reads: Vec::new(),
+                images_at: 0,
                 chunk_slot_reads: Vec::new(),
                 stale_reads: Vec::new(),
                 stale_writes: Vec::new(),
@@ -25392,6 +25475,16 @@ impl Exec {
         if keys.is_empty() || !pending_for(keys) || !super::images::with(|im| im.clears_pending(keys)) {
             return;
         }
+        // (A parallel recorder: a clear found inside its run belongs to the run's first use of the
+        // image in command order, which only the main command processor knows.)
+        if self.deferred && super::images::with(|im| im.first_clear_pending(keys)) {
+            let stop = super::tune::first_clears();
+            FIRST_CLEARS[stop as usize].fetch_add(1, Ordering::Relaxed);
+            if stop {
+                self.stop("fast clear (of a target first bound in the run)");
+                return;
+            }
+        }
         note_clear_resolve(self.rendering.is_some());
         self.end_rendering();
         // The metadata write may still be in flight: read it back after the
@@ -26908,7 +27001,8 @@ impl Exec {
     /// A record `rdna::kernels::draw_args` makes, in this batch's prologue, of the indirect
     /// arguments at guest `a`: the buffer, its offset there and its device address.
     /// `tris`: for a draw of triangles its index size (| 256: a list) and its record's address.
-    pub(super) fn args_record(&mut self, a: u64, kind: u32, group: u32, indices: u32, tris: (u32, u64)) -> Result<(hal::Buffer, u64, u64), String> {
+    /// `flags`: `ARGS_NO_BASE`, `ARGS_NO_INSTANCE` (`Cp::args_flags`).
+    pub(super) fn args_record(&mut self, a: u64, kind: u32, flags: u32, group: u32, indices: u32, tris: (u32, u64)) -> Result<(hal::Buffer, u64, u64), String> {
         args_pipe()?;
         let bytes = if matches!(kind, rdna::kernels::ARGS_INDEXED | rdna::kernels::ARGS_TRIS_INDEXED) { 20 } else { 16 };
         let unmapped = || format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)");
@@ -26931,7 +27025,7 @@ impl Exec {
         self.args_next += 1;
         let dst = va + at;
         let _ = self.open_pre();
-        self.pre_args.push([src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, group, indices, tris.0, tris.1 as u32, (tris.1 >> 32) as u32]);
+        self.pre_args.push([src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, kind | flags, group, indices, tris.0, tris.1 as u32, (tris.1 >> 32) as u32]);
         ARGS_ON_GPU[(kind as usize).min(3)].fetch_add(1, Ordering::Relaxed);
         Ok((buf, at, dst))
     }
@@ -29855,6 +29949,7 @@ impl Exec {
             writes.extend(&b.writes);
         }
         let h = HeldChunk {
+            images_at: self.images_at,
             batches: self.closed.len() - first,
             writes,
             reads: std::mem::take(&mut self.held_reads),

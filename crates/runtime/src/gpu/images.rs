@@ -537,10 +537,35 @@ pub fn meta_layer_bytes(k: &ImageKey) -> Option<u64> {
 pub const HTILE_EXPANDED: u32 = 0xFFFC_000F;
 
 /// The HTILE bytes of one layer of a `width` x `height` depth surface: 4 bytes an 8x8 tile, over
-/// the surface padded to the 512x512 pixels of a metadata block. (Madden 27's own fills: 192 KiB
-/// for 1920x1080, 64 KiB for 960x540, 256 KiB for 2048x2048.)
+/// the surface padded to whole metadata blocks of 1024x512 pixels (32 KiB of HTILE each). The
+/// block is the hardware's (addrlib `GetMetaBlkSize`, depth/stencil, Z swizzles): 2^(m + 4)
+/// pixels, odd bits to the width, where m = max(8 + overlap + P, 8 + P, 11 + P) and P is log2 of
+/// the pipes (one more with RB+); samples and element size cancel out, so 1, 2 or 4 samples and
+/// D16 or D32 take the same block. P = 4 here: m = 15. What titles bind and fill agrees:
+/// Madden 27's fills, 192 KiB for 1920x1080, 64 KiB for 960x540, 256 KiB for 2048x2048; a 1528x864
+/// surface's pass over its HTILE addresses 2048x1024 (its constants: pitch 2048, blocks of 2^10 x
+/// 2^9), 128 KiB. (`tune htile_block 0`: 512x512 blocks, as before: that surface's last 32 KiB was
+/// never marked expanded.)
 fn htile_bytes(width: u32, height: u32) -> u64 {
-    (width.next_multiple_of(512) as u64 / 8) * (height.next_multiple_of(512) as u64 / 8) * 4
+    htile_bytes_in(width, height, super::tune::htile_block())
+}
+
+/// `htile_bytes` with blocks 1024 pixels wide (`wide`) or 512 (`tune htile_block 0`).
+fn htile_bytes_in(width: u32, height: u32, wide: bool) -> u64 {
+    let w = if wide { 1024 } else { 512 };
+    (width.next_multiple_of(w) as u64 / 8) * (height.next_multiple_of(512) as u64 / 8) * 4
+}
+
+#[test]
+fn htile_takes_whole_blocks_of_1024x512_pixels() {
+    // The sizes titles fill and bind: Madden 27's three, and the 1528x864 surface whose pass over
+    // its HTILE addresses 2048x1024 (128 KiB, its last 32 KiB the lower right quarter).
+    let sizes = [(1920, 1080), (960, 540), (2048, 2048), (1528, 864)];
+    assert_eq!(sizes.map(|(w, h)| htile_bytes_in(w, h, true)), [0x30000, 0x10000, 0x40000, 0x20000]);
+    // Blocks 512 wide (as before): the same for the first three, 96 KiB for the last.
+    assert_eq!(sizes.map(|(w, h)| htile_bytes_in(w, h, false)), [0x30000, 0x10000, 0x40000, 0x18000]);
+    // One 8x8 tile is 4 bytes; a block is 32 KiB whatever the surface's samples or format.
+    assert_eq!(htile_bytes_in(1, 1, true), 0x8000);
 }
 
 /// The HTILE blocks [base, base + len), by depth image, whose clear was applied to the image and
@@ -2054,6 +2079,36 @@ pub fn depth_to_grow(base: u64, width: u32, height: u32, format: hal::Format, la
     r
 }
 
+/// Depth images replaced by one with a stencil plane (`Images::join_depth`).
+pub static DEPTH_JOINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `Images::depth_to_join`, from this thread's memo when it holds (in `grows`: no surface has
+/// that many layers).
+pub fn depth_to_join(s: &Surface) -> Option<ImageKey> {
+    use std::sync::atomic::{AtomicBool, Ordering::*};
+    // (The switch changed: what the memos found under the other rule is stale.)
+    static WAS: AtomicBool = AtomicBool::new(true);
+    let on = super::tune::one_depth();
+    if WAS.load(Relaxed) != on && WAS.swap(on, AcqRel) != on {
+        LOOKUP_GEN.fetch_add(1, Release);
+    }
+    if !on || s.ty3d {
+        return None;
+    }
+    let k = (s.base, s.width, s.height, s.format.as_raw(), u32::MAX);
+    if let Some(r) = tls(|m| m.grows.get(&k).copied()) {
+        return r;
+    }
+    let g = LOOKUP_GEN.load(Acquire);
+    let r = with(|im| im.depth_to_join(s));
+    tls(|m| {
+        if m.lookup_gen == g {
+            m.grows.insert(k, r);
+        }
+    });
+    r
+}
+
 /// `Images::color_to_merge`, from this thread's memo when it holds (a draw asks for every array
 /// it samples).
 pub fn color_to_merge(key: &ImageKey) -> Option<ImageKey> {
@@ -2232,6 +2287,31 @@ fn published_any(
     });
     flags.iter().any(|&f| f)
 }
+
+/// The sizes (DB_DEPTH_SIZE_XY) of 32-bit depth surfaces a title bound both with a stencil plane and
+/// without (`Images::join_depth`). At an address not seen yet such a surface's image has the plane
+/// from its first bind on: a title that moves its targets about a heap would else have two images
+/// joined at every move. A pipeline made ahead of its draw takes its depth format from here too
+/// (an image from before the join has none: that costs a compile).
+static JOINED_SIZES: parking_lot::RwLock<Vec<u32>> = parking_lot::RwLock::new(Vec::new());
+static JOINED_SIZES_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a 32-bit depth surface of `size` without a stencil plane gets an image with one.
+pub fn stencil_beside(size: u32) -> bool {
+    JOINED_SIZES_ANY.load(std::sync::atomic::Ordering::Acquire) && super::tune::one_depth() && JOINED_SIZES.read().contains(&(size & 0x3FFF_3FFF))
+}
+
+/// DB_DEPTH_SIZE_XY of an image.
+fn size_xy(k: &ImageKey) -> u32 {
+    (k.width - 1) | (k.height - 1) << 16
+}
+
+/// Moves when an image that recorded work may name is replaced by another holding its contents
+/// (`Images::join_depth`), after the new one is in place. The chunks of a parallel run are recorded
+/// ahead of their turn: one begun before the move may name the old image, and what earlier
+/// chunks draw from then on is not in it. Such a chunk is dropped at its turn and recorded again
+/// (`Cp::worker_stale`).
+pub static IMAGES_REPLACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Depth surfaces of 16 bits with stencil, by address: they are held as D32_SFLOAT_S8_UINT (AMD
 /// has no D16_UNORM_S8_UINT), and their color views are still R16 unorm. GTA VI writes each
@@ -8569,6 +8649,16 @@ pub struct Images {
     pending_clears: HashMap<ImageKey, PendingClear>,
     /// The number of each one's latest note (`stamp_clear`).
     clear_stamps: HashMap<ImageKey, u64>,
+    /// The pending clears found only when their target was first bound (`unclaimed_fill`,
+    /// `zero_clears`). A parallel run applies the clears pending at its start, before all its
+    /// chunks; one found inside it was not among them, and the chunk that binds the target first
+    /// in time need not be the first in command order: applied there, it wiped what the chunks
+    /// before had drawn (a depth buffer moved by a transient heap lost the scene's depth for a
+    /// frame).
+    first_clears: std::collections::HashSet<ImageKey>,
+    /// Depth images made with a stencil plane for a surface without (`stencil_beside`), until one
+    /// with stencil is bound: what its memory holds is not in the plane yet (`depth_to_join`).
+    plain_made: std::collections::HashSet<ImageKey>,
     /// Images the presenter was given (`rendered_at`): it uses them after the lock is let go, with no
     /// batch open and none counted, so none may be replaced under it (`promote_image`).
     shown: super::fx::Set<ImageKey>,
@@ -14540,7 +14630,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, clear_stamps: HashMap::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default() }
+        Images { qp, clear_stamps: HashMap::default(), first_clears: Default::default(), plain_made: Default::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -15009,7 +15099,7 @@ impl Images {
     }
 
     #[track_caller]
-    fn one_shot(&mut self, f: impl FnOnce(hal::CmdBuffer)) {
+    pub(super) fn one_shot(&mut self, f: impl FnOnce(hal::CmdBuffer)) {
         self.one_shot_after(None, f)
     }
 
@@ -16453,6 +16543,120 @@ impl Images {
         at.iter().filter(|k| same(k) && k.layers < layers && self.map.get(k).is_some_and(|i| i.gpu_written)).copied().max_by_key(|k| k.layers)
     }
 
+    /// The 32-bit depth image without stencil to replace by one with (`join_depth`) before `s` is
+    /// bound: a surface's depth plane is the same memory whether STENCIL_INFO names a stencil
+    /// plane beside it or not. Two images for the two forms saw neither each other's draws nor
+    /// clears: a depth prepass drawn without stencil, then a fast clear (applied to that image),
+    /// then the scene with stencil, tested against what the other image held from the frame
+    /// before. Once joined, both forms bind the image with stencil (`existing_surface_key`).
+    /// (16-bit depth with stencil is an image of 32-bit floats: not joined with one without.)
+    pub fn depth_to_join(&self, s: &Surface) -> Option<ImageKey> {
+        use hal::Format as F;
+        let at = self.by_base.get(&s.base)?;
+        // (Made with the plane at once: only what the stencil's memory holds is missing.)
+        if s.format == F::D32_SFLOAT_S8_UINT
+            && !self.plain_made.is_empty()
+            && let Some(k) = at.iter().find(|k| k.width == s.width && k.height == s.height && self.plain_made.contains(k))
+            && self.first_depth(s).1 != 0
+        {
+            return Some(*k);
+        }
+        let of = |f| at.iter().filter(|k| k.format == f && k.width == s.width && k.height == s.height && !k.ty3d).copied().max_by_key(|k| k.layers);
+        let stencil = match s.format {
+            F::D32_SFLOAT_S8_UINT => !is_depth16(s.base),
+            F::D32_SFLOAT => of(F::D32_SFLOAT_S8_UINT).is_some() && !is_depth16(s.base),
+            _ => false,
+        };
+        if stencil { of(F::D32_SFLOAT) } else { None }
+    }
+
+    /// Replaces depth image `old` (`depth_to_join`) by one with a stencil plane that holds its
+    /// depth, the stencil what `s`'s memory holds (`first_depth`). The caller has completed the
+    /// work that used `old`.
+    pub fn join_depth(&mut self, old: ImageKey, s: &Surface) -> Result<ImageKey, String> {
+        #[cfg(target_os = "linux")]
+        if lease::key_reserved(&old) { return Err("depth join involves native image work".into()); }
+        let format = hal::Format::D32_SFLOAT_S8_UINT;
+        if self.plain_made.remove(&old) {
+            let (image, stencil) = (self.map.get(&old).ok_or("depth join: image gone")?.image, self.first_depth(s).1);
+            self.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                let range = hal::Subresources { aspects: hal::Aspects::STENCIL, base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
+                cmd.clear_depth_stencil_image(image, hal::Layout::General, 0.0, stencil, &[range]);
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                cmd.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
+            });
+            // (The memos of `depth_to_join`.)
+            LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            return Ok(old);
+        }
+        // (Both there: made while `tune one_depth` was 0, or at once by two recorders of a run,
+        // each finding neither. Which was drawn last is not known; the one with stencil stays.)
+        let there = self.by_base.get(&old.base).into_iter().flatten().filter(|k| k.format == format && k.width == old.width && k.height == old.height && !k.ty3d).copied().max_by_key(|k| k.layers);
+        let new_key = there.unwrap_or(ImageKey { format, ..old });
+        if there.is_none() {
+            let size: u64 = (0..old.levels).map(|m| (old.width >> m).max(1) as u64 * (old.height >> m).max(1) as u64 * 4).sum::<u64>() * old.layers as u64;
+            let (image, mem, bytes) = self.create_in(new_key, big_on_small_card(&new_key))?;
+            self.to_general_as(image, format, self.first_depth(s));
+            // (Images of different formats are copied through a buffer: 4-byte texels both ways.)
+            let buf = match self.detile_take(size) {
+                Ok(b) => b,
+                Err(e) => {
+                    super::exec::bury_images(vec![Evicted { image, mem, views: Vec::new(), bytes }]);
+                    return Err(e);
+                }
+            };
+            let from = self.map.get(&old).map(|i| (i.image, i.write_gen));
+            if let Some((from, write_gen)) = from {
+                let mut at = 0;
+                let regions: Vec<hal::BufferImageCopy> = (0..old.levels)
+                    .map(|m| {
+                        let (width, height) = ((old.width >> m).max(1), (old.height >> m).max(1));
+                        let buffer_offset = at;
+                        at += width as u64 * height as u64 * 4 * old.layers as u64;
+                        hal::BufferImageCopy {
+                            buffer_offset,
+                            buffer_row_length: 0,
+                            buffer_image_height: 0,
+                            image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::DEPTH, mip_level: m, base_array_layer: 0, layer_count: old.layers },
+                            image_offset: hal::Offset3D::default(),
+                            image_extent: hal::Extent3D { width, height, depth: 1 },
+                        }
+                    })
+                    .collect();
+                self.one_shot(|cmd| {
+                    let cmd = hal::Cmd::raw(cmd);
+                    let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                    cmd.copy_image_to_buffer(from, hal::Layout::General, buf.0, &regions);
+                    let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ);
+                    cmd.barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
+                    cmd.copy_buffer_to_image(buf.0, image, hal::Layout::General, &regions);
+                    let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    cmd.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
+                });
+                self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+            }
+            self.release_detile(vec![buf]);
+        }
+        let Some(prev) = self.map_remove(&old) else { return Err("depth join: image gone".into()) };
+        self.replaced(old, new_key);
+        super::exec::bury_images(vec![Evicted { image: prev.image, mem: prev.mem, views: prev.views.values().copied().collect(), bytes: prev.bytes }]);
+        {
+            let (mut g, size) = (JOINED_SIZES.write(), size_xy(&old));
+            if !g.contains(&size) {
+                g.push(size);
+            }
+            JOINED_SIZES_ANY.store(true, std::sync::atomic::Ordering::Release);
+        }
+        IMAGES_REPLACED.fetch_add(1, std::sync::atomic::Ordering::Release);
+        DEPTH_JOINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::info!("images: depth {:#x} {}x{} (layers {}, levels {}) bound with stencil and without: one image from now on{}, at flip {}", old.base, old.width, old.height, old.layers, old.levels, if there.is_some() { " (both were there: the one with stencil kept)" } else { "" }, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+        Ok(new_key)
+    }
+
     /// The colour image at `want`'s address to grow for a view of a later layer (`grow_layers`).
     /// CB_COLOR_VIEW names only the view's slices, as DB_DEPTH_VIEW does, so an array rendered a
     /// layer at a time (a batch of virtual texture pages, a layer a page, compressed together
@@ -16589,6 +16793,42 @@ impl Images {
         self.remake(old, layers, big_on_small_card(&ImageKey { layers, ..old }), false)
     }
 
+    /// What names image `old` names `new_key`, which holds its contents: its stencil plane's and
+    /// metadata's owner, and the clears pending on it.
+    fn replaced(&mut self, old: ImageKey, new_key: ImageKey) {
+        // (Its planes are noted again at its next bind as a target.)
+        self.planes.drop_image(&old);
+        for v in self.stencil_of.values_mut() {
+            if *v == old {
+                *v = new_key;
+            }
+        }
+        for v in self.meta_of.values_mut() {
+            if v.0 == old {
+                v.0 = new_key;
+            }
+        }
+        if let Some(m) = self.meta_now.remove(&old) {
+            self.meta_now.insert(new_key, m);
+        }
+        #[cfg(target_os = "linux")]
+        self.dcc_extents.retain(|&(_, key), _| key != old && key != new_key);
+        if self.first_clears.remove(&old) {
+            self.first_clears.insert(new_key);
+        }
+        if let Some(n) = self.pending_clears.remove(&old) {
+            self.pending_clears.insert(new_key, n);
+            stamp_clear(&mut self.clear_stamps, new_key);
+            match self.meta_watch.remove(&old) {
+                Some(w) => self.meta_watch.insert(new_key, w),
+                None => self.meta_watch.remove(&new_key),
+            };
+            self.pending_change += 1;
+        }
+        self.note_gen += 1;
+        NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
     /// `grow_layers`, the new image's memory system memory first with `system_first`. With `idle`
     /// nothing in flight uses `old`: its copy goes with the batched uploads ahead of the next batch
     /// and is not waited for (`LEAVING`).
@@ -16613,34 +16853,7 @@ impl Images {
             self.one_shot(copy);
         }
         self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
-        // (Its planes are noted again at its next bind as a target.)
-        self.planes.drop_image(&old);
-        for v in self.stencil_of.values_mut() {
-            if *v == old {
-                *v = new_key;
-            }
-        }
-        for v in self.meta_of.values_mut() {
-            if v.0 == old {
-                v.0 = new_key;
-            }
-        }
-        if let Some(m) = self.meta_now.remove(&old) {
-            self.meta_now.insert(new_key, m);
-        }
-        #[cfg(target_os = "linux")]
-        self.dcc_extents.retain(|&(_, key), _| key != old && key != new_key);
-        if let Some(n) = self.pending_clears.remove(&old) {
-            self.pending_clears.insert(new_key, n);
-            stamp_clear(&mut self.clear_stamps, new_key);
-            match self.meta_watch.remove(&old) {
-                Some(w) => self.meta_watch.insert(new_key, w),
-                None => self.meta_watch.remove(&new_key),
-            };
-            self.pending_change += 1;
-        }
-        self.note_gen += 1;
-        NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.replaced(old, new_key);
         // Destroyed once the batches that may name it are done.
         let gone = Evicted { image: prev.image, mem: prev.mem, views: prev.views.values().copied().collect(), bytes: prev.bytes };
         if rides {
@@ -18119,6 +18332,7 @@ impl Images {
             }
             self.native_dcc_unknown.remove(&meta);
             merge_clear(&mut self.pending_clears, key, meta, Some(v), layers);
+            self.first_clears.remove(&key);
             stamp_clear(&mut self.clear_stamps, key);
             // Published for the draws' check without the lock (`pending_hit`). A fill's entry
             // with no write noted before it in the same `with` (`fill_note_mode` 1 and 2) was
@@ -18244,6 +18458,13 @@ impl Images {
             let layer = meta_layer_bytes(key).unwrap_or_else(|| htile_bytes(key.width, key.height));
             let end = meta + layer * key.layers.max(1) as u64;
             blocks.retain(|b| b.0 >= meta && b.0 < end);
+            // A whole-surface block takes the length the surface has now, not the one it had at
+            // its clear: `tune htile_block` switched between the two marks the whole of it at once.
+            for b in &mut blocks {
+                if b.0 == meta && meta_layer_bytes(key).is_none() {
+                    b.1 = end - meta;
+                }
+            }
         }
         HTILE_WAITS.store(!self.htile_cleared.0.is_empty(), std::sync::atomic::Ordering::Relaxed);
         blocks
@@ -18306,6 +18527,20 @@ impl Images {
     /// The images with a fast clear pending.
     pub fn pending_clear_keys(&self) -> Vec<ImageKey> {
         self.pending_clears.keys().copied().collect()
+    }
+
+    /// Whether a clear pending on one of `keys` was found when its target was first bound.
+    pub fn first_clear_pending(&self, keys: &[ImageKey]) -> bool {
+        !self.first_clears.is_empty() && keys.iter().any(|k| self.first_clears.contains(k) && self.pending_clears.contains_key(k))
+    }
+
+    /// Notes a clear of `key` as one found at its first bind.
+    #[cfg(test)]
+    pub fn note_first_clear(&mut self, key: ImageKey, meta: u64) {
+        merge_clear(&mut self.pending_clears, key, meta, Some(0), 0);
+        stamp_clear(&mut self.clear_stamps, key);
+        self.first_clears.insert(key);
+        self.pending_change += 1;
     }
 
     /// Whether any of `keys` has a fast clear pending.
@@ -18395,6 +18630,7 @@ impl Images {
             let Some((meta, mut known, kept, layers)) = self.pending_clears.remove(k) else { continue };
             let watch = self.meta_watch.remove(k);
             self.clear_stamps.remove(k);
+            self.first_clears.remove(k);
             self.pending_change += 1;
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -21389,6 +21625,7 @@ impl Images {
         self.placed.remove(key);
         self.copied.remove(key);
         self.rewritten.remove(key);
+        self.plain_made.remove(key);
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
         IMAGE_BYTES.fetch_sub(img.bytes, std::sync::atomic::Ordering::Relaxed);
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -21423,12 +21660,24 @@ impl Images {
             .max_by_key(|k| (k.format == key.format, k.levels, k.layers))
     }
 
+    /// The depth image with stencil that a surface of `key` without binds (`depth_to_join`).
+    fn joined_depth(&self, key: &ImageKey) -> Option<ImageKey> {
+        if key.format != hal::Format::D32_SFLOAT || !super::tune::one_depth() || is_depth16(key.base) {
+            return None;
+        }
+        let of = |k: &&ImageKey| k.format == hal::Format::D32_SFLOAT_S8_UINT && k.width == key.width && k.height == key.height && k.layers >= key.layers && k.levels >= key.levels && k.ty3d == key.ty3d;
+        self.by_base.get(&key.base)?.iter().filter(of).copied().max_by_key(|k| (k.levels, k.layers))
+    }
+
     /// Image for a render target or depth surface: the image of that exact
     /// surface, an alias of it (same address and size, compatible format), or
     /// a new zero-filled image. Marked GPU-written.
     fn existing_surface_key(&self, s: &Surface) -> (ImageKey, Option<ImageKey>) {
-        let key = ImageKey { base: s.base, format: s.format, width: s.width, height: s.height, layers: s.layers.max(1), levels: s.levels.max(1), ty3d: s.ty3d, cube: false };
-        let existing = if self.map.contains_key(&key) { Some(key) } else { self.alias(&key, false) };
+        let mut key = ImageKey { base: s.base, format: s.format, width: s.width, height: s.height, layers: s.layers.max(1), levels: s.levels.max(1), ty3d: s.ty3d, cube: false };
+        let existing = if self.map.contains_key(&key) { Some(key) } else { self.alias(&key, false).or_else(|| self.joined_depth(&key)) };
+        if existing.is_none() && key.format == hal::Format::D32_SFLOAT && !key.ty3d && !is_depth16(key.base) && stencil_beside(size_xy(&key)) {
+            key.format = hal::Format::D32_SFLOAT_S8_UINT;
+        }
         (key, existing)
     }
 
@@ -21447,6 +21696,9 @@ impl Images {
             self.to_general_as(image, key.format, first);
             self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
+            if key.format != s.format {
+                self.plain_made.insert(key);
+            }
             if !is_depth(key.format) && !key.ty3d && key.layers == 1 && key.levels == 1 && first_contents_on() {
                 if self.fresh_targets.len() >= 4096 {
                     self.fresh_targets.clear();
@@ -21467,6 +21719,9 @@ impl Images {
             }
             key
         };
+        if s.stencil_base != 0 && !self.plain_made.is_empty() {
+            self.plain_made.remove(&k);
+        }
         if !is_depth(k.format) {
             let n = TARGET_STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if self.target_drawn.len() >= 1 << 20 {
@@ -21559,6 +21814,7 @@ impl Images {
             && meta_layer_bytes(&k).is_none()
         {
             merge_clear(&mut self.pending_clears, k, s.meta, Some(f.word), 0);
+            self.first_clears.insert(k);
             stamp_clear(&mut self.clear_stamps, k);
             if f.doubted {
                 merge_clear(&mut self.pending_clears, k, s.meta, None, 0);
@@ -21576,6 +21832,7 @@ impl Images {
         {
             self.zero_clears.remove(&s.meta);
             merge_clear(&mut self.pending_clears, k, s.meta, Some(0), 0);
+            self.first_clears.insert(k);
             stamp_clear(&mut self.clear_stamps, k);
             self.pending_change += 1;
             if trace_clears() {
@@ -21713,9 +21970,11 @@ impl Images {
         img.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
         let mip = s.mip.min(img.key.levels - 1);
         let layer = if img.key.ty3d { 0 } else { s.slice.min(img.key.layers - 1) };
-        let view = self.attachment_view(k, s.format, mip, layer)?;
+        // (A depth image's views have its own format: it may have a stencil plane `s` names none of.)
+        let format = if is_depth(k.format) { k.format } else { s.format };
+        let view = self.attachment_view(k, format, mip, layer)?;
         let img = &self.map[&k];
-        Ok(Target { key: k, image: img.image, view, used: img.used, format: s.format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1), layers: 1 })
+        Ok(Target { key: k, image: img.image, view, used: img.used, format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1), layers: 1 })
     }
 
     /// [`Images::target`] with a view of `layers` layers from the surface's slice on (of a 3D
@@ -21726,7 +21985,7 @@ impl Images {
         let all = if t.key.ty3d { (t.key.layers >> mip).max(1) } else { t.key.layers };
         let first = s.slice.min(all - 1);
         let layers = layers.clamp(1, all - first);
-        let view = self.attachment_layers(t.key, s.format, mip, first, layers, true)?;
+        let view = self.attachment_layers(t.key, t.format, mip, first, layers, true)?;
         Ok(Target { view, layers, ..t })
     }
 
@@ -23841,6 +24100,85 @@ mod promote_tests {
     #[test]
     fn moves_put_off_after_a_flush_are_tried_ever_later() {
         assert_eq!([0, 1, 2, 3, 4, 40].map(promote_retry_ms), [16, 32, 64, 128, 250, 250]);
+    }
+
+    /// A depth surface bound without stencil, then with: one image, which holds what the first
+    /// form's draws left and the clear pending on it, and which the form without binds from then on.
+    #[test]
+    #[cfg(gpu_vulkan)]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_depth_surface_with_and_without_stencil_is_one_image() {
+        use hal::Format as F;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let surface = |format, stencil_base| Surface {
+            base: 0x7710_0000, format, width: W, height: H, layers: 2, levels: 1, ty3d: false, mip: 0, slice: 1, stencil_base,
+            planes: [None, None], meta: 0x7718_0000, meta_extent: None, cmask: false, clear: [0, 1 << 31],
+        };
+        let (plain, both) = (surface(F::D32_SFLOAT, 0), surface(F::D32_SFLOAT_S8_UINT, 0x7714_0000));
+        assert_eq!(depth_to_join(&plain), None);
+        let first = target(&plain).unwrap();
+        assert_eq!((first.key.format, first.format), (F::D32_SFLOAT, F::D32_SFLOAT));
+        assert_eq!(depth_to_join(&plain), None, "the only form so far");
+
+        let n = (W * H * 2) as usize;
+        let (buf, _mem, ptr) = hal::host_buffer(n as u64 * 4, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
+        let host = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, n) };
+        let want: Vec<f32> = (0..n).map(|i| i as f32 / n as f32).collect();
+        host.copy_from_slice(&want);
+        let region = hal::BufferImageCopy {
+            buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::DEPTH, mip_level: 0, base_array_layer: 0, layer_count: 2 },
+            image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: W, height: H, depth: 1 },
+        };
+        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        with(|im| im.one_shot(|cmd| {
+            let cmd = hal::Cmd::raw(cmd);
+            cmd.copy_buffer_to_image(buf, first.image, hal::Layout::General, &[region]);
+            cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+        }));
+        with(|im| im.note_first_clear(first.key, plain.meta));
+
+        let old = depth_to_join(&both).expect("the form without stencil is replaced");
+        assert_eq!(old, first.key);
+        let replaced = IMAGES_REPLACED.load(std::sync::atomic::Ordering::Acquire);
+        let joined = with(|im| im.join_depth(old, &both)).unwrap();
+        assert_eq!(depth_to_join(&both), None);
+        assert_eq!(depth_to_join(&plain), None);
+        let (a, b) = (target(&both).unwrap(), target(&plain).unwrap());
+        assert_eq!((a.key, b.key), (joined, joined));
+        assert_eq!((a.image, a.view), (b.image, b.view), "both forms bind one image");
+        assert_eq!(b.format, F::D32_SFLOAT_S8_UINT, "a pipeline's depth format is its image's");
+        assert!(stencil_beside((W - 1) | (H - 1) << 16), "also of one made ahead");
+        assert!(!stencil_beside((W - 1) | H << 16));
+        assert_eq!(IMAGES_REPLACED.load(std::sync::atomic::Ordering::Acquire), replaced + 1, "chunks recorded before it are recorded again");
+        with(|im| {
+            assert!(!im.map.contains_key(&old));
+            assert!(im.clears_pending(&[joined]) && !im.clears_pending(&[old]), "the clear went with it");
+            assert!(im.first_clear_pending(&[joined]));
+            assert_eq!(im.meta_of.get(&plain.meta).map(|m| m.0), Some(joined));
+        });
+        host.fill(-1.0);
+        with(|im| im.one_shot(|cmd| {
+            let cmd = hal::Cmd::raw(cmd);
+            cmd.copy_image_to_buffer(a.image, hal::Layout::General, buf, &[region]);
+            cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+        }));
+        assert!(host.iter().eq(want.iter()), "the depth went with it, both layers");
+
+        // The same surface at another address: one image from its first bind on, no join.
+        let moved = |s: &Surface, stencil_base| Surface { base: 0x7730_0000, stencil_base, meta: 0, ..*s };
+        let (plain, both) = (moved(&plain, 0), moved(&both, 0x7734_0000));
+        let first = target(&plain).unwrap();
+        assert_eq!((first.key.format, first.format), (F::D32_SFLOAT_S8_UINT, F::D32_SFLOAT_S8_UINT));
+        assert_eq!((depth_to_join(&plain), depth_to_join(&both)), (None, None));
+        assert!(with(|im| im.plain_made.contains(&first.key)));
+        let b = target(&both).unwrap();
+        assert_eq!((b.key, b.image), (first.key, first.image));
+        assert!(with(|im| im.plain_made.is_empty()));
+        assert_eq!(IMAGES_REPLACED.load(std::sync::atomic::Ordering::Acquire), replaced + 1);
     }
 
     fn key(base: u64, layers: u32, levels: u32, ty3d: bool) -> ImageKey {

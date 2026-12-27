@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.2.6
+
+Resident Evil Requiem's opening office scene flickers far less, faces show in close-ups, and Call of Duty: Modern Warfare 4
+loses two picture faults.
+
+### Updating
+
+Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. Settings and
+saves stay where they are.
+
+**The first start of a game after this update is slower**: PriSm5 has to prepare the game's shaders
+again. A small box in the corner shows that it is at work. Big games take longest; let it finish, what is prepared is kept.
+
+### Resident Evil Requiem
+
+- In the opening office scene, the floor and objects no longer go missing for single pictures ([#82](https://github.com/andrewrduncan/PriSm5/issues/82)).
+- When the camera cuts to another view, the room is there at once instead of one picture late.
+- Faces show in close-ups. Until now a white area stood in their place for the whole shot.
+- Still wrong: one white picture in the first close-up, a strip beside the menu text flickers on the title
+  screen, and leaves on the street blur ([#83](https://github.com/andrewrduncan/PriSm5/issues/83)). We are working on the title screen now.
+
+### Call of Duty: Modern Warfare 4
+
+- The dark block at the lower right of the picture is gone.
+- The floor and the lamps of the first mission's shop are drawn; the floor is still too bright.
+- Still wrong: black patches on the ceiling ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)). It is slow, and it can still lose the graphics card.
+
+### NBA 2K27
+
+- Still wrong: right after the first load, the player in the main menu is torn for a few pictures ([#84](https://github.com/andrewrduncan/PriSm5/issues/84)).
+
 ## 0.2.5
 
 Call of Duty: Modern Warfare 4 gets into its first mission without any test options, Resident Evil Requiem no

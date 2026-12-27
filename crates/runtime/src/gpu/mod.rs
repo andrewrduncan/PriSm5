@@ -45,7 +45,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 302] = [
+    static ALL: [Tunable; 307] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -355,6 +355,11 @@ pub mod tune {
         Tunable { name: "seam_note", env: "DS_SEAM_NOTE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "odd_formats", env: "DS_ODD_FORMATS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "rt_first_contents", env: "DS_RT_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "record_firsts", env: "DS_RECORD_FIRSTS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "base_word", env: "DS_BASE_WORD", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "first_clears", env: "DS_FIRST_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "one_depth", env: "DS_ONE_DEPTH", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "htile_block", env: "DS_HTILE_BLOCK", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "gfx_after_compute", env: "DS_GFX_AFTER_COMPUTE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
@@ -1195,6 +1200,56 @@ pub mod tune {
 
     const RT_FIRST_CONTENTS: usize = 300;
 
+    /// An indirect draw leaves out the base vertex and first instance of its record that no register
+    /// takes, neither one its packet names nor one its vertex program declares
+    /// (`cp::firsts_taken`). 0: added to the vertex index and the instance id, as before. Live.
+    #[inline]
+    pub fn record_firsts() -> bool {
+        get(RECORD_FIRSTS) != 0
+    }
+
+    const RECORD_FIRSTS: usize = 301;
+
+    /// Which indirect draws get their base vertex in the register their vertex program declares, and
+    /// start at vertex 0 (`cp::base_in_register`). 1: those of programs that do more with the word
+    /// than add it to their index; the others' draws carry it, with 0 in the register: the same
+    /// picture, and the register stays the same from draw to draw. 0: none, 2: all. Live.
+    #[inline]
+    pub fn base_word() -> u64 {
+        get(BASE_WORD)
+    }
+
+    const BASE_WORD: usize = 302;
+
+    /// A fast clear found when its target is first bound (`Images::first_clears`) is left to the
+    /// main command processor: a parallel recorder that meets it stops its chunk. 0: whoever
+    /// binds the target first applies it, as before. Live.
+    #[inline]
+    pub fn first_clears() -> bool {
+        get(FIRST_CLEARS) != 0
+    }
+
+    const FIRST_CLEARS: usize = 303;
+
+    /// A depth surface bound with stencil and without is one image (`Images::depth_to_join`).
+    /// 0: an image for each form, neither seeing the other's draws and clears, as before. Live.
+    #[inline]
+    pub fn one_depth() -> bool {
+        get(ONE_DEPTH) != 0
+    }
+
+    const ONE_DEPTH: usize = 304;
+
+    /// A depth surface's HTILE takes whole blocks of 1024x512 pixels (`images::htile_bytes`), as the
+    /// hardware lays it out; 0: blocks of 512x512, as before 2026-12-27 (a 1528x864 surface's last
+    /// 32 KiB was never marked expanded and kept the title's clear code: a quarter of the screen
+    /// read as cleared by the title's own pass over HTILE).
+    pub fn htile_block() -> bool {
+        get(HTILE_BLOCK) != 0
+    }
+
+    const HTILE_BLOCK: usize = 305;
+
     /// Trial: a graphics submission starts only once every compute queue processed what was
     /// submitted to it before this submission (by submission count; at most 100 ms, and not while
     /// that queue polls a label, which may wait for graphics), the order a console nearly always
@@ -1203,7 +1258,7 @@ pub mod tune {
         get(GFX_AFTER_COMPUTE) != 0
     }
 
-    const GFX_AFTER_COMPUTE: usize = 301;
+    const GFX_AFTER_COMPUTE: usize = 306;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1760,6 +1815,10 @@ pub mod tune {
         assert_eq!(ALL[IMAGE_RELOAD_GPU].name, "image_reload_gpu");
         assert_eq!(ALL[CLEAR_GPU].name, "clear_gpu");
         assert_eq!(ALL[DRAW_ARGS_GPU].name, "draw_args_gpu");
+        assert_eq!(ALL[RECORD_FIRSTS].name, "record_firsts");
+        assert_eq!(ALL[BASE_WORD].name, "base_word");
+        assert_eq!(ALL[FIRST_CLEARS].name, "first_clears");
+        assert_eq!(ALL[ONE_DEPTH].name, "one_depth");
         assert_eq!(ALL[ADOPT_WRITTEN].name, "adopt_written");
         assert_eq!(ALL[FORWARD_CP].name, "forward_cp");
         assert_eq!(ALL[CLEARED_READS].name, "cleared_reads");
@@ -1854,6 +1913,7 @@ pub mod tune {
         assert_eq!(ALL[SEAM_NOTE].name, "seam_note");
         assert_eq!(ALL[ODD_FORMATS].name, "odd_formats");
         assert_eq!(ALL[RT_FIRST_CONTENTS].name, "rt_first_contents");
+        assert_eq!(ALL[HTILE_BLOCK].name, "htile_block");
         assert_eq!(ALL[GFX_AFTER_COMPUTE].name, "gfx_after_compute");
     }
 

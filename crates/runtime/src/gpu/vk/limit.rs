@@ -12,7 +12,7 @@
 //! itself (pipelines' code, the swapchain) can, and `DRIVER_KEEPS` under the limit is left for it.
 //! The advanced setting 'Video memory limit' sets a lower limit, `DS_VRAM_LIMIT_MIB=<n>` over it, 0 none (the driver's budget alone, as before).
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 /// What a request for video memory is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -180,7 +180,10 @@ impl Ledger {
     /// What this process holds of the card as far as known: never less than it does, but for what
     /// the driver takes for itself between two readings.
     pub fn held(&self) -> u64 {
-        self.used.load(Relaxed) + self.granted.load(Relaxed).saturating_sub(self.counted.load(Relaxed)) + self.asked.load(Relaxed)
+        // (What is asked is read before what is granted: `answered` adds to the second before it
+        // takes from the first, so bytes on their way count twice at worst and are never missed.)
+        let asked = self.asked.load(Acquire);
+        self.used.load(Relaxed) + self.granted.load(Relaxed).saturating_sub(self.counted.load(Relaxed)) + asked
     }
 
     /// Whether `size` more bytes would pass the class's line.
@@ -215,7 +218,7 @@ impl Ledger {
         } else {
             self.by[class as usize][2].fetch_add(size, Relaxed);
         }
-        self.asked.fetch_sub(size, Relaxed);
+        self.asked.fetch_sub(size, Release);
     }
 
     /// `size` bytes granted earlier were given back to the driver. (The account itself follows at

@@ -122,6 +122,10 @@ struct Record {
     start_instance: u32,
     /// The draw's number in its packet.
     number: u32,
+    /// Whether the draw is made with its base vertex and its first instance (`cp::firsts_taken`).
+    kept: [bool; 2],
+    /// The register its base vertex goes to though the packet names none (`tune base_word`; 0: none).
+    base_register: u32,
 }
 
 /// Why a list was sealed: ARCH-SPEC §10's front-end barriers, the end of a command buffer the title
@@ -322,6 +326,7 @@ impl IrCheck {
                     _ => None,
                 };
                 let named = (locations.base_vertex != 0 && (index, value) == (locations.base_vertex, bv))
+                    || (r.base_register != 0 && (index, value) == (r.base_register, bv))
                     || (r.start_instance != 0 && (index, value) == (r.start_instance, si))
                     || number == Some((index, value));
                 assert!(space == Space::Sh && named, "IR check: {d:x?} of {:x?} wrote {space:?} register {index:#x} = {value:#x}", r.words);
@@ -332,10 +337,18 @@ impl IrCheck {
         }
     }
 
+    /// The registers the indirect draw being run names (None: no indirect draw).
+    pub fn locations(&self) -> Option<guest_gpu::ir::Locations> {
+        match self.node.map(|n| n.op) {
+            Some(Op::Draw(Draw::Indirect { locations, .. } | Draw::IndirectMulti { locations, .. })) => Some(locations),
+            _ => None,
+        }
+    }
+
     /// The argument record the command processor read at `address` for the draw it makes next.
     #[cold]
     #[inline(never)]
-    pub fn indirect_record(&mut self, address: u64, words: [u32; 5], shader_location: u32) {
+    pub fn indirect_record(&mut self, address: u64, words: [u32; 5], shader_location: u32, kept: [bool; 2], base_register: u32) {
         let base = self.builder.state().registers.control().draw_indirect_base;
         let (first, number, locations) = match self.node.map(|n| n.op) {
             Some(Op::Draw(Draw::Indirect { offset, locations, .. })) => (base + u64::from(offset), 0, locations),
@@ -350,7 +363,8 @@ impl IrCheck {
         };
         assert_eq!(first, address, "IR check: an indirect record's address");
         let start_instance = if locations.start_instance != 0 { locations.start_instance } else { shader_location };
-        self.record = Some(Record { words, start_instance, number });
+        let base_register = if locations.base_vertex == 0 { base_register } else { 0 };
+        self.record = Some(Record { words, start_instance, number, kept: [kept[0] && base_register == 0, kept[1]], base_register });
         count(3);
     }
 
@@ -380,7 +394,7 @@ impl IrCheck {
         let (index, bv, si) = if indexed { (Some((c.index_base + u64::from(w[2]) * u64::from(size), size)), w[3], w[4]) } else { (None, w[2], w[3]) };
         // (The start instance is Vulkan's first instance or in the register it goes to.)
         let in_register = r.start_instance != 0 && a.base_inst.is_none();
-        let ours = DrawArgs { count: w[0], instances: w[1], index, base_vertex: Some(bv as i32), first_instance: if in_register { 0 } else { si }, base_inst: a.base_inst, gpu: None };
+        let ours = DrawArgs { count: w[0], instances: w[1], index, base_vertex: Some(if r.kept[0] { bv as i32 } else { 0 }), first_instance: if in_register || !r.kept[1] { 0 } else { si }, base_inst: a.base_inst, gpu: None };
         assert_eq!(&ours, a, "IR check: {d:x?}");
         if let Some(slot) = a.base_inst {
             assert_eq!(u32::from(slot) + 0x8C, r.start_instance, "IR check: {d:x?}: the start instance's user-data word");
