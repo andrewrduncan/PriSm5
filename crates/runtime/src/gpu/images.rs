@@ -23964,6 +23964,26 @@ impl Images {
 
     /// The cached image a T# resolves to (mip 0, layer 0): raw texels in its
     /// Vulkan format, width, height and bytes per texel (diagnostics).
+    /// (Tests.) A raster pass over `rect` of the image `t` names: a clear of every sample there,
+    /// inside rendering, as a draw's writes land.
+    #[cfg(all(test, gpu_vulkan))]
+    pub(crate) fn test_clear_rect(&mut self, t: &Tsharp, rect: hal::Rect, v: f32) -> Result<(), String> {
+        let key = Self::key_of(t).ok_or("format")?;
+        self.map.get(&key).ok_or("not made")?;
+        let view = self.attachment_view(key, key.format, 0, 0)?;
+        let color = [Some(hal::ColorAttachment { view, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })];
+        self.one_shot_after_flush(None, |cmd| {
+            let cmd = hal::Cmd::raw(cmd);
+            let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+            cmd.begin_rendering(&hal::RenderingDesc { colors: &color, depth: None, area: hal::Rect { x: 0, y: 0, width: key.width, height: key.height }, layers: 1 });
+            cmd.clear_attachments(&[hal::ClearAttachment::Color { index: 0, value: hal::ClearColor::Float([v; 4]) }], &[rect]);
+            cmd.end_rendering();
+            cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+        });
+        Ok(())
+    }
+
     pub fn snapshot_raw(&mut self, t: &Tsharp) -> Result<(Vec<u8>, u32, u32, u32), String> {
         self.snapshot_raw_level(t, 0)
     }
