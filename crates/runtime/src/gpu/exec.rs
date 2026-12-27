@@ -30338,6 +30338,20 @@ impl Exec {
         // `DS_FE2_CALLERS`.)
         let _source = super::fe2::StageSource::set(p.ahead);
         self.bind_note = None;
+        // (Diagnosis, `DS_DUMP`: at the binding of a program the dump names, which translation
+        // really runs: its key, its spec's dump, batched or lockstep, whether it binds the debug
+        // buffer, and where it was made (`ahead`); the first 32.)
+        if super::shaders::dump_for(p.addr).is_some() {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 32 {
+                let tr = &p.found.tr;
+                let debug = tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Debug));
+                crate::info!(
+                    "dump: binding {:?} shader {:#x} on {}{}: translation key {:#x} program {:#x}, spec dump {:?}, batched {}, lockstep {}, binds the debug buffer {debug}, made {}",
+                    p.stage, p.addr, self.name, if self.deferred { " (deferred worker)" } else { "" }, tr.key, tr.program_hash, tr.spec.dump, tr.out.batched, tr.out.lockstep, p.ahead
+                );
+            }
+        }
         let reuse = self.bind_reuse.take();
         let only = self.bind_only.take();
         let items = if only.is_some() { std::mem::take(&mut self.bind_items) } else { Vec::new() };
