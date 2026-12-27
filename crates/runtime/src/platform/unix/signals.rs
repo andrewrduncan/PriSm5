@@ -65,6 +65,30 @@ impl Line {
             self.used += 1;
         }
     }
+    fn dec(&mut self, value: u64) {
+        let mut digits = [0u8; 20];
+        let (mut v, mut n) = (value, 0);
+        loop {
+            digits[n] = b'0' + (v % 10) as u8;
+            n += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        for i in (0..n).rev() {
+            self.text(&[digits[i]]);
+        }
+    }
+    /// The log's clock as its lines print it, `[ms.uuu]` (`log::elapsed_us_started`).
+    fn clock(&mut self, us: u64) {
+        self.text(b"[");
+        self.dec(us / 1000);
+        self.text(b".");
+        let frac = us % 1000;
+        self.text(&[b'0' + (frac / 100) as u8, b'0' + (frac / 10 % 10) as u8, b'0' + (frac % 10) as u8]);
+        self.text(b"]");
+    }
     fn hex(&mut self, value: u64) {
         self.text(b"0x");
         for shift in (0..16).rev() {
@@ -571,6 +595,13 @@ unsafe fn watch_hit(info: *mut libc::siginfo_t, context: *mut libc::c_void) -> b
     }
     line.text(b" on ");
     line.hex(watched);
+    // (The flip and the log's clock: hits line up with the log's GPU lines, `gpu::age`.)
+    line.text(b" at flip ");
+    line.dec(crate::gpu::FRAMES.load(Ordering::Relaxed));
+    if let Some(us) = crate::log::elapsed_us_started() {
+        line.text(b" ");
+        line.clock(us);
+    }
     for a in WATCH_ADDR.iter().map(|a| a.load(Ordering::SeqCst)).filter(|&a| a != 0) {
         line.text(b"\n [");
         line.hex(a);
@@ -961,6 +992,18 @@ fn install_inner() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_hit_line_prints_numbers_and_the_log_clock_in_decimal() {
+        let mut l = super::Line { bytes: [0; 2048], used: 0 };
+        l.dec(0);
+        l.text(b" ");
+        l.dec(2684);
+        l.text(b" ");
+        l.clock(163_420_581);
+        l.text(b" ");
+        l.clock(7_005);
+        assert_eq!(&l.bytes[..l.used], b"0 2684 [163420.581] [7.005]");
+    }
     #[test]
     fn a_watch_over_its_rate_is_told_apart() {
         let second = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU32::new(0));

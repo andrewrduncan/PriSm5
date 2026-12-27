@@ -7758,6 +7758,13 @@ impl Cp {
         if let Some(c) = &self.ir_check {
             c.draw(&args);
         }
+        if super::age::on() {
+            if let Some(note) = super::age::recorded(&self.name, "es", super::shaders::ngg_addr(self)) {
+                if let Some(e) = self.exec.as_mut() {
+                    e.age_note(note);
+                }
+            }
+        }
         if super::replay_guest::active() {
             let mut digest = self.guest_work_digest(b"draw");
             let state = digest.value();
@@ -9822,6 +9829,15 @@ impl Cp {
                         }
                     }
                 }
+                }
+                // DS_AGE_PROGS: the dispatch's recording, submission and completion logged.
+                if super::age::on() {
+                    let cs = ((self.reg(Space::Sh, 0x20C) as u64) | ((self.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8;
+                    if let Some(note) = super::age::recorded(&self.name, "cs", cs) {
+                        if let Some(e) = self.exec.as_mut() {
+                            e.age_note(note);
+                        }
+                    }
                 }
                 // DS_TRACE_CS=<shader>[,<shader>..]: the first 8 dispatches of
                 // each of those compute shaders log their resources and what

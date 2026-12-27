@@ -13,6 +13,7 @@
 pub mod cpu_profile;
 pub mod record_opts;
 pub mod capture;
+pub mod age;
 pub mod nan_probe;
 pub mod planes;
 pub mod cp;

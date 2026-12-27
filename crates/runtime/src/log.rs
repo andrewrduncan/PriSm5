@@ -124,6 +124,12 @@ pub fn elapsed_ms() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
 }
 
+/// The log's clock in microseconds, once it has started: no lock and no allocation (a signal
+/// handler's watchpoint hits carry it, `signals::watch_hit`).
+pub fn elapsed_us_started() -> Option<u64> {
+    START.get().map(|s| s.elapsed().as_micros() as u64)
+}
+
 /// Personal data kept out of logs and crash reports (players attach them to public issues): the
 /// user profile's path, the user and computer names (whole words). (pattern in lowercase,
 /// replacement, whole words only.)
