@@ -9,6 +9,23 @@ spec.loader.exec_module(census)
 
 
 class CensusTests(unittest.TestCase):
+    def test_control_binding_rejects_other_process_or_home(self):
+        binding_spec = importlib.util.spec_from_file_location('window', Path(__file__).with_name('gpu-census-window.py'))
+        binding = importlib.util.module_from_spec(binding_spec)
+        binding_spec.loader.exec_module(binding)
+        home, owner = Path('/owned/test-home'), Path('/owned/run')
+        control = owner / 'runner.ctl'
+        argv = ['prism5', '--control', str(control)]
+        binding.check_binding(argv, str(home), home, control, owner)
+        for bad_argv, actual_home, selected in [
+            (['prism5'], str(home), control),
+            (argv + ['--control', str(control)], str(home), control),
+            (argv, '/other/home', control),
+            (argv, str(home), owner / 'other.ctl'),
+        ]:
+            with self.assertRaises(ValueError):
+                binding.check_binding(bad_argv, actual_home, home, selected, owner)
+
     def test_telemetry_preserves_missing_sensors_and_thread_cpu_fields(self):
         telemetry_spec = importlib.util.spec_from_file_location('telemetry', Path(__file__).with_name('gpu-census-telemetry.py'))
         telemetry = importlib.util.module_from_spec(telemetry_spec)
