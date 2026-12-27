@@ -6834,7 +6834,7 @@ pub(crate) fn module_code(spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
         None => std::borrow::Cow::Borrowed(spirv),
     };
     if crate::gpu::hal::translation().nan_preserve() {
-        if let Some(v) = declare_float_modes(&code, NAN_PRESERVE_MODES, crate::gpu::hal::translation().nan_preserve_widths) {
+        if let Some(v) = declare_float_modes(&code, float_modes(), crate::gpu::hal::translation().nan_preserve_widths) {
             code = std::borrow::Cow::Owned(v);
         }
     }
@@ -6963,6 +6963,20 @@ pub(super) const NAN_PRESERVE_MODES: &[(u32, u32)] = &[
     (rspirv::spirv::ExecutionMode::SignedZeroInfNanPreserve as u32, 32),
     (rspirv::spirv::ExecutionMode::SignedZeroInfNanPreserve as u32, 64),
 ];
+
+/// The modes a module declares: `NAN_PRESERVE_MODES`, and with `DS_DENORM16=1` (diagnosis) that
+/// halves keep their denormals, which is otherwise left to the driver's default.
+fn float_modes() -> &'static [(u32, u32)] {
+    use rspirv::spirv::ExecutionMode as M;
+    const KEEP16: &[(u32, u32)] = &[
+        (M::SignedZeroInfNanPreserve as u32, 16),
+        (M::SignedZeroInfNanPreserve as u32, 32),
+        (M::SignedZeroInfNanPreserve as u32, 64),
+        (M::DenormPreserve as u32, 16),
+    ];
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var("DS_DENORM16").ok().as_deref() == Some("1")) { KEEP16 } else { NAN_PRESERVE_MODES }
+}
 
 /// The module with the float-controls modes declared for each entry point (the capabilities, the
 /// extension and the execution modes), or None when it does not parse as expected. `widths` (bit 0:

@@ -94,6 +94,11 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 /// translation store is off and the pipeline store (keyed by program and
 /// spec, not by the SPIR-V) is off too unless `DS_PIPELINE_DIR` names one.
 pub fn translator_switch() -> Option<&'static str> {
+    // (`DS_OWN_HOME=1`, diagnosis: a home made for this one set of switches, so its stores hold no
+    // other forms and stay on.)
+    if std::env::var("DS_OWN_HOME").ok().as_deref() == Some("1") {
+        return None;
+    }
     TRANSLATOR_ENV.iter().copied().find(|v| std::env::var_os(v).is_some())
 }
 
@@ -694,6 +699,11 @@ fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
     let native = match rdna::translate::native_float() {
         0 => String::new(),
         parts => format!("-nf{parts}"),
+    };
+    // (And with the other form of its medians, `DS_MED3_FORMS`.)
+    let native = match rdna::translate::med3_forms() {
+        0 => native,
+        forms => format!("{native}-mf{forms}"),
     };
     // (And for a driver with high device addresses, whose loads check them.)
     let high = if rdna::translate::high_addresses() { "-ha" } else { "" };
