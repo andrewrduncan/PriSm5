@@ -100,6 +100,35 @@ pub fn recorded(queue: &str, kind: &str, prog: u64, pal: &str) -> Option<String>
     Some(note)
 }
 
+/// The title's submission number `n` (`gpu::SUBMITS`) of `buffers` command buffers to queue
+/// `queue`, at the title's call (the commands of it are recorded later, in order).
+pub fn title_submit(queue: u32, n: u64, buffers: usize) {
+    if on() && room() {
+        crate::info!("age: title submit #{n} queue {queue} ({buffers} buffers) at {}", stamp());
+    }
+}
+
+/// A pacing call of the title (`name`) and what it returned (`values`): logged the first time
+/// in each flip (no interpretation).
+pub fn pacing(name: &'static str, values: impl FnOnce() -> String) {
+    if !on() {
+        return;
+    }
+    static LAST: parking_lot::Mutex<Vec<(&'static str, u64)>> = parking_lot::Mutex::new(Vec::new());
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    {
+        let mut g = LAST.lock();
+        match g.iter_mut().find(|e| e.0 == name) {
+            Some(e) if e.1 == flip => return,
+            Some(e) => e.1 = flip,
+            None => g.push((name, flip)),
+        }
+    }
+    if room() {
+        crate::info!("age: title {name} {} at {}", values(), stamp());
+    }
+}
+
 /// The batch holding `notes` submitted now.
 pub fn submitted(queue: &str, notes: &[String]) {
     if room() {

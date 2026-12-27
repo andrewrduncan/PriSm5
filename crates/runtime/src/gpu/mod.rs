@@ -4654,7 +4654,8 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     // A frame replay holds the title at the start and end of the frame it
     // records.
     replay::hold();
-    SUBMITS.fetch_add(1, Ordering::Relaxed);
+    let n = SUBMITS.fetch_add(1, Ordering::Relaxed) + 1;
+    age::title_submit(queue_id, n, buffers.len());
     let q = queue(queue_id);
     let hashes = if check_submit() { buffers.iter().map(|&(a, n)| buffer_hash(a, n)).collect() } else { Vec::new() };
     let copies = if check_submit() || trace_submit() { buffers.iter().map(|&(a, n)| buffer_copy(a, n)).collect() } else { Vec::new() };
