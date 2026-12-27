@@ -29,7 +29,7 @@ A frame rate belongs to its machine and scene. Don't compare it with another row
 
 The screenshots are captures of PriSm5's own game window.
 
-**Which build.** Unmarked games were tested with what is in the current release, 0.2.5, or older builds.
+**Which build.** Unmarked games were tested with what is in the current release, 0.2.6, or older builds.
 
 - **†** was tested on development builds that are ahead of `main`. Until their fixes reach `main`, these games may not get as far for you.
 
@@ -176,8 +176,8 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 - **How far it gets:** the menus, the team screen, the introductions and a match, played with the controller.
 - **Frame rate:** about 27 to 42 fps through a first quarter on the RX 9070 XT (2026-12-26). Close-ups and cutscenes are slower ([#21](https://github.com/andrewrduncan/PriSm5/issues/21)). On 2026-12-23 a match ran at 6 to 10 on the Radeon 8060S; it has not been measured there since the changes.
 - **What has improved:** it has sound, clear glass at the club boxes, and pictures on the scoreboard and the boards along the court.
-- **Known problems:** the hair of some players sparkles ([#51](https://github.com/andrewrduncan/PriSm5/issues/51)). At some camera cuts parts of a player break for a frame or two ([#42](https://github.com/andrewrduncan/PriSm5/issues/42)). The first two starts after an update are slow while its shaders are prepared.
-- **Builds:** `dd56b545` (in 0.2.2), on Linux; also started on Windows.
+- **Known problems:** the hair of some players sparkles ([#51](https://github.com/andrewrduncan/PriSm5/issues/51)). At some camera cuts parts of a player break for a frame or two ([#42](https://github.com/andrewrduncan/PriSm5/issues/42)). Right after the first load the player in the main menu is torn for a few pictures ([#84](https://github.com/andrewrduncan/PriSm5/issues/84)). The first starts after an update are slow while its shaders are prepared.
+- **Builds:** `71b44509` (2026-12-27) on Linux; an older one also started on Windows.
 
 ### Resident Evil Requiem
 
@@ -185,10 +185,10 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the opening's city street, in play, on Linux and on the Mac.
 - **Frame rate:** in that street about 14 fps in third person and 16 to 17 in first person on the RX 9070 XT, about 9 on the Radeon 8060S (Linux, 2026-12-27), and about 11 on the M4 Max (2026-12-26).
-- **Known problems:** the picture still flickers in places, also in the opening office scene. On Linux a person's clothing is torn into long spikes for a single picture now and then ([#81](https://github.com/andrewrduncan/PriSm5/issues/81)). The hair and the wet ground do not match a PS5 yet; on the Mac a few coloured specks remain.
+- **Known problems:** a strip beside the menu text flickers on the title screen, the first close-up in the office starts with one white picture, and leaves on the street blur ([#83](https://github.com/andrewrduncan/PriSm5/issues/83)). On Linux a person's clothing is torn into long spikes for a single picture now and then ([#81](https://github.com/andrewrduncan/PriSm5/issues/81)). The hair and the wet ground do not match a PS5 yet; on the Mac a few coloured specks remain.
 - **Windows:** not tried yet.
-- **What has improved:** parts of the street no longer go missing for single pictures.
-- **Builds:** `783d4069` on Linux, `c609a9f4` on the Mac.
+- **What has improved:** the opening office scene keeps its floor, its objects and its rooms at camera cuts, faces show in close-ups, and parts of the street no longer go missing for single pictures.
+- **Builds:** `71b44509` on Linux, `c609a9f4` on the Mac.
 
 ### Call of Duty: Modern Warfare 4
 
@@ -196,9 +196,9 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the campaign menu, the opening film and the first mission, offline and without signing in.
 - **Frame rate:** about 6 fps in the shop of the first mission on the RX 9070 XT with the standard settings (2026-12-27).
-- **Known problems:** the shop's ceiling has black patches, a dark block covers the lower right of the picture there, and it is too slow to really be played yet ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)). On a first start it can stop once the mission has loaded; a second start runs. It has lost the graphics card in some test runs.
-- **What has improved:** the giant pieces that covered the picture are gone, and the products in the shop have their colours.
-- **Builds:** `2d5f91e6` (2026-12-27).
+- **Known problems:** the shop's ceiling has black patches, its floor is too bright, and it is too slow to really be played yet ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)). On a first start it can stop once the mission has loaded; a second start runs. It has lost the graphics card in some test runs.
+- **What has improved:** the giant pieces that covered the picture are gone, so is the dark block at the lower right, and the products in the shop have their colours.
+- **Builds:** `71b44509` (2026-12-27).
 
 ### Ghost of Yōtei
 
