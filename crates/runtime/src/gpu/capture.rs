@@ -828,6 +828,39 @@ fn watch_texels(cp: &Cp, x: u32, y: u32) -> Option<String> {
     (!out.is_empty()).then(|| out.join("; "))
 }
 
+/// `DS_CAPTURE_PS_LAST=1` (see `dump_draw_target`).
+fn ps_last() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CAPTURE_PS_LAST").ok().as_deref() == Some("1"))
+}
+
+/// 32-bit depth as RGBA grey: the range of the texels that are neither 0 nor 1 stretched over
+/// 16..255 (near bright), exactly 0 or 1 black, so that old and new depths tell apart.
+fn depth_grey(raw: &[u8]) -> Vec<u8> {
+    let z = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for b in raw.chunks_exact(4) {
+        let v = z(b);
+        if v > 0.0 && v < 1.0 {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    let span = (hi - lo).max(f32::MIN_POSITIVE);
+    raw.chunks_exact(4)
+        .flat_map(|b| {
+            let v = z(b);
+            let g = if v > 0.0 && v < 1.0 { 16 + (((v - lo) / span) * 239.0) as u8 } else { 0 };
+            [g, g, g, 255]
+        })
+        .collect()
+}
+
+/// The file of a listed program's target after its first or last draw of a frame.
+fn group_file(flip: u64, ps: u64, which: &str) -> String {
+    format!("{flip}_{ps:010x}_{which}.png")
+}
+
 fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
     let listed = ps_listed(cp);
     if dumps_env().is_none() && !listed {
@@ -882,6 +915,22 @@ fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
                         let _ = std::fs::write(dir.join(&name), super::png::encode(w, h, &rgba));
                     }
                 }
+                // `DS_CAPTURE_PS_LAST=1`, with the `ps=` list and without the PNG of every draw: each
+                // listed program's target after its first and after its last draw of the frame, one
+                // file each (`<flip>_<ps>_first.png`, `<flip>_<ps>_last.png`, overwritten at every
+                // later draw), instead of a full-size PNG per draw.
+                if listed && !png && ps_last() {
+                    let flip = super::FRAMES.load(Ordering::Relaxed);
+                    let ps = super::shaders::ps_addr(cp);
+                    if let Some(rgba) = super::images::to_rgba8(format, &raw) {
+                        let bytes = super::png::encode(w, h, &rgba);
+                        let first = dir.join(group_file(flip, ps, "first"));
+                        if !first.exists() {
+                            let _ = std::fs::write(&first, &bytes);
+                        }
+                        let _ = std::fs::write(dir.join(group_file(flip, ps, "last")), &bytes);
+                    }
+                }
                 out.push(format!("cb0 {name} ({ch})"));
             }
             Err(e) => out.push(format!("cb0 dump failed: {e}")),
@@ -924,6 +973,20 @@ fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
                     if std::env::var("DS_CAPTURE_DRAWS_PNG").ok().as_deref() == Some("1") {
                         if let Some(dir) = crate::run_dir().map(|r| r.join("draws")) {
                             let _ = std::fs::write(dir.join(format!("{event:04}_{:010x}_depth.f32", d.base)), &raw);
+                        }
+                    }
+                    // (`DS_CAPTURE_PS_LAST=1`: the depth after a listed program's first and last
+                    // draw too, as a grey picture, `depth_grey`.)
+                    if ps_last() && ps_listed(cp) {
+                        if let Some(dir) = crate::run_dir().map(|r| r.join("draws")) {
+                            let flip = super::FRAMES.load(Ordering::Relaxed);
+                            let ps = super::shaders::ps_addr(cp);
+                            let bytes = super::png::encode(d.width, d.height, &depth_grey(&raw));
+                            let first = dir.join(group_file(flip, ps, "depth_first"));
+                            if !first.exists() {
+                                let _ = std::fs::write(&first, &bytes);
+                            }
+                            let _ = std::fs::write(dir.join(group_file(flip, ps, "depth_last")), &bytes);
                         }
                     }
                     format!("{ch}; z == 1.0 at {ones} px, z {lo}..{hi}, top-middle {top:#010x}")
@@ -1413,6 +1476,24 @@ mod saved_tests {
         assert!(super::more_than_saved(&mut saved, 0x1000, 1 << 20));
         assert!(!super::more_than_saved(&mut saved, 0x1000, 4096));
         assert!(super::more_than_saved(&mut saved, 0x2000, 16));
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::{depth_grey, group_file};
+
+    #[test]
+    fn a_groups_files_name_flip_program_and_which() {
+        assert_eq!(group_file(2567, 0x80284e2400, "last"), "2567_80284e2400_last.png");
+        assert_eq!(group_file(7, 0x1000, "depth_first"), "7_0000001000_depth_first.png");
+    }
+
+    #[test]
+    fn depth_grey_stretches_the_inner_range_and_blacks_out_0_and_1() {
+        let raw: Vec<u8> = [0.0f32, 1.0, 0.25, 0.75, 0.5].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let g: Vec<u8> = depth_grey(&raw).chunks(4).map(|p| p[0]).collect();
+        assert_eq!(g, vec![0, 0, 16, 255, 135]);
     }
 }
 
