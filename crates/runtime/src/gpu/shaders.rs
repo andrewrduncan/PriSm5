@@ -660,7 +660,7 @@ fn unregistered_code_size(addr: u64) -> usize {
 /// which reads the live words, each after a readability check. The pre-compile thread only looks
 /// at programs whose shader object was registered just before, with their size; it gets there
 /// only if that registration is gone by the time it looks.)
-fn code_copy(addr: u64) -> Option<Vec<u32>> {
+pub(super) fn code_copy(addr: u64) -> Option<Vec<u32>> {
     let code = code_slice(addr)?;
     copy_words(addr, code)
 }

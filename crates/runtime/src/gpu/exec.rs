@@ -34499,19 +34499,15 @@ fn log_batch_disp_in(queue: &str, seq: u64, at: std::ops::RangeInclusive<u32>) {
     }
 }
 
-/// Logs a GPU program's instructions from guest memory (at most 600; diagnosis of a lost device).
+/// Logs a GPU program's instructions from guest memory (at most 600; diagnosis of a lost device):
+/// the words translation takes (`shaders::code_copy`: its registered size, else up to its end),
+/// not a fixed window, which cut programs over 32 KiB in the middle of an instruction.
 fn log_program(addr: u64) {
-    const WORDS: usize = 8192;
-    let mut n = WORDS;
-    while n > 0 && !super::cp::guest_readable(addr, 4 * n as u64) {
-        n /= 2;
-    }
-    if n == 0 {
+    let Some(code) = super::shaders::code_copy(addr) else {
         crate::info!("gpu: program {addr:#x}: not readable");
         return;
-    }
-    let code = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u32, n) };
-    match rdna::decode_program(code) {
+    };
+    match rdna::decode_program(&code) {
         Ok(insts) => {
             let lines: Vec<String> = insts.iter().take(600).map(rdna::disasm).collect();
             crate::info!("gpu: program {addr:#x} ({} instructions):\n    {}", insts.len(), lines.join("\n    "));
