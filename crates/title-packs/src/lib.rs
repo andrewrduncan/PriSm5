@@ -98,6 +98,18 @@ mod tests {
         }
     }
 
+    /// Zero fills stored whole and stencils fed from colour views only in the title that needs
+    /// them (both against the defaults, which other titles keep), on every system.
+    #[test]
+    fn fills_and_stencil_feeds_in_the_title_that_needs_them() {
+        for (key, value) in [("DS_FILL_PARTIAL", "0"), ("DS_STENCIL_FEED", "1")] {
+            for f in named("env.defaults") {
+                let set = [false, true].map(|mac| defaults(f.pack, mac).contains(&(key, value)));
+                assert_eq!(set, [f.pack == "PPSA01649"; 2], "{}: {key}", f.pack);
+            }
+        }
+    }
+
     #[test]
     fn packs_are_named_by_a_title_id() {
         assert!(!super::FILES.is_empty());
