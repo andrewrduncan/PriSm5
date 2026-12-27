@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 300] = [
+    static ALL: [Tunable; 301] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -282,7 +282,7 @@ pub mod tune {
         Tunable { name: "rays", env: "DS_RAYS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_behind", env: "DS_SUBMIT_BEHIND", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_big", env: "DS_ASYNC_BIG", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "read_mark_end", env: "DS_READ_MARK_END", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "read_mark_end", env: "DS_READ_MARK_END", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "evict_short", env: "DS_EVICT_SHORT", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "evict_by_time", env: "DS_EVICT_BY_TIME", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "own_narrow", env: "DS_OWN_NARROW", default: 1, value: AtomicU64::new(UNSET) },
@@ -353,6 +353,7 @@ pub mod tune {
         Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "seam_note", env: "DS_SEAM_NOTE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "odd_formats", env: "DS_ODD_FORMATS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "rt_first_contents", env: "DS_RT_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1183,6 +1184,15 @@ pub mod tune {
 
     const ODD_FORMATS: usize = 299;
 
+    /// A colour target a draw's lookup makes takes its first contents from its memory when the
+    /// card wrote it since our last image at that base, or nothing of ours was there
+    /// (`Images::first_contents`). 0: made empty, as before. Live (targets made from then on).
+    pub fn rt_first_contents() -> bool {
+        get(RT_FIRST_CONTENTS) != 0
+    }
+
+    const RT_FIRST_CONTENTS: usize = 300;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1487,7 +1497,8 @@ pub mod tune {
 
     /// A file read marks the textures over its bytes as written once they are there (1), not when
     /// it begins (0; `track::HostWrite`). Marked at the beginning, a texture used meanwhile is
-    /// compared for nothing, and what the read brought is found by the scrubbing only, later.
+    /// uploaded with half its bytes, and what the read brought is found by the scrubbing only,
+    /// later: a streamed level showed foreign colours for a second (2026-12-27).
     #[inline]
     pub fn read_mark_end() -> bool {
         get(READ_MARK_END) != 0
@@ -1830,6 +1841,7 @@ pub mod tune {
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
         assert_eq!(ALL[SEAM_NOTE].name, "seam_note");
         assert_eq!(ALL[ODD_FORMATS].name, "odd_formats");
+        assert_eq!(ALL[RT_FIRST_CONTENTS].name, "rt_first_contents");
     }
 
     #[cfg(test)]
