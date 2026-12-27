@@ -189,6 +189,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         pt_linear: gpu_chains && std::env::var_os("RDNA_PT_LINEAR").is_some(),
         lds_device: false,
         pops_interlock: false,
+        ms_real: false,
         // RDNA_WAVE_SG64=1: the device gives compute subgroups of 64.
         wave_sg64: std::env::var("RDNA_WAVE_SG64").ok().as_deref() == Some("1") && u.stage == Stage::Compute,
         pair_waves: std::env::var("RDNA_PAIR_WAVES").ok().as_deref() == Some("1") && u.stage == Stage::Compute,
