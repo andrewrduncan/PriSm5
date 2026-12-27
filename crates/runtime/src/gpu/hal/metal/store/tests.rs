@@ -168,3 +168,18 @@ fn libraries_are_kept() {
     assert_eq!(std::fs::read(&file).unwrap().len(), saved.len(), "written again");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A program the compiler gave up on is known in later sessions, by how many it was in.
+#[test]
+fn refused_programs_are_kept_by_session() {
+    let root = temp_dir("refused");
+    for session in 0..2 {
+        let s = Store::open(Some(&root), false);
+        assert_eq!(s.refusals().get(&0xAB).map_or(0, |r| r.0), session);
+        s.refuse(0xAB, "Internal compiler\nerror");
+    }
+    let read_only = Store::open(Some(&root), true);
+    read_only.refuse(0xAB, "not noted");
+    assert_eq!(read_only.refusals(), [(0xAB, (2, "Internal compiler error".to_string()))].into());
+    let _ = std::fs::remove_dir_all(&root);
+}

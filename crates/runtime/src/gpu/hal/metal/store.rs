@@ -481,6 +481,29 @@ impl Store {
         self
     }
 
+    /// The programs `refuse` was told of: in how many sessions, and the last error. (The store is
+    /// one OS build's and GPU's: another compiler tries them again.)
+    pub fn refusals(&self) -> std::collections::BTreeMap<u64, (u32, String)> {
+        let mut out = std::collections::BTreeMap::new();
+        let text = self.dir.as_ref().and_then(|d| std::fs::read_to_string(d.join("refused")).ok()).unwrap_or_default();
+        for (key, error) in text.lines().filter_map(|l| l.split_once(' ')).filter_map(|(k, e)| Some((u64::from_str_radix(k, 16).ok()?, e))) {
+            let r: &mut (u32, String) = out.entry(key).or_default();
+            *r = (r.0 + 1, error.to_string());
+        }
+        out
+    }
+
+    /// Notes that the compiler gave up on program `key` in this session (once a session).
+    pub fn refuse(&self, key: u64, error: &str) {
+        use std::io::Write;
+        let Some(d) = self.dir.as_ref().filter(|_| !self.read_only) else { return };
+        let line = format!("{key:016x} {}\n", error.split_whitespace().collect::<Vec<_>>().join(" "));
+        let r = std::fs::OpenOptions::new().create(true).append(true).open(d.join("refused")).and_then(|mut f| f.write_all(line.as_bytes()));
+        if let Err(e) = r {
+            crate::warn!("metal pipeline store: refused programs not noted: {e}");
+        }
+    }
+
     pub fn dir(&self) -> Option<&Path> {
         self.dir.as_deref()
     }
@@ -551,6 +574,7 @@ impl Store {
             }
         }
         let t = std::time::Instant::now();
+        let _building = crate::gpu::pcache::from_source();
         let l = dev.newLibraryWithSource_options_error(&NSString::from_str(source), Some(options)).map_err(|e| e.localizedDescription().to_string())?;
         let ms = t.elapsed().as_millis() as u64;
         LIBS[1].fetch_add(1, Ordering::Relaxed);
@@ -657,7 +681,9 @@ impl Store {
             }
         }
         attach(&none);
+        let building = crate::gpu::pcache::from_source();
         let p = lookup(MTLPipelineOption::None)?;
+        drop(building);
         self.count(ARCHIVE_MISS, 1);
         if !self.read_only && self.dir.is_some() {
             self.added.lock().unwrap().push((key, added()));

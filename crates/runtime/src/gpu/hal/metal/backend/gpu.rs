@@ -825,7 +825,13 @@ fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, 
     if let Some(c) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return Ok(c.clone());
     }
-    if let Some(e) = REFUSED.lock().unwrap().known(key) {
+    let known = {
+        static EARLIER: OnceLock<std::collections::BTreeMap<u64, (u32, String)>> = OnceLock::new();
+        let earlier = EARLIER.get_or_init(|| super::super::store::global().refusals());
+        let mut r = REFUSED.lock().unwrap();
+        r.known(key).or_else(|| r.from_earlier(key, earlier))
+    };
+    if let Some(e) = known {
         return Err(e);
     }
     let r = compile_compute_new(spirv, dispatch_base);
@@ -833,10 +839,18 @@ fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, 
         Ok(c) => {
             CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, c.clone());
         }
-        Err(e) => REFUSED.lock().unwrap().note(key, e),
+        Err(e) => {
+            let last = REFUSED.lock().unwrap().note(key, e);
+            if last && e.contains(COMPILER_GAVE_UP) {
+                super::super::store::global().refuse(key, e);
+            }
+        }
     }
     r
 }
+
+/// What Apple's compiler says of a program it has no code for.
+const COMPILER_GAVE_UP: &str = "Internal compiler error";
 
 /// Programs Metal made no pipeline from.
 static REFUSED: Mutex<Refused> = Mutex::new(Refused(std::collections::BTreeMap::new()));
@@ -855,12 +869,25 @@ impl Refused {
         self.0.get(&key).filter(|(n, _)| *n >= Self::TRIES).map(|(_, e)| e.clone())
     }
 
-    fn note(&mut self, key: u64, error: &str) {
+    /// One that the compiler gave up on in at least `SESSIONS` earlier sessions (`Store::refusals`):
+    /// known from the start, without the 17 s its builds took each time. (Not after one: the
+    /// machine may have been short of memory all through it.)
+    fn from_earlier(&mut self, key: u64, earlier: &std::collections::BTreeMap<u64, (u32, String)>) -> Option<String> {
+        const SESSIONS: u32 = 2;
+        let (_, error) = earlier.get(&key).filter(|(n, _)| *n >= SESSIONS)?;
+        self.0.insert(key, (Self::TRIES, error.clone()));
+        crate::warn!("metal: a compute program is left out: Apple's compiler gave up on it in earlier sessions ({error})");
+        Some(error.clone())
+    }
+
+    /// Whether this was the last try.
+    fn note(&mut self, key: u64, error: &str) -> bool {
         let e = self.0.entry(key).or_default();
         *e = (e.0 + 1, error.to_string());
         if e.0 == Self::TRIES {
             crate::warn!("metal: a compute program failed to build {} times, its dispatches are left out from now on: {error}", Self::TRIES);
         }
+        e.0 == Self::TRIES
     }
 }
 
@@ -872,6 +899,9 @@ fn a_program_that_fails_to_build_is_not_built_for_ever() {
     assert_eq!(r.known(7), None, "one failure can be the compiler's process");
     r.note(7, "second");
     assert_eq!((r.known(7).as_deref(), r.known(8)), (Some("second"), None));
+    // Given up on in one earlier session: tried again; in two: not.
+    let earlier = [(1, (1, "once".to_string())), (2, (2, "twice".to_string()))].into();
+    assert_eq!((r.from_earlier(1, &earlier), r.from_earlier(2, &earlier).as_deref(), r.known(2).as_deref()), (None, Some("twice"), Some("twice")));
 }
 
 fn compile_compute_new(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, String> {
@@ -914,7 +944,7 @@ fn compile_compute_new(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compile
         build(&relaxed)?
     } else {
         match build(&msl.source) {
-            Err(e) if e.contains("Internal compiler error") => {
+            Err(e) if e.contains(COMPILER_GAVE_UP) => {
                 let state = build(&relaxed)?;
                 crate::info!("metal: a compute program Apple's compiler gives up on in safe math was built with relaxed math ({e})");
                 state

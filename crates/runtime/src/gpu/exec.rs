@@ -6373,7 +6373,13 @@ fn async_worker(name: String) {
         };
         let t = std::time::Instant::now();
         let created = std::cell::Cell::new(false);
-        match compute_pipe_with(&tr, addr, &created, false) {
+        let mut made = compute_pipe_with(&tr, addr, &created, false);
+        if cfg!(gpu_metal) && made.is_err() {
+            // (Metal's compiler is a process of its own and gets a second try: here, not on the
+            // drawing thread at the program's next use, which stood still for 8 s in GTA VI.)
+            made = compute_pipe_with(&tr, addr, &created, false);
+        }
+        match made {
             Ok(_) => {
                 if created.get() {
                     ASYNC_STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -31730,6 +31736,7 @@ impl Exec {
             SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        super::treecheck::at_dispatch(cp, cs_addr(cp));
         if skip_cs(cp) || super::tune::skip_cmds() & 2 != 0 {
             SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -32520,6 +32527,7 @@ impl Exec {
             ZERO_GROUPS[1].fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        super::treecheck::at_dispatch(cp, cs_addr(cp));
         if skip_cs(cp) || super::tune::skip_cmds() & 2 != 0 {
             SKIPPED.fetch_add(1, Ordering::Relaxed);
             return true;
