@@ -1618,7 +1618,8 @@ pub(crate) static MS_RESOLVES: [std::sync::atomic::AtomicU64; 2] = [std::sync::a
 
 /// Multisampled draws rendered with their samples (`tune msaa_real`), and those rendered
 /// single-sampled because a bound target's format takes no such count on this device.
-pub(crate) static MS_DRAWS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// (Third: draws whose AA count is not their targets' own, rendered at their targets' one sample.)
+pub(crate) static MS_DRAWS: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
 /// The samples the draw's targets have and it rasterizes (PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES):
 /// 1 without `tune msaa_real`, and 1 when a bound colour target's or the depth surface's
@@ -1633,6 +1634,14 @@ pub(crate) fn draw_samples(cp: &Cp) -> u8 {
         return 1;
     }
     let n = 1u8 << aa.min(3);
+    // The bound targets' own counts (colour slots enabled in CB_TARGET_MASK & CB_SHADER_MASK with a
+    // format: CB_COLORn_ATTRIB.NUM_SAMPLES; the depth surface: DB_Z_INFO.NUM_SAMPLES) must all be
+    // the draw's: Vulkan takes no pipeline of 4 samples over a 1-sample attachment, where the
+    // hardware draws a 4-sample AA_CONFIG into a 1x target (its NUM_SAMPLES rules there).
+    if !attachments_have(cp, aa.min(3)) {
+        MS_DRAWS[2].fetch_add(1, Ordering::Relaxed);
+        return 1;
+    }
     #[cfg(gpu_vulkan)]
     {
         let takes = |f: hal::Format| hal::vulkan::takes_samples(f, n, false);
@@ -1663,6 +1672,22 @@ pub(crate) fn draw_samples(cp: &Cp) -> u8 {
         }
     }
     n
+}
+
+/// Whether every target the draw binds has `log2` samples by its own register (colour slots
+/// enabled in CB_TARGET_MASK & CB_SHADER_MASK with a format; the depth surface when it has one).
+fn attachments_have(cp: &Cp, log2: u32) -> bool {
+    let mask = ctx_reg(cp, 0x28238) & ctx_reg(cp, 0x2823C);
+    for i in 0..8u32 {
+        if (mask >> (4 * i)) & 0xF == 0 || (ctx_reg(cp, 0x28C60 + 0x3C * i + 0x10) >> 2) & 0x1F == 0 {
+            continue;
+        }
+        if (ctx_reg(cp, 0x28C60 + 0x3C * i + 0x14) >> 12) & 7 != log2 {
+            return false;
+        }
+    }
+    let (zinfo, sinfo) = (ctx_reg(cp, 0x28040), ctx_reg(cp, 0x28044));
+    !(zinfo & 3 != 0 || sinfo & 1 != 0) || (zinfo >> 2) & 3 == log2
 }
 
 /// A surface's samples from its own log2 count: kept when the draw renders that many
@@ -1914,8 +1939,8 @@ pub(crate) fn ms_fill(cp: &Cp, ps: bool) -> u8 {
         #[cfg(not(gpu_vulkan))]
         let copies = 0;
         crate::info!(
-            "msaa_real: {k} multisampled draws ({} of them shaded once a sample), {} left single-sampled (a format without the count); images made {} ({} without storage); copies left {}; resolves {} done, {} left; not written back {}",
-            r(&MS_SAMPLE_RATE), r(&MS_DRAWS[1]), r(&images::MS_IMAGES_MADE), r(&images::MS_NO_STORAGE),
+            "msaa_real: {k} multisampled draws ({} of them shaded once a sample), {} left single-sampled (a format without the count), {} calls single-sampled for 1x targets; images made {} ({} without storage); copies left {}; resolves {} done, {} left; not written back {}",
+            r(&MS_SAMPLE_RATE), r(&MS_DRAWS[1]), r(&MS_DRAWS[2]), r(&images::MS_IMAGES_MADE), r(&images::MS_NO_STORAGE),
             copies, r(&MS_RESOLVES[0]), r(&MS_RESOLVES[1]), r(&images::MS_NOT_WRITTEN_BACK)
         );
     }
