@@ -7470,6 +7470,59 @@ impl Cp {
         waited
     }
 
+    /// `DS_ARGS_WATCH=1` (diagnosis): an indirect record the CPU read as empty. Whether its words
+    /// come by themselves in the next 20 ms (then the read did not wait for their writer), and
+    /// what this queue knew of work that writes them. The command keeps the words it read.
+    fn watch_args(&self, what: &str, a: u64, w: &[u32], empty: bool, waited: bool) {
+        if !super::verify::args_watch_on() {
+            return;
+        }
+        static READ: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        let n = READ[0].fetch_add(1, Ordering::Relaxed);
+        if n % 4096 == 4095 {
+            crate::info!("args watch: {} records read on the CPU, {} empty, {} of them came late", n + 1, READ[1].load(Ordering::Relaxed), READ[2].load(Ordering::Relaxed));
+        }
+        if !empty {
+            return;
+        }
+        READ[1].fetch_add(1, Ordering::Relaxed);
+        // (Records that stayed so three times are not watched any more: always empty.)
+        static STAYED: parking_lot::Mutex<Vec<(u64, u32)>> = parking_lot::Mutex::new(Vec::new());
+        if STAYED.lock().iter().any(|&(x, k)| x == a && k >= 3) {
+            return;
+        }
+        let bytes = 4 * w.len() as u64;
+        let state = self.exec.as_ref().map(|e| e.args_state(a, bytes)).unwrap_or_default();
+        let t = Instant::now();
+        let mut now = w.to_vec();
+        while now == w && t.elapsed().as_millis() < 20 {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+            if !guest_readable(a, bytes) {
+                return;
+            }
+            now = (0..w.len() as u64).map(|i| unsafe { rd32(a + 4 * i) }).collect();
+        }
+        if now != w {
+            READ[2].fetch_add(1, Ordering::Relaxed);
+        } else {
+            let mut g = STAYED.lock();
+            match g.iter_mut().find(|x| x.0 == a) {
+                Some(x) => x.1 += 1,
+                None => g.push((a, 1)),
+            }
+        }
+        let end = self.exec.as_ref().map(|e| e.args_state(a, bytes)).unwrap_or_default();
+        crate::info!(
+            "args watch [{}] flip {}: {what} {a:#x} read {w:?} on the CPU, waited {waited}, held {}, past a wait {}; {state}; after {} us {now:?}{}; {end}",
+            self.name,
+            crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1,
+            self.held.is_some(),
+            self.past_wait.is_some(),
+            t.elapsed().as_micros(),
+            if now == w { " (unchanged)" } else { "" }
+        );
+    }
+
     /// Completes all GPU work recorded so far and its deferred effects.
     pub fn finish(&mut self) {
         self.sync();
@@ -8254,8 +8307,11 @@ impl Cp {
         if let Some(ca) = count_address {
             MDI_COUNT_FROM_MEMORY.fetch_add(1, Ordering::Relaxed);
             // The count may have been written by earlier GPU work.
-            self.sync_reads(&[(ca, 4)]);
+            let waited = self.sync_reads(&[(ca, 4)]);
             let mem = if guest_readable(ca, 4) { Some(unsafe { rd32(ca) }) } else { None };
+            if let Some(m) = mem {
+                self.watch_args("draw count", ca, &[m], m == 0, waited);
+            }
             count_src = format!("max {count}, memory {ca:#x} = {mem:?}");
             count = mem.map_or(0, |m| count.min(m));
         }
@@ -9325,7 +9381,8 @@ impl Cp {
                             }
                         }
                         let t0 = Instant::now();
-                        if self.sync_reads(&[(a, Draw::record_bytes(indexed))]) {
+                        let args_waited = self.sync_reads(&[(a, Draw::record_bytes(indexed))]);
+                        if args_waited {
                             {
                                 let us = t0.elapsed().as_micros() as u64;
                                 let c = &super::exec::ARGS_REFUSED[refused - 1];
@@ -9354,12 +9411,14 @@ impl Cp {
                         let args = if !indexed && guest_readable(a, 16) {
                             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12)] };
                             self.ir_record(a, [w[0], w[1], w[2], w[3], 0]);
+                            self.watch_args("draw", a, &w, w[0] == 0 || w[1] == 0, args_waited);
                             if super::capture::capturing() {
                                 indirect = Some(format!("args {w:?} locs {vtx_loc:#x}/{inst_loc:#x}"));
                             }
                             Some((super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, gpu: None }, w[2], w[3]))
                         } else if let Some(w) = (indexed && guest_readable(a, 20)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| self.checked_index_args(a, w)) {
                             self.ir_record(a, w);
+                            self.watch_args("indexed draw", a, &w, w[0] == 0 || w[1] == 0, args_waited);
                             if super::verify::args_check_on() {
                                 self.args_checked = Some((a, w));
                             }
@@ -9612,7 +9671,7 @@ impl Cp {
                     gpu_read = gpu;
                     if !gpu {
                         // Arguments may have been written by earlier GPU work.
-                        self.sync_reads(&[(a, 12)]);
+                        let waited = self.sync_reads(&[(a, 12)]);
                         // (Mapped now, not only in the guest's range: a title unmapped them while a
                         // capture held this queue back, and the read ended the program.)
                         let there = guest_readable(a, 12);
@@ -9621,6 +9680,7 @@ impl Cp {
                         }
                         if there {
                             let g = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8)] };
+                            self.watch_args("dispatch", a, &g, g.contains(&0), waited);
                             // Group counts no dispatch has (over 2^32 groups in all): words
                             // GPU work had not written when guest memory was read (a writer
                             // the tracking missed, or its values only in the GPU's copy).

@@ -24507,6 +24507,10 @@ impl Exec {
             clamp_written(cmd);
         }
         CLAMPED[0].fetch_add(1, Ordering::Relaxed);
+        if verify::args_watch_on() && self.recording {
+            let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+            self.checks.push(verify::card_args(a, cs, ptr as u64 + slot as u64 * 16, local.is_some(), flip));
+        }
         Ok((dst, slot as u64 * 16))
     }
 
@@ -26910,6 +26914,23 @@ impl Exec {
         self.pre_args.push([src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, group, indices, tris.0, tris.1 as u32, (tris.1 >> 32) as u32]);
         ARGS_ON_GPU[(kind as usize).min(3)].fetch_add(1, Ordering::Relaxed);
         Ok((buf, at, dst))
+    }
+
+    /// What is known of work writing [a, a + n) (diagnosis, `Cp::watch_args`).
+    pub fn args_state(&self, a: u64, n: u64) -> String {
+        let r = [(a, n)];
+        format!(
+            "open batch {}{}, closed batches {}, own batch {:?}, any queue's {:?}, last {} done {}, forwarded {:?} [{}]",
+            if self.recording { "recording" } else { "none" },
+            if self.pending.overlaps_any(&r) { " and writes it" } else { "" },
+            if self.closed_overlap(&r) { "write it" } else { "do not" },
+            self.inflight.latest(&r, done_seq()),
+            INFLIGHT.latest(&r),
+            self.last_seq,
+            done_seq(),
+            super::forward::uncovered(&r),
+            super::forward::describe(a, n)
+        )
     }
 
     /// Completes this queue's recorded and in-flight work when any of it
