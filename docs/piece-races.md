@@ -16,7 +16,7 @@ One group of64 invocations runs four dependent pieces per iteration;64 groups ru
 four independent chains each. Every final chain value is stored. Each pair shares
 fresh runtime inputs. Complete A/B output equality is checked every round; the first
 pair has a complete CPU oracle, followed by boundary/scattered CPU checks. Both a
-biased32-GiB address range and unrestricted64-bit input are used.
+biased128-GiB address range and unrestricted64-bit input are used.
 
 An empty kernel retains the common multiply/add/XOR recurrence using a runtime XOR
 value, preventing the affine chain from collapsing. Each individual dispatch first
@@ -56,3 +56,13 @@ Runtime/diagnostic kernel modules under `rdna/src/kernels/` do not affect the
 translator source key, just as bodies in `kernels.rs` already do not. Constants in
 `kernels.rs` that translations depend on remain included. Adding the track preserves
 the base translator key; a production translation change must still change it.
+
+The first accepted gfx1151 result replaces the primary page-span predicate with
+high-word arithmetic. In the four-piece latency loop, driver instructions fall
+101→89 with unchanged24 VGPRs; the independent loop falls104→92 with unchanged36
+VGPRs. Both input masks lead in every one of20 alternating pairs per mode, with
+matching outputs. Dependent net cost is about12.8→9.2ns/piece. The three heaviest
+joined saved compute programs retain their allocated VGPR counts; two use fewer
+spilled SGPRs. Their total instruction deltas are0,+12,-5, and one static throughput
+estimate rises about0.12%, so the countercheck is not a real-program speed claim.
+The gfx1201 counterpart and title-level measurements remain outside this result.
