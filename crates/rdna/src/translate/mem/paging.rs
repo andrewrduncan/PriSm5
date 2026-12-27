@@ -332,12 +332,20 @@ fn mirror_holds(tr: &mut T, rel: Word, inside: Word) -> R<Word> {
 /// directory's end).
 fn directory_entry(tr: &mut T, a: Word) -> R<Word> {
     use crate::translate::{PT_DIR, PT_DIR_SHIFT, PT_SPACE};
-    const { assert!(PT_DIR + (PT_SPACE >> PT_DIR_SHIFT) * 8 <= u32::MAX as u64) };
+    const {
+        assert!(PT_DIR + (PT_SPACE >> PT_DIR_SHIFT) * 8 <= u32::MAX as u64);
+        assert!(PT_SPACE & 0xffff_ffff == 0 && PT_DIR_SHIFT <= 32);
+    };
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let sh = tr.u64c(PT_DIR_SHIFT as u64);
     let d = e(tr.b.shift_right_logical(u64t, None, a, sh))?;
-    let blocks = tr.u64c(PT_SPACE >> PT_DIR_SHIFT);
-    let there = e(tr.b.u_less_than(b, None, d, blocks))?;
+    // The directory's end is 4-GiB aligned. Compare the original high word:
+    // truncating the block index first would wrap addresses past 2^53.
+    let high_shift = tr.u64c(32);
+    let high = e(tr.b.shift_right_logical(u64t, None, a, high_shift))?;
+    let high = e(tr.b.u_convert(u, None, high))?;
+    let limit = tr.u((PT_SPACE >> 32) as u32);
+    let there = e(tr.b.u_less_than(b, None, high, limit))?;
     let d = e(tr.b.u_convert(u, None, d))?;
     let z = tr.u(0);
     let d = e(tr.b.select(u, None, there, d, z))?;
