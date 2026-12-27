@@ -2469,14 +2469,23 @@ impl<'a, E: Env> Group<'a, E> {
         let vd = ins.vdst() as usize;
         let data = ins.flat_data() as usize;
         let off = ins.flat_offset() as i64;
-        // Loads and stores of a byte or a short: (bytes, sign-extended). Memory only (not the
-        // LDS or scratch apertures of FLAT), with no d16 forms.
+        // Loads and stores of a byte or a short. Memory only (not the LDS or scratch apertures
+        // of FLAT).
         let kind = name.trim_start_matches("flat_").trim_start_matches("global_");
+        // (bytes, sign-extended, d16: into one half of the VGPR, keeping the other; hi: the high half)
         let small = match kind {
-            "load_ubyte" | "store_byte" => Some((1, false)),
-            "load_sbyte" => Some((1, true)),
-            "load_ushort" | "store_short" => Some((2, false)),
-            "load_sshort" => Some((2, true)),
+            "load_ubyte" | "store_byte" => Some((1, false, false, false)),
+            "load_sbyte" => Some((1, true, false, false)),
+            "load_ushort" | "store_short" => Some((2, false, false, false)),
+            "load_sshort" => Some((2, true, false, false)),
+            "store_byte_d16_hi" => Some((1, false, true, true)),
+            "store_short_d16_hi" => Some((2, false, true, true)),
+            "load_ubyte_d16" => Some((1, false, true, false)),
+            "load_ubyte_d16_hi" => Some((1, false, true, true)),
+            "load_sbyte_d16" => Some((1, true, true, false)),
+            "load_sbyte_d16_hi" => Some((1, true, true, true)),
+            "load_short_d16" => Some((2, false, true, false)),
+            "load_short_d16_hi" => Some((2, false, true, true)),
             _ => None,
         };
         let n = if small.is_some() {
@@ -2492,7 +2501,7 @@ impl<'a, E: Env> Group<'a, E> {
         } else {
             return Err(format!("{:#x}: {name} not emulated", ins.pc));
         };
-        if let Some((bytes, signed)) = small {
+        if let Some((bytes, signed, d16, hi)) = small {
             for l in 0..lanes {
                 if exec >> l & 1 == 0 {
                     continue;
@@ -2506,10 +2515,17 @@ impl<'a, E: Env> Group<'a, E> {
                     let b = self.rd(a, bytes);
                     let raw = if bytes == 1 { b[0] as u32 } else { u16::from_le_bytes([b[0], b[1]]) as u32 };
                     let width = 8 * bytes as u32;
-                    self.waves[w].v[vd][l] = if signed { ((raw << (32 - width)) as i32 >> (32 - width)) as u32 } else { raw };
+                    let v = if signed { ((raw << (32 - width)) as i32 >> (32 - width)) as u32 } else { raw };
+                    let old = self.waves[w].v[vd][l];
+                    self.waves[w].v[vd][l] = match (d16, hi) {
+                        (false, _) => v,
+                        (true, false) => (old & 0xFFFF_0000) | (v & 0xFFFF),
+                        (true, true) => (old & 0xFFFF) | (v << 16),
+                    };
                 } else {
-                    let x = self.waves[w].v[data][l].to_le_bytes();
-                    self.env.write(a, &x[..bytes]);
+                    let x = self.waves[w].v[data][l];
+                    let x = if hi { x >> 16 } else { x };
+                    self.env.write(a, &x.to_le_bytes()[..bytes]);
                 }
             }
             return Ok(());
@@ -3203,7 +3219,8 @@ mod volume_tests {
     }
 
     /// global_load_ubyte/sbyte/ushort/sshort read the byte or short at their (unaligned) address
-    /// and zero- or sign-extend it; global_store_byte/short write only those bytes.
+    /// and zero- or sign-extend it; the d16 forms fill one half of the VGPR; global_store_byte/short
+    /// write only those bytes.
     #[test]
     fn global_byte_and_short_accesses() {
         let mut a = crate::asm::Asm::new();
@@ -3215,6 +3232,12 @@ mod volume_tests {
         a.global("global_load_ushort", 3, 0, 0, Some(0), 3);
         a.global("global_load_sshort", 4, 0, 0, Some(0), 3);
         a.vop1("v_mov_b32", 5, crate::asm::Src::L(0x1234_56AB));
+        for r in [6, 7, 8] {
+            a.vop1("v_mov_b32", r, crate::asm::Src::L(0x1234_56AB));
+        }
+        a.global("global_load_short_d16", 6, 0, 0, Some(0), 3);
+        a.global("global_load_short_d16_hi", 7, 0, 0, Some(0), 3);
+        a.global("global_load_sbyte_d16", 8, 0, 0, Some(0), 5);
         a.global("global_store_byte", 0, 0, 5, Some(0), 9);
         a.global("global_store_short", 0, 0, 5, Some(0), 13);
         a.end();
@@ -3226,6 +3249,8 @@ mod volume_tests {
         g.run(100).unwrap();
         let v = |r: usize| g.waves[0].v[r][0];
         assert_eq!([v(1), v(2), v(3), v(4)], [0xF0, 0xFFFF_FFF0, 0x9234, 0xFFFF_9234]);
+        // The d16 forms fill one half and keep the other (v6, v7 start as 0x1234_56AB).
+        assert_eq!([v(6), v(7), v(8)], [0x1234_9234, 0x9234_56AB, 0x1234_FFF0]);
         drop(g);
         assert_eq!(env.m[8..16], [8, 0xAB, 10, 11, 12, 0xAB, 0x56, 15]);
     }
