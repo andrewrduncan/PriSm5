@@ -21678,9 +21678,9 @@ impl Images {
         self.read_back_aspect(image, format, hal::Aspects::COLOR, width, height)
     }
 
-    /// One texel at (x, y) of mip 0 / layer 0 of one aspect, in the layout
+    /// One texel at (x, y) of mip 0 of one layer and aspect, in the layout
     /// of `read_back_aspect` (pixel watches of frame captures).
-    pub fn read_back_texel(&mut self, image: hal::Image, format: hal::Format, aspect: hal::Aspects, x: u32, y: u32) -> Result<Vec<u8>, String> {
+    pub fn read_back_texel(&mut self, image: hal::Image, format: hal::Format, aspect: hal::Aspects, layer: u32, x: u32, y: u32) -> Result<Vec<u8>, String> {
         #[cfg(target_os = "linux")]
         if lease::image_reserved(image) { return Err("readback deferred by native image lease".into()); }
         let bpp = if aspect == hal::Aspects::STENCIL {
@@ -21698,7 +21698,7 @@ impl Images {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let region = hal::BufferImageCopy::default()
-                .image_subresource(hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_subresource(hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: layer, layer_count: 1 })
                 .image_offset(hal::Offset3D { x: x as i32, y: y as i32, z: 0 })
                 .image_extent(hal::Extent3D { width: 1, height: 1, depth: 1 });
             hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, buf, &[region]);
@@ -22292,10 +22292,10 @@ impl Images {
         Ok((key, raw))
     }
 
-    /// One texel of the cached image a T# resolves to (mip 0, layer 0; depth
-    /// images: the aspect the T# reads), with the image's size and format
-    /// (pixel watches of captures).
-    pub fn texel_of(&mut self, t: &Tsharp, x: u32, y: u32) -> Result<(Vec<u8>, u32, u32, hal::Format), String> {
+    /// One texel of the cached image a T# resolves to (mip 0; depth images: the aspect the T#
+    /// reads), with the image's key and the layer it is of: the first one the T# shows, as an
+    /// array's passes write one layer a frame (pixel watches of captures).
+    pub fn texel_of(&mut self, t: &Tsharp, x: u32, y: u32) -> Result<(Vec<u8>, ImageKey, u32), String> {
         let want = Self::key_of(t).ok_or("unsupported format")?;
         let key = match self.lookup(&want, false) {
             Some((k, _)) => k,
@@ -22310,7 +22310,8 @@ impl Images {
         } else {
             hal::Aspects::DEPTH
         };
-        Ok((self.read_back_texel(image, key.format, aspect, x, y)?, key.width, key.height, key.format))
+        let layer = if key.ty3d { 0 } else { t.base_array.min(key.layers.max(1) - 1) };
+        Ok((self.read_back_texel(image, key.format, aspect, layer, x, y)?, key, layer))
     }
 
     /// The cached image a T# resolves to (mip 0, layer 0) as RGBA8, and the

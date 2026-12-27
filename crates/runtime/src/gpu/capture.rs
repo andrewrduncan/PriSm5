@@ -734,19 +734,22 @@ fn texel_hex(b: &[u8]) -> String {
 /// first sighting in a capture says so instead of naming a before-value).
 fn watch_image(t: &super::desc::Tsharp, x: u32, y: u32, only_changes: bool) -> Option<String> {
     let (sx, sy) = scaled(x, y, t.width, t.height);
-    let (now, w, h, fmt) = super::images::with(|im| im.texel_of(t, sx, sy)).ok()?;
-    match previous_texel(t.base, sx, sy, &now) {
-        Some(b) if b != now => Some(format!(" px({sx},{sy}) of {w}x{h} {fmt:?} {} -> {}", texel_hex(&b), texel_hex(&now))),
+    let (now, key, layer) = super::images::with(|im| im.texel_of(t, sx, sy)).ok()?;
+    let (w, h, fmt) = (key.width, key.height, key.format);
+    // (Which layer of an array: a history of several is written one a frame.)
+    let at = if key.layers > 1 && !key.ty3d { format!(" layer {layer}") } else { String::new() };
+    match previous_texel(t.base, layer, sx, sy, &now) {
+        Some(b) if b != now => Some(format!("{at} px({sx},{sy}) of {w}x{h} {fmt:?} {} -> {}", texel_hex(&b), texel_hex(&now))),
         Some(_) if only_changes => None,
-        Some(_) => Some(format!(" px({sx},{sy}) unchanged {}", texel_hex(&now))),
-        None => Some(format!(" px({sx},{sy}) of {w}x{h} {fmt:?} {} (first seen in this capture)", texel_hex(&now))),
+        Some(_) => Some(format!("{at} px({sx},{sy}) unchanged {}", texel_hex(&now))),
+        None => Some(format!("{at} px({sx},{sy}) of {w}x{h} {fmt:?} {} (first seen in this capture)", texel_hex(&now))),
     }
 }
 
-/// Remembers `now` as the texel at (`base`, `x`, `y`) and returns the one
+/// Remembers `now` as the texel at (`base`, `layer`, `x`, `y`) and returns the one
 /// remembered before, if this capture saw that pixel of that image already.
-fn previous_texel(base: u64, x: u32, y: u32, now: &[u8]) -> Option<Vec<u8>> {
-    LAST_PIXEL.lock().get_or_insert_with(Default::default).insert((base, x, y), now.to_vec())
+fn previous_texel(base: u64, layer: u32, x: u32, y: u32, now: &[u8]) -> Option<Vec<u8>> {
+    LAST_PIXEL.lock().get_or_insert_with(Default::default).insert((base, layer, x, y), now.to_vec())
 }
 
 /// Forgets the remembered texels: a new capture, or another watched pixel,
@@ -761,8 +764,8 @@ pub fn set_watch_pixel(p: Option<(u32, u32)>) {
     *WATCH_TEXELS.lock() = None;
 }
 
-/// Watched-pixel value per (image base, pixel) seen by the current capture's dispatches.
-static LAST_PIXEL: Mutex<Option<std::collections::HashMap<(u64, u32, u32), Vec<u8>>>> = Mutex::new(None);
+/// Watched-pixel value per (image base, layer, pixel) seen by the current capture's dispatches.
+static LAST_PIXEL: Mutex<Option<std::collections::HashMap<(u64, u32, u32, u32), Vec<u8>>>> = Mutex::new(None);
 
 /// Previous contents of dumped images (changed-pixel counts).
 static LAST_DUMP: Mutex<Option<std::collections::HashMap<(u64, bool), Vec<u8>>>> = Mutex::new(None);
@@ -810,7 +813,7 @@ fn watch_texels(cp: &Cp, x: u32, y: u32) -> Option<String> {
         if x < s.width && y < s.height {
             match super::images::with(|im| -> Result<(Vec<u8>, hal::Format), String> {
                 let t = im.target(&s)?;
-                Ok((im.read_back_texel(t.image, t.key.format, super::hal::Aspects::COLOR, x, y)?, t.key.format))
+                Ok((im.read_back_texel(t.image, t.key.format, super::hal::Aspects::COLOR, 0, x, y)?, t.key.format))
             }) {
                 Ok((raw, fmt)) => note((s.base, false), raw, format!("cb{slot} {:#x} {}x{} {fmt:?} px({x},{y})", s.base, s.width, s.height)),
                 Err(e) => failed.push(format!("cb{slot} {:#x} not read: {e}", s.base)),
@@ -822,7 +825,7 @@ fn watch_texels(cp: &Cp, x: u32, y: u32) -> Option<String> {
         if x < d.width && y < d.height {
             match super::images::with(|im| -> Result<Vec<u8>, String> {
                 let t = im.target(&d)?;
-                im.read_back_texel(t.image, t.key.format, super::hal::Aspects::DEPTH, x, y)
+                im.read_back_texel(t.image, t.key.format, super::hal::Aspects::DEPTH, 0, x, y)
             }) {
                 Ok(raw) => {
                     let z = (raw.len() == 4).then(|| f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]));
@@ -1398,12 +1401,14 @@ mod saved_tests {
     fn watched_texels_compare_per_pixel_and_per_capture() {
         super::watch_reset();
         // Another pixel of the same image has no before-value of its own yet.
-        assert_eq!(super::previous_texel(0xabc0000, 3, 4, &[1]), None);
-        assert_eq!(super::previous_texel(0xabc0000, 5, 6, &[2]), None);
-        assert_eq!(super::previous_texel(0xabc0000, 3, 4, &[7]), Some(vec![1]));
+        assert_eq!(super::previous_texel(0xabc0000, 0, 3, 4, &[1]), None);
+        assert_eq!(super::previous_texel(0xabc0000, 0, 5, 6, &[2]), None);
+        assert_eq!(super::previous_texel(0xabc0000, 0, 3, 4, &[7]), Some(vec![1]));
+        // (Another layer of the same array is another texel.)
+        assert_eq!(super::previous_texel(0xabc0000, 3, 3, 4, &[8]), None);
         // A new capture (or watched pixel) starts without before-values.
         super::watch_reset();
-        assert_eq!(super::previous_texel(0xabc0000, 3, 4, &[9]), None);
+        assert_eq!(super::previous_texel(0xabc0000, 0, 3, 4, &[9]), None);
     }
 
     #[test]
