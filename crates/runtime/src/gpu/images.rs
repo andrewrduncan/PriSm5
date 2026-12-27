@@ -4903,6 +4903,16 @@ mod span_index_tests {
     }
 }
 
+/// What a bound image says of its writes (`Images::bound_layer`).
+#[derive(Clone, Debug)]
+pub struct BoundWrites {
+    pub image: String,
+    pub gpu_written: bool,
+    pub write_gen: u64,
+    /// The layer's store generation at mip 0, where layers are told apart.
+    pub layer_gen: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageKey {
     pub base: u64,
@@ -23161,6 +23171,28 @@ impl Images {
         Ok((key, raw))
     }
 
+    /// One layer of the image a binding's T# is bound to, found the bind's own way (`view_as`
+    /// with the binding's view dimension) and not by the T#'s exact key: a depth target sampled
+    /// through a color T# is that target, read through its depth aspect (frame captures: a
+    /// shadow array's cascades). With the image's key and what it says of its writes.
+    pub fn bound_layer(&mut self, t: &Tsharp, want: Option<hal::ViewDim>, frame: u64, layer: u32) -> Result<(ImageKey, BoundWrites, Vec<u8>), String> {
+        let (_, image) = self.view_as(t, false, frame, want)?;
+        let key = self.map.iter().find(|(_, i)| i.image == image).map(|(k, _)| *k).ok_or("the bound image is not in the cache")?;
+        let info = &self.map[&key];
+        let writes = BoundWrites {
+            image: format!("{image:?}"),
+            gpu_written: info.gpu_written,
+            write_gen: info.write_gen,
+            layer_gen: info.layer_gens.as_ref().and_then(|m| m.first()).and_then(|l| l.get(layer as usize).copied()),
+        };
+        let aspect = if is_depth(key.format) { hal::Aspects::DEPTH } else { hal::Aspects::COLOR };
+        if key.ty3d || layer >= key.layers || is_compressed(key.format) || (aspect == hal::Aspects::COLOR && texel_bytes(key.format) == 0) {
+            return Err(format!("layer {layer} of {:?} ({} layers, 3D {}) not read", key.format, key.layers, key.ty3d));
+        }
+        let raw = self.read_back_slice(image, key.format, aspect, key.width, key.height, 0, layer, 1, 1)?;
+        Ok((key, writes, raw))
+    }
+
     /// Mip 0 of the cached 3D color image a T# resolves to, every slice in order, and that
     /// image's key (frame captures).
     pub fn snapshot_volume(&mut self, t: &Tsharp) -> Result<(ImageKey, Vec<u8>), String> {
@@ -24541,6 +24573,58 @@ mod promote_tests {
             }
         }
         assert!(super::super::tune::set("clear_each", 1));
+    }
+
+    /// The capture's read of a depth array a program samples through a color T# (a light's
+    /// shadow cascades): the drawn D32 target itself, each layer its own depth, not "not cached"
+    /// or a refusal.
+    #[test]
+    #[cfg(gpu_vulkan)]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn the_capture_reads_each_layer_of_the_depth_array_a_texture_is_bound_to() {
+        use hal::Format as F;
+        const W: u32 = 256;
+        const LAYERS: usize = 4;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let base = crate::mem::GUEST_BASE + 0x1400_0000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.base, t.format, t.ty, t.width, t.height, t.sw_mode, t.dst_sel, t.depth) = (base, 22, 13, W, W, 9, 0xfac, LAYERS as _);
+        let len = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "bound layer test").unwrap();
+        let surface = Surface {
+            base, format: F::D32_SFLOAT, width: W, height: W, layers: LAYERS as u32, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
+            planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0, 1 << 31],
+        };
+        let image = target(&surface).unwrap();
+        let n = (W * W) as usize;
+        let (buf, _mem, ptr) = hal::host_buffer((n * LAYERS * 4) as u64, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
+        let host = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, n * LAYERS) };
+        let depth_of = |layer: usize| 0.125 + 0.25 * layer as f32;
+        for layer in 0..LAYERS {
+            host[layer * n..(layer + 1) * n].fill(depth_of(layer));
+        }
+        let region = hal::BufferImageCopy {
+            buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::DEPTH, mip_level: 0, base_array_layer: 0, layer_count: LAYERS as u32 },
+            image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: W, height: W, depth: 1 },
+        };
+        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        with(|im| im.one_shot(|cmd| {
+            let cmd = hal::Cmd::raw(cmd);
+            cmd.copy_buffer_to_image(buf, image.image, hal::Layout::General, &[region]);
+            cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+        }));
+        for layer in 0..LAYERS {
+            let (k, w, raw) = with(|im| im.bound_layer(&t, None, 1, layer as u32)).unwrap();
+            assert_eq!(k, image.key, "layer {layer}: the drawn target, not an upload of guest memory ({w:?})");
+            assert_eq!(raw.len(), n * 4);
+            let odd = raw.chunks_exact(4).filter(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) != depth_of(layer)).count();
+            assert_eq!(odd, 0, "layer {layer}: texels that are not {}", depth_of(layer));
+        }
+        assert!(with(|im| im.bound_layer(&t, None, 1, LAYERS as u32)).is_err(), "a layer past the image is refused");
     }
 
     fn key(base: u64, layers: u32, levels: u32, ty3d: bool) -> ImageKey {

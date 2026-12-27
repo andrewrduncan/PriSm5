@@ -512,6 +512,24 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
         let name = format!("{flip}_{event:04}_{i:02}_{:010x}_f{}", t.base, t.format);
         // (An array's layers, as the view names them: a temporal upscaler's history is one of a
         // few, another each frame.)
+        // (A depth array, the shadow cascades a light reads: the image the binding is really
+        // bound to, its first eight layers through the depth aspect, with its key and writes.)
+        let want = p.found.tr.out.bindings.iter().find(|b| b.kind_resource() == Some(i)).and_then(|b| super::exec::keyed_view(&p.found.tr.spec, b, t));
+        if matches!(t.ty, 13) && super::images::with(|im| im.bound_layer(t, want, flip, t.base_array as u32)).is_ok_and(|(k, _, _)| super::images::is_depth(k.format)) {
+            for l in t.base_array as u32..(t.depth as u32).min(t.base_array as u32 + 8) {
+                match super::images::with(|im| im.bound_layer(t, want, flip, l)) {
+                    Ok((k, w, raw)) => {
+                        let _ = std::fs::write(dir.join(format!("{name}_l{l}_{}x{}x4.raw", k.width, k.height)), raw);
+                        let _ = writeln!(s, "      input: {name}_l{l} depth from the bound image {} at {:#x} {}x{}x{} {:?} (gpu written {}, write gen {}, layer gen {:?})",
+                            w.image, k.base, k.width, k.height, k.layers, k.format, w.gpu_written, w.write_gen, w.layer_gen);
+                    }
+                    Err(e) => {
+                        let _ = writeln!(s, "      input: {name}_l{l} failed: {e}");
+                    }
+                }
+            }
+            continue;
+        }
         if matches!(t.ty, 13) && t.depth <= 8 {
             for l in t.base_array as u32..t.depth as u32 {
                 match super::images::with(|im| im.snapshot_layer(t, l)) {

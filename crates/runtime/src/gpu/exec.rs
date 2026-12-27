@@ -6504,7 +6504,7 @@ static AHEAD_SPECS: Mutex<Option<HashMap<u64, Vec<(u64, u64, rdna::translate::Sp
 /// The view an image binding's variable takes where it is not the T#'s own: a cube's faces as a
 /// 2D array, and a 2D texture or 2D array in the dimension the program's instructions address
 /// (`shaders::d2_resources`).
-fn keyed_view(spec: &rdna::translate::Spec, b: &rdna::translate::Binding, t: &super::desc::Tsharp) -> Option<hal::ViewDim> {
+pub(crate) fn keyed_view(spec: &rdna::translate::Spec, b: &rdna::translate::Binding, t: &super::desc::Tsharp) -> Option<hal::ViewDim> {
     use rdna::translate::{ImageDim, ResSpec};
     if matches!(b.kind, BindingKind::CubeFaces(_)) {
         return Some(hal::ViewDim::D2Array);
