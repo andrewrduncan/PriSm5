@@ -3229,6 +3229,10 @@ pub fn placed_since(lo: u64, hi: u64, at: u64) -> bool {
 /// The pages of [lo, hi) are placed for GPU work that writes them (after `ensure`): the mirror has
 /// what that work writes before guest memory does. Returns when, for `work_queued`.
 pub fn gpu_wrote(lo: u64, hi: u64) -> u64 {
+    // (The count from before the marks: a CPU write that takes one of them away again is later
+    // than what is returned, whenever it comes. One just before the marks looks the same: the page
+    // is then not counted as queued.)
+    let at = LOSSES.load(Ordering::Acquire);
     let mut a = lo;
     while a < hi {
         let e = word_end(a, hi);
@@ -3237,7 +3241,7 @@ pub fn gpu_wrote(lo: u64, hi: u64) -> u64 {
         }
         a = e;
     }
-    LOSSES.load(Ordering::Acquire)
+    at
 }
 
 /// Pages `m` of word `w` of chunk `c` marked GPU-written (`gpu_wrote`).
