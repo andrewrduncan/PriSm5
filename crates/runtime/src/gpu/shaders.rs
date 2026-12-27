@@ -7226,9 +7226,9 @@ pub(crate) fn odd_formats(resources: &[ResSpec]) -> bool {
 fn unwritten_tables_name_odd_formats() {
     let b = |format, dst_sel| odd_formats(&[ResSpec::Buffer { format: 0, dst_sel: 0 }, ResSpec::Buffer { format, dst_sel }]);
     // Null V#s, formats and swizzles as titles bind them, and the format read at run time.
-    assert!(!b(0, 0) && !b(77, 0xFAC) && !b(5, 516) && !b(64, 193) && !b(translate::FORMAT_RT, 0));
+    assert!(!b(0, 0) && !b(77, 0xFAC) && !b(5, 516) && !b(64, 556) && !b(translate::FORMAT_RT, 0));
     // A swizzle without a format, a format past the table, a reserved selector.
-    assert!(b(0, 32) && b(0, 2880) && b(127, 0xFAC) && b(77, 0o7624));
+    assert!(b(0, 32) && b(0, 2880) && b(127, 0xFAC) && b(77, 0o7624) && b(64, 193));
     assert!(!odd_formats(&[ResSpec::Global, ResSpec::Sampler]));
 }
 
