@@ -427,59 +427,82 @@ fn boxes(tr: &mut T, rows: &[Word], half: bool, ray: &Ray, sorted: Word, mapped:
     for c in 0..3 {
         behind[c] = e(tr.b.f_ord_less_than(b, None, ray.inv[c], zero))?;
     }
-    let mut hits: Vec<(Word, Word)> = Vec::new();
-    for i in 0..4 {
-        let child = dword(tr, rows, i)?;
-        let mut corner = [[0; 3]; 2];
-        for m in 0..2 {
-            for c in 0..3 {
-                let k = i * 6 + m * 3 + c;
-                corner[m as usize][c as usize] = if half {
-                    let w = dword(tr, rows, 4 + k / 2)?;
-                    let p = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, w)?;
-                    e(tr.b.composite_extract(f, None, p, [k % 2]))?
-                } else {
-                    let w = dword(tr, rows, 4 + k)?;
-                    tr.to_f(w)?
-                };
-            }
-        }
-        // The slabs, near and far plane by the direction's sign: an empty box (minimum over
-        // maximum) is entered after it is left.
-        let (mut near, mut far) = (zero, ray.extent);
-        for c in 0..3 {
-            let mut t = [0; 2];
+    let early = half && super::bvh_box_early();
+    let nothing = early.then(|| tr.b.constant_composite(v4u, [miss; 4]));
+    let body = &mut |tr: &mut T| -> R<Vec<Word>> {
+        let mut hits: Vec<(Word, Word)> = Vec::new();
+        for i in 0..4 {
+            let child = dword(tr, rows, i)?;
+            let mut corner = [[0; 3]; 2];
             for m in 0..2 {
-                let d = e(tr.b.f_sub(f, None, corner[m][c], ray.origin[c]))?;
-                t[m] = e(tr.b.f_mul(f, None, d, ray.inv[c]))?;
+                for c in 0..3 {
+                    let k = i * 6 + m * 3 + c;
+                    corner[m as usize][c as usize] = if half {
+                        let w = dword(tr, rows, 4 + k / 2)?;
+                        let p = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, w)?;
+                        e(tr.b.composite_extract(f, None, p, [k % 2]))?
+                    } else {
+                        let w = dword(tr, rows, 4 + k)?;
+                        tr.to_f(w)?
+                    };
+                }
             }
-            let a = e(tr.b.select(f, None, behind[c], t[1], t[0]))?;
-            let z = e(tr.b.select(f, None, behind[c], t[0], t[1]))?;
-            let z = e(tr.b.f_mul(f, None, z, grow))?;
-            // (NMin / NMax drop the NaN of a ray that runs inside a slab's plane.)
-            near = tr.glsl2(f, GLOp::NMax, near, a)?;
-            far = tr.glsl2(f, GLOp::NMin, far, z)?;
+            // The slabs, near and far plane by the direction's sign: an empty box (minimum over
+            // maximum) is entered after it is left.
+            let (mut near, mut far) = (zero, ray.extent);
+            for c in 0..3 {
+                let (old_near, old_far) = (near, far);
+                let slab = &mut |tr: &mut T| -> R<Vec<Word>> {
+                    let mut t = [0; 2];
+                    for m in 0..2 {
+                        let d = e(tr.b.f_sub(f, None, corner[m][c], ray.origin[c]))?;
+                        t[m] = e(tr.b.f_mul(f, None, d, ray.inv[c]))?;
+                    }
+                    let a = e(tr.b.select(f, None, behind[c], t[1], t[0]))?;
+                    let z = e(tr.b.select(f, None, behind[c], t[0], t[1]))?;
+                    let z = e(tr.b.f_mul(f, None, z, grow))?;
+                    // (NMin / NMax drop the NaN of a ray that runs inside a slab's plane.)
+                    let next_near = tr.glsl2(f, GLOp::NMax, old_near, a)?;
+                    let next_far = tr.glsl2(f, GLOp::NMin, old_far, z)?;
+                    Ok(vec![next_near, next_far])
+                };
+                // A non-NaN empty interval cannot recover: NMax cannot lower near and NMin
+                // cannot raise far. The outer guard excludes NaN origin/inverse/extent inputs;
+                // bound NaNs retain their original dropping rules in the axes we evaluate.
+                let next = if early && c != 0 {
+                    let enters = e(tr.b.f_ord_less_than_equal(b, None, old_near, old_far))?;
+                    either(tr, enters, &[f, f], slab, &mut |_| Ok(vec![old_near, old_far]))?
+                } else {
+                    slab(tr)?
+                };
+                (near, far) = (next[0], next[1]);
+            }
+            let enters = e(tr.b.f_ord_less_than_equal(b, None, near, far))?;
+            let used = e(tr.b.i_not_equal(b, None, child, miss))?;
+            // (A NaN minimum marks an unused box.)
+            let real = e(tr.b.f_ord_equal(b, None, corner[0][0], corner[0][0]))?;
+            let mut hit = sane;
+            for x in [enters, used, real] {
+                hit = e(tr.b.logical_and(b, None, hit, x))?;
+            }
+            hits.push((e(tr.b.select(f, None, hit, near, inf))?, e(tr.b.select(u, None, hit, child, miss))?));
         }
-        let enters = e(tr.b.f_ord_less_than_equal(b, None, near, far))?;
-        let used = e(tr.b.i_not_equal(b, None, child, miss))?;
-        // (A NaN minimum marks an unused box.)
-        let real = e(tr.b.f_ord_equal(b, None, corner[0][0], corner[0][0]))?;
-        let mut hit = sane;
-        for x in [enters, used, real] {
-            hit = e(tr.b.logical_and(b, None, hit, x))?;
+        // A sorting network; without sorting the children keep their places.
+        for (i, j) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
+            let ((da, ca), (db, cb)) = (hits[i], hits[j]);
+            let later = e(tr.b.f_ord_greater_than(b, None, da, db))?;
+            let swap = e(tr.b.logical_and(b, None, later, sorted))?;
+            hits[i] = (e(tr.b.select(f, None, swap, db, da))?, e(tr.b.select(u, None, swap, cb, ca))?);
+            hits[j] = (e(tr.b.select(f, None, swap, da, db))?, e(tr.b.select(u, None, swap, ca, cb))?);
         }
-        hits.push((e(tr.b.select(f, None, hit, near, inf))?, e(tr.b.select(u, None, hit, child, miss))?));
-    }
-    // A sorting network; without sorting the children keep their places.
-    for (i, j) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
-        let ((da, ca), (db, cb)) = (hits[i], hits[j]);
-        let later = e(tr.b.f_ord_greater_than(b, None, da, db))?;
-        let swap = e(tr.b.logical_and(b, None, later, sorted))?;
-        hits[i] = (e(tr.b.select(f, None, swap, db, da))?, e(tr.b.select(u, None, swap, cb, ca))?);
-        hits[j] = (e(tr.b.select(f, None, swap, da, db))?, e(tr.b.select(u, None, swap, ca, cb))?);
-    }
-    let c: Vec<Word> = hits.iter().map(|h| h.1).collect();
-    e(tr.b.composite_construct(v4u, None, c))
+        let c: Vec<Word> = hits.iter().map(|h| h.1).collect();
+        Ok(vec![e(tr.b.composite_construct(v4u, None, c))?])
+    };
+    let result = match nothing {
+        Some(nothing) => either(tr, sane, &[v4u], body, &mut |_| Ok(vec![nothing]))?,
+        None => body(tr)?,
+    };
+    Ok(result[0])
 }
 
 /// Triangle `kind` (0-3) of the triangle node in `rows` (module documentation).

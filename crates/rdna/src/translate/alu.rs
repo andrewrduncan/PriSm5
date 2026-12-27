@@ -1759,12 +1759,31 @@ fn fout(tr: &mut T, v: &V, x: Word) -> R<()> {
 /// Writes a per-lane boolean as a lane mask (see `T::lane_mask`) to an SGPR
 /// pair (VCC or an explicit destination; one SGPR in wave32).
 fn write_mask(tr: &mut T, ins: &Inst, sdst: u16, c: Word) -> R<()> {
+    // Only the per-invocation 0/1 representation: a whole ballot can exclude helper lanes or
+    // be read at a different bit. Keep its existing extraction protocol.
+    let forward = super::mask_forward() && tr.own_bit.is_none() && !tr.sg.ballots.contains(&ins.pc)
+        && !tr.sregs.is_empty() && sdst < 128 && sdst != crate::OP_NULL;
+    let active = forward.then(|| tr.active()).transpose()?;
     let (lo, hi) = tr.lane_mask(ins.pc, c)?;
     tr.set_sreg(sdst as u32, lo)?;
     if tr.spec.wave64 {
         tr.set_sreg(sdst as u32 + 1, hi)?;
     }
+    if let Some(active) = active {
+        tr.mask_predicate = Some((sdst, c, active, tr.current_label()?, ins.pc + 4 * ins.len as u32));
+    }
     Ok(())
+}
+
+/// A cndmask preserves inactive destinations, so the raw predicate is enough while EXEC is
+/// unchanged. Adjacency and the defining block exclude intervening calls and bypassed compares.
+fn cndmask_predicate(tr: &mut T, ins: &Inst, op: u16) -> R<Word> {
+    if let Some((reg, c, active, block, next)) = tr.mask_predicate {
+        if reg == op && ins.pc == next && tr.current_label()? == block && tr.active()? == active {
+            return Ok(c);
+        }
+    }
+    read_mask(tr, ins, op)
 }
 
 /// Lane bit of a mask operand (VCC or an SGPR pair).
@@ -2606,7 +2625,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         "v_cndmask_b32" => {
             let a = bsrc(tr, ins, &v, 0)?;
             let b = bsrc(tr, ins, &v, 1)?;
-            let c = if v.vop3 { read_mask(tr, ins, v.src[2])? } else { read_mask(tr, ins, OP_VCC_LO)? };
+            let c = if v.vop3 { cndmask_predicate(tr, ins, v.src[2])? } else { cndmask_predicate(tr, ins, OP_VCC_LO)? };
             let r = e(tr.b.select(u, None, c, b, a))?;
             uout(tr, &v, r)?;
         }

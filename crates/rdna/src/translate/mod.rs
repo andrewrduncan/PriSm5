@@ -1205,6 +1205,12 @@ pub mod tr_set {
     pub const WATCHDOG_REGS: u32 = 4096;
     /// Split-word page-table span checks and entry offsets ([`super::pt_index32`]); default off.
     pub const PT_INDEX32: u32 = 8192;
+    /// Eliminate typed inverse bitcasts outside lane guards; default off.
+    pub const BITCAST_ROUNDTRIP: u32 = 32768;
+    /// Forward an adjacent mask predicate to cndmask with unchanged EXEC; default off.
+    pub const MASK_FORWARD: u32 = 65536;
+    /// Reject failed half-box slabs before the remaining axes; default off.
+    pub const BVH_BOX_EARLY: u32 = 131072;
 }
 
 thread_local! {
@@ -1291,6 +1297,18 @@ pub fn info_once() -> bool {
 /// Part of every spec's hash; measured on Metal, switchable for Vulkan.
 pub(crate) fn pt_index32() -> bool {
     tr_set_says(tr_set::PT_INDEX32).unwrap_or(false)
+}
+
+pub(crate) fn bitcast_roundtrip() -> bool {
+    tr_set_says(tr_set::BITCAST_ROUNDTRIP).unwrap_or(false)
+}
+
+pub(crate) fn mask_forward() -> bool {
+    tr_set_says(tr_set::MASK_FORWARD).unwrap_or(false)
+}
+
+pub(crate) fn bvh_box_early() -> bool {
+    tr_set_says(tr_set::BVH_BOX_EARLY).unwrap_or(false)
 }
 
 /// What the set in force says of one of its switches, if a set is given.
@@ -1403,6 +1421,15 @@ impl Spec {
         }
         if pt_index32() {
             0x5054_4932_u32.hash(state);
+        }
+        if bitcast_roundtrip() {
+            0x4243_5254_u32.hash(state);
+        }
+        if mask_forward() {
+            0x4d50_5244_u32.hash(state);
+        }
+        if bvh_box_early() {
+            0x4258_4541_u32.hash(state);
         }
         if self.tr_set & tr_set::WATCHDOG_REGS != 0 {
             0x5744_5247_u32.hash(state);
@@ -2597,6 +2624,9 @@ pub(crate) struct T<'a> {
     /// This lane's EXEC bit as computed in a block (function, block): reused
     /// there until EXEC is written (it was recomputed for every VGPR write).
     active_cache: Option<((usize, usize), Word)>,
+    /// Mask register, raw condition, EXEC condition, defining block, next guest pc.
+    /// Only an adjacent cndmask in this block with the same EXEC may use the raw condition.
+    mask_predicate: Option<(u16, Word, Word, Word, u32)>,
     pub scc: Word,
     pub consts: HashMap<(Word, u32), Word>,
     pub interface: Vec<Word>,
@@ -3027,6 +3057,7 @@ impl<'a> T<'a> {
         e(self.b.load(self.t.u32, None, p, None, []))
     }
     pub fn set_sreg(&mut self, idx: u32, v: Word) -> R<()> {
+        self.mask_predicate = None;
         if idx >= 128 || idx == crate::OP_NULL as u32 {
             return Ok(()); // writes to constants / null are ignored
         }
@@ -3545,6 +3576,18 @@ impl<'a> T<'a> {
     /// the type asked for. (An i32's u32 was once given back as its float: an operand of a type
     /// its instruction does not take, invalid SPIR-V.)
     fn bitcast_cached(&mut self, ty: Word, v: Word) -> R<Word> {
+        if bitcast_roundtrip() {
+            if let Some((f, b)) = self.b.selected_function().zip(self.b.selected_block()) {
+                let instructions = &self.b.module_ref().functions[f].blocks[b].instructions;
+                if let Some(cast) = instructions.iter().rev().take(64).find(|i| i.result_id == Some(v) && i.class.opcode == spirv::Op::Bitcast) {
+                    let from = cast.operands[0].unwrap_id_ref();
+                    // Equal width is insufficient: i32 -> u32 -> f32 is not an inverse cast.
+                    if self.type_in_block(from) == Some(ty) {
+                        return Ok(from);
+                    }
+                }
+            }
+        }
         if self.lane_guard && self.vcache_here() {
             if let Some(&x) = self.bitcasts.get(&(ty, v)) {
                 return Ok(x);
@@ -6162,6 +6205,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         m0_sets: Default::default(),
         rel_reads: Default::default(),
         active_cache: None,
+        mask_predicate: None,
         scc: 0,
         consts: HashMap::default(),
         interface: Vec::new(),
@@ -13449,6 +13493,156 @@ pub(crate) mod tests {
         assert_eq!(lookups([0xf4100202, 0xfa000000], "s_load_dwordx16"), two);
         // global_load_dwordx4 v4, v[0:1], off
         assert_eq!(lookups([0xdc388000, 0x047d0000], "global_load_dwordx4"), two);
+    }
+
+    fn roundtrip_translate(words: &[u32], set: u32, reg_vars: bool, lane_guards: bool) -> (u64, Vec<u32>) {
+        use std::hash::{Hash, Hasher};
+        let code = crate::decode_program(words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let spec = Spec { tr_set: set, reg_vars, lane_guards, ..cs_spec([64, 1, 1]) };
+        assert_eq!(Spec::from_words(&spec.to_words()).as_ref(), Some(&spec));
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        spirv_val(&out.spirv).unwrap();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        spec.hash(&mut h);
+        (h.finish(), out.spirv)
+    }
+
+    #[test]
+    fn roundtrip_bitcasts_are_typed_and_opt_in() {
+        use crate::asm::{Asm, Mods, Src::*};
+        assert!(!bitcast_roundtrip());
+        with_tr_set(tr_set::BITCAST_ROUNDTRIP, || assert!(!bitcast_roundtrip()));
+        with_tr_set(tr_set::GIVEN | tr_set::BITCAST_ROUNDTRIP, || assert!(bitcast_roundtrip()));
+        let mut a = Asm::new();
+        a.vop3("v_min_f32", 4, &[V(0), V(1)], Mods::default());
+        a.vop2("v_add_f32", 5, V(4), 1);
+        a.end();
+        let old = roundtrip_translate(&a.words(), tr_set::GIVEN, true, false);
+        let fast = roundtrip_translate(&a.words(), tr_set::GIVEN | tr_set::BITCAST_ROUNDTRIP, true, false);
+        assert_ne!(old.0, fast.0);
+        let inverses = |words: &[u32]| {
+            let m = rspirv::dr::load_words(words).unwrap();
+            m.all_inst_iter().filter(|i| {
+                if i.class.opcode != spirv::Op::Bitcast { return false }
+                let source = i.operands[0].unwrap_id_ref();
+                let Some(p) = m.all_inst_iter().find(|p| p.result_id == Some(source) && p.class.opcode == spirv::Op::Bitcast) else { return false };
+                let original = p.operands[0].unwrap_id_ref();
+                m.all_inst_iter().any(|p| p.result_id == Some(original) && p.result_type == i.result_type)
+            }).count()
+        };
+        assert!(inverses(&fast.1) < inverses(&old.1));
+        assert_eq!(fast, roundtrip_translate(&a.words(), tr_set::GIVEN | tr_set::BITCAST_ROUNDTRIP, true, false));
+        // Historical typing failure: i32 -> u32 -> f32 must still make an f32, even when a
+        // guarded run keeps the signed extraction in SSA instead of loading its u32 register.
+        let mut signed = Asm::new();
+        signed.vop3("v_bfe_i32", 4, &[V(0), I(0), I(16)], Mods::default());
+        for _ in 0..8 { signed.vop2("v_add_f32", 5, V(4), 1); }
+        signed.end();
+        roundtrip_translate(&signed.words(), tr_set::GIVEN | tr_set::BITCAST_ROUNDTRIP | tr_set::MASK_FORWARD, true, true);
+    }
+
+    #[test]
+    fn roundtrip_masks_require_adjacent_same_exec_and_block() {
+        use crate::asm::{Asm, Mods, Src::*};
+        assert!(!mask_forward());
+        with_tr_set(tr_set::MASK_FORWARD, || assert!(!mask_forward()));
+        with_tr_set(tr_set::GIVEN | tr_set::MASK_FORWARD, || assert!(mask_forward()));
+        let direct = |words: &[u32]| {
+            let m = rspirv::dr::load_words(words).unwrap();
+            let predicates: Vec<_> = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::FOrdLessThan).filter_map(|i| i.result_id).collect();
+            m.all_inst_iter().any(|i| i.class.opcode == spirv::Op::Select && i.operands.first().is_some_and(|o| predicates.contains(&o.unwrap_id_ref())))
+        };
+        for case in 0..8 {
+            let mut a = Asm::new();
+            a.vop1("v_mov_b32", 2, S(0));
+            a.vop1("v_mov_b32", 3, S(1));
+            if case == 4 {
+                a.sopc("s_cmp_eq_u32", S(0), I(0));
+                a.sopp("s_cbranch_scc0", 1); // bypass the compare, enter at cndmask
+            }
+            match case {
+                5 => a.vop3("v_cmp_lt_f32", crate::OP_VCC_LO, &[L(0x3f80_0000), V(3)], Mods::default()),
+                6 => a.vop3("v_cmp_lt_f32", crate::OP_NULL, &[V(2), V(3)], Mods::default()),
+                _ => a.vopc("v_cmp_lt_f32", V(2), 3),
+            }
+            match case {
+                1 => a.sop1("s_mov_b64", crate::OP_VCC_LO, I(0)),
+                2 => a.sop1("s_mov_b64", crate::OP_EXEC_LO, I(0)),
+                3 => a.sopp("s_nop", 0),
+                _ => {}
+            }
+            if case == 6 {
+                a.vop3("v_cndmask_b32", 4, &[V(2), V(3), Code(crate::OP_NULL)], Mods::default());
+            } else {
+                a.vop2("v_cndmask_b32", 4, V(2), 3);
+            }
+            a.end();
+            let old = roundtrip_translate(&a.words(), tr_set::GIVEN, case != 7, false);
+            let fast = roundtrip_translate(&a.words(), tr_set::GIVEN | tr_set::MASK_FORWARD, case != 7, false);
+            assert_ne!(old.0, fast.0);
+            if matches!(case, 0 | 5) {
+                assert!(!direct(&old.1));
+                assert!(direct(&fast.1), "case {case}");
+            } else {
+                assert_eq!(old.1, fast.1, "case {case} must keep the original mask read");
+            }
+        }
+        // A mask also read as a scalar value requires the whole-wave/ballot representation,
+        // whose extraction must stay in place even for an adjacent cndmask.
+        let mut whole = Asm::new();
+        whole.vopc("v_cmp_lt_f32", V(0), 1);
+        whole.vop2("v_cndmask_b32", 4, V(0), 1);
+        whole.sop1("s_bcnt1_i32_b64", 8, S(crate::OP_VCC_LO));
+        whole.vop1("v_mov_b32", 5, S(8));
+        whole.end();
+        let code = crate::decode_program(&whole.words()).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let make = |flag| {
+            let spec = Spec { tr_set: tr_set::GIVEN | tr_set::NATIVE_WAVES | flag, wave_sg64: true, force_dispatcher: true, ..cs_spec([64, 1, 1]) };
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.wave_masks);
+            spirv_val(&out.spirv).unwrap();
+            out.spirv
+        };
+        assert_eq!(make(0), make(tr_set::MASK_FORWARD));
+    }
+
+    #[test]
+    fn half_box_early_out_is_opt_in_and_keeps_other_node_paths() {
+        use std::hash::{Hash, Hasher};
+        let form = crate::conformance::rays::Form { wide: true, a16: false, sorted: true, weights: true, grow: 0 };
+        let code = crate::decode_program(&form.program()).unwrap();
+        let plan = crate::analysis::analyze(&code, 12, 0);
+        let make = |set| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 12;
+            spec.cs_rsrc2 = form.rsrc2();
+            spec.tr_set = set;
+            spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0xFAC }).collect();
+            assert_eq!(Spec::from_words(&spec.to_words()).as_ref(), Some(&spec));
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            spirv_val(&out.spirv).unwrap();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            spec.hash(&mut h);
+            (h.finish(), out.spirv)
+        };
+        assert!(!bvh_box_early());
+        with_tr_set(tr_set::BVH_BOX_EARLY, || assert!(!bvh_box_early()));
+        with_tr_set(tr_set::GIVEN | tr_set::BVH_BOX_EARLY, || assert!(bvh_box_early()));
+        let old = make(tr_set::GIVEN);
+        let fast = make(tr_set::GIVEN | tr_set::BVH_BOX_EARLY);
+        assert_ne!(old.0, fast.0);
+        let counts = |words: &[u32], op| rspirv::dr::load_words(words).unwrap().all_inst_iter().filter(|i| i.class.opcode == op).count();
+        // One ray sanity guard and two remaining-axis guards for each of four half boxes.
+        // Optimizing float32 boxes too would double this increase. No arithmetic is rewritten.
+        assert_eq!(counts(&fast.1, spirv::Op::SelectionMerge), counts(&old.1, spirv::Op::SelectionMerge) + 9);
+        for op in [spirv::Op::FMul, spirv::Op::FSub, spirv::Op::FDiv, spirv::Op::Function] {
+            assert_eq!(counts(&fast.1, op), counts(&old.1, op));
+        }
+        assert_eq!(fast, make(tr_set::GIVEN | tr_set::BVH_BOX_EARLY));
     }
 
     /// Every float instruction a driver might rewrite by rules for ordinary numbers says it may
