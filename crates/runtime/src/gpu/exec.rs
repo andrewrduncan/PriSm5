@@ -84,6 +84,31 @@ pub fn toggle_skip_cs(addr: u64) -> bool {
     listed
 }
 
+/// Diagnosis, live (`prog <code hash> skip|barrier|off`): one compute program by its code hash (its
+/// address differs from start to start), what its dispatches get, and how many met it.
+static LIVE_PROG: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub const LIVE_SKIP: u64 = 1;
+/// A full barrier before its dispatch and one after.
+pub const LIVE_BARRIER: u64 = 2;
+
+pub fn live_prog(hash: u64, mode: u64) {
+    LIVE_PROG[1].store(0, Ordering::Release);
+    LIVE_PROG[0].store(hash, Ordering::Release);
+    let met = LIVE_PROG[2].swap(0, Ordering::AcqRel);
+    LIVE_PROG[1].store(mode, Ordering::Release);
+    crate::info!("prog: {hash:#018x} mode {mode} from flip {}; the mode before met {met} dispatches", super::FRAMES.load(Ordering::Relaxed));
+}
+
+/// `LIVE_PROG`'s mode for `cp`'s compute shader (0: another, or none).
+fn live_mode(cp: &Cp) -> u64 {
+    let mode = LIVE_PROG[1].load(Ordering::Acquire);
+    if mode == 0 || shaders::program_hash(cs_addr(cp)).ok() != Some(LIVE_PROG[0].load(Ordering::Acquire)) {
+        return 0;
+    }
+    LIVE_PROG[2].fetch_add(1, Ordering::Relaxed);
+    mode
+}
+
 /// Logs the first skipped dispatch of each program (`DS_SKIP_CS`, `skipcs`).
 fn note_skip(a: u64) {
     static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
@@ -31584,6 +31609,16 @@ impl Exec {
             SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let live = live_mode(cp);
+        if live == LIVE_SKIP {
+            SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if live == LIVE_BARRIER {
+            // (Recorded where the dispatch puts the title's, and not left out as needless.)
+            self.note_sync();
+            self.since_unknown = true;
+        }
         let t_prog = prog_census().then(std::time::Instant::now);
         if matches!(super::tune::gpu_chains(), 1 | 2) && shaders::tess_pass() == 0 && self.gpu_append(cp, groups, initiator) {
             self.dispatch_refused = false;
@@ -31595,6 +31630,9 @@ impl Exec {
         let outer = self.open_gen.work_begins();
         let r = self.dispatch_inner(cp, groups, initiator, None);
         self.open_gen.work_ends(outer, !self.recording && self.closed.is_empty());
+        if live == LIVE_BARRIER && self.recording {
+            self.barrier();
+        }
         if let Some(t) = t_prog {
             prog_note(self.prog_class(), cs_addr(cp), 0, t.elapsed().as_nanos() as u64);
         }
