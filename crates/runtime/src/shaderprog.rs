@@ -134,6 +134,8 @@ pub struct Shown {
     pub building: bool,
     /// Seconds the picture has stood still waiting for a compile (`standstill`), from `STILL_FROM`.
     pub still: Option<u64>,
+    /// The title's time stands still meanwhile (`gpu::shaderpause`).
+    pub paused: bool,
 }
 
 /// A spell of work: when it began and the jobs finished before it.
@@ -193,7 +195,7 @@ impl Tracker {
         }
         let done = s.done.saturating_sub(sp.done0);
         let left = (now - sp.start >= ESTIMATE_AFTER && s.waiting > 0 && self.rate > 0.05).then(|| (s.waiting as f64 / self.rate).ceil() as u64);
-        Some(Shown { done, total: done + s.waiting, left, missing, building, still: None })
+        Some(Shown { done, total: done + s.waiting, left, missing, building, still: None, paused: false })
     }
 }
 
@@ -211,7 +213,10 @@ fn shown() -> Option<Shown> {
     }
     let mut s = STATE.lock().get_or_insert_with(Tracker::default).step(now, sample());
     if let Some(x) = &mut s {
-        x.still = Some(STILL.load(Relaxed)).filter(|&n| n >= STILL_FROM);
+        let still = STILL.load(Relaxed);
+        // (From a second on: shorter ones come and go too fast to read.)
+        x.paused = still >= 1 && crate::gpu::shaderpause::paused();
+        x.still = Some(still).filter(|&n| n >= STILL_FROM || x.paused);
     }
     let before = g.as_ref().and_then(|(_, s)| s.clone());
     match (&before, &s) {
@@ -226,6 +231,7 @@ fn shown() -> Option<Shown> {
 /// The box's lines: the title and the count, the time left, the missing graphics.
 pub fn lines(s: &Shown) -> (String, String, String, Option<String>) {
     let left = match s.left {
+        _ if s.paused => format!("Waiting for shaders: {} s", s.still.unwrap_or(0)),
         _ if s.still.is_some() => format!("The picture waits for a shader: {} s", s.still.unwrap_or(0)),
         None => "Calculating…".to_string(),
         Some(0..=1) => "Almost done".to_string(),
@@ -233,7 +239,7 @@ pub fn lines(s: &Shown) -> (String, String, String, Option<String>) {
         Some(n) => format!("About {} min left", n.div_ceil(60)),
     };
     let missing = s.missing.then(|| "Some graphics may be missing until then".to_string());
-    (if s.building { "Building shaders" } else { "Loading shaders" }.into(), format!("{} / {}", s.done, s.total), left, missing)
+    (if s.paused { "Game paused" } else if s.building { "Building shaders" } else { "Loading shaders" }.into(), format!("{} / {}", s.done, s.total), left, missing)
 }
 
 /// The box's picture.
@@ -458,8 +464,14 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_title_is_named_with_its_seconds() {
+        let (title, _, left, _) = lines(&Shown { done: 1, total: 2, left: Some(5), missing: false, building: true, still: Some(4), paused: true });
+        assert_eq!((title.as_str(), left.as_str()), ("Game paused", "Waiting for shaders: 4 s"));
+    }
+
+    #[test]
     fn time_left_reads_as_people_say_it() {
-        let s = |left| lines(&Shown { done: 1, total: 2, left: Some(left), missing: false, building: false, still: None }).2;
+        let s = |left| lines(&Shown { done: 1, total: 2, left: Some(left), missing: false, building: false, still: None, paused: false }).2;
         assert_eq!((s(1), s(40), s(89), s(90), s(150)), ("Almost done".into(), "About 40 s left".into(), "About 89 s left".into(), "About 2 min left".into(), "About 3 min left".into()));
     }
 }

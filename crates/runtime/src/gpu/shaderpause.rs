@@ -1,152 +1,144 @@
-//! `DS_SHADER_PAUSE=1` (off by default): the title stands still while its shaders are made.
+//! `DS_SHADER_PAUSE=1` (off by default): the title's time stands still while a frame waits for
+//! shaders.
 //!
-//! A scene that needs many new pipelines at once holds the graphics command processor up for
-//! seconds. The title's CPU goes on (`pace`'s wait is bounded), its scenes follow its clock and
-//! its sound, and what they showed meanwhile is never seen (GTA VI's opening on a Mac, 2026-12-27:
-//! 17 s of it in one frame). A PS5 suspends a title at `sceAgcSuspendPoint`, once a frame: there
-//! the title's thread waits here, its clock stopped (`time::stop_clock`: process time, clocks, the
-//! TSC, translated `rdtsc` included) and the mixer silent, until the shader queues are empty; then
-//! both go on from where they stood. The title is told nothing (no suspend or resume event). Its
-//! other threads run on, at a clock that stands still.
+//! A scene that needs many new pipelines at once holds the picture up for seconds. Its clock and
+//! its sound go on, the scene follows them, and what it showed meanwhile is never seen (GTA VI's
+//! opening on a Mac, 2026-12-27: 17 s of it in one frame). So once a frame is `LATE` and shader
+//! jobs wait, the title's clock stops (`time::stop_clock`: process time, clocks, the TSC,
+//! translated `rdtsc` included) and the mixer is silent; both go on from where they stood at the
+//! next frame, or once no shader has waited for `QUIET`. The shader box says so (`shaderprog`).
+//! `=2`: for every late frame, whatever it waits for.
+//!
+//! The title's threads are not stopped: the one that makes frames waits for the GPU by itself
+//! then. (Stopping it at `sceAgcSuspendPoint` never happened: GTA VI waits for its last frame
+//! before it gets there, so the command processor was never behind at any of 1,200 of them.) The
+//! title is told nothing.
 //!
 //! Each pause is bounded (`LONGEST`), and one that hit the bound is not followed by another for
-//! `REST`: work that never ends does not stop the title for good.
+//! `REST`: a title that waits for its clock before the next frame does not wait for good.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// The command processor may be this far behind at a boundary with shaders waiting before the
-/// title is stopped.
-const PATIENCE: Duration = Duration::from_millis(50);
-/// This many jobs waiting stop the title though the command processor keeps up (draws are left
-/// out while their pipelines are made).
-const MANY: u64 = 16;
-/// The queues must be empty this long: one frame's shaders lead to more.
-const QUIET: Duration = Duration::from_millis(100);
+/// A frame this late stops the clock: the most time the title sees one take.
+const LATE: Duration = Duration::from_millis(100);
+/// No shader waiting for this long, and the clock goes on though no frame came.
+const QUIET: Duration = Duration::from_millis(250);
 const LONGEST: Duration = Duration::from_secs(60);
 const REST: Duration = Duration::from_secs(10);
 
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title stands still now (the mixer is silent then).
+/// Whether the title's time stands still now (the mixer is silent then).
 pub fn paused() -> bool {
     PAUSED.load(Ordering::Acquire)
 }
 
-fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_SHADER_PAUSE").is_ok_and(|v| v == "1"))
+fn mode() -> u32 {
+    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| std::env::var("DS_SHADER_PAUSE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Step {
-    /// The title goes on (`true`: the bound was hit).
-    Go(bool),
-    Wait,
-    /// The title waits and its clock stands still.
+#[derive(Default)]
+struct Pause {
+    since: Option<Instant>,
+    /// When a reason to stand still was last seen.
+    needed: Option<Instant>,
+    rest_until: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Turn {
     Stop,
+    /// How long it stood still, and whether the bound ended it.
+    Go(Duration, bool),
 }
 
-/// One boundary's wait: since when, since when stopped, since when nothing is waiting.
-struct Hold {
-    came: Instant,
-    stopped: Option<Instant>,
-    quiet: Option<Instant>,
-}
-
-impl Hold {
-    fn step(&mut self, now: Instant, work: u64, behind: bool) -> Step {
-        let Some(stopped) = self.stopped else {
-            if work == 0 || !behind && work < MANY {
-                return Step::Go(false);
+impl Pause {
+    /// `late`: how long the title's last frame has been up; `reason`: whether shaders wait.
+    fn step(&mut self, now: Instant, late: Duration, reason: bool) -> Option<Turn> {
+        let Some(since) = self.since else {
+            if late < LATE || !reason || self.rest_until.is_some_and(|t| now < t) {
+                return None;
             }
-            if work < MANY && now - self.came < PATIENCE {
-                return Step::Wait;
-            }
-            self.stopped = Some(now);
-            return Step::Stop;
+            (self.since, self.needed) = (Some(now), Some(now));
+            return Some(Turn::Stop);
         };
-        if now - stopped >= LONGEST {
-            return Step::Go(true);
+        if reason {
+            self.needed = Some(now);
         }
-        if work > 0 {
-            self.quiet = None;
-            return Step::Stop;
+        let hit = now - since >= LONGEST;
+        if !hit && late >= LATE && self.needed.is_some_and(|t| now - t < QUIET) {
+            return None;
         }
-        if now - *self.quiet.get_or_insert(now) >= QUIET { Step::Go(false) } else { Step::Stop }
+        if hit {
+            self.rest_until = Some(now + REST);
+        }
+        self.since = None;
+        Some(Turn::Go(now - since, hit))
     }
 }
 
-/// A frame boundary on the title's thread; `behind`: whether the command processor still has the
-/// frame before to do.
-pub fn boundary(behind: impl Fn() -> bool) {
-    static REST_UNTIL: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
-    if !on() || REST_UNTIL.lock().is_some_and(|t| Instant::now() < t) {
+/// Asked by the vblank thread at every turn, with the time since the title's last frame (0: one
+/// is shown now).
+pub fn tick(since_frame: Duration) {
+    static PAUSE: parking_lot::Mutex<Pause> = parking_lot::Mutex::new(Pause { since: None, needed: None, rest_until: None });
+    static TOTAL: parking_lot::Mutex<(u32, Duration)> = parking_lot::Mutex::new((0, Duration::ZERO));
+    let mode = mode();
+    if mode == 0 || since_frame < LATE && !paused() {
         return;
     }
-    let mut h = Hold { came: Instant::now(), stopped: None, quiet: None };
-    let (mut most, mut mine) = (0, false);
-    let hit = loop {
-        let work = crate::shaderprog::waiting();
-        most = most.max(work);
-        match h.step(Instant::now(), work, behind()) {
-            Step::Go(hit) => break hit,
-            // (Another thread's boundary may have stopped the title already: that one ends it, and
-            // this one stops it again if it still has to wait then.)
-            Step::Stop if !mine && !PAUSED.swap(true, Ordering::AcqRel) => {
-                mine = true;
-                crate::hle::kernel::time::stop_clock();
-            }
-            _ => {}
+    match PAUSE.lock().step(Instant::now(), since_frame, mode == 2 || crate::shaderprog::waiting() > 0) {
+        Some(Turn::Stop) => {
+            crate::hle::kernel::time::stop_clock();
+            PAUSED.store(true, Ordering::Release);
         }
-        std::thread::sleep(Duration::from_millis(2));
-    };
-    let Some(t) = h.stopped else { return };
-    if mine {
-        crate::hle::kernel::time::run_clock();
-        PAUSED.store(false, Ordering::Release);
+        Some(Turn::Go(d, hit)) => {
+            crate::hle::kernel::time::run_clock();
+            PAUSED.store(false, Ordering::Release);
+            let mut t = TOTAL.lock();
+            *t = (t.0 + 1, t.1 + d);
+            if d >= Duration::from_secs(1) || hit || t.0 % 100 == 0 {
+                crate::info!("shader pause: the title's time stood still for {:.2} s{}; {} pauses, {:.1} s in all", d.as_secs_f64(), if hit { ", its limit" } else { "" }, t.0, t.1.as_secs_f64());
+            }
+        }
+        None => {}
     }
-    if hit {
-        *REST_UNTIL.lock() = Some(Instant::now() + REST);
-    }
-    crate::info!("shader pause: the title stood still for {:.2} s, up to {most} shader jobs waiting{}", t.elapsed().as_secs_f64(), if hit { "; ended at its limit" } else { "" });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn at(t0: Instant, ms: u64) -> Instant {
-        t0 + Duration::from_millis(ms)
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn a_late_frame_stops_the_clock_only_when_shaders_wait() {
+        let (t, mut p) = (Instant::now(), Pause::default());
+        assert_eq!(p.step(t, MS(99), true), None);
+        assert_eq!(p.step(t, MS(5000), false), None);
+        assert_eq!(p.step(t, MS(100), true), Some(Turn::Stop));
     }
 
     #[test]
-    fn a_title_that_waits_for_no_shader_goes_on() {
-        let t = Instant::now();
-        let mut h = Hold { came: t, stopped: None, quiet: None };
-        assert_eq!(h.step(t, 0, true), Step::Go(false), "behind, but not for shaders");
-        assert_eq!(h.step(t, MANY - 1, false), Step::Go(false), "a few made beside a picture that keeps up");
+    fn the_next_frame_or_quiet_queues_let_it_go_on() {
+        let (t, mut p) = (Instant::now(), Pause::default());
+        p.step(t, MS(100), true);
+        assert_eq!(p.step(t + MS(900), MS(1000), true), None);
+        assert_eq!(p.step(t + MS(916), MS(0), true), Some(Turn::Go(MS(916), false)), "a frame came");
+        let u = t + MS(2000);
+        assert_eq!(p.step(u, MS(100), true), Some(Turn::Stop));
+        assert_eq!(p.step(u + MS(249), MS(349), false), None);
+        assert_eq!(p.step(u + MS(250), MS(350), false), Some(Turn::Go(MS(250), false)), "nothing waits");
     }
 
     #[test]
-    fn it_stops_after_the_patience_and_goes_on_once_the_queues_stay_empty() {
-        let t = Instant::now();
-        let mut h = Hold { came: t, stopped: None, quiet: None };
-        assert_eq!(h.step(t, 1, true), Step::Wait);
-        assert_eq!(h.step(at(t, 50), 1, true), Step::Stop);
-        assert_eq!(h.step(at(t, 500), 0, true), Step::Stop);
-        assert_eq!(h.step(at(t, 550), 3, true), Step::Stop, "more came: the quiet starts again");
-        assert_eq!(h.step(at(t, 620), 0, true), Step::Stop);
-        assert_eq!(h.step(at(t, 719), 0, true), Step::Stop);
-        assert_eq!(h.step(at(t, 720), 0, true), Step::Go(false), "though the command processor may wait for the title");
-    }
-
-    #[test]
-    fn many_jobs_stop_it_at_once_and_the_bound_ends_it() {
-        let t = Instant::now();
-        let mut h = Hold { came: t, stopped: None, quiet: None };
-        assert_eq!(h.step(t, MANY, false), Step::Stop);
-        assert_eq!(h.step(at(t, 59_999), MANY, false), Step::Stop);
-        assert_eq!(h.step(at(t, 60_000), MANY, false), Step::Go(true));
+    fn the_bound_ends_it_and_it_rests() {
+        let (t, mut p) = (Instant::now(), Pause::default());
+        p.step(t, MS(100), true);
+        assert_eq!(p.step(t + MS(59_999), MS(60_099), true), None);
+        assert_eq!(p.step(t + LONGEST, MS(60_100), true), Some(Turn::Go(LONGEST, true)));
+        assert_eq!(p.step(t + LONGEST + MS(9_999), MS(70_000), true), None);
+        assert_eq!(p.step(t + LONGEST + REST, MS(70_100), true), Some(Turn::Stop));
     }
 }
