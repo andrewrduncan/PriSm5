@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 302] = [
+    static ALL: [Tunable; 303] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -355,6 +355,7 @@ pub mod tune {
         Tunable { name: "odd_formats", env: "DS_ODD_FORMATS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "rt_first_contents", env: "DS_RT_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "record_firsts", env: "DS_RECORD_FIRSTS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "base_word", env: "DS_BASE_WORD", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1204,6 +1205,16 @@ pub mod tune {
 
     const RECORD_FIRSTS: usize = 301;
 
+    /// An indirect draw's base vertex goes into the register its vertex program declares, and the
+    /// draw starts at vertex 0 (`Cp::put_base_word`). 0: the draw carries it and the register is 0,
+    /// right for programs that add the whole word to their index. Live.
+    #[inline]
+    pub fn base_word() -> bool {
+        get(BASE_WORD) != 0
+    }
+
+    const BASE_WORD: usize = 302;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1760,6 +1771,7 @@ pub mod tune {
         assert_eq!(ALL[CLEAR_GPU].name, "clear_gpu");
         assert_eq!(ALL[DRAW_ARGS_GPU].name, "draw_args_gpu");
         assert_eq!(ALL[RECORD_FIRSTS].name, "record_firsts");
+        assert_eq!(ALL[BASE_WORD].name, "base_word");
         assert_eq!(ALL[ADOPT_WRITTEN].name, "adopt_written");
         assert_eq!(ALL[FORWARD_CP].name, "forward_cp");
         assert_eq!(ALL[CLEARED_READS].name, "cleared_reads");
