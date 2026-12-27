@@ -951,6 +951,7 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         cp.fe2_set_view(run.fe2_view);
         cp.fe2_set_run(run.id, if run.held { run.part_base as usize + i + 1 } else { i + 1 });
         cp.chunk_start();
+        super::drawlog::chunk(run.id, i);
         if run.held {
             cp.held_chunk_begin(run.held_writes.clone(), run.held_keys.clone(), run.held_fills.clone());
         }
@@ -1012,6 +1013,7 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         // Cancelled before its turn or failed (the main command processor
         // executes it from its start): never submitted.
         cp.worker_discard();
+        super::drawlog::mark(super::drawlog::DROPPED);
     }
     if !granted {
         return;

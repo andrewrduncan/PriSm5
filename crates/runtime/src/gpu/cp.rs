@@ -5719,6 +5719,9 @@ impl Cp {
             }
         }
         let buf = self.cur_buf;
+        if super::drawlog::on() {
+            super::drawlog::note(super::drawlog::Entry { kind: super::drawlog::RUN, by: &self.name, packet: from, args: [run.id as u32, 0, 0, 0, 0, 0], sub: self.sub_index, ..Default::default() });
+        }
         self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, cut_sig, from });
         lap.mark(5);
         PLAN_PHASES[6].fetch_add(1, Ordering::Relaxed);
@@ -7929,7 +7932,7 @@ impl Cp {
         let programs = if compute { [program(0x20C), 0] } else { [program(0x8), program(0xC8)] };
         let state = super::drawlog::hash([0, 0xB, 0x8E, 0x200].into_iter().chain(0x10F..0x115).map(c));
         let targets = if compute { [0; 3] } else { [c(0x12), c(0x318), state] };
-        super::drawlog::note(super::drawlog::Entry { kind, by: &self.name, packet: self.cur_packet, programs, targets, args, outcome });
+        super::drawlog::note(super::drawlog::Entry { kind, by: &self.name, packet: self.cur_packet, programs, targets, args, outcome, sub: self.sub_index });
     }
 
     fn draw_plain(&mut self, args: super::exec::DrawArgs) {
