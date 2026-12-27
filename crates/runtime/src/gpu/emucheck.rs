@@ -128,6 +128,18 @@ struct Img {
     texel: u32,
 }
 
+/// The debug buffer's slots whose count (dword 385) is not zero: how many, and the first with its count.
+fn counted_slots(buf: &[u32], stride: usize) -> (usize, Option<(usize, u32)>) {
+    let counts = buf.chunks(stride).map(|s| s.get(385).copied().unwrap_or(0)).enumerate().filter(|&(_, c)| c > 0);
+    let mut n = 0;
+    let mut first = None;
+    for (k, c) in counts {
+        n += 1;
+        first.get_or_insert((k, c));
+    }
+    (n, first)
+}
+
 /// Bytes two interpretations wrote differently (a byte only one of them wrote counts) and the
 /// first such: (address, first run's byte, second run's byte; a missing byte shows as 0).
 fn order_differences(a: &BTreeMap<u64, u8>, b: &BTreeMap<u64, u8>) -> (usize, Option<(u64, u8, u8)>) {
@@ -719,6 +731,12 @@ fn compare_dump(addr: u64, pc: u32, g: [u32; 3], regs: &Dump, lanes: usize) {
             }
         }
     }
+    if executed == 0 {
+        // (Nothing in the dumped group's slots: whether the card wrote anywhere in the buffer, for
+        // another group or slot, or nothing at all.)
+        let (n, first) = counted_slots(&gpu, stride);
+        crate::info!("emu check: cs {addr:#x}: debug buffer after {pc:#x}: {n} slot(s) with a count{}", first.map(|(k, c)| format!(", first slot {k} (count {c}, v0 {:#x})", gpu[k * stride])).unwrap_or_default());
+    }
     if lines.is_empty() {
         crate::info!("emu check: cs {addr:#x}: registers of group {g:?} after {pc:#x} match ({executed} invocations dumped)");
     } else {
@@ -877,5 +895,14 @@ mod tests {
         let b: BTreeMap<u64, u8> = [(0x10, 1), (0x11, 9), (0x13, 4)].into_iter().collect();
         assert_eq!(order_differences(&a, &b), (3, Some((0x11, 2, 9))));
         assert_eq!(order_differences(&a, &a), (0, None));
+    }
+
+    #[test]
+    fn the_counted_slots_are_those_with_a_count() {
+        let mut buf = vec![0u32; 512 * 4];
+        buf[2 * 512 + 385] = 3;
+        buf[3 * 512 + 385] = 1;
+        assert_eq!(counted_slots(&buf, 512), (2, Some((2, 3))));
+        assert_eq!(counted_slots(&vec![0u32; 1024], 512), (0, None));
     }
 }
