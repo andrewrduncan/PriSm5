@@ -127,14 +127,18 @@ fn rec_tokens(p: &super::shaders::Prepared) -> String {
     out
 }
 
+/// A note's `rec<r>=<base>` token as (r, base); the last of a note's resource list ends in ']'.
+fn rec_token(t: &str) -> Option<(usize, u64)> {
+    let (r, base) = t.strip_prefix("rec")?.trim_end_matches(']').split_once('=')?;
+    Some((r.parse().ok()?, u64::from_str_radix(base.trim_start_matches("0x"), 16).ok()?))
+}
+
 /// The translations of the listed records of the bases named in `notes` (`rec_tokens`), as
 /// guest memory holds them now.
 fn rec_values(notes: &[String]) -> String {
     let mut out = Vec::new();
     for n in notes {
-        for tok in n.split_whitespace().filter_map(|t| t.strip_prefix("rec")) {
-            let Some((r, base)) = tok.split_once('=') else { continue };
-            let (Ok(r), Ok(base)) = (r.parse::<usize>(), u64::from_str_radix(base.trim_start_matches("0x"), 16)) else { continue };
+        for (r, base) in n.split_whitespace().filter_map(rec_token) {
             let Some((_, idx)) = recs().iter().find(|e| e.0 == r) else { continue };
             let vals: Vec<String> = idx
                 .iter()
@@ -267,5 +271,12 @@ mod tests {
         assert_eq!(parse_recs("6:12;10:0-1000/347,5"), vec![(6, vec![12]), (10, vec![0, 347, 694, 5])]);
         assert_eq!(parse_recs(""), vec![]);
         assert_eq!(parse_recs("x:1;3:"), vec![(3, vec![])]);
+    }
+
+    #[test]
+    fn a_notes_last_record_token_is_read_past_its_bracket() {
+        let note = "es 0x803585b300 [6:0x20096b9170r,10:0x200a2b6470r rec6=0x20096b9170 rec10=0x200a2b6470] on gpu-gfx";
+        let t: Vec<_> = note.split_whitespace().filter_map(rec_token).collect();
+        assert_eq!(t, vec![(6, 0x20096b9170), (10, 0x200a2b6470)]);
     }
 }
