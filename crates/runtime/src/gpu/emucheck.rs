@@ -277,7 +277,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
     if stop == "sync" {
         return None;
     }
-    let (insts, _) = match super::shaders::program(addr) {
+    let (insts, code_hash) = match super::shaders::program(addr) {
         Ok(p) => p,
         Err(e) => {
             crate::warn!("emu check: {e}");
@@ -351,6 +351,10 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
     let rsrc2 = sh(0x213);
     let local = [sh(0x207) & 0xFFFF, sh(0x208) & 0xFFFF, sh(0x209) & 0xFFFF];
     let user: Vec<u32> = (0..16).map(|i| sh(0x240 + i)).collect();
+    // (With the functions it calls, as the GPU runs it.)
+    let mut spec = rdna::translate::Spec::compute(local);
+    spec.user_sgprs = ((rsrc2 >> 1) & 0x1F) as u16;
+    let insts = super::shaders::with_callees(addr, insts, code_hash, &user, &spec);
     let launch = rdna::emu::Launch {
         wave64: initiator & (1 << 15) == 0,
         local_size: local,

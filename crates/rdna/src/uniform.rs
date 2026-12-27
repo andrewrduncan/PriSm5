@@ -449,6 +449,21 @@ pub fn analyze_with(code: &[Inst], lane_sgprs: &[u16], full: bool) -> Uniformity
             }
         }
     }
+    // Code that cannot reach the end (a loop with no way out, the tail of a linked callee that
+    // falls off its code) counts as leading there: without a way out every block would
+    // post-dominate it, and the walks below along immediate post-dominators went round for ever.
+    let mut ends = vec![false; nb + 1];
+    ends[exit] = true;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..nb).rev() {
+            if !ends[b] && succ[b].iter().any(|&s| ends[s]) {
+                ends[b] = true;
+                changed = true;
+            }
+        }
+    }
     // Post-dominators (bit sets over blocks + exit).
     let words = (nb + 1).div_ceil(64);
     let full = vec![u64::MAX; words];
@@ -462,6 +477,11 @@ pub fn analyze_with(code: &[Inst], lane_sgprs: &[u16], full: bool) -> Uniformity
             let mut acc = full.clone();
             for &s in &succ[b] {
                 for (a, x) in acc.iter_mut().zip(&pdom[s]) {
+                    *a &= x;
+                }
+            }
+            if !ends[b] {
+                for (a, x) in acc.iter_mut().zip(&pdom[exit]) {
                     *a &= x;
                 }
             }
@@ -564,6 +584,27 @@ mod tests {
             let code = crate::decode_program(&words).unwrap();
             assert_eq!((code[0].name(), code[0].len), (Some("v_cmp_lt_u32"), 2));
             assert_eq!(super::analyze_with(&code, &[], true).is_uniform(0xc), together, "{word:#x}");
+        }
+    }
+
+    /// Code with no way to the end behind a branch the lanes may take differently: the analysis
+    /// comes back, and calls every block of it divergent.
+    #[test]
+    fn code_that_never_ends_is_analysed() {
+        let words = [
+            0x7d8a_0080, // 0x00: v_cmp_ne_u32 vcc, 0, v0
+            0xbf86_0004, // 0x04: s_cbranch_vccz to 0x18
+            0x7d8a_0280, // 0x08: v_cmp_ne_u32 vcc, 0, v1
+            0xbf86_0001, // 0x0c: s_cbranch_vccz to 0x14
+            0xbf82_fffd, // 0x10: s_branch to 0x08
+            0xbf82_fffc, // 0x14: s_branch to 0x08
+            0xbf81_0000, // 0x18: s_endpgm
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!((code[4].branch_target(), code[5].branch_target()), (Some(0x08), Some(0x08)));
+        let u = super::analyze_with(&code, &[], true);
+        for pc in [0x08, 0x10, 0x14] {
+            assert!(!u.is_uniform(pc), "{pc:#x}");
         }
     }
 

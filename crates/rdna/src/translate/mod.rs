@@ -6752,7 +6752,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // EXEC holds this lane's bit (bit 0) only; in wave-mask mode the lanes
     // of the wave (subgroup waves: of the subgroup).
     let (exec_lo, exec_hi) = if tr.pair {
-        // (Pair waves: whole waves of a whole workgroup, every lane on, `pair_waves_refusal`.)
+        // (Pair waves: whole waves, every lane on; `start_partial` turns off those past the end.)
         (tr.u(u32::MAX), tr.u(u32::MAX))
     } else if tr.sg_waves {
         let t = tr.bool_c(true);
@@ -7180,11 +7180,15 @@ fn waves_refusal(spec: &Spec, code: &[Inst], structured: bool, one_wave: bool) -
 /// Why a wave64 workgroup of several waves that needs whole lane masks cannot run each wave as a
 /// pair of 32-lane subgroups ([`T::pair`]) where the device has no subgroups of 64, if it cannot:
 /// as [`real_waves_refusal`], with these besides. The device must give exactly 32 consecutive
-/// invocations a subgroup (`Spec::pair_waves`); every wave must be whole (two subgroups), so the
-/// workgroup a multiple of 64 and never cut short; and no lane may read a lane of the other half
-/// by an address of its own (ds_bpermute / ds_permute: each half only reaches its own lanes).
-/// GFX10's DPP and permlane16/x16 stay within 32 lanes; v_readlane, v_readfirstlane, ballots and
-/// appends go through the pair ([`T::pair_xchg`]).
+/// invocations a subgroup (`Spec::pair_waves`), and every wave must be whole (two subgroups), so
+/// the workgroup a multiple of 64. (A dispatch that ends inside a workgroup, [`Spec::partial`],
+/// still runs whole ones, the lanes past its end off in EXEC from the start.)
+/// GFX10's DPP, permlane16/x16 and ds_bpermute stay within 32 lanes; v_readlane, v_readfirstlane,
+/// ballots and appends go through the pair ([`T::pair_xchg`]).
+///
+/// (GTA VI's ray tracing library builds its trees with both, a ds_bpermute and workgroups cut
+/// short: refused until 2026-12-26, its waves' upper halves missed the lower ones' sums, the
+/// trees' links ran in circles, and the walks up them hung the GPU.)
 fn pair_waves_refusal(spec: &Spec, code: &[Inst], structured: bool, one_wave: bool) -> Option<&'static str> {
     if !spec.wave64 || spec.wave_sg64 {
         return Some("not a wave64 program without subgroups of 64");
@@ -7196,11 +7200,8 @@ fn pair_waves_refusal(spec: &Spec, code: &[Inst], structured: bool, one_wave: bo
         return Some("DS_PAIR_WAVES=0");
     }
     let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
-    if threads % 64 != 0 || spec.partial {
+    if threads % 64 != 0 {
         return Some("a wave that is not whole");
-    }
-    if code.iter().any(|i| i.enc == Enc::Ds && i.name().is_some_and(|n| n.starts_with("ds_bpermute") || n.starts_with("ds_permute"))) {
-        return Some("a lane read by address across the halves");
     }
     // (Appends are whole-wave operations the pair does: `wave_append` over whole masks.)
     let code: Vec<Inst> = code.iter().filter(|i| !(i.enc == Enc::Ds && !i.ds_gds() && i.name().is_some_and(|n| n == "ds_append" || n == "ds_consume"))).cloned().collect();
@@ -9520,7 +9521,7 @@ fn emit_pc_jump(tr: &mut T, ins: &Inst) -> R<()> {
     tr.cur_pc = ins.pc;
     let u = tr.t.u32;
     let name = ins.name().unwrap_or("");
-    let next = match crate::pcflow::call_target(ins) {
+    let next = match crate::pcflow::call_target(ins).or_else(|| crate::pcflow::bound_call(ins)) {
         Some(t) => tr.u(t),
         None => {
             let s = ins.ssrc0() as u32;
@@ -13940,6 +13941,30 @@ pub(crate) mod tests {
         let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
         assert!(!out.warnings.iter().any(|w| w.contains("not followed") || w.contains("unsupported")), "{:?}", out.warnings);
         gaps_dump("calls.spv", &out);
+    }
+
+    /// A callee too far away for an offset (`pcflow::bind_call`): the call goes to where it was
+    /// linked, not to the address in its register, and the two calls each to their own.
+    #[test]
+    fn calls_to_far_callees_translate() {
+        // 0: s_swappc_b64 s[14:15], s[0:1] ; 4: s_swappc_b64 s[14:15], s[2:3] ; 8: s_endpgm
+        let main = crate::decode_program(&[0xBE8E_2100, 0xBE8E_2102, 0xBF81_0000]).unwrap();
+        // v_mov_b32 v1, 5 ; s_setpc_b64 s[14:15], and v_mov_b32 v2, 7 with the return
+        // `s_swappc_b64 null, s[14:15]`, the same jump.
+        let (a, b) = ([0x7E02_0285, 0xBE80_200E], [0x7E04_0287, 0xBEFD_210E]);
+        assert_eq!(crate::decode_program(&b).unwrap()[1].name(), Some("s_setpc_b64"));
+        let (at, bt) = (crate::pcflow::FAR_BASE, crate::pcflow::FAR_BASE + crate::pcflow::FAR_STEP);
+        let mut code = crate::pcflow::link(&main, &[(at as i64, &a), (bt as i64, &b)]).unwrap();
+        crate::pcflow::bind_call(&mut code, 0, at);
+        crate::pcflow::bind_call(&mut code, 4, bt);
+        let flow = crate::pcflow::PcFlow::of(&code).unwrap();
+        assert_eq!(flow.successors(&code[0], Some(4)), Some(vec![at]));
+        assert_eq!(flow.successors(&code[1], Some(8)), Some(vec![bt]));
+        let back = code.iter().find(|i| i.pc == bt + 4).unwrap();
+        assert_eq!(flow.successors(back, None), Some(vec![4, 8]), "back behind either call");
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        assert!(!out.warnings.iter().any(|w| w.contains("not followed") || w.contains("unsupported")), "{:?}", out.warnings);
     }
 
     /// The f16 unary math, f16 <-> 16-bit integer and norm conversions, the f16 literal

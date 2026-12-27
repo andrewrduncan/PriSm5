@@ -9108,7 +9108,81 @@ fn a_fill_covers_every_metadata_inside_it() {
     assert!(!missed_fill([(0x8000, 0x100)].into_iter(), &metas, &[]));
 }
 
+/// `DS_TAP_ALL=<hex cs>[;...]` (diagnosis): after each dispatch of those programs the GPU copies
+/// every buffer they bind, up to 160 KiB each, in its own order and with no wait, so timing
+/// stays as it was. When the loop watchdog stops an invocation of one of them, the copies made by then are
+/// written to the run folder (`tapall.bin`, and `tapall.txt` listing them in dispatch order):
+/// what each pass read and left, where a pass found data it could not end on.
+struct TapAll {
+    buf: hal::Buffer,
+    ptr: *mut u8,
+    used: u64,
+    list: Vec<String>,
+    written: bool,
+}
+// SAFETY: the pointer is the persistent mapping of a buffer never freed.
+unsafe impl Send for TapAll {}
+static TAP_ALL: Mutex<Option<TapAll>> = Mutex::new(None);
+const TAP_ALL_BYTES: u64 = 512 << 20;
+const TAP_ALL_EACH: u64 = 160 << 10;
+
+fn tap_all_list() -> &'static [u64] {
+    static L: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    L.get_or_init(|| std::env::var("DS_TAP_ALL").unwrap_or_default().split([',', ';']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect())
+}
+
+/// Writes the copies of `DS_TAP_ALL` (once; the batch of the stopped invocation has completed).
+fn tap_all_write() {
+    let mut g = TAP_ALL.lock();
+    let Some(t) = g.as_mut().filter(|t| !t.written) else { return };
+    t.written = true;
+    let Some(dir) = crate::run_dir() else { return };
+    let bytes = unsafe { std::slice::from_raw_parts(t.ptr, t.used as usize) };
+    let ok = std::fs::write(dir.join("tapall.bin"), bytes).and_then(|_| std::fs::write(dir.join("tapall.txt"), t.list.join("\n")));
+    crate::info!("tap all: {} copies, {} MiB written ({ok:?})", t.list.len(), t.used >> 20);
+}
+
 impl Exec {
+    fn tap_all(&mut self, p: &Prepared, bound: &Bound) {
+        if !tap_all_list().contains(&p.addr) {
+            return;
+        }
+        let mut g = TAP_ALL.lock();
+        if g.is_none() {
+            match hal::host_buffer(TAP_ALL_BYTES, hal::BufUsage::TRANSFER_DST) {
+                Ok((buf, _mem, ptr)) => *g = Some(TapAll { buf, ptr: ptr as *mut u8, used: 0, list: Vec::new(), written: false }),
+                Err(e) => return crate::warn!("tap all: no host buffer ({e})"),
+            }
+        }
+        let t = g.as_mut().unwrap();
+        if t.written {
+            return;
+        }
+        let mut copies = Vec::new();
+        for b in &p.tr.out.bindings {
+            let BindingKind::Buffer(i) = b.kind else { continue };
+            let Some(Resolved::Buffer(v)) = p.resources.get(i) else { continue };
+            let Some(info) = bound.bufs.iter().find(|(x, _)| *x == b.binding).map(|(_, i)| *i) else { continue };
+            // (A binding starts at its address aligned down; the shader adds the rest.)
+            let skip = v.base & (hal::caps().min_storage_align.max(4) - 1) & !3;
+            let n = info.range.saturating_sub(skip).min(v.stride.max(1) as u64 * v.num_records as u64).min(TAP_ALL_EACH) & !3;
+            if info.buffer == hal::Buffer::default() || n == 0 || t.used + n > TAP_ALL_BYTES {
+                continue;
+            }
+            t.list.push(format!("{} {:#x} r{i} {:#x} stride {} records {} at {} bytes {n} {}", self.name, p.addr, v.base, v.stride, v.num_records, t.used, if p.tr.plan.resources[i].written { "w" } else { "r" }));
+            copies.push((info.buffer, hal::BufferCopy { src_offset: info.offset + skip, dst_offset: t.used, size: n }));
+            t.used += n;
+        }
+        let dst = t.buf;
+        drop(g);
+        let cmd = self.cmd();
+        self.barrier();
+        for (src, c) in copies {
+            hal::Cmd::raw(cmd).copy_buffer(src, dst, &[c]);
+        }
+        self.barrier();
+    }
+
     fn tap_cs(&mut self, p: &Prepared, bound: &Bound) {
         let list = tap_list();
         if list.is_empty() {
@@ -15364,6 +15438,10 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
         return;
     }
     WATCHDOG_STOPS.fetch_add(n as u64, Ordering::Relaxed);
+    let stopped = unsafe { std::ptr::read_volatile(p.add(1)) as u64 | (std::ptr::read_volatile(p.add(2)) as u64) << 32 };
+    if tap_all_list().contains(&stopped) {
+        tap_all_write();
+    }
     report_release_fault(queue, || log_watchdog(queue, shaders, p, n));
 }
 
@@ -33765,6 +33843,7 @@ impl Exec {
         self.rt_stored |= p.tr.plan.resources.iter().any(|r| r.runtime && r.written);
         trace_cs_images(&self.name, &p, &bound);
         self.tap_cs(&p, &bound);
+        self.tap_all(&p, &bound);
         self.tap_recs(&p, &bound);
         self.tap_hist(&p, &bound);
         if let Some((buf, off)) = args.filter(|_| tap_args_list().contains(&p.addr)) {

@@ -1205,3 +1205,14 @@ fn captured_failures_build() {
     eprintln!("captured failures: {made} made, {} failed", failed.len());
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+#[test]
+fn integer_targets_do_not_blend() {
+    use objc2_metal::MTLPixelFormat as P;
+    for pf in [P::R8Uint, P::RG16Uint, P::R32Sint, P::RGBA32Uint, P::RGB10A2Uint] {
+        assert!(!super::blendable(pf), "{pf:?}");
+    }
+    for pf in [P::RGBA8Unorm, P::R8Unorm, P::RG11B10Float, P::RGBA16Float, P::RGB10A2Unorm] {
+        assert!(super::blendable(pf), "{pf:?}");
+    }
+}

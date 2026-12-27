@@ -24,6 +24,31 @@ pub fn call_target(ins: &Inst) -> Option<u32> {
     (ins.enc == Enc::Sopk && ins.name() == Some("s_call_b64")).then(|| ins.pc.wrapping_add(4).wrapping_add((4 * (ins.simm16() as i16) as i32) as u32))
 }
 
+/// Where callees too far from the program for a 32-bit offset are placed ([`bind_call`]): the
+/// first one's pc, and the room each has.
+pub const FAR_BASE: u32 = 0x4000_0000;
+pub const FAR_STEP: u32 = 0x0010_0000;
+
+/// Ties the call at `pc` to the callee linked at `at` (a multiple of 4), whatever its address: for
+/// callees more than 2 GiB from the program, whose offset a pc cannot hold. They are linked at
+/// `FAR_BASE + k * FAR_STEP`, so the code is the same wherever the title keeps the callee. Kept in
+/// the call's unused second word. The callee must not ask for its own address (`s_getpc_b64`),
+/// which would be of the place it was linked at; return addresses are the caller's, and right.
+///
+/// (GTA VI: its ray tracing library, in the title's module, fetches triangles through functions
+/// in the heap, 34 GiB away on Linux and further on the Mac. Such calls were skipped: every
+/// triangle was at the origin, and the trees built of them were worthless.)
+pub fn bind_call(code: &mut [Inst], pc: u32, at: u32) {
+    if let Some(i) = code.iter_mut().find(|i| i.pc == pc && i.name() == Some("s_swappc_b64")) {
+        i.w1 = at | 1;
+    }
+}
+
+/// The pc a call is tied to ([`bind_call`]).
+pub fn bound_call(ins: &Inst) -> Option<u32> {
+    (ins.enc == Enc::Sop1 && ins.w1 & 3 == 1 && ins.w1 >= FAR_BASE && ins.name() == Some("s_swappc_b64")).then_some(ins.w1 & !3)
+}
+
 /// Where an instruction's code ends (the next instruction's pc when contiguous).
 fn end_pc(ins: &Inst) -> u32 {
     ins.pc.wrapping_add(4 * ins.len as u32)
@@ -89,7 +114,7 @@ impl PcFlow {
         if !is_pc_op(ins) {
             return None;
         }
-        if let Some(t) = call_target(ins) {
+        if let Some(t) = call_target(ins).or_else(|| bound_call(ins)) {
             return Some(vec![t]);
         }
         Some(if ins.name() == Some("s_swappc_b64") {

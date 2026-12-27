@@ -1575,3 +1575,100 @@ fn image_atomics_of_64_bits_are_whole() {
         }
     }
 }
+
+/// Waves of 64 as pairs of simdgroups (`rdna`'s `pair_waves_refusal`) in a workgroup of two
+/// waves: a mask counted whole, a ds_bpermute (within each half, as on the console), lanes of
+/// either half read by both, and the lower half's value added in the upper half alone, as a
+/// running sum over a wave does (GTA VI's tree building). Then the same with the dispatch ending
+/// inside the first wave: the lanes past its end are off, count for nothing and are read as 0.
+/// Synthetic code, no title data.
+#[test]
+fn waves_of_64_as_pairs_exchange_between_their_halves() {
+    use rdna::translate::{self as tr, BindingKind as B};
+    let w: [u32; 24] = [
+        0x7D82_0082, // v_cmp_lt_u32 vcc, 2, v0
+        0xBE84_106A, // s_bcnt1_i32_b64 s4, vcc
+        0x7E02_0204, // v_mov_b32 v1, s4
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0x3A08_08B4, // v_xor_b32 v4, 52, v4
+        0xDACC_0000, 0x0200_0004, // ds_bpermute_b32 v2, v4, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xD760_0005, 0x0001_3F00, // v_readlane_b32 s5, v0, 31
+        0x7E06_0205, // v_mov_b32 v3, s5
+        0xD760_0006, 0x0001_5100, // v_readlane_b32 s6, v0, 40
+        0x7E0A_0206, // v_mov_b32 v5, s6
+        0x7E0C_0300, // v_mov_b32 v6, v0
+        0xBE88_047E, // s_mov_b64 s[8:9], exec
+        0x92FE_A0A0, // s_bfm_b64 exec, 32, 32
+        0x87FE_087E, // s_and_b64 exec, exec, s[8:9]
+        0xBF88_0001, // s_cbranch_execz +1
+        0x4A0C_0C05, // v_add_u32 v6, s5, v6
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        0x7E0E_0280, // v_mov_b32 v7, 0
+        0xBF80_0000, // s_nop
+        0xBF81_0000, // s_endpgm
+    ];
+    let code = rdna::decode_program(&w).unwrap();
+    let text: Vec<String> = code.iter().map(rdna::disasm).collect();
+    assert!(text[5].contains("ds_bpermute_b32") && text[7].contains("v_readlane_b32") && text[1].contains("s_bcnt1_i32_b64"), "{text:#?}");
+    let plan = rdna::analysis::analyze(&code, 2, 0);
+    // (Threads the dispatch asks for, of the group's 128: all, or ending in the first wave's
+    // upper half or its lower one.)
+    for threads in [128u32, 50, 45, 20] {
+        let mut spec = lds_spec(4 * (w.len() as u32 - 2));
+        spec.cs_local_size = [128, 1, 1];
+        spec.pair_waves = true;
+        spec.partial = threads < 128;
+        let o = tr::translate(&code, &plan, &spec).unwrap();
+        assert!(o.pair_waves && o.warnings.is_empty(), "{threads} threads: pairs {}, {:?}", o.pair_waves, o.warnings);
+        let bindings: Vec<BindingDesc> = o.bindings.iter().map(|b| BindingDesc { binding: b.binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE }).collect();
+        let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 }];
+        let push_constants: &[PushRange] = if o.sgpr_pc.is_some() { &pc } else { &[] };
+        let p = M::build_compute(&ComputeBuild { spirv: &o.spirv, bindings: &bindings, push_mode: true, push_constants, cache_key: None, program_hash: None, temporary: None }).unwrap();
+        let (sgpr, debug, other) = (host(1 << 16), host(tr::DUMP_DWORDS as u64 * 4), host(1 << 16));
+        if spec.partial {
+            u32s(&sgpr)[tr::thread_limit_offset(&plan) as usize] = threads;
+        }
+        let binds: Vec<(u32, DescKind, BufferRange)> = o
+            .bindings
+            .iter()
+            .map(|b| {
+                let buf = match b.kind {
+                    B::SgprData => &sgpr,
+                    B::Debug => &debug,
+                    _ => &other,
+                };
+                (b.binding, DescKind::StorageBuffer, M::buffer_range(buf.buffer, 0, buf.size))
+            })
+            .collect();
+        let stride = tr::DUMP_STRIDE as usize;
+        for round in 0..50 {
+            u32s(&debug).fill(0);
+            one_shot(|c| {
+                M::bind_pipeline(c, BindPoint::Compute, p.pipeline);
+                M::push_bindings(c, BindPoint::Compute, p.layout, &binds, &[]);
+                if o.sgpr_pc.is_some() {
+                    M::push_constants(c, p.layout, ShaderStages::COMPUTE, 0, &[0; 4]);
+                }
+                M::dispatch(c, 1, 1, 1);
+            });
+            let on = |l: u32| l < threads;
+            for l in (0..threads.min(64)).filter(|&l| on(l)) {
+                let v = &u32s(&debug)[l as usize * stride..][..8];
+                let from = (l & 31 ^ 13) | l & 32;
+                let want = [
+                    l,
+                    threads.min(64) - 3,
+                    if on(from) { from } else { 0 },
+                    v[3],
+                    v[4],
+                    v[5],
+                    if l < 32 { l } else { l + 31 },
+                ];
+                assert_eq!(v[..7], want, "{threads} threads, round {round}, lane {l}");
+                // (v_readlane ignores EXEC: a lane that is off gives its register all the same.)
+                assert_eq!((v[3], v[5]), (31, 40), "{threads} threads, round {round}, lane {l}: lanes read");
+            }
+        }
+    }
+}

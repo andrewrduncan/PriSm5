@@ -411,7 +411,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
                 write_mask: 0xf,
             });
             a.setWriteMask(color_write(bl.write_mask));
-            if bl.enable {
+            if bl.enable && blendable(a.pixelFormat()) {
                 a.setBlendingEnabled(true);
                 a.setSourceRGBBlendFactor(state::blend_factor(bl.src_color));
                 a.setDestinationRGBBlendFactor(state::blend_factor(bl.dst_color));
@@ -941,6 +941,12 @@ fn kind_of(pf: MTLPixelFormat) -> &'static str {
         P::R8Sint | P::RG8Sint | P::R16Sint | P::R32Sint | P::RG16Sint | P::RGBA8Sint | P::RG32Sint | P::RGBA16Sint | P::RGBA32Sint => "int4",
         _ => "float4",
     }
+}
+
+/// Whether a target of this format blends: integer ones never do, whatever the state asks for (as
+/// on the console), and Metal ends the process over it (GTA VI's R8_UINT target, 2026-12-26).
+fn blendable(pf: MTLPixelFormat) -> bool {
+    kind_of(pf) == "float4"
 }
 
 /// The quad pipeline clearing `mask`'s colours (and depth with the depth-stencil state) of a pass

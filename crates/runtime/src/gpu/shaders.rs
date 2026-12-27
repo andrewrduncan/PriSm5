@@ -9524,7 +9524,7 @@ const CALL_WHY: [&str; 11] = [
     "address from a table at a run-time offset",
     "address computed",
     "address from a buffer record",
-    "callee out of reach (2 GiB)",
+    "callee out of reach (past 2 GiB, and it asks for its own address)",
     "no code at the callee",
     "link failed",
 ];
@@ -9600,10 +9600,43 @@ mod call_site_tests {
     }
 }
 
+/// The program with its callees linked, for the reference interpreter (`emucheck`).
+pub(super) fn with_callees(addr: u64, insts: Arc<Vec<rdna::Inst>>, code_hash: u64, user: &[u32], spec: &Spec) -> Arc<Vec<rdna::Inst>> {
+    let linked = link_calls(addr, Arc::new(Local(insts)), code_hash, user, spec).0.0.clone();
+    // (The functions' code beside the program's, for offline work: `<address>-<place>.bin`.)
+    if let Some(dir) = crate::run_dir().filter(|_| linked.iter().any(|i| i.pc >= rdna::pcflow::FAR_BASE)) {
+        for i in linked.iter() {
+            let Some(at) = rdna::pcflow::bound_call(i) else { continue };
+            let text: String = linked.iter().filter(|x| x.pc >= at && x.pc < at + rdna::pcflow::FAR_STEP).map(|x| format!("{:06x}: {} | {:08x} {:08x} {:x?}\n", x.pc - at, rdna::disasm(x), x.w0, x.w1, x.lit)).collect();
+            let _ = std::fs::write(dir.join("shaders").join(format!("{addr:012x}-{at:x}.txt")), text);
+        }
+    }
+    linked
+}
+
+/// A called function's own code, for linking away from its address: up to its return (what follows
+/// in memory is other functions), decoded once per code (`hash`). None when it asks for its own
+/// address or does not fit its place.
+fn far_callee(words: &[u32], hash: u64) -> Option<Arc<Vec<rdna::Inst>>> {
+    static KNOWN: Mutex<Option<HashMap<u64, Option<Arc<Vec<rdna::Inst>>>>>> = Mutex::new(None);
+    if let Some(k) = KNOWN.lock().as_ref().and_then(|m| m.get(&hash).cloned()) {
+        return k;
+    }
+    let callee = rdna::decode_program(words).ok().and_then(|all| {
+        let own = rdna::pcflow::ends_at_jump(&all, |i| i.name() == Some("s_setpc_b64"));
+        let fits = own.last().is_some_and(|i| i.pc + 16 <= rdna::pcflow::FAR_STEP);
+        (fits && !own.iter().any(|i| i.name() == Some("s_getpc_b64"))).then(|| Arc::new(own.to_vec()))
+    });
+    KNOWN.lock().get_or_insert_with(HashMap::new).insert(hash, callee.clone());
+    callee
+}
+
 /// The program with the callees of its `s_swappc_b64` calls linked in (`rdna::pcflow::link`),
-/// where a call's target address comes from the user data (or constants) and is code within
-/// 2 GiB of the program; its hash then also covers the callees' addresses and code, so plans and
-/// translations are kept per linked program. Programs without calls come back unchanged (the
+/// where a call's target address comes from the user data (or constants) and is code; its hash then
+/// also covers the callees' code and, within 2 GiB of the program, their addresses, so plans and
+/// translations are kept per linked program. Callees further away are linked at places of their
+/// own, each call tied to its callee (`rdna::pcflow::bind_call`): where the title keeps them is no
+/// part of the hash. Programs without calls come back unchanged (the
 /// check cached per program hash). (An R2 template keeps the callee linked when it was made.)
 fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &Spec) -> (Arc<Local<Vec<rdna::Inst>>>, u64) {
     use std::cell::RefCell;
@@ -9636,7 +9669,11 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         return (insts, code_hash);
     }
     let mut parts: Vec<(i64, &'static [u32])> = Vec::new();
+    let mut far_parts: Vec<(i64, Arc<Vec<rdna::Inst>>)> = Vec::new();
     let mut linked_pcs: Vec<u32> = Vec::new();
+    // Callees out of a pc's reach with their places, and the calls tied to them.
+    let mut far: Vec<(u64, u32)> = Vec::new();
+    let mut ties: Vec<(u32, u32)> = Vec::new();
     let mut key = code_hash;
     for (pc, lo, hi) in calls.iter() {
         let target = match call_target(lo, hi, user) {
@@ -9648,7 +9685,32 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         };
         let off = target.wrapping_sub(addr) as i64;
         if !(i32::MIN as i64..=i32::MAX as i64).contains(&off) {
-            note_call(addr, *pc, CallWhy::OutOfReach);
+            use rdna::pcflow::{FAR_BASE, FAR_STEP};
+            let at = match far.iter().find(|f| f.0 == target) {
+                Some(f) => f.1,
+                None => {
+                    let Some(words) = code_slice(target) else {
+                        note_call(addr, *pc, CallWhy::NoCode);
+                        continue;
+                    };
+                    let hash = hash_words(words);
+                    let Some(callee) = far_callee(words, hash).filter(|_| far.len() < 64) else {
+                        note_call(addr, *pc, CallWhy::OutOfReach);
+                        continue;
+                    };
+                    let at = FAR_BASE + far.len() as u32 * FAR_STEP;
+                    far.push((target, at));
+                    if NOTED.lock().get_or_insert_with(Default::default).insert((addr, target)) {
+                        crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} instructions): linked from afar", spec.stage, callee.len());
+                    }
+                    far_parts.push((at as i64, callee));
+                    key = key.rotate_left(7) ^ hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    at
+                }
+            };
+            ties.push((*pc, at));
+            key = key.rotate_left(7) ^ ((*pc as u64) << 32 | at as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            linked_pcs.push(*pc);
             continue;
         }
         if parts.iter().any(|p| p.0 == off) {
@@ -9666,15 +9728,22 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
             crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} words): linked", spec.stage, words.len());
         }
     }
-    if parts.is_empty() {
+    if parts.is_empty() && far_parts.is_empty() {
         return (insts, code_hash);
     }
     if let Some(p) = LINKED.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
         linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));
         return (Arc::new(Local(p)), key);
     }
-    match rdna::pcflow::link(&insts, &parts) {
-        Ok(v) => {
+    let linked = rdna::pcflow::link(&insts, &parts).and_then(|v| {
+        let refs: Vec<(i64, &[rdna::Inst])> = far_parts.iter().map(|(at, c)| (*at, &c[..])).collect();
+        rdna::pcflow::link_decoded(&v, &refs)
+    });
+    match linked {
+        Ok(mut v) => {
+            for &(pc, at) in &ties {
+                rdna::pcflow::bind_call(&mut v, pc, at);
+            }
             let v = Arc::new(v);
             LINKED.lock().get_or_insert_with(HashMap::new).insert(key, v.clone());
             linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));
