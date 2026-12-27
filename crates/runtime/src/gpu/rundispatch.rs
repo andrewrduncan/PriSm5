@@ -970,6 +970,8 @@ mod tests {
     /// the card ran a pass with the count at -1 in every lane there (jt9n7).
     fn solver_loop_case(lds: bool, vcc_saved: bool) {
         use rdna::asm::{Asm, Src};
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe { std::env::set_var("DS_GPU", "1") };
         crate::mem::reserve_guest_range().unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
         const AT: u64 = 0x2_0000;
