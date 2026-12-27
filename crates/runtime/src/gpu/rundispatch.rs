@@ -1142,4 +1142,118 @@ mod tests {
             assert!(e == 0 || Some(e) == now, "step {step}: entry {e:#x} of {at:#x}, its window now at {now:x?}");
         }
     }
+
+    /// A tessellated draw's hull pass with its parameters (first patch, patches, index buffer
+    /// address, base vertex) appended to its data, as a hull stage with 12 user SGPRs has them
+    /// (12 + 5 > the 16 compute user registers), and one with 4 that has them in registers: two
+    /// draws in a row with the same registers, program and user words, only the index buffer,
+    /// the count and the base vertex changed. Each LS thread stores the vertex id it is given
+    /// (its control point's index plus the base vertex): every thread of every patch the second
+    /// draw's own, nothing of the first one's.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_hull_pass_with_its_parameters_appended_reads_each_draws_own() {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        // (DS_TESS_PASSES=1: the hull pass alone; there is no domain program or target.)
+        unsafe {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_TESS", "1"), ("DS_TESS_PASSES", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled(), "the GPU path");
+        // 4 patches a threadgroup of 3 control points in and out; triangle domain.
+        const PPT: u32 = 4;
+        const CP: u32 = 3;
+        const SLOT: u64 = 1024;
+        const MOST: u32 = 8;
+        let alloc = |len: u64, name: &str| -> u64 {
+            let at = super::title_memory(len, name).unwrap();
+            for page in (at..at + len).step_by(0x1000) {
+                super::super::exec::import_missed(page);
+            }
+            at
+        };
+        let host = |at: u64| ::platform::guestspace::host(at) as *mut u32;
+        // v_mov_b32 v8, s2 (the threadgroup's slot, tgx << 15); v_lshrrev_b32 v8, 5, v8 (tgx * 1024);
+        // v_lshlrev_b32 v6, 2, v3 (the thread's word); v_add_nc_u32 v6, v8, v6;
+        // buffer_store_dword v2, v6, s[8:11] offen (v2: the LS thread's vertex id); s_endpgm
+        let code: [u32; 7] = [0x7E10_0202, 0x2C10_1085, 0x340C_0682, 0x4A0C_0D08, 0xE070_1000, 0x8002_0206, 0xBF81_0000];
+        let code_at = super::guest(4 * code.len() as u64, "hull program").unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), host(code_at), code.len()) };
+        let out = alloc(SLOT * MOST.div_ceil(PPT) as u64, "hull output");
+        for (users, appended) in [(4u32, false), (12, true)] {
+            let mut prev: Option<Vec<u32>> = None;
+            for (round, (patches, base_vertex, step)) in [(6u32, 100u32, 7u32), (8, 2000, 5)].into_iter().enumerate() {
+                let count = patches * CP;
+                let ib = alloc(2 * count as u64, "index buffer");
+                let index: Vec<u32> = (0..count).map(|i| (i * step + 1 + round as u32) & 0xFFFF).collect();
+                for (i, &x) in index.iter().enumerate() {
+                    unsafe { (host(ib) as *mut u16).add(i).write_volatile(x as u16) };
+                }
+                for w in 0..(SLOT as usize / 4) * MOST.div_ceil(PPT) as usize {
+                    unsafe { host(out).add(w).write_volatile(0xDEAD) };
+                }
+                let label = super::guest(crate::mem::PAGE, "hull label").unwrap();
+                unsafe { std::ptr::write_volatile(host(label), 0) };
+                let cb_len = 64 * 1024u64;
+                let cb_mem = super::guest(cb_len, "hull command buffer").unwrap();
+                let mut cb = [cb_mem, cb_mem + cb_len, cb_mem, cb_mem + cb_len, 0, 0, 0u64, 0];
+                let cbp = cb.as_mut_ptr() as u64;
+                let sh = |offset: u32, values: &[u32]| unsafe { super::agc_cmd::sceAgcCbSetShRegisterRangeDirect(cbp, offset, values.as_ptr(), values.len() as u32) != 0 };
+                let uc = |offset: u32, values: &[u32]| unsafe { super::agc_cmd::sceAgcCbSetUcRegisterRangeDirect(cbp, offset, values.as_ptr(), values.len() as u32) != 0 };
+                let cx = |offset: u32, value: u32| unsafe { super::agc_cmd::sceAgcDcbSetCxRegisterDirect(cbp, offset as u64 | (value as u64) << 32) != 0 };
+                // The user words: the output's V#, then words the program does not read.
+                let mut user: Vec<u32> = rdna::conformance::raw_buffer(out, (SLOT * MOST.div_ceil(PPT) as u64) as u32).to_vec();
+                user.resize(users as usize, 0x5EED);
+                // SPI_SHADER_PGM_LO_LS (the merged program), PGM_LO_HS 0 (no second half),
+                // SPI_SHADER_PGM_RSRC1/2_HS, SPI_SHADER_USER_DATA_HS_0.., the domain stage's RSRC2.
+                let mut ok = sh(0x148, &[(code_at >> 8) as u32, (code_at >> 40) as u32]);
+                ok &= sh(0x108, &[0, 0]);
+                ok &= sh(0x10A, &[super::RSRC1_TITLE, users << 1]);
+                ok &= sh(0x10C, &user);
+                ok &= sh(0x8B, &[0]);
+                // VGT_LS_HS_CONFIG, VGT_TF_PARAM (triangles), VGT_SHADER_STAGES_EN (HS on, wave64),
+                // VGT_INDX_OFFSET (the base vertex), VGT_PRIMITIVE_TYPE (patches).
+                ok &= cx(0x2D6, PPT | CP << 8 | CP << 14);
+                ok &= cx(0x2DB, 1 | 3 << 5);
+                ok &= cx(0x2D5, 4);
+                ok &= cx(0x102, base_vertex);
+                ok &= uc(0x242, &[9]);
+                ok &= unsafe { super::agc_cmd::sceAgcDcbSetIndexSize(cbp, 0, 0) } != 0;
+                ok &= unsafe { super::agc_cmd::sceAgcDcbDrawIndex(cbp, count, ib, 0) } != 0;
+                ok &= unsafe { super::agc_cmd::sceAgcCbReleaseMem(cbp, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) } != 0;
+                assert!(ok, "command buffer writers");
+                let dwords = ((unsafe { std::ptr::read_volatile(::platform::guestspace::host(cbp + 16) as *const u64) } - cb_mem) / 4) as u32;
+                let (d0, a0) = (crate::gpu::cp::TESS_DRAWS.load(Relaxed), crate::gpu::cp::TESS_APPENDED.load(Relaxed));
+                super::super::submit(super::super::GFX, vec![(cb_mem, dwords)]);
+                super::super::enqueue(super::super::GFX, Vec::new(), Some(super::super::Ctl::Finish));
+                super::wait_label(label, cb_mem, dwords).unwrap();
+                assert_eq!(crate::gpu::cp::TESS_DRAWS.load(Relaxed), d0 + 1, "{users} user SGPRs, round {round}: drawn tessellated");
+                assert_eq!(crate::gpu::cp::TESS_APPENDED.load(Relaxed), a0 + appended as u64, "{users} user SGPRs, round {round}: parameters appended");
+                let got: Vec<u32> = (0..(SLOT as usize / 4) * MOST.div_ceil(PPT) as usize).map(|w| unsafe { host(out).add(w).read_volatile() }).collect();
+                // Thread t of threadgroup g: control point t % 3 of patch g * 4 + t / 3, where that
+                // patch is one of the draw's.
+                let mut want = Vec::new();
+                let mut seen = Vec::new();
+                for g in 0..patches.div_ceil(PPT) {
+                    for t in 0..PPT * CP {
+                        let patch = g * PPT + t / CP;
+                        if patch < patches {
+                            want.push(index[(patch * CP + t % CP) as usize] + base_vertex);
+                            seen.push(got[(g as u64 * SLOT / 4) as usize + t as usize]);
+                        }
+                    }
+                }
+                assert_eq!(seen, want, "{users} user SGPRs (appended {appended}), round {round}: the vertex ids the hull pass was given");
+                if let Some(p) = &prev {
+                    assert_ne!(&seen, p, "{users} user SGPRs: the second draw read the first one's parameters");
+                }
+                prev = Some(seen);
+            }
+        }
+    }
 }
