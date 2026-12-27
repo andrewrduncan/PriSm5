@@ -275,6 +275,10 @@ struct Chunk {
     /// `valid`: a fill of the mirror alone uploads none, and an upload on the compute queue counts
     /// only once it completed.
     queued: [AtomicU64; WORDS],
+    /// When (`LOSSES`) a page of the word, and which page when, was last taken out of `ours`: a
+    /// batch that placed its write before that is not the one the mark now stands for.
+    wlost: [AtomicU64; WORDS],
+    lost: Box<[AtomicU64]>,
     /// The chunk's summary: every page of it needed no check as of (`cgen`
     /// << 32 | the requirement it met (`ensure`'s `want`: met for any lower
     /// one too), or SUM_ARMED for every page armed: any) and the host's
@@ -1481,6 +1485,8 @@ fn make_chunk(slot: &'static AtomicPtr<Chunk>) -> &'static Chunk {
         vgen: Line(AtomicU32::new(0)),
         ours: std::array::from_fn(|_| AtomicU64::new(0)),
         queued: std::array::from_fn(|_| AtomicU64::new(0)),
+        wlost: std::array::from_fn(|_| AtomicU64::new(0)),
+        lost: (0..CHUNK_PAGES).map(|_| AtomicU64::new(0)).collect(),
         sum: AtomicU64::new(0),
         sum_host: AtomicU64::new(0),
         hold_until: AtomicU64::new(0),
@@ -3167,9 +3173,62 @@ pub fn page_valid(p: u64) -> bool {
     chunk(p, false).is_some_and(|c| c.valid[idx(p) / 64].load(Ordering::Acquire) >> (idx(p) % 64) & 1 != 0)
 }
 
+/// Counts the times pages were taken out of `Chunk::ours` (`lose_ours`).
+static LOSSES: AtomicU64 = AtomicU64::new(0);
+
+/// The CPU wrote pages `m` of word `w`: GPU work placed there before no longer counts. Whether any
+/// was.
+fn lose_ours(c: &Chunk, w: usize, m: u64) -> bool {
+    if c.ours[w].load(Ordering::Acquire) & m == 0 {
+        return false;
+    }
+    // (Stamped first: whoever finds the page marked again finds the stamp too.)
+    let at = LOSSES.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut left = m & c.ours[w].load(Ordering::Acquire);
+    while left != 0 {
+        c.lost[w * 64 + left.trailing_zeros() as usize].fetch_max(at, Ordering::AcqRel);
+        left &= left - 1;
+    }
+    c.wlost[w].fetch_max(at, Ordering::AcqRel);
+    c.ours[w].fetch_and(!m, Ordering::AcqRel) & m != 0
+}
+
+/// Of pages `m` of word `w`, those not taken out of `Chunk::ours` since `at` (`gpu_wrote`'s).
+fn kept_since(c: &Chunk, w: usize, m: u64, at: u64) -> u64 {
+    if c.wlost[w].load(Ordering::Acquire) <= at {
+        return m;
+    }
+    let (mut left, mut kept) = (m, m);
+    while left != 0 {
+        let k = left.trailing_zeros();
+        if c.lost[w * 64 + k as usize].load(Ordering::Acquire) > at {
+            kept &= !(1 << k);
+        }
+        left &= left - 1;
+    }
+    kept
+}
+
+/// Whether what was placed at `at` for writes of guest [lo, hi) all still counts.
+pub fn placed_since(lo: u64, hi: u64, at: u64) -> bool {
+    if LOSSES.load(Ordering::Acquire) <= at {
+        return true;
+    }
+    let mut a = lo;
+    while a < hi {
+        let e = word_end(a, hi);
+        let m = word_mask(a, e);
+        if chunk(a, false).is_some_and(|c| kept_since(c, idx(a) / 64, m, at) != m) {
+            return false;
+        }
+        a = e;
+    }
+    true
+}
+
 /// The pages of [lo, hi) are placed for GPU work that writes them (after `ensure`): the mirror has
-/// what that work writes before guest memory does.
-pub fn gpu_wrote(lo: u64, hi: u64) {
+/// what that work writes before guest memory does. Returns when, for `work_queued`.
+pub fn gpu_wrote(lo: u64, hi: u64) -> u64 {
     let mut a = lo;
     while a < hi {
         let e = word_end(a, hi);
@@ -3178,6 +3237,7 @@ pub fn gpu_wrote(lo: u64, hi: u64) {
         }
         a = e;
     }
+    LOSSES.load(Ordering::Acquire)
 }
 
 /// Pages `m` of word `w` of chunk `c` marked GPU-written (`gpu_wrote`).
@@ -3209,6 +3269,33 @@ fn a_gpu_write_placed_moves_the_word_generation_once() {
     assert_eq!(g(1), g1 + 1, "pages already GPU-written: no change");
     mark_ours(c, 1, 0x50);
     assert_eq!(g(1), g1 + 2, "a page newly GPU-written");
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_queued_late_does_not_count_for_the_next_writer() {
+    let c = make_chunk(Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut()))));
+    let queued = || c.queued[1].load(Ordering::Acquire) & c.ours[1].load(Ordering::Acquire);
+    let now = || LOSSES.load(Ordering::Acquire);
+    mark_ours(c, 1, 0x31);
+    let first = now();
+    // The CPU writes one of its pages, another batch places it anew; the first is queued only then.
+    assert!(lose_ours(c, 1, 0x10));
+    assert!(!lose_ours(c, 1, 0x10), "already lost");
+    mark_ours(c, 1, 0x10);
+    let second = now();
+    queue_word(c, 1, 0x31, first);
+    assert_eq!(queued(), 0x21, "the pages it still stands for, not the one placed anew");
+    queue_word(c, 1, 0x10, second);
+    assert_eq!(queued(), 0x31, "with its own batch");
+    // Lost again after both: neither counts, also once it is placed anew.
+    assert!(lose_ours(c, 1, 0x10));
+    assert_eq!(queued(), 0x21);
+    mark_ours(c, 1, 0x10);
+    queue_word(c, 1, 0x10, second);
+    assert_eq!(queued(), 0x21);
+    queue_word(c, 1, 0x10, now());
+    assert_eq!(queued(), 0x31);
 }
 
 /// `mirror_pages`' takes while profiling: pages valid, of them placed for GPU writes, marked GPU-written, neither; pages found
@@ -3450,17 +3537,22 @@ pub fn queued_word(a: u64) -> u64 {
     })
 }
 
-/// A batch was queued that writes guest [lo, hi) (whole pages): `Chunk::queued`.
-pub fn work_queued(lo: u64, hi: u64) {
+/// The batch that placed writes of pages `m` of word `w` at `at` was queued.
+fn queue_word(c: &Chunk, w: usize, m: u64, at: u64) {
+    let m = m & c.ours[w].load(Ordering::Acquire);
+    if m & !c.queued[w].load(Ordering::Acquire) != 0 {
+        c.queued[w].fetch_or(kept_since(c, w, m, at), Ordering::AcqRel);
+    }
+}
+
+/// A batch was queued that writes guest [lo, hi) (whole pages), placed at `at` (`gpu_wrote`):
+/// `Chunk::queued`. Not for a page the CPU wrote since: placed anew, it is another batch's.
+pub fn work_queued(lo: u64, hi: u64, at: u64) {
     let mut a = lo;
     while a < hi {
         let e = word_end(a, hi);
         if let Some(c) = chunk(a, false) {
-            let w = idx(a) / 64;
-            let m = word_mask(a, e) & c.ours[w].load(Ordering::Acquire);
-            if m & !c.queued[w].load(Ordering::Acquire) != 0 {
-                c.queued[w].fetch_or(m, Ordering::AcqRel);
-            }
+            queue_word(c, idx(a) / 64, word_mask(a, e), at);
         }
         a = e;
     }
@@ -4997,7 +5089,7 @@ pub fn cpu_written(pages: &[u64]) {
             moved = true;
             c.cgen.fetch_add(1, Ordering::AcqRel);
         }
-        if c.ours[w].load(Ordering::Acquire) & bit != 0 && c.ours[w].fetch_and(!bit, Ordering::AcqRel) & bit != 0 {
+        if lose_ours(c, w, bit) {
             c.vgen.fetch_add(1, Ordering::AcqRel);
             moved = true;
         }
@@ -5049,7 +5141,7 @@ pub fn invalidate(base: u64, len: u64) {
                 c.changed();
                 c.cgen.fetch_add(1, Ordering::AcqRel);
             }
-            if c.ours[w].load(Ordering::Acquire) & mask != 0 && c.ours[w].fetch_and(!mask, Ordering::AcqRel) & mask != 0 {
+            if lose_ours(c, w, mask) {
                 c.changed();
             }
             c.wgen[w].fetch_add(1, Ordering::AcqRel);

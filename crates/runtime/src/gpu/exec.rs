@@ -19396,7 +19396,7 @@ pub struct Exec {
     fe2_up: Vec<(u64, u64)>,
     /// Whole pages placed for this batch's writes, by whatever writes them (every
     /// `fe2::gpu_wrote`: `mark_wrote`): in the mirror for work behind it once it is queued.
-    fe2_ours: Vec<(u64, u64)>,
+    fe2_ours: Vec<(u64, u64, u64)>,
     /// Front end 2: the parallel run and part this executor records (`par::
     /// Run::id`, 0: none; part 0 the main command processor's own, parts
     /// past `fe2::RUN_CHUNKS` share nothing): its pages an earlier part or
@@ -21156,7 +21156,7 @@ struct Closed {
     /// (`Exec::fe2_spans`).
     fe2_up: Vec<(u64, u64)>,
     /// `Exec::fe2_ours` of the batch.
-    fe2_ours: Vec<(u64, u64)>,
+    fe2_ours: Vec<(u64, u64, u64)>,
     /// The buffers it reads from copies made at its start (`Exec::pre_copy`).
     copied: Vec<(u64, u64)>,
     fe2_spans: Vec<(u64, hal::Buffer)>,
@@ -29691,10 +29691,10 @@ impl Exec {
     /// `fe2::gpu_wrote`, so that no such page is missing when the batch is queued.
     #[inline]
     fn mark_wrote(&mut self, lo: u64, hi: u64) {
-        super::fe2::gpu_wrote(lo, hi);
-        // (The same pool is placed over and over.)
-        if !self.fe2_ours.last().is_some_and(|&(a, b)| a <= lo && hi <= b) {
-            self.fe2_ours.push((lo, hi));
+        let at = super::fe2::gpu_wrote(lo, hi);
+        // (The same pool is placed over and over: noted again only once the CPU wrote to it.)
+        if !self.fe2_ours.last().is_some_and(|&(a, b, then)| a <= lo && hi <= b && super::fe2::placed_since(lo, hi, then)) {
+            self.fe2_ours.push((lo, hi, at));
         }
     }
 

@@ -788,6 +788,8 @@ static OWN: Mutex<Option<std::sync::Arc<OwnFlags>>> = Mutex::new(None);
 
 /// Batches submitted with flags of their own, and the pages of those.
 pub static OWN_FLAGGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Ranges `own_queued` compared its pages with: in all, and the most for one batch.
+pub static OWN_LOOKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// `tune pt_own` (0: such pages are flagged for all batches at once, as before 2026-12-27; a batch
 /// submitted before the one with their upload then read what the mirror held).
@@ -819,37 +821,46 @@ fn own_changed() {
 /// before it brings there (`fe2::queued_word`; this one's own work counts as queued only after it,
 /// `work_queued`), and those it uploads (`up`) or writes itself (`ours`). A page placed for work of a batch
 /// behind it is neither: it stays with guest memory.
-pub(super) fn own_queued(own: OwnFlags, up: &[(u64, u64)], ours: &[(u64, u64)]) -> OwnFlags {
-    own.into_iter()
+pub(super) fn own_queued(own: OwnFlags, up: &[(u64, u64)], ours: &[(u64, u64, u64)]) -> OwnFlags {
+    let mut looked = 0;
+    let kept = own
+        .into_iter()
         .filter_map(|(first, bits)| {
             let base = PT_BASE + (first << PT_PAGE_SHIFT);
             let mut keep = bits & super::fe2::queued_word(base);
             if keep != bits {
-                keep |= bits & word_of(first, up);
+                looked += up.len() as u64;
+                keep |= bits & word_of(first, up.iter().copied());
             }
             if keep != bits {
-                keep |= bits & word_of(first, ours);
+                looked += ours.len() as u64;
+                keep |= bits & word_of(first, ours.iter().map(|&(a, b, _)| (a, b)));
             }
             (keep != 0).then_some((first, keep))
         })
-        .collect()
+        .collect();
+    if looked != 0 {
+        OWN_LOOKED[0].fetch_add(looked, Ordering::Relaxed);
+        OWN_LOOKED[1].fetch_max(looked, Ordering::Relaxed);
+    }
+    kept
 }
 
 /// A batch with work that writes pages `ours` was queued (`fe2::work_queued`).
-pub(super) fn work_queued(ours: &[(u64, u64)]) {
+pub(super) fn work_queued(ours: &[(u64, u64, u64)]) {
     // (Also with `pt_own` 0: switched on later, it needs what was queued before.)
     if !super::fe2::on() || !made() {
         return;
     }
-    for &(a, b) in ours {
-        super::fe2::work_queued(a, b);
+    for &(a, b, at) in ours {
+        super::fe2::work_queued(a, b, at);
     }
 }
 
 /// The pages of the 64 from page number `first` that one of `up` (guest [a, b)) touches.
-fn word_of(first: u64, up: &[(u64, u64)]) -> u64 {
+fn word_of(first: u64, up: impl Iterator<Item = (u64, u64)>) -> u64 {
     let (lo, hi) = (PT_BASE + (first << PT_PAGE_SHIFT), PT_BASE + ((first + 64) << PT_PAGE_SHIFT));
-    up.iter().filter(|&&(a, b)| a < hi && lo < b && a < b).fold(0, |w, &(a, b)| {
+    up.filter(|&(a, b)| a < hi && lo < b && a < b).fold(0, |w, (a, b)| {
         let (k, e) = ((a.max(lo) - lo) >> PT_PAGE_SHIFT, (b.min(hi) - lo).div_ceil(PAGE));
         w | (u64::MAX >> (64 - (e - k))) << k
     })
@@ -858,6 +869,7 @@ fn word_of(first: u64, up: &[(u64, u64)]) -> u64 {
 #[test]
 fn a_batchs_own_uploads_as_a_word() {
     let at = |p: u64| PT_BASE + (p << PT_PAGE_SHIFT);
+    let word_of = |first: u64, up: &[(u64, u64)]| word_of(first, up.iter().copied());
     assert_eq!(word_of(64, &[]), 0);
     assert_eq!(word_of(64, &[(at(0), at(64)), (at(128), at(130))]), 0);
     assert_eq!(word_of(64, &[(at(60), at(66)), (at(127), at(140))]), 0b11 | 1 << 63);
@@ -1677,7 +1689,7 @@ pub fn status() -> String {
         ),
     };
     let line = format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), kept in pieces {} ({} MiB kept, {} MiB of changed pages imported again; pieces joined again once settled {}, {} MiB), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it); batches with entries of their own {} ({} pages)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), kept in pieces {} ({} MiB kept, {} MiB of changed pages imported again; pieces joined again once settled {}, {} MiB), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it); batches with entries of their own {} ({} pages; compared with {} ranges, at most {} for one batch)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
@@ -1718,6 +1730,8 @@ pub fn status() -> String {
         super::fe2::SHARED_CHECKS[2].load(Ordering::Relaxed) / 1000,
         OWN_FLAGGED[0].load(Ordering::Relaxed),
         OWN_FLAGGED[1].load(Ordering::Relaxed),
+        OWN_LOOKED[0].load(Ordering::Relaxed),
+        OWN_LOOKED[1].load(Ordering::Relaxed),
     );
     line + &stale
 }
