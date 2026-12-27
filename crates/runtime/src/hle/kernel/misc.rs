@@ -280,7 +280,7 @@ sysv! {
     fn getrusage(who: i32, ru: *mut i64) -> i32 {
         if ru.is_null() { return -1; }
         std::ptr::write_bytes(::platform::guestspace::host(ru as u64) as *mut u8, 0, 144);
-        let us = super::time::process_time_us();
+        let us = super::time::guest_time_us();
         *ru = (us / 1_000_000) as i64;
         *ru.add(1) = (us % 1_000_000) as i64;
         0

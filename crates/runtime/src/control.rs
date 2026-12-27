@@ -1347,6 +1347,12 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // Measurements: `tune <switch> <value>` (`gpu::tune`)
                 // changes a GPU switch for the rest of the run.
                 match (parts.next(), parts.next().and_then(|v| v.parse::<u64>().ok())) {
+                    // (The title's clock, not a GPU switch: `time::set_clock_div`, 1 to 16.)
+                    (Some("guest_clock_div"), Some(v)) if (1..=16).contains(&v) => {
+                        let n = crate::hle::kernel::time::set_clock_div(v as u32);
+                        info!("control: tune guest_clock_div = {n} at flip {}", gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+                        Ok(())
+                    }
                     (Some(name), Some(v)) if gpu::tune::set(name, v) => {
                         info!("control: tune {name} = {v} at flip {}", gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
                         if name == "guest_cpus" {
