@@ -348,6 +348,8 @@ sysv! {
         if !ptr.is_null() {
             raw_add(h, &port, ptr);
         }
+        // (`DS_GUEST_CLOCK_DIV`: the buffer takes n times its length; nothing otherwise.)
+        crate::hle::kernel::time::pace_audio(0x100 + h as u64, Duration::from_secs_f64(port.len as f64 / port.freq as f64));
         if routed(port.kind) {
             if !ptr.is_null() {
                 crate::audio::push_stream(port.stream, to_stereo(&port, ptr), crate::audio::legacy_queue_depth(port.len as usize));

@@ -46,6 +46,29 @@ pub fn guest_span(d: Duration) -> Duration {
     d / clock_div()
 }
 
+/// Audio output at the title's clock (`DS_GUEST_CLOCK_DIV`): a buffer of `d` of sound, pushed
+/// on the output `key`, takes n times `d` of real time from the last one's end (the caller
+/// sleeps until then), so that a scene that follows its sound runs n times slower too. Nothing
+/// at n = 1. The sound itself then plays with gaps.
+pub fn pace_audio(key: u64, d: Duration) {
+    let n = clock_div();
+    if n <= 1 {
+        return;
+    }
+    std::thread::sleep(audio_wait(key, d * n, Instant::now()));
+}
+
+/// How long a push on `key` waits so that pushes are `span` apart (`pace_audio`).
+fn audio_wait(key: u64, span: Duration, now: Instant) -> Duration {
+    static NEXT: std::sync::Mutex<Option<std::collections::HashMap<u64, Instant>>> = std::sync::Mutex::new(None);
+    let mut g = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+    let next = g.get_or_insert_with(Default::default).entry(key).or_insert(now);
+    // (Behind by more than a span, e.g. after a load: start afresh, no burst to catch up.)
+    let start = if *next + span < now { now } else { (*next).max(now) };
+    *next = start + span;
+    start.saturating_duration_since(now)
+}
+
 /// The title's time `d` as real time (a sleep's length).
 pub fn real_span(d: Duration) -> Duration {
     d * clock_div()
@@ -268,6 +291,20 @@ pub fn register(r: &mut Registry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audio at the title's clock: pushes come a span apart from the first, a push early waits
+    /// for its turn, and one far behind (after a load) starts afresh instead of bursting.
+    #[test]
+    fn audio_pushes_are_paced_a_span_apart() {
+        let (t0, span) = (Instant::now(), Duration::from_millis(20));
+        let key = 0xA0D1_0000;
+        assert_eq!(audio_wait(key, span, t0), Duration::ZERO);
+        assert_eq!(audio_wait(key, span, t0 + Duration::from_millis(5)), Duration::from_millis(15));
+        assert_eq!(audio_wait(key, span, t0 + Duration::from_millis(10)), Duration::from_millis(30));
+        assert_eq!(audio_wait(key, span, t0 + Duration::from_secs(5)), Duration::ZERO, "far behind: afresh");
+        assert_eq!(audio_wait(key, span, t0 + Duration::from_secs(5)), span);
+        assert_eq!(audio_wait(key + 1, span, t0 + Duration::from_secs(5)), Duration::ZERO, "outputs paced apart");
+    }
 
     #[test]
     fn guest_clock_divisor_is_off_unless_in_range() {
