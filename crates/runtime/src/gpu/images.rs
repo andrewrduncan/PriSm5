@@ -22378,6 +22378,20 @@ impl Images {
         Ok((key, raw))
     }
 
+    /// Level `level` of the six faces from the T#'s first layer of the cached color image a cube
+    /// resolves to, one behind the other, and that image's key (frame captures).
+    pub fn snapshot_faces(&mut self, t: &Tsharp, level: u32) -> Result<(ImageKey, Vec<u8>), String> {
+        let want = Self::key_of(t).ok_or("unsupported format")?;
+        let (key, _) = self.lookup(&want, false).ok_or("not cached")?;
+        let first = t.base_array;
+        if key.ty3d || first + 6 > key.layers || level >= key.levels || is_depth(key.format) || is_compressed(key.format) || texel_bytes(key.format) == 0 {
+            return Err(format!("faces from {first}, level {level} of {:?} ({} layers, {} levels) not read", key.format, key.layers, key.levels));
+        }
+        let (w, h, image) = ((key.width >> level).max(1), (key.height >> level).max(1), self.map[&key].image);
+        let raw = self.read_back_slice(image, key.format, hal::Aspects::COLOR, w, h, level, first, 1, 6)?;
+        Ok((key, raw))
+    }
+
     /// Mip 0 of the cached 3D color image a T# resolves to, every slice in order, and that
     /// image's key (frame captures).
     pub fn snapshot_volume(&mut self, t: &Tsharp) -> Result<(ImageKey, Vec<u8>), String> {

@@ -1019,6 +1019,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // range of its events, dumps of the images its dispatches
                 // write and of the buffers those compute shaders bind.
                 let mut at = None;
+                gpu::capture::set_cubes_only(false);
                 for arg in parts.by_ref() {
                     if let Some(n) = arg.strip_prefix("at=").and_then(|v| v.parse::<u64>().ok()) {
                         // ... the frame after flip `n` instead of the next.
@@ -1027,6 +1028,9 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         gpu::capture::until_new_targets();
                     } else if arg == "dispatches" {
                         gpu::capture::set_dispatch_dumps(true);
+                    } else if arg == "cubes" {
+                        // ... of `inputs=` only the cube maps, every face and level.
+                        gpu::capture::set_cubes_only(true);
                     } else if let Some(p) = arg.strip_prefix("pixel=") {
                         // ... reporting the cb0 value of that pixel per draw.
                         let xy: Vec<u32> = p.split(',').filter_map(|v| v.parse().ok()).collect();

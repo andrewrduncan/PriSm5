@@ -459,6 +459,14 @@ pub fn set_input_dumps(list: &str) {
     *INPUTS.lock() = (addrs.into_iter().filter_map(hex).collect(), codes.into_iter().filter_map(|a| hex(&a[1..])).collect());
 }
 
+/// Of the listed programs' inputs only the cube maps (`capture cubes inputs=...`): many frames in a
+/// row stay small.
+static CUBES_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_cubes_only(on: bool) {
+    CUBES_ONLY.store(on, Ordering::SeqCst);
+}
+
 fn inputs_listed(addr: u64) -> bool {
     let g = INPUTS.lock();
     g.0.contains(&addr) || super::emucheck::starts_with_code(addr, &g.1)
@@ -486,7 +494,11 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
         let bytes: Vec<u8> = super::exec::debug_dump(false).iter().flat_map(|w| w.to_le_bytes()).collect();
         let _ = std::fs::write(dir.join(format!("{flip}_{event:04}_regs.bin")), bytes);
     }
+    let cubes_only = CUBES_ONLY.load(Ordering::Relaxed);
     for (i, r) in p.resources.iter().enumerate() {
+        if cubes_only && !matches!(r, super::shaders::Resolved::Image(t) if t.ty == 11) {
+            continue;
+        }
         // (Buffers as the program found or left them, for lists as the images name them: a
         // visibility buffer's cluster numbers.)
         if let super::shaders::Resolved::Buffer(v) = r {
@@ -510,6 +522,21 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
             }
         }
         let name = format!("{flip}_{event:04}_{i:02}_{:010x}_f{}", t.base, t.format);
+        // (A cube: its six faces one behind the other, a file per level.)
+        if t.ty == 11 {
+            for l in t.base_level..=t.last_level {
+                match super::images::with(|im| im.snapshot_faces(t, l)) {
+                    Ok((k, raw)) => {
+                        let _ = std::fs::write(dir.join(format!("{name}_cube_m{l}_{}x{}x{}.raw", (k.width >> l).max(1), (k.height >> l).max(1), super::images::texel_bytes(k.format))), raw);
+                        let _ = writeln!(s, "      input: {name}_cube_m{l} from its {}-layer {}-level {:?} image", k.layers, k.levels, k.format);
+                    }
+                    Err(e) => {
+                        let _ = writeln!(s, "      input: {name}_cube_m{l} failed: {e}");
+                    }
+                }
+            }
+            continue;
+        }
         // (An array's layers, as the view names them: a temporal upscaler's history is one of a
         // few, another each frame.)
         if matches!(t.ty, 13) && t.depth <= 8 {
