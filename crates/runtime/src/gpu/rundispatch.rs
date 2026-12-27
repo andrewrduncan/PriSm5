@@ -19,6 +19,8 @@
 //! `--conformance` runs PriSm5's own cases (`rdna::conformance`) through the same `Dispatch`; the
 //! request files serve external suites.
 
+mod lists;
+
 use crate::hle::libs::agc_cmd;
 use crate::mem;
 use std::path::Path;
@@ -348,9 +350,16 @@ pub fn conformance() -> i32 {
             }
         }
     }
+    let lists = lists::run();
+    for (name, result) in &lists {
+        match result {
+            Ok(()) => println!("PASS {name}"),
+            Err(e) => { failed += 1; println!("FAIL {name}: {e}"); }
+        }
+    }
     let (bad, draws) = super::rundraw::conformance();
     failed += bad;
-    let n = cases.len() + stored.len() + draws;
+    let n = cases.len() + stored.len() + lists.len() + draws;
     println!("conformance: {} of {n} cases pass", n - failed);
     (failed != 0) as i32
 }
