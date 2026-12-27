@@ -2397,6 +2397,10 @@ pub struct DepthCopy {
     pub width: u32,
     pub height: u32,
     pub layers: u32,
+    /// The layers it takes, a bit each (`tune depth_layers`): those stored through the view since
+    /// the last copy. The view's others hold what it had when they were stored last, the depth
+    /// image's the draws made since. All: not known.
+    pub only: u64,
     /// Bytes per texel of the color view (and of the buffer the copy passes through).
     pub texel: u32,
     /// The depth image holds 16-bit depth as 32-bit floats (`is_depth16`): converted on the way.
@@ -8803,6 +8807,9 @@ pub struct Images {
     /// Bases of R32 float / R16 unorm images bound as storage: compute
     /// views of a depth plane (`depth_copies`).
     depth_feeds: super::fx::Set<u64>,
+    /// The layers stored through a colour view of a depth array since the array last took them
+    /// (`DepthCopy::only`), a bit each.
+    fed_layers: std::collections::BTreeMap<ImageKey, u64>,
     /// Depth images whose stencil plane a colour view wrote since its stencil was last fed or
     /// cleared, with that view (`note_stencil_view_write`, `take_stencil_feed`).
     stencil_due: HashMap<ImageKey, (ImageKey, u64)>,
@@ -14675,7 +14682,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, clear_stamps: HashMap::default(), first_clears: Default::default(), plain_made: Default::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default() }
+        Images { qp, clear_stamps: HashMap::default(), fed_layers: Default::default(), first_clears: Default::default(), plain_made: Default::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -16781,6 +16788,9 @@ impl Images {
             Some(g)
         });
         let Some(prev) = self.map_remove(&old) else { return Err("merge_layers: image gone".into()) };
+        if let Some(m) = self.fed_layers.remove(&old) {
+            *self.fed_layers.entry(into).or_default() |= m;
+        }
         let aspect = aspects(old.format);
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
@@ -17745,6 +17755,10 @@ impl Images {
                 width: k.width,
                 height: k.height,
                 layers: k.layers.min(src.key.layers).max(1),
+                only: match self.fed_layers.get(&src.key) {
+                    Some(&m) if m != 0 && src.key.layers <= 64 && super::tune::depth_layers() => m,
+                    _ => u64::MAX,
+                },
                 texel: if feed == hal::Format::R32_SFLOAT { 4 } else { 2 },
                 convert: feed == hal::Format::R16_UNORM && k.format == hal::Format::D32_SFLOAT_S8_UINT,
                 seq: src.write_gen,
@@ -17782,7 +17796,7 @@ impl Images {
         if f.write_gen > d.block_gen && !known {
             return None;
         }
-        let copy = DepthCopy { key: d.key, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: d.key.layers.min(feed.layers).max(1), texel: if feed.format == hal::Format::R32_SFLOAT { 4 } else { 2 }, convert: feed.format == hal::Format::R16_UNORM && d.key.format == hal::Format::D32_SFLOAT_S8_UINT, seq: f.write_gen, stencil: None };
+        let copy = DepthCopy { key: d.key, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: d.key.layers.min(feed.layers).max(1), only: u64::MAX, texel: if feed.format == hal::Format::R32_SFLOAT { 4 } else { 2 }, convert: feed.format == hal::Format::R16_UNORM && d.key.format == hal::Format::D32_SFLOAT_S8_UINT, seq: f.write_gen, stencil: None };
         #[cfg(target_os = "linux")]
         if reserved_image_handles(&[copy.src, copy.dst]) { return None; }
         Some((copy, pending.is_some()))
@@ -17804,7 +17818,7 @@ impl Images {
         if !self.stencil_written_last(&dk, feed) && !known {
             return None;
         }
-        let copy = DepthCopy { key: dk, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: dk.layers.min(feed.layers).max(1), texel: 1, convert: false, seq: f.write_gen, stencil: Some(feed.base) };
+        let copy = DepthCopy { key: dk, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: dk.layers.min(feed.layers).max(1), only: u64::MAX, texel: 1, convert: false, seq: f.write_gen, stencil: Some(feed.base) };
         #[cfg(target_os = "linux")]
         if reserved_image_handles(&[copy.src, copy.dst]) { return None; }
         Some((copy, pending.is_some()))
@@ -17834,8 +17848,9 @@ impl Images {
         if out.iter().any(|c| reserved_image_handles(&[c.src, c.dst])) { return Vec::new(); }
         for c in &out {
             if traced_key(c.key.base, c.key.width) {
-                trace_image_event(&c.key, format_args!("depth copy into it"));
+                trace_image_event(&c.key, format_args!("depth copy into it, {} layers, of them {:#x}, store {}, stored since {:x?}", c.layers, c.only, c.seq, self.fed_layers.iter().filter(|(k, _)| k.base == c.key.base).map(|(k, m)| (k.layers, *m)).collect::<Vec<_>>()));
             }
+            self.fed_layers.retain(|k, _| k.base != c.key.base);
             if let Some(i) = self.map.get_mut(&c.key) {
                 i.block_gen = c.seq;
             }
@@ -23396,6 +23411,10 @@ impl Images {
             self.write_seq += 1;
         }
         let seq = self.write_seq;
+        if !storage && traced_key(key.base, key.width) {
+            let i = &self.map[&key];
+            trace_image_event(&key, format_args!("read: layers {base_layer}+{layer_count} (stores to {}, copies to {}), by {:#x}", i.write_gen, i.block_gen, BINDING_SHADER.with(|s| s.get())));
+        }
         let place = if self.placed.is_empty() && self.copied.is_empty() { None } else { self.place_of(&key, storage) };
         #[cfg(gpu_vulkan)]
         if place.is_none() {
@@ -23427,6 +23446,13 @@ impl Images {
         let img = self.map.get_mut(&key).unwrap();
         let mut again = false;
         if mark_storage {
+            if matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && key.layers > 1 && !key.ty3d {
+                let bits = (base_layer..base_layer + layer_count).filter(|&l| l < 64).fold(0u64, |m, l| m | 1 << l);
+                *self.fed_layers.entry(key).or_default() |= bits;
+            }
+            if traced_key(key.base, key.width) {
+                trace_image_event(&key, format_args!("stored: layers {base_layer}+{layer_count}, store {seq}, by {:#x}", BINDING_SHADER.with(|s| s.get())));
+            }
             img.write_gen = seq;
             again = img.used.stamp_drawn(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             let m = t.base_level as usize;
