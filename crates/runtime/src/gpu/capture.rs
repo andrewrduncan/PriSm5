@@ -557,6 +557,31 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
         }
         // (An array's layers, as the view names them: a temporal upscaler's history is one of a
         // few, another each frame.)
+        // (A deeper colour array, a froxel volume's media or a layered table: every layer the T#
+        // names from the bound image, in one file, up to 160 MB.)
+        if matches!(t.ty, 13) && t.depth > 8 {
+            let (mut all, mut last) = (Vec::new(), None);
+            for l in t.base_array as u32..(t.depth as u32).min(512) {
+                match super::images::with(|im| im.bound_layer(t, want, flip, l)) {
+                    Ok((k, w, raw)) if all.len() + raw.len() <= 160 << 20 => {
+                        all.extend_from_slice(&raw);
+                        last = Some((k, w, l));
+                    }
+                    Ok(_) => break,
+                    Err(e) => {
+                        let _ = writeln!(s, "      input: {name}_l{l} failed: {e}");
+                        break;
+                    }
+                }
+            }
+            if let Some((k, w, l)) = last {
+                let tb = all.len() / (l + 1 - t.base_array as u32) as usize / (k.width * k.height) as usize;
+                let _ = std::fs::write(dir.join(format!("{name}_layers{}-{l}_{}x{}x{tb}.raw", t.base_array, k.width, k.height)), &all);
+                let _ = writeln!(s, "      input: {name}_layers{}-{l} of the bound image {} at {:#x} {}x{}x{} {:?} (gpu written {})",
+                    t.base_array, w.image, k.base, k.width, k.height, k.layers, k.format, w.gpu_written);
+            }
+            continue;
+        }
         if matches!(t.ty, 13) && t.depth <= 8 {
             for l in t.base_array as u32..t.depth as u32 {
                 match super::images::with(|im| im.snapshot_layer(t, l)) {
