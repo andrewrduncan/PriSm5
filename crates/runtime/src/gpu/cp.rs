@@ -9399,6 +9399,8 @@ impl Cp {
                         super::drawring::note(super::shaders::ngg_addr(self), super::shaders::ps_addr(self), opcode as u64, [a.count, a.instances, 0, 0, 0], a.index.map_or(0, |i| i.0), self.index_count);
                     }
                 }
+                // (Drawn already: multi-draws and draws given their start instance.)
+                let drawn_here = multi.is_some();
                 self.last_draw = multi.take().map_or(std::borrow::Cow::Borrowed("not executed"), std::borrow::Cow::Owned);
                 let args_checked = self.args_checked.take();
                 // DS_NATIVE_GFX: census/shadow draws; replace mode hands back a draw to run
@@ -9476,6 +9478,14 @@ impl Cp {
                         self.note("draws with 8-bit indices are not rendered yet")
                     }
                     None => {}
+                }
+                if drawn_here && (super::capture::draw_dumps() || super::capture::watching() || super::capture::listed_draw(self)) {
+                    // Per-draw target dumps after a draw recorded above: complete it first too,
+                    // else the read shows the work up to the draw before (completed by this
+                    // draw's own wait for its arguments).
+                    if let Some(e) = self.exec.as_mut() {
+                        e.flush();
+                    }
                 }
                 // (`DS_ARGS_CHECK`: the arguments read, checked when the draw's batch completes.)
                 if let Some((aa, w)) = args_checked {
