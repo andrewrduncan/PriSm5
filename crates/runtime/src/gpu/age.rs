@@ -1,0 +1,106 @@
+//! Diagnosis (`DS_AGE_PROGS`, `DS_AGE_BONES`): the age of data a program reads. Each command of
+//! a listed program (compute, or a draw's NGG/ES program) is logged when it is recorded, when its
+//! batch is submitted and when that batch has completed, each line with the flip number, the
+//! log's clock and the translations of the listed bone matrices (3x4 floats, row-major: the
+//! translation is the fourth float of each row) as guest memory holds them at that moment. With
+//! the CPU's watchpoint hits on the same bones (they carry the flip and the same clock) the
+//! values a reader took can be matched to the round that wrote them.
+//!
+//! `DS_AGE_PROGS=<hex>[,<hex>...]` programs; `DS_AGE_BONES=<hex>[,<hex>...]` bone matrix
+//! addresses (at most 8); `DS_AGE_MAX=<n>` lines at most (default 3000).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+fn hex_list(var: &str) -> Vec<u64> {
+    std::env::var(var)
+        .map(|v| v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect())
+        .unwrap_or_default()
+}
+
+fn progs() -> &'static [u64] {
+    static P: OnceLock<Vec<u64>> = OnceLock::new();
+    P.get_or_init(|| hex_list("DS_AGE_PROGS"))
+}
+
+fn bones() -> &'static [u64] {
+    static B: OnceLock<Vec<u64>> = OnceLock::new();
+    B.get_or_init(|| hex_list("DS_AGE_BONES").into_iter().take(8).collect())
+}
+
+/// Whether any program is listed (one load once set: called for every command).
+#[inline]
+pub fn on() -> bool {
+    !progs().is_empty()
+}
+
+static LINES: AtomicU64 = AtomicU64::new(0);
+
+fn room() -> bool {
+    static MAX: OnceLock<u64> = OnceLock::new();
+    LINES.fetch_add(1, Ordering::Relaxed) < *MAX.get_or_init(|| std::env::var("DS_AGE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(3000))
+}
+
+/// The translation of the bone matrix at `a`, from its three rows' fourth floats.
+pub fn translation(m: &[f32; 12]) -> [f32; 3] {
+    [m[3], m[7], m[11]]
+}
+
+/// The listed bones' translations as guest memory holds them now.
+fn values() -> String {
+    let mut out = Vec::new();
+    for &a in bones() {
+        if !super::cp::guest_readable(a, 48) {
+            out.push(format!("{a:#x}:-"));
+            continue;
+        }
+        let mut m = [0f32; 12];
+        for (k, v) in m.iter_mut().enumerate() {
+            *v = f32::from_bits(unsafe { std::ptr::read_volatile(::platform::guestspace::host(a + 4 * k as u64) as *const u32) });
+        }
+        let t = translation(&m);
+        out.push(format!("{a:#x}:({:.4},{:.4},{:.4})", t[0], t[1], t[2]));
+    }
+    out.join(" ")
+}
+
+fn stamp() -> String {
+    format!("flip {} t {:.3}", super::FRAMES.load(Ordering::Relaxed), crate::log::elapsed_ms())
+}
+
+/// A command of program `prog` (`kind`: "cs" or "es") recorded on `queue`: logged with the
+/// bones' values, and its note returned for the batch's submission and completion. None: not
+/// listed, or the line budget spent.
+pub fn recorded(queue: &str, kind: &str, prog: u64) -> Option<String> {
+    if !progs().contains(&prog) || !room() {
+        return None;
+    }
+    let note = format!("{kind} {prog:#x} on {queue} (recorded {})", stamp());
+    crate::info!("age: recorded {kind} {prog:#x} on {queue} at {} {}", stamp(), values());
+    Some(note)
+}
+
+/// The batch holding `notes` submitted now.
+pub fn submitted(queue: &str, notes: &[String]) {
+    if room() {
+        crate::info!("age: submitted on {queue} at {} {}: {}", stamp(), values(), notes.join("; "));
+    }
+}
+
+/// The batch holding `notes` completed (run as its action, after the GPU finished it).
+pub fn completed(queue: &str, notes: &[String]) {
+    if room() {
+        crate::info!("age: completed on {queue} at {} {}: {}", stamp(), values(), notes.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bones_translation_is_each_rows_fourth_float() {
+        let m = [1.0, 0.0, 0.0, 5.5, 0.0, 1.0, 0.0, -2.25, 0.0, 0.0, 1.0, 130.0];
+        assert_eq!(translation(&m), [5.5, -2.25, 130.0]);
+    }
+}

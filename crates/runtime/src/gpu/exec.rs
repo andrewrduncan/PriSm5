@@ -19159,6 +19159,8 @@ pub struct Exec {
     pending_log: Vec<(u64, u64)>,
     /// Actions of the batch being recorded.
     actions: Vec<Action>,
+    /// `DS_AGE_PROGS`' notes of the commands in the batch being recorded (`age`).
+    age_notes: Vec<String>,
     checks: Vec<verify::Check>,
     /// Guest ranges written by submitted batches or deferred CP writes, by sequence.
     inflight: super::ranges::SeqRanges,
@@ -21216,6 +21218,7 @@ impl Exec {
                 pending: Default::default(),
                 pending_log: Vec::new(),
                 actions: Vec::new(),
+                age_notes: Vec::new(),
                 checks: Vec::new(),
                 inflight: Default::default(),
                 last_seq: 0,
@@ -21937,6 +21940,11 @@ impl Exec {
     /// Completion prefix for work submitted by this queue, including its explicit dependencies.
     pub(super) fn last_submitted(&self) -> u64 { self.last_seq }
 
+    /// A `DS_AGE_PROGS` note of a command recorded into the batch (`age::recorded`).
+    pub fn age_note(&mut self, note: String) {
+        self.age_notes.push(note);
+    }
+
     pub fn submit_for(&mut self, why: &'static str) {
         self.label_close();
         if !self.recording {
@@ -22105,6 +22113,13 @@ impl Exec {
         let copy_wait = std::mem::take(&mut self.copy_wait);
         st.mark(3);
         st.mark(4);
+        if !self.age_notes.is_empty() {
+            // (`DS_AGE_PROGS`: logged at submission and, as an action, at completion.)
+            let notes = std::mem::take(&mut self.age_notes);
+            super::age::submitted(&self.name, &notes);
+            let name = self.name.clone();
+            self.actions.push(Box::new(move || super::age::completed(&name, &notes)));
+        }
         let actions = std::mem::take(&mut self.actions);
         let has_actions = !actions.is_empty();
         let raises = std::mem::take(&mut self.raises);
