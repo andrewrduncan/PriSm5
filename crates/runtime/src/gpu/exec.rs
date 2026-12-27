@@ -10262,7 +10262,16 @@ fn trace_place() -> (u64, u64) {
     })
 }
 
-fn trace_bind(queue: &str, shader: u64, base: u64, size: u64, written: bool, unbounded: bool, placement: Placement) {
+static SELECTED_BINDS: Mutex<Option<super::fx::Set<(u64, usize, u64, u64, u8)>>> = Mutex::new(None);
+
+fn trace_bind(queue: &str, shader: u64, code: u64, resource: usize, selected: bool, base: u64, size: u64, written: bool, unbounded: bool, placement: Placement) {
+    if selected {
+        let mut seen = SELECTED_BINDS.lock();
+        let seen = seen.get_or_insert_with(Default::default);
+        if seen.len() < 4096 && seen.insert((code, resource, base, size, placement as u8)) {
+            crate::info!("profile binding: queue {queue} shader {shader:#x} code {code:016x} resource {resource}: {base:#x}+{size:#x} {} unbounded {unbounded}, placed {placement:?}, flip {}", if written { "written" } else { "read" }, super::FRAMES.load(Ordering::Relaxed));
+        }
+    }
     let (at, end) = trace_binds();
     if at == 0 || base >= end || base.saturating_add(size) <= at {
         return;
@@ -18827,7 +18836,7 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
     // result with its availability (ash takes the query count from the
     // slice and the stride from its element: one [value, available] pair
     // per query), the commands without stamps skipped.
-    let some = stamp_mode() == 2;
+    let some = stamp_mode() == 2 || super::profile_group::enabled();
     let mut data = vec![[0u64; 2]; (STAMPS * n) as usize];
     // (Ok: the results are usable: all written, or with availability whichever are.)
     let r: Result<(), String> = if some {
@@ -18879,6 +18888,8 @@ pub fn profile_flips() -> u64 {
 
 /// Clears the dispatch timings (`profile reset` control command).
 pub fn reset_shader_profile() {
+    super::profile_group::reset();
+    *SELECTED_BINDS.lock() = None;
     draw::reset_draw_stats();
     super::drawcensus::reset();
     super::cp::reset_draw_state();
@@ -18999,6 +19010,7 @@ pub fn shader_profile() -> String {
         GAP_NS.load(Ordering::Relaxed) / 1_000_000,
         PRE_NS.load(Ordering::Relaxed) / 1_000_000
     );
+    s.push_str(&super::profile_group::report());
     if seg_stamps() {
         s.push_str(&seg_lines());
         s.push_str(&seg_ring_lines());
@@ -19209,6 +19221,8 @@ pub struct Exec {
     /// buffer, whether the slot's prologue is being recorded, allocation
     /// failure, and the copies of the batch by guest range.
     pre_used: u64,
+    profile_sequence: super::profile_group::Stepper,
+    profile_selected_bind: bool,
     /// With `tune copy_blocks`: the block of the supply this batch copies into now, its buffer and
     /// the bytes of it used (`pre_block`).
     pre_blk: Option<(super::copysupply::Range, hal::Buffer, u64)>,
@@ -21328,6 +21342,8 @@ impl Exec {
                 snaps: Default::default(),
                 snap_before: 0,
                 pre_used: 0,
+                profile_sequence: Default::default(),
+                profile_selected_bind: false,
                 pre_blk: None,
                 pre_open: false,
                 pre_failed: false,
@@ -31274,7 +31290,7 @@ impl Exec {
                         if profiling() || draw::vs_dump_pending() {
                             bound.placements.push((placement, bound_size, found.tr.plan.resources[i].written));
                         }
-                        trace_bind(&self.name, p.addr, base, size, found.tr.plan.resources[i].written, matches!(*res_i, Resolved::Global(_, None)), placement);
+                        trace_bind(&self.name, p.addr, p.code_hash, i, self.profile_selected_bind, base, size, found.tr.plan.resources[i].written, matches!(*res_i, Resolved::Global(_, None)), placement);
                         if super::smalltrack::on() {
                             let k = PLACEMENTS.iter().position(|&x| x == placement).unwrap_or(7);
                             super::smalltrack::bound(base, size, found.tr.plan.resources[i].written, k, &self.name, p.addr, matches!(*res_i, Resolved::Global(_, None)));
@@ -33435,7 +33451,11 @@ impl Exec {
             self.label(&l);
         }
         lap.mark(5);
-        let mut bound = self.bind_stage(&mut p, true)?;
+        let selected = self.profile_sequence.advance(p.code_hash);
+        self.profile_selected_bind = selected == Some(true);
+        let binding = self.bind_stage(&mut p, true);
+        self.profile_selected_bind = false;
+        let mut bound = binding?;
         if self.stopped {
             return Err(STOPPED.into());
         }
@@ -33505,7 +33525,7 @@ impl Exec {
         let qp = self.slots[self.cur].queries;
         let ti = self.batch_shaders.len() as u32;
         let batched = p.tr.out.batched;
-        let stamped = !batched && stamp_worth(indirect.map_or(Some(groups[0] as u64 * groups[1] as u64 * groups[2] as u64), |_| None), 256);
+        let stamped = !batched && command_stamps() && selected.unwrap_or_else(|| stamp_worth(indirect.map_or(Some(groups[0] as u64 * groups[1] as u64 * groups[2] as u64), |_| None), 256));
         // Counted as a use only when stamps are recorded (an open batched
         // dispatch takes more commands while nothing was recorded since).
         let stamp_cmd = if qp != hal::QueryPool::default() && ti < max_timed() && stamped { self.cmd() } else { self.slots[self.cur].cmd };
