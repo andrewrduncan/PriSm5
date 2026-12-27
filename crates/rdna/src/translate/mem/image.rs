@@ -163,8 +163,8 @@ pub(super) fn int_coord(tr: &mut T, idim: ImageDim, rdim: ImageDim, cs: Vec<Word
 /// The sample an access to a multisampled host image names (`Spec::ms_real`): the fragment
 /// coordinate of a multisampled instruction (dims 6 and 7: after x, y and the layer), sample 0
 /// for any other instruction on such a resource. None: the host image is single-sampled
-/// (no `ms_real`, a non-multisampled resource, or an image from a table or the heap, which
-/// stay single-sampled declarations).
+/// (no `ms_real`, a non-multisampled resource, or an image from the run-time heap, which stays
+/// a single-sampled declaration).
 pub(super) fn ms_sample(tr: &mut T, idim: ImageDim, ms_host: bool, cs: &[Word]) -> Option<Word> {
     if !ms_host {
         return None;
@@ -356,7 +356,8 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
     // Whether a written table binds the entry the instruction names.
     let mut listed = None;
     let runtime = tr.runtime_images.get(&ri).copied();
-    let ms_host = tr.spec.ms_real && matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray) && table.is_none() && runtime.is_none();
+    // (A table's entries are multisampled images too, `ResKind::ImageTable`; the heap stays single-sampled.)
+    let ms_host = tr.spec.ms_real && matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray) && runtime.is_none();
     let image = match table {
         // A T# only known when the program runs: the heap view its words name (`runtime_slot`).
         _ if runtime.is_some() => {
