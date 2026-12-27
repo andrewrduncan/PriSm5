@@ -27439,6 +27439,7 @@ impl Exec {
         // (Depth images with layers still their memory's: those not taken yet, and once a frame
         // a write there since, are taken: `Images::check_depth_waiting`. A recorder in parallel
         // gives the command up to the one in order, which looks: once, the look then done.)
+        super::images::depth_verify();
         if super::images::maybe_depth_waiting(textures.iter().map(|x| &x.1)) {
             if self.held || self.deferred {
                 self.stop("depth layers to take from memory");

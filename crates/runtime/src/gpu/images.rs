@@ -1968,6 +1968,80 @@ fn layers_written(base: u64, slice: u64, layers: u32, parts: Option<&[(u64, u64)
     m & all
 }
 
+/// `DS_DEPTH_VERIFY=<flip>` (diagnosis, off by default): each depth layer taken from memory
+/// (`Images::depth_from_memory`) is logged with a hash of the bytes taken and its flip, and at
+/// that flip (`depth_verify`) every layer taken is hashed again from guest memory: one that
+/// differs had a write after its last take that was not taken.
+fn depth_verify_flip() -> u64 {
+    static AT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| std::env::var("DS_DEPTH_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// The layers taken from memory (`depth_verify_flip`): base, layer, bytes a layer, hash, flip; the
+/// last take of each layer.
+static DEPTH_TAKEN: std::sync::Mutex<Vec<(u64, u32, u64, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+static DEPTH_VERIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A layer's bytes as one number (`depth_verify_flip`).
+fn depth_layer_hash(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ bytes.len() as u64;
+    for c in bytes.chunks(8) {
+        let mut w = [0u8; 8];
+        w[..c.len()].copy_from_slice(c);
+        h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
+    }
+    h
+}
+
+/// Notes one layer taken (`depth_verify_flip`).
+fn depth_taken(base: u64, layer: u32, slice: u64, bytes: &[u8]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (h, flip) = (depth_layer_hash(bytes), super::FRAMES.load(Relaxed));
+    crate::info!("images: depth verify: {base:#x} layer {layer} taken at flip {flip}, hash {h:016x}");
+    let mut t = DEPTH_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    t.retain(|e| !(e.0 == base && e.1 == layer));
+    t.push((base, layer, slice, h, flip));
+}
+
+/// At the flip `DS_DEPTH_VERIFY` names (once): every layer taken from memory hashed again from
+/// guest memory and logged, same or differing, with whether it is ours by now (a draw, clear or
+/// copy of ours wrote it after the take, so memory no longer decides it).
+pub fn depth_verify() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = depth_verify_flip();
+    if at == 0 || super::FRAMES.load(Relaxed) < at || DEPTH_VERIFIED.swap(true, Relaxed) {
+        return;
+    }
+    let taken = DEPTH_TAKEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let ours: Vec<bool> = with(|im| taken.iter().map(|&(b, l, ..)| im.depth_mem.get(&b).is_some_and(|d| l < 128 && d.ours >> l & 1 == 1)).collect());
+    let (mut same, mut differ, mut gone) = (0, 0, 0);
+    for (&(base, layer, slice, h, flip), ours) in taken.iter().zip(ours) {
+        let at_mem = base + layer as u64 * slice;
+        let now = if crate::mem::host_readable(at_mem, slice) {
+            // SAFETY: readable (just checked).
+            Some(depth_layer_hash(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(at_mem) as *const u8, slice as usize) }))
+        } else {
+            None
+        };
+        let what = match now {
+            Some(n) if n == h => {
+                same += 1;
+                "same".to_string()
+            }
+            Some(n) => {
+                differ += 1;
+                format!("DIFFERS (memory now {n:016x})")
+            }
+            None => {
+                gone += 1;
+                "not mapped now".to_string()
+            }
+        };
+        crate::info!("images: depth verify at flip {}: {base:#x} layer {layer} taken at flip {flip} hash {h:016x}: {what}{}", super::FRAMES.load(Relaxed), if ours { ", ours since" } else { "" });
+    }
+    crate::info!("images: depth verify at flip {}: {} layers taken: {same} same, {differ} differ, {gone} not mapped now", super::FRAMES.load(Relaxed), taken.len());
+}
+
 /// The status report's line of `depth_from_memory` ("" while none came).
 pub fn depth_from_memory_line() -> String {
     use std::sync::atomic::Ordering::Relaxed;
@@ -22552,6 +22626,9 @@ impl Images {
             }
             // SAFETY: readable (above).
             let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(at) as *const u8, slice as usize) };
+            if depth_verify_flip() != 0 {
+                depth_taken(key.base, l, slice, bytes);
+            }
             if bytes.chunks(4096).all(|c| c.iter().fold(0u8, |a, &x| a | x) == 0) {
                 zero |= 1 << l;
             } else {
