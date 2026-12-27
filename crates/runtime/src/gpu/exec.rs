@@ -13534,6 +13534,156 @@ mod span_lookup_tests {
         assert_eq!(missed(true), 0, "read through the table ahead of a label: old data, and the check did not find it");
     }
 
+    /// Texture uploads recorded together (`images::uploads_for`) go first in whichever submission
+    /// comes next. A texture whose memory changed is uploaded again into the same image: does a
+    /// batch recorded before, and submitted before, still read what it was recorded for? And does
+    /// the batch that asked for the upload read the new texels, whether another batch's submission
+    /// took it or its own? Then what a title may count on: read, written by GPU work, read again,
+    /// in one batch and in three. (Only the last kind and the upload's own reader are asserted: the
+    /// title's CPU writing under a batch not run yet is the title's race on the console too.)
+    #[cfg(target_os = "linux")]
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn texture_uploads_keep_the_order_of_batches() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::default_on();
+        assert!(super::enabled(), "no GPU execution");
+        let len = 0x1_0000u64.next_multiple_of(PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        const PAGES: u64 = 24;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, (PAGES + 3) * len, PAGE, 3).unwrap();
+        let at = crate::mem::MMAP_BASE + 0xF000_0000;
+        let (code, src, out, mid) = (at, at + 0x1000_0000, at + 0x2000_0000, at + 0x3000_0000);
+        let maps = [(code, len), (src, len), (out, len), (mid, PAGES * len)];
+        let mut p = phys;
+        for (a, n) in maps {
+            MEM.lock().map(a, n, VmaKind::Direct, prot, p, 0, "upload order test").unwrap();
+            p += n;
+        }
+        let word = |a: u64| ::platform::guestspace::host(a as u64) as *mut u32;
+        let put = |a: u64, v: u32| unsafe { word(a).write_volatile(v) };
+        let get = |a: u64| unsafe { word(a).read_volatile() };
+        // The copy of one word (as `bound_reads_keep_the_order_of_parallel_chunks`), and:
+        // v_mov_b32 v1, 0; image_load v4, v[0:1], s[0:7], 2D; s_waitcnt 0; v_lshlrev_b32 v3, 2, v0;
+        // buffer_store_dword v4, v3, s[8:11] offen; s_endpgm: the first texel into a buffer.
+        for (k, w) in [0xF420_0200u32, 0xFA00_0000, 0xBF8C_0000, 0x7E02_0208, 0xE070_0000, 0x8001_0100, 0xBF81_0000].into_iter().enumerate() {
+            put(code + 4 * k as u64, w);
+        }
+        let texel = code + 0x400;
+        for (k, w) in [0x7E02_0280u32, 0xF000_0108, 0x0000_0400, 0xBF8C_0000, 0x3406_0082, 0xE070_1000, 0x8002_0403, 0xBF81_0000].into_iter().enumerate() {
+            put(texel + 4 * k as u64, w);
+        }
+        let raw = |a: u64| vec![a as u32, (a >> 32) as u32, 0x100, 3 << 28 | 20 << 12 | 0xFAC];
+        // FORMAT 20 (32_UINT), 64x64, linear, one level, 2D, the channels as they are.
+        let image = |a: u64| vec![(a >> 8) as u32, (a >> 40) as u32 & 0xFF | 20 << 20 | (63 & 3) << 30, 63 >> 2 | 63 << 14, 0xFAC | 9 << 28, 0, 0, 0, 0];
+        let command = |program: u64, user: Vec<u32>| {
+            let mut cp = super::super::cp::Cp::new("upload-order", true);
+            for (r, v) in [(0x20C, (program >> 8) as u32), (0x20D, (program >> 40) as u32), (0x212, 0), (0x213, (user.len() as u32) << 1), (0x207, 1), (0x208, 1), (0x209, 1)] {
+                cp.write_reg(Space::Sh, r, v);
+            }
+            for (k, v) in user.into_iter().enumerate() {
+                cp.write_reg(Space::Sh, 0x240 + k as u32, v);
+            }
+            cp
+        };
+        let copy = |from: u64, to: u64| command(code, raw(from).into_iter().chain(raw(to)).collect());
+        let read = |from: u64, to: u64| command(texel, image(from).into_iter().chain(raw(to)).collect());
+        let page = |k: u64| mid + k * len;
+        let now = |e: &mut super::Exec, cp: &super::super::cp::Cp| {
+            e.begin();
+            e.dispatch(cp, [1, 1, 1], 1 | 1 << 15);
+            assert!(!e.stopped, "stopped: {}", e.stop_why);
+            e.submit_for("upload order test");
+            e.wait_own();
+        };
+        let mut main = super::Exec::new("gpu-gfx").unwrap();
+        // Until both pipelines are made.
+        put(src, 0x0D);
+        put(page(0), 0x0E);
+        let t0 = std::time::Instant::now();
+        while get(out) != 0x0D || get(out + 0x100) != 0x0E {
+            assert!(t0.elapsed().as_secs() < 30, "never ran: {:#x} {:#x}", get(out), get(out + 0x100));
+            now(&mut main, &copy(src, out));
+            now(&mut main, &read(page(0), out + 0x100));
+        }
+        let mut workers = ["upload-w1", "upload-w2"].map(|n| {
+            let mut e = super::Exec::new(n).unwrap();
+            e.set_deferred();
+            e
+        });
+        let record = |e: &mut super::Exec, cp: &super::super::cp::Cp| {
+            e.begin();
+            e.dispatch(cp, [1, 1, 1], 1 | 1 << 15);
+            let stopped = if e.stopped { e.stop_why } else { "" };
+            e.close();
+            stopped
+        };
+        let rode = || super::super::images::UPLOADS_RODE.load(Ordering::Relaxed);
+        // Page `k` with its old texel, in its image.
+        let prepare = |main: &mut super::Exec, k: u64| {
+            put(page(k), 0x1100 + k as u32);
+            put(src, 0x2200 + k as u32);
+            super::super::precache::end_scope(1);
+            now(main, &read(page(k), out));
+            assert_eq!(get(out), 0x1100 + k as u32, "page {k}: the texel before");
+            (0..2).for_each(|i| put(out + 0x100 * i, 0xDEAD));
+        };
+        let mut bad = Vec::new();
+        // `other`: an unrelated batch is submitted between the upload's recording and the two.
+        for k in 1..9 {
+            let other = k & 1 == 0;
+            prepare(&mut main, k);
+            let first = record(&mut workers[0], &read(page(k), out));
+            put(page(k), 0x2200 + k as u32);
+            super::super::precache::end_scope(1);
+            let r = rode();
+            let second = record(&mut workers[1], &read(page(k), out + 0x100));
+            if other {
+                now(&mut main, &copy(src, out + 0x200));
+            }
+            let sent = workers.each_mut().map(|e| e.submit_closed().is_some());
+            workers.iter_mut().for_each(|e| e.wait_own());
+            let (got, want) = ([get(out), get(out + 0x100)], [0x1100 + k as u32, 0x2200 + k as u32]);
+            eprintln!("upload order: recorded before the texture changed, and after; {}: read {got:x?}, wanted {want:x?}; sent {sent:?}, stopped {first:?} {second:?}; uploads that rode {}: {}", if other { "another batch between" } else { "nothing between" }, rode() - r, if got == want { "right" } else { "WRONG" });
+            if second.is_empty() && got[1] != want[1] {
+                bad.push((k, got, want));
+            }
+        }
+        // Read, written by GPU work, read again. `apart`: three batches, none waited for.
+        for k in 9..15 {
+            let apart = k & 1 == 0;
+            prepare(&mut main, k);
+            for (i, cp) in [read(page(k), out), copy(src, page(k)), read(page(k), out + 0x100)].iter().enumerate() {
+                if i == 0 || apart {
+                    main.begin();
+                } else {
+                    main.barrier();
+                }
+                main.dispatch(cp, [1, 1, 1], 1 | 1 << 15);
+                assert!(!main.stopped, "stopped: {}", main.stop_why);
+                if apart {
+                    main.submit_for("upload order test");
+                }
+            }
+            main.submit_for("upload order test");
+            main.wait_own();
+            let (got, want) = ([get(out), get(out + 0x100)], [0x1100 + k as u32, 0x2200 + k as u32]);
+            eprintln!("upload order: read, written by GPU work, read, {}: read {got:x?}, wanted {want:x?}: {}", if apart { "three batches" } else { "one batch" }, if got == want { "right" } else { "WRONG" });
+            if got != want {
+                bad.push((k, got, want));
+            }
+        }
+        for (a, n) in maps {
+            MEM.lock().unmap_range(a, a + n);
+        }
+        assert!(bad.is_empty(), "a texture read out of order (page, read, wanted): {bad:x?}");
+    }
+
     /// Bound buffers read on parallel recorders keep the submission's order, whatever the order of
     /// recording. Three chunks on one page: the first writes it, the second reads it bound, the third
     /// writes it again; recorded in all six orders and submitted in turn, the reader must see the
