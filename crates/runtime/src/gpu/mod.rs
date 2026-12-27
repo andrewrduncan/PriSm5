@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 310] = [
+    static ALL: [Tunable; 311] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -363,6 +363,7 @@ pub mod tune {
         Tunable { name: "depth_layers", env: "DS_DEPTH_LAYERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "depth_first_contents", env: "DS_DEPTH_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "applied_fills", env: "DS_APPLIED_FILLS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "msaa_real", env: "DS_MSAA_REAL", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1291,6 +1292,19 @@ pub mod tune {
 
     const HTILE_BLOCK: usize = 305;
 
+    /// Targets the title draws with several samples (PA_SC_AA_CONFIG) are multisampled images with
+    /// as many samples, its draws rasterize that many (in the title's sample locations where the
+    /// device takes them), and its programs read and write those images by sample
+    /// (`rdna::translate::Spec::ms_real`). 0: every image single-sampled, a sample index dropped,
+    /// as before 2026-12-27. Part of the image and pipeline keys: a change makes the targets anew
+    /// (their contents are lost once). Live.
+    #[inline]
+    pub fn msaa_real() -> bool {
+        get(MSAA_REAL) != 0
+    }
+
+    const MSAA_REAL: usize = 310;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1949,6 +1963,7 @@ pub mod tune {
         assert_eq!(ALL[ODD_FORMATS].name, "odd_formats");
         assert_eq!(ALL[RT_FIRST_CONTENTS].name, "rt_first_contents");
         assert_eq!(ALL[HTILE_BLOCK].name, "htile_block");
+        assert_eq!(ALL[MSAA_REAL].name, "msaa_real");
     }
 
     #[cfg(test)]
