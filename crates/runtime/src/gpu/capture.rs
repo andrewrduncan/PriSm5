@@ -147,7 +147,15 @@ pub fn on_flip(flip: u64) {
     }
 }
 
+/// Whether a finished capture writes the frame's textures and targets: the last of a series,
+/// unless `DS_CAPTURE_LEAN=1` (a capture per flip over a shot: the text, the listed draws'
+/// reports and the input dumps only, megabytes instead of a hundred a frame).
+fn full_dumps(last: bool, lean: bool) -> bool {
+    last && !lean
+}
+
 fn finish(c: Capture, dumps: bool) {
+    let dumps = full_dumps(dumps, std::env::var("DS_CAPTURE_LEAN").ok().as_deref() == Some("1"));
     let Some(dir) = crate::run_dir() else { return };
     let path = dir.join(format!("capture-{}.txt", c.flip));
     let _ = std::fs::write(&path, &c.text);
@@ -1405,5 +1413,17 @@ mod saved_tests {
         assert!(super::more_than_saved(&mut saved, 0x1000, 1 << 20));
         assert!(!super::more_than_saved(&mut saved, 0x1000, 4096));
         assert!(super::more_than_saved(&mut saved, 0x2000, 16));
+    }
+}
+
+#[cfg(test)]
+mod lean_tests {
+    use super::*;
+
+    #[test]
+    fn a_lean_capture_writes_no_textures_or_targets() {
+        assert!(full_dumps(true, false));
+        assert!(!full_dumps(true, true));
+        assert!(!full_dumps(false, false));
     }
 }
