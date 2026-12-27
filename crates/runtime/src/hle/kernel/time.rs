@@ -5,35 +5,91 @@ use super::sce;
 use crate::hle::Registry;
 use crate::{reg, sysv};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct Clock {
     start: Instant,
     tsc_hz: u64,
+    /// The host's counter at `start`.
+    tsc0: u64,
     /// The wall clock at `start`: the title's wall clock runs from it at its own rate.
     wall: Duration,
 }
 
-/// `DS_GUEST_CLOCK_DIV=<n>` (diagnosis, at boot, 2 to 16; off by default): the title's time runs n
-/// times slower than real time, every source from the one scale so that they agree: process
-/// time, the clocks (monotonic, uptime, CPU time, wall clock), the TSC (its counter stays the
-/// host's, read with rdtsc or through the library; its reported frequency is n times the host's,
-/// so a tick count converts to n times less time), sleeps (n times as long), the vblanks (their
-/// rate over n, `videoout`) and the process times stamped on vblanks, flips and pad states.
-/// So a frame made in 70 ms at n = 4 steps the game by about 17 ms, as at 60 frames a second:
-/// what is wrong only at a low frame rate (a step of the game's own timing, temporal filters,
-/// motion blur) goes away. Not covered: relative timeouts of waits (semaphores, event flags,
-/// condition variables: safety limits, not the game's clock) and audio output, which consumes
-/// its buffers in real time.
+/// `DS_GUEST_CLOCK_DIV=<n>` (diagnosis, at boot, 2 to 16; off by default), or live with
+/// `tune guest_clock_div <n>` (`set_clock_div`): the title's time runs n times slower than real
+/// time, every source from the one scale so that they agree: process time, the clocks
+/// (monotonic, uptime, CPU time, wall clock), the library's TSC counter (`guest_tsc`: the title's
+/// time in ticks of the host's frequency, which is what it is told; a TSC read with the
+/// instruction itself stays the host's), sleeps (n times as long), the vblanks (their rate over
+/// n, `videoout`) and the process times and counters stamped on vblanks, flips, pad states and
+/// memory-command time writes. So a frame made in 70 ms at n = 4 steps the game by about 17 ms,
+/// as at 60 frames a second: what is wrong only at a low frame rate (a step of the game's own
+/// timing, temporal filters, motion blur) goes away. A change goes on from the title's time then
+/// (never backwards). Not covered: relative timeouts of waits (semaphores, event flags,
+/// condition variables: safety limits, not the game's clock). Audio output is paced to it
+/// (`pace_audio`).
 pub fn clock_div() -> u32 {
-    static DIV: OnceLock<u32> = OnceLock::new();
-    *DIV.get_or_init(|| {
+    boot_div();
+    DIV.load(Ordering::Relaxed)
+}
+
+/// The divisor now (`clock_div`); 1 until the boot setting or `tune guest_clock_div` sets one.
+static DIV: AtomicU32 = AtomicU32::new(1);
+/// Whether the title's time has ever been scaled: from then on it is `Scale`'s, never the host's.
+static SCALED: AtomicBool = AtomicBool::new(false);
+/// The title's time and the real time (both since the start) at the last change of the divisor.
+static SCALE: parking_lot::RwLock<Scale> = parking_lot::RwLock::new(Scale { guest: Duration::ZERO, real: Duration::ZERO, div: 1 });
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Scale {
+    guest: Duration,
+    real: Duration,
+    div: u32,
+}
+
+impl Scale {
+    /// The title's time at real time `real` (since the start): from the last change at 1/div.
+    fn guest_at(&self, real: Duration) -> Duration {
+        self.guest + real.saturating_sub(self.real) / self.div
+    }
+
+    /// The scale after a change to `div` at real time `real`: the title's time goes on from where
+    /// it is (never backwards), at the new rate.
+    fn rebased(&self, real: Duration, div: u32) -> Scale {
+        Scale { guest: self.guest_at(real).max(self.guest), real: real.max(self.real), div: div.clamp(1, 16) }
+    }
+}
+
+/// `DS_GUEST_CLOCK_DIV` read once, at the first use: the divisor from the start.
+fn boot_div() {
+    static BOOT: OnceLock<()> = OnceLock::new();
+    BOOT.get_or_init(|| {
         let n = div_of(std::env::var("DS_GUEST_CLOCK_DIV").ok().as_deref());
         if n > 1 {
             crate::info!("the title's clock runs {n} times slower than real time (DS_GUEST_CLOCK_DIV, diagnosis)");
+            *SCALE.write() = Scale { guest: Duration::ZERO, real: Duration::ZERO, div: n };
+            DIV.store(n, Ordering::Relaxed);
+            SCALED.store(true, Ordering::Release);
         }
-        n
-    })
+    });
+}
+
+/// `tune guest_clock_div <n>` (diagnosis, 1 to 16): from now on the title's time runs n times
+/// slower than real time (1: at real time again), every source together (process time, clocks,
+/// the library's TSC counter, sleeps, vblanks, audio pacing), going on from its value now.
+/// A TSC read with the instruction itself (not through the library) stays the host's.
+pub fn set_clock_div(n: u32) -> u32 {
+    boot_div();
+    let n = n.clamp(1, 16);
+    let real = CLOCK.get().map_or(Duration::ZERO, |c| c.start.elapsed());
+    let mut g = SCALE.write();
+    *g = g.rebased(real, n);
+    DIV.store(n, Ordering::Relaxed);
+    SCALED.store(true, Ordering::Release);
+    crate::info!("the title's clock runs {n} times slower than real time from its {:.3} s on (tune guest_clock_div)", g.guest.as_secs_f64());
+    n
 }
 
 /// `DS_GUEST_CLOCK_DIV`'s value as the divisor: 2 to 16, anything else 1 (off).
@@ -92,7 +148,7 @@ pub fn init() {
         #[cfg(not(target_arch = "aarch64"))]
         let hz = ((c1 - c0) as f64 / dt) as u64;
         crate::info!("TSC frequency calibrated at {:.3} MHz", hz as f64 / 1e6);
-        Clock { start: Instant::now(), tsc_hz: hz, wall: realtime() }
+        Clock { start: Instant::now(), tsc0: crate::hostarch::cycles(), tsc_hz: hz, wall: realtime() }
     });
 }
 
@@ -111,7 +167,12 @@ pub fn guest_time_us() -> u64 {
 }
 
 fn guest_elapsed() -> Duration {
-    guest_span(clock().start.elapsed())
+    let real = clock().start.elapsed();
+    boot_div();
+    if !SCALED.load(Ordering::Acquire) {
+        return real;
+    }
+    SCALE.read().guest_at(real)
 }
 
 /// The host's TSC frequency.
@@ -119,9 +180,26 @@ pub fn tsc_hz() -> u64 {
     clock().tsc_hz
 }
 
-/// The TSC frequency the title is told (`clock_div` times the host's).
+/// The TSC frequency the title is told: the host's (the divisor can change while the title runs,
+/// after it read the frequency: the library's counter is scaled instead, `guest_tsc`).
 pub fn guest_tsc_hz() -> u64 {
-    clock().tsc_hz * clock_div() as u64
+    clock().tsc_hz
+}
+
+/// The TSC counter the library gives the title: the host's until the title's time is scaled, then
+/// the counter at the start plus the title's time in ticks.
+pub fn guest_tsc() -> u64 {
+    boot_div();
+    if !SCALED.load(Ordering::Acquire) {
+        return crate::hostarch::cycles();
+    }
+    let c = clock();
+    c.tsc0.wrapping_add(ticks_of(guest_elapsed(), c.tsc_hz))
+}
+
+/// `d` in ticks of `hz`.
+fn ticks_of(d: Duration, hz: u64) -> u64 {
+    (d.as_nanos() * hz as u128 / 1_000_000_000) as u64
 }
 
 #[cfg(unix)]
@@ -136,7 +214,8 @@ fn realtime() -> Duration {
 /// The wall clock as the title sees it: real while its clock runs at real time, else from the
 /// start's wall time at the title's rate.
 fn guest_realtime() -> Duration {
-    if clock_div() == 1 {
+    boot_div();
+    if !SCALED.load(Ordering::Acquire) {
         return realtime();
     }
     clock().wall + guest_elapsed()
@@ -218,9 +297,9 @@ sysv! {
         0
     }
     fn sceKernelGetProcessTime() -> u64 { guest_time_us() }
-    fn sceKernelGetProcessTimeCounter() -> u64 { crate::hostarch::cycles() }
+    fn sceKernelGetProcessTimeCounter() -> u64 { guest_tsc() }
     fn sceKernelGetProcessTimeCounterFrequency() -> u64 { guest_tsc_hz() }
-    fn sceKernelReadTsc() -> u64 { crate::hostarch::cycles() }
+    fn sceKernelReadTsc() -> u64 { guest_tsc() }
     fn sceKernelGetTscFrequency() -> u64 { guest_tsc_hz() }
     fn sceKernelUsleep(us: u32) -> i32 { sleep_us(us as u64); 0 }
     fn sceKernelSleep(s: u32) -> i32 { crate::hle::kernel::guest_exception::sleep(real_span(Duration::from_secs(s as u64)), std::thread::sleep); 0 }
@@ -318,13 +397,31 @@ mod tests {
         assert_eq!(clock_div(), 1);
         let d = Duration::from_millis(70);
         assert_eq!((guest_span(d), real_span(d)), (d, d));
-        // With n: a span of real time is 1/n of the title's, its sleeps n times as long, and a TSC
-        // tick count over the reported frequency (n times the host's) gives the same 1/n.
+        // With n: a span of real time is 1/n of the title's and its sleeps n times as long; the
+        // library's TSC counter advances by the title's time in ticks of the host's frequency.
         let n = 4u32;
         let hz = 3_000_000_000u64;
-        let ticks = (d.as_secs_f64() * hz as f64) as u64;
         assert_eq!(d / n, Duration::from_micros(17_500));
-        assert_eq!(Duration::from_secs_f64(ticks as f64 / (hz * n as u64) as f64).as_micros(), (d / n).as_micros());
+        assert_eq!(ticks_of(d / n, hz), 52_500_000);
         assert_eq!(Duration::from_micros(17_500) * n, d);
+    }
+
+    #[test]
+    fn the_divisor_changes_live_and_time_never_goes_back() {
+        let ms = Duration::from_millis;
+        let s = Scale { guest: Duration::ZERO, real: Duration::ZERO, div: 1 };
+        // At real time first: the title's time is the real time.
+        assert_eq!(s.guest_at(ms(10_000)), ms(10_000));
+        // To 4 at 10 s: from 10 s of the title's time on, a quarter as fast.
+        let s4 = s.rebased(ms(10_000), 4);
+        assert_eq!((s4.guest_at(ms(10_000)), s4.guest_at(ms(10_400)), s4.guest_at(ms(14_000))), (ms(10_000), ms(10_100), ms(11_000)));
+        // Back to 1 at 14 s: on from 11 s at real time, no jump.
+        let s1 = s4.rebased(ms(14_000), 1);
+        assert_eq!((s1.guest_at(ms(14_000)), s1.guest_at(ms(15_000))), (ms(11_000), ms(12_000)));
+        // A change dated before the last one (a racing reader's clock) never moves time back.
+        let back = s1.rebased(ms(13_000), 2);
+        assert!(back.guest_at(ms(13_000)) >= ms(11_000) && back.real == ms(14_000));
+        // The divisor is held to 1..16.
+        assert_eq!((s.rebased(ms(1), 0).div, s.rebased(ms(1), 99).div), (1, 16));
     }
 }
