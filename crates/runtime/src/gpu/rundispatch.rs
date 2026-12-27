@@ -921,6 +921,81 @@ mod tests {
         }
     }
 
+    /// A cube's faces read as the layers of a 2D array (coordinates from 0 to 1, slice * 6 + face),
+    /// of one cube and of an array of two, and by a cube instruction (from 1 to 2): the same texels.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_cubes_faces_are_read_as_layers() {
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled(), "a device");
+        let [table, out, faces]: [u64; 3] = [0x10_0000, 0x20_0000, 0x40_0000];
+        const SIDE: u32 = 64;
+        let texel = |face: u32, x: u32, y: u32| (face << 12 | y << 6 | x) as f32;
+        for (cubes, dim) in [(1u32, 3u32), (1, 5), (2, 5)] {
+            // Eight texels of each face, one an invocation.
+            let n = cubes * 6 * 8;
+            let base: f32 = if dim == 3 { 1.0 } else { 0.0 };
+            let d = super::Dispatch {
+                wave64: false,
+                rsrc1: super::RSRC1_TITLE,
+                rsrc2: 12 << 1,
+                threads: [n, 1, 1],
+                groups: [1, 1, 1],
+                sized: None,
+                lds: 0,
+                code_orig: 0,
+                code: vec![
+                    0xF40C_0400, 0xFA00_0000,                         // s_load_dwordx8 s[16:23], s[0:1], 0
+                    0x2C02_0083,                                      // v_lshrrev_b32 v1, 3, v0 (the face)
+                    0x3604_0087,                                      // v_and_b32 v2, 7, v0
+                    0x3A06_0485,                                      // v_xor_b32 v3, 5, v2
+                    0x7E08_0D02,                                      // v_cvt_f32_u32 v4, v2
+                    0x7E0A_0D03,                                      // v_cvt_f32_u32 v5, v3
+                    0x7E0C_0D01,                                      // v_cvt_f32_u32 v6, v1
+                    0x1008_08FF, 0.125f32.to_bits(),                  // v_mul_f32 v4, 0.125, v4
+                    0x100A_0AFF, 0.125f32.to_bits(),                  // v_mul_f32 v5, 0.125, v5
+                    0x0608_08FF, (base + 3.5 / 64.0).to_bits(),       // v_add_f32 v4, texel 3's centre, v4
+                    0x060A_0AFF, (base + 1.5 / 64.0).to_bits(),       // v_add_f32 v5, texel 1's centre, v5
+                    0xBF8C_0000,                                      // s_waitcnt 0
+                    0xF09C_0100 | dim << 3, 0x0044_0704,              // image_sample_lz v7, v[4:6], s[16:23], s[8:11]
+                    0xBF8C_0000,                                      // s_waitcnt 0
+                    0x3410_0082,                                      // v_lshlrev_b32 v8, 2, v0
+                    0xE070_1000, 0x8001_0708,                         // buffer_store_dword v7, v8, s[4:7] offen
+                    0xBF81_0000,                                      // s_endpgm
+                ],
+                // (The sampler: the nearest texel, clamped to the edge.)
+                user: [table as u32, 0, 0, 0].into_iter().chain(rdna::conformance::raw_buffer(out, 4 * n)).chain([0x92, 0, 0, 0]).collect(),
+                buffers: vec![
+                    (table, vec![0; 32]),
+                    (out, vec![0; 4 * n as usize]),
+                    (faces, (0..cubes * 6 * SIDE * SIDE).flat_map(|i| (i as f32).to_le_bytes()).collect()),
+                ],
+                computes_addresses: true,
+                from: Some(rdna::translate::PT_BASE + (1 << 30)),
+            };
+            let placed = d.place().unwrap();
+            let (at, w, h) = (placed[2].at, SIDE - 1, SIDE - 1);
+            // FORMAT 22 (32_FLOAT), linear, one level, a cube of `cubes` * 6 faces.
+            let t = [(at >> 8) as u32, (at >> 40) as u32 & 0xFF | 22 << 20 | (w & 3) << 30, w >> 2 | h << 14, 0xFAC | 11 << 28, cubes * 6 - 1, 0, 0, 0];
+            let seen = crate::gpu::desc::Tsharp::decode(&t);
+            assert_eq!((seen.base, seen.width, seen.height, seen.format, seen.ty, seen.sw_mode, seen.last_level), (at, SIDE, SIDE, 22, 11, 0, 0));
+            for (i, &w) in t.iter().enumerate() {
+                // SAFETY: the table placed above, eight dwords.
+                unsafe { (::platform::guestspace::host(placed[0].at) as *mut u32).add(i).write_volatile(w) };
+            }
+            let got: Vec<f32> = super::words(&d.send(&placed).unwrap().0[1]).into_iter().map(f32::from_bits).collect();
+            let want: Vec<f32> = (0..n).map(|i| texel(i >> 3, 8 * (i & 7) + 3, 8 * ((i & 7) ^ 5) + 1)).collect();
+            assert_eq!(got, want, "{cubes} cube(s), instruction DIM {dim}");
+        }
+    }
+
     /// Stores through a V# only the program knows (it lies in a table at an index read from memory),
     /// into a page no binding ever named: the mirror, sparse, has no memory there, and the store
     /// made to its copy too is dropped by the card. Guest memory has the values. Then the page is
@@ -1014,6 +1089,7 @@ mod tests {
         assert_eq!(mirror(), before, "a store went to where the mirror would be");
     }
 
+<<<<<<< HEAD
     /// Workgroup memory past 48 KiB: two groups of 64 lanes with 16128 dwords of LDS each write
     /// dwords 12288..16127 (60 a lane, `(group << 16 | lane) + k`), and after a barrier each lane
     /// sums the 60 its mirror lane (63 - lane) wrote. A size cut to 12288 dwords read 0 there.
@@ -1070,6 +1146,123 @@ mod tests {
         let got = super::words(&d.run().unwrap()[0]);
         let want: Vec<u32> = (0..128u32).map(|i| (i / 64) << 16 | (63 - i % 64)).map(|w| K * w + K * (K - 1) / 2).collect();
         assert_eq!(got, want);
+=======
+    /// Formatted loads and stores through V#s only the program knows: every format a V# can name,
+    /// with the plain DST_SEL and with drawn ones, at every offset in a dword, inside the data, over
+    /// the V#'s end and over the last page there is memory for. What they give is held against
+    /// `SUMS`, taken where each component was loaded by itself.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn formats_named_at_run_time_read_and_store_the_same_bits() {
+        use rdna::asm::{Asm, Src::*};
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_RUNTIME_BUFFER_WRITES", "1"), ("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled() && crate::gpu::fe2::on(), "front end 2");
+        const LANES: usize = 64;
+        const KINDS: [&str; 3] = ["inside the data", "over the V#'s end", "over the last page"];
+        const SWIZZLES: usize = 4;
+        const CASES: usize = 128 * KINDS.len() * SWIZZLES;
+        // The bytes a case stores (16 a lane) and the dwords it loads (16 a lane, 13 used).
+        const STORED: usize = LANES * 16;
+        const LOADED: usize = LANES * 64;
+        const DATA: usize = crate::mem::PAGE as usize * 4;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut draw = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as u32
+        };
+        // s[0:1] the table of V#s, s[4:7] what the loads give, s8 the group.
+        let mut a = Asm::new();
+        a.sop2("s_lshl_b32", 12, S(8), I(5));
+        a.sop2("s_add_u32", 12, S(0), S(12));
+        a.sop2("s_addc_u32", 13, S(1), I(0));
+        a.raw(&[0xF40C_0406, 0xFA00_0000]); // s_load_dwordx8 s[16:23], s[12:13], 0
+        a.sopp("s_waitcnt", 0);
+        a.sop2("s_lshl_b32", 14, S(8), I(12));
+        a.vop2("v_lshlrev_b32", 20, I(6), 0);
+        a.vop2("v_lshlrev_b32", 21, I(4), 0);
+        for (name, v) in [("x", 1), ("xy", 2), ("xyz", 4), ("xyzw", 7), ("d16_xyzw", 11), ("d16_x", 13)] {
+            a.mubuf(&format!("buffer_load_format_{name}"), v, 0, 16, I(0), 0, true, false);
+        }
+        a.sopp("s_waitcnt", 0);
+        a.mubuf("buffer_store_format_xyzw", 7, 21, 20, I(0), 0, true, false);
+        for k in 0..13 {
+            a.mubuf("buffer_store_dword", 1 + k, 20, 4, S(14), 4 * k, true, false);
+        }
+        a.end();
+        let code = a.words();
+        let decoded = rdna::decode_program(&code).unwrap();
+        assert!(decoded.iter().any(|i| i.name() == Some("s_load_dwordx8")));
+        let plan = rdna::analysis::analyze(&decoded, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        // (One table, so one resource for what is loaded from and what is stored to.)
+        assert!(plan.resources.iter().any(|r| r.runtime && r.written && r.read && r.formatted), "{:?}", plan.resources);
+        let [table, out, stored, data]: [u64; 4] = [0x10_0000, 0x1000_0000, 0x2000_0000, 0x3000_0000];
+        let bytes: Vec<u8> = (0..DATA / 4).flat_map(|_| draw().to_le_bytes()).collect();
+        let d = super::Dispatch {
+            wave64: false,
+            rsrc1: super::RSRC1_TITLE,
+            rsrc2: 8 << 1 | 1 << 7,
+            threads: [LANES as u32, 1, 1],
+            groups: [CASES as u32, 1, 1],
+            sized: None,
+            lds: 0,
+            code_orig: 0,
+            code,
+            user: [table as u32, 0, 0, 0].into_iter().chain(rdna::conformance::raw_buffer(out, (CASES * LOADED) as u32)).collect(),
+            // (The data last: there is no memory after it.)
+            buffers: vec![(table, vec![0; CASES * 32]), (out, vec![0; CASES * LOADED]), (stored, vec![0; CASES * STORED]), (data, bytes)],
+            computes_addresses: true,
+            from: Some(rdna::translate::PT_BASE + (1 << 30)),
+        };
+        let placed = d.place().unwrap();
+        for case in 0..CASES {
+            let (format, kind, swizzle) = ((case / SWIZZLES / KINDS.len()) as u32, case / SWIZZLES % KINDS.len(), case % SWIZZLES);
+            let sel = if swizzle == 0 { 0xFAC } else { (0..4).fold(0, |x, k| x | [0, 1, 4, 5, 6, 7][draw() as usize % 6] << (3 * k)) };
+            let end = placed[3].at + DATA as u64;
+            let (at, len) = match kind {
+                0 => (placed[3].at + (draw() as usize % (DATA / 2)) as u64, 4096),
+                1 => (placed[3].at + (draw() as usize % (DATA / 2)) as u64, 24 + draw() % 32),
+                _ => (end - 24 - (draw() % 32) as u64, 4096),
+            };
+            let word3 = |w: [u32; 4]| [w[0], w[1], w[2], sel | format << 12 | 3 << 28];
+            let to = placed[2].at + (case * STORED) as u64;
+            let words = word3(rdna::conformance::raw_buffer(at, len)).into_iter().chain(word3(rdna::conformance::raw_buffer(to, STORED as u32)));
+            for (i, w) in words.enumerate() {
+                // SAFETY: the table placed above, eight dwords a case inside it.
+                unsafe { (::platform::guestspace::host(placed[0].at) as *mut u32).add(case * 8 + i).write_volatile(w) };
+            }
+        }
+        let (after, _) = d.send(&placed).unwrap();
+        if let Ok(path) = std::env::var("DS_RT_FORMATS_OUT") {
+            std::fs::write(path, [&after[1][..], &after[2][..]].concat()).unwrap();
+        }
+        let mut sums = [[0xCBF2_9CE4_8422_2325u64; 2]; KINDS.len()];
+        for case in 0..CASES {
+            let kind = case / SWIZZLES % KINDS.len();
+            for (sum, part) in sums[kind].iter_mut().zip([&after[1][case * LOADED..][..LOADED], &after[2][case * STORED..][..STORED]]) {
+                for &b in part {
+                    *sum = (*sum ^ b as u64).wrapping_mul(0x100_0000_01B3);
+                }
+            }
+        }
+        let filled = after[1].iter().filter(|&&b| b != 0).count();
+        println!("sums (loads, stores) {sums:#x?}; {filled} bytes of {} loaded are not 0", after[1].len());
+        assert!(filled > after[1].len() / 20, "the loads gave next to nothing");
+        const SUMS: Option<[[u64; 2]; KINDS.len()]> = None;
+        for (k, want) in SUMS.iter().flatten().enumerate() {
+            assert_eq!(&sums[k], want, "(loads, stores) {}", KINDS[k]);
+        }
+>>>>>>> a2da96849
     }
 
     #[test]
@@ -1201,6 +1394,7 @@ mod tests {
         }
     }
 
+<<<<<<< HEAD
     /// A tessellated draw's hull pass with its parameters (first patch, patches, index buffer
     /// address, base vertex) appended to its data, as a hull stage with 12 user SGPRs has them
     /// (12 + 5 > the 16 compute user registers), and one with 4 that has them in registers: two
@@ -1219,11 +1413,28 @@ mod tests {
         // index buffers, the output's reset) end the process with SIGSEGV.)
         unsafe {
             for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_TRACK", "1"), ("DS_TESS", "1"), ("DS_TESS_PASSES", "1")] {
+=======
+    /// Four dwords at a time through V#s from a table, in a program long enough to load them one by
+    /// one in a loop where they are not one access: at every offset off 16 bytes, over the end of
+    /// the V#'s range, over a page's end, around 4 GiB, into memory nobody mapped; the V#'s base at
+    /// every dword of its 16 bytes, its range down to less than one load. Every dword as the rules
+    /// say. The same by an index too, of a V# with stride 0 and with stride 12: all of it what a
+    /// short program gives, which loads the four side by side.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn four_dwords_loaded_one_by_one_are_the_same_at_every_edge() {
+        use rdna::asm::{Asm, Src::*};
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_RUNTIME_BUFFER_WRITES", "1"), ("DS_GPU", "1"), ("DS_FE2", "1")] {
+>>>>>>> a2da96849
                 std::env::set_var(k, v);
             }
         }
         crate::mem::reserve_guest_range().unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+<<<<<<< HEAD
         assert!(crate::gpu::exec::enabled(), "the GPU path");
         assert!(crate::gpu::track::protected(), "write tracking (DS_TRACK=1)");
         // 4 patches a threadgroup of 3 control points in and out; triangle domain.
@@ -1316,5 +1527,109 @@ mod tests {
                 prev = Some(seen);
             }
         }
+=======
+        assert!(crate::gpu::exec::enabled() && crate::gpu::fe2::on(), "front end 2");
+        const LANES: usize = 64;
+        const DATA: usize = crate::mem::PAGE as usize * 2;
+        const LENS: [usize; 6] = [DATA - 16, 5000, 1004, 20, 8, 2 * DATA];
+        const CASES: usize = LENS.len() * 4;
+        const PAGE4K: u32 = 4096;
+        // s[0:1] the table (a V# to load through, one for the lanes' offsets), s[4:7] what is loaded,
+        // s8 the group.
+        let program = |indexed: bool, long: bool| {
+            let mut a = Asm::new();
+            a.sop2("s_lshl_b32", 12, S(8), I(5));
+            a.sop2("s_add_u32", 12, S(0), S(12));
+            a.sop2("s_addc_u32", 13, S(1), I(0));
+            a.raw(&[0xF40C_0406, 0xFA00_0000]); // s_load_dwordx8 s[16:23], s[12:13], 0
+            a.sopp("s_waitcnt", 0);
+            a.sop2("s_lshl_b32", 14, S(8), I(10));
+            a.vop2("v_lshlrev_b32", 20, I(4), 0);
+            a.vop2("v_lshlrev_b32", 21, I(2), 0);
+            a.mubuf("buffer_load_dword", 1, 21, 20, I(0), 0, true, false);
+            a.sopp("s_waitcnt", 0);
+            // (By index: the lane's number, and the offset behind it.)
+            a.vop1("v_mov_b32", 24, V(0));
+            a.vop1("v_mov_b32", 25, V(1));
+            a.mubuf("buffer_load_dwordx4", 2, if indexed { 24 } else { 1 }, 16, I(0), 0, true, indexed);
+            a.sopp("s_waitcnt", 0);
+            for k in 0..4 {
+                a.mubuf("buffer_store_dword", 2 + k, 20, 4, S(14), 4 * k, true, false);
+            }
+            a.raw(&vec![0x7E00_0000; if long { 3000 } else { 1 }]); // v_nop
+            a.end();
+            a.words()
+        };
+        let mut sums = Vec::new();
+        for from in [rdna::translate::PT_BASE + (1 << 30), 0x50_0000_0000] {
+            for (indexed, stride) in [(false, 0u32), (true, 0), (true, 12)] {
+                let mut both = Vec::new();
+                for long in [false, true] {
+                    let code = program(indexed, long);
+                    let [table, out, offsets, data]: [u64; 4] = [0x10_0000, 0x1000_0000, 0x2000_0000, 0x3000_0000];
+                    let bytes: Vec<u8> = (0..DATA as u32 / 4).flat_map(|i| (i.wrapping_mul(0x9E37_79B1) | 1).to_le_bytes()).collect();
+                    let d = super::Dispatch {
+                        wave64: false,
+                        rsrc1: super::RSRC1_TITLE,
+                        rsrc2: 8 << 1 | 1 << 7,
+                        threads: [LANES as u32, 1, 1],
+                        groups: [CASES as u32, 1, 1],
+                        sized: None,
+                        lds: 0,
+                        code_orig: 0,
+                        code: code.clone(),
+                        user: [table as u32, 0, 0, 0].into_iter().chain(rdna::conformance::raw_buffer(out, (CASES * LANES * 16) as u32)).collect(),
+                        // (The data last: there is no memory after it.)
+                        buffers: vec![(table, vec![0; CASES * 32]), (out, vec![0xEE; CASES * LANES * 16]), (offsets, vec![0; CASES * LANES * 4]), (data, bytes.clone())],
+                        computes_addresses: true,
+                        from: Some(from),
+                    };
+                    let placed = d.place().unwrap();
+                    // SAFETY: the table and the offsets placed above, dwords inside them.
+                    let put = |k: usize, i: usize, w: u32| unsafe { (::platform::guestspace::host(placed[k].at) as *mut u32).add(i).write_volatile(w) };
+                    let of = |case: usize, lane: usize| {
+                        let (shift, len, l) = ((case % 4 * 4) as u32, LENS[case / 4] as u32, lane as u32 % 16 * 4);
+                        match lane / 16 {
+                            0 => l,
+                            1 => len.min(DATA as u32 - shift).wrapping_sub(32).wrapping_add(l),
+                            2 => PAGE4K - 32 - shift + l,
+                            _ => 0xFFFF_FFE0u32.wrapping_add(l),
+                        }
+                    };
+                    for case in 0..CASES {
+                        let mut through = rdna::conformance::raw_buffer(placed[3].at + (case % 4 * 4) as u64, LENS[case / 4] as u32);
+                        through[1] |= stride << 16;
+                        let lanes = rdna::conformance::raw_buffer(placed[2].at + (case * LANES * 4) as u64, LANES as u32 * 4);
+                        through.into_iter().chain(lanes).enumerate().for_each(|(i, w)| put(0, 8 * case + i, w));
+                        (0..LANES).for_each(|lane| put(2, case * LANES + lane, of(case, lane)));
+                    }
+                    let got = super::words(&d.send(&placed).unwrap().0[1]);
+                    let mut wrong = Vec::new();
+                    for (i, &g) in got.iter().enumerate() {
+                        let (case, lane, k) = (i / 4 / LANES, i / 4 % LANES, i as u32 % 4);
+                        let (shift, o) = ((case % 4 * 4) as u32, of(case, lane).wrapping_add(4 * k));
+                        // (By index, and where an offset wraps to less than the base, as they count from the
+                        // base's 16 bytes on: the comparison with the short program alone.)
+                        if indexed || shift != 0 && o >= 0u32.wrapping_sub(shift) {
+                            continue;
+                        }
+                        let at = shift as usize + o as usize;
+                        let want = if o as u64 + 4 <= LENS[case / 4] as u64 && at + 4 <= DATA { u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) } else { 0 };
+                        if g != want {
+                            wrong.push(format!("base +{shift}, {} bytes, offset {:#x}, dword {k}: {g:#x}, not {want:#x}", LENS[case / 4], of(case, lane)));
+                        }
+                    }
+                    let sum = got.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &w| (h ^ w as u64).wrapping_mul(0x100_0000_01B3));
+                    println!("four dwords, memory from {from:#x}, by index {indexed}, stride {stride}, long {long}: {} loads, {} dwords not 0, {} wrong, sum {sum:#x}", got.len() / 4, got.iter().filter(|&&w| w != 0).count(), wrong.len());
+                    assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(12)]);
+                    both.push(got);
+                    sums.push(sum);
+                }
+                let apart = both[0].iter().zip(&both[1]).position(|(x, y)| x != y);
+                assert_eq!(apart, None, "by index {indexed}, stride {stride}: the first dword that differs between the short and the long program");
+            }
+        }
+        println!("sums {sums:x?}");
+>>>>>>> a2da96849
     }
 }
