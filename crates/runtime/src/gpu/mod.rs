@@ -16,6 +16,7 @@ pub mod capture;
 pub mod nan_probe;
 pub mod planes;
 pub mod cp;
+pub mod drawlog;
 pub mod front;
 pub mod ircheck;
 pub mod labelhold;

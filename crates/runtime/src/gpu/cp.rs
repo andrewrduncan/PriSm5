@@ -7538,6 +7538,10 @@ impl Cp {
     }
 
     fn dispatch(&mut self, groups: [u32; 3], initiator: u32) {
+        if super::drawlog::on() {
+            let user = super::drawlog::hash((0x240..0x250).map(|r| self.reg(Space::Sh, r)));
+            self.log_draw(2, [groups[0], groups[1], groups[2], initiator, user, 0], "");
+        }
         if super::replay_guest::active() {
             let mut digest = self.guest_work_digest(b"dispatch");
             let state = digest.value();
@@ -7915,6 +7919,19 @@ impl Cp {
         }
     }
 
+    /// One record of the draw log (`drawlog`): the programs, targets and state as they are now.
+    fn log_draw(&self, kind: u32, args: [u32; 6], outcome: &str) {
+        let c = |r: u32| self.reg(Space::Ctx, r);
+        let program = |lo: u32| (self.reg(Space::Sh, lo) as u64) << 8 | (self.reg(Space::Sh, lo + 1) as u64 & 0xFF) << 40;
+        let compute = kind == 2;
+        // (PS and ES programs, or CS; DB_Z_READ_BASE, CB_COLOR0_BASE; DB_RENDER_CONTROL,
+        // DB_DEPTH_CLEAR, CB_TARGET_MASK, DB_DEPTH_CONTROL, PA_CL_VPORT_XSCALE..ZOFFSET.)
+        let programs = if compute { [program(0x20C), 0] } else { [program(0x8), program(0xC8)] };
+        let state = super::drawlog::hash([0, 0xB, 0x8E, 0x200].into_iter().chain(0x10F..0x115).map(c));
+        let targets = if compute { [0; 3] } else { [c(0x12), c(0x318), state] };
+        super::drawlog::note(super::drawlog::Entry { kind, by: &self.name, packet: self.cur_packet, programs, targets, args, outcome });
+    }
+
     fn draw_plain(&mut self, args: super::exec::DrawArgs) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Draw);
         let _detail = super::timeline::detail("record: draw wrapper");
@@ -7972,6 +7989,10 @@ impl Cp {
         float_mode_census(self, "gs", 0x08A);
         float_mode_census(self, "hs", 0x10A);
         self.last_draw = e.draw(self, args);
+        if super::drawlog::on() {
+            let first = args.index.map_or(0, |(at, size)| ((at - self.index_base.min(at)) / size.max(1) as u64) as u32);
+            self.log_draw(1, [args.count, args.instances, first, args.base_vertex.unwrap_or(0) as u32, args.first_instance, e.stopped as u32], &self.last_draw);
+        }
         self.exec = Some(e);
         self.split_if_due();
     }
@@ -8246,6 +8267,7 @@ impl Cp {
         self.clear_base_vertex(vtx_loc);
         let mut count = max_count;
         let mut count_src = format!("max {count}");
+        let mut count_read = max_count;
         MDI_PACKETS.fetch_add(1, Ordering::Relaxed);
         if let Some(ca) = count_address {
             MDI_COUNT_FROM_MEMORY.fetch_add(1, Ordering::Relaxed);
@@ -8254,6 +8276,7 @@ impl Cp {
             let mem = if guest_readable(ca, 4) { Some(unsafe { rd32(ca) }) } else { None };
             count_src = format!("max {count}, memory {ca:#x} = {mem:?}");
             count = mem.map_or(0, |m| count.min(m));
+            count_read = mem.unwrap_or(u32::MAX);
         }
         let capturing = super::capture::capturing();
         let mut subs: Vec<String> = Vec::new();
@@ -8278,6 +8301,7 @@ impl Cp {
             return "not executed (8-bit indices)".into();
         };
         let (mut drawn, mut outcome) = (0u32, String::new());
+        let log_from = super::drawlog::on().then(|| self.multi_draw_at(self.cur_packet));
         for i in self.multi_draw_at(self.cur_packet)..count.min(1 << 16).min(self.multi_to) {
             let a = self.draw_indirect_base + offset as u64 + i as u64 * stride;
             if !guest_readable(a, rec) {
@@ -8326,6 +8350,12 @@ impl Cp {
             drawn += 1;
             MDI_DRAWS.fetch_add(1, Ordering::Relaxed);
             outcome = std::mem::take(&mut self.last_draw).into_owned();
+        }
+        if let Some(from) = log_from {
+            let first = self.draw_indirect_base + offset as u64;
+            let all = (0..count.min(1 << 16) as u64).flat_map(|i| (0..rec / 4).map(move |k| first + i * stride + 4 * k));
+            let hash = super::drawlog::hash(all.map(|a| if guest_readable(a, 4) { unsafe { rd32(a) } } else { 0 }));
+            self.log_draw(3, [count_read, count, from, drawn, hash, max_count], &outcome);
         }
         let detail = if capturing { format!(" [count {count_src}, stride {stride}, args {}]", subs.join(" ")) } else { String::new() };
         format!("{drawn} of {count} draws ({}){detail}", if drawn > 0 { outcome } else { "none".into() })
