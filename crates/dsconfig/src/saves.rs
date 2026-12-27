@@ -146,10 +146,6 @@ fn copy_meta(src: &Path, dst: &Path) -> std::io::Result<u64> {
 /// and keeps its own metadata; its game files are replaced. `from` is left as it is.
 pub fn import(from: &Path, saves: &Path, title: &str, stamp: &str) -> Report {
     let mut r = Report::default();
-    if from.file_name().and_then(|n| n.to_str()).is_some_and(|n| title_id(n) && !n.eq_ignore_ascii_case(title)) {
-        r.notes.push(format!("{} belongs to another title; {title} left unchanged", from.display()));
-        return r;
-    }
     let found = find(from);
     if found.is_empty() {
         r.notes.push(format!("no save folder (SAVEDATA... or sdimg_SAVEDATA... with USR-DATA, at most {DEPTH} folders down) in {}", from.display()));
@@ -921,13 +917,15 @@ mod tests {
     }
 
     #[test]
-    fn a_top_level_title_folder_goes_only_to_its_own_title() {
+    fn automatic_import_leaves_other_titles_and_manual_import_accepts_them() {
         let base = tmp("top-title"); let saves = base.join("saves");
         let source = saves.join("ABCD12345"); save(&source.join("SAVEDATA0Slot"), "first progress");
         assert!(misplaced(&saves, "WXYZ67890").is_empty());
         assert_eq!(misplaced(&saves, "ABCD12345"), vec![source.clone()]);
-        assert!(import(&source, &saves, "WXYZ67890", "s").imported.is_empty());
-        assert!(!saves.join(USER).join("WXYZ67890").exists());
+        let r = import(&source, &saves, "WXYZ67890", "s");
+        assert_eq!(r.imported.len(), 1, "{:?}", r.notes);
+        assert_eq!(std::fs::read_to_string(saves.join(USER).join("WXYZ67890/SAVEDATA0Slot/USR-DATA")).unwrap(), "first progress");
+        assert!(misplaced(&saves, "WXYZ67890").is_empty());
         assert_eq!(std::fs::read_to_string(source.join("SAVEDATA0Slot/USR-DATA")).unwrap(), "first progress");
         let _ = std::fs::remove_dir_all(base);
     }
