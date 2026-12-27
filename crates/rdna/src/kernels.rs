@@ -2520,6 +2520,24 @@ mod gate_tests {
     }
 
     #[test]
+    fn the_stencil_feed_programs_validate_and_pick_byte_s_of_texel_i() {
+        for code in [super::fullscreen_vs(), super::stencil_feed_fs(true), super::stencil_feed_fs(false), super::sample_weighted_fs()] {
+            crate::translate::tests::spirv_val(&code).unwrap();
+        }
+        // The program's arithmetic as written there: byte ((y - y0) * w + x) * tb + s of the band.
+        for tb in [1u32, 2, 4, 8] {
+            let (w, y0) = (5u32, 3u32);
+            let bytes: Vec<u8> = (0..w * 4 * tb).map(|k| (k * 29 + 7) as u8).collect();
+            let words: Vec<u32> = bytes.chunks(4).map(|c| { let mut a = [0u8; 4]; a[..c.len()].copy_from_slice(c); u32::from_le_bytes(a) }).collect();
+            for (x, y, s) in [(0u32, 3u32, 0u32), (4, 4, tb - 1), (2, 6, tb / 2)] {
+                let at = ((y - y0) * w + x) * tb + s;
+                let v = words[(at >> 2) as usize] >> ((at & 3) * 8) & 0xFF;
+                assert_eq!(v as u8, bytes[(((y - y0) * w + x) * tb + s) as usize], "tb {tb} at {x},{y} sample {s}");
+            }
+        }
+    }
+
+    #[test]
     fn stencil_pick_assembles_and_its_index_math_takes_byte_0() {
         crate::translate::tests::spirv_val(&super::stencil_pick()).unwrap();
         // The kernel's arithmetic, as written there, against the reference: each output dword
@@ -3000,6 +3018,231 @@ fn build_stencil_pick() -> Result<Vec<u32>, rspirv::dr::Error> {
 /// tests and the card test compare with.
 pub fn stencil_pick_reference(texels: &[u8], stride: usize) -> Vec<u8> {
     texels.chunks_exact(stride.max(1)).map(|t| t[0]).collect()
+}
+
+/// Dwords of `stencil_feed_fs`'s push constants: the band's texels' device address (low, high),
+/// the band's width, its first row, the texel bytes, and the bit (the discarding way).
+pub static STENCIL_FEED_PC_WORDS: u32 = 6;
+
+/// A full-screen triangle from the vertex index alone (no vertex input): the runtime's own
+/// draws over a whole target, cut to a band by the scissor.
+pub fn fullscreen_vs() -> Vec<u32> {
+    build_fullscreen_vs().expect("full-screen vertex program")
+}
+
+fn build_fullscreen_vs() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32);
+    let v4 = b.type_vector(f32t, 4);
+    let p_in = b.type_pointer(None, StorageClass::Input, i32t);
+    let p_out = b.type_pointer(None, StorageClass::Output, v4);
+    let vid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(vid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::VertexIndex)]);
+    let pos = global(&mut b, p_out, StorageClass::Output);
+    b.decorate(pos, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
+    let (one, two) = (b.constant_bit32(i32t, 1), b.constant_bit32(i32t, 2));
+    let (f0, f1, f2) = (b.constant_bit32(f32t, 0f32.to_bits()), b.constant_bit32(f32t, 1f32.to_bits()), b.constant_bit32(f32t, 2f32.to_bits()));
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    // (Vertices 0, 1, 2 at (-1, -1), (3, -1), (-1, 3): the whole target covered.)
+    let v = b.load(i32t, None, vid, None, [])?;
+    let x = b.shift_left_logical(i32t, None, v, one)?;
+    let x = b.bitwise_and(i32t, None, x, two)?;
+    let y = b.bitwise_and(i32t, None, v, two)?;
+    let x = b.convert_s_to_f(f32t, None, x)?;
+    let y = b.convert_s_to_f(f32t, None, y)?;
+    let x = b.f_mul(f32t, None, x, f2)?;
+    let y = b.f_mul(f32t, None, y, f2)?;
+    let x = b.f_sub(f32t, None, x, f1)?;
+    let y = b.f_sub(f32t, None, y, f1)?;
+    let p = b.composite_construct(v4, None, [x, y, f0, f1])?;
+    b.store(pos, p, None, [])?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::Vertex, f, "main", [vid, pos]);
+    Ok(b.module().assemble())
+}
+
+/// The stencil of a multisampled depth target from a colour view of its plane (texels of n
+/// bytes for n samples: sample s's stencil in byte s), run once a sample over a band of rows
+/// whose texels lie at a device address (`STENCIL_FEED_PC_WORDS`). `export`: the byte is the
+/// sample's stencil (`FragStencilRefEXT`, VK_EXT_shader_stencil_export; the pipeline replaces
+/// with it). Else the sample is discarded where bit `bit` of its byte is 0: eight draws, write
+/// mask 1 << bit and reference 0xFF, after a clear to 0, give the same stencil.
+pub fn stencil_feed_fs(export: bool) -> Vec<u32> {
+    build_stencil_feed_fs(export).expect("stencil feed fragment program")
+}
+
+fn build_stencil_feed_fs(export: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::SampleRateShading);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    if export {
+        b.capability(Capability::StencilExportEXT);
+        b.extension("SPV_EXT_shader_stencil_export");
+    }
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let u64t = b.type_int(64, 0);
+    let f32t = b.type_float(32);
+    let v4 = b.type_vector(f32t, 4);
+    let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let pc = b.type_struct(vec![u32t; STENCIL_FEED_PC_WORDS as usize]);
+    b.decorate(pc, Decoration::Block, []);
+    for k in 0..STENCIL_FEED_PC_WORDS {
+        b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let p_in4 = b.type_pointer(None, StorageClass::Input, v4);
+    let p_ini = b.type_pointer(None, StorageClass::Input, i32t);
+    let frag = global(&mut b, p_in4, StorageClass::Input);
+    b.decorate(frag, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::FragCoord)]);
+    let sid = global(&mut b, p_ini, StorageClass::Input);
+    b.decorate(sid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::SampleId)]);
+    b.decorate(sid, Decoration::Flat, []);
+    let mut iface = vec![frag, sid];
+    let sref = if export {
+        let p_outi = b.type_pointer(None, StorageClass::Output, i32t);
+        let v = global(&mut b, p_outi, StorageClass::Output);
+        b.decorate(v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::FragStencilRefEXT)]);
+        iface.push(v);
+        Some(v)
+    } else {
+        None
+    };
+    let c: Vec<Word> = (0..STENCIL_FEED_PC_WORDS).map(|v| b.constant_bit32(u32t, v)).collect();
+    let k32 = b.constant_bit64(u64t, 32);
+    let two64 = b.constant_bit64(u64t, 2);
+    let three = b.constant_bit32(u32t, 3);
+    let eight = b.constant_bit32(u32t, 8);
+    let byte = b.constant_bit32(u32t, 0xFF);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut w = vec![0; STENCIL_FEED_PC_WORDS as usize];
+    for (k, d) in w.iter_mut().enumerate() {
+        let p = b.access_chain(p_pcu, None, pcv, [c[k]])?;
+        *d = b.load(u32t, None, p, None, [])?;
+    }
+    let fc = b.load(v4, None, frag, None, [])?;
+    let fx = b.composite_extract(f32t, None, fc, [0])?;
+    let fy = b.composite_extract(f32t, None, fc, [1])?;
+    let x = b.convert_f_to_u(u32t, None, fx)?;
+    let y = b.convert_f_to_u(u32t, None, fy)?;
+    let s = b.load(i32t, None, sid, None, [])?;
+    let s = b.bitcast(u32t, None, s)?;
+    // Byte (((y - first row) * width + x) * texel bytes + s) of the band.
+    let ry = b.i_sub(u32t, None, y, w[3])?;
+    let i = b.i_mul(u32t, None, ry, w[2])?;
+    let i = b.i_add(u32t, None, i, x)?;
+    let at = b.i_mul(u32t, None, i, w[4])?;
+    let at = b.i_add(u32t, None, at, s)?;
+    let word_i = b.shift_right_logical(u32t, None, at, c[2])?;
+    let sub = b.bitwise_and(u32t, None, at, three)?;
+    let sh = b.i_mul(u32t, None, sub, eight)?;
+    let lo = b.u_convert(u64t, None, w[0])?;
+    let hi = b.u_convert(u64t, None, w[1])?;
+    let hi = b.shift_left_logical(u64t, None, hi, k32)?;
+    let base = b.bitwise_or(u64t, None, lo, hi)?;
+    let o = b.u_convert(u64t, None, word_i)?;
+    let o = b.shift_left_logical(u64t, None, o, two64)?;
+    let a = b.i_add(u64t, None, base, o)?;
+    let ptr = b.convert_u_to_ptr(p_dev, None, a)?;
+    let v = b.load(u32t, None, ptr, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    let v = b.shift_right_logical(u32t, None, v, sh)?;
+    let v = b.bitwise_and(u32t, None, v, byte)?;
+    if let Some(out) = sref {
+        let v = b.bitcast(i32t, None, v)?;
+        b.store(out, v, None, [])?;
+        b.ret()?;
+    } else {
+        let bit = b.shift_right_logical(u32t, None, v, w[5])?;
+        let bit = b.bitwise_and(u32t, None, bit, c[1])?;
+        let off = b.i_equal(bool_, None, bit, c[0])?;
+        let (kill, keep) = (b.id(), b.id());
+        b.selection_merge(keep, SelectionControl::NONE)?;
+        b.branch_conditional(off, kill, keep, [])?;
+        b.begin_block(Some(kill))?;
+        b.kill()?;
+        b.begin_block(Some(keep))?;
+        b.ret()?;
+    }
+    b.end_function()?;
+    b.entry_point(ExecutionModel::Fragment, f, "main", iface);
+    b.execution_mode(f, ExecutionMode::OriginUpperLeft, []);
+    if export {
+        b.execution_mode(f, ExecutionMode::StencilRefReplacingEXT, []);
+    }
+    Ok(b.module().assemble())
+}
+
+/// (Card tests.) One float colour a sample: push constant 0 (a value) times the sample's
+/// number plus 1, so that a resolve's mean tells which draw reached which sample.
+pub fn sample_weighted_fs() -> Vec<u32> {
+    build_sample_weighted_fs().expect("sample-weighted fragment program")
+}
+
+fn build_sample_weighted_fs() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::SampleRateShading);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32);
+    let v4 = b.type_vector(f32t, 4);
+    let pc = b.type_struct(vec![u32t]);
+    b.decorate(pc, Decoration::Block, []);
+    b.member_decorate(pc, 0, Decoration::Offset, [lit(0)]);
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let p_ini = b.type_pointer(None, StorageClass::Input, i32t);
+    let sid = global(&mut b, p_ini, StorageClass::Input);
+    b.decorate(sid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::SampleId)]);
+    b.decorate(sid, Decoration::Flat, []);
+    let p_out = b.type_pointer(None, StorageClass::Output, v4);
+    let out = global(&mut b, p_out, StorageClass::Output);
+    b.decorate(out, Decoration::Location, [lit(0)]);
+    let zero = b.constant_bit32(u32t, 0);
+    let one = b.constant_bit32(i32t, 1);
+    let f1 = b.constant_bit32(f32t, 1f32.to_bits());
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let p = b.access_chain(p_pcu, None, pcv, [zero])?;
+    let v = b.load(u32t, None, p, None, [])?;
+    let v = b.convert_u_to_f(f32t, None, v)?;
+    let s = b.load(i32t, None, sid, None, [])?;
+    let s = b.i_add(i32t, None, s, one)?;
+    let s = b.convert_s_to_f(f32t, None, s)?;
+    let v = b.f_mul(f32t, None, v, s)?;
+    let c = b.composite_construct(v4, None, [v, v, v, f1])?;
+    b.store(out, c, None, [])?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::Fragment, f, "main", [sid, out]);
+    b.execution_mode(f, ExecutionMode::OriginUpperLeft, []);
+    Ok(b.module().assemble())
 }
 
 /// Conditions one `clear_gate` decides (`clear_gate`).
