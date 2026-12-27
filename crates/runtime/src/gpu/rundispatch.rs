@@ -1799,4 +1799,104 @@ mod tests {
         }
         println!("sums {sums:x?}");
     }
+
+    /// With `tune msaa_real` a 4x colour image (T# type 14, LAST_LEVEL 2) is one image to all who
+    /// reach it: what a type-14 store wrote by sample (a dispatch), and what a raster pass then drew
+    /// over part of it (a clear inside rendering, every sample), are what a type-14 fetch of each
+    /// sample reads in a later dispatch; and the capture's read-back (`snapshot_raw`) resolves it,
+    /// each pixel the mean of its samples.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_multisampled_image_is_one_to_stores_draws_fetches_and_the_capture() {
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_MSAA_REAL", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled(), "a device");
+        assert!(crate::gpu::images::ms_real(), "the device takes multisampled storage images");
+        const SIDE: u32 = 8;
+        const N: u32 = SIDE * SIDE * 4;
+        let [table, out, img]: [u64; 3] = [0x10_0000, 0x20_0000, 0x40_0000];
+        // One invocation a sample: v4 = x, v5 = y, v6 = the sample (i = x + 8y + 64s), s[16:23] the T#.
+        let head = [
+            0xF40C_0400u32, 0xFA00_0000, // s_load_dwordx8 s[16:23], s[0:1], 0
+            0x3608_0087,                 // v_and_b32 v4, 7, v0
+            0x2C0A_0083,                 // v_lshrrev_b32 v5, 3, v0
+            0x360A_0A87,                 // v_and_b32 v5, 7, v5
+            0x2C0C_0086,                 // v_lshrrev_b32 v6, 6, v0
+            0xBF8C_0000,                 // s_waitcnt 0
+        ];
+        let store: Vec<u32> = head.iter().copied().chain([
+            0x4A0E_00FF, 0x0000_1000,    // v_add_nc_u32 v7, 0x1000, v0
+            0x7E0E_0D07,                 // v_cvt_f32_u32 v7, v7
+            0xF020_0130, 0x0004_0704,    // image_store v7, v[4:6], s[16:23] dmask:0x1 dim:2D_MSAA
+            0xBF8C_0000, 0xBF81_0000,    // s_waitcnt 0; s_endpgm
+        ]).collect();
+        let fetch: Vec<u32> = head.iter().copied().chain([
+            0xF000_0130, 0x0004_0804,    // image_load v8, v[4:6], s[16:23] dmask:0x1 dim:2D_MSAA
+            0xBF8C_0000,                 // s_waitcnt 0
+            0x3406_0082,                 // v_lshlrev_b32 v3, 2, v0
+            0xE070_1000, 0x8001_0803,    // buffer_store_dword v8, v3, s[4:7] offen
+            0xBF81_0000,                 // s_endpgm
+        ]).collect();
+        let d = |code: Vec<u32>| super::Dispatch {
+            wave64: false,
+            rsrc1: super::RSRC1_TITLE,
+            rsrc2: 8 << 1,
+            threads: [N, 1, 1],
+            groups: [1, 1, 1],
+            sized: None,
+            lds: 0,
+            code_orig: 0,
+            code,
+            user: [table as u32, 0, 0, 0].into_iter().chain(rdna::conformance::raw_buffer(out, 4 * N)).collect(),
+            buffers: vec![(table, vec![0; 64]), (out, vec![0; 4 * N as usize]), (img, vec![0; 64 << 10])],
+            computes_addresses: true,
+            from: Some(rdna::translate::PT_BASE + (1 << 30)),
+        };
+        let (ds, df) = (d(store), d(fetch));
+        let placed = ds.place().unwrap();
+        let mut fetch_placed: Vec<super::Buffer> = placed[..3].iter().map(|b| super::Buffer { orig: b.orig, len: b.len, at: b.at }).collect();
+        fetch_placed.push(df.place().unwrap().pop().unwrap());
+        // FORMAT 22 (32_FLOAT), 8x8, TYPE 14 (2D MSAA), LAST_LEVEL 2: 4 samples.
+        let at = placed[2].at;
+        let w = SIDE - 1;
+        let t = [(at >> 8) as u32, (at >> 40) as u32 & 0xFF | 22 << 20 | (w & 3) << 30, w >> 2 | w << 14, 0xFAC | 2 << 16 | 14 << 28, 0, 0, 0, 0];
+        let seen = crate::gpu::desc::Tsharp::decode(&t);
+        assert_eq!((seen.base, seen.width, seen.height, seen.format, seen.ty), (at, SIDE, SIDE, 22, 14));
+        t.iter().enumerate().for_each(|(i, &v)| unsafe { (::platform::guestspace::host(placed[0].at) as *mut u32).add(i).write_volatile(v) });
+        let stored = |i: u32| (i + 0x1000) as f32;
+        let read = || -> Vec<f32> {
+            super::words(&df.send(&fetch_placed).unwrap().0[1]).into_iter().map(f32::from_bits).collect()
+        };
+        // (Until its pipelines are made: a dispatch whose program is not ready yet is left out.)
+        let t0 = std::time::Instant::now();
+        let want: Vec<f32> = (0..N).map(stored).collect();
+        loop {
+            ds.send(&placed).unwrap();
+            let got = read();
+            if got == want {
+                break;
+            }
+            assert!(t0.elapsed().as_secs() < 30, "type-14 store, then fetch, each sample: {:?}", &got[..16]);
+        }
+        // A raster pass over x, y < 4: every sample there.
+        let part = crate::gpu::hal::Rect { x: 0, y: 0, width: 4, height: 4 };
+        crate::gpu::images::with(|im| im.test_clear_rect(&seen, part, 5.0)).unwrap();
+        let inside = |i: u32| i % SIDE < 4 && i / SIDE % SIDE < 4;
+        let want: Vec<f32> = (0..N).map(|i| if inside(i) { 5.0 } else { stored(i) }).collect();
+        assert_eq!(read(), want, "fetched by sample after the raster pass");
+        // The capture's read: resolved, the mean of the four samples.
+        let (raw, rw, rh, texel) = crate::gpu::images::with(|im| im.snapshot_raw(&seen)).unwrap();
+        assert_eq!((rw, rh, texel), (SIDE, SIDE, 4));
+        let got: Vec<f32> = super::words(&raw).into_iter().map(f32::from_bits).collect();
+        let mean = |p: u32| (0..4).map(|s| want[(p + 64 * s) as usize]).sum::<f32>() / 4.0;
+        assert_eq!(got, (0..SIDE * SIDE).map(mean).collect::<Vec<f32>>(), "the capture's resolve");
+        assert!(crate::gpu::images::MS_READ_RESOLVED.load(std::sync::atomic::Ordering::Relaxed) > 0, "read through the resolve");
+    }
 }
