@@ -5971,7 +5971,7 @@ pub const PS_BINDING_BASE: u32 = 128;
 
 /// NGG primitive shader: program in the ES registers, resources and user
 /// data in the GS ones (gfx10.3 register database).
-const ES_PGM_LO: u32 = 0xC8;
+pub const ES_PGM_LO: u32 = 0xC8;
 /// The geometry stage's program address: a fused pair's back half (`fused_back`).
 const GS_PGM_LO: u32 = 0x88;
 const GS_RSRC2: u32 = 0x8B;

@@ -1645,6 +1645,29 @@ fn start_instance_register(named: u32, sh: &[u32], ctx: &[u32]) -> u32 {
     crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&ScanRegs { sh, ctx })).map_or(0, |s| 0x8C + s)
 }
 
+/// Indirect draws whose record, read by the CPU, named a [base vertex, first instance] that no
+/// register of the program takes (`firsts_taken`), counted with `tune record_firsts` 0 too.
+pub static FIRSTS_UNTAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+thread_local! {
+    /// The draws this thread's command processors made.
+    static DRAWN: std::cell::RefCell<Vec<super::exec::DrawArgs>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether an indirect draw's [base vertex, first instance] reach its vertex program: the command
+/// processor writes them to the registers the packet names, or, where it names none, to those the
+/// program's shader object declares (`slots`); the vertex index and the instance id count from 0
+/// without them. A record may hold anything in a word nobody takes: one made for a dispatch
+/// ([groups, 1, 1, 0]) and drawn as well has 1 for its first vertex, and starting there the draw
+/// missed its first point. Taken as before where the program's slots are not known.
+fn firsts_taken(named: ir::Locations, slots: guest_gpu::shader_metadata::DrawSlots) -> [bool; 2] {
+    [
+        named.base_vertex != 0 || slots.base_vertex.is_some() || !slots.known,
+        named.start_instance != 0 || slots.start_instance.is_some() || !slots.known,
+    ]
+}
+
 /// The SH register an indirect draw's base vertex goes to and what is written there: the register
 /// its packet names gets `bv`. Where it names none (our Agc builders), the draw made from the record
 /// carries the base vertex, so the vertex ids have it: the slot in which the bound program adds one
@@ -7702,6 +7725,8 @@ impl Cp {
     }
 
     fn draw(&mut self, args: super::exec::DrawArgs) {
+        #[cfg(test)]
+        DRAWN.with(|d| d.borrow_mut().push(args));
         if let Some(c) = &self.ir_check {
             c.draw(&args);
         }
@@ -8107,6 +8132,33 @@ impl Cp {
         crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr(self)).map_or(0, |s| GS_USER_DATA + s)
     }
 
+    /// An indirect draw's base vertex and first instance as it is drawn with them (`firsts_taken`,
+    /// `tune record_firsts`).
+    fn record_firsts(&self, named: ir::Locations, base: i32, first: u32) -> (i32, u32) {
+        if (base, first) == (0, 0) {
+            return (0, 0);
+        }
+        let taken = firsts_taken(named, crate::hle::libs::agc::draw_slots(super::shaders::ngg_addr(self)));
+        let untaken = [!taken[0] && base != 0, !taken[1] && first != 0];
+        for (n, _) in FIRSTS_UNTAKEN.iter().zip(untaken).filter(|u| u.1) {
+            n.fetch_add(1, Ordering::Relaxed);
+        }
+        if !super::tune::record_firsts() {
+            return (base, first);
+        }
+        (if untaken[0] { 0 } else { base }, if untaken[1] { 0 } else { first })
+    }
+
+    /// The same for a draw whose record the GPU reads: `rdna::kernels::draw_args`' flags. (Its
+    /// packet names no registers.)
+    pub(super) fn args_flags(&self) -> u32 {
+        if !super::tune::record_firsts() {
+            return 0;
+        }
+        let [base, first] = firsts_taken(ir::Locations { base_vertex: 0, start_instance: 0 }, crate::hle::libs::agc::draw_slots(super::shaders::ngg_addr(self)));
+        (if base { 0 } else { rdna::kernels::ARGS_NO_BASE }) | (if first { 0 } else { rdna::kernels::ARGS_NO_INSTANCE })
+    }
+
     /// Before an indirect draw whose packet names no base-vertex register (`base_vertex_write`).
     #[inline]
     fn clear_base_vertex(&mut self, named: u32) {
@@ -8320,6 +8372,8 @@ impl Cp {
                 self.set_reg(Space::Sh, vtx_loc, bv);
             }
             let mut args = args;
+            let (base, first) = self.record_firsts(locations, bv as i32, si);
+            (args.base_vertex, args.first_instance) = (Some(base), first);
             if inst_loc != 0 {
                 self.set_reg(Space::Sh, inst_loc, si);
                 args.first_instance = 0;
@@ -9183,7 +9237,11 @@ impl Cp {
     fn ir_record(&mut self, a: u64, words: [u32; 5]) {
         if self.ir_check.is_some() {
             let loc = self.instance_offset_loc();
-            self.ir_check.as_mut().unwrap().indirect_record(a, words, loc);
+            let kept = match self.ir_check.as_ref().unwrap().locations() {
+                Some(named) if super::tune::record_firsts() => firsts_taken(named, crate::hle::libs::agc::draw_slots(super::shaders::ngg_addr(self))),
+                _ => [true; 2],
+            };
+            self.ir_check.as_mut().unwrap().indirect_record(a, words, loc, kept);
         }
     }
 
@@ -9410,6 +9468,8 @@ impl Cp {
                                 // The start instance as Vulkan's first instance
                                 // (`tune cpu_args_base`): drawn here.
                                 Some(sz) if ok => {
+                                    let (base, _) = self.record_firsts(locations, w[3] as i32, w[4]);
+                                    let w = [w[0], w[1], w[2], base as u32, w[4]];
                                     multi = Some(self.draw_cpu_args_base(w, sz, inst_loc));
                                     None
                                 }
@@ -9426,7 +9486,9 @@ impl Cp {
                                 self.set_reg(Space::Sh, inst_loc, si);
                             }
                         }
-                        args.map(|(mut a, _, _)| {
+                        args.map(|(mut a, bv, si)| {
+                            let (base, first) = self.record_firsts(locations, bv as i32, si);
+                            (a.base_vertex, a.first_instance) = (Some(base), first);
                             if inst_loc != 0 {
                                 a.first_instance = 0;
                             }
@@ -12334,6 +12396,89 @@ mod ir_check_tests {
         packet(&mut gfx, op::DRAW_INDIRECT, &[0, 0, 0, 2]);
         packet(&mut gfx, op::DRAW_INDEX_INDIRECT, &[0, 0, 0, 0]);
         packet(&mut gfx, op::DRAW_INDEX_INDIRECT_MULTI, &[0, 0, 0, 0, 2, 0, 0, 20, 0]);
+    }
+
+    /// A record's base vertex and first instance are left out of the draw where no register takes
+    /// them, each by itself, in plain and indexed draws, single and multi. (In a child process: it
+    /// reserves guest memory.)
+    #[test]
+    fn a_records_untaken_first_vertex_is_left_out() {
+        use crate::mem::{self, VmaKind, MEM, PAGE};
+        use guest_gpu::shader_metadata::{register_shader, DrawSlots};
+        const CHILD: &str = "PRISM5_RECORD_FIRSTS_TEST";
+        if let Ok(on) = std::env::var(CHILD) {
+            let on = on == "1";
+            mem::reserve_guest_range().unwrap();
+            let at = {
+                let mut m = MEM.lock();
+                let va = m.find_free(mem::MMAP_BASE, PAGE, PAGE, mem::TITLE_END).unwrap();
+                m.map(va, PAGE, VmaKind::Flexible, mem::PROT_CPU_READ | 2, 0, 0, "arguments test").unwrap();
+                va
+            };
+            // A dispatch's record drawn as well: [points, 1, 1, 0]; then one with every word set.
+            let words = [1138u32, 1, 1, 0, 0, 6, 2, 30, 40, 50];
+            words.iter().enumerate().for_each(|(k, &w)| unsafe { (::platform::guestspace::host(at + 4 * k as u64) as *mut u32).write(w) });
+            let slots = |base_vertex, start_instance, known| DrawSlots { base_vertex, start_instance, known };
+            // The base vertex and the first instance of: the dispatch's record; the plain draw's
+            // (30, 40, 50 are its first vertex, its first instance and nothing); the indexed one's
+            // (first index, base vertex, first instance). A first instance with a slot is in its register.
+            let programs = [
+                (0x1000_0000u64, slots(None, None, true), [(0, 0), (0, 0), (0, 0)]),
+                (0x1001_0000, slots(Some(3), None, true), [(1, 0), (30, 0), (40, 0)]),
+                (0x1002_0000, slots(None, Some(4), true), [(0, 0), (0, 0), (0, 0)]),
+                (0x1003_0000, slots(Some(3), Some(4), true), [(1, 0), (30, 0), (40, 0)]),
+                (0x1004_0000, slots(None, None, false), [(1, 0), (30, 40), (40, 50)]),
+            ];
+            let before = [(1, 0), (30, 40), (40, 50)];
+            for (program, slots, after) in programs {
+                register_shader(program, 2, 256, || slots);
+                let want: Vec<(i32, u32)> = if on { after.to_vec() } else { before.iter().map(|&(b, f)| (b, if slots.start_instance.is_some() { 0 } else { f })).collect() };
+                for multi in [false, true] {
+                    let mut cp = checked();
+                    packet(&mut cp, op::SET_SH_REG, &[super::super::shaders::ES_PGM_LO, (program >> 8) as u32, 0]);
+                    packet(&mut cp, op::INDEX_TYPE, &[1]);
+                    packet(&mut cp, op::SET_BASE, &[1, at as u32, (at >> 32) as u32]);
+                    DRAWN.with(|d| d.borrow_mut().clear());
+                    for (plain, offset) in [(true, 0), (true, 20), (false, 20)] {
+                        match (multi, plain) {
+                            (false, true) => packet(&mut cp, op::DRAW_INDIRECT, &[offset, 0, 0, 2]),
+                            (false, false) => packet(&mut cp, op::DRAW_INDEX_INDIRECT, &[offset, 0, 0, 0]),
+                            (true, true) => packet(&mut cp, op::DRAW_INDIRECT_MULTI, &[offset, 0, 0, 0, 1, 0, 0, 16, 2]),
+                            (true, false) => packet(&mut cp, op::DRAW_INDEX_INDIRECT_MULTI, &[offset, 0, 0, 0, 1, 0, 0, 20, 0]),
+                        }
+                    }
+                    let got: Vec<(i32, u32)> = DRAWN.with(|d| d.borrow().iter().map(|a| (a.base_vertex.unwrap(), a.first_instance)).collect());
+                    assert_eq!(got, want, "{slots:?}, multi {multi}, record_firsts {on}");
+                    if slots.start_instance.is_some() {
+                        assert_eq!(cp.reg(Space::Sh, 0x8C + 4), 50, "the first instance in its register");
+                    }
+                }
+            }
+            return;
+        }
+        for on in ["1", "0"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gpu::cp::ir_check_tests::a_records_untaken_first_vertex_is_left_out", "--nocapture"])
+                .env(CHILD, on)
+                .env("DS_RECORD_FIRSTS", on)
+                .env("DS_GPU", "0")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    /// A register the packet names takes its word whatever the program declares.
+    #[test]
+    fn a_named_register_takes_the_first_vertex() {
+        use guest_gpu::shader_metadata::DrawSlots;
+        let named = |base_vertex, start_instance| ir::Locations { base_vertex, start_instance };
+        let none = DrawSlots { base_vertex: None, start_instance: None, known: true };
+        assert_eq!(firsts_taken(named(0, 0), none), [false, false]);
+        assert_eq!(firsts_taken(named(0x8C, 0), none), [true, false]);
+        assert_eq!(firsts_taken(named(0, 0x8D), none), [false, true]);
+        assert_eq!(firsts_taken(named(0, 0), DrawSlots::default()), [true, true]);
     }
 
     /// A run's chunks that begin and end inside a multi-draw packet execute each of its draws once,
