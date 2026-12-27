@@ -103,8 +103,8 @@ fn parse_recs(v: &str) -> Vec<(usize, Vec<u64>)> {
         let mut idx = Vec::new();
         for item in list.split(',') {
             let item = item.trim();
-            if let Some((range, step)) = item.split_once('/') {
-                let (Some((a, b)), Ok(s)) = (range.split_once('-'), step.parse::<u64>()) else { continue };
+            let (range, step) = item.split_once('/').map_or((item, Some(1)), |(r, s)| (r, s.parse::<u64>().ok()));
+            if let (Some((a, b)), Some(s)) = (range.split_once('-'), step) {
                 let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) else { continue };
                 idx.extend((a..=b).step_by(s.max(1) as usize));
             } else if let Ok(i) = item.parse() {
@@ -270,6 +270,8 @@ mod tests {
     fn record_lists_take_indices_and_strided_ranges() {
         assert_eq!(parse_recs("6:12;10:0-1000/347,5"), vec![(6, vec![12]), (10, vec![0, 347, 694, 5])]);
         assert_eq!(parse_recs(""), vec![]);
+        // (A range without a step: every record; the list jt9k asked for.)
+        assert_eq!(parse_recs("6:12,10406-10409;3:0-2"), vec![(6, vec![12, 10406, 10407, 10408, 10409]), (3, vec![0, 1, 2])]);
         assert_eq!(parse_recs("x:1;3:"), vec![(3, vec![])]);
     }
 
