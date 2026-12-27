@@ -30,6 +30,21 @@ pub const ERR_FLIP_QUEUE_FULL: i32 = 0x8029_0012u32 as i32;
 /// 2 = 2160p; dynamic range 1 = SDR). A lower output keeps GPU emulation cost
 /// down during bring-up; it is a choice of this port, not a console default.
 const OUTPUT_RESOLUTION: u32 = 1;
+
+/// The output's resolution as the title is told it: `OUTPUT_RESOLUTION`, or 2160p with
+/// `DS_OUTPUT_LINES=2160` (GTA VI lays its screen out for 3840x2160 whatever it is told, and
+/// makes 1920x1080 display buffers for a 1080p SDR output: its picture then fills a quarter).
+fn output_resolution() -> u32 {
+    static R: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *R.get_or_init(|| match std::env::var("DS_OUTPUT_LINES").as_deref().map(str::trim) {
+        Ok("2160") => 2,
+        Err(_) | Ok("" | "1080") => OUTPUT_RESOLUTION,
+        Ok(v) => {
+            crate::warn!("DS_OUTPUT_LINES={v}: not 1080 or 2160; 1080 is reported");
+            OUTPUT_RESOLUTION
+        }
+    })
+}
 /// The vblank rate while the frame rate is uncapped (`tune uncapped`, the PC tab's Frame Rate
 /// Limit): well above what the title renders at, so a frame is shown as soon as it is done.
 pub const UNCAPPED_HZ: f64 = 240.0;
@@ -773,7 +788,7 @@ sysv! {
         if st.is_null() { return ERR_INVALID_ADDRESS; }
         port(h, |_| {
             std::ptr::write_bytes(st, 0, 0x30);
-            *(::platform::guestspace::host(st as u64) as *mut u32) = OUTPUT_RESOLUTION;
+            *(::platform::guestspace::host(st as u64) as *mut u32) = output_resolution();
             *(st.add(4) as *mut u32) = dynamic_range();
             *(st.add(8) as *mut u64) = REFRESH_59_94HZ;
             0
