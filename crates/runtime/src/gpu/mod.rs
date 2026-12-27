@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 305] = [
+    static ALL: [Tunable; 306] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -358,6 +358,7 @@ pub mod tune {
         Tunable { name: "base_word", env: "DS_BASE_WORD", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_clears", env: "DS_FIRST_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "one_depth", env: "DS_ONE_DEPTH", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "htile_block", env: "DS_HTILE_BLOCK", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1237,6 +1238,16 @@ pub mod tune {
 
     const ONE_DEPTH: usize = 304;
 
+    /// A depth surface's HTILE takes whole blocks of 1024x512 pixels (`images::htile_bytes`), as the
+    /// hardware lays it out; 0: blocks of 512x512, as before 2026-12-27 (a 1528x864 surface's last
+    /// 32 KiB was never marked expanded and kept the title's clear code: a quarter of the screen
+    /// read as cleared by the title's own pass over HTILE).
+    pub fn htile_block() -> bool {
+        get(HTILE_BLOCK) != 0
+    }
+
+    const HTILE_BLOCK: usize = 305;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1890,6 +1901,7 @@ pub mod tune {
         assert_eq!(ALL[SEAM_NOTE].name, "seam_note");
         assert_eq!(ALL[ODD_FORMATS].name, "odd_formats");
         assert_eq!(ALL[RT_FIRST_CONTENTS].name, "rt_first_contents");
+        assert_eq!(ALL[HTILE_BLOCK].name, "htile_block");
     }
 
     #[cfg(test)]
