@@ -635,8 +635,8 @@ pub mod tune {
         get(CLEAR_OUTSIDE)
     }
 
-    /// The lean lane's compiled plans per thread: the entries a plan's key may take in the 1,024
-    /// (`shaders_lean::Table`): 1 direct-mapped (a key's one slot, the old way), 2, 4 (default) or 8: sets of
+    /// The lean lane's compiled plans per thread: entries a key may take in the table
+    /// (initially 1,024; grows on repeated evictions): 1 direct-mapped (a key's one slot, the old way), 2, 4 (default) or 8: sets of
     /// that many, the least recently used given up. Live (a plan placed under another value is
     /// compiled again at worst).
     #[inline]
