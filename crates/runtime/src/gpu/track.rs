@@ -49,6 +49,12 @@ struct Region {
 const MAX_PARTS: usize = 64;
 
 impl Region {
+    /// Whether one of the open reads `busy` lies on bytes marked here (unknown parts: on any).
+    fn read_open(&self, busy: &[(u64, u64, u64)]) -> bool {
+        let on = |a: u64, n: u64| busy.iter().any(|&(_, b, l)| b < a + n && a < b + l);
+        if self.whole { on(self.base, self.size) } else { self.parts.iter().any(|&(a, n)| if n == 0 { on(self.base, self.size) } else { on(a, n) }) }
+    }
+
     fn pending_remap(&self) -> bool {
         !self.gpu && matches!(self.why, Why::Remap(..))
     }
@@ -258,6 +264,18 @@ impl Tracker {
         });
     }
 
+    /// A file read over [base, base+len) ended: regions without another open read over them no
+    /// longer wait for one (`take_dirty_read`), and the next read's wait is counted from its own.
+    fn end_waits(&mut self, base: u64, len: u64) {
+        let busy = std::mem::take(&mut self.busy);
+        self.each_overlapping(base, len, |r| {
+            if r.waits.is_some() && !busy.iter().any(|&(_, b, n)| b < r.base + r.size && r.base < b + n) {
+                r.waits = None;
+            }
+        });
+        self.busy = busy;
+    }
+
     /// Calls `f` for every region overlapping [base, base+len).
     fn each_overlapping(&mut self, base: u64, len: u64, mut f: impl FnMut(&mut Region)) {
         self.each_overlapping_id(base, len, |_, r| f(r));
@@ -460,15 +478,16 @@ pub fn take_dirty(id: u32) -> Option<(Why, Option<Vec<(u64, u64)>>)> {
 /// follow each other without a gap would keep its old contents for good.
 const READ_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// `take_dirty` for an image that holds contents: none while a file read into its bytes is under
-/// way (`tune read_mark_end`), whoever marked it: the read's pages count as written from its
-/// beginning, and half of its bytes would be uploaded. The marks stay, and the read's end adds its own.
+/// `take_dirty` for an image that holds contents: none while a file read into marked bytes is under
+/// way (`tune read_mark_end`), whoever marked them: the read's pages count as written from its
+/// beginning, and half of its bytes would be uploaded. The marks stay, and the read's end adds its
+/// own. A read elsewhere in the texture holds nothing back.
 pub fn take_dirty_read(id: u32) -> Option<(Why, Option<Vec<(u64, u64)>>)> {
     if !protected() && super::tune::read_mark_end() {
         let mut g = TRACK.lock();
         let Tracker { regions, busy, .. } = g.as_mut()?;
         let r = regions.get_mut(id as usize)?.as_mut()?;
-        if r.dirty && busy.iter().any(|&(_, b, n)| b < r.base + r.size && r.base < b + n) && r.waits.get_or_insert_with(std::time::Instant::now).elapsed() < READ_WAIT {
+        if r.dirty && r.read_open(busy) && r.waits.get_or_insert_with(std::time::Instant::now).elapsed() < READ_WAIT {
             return None;
         }
     }
@@ -756,6 +775,7 @@ impl Drop for HostWrite {
                 }
                 if mark {
                     t.mark_read(self.1, self.2);
+                    t.end_waits(self.1, self.2);
                 }
             }
         }
@@ -854,16 +874,31 @@ fn a_read_marks_textures_when_its_bytes_are_there() {
     // Written by the CPU as well while a read is under way: left for its end by a use, for
     // `READ_WAIT` at most.
     let read = host_write(base, 64);
-    cpu_range(base + 512, 64, None);
+    cpu_range(base, 32, None);
     assert!(take_dirty_read(at_start).is_none() && is_dirty(at_start));
     drop(read);
-    assert_eq!(take_dirty_read(at_start).unwrap().1.unwrap(), [(base + 512, 64), (base, 64)]);
+    assert_eq!(take_dirty_read(at_start).unwrap().1.unwrap(), [(base, 32), (base, 64)]);
+    // Bytes written elsewhere in it wait for no read; unknown parts wait for any.
+    let read = host_write(base, 64);
+    cpu_range(base + 512, 64, None);
+    assert_eq!(take_dirty_read(at_start).unwrap().1.unwrap(), [(base + 512, 64)]);
+    force_dirty(at_start);
+    assert!(take_dirty_read(at_start).is_none());
+    std::thread::sleep(READ_WAIT + std::time::Duration::from_millis(5));
+    // (The last read over it ends the wait, not one of two.)
+    drop(host_write(base, 32));
+    assert!(take_dirty_read(at_start).is_some(), "not for good");
+    drop(read);
+    // A wait nobody came back for ends with its read: the next one has all its time.
+    let _ = take_dirty(at_start);
     let read = host_write(base, 64);
     cpu_range(base, 64, None);
     assert!(take_dirty_read(at_start).is_none());
     std::thread::sleep(READ_WAIT + std::time::Duration::from_millis(5));
-    assert!(take_dirty_read(at_start).is_some(), "not for good");
     drop(read);
+    let next = host_write(base, 64);
+    assert!(take_dirty_read(at_start).is_none(), "a wait of its own");
+    drop(next);
     assert!(take_dirty_read(at_start).is_some());
     // Off: marked as the read begins, not again as it ends.
     let _ = take_dirty(during);
