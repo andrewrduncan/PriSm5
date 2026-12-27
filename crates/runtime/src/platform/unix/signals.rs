@@ -734,6 +734,14 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
             unsafe { ask(g[crate::platform::sys::REG_RDI as usize] as u64, false, true, uc) };
         }
     }
+    unsafe { fatal(signal, info, context) }
+}
+
+/// The report of a signal nothing recovers from; ends the process. (Apart from `handler`, whose
+/// frame every recovered fault pays for: a host thread's signal stack may have 8 KiB, of which the
+/// kernel's own frame takes up to 3.5, and one [`Line`] is 2.)
+#[inline(never)]
+unsafe fn fatal(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) -> ! {
     let mut line = Line {
         bytes: [0; 2048],
         used: 0,
@@ -1339,6 +1347,32 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
     unsafe { ask(address, write, false, context) }
 }
 
+/// The fault service gave no answer: says so and ends the process. (Apart for its [`Line`], as `fatal`.)
+#[inline(never)]
+unsafe fn timed_out(address: u64, rip: u64, write: bool) -> ! {
+    let mut line = Line {
+        bytes: [0; 2048],
+        used: 0,
+    };
+    line.text(b"FATAL Linux fault recovery timed out (30s) address=");
+    line.hex(address);
+    line.text(b" rip=");
+    line.hex(rip);
+    line.text(b" write=");
+    line.hex(write as u64);
+    line.text(b" tid=");
+    line.hex(unsafe { (crate::platform::sys::gettid() as i64) } as u64);
+    line.text(b"\n");
+    unsafe {
+        line.write(libc::STDERR_FILENO);
+        let fd = REPORT_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            line.write(fd);
+        }
+        libc::_exit(126)
+    }
+}
+
 /// Has the fault service answer for a thread stopped at `address`, and waits for it.
 unsafe fn ask(address: u64, write: bool, trap: bool, context: &libc::ucontext_t) -> bool {
     let registers = unsafe { crate::platform::sys::gregs(context) };
@@ -1385,27 +1419,7 @@ unsafe fn ask(address: u64, write: bool, trap: bool, context: &libc::ucontext_t)
         {
             // Never abandon a live request: its address is on this signal stack. Terminate
             // while it remains valid if recovery deadlocks or the GPU stops responding.
-            let mut line = Line {
-                bytes: [0; 2048],
-                used: 0,
-            };
-            line.text(b"FATAL Linux fault recovery timed out (30s) address=");
-            line.hex(address);
-            line.text(b" rip=");
-            line.hex(rip);
-            line.text(b" write=");
-            line.hex(write as u64);
-            line.text(b" tid=");
-            line.hex(unsafe { (crate::platform::sys::gettid() as i64) } as u64);
-            line.text(b"\n");
-            unsafe {
-                line.write(libc::STDERR_FILENO);
-                let fd = REPORT_FD.load(Ordering::Relaxed);
-                if fd >= 0 {
-                    line.write(fd);
-                }
-                libc::_exit(126);
-            }
+            unsafe { timed_out(address, rip, write) }
         }
     }
     request.done.load(Ordering::Acquire) == 1
