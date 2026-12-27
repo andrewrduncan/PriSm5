@@ -4931,6 +4931,11 @@ impl Exec {
                 if pending {
                     super::RESOLVE_SITE.with(|s| s.set("draw"));
                     self.resolve_fast_clears(&used);
+                    let targets: Vec<images::ImageKey> = colors.iter().flatten().chain(depth.iter()).map(|t| t.key).collect();
+                    match &ps {
+                        Some(p) => super::written_after_clears(&[&vs, p], &targets),
+                        None => super::written_after_clears(&[&vs], &targets),
+                    }
                     self.resolve_overwrites(&used);
                     self.sync_block_textures(&used);
                     self.sync_depth_views(&used);

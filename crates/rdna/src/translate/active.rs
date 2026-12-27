@@ -358,16 +358,26 @@ fn exec_zero(st: &mut State) {
 /// SGPR addressing or computed jumps. `own`: scalar writes of EXEC keep the invocation's bit
 /// alone (`super::own_lane_exec`: not subgroup waves).
 pub(crate) fn known_active(code: &[Inst], wave64: bool, own: bool, sg: &Appends) -> crate::HashSet<u32> {
-    follow(code, Masks { wide: wave64, whole: false, own, sg })
+    follow(code, Masks { wide: wave64, whole: false, own, sg }, true)
 }
 
 /// Pcs of the instructions at whose start every lane of the wave is known on, for subgroup waves
 /// in workgroups that fill their waves.
 pub(crate) fn wave_active(code: &[Inst], wave64: bool) -> crate::HashSet<u32> {
-    follow(code, Masks { wide: wave64, whole: true, own: false, sg: &Appends::default() })
+    follow(code, Masks { wide: wave64, whole: true, own: false, sg: &Appends::default() }, true)
 }
 
-fn follow(code: &[Inst], m: Masks) -> crate::HashSet<u32> {
+/// Whole masks may start partial, then become full after an explicit EXEC write.
+pub(crate) fn wave_active_partial(code: &[Inst], wave64: bool) -> crate::HashSet<u32> {
+    follow(code, Masks { wide: wave64, whole: true, own: false, sg: &Appends::default() }, false)
+}
+
+/// Padded invocations may start disabled, but later scalar code can prove them active.
+pub(crate) fn known_active_partial(code: &[Inst], wave64: bool, own: bool, sg: &Appends) -> crate::HashSet<u32> {
+    follow(code, Masks { wide: wave64, whole: false, own, sg }, false)
+}
+
+fn follow(code: &[Inst], m: Masks, initial_on: bool) -> crate::HashSet<u32> {
     let mut out = crate::HashSet::default();
     if code.is_empty() {
         return out;
@@ -385,8 +395,8 @@ fn follow(code: &[Inst], m: Masks) -> crate::HashSet<u32> {
         }
     }
     let mut entry = [UNKNOWN; 128];
-    entry[OP_EXEC_LO as usize] = V { b0: Tri::O, rest: if m.whole { Tri::O } else { Tri::Z } };
-    entry[OP_EXEC_HI as usize] = if m.whole && m.wide { V::konst(u32::MAX) } else { ZERO };
+    entry[OP_EXEC_LO as usize] = V { b0: if initial_on { Tri::O } else { Tri::U }, rest: if m.whole { if initial_on { Tri::O } else { Tri::U } } else { Tri::Z } };
+    entry[OP_EXEC_HI as usize] = if m.whole && m.wide { if initial_on { V::konst(u32::MAX) } else { UNKNOWN } } else { ZERO };
     let mut at: crate::HashMap<u32, State> = crate::HashMap::default();
     at.insert(code[0].pc, entry);
     let mut work: VecDeque<u32> = VecDeque::from([code[0].pc]);

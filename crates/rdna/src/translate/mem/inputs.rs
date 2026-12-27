@@ -155,7 +155,21 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             // variable per built-in).
             let wid = if tr.batch_wg.is_none() { Some(tr.input(tr.t.v3u, Some(BuiltIn::WorkgroupId), None)) } else { None };
             let lidx = tr.input(tr.t.u32, Some(BuiltIn::LocalInvocationIndex), None);
-            let l = e(tr.b.load(tr.t.v3u, None, lid, None, []))?;
+            let l = if tr.whole_wave {
+                // Host geometry is linear; guest IDs keep the original multidimensional shape.
+                let idx = e(tr.b.load(tr.t.u32, None, lidx, None, []))?;
+                let [sx, sy, _] = tr.spec.cs_local_size.map(|x| x.max(1));
+                let xsize = tr.u(sx);
+                let ysize = tr.u(sy);
+                let plane = tr.u(sx * sy);
+                let x = e(tr.b.u_mod(tr.t.u32, None, idx, xsize))?;
+                let y = e(tr.b.u_div(tr.t.u32, None, idx, xsize))?;
+                let y = e(tr.b.u_mod(tr.t.u32, None, y, ysize))?;
+                let z = e(tr.b.u_div(tr.t.u32, None, idx, plane))?;
+                e(tr.b.composite_construct(tr.t.v3u, None, [x, y, z]))?
+            } else {
+                e(tr.b.load(tr.t.v3u, None, lid, None, []))?
+            };
             let tid_cnt = (tr.spec.cs_rsrc2 >> 11) & 3;
             for k in 0..=tid_cnt.min(2) {
                 let c = e(tr.b.composite_extract(tr.t.u32, None, l, [k]))?;
@@ -241,7 +255,7 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             }
             if let Some(base) = tr.lds_locks {
                 // The locks open (workgroup memory starts undefined), before any is taken.
-                let lanes = tr.spec.cs_local_size.iter().product::<u32>().max(1);
+                let lanes = tr.host_threads().max(1);
                 let z = tr.u(0);
                 for first in (0..LDS_LOCKS).step_by(lanes as usize) {
                     let (k, m, b) = (tr.u(first), tr.u(LDS_LOCKS - 1), tr.u(base));

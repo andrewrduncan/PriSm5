@@ -3247,6 +3247,27 @@ pub(super) fn map_imports_into_table() {
     }
 }
 
+/// The images a command writes, `targets` and those the stages `ps` store into, were written after
+/// the clears just applied for it (`Images::written_after_clears`).
+fn written_after_clears(ps: &[&Prepared], targets: &[super::images::ImageKey]) {
+    if !super::tune::applied_fills() {
+        return;
+    }
+    let mut keys = targets.to_vec();
+    for p in ps {
+        for (i, r) in p.resources.iter().enumerate() {
+            if let Resolved::Image(t) = r
+                && p.tr.plan.resources.get(i).is_some_and(|x| x.written)
+            {
+                keys.extend(super::images::Images::key_of(t));
+            }
+        }
+    }
+    if !keys.is_empty() {
+        super::images::with(|im| im.written_after_clears(&keys));
+    }
+}
+
 /// Drops imports whose guest pages were committed or decommitted since.
 fn revalidate_spans() {
     let changed = crate::mem::take_repaged();
@@ -3254,6 +3275,7 @@ fn revalidate_spans() {
         return;
     }
     let ranges: Vec<(u64, u64)> = changed.iter().map(|&(a, b)| (a, b - a)).collect();
+    super::images::applied_remapped(&ranges);
     for &(a, n) in &ranges {
         super::fe2::invalidate(a, n);
         super::fe2::hash_clear_range(a, n);
@@ -23234,6 +23256,10 @@ impl Exec {
                         });
                     }
                     hal::Cmd::raw(cmd).clear_depth_stencil_image(c.image, hal::Layout::General, c.depth, c.stencil, &[c.range]);
+                    if c.range.aspects.contains(hal::Aspects::DEPTH) {
+                        let n = if c.range.layers == hal::Subresources::REMAINING { u32::MAX } else { c.range.layers };
+                        super::images::with(|im| im.depth_written_by_image(c.image, c.range.base_layer, n));
+                    }
                 } else {
                     hal::Cmd::raw(cmd).clear_color_image(c.image, hal::Layout::General, c.color, &[c.range]);
                 }
@@ -26170,12 +26196,20 @@ impl Exec {
                 self.held_run_metas = Some(metas);
             }
             let run_hit = self.held_run_metas.as_ref().is_some_and(|v| v.iter().any(|&(m, k)| m == meta && k != key));
-            if run_hit || (super::images::pending_meta_hit(meta) && super::images::with(|im| im.meta_pending_elsewhere(key, meta))) {
+            if run_hit || super::images::applied_elsewhere(meta, key.base) || (super::images::pending_meta_hit(meta) && super::images::with(|im| im.meta_pending_elsewhere(key, meta))) {
                 self.stop("fast clear (another image's, on this target's metadata)");
             }
             return;
         }
-        let hit = super::images::pending_meta_hit(meta);
+        // (One applied to another image of the block already, `Images::applied_fills`: whether this
+        // target's draw comes before what was drawn there since, a parallel recorder cannot tell.)
+        let applied = super::images::applied_elsewhere(meta, key.base);
+        if applied && self.deferred {
+            super::images::APPLIED_FILLS[3].fetch_add(1, Ordering::Relaxed);
+            self.stop("fast clear (another image's, on this target's metadata)");
+            return;
+        }
+        let hit = applied || super::images::pending_meta_hit(meta);
         if hit {
             let moved = super::images::with(|im| im.claim_meta(key, meta, clear));
             if super::images::trace_clears() {
@@ -26344,6 +26378,9 @@ impl Exec {
                 }
                 hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[hal::Subresources { aspects, ..full }]);
                 super::images::with(|im| {
+                    if aspects.contains(hal::Aspects::DEPTH) {
+                        im.depth_written(&k, first, if run.is_some() { count } else { k.layers });
+                    }
                     im.htile_applied(k, c.meta, run.map(|r| r.1));
                     if aspects.contains(hal::Aspects::STENCIL) {
                         im.stencil_cleared(&k, true);
@@ -27750,6 +27787,16 @@ impl Exec {
             self.held_reads.extend(textures.iter().map(|x| x.0));
             self.note_kinds(1, textures.len());
         }
+        // (Depth images with layers still their memory's: those not taken yet, and once a frame
+        // a write there since, are taken: `Images::check_depth_waiting`. A recorder in parallel
+        // gives the command up to the one in order, which looks: once, the look then done.)
+        if super::images::maybe_depth_waiting(textures.iter().map(|x| &x.1)) {
+            if self.held || self.deferred {
+                self.stop("depth layers to take from memory");
+                return false;
+            }
+            super::images::with(|im| im.check_depth_waiting());
+        }
         if textures.is_empty() || super::tune::skip_steps() & 1 != 0 {
             return false;
         }
@@ -27772,6 +27819,9 @@ impl Exec {
                     // (The mark goes once the claim is made, under the same lock: a worker that
                     // looks sees one or the other.)
                     super::images::with(|im| {
+                        if im.fill_for_others(t) {
+                            return;
+                        }
                         im.claim_cleared(t);
                         super::images::take_filled(t);
                     });
@@ -33510,6 +33560,7 @@ impl Exec {
         if self.held_hit(&keys) || hz {
             RESOLVE_SITE.with(|s| s.set("dispatch"));
             self.resolve_fast_clears(&keys);
+            written_after_clears(&[&p], &[]);
             self.resolve_overwrites(&keys);
             self.sync_block_textures(&keys);
         } else {
@@ -34866,6 +34917,7 @@ pub fn status() -> String {
         + &super::images::helpers_status()
         + &super::firsttex::status_line()
         + &super::images::first_contents_line()
+        + &super::images::depth_from_memory_line()
         + &super::images::lockfree_due_line()
         + &super::images::fill_index_line()
         + &bind_census_line()

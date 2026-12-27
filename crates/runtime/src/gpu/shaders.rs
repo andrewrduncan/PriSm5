@@ -4894,6 +4894,9 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     // (`pair_waves_here`); the choice is the spec's own, so stored translations made under the
     // other one aren't read.
     let t = crate::gpu::hal::translation();
+    let exact32 = spec.stage == rdna::translate::Stage::Compute && !spec.wave64 && t.compute_subgroups32;
+    spec.tr_set = (spec.tr_set & !rdna::translate::tr_set::EXACT_WAVE32)
+        | if exact32 { rdna::translate::tr_set::EXACT_WAVE32 } else { 0 };
     spec.pair_waves = spec.stage == rdna::translate::Stage::Compute && !spec.ngg_mesh && pair_waves_here(t.compute_subgroups32, t.wave64_compute);
     spec.pops_interlock = spec.stage == rdna::translate::Stage::Fragment && crate::gpu::hal::translation().pixel_interlock;
     spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);

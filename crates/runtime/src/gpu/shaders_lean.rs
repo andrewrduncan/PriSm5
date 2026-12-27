@@ -273,9 +273,7 @@ pub(super) struct LeanPlan {
     /// Every reason found (bit n: `WHY_NAMES[n]`; a plan's scalar loads to their first refused).
     whys: u16,
     hints: Cell<[u32; 3]>,
-    trs: RefCell<Vec<TrEntry>>,
-    /// The next entry `learn` replaces when `trs` is full.
-    next: Cell<usize>,
+    trs: RefCell<Ring<TrEntry>>,
     /// The translations `trs` gave up (`tr_id`): a later miss of one is a miss the table caused.
     dropped_trs: RefCell<std::collections::HashSet<(u64, u64)>>,
     /// `DS_LEAN_REPEATS=1`: the last preparation's user data and words read (a census of
@@ -331,11 +329,12 @@ static WHY_ALL: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 static WHY_ONLY: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const WHY_NAMES: [&str; 12] = ["-", "plan errors", "image table", "runtime resource", "open resource", "pointer chain", "scalar loads", "picked buffer", "pointer of computed words", "more chain nodes than the cap", "pointer of words without a rule", "learned image table"];
 
-/// Translations kept per plan (round robin).
+/// Translations initially kept per plan (round robin); recurring evictions grow the ring.
 const TRS_PER_PLAN: usize = 16;
+const MAX_TRS_PER_PLAN: usize = 256;
 
-/// Direct-mapped slots of compiled plans per thread.
-const PLAN_SLOTS: usize = 1024;
+#[cfg(test)]
+const PLAN_SLOTS: usize = table::INITIAL_SLOTS;
 /// Dropped plan keys a thread remembers for the 'compiled again' count (`DROPPED_PLANS`).
 const DROPPED_KEEP: usize = 1 << 16;
 
@@ -356,9 +355,9 @@ static PARTED: AtomicU64 = AtomicU64::new(0);
 /// Descriptor words whose parts were numbered when a plan was made: how many, cycles, the longest.
 static NUMBERED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-fn slot(key: u64) -> usize {
-    ((key ^ (key >> 21) ^ (key >> 43)) as usize) & (PLAN_SLOTS - 1)
-}
+#[path = "shaders_lean_table.rs"]
+mod table;
+use table::{Ring, Table};
 
 /// The plan table's entries a key may take (`tune lean_ways`: 1 direct-mapped, 2, 4 or 8).
 fn ways() -> usize {
@@ -367,60 +366,6 @@ fn ways() -> usize {
         4..=7 => 4,
         2..=3 => 2,
         _ => 1,
-    }
-}
-
-/// Compiled plans by key in `PLAN_SLOTS` entries: a key's set is the `ways` entries from its slot
-/// rounded down (1: direct-mapped); a full set gives up its least recently used entry.
-struct Table<T> {
-    v: Vec<Option<(u64, T)>>,
-    used: Vec<u32>,
-    clock: u32,
-}
-
-impl<T: Clone> Table<T> {
-    const fn new() -> Self {
-        Table { v: Vec::new(), used: Vec::new(), clock: 0 }
-    }
-
-    fn set(key: u64, ways: usize) -> std::ops::Range<usize> {
-        let b = slot(key) & !(ways - 1);
-        b..b + ways
-    }
-
-    /// The entry at `key` that `ok` accepts.
-    fn get(&mut self, key: u64, ways: usize, ok: impl Fn(&T) -> bool) -> Option<T> {
-        for i in Self::set(key, ways) {
-            if let Some(Some((k, t))) = self.v.get(i) {
-                if *k == key && ok(t) {
-                    let t = t.clone();
-                    if ways > 1 {
-                        self.clock = self.clock.wrapping_add(1);
-                        self.used[i] = self.clock;
-                    }
-                    return Some(t);
-                }
-            }
-        }
-        None
-    }
-
-    /// `t` at `key` (in place of one at the same key, else in a free entry of its set, else in
-    /// place of the set's least recently used); the other key it displaced.
-    fn put(&mut self, key: u64, ways: usize, t: T) -> Option<u64> {
-        if self.v.is_empty() {
-            self.v.resize_with(PLAN_SLOTS, || None);
-            self.used.resize(PLAN_SLOTS, 0);
-        }
-        let set = Self::set(key, ways);
-        let i = set
-            .clone()
-            .find(|&i| matches!(&self.v[i], Some((k, _)) if *k == key))
-            .or_else(|| set.clone().find(|&i| self.v[i].is_none()))
-            .unwrap_or_else(|| set.max_by_key(|&i| self.clock.wrapping_sub(self.used[i])).unwrap());
-        self.clock = self.clock.wrapping_add(1);
-        self.used[i] = self.clock;
-        self.v[i].replace((key, t)).map(|(k, _)| k).filter(|&k| k != key)
     }
 }
 
@@ -685,7 +630,8 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     }
     let plan: Arc<Plan> = super::LOCAL_PLANS.with(|c| c.borrow().get(&key).map(|p| (**p).clone()))?;
     MEMO[0].fetch_add(1, Ordering::Relaxed);
-    if DROPPED_PLANS.with(|d| d.borrow().contains(&key)) {
+    let repeated = DROPPED_PLANS.with(|d| d.borrow().contains(&key));
+    if repeated {
         MEMO[1].fetch_add(1, Ordering::Relaxed);
     }
     let mut nodes = Build::default();
@@ -772,18 +718,17 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         why,
         whys,
         hints: Cell::new(super::READ_HINTS.with(|h| h.borrow().get(&key).copied().unwrap_or([0; 3]))),
-        trs: RefCell::new(Vec::new()),
-        next: Cell::new(0),
+        trs: RefCell::new(Ring::new(TRS_PER_PLAN, MAX_TRS_PER_PLAN)),
         dropped_trs: RefCell::new(std::collections::HashSet::new()),
         last: RefCell::new((Vec::new(), Vec::new(), 0)),
         single: RefCell::new(vec![None; n]),
         plan,
     });
-    if let Some(gone) = PLANS.with(|t| t.borrow_mut().put(key, ways(), lp.clone())) {
+    if let Some(gone) = PLANS.with(|t| t.borrow_mut().put(key, ways(), lp.clone(), repeated)) {
         MEMO[2].fetch_add(1, Ordering::Relaxed);
         DROPPED_PLANS.with(|d| {
             let mut d = d.borrow_mut();
-            // (Counting only: emptied when full, so a thread keeps at most ~1 MiB of keys.)
+            // (Also triggers table growth on repeated eviction; bounded history.)
             if d.len() >= DROPPED_KEEP {
                 d.clear();
             }
@@ -1898,7 +1843,9 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
     }
     let plan_key = p.code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(p.code_hash);
     let wide_mode = lane_mode();
-    let Some(lp) = PLANS.with(|t| t.borrow_mut().get(plan_key, ways(), |q| q.wide_mode == wide_mode)) else { return };
+    let Some(lp) = PLANS.with(|t| t.borrow_mut().get(plan_key, ways(), |q| q.wide_mode == wide_mode)) else {
+        return;
+    };
     if !lp.ok {
         return;
     }
@@ -1923,14 +1870,14 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
         res_info: translate::res_info_offset(&p.tr.plan) as usize,
         nres: p.tr.plan.resources.len(),
     };
-    if trs.len() < TRS_PER_PLAN {
-        trs.push(e);
-    } else {
-        let k = lp.next.get() % TRS_PER_PLAN;
-        lp.next.set(k + 1);
+    let repeated = lp.dropped_trs.borrow().contains(&tr_id(tkey, &spec.resources));
+    if let Some(gone) = trs.put(e, repeated) {
         MEMO[5].fetch_add(1, Ordering::Relaxed);
-        lp.dropped_trs.borrow_mut().insert(tr_id(trs[k].tkey, &trs[k].resources));
-        trs[k] = e;
+        let mut dropped = lp.dropped_trs.borrow_mut();
+        if dropped.len() >= DROPPED_KEEP {
+            dropped.clear();
+        }
+        dropped.insert(tr_id(gone.tkey, &gone.resources));
     }
 }
 
@@ -2251,6 +2198,28 @@ mod bench {
                 v.sort_by(f64::total_cmp);
             }
             println!("  one draw over and over, us a preparation (median of 20 x 250): 0: {:.2}, 1: {:.2}", us[0][10], us[1][10]);
+            // Evict only the compiled lean plan (and its translations). Analysis,
+            // code, descriptor memory and the full-path translation remain warm.
+            assert!(tune::set("lean", 1));
+            prep(d).unwrap();
+            println!("memo_replay,program,pair,cold_ns,warm_ns");
+            for pair in 0..20 {
+                let mut ns = [0u128; 2];
+                for j in 0..100 {
+                    for cold in if (pair + j) % 2 == 0 { [true,false] } else { [false,true] } {
+                        if cold {
+                            PLANS.with(|t| {
+                                for e in &mut t.borrow_mut().v { *e = None; }
+                            });
+                        }
+                        let t0 = std::time::Instant::now();
+                        let p = prep(d).unwrap();
+                        ns[(!cold) as usize] += t0.elapsed().as_nanos();
+                        std::hint::black_box(p);
+                    }
+                }
+                println!("memo_replay,{ps:016x},{pair},{:.2},{:.2}",ns[0] as f64 / 100.0,ns[1] as f64 / 100.0);
+            }
         }
     }
 }
@@ -2262,8 +2231,8 @@ mod tests {
 
     /// Keys that share a slot (and so a set of any size up to PLAN_SLOTS).
     fn same_slot(n: usize) -> Vec<u64> {
-        let want = slot(1);
-        (1u64..).filter(|&k| slot(k) == want).take(n).collect()
+        let want = table::slot::<false>(1, PLAN_SLOTS);
+        (1u64..).filter(|&k| table::slot::<false>(k, PLAN_SLOTS) == want).take(n).collect()
     }
 
     /// Direct-mapped (as before): two keys of one slot displace each other at every put, and each
@@ -2273,19 +2242,19 @@ mod tests {
     fn plan_table_displaces_only_the_least_recently_used_of_a_set() {
         let k = same_slot(5);
         let mut t: Table<u32> = Table::new();
-        assert_eq!(t.put(k[0], 1, 10), None);
-        assert_eq!(t.put(k[1], 1, 11), Some(k[0]), "direct-mapped: the slot's key displaced");
+        assert_eq!(t.put(k[0], 1, 10, false), None);
+        assert_eq!(t.put(k[1], 1, 11, false), Some(k[0]), "direct-mapped: the slot's key displaced");
         assert_eq!(t.get(k[0], 1, |_| true), None);
-        assert_eq!(t.put(k[0], 1, 10), Some(k[1]));
+        assert_eq!(t.put(k[0], 1, 10, false), Some(k[1]));
         let mut t: Table<u32> = Table::new();
         for (n, &key) in k[..4].iter().enumerate() {
-            assert_eq!(t.put(key, 4, n as u32), None, "a set of four holds four");
+            assert_eq!(t.put(key, 4, n as u32, false), None, "a set of four holds four");
         }
         assert_eq!(t.get(k[0], 4, |_| true), Some(0), "k0 used again: k1 is now the least recent");
-        assert_eq!(t.put(k[4], 4, 4), Some(k[1]));
+        assert_eq!(t.put(k[4], 4, 4, false), Some(k[1]));
         assert_eq!(t.get(k[0], 4, |_| true), Some(0));
         assert_eq!(t.get(k[1], 4, |_| true), None);
-        assert_eq!(t.put(k[0], 4, 7), None, "the same key replaced in place");
+        assert_eq!(t.put(k[0], 4, 7, false), None, "the same key replaced in place");
         assert_eq!(t.get(k[0], 4, |&v| v == 7), Some(7));
         assert_eq!(t.get(k[0], 4, |&v| v == 0), None, "`ok` refuses");
     }
