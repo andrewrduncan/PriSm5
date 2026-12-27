@@ -7469,6 +7469,53 @@ impl Cp {
         waited
     }
 
+    /// Diagnosis (with `drawlog on`): an indirect draw whose record says no instances. Whether the
+    /// words come by themselves in the next 20 ms (then the read did not wait for their writer), and
+    /// what this queue knew of work that writes them. The draw keeps the words it read.
+    fn watch_args(&self, a: u64, w: [u32; 4], waited: bool) {
+        static READ: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        let n = READ[0].fetch_add(1, Ordering::Relaxed);
+        if n % 4096 == 4095 {
+            crate::info!("args watch: {} records read, {} without instances, {} of them came late", n + 1, READ[1].load(Ordering::Relaxed), READ[2].load(Ordering::Relaxed));
+        }
+        if w[1] != 0 {
+            return;
+        }
+        READ[1].fetch_add(1, Ordering::Relaxed);
+        // (Records that stayed so three times are not watched any more: draws that are always empty.)
+        static STAYED: parking_lot::Mutex<Vec<(u64, u32)>> = parking_lot::Mutex::new(Vec::new());
+        if STAYED.lock().iter().any(|&(x, k)| x == a && k >= 3) {
+            return;
+        }
+        let state = self.exec.as_ref().map(|e| e.args_state(a, 16)).unwrap_or_default();
+        let t = Instant::now();
+        let mut now = w;
+        while now == w && t.elapsed().as_millis() < 20 {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+            // SAFETY: found readable by the caller.
+            now = std::array::from_fn(|i| unsafe { rd32(a + 4 * i as u64) });
+        }
+        if now != w {
+            READ[2].fetch_add(1, Ordering::Relaxed);
+        } else {
+            let mut g = STAYED.lock();
+            match g.iter_mut().find(|x| x.0 == a) {
+                Some(x) => x.1 += 1,
+                None => g.push((a, 1)),
+            }
+        }
+        let end = self.exec.as_ref().map(|e| e.args_state(a, 16)).unwrap_or_default();
+        crate::info!(
+            "args watch [{}] flip {}: {a:#x} read {w:?}, waited {waited}, held {}, past a wait {}; {state}; after {} us {now:?}{}; {end}",
+            self.name,
+            crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed),
+            self.held.is_some(),
+            self.past_wait.is_some(),
+            t.elapsed().as_micros(),
+            if now == w { " (unchanged)" } else { "" }
+        );
+    }
+
     /// Completes all GPU work recorded so far and its deferred effects.
     pub fn finish(&mut self) {
         self.sync();
@@ -9345,7 +9392,8 @@ impl Cp {
                             }
                         }
                         let t0 = Instant::now();
-                        if self.sync_reads(&[(a, Draw::record_bytes(indexed))]) {
+                        let args_waited = self.sync_reads(&[(a, Draw::record_bytes(indexed))]);
+                        if args_waited {
                             {
                                 let us = t0.elapsed().as_micros() as u64;
                                 let c = &super::exec::ARGS_REFUSED[refused - 1];
@@ -9374,6 +9422,9 @@ impl Cp {
                         let args = if !indexed && guest_readable(a, 16) {
                             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12)] };
                             self.ir_record(a, [w[0], w[1], w[2], w[3], 0]);
+                            if super::drawlog::on() {
+                                self.watch_args(a, w, args_waited);
+                            }
                             if super::capture::capturing() {
                                 indirect = Some(format!("args {w:?} locs {vtx_loc:#x}/{inst_loc:#x}"));
                             }

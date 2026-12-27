@@ -26856,6 +26856,20 @@ impl Exec {
         Ok((buf, at, dst))
     }
 
+    /// What is known of work writing [a, a + n) (diagnosis, `Cp::watch_args`).
+    pub fn args_state(&self, a: u64, n: u64) -> String {
+        let r = [(a, n)];
+        format!(
+            "open batch {}{}, own batch {:?}, any queue's {:?}, last {} done {}",
+            if self.recording { "recording" } else { "none" },
+            if self.pending.overlaps_any(&r) { " and writes it" } else { "" },
+            self.inflight.latest(&r, done_seq()),
+            INFLIGHT.latest(&r),
+            self.last_seq,
+            done_seq()
+        )
+    }
+
     /// Completes this queue's recorded and in-flight work when any of it
     /// writes into `reads` (memory the CP reads now: indirect arguments,
     /// draw counts); returns whether it waited.
