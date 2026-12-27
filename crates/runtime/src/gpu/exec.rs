@@ -19217,6 +19217,8 @@ pub struct Exec {
     /// Actions of the batch being recorded.
     actions: Vec<Action>,
     checks: Vec<verify::Check>,
+    /// Checks of draws met outside a batch (`add_args_check`).
+    checks_later: Vec<verify::Check>,
     /// Guest ranges written by submitted batches or deferred CP writes, by sequence.
     inflight: super::ranges::SeqRanges,
     /// Last sequence number this queue queued, and the last carrying actions.
@@ -21274,6 +21276,7 @@ impl Exec {
                 pending_log: Vec::new(),
                 actions: Vec::new(),
                 checks: Vec::new(),
+                checks_later: Vec::new(),
                 inflight: Default::default(),
                 last_seq: 0,
                 last_action_seq: 0,
@@ -26945,11 +26948,16 @@ impl Exec {
     /// `DS_ARGS_CHECK=1`: the words an indirect draw read at `addr`, checked against guest
     /// memory when the batch holding the draw completes (`verify::args_check`).
     pub fn add_args_check(&mut self, addr: u64, words: &[u32], vs: u64) {
-        if !self.recording || self.stopped {
+        if self.stopped {
             return;
         }
         let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
-        self.checks.push(verify::args_check(addr, words, vs, flip));
+        // (A draw left out for a count of zero may stand before its batch's first command: checked
+        // with the next one's.)
+        self.checks_later.push(verify::args_check(addr, words, vs, flip));
+        if self.recording {
+            self.checks.append(&mut self.checks_later);
+        }
     }
 
     /// Whether GPU work is recorded or not yet completed.

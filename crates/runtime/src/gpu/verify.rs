@@ -78,9 +78,32 @@ fn args(name: &str, c: &Check) {
     let now: Vec<u32> = (0..n).map(|i| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((c.addr + 4 * i as u64)) as u64) as *const u32) }).collect();
     if now != c.user {
         let k = ARGS_CHECKS[1].fetch_add(1, Ordering::Relaxed);
-        if k < 200 {
+        if k < 4000 {
             let flip = c.expected.as_ref().map_or(0, |e| e.0);
             crate::warn!("gpu[{name}] args check: draw arguments at {:#x} (vs {:#x}, flip {flip}) read {:?}, after its batch {:?}", c.addr, c.threads, c.user, now);
+        }
+    }
+}
+
+/// The multi-draws of the flip being recorded: [counts read, of them zero, records read, of them
+/// without instances], and the addresses of the zero ones.
+static MULTI: parking_lot::Mutex<(u64, [u32; 4], Vec<u64>)> = parking_lot::Mutex::new((0, [0; 4], Vec::new()));
+
+/// `DS_ARGS_CHECK=1`: a multi-draw's count (`kind` 0) or record (1) was read; one line a flip.
+pub fn note_multi(addr: u64, zero: bool, kind: usize) {
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = MULTI.lock();
+    if g.0 != flip {
+        let (f, n, z) = std::mem::replace(&mut *g, (flip, [0; 4], Vec::new()));
+        if n != [0; 4] {
+            crate::info!("multi-draws of flip {f}: counts {} zero {}, records {} empty {}; zero at {:x?}", n[0], n[1], n[2], n[3], z);
+        }
+    }
+    g.1[2 * kind] += 1;
+    if zero {
+        g.1[2 * kind + 1] += 1;
+        if g.2.len() < 48 {
+            g.2.push(addr);
         }
     }
 }

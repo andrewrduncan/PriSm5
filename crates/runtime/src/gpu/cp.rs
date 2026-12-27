@@ -8256,6 +8256,10 @@ impl Cp {
             // The count may have been written by earlier GPU work.
             self.sync_reads(&[(ca, 4)]);
             let mem = if guest_readable(ca, 4) { Some(unsafe { rd32(ca) }) } else { None };
+            // (`DS_ARGS_CHECK`: the count as read, compared once the draw's batch completed.)
+            if let (true, Some(m)) = (super::verify::args_check_on(), mem) {
+                self.check_multi_words(ca, &[m], m == 0, 0);
+            }
             count_src = format!("max {count}, memory {ca:#x} = {mem:?}");
             count = mem.map_or(0, |m| count.min(m));
         }
@@ -8288,6 +8292,9 @@ impl Cp {
                 break;
             }
             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), if indexed { rd32(a + 16) } else { 0 }] };
+            if super::verify::args_check_on() {
+                self.check_multi_words(a, &w[..rec as usize / 4], w[1] == 0, 1);
+            }
             if capturing && subs.len() < 8 {
                 subs.push(format!("{:?}", &w[..rec as usize / 4]));
             }
@@ -8333,6 +8340,16 @@ impl Cp {
         }
         let detail = if capturing { format!(" [count {count_src}, stride {stride}, args {}]", subs.join(" ")) } else { String::new() };
         format!("{drawn} of {count} draws ({}){detail}", if drawn > 0 { outcome } else { "none".into() })
+    }
+
+    /// `DS_ARGS_CHECK=1`: words a multi-draw packet was decided by, for the check after its batch and
+    /// the flip's tally (`kind` 0: a count in memory, 1: a record; `zero`: it draws nothing).
+    fn check_multi_words(&mut self, addr: u64, words: &[u32], zero: bool, kind: usize) {
+        super::verify::note_multi(addr, zero, kind);
+        let vs = super::shaders::ngg_addr(self);
+        if let Some(e) = self.exec.as_mut() {
+            e.add_args_check(addr, words, vs);
+        }
     }
 
     /// Recording stopped at a multi-draw packet's draw after `before` of its draws were
