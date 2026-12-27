@@ -799,13 +799,19 @@ fn compile_options_for(source: &str) -> Retained<MTLCompileOptions> {
     let o = MTLCompileOptions::new();
     o.setLanguageVersion(if shader::language_version(source) == (3, 2) { MTLLanguageVersion::Version3_2 } else { MTLLanguageVersion::Version3_1 });
     // SPIR-V's float semantics (NaN, infinities, signed zeros): no fast math.
-    o.setMathMode(MTLMathMode::Safe);
+    o.setMathMode(if source.starts_with(RELAXED_MATH) { MTLMathMode::Relaxed } else { MTLMathMode::Safe });
     // (`[[position, invariant]]` does nothing without it: a pass that tests depth EQUAL against
     // a prepass drawn by another pipeline lost whole surfaces at some of the title's 16 jitter
     // offsets, a frame each: Resident Evil Requiem's street, 2026-12-26.)
     o.setPreserveInvariance(source.contains(POSITION_INVARIANT));
     o
 }
+
+/// The first line of a source to build with relaxed math: NaN and infinities as in safe math, but
+/// operations may be reordered (rounding differs) and a zero's sign is not kept. For programs
+/// Apple's compiler has no pipeline for otherwise (`compile_compute_new`); in the source, so that
+/// the store keeps its library and pipeline apart from the safe ones.
+const RELAXED_MATH: &str = "// relaxed math\n";
 
 /// What SPIRV-Cross writes for a position decorated `Invariant` (every one the translator makes).
 pub(super) const POSITION_INVARIANT: &str = "[[position, invariant]]";
@@ -874,7 +880,7 @@ fn compile_compute_new(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compile
     let store = super::super::store::global();
     let mut big = (!store.has_msl(spirv, dispatch_base)).then(|| crate::gpu::compile::big_permit(spirv.len()));
     let msl = store.to_msl(spirv, dispatch_base)?;
-    if big.is_none() && !store.holds(&msl.source, &msl.entry) {
+    if big.is_none() && !store.holds(&msl.source, &msl.entry) && !store.holds(&format!("{RELAXED_MATH}{}", msl.source), &msl.entry) {
         big = Some(crate::gpu::compile::big_permit(spirv.len()));
     }
     let _permit = crate::gpu::compile::driver_permit();
@@ -896,9 +902,26 @@ fn compile_compute_new(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compile
         }
         return Err(format!("threadgroup memory {wg} bytes over the device's {max}"));
     }
-    let lib = store.library(&msl.source, &msl.entry, &compile_options_for(&msl.source)).map_err(|e| format!("Metal compile: {e}"))?;
-    let f = lib.newFunctionWithName(&NSString::from_str(&msl.entry)).ok_or("Metal: no entry point")?;
-    let state = store.compute_pipeline(super::super::store::hash_bytes(&[msl.source.as_bytes(), msl.entry.as_bytes()]), &f)?;
+    let build = |source: &str| -> Result<_, String> {
+        let lib = store.library(source, &msl.entry, &compile_options_for(source)).map_err(|e| format!("Metal compile: {e}"))?;
+        let f = lib.newFunctionWithName(&NSString::from_str(&msl.entry)).ok_or("Metal: no entry point")?;
+        store.compute_pipeline(super::super::store::hash_bytes(&[source.as_bytes(), msl.entry.as_bytes()]), &f)
+    };
+    // (A large material program of GTA VI's, 2026-12-27: "Internal compiler error" in safe math
+    // alone; another fails in every mode. An earlier session's relaxed pipeline is taken without trying the safe one again.)
+    let relaxed = format!("{RELAXED_MATH}{}", msl.source);
+    let state = if store.holds(&relaxed, &msl.entry) {
+        build(&relaxed)?
+    } else {
+        match build(&msl.source) {
+            Err(e) if e.contains("Internal compiler error") => {
+                let state = build(&relaxed)?;
+                crate::info!("metal: a compute program Apple's compiler gives up on in safe math was built with relaxed math ({e})");
+                state
+            }
+            r => r?,
+        }
+    };
     let [x, y, z] = msl.local_size;
     let threads = (x * y * z) as usize;
     if threads > state.maxTotalThreadsPerThreadgroup() {
