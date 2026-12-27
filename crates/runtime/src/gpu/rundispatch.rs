@@ -1156,15 +1156,18 @@ mod tests {
     fn a_hull_pass_with_its_parameters_appended_reads_each_draws_own() {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a test run alone, before any thread of the runtime's.
-        // (DS_TESS_PASSES=1: the hull pass alone; there is no domain program or target.)
+        // (DS_TESS_PASSES=1: the hull pass alone; there is no domain program or target. DS_TRACK:
+        // without write tracking the test's own writes into memory the GPU has imported (the
+        // index buffers, the output's reset) end the process with SIGSEGV.)
         unsafe {
-            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_TESS", "1"), ("DS_TESS_PASSES", "1")] {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_TRACK", "1"), ("DS_TESS", "1"), ("DS_TESS_PASSES", "1")] {
                 std::env::set_var(k, v);
             }
         }
         crate::mem::reserve_guest_range().unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
         assert!(crate::gpu::exec::enabled(), "the GPU path");
+        assert!(crate::gpu::track::protected(), "write tracking (DS_TRACK=1)");
         // 4 patches a threadgroup of 3 control points in and out; triangle domain.
         const PPT: u32 = 4;
         const CP: u32 = 3;
