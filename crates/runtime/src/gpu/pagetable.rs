@@ -300,6 +300,18 @@ pub fn retry_leaves() {
     }
 }
 
+/// Runs of a recording that failed go back in front of the runs queued meanwhile, in their order:
+/// none is lost, and a later run of the same page still wins.
+#[cfg(test)]
+#[test]
+fn runs_of_a_failed_recording_go_back_in_front() {
+    let run = |first, dev| Run { buf: 1, first, n: 1, dev };
+    let mut queue = vec![run(7, 0x2000)];
+    put_back(&mut queue, vec![run(7, 0), run(9, 0)]);
+    let got: Vec<(u64, u64)> = queue.iter().map(|r| (r.first, r.dev)).collect();
+    assert_eq!(got, [(7, 0), (9, 0), (7, 0x2000)]);
+}
+
 #[cfg(test)]
 #[test]
 fn leaves_grow_again_after_a_refusal() {
@@ -663,6 +675,9 @@ static LEAF_COPY: Mutex<std::collections::BTreeMap<u32, Vec<u64>>> = Mutex::new(
 /// in freed memory).
 pub static STALE_AT_FREE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Frees with entries still leading into them that were logged (`check_at_free`).
+static STALE_FREES_SAID: AtomicU64 = AtomicU64::new(0);
+
 /// What `leading_into` found: the first entries still leading into the import (page, entry), and
 /// the counts as in `STALE_AT_FREE`.
 #[derive(Default, Debug)]
@@ -744,14 +759,21 @@ pub fn check_at_free(guest: u64, end: u64, va: u64, len: u64) {
     STALE_AT_FREE[0].fetch_add(r.stale, Ordering::Relaxed);
     STALE_AT_FREE[1].fetch_add(r.queued, Ordering::Relaxed);
     STALE_AT_FREE[2].fetch_add(r.unfinished, Ordering::Relaxed);
-    if STALE_AT_FREE[3].fetch_add(1, Ordering::Relaxed) < 20 {
+    // (The first 20 frees with anything, and every one with entries still leading into it, up to
+    // 500 of those: they are the ones a card can fault on.)
+    let nth = STALE_AT_FREE[3].fetch_add(1, Ordering::Relaxed);
+    let leading = if r.stale > 0 { STALE_FREES_SAID.fetch_add(1, Ordering::Relaxed) < 500 } else { false };
+    if nth < 20 || leading {
         let list: Vec<String> = r.first.iter().map(|(a, e)| format!("{a:#x} -> {e:#x}")).collect();
+        // Where the first such page's memory is imported now, if anywhere.
+        let now = r.first.first().and_then(|&(a, _)| super::exec::window_of(a)).map_or("none".to_string(), |(s, e, w)| format!("{s:#x}..{e:#x} at {w:#x}"));
         crate::warn!(
-            "gpu: guest page table: at the free of import {guest:#x}..{end:#x} (device {va:#x}+{len:#x}): {} entries still lead into it ({}), {} with their update still queued, {} changed by an update not yet run",
+            "gpu: guest page table: at the free of import {guest:#x}..{end:#x} (device {va:#x}+{len:#x}): {} entries still lead into it ({}; the first page's window now {now}), {} with their update still queued, {} changed by an update not yet run; recordings that failed and kept their runs so far {}",
             r.stale,
             list.join(", "),
             r.queued,
-            r.unfinished
+            r.unfinished,
+            RUNS_KEPT_AT_ERROR.load(Ordering::Relaxed)
         );
     }
 }
@@ -968,6 +990,31 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
     if runs.is_empty() {
         return Ok(None);
     }
+    // (A failure past this point must not lose the runs: a lost clear leaves the card an entry into
+    // memory that is freed later, and the GPUVM fault that follows names a freed import (MW4,
+    // 2026-12-27). They go back in front of what was queued meanwhile, and are recorded next time;
+    // writing an entry twice is harmless.)
+    match record_runs(u, &runs) {
+        Err(e) => {
+            put_back(&mut PENDING.lock(), runs);
+            RUNS_KEPT_AT_ERROR.fetch_add(1, Ordering::Relaxed);
+            Err(e)
+        }
+        ok => ok,
+    }
+}
+
+/// Runs taken for a recording that failed, back in front of those queued meanwhile: later runs of
+/// the same pages win, so the order stays the order they were queued in.
+fn put_back(queue: &mut Vec<Run>, runs: Vec<Run>) {
+    let later = std::mem::replace(queue, runs);
+    queue.extend(later);
+}
+
+/// Recordings of queued updates that failed and put their runs back (`record_pending`).
+pub static RUNS_KEPT_AT_ERROR: AtomicU64 = AtomicU64::new(0);
+
+fn record_runs(u: &mut Option<Updater>, runs: &[Run]) -> Result<Option<(hal::CmdBuffer, Staging)>, String> {
     let t = table().ok_or("no page table")?;
     let up = match u.as_mut() {
         Some(x) => x,
@@ -1011,7 +1058,7 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
     }
     let mut spans: Vec<(u64, u64)> = Vec::new();
     let mut others: Vec<Run> = Vec::new();
-    for r in &runs {
+    for r in runs {
         if r.buf == 0 && r.first < PAGES {
             apply(&mut entries[r.first as usize..(r.first + r.n) as usize], r.first, r.dev);
             spans.push((r.first, r.first + r.n));
