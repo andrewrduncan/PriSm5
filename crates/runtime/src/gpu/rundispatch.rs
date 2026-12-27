@@ -270,10 +270,13 @@ impl Dispatch {
             let apart = bufs.iter().flat_map(|b| (b.at + 0x1000..b.at + b.len).step_by(0x1000)).filter(|&p| device(p) != device(p - 1).map(|d| d + 1)).count();
             SPLIT_PAGES.fetch_add(apart as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        super::submit(super::GFX, vec![(cb_mem, dwords)]);
+        // (`DS_RUNDISPATCH_QUEUE=<hex id>`, tests: a compute queue of that id instead of the
+        // graphics queue, as the title's async compute work runs.)
+        let queue = std::env::var("DS_RUNDISPATCH_QUEUE").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(super::GFX);
+        super::submit(queue, vec![(cb_mem, dwords)]);
         // Nothing follows (no flip): the command processor completes its recorded work, the
         // label's write included, as a frame replay's quiesce has it.
-        super::enqueue(super::GFX, Vec::new(), Some(super::Ctl::Finish));
+        super::enqueue(queue, Vec::new(), Some(super::Ctl::Finish));
         wait_label(label, cb_mem, dwords)?;
         // (The program's copy, last, is not returned.)
         let n = self.buffers.len();
@@ -970,14 +973,25 @@ mod tests {
             computes_addresses: false,
             from: None,
         };
-        let _ = super::super::exec::debug_dump(true);
-        d.run().unwrap();
-        let dump = super::super::exec::debug_dump(false);
-        let stride = rdna::translate::DUMP_STRIDE as usize;
-        let slot = |l: usize| (dump[l * stride], dump[l * stride + 1], dump[l * stride + 385]);
-        let got: Vec<(u32, u32, u32)> = (0..64).map(slot).collect();
-        let want: Vec<(u32, u32, u32)> = (0..64).map(|l| (l, l + 0x100, 1)).collect();
-        assert_eq!(got, want, "slots of invocations 0-63 (v0, v1, count)");
+        // On the graphics queue, then on a compute queue (the voids were all on compute queues).
+        for queue in [None, Some("51")] {
+            // SAFETY: as above; no other thread reads the variable between runs.
+            unsafe {
+                match queue {
+                    Some(q) => std::env::set_var("DS_RUNDISPATCH_QUEUE", q),
+                    None => std::env::remove_var("DS_RUNDISPATCH_QUEUE"),
+                }
+            }
+            let _ = super::super::exec::debug_dump(true);
+            d.run().unwrap();
+            let dump = super::super::exec::debug_dump(false);
+            let stride = rdna::translate::DUMP_STRIDE as usize;
+            let slot = |l: usize| (dump[l * stride], dump[l * stride + 1], dump[l * stride + 385]);
+            let got: Vec<(u32, u32, u32)> = (0..64).map(slot).collect();
+            let want: Vec<(u32, u32, u32)> = (0..64).map(|l| (l, l + 0x100, 1)).collect();
+            println!("queue {}: invocation 0 slot {:?}", queue.unwrap_or("gfx"), got[0]);
+            assert_eq!(got, want, "queue {}: slots of invocations 0-63 (v0, v1, count)", queue.unwrap_or("gfx"));
+        }
     }
 
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
