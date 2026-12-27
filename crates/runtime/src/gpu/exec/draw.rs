@@ -4555,6 +4555,9 @@ impl Exec {
                         let m = (target_mask >> (4 * i)) & 0xF;
                         let Some(s) = surfs[i as usize] else { continue };
                         let t = if layered { images::target_layers(&s, view_layers(reg(0x28C60 + 0x3C * i + 0xC)))? } else { images::target(&s)? };
+                        // A target this lookup made takes its first contents from its memory
+                        // (`images::first_contents`).
+                        images::first_contents(t.key, (reg(0x28EE0 + 4 * i) >> 14) & 0x1F, s.meta != 0 && !s.cmask);
                         if colors.iter().flatten().any(|c| c.view == t.view) {
                             self.report(format!("color target {:#x} bound to two MRT slots (second ignored)", s.base));
                             continue;

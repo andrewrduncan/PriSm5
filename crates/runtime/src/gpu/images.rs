@@ -774,6 +774,52 @@ pub fn uniform_word(words: &[u32]) -> Option<u32> {
 }
 
 #[cfg(test)]
+mod first_contents_tests {
+    /// A colour target's T# from its registers names the image a title's own T# of that memory
+    /// names, with the same guest span: a half-float particle layer of 832x468, swizzle mode 27
+    /// (its reader's T# words as a capture showed them), and odd sizes whose width-1 has low bits.
+    #[test]
+    fn a_target_tsharp_spans_what_the_titles_tsharp_spans() {
+        let title = super::Tsharp::decode(&[0x50458700, 0xc4700000, 0x0074c0cf, 0x91b00fac, 0, 0x00700000, 0, 0]);
+        let k = super::Images::key_of(&title).unwrap();
+        assert_eq!((k.width, k.height, k.format), (832, 468, super::hal::Format::R16G16B16A16_SFLOAT));
+        let t = super::target_tsharp(&k, 27).unwrap();
+        assert_eq!(super::Images::key_of(&t), Some(k));
+        assert_eq!((t.base, t.sw_mode, t.ty), (0x50_4587_0000, 27, 9));
+        assert_eq!(super::guest_size(&t), super::guest_size(&title));
+        assert!(super::guest_size(&t).unwrap() >= 832 * 468 * 8);
+        for (w, h) in [(1664, 936), (1, 1), (333, 17), (3328, 1872)] {
+            let k = super::ImageKey { width: w, height: h, ..k };
+            let t = super::target_tsharp(&k, 27).unwrap();
+            assert_eq!(super::Images::key_of(&t), Some(k), "{w}x{h}");
+        }
+        // (Not for layered or mipped targets.)
+        assert!(super::target_tsharp(&super::ImageKey { layers: 2, ..k }, 27).is_none());
+    }
+
+    /// A new target loads its memory when a buffer fill covered it after its base's last draw, or
+    /// when nothing of ours was drawn there; not after a fill older than that draw, nor for a
+    /// write over part of it or a heap's binding around it.
+    #[test]
+    fn a_new_target_loads_memory_only_when_memory_is_newer() {
+        let (base, span) = (0x50_4587_0000u64, 0x38_0000u64);
+        let r = |w: &[(u64, u64, u64)], drawn| super::first_contents_reason(w.iter().copied(), base, span, drawn);
+        // The particle layer at its new size: the fill came after the old size's last draw.
+        assert_eq!(r(&[(base, span, 12)], Some(10)), 0);
+        // Fresh memory, no fill.
+        assert_eq!(r(&[], None), 1);
+        // A pool address drawn at another size since its last fill: our older image is newer.
+        assert_eq!(r(&[(base, span, 9)], Some(10)), 2);
+        assert_eq!(r(&[], Some(10)), 2);
+        // Part of it, or a heap binding far larger: not a fill of this target.
+        assert_eq!(r(&[(base, span / 2, 12)], Some(10)), 2);
+        assert_eq!(r(&[(base - 0x100_0000, 0x1000_0000, 12)], Some(10)), 2);
+        // A fill with padding past the span counts.
+        assert_eq!(r(&[(base, span + 0x1_0000, 12)], Some(10)), 0);
+    }
+}
+
+#[cfg(test)]
 mod comeback_tests {
     /// Textures back within 10 s are named by kind, the most bytes first, at most 10.
     #[test]
@@ -1683,6 +1729,90 @@ pub fn target_layers(s: &Surface, layers: u32) -> Result<Target, String> {
 }
 
 /// `Images::target`, from this thread's memo when it holds.
+/// Colour targets waiting for their first contents (`Images::first_contents`), read without the
+/// cache's lock.
+static FRESH_TARGETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// New colour targets by `Images::first_contents`' reason: loaded, the card wrote their memory
+/// since our last image there; loaded, nothing of ours was there; made empty, memory not newer
+/// than our last image there; made empty, DCC.
+pub static FIRST_CONTENTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Bytes loaded so (`FIRST_CONTENTS` 0 and 1).
+static FIRST_CONTENTS_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A count of colour target lookups, the stamps of `Images::target_drawn` and `recent_writes`.
+static TARGET_STAMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// GPU buffer writes kept for `Images::first_contents`.
+const RECENT_WRITES: usize = 4096;
+
+/// The status report's line of `first_contents`: targets by reason, MiB loaded, MiB a second
+/// since the last line ("" when none came).
+pub fn first_contents_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let c: Vec<u64> = FIRST_CONTENTS.iter().map(|x| x.load(Relaxed)).collect();
+    if c.iter().sum::<u64>() == 0 {
+        return String::new();
+    }
+    let bytes = FIRST_CONTENTS_BYTES.load(Relaxed);
+    let mut g = LAST.lock();
+    let now = std::time::Instant::now();
+    let rate = g.map_or(0.0, |(t, b)| (bytes - b) as f64 / (1 << 20) as f64 / now.duration_since(t).as_secs_f64().max(1e-3));
+    *g = Some((now, bytes));
+    format!("    new colour targets' first contents: loaded {} (card wrote since our last image there) + {} (nothing of ours there), {:.1} MiB, {rate:.2} MiB/s; made empty {} (our older image may be newer than memory), {} (DCC)\n", c[0], c[1], bytes as f64 / (1 << 20) as f64, c[2], c[3])
+}
+
+/// New colour targets take their first contents from memory (`DS_RT_FIRST_CONTENTS=0`: made
+/// empty, as before).
+fn first_contents_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_RT_FIRST_CONTENTS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// After a draw's lookup of colour target `k` (`target`): a target that lookup made takes its
+/// first contents from its memory (`Images::first_contents`; not with DCC, `dcc`: compressed
+/// bytes); `sw_mode` is its CB_COLORn_ATTRIB3.COLOR_SW_MODE.
+pub fn first_contents(k: ImageKey, sw_mode: u32, dcc: bool) {
+    if FRESH_TARGETS.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        with(|im| im.first_contents(k, sw_mode, dcc));
+    }
+}
+
+/// `Images::first_contents`' reason for a new target at `base` of `span` bytes whose base's last
+/// draw had stamp `drawn` (None: none of ours), given the last GPU buffer writes (base, bytes,
+/// stamp): 0, one covered the span since that draw (and is no heap's binding: at most twice the
+/// span); 1, nothing of ours was drawn there; 2, neither (memory not newer than our last image).
+fn first_contents_reason(writes: impl Iterator<Item = (u64, u64, u64)>, base: u64, span: u64, drawn: Option<u64>) -> usize {
+    let mut writes = writes;
+    if writes.any(|(b, n, at)| b <= base && b.saturating_add(n) >= base + span && n <= 2 * span && drawn.is_none_or(|d| at >= d)) {
+        0
+    } else if drawn.is_none() {
+        1
+    } else {
+        2
+    }
+}
+
+/// The T# of a single-level 2D colour target `k` with swizzle mode `sw_mode`, its format the
+/// first T# format whose image format is `k`'s (None: no such format).
+fn target_tsharp(k: &ImageKey, sw_mode: u32) -> Option<Tsharp> {
+    if k.width == 0 || k.height == 0 || k.width > 16384 || k.height > 16384 || k.layers != 1 || k.levels != 1 || k.ty3d {
+        return None;
+    }
+    let code = (1u16..512).find(|&c| vk_format(c) == Some(k.format))?;
+    let (w, h) = (k.width - 1, k.height - 1);
+    let words = [
+        (k.base >> 8) as u32,
+        ((k.base >> 40) & 0xFF) as u32 | (code as u32) << 20 | (w & 3) << 30,
+        (w >> 2) | h << 14,
+        0xFAC | (sw_mode & 0x1F) << 20 | 9 << 28,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let t = Tsharp::decode(&words);
+    (Images::key_of(&t) == Some(*k)).then_some(t)
+}
+
 pub fn target(s: &Surface) -> Result<Target, String> {
     #[cfg(target_os = "linux")]
     if reserved_surface(s) {
@@ -8374,6 +8504,15 @@ pub struct Images {
     overwritten_keys: super::fx::Set<ImageKey>,
     /// Textures only read, the GPU's while GPU work writes their memory (`borrow_written`).
     borrowed: HashMap<ImageKey, Borrowed>,
+    /// Colour targets made by a lookup whose draw has not given them their first contents yet
+    /// (`Images::first_contents`).
+    fresh_targets: HashMap<ImageKey, Option<u64>>,
+    /// The last draw into any colour target at each base (`target_stamp`), for `first_contents`:
+    /// whether one of our images lay there, and since when memory could be newer than it.
+    target_drawn: HashMap<u64, u64>,
+    /// The last GPU buffer writes, (base, bytes, `target_stamp` when noted): those that covered
+    /// a target's memory after its base's last draw gave it its contents (`first_contents`).
+    recent_writes: std::collections::VecDeque<(u64, u64, u64)>,
     /// The guest bytes under a GPU-written image as they were when it became the GPU's (length,
     /// `whole_hash`), for those `CARD_HASH_MAX` covers: what `write_back_card_content` asks
     /// before writing its content over them (`note_card_bytes`).
@@ -14290,7 +14429,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, clear_stamps: HashMap::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default() }
+        Images { qp, clear_stamps: HashMap::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -18556,6 +18695,15 @@ impl Images {
             super::exec::lose_device();
             return;
         }
+        if first_contents_on() && !writes.is_empty() {
+            let n = TARGET_STAMP.load(std::sync::atomic::Ordering::Relaxed);
+            for &(b, len) in writes.iter().filter(|w| w.1 != 0 && w.1 <= 256 << 20) {
+                if self.recent_writes.len() >= RECENT_WRITES {
+                    self.recent_writes.pop_front();
+                }
+                self.recent_writes.push_back((b, len, n));
+            }
+        }
         if writes.is_empty() || self.owned.is_empty() {
             return;
         }
@@ -21196,6 +21344,10 @@ impl Images {
             self.to_general_as(image, key.format, first);
             self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
+            if !is_depth(key.format) && !key.ty3d && key.layers == 1 && key.levels == 1 && first_contents_on() {
+                self.fresh_targets.insert(key, self.target_drawn.get(&key.base).copied());
+                FRESH_TARGETS.store(self.fresh_targets.len(), std::sync::atomic::Ordering::Release);
+            }
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             super::capture::note_new_target(key.width);
             // DS_CAPTURE_NEW_RT=<hex base>: capture the frame after a render
@@ -21208,6 +21360,13 @@ impl Images {
             }
             key
         };
+        if first_contents_on() && !is_depth(k.format) {
+            let n = TARGET_STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if self.target_drawn.len() >= 1 << 20 {
+                self.target_drawn.clear();
+            }
+            self.target_drawn.insert(k.base, n);
+        }
         if traced_key(k.base, k.width) {
             // (Once a frame: the frames it is drawn into.)
             static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -21329,6 +21488,51 @@ impl Images {
     /// Attachment for a color or depth/stencil surface (one mip level, one layer).
     pub fn target(&mut self, s: &Surface) -> Result<Target, String> {
         self.target_lookup(s, LookupMode::Real)
+    }
+
+    /// A colour target its draw's lookup just made (`fresh_targets`) takes its first contents from
+    /// its memory, as the hardware's target shows what its memory holds: its exact span and a T#
+    /// from the target's registers (`target_tsharp`), and marked overwritten, so the draw's own
+    /// `resolve_overwrites` loads its bytes in the command stream, read where the card's writes
+    /// before it went (a buffer fill of the tiled memory, then the first draw into it) and
+    /// detiled behind them. Made with nothing in it, the target lost those writes: a particle
+    /// layer cleared to (0, 0, 0, 1) through a buffer started at 0 when its resolution changed
+    /// and covered the whole picture. `sw_mode`: CB_COLORn_ATTRIB3.COLOR_SW_MODE.
+    fn first_contents(&mut self, k: ImageKey, sw_mode: u32, dcc: bool) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let Some(drawn) = self.fresh_targets.remove(&k) else { return };
+        FRESH_TARGETS.store(self.fresh_targets.len(), Release);
+        if dcc {
+            FIRST_CONTENTS[3].fetch_add(1, Relaxed);
+            return;
+        }
+        let Some(t) = target_tsharp(&k, sw_mode) else { return };
+        self.note_layout(k, &t);
+        let Some(span) = self.map.get(&k).map(|i| i.span).filter(|&n| n > 0) else { return };
+        // Loaded only when memory may hold what our images there do not: a buffer write that
+        // covered this span after the base's last draw (not a heap's binding: at most twice the
+        // span), or no target of ours ever drawn at this base. Else the newest contents may be
+        // only in an older image of ours (never written back): counted, not loaded.
+        let reason = first_contents_reason(self.recent_writes.iter().copied(), k.base, span, drawn);
+        FIRST_CONTENTS[reason].fetch_add(1, Relaxed);
+        if reason == 2 || !super::cp::guest_readable(k.base, span) {
+            if traced_key(k.base, k.width) {
+                trace_image_event(&k, format_args!("new render target: memory not newer than our last image here, made empty"));
+            }
+            return;
+        }
+        FIRST_CONTENTS_BYTES.fetch_add(span, Relaxed);
+        let Some(img) = self.map.get_mut(&k).filter(|i| !i.overwritten) else { return };
+        img.overwritten = true;
+        img.written_otherwise();
+        self.overwritten_keys.insert(k);
+        self.pending_change += 1;
+        self.pending_overwrites += 1;
+        self.note_gen += 1;
+        NOTE_GEN.fetch_add(1, Release);
+        if traced_key(k.base, k.width) {
+            trace_image_event(&k, format_args!("new render target: first contents from its memory ({}; sw_mode {sw_mode})", ["written by the card since our last image here", "nothing of ours was here"][reason]));
+        }
     }
 
     fn dry_target_hit(&self, key: ImageKey) -> Result<Target, String> { self.dry_target_hit_meta(key, 0) }
