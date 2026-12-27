@@ -4778,7 +4778,7 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     // run each wave as one (the translator decides per program).
     // (A primitive shader made a mesh stage is a compute translation: the same, for its wrapped lane
     // reads alone, review C34; `rdna::translate::translate`.)
-    spec.wave_sg64 = (spec.stage == rdna::translate::Stage::Compute || spec.ngg_mesh) && crate::gpu::hal::translation().wave64_compute;
+    spec.wave_sg64 = (spec.stage == rdna::translate::Stage::Compute || spec.ngg_mesh) && crate::gpu::hal::translation().wave64_compute && !super::exec::live_group(code_hash);
     // Without them, where the device's compute subgroups are exactly 32: a wave64 needing whole
     // masks as a pair of them (the translator decides per program, `Spec::pair_waves`).
     // Asked for on Metal by default, on Vulkan only with `DS_PAIR_WAVES=1` where they would run

@@ -3611,6 +3611,11 @@ pub mod tune {
         GEN.load(Ordering::Acquire)
     }
 
+    /// For a choice kept outside the switches (`exec::live_prog`).
+    pub fn bump_generation() {
+        GEN.fetch_add(1, Ordering::AcqRel);
+    }
+
 
     /// Pixel programs that write no memory run their depth and stencil
     /// tests before the shader where the draw's state lets them (no kill,

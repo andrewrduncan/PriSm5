@@ -90,12 +90,39 @@ static LIVE_PROG: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub const LIVE_SKIP: u64 = 1;
 /// A full barrier before its dispatch and one after.
 pub const LIVE_BARRIER: u64 = 2;
+/// Translated without subgroups as large as its wave (`shaders`): the lockstep form, whose steps
+/// through shared memory have a barrier of the whole group between them.
+pub const LIVE_GROUP: u64 = 3;
+/// As it is, its dispatches counted.
+pub const LIVE_WATCH: u64 = 4;
+/// The guest page the program's first written buffer lies on, as its dispatches name it.
+static LIVE_PAGE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the program with this code hash is to be translated in the lockstep form (`LIVE_GROUP`).
+pub(super) fn live_group(hash: u64) -> bool {
+    LIVE_PROG[1].load(Ordering::Acquire) == LIVE_GROUP && LIVE_PROG[0].load(Ordering::Acquire) == hash
+}
+
+/// A page copy into the mirror [a, b) by `queue`: said where it covers `LIVE_PAGE`, with the
+/// guest's first words there now.
+fn live_page_copied(queue: &str, a: u64, b: u64) {
+    let at = LIVE_PAGE.load(Ordering::Relaxed);
+    if at == 0 || LIVE_PROG[1].load(Ordering::Relaxed) == 0 || !(a <= at && at < b) {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 6000 {
+        let w: Vec<f32> = (0..4).map(|k| f32::from_bits(unsafe { std::ptr::read_volatile(::platform::guestspace::host(at + 4 * k) as *const u32) })).collect();
+        crate::info!("prog page: {at:#x} copied into the mirror by {queue} at flip {} ({a:#x}..{b:#x}); the guest has {w:?}", super::FRAMES.load(Ordering::Relaxed));
+    }
+}
 
 pub fn live_prog(hash: u64, mode: u64) {
     LIVE_PROG[1].store(0, Ordering::Release);
     LIVE_PROG[0].store(hash, Ordering::Release);
     let met = LIVE_PROG[2].swap(0, Ordering::AcqRel);
     LIVE_PROG[1].store(mode, Ordering::Release);
+    super::tune::bump_generation();
     crate::info!("prog: {hash:#018x} mode {mode} from flip {}; the mode before met {met} dispatches", super::FRAMES.load(Ordering::Relaxed));
 }
 
@@ -106,6 +133,11 @@ fn live_mode(cp: &Cp) -> u64 {
         return 0;
     }
     LIVE_PROG[2].fetch_add(1, Ordering::Relaxed);
+    // (Its output's V# is in user registers 8 to 11.)
+    let page = cp.reg(Space::Sh, 0x248) as u64 | (cp.reg(Space::Sh, 0x249) as u64 & 0xFFFF) << 32;
+    if LIVE_PAGE.swap(page, Ordering::Relaxed) != page {
+        crate::info!("prog: writes {page:#x} from flip {}", super::FRAMES.load(Ordering::Relaxed));
+    }
     mode
 }
 
@@ -23960,6 +23992,7 @@ impl Exec {
                     for &(cx, ce) in &runs {
                         self.pre_copies.push((buf, mbuf, hal::BufferCopy { src_offset: cx - start, dst_offset: super::resident::mirror_at(cx), size: ce - cx }));
                         super::fe2::stamp_upload(cx, ce);
+                        live_page_copied(&self.name, cx, ce);
                         super::fe2::upload_census(cx, ce);
                         crate::engine::note_upload_prog(cx, ce - cx, self.sync_readers[0], self.sync_readers[1]);
                         match up.last_mut() {

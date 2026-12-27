@@ -635,12 +635,14 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 }
             }
             "prog" => {
-                // Diagnosis: `prog <code hash> skip|barrier|off`: a compute program's dispatches left
+                // Diagnosis: `prog <code hash> skip|barrier|group|watch|off`: a compute program's dispatches left
                 // out, or with a full barrier on both sides.
                 let hash = parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
                 let mode = match parts.next() {
                     Some("skip") => Some(gpu::exec::LIVE_SKIP),
                     Some("barrier") => Some(gpu::exec::LIVE_BARRIER),
+                    Some("group") => Some(gpu::exec::LIVE_GROUP),
+                    Some("watch") => Some(gpu::exec::LIVE_WATCH),
                     Some("off") => Some(0),
                     _ => None,
                 };
@@ -649,7 +651,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         gpu::exec::live_prog(h, m);
                         Ok(())
                     }
-                    _ => Err("usage: prog <code hash> skip|barrier|off".into()),
+                    _ => Err("usage: prog <code hash> skip|barrier|group|watch|off".into()),
                 }
             }
             "gpucapture" => {
