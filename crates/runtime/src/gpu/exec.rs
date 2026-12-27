@@ -9884,14 +9884,15 @@ type SeenViews = super::fx::Map<(super::desc::Tsharp, Option<hal::ViewDim>), hal
 
 /// An image table's bindings from this thread's memos (`faces`: a table of cubes as 2D arrays,
 /// `BindingKind::CubeFacesArray`), its images added to `images` (once a command: `seen`); None
-/// when one is not there.
+/// when one is not there. An entry of other samples than the declaration stays the dummy, as in
+/// the locked lookup (`images::table_entry_bound`).
 fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, count: u32, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews) -> Option<Vec<hal::ImageBinding>> {
     let (dim, class) = spec_image(spec, i)?;
     let dim = if faces { rdna::translate::ImageDim::D2Array } else { dim };
     let none = hal::image_binding(super::images::dummy_hit((dim, class))?);
     let mut infos = vec![none; count as usize];
     for (info, t) in infos.iter_mut().zip(entries) {
-        if let Some(t) = t {
+        if let Some(t) = t.as_ref().filter(|t| super::images::table_entry_bound(t, dim)) {
             let want = table_view_dim(dim, t);
             let view = match seen.get(&(*t, want)) {
                 Some(&v) => v,
@@ -31668,9 +31669,9 @@ impl Exec {
                         // (The translation's dimension: a table may hold null T#s only. A table of
                         // cubes' faces: its entries as 2D arrays.)
                         let (dim, class) = b.kind_resource().and_then(|i| spec_image(&found.tr.spec, i)).ok_or("image table without a dimension")?;
-                        // (From this thread's memos when all its entries are there, as above.)
-                        // (Not with `msaa_real`: each entry's samples are checked below.)
-                        if memo_in_lock && super::tune::table_views() && !super::images::ms_real() {
+                        // (From this thread's memos when all its entries are there, as above; each
+                        // entry's samples checked there as below.)
+                        if memo_in_lock && super::tune::table_views() {
                             if let Some(infos) = b.kind_resource().and_then(|i| table_hits(&found.tr.spec, i, matches!(b.kind, BindingKind::CubeFacesArray(_)), b.count, entries, frame, &mut bound.images, &mut seen_in_lock)) {
                                 if profiling_on() {
                                     LOCKED_MEMO_HITS[1].fetch_add(1, Ordering::Relaxed);
@@ -31684,7 +31685,7 @@ impl Exec {
                         for k in 0..b.count as usize {
                             let view = match entries.get(k).copied().flatten() {
                                 // (An entry of other samples than the table's declaration: the dummy.)
-                                Some(t) if !super::images::table_entry_fits(&t, dim) => None,
+                                Some(t) if !super::images::table_entry_bound(&t, dim) => None,
                                 // (A table keyed by its instructions' dimension, `shaders::table_keyed`:
                                 // 2D textures and 2D arrays in the keyed view.)
                                 Some(t) => match im.view_as(&t, false, frame, table_view_dim(dim, &t)) {

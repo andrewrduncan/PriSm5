@@ -66,6 +66,14 @@ pub fn table_entry_fits(t: &Tsharp, dim: rdna::translate::ImageDim) -> bool {
     fits
 }
 
+/// Whether a table entry is bound as its image (else the dummy of the declaration's kind), the
+/// one rule of the locked lookup and of both memo paths (`exec::table_hits`): without `msaa_real`
+/// every image has one sample, so every entry is.
+#[inline]
+pub fn table_entry_bound(t: &Tsharp, dim: rdna::translate::ImageDim) -> bool {
+    !ms_real() || table_entry_fits(t, dim)
+}
+
 /// Multisampled images dropped without their contents written back to guest memory.
 pub static MS_NOT_WRITTEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Changes when the GPU-written images (render targets, storage images,
