@@ -34,10 +34,16 @@ const STAMP: u64 = 64;
 const RECORDS_AT: u64 = STAMP;
 const BONES_AT: u64 = RECORDS_AT + RECORD * RECORDS;
 const SLOT: u64 = BONES_AT + BONE * WINDOW;
+/// Places for the copies after the jobs, before the draws and at the flip, each kind its own: one
+/// kind's many never leave another without.
+const PLACES: [std::ops::Range<usize>; 3] = [0..44, 44..56, 56..64];
 const SLOTS: usize = 64;
-/// Frames after which a copy is compared, and after which its place is used again.
+/// Frames after which a copy is compared, and after which its place is used again (a comparison that
+/// falls behind finds its copies' stamps changed: `intact`).
 const DUE: u64 = 4;
 const FREE: u64 = 8;
+/// Frames before the compared one whose copies after the jobs are looked at.
+const BACK: u64 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Point {
@@ -91,12 +97,17 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Frames compared, copies made, copies without a place, copies never executed, parts compared.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Frames compared, copies made, copies without a place, copies never executed, parts compared,
+/// frames not compared for want of a copy (`MISSED`), comparisons thrown away (`intact`).
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// The last flips a copy found no place in.
+static MISSED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Findings: see `line`.
 static FOUND: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Parts whose bones before the draws are those of the copy after jobs 0, 1, 2, 3+ flips older.
 static AGE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The same of the places the draws' records name, against the jobs' records.
+static PLACE_AGE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static DROPPED: Mutex<Vec<(u64, usize, &'static str)>> = Mutex::new(Vec::new());
 
 thread_local! {
@@ -119,6 +130,32 @@ pub fn dropped(run: u64, chunk: usize, why: &'static str) {
         }
         g.push((run, chunk, why));
     }
+}
+
+/// The place of a copy of `point` in frame `flip`: the one this recorder's earlier copy of the
+/// frame has (its commands run in order, and only the newest counts), else one whose copy is old.
+fn place(slots: &[Option<Taken>], point: Point, flip: u64, chunk: Option<(u64, usize)>) -> Option<usize> {
+    let mine = PLACES[point as usize].clone();
+    let own = |c: &Taken| (c.point, c.flip, c.chunk) == (point, flip, chunk);
+    mine.clone().find(|&k| slots[k].as_ref().is_some_and(own)).or_else(|| mine.clone().find(|&k| slots[k].is_none_or(|c| c.flip + FREE <= flip)))
+}
+
+/// Whether every copy looked at (its slot, its stamp) is still the one that was: a place used again
+/// has its stamp cleared before the card writes there.
+fn intact(used: &[(usize, u32)], stamp: impl Fn(usize) -> u32) -> bool {
+    std::sync::atomic::fence(Ordering::Acquire);
+    used.iter().all(|&(k, s)| stamp(k) == s)
+}
+
+/// Whether places of the frames looked at with `flip` may be in use again already, copies of frame
+/// `latest` being made: a copy gone before the comparison began would be missed by nobody.
+fn too_late(flip: u64, latest: u64) -> bool {
+    flip + FREE <= latest + BACK
+}
+
+/// Whether a copy of the frames looked at with `flip` found no place.
+fn missed(list: &[u64], flip: u64) -> Option<u64> {
+    list.iter().copied().find(|&m| m <= flip && m + BACK >= flip)
 }
 
 /// Records the copies of `point` into `cmd`, outside a rendering instance and between two full
@@ -144,16 +181,25 @@ pub fn record(cmd: hal::CmdBuffer, point: Point, flip: u64) {
     if point == Point::End && !s.slots.iter().flatten().any(|c| c.point == Point::Before && c.flip == flip) {
         return;
     }
-    let Some(k) = s.slots.iter().position(|c| c.is_none_or(|c| c.flip + FREE <= flip)) else {
+    let chunk = CHUNK.with(|x| x.get());
+    let Some(k) = place(&s.slots, point, flip, chunk) else {
         COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        let mut m = MISSED.lock();
+        if m.last() != Some(&flip) {
+            if m.len() >= 64 {
+                m.remove(0);
+            }
+            m.push(flip);
+        }
         return;
     };
     s.next = s.next.wrapping_add(1).max(1);
-    let c = Taken { point, flip, stamp: s.next, first: s.first, chunk: CHUNK.with(|x| x.get()) };
+    let c = Taken { point, flip, stamp: s.next, first: s.first, chunk };
     s.slots[k] = Some(c);
     let at = SLOT * k as u64;
-    // (No copy of this place is under way: its last one is `FREE` frames old.)
+    // (Its last copy is `FREE` frames old, or this recorder's own, which runs before this one.)
     unsafe { std::ptr::write_volatile((s.ptr as *mut u8).add(at as usize) as *mut u32, 0) };
+    std::sync::atomic::fence(Ordering::Release);
     let cmd = hal::Cmd::raw(cmd);
     cmd.copy_buffer(mirror, s.buf, &[
         hal::BufferCopy { src_offset: super::resident::mirror_at(records), dst_offset: at + RECORDS_AT, size: RECORD * RECORDS },
@@ -173,11 +219,11 @@ struct View<'a> {
     bones: &'a [u32],
 }
 
-impl View<'_> {
+impl<'a> View<'a> {
     fn place(&self, instance: usize) -> u32 {
         self.records[(instance * RECORD as usize + PLACE_AT) / 4]
     }
-    fn part(&self, place: u32, n: u32) -> Option<&[u32]> {
+    fn part(&self, place: u32, n: u32) -> Option<&'a [u32]> {
         let at = place.checked_sub(self.first)? as usize * 12;
         self.bones.get(at..at + 12 * n as usize)
     }
@@ -188,6 +234,10 @@ struct Found {
     parts: u64,
     /// The draws' record names a place no job's record of these copies names for that instance.
     elsewhere: Vec<(usize, u32)>,
+    /// By how many flips the newest job's record naming the draws' place is older, and the
+    /// instances whose is two flips older or more.
+    place_age: [u64; 4],
+    late: Vec<(usize, u32, u64)>,
     /// Outside the window copied.
     outside: u64,
     /// Before the draws not what any copy after the jobs held.
@@ -219,8 +269,15 @@ fn compare(before: View, end: Option<View>, after: &[View]) -> Found {
     places.sort_unstable();
     for k in 0..places.len() {
         let (p, i) = places[k];
-        if after.is_empty() || !after.iter().any(|a| a.place(i) == p) {
-            out.elsewhere.push((i, p));
+        match after.iter().find(|a| a.place(i) == p) {
+            Some(a) => {
+                let age = before.flip.saturating_sub(a.flip);
+                out.place_age[age.min(3) as usize] += 1;
+                if age >= 2 {
+                    out.late.push((i, p, age));
+                }
+            }
+            None => out.elsewhere.push((i, p)),
         }
         // A part goes to the next place in use.
         let next = places[k + 1..].iter().map(|x| x.0).find(|&x| x != p);
@@ -281,15 +338,34 @@ fn report(flip: u64) {
             crate::info!("bone watch: flip {flip}: a copy {:?} in chunk {:?} never ran ({})", c.point, c.chunk, why.unwrap_or("no drop noted"));
         }
     }
+    if too_late(flip, list.iter().map(|(_, c)| c.flip).max().unwrap_or(0)) {
+        COUNTS[6].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if let Some(m) = missed(&MISSED.lock(), flip) {
+        COUNTS[5].fetch_add(1, Ordering::Relaxed);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+            crate::info!("bone watch: flip {flip} not compared: a copy of flip {m} found no place");
+        }
+        return;
+    }
     let newest = |p: Point| list.iter().filter(|(k, c)| c.point == p && c.flip == flip && ran(*k, c)).max_by_key(|(_, c)| c.stamp);
     let Some((bk, bc)) = newest(Point::Before) else { return };
-    let mut after: Vec<&(usize, Taken)> = list.iter().filter(|(k, c)| c.point == Point::After && c.flip <= flip && c.flip + 3 >= flip && ran(*k, c)).collect();
+    let mut after: Vec<&(usize, Taken)> = list.iter().filter(|(k, c)| c.point == Point::After && c.flip <= flip && c.flip + BACK >= flip && ran(*k, c)).collect();
     after.sort_by_key(|(_, c)| std::cmp::Reverse(c.stamp));
+    let end = newest(Point::End);
+    let used: Vec<(usize, u32)> = after.iter().map(|x| **x).chain([(*bk, *bc)]).chain(end.copied()).map(|(k, c)| (k, c.stamp)).collect();
     let after: Vec<View> = after.iter().map(|(k, c)| view(*k, c)).collect();
     let before = view(*bk, bc);
-    let f = compare(before, newest(Point::End).map(|(k, c)| view(*k, c)), &after);
+    let f = compare(before, end.map(|(k, c)| view(*k, c)), &after);
+    let shown: Vec<Option<Vec<f32>>> = f.wild.iter().take(2).map(|w| before.part(w.1, 1).map(|b| b.iter().map(|&x| f32::from_bits(x)).collect())).collect();
     // The next copies' window: from the lowest place in use.
     let low = (0..RECORDS as usize).map(|i| before.place(i)).filter(|&p| p != 0 && (p as u64) < BONES).min();
+    if !intact(&used, |k| unsafe { std::ptr::read_volatile((ptr as *const u8).add(SLOT as usize * k) as *const u32) }) {
+        COUNTS[6].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if let (Some(low), Some(s)) = (low, STATE.lock().as_mut()) {
         s.first = (low as u64).saturating_sub(MARGIN).min(BONES - WINDOW);
     }
@@ -298,17 +374,23 @@ fn report(flip: u64) {
     for (c, n) in AGE.iter().zip(f.age) {
         c.fetch_add(n, Ordering::Relaxed);
     }
+    for (c, n) in PLACE_AGE.iter().zip(f.place_age) {
+        c.fetch_add(n, Ordering::Relaxed);
+    }
     let n = [f.elsewhere.len() as u64, f.outside, f.unlike.len() as u64, f.changed.len() as u64, f.wild.len() as u64, f.wild.iter().filter(|w| w.2).count() as u64];
     for (c, n) in FOUND.iter().zip(n) {
         c.fetch_add(n, Ordering::Relaxed);
     }
     static LINES: AtomicU64 = AtomicU64::new(0);
-    if n.iter().any(|&x| x != 0) && LINES.fetch_add(1, Ordering::Relaxed) < 400 {
+    let old = !f.late.is_empty() || f.age[2] + f.age[3] != 0;
+    if (old || n.iter().any(|&x| x != 0)) && LINES.fetch_add(1, Ordering::Relaxed) < 400 {
         let from: Vec<String> = after.iter().map(|a| format!("{}{}", a.flip, a.chunk.map_or(String::new(), |c| format!(" chunk {}/{}", c.0, c.1)))).collect();
         let first = |v: &[(usize, u32, u32)]| v.iter().take(4).map(|x| format!("{}@{}+{}", x.0, x.1, x.2)).collect::<Vec<_>>().join(" ");
         crate::info!(
-            "bone watch: flip {flip}: {} parts; elsewhere {} {:x?}, outside {}, unlike the jobs' {} [{}], changed while drawn {} [{}], wild {} {:?}; age {:?}; copies after jobs: {}",
+            "bone watch: flip {flip}: {} parts; places' age {:?} late [{}], elsewhere {} {:?}, outside {}, unlike the jobs' {} [{}], changed while drawn {} [{}], wild {} {:?}; age {:?}; copies after jobs: {}",
             f.parts,
+            f.place_age,
+            f.late.iter().take(4).map(|x| format!("{}@{} {} flips", x.0, x.1, x.2)).collect::<Vec<_>>().join(" "),
             n[0],
             &f.elsewhere[..f.elsewhere.len().min(4)],
             n[1],
@@ -321,8 +403,7 @@ fn report(flip: u64) {
             f.age,
             from.join(", ")
         );
-        for &(i, p, wrong) in f.wild.iter().take(2) {
-            let b = before.part(p, 1).map(|b| b.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>());
+        for (&(i, p, wrong), b) in f.wild.iter().zip(&shown) {
             crate::info!("bone watch: flip {flip}: instance {i} bone {p} {} after the jobs: {b:?}", if wrong { "wild already" } else { "right" });
         }
     }
@@ -336,8 +417,8 @@ pub fn line() -> String {
     let v = |c: &[AtomicU64]| c.iter().map(|x| x.load(Ordering::Relaxed)).collect::<Vec<_>>();
     let (c, f, a) = (v(&COUNTS), v(&FOUND), v(&AGE));
     format!(
-        "    bone watch: {} frames compared, {} copies ({} without a place, {} never ran), {} parts: {} named elsewhere by the draws, {} outside the window, {} unlike the jobs', {} changed while drawn, {} wild ({} already after the jobs); equal to the copy after jobs 0/1/2/3+ flips older: {:?}\n",
-        c[0], c[1], c[2], c[3], c[4], f[0], f[1], f[2], f[3], f[4], f[5], a
+        "    bone watch: {} frames compared ({} not, for want of a copy; {} too late, their copies overwritten), {} copies ({} without a place, {} never ran), {} parts: places named by the jobs 0/1/2/3+ flips older: {:?}, {} named elsewhere by the draws, {} outside the window, {} unlike the jobs', {} changed while drawn, {} wild ({} already after the jobs); equal to the copy after jobs 0/1/2/3+ flips older: {:?}\n",
+        c[0], c[5], c[6], c[1], c[2], c[3], c[4], v(&PLACE_AGE), f[0], f[1], f[2], f[3], f[4], f[5], a
     )
 }
 
@@ -364,7 +445,7 @@ mod tests {
     fn a_frame_drawn_from_the_last_jobs_bones_shows_nothing() {
         let (old, new) = (copy([0, 8, 24], 0.5), copy([0, 8, 24], 1.0));
         let f = compare(view(&new, 5), Some(view(&new, 5)), &[view(&new, 4), view(&old, 3)]);
-        assert_eq!(f, Found { parts: 2, age: [0, 2, 0, 0], ..Default::default() });
+        assert_eq!(f, Found { parts: 2, age: [0, 2, 0, 0], place_age: [0, 2, 0, 0], ..Default::default() });
     }
 
     #[test]
@@ -386,6 +467,56 @@ mod tests {
         bad.1[12 * 24 + 3] = f32::NAN.to_bits();
         assert_eq!(compare(view(&bad, 5), None, &[view(&new, 4)]).wild, [(2, 24, false)]);
         assert_eq!(compare(view(&bad, 5), None, &[view(&bad, 4)]).wild, [(2, 24, true)]);
+    }
+
+    #[test]
+    fn a_draws_record_a_frame_behind_shows_by_its_places_age() {
+        // The jobs moved instance 1 from 8 to 10 last frame; its draw still looks at 8.
+        let (old, new) = (copy([0, 8, 24], 1.0), copy([0, 10, 24], 1.0));
+        let f = compare(view(&old, 5), None, &[view(&new, 4), view(&old, 3)]);
+        assert_eq!((f.place_age, f.late.as_slice()), ([0, 1, 1, 0], &[(1, 8, 2)][..]));
+        assert!(f.elsewhere.is_empty());
+        // Drawn from where the last jobs put it: nothing is late.
+        let f = compare(view(&new, 5), None, &[view(&new, 4), view(&old, 3)]);
+        assert_eq!((f.place_age, f.late.len()), ([0, 2, 0, 0], 0));
+    }
+
+    #[test]
+    fn a_copy_overwritten_while_it_was_read_is_told() {
+        let mut stamps = [7u32, 8, 9];
+        let used = [(0, 7), (2, 9)];
+        assert!(intact(&used, |k| stamps[k]));
+        // (One not looked at may change.)
+        stamps[1] = 0;
+        assert!(intact(&used, |k| stamps[k]));
+        // On time a frame's copies are all there; a frame later the oldest may be gone.
+        assert!(!too_late(20, 20 + DUE) && too_late(20, 21 + DUE));
+        // Cleared as its place is taken again, then stamped anew.
+        for s in [0, 10] {
+            stamps[2] = s;
+            assert!(!intact(&used, |k| stamps[k]));
+        }
+    }
+
+    #[test]
+    fn many_copies_after_jobs_leave_the_others_their_places() {
+        let mut slots: Vec<Option<Taken>> = vec![None; SLOTS];
+        let mut take = |point, flip, chunk| {
+            let k = place(&slots, point, flip, chunk)?;
+            slots[k] = Some(Taken { point, flip, stamp: 1, first: 0, chunk });
+            Some(k)
+        };
+        for i in 0..PLACES[0].len() {
+            assert!(take(Point::After, 20, Some((1, i))).is_some());
+        }
+        assert_eq!(take(Point::After, 20, None), None);
+        // A recorder's second copy of the frame goes where its first is.
+        assert_eq!(take(Point::After, 20, Some((1, 3))), Some(3));
+        assert!(take(Point::Before, 20, None).is_some() && take(Point::End, 20, None).is_some());
+        // Not before the old ones are done with.
+        assert_eq!(take(Point::After, 20 + FREE - 1, None), None);
+        assert!(take(Point::After, 20 + FREE, None).is_some());
+        assert_eq!([missed(&[20], 19), missed(&[20], 20), missed(&[20], 20 + BACK), missed(&[20], 21 + BACK)], [None, Some(20), Some(20), None]);
     }
 
     #[test]
