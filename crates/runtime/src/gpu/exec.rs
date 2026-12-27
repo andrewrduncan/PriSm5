@@ -30052,6 +30052,14 @@ impl Exec {
         self.closed.iter().any(|b| b.fe2_up.iter().any(|&(a, e)| writes.overlaps(a, e - a)))
     }
 
+    /// Whether what it recorded held (closed batches and the open one) copies pages into the mirror
+    /// that `writes`, work before it, writes: whole pages as guest memory last had them, over what
+    /// that work left there (as for a chunk, `par::commit`). Recorded again once those writes are
+    /// known, it finds the pages current.
+    pub fn held_uploads_over(&self, writes: &super::ranges::Ranges) -> bool {
+        self.closed_uploads_over(writes) || self.fe2_up.iter().any(|&(a, e)| writes.overlaps(a, e - a))
+    }
+
     /// Diagnosis (`gpu::parstale`): its chunk was dropped, `writes` being the run's earlier parts'.
     pub fn note_stale(&self, upload: bool, writes: &[super::parstale::Write]) {
         let up: Vec<(u64, u64)> = self.closed.iter().flat_map(|b| b.fe2_up.iter().copied()).collect();
