@@ -1203,6 +1203,8 @@ pub mod tr_set {
     /// (`DS_WATCHDOG_REGS`, the runtime's), with a given set or without: diagnosis of one program,
     /// which leaves every other one's translation as it is.
     pub const WATCHDOG_REGS: u32 = 4096;
+    /// Split-word page-table span checks and entry offsets ([`super::pt_index32`]); default off.
+    pub const PT_INDEX32: u32 = 8192;
 }
 
 thread_local! {
@@ -1282,6 +1284,13 @@ pub fn info_once() -> bool {
     // (Without a given set: `DS_INFO_ONCE=1`.)
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     tr_set_says(tr_set::INFO_ONCE).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_INFO_ONCE").ok().as_deref() == Some("1")))
+}
+
+/// Translation variable: with a given set's [`tr_set::PT_INDEX32`], the page-table span check
+/// and byte offset use 32-bit address halves. Default off, including without a given set.
+/// Part of every spec's hash; measured on Metal, switchable for Vulkan.
+pub(crate) fn pt_index32() -> bool {
+    tr_set_says(tr_set::PT_INDEX32).unwrap_or(false)
 }
 
 /// What the set in force says of one of its switches, if a set is given.
@@ -1391,6 +1400,9 @@ impl Spec {
         }
         if info_once() {
             0x494e_464f_u32.hash(state);
+        }
+        if pt_index32() {
+            0x5054_4932_u32.hash(state);
         }
         if self.tr_set & tr_set::WATCHDOG_REGS != 0 {
             0x5744_5247_u32.hash(state);
@@ -13409,6 +13421,70 @@ pub(crate) mod tests {
         // A program without such accesses keeps the logical addressing model.
         let plain = crate::decode_program(&[0x7e0002f2, 0xbf810000]).unwrap();
         assert!(!guest_access(&plain, &crate::analysis::analyze(&plain, 0, 0)));
+    }
+
+    /// The opt-in split index changes the shader/key, validates, and removes the known path's
+    /// cross-word shift. Given empty sets and bits without GIVEN keep the old path.
+    #[test]
+    fn pt_index32_is_opt_in_and_changes_the_translation_key() {
+        use std::hash::{Hash, Hasher};
+        let code = crate::decode_program(&[0xdc308010, 0x027d0000, 0xbf810000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let make = |set| {
+            let spec = Spec { tr_set: set, ..cs_spec([64, 1, 1]) };
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            spec.hash(&mut h);
+            (h.finish(), out.spirv)
+        };
+        assert!(!pt_index32());
+        with_tr_set(tr_set::PT_INDEX32, || assert!(!pt_index32()));
+        with_tr_set(tr_set::GIVEN, || assert!(!pt_index32()));
+        with_tr_set(tr_set::GIVEN | tr_set::PT_INDEX32, || assert!(pt_index32()));
+        assert!(!pt_index32());
+        let old = make(tr_set::GIVEN);
+        let fast = make(tr_set::GIVEN | tr_set::PT_INDEX32);
+        assert_ne!(old.0, fast.0);
+        assert_ne!(old.1, fast.1);
+        assert_eq!(fast, make(tr_set::GIVEN | tr_set::PT_INDEX32));
+        let wide_page_shifts = |words: &[u32]| {
+            let m = rspirv::dr::load_words(words).unwrap();
+            let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).unwrap().result_id;
+            let twelve: Vec<_> = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Constant && i.operands.first() == Some(&Operand::LiteralBit64(12))).filter_map(|i| i.result_id).collect();
+            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ShiftRightLogical && i.result_type == u64t && i.operands.get(1).is_some_and(|o| twelve.contains(&o.unwrap_id_ref()))).count()
+        };
+        assert!(wide_page_shifts(&fast.1) < wide_page_shifts(&old.1));
+    }
+
+    /// Subtracting high words has no borrow for either supported 4-GiB-aligned span. Check
+    /// wrapped addresses, every page transition in selected words, and pseudorandom addresses.
+    #[test]
+    fn pt_index32_matches_both_platform_spans() {
+        for (base, end) in [(0x70_0000_0000u64, 0x78_0000_0000u64), (0x3_0000_0000, 0x18_0000_0000)] {
+            let check = |a: u64| {
+                let rel = a.wrapping_sub(base);
+                let hi = ((a >> 32) as u32).wrapping_sub((base >> 32) as u32);
+                let inside = hi < ((end - base) >> 32) as u32;
+                assert_eq!(inside, rel < end - base, "span {base:x}..{end:x}, {a:x}");
+                if inside {
+                    let at = (hi << 23) | ((a as u32 >> 12) << 3);
+                    assert_eq!(at, ((rel >> 12) as u32) << 3, "{a:x}");
+                }
+            };
+            for a in [0, 1, u64::MAX, base - 1, base, base + 4095, base + 4096, end - 4097, end - 4096, end - 1, end] { check(a); }
+            for hi in [(base >> 32) - 1, base >> 32, (end >> 32) - 1, end >> 32] {
+                for lo in (0..=u32::MAX as u64).step_by(4096) {
+                    check((hi << 32) | lo);
+                    check((hi << 32) | lo | 4095);
+                }
+            }
+            let mut a = 0x9e37_79b9_7f4a_7c15u64;
+            for _ in 0..10000 {
+                a = a.wrapping_mul(6364136223846793005).wrapping_add(1);
+                check(a);
+            }
+        }
     }
 
     /// A load of several dwords looks its address up once, and again only (in a branch of its own)
