@@ -5856,12 +5856,12 @@ fn outlier_named(h: u64, addr: u64) -> u64 {
     h
 }
 
-/// `DS_DUMP=<shader>:<pc>:<x>,<y>,<z>` (hex shader address, `ordered` or `=<hex>`, the hash of
+/// `DS_DUMP=<shader>:<pc>[/<pc>..]:<x>,<y>,<z>` (hex shader address, `ordered` or `=<hex>`, the hash of
 /// the program's start as `emucheck` takes it, and pc; decimal
 /// workgroup id): that compute shader's workgroup dumps its registers after
 /// the instruction at pc (`DS_EMU_CHECK` compares them with the interpreter).
 pub(crate) fn dump_for(addr: u64) -> Option<(u32, [u32; 3])> {
-    static D: std::sync::OnceLock<Option<(u64, u64, u32, [u32; 3])>> = std::sync::OnceLock::new();
+    static D: std::sync::OnceLock<Option<(u64, u64, Vec<u32>, [u32; 3])>> = std::sync::OnceLock::new();
     let d = D.get_or_init(|| {
         let v = std::env::var("DS_DUMP").ok()?;
         let mut it = v.split(':');
@@ -5872,15 +5872,43 @@ pub(crate) fn dump_for(addr: u64) -> Option<(u32, [u32; 3])> {
             None => 0,
         };
         let a = if a == "ordered" || code != 0 { 0 } else { u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()? };
-        let pc = u32::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+        // (A list `pc/pc/..`: one pc a check, the next after each compared check (`dump_step`),
+        // the last kept: a register bisection in one start.)
+        let pcs: Vec<u32> = it.next()?.split('/').filter_map(|p| u32::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok()).collect();
+        if pcs.is_empty() {
+            return None;
+        }
         // ('.' too: the run scripts split variables at commas.)
         let g: Vec<u32> = it.next()?.split([',', '.']).filter_map(|x| x.parse().ok()).collect();
-        Some((a, code, pc, [g.first().copied().unwrap_or(0), g.get(1).copied().unwrap_or(0), g.get(2).copied().unwrap_or(0)]))
+        Some((a, code, pcs, [g.first().copied().unwrap_or(0), g.get(1).copied().unwrap_or(0), g.get(2).copied().unwrap_or(0)]))
     });
-    d.and_then(|(a, code, pc, g)| {
-        let this = if code != 0 { super::emucheck::starts_with_code(addr, &[code]) } else { a == addr || (a == 0 && uses_ordered_count(addr)) };
-        this.then_some((pc, g))
+    d.as_ref().and_then(|(a, code, pcs, g)| {
+        let this = if *code != 0 { super::emucheck::starts_with_code(addr, &[*code]) } else { *a == addr || (*a == 0 && uses_ordered_count(addr)) };
+        this.then_some((dump_pc(pcs, DUMP_STEP.load(std::sync::atomic::Ordering::Relaxed)), *g))
     })
+}
+
+/// The `DS_DUMP` list's pc for check `step`: the steps in order, then the last.
+fn dump_pc(pcs: &[u32], step: usize) -> u32 {
+    pcs[step.min(pcs.len() - 1)]
+}
+
+/// Checks of the `DS_DUMP` shader compared so far (its pc list's position).
+static DUMP_STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One check of the `DS_DUMP` shader compared: the next dispatch dumps at the list's next pc
+/// (its translation differs: the pc is part of the program's spec).
+pub(crate) fn dump_step() {
+    DUMP_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod dump_list_tests {
+    #[test]
+    fn a_pc_list_steps_once_a_check_and_keeps_the_last() {
+        let pcs = [0x110, 0x6cc, 0x788];
+        assert_eq!((0..5).map(|s| super::dump_pc(&pcs, s)).collect::<Vec<_>>(), vec![0x110, 0x6cc, 0x788, 0x788, 0x788]);
+    }
 }
 
 /// Binding numbers of the pixel stage start here (vertex stage from 0). Both stages share one
