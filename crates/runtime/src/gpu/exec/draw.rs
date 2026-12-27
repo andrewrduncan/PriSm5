@@ -1910,11 +1910,6 @@ pub(crate) fn depth_mode_of(clip: u32, over: u32, viewport_clamp: bool) -> u8 {
     }
 }
 
-/// The host polygon fill mode (`hal::GfxBuild::fill`: 0 fill, 1 lines, 2 points) of
-/// PA_SU_SC_MODE_CNTL `mode`: with POLY_MODE (bits 3-4) set, triangles are drawn as the
-/// POLYMODE_FRONT_PTYPE (bits 5-7) or POLYMODE_BACK_PTYPE (bits 8-10) primitive (0 points,
-/// 1 lines, 2 triangles). The host has one mode for both faces: the front's, or the back's when
-/// front faces are culled.
 /// Per-sample pixel programs (`ms_fill` bit 7) in multisampled draws, counted.
 pub(crate) static MS_SAMPLE_RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1952,6 +1947,11 @@ pub(crate) fn ms_fill(cp: &Cp, ps: bool) -> u8 {
     (n.trailing_zeros() as u8) << 4 | (per_sample as u8) << 7
 }
 
+/// The host polygon fill mode (`hal::GfxBuild::fill`: 0 fill, 1 lines, 2 points) of
+/// PA_SU_SC_MODE_CNTL `mode`: with POLY_MODE (bits 3-4) set, triangles are drawn as the
+/// POLYMODE_FRONT_PTYPE (bits 5-7) or POLYMODE_BACK_PTYPE (bits 8-10) primitive (0 points,
+/// 1 lines, 2 triangles). The host has one mode for both faces: the front's, or the back's when
+/// front faces are culled.
 pub(crate) fn fill_of(mode: u32) -> u8 {
     if (mode >> 3) & 3 == 0 {
         return 0;

@@ -1752,8 +1752,25 @@ fn ms_dummy(dim: rdna::translate::ImageDim) -> bool {
 static MS_DUMMIES: std::sync::Mutex<Vec<(u8, hal::ImageView)>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(gpu_vulkan)]
+thread_local! {
+    /// This thread's copy of `MS_DUMMIES` by the same index (made once, never dropped), as
+    /// `DUMMY_VIEWS` is for the single-sampled ones: the global list is locked once a thread.
+    static MS_DUMMY_MEMO: std::cell::Cell<[Option<hal::ImageView>; 8]> = const { std::cell::Cell::new([None; 8]) };
+}
+
+#[cfg(gpu_vulkan)]
 fn ms_dummy_hit(at: u8) -> Option<hal::ImageView> {
-    MS_DUMMIES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|x| x.0 == at).map(|x| x.1)
+    let i = (at & 7) as usize;
+    if let Some(v) = MS_DUMMY_MEMO.with(|m| m.get()[i]) {
+        return Some(v);
+    }
+    let v = MS_DUMMIES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|x| x.0 == at).map(|x| x.1)?;
+    MS_DUMMY_MEMO.with(|m| {
+        let mut a = m.get();
+        a[i] = Some(v);
+        m.set(a);
+    });
+    Some(v)
 }
 
 /// `DS_TSHARP_DIFF=1` (diagnosis): a T# this thread's view memo did not
@@ -4209,7 +4226,8 @@ pub struct Surface {
     /// a 4x4 quad, set where the quad was drawn; 0 a tile still holding the clear colour.
     pub cmask: bool,
     /// Clear values: CB_COLOR_CLEAR_WORD0/1, or DB_DEPTH_CLEAR and DB_STENCIL_CLEAR.
-    pub clear: [u32; 2],    /// Samples the draw renders it with (PA_SC_AA_CONFIG, `tune msaa_real`; else 1).
+    pub clear: [u32; 2],
+    /// Samples the draw renders it with (PA_SC_AA_CONFIG, `tune msaa_real`; else 1).
     pub samples: u8,
 }
 
@@ -21549,7 +21567,7 @@ impl Images {
         let k = c.dst;
         let s = Surface {
             base: k.base, format: k.format, width: k.width, height: k.height, layers: k.layers, levels: k.levels, ty3d: k.ty3d, mip: 0, slice: 0, stencil_base: 0,
-            planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1,
+            planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: k.samples,
         };
         let at = self.surface_image(&s)?;
         self.unplace(&at, false, "copied into with its memory");
@@ -26978,6 +26996,33 @@ mod refresh_completion_tests {
         assert_eq!(newest_over(&[(0, 100, 1, true), (50, 150, 2, false)]), [0usize; 0]);
         assert_eq!(newest_over(&[(0, 100, 3, true), (50, 150, 2, false), (100, 150, 1, true)]), [0]);
         assert_eq!([None, Some(5), Some(8), Some(10)].map(|w| copied_fresh(w, 10)), [false, false, true, true]);
+    }
+
+    /// A multisampled image whose memory is copied: the destination it is followed into has its
+    /// samples (a copy between sample counts is not a copy Vulkan makes).
+    #[test]
+    fn a_multisampled_image_follows_a_copy_into_one_of_its_samples() {
+        const FROM: u64 = 0x7b_7400_0000;
+        const TO: u64 = 0x7b_1a80_0000;
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let src = ImageKey { base: FROM, format: hal::Format::R8G8B8A8_UNORM, width: 64, height: 32, layers: 1, levels: 1, ty3d: false, cube: false, samples: 4 };
+        let to = ImageKey { base: TO, ..src };
+        for key in [src, to, ImageKey { samples: 1, ..to }] {
+            im.map.insert(key, Image {
+                key, image: hal::Image::default(), views: Default::default(), gpu_written: key == src, source: None,
+                hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0,
+                gpu_parts: vec![], part_gens: Vec::new(), layer_gens: None, mip_gens: vec![], span: 0, volume_guest_span: 0, layout: None, overwritten: false,
+                writer: 0, source_gen: None, native_source_gen: None, mem: test_memory(), bytes: 0, used: UseStamp::new(0),
+            });
+            im.by_base.entry(key.base).or_default().push(key);
+            im.spans.insert(key.base, 1, key);
+        }
+        im.map[&src].used.stamp_drawn(super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+        let bytes = all_level_bytes(&src, None);
+        let c = im.copied_images(FROM, TO, bytes);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].dst.samples, 4, "named with the source's samples");
+        assert_eq!(im.follow_copy(&c[0]).unwrap().0, to, "the 4-sample image at the destination, not the 1-sample one");
     }
 
     /// A cube with mips drawn at one address, its bytes copied to where a texture is read from: that
