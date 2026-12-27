@@ -13141,8 +13141,8 @@ mod span_lookup_tests {
             0xE078_0000, 0x8001_0100, 0xBF81_0000,
         ];
         for (k, w) in words.into_iter().enumerate() {
-            // (And a copy of it, first run once the hole is there.)
-            for at in [code, code + 0x400] {
+            // (And two copies of it, first prepared once the hole is there.)
+            for at in [code, code + 0x400, code + 0x800] {
                 unsafe { (::platform::guestspace::host(at as u64) as *mut u32).add(k).write_volatile(w) };
             }
         }
@@ -13184,6 +13184,11 @@ mod span_lookup_tests {
         reads("with a hole");
         assert_ne!(super::super::holes::at(code), 0, "the hole was never noted");
         reads("through the page table");
+        // Prepared from scanned registers a program gets the bit, and nothing is noted for it.
+        cp.write_reg(Space::Sh, 0x20C, ((code + 0x800) >> 8) as u32);
+        let p = super::super::holes::scanned(|| shaders::prepare_compute(&cp, false)).unwrap();
+        assert_ne!(p.tr.spec.gpu_res, 0, "a scanned command's hole was not found");
+        assert_eq!(super::super::holes::at(code + 0x800), 0, "a scanned command's hole was noted");
         // A program that meets the hole at its first command: known before its pipeline is made.
         let before = super::super::holes::AHEAD.load(Ordering::Relaxed);
         cp.write_reg(Space::Sh, 0x20C, ((code + 0x400) >> 8) as u32);

@@ -183,7 +183,7 @@ fn worker() {
                 QUEUED.lock().retain(|&k| k != p.tr.key);
             }
             Job::Batched(slot) => run_batched(&slot),
-            Job::Draw(d) => run_draw(&d.0, d.1.as_deref(), &d.2),
+            Job::Draw(d) => super::holes::scanned(|| run_draw(&d.0, d.1.as_deref(), &d.2)),
         }));
         FINISHED.fetch_add(1, Ordering::Relaxed);
         RUNNING.fetch_sub(1, Ordering::Relaxed);
@@ -508,7 +508,7 @@ pub fn submit_batched(regs: shaders::StageRegs, wave64: bool) {
 
 fn run(slot: &Slot) {
     let regs = slot.regs();
-    let p = match shaders::with_scanned(|| shaders::prepare_compute(regs, slot.wave64())) {
+    let p = match super::holes::scanned(|| shaders::with_scanned(|| shaders::prepare_compute(regs, slot.wave64()))) {
         Ok(p) if !regs.missed.load(Ordering::Relaxed) => p,
         r => {
             STATS[FAILED].fetch_add(1, Ordering::Relaxed);

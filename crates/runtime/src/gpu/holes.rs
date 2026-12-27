@@ -33,6 +33,30 @@ pub static HOLES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Preparations that found a hole themselves, before a pipeline was made (`shaders::holes_ahead`).
 pub static AHEAD: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// Set while `scanned` runs.
+    static SCANNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, a preparation from registers scanned ahead of their command: its tables may not be
+/// written yet, so a hole it finds counts for the pipeline it makes and is noted by the command
+/// alone (a note lasts the run, a kept bit every later start).
+pub fn scanned<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            SCANNED.with(|s| s.set(self.0));
+        }
+    }
+    let _back = Back(SCANNED.with(|s| s.replace(true)));
+    f()
+}
+
+/// Whether this thread prepares from scanned registers (`scanned`).
+pub fn is_scanned() -> bool {
+    SCANNED.with(|s| s.get())
+}
+
 /// Notes made (`FOUND`'s generation: each thread's copy holds while it stands).
 static NOTES: AtomicU64 = AtomicU64::new(0);
 

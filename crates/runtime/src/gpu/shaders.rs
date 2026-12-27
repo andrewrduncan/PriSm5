@@ -8639,7 +8639,7 @@ fn stored_holes(spec: &mut Spec, plan_key: u64, plan: &Plan) {
 
 /// Notes the buffers of a stage being prepared whose ranges go on past a hole in the guest's
 /// mappings (`holes`), as their binding would after the pipeline was made, and adds their bits to
-/// `spec`: whether there were any.
+/// `spec`: whether there were any. From scanned registers the bits alone (`holes::scanned`).
 fn holes_ahead(spec: &mut Spec, plan_key: u64, code_hash: u64, addr: u64, plan: &Plan, resources: &[Resolved]) -> bool {
     if super::pagetable::address() == 0 {
         return false;
@@ -8650,6 +8650,9 @@ fn holes_ahead(spec: &mut Spec, plan_key: u64, code_hash: u64, addr: u64, plan: 
         if let Resolved::Buffer(v) = r {
             if v.byte_size().is_some_and(|n| super::exec::goes_past_a_hole(v.base, n)) {
                 add |= 1 << i;
+                if super::holes::is_scanned() {
+                    continue;
+                }
                 // (Whether the program reads anything else through the page table isn't known
                 // before its translation: only a count of the status line.)
                 super::holes::note(addr, code_hash, i, true);
