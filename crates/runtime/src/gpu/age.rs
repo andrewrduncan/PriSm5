@@ -89,17 +89,25 @@ pub fn listed(prog: u64) -> bool {
     progs().contains(&prog)
 }
 
-/// `DS_AGE_RECS`: per resource, the record indices to show.
-fn recs() -> &'static [(usize, Vec<u64>)] {
-    static R: OnceLock<Vec<(usize, Vec<u64>)>> = OnceLock::new();
+/// `DS_AGE_RECS`: per resource, how to show its records and which. A resource number alone
+/// shows each record's translation (48-byte bone matrices); with `m` (`6m:12`) all 12 floats of
+/// the matrix; with `x` (`1x:0-49`) each record's raw dwords at the buffer's own stride (a
+/// vertex stream: positions, bone indices, weights).
+fn recs() -> &'static [(usize, char, Vec<u64>)] {
+    static R: OnceLock<Vec<(usize, char, Vec<u64>)>> = OnceLock::new();
     R.get_or_init(|| parse_recs(&std::env::var("DS_AGE_RECS").unwrap_or_default()))
 }
 
-fn parse_recs(v: &str) -> Vec<(usize, Vec<u64>)> {
+fn parse_recs(v: &str) -> Vec<(usize, char, Vec<u64>)> {
     let mut out = Vec::new();
     for part in v.split(';').filter(|x| !x.trim().is_empty()) {
         let Some((r, list)) = part.split_once(':') else { continue };
-        let Ok(r) = r.trim().parse::<usize>() else { continue };
+        let r = r.trim();
+        let (r, mode) = match r.strip_suffix('m').map(|x| (x, 'm')).or_else(|| r.strip_suffix('x').map(|x| (x, 'x'))) {
+            Some(x) => x,
+            None => (r, 't'),
+        };
+        let Ok(r) = r.parse::<usize>() else { continue };
         let mut idx = Vec::new();
         for item in list.split(',') {
             let item = item.trim();
@@ -111,26 +119,29 @@ fn parse_recs(v: &str) -> Vec<(usize, Vec<u64>)> {
                 idx.push(i);
             }
         }
-        out.push((r, idx));
+        out.push((r, mode, idx));
     }
     out
 }
 
-/// The `DS_AGE_RECS` resources' bases as tokens of a command's note (`rec<r>=<base>`).
+/// The `DS_AGE_RECS` resources' bases and strides as tokens of a command's note
+/// (`rec<r>=<base>/<stride>`).
 fn rec_tokens(p: &super::shaders::Prepared) -> String {
     let mut out = String::new();
-    for (r, _) in recs() {
+    for (r, _, _) in recs() {
         if let Some(super::shaders::Resolved::Buffer(v)) = p.resources.get(*r) {
-            out.push_str(&format!(" rec{r}={:#x}", v.base));
+            out.push_str(&format!(" rec{r}={:#x}/{}", v.base, v.stride));
         }
     }
     out
 }
 
-/// A note's `rec<r>=<base>` token as (r, base); the last of a note's resource list ends in ']'.
-fn rec_token(t: &str) -> Option<(usize, u64)> {
-    let (r, base) = t.strip_prefix("rec")?.trim_end_matches(']').split_once('=')?;
-    Some((r.parse().ok()?, u64::from_str_radix(base.trim_start_matches("0x"), 16).ok()?))
+/// A note's `rec<r>=<base>[/<stride>]` token as (r, base, stride; 48 without one); the last of a
+/// note's resource list ends in ']'.
+fn rec_token(t: &str) -> Option<(usize, u64, u64)> {
+    let (r, rest) = t.strip_prefix("rec")?.trim_end_matches(']').split_once('=')?;
+    let (base, stride) = rest.split_once('/').map_or((rest, Some(48)), |(b, s)| (b, s.parse::<u64>().ok()));
+    Some((r.parse().ok()?, u64::from_str_radix(base.trim_start_matches("0x"), 16).ok()?, stride?))
 }
 
 /// The translations of the listed records of the bases named in `notes` (`rec_tokens`), as
@@ -138,27 +149,39 @@ fn rec_token(t: &str) -> Option<(usize, u64)> {
 fn rec_values(notes: &[String]) -> String {
     let mut out = Vec::new();
     for n in notes {
-        for (r, base) in n.split_whitespace().filter_map(rec_token) {
-            let Some((_, idx)) = recs().iter().find(|e| e.0 == r) else { continue };
+        for (r, base, stride) in n.split_whitespace().filter_map(rec_token) {
+            let Some((_, mode, idx)) = recs().iter().find(|e| e.0 == r) else { continue };
+            let size = if *mode == 'x' { stride.clamp(4, 256) } else { 48 };
             let vals: Vec<String> = idx
                 .iter()
                 .map(|&i| {
-                    let a = base + 48 * i;
-                    if !super::cp::guest_readable(a, 48) {
+                    let a = base + if *mode == 'x' { stride } else { 48 } * i;
+                    if !super::cp::guest_readable(a, size) {
                         return format!("{i}:-");
                     }
-                    let mut m = [0f32; 12];
-                    for (k, v) in m.iter_mut().enumerate() {
-                        *v = f32::from_bits(unsafe { std::ptr::read_volatile(::platform::guestspace::host(a + 4 * k as u64) as *const u32) });
-                    }
-                    let t = translation(&m);
-                    format!("{i}:({:.4},{:.4},{:.4})", t[0], t[1], t[2])
+                    let words: Vec<u32> = (0..size / 4).map(|k| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a + 4 * k) as *const u32) }).collect();
+                    record_text(i, *mode, &words)
                 })
                 .collect();
             out.push(format!("r{r}@{base:#x} {}", vals.join(" ")));
         }
     }
     if out.is_empty() { String::new() } else { format!(" records: {}", out.join(" | ")) }
+}
+
+/// One record as a line shows it: `t` its translation (a 3x4 matrix's rows' fourth floats), `m`
+/// the 12 floats row by row, `x` the raw dwords.
+fn record_text(i: u64, mode: char, w: &[u32]) -> String {
+    let f = |k: usize| f32::from_bits(w.get(k).copied().unwrap_or(0));
+    match mode {
+        'x' => format!("{i}:[{}]", w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" ")),
+        'm' => format!("{i}:[{}]", (0..12).map(|k| format!("{:.5}", f(k))).collect::<Vec<_>>().join(",")),
+        _ => {
+            let m: [f32; 12] = std::array::from_fn(f);
+            let t = translation(&m);
+            format!("{i}:({:.4},{:.4},{:.4})", t[0], t[1], t[2])
+        }
+    }
 }
 
 /// The bone palettes among a command's resources: buffers of 48-byte records (3x4 floats),
@@ -268,17 +291,29 @@ mod tests {
 
     #[test]
     fn record_lists_take_indices_and_strided_ranges() {
-        assert_eq!(parse_recs("6:12;10:0-1000/347,5"), vec![(6, vec![12]), (10, vec![0, 347, 694, 5])]);
+        assert_eq!(parse_recs("6:12;10:0-1000/347,5"), vec![(6, 't', vec![12]), (10, 't', vec![0, 347, 694, 5])]);
         assert_eq!(parse_recs(""), vec![]);
         // (A range without a step: every record; the list jt9k asked for.)
-        assert_eq!(parse_recs("6:12,10406-10409;3:0-2"), vec![(6, vec![12, 10406, 10407, 10408, 10409]), (3, vec![0, 1, 2])]);
-        assert_eq!(parse_recs("x:1;3:"), vec![(3, vec![])]);
+        assert_eq!(parse_recs("6:12,10406-10409;3:0-2"), vec![(6, 't', vec![12, 10406, 10407, 10408, 10409]), (3, 't', vec![0, 1, 2])]);
+        assert_eq!(parse_recs("x:1;3:"), vec![(3, 't', vec![])]);
+        // (Whole matrices and raw vertex records: the hair start's list.)
+        assert_eq!(parse_recs("6m:12,10300-10301;1x:0-1"), vec![(6, 'm', vec![12, 10300, 10301]), (1, 'x', vec![0, 1])]);
     }
 
     #[test]
     fn a_notes_last_record_token_is_read_past_its_bracket() {
         let note = "es 0x803585b300 [6:0x20096b9170r,10:0x200a2b6470r rec6=0x20096b9170 rec10=0x200a2b6470] on gpu-gfx";
         let t: Vec<_> = note.split_whitespace().filter_map(rec_token).collect();
-        assert_eq!(t, vec![(6, 0x20096b9170), (10, 0x200a2b6470)]);
+        assert_eq!(t, vec![(6, 0x20096b9170, 48), (10, 0x200a2b6470, 48)]);
+        // (With the buffer's stride, as the notes now carry it.)
+        assert_eq!(rec_token("rec1=0x918f24e004/8]"), Some((1, 0x918f24e004, 8)));
+    }
+
+    #[test]
+    fn a_record_shows_its_translation_its_matrix_or_its_raw_dwords() {
+        let w: Vec<u32> = (0..12).map(|k| (k as f32).to_bits()).collect();
+        assert_eq!(record_text(5, 't', &w), "5:(3.0000,7.0000,11.0000)");
+        assert_eq!(record_text(5, 'm', &w), "5:[0.00000,1.00000,2.00000,3.00000,4.00000,5.00000,6.00000,7.00000,8.00000,9.00000,10.00000,11.00000]");
+        assert_eq!(record_text(7, 'x', &[0x3f80_0000, 0x0102_0304]), "7:[3f800000 01020304]");
     }
 }

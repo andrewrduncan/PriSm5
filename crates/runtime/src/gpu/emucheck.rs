@@ -128,6 +128,24 @@ struct Img {
     texel: u32,
 }
 
+/// Bytes two interpretations wrote differently (a byte only one of them wrote counts) and the
+/// first such: (address, first run's byte, second run's byte; a missing byte shows as 0).
+fn order_differences(a: &BTreeMap<u64, u8>, b: &BTreeMap<u64, u8>) -> (usize, Option<(u64, u8, u8)>) {
+    let mut n = 0;
+    let mut first = None;
+    for k in a.keys().chain(b.keys().filter(|k| !a.contains_key(k))) {
+        let (x, y) = (a.get(k).copied(), b.get(k).copied());
+        if x != y {
+            n += 1;
+            let f = (*k, x.unwrap_or(0), y.unwrap_or(0));
+            if first.map_or(true, |(a, _, _)| *k < a) {
+                first = Some(f);
+            }
+        }
+    }
+    (n, first)
+}
+
 struct Env {
     /// Bytes written by the interpreter (guest memory is not modified).
     writes: BTreeMap<u64, u8>,
@@ -453,6 +471,32 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
                 crate::info!("emu check: cs {addr:#x}: group {g:?} wave {w} v{r} at dump: {}", words.join(" "));
             }
         }
+    }
+    // `DS_EMU_ORDER=1`: the same groups interpreted again with the waves in another order (last
+    // to first, each to its next barrier before the next moves), and the bytes both runs wrote
+    // compared. Few differences against many between the card and the interpreter: the program
+    // is not order-dependent, and an instruction differs; as many: the order alone explains them.
+    if std::env::var("DS_EMU_ORDER").ok().as_deref() == Some("1") && shared_gds.is_none() {
+        let mut other = Env { writes: BTreeMap::new(), images: HashMap::new(), texels: HashMap::new(), written_images: HashMap::new(), unmapped: 0, missing_images: 0 };
+        let mut err = None;
+        for &(_, g) in per_group.iter() {
+            let mut l = launch.clone();
+            l.group = g;
+            let mut grp = rdna::emu::Group::new(&insts, &mut other, l);
+            (grp.reverse, grp.serial) = (true, true);
+            if let Err(e) = grp.run(50_000_000) {
+                err = Some(format!("group {g:?}: {e}"));
+            }
+        }
+        let (differ, first) = order_differences(&env.writes, &other.writes);
+        crate::info!(
+            "emu check: cs {addr:#x}: wave order reversed: {} of {} bytes differ ({} only in one run){}{}",
+            differ,
+            env.writes.len(),
+            env.writes.len().abs_diff(other.writes.len()),
+            first.map(|(a, x, y)| format!("; first at {a:#x}: in turn {x:02x}, reversed {y:02x}")).unwrap_or_default(),
+            err.map(|e| format!("; reversed run: {e}")).unwrap_or_default()
+        );
     }
     if env.writes.len() < c.min_bytes && env.texels.is_empty() {
         // (Too little written: not compared, not counted.)
@@ -793,5 +837,18 @@ pub fn race_check(cp: &Cp, initiator: u32) {
         if !changed.is_empty() {
             crate::warn!("race check: cs {addr:#x} resource {i} ({b:#x}, {n} bytes): {} of {} chunks changed within 30 ms of the dispatch (first at +{:#x})", changed.len(), n.div_ceil(CHUNK), changed[0] * CHUNK);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_runs_differ_where_a_byte_differs_or_only_one_wrote_it() {
+        let a: BTreeMap<u64, u8> = [(0x10, 1), (0x11, 2), (0x12, 3)].into_iter().collect();
+        let b: BTreeMap<u64, u8> = [(0x10, 1), (0x11, 9), (0x13, 4)].into_iter().collect();
+        assert_eq!(order_differences(&a, &b), (3, Some((0x11, 2, 9))));
+        assert_eq!(order_differences(&a, &a), (0, None));
     }
 }

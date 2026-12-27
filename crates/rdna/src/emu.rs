@@ -139,6 +139,11 @@ pub struct Group<'a, E: Env> {
     launch: Launch,
     /// Executed instructions (all waves), for limits and statistics.
     pub steps: u64,
+    /// The waves' order (a check of a program's dependence on it): `reverse` takes them last to
+    /// first; `serial` runs each wave until it waits at a barrier or ends before the next one
+    /// moves. Both off: one instruction per wave in turn, first to last.
+    pub reverse: bool,
+    pub serial: bool,
     /// Optional per-instruction trace callback input: (wave, pc).
     pub trace: Option<Box<dyn FnMut(u32, &Inst, &[u32; 128], &[[u32; 64]]) + 'a>>,
 }
@@ -533,7 +538,7 @@ impl<'a, E: Env> Group<'a, E> {
             waves.push(wave);
         }
         let lds = vec![0u8; launch.lds_bytes.max(4) as usize];
-        Group { code, gds: vec![0; crate::translate::GDS_BYTES as usize], index, env, lds, waves, scratch: HashMap::default(), lanes, launch, steps: 0, trace: None }
+        Group { code, gds: vec![0; crate::translate::GDS_BYTES as usize], index, env, lds, waves, scratch: HashMap::default(), lanes, launch, steps: 0, reverse: false, serial: false, trace: None }
     }
 
     /// Runs the group to completion (or until `max_steps` instructions).
@@ -543,11 +548,19 @@ impl<'a, E: Env> Group<'a, E> {
             let mut progressed = false;
             loop {
                 let mut any = false;
-                for w in 0..self.waves.len() {
-                    if !self.waves[w].done && !self.waves[w].at_barrier {
+                let n = self.waves.len();
+                for k in 0..n {
+                    let w = if self.reverse { n - 1 - k } else { k };
+                    while !self.waves[w].done && !self.waves[w].at_barrier {
                         self.step(w)?;
                         any = true;
                         progressed = true;
+                        if !self.serial {
+                            break;
+                        }
+                        if self.steps > max_steps {
+                            return Err(format!("step limit {max_steps} reached"));
+                        }
                     }
                 }
                 if self.steps > max_steps {
@@ -3275,6 +3288,29 @@ mod volume_tests {
         assert_eq!([v(6), v(7), v(8)], [0x1234_9234, 0x9234_56AB, 0x1234_FFF0]);
         drop(g);
         assert_eq!(env.m[8..16], [8, 0xAB, 10, 11, 12, 0xAB, 0x56, 15]);
+    }
+
+    /// Two waves store their lanes' ids to one byte: in turn the second wave's last lane writes
+    /// last; serial and reversed, the first wave's.
+    #[test]
+    fn the_wave_order_switches_decide_who_writes_last() {
+        let mut a = crate::asm::Asm::new();
+        a.sop1("s_mov_b32", 0, crate::asm::Src::L(0x1000));
+        a.sop1("s_mov_b32", 1, crate::asm::Src::I(0));
+        a.vop1("v_mov_b32", 1, crate::asm::Src::I(0));
+        a.global("global_store_byte", 0, 1, 0, Some(0), 0);
+        a.end();
+        let prog = crate::decode_program(&a.words()).unwrap();
+        for (reverse, serial, last) in [(false, false, 127), (true, true, 63), (false, true, 127), (true, false, 63)] {
+            let mut env = Bytes { m: [0; 16] };
+            let mut l = launch();
+            l.local_size = [128, 1, 1];
+            let mut g = Group::new(&prog, &mut env, l);
+            (g.reverse, g.serial) = (reverse, serial);
+            g.run(1000).unwrap();
+            drop(g);
+            assert_eq!(env.m[0], last, "reverse {reverse} serial {serial}");
+        }
     }
 
     /// v_cmp_*_u64 / _i64 compare the whole 64 bits: operands equal in one dword and not the
