@@ -1063,6 +1063,82 @@ mod tests {
         solver_loop_case(false, true);
     }
 
+    /// A dump in a loop with a barrier, in lockstep: of the group's two waves of 64 the first runs
+    /// the body once, the second three times. The first goes on through the loop with EXEC off
+    /// to the second's barriers; the dump keeps each lane's registers of its own passes and counts
+    /// those alone (before, wave 0 showed 3 passes and its registers at the count of -1: the hair's
+    /// physics read as a loop fault for three starts).
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_lockstep_register_dump_in_a_loop_keeps_each_lanes_own_passes() {
+        use rdna::asm::{Asm, Src};
+        let threads = 128u32;
+        let mut a = Asm::new();
+        // v37 = 2 * (index >> 6) + 1: wave 0 1 pass, wave 1 3; v2 = passes; v3 = 4 * index.
+        a.vop2("v_lshrrev_b32", 37, Src::I(6), 0);
+        a.vop2("v_lshlrev_b32", 37, Src::I(1), 37);
+        a.vop2("v_add_u32", 37, Src::I(1), 37);
+        a.vop1("v_mov_b32", 2, Src::I(0));
+        a.vop2("v_lshlrev_b32", 3, Src::I(2), 0);
+        let top = a.words().len();
+        a.vopc("v_cmp_le_i32", Src::I(1), 37);
+        let exit_at = a.words().len();
+        a.sopp("s_cbranch_vccz", 0); // patched below
+        a.ds("ds_write_b32", 0, 3, 2, 0, 0);
+        a.sopp("s_waitcnt", 0);
+        a.sopp("s_barrier", 0);
+        a.ds("ds_read_b32", 4, 3, 0, 0, 0);
+        a.sopp("s_waitcnt", 0);
+        let dump_at = a.words().len();
+        a.vop2("v_add_u32", 2, Src::I(1), 2);
+        a.vop2("v_add_u32", 37, Src::I(-1), 37);
+        let back_at = a.words().len();
+        a.sopp("s_branch", (top as i32 - (back_at as i32 + 1)) as i16 as u16);
+        let exit = a.words().len();
+        // (Padding past the 256 bytes the code hash names a program by.)
+        for _ in 0..70 {
+            a.sopp("s_nop", 0);
+        }
+        a.end();
+        let mut code = a.words();
+        code[exit_at] = (code[exit_at] & 0xFFFF_0000) | ((exit as i32 - (exit_at as i32 + 1)) as i16 as u16 as u32);
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let hash = super::super::emucheck::code_hash(&bytes[..super::super::emucheck::CODE_HEAD]);
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            std::env::set_var("DS_GPU", "1");
+            std::env::set_var("DS_DUMP", format!("={hash:x}:{:x}:0.0.0", dump_at * 4));
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        let d = super::Dispatch {
+            wave64: true,
+            rsrc1: super::RSRC1_TITLE,
+            rsrc2: 0,
+            threads: [threads, 1, 1],
+            groups: [1, 1, 1],
+            sized: None,
+            lds: threads * 4,
+            code_orig: 0,
+            code,
+            user: vec![],
+            buffers: vec![],
+            computes_addresses: false,
+            from: None,
+        };
+        // (A first run brings the device up: the debug buffer is the device's.)
+        d.run().unwrap();
+        let _ = super::super::exec::debug_dump(true);
+        d.run().unwrap();
+        let dump = super::super::exec::debug_dump(false);
+        let stride = rdna::translate::DUMP_STRIDE as usize;
+        // (v2 after the dumped add, v37 before its count down, the count.)
+        let got: Vec<(u32, u32, u32)> = (0..threads as usize).map(|l| (dump[l * stride + 2], dump[l * stride + 37], dump[l * stride + 385])).collect();
+        let want: Vec<(u32, u32, u32)> = (0..threads).map(|l| if l < 64 { (1, 1, 1) } else { (3, 1, 3) }).collect();
+        println!("lane 0 {:?}, lane 64 {:?}", got[0], got[64]);
+        assert_eq!(got, want, "per lane (v2, v37, passes counted)");
+    }
+
     fn register_dump_case(wave64: bool, threads: u32, lds: bool) {
         use rdna::asm::{Asm, Src};
         let mut a = Asm::new();

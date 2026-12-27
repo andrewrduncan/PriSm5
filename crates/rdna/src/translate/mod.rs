@@ -9710,6 +9710,11 @@ fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
                 let eq = e(tr.b.i_equal(bt, None, c, kk))?;
                 cond = e(tr.b.logical_and(bt, None, cond, eq))?;
             }
+            // (By the lanes the instruction runs for, as the probes: in lockstep a wave whose lanes
+            // are all done still goes through the loop with EXEC off, to its barriers; such a pass
+            // would leave registers no lane of it had, and count as one.)
+            let act = tr.active()?;
+            let cond = e(tr.b.logical_and(bt, None, cond, act))?;
             (buf, li, cond)
         }
         (Some(buf), _, _, Some((vi, ii))) => {
