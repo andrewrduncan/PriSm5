@@ -1080,7 +1080,7 @@ pub fn run(name: &str, c: &Check) {
     }
     if let (Kind::Film, Some(s)) = (c.kind, c.staging.as_ref()) {
         if let Some(f) = &s.film {
-            super::filmimg::written(f, ::platform::guestspace::host(s.ptr as u64) as *const u8);
+            super::filmimg::written(f, ::platform::guestspace::host(s.ptr as u64) as *const u8, s.len);
         }
         return;
     }

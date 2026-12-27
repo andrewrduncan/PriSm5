@@ -34076,6 +34076,26 @@ impl Exec {
         bound.writes = writes_here;
         bound.sized_writes = sized_here;
         bound.marked_writes = marked_here;
+        if super::filmimg::buffers_on() && !self.stopped {
+            let all = hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE;
+            let mut first = true;
+            for (i, n, film) in super::filmimg::wanted_buffers(p.addr, &p) {
+                let binding = p.tr.out.bindings.iter().find(|b| matches!(b.kind, BindingKind::Buffer(k) if k == i)).map(|b| b.binding);
+                let Some(r) = binding.and_then(|b| bound.bufs.iter().find(|x| x.0 == b)).map(|x| x.1) else {
+                    super::filmimg::refused();
+                    continue;
+                };
+                let n = n.min(r.range);
+                let Some((check, buf)) = verify::film_check(n, film) else { continue };
+                let cmd = self.cmd();
+                if std::mem::take(&mut first) {
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ)], &[]);
+                }
+                hal::Cmd::raw(cmd).copy_buffer(r.buffer, buf, &[hal::BufferCopy { src_offset: r.offset, dst_offset: 0, size: n }]);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL | hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, all | hal::Access::HOST_READ)], &[]);
+                self.checks.push(check);
+            }
+        }
         self.recycle(bound);
         if super::filmimg::on() && !self.stopped {
             for t in super::filmimg::wanted(p.addr, &p) {

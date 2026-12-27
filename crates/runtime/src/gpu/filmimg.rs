@@ -24,6 +24,56 @@ const TAKES: u32 = 2;
 const WIDTH: u32 = 480;
 
 static ON: AtomicBool = AtomicBool::new(false);
+
+/// `filmbuf <buffer>[,...]` / `filmbuf off`: behind every dispatch that binds one of these guest
+/// addresses, the first `BYTES` of each of them that it binds, to `<run>/film/`
+/// `b<flip>_<count>_<program>_<resource>_<buffer>_s<stride>.bin` (the count: such copies this flip, in
+/// recording order).
+static BUFS_ON: AtomicBool = AtomicBool::new(false);
+static BUFS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static NTH: Mutex<(u64, u32)> = Mutex::new((0, 0));
+const BYTES: u64 = 1 << 20;
+
+#[inline]
+pub fn buffers_on() -> bool {
+    BUFS_ON.load(Ordering::Relaxed)
+}
+
+pub fn set_buffers(list: &str) -> Result<(), String> {
+    let v: Option<Vec<u64>> = if list == "off" { Some(Vec::new()) } else { list.split(',').map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect() };
+    let v = v.ok_or("usage: filmbuf <hex buffer>[,...] | off")?;
+    let c = COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    crate::info!("filmbuf: buffers {v:x?}; copies recorded so far {}, written {}, refused {}", c[0], c[1], c[2]);
+    BUFS_ON.store(!v.is_empty(), Ordering::Relaxed);
+    *BUFS.lock() = v;
+    Ok(())
+}
+
+/// The buffers to copy behind this dispatch: (resource, bytes, their file).
+pub fn wanted_buffers(addr: u64, p: &Prepared) -> Vec<(usize, u64, Film)> {
+    let list = BUFS.lock().clone();
+    let mut out = Vec::new();
+    let flip = super::verify::check_flip();
+    let mut nth = 0;
+    for (i, r) in p.resources.iter().enumerate() {
+        let Resolved::Buffer(v) = r else { continue };
+        let Some(n) = v.byte_size().filter(|&n| n >= 4 && list.contains(&v.base)) else { continue };
+        if out.is_empty() {
+            let mut g = NTH.lock();
+            *g = if g.0 == flip { (flip, g.1 + 1) } else { (flip, 1) };
+            nth = g.1;
+        }
+        let n = n.min(BYTES) & !3;
+        let name = format!("b{flip}_{nth:03}_{addr:010x}_{i:02}_{:010x}_s{}{}", v.base, v.stride, if p.tr.plan.resources[i].written { "w" } else { "" });
+        out.push((i, n, Film { name, width: n as u32, rows: 1, texel: 1, step: 1 }));
+    }
+    COUNTS[0].fetch_add(out.len() as u64, Ordering::Relaxed);
+    out
+}
+
+pub fn refused() {
+    COUNTS[2].fetch_add(1, Ordering::Relaxed);
+}
 static LIST: Mutex<(Vec<u64>, Vec<u64>)> = Mutex::new((Vec::new(), Vec::new()));
 /// This flip's copies by (program, image, format), and the readers seen of each image.
 static TAKEN: Mutex<(u64, Option<HashMap<(u64, u64, u16), u32>>)> = Mutex::new((0, None));
@@ -144,8 +194,19 @@ fn take(flip: u64, nth: u32, addr: u64, t: &Tsharp) -> Option<Take> {
 }
 
 /// The copy arrived at `src`: thinned out and written on a thread of its own.
-pub fn written(f: &Film, src: *const u8) {
+pub fn written(f: &Film, src: *const u8, len: u64) {
     let Some(dir) = crate::run_dir().map(|d| d.join("film")) else { return };
+    if f.step == 1 && f.texel == 1 {
+        let out = unsafe { std::slice::from_raw_parts(src, len as usize) }.to_vec();
+        let path = dir.join(format!("{}.bin", f.name));
+        std::thread::spawn(move || {
+            let _ = std::fs::create_dir_all(&dir);
+            if std::fs::write(path, out).is_ok() {
+                COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        return;
+    }
     let (texel, line) = (f.texel as usize, (f.width * f.texel) as usize);
     let mut out = Vec::with_capacity(f.rows as usize * (f.width.div_ceil(f.step)) as usize * texel);
     for y in 0..f.rows as usize {
