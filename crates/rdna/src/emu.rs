@@ -2486,7 +2486,28 @@ impl<'a, E: Env> Group<'a, E> {
         let vd = ins.vdst() as usize;
         let data = ins.flat_data() as usize;
         let off = ins.flat_offset() as i64;
-        let n = if name.ends_with("dwordx4") {
+        // Loads and stores of a byte or a short. Memory only (not the LDS or scratch apertures
+        // of FLAT).
+        let kind = name.trim_start_matches("flat_").trim_start_matches("global_");
+        // (bytes, sign-extended, d16: into one half of the VGPR, keeping the other; hi: the high half)
+        let small = match kind {
+            "load_ubyte" | "store_byte" => Some((1, false, false, false)),
+            "load_sbyte" => Some((1, true, false, false)),
+            "load_ushort" | "store_short" => Some((2, false, false, false)),
+            "load_sshort" => Some((2, true, false, false)),
+            "store_byte_d16_hi" => Some((1, false, true, true)),
+            "store_short_d16_hi" => Some((2, false, true, true)),
+            "load_ubyte_d16" => Some((1, false, true, false)),
+            "load_ubyte_d16_hi" => Some((1, false, true, true)),
+            "load_sbyte_d16" => Some((1, true, true, false)),
+            "load_sbyte_d16_hi" => Some((1, true, true, true)),
+            "load_short_d16" => Some((2, false, true, false)),
+            "load_short_d16_hi" => Some((2, false, true, true)),
+            _ => None,
+        };
+        let n = if small.is_some() {
+            0
+        } else if name.ends_with("dwordx4") {
             16
         } else if name.ends_with("dwordx3") {
             12
@@ -2497,6 +2518,35 @@ impl<'a, E: Env> Group<'a, E> {
         } else {
             return Err(format!("{:#x}: {name} not emulated", ins.pc));
         };
+        if let Some((bytes, signed, d16, hi)) = small {
+            for l in 0..lanes {
+                if exec >> l & 1 == 0 {
+                    continue;
+                }
+                let base = if saddr != 0x7D && saddr != 0x7F && saddr < 106 { self.waves[w].s64(saddr as usize).wrapping_add(self.waves[w].v[va][l] as u64) } else { self.waves[w].v[va][l] as u64 | (self.waves[w].v[va + 1][l] as u64) << 32 };
+                let a = (base as i64 + off) as u64;
+                if ins.enc == Enc::Flat && matches!((a >> 32) as u32, crate::translate::SHARED_BASE | crate::translate::PRIVATE_BASE) {
+                    return Err(format!("{:#x}: {name} on the LDS or scratch aperture not emulated", ins.pc));
+                }
+                if kind.starts_with("load") {
+                    let b = self.rd(a, bytes);
+                    let raw = if bytes == 1 { b[0] as u32 } else { u16::from_le_bytes([b[0], b[1]]) as u32 };
+                    let width = 8 * bytes as u32;
+                    let v = if signed { ((raw << (32 - width)) as i32 >> (32 - width)) as u32 } else { raw };
+                    let old = self.waves[w].v[vd][l];
+                    self.waves[w].v[vd][l] = match (d16, hi) {
+                        (false, _) => v,
+                        (true, false) => (old & 0xFFFF_0000) | (v & 0xFFFF),
+                        (true, true) => (old & 0xFFFF) | (v << 16),
+                    };
+                } else {
+                    let x = self.waves[w].v[data][l];
+                    let x = if hi { x >> 16 } else { x };
+                    self.env.write(a, &x.to_le_bytes()[..bytes]);
+                }
+            }
+            return Ok(());
+        }
         for l in 0..lanes {
             if exec >> l & 1 == 0 {
                 continue;
@@ -3281,6 +3331,64 @@ mod volume_tests {
         for (bits, expected) in [(0x33000001, 0), (0x47800000, 0x7bff), (0x7f800000, 0x7c00)] {
             assert_eq!(pack(13, &[bits, 0, 0, 0], true).unwrap().0[0], expected);
         }
+    }
+
+    /// Memory of 16 bytes at 0x1000 for the byte and short loads and stores.
+    struct Bytes {
+        m: [u8; 16],
+    }
+    impl Env for Bytes {
+        fn read(&mut self, a: u64, out: &mut [u8]) -> bool {
+            for (k, b) in out.iter_mut().enumerate() {
+                *b = a.checked_sub(0x1000).and_then(|i| self.m.get(i as usize + k)).copied().unwrap_or(0);
+            }
+            true
+        }
+        fn write(&mut self, a: u64, bytes: &[u8]) {
+            let i = (a - 0x1000) as usize;
+            self.m[i..i + bytes.len()].copy_from_slice(bytes);
+        }
+        fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> {
+            None
+        }
+        fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+    }
+
+    /// global_load_ubyte/sbyte/ushort/sshort read the byte or short at their (unaligned) address
+    /// and zero- or sign-extend it; the d16 forms fill one half of the VGPR; global_store_byte/short
+    /// write only those bytes.
+    #[test]
+    fn global_byte_and_short_accesses() {
+        let mut a = crate::asm::Asm::new();
+        a.sop1("s_mov_b32", 0, crate::asm::Src::L(0x1000));
+        a.sop1("s_mov_b32", 1, crate::asm::Src::I(0));
+        a.vop1("v_mov_b32", 0, crate::asm::Src::L(0));
+        a.global("global_load_ubyte", 1, 0, 0, Some(0), 5);
+        a.global("global_load_sbyte", 2, 0, 0, Some(0), 5);
+        a.global("global_load_ushort", 3, 0, 0, Some(0), 3);
+        a.global("global_load_sshort", 4, 0, 0, Some(0), 3);
+        a.vop1("v_mov_b32", 5, crate::asm::Src::L(0x1234_56AB));
+        for r in [6, 7, 8] {
+            a.vop1("v_mov_b32", r, crate::asm::Src::L(0x1234_56AB));
+        }
+        a.global("global_load_short_d16", 6, 0, 0, Some(0), 3);
+        a.global("global_load_short_d16_hi", 7, 0, 0, Some(0), 3);
+        a.global("global_load_sbyte_d16", 8, 0, 0, Some(0), 5);
+        a.global("global_store_byte", 0, 0, 5, Some(0), 9);
+        a.global("global_store_short", 0, 0, 5, Some(0), 13);
+        a.end();
+        let prog = crate::decode_program(&a.words()).unwrap();
+        let mut env = Bytes { m: [0, 1, 2, 0x34, 0x92, 0xF0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] };
+        let mut l = launch();
+        l.local_size = [1, 1, 1];
+        let mut g = Group::new(&prog, &mut env, l);
+        g.run(100).unwrap();
+        let v = |r: usize| g.waves[0].v[r][0];
+        assert_eq!([v(1), v(2), v(3), v(4)], [0xF0, 0xFFFF_FFF0, 0x9234, 0xFFFF_9234]);
+        // The d16 forms fill one half and keep the other (v6, v7 start as 0x1234_56AB).
+        assert_eq!([v(6), v(7), v(8)], [0x1234_9234, 0x9234_56AB, 0x1234_FFF0]);
+        drop(g);
+        assert_eq!(env.m[8..16], [8, 0xAB, 10, 11, 12, 0xAB, 0x56, 15]);
     }
 
     /// s_bitreplicate_b64_b32: bit i of the source into bits 2i and 2i+1 (the masks of a wave64 scan's steps).
