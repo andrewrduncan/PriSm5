@@ -31,8 +31,8 @@ struct Cfg {
 }
 
 /// The bytes of a program's start that `=<hex>` names it by, and their FNV-1a hash.
-const CODE_HEAD: usize = 256;
-fn code_hash(b: &[u8]) -> u64 {
+pub(super) const CODE_HEAD: usize = 256;
+pub(super) fn code_hash(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
 }
 

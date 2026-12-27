@@ -928,6 +928,58 @@ mod tests {
     /// next such stores have to be what the CPU and a later binding read.
     #[cfg(gpu_vulkan)]
     #[test]
+    /// `DS_DUMP` (emucheck's register dump, `Spec::dump`): the workgroup's invocations write their
+    /// registers after the named instruction to the debug buffer, which the CPU reads back. A
+    /// wave32 group of 64: after `v_add_u32 v1, 0x100, v0` each invocation's slot holds v0 = its
+    /// index, v1 = index + 0x100 and a count of 1. (Two game starts read '0 invocations dumped'
+    /// at a pc every lane passes, 27 Dec.)
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_register_dump_reaches_the_debug_buffer() {
+        use rdna::asm::{Asm, Src};
+        let mut a = Asm::new();
+        a.vop2("v_add_u32", 1, Src::L(0x100), 0);
+        a.vop1("v_mov_b32", 2, Src::V(1));
+        // (Padding past the 256 bytes the code hash names a program by.)
+        for _ in 0..70 {
+            a.sopp("s_nop", 0);
+        }
+        a.end();
+        let code = a.words();
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let hash = super::super::emucheck::code_hash(&bytes[..super::super::emucheck::CODE_HEAD]);
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            std::env::set_var("DS_GPU", "1");
+            std::env::set_var("DS_DUMP", format!("={hash:x}:0:0.0.0"));
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        let d = super::Dispatch {
+            wave64: false,
+            rsrc1: super::RSRC1_TITLE,
+            rsrc2: 0,
+            threads: [64, 1, 1],
+            groups: [1, 1, 1],
+            sized: None,
+            lds: 0,
+            code_orig: 0,
+            code,
+            user: vec![],
+            buffers: vec![],
+            computes_addresses: false,
+            from: None,
+        };
+        let _ = super::super::exec::debug_dump(true);
+        d.run().unwrap();
+        let dump = super::super::exec::debug_dump(false);
+        let stride = rdna::translate::DUMP_STRIDE as usize;
+        let slot = |l: usize| (dump[l * stride], dump[l * stride + 1], dump[l * stride + 385]);
+        let got: Vec<(u32, u32, u32)> = (0..64).map(slot).collect();
+        let want: Vec<(u32, u32, u32)> = (0..64).map(|l| (l, l + 0x100, 1)).collect();
+        assert_eq!(got, want, "slots of invocations 0-63 (v0, v1, count)");
+    }
+
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn stores_through_run_time_descriptors_reach_memory_and_mirror() {
         // SAFETY: a test run alone, before any thread of the runtime's.
