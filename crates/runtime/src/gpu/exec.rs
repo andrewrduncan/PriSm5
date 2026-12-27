@@ -16224,6 +16224,8 @@ pub(super) fn profiling() -> bool {
 /// goes to the command processor's held executor (`Exec::merge_held_chunk`).
 #[derive(Default)]
 pub struct HeldChunk {
+    /// `images::IMAGES_REPLACED` when it began.
+    pub images_at: u64,
     /// Its batches (the last ones its executor closed).
     pub batches: usize,
     /// What they write.
@@ -19524,6 +19526,8 @@ pub struct Exec {
     /// A parallel worker's executor: the guest memory the CPU read for its chunk's commands
     /// (descriptors, constants, sizes), checked at the chunk's turn (`par::commit`).
     pub chunk_reads: Vec<(u64, u64)>,
+    /// A parallel worker's executor: `images::IMAGES_REPLACED` when its chunk began.
+    pub images_at: u64,
     /// A parallel worker's executor: the ranges its chunk's commands read from slots (chunk table
     /// step 3), checked at the chunk's turn against the earlier chunks' writes: a write recorded
     /// later by another worker throws the slot out only for what is placed after it.
@@ -21438,6 +21442,7 @@ impl Exec {
                 past_up: HashSet::new(),
                 par_writes: None,
                 chunk_reads: Vec::new(),
+                images_at: 0,
                 chunk_slot_reads: Vec::new(),
                 stale_reads: Vec::new(),
                 stale_writes: Vec::new(),
@@ -29943,6 +29948,7 @@ impl Exec {
             writes.extend(&b.writes);
         }
         let h = HeldChunk {
+            images_at: self.images_at,
             batches: self.closed.len() - first,
             writes,
             reads: std::mem::take(&mut self.held_reads),

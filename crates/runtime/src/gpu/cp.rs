@@ -4207,6 +4207,9 @@ impl Cp {
     /// and the rest are left to the main command processor), or None.
     pub fn run_chunk(&mut self, from: super::par::Place, to: super::par::Place) -> Option<super::par::Place> {
         self.multi_first = from;
+        if let Some(e) = self.exec.as_mut() {
+            e.images_at = super::images::IMAGES_REPLACED.load(Ordering::Acquire);
+        }
         let stopped = self.run_chunk_packets(from.0, to);
         self.multi_to = u32::MAX;
         stopped.map(|at| (at, self.multi_draw_at(at)))
@@ -4782,6 +4785,9 @@ impl Cp {
     /// copy such pages into the mirror or read them from copies made at their start, or the CPU read
     /// them for it (`par::commit`).
     pub fn worker_stale(&self, writes: &super::ranges::Ranges) -> Option<&'static str> {
+        if self.exec.as_ref().is_some_and(|e| e.images_at != super::images::IMAGES_REPLACED.load(Ordering::Acquire)) {
+            return Some("an image replaced since it was recorded");
+        }
         let e = self.exec.as_ref().filter(|_| !writes.is_empty())?;
         if e.closed_uploads_over(writes) {
             Some("uploads over earlier writes")
@@ -5900,9 +5906,11 @@ impl Cp {
             return self.unheld_collect(&run, i, from, to, done, taken);
         }
         // An earlier chunk of the run filled metadata this one names: recorded again here from its
-        // start (the registers are the chunk before's end), the rest of the run cancelled.
-        if done.held.as_deref().is_some_and(|h| self.exec.as_ref().is_some_and(|e| e.chunk_missed_fill(h, &run.held_fills))) {
-            note_why(&HELD_DROPS, "metadata an earlier chunk filled");
+        // start (the registers are the chunk before's end), the rest of the run cancelled. So is one
+        // that may name an image replaced since it began (`images::IMAGES_REPLACED`).
+        let replaced = done.held.as_deref().is_some_and(|h| h.images_at != super::images::IMAGES_REPLACED.load(Ordering::Acquire));
+        if replaced || done.held.as_deref().is_some_and(|h| self.exec.as_ref().is_some_and(|e| e.chunk_missed_fill(h, &run.held_fills))) {
+            note_why(&HELD_DROPS, if replaced { "an image replaced since it was recorded" } else { "metadata an earlier chunk filled" });
             if let Some(w) = self.past_wait.as_deref_mut() {
                 w.segs.push(HeldSeg::Cp(marker));
             }
@@ -5962,7 +5970,9 @@ impl Cp {
                 None => self.par.as_ref().and_then(|p| p.unheld.as_deref()),
             };
             if let (Some(u), Some(e)) = (u, self.exec.as_mut()) {
-                verdict = if h.reads.iter().any(|&(a, n)| u.writes.overlaps(a, n)) {
+                verdict = if h.images_at != super::images::IMAGES_REPLACED.load(Ordering::Acquire) {
+                    Err("an image replaced since it was recorded")
+                } else if h.reads.iter().any(|&(a, n)| u.writes.overlaps(a, n)) {
                     Err("read what other queues wrote")
                 } else if super::exec::metas_filled(&h.metas, &u.writes) {
                     Err("metadata other queues wrote, of no image known")

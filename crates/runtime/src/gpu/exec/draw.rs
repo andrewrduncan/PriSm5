@@ -2071,7 +2071,7 @@ impl GfxRegs {
             col_format: target_formats(ctx(0x28714), ctx(0x2823C)),
             target_mask: ctx(0x28238) & ctx(0x2823C),
             zinfo: ctx(0x28040),
-            stencil_beside: ctx(0x28040) & 3 == 3 && ctx(0x28044) & 1 == 0 && images::stencil_beside(((ctx(0x28048) as u64) << 8) | ((ctx(0x28068) as u64 & 0xFF) << 40), ctx(0x2801C)),
+            stencil_beside: ctx(0x28040) & 3 == 3 && ctx(0x28044) & 1 == 0 && images::stencil_beside(ctx(0x2801C)),
             sinfo: ctx(0x28044),
             dctl: ctx(0x28800),
             db_render: ctx(0x28000),
