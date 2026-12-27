@@ -10,22 +10,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 struct Clock {
     start: Instant,
     tsc_hz: u64,
-    /// The title's clock against ours (`DS_GUEST_CLOCK`, diagnosis): 1 unless set.
-    guest: f64,
-}
-
-/// `DS_GUEST_CLOCK=<x>` (diagnosis only, never for players; 0.1..1, default 1): every time the title
-/// is given runs at x of real time: process time, the monotonic and process clocks, video-out's
-/// flip and vblank times, and the counter frequencies (`sceKernelGetTscFrequency` and the process
-/// time counter's) are reported 1/x times higher, so that the counter, which the title also reads
-/// itself with rdtsc, converts to x of the real time too. The wall clock and sleeps stay real.
-/// So at 15 frames a second with 0.5 the title sees 30: a test of whether a fault is one of speed.
-fn guest_scale() -> f64 {
-    scale_of(std::env::var("DS_GUEST_CLOCK").ok().as_deref())
-}
-
-fn scale_of(v: Option<&str>) -> f64 {
-    v.and_then(|v| v.trim().parse::<f64>().ok()).filter(|x| x.is_finite()).map_or(1.0, |x| x.clamp(0.1, 1.0))
 }
 
 static CLOCK: OnceLock<Clock> = OnceLock::new();
@@ -46,11 +30,7 @@ pub fn init() {
         #[cfg(not(target_arch = "aarch64"))]
         let hz = ((c1 - c0) as f64 / dt) as u64;
         crate::info!("TSC frequency calibrated at {:.3} MHz", hz as f64 / 1e6);
-        let guest = guest_scale();
-        if guest != 1.0 {
-            crate::warn!("DS_GUEST_CLOCK: the title's clocks run at x{guest} of real time (diagnosis; reported counter frequency {:.3} MHz)", hz as f64 / guest / 1e6);
-        }
-        Clock { start: Instant::now(), tsc_hz: hz, guest }
+        Clock { start: Instant::now(), tsc_hz: hz }
     });
 }
 
@@ -64,26 +44,6 @@ pub fn process_time_us() -> u64 {
 
 pub fn tsc_hz() -> u64 {
     clock().tsc_hz
-}
-
-/// Our microseconds as the title's (`DS_GUEST_CLOCK`): the same unless that is set.
-pub fn guest_us(us: u64) -> u64 {
-    guest_of(us, clock().guest)
-}
-
-fn guest_of(us: u64, scale: f64) -> u64 {
-    if scale == 1.0 { us } else { (us as f64 * scale) as u64 }
-}
-
-/// The counter frequency the title is told (`DS_GUEST_CLOCK`).
-fn guest_tsc_hz() -> u64 {
-    let c = clock();
-    if c.guest == 1.0 { c.tsc_hz } else { (c.tsc_hz as f64 / c.guest) as u64 }
-}
-
-/// Elapsed time since the start as the title's (`DS_GUEST_CLOCK`).
-fn guest_elapsed() -> Duration {
-    Duration::from_micros(guest_us(clock().start.elapsed().as_micros() as u64))
 }
 
 #[cfg(unix)]
@@ -115,8 +75,8 @@ pub(crate) fn clock_value(id: i32) -> Option<Duration> {
         CLOCK_REALTIME | CLOCK_REALTIME_PRECISE | CLOCK_REALTIME_FAST => realtime(),
         CLOCK_SECOND => Duration::from_secs(realtime().as_secs()),
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_PRECISE | CLOCK_MONOTONIC_FAST | CLOCK_UPTIME | CLOCK_UPTIME_PRECISE
-        | CLOCK_UPTIME_FAST => guest_elapsed() + Duration::from_secs(1),
-        CLOCK_VIRTUAL | CLOCK_PROF | CLOCK_THREAD_CPUTIME_ID | CLOCK_PROCESS_CPUTIME_ID => guest_elapsed(),
+        | CLOCK_UPTIME_FAST => clock().start.elapsed() + Duration::from_secs(1),
+        CLOCK_VIRTUAL | CLOCK_PROF | CLOCK_THREAD_CPUTIME_ID | CLOCK_PROCESS_CPUTIME_ID => clock().start.elapsed(),
         _ => return None,
     })
 }
@@ -170,11 +130,11 @@ sysv! {
         if !dst.is_null() { *dst = dstsec; }
         0
     }
-    fn sceKernelGetProcessTime() -> u64 { guest_us(process_time_us()) }
+    fn sceKernelGetProcessTime() -> u64 { process_time_us() }
     fn sceKernelGetProcessTimeCounter() -> u64 { crate::hostarch::cycles() }
-    fn sceKernelGetProcessTimeCounterFrequency() -> u64 { guest_tsc_hz() }
+    fn sceKernelGetProcessTimeCounterFrequency() -> u64 { tsc_hz() }
     fn sceKernelReadTsc() -> u64 { crate::hostarch::cycles() }
-    fn sceKernelGetTscFrequency() -> u64 { guest_tsc_hz() }
+    fn sceKernelGetTscFrequency() -> u64 { tsc_hz() }
     fn sceKernelUsleep(us: u32) -> i32 { sleep_us(us as u64); 0 }
     fn sceKernelSleep(s: u32) -> i32 { crate::hle::kernel::guest_exception::sleep(Duration::from_secs(s as u64), std::thread::sleep); 0 }
     fn sceKernelNanosleep(req: *const i64, rem: *mut i64) -> i32 {
@@ -239,18 +199,4 @@ pub fn register(r: &mut Registry) {
         sceKernelClockGettime, sceKernelClockGetres, sceKernelGettimeofday, sceKernelGettimezone,
     ]);
     reg!(r, "libScePosix", [clock_gettime, clock_getres, gettimeofday, nanosleep, usleep, sleep]);
-}
-
-#[cfg(test)]
-mod tests {
-    /// `DS_GUEST_CLOCK`: unset or unreadable is real time; a value is held to 0.1..1; at 0.5 the
-    /// title's microseconds are half of ours and its counter frequency twice the counter's, so a
-    /// span of counter ticks converts to half its real time too.
-    #[test]
-    fn the_guest_clock_runs_at_its_scale() {
-        assert_eq!([super::scale_of(None), super::scale_of(Some("x")), super::scale_of(Some("0.5")), super::scale_of(Some("4")), super::scale_of(Some("0"))], [1.0, 1.0, 0.5, 1.0, 0.1]);
-        assert_eq!((super::guest_of(1_000_000, 1.0), super::guest_of(1_000_000, 0.5)), (1_000_000, 500_000));
-        let (hz, ticks) = (3_000_000_000f64, 300_000_000f64);
-        assert_eq!(ticks / (hz / 0.5), 0.05, "0.1 s of ticks read as 0.05 s");
-    }
 }
