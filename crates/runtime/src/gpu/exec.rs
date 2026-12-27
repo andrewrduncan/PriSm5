@@ -13634,6 +13634,7 @@ mod span_lookup_tests {
             (0..2).for_each(|i| put(out + 0x100 * i, 0xDEAD));
         };
         let mut bad = Vec::new();
+        let closed_before = super::super::images::UPLOADS_UNDER[1].load(Ordering::Relaxed);
         // `other`: an unrelated batch is submitted between the upload's recording and the two.
         for k in 1..9 {
             let other = k & 1 == 0;
@@ -13654,6 +13655,27 @@ mod span_lookup_tests {
             if second.is_empty() && got[1] != want[1] || super::super::tune::upload_own() && !other && first.is_empty() && got != want {
                 bad.push((k, got, want));
             }
+        }
+        // The reader's batch still open when the texture changes and is uploaded for the next: it takes
+        // that upload too, as its end comes after it. Told, and counted (`UPLOADS_UNDER`).
+        let under = || super::super::images::UPLOADS_UNDER.each_ref().map(|c| c.load(Ordering::Relaxed));
+        assert!(under()[1] > closed_before, "no upload under a closed batch was counted");
+        for k in 15..18 {
+            prepare(&mut main, k);
+            workers[0].begin();
+            workers[0].dispatch(&read(page(k), out), [1, 1, 1], 1 | 1 << 15);
+            assert!(!workers[0].stopped, "stopped: {}", workers[0].stop_why);
+            put(page(k), 0x2200 + k as u32);
+            super::super::precache::end_scope(1);
+            let open_ones = under()[0];
+            let second = record(&mut workers[1], &read(page(k), out + 0x100));
+            let counted = under()[0] - open_ones;
+            workers[0].close();
+            workers.iter_mut().for_each(|e| { e.submit_closed(); });
+            workers.iter_mut().for_each(|e| e.wait_own());
+            let (got, want) = ([get(out), get(out + 0x100)], [0x1100 + k as u32, 0x2200 + k as u32]);
+            eprintln!("upload order: read by a batch still open, uploaded for the next: read {got:x?}, wanted {want:x?}, stopped {second:?}, counted {counted}: {}", if got == want { "right" } else { "WRONG (known)" });
+            assert!(!second.is_empty() || counted > 0, "page {k}: the upload under an open batch isn't counted");
         }
         // Read, written by GPU work, read again. `apart`: three batches, none waited for.
         for k in 9..15 {
@@ -19748,6 +19770,8 @@ pub struct Exec {
     /// Offset alignment of SGPR data bound as a uniform buffer.
     ubo_align: u64,
     recording: bool,
+    /// The open batch (`images::UPLOADS_UNDER`).
+    unsent: Option<super::images::Unsent>,
     /// When the batch being recorded was begun.
     begun_at: std::time::Instant,
     /// Label latency as last sampled, and small register packets that may
@@ -21405,6 +21429,8 @@ unsafe impl Send for Exec {}
 
 /// A batch a deferred executor closed (see `Exec::deferred`).
 struct Closed {
+    /// Until it is submitted or dropped.
+    _unsent: Option<super::images::Unsent>,
     /// `SubmitSpec::uploads`.
     uploads: u64,
     slot: usize,
@@ -21830,6 +21856,7 @@ impl Exec {
                 ring_align: hal::caps().min_storage_align.max(16),
                 ubo_align: hal::caps().min_uniform_align.max(hal::caps().min_storage_align).max(16),
                 recording: false,
+                unsent: None,
                 begun_at: std::time::Instant::now(),
                 label_check: Default::default(),
                 begun_mark: None,
@@ -22245,6 +22272,7 @@ impl Exec {
     }
 
     fn begin_batch(&mut self) {
+        self.unsent = Some(super::images::Unsent::open());
         self.batch_count += 1;
         self.repeat = None;
         // (Its batch-start copy segment tried again in each batch: a refusal in the window after a
@@ -22769,7 +22797,11 @@ impl Exec {
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
             let own = self.take_own();
-            self.closed.push(Closed { slot: i, uploads: super::images::seal_uploads(), fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, own, fe2_up: Vec::new(), fe2_ours: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
+            let unsent = self.unsent.take();
+            if let Some(u) = &unsent {
+                u.closed();
+            }
+            self.closed.push(Closed { _unsent: unsent, slot: i, uploads: super::images::seal_uploads(), fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, own, fe2_up: Vec::new(), fe2_ours: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
@@ -22982,6 +23014,7 @@ impl Exec {
         if from_cpu {
             self.cpu_action_seq = seq;
         }
+        self.unsent = None;
         self.recording = false;
         // The graphics queue's batches wait for slots most (`tune slots_gfx`).
         let want = if self.name == "gpu-gfx" { super::tune::slots_gfx() } else { super::tune::slots() };
@@ -23052,6 +23085,7 @@ impl Exec {
         self.mm_cp.clear();
         self.res_mine.clear();
         self.stage_used = 0;
+        self.unsent = None;
         self.recording = false;
         note_ring_use(self.ring_used[0], std::mem::take(&mut self.snap_before) + self.snap_used);
         self.ring_used = [0; 2];

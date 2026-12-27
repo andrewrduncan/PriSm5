@@ -4537,6 +4537,55 @@ pub struct Stamps {
     /// (`stamp_stencil`: a draw that writes or clears the stencil, a clear or copy with the
     /// stencil aspect). Depth-only draws, clears and copies leave it (`stencil_written_last`).
     stencil_order: std::sync::atomic::AtomicU64,
+    /// The batch that looked it up last (`Unsent`; 0: none).
+    batch: std::sync::atomic::AtomicU64,
+}
+
+/// A batch from its opening until it is submitted or dropped, for `UPLOADS_UNDER`.
+pub struct Unsent(u64);
+
+/// The batches opened and not submitted: true once closed.
+static UNSENT: Mutex<std::collections::BTreeMap<u64, bool>> = Mutex::new(std::collections::BTreeMap::new());
+
+thread_local! {
+    /// The batch this thread records (`Unsent::open`).
+    static RECORDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl Unsent {
+    pub fn open() -> Unsent {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        UNSENT.lock().insert(n, false);
+        RECORDS.with(|r| r.set(n));
+        Unsent(n)
+    }
+
+    pub fn closed(&self) {
+        UNSENT.lock().insert(self.0, true);
+    }
+}
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        UNSENT.lock().remove(&self.0);
+    }
+}
+
+/// Uploads into an image that another batch, not submitted yet, looked up last: that batch still
+/// [open; closed]. An open one takes the upload ahead of itself even with `tune upload_own` and
+/// reads the new contents where it asked for the old. (A lower bound: only the last to look it up
+/// is known.)
+pub static UPLOADS_UNDER: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn count_upload_under(used: &UseStamp) {
+    let last = used.0.batch.load(std::sync::atomic::Ordering::Relaxed);
+    if last == 0 || last == RECORDS.with(|r| r.get()) {
+        return;
+    }
+    if let Some(&closed) = UNSENT.lock().get(&last) {
+        UPLOADS_UNDER[closed as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The order of the writes `UseStamp` notes, across all images: one more at each.
@@ -4544,12 +4593,16 @@ static WRITE_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 impl UseStamp {
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0), stencil_order: std::sync::atomic::AtomicU64::new(0) })))
+        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0), stencil_order: std::sync::atomic::AtomicU64::new(0), batch: std::sync::atomic::AtomicU64::new(0) })))
     }
 
     /// Notes a use in `frame` (one store per image and frame).
     #[inline]
     pub fn stamp(&self, frame: u64) {
+        let batch = RECORDS.with(|r| r.get());
+        if self.0.batch.load(std::sync::atomic::Ordering::Relaxed) != batch {
+            self.0.batch.store(batch, std::sync::atomic::Ordering::Relaxed);
+        }
         if self.0.used.load(std::sync::atomic::Ordering::Relaxed) < frame {
             self.0.used.store(frame, std::sync::atomic::Ordering::Relaxed);
         }
@@ -15524,6 +15577,9 @@ impl Images {
     }
 
     fn upload_inner(&mut self, image: hal::Image, key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool) -> Result<(u64, u64), String> {
+        if let Some(i) = self.map.get(&key) {
+            count_upload_under(&i.used);
+        }
         let first = !self.map.contains_key(&key);
         let region = self.map.get(&key).and_then(|i| i.source);
         if key.ty3d {
@@ -23183,7 +23239,7 @@ impl Images {
             gpu
         };
         format!(
-            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers ({} first in a batch's submission, `DS_UPLOAD_RIDE`; {} batches left later ones), {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait; {} after a fill of one texel, `tune fill_formats`), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}{ages}; {}\n",
+            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers ({} first in a batch's submission, `DS_UPLOAD_RIDE`; {} batches left later ones, {} went into an image an open batch had looked up last and {} into a closed one's), {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait; {} after a fill of one texel, `tune fill_formats`), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}{ages}; {}\n",
             self.map.len(),
             IMAGE_BYTES.load(Relaxed) >> 20,
             self.map.values().filter(|i| i.gpu_written).count(),
@@ -23213,6 +23269,8 @@ impl Images {
             BATCHED_STATS[1].load(Relaxed),
             UPLOADS_RODE.load(Relaxed),
             UPLOADS_LEFT.load(Relaxed),
+            UPLOADS_UNDER[0].load(Relaxed),
+            UPLOADS_UNDER[1].load(Relaxed),
             BATCHED_STATS[2].load(Relaxed),
             UPLOAD_TABLE[0].load(Relaxed),
             UPLOAD_TABLE[2].load(Relaxed),
