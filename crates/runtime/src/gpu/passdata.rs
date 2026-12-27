@@ -173,6 +173,9 @@ impl State {
         }
         if kind == Kind::Prepass {
             f.prepass += 1;
+        } else if f.prepass == 0 {
+            // (The frame the depth surface was learned in, begun by an EQUAL draw: nothing to compare with.)
+            return None;
         }
         let mut want: Vec<(usize, Placed, u64)> = Vec::new();
         let taken = |f: &Frame, base: u64, phase: usize| f.samples.iter().any(|s| s.phase == phase && s.from.base == base);
