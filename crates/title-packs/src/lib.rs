@@ -88,6 +88,16 @@ mod tests {
         assert!(need.iter().all(|id| grows(id, false)) && !grows("PPSA35889", false));
     }
 
+    /// The local network (sockets inside the process alone) only in the title whose session needs
+    /// its game port offline, on every system.
+    #[test]
+    fn the_local_network_is_on_in_the_title_that_needs_it() {
+        let on = |id: &str, mac| defaults(id, mac).contains(&("DS_LOCAL_NET", "1"));
+        for f in named("env.defaults") {
+            assert_eq!([false, true].map(|mac| on(f.pack, mac)), [f.pack == "PPSA01649"; 2], "{}", f.pack);
+        }
+    }
+
     #[test]
     fn packs_are_named_by_a_title_id() {
         assert!(!super::FILES.is_empty());
