@@ -8,8 +8,8 @@
 //! completed binds it.
 
 //!
-//! A table that is full grows (`Learn::len`: 64 entries, 256, 1024), its programs translated anew;
-//! only the longest gives up entries for others.
+//! Where `grows` says so a table that is full grows (`Learn::len`: 64 entries, 256, 1024), its
+//! programs translated anew; only the longest gives up entries for others.
 
 use rdna::translate::{missed_slot, Learn, IMAGE_TABLE_LEN, MISSED_DWORDS, MISSED_SLOTS};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -131,10 +131,39 @@ pub fn list(id: (u64, u32), base: u64, room: u64, of: (u64, impl Fn(u64) -> Opti
     (n, e.at.iter().map(|x| x.0).collect(), e.growth)
 }
 
-/// How often the learned tables of a program may grow (`DS_LEARN_GROW=0`: never).
-pub fn most_growth(plan: &rdna::analysis::Plan) -> u8 {
+/// Whether full tables grow. Off unless `DS_LEARN_GROW=1`, which a title's pack sets where a
+/// material program needs more than 63 textures of a table (`title_packs`): each grown one binds
+/// up to 1023, and a title that did without lost a third of its frame rate to them.
+pub fn grows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("DS_LEARN_GROW").ok().as_deref() != Some("0")) {
+    *ON.get_or_init(|| grows_by(std::env::var("DS_LEARN_GROW").ok().as_deref()))
+}
+
+fn grows_by(set: Option<&str>) -> bool {
+    set.is_some_and(|v| v != "0")
+}
+
+/// Whether a learned spec serves a session where tables grow or not (`grows`): one with grown
+/// tables is no draw's where they do not. It stays in the store, for a session where they do.
+pub fn serves(learn: Learn, grows: bool) -> bool {
+    grows || learn.growth() == 0
+}
+
+/// Learned specs passed over at their load because they do not serve this session (`serves`).
+pub static PASSED: AtomicU64 = AtomicU64::new(0);
+
+/// `serves` for this session; one that does not is counted.
+pub fn serves_here(learn: Learn) -> bool {
+    let yes = serves(learn, grows());
+    if !yes {
+        PASSED.fetch_add(1, Ordering::Relaxed);
+    }
+    yes
+}
+
+/// How often the learned tables of a program may grow (0 where they do not: `grows`).
+pub fn most_growth(plan: &rdna::analysis::Plan) -> u8 {
+    if !grows() {
         return 0;
     }
     let of = |l: Learn| (0..plan.resources.len()).filter(|&r| rdna::translate::learned_table(plan, r, l)).count() as u32;
@@ -255,8 +284,9 @@ pub fn line() -> String {
     let v = [0, 1, 2].map(|k| STATS[k].load(Ordering::Relaxed));
     let by: Vec<String> = MISSED_BY.lock().iter().map(|p| format!("{p:#x}")).collect();
     format!(
-        "    texture tables read at offsets only the GPU knows: {} tables, {held} entries bound, {grown} tables grown, {full} full; {} entries learned, {} notes without use; picked by records a branch bounds: {watched} tables, {} misses{}\n",
+        "    texture tables read at offsets only the GPU knows: {} tables, {held} entries bound, {grown} tables grown, {full} full, {} learned specs with grown tables passed over; {} entries learned, {} notes without use; picked by records a branch bounds: {watched} tables, {} misses{}\n",
         t.all.len() - watched,
+        PASSED.load(Ordering::Relaxed),
         v[0],
         v[1],
         v[2],
@@ -287,6 +317,18 @@ mod tests {
         assert_eq!((took, t.at.len()), (TURN as usize, KEPT));
         // (The first ones learned were the highest.)
         assert!(t.at.iter().all(|e| e.0 < (KEPT as u32 - TURN) * 32 || e.0 >= 9000 * 32));
+    }
+
+    /// Tables grow only where asked, and specs learned with grown ones serve only there.
+    #[test]
+    fn tables_grow_only_where_asked() {
+        assert_eq!([None, Some("0"), Some("1")].map(grows_by), [false, false, true]);
+        for l in [Learn::No, Learn::Tables(0), Learn::Pools(0)] {
+            assert!(serves(l, false) && serves(l, true));
+        }
+        for l in [Learn::Tables(1), Learn::Tables(2), Learn::Pools(1)] {
+            assert!(!serves(l, false) && serves(l, true));
+        }
     }
 
     /// A full table grows as often as it may, at once, and turns over only at its longest; entries
