@@ -30020,6 +30020,7 @@ impl Exec {
     /// collecting its chunks (`Cp::past_start`): held from here (its own
     /// slots; its batch before the run was submitted).
     pub fn past_begin(&mut self) {
+        super::drawlog::mark(super::drawlog::HELD);
         // (A batch open here would be held: recorded through the driver.)
         if std::mem::take(&mut self.batch_lists) {
             super::defer::flush();
@@ -30336,6 +30337,7 @@ impl Exec {
     /// closed batches and its open one (begun past the run: the batch
     /// before it was submitted) never go to the GPU.
     pub fn past_drop(&mut self) {
+        super::drawlog::mark(super::drawlog::DROPPED);
         super::forward::hold_drop();
         super::forward::drop_entries(&std::mem::take(&mut self.forward_ids));
         self.discard_closed();
