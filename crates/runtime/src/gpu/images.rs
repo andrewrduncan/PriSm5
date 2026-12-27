@@ -1899,6 +1899,9 @@ struct DepthMem {
     size: (u32, u32),
     ours: u128,
     pending: u128,
+    /// Layers whose contents are depth 0 as made (a new image's clear to 0, a grown one's new
+    /// layers) or as last taken (memory all zeros): a zero layer there needs no clear.
+    zero_start: u128,
     /// Some layer is not ours: counted in `DEPTH_WAIT_BUCKETS` (with a region or not yet one).
     waiting: bool,
     region: Option<(u32, u64)>,
@@ -1912,8 +1915,8 @@ struct DepthMem {
 /// bytes uploaded; then the looks (`check_depth_waiting`): their time in all and the longest
 /// (ns), their number; and layers passed over at their first bind as a target, a fast clear
 /// pending on them (the clear is their first contents); layers of ours a mapping change made
-/// memory's again.
-static DEPTH_FROM_MEMORY: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+/// memory's again; zero layers left as they were (0 already in the image).
+static DEPTH_FROM_MEMORY: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 /// A depth image was made or grown since the last look: its layers are taken at the next one,
 /// in this frame too.
 static DEPTH_FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1972,7 +1975,7 @@ pub fn depth_from_memory_line() -> String {
     if c[..6].iter().sum::<u64>() + c[9] + c[10] == 0 {
         return String::new();
     }
-    format!("    depth layers' first contents from memory: uploaded {} ({:.1} MiB), cleared {} (zeros), {} again after a write; passed over {} (drawn by us), {} (not mapped yet), {} (a fill in the last frame), {} (a fast clear pending at the first bind); {} of ours memory's again after a mapping change; {} looks, {:.1} ms in all, longest {:.2} ms\n", c[0], c[6] as f64 / (1 << 20) as f64, c[1], c[5], c[2], c[3], c[4], c[10], c[11], c[9], c[7] as f64 / 1e6, c[8] as f64 / 1e6)
+    format!("    depth layers' first contents from memory: uploaded {} ({:.1} MiB), cleared {} (zeros; {} were 0 already), {} again after a write; passed over {} (drawn by us), {} (not mapped yet), {} (a fill in the last frame), {} (a fast clear pending at the first bind); {} of ours memory's again after a mapping change; {} looks, {:.1} ms in all, longest {:.2} ms\n", c[0], c[6] as f64 / (1 << 20) as f64, c[1], c[12], c[5], c[2], c[3], c[4], c[10], c[11], c[9], c[7] as f64 / 1e6, c[8] as f64 / 1e6)
 }
 
 /// After a draw's lookup of colour target `k` (`target`): a target that lookup made takes its
@@ -17126,7 +17129,9 @@ impl Images {
         // (Layers the old image had not: their memory's, where no draw of ours wrote them.)
         if is_depth(new_key.format) && layers > old.layers {
             if let Some(d) = self.depth_mem.get_mut(&new_key.base) {
+                // (The new layers are cleared to 0 with the image: `to_general`.)
                 d.pending |= layer_mask(old.layers, layers - old.layers, layers);
+                d.zero_start |= layer_mask(old.layers, layers - old.layers, layers);
             }
             self.depth_grown(new_key);
         }
@@ -22007,7 +22012,7 @@ impl Images {
             }
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             if is_depth(key.format) {
-                self.depth_made(key, s);
+                self.depth_made(key, s, first.0 == 0.0);
             }
             super::capture::note_new_target(key.width);
             // DS_CAPTURE_NEW_RT=<hex base>: capture the frame after a render
@@ -22226,20 +22231,23 @@ impl Images {
     /// their memory holds (`depth_from_memory`): at the next look or at their first bind as a
     /// target, not now (memory is not read on the image's making: the draw that makes it may
     /// clear it).
-    fn depth_made(&mut self, key: ImageKey, s: &Surface) {
+    fn depth_made(&mut self, key: ImageKey, s: &Surface, zero: bool) {
         if !super::tune::depth_first_contents() || !is_depth(key.format) || key.ty3d || key.levels != 1 {
             return;
         }
         let Some(tiling) = s.planes[0] else { return };
         let size = (key.width, key.height);
-        let d = self.depth_mem.entry(key.base).or_insert(DepthMem { tiling, size, ours: 0, pending: 0, waiting: false, region: None, checked: u64::MAX });
+        let d = self.depth_mem.entry(key.base).or_insert(DepthMem { tiling, size, ours: 0, pending: 0, zero_start: 0, waiting: false, region: None, checked: u64::MAX });
         // (Another surface over the memory: what we drew there was another's layers, never
         // written back. The last writer is memory's.)
         if (d.tiling, d.size) != (tiling, size) {
             d.ours = 0;
         }
         (d.tiling, d.size) = (tiling, size);
-        d.pending |= layer_mask(0, key.layers, key.layers);
+        let all = layer_mask(0, key.layers, key.layers);
+        d.pending |= all;
+        // (`zero`: the image was made with depth 0, `first_depth`.)
+        d.zero_start = if zero { d.zero_start | all } else { d.zero_start & !all };
         self.depth_grown(key);
     }
 
@@ -22279,6 +22287,7 @@ impl Images {
         }
         d.ours |= m;
         d.pending &= !m;
+        d.zero_start &= !m;
         let t = d.tiling;
         if let Some((_, slice, _)) = Self::depth_layer_bytes(k, t) {
             self.depth_watch(*k, slice);
@@ -22363,6 +22372,16 @@ impl Images {
                 data.push(l);
             }
         }
+        // (Zero layers already 0 in the image: nothing to clear.)
+        let already = zero & d.zero_start;
+        count(12, already.count_ones());
+        if let Some(e) = self.depth_mem.get_mut(&key.base) {
+            e.zero_start |= zero;
+            for &l in &data {
+                e.zero_start &= !(1u128 << l);
+            }
+        }
+        let zero = zero & !already;
         let (zeros, uploads) = (zero.count_ones(), data.len() as u32);
         count(3, unmapped);
         count(1, zeros);
@@ -22494,7 +22513,8 @@ impl Images {
         let frame = super::FRAMES.load(Relaxed);
         DEPTH_FRESH.store(false, std::sync::atomic::Ordering::Release);
         let bases: Vec<u64> = self.depth_mem.iter().filter(|(_, d)| d.waiting || d.pending != 0).map(|(&b, _)| b).collect();
-        for base in bases {
+        let mut took: Vec<String> = Vec::new();
+        for &base in &bases {
             let key = self.by_base.get(&base).into_iter().flatten().filter(|k| is_depth(k.format) && !k.ty3d && self.map.contains_key(k)).copied().max_by_key(|k| k.layers);
             let Some(key) = key else {
                 self.depth_forget(base);
@@ -22536,6 +22556,9 @@ impl Images {
                     written = layers_written(base, slice, key.layers, parts.as_deref()) & !pending;
                 }
             }
+            if pending & !ours != 0 || written != 0 {
+                took.push(format!("{base:#x} {}x{}x{} {} new, {} written", key.width, key.height, key.layers, (pending & !ours).count_ones(), written.count_ones()));
+            }
             if pending & !ours != 0 {
                 self.depth_from_memory(key, pending, false);
             } else if let Some(e) = self.depth_mem.get_mut(&base) {
@@ -22550,6 +22573,13 @@ impl Images {
         DEPTH_FROM_MEMORY[7].fetch_add(ns, Relaxed);
         DEPTH_FROM_MEMORY[8].fetch_max(ns, Relaxed);
         DEPTH_FROM_MEMORY[9].fetch_add(1, Relaxed);
+        // (A look of 1 ms or more: which bases, what it took, when; 32 at most.)
+        if ns >= 1_000_000 {
+            static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if NOTED.fetch_add(1, Relaxed) < 32 {
+                crate::info!("images: depth look took {:.2} ms at flip {frame} over {} waiting bases: {}", ns as f64 / 1e6, bases.len(), if took.is_empty() { "nothing taken (write marks only)".to_string() } else { took.join("; ") });
+            }
+        }
     }
 
     fn dry_target_hit(&self, key: ImageKey) -> Result<Target, String> { self.dry_target_hit_meta(key, 0) }
