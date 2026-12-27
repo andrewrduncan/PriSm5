@@ -17715,7 +17715,12 @@ impl Images {
                 }
             }
         }
-        if bind_claim_metadata(&mut self.meta_of, meta, (key, clear), meta_claim_rebind()) {
+        // A claim that moved a clear ends the attachment memos as a bind does (`bind_clear_metadata`):
+        // a memoized target skips the bind's own `meta_of` update, so a draw later in the same frame
+        // through a memo made before the claim left the block with the claimer, and the next fill's
+        // clear went to it, not to the image drawn into (`fractional_ui_clear_after_metadata_rebind`).
+        // Claims that move one are a few a frame. One that moves none follows `meta_claim_rebind`.
+        if bind_claim_metadata(&mut self.meta_of, meta, (key, clear), !others.is_empty() || meta_claim_rebind()) {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -24232,14 +24237,12 @@ mod promote_tests {
             // What the texels are: the first channel of the first and the last.
             let texels = |im: &mut Images, k: &ImageKey| -> [f32; 2] {
                 let raw = im.read_back(im.map[k].image, k.format, k.width, k.height).unwrap();
+                // (Half floats: the whole numbers written here are normal ones.)
+                let half = |h: u32| if h & 0x7fff == 0 { 0.0 } else { f32::from_bits((h & 0x8000) << 16 | (((h >> 10) & 0x1f) + 112) << 23 | (h & 0x3ff) << 13) };
                 let at = |o: usize| if k.format == hal::Format::R32_SFLOAT {
                     f32::from_le_bytes(raw[o * 4..o * 4 + 4].try_into().unwrap())
                 } else {
-                    {
-                    // (Half floats: the whole numbers written here are normal ones.)
-                    let h = u16::from_le_bytes(raw[o * 8..o * 8 + 2].try_into().unwrap()) as u32;
-                    if h & 0x7fff == 0 { 0.0 } else { f32::from_bits((h & 0x8000) << 16 | (((h >> 10) & 0x1f) + 112) << 23 | (h & 0x3ff) << 13) }
-                }
+                    half(u16::from_le_bytes(raw[o * 8..o * 8 + 2].try_into().unwrap()) as u32)
                 };
                 let last = (k.width * k.height) as usize - 1;
                 [at(0), at(last)]
@@ -24259,7 +24262,10 @@ mod promote_tests {
             fill(im, &n, 7.0);
             im.note_meta_fill(meta, 0x1000, 0);
             // The wide target's bind takes the clear the fill left with the narrow one.
+            let generation = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
             assert!(im.claim_meta(w, meta, [0, 0]), "the clear changes hands");
+            // (The memos of attachments made before it are no longer used: `claim_meta`.)
+            assert!(LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire) > generation, "a claim that moved a clear ends the memos");
             assert_eq!(apply(im, &n), 0, "nothing left for the image bound last");
             assert_eq!(apply(im, &w), 1);
             assert_eq!(texels(im, &w), [0.0; 2], "the target drawn into is cleared");
