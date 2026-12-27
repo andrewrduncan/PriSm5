@@ -538,10 +538,11 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
             }
             continue;
         }
-        // (A depth array, the shadow cascades a light reads: the image the binding is really
-        // bound to, its first eight layers through the depth aspect, with its key and writes.)
+        // (A depth array, the shadow cascades and a light atlas: the image the binding is really
+        // bound to, every layer the T# names (up to 128) through the depth aspect, with its key and
+        // writes: an atlas keeps its static layers far from the ones drawn each frame.)
         if matches!(t.ty, 13) && super::images::with(|im| im.bound_layer(t, want, flip, t.base_array as u32)).is_ok_and(|(k, _, _)| super::images::is_depth(k.format)) {
-            for l in t.base_array as u32..(t.depth as u32).min(t.base_array as u32 + 8) {
+            for l in t.base_array as u32..(t.depth as u32).min(t.base_array as u32 + 128) {
                 match super::images::with(|im| im.bound_layer(t, want, flip, l)) {
                     Ok((k, w, raw)) => {
                         let _ = std::fs::write(dir.join(format!("{name}_l{l}_{}x{}x4.raw", k.width, k.height)), raw);
