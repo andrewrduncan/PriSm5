@@ -350,9 +350,42 @@ pub fn conformance() -> i32 {
     }
     let (bad, draws) = super::rundraw::conformance();
     failed += bad;
+    #[cfg(gpu_vulkan)]
+    msaa_sample_counts();
     let n = cases.len() + stored.len() + draws;
     println!("conformance: {} of {n} cases pass", n - failed);
     (failed != 0) as i32
+}
+
+/// Information, not a case: the sample counts the card offers per format for images that are
+/// rendered into, sampled and stored to at once, as multisampled targets would be (the floor over
+/// all integer formats, `framebufferIntegerColorSampleCounts`, says less).
+#[cfg(gpu_vulkan)]
+fn msaa_sample_counts() {
+    use ash::vk;
+    let Some(c) = super::vk::try_ctx() else { return };
+    let colour = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+    let depth = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+    let formats = [
+        (vk::Format::R32_UINT, colour),
+        (vk::Format::R16_UINT, colour),
+        (vk::Format::R8G8B8A8_UNORM, colour),
+        (vk::Format::R16G16B16A16_SFLOAT, colour),
+        (vk::Format::D32_SFLOAT, depth),
+        (vk::Format::D32_SFLOAT_S8_UINT, depth),
+    ];
+    let mut parts = Vec::new();
+    for (format, usage) in formats {
+        for (name, usage) in [("", usage), (" +storage", usage | vk::ImageUsageFlags::STORAGE)] {
+            if usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT) && !name.is_empty() {
+                continue;
+            }
+            let p = unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::empty()) };
+            let counts = p.map_or_else(|e| format!("{e:?}"), |p| (0..7).filter(|k| p.sample_counts.as_raw() & 1 << k != 0).map(|k| (1u32 << k).to_string()).collect::<Vec<_>>().join("/"));
+            parts.push(format!("{format:?}{name} {counts}"));
+        }
+    }
+    println!("INFO multisampled target formats (samples): {}", parts.join("; "));
 }
 
 /// Image stores to the formats the host holds in another channel order (`images::HostLayout`): a
