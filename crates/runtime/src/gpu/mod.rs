@@ -4528,13 +4528,22 @@ pub(in crate::gpu) fn wait_compute_before(after: &[(&'static Queue, u64)]) {
     GFX_AFTER_COMPUTE[3].fetch_add(1, Ordering::Relaxed);
 }
 
+/// `tune gfx_after_compute`: compute submissions whose open batch was pushed at their end, and
+/// those a stretch past a label wait or run held open.
+static COMPUTE_PUSHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(in crate::gpu) fn note_compute_pushed(pushed: bool) {
+    COMPUTE_PUSHED[!pushed as usize].fetch_add(1, Ordering::Relaxed);
+}
+
 /// The status line of `tune gfx_after_compute` (empty while it never applied).
 pub(crate) fn gfx_after_compute_line() -> String {
     let v: Vec<u64> = GFX_AFTER_COMPUTE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     if v[3] == 0 {
         return String::new();
     }
-    format!("    graphics after compute (`tune gfx_after_compute`): {} graphics submissions checked, {} waited ({:.1} ms in all), {} gave up after {} ms\n", v[3], v[0], v[2] as f64 / 1e6, v[1], GFX_AFTER_COMPUTE_MAX.as_millis())
+    let p: Vec<u64> = COMPUTE_PUSHED.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    format!("    graphics after compute (`tune gfx_after_compute`): {} graphics submissions checked, {} waited ({:.1} ms in all), {} gave up after {} ms; compute submissions pushed at their end {}, held open {}\n", v[3], v[0], v[2] as f64 / 1e6, v[1], GFX_AFTER_COMPUTE_MAX.as_millis(), p[0], p[1])
 }
 
 fn worker(q: &'static Queue, name: &str) {

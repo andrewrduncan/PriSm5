@@ -7475,6 +7475,18 @@ impl Cp {
         self.sync();
     }
 
+    /// A compute queue's title submission ended under `tune gfx_after_compute`: its open batch is
+    /// pushed (numbered) now, so a graphics submission waiting for this one comes after it in the
+    /// card's order; not while a stretch past a label wait or run holds it (it may be recorded
+    /// again). Whether it was pushed.
+    pub fn push_for_graphics(&mut self) -> bool {
+        if self.held.is_some() || self.holds_across() {
+            return false;
+        }
+        self.submit_gpu("compute submission ended (gfx_after_compute)");
+        true
+    }
+
     /// Hands recorded GPU work to the device without waiting.
     fn submit_gpu(&mut self, why: &'static str) {
         if let Some(e) = self.exec.as_mut() {

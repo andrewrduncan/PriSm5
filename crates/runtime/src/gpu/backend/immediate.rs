@@ -124,6 +124,11 @@ pub(in crate::gpu) fn run(q: &'static Queue, name: &str) {
             crate::gpu::wait_compute_before(&batch.after);
         }
         run_submission(&mut cp, &batch, name);
+        // (`tune gfx_after_compute`: what this compute submission recorded is numbered before
+        // 'done' tells a waiting graphics submission it may go.)
+        if q.id != GFX && crate::gpu::tune::gfx_after_compute() {
+            crate::gpu::note_compute_pushed(cp.push_for_graphics());
+        }
         labelhold::sub_done(name, batch.index);
         if let Some((Some(h_sub), h_begin)) = snap {
             let h_end = snap_hash();

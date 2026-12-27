@@ -10,6 +10,10 @@
 //! flip, time). Per reader binding (once a batch and base): its base, batch, flip and time, the
 //! counter value of the writer work that last wrote that base, and the highest counter value
 //! submitted before it. `DS_ORDER_LOG_MAX` lines (default 4000).
+//!
+//! Events are kept per recording thread and stamped when that thread pushes a batch: parallel
+//! workers' chunks are pushed by another thread, so record serially with it (`DS_PAR=0
+//! DS_PAR_COMPUTE=0 DS_HELD_RUNS=0`); the writer count per counter line is the sanity check.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -101,6 +105,9 @@ pub fn counter(addr: u64, value: u64) {
 struct State {
     /// The writer's last dispatch since the last counter write: (base, batch, flip, ms).
     last_write: Option<(u64, u64, u64, u64)>,
+    /// The writer's dispatches since the last counter write (a sanity count: a fixed number a
+    /// frame, else events landed in the wrong batch).
+    writes: u64,
     /// Base -> the counter value that closed the writer work that last wrote it.
     written_by: HashMap<u64, u64>,
     highest: Option<u64>,
@@ -116,7 +123,10 @@ fn lines_for(st: &mut State, writer: u64, queue: &str, seq: u64, events: &[Ev]) 
     let mut out = Vec::new();
     for &e in events {
         match e {
-            Ev::Bind(a, _, base, flip, ms) if a == writer => st.last_write = Some((base, seq, flip, ms)),
+            Ev::Bind(a, _, base, flip, ms) if a == writer => {
+                st.last_write = Some((base, seq, flip, ms));
+                st.writes += 1;
+            }
             Ev::Bind(a, res, base, flip, ms) => {
                 if st.last_read == Some((seq, base)) {
                     continue;
@@ -136,13 +146,14 @@ fn lines_for(st: &mut State, writer: u64, queue: &str, seq: u64, events: &[Ev]) 
             }
             Ev::Counter(v, flip, ms) => {
                 let w = st.last_write.take();
+                let n = std::mem::take(&mut st.writes);
                 if let Some((base, _, _, _)) = w {
                     st.written_by.insert(base, v);
                 }
                 st.highest = Some(st.highest.map_or(v, |h| h.max(v)));
                 out.push(match w {
                     Some((base, wseq, wflip, wms)) => format!(
-                        "order log: counter {v:#x} written: batch {seq} ({queue}), recorded at flip {flip}, {ms} ms; the writer's last dispatch before it wrote {base:#x}: batch {wseq}, recorded at flip {wflip}, {wms} ms"
+                        "order log: counter {v:#x} written: batch {seq} ({queue}), recorded at flip {flip}, {ms} ms; {n} writer dispatches since the last; the last wrote {base:#x}: batch {wseq}, recorded at flip {wflip}, {wms} ms"
                     ),
                     None => format!("order log: counter {v:#x} written: batch {seq} ({queue}), recorded at flip {flip}, {ms} ms; no writer dispatch since the counter's last write"),
                 });
@@ -196,7 +207,7 @@ mod tests {
         let mut st = State::default();
         // Physics 5 writes A, physics 6 writes B; then a draw reads A.
         let a = lines_for(&mut st, w, "c", 1, &[Ev::Bind(w, 3, 0xA, 1, 0), Ev::Counter(5, 1, 0)]);
-        assert!(a[0].contains("counter 0x5 written") && a[0].contains("wrote 0xa"), "{a:?}");
+        assert!(a[0].contains("counter 0x5 written") && a[0].contains("1 writer dispatches") && a[0].contains("wrote 0xa"), "{a:?}");
         lines_for(&mut st, w, "c", 2, &[Ev::Bind(w, 3, 0xB, 2, 0), Ev::Counter(6, 2, 0)]);
         let d = lines_for(&mut st, w, "g", 3, &[Ev::Bind(r, 6, 0xA, 2, 0), Ev::Bind(r, 6, 0xA, 2, 0)]);
         assert_eq!(d.len(), 1, "one line a batch and base: {d:?}");
