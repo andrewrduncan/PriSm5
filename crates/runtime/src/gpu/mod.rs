@@ -3837,6 +3837,7 @@ mod sysstock;
 mod segreserve;
 mod stagesupply;
 mod copysupply;
+mod workbufs;
 pub mod timeline;
 pub mod titlestamps;
 pub mod replay;

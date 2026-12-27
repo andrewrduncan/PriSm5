@@ -1180,6 +1180,7 @@ fn reap_spans() {
     give_back_guest();
     let t_spans = t.elapsed();
     reap_dead_images();
+    super::workbufs::reap();
     reap_dead_pipes();
     maybe_evict_pipes();
     let t_images = t.elapsed();
@@ -19420,9 +19421,9 @@ pub struct Exec {
     /// The metadata its commands' textures and targets name (`metas_filled`).
     held_metas: HashSet<u64>,
     /// `clear_on_gpu`'s buffers with their sizes.
-    clear_bufs: Vec<(hal::Buffer, u64)>,
+    clear_bufs: super::workbufs::WorkBuffer,
     /// `reload_on_gpu`'s buffers with their sizes: the tiled bytes', the rows', the gate's.
-    reload_bufs: [Vec<(hal::Buffer, u64)>; 3],
+    reload_bufs: [super::workbufs::WorkBuffer; 3],
     /// The images its commands used.
     held_keys: HashSet<super::images::ImageKey>,
     /// A held executor's stretch: what the held runs' chunks it collected write (their batches
@@ -21315,7 +21316,7 @@ impl Exec {
                 held_singles: Default::default(),
                 held_later: Vec::new(),
                 held_metas: HashSet::new(),
-                clear_bufs: Vec::new(),
+                clear_bufs: Default::default(),
                 reload_bufs: Default::default(),
                 held_keys: HashSet::new(),
                 held_extra: super::ranges::Ranges::new(),
@@ -25595,16 +25596,9 @@ impl Exec {
         (start <= base && end >= base.checked_add(size)?).then_some((buf, base - start))
     }
 
-    /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions; outgrown ones stay, as
-    /// `reload_buffers`'s do.
+    /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions, as `reload_buffers`'s.
     fn clear_regions(&mut self, need: u64) -> Option<hal::Buffer> {
-        if let Some(&(b, _)) = self.clear_bufs.last().filter(|b| b.1 >= need) {
-            return Some(b);
-        }
-        let n = need.next_power_of_two().max(64 << 10);
-        let (b, _) = hal::device_buffer(n, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::PREDICATE).ok()?;
-        self.clear_bufs.push((b, n));
-        Some(b)
+        self.clear_bufs.get(need.max(64 << 10), hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::PREDICATE)
     }
 
     /// A target bound now with metadata `meta` (a draw's colour or depth target): a fast clear
@@ -26043,7 +26037,7 @@ impl Exec {
                     _ => return no(4),
                 }
             }
-            let (t, l) = r.buffer_sizes();
+            let (t, l) = r.buffer_sizes(from.last().map_or(0, |f| f.1));
             need = [need[0].max(t), need[1].max(l), need[2].max(r.gate_size())];
         }
         let Some(bufs) = self.reload_buffers(need) else { return no(5) };
@@ -26194,19 +26188,14 @@ impl Exec {
     }
 
     /// Video-memory buffers of at least `need` bytes for `reload_on_gpu`: this executor's, used by
-    /// one reload after the other. Outgrown ones stay (batches under way use them; sizes double).
+    /// one reload after the other (`workbufs`). The first is a stand-in when nothing is copied
+    /// there (`GpuReload::buffer_sizes`).
     fn reload_buffers(&mut self, need: [u64; 3]) -> Option<[hal::Buffer; 3]> {
-        let get = |v: &mut Vec<(hal::Buffer, u64)>, n: u64| {
-            if let Some(&(b, _)) = v.last().filter(|b| b.1 >= n) {
-                return Some(b);
-            }
-            let n = n.next_power_of_two().max(1 << 20);
-            let (b, _) = hal::device_buffer(n, hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).ok()?;
-            v.push((b, n));
-            Some(b)
-        };
+        let usage = hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
         let [t, l, g] = &mut self.reload_bufs;
-        Some([get(t, need[0])?, get(l, need[1])?, get(g, need[2])?])
+        let gate = g.get(need[2].max(1 << 20), usage)?;
+        let tiled = if need[0] == 0 { gate } else { t.get(need[0].max(1 << 20), usage)? };
+        Some([tiled, l.get(need[1].max(1 << 20), usage)?, gate])
     }
 
     /// Reloads images among `keys` whose guest bytes GPU buffer writes or CP

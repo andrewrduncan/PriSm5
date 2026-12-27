@@ -6015,6 +6015,13 @@ fn marks(budget: u64) -> (u64, u64) {
     (budget / 100 * super::tune::vram_high(), budget / 100 * super::tune::vram_low())
 }
 
+/// Whether video memory has room for `bytes` more that nobody is short of: no request refused
+/// lately, and the clean-up would not start with them.
+pub(super) fn room_unasked(bytes: u64) -> bool {
+    let Some((used, budget)) = hal::device_budget().filter(|b| b.1 > 0) else { return false };
+    !under_pressure() && used.saturating_sub(hal::idle_image_bytes()).saturating_add(bytes) <= marks(budget).0
+}
+
 /// Where the clean-up starts under the video memory limit; None without one.
 fn limit_start(budget: u64) -> Option<u64> {
     #[cfg(gpu_vulkan)]
@@ -6263,7 +6270,7 @@ pub static BINDINGS_FALLBACK: [std::sync::atomic::AtomicU64; 2] = [const { std::
 
 /// The status line of video-memory pressure (`PRESSURE_SPELLS`).
 pub fn pressure_line() -> String {
-    let split = video_memory_line() + &memory_order_line() + "    " + &hal::memory_status_lines()[3] + "\n";
+    let split = video_memory_line() + &super::workbufs::status() + &memory_order_line() + "    " + &hal::memory_status_lines()[3] + "\n";
     #[cfg(target_os = "linux")]
     let split = split + &super::vk::image_export::status_line();
     let n = PRESSURE_SPELLS.load(std::sync::atomic::Ordering::Relaxed);
@@ -12923,9 +12930,22 @@ impl GpuReload {
         Ok((gb, 4 * GATE_OPEN_AT as u64))
     }
 
-    /// Bytes its tiled data and its rows take.
-    pub fn buffer_sizes(&self) -> (u64, u64) {
-        (self.plan.t_total.max(256), self.plan.l_total.max(16))
+    /// Bytes its tiled data, copied from the source at `at`, and its rows take (0 for the first:
+    /// it reads them where they are; both for a clear).
+    pub fn buffer_sizes(&self, at: u64) -> (u64, u64) {
+        if !super::workbufs::on() {
+            return (self.plan.t_total.max(256), self.plan.l_total.max(16));
+        }
+        if self.clear.is_some() {
+            return (0, 0);
+        }
+        let copied = self.tiled_there(at).is_none();
+        (if copied { self.plan.t_total.max(256) } else { 0 }, self.plan.l_total.max(16))
+    }
+
+    /// The bytes the detiling reads at `at` in the source, when it can read them where they are.
+    fn tiled_there(&self, at: u64) -> Option<u64> {
+        self.plan.in_place(self.base).filter(|&n| reload_in_place() && at % hal::caps().min_storage_align.max(4) == 0 && n % 4 == 0 && n <= self.size)
     }
 
     /// Records the reload: the image's tiled bytes from `src` (`at`: where `base` lies in it),
@@ -12945,7 +12965,7 @@ impl GpuReload {
         let pipe = detile_pipe()?;
         hal::checkpoint(cmd, hal::mark::UPLOAD, self.base);
         // (Read where they are: a gate left closed then reads nothing either.)
-        let there = self.plan.in_place(self.base).filter(|&n| reload_in_place() && at % hal::caps().min_storage_align.max(4) == 0 && n % 4 == 0 && n <= self.size).map(|n| hal::buffer_range(src, at, n));
+        let there = self.tiled_there(at).map(|n| hal::buffer_range(src, at, n));
         if let (Some(g), Some(store), Some(tiled)) = (self.unless_unwritten, self.store, there) {
             return self.record_stored(cmd, pipe, tiled, g, store, gb, lb);
         }
