@@ -22292,6 +22292,33 @@ impl Images {
         Ok((key, raw))
     }
 
+    /// Every slice (3D) or layer (array) of one mip level (absolute) of the cached color image a
+    /// T# resolves to, slice after slice, as (data, width, height, slices, texel bytes): the
+    /// shader interpreter's reads past slice 0 (emucheck). Refused past `budget` bytes.
+    pub fn snapshot_slices(&mut self, t: &Tsharp, level: u32, budget: u64) -> Result<(Vec<u8>, u32, u32, u32, u32), String> {
+        let want = Self::key_of(t).ok_or("unsupported format")?;
+        let key = match self.lookup(&want, false) {
+            Some((k, _)) => k,
+            None => self.alias(&want, false).ok_or("not cached")?,
+        };
+        if is_depth(key.format) || is_compressed(key.format) || texel_bytes(key.format) == 0 || level >= key.levels {
+            return Err(format!("slices of {:?} level {level} ({} levels) not read", key.format, key.levels));
+        }
+        let (w, h) = ((key.width >> level).max(1), (key.height >> level).max(1));
+        let n = if key.ty3d { (key.layers >> level).max(1) } else { key.layers };
+        let size = w as u64 * h as u64 * n as u64 * texel_bytes(key.format) as u64;
+        if size > budget {
+            return Err(format!("{size} bytes of slices over the budget {budget}"));
+        }
+        let image = self.map[&key].image;
+        let raw = if key.ty3d {
+            self.read_back_slice(image, key.format, hal::Aspects::COLOR, w, h, level, 0, n, 1)?
+        } else {
+            self.read_back_slice(image, key.format, hal::Aspects::COLOR, w, h, level, 0, 1, n)?
+        };
+        Ok((raw, w, h, n, texel_bytes(key.format)))
+    }
+
     /// One texel of the cached image a T# resolves to (mip 0, layer 0; depth
     /// images: the aspect the T# reads), with the image's size and format
     /// (pixel watches of captures).

@@ -133,6 +133,8 @@ struct Env {
     writes: BTreeMap<u64, u8>,
     /// Images read, by (base, mip level).
     images: HashMap<(u64, u32), Option<Img>>,
+    /// Every slice or layer of an image read past slice 0, by (base, mip level): (image, slices).
+    slices: HashMap<(u64, u32), Option<(Img, u32)>>,
     /// Texels written: (image base, x, y) -> raw value.
     texels: HashMap<(u64, u32, u32), [u32; 4]>,
     /// T# of each written image.
@@ -189,9 +191,27 @@ impl rdna::emu::Env for Env {
         }
         // (Mip levels past 0 as the GPU holds them: depth pyramids the culls sample.)
         if z != 0 {
+            // (A 3D image's slice or an array's layer past 0, as the GPU holds it; layer z of
+            // an array view counts from its base layer.)
             let ts = Tsharp::decode(t);
-            *self.undefined.entry(format!("{:#x} format {} slice/layer {z} (3D or array: not read)", ts.base, ts.format)).or_insert(0) += 1;
-            return None;
+            let zz = if ts.ty == 10 { z } else { z + ts.base_array };
+            let got = self
+                .slices
+                .entry((ts.base, level))
+                .or_insert_with(|| {
+                    super::images::with(|im| im.snapshot_slices(&ts, level, slice_budget()))
+                        .ok()
+                        .map(|(data, width, height, n, texel)| (Img { data, width, height, texel }, n))
+                })
+                .as_ref()
+                .map(|(img, n)| slice_texel(img, *n, x, y, zz));
+            return match got {
+                Some(v) => v,
+                None => {
+                    *self.undefined.entry(format!("{:#x} format {} slice/layer {z} (3D or array: not read)", ts.base, ts.format)).or_insert(0) += 1;
+                    None
+                }
+            };
         }
         let Some(img) = self.image(t, level) else {
             self.missing_images += 1;
@@ -373,7 +393,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         probe: super::shaders::probe_for(addr),
     };
     let n = (c.groups as u64).min(total).max(1);
-    let mut env = Env { writes: BTreeMap::new(), images: HashMap::new(), texels: HashMap::new(), written_images: HashMap::new(), unmapped: 0, missing_images: 0, undefined: BTreeMap::new() };
+    let mut env = Env { writes: BTreeMap::new(), images: HashMap::new(), slices: HashMap::new(), texels: HashMap::new(), written_images: HashMap::new(), unmapped: 0, missing_images: 0, undefined: BTreeMap::new() };
     let mut errors = Vec::new();
     let mut steps = 0;
     let mut per_group: Vec<(u64, [u32; 3])> = Vec::new();
@@ -491,6 +511,25 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         return None;
     }
     Some(Pending { env, groups: n as usize, errors, steps, addr, dump, resources })
+}
+
+/// Texel (x, y) of slice `z` in slices stored one after another; None outside them.
+fn slice_texel(img: &Img, n: u32, x: u32, y: u32, z: u32) -> Option<[u32; 4]> {
+    if x >= img.width || y >= img.height || z >= n {
+        return None;
+    }
+    let o = (((z * img.height + y) * img.width + x) * img.texel) as usize;
+    let mut raw = [0u32; 4];
+    for k in 0..img.texel as usize {
+        raw[k / 4] |= (*img.data.get(o + k)? as u32) << (8 * (k % 4));
+    }
+    Some(raw)
+}
+
+/// The most bytes of slices one image's level may take when the interpreter reads past slice 0
+/// (`DS_EMU_SLICE_BYTES`, default 256 MiB).
+fn slice_budget() -> u64 {
+    std::env::var("DS_EMU_SLICE_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(256 << 20)
 }
 
 /// The reads a dispatch's interpretation could not answer, most first, or None.
@@ -847,5 +886,23 @@ mod undefined_tests {
         u.insert("unmapped guest memory".to_string(), 40);
         let line = super::undefined_line(&u).unwrap();
         assert!(line.starts_with("unmapped guest memory x40, 0x1b59b2a000"), "{line}");
+    }
+
+    #[test]
+    fn a_slice_past_the_first_is_read_where_it_lies_and_none_outside() {
+        // 3x2 texels of R16, 4 slices: texel value = slice*100 + y*10 + x.
+        let mut data = Vec::new();
+        for z in 0..4u16 {
+            for y in 0..2u16 {
+                for x in 0..3u16 {
+                    data.extend_from_slice(&(z * 100 + y * 10 + x).to_le_bytes());
+                }
+            }
+        }
+        let img = super::Img { data, width: 3, height: 2, texel: 2 };
+        assert_eq!(super::slice_texel(&img, 4, 2, 1, 3), Some([312, 0, 0, 0]));
+        assert_eq!(super::slice_texel(&img, 4, 0, 0, 1), Some([100, 0, 0, 0]));
+        assert_eq!(super::slice_texel(&img, 4, 0, 0, 4), None);
+        assert_eq!(super::slice_texel(&img, 4, 3, 0, 0), None);
     }
 }
