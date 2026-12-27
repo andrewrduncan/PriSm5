@@ -3665,6 +3665,36 @@ impl Exec {
         self.barrier();
     }
 
+    /// Diagnosis (`passdata`): copies of what a prepass or EQUAL draw is about to read, recorded
+    /// before it, outside the rendering instance.
+    #[cfg(gpu_vulkan)]
+    fn pass_data(&mut self, cp: &Cp, vs: u64, color: bool, bounds: &[super::Bound]) {
+        use super::super::passdata::{self, Kind};
+        let dctl = cp.reg(Space::Ctx, 0x200);
+        let (test, write, func) = (dctl & 2 != 0, dctl & 4 != 0, (dctl >> 4) & 7);
+        let kind = match (test, write, func) {
+            (true, false, 2) => Kind::Equal,
+            (true, true, f) if f != 2 && !color => Kind::Prepass,
+            _ => return,
+        };
+        let Some(depth) = depth_surface(cp) else { return };
+        let placed: Vec<passdata::Placed> = bounds.first().map(|b| b.placed.clone()).unwrap_or_default();
+        let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+        let Some(job) = passdata::draw(flip, depth.base, kind, vs, super::next_seq(), &placed) else { return };
+        self.end_rendering_then_barrier();
+        let cmd = hal::Cmd::raw(self.cmd());
+        for (p, at, n) in &job.copies {
+            cmd.copy_buffer(p.buffer, job.to, &[hal::BufferCopy { src_offset: p.offset, dst_offset: *at, size: *n }]);
+        }
+        // (The flag after the copies: the comparing thread polls it.)
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE | hal::Access::HOST_READ);
+        cmd.barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER | hal::Stages::HOST, &[mb], &[]);
+        cmd.fill_buffer(job.to, job.flag, 4, job.value);
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+        cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+        self.barrier();
+    }
+
     fn begin_rendering(&mut self, colors: [Option<Target>; MAX_RT], depth: Option<Target>, area: (u32, u32)) {
         self.since_draws = true;
         // (Its draws are asked one by one; the instance itself writes its targets alone.)
@@ -5122,6 +5152,10 @@ impl Exec {
                     self.barrier();
                 }
             }
+        }
+        #[cfg(gpu_vulkan)]
+        if super::super::passdata::on() {
+            self.pass_data(cp, vs.addr, colors.iter().any(|c| c.is_some()), &bounds);
         }
         let t_bind = since(t0);
         // (A buffer-delta draw keeps the instance: the draw before it
