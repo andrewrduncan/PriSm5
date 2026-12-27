@@ -19324,6 +19324,8 @@ pub struct Exec {
     /// Bindings read as zeros that the log names ([`zeros_key`]).
     zeros_told: std::collections::HashSet<(u64, usize, u64, u64)>,
     name: String,
+    /// `cp::queue_key` of `name`.
+    queue_key: u64,
     /// This executor's kind for `tune ballast_at` (`ballast`): 0 the
     /// graphics CP, 1 its workers, 2 queue 0x50, 3 its workers, 4 the other
     /// compute queues and their workers.
@@ -21353,6 +21355,7 @@ impl Exec {
                 reported: HashMap::new(),
                 zeros_told: Default::default(),
                 name: name.to_string(),
+                queue_key: super::cp::queue_key(name),
                 ballast_kind: ballast_kind(name),
                 batch_shaders: Vec::new(),
             batch_disp: Vec::new(),
@@ -22441,7 +22444,7 @@ impl Exec {
         self.open_writes_now();
         st.mark(8);
         for (a, v, n) in std::mem::take(&mut self.pending_promises) {
-            super::cp::promise(&self.name, seq, a, v, n, false, self.promise_view());
+            super::cp::promise(self.queue_key, seq, a, v, n, false, self.promise_view());
         }
         if let Some(m) = UNSUBMITTED_LABELS.lock().as_mut() {
             m.retain(|_, f| !std::sync::Arc::ptr_eq(f, &self.submit_request));
@@ -30364,7 +30367,7 @@ impl Exec {
             self.inflight.insert_all(seq, &b.writes);
             // (After its writes are noted, as `submit_for` does.)
             for (a, v, n) in b.promises {
-                super::cp::promise(&self.name, seq, a, v, n, false, self.promise_view());
+                super::cp::promise(self.queue_key, seq, a, v, n, false, self.promise_view());
             }
             self.own_gen += 1;
             self.clean_evict(b.writes.iter());

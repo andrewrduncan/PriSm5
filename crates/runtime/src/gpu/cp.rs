@@ -314,6 +314,8 @@ impl StageCacheRegs {
 
 pub struct Cp {
     pub name: String,
+    /// `queue_key` of `name`.
+    queue_key: u64,
     /// The event id of this queue's end-of-pipe interrupts: 0 for graphics,
     /// the queue id for a compute queue (`eop_source`).
     pub eop_source: u32,
@@ -2915,7 +2917,7 @@ static OWN_LABELS: parking_lot::Mutex<Option<HashMap<(u64, u64), (u64, u64)>>> =
 pub static OWN_LABEL_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A queue's number for `OWN_LABELS`: its parallel recorders are the same queue.
-fn queue_key(name: &str) -> u64 {
+pub(super) fn queue_key(name: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     name.split("-par").next().unwrap_or(name).hash(&mut h);
@@ -2924,15 +2926,15 @@ fn queue_key(name: &str) -> u64 {
 
 /// The batch of `queue`'s last write to the label at `a` while it has still to land, else 0.
 /// Memory then holds an older value, which this queue has left behind.
-fn own_label(queue: &str, a: u64) -> u64 {
-    let seq = OWN_LABELS.lock().as_ref().and_then(|m| m.get(&(queue_key(queue), a)).copied()).map_or(0, |o| o.0);
+fn own_label(queue: u64, a: u64) -> u64 {
+    let seq = OWN_LABELS.lock().as_ref().and_then(|m| m.get(&(queue, a)).copied()).map_or(0, |o| o.0);
     if seq > super::exec::completed_seq() { seq } else { 0 }
 }
 
 /// Whether a write recorded after `queue`'s own last one to the label satisfies the comparison
 /// (it may be gone from memory by now, `missed_write`).
-fn missed_after_own(queue: &str, addr: u64, wide: bool, func: u32, mask: u64, reference: u64) -> bool {
-    let Some((_, own)) = OWN_LABELS.lock().as_ref().and_then(|m| m.get(&(queue_key(queue), addr)).copied()) else { return false };
+fn missed_after_own(queue: u64, addr: u64, wide: bool, func: u32, mask: u64, reference: u64) -> bool {
+    let Some((_, own)) = OWN_LABELS.lock().as_ref().and_then(|m| m.get(&(queue, addr)).copied()) else { return false };
     let g = LABEL_WRITES.lock();
     let Some(h) = g.as_ref().and_then(|m| m.get(&addr)) else { return false };
     let Some(at) = h.iter().rposition(|w| w.1 == own) else { return false };
@@ -2944,7 +2946,7 @@ fn own_landed(seq: u64) -> bool {
     seq == 0 || super::exec::completed_seq() >= seq
 }
 
-pub(super) fn promise(queue: &str, seq: u64, addr: u64, value: u64, bytes: u8, by_cpu: bool, view: u32) {
+pub(super) fn promise(queue: u64, seq: u64, addr: u64, value: u64, bytes: u8, by_cpu: bool, view: u32) {
     {
         let mut g = OWN_LABELS.lock();
         let m = g.get_or_insert_with(HashMap::new);
@@ -2952,7 +2954,7 @@ pub(super) fn promise(queue: &str, seq: u64, addr: u64, value: u64, bytes: u8, b
             let done = super::exec::completed_seq();
             m.retain(|_, o| o.0 > done);
         }
-        m.insert((queue_key(queue), addr), (seq, value));
+        m.insert((queue, addr), (seq, value));
     }
     if !promises_on() {
         return;
@@ -3906,6 +3908,7 @@ impl Cp {
     pub fn new(name: &str, compute: bool) -> Cp {
         let mut cp = Cp {
             name: name.to_string(),
+            queue_key: queue_key(name),
             eop_source: eop_source(name),
             last_draw: std::borrow::Cow::Borrowed(""),
             args_checked: None,
@@ -4197,7 +4200,7 @@ impl Cp {
             self.held_stop("label wait (its own value)", at);
             return Flow::Next;
         }
-        let own = if super::tune::own_labels() { own_label(&self.name, a) } else { 0 };
+        let own = if super::tune::own_labels() { own_label(self.queue_key, a) } else { 0 };
         if own == 0 && pass(read()) {
             if let Some(e) = self.exec.as_mut() {
                 e.note_held_reads(&[(a, if wide { 8 } else { 4 })], 3);
@@ -6257,7 +6260,7 @@ impl Cp {
         let Some(w) = self.past_wait.as_deref() else { return false };
         let func = w.control & 7;
         let v = if w.wide { unsafe { rd64(w.a) } } else { (unsafe { rd32(w.a) }) as u64 };
-        let own = if super::tune::own_labels() { own_label(&self.name, w.a) } else { 0 };
+        let own = if super::tune::own_labels() { own_label(self.queue_key, w.a) } else { 0 };
         own == 0 && compare(func, v & w.mask, w.reference & w.mask) || promised(w.a, w.wide, func, w.mask, w.reference).is_some()
     }
 
@@ -10254,7 +10257,7 @@ impl Cp {
                     },
                 );
                 if let (Some(s), Some((v, bytes))) = (seq, label) {
-                    promise(&self.name, s, a, v, bytes, true, self.fe2_promise_view());
+                    promise(self.queue_key, s, a, v, bytes, true, self.fe2_promise_view());
                 }
             }
             0 => {
@@ -10709,8 +10712,8 @@ impl Cp {
         );
         if let Some(s) = seq {
             match data_sel {
-                1 => promise(&self.name, s, a, data & 0xFFFF_FFFF, 4, true, self.fe2_promise_view()),
-                2 => promise(&self.name, s, a, data, 8, true, self.fe2_promise_view()),
+                1 => promise(self.queue_key, s, a, data & 0xFFFF_FFFF, 4, true, self.fe2_promise_view()),
+                2 => promise(self.queue_key, s, a, data, 8, true, self.fe2_promise_view()),
                 _ => {}
             }
         }
@@ -10760,7 +10763,7 @@ impl Cp {
                 // (Handed over: other queues answer it.)
                 self.submit_gpu("wait");
             }
-            own = if open_passes { u64::MAX } else { own_label(&self.name, a) };
+            own = if open_passes { u64::MAX } else { own_label(self.queue_key, a) };
             if own != 0 && compare(func, v0 & mask, reference & mask) {
                 OWN_LABEL_WAITS[0].fetch_add(1, Ordering::Relaxed);
             }
@@ -10827,6 +10830,12 @@ impl Cp {
                 self.last_wait_gpu = true;
                 return Flow::Next;
             }
+        }
+        // (The open own write was handed over or didn't take this wait along after all: its batch, if
+        // it is still to land, is what the wait below goes by.)
+        if own == u64::MAX {
+            self.submit_gpu("wait");
+            own = own_label(self.queue_key, a);
         }
         // An equality wait on a counter that has moved past the value (its
         // command buffer came after the write: run 20261011-082829, acb0x48
@@ -10964,7 +10973,7 @@ impl Cp {
         // (Behind an own write only writes after it count, `missed_after_own`.)
         let submitted_at = self.submitted_at.filter(|_| own == 0);
         let landed = std::cell::Cell::new(own == 0);
-        let name = self.name.clone();
+        let key = self.queue_key;
         // (`DS_TIMELINE_ON_CPWAIT=<n>`: the first n waits of the graphics CP of 10 ms or more on
         // a compute queue's label start a timeline of the next flips, `timeline`.)
         let cpwait_capture = self.name == "gpu-gfx" && gpu_label && cpwait_captures_left();
@@ -10996,7 +11005,7 @@ impl Cp {
                             // ACTIVE_WAITS registration, then be reset. Recheck history,
                             // not only counters: a 0/1 flag is deliberately no counter.
                             // (Once stalled, a counter one step on may pass too.)
-                            let missed = (new_writes && if own != 0 { missed_after_own(&name, a, wide, func, mask, reference) } else { submitted_at.is_some_and(|since| missed_write(a, wide, func, mask, reference, since)) })
+                            let missed = (new_writes && if own != 0 { missed_after_own(key, a, wide, func, mask, reference) } else { submitted_at.is_some_and(|since| missed_write(a, wide, func, mask, reference, since)) })
                                 || (newly_stalled && stalled && submitted_at.is_some_and(|since| cold_missed(a, wide, func, mask, reference, since)));
                             history_moved.set(missed);
                             let counter = !missed && counter_passed(a, wide, func, mask, reference, stalled);
@@ -12608,7 +12617,7 @@ mod ir_check_tests {
         let base = crate::gpu::exec::completed_seq();
         let mut cp = checked();
         // (The write waits for the batch `base + 5`; the other queue's answer comes with + 6.)
-        promise("test-ir", base + 5, a, BEGIN, 8, true, 0);
+        promise(queue_key("test-ir"), base + 5, a, BEGIN, 8, true, 0);
         static STEP: AtomicU64 = AtomicU64::new(0);
         let other = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
@@ -12625,7 +12634,7 @@ mod ir_check_tests {
         assert_eq!(STEP.load(Ordering::SeqCst), on as u64, "passed on the write after its own");
         other.join().unwrap();
         // Another queue's write in flight leaves memory in charge: only the own one is ahead of it.
-        promise("gpu-other", base + 9, a, BEGIN, 8, true, 0);
+        promise(queue_key("gpu-other"), base + 9, a, BEGIN, 8, true, 0);
         let _ = cp.wait(0x53, a, true, DONE, u64::MAX, 0x1000);
         assert_eq!(cp.last_wait_kind, b'I');
     }
