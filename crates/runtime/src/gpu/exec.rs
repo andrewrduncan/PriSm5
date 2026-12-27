@@ -25845,7 +25845,7 @@ impl Exec {
         }
         // A layered depth surface whose metadata is laid out a layer after another
         // (`images::meta_layer_bytes`): each run of the layers its metadata writes reached is
-        // cleared alone, its value read from its own first layer's metadata.
+        // cleared alone; of unknown value each layer is, by its own metadata (`images::clear_runs`).
         let mut runs: Vec<(super::images::FastClear, Option<(u32, u32)>)> = Vec::with_capacity(clears.len());
         for c in clears {
             match (c.layers, super::images::meta_layer_bytes(&c.key)) {
