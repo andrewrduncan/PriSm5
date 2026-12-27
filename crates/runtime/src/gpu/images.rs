@@ -1653,6 +1653,8 @@ thread_local! {
     /// The views `Images::dummy_view` gave this thread, by number class and dimension (made once,
     /// never dropped).
     static DUMMY_VIEWS: std::cell::RefCell<[[Option<hal::ImageView>; 5]; 3]> = const { std::cell::RefCell::new([[None; 5]; 3]) };
+    /// Those `Images::missed_view` gave it.
+    static MISSED_VIEWS: std::cell::RefCell<[[Option<hal::ImageView>; 5]; 3]> = const { std::cell::RefCell::new([[None; 5]; 3]) };
 }
 
 /// The dimension of the view bound for an image without a texture, whose program declares `dim`.
@@ -1665,6 +1667,21 @@ fn dummy_dim(dim: rdna::translate::ImageDim) -> hal::ViewDim {
         D::CubeArray => hal::ViewDim::CubeArray,
         D::D3 | D::D3OrD2 => hal::ViewDim::D3,
     }
+}
+
+/// Diagnosis (`DS_MISSED_COLOUR=1`): the entries of an image table past its list, where a lane reads
+/// that finds its texture missing (`tablelearn`), are magenta and opaque instead of zero.
+pub fn missed_colour() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MISSED_COLOUR").is_ok_and(|v| v == "1"))
+}
+
+/// `Images::missed_view` from this thread's memo.
+pub fn missed_hit((dim, class): (rdna::translate::ImageDim, rdna::translate::NumClass)) -> Option<hal::ImageView> {
+    if !missed_colour() {
+        return dummy_hit((dim, class));
+    }
+    MISSED_VIEWS.with(|c| c.borrow()[class as usize][dummy_dim(dim) as usize])
 }
 
 /// `Images::dummy_view` from this thread's memo.
@@ -8987,7 +9004,7 @@ pub struct Images {
     pub overwrite_clears: u64,
     pub overwrite_uploads: u64,
     /// Zero images for unused image table entries, by view type.
-    dummies: HashMap<(hal::ViewDim, rdna::translate::NumClass), hal::ImageView>,
+    dummies: HashMap<(hal::ViewDim, rdna::translate::NumClass, bool), hal::ImageView>,
     /// Depth images grown (status line).
     pub depth_grows: u64,
     /// Bases of R32 float / R16 unorm images bound as storage: compute
@@ -16783,12 +16800,22 @@ impl Images {
     }
 
     /// A 1x1 zero image view of a dimension (unused image table entries).
-    pub fn dummy_view(&mut self, (dim, class): (rdna::translate::ImageDim, rdna::translate::NumClass)) -> Result<hal::ImageView, String> {
+    pub fn dummy_view(&mut self, shape: (rdna::translate::ImageDim, rdna::translate::NumClass)) -> Result<hal::ImageView, String> {
+        self.stand_in(shape, false)
+    }
+
+    /// The view a lane reads that misses its entry of a learned image table (`missed_colour`).
+    pub fn missed_view(&mut self, shape: (rdna::translate::ImageDim, rdna::translate::NumClass)) -> Result<hal::ImageView, String> {
+        self.stand_in(shape, missed_colour())
+    }
+
+    fn stand_in(&mut self, (dim, class): (rdna::translate::ImageDim, rdna::translate::NumClass), missed: bool) -> Result<hal::ImageView, String> {
+        let memo = if missed { &MISSED_VIEWS } else { &DUMMY_VIEWS };
         let vt = dummy_dim(dim);
         let layers = if matches!(vt, hal::ViewDim::Cube | hal::ViewDim::CubeArray) { 6 } else { 1 };
         let ty3d = vt == hal::ViewDim::D3;
-        if let Some(&v) = self.dummies.get(&(vt, class)) {
-            DUMMY_VIEWS.with(|c| c.borrow_mut()[class as usize][vt as usize] = Some(v));
+        if let Some(&v) = self.dummies.get(&(vt, class, missed)) {
+            memo.with(|c| c.borrow_mut()[class as usize][vt as usize] = Some(v));
             return Ok(v);
         }
         let format = match class {
@@ -16803,13 +16830,17 @@ impl Images {
         let d = hal::ViewDesc {
             format: key.format,
             dim: vt,
-            swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
+            swizzle: if missed {
+                [hal::Swizzle::One, hal::Swizzle::Zero, hal::Swizzle::One, hal::Swizzle::One]
+            } else {
+                [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A]
+            },
             range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: if ty3d { 1 } else { layers } },
-            usage: hal::ViewUsage::Any,
+            usage: if missed { hal::ViewUsage::Sampled } else { hal::ViewUsage::Any },
             min_lod: 0.0,
         };
         let v = hal::B::create_view(image, &d).map_err(|e| format!("dummy view {vt:?}: {e}"))?;
-        self.dummies.insert((vt, class), v);
+        self.dummies.insert((vt, class, missed), v);
         Ok(v)
     }
 

@@ -9908,6 +9908,10 @@ fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, count: u32, e
     let dim = if faces { rdna::translate::ImageDim::D2Array } else { dim };
     let none = hal::image_binding(super::images::dummy_hit((dim, class))?);
     let mut infos = vec![none; count as usize];
+    if super::images::missed_colour() && entries.len() < infos.len() {
+        let missed = hal::image_binding(super::images::missed_hit((dim, class))?);
+        infos[entries.len()..].fill(missed);
+    }
     for (info, t) in infos.iter_mut().zip(entries) {
         if let Some(t) = t {
             let want = table_view_dim(dim, t);
@@ -31620,6 +31624,7 @@ impl Exec {
                             };
                             let view = match view {
                                 Some(v) => v,
+                                None if k >= entries.len() => im.missed_view((dim, class))?,
                                 None => im.dummy_view((dim, class))?,
                             };
                             infos.push(hal::image_binding(view));

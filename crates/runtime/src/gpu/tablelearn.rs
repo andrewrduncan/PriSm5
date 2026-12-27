@@ -101,6 +101,24 @@ static NOTES: AtomicPtr<u32> = AtomicPtr::new(std::ptr::null_mut());
 /// Entries learned; notes that could not be used (no T# there, or no room); misses of watched
 /// tables (`watch`).
 static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The flips at which notes of missed entries were taken, and how many (the last `MISS_FLIPS`): a
+/// texture first used is not in the picture drawn before its note came.
+static MISSES: parking_lot::Mutex<std::collections::VecDeque<(u64, u32)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+const MISS_FLIPS: usize = 24;
+
+/// Counts `n` notes taken at `flip`.
+fn count_misses(m: &mut std::collections::VecDeque<(u64, u32)>, flip: u64, n: u32) {
+    match m.back_mut().filter(|e| e.0 == flip) {
+        Some(e) => e.1 += n,
+        None => {
+            if m.len() == MISS_FLIPS {
+                m.pop_front();
+            }
+            m.push_back((flip, n));
+        }
+    }
+}
+
 /// Programs whose watched tables missed (the first few).
 static MISSED_BY: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
 const MISSED_BY_KEPT: usize = 8;
@@ -221,6 +239,7 @@ pub fn collect() {
     if !new {
         return;
     }
+    let mut missed = 0;
     for s in 0..MISSED_SLOTS {
         let (n, off) = (word(2 + 2 * s).load(Ordering::Acquire), word(3 + 2 * s).load(Ordering::Acquire));
         if n == 0 || t.idle.contains(&s) {
@@ -239,6 +258,7 @@ pub fn collect() {
             }
             continue;
         }
+        missed += whole as u32;
         let learned = whole && {
             let e = &mut t.all[n as usize - 1];
             let at = e.base + off as u64;
@@ -261,6 +281,9 @@ pub fn collect() {
             STATS[1].fetch_add(1, Ordering::Relaxed);
         }
     }
+    if missed > 0 {
+        count_misses(&mut MISSES.lock(), super::FRAMES.load(Ordering::Relaxed), missed);
+    }
 }
 
 /// Whether a usable T# lies at `a`.
@@ -282,13 +305,15 @@ pub fn line() -> String {
     let held: usize = t.all.iter().map(|e| e.at.len()).sum();
     let watched = t.all.iter().filter(|e| e.watched != 0).count();
     let v = [0, 1, 2].map(|k| STATS[k].load(Ordering::Relaxed));
+    let misses: Vec<String> = MISSES.lock().iter().map(|(f, n)| format!("{f}:{n}")).collect();
     let by: Vec<String> = MISSED_BY.lock().iter().map(|p| format!("{p:#x}")).collect();
     format!(
-        "    texture tables read at offsets only the GPU knows: {} tables, {held} entries bound, {grown} tables grown, {full} full, {} learned specs with grown tables passed over; {} entries learned, {} notes without use; picked by records a branch bounds: {watched} tables, {} misses{}\n",
+        "    texture tables read at offsets only the GPU knows: {} tables, {held} entries bound, {grown} tables grown, {full} full, {} learned specs with grown tables passed over; {} entries learned, {} notes without use; misses at the last flips with any [{}]; picked by records a branch bounds: {watched} tables, {} misses{}\n",
         t.all.len() - watched,
         PASSED.load(Ordering::Relaxed),
         v[0],
         v[1],
+        misses.join(" "),
         v[2],
         if by.is_empty() { String::new() } else { format!(" (programs {})", by.join(" ")) }
     )
@@ -300,6 +325,19 @@ pub const BYTES: u64 = MISSED_DWORDS as u64 * 4;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Notes of one flip are one entry; the oldest flips give way.
+    #[test]
+    fn misses_are_counted_by_flip() {
+        let mut m = std::collections::VecDeque::new();
+        count_misses(&mut m, 7, 2);
+        count_misses(&mut m, 7, 3);
+        assert_eq!(m, [(7, 5)]);
+        for f in 0..MISS_FLIPS as u64 {
+            count_misses(&mut m, 8 + f, 1);
+        }
+        assert_eq!((m.len(), m[0]), (MISS_FLIPS, (8, 1)));
+    }
 
     /// Offsets stay in rising order, once each; a full table changes only entries bound for a
     /// while, the oldest first and a few at a time.
