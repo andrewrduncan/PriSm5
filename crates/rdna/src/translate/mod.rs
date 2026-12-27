@@ -12147,7 +12147,8 @@ pub(crate) mod tests {
         let reads = relative::read_candidates(&code).expect("within the selects allowed");
         let pc = code.iter().find(|i| i.name() == Some("v_movrels_b32")).unwrap().pc;
         assert_eq!(reads.zeros.get(&pc), Some(&2));
-        assert_eq!(reads.at(pc, 6), (0..150).filter(|r| r % 4 == 2).collect::<Vec<_>>());
+        // (v0..v149 are written; an instruction counts for up to eight registers from its first.)
+        assert_eq!(reads.at(pc, 6), (0..157).filter(|r| r % 4 == 2).collect::<Vec<_>>());
         let plan = crate::analysis::analyze(&code, 2, 0);
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 2;
