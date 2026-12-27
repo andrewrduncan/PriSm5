@@ -1228,7 +1228,17 @@ pub fn ms_copy_refused(src: Option<vk::Image>, dst: Option<vk::Image>, blit: boo
     let (a, b) = (src.map_or(1, image_samples), dst.map_or(1, image_samples));
     let refused = if blit || src.is_none() || dst.is_none() { a > 1 || b > 1 } else { a != b };
     if refused {
-        MS_COPIES_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let k = MS_COPIES_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The first few named: which kind and which thread (the caller's work).
+        if k < 12 {
+            let kind = match (blit, src.is_some(), dst.is_some()) {
+                (true, ..) => "blit",
+                (_, true, true) => "image copy",
+                (_, false, _) => "buffer to image",
+                _ => "image to buffer",
+            };
+            crate::info!("msaa_real: a {kind} left out ({a} samples to {b}) on {}", std::thread::current().name().unwrap_or("?"));
+        }
     }
     refused
 }
