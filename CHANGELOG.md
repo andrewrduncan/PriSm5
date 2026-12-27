@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.2.9
+
+Starting a second game no longer takes away the first game's saves. If that happened to you, update before you play on.
+
+### Updating
+
+Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. Settings and
+saves stay where they are.
+
+### Saves
+
+- Starting a game could take another game's save folder for a stray copy: its saves were copied into the game
+  being started, and the folder was renamed to `<title ID> (imported <date>)`. The other game then started without its progress.
+  Every game now keeps its own folder ([#86](https://github.com/andrewrduncan/PriSm5/issues/86)).
+- Saves set aside this way come back by themselves. When a game has no saves of its own, PriSm5 copies back the newest
+  folder set aside for it, at the game's next start. Nothing is deleted, and saves that are there are never replaced.
+- If you have started a new game since then, your old saves are not brought back by themselves. They are still in the save folder
+  (a game's options, **Saves > Open the save folder**), in the folder with `(imported ...)` in its name, and **Import saves** brings them back.
+
+### Steam
+
+- **Settings > Add PriSm5 to Steam** puts the PriSm5 app itself in your Steam library, with its own cover, banner, background, logo and icon.
+  If you had added PriSm5 to Steam by hand, the same row adds the artwork.
+- Pictures you choose in Steam (**Manage > Set custom artwork**) stay when PriSm5 updates an entry. Until now they were replaced.
+
+## 0.2.8
+
+The light in Demon's Souls' first tunnel now looks as it does on a PS5, and the dark rectangle after camera cuts in Resident Evil Requiem is gone.
+
+### Updating
+
+Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. Settings and
+saves stay where they are.
+
+The first start of each game after this update takes longer or stutters more than usual: its shaders are prepared again, once.
+
+### Demon's Souls
+
+- The light at the end of the Outpost Passage no longer spreads through the walls ([#28](https://github.com/andrewrduncan/PriSm5/issues/28)).
+  The game ships the shadows of its walls ready-made, and PriSm5 now uses them. The frame rate there stays at 60 fps on an RX 9070 XT.
+
+### Resident Evil Requiem
+
+- In the opening office scene, the dark rectangle at the top left right after a camera cut is gone.
+- Still wrong: the first close-up starts with one white picture ([#82](https://github.com/andrewrduncan/PriSm5/issues/82)), and the first picture
+  after a cut can lack a few parts. Leaves on the street blur ([#83](https://github.com/andrewrduncan/PriSm5/issues/83)).
+
+### All games
+
+- Work already done to prepare a draw is kept instead of being thrown away and done again. This happened most in NBA 2K27 and Resident Evil Requiem.
+- Two address checks that shaders make very often take less time.
+- Some shaders whose last group of threads is only partly filled now compute the right result. Call of Duty: Modern Warfare 4 has 22 of them.
+- Shadow comparisons against 8-bit and 16-bit depth images follow the hardware's rule.
+
 ## 0.2.7
 
 The flickering strip on Resident Evil Requiem's title screen is gone, and Ghost of Yōtei shows its proper colours on an HDR screen.

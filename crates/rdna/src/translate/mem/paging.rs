@@ -170,6 +170,23 @@ pub(super) fn guest_dwords(tr: &mut T, a: Word, n: u32, linear: Option<usize>) -
     Ok((v, all))
 }
 
+/// The page span has 4-GiB-aligned endpoints, so membership depends only on
+/// the address's high word. Keep subtraction and comparison in 32 bits: the
+/// unsigned underflow still rejects addresses below the span, without a 64-bit
+/// borrow chain and comparison. The full relative address remains for indexing.
+fn in_page_span(tr: &mut T, a: Word) -> R<Word> {
+    use crate::translate::{PT_BASE, PT_END};
+    const { assert!(PT_BASE & 0xffff_ffff == 0 && PT_END & 0xffff_ffff == 0) };
+    let (u, wide, boolean) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let shift = tr.u64c(32);
+    let high = e(tr.b.shift_right_logical(wide, None, a, shift))?;
+    let high = e(tr.b.u_convert(u, None, high))?;
+    let base = tr.u((PT_BASE >> 32) as u32);
+    let relative = e(tr.b.i_sub(u, None, high, base))?;
+    let span = tr.u(((PT_END - PT_BASE) >> 32) as u32);
+    e(tr.b.u_less_than(boolean, None, relative, span))
+}
+
 /// `pt_translate`'s parts: the address in guest memory itself (its import), whether the mirror
 /// holds the page current and the address there, and whether the table maps it.
 ///
@@ -179,7 +196,7 @@ pub(super) fn guest_dwords(tr: &mut T, a: Word, n: u32, linear: Option<usize>) -
 /// load itself). All else is behind the branch ([`rare_entry`]).
 #[allow(clippy::type_complexity)]
 pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Option<(Word, Word)>, Word)> {
-    use crate::translate::{PT_BASE, PT_DIR, PT_END, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_PAGE_SHIFT};
+    use crate::translate::{PT_BASE, PT_DIR, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_PAGE_SHIFT};
     const { assert!(PT_DIR <= u32::MAX as u64) };
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     if let Some(d) = tr.one_piece {
@@ -191,8 +208,7 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let rel = e(tr.b.i_sub(u64t, None, a, first))?;
     let z64 = tr.u64c(0);
     if tr.spec.pt_linear {
-        let span = tr.u64c(PT_END - PT_BASE);
-        let inside = e(tr.b.u_less_than(b, None, rel, span))?;
+        let inside = in_page_span(tr, a)?;
         let inside = mirror_holds(tr, rel, inside)?;
         let rel = e(tr.b.select(u64t, None, inside, rel, z64))?;
         let rel = mirror_place(tr, rel)?;
@@ -282,8 +298,7 @@ fn table_index(tr: &mut T, a: Word, rel: Word) -> R<(Word, Word)> {
         let at = e(tr.b.bitwise_or(u, None, top, lo))?;
         return Ok((inside, at));
     }
-    let span = tr.u64c(PT_END - PT_BASE);
-    let inside = e(tr.b.u_less_than(b, None, rel, span))?;
+    let inside = in_page_span(tr, a)?;
     let sh = tr.u64c(PT_PAGE_SHIFT as u64);
     let page = e(tr.b.shift_right_logical(u64t, None, rel, sh))?;
     let page = e(tr.b.u_convert(u, None, page))?;
@@ -305,12 +320,12 @@ pub(in crate::translate) enum Side {
 /// read through the table have none, and the mirror may hold them current all the same. (One it does
 /// not is taken from guest memory before its next use, which holds the store too.)
 pub(super) fn mirror_copy(tr: &mut T, a: Word) -> R<(Word, Word)> {
-    use crate::translate::{PT_BASE, PT_END};
+    use crate::translate::PT_BASE;
     let (u64t, b) = (tr.t.u64, tr.t.bool_);
     let pt = page_table(tr)?;
-    let (first, span, z64) = (tr.u64c(PT_BASE), tr.u64c(PT_END - PT_BASE), tr.u64c(0));
+    let (first, z64) = (tr.u64c(PT_BASE), tr.u64c(0));
     let rel = e(tr.b.i_sub(u64t, None, a, first))?;
-    let inside = e(tr.b.u_less_than(b, None, rel, span))?;
+    let inside = in_page_span(tr, a)?;
     let inside = mirror_holds(tr, rel, inside)?;
     let base = table_mirror(tr, pt)?;
     let there = e(tr.b.i_not_equal(b, None, base, z64))?;
@@ -352,12 +367,20 @@ fn mirror_holds(tr: &mut T, rel: Word, inside: Word) -> R<Word> {
 /// directory's end).
 fn directory_entry(tr: &mut T, a: Word) -> R<Word> {
     use crate::translate::{PT_DIR, PT_DIR_SHIFT, PT_SPACE};
-    const { assert!(PT_DIR + (PT_SPACE >> PT_DIR_SHIFT) * 8 <= u32::MAX as u64) };
+    const {
+        assert!(PT_DIR + (PT_SPACE >> PT_DIR_SHIFT) * 8 <= u32::MAX as u64);
+        assert!(PT_SPACE & 0xffff_ffff == 0 && PT_DIR_SHIFT <= 32);
+    };
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let sh = tr.u64c(PT_DIR_SHIFT as u64);
     let d = e(tr.b.shift_right_logical(u64t, None, a, sh))?;
-    let blocks = tr.u64c(PT_SPACE >> PT_DIR_SHIFT);
-    let there = e(tr.b.u_less_than(b, None, d, blocks))?;
+    // The directory's end is 4-GiB aligned. Compare the original high word:
+    // truncating the block index first would wrap addresses past 2^53.
+    let high_shift = tr.u64c(32);
+    let high = e(tr.b.shift_right_logical(u64t, None, a, high_shift))?;
+    let high = e(tr.b.u_convert(u, None, high))?;
+    let limit = tr.u((PT_SPACE >> 32) as u32);
+    let there = e(tr.b.u_less_than(b, None, high, limit))?;
     let d = e(tr.b.u_convert(u, None, d))?;
     let z = tr.u(0);
     let d = e(tr.b.select(u, None, there, d, z))?;

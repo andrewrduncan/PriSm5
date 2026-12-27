@@ -24,11 +24,13 @@ pub const PARAM_SIZE: u64 = 1328;
 /// The game's name of a save folder: `SAVEDATA...` as it is, `sdimg_SAVEDATA...` without its
 /// prefix; the PS5's backups (`sdimg_sce_bu_SAVEDATA...`) and anything else: None.
 pub fn save_name(folder: &str) -> Option<&str> {
+    if folder.ends_with(RECOVERING_SUFFIX) { return None; }
     let name = folder.strip_prefix("sdimg_").unwrap_or(folder);
     name.starts_with("SAVEDATA").then_some(name)
 }
 
 fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    if dir.file_name().is_some_and(|n| n.to_string_lossy().ends_with(RECOVERING_SUFFIX)) { return; }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
@@ -38,7 +40,7 @@ fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
         let name = e.file_name().to_string_lossy().to_string();
         if save_name(&name).is_some() && real_file(&p.join("USR-DATA")) {
             out.push(p);
-        } else if depth > 0 && !name.starts_with('.') && !name.starts_with("sdimg_sce_bu_") && !name.starts_with("sce_") {
+        } else if depth > 0 && !name.starts_with('.') && !name.starts_with("sdimg_sce_bu_") && !name.starts_with("sce_") && !name.ends_with(RECOVERING_SUFFIX) {
             walk(&p, depth - 1, out);
         }
     }
@@ -65,11 +67,22 @@ pub struct Report {
 
 /// A directory or regular file itself, not through a symbolic link: an import never follows links
 /// (a link in a save folder could otherwise pull files from elsewhere into the saves).
+fn plain_metadata(p: &Path) -> Option<std::fs::Metadata> {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    (!m.file_type().is_symlink()).then_some(m)
+}
 fn real_dir(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+    plain_metadata(p).is_some_and(|m| m.is_dir())
 }
 fn real_file(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+    plain_metadata(p).is_some_and(|m| m.is_file())
 }
 
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
@@ -221,6 +234,14 @@ pub const IMPORTED_MARK: &str = "imported-by-prism5.txt";
 /// The mark's name before the project was renamed PriSm5 (still honoured).
 pub const LEGACY_IMPORTED_MARK: &str = "imported-by-regaliant.txt";
 
+/// Standard title folders belong to that title even while a different title starts.
+fn title_id(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 9
+        && b[..4].iter().all(u8::is_ascii_alphabetic)
+        && b[4..].iter().all(u8::is_ascii_digit)
+}
+
 pub fn misplaced(saves: &Path, title: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let is_user = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
@@ -235,13 +256,13 @@ pub fn misplaced(saves: &Path, title: &str) -> Vec<PathBuf> {
     for e in rd.flatten() {
         let p = e.path();
         let n = e.file_name().to_string_lossy().to_string();
-        if !p.is_dir() || skip(&n) {
+        if !real_dir(&p) || skip(&n) || (title_id(&n) && !n.eq_ignore_ascii_case(title)) {
             continue;
         }
         if n == USER {
             for u in std::fs::read_dir(&p).into_iter().flatten().flatten() {
                 let un = u.file_name().to_string_lossy().to_string();
-                if u.path().is_dir() && un != title && !skip(&un) && !marked(&u.path()) && holds(&u.path()) {
+                if real_dir(&u.path()) && un != title && !title_id(&un) && !skip(&un) && !marked(&u.path()) && holds(&u.path()) {
                     out.push(u.path());
                 }
             }
@@ -251,6 +272,263 @@ pub fn misplaced(saves: &Path, title: &str) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+/// Whether any game data already exists, including save layouts with another data filename.
+/// Empty placeholders and sce_sys metadata alone are not progress; uncertain entries are kept.
+fn has_game_files(dir: &Path) -> std::io::Result<bool> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for e in rd {
+        let e = e?;
+        let name = e.file_name();
+        if name == "sce_sys"
+            || name.to_string_lossy().starts_with('.')
+            || name.to_string_lossy().ends_with(".tmp")
+        {
+            continue;
+        }
+        match plain_metadata(&e.path()) {
+            Some(m) if m.is_dir() => {
+                if has_game_files(&e.path())? {
+                    return Ok(true);
+                }
+            }
+            // A file, link or unfamiliar entry is never replaced by automatic recovery.
+            _ => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+fn recovery_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && real_dir(dir) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+const RECOVERING_SUFFIX: &str = ".recovering.tmp";
+#[cfg(test)]
+thread_local! { static COPY_FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
+
+fn remove_recovery_stages(own: &Path) -> std::io::Result<()> {
+    if !own.exists() { return Ok(()); }
+    for e in std::fs::read_dir(own)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.strip_suffix(RECOVERING_SUFFIX).is_some_and(|n| save_name(n).is_some()) {
+            if !real_dir(&e.path()) { return Err(std::io::Error::other("recovery stage is not a plain directory")); }
+            std::fs::remove_dir_all(e.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_missing_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
+    use std::io::ErrorKind;
+    if !real_dir(from) {
+        return Err(std::io::Error::other(
+            "recovery source is not a plain directory",
+        ));
+    }
+    recovery_dir(to)?;
+    let mut n = 0;
+    let mut entries = std::fs::read_dir(from)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let name = e.file_name();
+        if name.to_string_lossy().ends_with(".tmp") { continue; }
+        let src = e.path();
+        let dst = to.join(name);
+        if real_dir(&src) {
+            n += copy_missing_tree(&src, &dst)?;
+        } else if real_file(&src) {
+            if real_file(&dst) {
+                continue;
+            }
+            // Check readability before creating a destination that could look like a save.
+            let mut input = std::fs::File::open(&src)?;
+            #[cfg(test)]
+            COPY_FAIL_AFTER.with(|v| match v.get() {
+                Some(0) => Err(std::io::Error::other("simulated copy interruption")),
+                Some(n) => { v.set(Some(n - 1)); Ok(()) },
+                None => Ok(()),
+            })?;
+            let mut output = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dst)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && real_file(&dst) => continue,
+                Err(e) => return Err(e),
+            };
+            std::io::copy(&mut input, &mut output)?;
+            output.sync_all()?;
+            n += 1;
+        }
+    }
+    #[cfg(unix)]
+    std::fs::File::open(to)?.sync_all()?;
+    Ok(n)
+}
+
+fn imported_stamp<'a>(name: &'a str, title: &str) -> Option<&'a str> {
+    let (owner, tail) = name.split_once(" (imported ")?;
+    if !owner.eq_ignore_ascii_case(title) {
+        return None;
+    }
+    let stamp = tail.strip_suffix(')')?;
+    (stamp.len() == 15
+        && stamp.bytes().enumerate().all(|(i, b)| {
+            if i == 8 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        }))
+    .then_some(stamp)
+}
+
+/// Copies back this title's newest folder renamed by the old cross-title import bug.
+/// Existing game data, other titles and archives are untouched. A per-archive mark outside the
+/// title folder prevents repeating a completed recovery after an intentional save reset.
+/// The caller logs the report and checks its normal save-output policy before calling.
+pub fn recover_title(saves: &Path, title: &str) -> Report {
+    let mut r = Report::default();
+    if !title_id(title) {
+        return r;
+    }
+    let user = saves.join(USER);
+    if !real_dir(&user) {
+        return r;
+    }
+    let own = user.join(title);
+    if std::fs::symlink_metadata(&own).is_ok() && !real_dir(&own) {
+        r.notes.push(format!(
+            "recovery left {} alone: not a plain directory",
+            own.display()
+        ));
+        return r;
+    }
+    match has_game_files(&own) {
+        Ok(true) => return r,
+        Ok(false) => {}
+        Err(e) => {
+            r.notes.push(format!(
+                "checking {} before recovery failed: {e}",
+                own.display()
+            ));
+            return r;
+        }
+    }
+    let Ok(rd) = std::fs::read_dir(&user) else {
+        return r;
+    };
+    let mut archives: Vec<_> = rd
+        .flatten()
+        .filter_map(|e| {
+            if !real_dir(&e.path()) {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            imported_stamp(&name, title).map(|stamp| (stamp.to_string(), e.path()))
+        })
+        .collect();
+    archives.sort();
+    let Some((stamp, archive)) = archives.pop() else {
+        return r;
+    };
+    let mark = user.join(format!(".{title}-recovered-{stamp}.txt"));
+    if std::fs::symlink_metadata(&mark).is_ok() {
+        return r;
+    }
+    let found = find(&archive);
+    if found.is_empty() {
+        r.notes.push(format!(
+            "recovery found no complete saves in {}",
+            archive.display()
+        ));
+        return r;
+    }
+    if let Err(e) = recovery_dir(&own) {
+        r.notes
+            .push(format!("making {} for recovery failed: {e}", own.display()));
+        return r;
+    }
+    if let Err(e) = remove_recovery_stages(&own) {
+        r.notes.push(format!("removing interrupted recovery stages failed: {e}"));
+        return r;
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut staged = Vec::new();
+    // Finish all copies before publishing any save. A failure in a later file or save leaves
+    // no newly visible save that could suppress the next recovery attempt.
+    for src in found {
+        let folder = src.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let Some(name) = save_name(&folder).map(str::to_string) else { continue; };
+        if !names.insert(name.clone()) { continue; }
+        let dst = own.join(&name);
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            r.notes.push(format!("recovery kept existing save folder {}", dst.display()));
+            let _ = remove_recovery_stages(&own);
+            return r;
+        }
+        let stage = own.join(format!("{name}{RECOVERING_SUFFIX}"));
+        match copy_missing_tree(&src, &stage) {
+            Ok(n) => staged.push((name, src, dst, stage, n)),
+            Err(e) => {
+                r.notes.push(format!("recovering {} failed: {e}; original archive kept", src.display()));
+                if let Err(e) = remove_recovery_stages(&own) { r.notes.push(format!("recovery stage cleanup failed: {e}")); }
+                return r;
+            }
+        }
+    }
+    for (name, src, dst, stage, n) in staged {
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            r.notes.push(format!("recovery kept newly existing save folder {}", dst.display()));
+            let _ = remove_recovery_stages(&own);
+            return r;
+        }
+        if let Err(e) = std::fs::rename(&stage, &dst) {
+            r.notes.push(format!("publishing recovery {} failed: {e}", dst.display()));
+            let _ = remove_recovery_stages(&own);
+            return r;
+        }
+        r.imported.push((name, src, n));
+    }
+    #[cfg(unix)]
+    if let Err(e) = std::fs::File::open(&own).and_then(|f| f.sync_all()) {
+        r.notes.push(format!("syncing recovered saves failed: {e}"));
+        return r;
+    }
+    if !r.imported.is_empty() {
+        use std::io::Write;
+        let marked = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&mark)
+            .and_then(|mut f| {
+                writeln!(
+                    f,
+                    "Saves copied from {}; original archive kept",
+                    archive.display()
+                )?;
+                f.sync_all()
+            });
+        if let Err(e) = marked {
+            r.notes.push(format!(
+                "writing recovery mark {} failed: {e}",
+                mark.display()
+            ));
+        }
+    }
+    r
 }
 
 #[cfg(test)]
@@ -383,13 +661,302 @@ mod tests {
         // Another program's folder, a title folder without the user folder, another region's
         // title under our user, and an import done before.
         save(&saves.join("_SaveData").join("PPSA01341").join("SAVEDATA0PlayerProfile0"), "emu");
-        save(&saves.join("PPSA01342").join("SAVEDATA0OptionsProfile0"), "title only");
+        save(&saves.join("PPSA01341").join("SAVEDATA0OptionsProfile0"), "title only");
         save(&saves.join(USER).join("PPSA01342").join("SAVEDATA0PlayerProfile0"), "other region");
         save(&saves.join("_SaveData (imported 20261126-100000)").join("PPSA01341").join("SAVEDATA0PlayerProfile0"), "done");
         let m = misplaced(&saves, "PPSA01341");
         let names: Vec<String> = m.iter().map(|p| p.strip_prefix(&saves).unwrap().display().to_string()).collect();
-        assert_eq!(names, vec![format!("1{}PPSA01342", std::path::MAIN_SEPARATOR), "PPSA01342".to_string(), "_SaveData".to_string()]);
+        assert_eq!(names, vec!["PPSA01341".to_string(), "_SaveData".to_string()]);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn starting_two_titles_in_turn_keeps_both_save_folders() {
+        let base = tmp("two-titles");
+        let saves = base.join("saves");
+        for (title, data) in [
+            ("ABCD12345", "first progress"),
+            ("WXYZ67890", "second progress"),
+        ] {
+            save(&saves.join(USER).join(title).join("SAVEDATA0Slot"), data);
+        }
+        for title in ["ABCD12345", "WXYZ67890", "ABCD12345", "WXYZ67890"] {
+            for source in misplaced(&saves, title) {
+                let report = import(&source, &saves, title, "20261227-120000");
+                if !report.imported.is_empty() {
+                    std::fs::rename(
+                        &source,
+                        source.with_file_name(format!(
+                            "{} (imported 20261227-120000)",
+                            source.file_name().unwrap().to_string_lossy()
+                        )),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        for (title, data) in [
+            ("ABCD12345", "first progress"),
+            ("WXYZ67890", "second progress"),
+        ] {
+            let original = saves
+                .join(USER)
+                .join(title)
+                .join("SAVEDATA0Slot")
+                .join("USR-DATA");
+            assert!(
+                original.is_file(),
+                "another title's start moved {}",
+                original.display()
+            );
+            assert_eq!(std::fs::read_to_string(original).unwrap(), data);
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn title_ids_under_the_user_are_never_stray_imports() {
+        let base = tmp("ids");
+        let saves = base.join("saves");
+        for title in ["ABCD12345", "abcd12345", "CUSA00001", "PPSA99999"] {
+            save(&saves.join(USER).join(title).join("SAVEDATA0Slot"), title);
+        }
+        save(
+            &saves.join(USER).join("_SaveData").join("SAVEDATA0Slot"),
+            "real stray",
+        );
+        assert_eq!(
+            misplaced(&saves, "WXYZ67890"),
+            vec![saves.join(USER).join("_SaveData")]
+        );
+        for invalid in [
+            "ABC12345",
+            "ABCDE12345",
+            "ABCD1234x",
+            "ABCD123456",
+            "ABCD１２３４５",
+        ] {
+            assert!(!title_id(invalid));
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn recovery_copies_the_newest_archive_once_and_keeps_every_source() {
+        let base = tmp("recover-newest");
+        let saves = base.join("saves");
+        let user = saves.join(USER);
+        let older = user.join("ABCD12345 (imported 20261212-100000)");
+        let newer = user.join("ABCD12345 (imported 20261222-100000)");
+        save(&older.join("SAVEDATA0Slot"), "older progress");
+        save(&newer.join("SAVEDATA0Slot"), "newest progress");
+        std::fs::write(newer.join("SAVEDATA0Slot/sce_sys/param.bin"), "metadata").unwrap();
+        save(&user.join("WXYZ67890/SAVEDATA0Slot"), "another title");
+        std::fs::create_dir_all(user.join("ABCD12345")).unwrap();
+        let r = recover_title(&saves, "ABCD12345");
+        assert_eq!(r.imported.len(), 1, "{:?}", r.notes);
+        assert!(r.notes.is_empty());
+        assert!(r.kept.is_empty());
+        assert_eq!(r.imported[0].1, newer.join("SAVEDATA0Slot"));
+        assert_eq!(
+            std::fs::read_to_string(user.join("ABCD12345/SAVEDATA0Slot/USR-DATA")).unwrap(),
+            "newest progress"
+        );
+        assert_eq!(
+            std::fs::read_to_string(user.join("ABCD12345/SAVEDATA0Slot/sce_sys/param.bin")).unwrap(),
+            "metadata"
+        );
+        assert_eq!(
+            std::fs::read_to_string(older.join("SAVEDATA0Slot/USR-DATA")).unwrap(),
+            "older progress"
+        );
+        assert_eq!(
+            std::fs::read_to_string(newer.join("SAVEDATA0Slot/USR-DATA")).unwrap(),
+            "newest progress"
+        );
+        assert_eq!(
+            std::fs::read_to_string(user.join("WXYZ67890/SAVEDATA0Slot/USR-DATA")).unwrap(),
+            "another title"
+        );
+        assert!(!base.join("save-backups").exists());
+        assert!(recover_title(&saves, "ABCD12345").imported.is_empty());
+        // Deliberately removing recovered progress must not repeat the same recovery.
+        std::fs::remove_dir_all(user.join("ABCD12345")).unwrap();
+        assert!(recover_title(&saves, "ABCD12345").imported.is_empty());
+        assert!(!user.join("ABCD12345").exists());
+        assert!(newer.is_dir() && older.is_dir());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn recovery_preserves_current_progress_in_any_data_filename() {
+        let base = tmp("recover-current");
+        let saves = base.join("saves");
+        let user = saves.join(USER);
+        save(
+            &user.join("ABCD12345 (imported 20261222-100000)/SAVEDATA0Slot"),
+            "old",
+        );
+        let own = user.join("ABCD12345/SAVEDATA0Slot");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("different-save.bin"), "current progress").unwrap();
+        let r = recover_title(&saves, "ABCD12345");
+        assert!(r.imported.is_empty() && r.notes.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(own.join("different-save.bin")).unwrap(),
+            "current progress"
+        );
+        assert!(!own.join("USR-DATA").exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn recovery_keeps_existing_metadata_folders_in_place() {
+        let base = tmp("recover-metadata");
+        let saves = base.join("saves");
+        let user = saves.join(USER);
+        let archive = user.join("ABCD12345 (imported 20261222-100000)/SAVEDATA0Slot");
+        save(&archive, "restored");
+        std::fs::write(archive.join("sce_sys/param.bin"), "archived metadata").unwrap();
+        let own = user.join("ABCD12345/SAVEDATA0Slot");
+        std::fs::create_dir_all(own.join("sce_sys")).unwrap();
+        std::fs::write(own.join("sce_sys/param.bin"), "existing metadata").unwrap();
+        let r = recover_title(&saves, "ABCD12345");
+        assert!(r.imported.is_empty());
+        assert!(!own.join("USR-DATA").exists());
+        assert_eq!(
+            std::fs::read_to_string(own.join("sce_sys/param.bin")).unwrap(),
+            "existing metadata"
+        );
+        assert_eq!(
+            std::fs::read_to_string(archive.join("sce_sys/param.bin")).unwrap(),
+            "archived metadata"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn recovery_does_not_take_foreign_or_malformed_archive_names() {
+        let base = tmp("recover-names");
+        let saves = base.join("saves");
+        let user = saves.join(USER);
+        for name in [
+            "WXYZ67890 (imported 20261222-100000)",
+            "ABCD123450 (imported 20261222-100000)",
+            "ABCD12345 (imported yesterday)",
+            "ABCD12345 (imported 20261222-100000) extra",
+        ] {
+            save(&user.join(name).join("SAVEDATA0Slot"), "not this title");
+        }
+        assert!(recover_title(&saves, "ABCD12345").imported.is_empty());
+        assert!(!user.join("ABCD12345").exists());
+        assert!(recover_title(&saves, "../ABCD12345").imported.is_empty());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn recovery_follows_no_source_links_and_writes_through_no_destination_links() {
+        let base = tmp("recover-links");
+        let saves = base.join("saves");
+        let user = saves.join(USER);
+        let archive = user.join("ABCD12345 (imported 20261222-100000)/SAVEDATA0Slot");
+        save(&archive, "safe progress");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("untouched"), "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, archive.join("linked-directory")).unwrap();
+        std::os::unix::fs::symlink(outside.join("untouched"), archive.join("linked-file")).unwrap();
+        let r = recover_title(&saves, "ABCD12345");
+        assert_eq!(r.imported.len(), 1, "{:?}", r.notes);
+        let own = user.join("ABCD12345/SAVEDATA0Slot");
+        assert!(!own.join("linked-directory").exists());
+        assert!(!own.join("linked-file").exists());
+        std::fs::remove_dir_all(user.join("ABCD12345")).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+        std::os::unix::fs::symlink(&outside, user.join("WXYZ67890")).unwrap();
+        save(
+            &user.join("WXYZ67890 (imported 20261222-100000)/SAVEDATA0Slot"),
+            "must not escape",
+        );
+        let r = recover_title(&saves, "WXYZ67890");
+        assert!(r.imported.is_empty());
+        assert!(!outside.join("SAVEDATA0Slot").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("untouched")).unwrap(),
+            "keep"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unreadable_recovery_data_leaves_no_fake_save_and_can_be_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmp("recover-unreadable");
+        let saves = base.join("saves");
+        let user = saves.join(USER);
+        let source = user.join("ABCD12345 (imported 20261222-100000)/SAVEDATA0Slot");
+        save(&source, "original progress");
+        std::fs::set_permissions(source.join("USR-DATA"), std::fs::Permissions::from_mode(0)).unwrap();
+        let r = recover_title(&saves, "ABCD12345");
+        assert!(r.imported.is_empty() && !r.notes.is_empty());
+        assert!(!user.join("ABCD12345/SAVEDATA0Slot/USR-DATA").exists());
+        std::fs::set_permissions(
+            source.join("USR-DATA"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let r = recover_title(&saves, "ABCD12345");
+        assert_eq!(r.imported.len(), 1, "{:?}", r.notes);
+        assert_eq!(
+            std::fs::read_to_string(user.join("ABCD12345/SAVEDATA0Slot/USR-DATA")).unwrap(),
+            "original progress"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn automatic_import_leaves_other_titles_and_manual_import_accepts_them() {
+        let base = tmp("top-title"); let saves = base.join("saves");
+        let source = saves.join("ABCD12345"); save(&source.join("SAVEDATA0Slot"), "first progress");
+        assert!(misplaced(&saves, "WXYZ67890").is_empty());
+        assert_eq!(misplaced(&saves, "ABCD12345"), vec![source.clone()]);
+        let r = import(&source, &saves, "WXYZ67890", "s");
+        assert_eq!(r.imported.len(), 1, "{:?}", r.notes);
+        assert_eq!(std::fs::read_to_string(saves.join(USER).join("WXYZ67890/SAVEDATA0Slot/USR-DATA")).unwrap(), "first progress");
+        assert!(misplaced(&saves, "WXYZ67890").is_empty());
+        assert_eq!(std::fs::read_to_string(source.join("SAVEDATA0Slot/USR-DATA")).unwrap(), "first progress");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn interrupted_second_file_publishes_no_save_and_next_start_recovers() {
+        let base = tmp("recover-interruption"); let saves = base.join("saves"); let user = saves.join(USER);
+        let source = user.join("ABCD12345 (imported 20261222-100000)/SAVEDATA0Slot");
+        save(&source, "complete progress"); std::fs::write(source.join("ZZ-second-file"), "second").unwrap();
+        COPY_FAIL_AFTER.with(|v| v.set(Some(1)));
+        let r = recover_title(&saves, "ABCD12345");
+        COPY_FAIL_AFTER.with(|v| v.set(None));
+        assert!(r.imported.is_empty() && !r.notes.is_empty());
+        assert!(!user.join("ABCD12345/SAVEDATA0Slot").exists());
+        assert!(!user.join("ABCD12345/SAVEDATA0Slot.recovering.tmp").exists());
+        let r = recover_title(&saves, "ABCD12345"); assert_eq!(r.imported.len(), 1, "{:?}", r.notes);
+        assert_eq!(std::fs::read_to_string(user.join("ABCD12345/SAVEDATA0Slot/USR-DATA")).unwrap(), "complete progress");
+        assert_eq!(std::fs::read_to_string(source.join("USR-DATA")).unwrap(), "complete progress");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_crashed_recovery_stage_is_not_a_save_and_is_replaced_on_retry() {
+        let base = tmp("recover-crash"); let saves = base.join("saves"); let user = saves.join(USER);
+        save(&user.join("ABCD12345 (imported 20261222-100000)/SAVEDATA0Slot"), "complete");
+        let stage = user.join("ABCD12345/SAVEDATA0Slot.recovering.tmp"); save(&stage, "cut off");
+        assert!(find(&user.join("ABCD12345")).is_empty());
+        let r = recover_title(&saves, "ABCD12345"); assert_eq!(r.imported.len(), 1, "{:?}", r.notes);
+        assert!(!stage.exists());
+        assert_eq!(std::fs::read_to_string(user.join("ABCD12345/SAVEDATA0Slot/USR-DATA")).unwrap(), "complete");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

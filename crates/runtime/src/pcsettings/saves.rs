@@ -113,6 +113,20 @@ pub fn start(paths: &dsconfig::paths::Paths, title: &str) -> PathBuf {
         crate::warn!("saves: cannot make the save folder {}: {e}", dir.display());
     }
     let _ = crate::platform::files::save_output(&record).and_then(|_| std::fs::write(&record, format!("{}\n", dir.display())));
+    // Old versions mistook another title's user-folder directory for a stray import.
+    // Recovery copies only into a title with no game data, without changing its archive.
+    match crate::platform::files::save_output(&dir.join(dsconfig::saves::USER)) {
+        Ok(()) => {
+            let recovered = dsconfig::saves::recover_title(&dir, title);
+            for (name, src, n) in &recovered.imported {
+                crate::info!("saves: recovery: {name} copied back from {} ({n} files); original archive kept", src.display());
+            }
+            for note in &recovered.notes {
+                crate::warn!("saves: recovery: {note}");
+            }
+        }
+        Err(e) => crate::warn!("saves: recovery refused: {e}"),
+    }
     // Saves a player copied into the save folder in another layout (2026-11-26 evening: saves
     // from another program put there by hand were not seen: the port reads
     // `<saves>\<user>\<title>\<save>`).

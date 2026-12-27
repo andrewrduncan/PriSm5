@@ -541,7 +541,8 @@ impl App {
 
     // ---- Settings ----
 
-    fn settings_page(&self) -> Page {
+    fn settings_page(&mut self) -> Page {
+        let steam = self.steam_own_row();
         let dir = |d: Option<&PathBuf>, none: &str| d.map(|d| setup_core::short(d, 56)).unwrap_or_else(|| none.to_string());
         let mut rows = vec![Row::action("games-folder", "Games folder").value(dir(self.cfg.games_dir(), "Not chosen"))];
         if self.cfg.saves.is_some() {
@@ -566,6 +567,7 @@ impl App {
         rows.push(Row::action("computer", this_computer()));
         rows.push(Row::action("program", "PriSm5 program").value(setup_core::short(&self.cfg.program_for(&self.paths), 56)));
         rows.push(self.updates_row());
+        rows.extend(steam);
         rows.push(Row::action("open-logs", "Open logs"));
         rows.push(Row::action("rescan", "Look for games again"));
         rows.extend(self.windows_settings_rows());
@@ -1028,6 +1030,7 @@ impl App {
                 Screen::Display | Screen::Computer | Screen::PerGameConfirm | Screen::Updates => Screen::Settings,
                 Screen::UpdateNotes => self.upd.notes_from,
                 Screen::ResetConfirm => Screen::Display,
+                Screen::SteamConfirm if self.steam.from_settings => Screen::Settings,
                 Screen::Saves | Screen::Install | Screen::Shaders | Screen::ConvertAsk | Screen::SteamConfirm => Screen::Options,
                 Screen::RestoreConfirm => Screen::Saves,
                 Screen::UninstallConfirm => Screen::Install,

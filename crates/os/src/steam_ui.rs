@@ -44,6 +44,10 @@ pub struct SteamState {
     found: Option<Option<(steam::Install, steam::User)>>,
     /// Whether each game (by its path) is in that library, as last read.
     added: HashMap<PathBuf, bool>,
+    /// Whether PriSm5 itself is in that library, and with all its pictures, as last read.
+    own: Option<(bool, bool)>,
+    /// The question was asked from Settings (Back returns there).
+    pub(crate) from_settings: bool,
     /// A change asked while Steam is open: the question shown.
     pub pending: Option<(PathBuf, Change)>,
     /// A change being made on a thread (Steam closed first and opened again after): its game,
@@ -54,9 +58,34 @@ pub struct SteamState {
 
 /// The game's icon and background, as PNG files, from its copy.
 fn art_of(path: &Path) -> steam::Art {
-    let Ok(src) = crate::library::source(path) else { return steam::Art { icon_png: None, background_png: None } };
+    let Ok(src) = crate::library::source(path) else { return steam::Art::default() };
     let first = |names: &[&str]| names.iter().filter(|n| src.is_file(n)).find_map(|n| src.read(n).ok());
-    steam::Art { icon_png: first(&crate::library::ICONS), background_png: first(&crate::library::BACKGROUNDS) }
+    steam::Art { icon_png: first(&crate::library::ICONS), background_png: first(&crate::library::BACKGROUNDS), ..steam::Art::default() }
+}
+
+/// PriSm5's own library pictures, for its own entry.
+fn own_art() -> steam::Art {
+    macro_rules! picture {
+        ($f:literal) => {
+            &include_bytes!(concat!("../../../assets/steam/", $f))[..]
+        };
+    }
+    let ready = vec![
+        (steam::ArtKind::Portrait, picture!("library/library_capsule_600x900.png")),
+        (steam::ArtKind::Wide, picture!("library/library_header_920x430.png")),
+        (steam::ArtKind::Hero, picture!("library/library_hero_3840x1240.png")),
+        (steam::ArtKind::Logo, picture!("library/library_logo_1280x300.png")),
+        (steam::ArtKind::Icon, picture!("icons/client_icon_512x512.png")),
+    ];
+    steam::Art { ready, ..steam::Art::default() }
+}
+
+/// The entry that starts the PriSm5 app itself (its key among the games: the program).
+fn own_shortcut() -> Option<(PathBuf, steam::Shortcut)> {
+    let exe = std::env::current_exe().ok()?;
+    let start_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    let s = steam::Shortcut { name: crate::TITLE.into(), exe: exe.clone(), start_dir, launch_options: String::new(), icon_path: None };
+    Some((exe, s))
 }
 
 impl App {
@@ -117,6 +146,29 @@ impl App {
         vec![Row::action("steam-add", "Add to Steam").value(why).enabled(ok && owned && self.steam.job.is_none())]
     }
 
+    /// Settings' Steam row: PriSm5 itself in the Steam library. An entry without all its
+    /// pictures (one made in Steam by hand) can get them.
+    pub(crate) fn steam_own_row(&mut self) -> Option<Row> {
+        let (_, user) = self.steam_user()?;
+        let (_, s) = own_shortcut()?;
+        if self.steam.job.is_some() {
+            return Some(Row::action("steam-add", "Add PriSm5 to Steam").value("Working…").enabled(false));
+        }
+        // (Read once, then kept until it changes here: the page is made anew every frame.)
+        let (added, art) = *self.steam.own.get_or_insert_with(|| (steam::is_added(&user.config, &s).unwrap_or(false), steam::has_art(&user.config, &s)));
+        Some(match (added, art) {
+            (false, _) => Row::action("steam-add", "Add PriSm5 to Steam"),
+            (true, false) => Row::action("steam-add", "Add PriSm5's artwork to Steam"),
+            (true, true) => Row::action("steam-remove", "Remove PriSm5 from Steam").value("In Steam"),
+        })
+    }
+
+    /// What the Steam rows of this page are about: PriSm5 itself in Settings, else the chosen
+    /// game.
+    fn steam_subject(&self) -> Option<(PathBuf, steam::Shortcut)> {
+        if self.screen == Screen::Settings { own_shortcut() } else { self.sel_shortcut() }
+    }
+
     /// The Install page's "also add to Steam".
     pub(crate) fn steam_install_rows(&mut self) -> Vec<Row> {
         if self.steam_user().is_none() {
@@ -142,12 +194,12 @@ impl App {
     pub(crate) fn steam_activate(&mut self, id: &str, _ctx: &egui::Context) {
         match id {
             "steam-add" => {
-                let Some((path, s)) = self.sel_shortcut() else { return };
-                let art = art_of(&path);
+                let Some((path, s)) = self.steam_subject() else { return };
+                let art = if self.screen == Screen::Settings { own_art() } else { art_of(&path) };
                 self.steam_change(path, Change::Add(s, art));
             }
             "steam-remove" => {
-                let Some((path, s)) = self.sel_shortcut() else { return };
+                let Some((path, s)) = self.steam_subject() else { return };
                 self.steam_change(path, Change::Remove(s));
             }
             "steam-confirm" => {
@@ -181,6 +233,7 @@ impl App {
             }
             self.steam.pending = Some((path, c));
             if self.screen != Screen::SteamConfirm {
+                self.steam.from_settings = self.screen == Screen::Settings;
                 self.go(Screen::SteamConfirm);
             }
             return;
@@ -250,6 +303,7 @@ impl App {
         let path = path.clone();
         self.steam.job = None;
         self.steam.added.remove(&path);
+        self.steam.own = None;
         match r {
             Ok(t) => self.toast(t),
             Err(e) => self.toast(format!("Steam's library was not changed: {e}")),

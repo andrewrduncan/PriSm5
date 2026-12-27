@@ -288,6 +288,14 @@ fn run() -> Result<(), String> {
     // Hitch diagnostics can run during mapping/unmapping even in CPU-only modes.
     // Publish the clock before any mapping, signal service or GPU worker exists.
     hle::kernel::time::init();
+    // Isolated piece kernels need only a device, with no game source or guest startup.
+    #[cfg(gpu_vulkan)]
+    if dispatch_bench && std::env::var("DS_PIECE_RACE").ok().as_deref() == Some("1") {
+        let dir = std::env::current_dir().map_err(|e| e.to_string())?;
+        RUN_DIR.set(dir.clone()).ok();
+        log::init(&dir.join("piece-race.log")).map_err(|e| e.to_string())?;
+        shutdown(gpu::dispbench::run());
+    }
     #[cfg(all(target_os = "macos", feature = "metal-native"))]
     if prepare.is_some() || prepare_stage.is_some() || precompile.is_some() || platform_check
         || scatter_check.is_some() || pb_check.is_some() || run_dispatch.is_some() || conformance

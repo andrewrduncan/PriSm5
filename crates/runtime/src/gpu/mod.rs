@@ -45,7 +45,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 308] = [
+    static ALL: [Tunable; 310] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -362,6 +362,8 @@ pub mod tune {
         Tunable { name: "htile_block", env: "DS_HTILE_BLOCK", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_each", env: "DS_CLEAR_EACH", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "depth_layers", env: "DS_DEPTH_LAYERS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "depth_first_contents", env: "DS_DEPTH_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "applied_fills", env: "DS_APPLIED_FILLS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -636,8 +638,8 @@ pub mod tune {
         get(CLEAR_OUTSIDE)
     }
 
-    /// The lean lane's compiled plans per thread: the entries a plan's key may take in the 1,024
-    /// (`shaders_lean::Table`): 1 direct-mapped (a key's one slot, the old way), 2, 4 (default) or 8: sets of
+    /// The lean lane's compiled plans per thread: entries a key may take in the table
+    /// (initially 1,024; grows on repeated evictions): 1 direct-mapped (a key's one slot, the old way), 2, 4 (default) or 8: sets of
     /// that many, the least recently used given up. Live (a plan placed under another value is
     /// compiled again at worst).
     #[inline]
@@ -1260,6 +1262,26 @@ pub mod tune {
 
     const DEPTH_LAYERS: usize = 307;
 
+    /// The layers of a depth image that no draw or clear of ours wrote start with what their guest
+    /// memory holds, as the console's surface does: taken when the image is made or grown, and
+    /// again after a CPU write, a host write or a mapping change over them
+    /// (`Images::depth_from_memory`). 0: they start with the plane's fill, as before. Live.
+    pub fn depth_first_contents() -> bool {
+        get(DEPTH_FIRST_CONTENTS) != 0
+    }
+
+    const DEPTH_FIRST_CONTENTS: usize = 308;
+
+    /// A metadata fill already applied as the clear of the image last bound with that metadata is
+    /// kept for the next image that uses the block, until something is written to one of them
+    /// (`Images::applied_fills`). 0: forgotten with the clear, as before. Live.
+    #[inline]
+    pub fn applied_fills() -> bool {
+        get(APPLIED_FILLS) != 0
+    }
+
+    const APPLIED_FILLS: usize = 309;
+
     /// A depth surface's HTILE takes whole blocks of 1024x512 pixels (`images::htile_bytes`), as the
     /// hardware lays it out; 0: blocks of 512x512, as before 2026-12-27 (a 1528x864 surface's last
     /// 32 KiB was never marked expanded and kept the title's clear code: a quarter of the screen
@@ -1831,6 +1853,8 @@ pub mod tune {
         assert_eq!(ALL[ONE_DEPTH].name, "one_depth");
         assert_eq!(ALL[CLEAR_EACH].name, "clear_each");
         assert_eq!(ALL[DEPTH_LAYERS].name, "depth_layers");
+        assert_eq!(ALL[DEPTH_FIRST_CONTENTS].name, "depth_first_contents");
+        assert_eq!(ALL[APPLIED_FILLS].name, "applied_fills");
         assert_eq!(ALL[ADOPT_WRITTEN].name, "adopt_written");
         assert_eq!(ALL[FORWARD_CP].name, "forward_cp");
         assert_eq!(ALL[CLEARED_READS].name, "cleared_reads");
@@ -3886,6 +3910,8 @@ pub mod ahead;
 pub mod compbench;
 #[cfg(gpu_vulkan)]
 pub mod dispbench;
+#[cfg(gpu_vulkan)]
+mod piece_race;
 pub mod rundispatch;
 mod rundraw;
 pub mod compile;

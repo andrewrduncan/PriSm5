@@ -61,6 +61,10 @@ The game goes in as **Compact** (a `.zar` archive, about two thirds of the folde
 
 Steam rewrites its list of non-Steam games when it closes, so it must be closed while PriSm5 changes it. If Steam is open, PriSm5 asks first, then closes Steam, makes the change and opens Steam again. If Steam itself started PriSm5 (SteamOS's Gaming Mode, Big Picture), it can't close Steam under itself: add the game from the desktop instead. The Steam user is the one who signed in last. PriSm5 keeps a backup of Steam's list (`shortcuts.vdf.prism5.bak`) before each change, and it changes only the entries it made.
 
+**Add PriSm5 to Steam** in Settings does the same for the PriSm5 app itself, with its own cover, banner, logo and icon. If you added PriSm5 to Steam by hand, the row offers to add only the artwork.
+
+You can change any of these pictures in Steam: right-click the entry in the library, then **Manage > Set custom artwork**. PriSm5 keeps pictures that are already there when it updates an entry. To get the original ones back, remove the entry and add it again.
+
 ## Settings
 
 Options (or F1) opens Settings:
@@ -73,6 +77,7 @@ Options (or F1) opens Settings:
 - **Shader cache folder** (Windows): moves the prepared shaders and logs to another drive, or back.
 - **PriSm5 program**: the `prism5` program that starts games. By default, the one beside the app.
 - **Updates**: see [Updates](#updates).
+- **Add PriSm5 to Steam**: see [Steam](#steam).
 - **Open logs**, **Look for games again**, **Uninstall PriSm5…** (Windows), **Quit**.
 
 The app's own settings are kept in `os.txt` in PriSm5's user folder (`~/.local/share/PriSm5` on Linux and macOS, `%APPDATA%\PriSm5` on Windows). Each game's output from its last start is in `os-logs/<game>.log` in PriSm5's cache folder.

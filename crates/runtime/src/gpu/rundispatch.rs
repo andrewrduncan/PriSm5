@@ -296,14 +296,16 @@ fn one(req: &[u32]) -> Result<Vec<u32>, String> {
 pub fn conformance() -> i32 {
     use rdna::conformance as c;
     let mut failed = 0;
-    let whole = c::cases().into_iter().map(|c| (c, None));
-    let cases: Vec<_> = whole.chain(c::sized_cases().into_iter().map(|(c, n)| (c, Some([n, 1, 1])))).collect();
-    for (case, sized) in &cases {
+    let whole = c::cases().into_iter().map(|c| { let shape = [c.threads(), 1, 1]; (c, None, shape) });
+    let sized = c::sized_cases().into_iter().map(|(c, n)| { let shape = [c.threads(), 1, 1]; (c, Some([n, 1, 1]), shape) });
+    let partial = c::partial_wave_cases().into_iter().map(|(c, shape)| (c, None, shape));
+    let cases: Vec<_> = whole.chain(sized).chain(partial).collect();
+    for (case, sized, shape) in &cases {
         let d = Dispatch {
             wave64: case.wave64,
             rsrc1: RSRC1_TITLE,
-            rsrc2: case.rsrc2(),
-            threads: [case.threads(), 1, 1],
+            rsrc2: case.rsrc2() | if shape[1] > 1 || shape[2] > 1 { 2 << 11 } else { 0 },
+            threads: *shape,
             groups: [1, 1, 1],
             sized: *sized,
             lds: case.lds,
@@ -825,6 +827,102 @@ mod tests {
         )
     }
 
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run alone under the GPU lock with DS_SECTIONS=1"]
+    fn partial_wave_lanes_remain_available() {
+        unsafe {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1")] { std::env::set_var(k, v); }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        use rdna::conformance as c;
+        for (case, shape) in c::partial_wave_cases() {
+            let d = super::Dispatch {
+                wave64: case.wave64, rsrc1: super::RSRC1_TITLE,
+                rsrc2: case.rsrc2() | 2 << 11, threads: shape, groups: [1; 3],
+                sized: None, lds: case.lds, code_orig: 0, code: case.code.clone(),
+                user: case.user_data(c::INPUT_BASE, c::OUTPUT_BASE),
+                buffers: vec![(c::INPUT_BASE, vec![0; 4]), (c::OUTPUT_BASE, vec![c::UNWRITTEN; case.expect.len()].iter().flat_map(|w| w.to_le_bytes()).collect())],
+                computes_addresses: false, from: None,
+            };
+            let got = super::words(&d.run().unwrap()[1]);
+            assert_eq!(got, case.expect, "{}", case.name);
+            eprintln!("PASS {}", case.name);
+        }
+    }
+
+    /// GPU timestamp pairs for physical group cost. The unpadded output is a fault control.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires an idle Vulkan GPU, DS_PROFILE_GPU=1 and DS_SECTIONS=1; hold the turn lock"]
+    fn partial_wave_shape_race() {
+        unsafe { for (k,v) in [("DS_GPU","1"),("DS_FE2","1")] { std::env::set_var(k,v); } }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        use rdna::{conformance as c, translate::tr_set as bit};
+        let shape_text = std::env::var("DS_PARTIAL_SHAPES").expect("wave:x,y,z;...");
+        let native = std::env::var("DS_WAVE_SG64").ok().as_deref() != Some("0");
+        let set_base = bit::GIVEN | if native {bit::NATIVE_WAVES} else {0};
+        println!("SHAPE_RACE,mode,wave,shape,pair,padded,dispatch_ns,output_valid");
+        for item in shape_text.split(';').filter(|s| !s.is_empty()) {
+            let (w, xyz) = item.split_once(':').unwrap();
+            let dims: Vec<u32> = xyz.split(',').map(|v|v.parse().unwrap()).collect();
+            let shape: [u32;3] = dims.try_into().unwrap();
+            let case = c::partial_wave_race_case(w=="64", shape);
+            let d = super::Dispatch {
+                wave64: case.wave64, rsrc1: super::RSRC1_TITLE, rsrc2: case.rsrc2() | 2<<11,
+                threads: shape, groups:[1;3], sized:None, lds:0, code_orig:0,
+                code:case.code.clone(), user:case.user_data(c::INPUT_BASE,c::OUTPUT_BASE),
+                buffers:vec![(c::INPUT_BASE,case.input.iter().flat_map(|w|w.to_le_bytes()).collect()),
+                    (c::OUTPUT_BASE,vec![c::UNWRITTEN;case.expect.len()].iter().flat_map(|w|w.to_le_bytes()).collect())],
+                computes_addresses:false,from:None,
+            };
+            let placed=d.place().unwrap();
+            let code_va=placed.last().unwrap().at;
+            let stamps=|| crate::gpu::exec::shader_times().iter().filter(|(k,_)|k & 0x0000_ffff_ffff_ffff == code_va).fold([0u64;4],|mut a,(_,v)|{for k in 0..4 {a[k]+=v[k];}a});
+            for pair in 0..8 {
+                for padded in [false,true] {
+                    assert!(crate::gpu::tune::set("tr_set",(set_base | if padded {0}else{bit::NO_WHOLE_WAVES}) as u64));
+                    // Every pair gets a fresh input, shared by A/B. Unwritten LDS or output
+                    // from a preceding padded dispatch must not validate the broken control.
+                    let seed = 0x1234_abcdu32 ^ (pair as u32 + 1).wrapping_mul(0x9e37_79b9);
+                    let wave = case.lanes();
+                    let physical = case.expect.len() / 2;
+                    let mut lane_values = Vec::new();
+                    for lane in 0..wave {
+                        let mut x = seed;
+                        for _ in 0..64 { x = (x ^ (x >> 13)).wrapping_mul(0x45d9_f3b).wrapping_add(lane); }
+                        lane_values.push(x);
+                    }
+                    let mut expected = vec![c::UNWRITTEN; case.expect.len()];
+                    for t in 0..shape.iter().product::<u32>() as usize {
+                        expected[t] = lane_values[(wave - 1) as usize];
+                        expected[physical + t] = lane_values[t % wave as usize];
+                    }
+                    unsafe {
+                        (::platform::guestspace::host(placed[0].at) as *mut u32).write_volatile(seed);
+                        let out = ::platform::guestspace::host(placed[1].at) as *mut u32;
+                        for i in 0..expected.len() { out.add(i).write_volatile(c::UNWRITTEN); }
+                    }
+                    let before=stamps();
+                    let got=super::words(&d.send(&placed).unwrap().0[1]);
+                    let valid=got==expected;
+                    if padded { assert!(valid,"{}",case.name); }
+                    let wait=std::time::Instant::now();
+                    let after=loop {
+                        let now=stamps();
+                        if now[0]>before[0] {break now;}
+                        assert!(wait.elapsed()<std::time::Duration::from_secs(2),"missing GPU timestamps");
+                        std::thread::yield_now();
+                    };
+                    assert_eq!(after[0]-before[0],1);
+                    if pair>=2 {println!("SHAPE_RACE,{},{w},{xyz},{},{padded},{},{valid}",if native{"native"}else{"portable"},pair-2,after[1]-before[1]);}
+                }
+            }
+        }
+    }
+
     /// A run-time image (`rtimages`): its T# lies in a table at an index the program reads from
     /// memory. The first dispatch to meet a T# reads zeros and notes it, the next one reads the
     /// image's texels, for each T# and also once it goes back to the first; whole T#s and 128-bit
@@ -993,6 +1091,75 @@ mod tests {
             let got: Vec<f32> = super::words(&d.send(&placed).unwrap().0[1]).into_iter().map(f32::from_bits).collect();
             let want: Vec<f32> = (0..n).map(|i| texel(i >> 3, 8 * (i & 7) + 3, 8 * ((i & 7) ^ 5) + 1)).collect();
             assert_eq!(got, want, "{cubes} cube(s), instruction DIM {dim}");
+        }
+    }
+
+    /// A depth comparison of a colour image (emulated, `compare_texels`) with a reference outside
+    /// 0..1: a fixed-point image (16_UNORM) has the reference clamped first, as the hardware does, so
+    /// 1.5 against a stored 1.0 is EQUAL, not GREATER, and -0.5 against 0 likewise; a float image
+    /// (32_FLOAT) compares the reference as it is. All eight DEPTH_COMPARE_FUNCs, one dispatch each.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_compare_of_a_fixed_point_image_clamps_its_reference() {
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled(), "a device");
+        let [table, out, image]: [u64; 3] = [0x10_0000, 0x20_0000, 0x40_0000];
+        const SIDE: u32 = 4;
+        // (format, the texel's bytes repeated over the image, its value, the reference)
+        let cases: [(u32, Vec<u8>, f32, f32); 3] = [
+            (7, 0xFFFFu16.to_le_bytes().to_vec(), 1.0, 1.5),
+            (7, 0u16.to_le_bytes().to_vec(), 0.0, -0.5),
+            (22, 1.0f32.to_le_bytes().to_vec(), 1.0, 1.5),
+        ];
+        for (format, texel, value, zref) in cases {
+            for func in 0..8u32 {
+                let d = super::Dispatch {
+                    wave64: false,
+                    rsrc1: super::RSRC1_TITLE,
+                    rsrc2: 12 << 1,
+                    threads: [1, 1, 1],
+                    groups: [1, 1, 1],
+                    sized: None,
+                    lds: 0,
+                    code_orig: 0,
+                    code: vec![
+                        0xF40C_0400, 0xFA00_0000,                         // s_load_dwordx8 s[16:23], s[0:1], 0
+                        0x7E08_02FF, zref.to_bits(),                      // v_mov_b32 v4, the reference
+                        0x7E0A_02FF, 0.5f32.to_bits(),                    // v_mov_b32 v5, 0.5
+                        0x7E0C_02FF, 0.5f32.to_bits(),                    // v_mov_b32 v6, 0.5
+                        0xBF8C_0000,                                      // s_waitcnt 0
+                        0xF0BC_0108, 0x0044_0704,                         // image_sample_c_lz v7, v[4:6], s[16:23], s[8:11] (2D)
+                        0xBF8C_0000,                                      // s_waitcnt 0
+                        0x3410_0082,                                      // v_lshlrev_b32 v8, 2, v0
+                        0xE070_1000, 0x8001_0708,                         // buffer_store_dword v7, v8, s[4:7] offen
+                        0xBF81_0000,                                      // s_endpgm
+                    ],
+                    // (The sampler: the nearest texel, clamped to the edge, DEPTH_COMPARE_FUNC `func`.)
+                    user: [table as u32, 0, 0, 0].into_iter().chain(rdna::conformance::raw_buffer(out, 4)).chain([0x92 | func << 12, 0, 0, 0]).collect(),
+                    buffers: vec![(table, vec![0; 32]), (out, vec![0; 4]), (image, texel.iter().copied().cycle().take(64 * 64 * 4).collect())],
+                    computes_addresses: true,
+                    from: Some(rdna::translate::PT_BASE + (1 << 30)),
+                };
+                let placed = d.place().unwrap();
+                let (at, w, h) = (placed[2].at, SIDE - 1, SIDE - 1);
+                // Linear, one level, 2D (TYPE 9).
+                let t = [(at >> 8) as u32, (at >> 40) as u32 & 0xFF | format << 20 | (w & 3) << 30, w >> 2 | h << 14, 0xFAC | 9 << 28, 0, 0, 0, 0];
+                for (i, &w) in t.iter().enumerate() {
+                    // SAFETY: the table placed above, eight dwords.
+                    unsafe { (::platform::guestspace::host(placed[0].at) as *mut u32).add(i).write_volatile(w) };
+                }
+                let got = f32::from_bits(super::words(&d.send(&placed).unwrap().0[1])[0]);
+                let r = if format == 7 { zref.clamp(0.0, 1.0) } else { zref };
+                let pass = [false, r < value, r == value, r <= value, r > value, r != value, r >= value, true][func as usize];
+                assert_eq!(got, if pass { 1.0 } else { 0.0 }, "format {format}, texel {value}, reference {zref}, function {func}");
+            }
         }
     }
 

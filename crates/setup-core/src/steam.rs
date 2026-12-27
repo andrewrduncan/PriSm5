@@ -815,7 +815,13 @@ fn renumber(list: &mut Map) {
 pub struct Art {
     pub icon_png: Option<Vec<u8>>,
     pub background_png: Option<Vec<u8>>,
+    /// Finished pictures (PriSm5's own entry has them), used as they are; when there are any,
+    /// none are made from the two above.
+    pub ready: Vec<(ArtKind, &'static [u8])>,
 }
+
+/// The file types of Steam's library pictures.
+const ART_TYPES: [&str; 3] = ["png", "jpg", "jpeg"];
 
 /// A picture of Steam's library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -846,6 +852,12 @@ impl ArtKind {
         }
     }
 
+    /// The picture of this kind in `grid` for the shortcut `appid`, ours or one the player chose
+    /// in Steam (Steam keeps a chosen JPEG as `.jpg`).
+    pub fn existing(self, grid: &Path, appid: u32) -> Option<PathBuf> {
+        ART_TYPES.iter().map(|t| grid.join(self.file_name(appid)).with_extension(t)).find(|p| p.is_file())
+    }
+
     /// The size made (the logo and the icon keep their square, at most this).
     pub fn size(self) -> (u32, u32) {
         match self {
@@ -865,6 +877,9 @@ impl ArtKind {
 /// it is where Steam fits it itself (an icon as logo and icon, a background as hero), with a
 /// note. The notes say what could not be made.
 pub fn compose(art: &Art) -> (Vec<(ArtKind, Vec<u8>)>, Vec<String>) {
+    if !art.ready.is_empty() {
+        return (art.ready.iter().map(|&(k, b)| (k, b.to_vec())).collect(), Vec::new());
+    }
     let mut out = Vec::new();
     let mut notes = Vec::new();
     let icon = art.icon_png.as_deref().and_then(|b| {
@@ -1120,8 +1135,24 @@ fn over(dst: &mut Rgba, src: &Rgba, x: i32, y: i32) {
 /// Removes the artwork of the shortcut `appid` from `grid` (what is not there is skipped).
 fn remove_art(grid: &Path, appid: u32) {
     for k in ArtKind::ALL {
-        let _ = std::fs::remove_file(grid.join(k.file_name(appid)));
+        while let Some(p) = k.existing(grid, appid) {
+            if std::fs::remove_file(p).is_err() {
+                break;
+            }
+        }
     }
+}
+
+/// The artwork of the shortcut `old` given to `new`, the same game's entry under another id;
+/// pictures `new` has already stay, and nothing of `old` is left.
+fn move_art(grid: &Path, old: u32, new: u32) {
+    for k in ArtKind::ALL {
+        if let (Some(p), None) = (k.existing(grid, old), k.existing(grid, new)) {
+            let to = grid.join(k.file_name(new)).with_extension(p.extension().unwrap_or_default());
+            let _ = std::fs::rename(p, to);
+        }
+    }
+    remove_art(grid, old);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1141,7 +1172,8 @@ pub struct Added {
 }
 
 /// Adds the game `shortcut` to the library of the Steam user whose `config` folder is `config`
-/// (`User::config`), with its artwork; a game added before is updated, not added twice. Steam
+/// (`User::config`), with its artwork; a game added before is updated, not added twice, and
+/// keeps the pictures it has (the player may have chosen others in Steam). Steam
 /// should be closed (`is_running`): it writes its own list back when it closes.
 pub fn add(config: &Path, shortcut: &Shortcut, art: &Art) -> Result<Added, String> {
     let path = config.join("shortcuts.vdf");
@@ -1150,6 +1182,7 @@ pub fn add(config: &Path, shortcut: &Shortcut, art: &Art) -> Result<Added, Strin
     let appid = shortcut.appid();
     let (pictures, mut notes) = compose(art);
     let icon_file = grid.join(ArtKind::Icon.file_name(appid));
+    let present = list.contains(shortcut);
     let icon = match &shortcut.icon_path {
         Some(p) => p.to_string_lossy().into_owned(),
         None if pictures.iter().any(|(k, _)| *k == ArtKind::Icon) => icon_file.to_string_lossy().into_owned(),
@@ -1158,7 +1191,7 @@ pub fn add(config: &Path, shortcut: &Shortcut, art: &Art) -> Result<Added, Strin
     let up = list.upsert(shortcut, &icon);
     list.save(&path)?;
     for old in &up.stale {
-        remove_art(&grid, *old);
+        move_art(&grid, *old, appid);
     }
     let mut written = Vec::new();
     if !pictures.is_empty() {
@@ -1166,6 +1199,9 @@ pub fn add(config: &Path, shortcut: &Shortcut, art: &Art) -> Result<Added, Strin
             notes.push(format!("The artwork could not be written ({}): {e}.", grid.display()));
         } else {
             for (kind, png) in pictures {
+                if present && kind.existing(&grid, appid).is_some() {
+                    continue;
+                }
                 let p = grid.join(kind.file_name(appid));
                 match std::fs::write(&p, png) {
                     Ok(()) => written.push(p),
@@ -1231,6 +1267,12 @@ pub fn remove_under(configs: &[PathBuf], dir: &Path) -> Result<usize, String> {
 /// Whether the game `shortcut` is in the library (`config` as for `add`).
 pub fn is_added(config: &Path, shortcut: &Shortcut) -> Result<bool, String> {
     Ok(Shortcuts::load(&config.join("shortcuts.vdf"))?.contains(shortcut))
+}
+
+/// Whether the entry of `shortcut` has every library picture (`config` as for `add`).
+pub fn has_art(config: &Path, shortcut: &Shortcut) -> bool {
+    let grid = config.join("grid");
+    ArtKind::ALL.iter().all(|k| k.existing(&grid, shortcut.appid()).is_some())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1775,7 +1817,7 @@ mod tests {
 
     #[test]
     fn artwork_sizes_and_files() {
-        let art = Art { icon_png: Some(picture(64, 64)), background_png: Some(picture(192, 108)) };
+        let art = Art { icon_png: Some(picture(64, 64)), background_png: Some(picture(192, 108)), ..Art::default() };
         let (pics, notes) = compose(&art);
         assert!(notes.is_empty(), "{notes:?}");
         let sizes: Vec<(ArtKind, (u32, u32))> = pics.iter().map(|(k, b)| (*k, crate::icon::png_size(b).unwrap())).collect();
@@ -1790,12 +1832,12 @@ mod tests {
         assert!(mid[2] > 100 && corner[2] < 80, "{mid:?} {corner:?}");
 
         // Only an icon: every picture still made. Nothing: none, a note.
-        assert_eq!(compose(&Art { icon_png: Some(picture(32, 32)), background_png: None }).0.len(), 5);
+        assert_eq!(compose(&Art { icon_png: Some(picture(32, 32)), ..Art::default() }).0.len(), 5);
         let (none, notes) = compose(&Art::default());
         assert!(none.is_empty() && notes.len() == 1);
         // An undecodable icon goes in as it is.
         let raw = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x10\0\0\0\x10\x08\x03\0\0\0".to_vec();
-        let (pics, notes) = compose(&Art { icon_png: Some(raw.clone()), background_png: None });
+        let (pics, notes) = compose(&Art { icon_png: Some(raw.clone()), ..Art::default() });
         assert_eq!(pics.iter().map(|p| p.0).collect::<Vec<_>>(), [ArtKind::Logo, ArtKind::Icon]);
         assert_eq!(pics[0].1, raw);
         assert_eq!(notes.len(), 1);
@@ -1818,6 +1860,42 @@ mod tests {
         assert!(!d.join("grid").join(ArtKind::Hero.file_name(a.appid)).exists());
         assert!(remove(&d, &moved).unwrap());
         assert!(!d.join("grid").join(ArtKind::Portrait.file_name(b.appid)).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Pictures the player chose in Steam stay when the entry is updated, also under a new id;
+    /// removed and added again it has ours.
+    #[test]
+    fn chosen_pictures_stay() {
+        let d = tmp("chosen");
+        let grid = d.join("grid");
+        let ready: Vec<(ArtKind, &'static [u8])> = ArtKind::ALL.iter().map(|&k| (k, &b"ours"[..])).collect();
+        let art = Art { ready, ..Art::default() };
+        let g = game("Own Entry");
+        let a = add(&d, &g, &art).unwrap();
+        assert_eq!(a.art.len(), 5);
+        assert!(has_art(&d, &g));
+
+        std::fs::write(grid.join(ArtKind::Hero.file_name(a.appid)), b"chosen").unwrap();
+        std::fs::remove_file(grid.join(ArtKind::Portrait.file_name(a.appid))).unwrap();
+        std::fs::write(grid.join(format!("{}p.jpg", a.appid)), b"chosen too").unwrap();
+        std::fs::remove_file(grid.join(ArtKind::Logo.file_name(a.appid))).unwrap();
+        assert!(!has_art(&d, &g));
+        let again = add(&d, &g, &art).unwrap();
+        assert_eq!(again.art, [grid.join(ArtKind::Logo.file_name(a.appid))]);
+
+        let mut moved = g.clone();
+        moved.exe = "/elsewhere/prism5".into();
+        let b = add(&d, &moved, &art).unwrap();
+        assert!(has_art(&d, &moved));
+        assert_eq!(std::fs::read(grid.join(ArtKind::Hero.file_name(b.appid))).unwrap(), b"chosen");
+        assert_eq!(std::fs::read(grid.join(format!("{}p.jpg", b.appid))).unwrap(), b"chosen too");
+        assert!(ArtKind::ALL.iter().all(|k| k.existing(&grid, a.appid).is_none()));
+
+        assert!(remove(&d, &moved).unwrap());
+        assert_eq!(std::fs::read_dir(&grid).unwrap().count(), 0);
+        let c = add(&d, &moved, &art).unwrap();
+        assert_eq!(std::fs::read(grid.join(ArtKind::Hero.file_name(c.appid))).unwrap(), b"ours");
         let _ = std::fs::remove_dir_all(&d);
     }
 
