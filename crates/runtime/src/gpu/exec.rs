@@ -22538,7 +22538,7 @@ impl Exec {
             let (up, gens) = (self.fe2_up.clone(), self.fe2_gens.clone());
             actions.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
         }
-        let own = self.take_own();
+        let own = super::pagetable::own_queued(self.take_own(), &self.fe2_up, &self.pending);
         let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &self.pending, ups: &self.fe2_up, dep: self.xq_dep, why: self.xq_why, images: self.xq_img, pre_on_c });
         if let Some(w) = &self.par_writes {
             w.lock().extend(&self.pending);
@@ -22555,6 +22555,7 @@ impl Exec {
             let _ = seq;
             Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited, own, xwait: 0, cpu_wait, name })
         });
+        super::pagetable::work_queued(&self.fe2_up, &self.pending);
         note_batch_disp(&self.name, seq, std::mem::take(&mut self.batch_disp));
         if !self.watch_tags.is_empty() {
             crate::info!("watch batch #{seq} [{}]: {}", self.name, std::mem::take(&mut self.watch_tags).join("; "));
@@ -30477,7 +30478,7 @@ impl Exec {
                 (b.xq.0, b.xq.1)
             };
             super::images::handed_wait();
-            let flags = b.own;
+            let flags = super::pagetable::own_queued(b.own, &b.fe2_up, &b.writes);
             let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &b.writes, ups: &b.fe2_up, dep: xdep, why: xwhy, images: b.xq.2, pre_on_c });
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             let mut acts: Vec<Action> = b.eager_action.into_iter().collect();
@@ -30499,6 +30500,7 @@ impl Exec {
                 // (Deferred recording: `submit_specs` plays the lists.)
                 Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited: false, own: flags, xwait: 0, cpu_wait, name })
             });
+            super::pagetable::work_queued(&b.fe2_up, &b.writes);
             if !b.watch_tags.is_empty() {
                 crate::info!("watch batch #{seq} [{}] (closed): {}", self.name, b.watch_tags.join("; "));
             }
