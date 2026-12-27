@@ -894,9 +894,9 @@ struct Dead {
     held: bool,
     /// Uploads that may read through it (`reap_dead_spans`).
     uploads: Option<super::images::Uploads>,
-    /// Not freed before the batch of this sequence is done: the first submitted after the clears
-    /// of entries found still leading into it at a free (`bury_again`); 0: none.
-    after: u64,
+    /// Not freed before the clears of entries found still leading into it at a free have run:
+    /// the page table queue's stamp once they were in it (`pagetable::landed`); 0: none.
+    stamp: u64,
     /// Times it was found with entries still leading into it at its free (`bury_again`).
     rounds: u32,
 }
@@ -1543,7 +1543,7 @@ fn reap_dead_spans() {
                 }
                 d.seq = d.uploads.and_then(|u| at.last_use_after(d.generation, super::images::Uploads { batched: 0, ..u }));
             }
-            if !d.held && d.seq.is_some_and(|s| at.done >= s) && at.done >= d.after && !DEVICE_LOST.load(Ordering::Relaxed) {
+            if !d.held && d.seq.is_some_and(|s| at.done >= s) && super::pagetable::landed(d.stamp, at.done) && !DEVICE_LOST.load(Ordering::Relaxed) {
                 let d = g.swap_remove(i);
                 out.push((d.span, d.rounds));
             } else {
@@ -1563,9 +1563,10 @@ fn reap_dead_spans() {
         // Nothing may lead into it now: entries that still do are cleared (to the zero page) and
         // it is buried again (`bury_again`). A card that read one once the memory was gone lost
         // the device (GPUVM fault in a freed import, MW4 2026-12-27).
-        let leads = super::pagetable::leading_ranges(hal::buffer_address(span.buffer), span.end - span.start);
+        // (Looked up and cleared in one step: `pagetable::clear_leading`.)
+        let (leads, stamp) = super::pagetable::clear_leading(hal::buffer_address(span.buffer), span.end - span.start);
         if !leads.is_empty() {
-            bury_again(span, rounds, &leads);
+            bury_again(span, rounds, &leads, stamp);
             continue;
         }
         // (`DS_PT_FREE_CHECK`: the entries themselves, as a second opinion.)
@@ -1603,25 +1604,19 @@ pub static LEADING_AT_FREE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// card can fault in them, and said in the status line.
 static KEPT_LEADING: Mutex<Vec<Span>> = Mutex::new(Vec::new());
 
-/// An import taken for its free with guest ranges `leads` still leading into it: their entries are
-/// cleared (the next batch submitted carries the clears, `pagetable::unmap`) and it goes back to the
-/// graveyard, freed once the first batch submitted after the clears is done and a look then finds
-/// none leading into it; kept for good after `FREE_ROUNDS`.
-fn bury_again(span: Span, rounds: u32, leads: &[(u64, u64)]) {
+/// An import taken for its free with guest ranges `leads` still leading into it, their entries'
+/// clears queued by `stamp` (`pagetable::clear_leading`): back to the graveyard, freed once a batch
+/// that took the clears is done (`pagetable::landed`) and a look then finds none leading into it;
+/// kept for good after `FREE_ROUNDS`.
+fn bury_again(span: Span, rounds: u32, leads: &[(u64, u64)], stamp: u64) {
     let pages: u64 = leads.iter().map(|&(a, b)| (b - a) >> rdna::translate::PT_PAGE_SHIFT).sum();
-    for &(a, b) in leads {
-        super::pagetable::unmap(a, b - a);
-    }
-    // (Read after the clears were queued: the batch of this sequence is submitted after them, and
-    // takes them or follows the one that did.)
-    let after = NEXT_SEQ.load(Ordering::SeqCst);
     let generation = SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let n = LEADING_AT_FREE[0].fetch_add(1, Ordering::Relaxed);
     LEADING_AT_FREE[1].fetch_add(pages, Ordering::Relaxed);
     if n < 200 {
         let list: Vec<String> = leads.iter().take(4).map(|&(a, b)| format!("{a:#x}..{b:#x}")).collect();
         crate::warn!(
-            "gpu: import {:#x}..{:#x} at its free: {} pages' entries still lead into it ({}{}): cleared, freed after batch {after} (round {})",
+            "gpu: import {:#x}..{:#x} at its free: {} pages' entries still lead into it ({}{}): cleared (queue stamp {stamp}), freed once a batch that took them is done (round {})",
             span.start,
             span.end,
             pages,
@@ -1639,7 +1634,7 @@ fn bury_again(span: Span, rounds: u32, leads: &[(u64, u64)]) {
     match round_after(rounds) {
         Some(rounds) => {
             let mut g = GRAVEYARD.lock();
-            g.push(Dead { span, generation, seq: None, uploads: None, held: false, after, rounds });
+            g.push(Dead { span, generation, seq: None, uploads: None, held: false, stamp, rounds });
             GRAVEYARD_LEN.store(g.len() as u64, Ordering::Release);
         }
         None => {
@@ -1669,15 +1664,16 @@ fn imports_leading_at_free_get_a_limited_number_of_rounds() {
 
 /// The status line's part for `bury_again`.
 pub(crate) fn leading_at_free_status() -> String {
+    let (ranges, longest, looks, ms) = super::pagetable::leads_kept();
     let v: Vec<u64> = LEADING_AT_FREE.iter().map(|x| x.load(Ordering::Relaxed)).collect();
     format!(
-        "imports with entries leading into them at their free: {} times, {} pages cleared; kept for good (rounds {FREE_ROUNDS}) {} ({} MiB, {} now); ranges listed for the table {}",
+        "imports with entries leading into them at their free: {} times, {} pages cleared; kept for good (rounds {FREE_ROUNDS}) {} ({} MiB, {} now); ranges listed for the table {ranges} (the longest {} MiB: every look starts that far below), looks {looks} in {ms} ms",
         v[0],
         v[1],
         v[2],
         v[3] >> 20,
         KEPT_LEADING.lock().len(),
-        super::pagetable::leads_kept()
+        longest >> 20
     )
 }
 
@@ -3107,6 +3103,14 @@ fn note_table_reader(addr: u64, tr: &super::shaders::Translated) {
 
 /// The valid import window over guest address `a`: (start, end, device
 /// address, buffer, the flip it was imported at), without importing.
+/// `f` with the windows listed now, looked up by guest address as `window_of` does, under the list's
+/// read lock (held throughout: `pagetable::clear_leading`).
+pub(super) fn with_windows<R>(f: impl FnOnce(&dyn Fn(u64) -> Option<(u64, u64, u64)>) -> R) -> R {
+    let l = spans_read();
+    let look = |a: u64| l.iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, hal::buffer_address(s.buffer)));
+    f(&look)
+}
+
 pub(super) fn window_buffer_of(a: u64) -> Option<(u64, u64, u64, hal::Buffer, u64)> {
     spans_read().iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, hal::buffer_address(s.buffer), s.buffer, s.born))
 }
@@ -3385,7 +3389,7 @@ fn revalidate_spans() {
         gy.extend(dead.into_iter().map(|mut span| {
             span.valid = false;
             hal::note_gpu_dropped(span.buffer);
-            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true, after: 0, rounds: 0 }
+            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true, stamp: 0, rounds: 0 }
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
@@ -3539,7 +3543,7 @@ fn rejoin_pieces() {
         gy.extend(dead.into_iter().map(|mut span| {
             span.valid = false;
             hal::note_gpu_dropped(span.buffer);
-            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true, after: 0, rounds: 0 }
+            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true, stamp: 0, rounds: 0 }
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
@@ -5410,7 +5414,7 @@ fn evict_cold_imports() {
         gy.extend(dead.into_iter().map(|mut span| {
             span.valid = false;
             hal::note_gpu_dropped(span.buffer);
-            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true, after: 0, rounds: 0 }
+            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true, stamp: 0, rounds: 0 }
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
@@ -5919,7 +5923,7 @@ fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, me
         gy.extend(dead.into_iter().map(|mut span| {
             span.valid = false;
             hal::note_gpu_dropped(span.buffer);
-            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true, after: 0, rounds: 0 }
+            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true, stamp: 0, rounds: 0 }
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
@@ -8044,6 +8048,8 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
     } else {
         super::pagetable::pending_for(seq, XQ_SUBMITTED.load(Ordering::Acquire))?
     };
+    // (Numbered before, in `push_batch`: the take is this batch's, `pagetable::landed`.)
+    super::pagetable::note_take(seq);
     // (Texture uploads first, as when they were submitted ahead of the batch; with a compute queue,
     // which `on_c` implies, still by themselves: `images::uploads_for`.)
     let uploads = super::images::uploads_for(seq, !on_c);
@@ -8906,6 +8912,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                     return;
                 }
             };
+            // (The copy goes ahead of the first batch's commands.)
+            super::pagetable::note_take(specs[i].0);
             let uploads = super::images::uploads_for(specs[j - 1].0, true);
             note_unstamped(specs[i].0, table.is_some());
             let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
@@ -8941,6 +8949,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 return;
             }
         };
+        // (The copy goes ahead of the first batch's commands.)
+        super::pagetable::note_take(specs[i].0);
         // (Texture uploads recorded batched ahead of them, as `submit_batch`
         // has them: the batches may use those images.)
         let uploads = super::images::uploads_for(specs[j - 1].0, true);
