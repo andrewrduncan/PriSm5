@@ -5856,22 +5856,45 @@ fn outlier_named(h: u64, addr: u64) -> u64 {
     h
 }
 
-/// `DS_DUMP=<shader>:<pc>:<x>,<y>,<z>[;...]` (hex shader address, `ordered` or `=<hex>`, the hash of
-/// the program's start as `emucheck` takes it, and pc; decimal
-/// workgroup id): that compute shader's workgroup dumps its registers after
-/// the instruction at pc (`DS_EMU_CHECK` compares them with the interpreter). Several entries
-/// (`;`): one pc per shader, each shader's first entry (the stages of one pass in one start).
+/// `DS_DUMP=<shader>:<pc>[/<pc>..]:<x>,<y>,<z>[;...]` (hex shader address, `ordered` or `=<hex>`,
+/// the hash of the program's start as `emucheck` takes it, and pc; decimal workgroup id): that
+/// compute shader's workgroup dumps its registers after the instruction at pc (`DS_EMU_CHECK`
+/// compares them with the interpreter). Several entries (`;`): each shader's first entry (the
+/// stages of one pass in one start). A pc list (`pc/pc/..`): one pc a check of that shader, the
+/// next after each of its compared checks (`dump_step`), the last kept: a register bisection in
+/// one start.
 pub(crate) fn dump_for(addr: u64) -> Option<(u32, [u32; 3])> {
-    static D: std::sync::OnceLock<Vec<(u64, u64, u32, [u32; 3])>> = std::sync::OnceLock::new();
-    let d = D.get_or_init(|| parse_dumps(&std::env::var("DS_DUMP").unwrap_or_default()));
-    d.iter().find_map(|&(a, code, pc, g)| {
-        let this = if code != 0 { super::emucheck::starts_with_code(addr, &[code]) } else { a == addr || (a == 0 && uses_ordered_count(addr)) };
-        this.then_some((pc, g))
+    let d = dumps();
+    d.iter().enumerate().find_map(|(i, (a, code, pcs, g))| {
+        let this = if *code != 0 { super::emucheck::starts_with_code(addr, &[*code]) } else { *a == addr || (*a == 0 && uses_ordered_count(addr)) };
+        this.then(|| (dump_pc(pcs, DUMP_STEPS[i.min(DUMP_STEPS.len() - 1)].load(std::sync::atomic::Ordering::Relaxed)), *g))
     })
 }
 
-/// `DS_DUMP`'s entries as (address, code hash, pc, workgroup); a malformed entry is left out.
-fn parse_dumps(v: &str) -> Vec<(u64, u64, u32, [u32; 3])> {
+fn dumps() -> &'static [(u64, u64, Vec<u32>, [u32; 3])] {
+    static D: std::sync::OnceLock<Vec<(u64, u64, Vec<u32>, [u32; 3])>> = std::sync::OnceLock::new();
+    D.get_or_init(|| parse_dumps(&std::env::var("DS_DUMP").unwrap_or_default()))
+}
+
+/// The pc list's pc for check `step`: the steps in order, then the last.
+fn dump_pc(pcs: &[u32], step: usize) -> u32 {
+    pcs[step.min(pcs.len() - 1)]
+}
+
+/// Compared checks per `DS_DUMP` entry so far (its pc list's position).
+static DUMP_STEPS: [std::sync::atomic::AtomicUsize; 8] = [const { std::sync::atomic::AtomicUsize::new(0) }; 8];
+
+/// One check of the program at `addr` compared: its next dispatch dumps at its list's next pc
+/// (its translation differs: the pc is part of the program's spec).
+pub(crate) fn dump_step(addr: u64) {
+    let d = dumps();
+    if let Some(i) = d.iter().position(|(a, code, _, _)| if *code != 0 { super::emucheck::starts_with_code(addr, &[*code]) } else { *a == addr || (*a == 0 && uses_ordered_count(addr)) }) {
+        DUMP_STEPS[i.min(DUMP_STEPS.len() - 1)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `DS_DUMP`'s entries as (address, code hash, pcs, workgroup); a malformed entry is left out.
+fn parse_dumps(v: &str) -> Vec<(u64, u64, Vec<u32>, [u32; 3])> {
     v.split(';')
         .filter_map(|e| {
             let mut it = e.trim().split(':');
@@ -5882,26 +5905,35 @@ fn parse_dumps(v: &str) -> Vec<(u64, u64, u32, [u32; 3])> {
                 None => 0,
             };
             let a = if a == "ordered" || code != 0 { 0 } else { u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()? };
-            let pc = u32::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+            let pcs: Vec<u32> = it.next()?.split('/').filter_map(|p| u32::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok()).collect();
+            if pcs.is_empty() {
+                return None;
+            }
             // ('.' too: the run scripts split variables at commas.)
             let g: Vec<u32> = it.next()?.split([',', '.']).filter_map(|x| x.parse().ok()).collect();
-            Some((a, code, pc, [g.first().copied().unwrap_or(0), g.get(1).copied().unwrap_or(0), g.get(2).copied().unwrap_or(0)]))
+            Some((a, code, pcs, [g.first().copied().unwrap_or(0), g.get(1).copied().unwrap_or(0), g.get(2).copied().unwrap_or(0)]))
         })
         .collect()
 }
 
 #[cfg(test)]
 mod dump_list_tests {
-    use super::parse_dumps;
+    use super::{dump_pc, parse_dumps};
 
     #[test]
-    fn a_dump_list_gives_each_shader_its_pc() {
-        assert_eq!(parse_dumps("8000161500:240:0.0.0"), vec![(0x8000161500, 0, 0x240, [0, 0, 0])]);
+    fn a_dump_list_gives_each_shader_its_pcs() {
+        assert_eq!(parse_dumps("8000161500:240:0.0.0"), vec![(0x8000161500, 0, vec![0x240], [0, 0, 0])]);
         assert_eq!(
-            parse_dumps("8000161500:240:0.0.0;=abc:1370:3,1,0;bad"),
-            vec![(0x8000161500, 0, 0x240, [0, 0, 0]), (0, 0xabc, 0x1370, [3, 1, 0])]
+            parse_dumps("8000161500:240/2c0/3a8:0.0.0;=abc:1370:3,1,0;bad"),
+            vec![(0x8000161500, 0, vec![0x240, 0x2c0, 0x3a8], [0, 0, 0]), (0, 0xabc, vec![0x1370], [3, 1, 0])]
         );
         assert_eq!(parse_dumps(""), vec![]);
+    }
+
+    #[test]
+    fn a_pc_list_steps_once_a_check_and_keeps_the_last() {
+        let pcs = [0x110, 0x6cc, 0x788];
+        assert_eq!((0..5).map(|s| dump_pc(&pcs, s)).collect::<Vec<_>>(), vec![0x110, 0x6cc, 0x788, 0x788, 0x788]);
     }
 }
 
