@@ -2287,7 +2287,8 @@ impl<'a, E: Env> Group<'a, E> {
         let typed = ins.enc == Enc::Mtbuf || name.contains("_format_");
         let fmt = if ins.enc == Enc::Mtbuf { ins.mtbuf_format() as u16 } else { vs.format };
         let elem = |n: &str| -> (usize, bool) {
-            // (bytes, signed) of untyped accesses
+            // (bytes, signed) of untyped accesses (a d16 access's size is its byte or short)
+            let n = n.strip_suffix("_d16_hi").or_else(|| n.strip_suffix("_d16")).unwrap_or(n);
             if n.ends_with("dwordx4") {
                 (16, false)
             } else if n.ends_with("dwordx3") {
@@ -2394,7 +2395,17 @@ impl<'a, E: Env> Group<'a, E> {
                     } else {
                         let b = if oob { vec![0u8; n] } else { self.rd(a, n) };
                         let x = if n == 1 { b[0] as u32 } else { u16::from_le_bytes([b[0], b[1]]) as u32 };
-                        self.waves[w].v[vd][l] = if signed { sext(x, 8 * n as u32) } else { x };
+                        let x = if signed { sext(x, 8 * n as u32) } else { x };
+                        // A d16 load writes one half of the VGPR (the high one for _d16_hi) and
+                        // keeps the other.
+                        let r = &mut self.waves[w].v[vd][l];
+                        *r = if name.ends_with("_d16_hi") {
+                            (*r & 0xFFFF) | (x << 16)
+                        } else if name.ends_with("_d16") {
+                            (*r & 0xFFFF_0000) | (x & 0xFFFF)
+                        } else {
+                            x
+                        };
                     }
                 }
             } else if name.starts_with("buffer_store") || name.starts_with("tbuffer_store") {
@@ -2429,7 +2440,9 @@ impl<'a, E: Env> Group<'a, E> {
                         let delta = 4 * k as u64;
                         let width = (n - 4 * k).min(4);
                         if !oob_at(delta, width as u64) {
-                            let bytes = self.sdata(w, vd + k, l).to_le_bytes();
+                            // (A _d16_hi store writes the VGPR's high half.)
+                            let d = self.sdata(w, vd + k, l);
+                            let bytes = if name.ends_with("_d16_hi") { d >> 16 } else { d }.to_le_bytes();
                             self.env.write(a + delta, &bytes[..width]);
                         }
                     }
@@ -3711,6 +3724,48 @@ mod volume_tests {
         }
         drop(g);
         assert_eq!(env.0, [0xff, 0x80, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff, 0x80, 0xff, 0xff, 0x7f, 0xff]);
+    }
+
+    /// Untyped d16 buffer loads write one half of the VGPR and keep the other (a stage that
+    /// took the dword at the offset instead read two shorts into the register); _d16_hi
+    /// stores write the high half's bytes alone.
+    #[test]
+    fn untyped_d16_buffer_accesses_touch_one_half() {
+        struct Mem(Vec<u8>, Vec<(u64, Vec<u8>)>);
+        impl Env for Mem {
+            fn read(&mut self, a: u64, out: &mut [u8]) -> bool {
+                let a = a as usize;
+                out.copy_from_slice(&self.0[a..a + out.len()]);
+                true
+            }
+            fn write(&mut self, a: u64, bytes: &[u8]) { self.1.push((a, bytes.to_vec())); }
+            fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> { None }
+            fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+        }
+        let mut env = Mem(vec![0x11, 0x22, 0xff, 0x81, 0x01, 0x02, 0x00, 0x00], Vec::new());
+        let mut g = Group::new(&[], &mut env, launch());
+        g.waves[0].set_exec(1);
+        g.waves[0].s[..4].copy_from_slice(&[0, 0, 64, (4 << 12) | 0x31000000]);
+        // offset 2, vdata v3, srsrc s[0:3], soffset 0.
+        let at2 = ins(Enc::Mubuf, 2, (128 << 24) | (3 << 8));
+        let load = |g: &mut Group<'_, Mem>, name: &str| {
+            g.waves[0].v[3][0] = 0x3c00_3c00;
+            g.buffer(0, &at2, name).unwrap();
+            g.waves[0].v[3][0]
+        };
+        assert_eq!(load(&mut g, "buffer_load_short_d16_hi"), 0x81ff_3c00);
+        assert_eq!(load(&mut g, "buffer_load_short_d16"), 0x3c00_81ff);
+        assert_eq!(load(&mut g, "buffer_load_ubyte_d16_hi"), 0x00ff_3c00);
+        assert_eq!(load(&mut g, "buffer_load_sbyte_d16"), 0x3c00_ffff);
+        assert_eq!(load(&mut g, "buffer_load_sbyte_d16_hi"), 0xffff_3c00);
+        assert_eq!(load(&mut g, "buffer_load_ushort"), 0x0000_81ff);
+        assert_eq!(load(&mut g, "buffer_load_dword"), 0x0201_81ff);
+        g.waves[0].v[3][0] = 0xbeef_1234;
+        g.buffer(0, &at2, "buffer_store_short_d16_hi").unwrap();
+        g.buffer(0, &at2, "buffer_store_byte_d16_hi").unwrap();
+        g.buffer(0, &at2, "buffer_store_short").unwrap();
+        drop(g);
+        assert_eq!(env.1, [(2, vec![0xef, 0xbe]), (2, vec![0xef]), (2, vec![0x34, 0x12])]);
     }
 
     #[test]
