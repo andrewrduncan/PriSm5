@@ -19608,6 +19608,8 @@ pub struct Exec {
     /// computes addresses, commands appended without their reads, an earlier batch part whose
     /// barrier may be cut).
     since_unknown: bool,
+    /// Full barriers recorded so far (`DS_ARGS_WATCH`).
+    bars: u64,
     /// Work that may write memory `pending` and `since_barrier` do not list, in the batch and
     /// since the last full barrier: where an indirect dispatch's size clamp goes
     /// (`clamp_indirect`).
@@ -21428,6 +21430,7 @@ impl Exec {
                 since_img_w: Vec::new(),
                 since_gds: false,
                 since_unknown: false,
+                bars: 0,
                 unseen: Unseen::default(),
                 skip_free: false,
                 job_reads: Vec::new(),
@@ -29142,6 +29145,7 @@ impl Exec {
     /// otherwise that order all earlier work before all later work (front
     /// end 2's write-back).
     fn barrier_noted(&mut self) {
+        self.bars += 1;
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Barrier);
         let n = std::mem::take(&mut self.stretch);
         if self.compute_cp && n != 0 {
@@ -33297,6 +33301,7 @@ impl Exec {
         let set = if push { None } else { Some(self.alloc_set(set_layout)?) };
         lap.mark(8);
         disasm_once(&p);
+        let fill_here = fill.is_some();
         let writes_here = std::mem::take(&mut bound.writes);
         let sized_here = std::mem::take(&mut bound.sized_writes);
         let marked_here = std::mem::take(&mut bound.marked_writes);
@@ -34013,6 +34018,11 @@ impl Exec {
             }
         }
         lap.mark(19);
+        if verify::args_watch_on() {
+            let how = format!("{groups:?}{}{}", if indirect.is_some() { " indirect" } else { "" }, if fill_here { " as a fill" } else { "" });
+            let place = format!("batch {} place {} after {} barriers, run {:?}{}{}", self.batch_count, self.batch_shaders.len(), self.bars, self.fe2_run, if self.held { " held" } else { "" }, if self.deferred { " worker" } else { "" });
+            verify::note_dispatch(&self.name, p.addr, how, place, ash::vk::Handle::as_raw(self.cmd()), &writes_here, &bound.reads);
+        }
         EXECUTED.fetch_add(1, Ordering::Relaxed);
         self.batch_shaders.push(p.addr);
         if !batched && crumbs::on() {

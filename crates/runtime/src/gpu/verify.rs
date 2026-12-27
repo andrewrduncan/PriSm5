@@ -65,6 +65,91 @@ pub fn card_args(addr: u64, cs: u64, slot: u64, threads: bool, flip: u64) -> Che
     Check { kind: Kind::Card, addr, threads: cs, user: vec![slot as u32, (slot >> 32) as u32, threads as u32], expected: Some((flip, 0, Vec::new())), writes_mark: 0, overwritten: false, staging: None }
 }
 
+struct Job {
+    queue: String,
+    cs: u64,
+    flip: u64,
+    how: String,
+    place: String,
+    /// Its order among dispatches recorded and lists played, and its command buffer.
+    at: u64,
+    cmd: u64,
+    writes: Vec<(u64, u64)>,
+    reads: Vec<(u64, u64)>,
+}
+
+impl Job {
+    fn text(&self) -> String {
+        format!("cs {:#x} {} [{}] flip {} at #{}, buffer {:x}, {}; played {}", self.cs, self.how, self.queue, self.flip, self.at, self.cmd, self.place, played(self.cmd, self.at))
+    }
+}
+
+/// The last dispatches in recording order (`DS_ARGS_WATCH=1`).
+static JOBS: parking_lot::Mutex<std::collections::VecDeque<Job>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+/// Order of dispatches recorded and of lists played.
+static AT: AtomicU64 = AtomicU64::new(1);
+/// Batches' lists as they went to the driver: (order, the batch's command buffer, how).
+static PLAYED: parking_lot::Mutex<std::collections::VecDeque<(u64, u64, String)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+pub fn note_played(cmd: u64, how: String) {
+    let mut g = PLAYED.lock();
+    if g.len() >= 8192 {
+        g.pop_front();
+    }
+    g.push_back((AT.fetch_add(1, Ordering::Relaxed), cmd, how));
+}
+
+/// How the batch recorded in `cmd` at `at` went to the driver: the first plays of it after that.
+fn played(cmd: u64, at: u64) -> String {
+    let g = PLAYED.lock();
+    let v: Vec<String> = g.iter().filter(|p| p.1 == cmd && p.0 > at).take(2).map(|p| format!("#{} {}", p.0, p.2)).collect();
+    if v.is_empty() { "recorded directly, or not handed over".into() } else { v.join(" / ") }
+}
+
+pub fn note_dispatch(queue: &str, cs: u64, how: String, place: String, cmd: u64, writes: &[(u64, u64)], reads: &[(u64, u64)]) {
+    let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+    let mut g = JOBS.lock();
+    if g.len() >= 4096 {
+        g.pop_front();
+    }
+    g.push_back(Job { queue: queue.into(), cs, flip, how, place, at: AT.fetch_add(1, Ordering::Relaxed), cmd, writes: writes.to_vec(), reads: reads.to_vec() });
+}
+
+/// [a, a + n) in guest memory and in the mirror: how many of its dwords are not 0, and the first four.
+fn both_places(a: u64, n: u64) -> String {
+    let n = n.min(1 << 16) & !3;
+    let show = |w: &[u32]| format!("{} of {} not 0, {:x?}", w.iter().filter(|&&x| x != 0).count(), w.len(), &w[..w.len().min(4)]);
+    if n == 0 || !super::cp::guest_readable(a, n) {
+        return "not readable".into();
+    }
+    let guest: Vec<u32> = (0..n / 4).map(|i| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a + 4 * i) as *const u32) }).collect();
+    let mirror = match super::resident::readback_now(a, n) {
+        Ok(b) => {
+            let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            format!("{}{}", show(&w), if w == guest { " (same)" } else { " DIFFERS" })
+        }
+        Err(e) => e,
+    };
+    format!("guest {}; mirror {mirror}", show(&guest))
+}
+
+/// Who wrote the empty record [a, a + n) last, and what those dispatches read, as both places hold
+/// it now (no work that writes the record is unfinished: the caller waited).
+pub fn empty_record(a: u64, n: u64) -> String {
+    let over = |v: &[(u64, u64)], a: u64, n: u64| v.iter().any(|&(b, m)| b < a + n && a < b + m);
+    let g = JOBS.lock();
+    let mut s = format!("the record: {}", both_places(a, n));
+    for j in g.iter().rev().filter(|j| over(&j.writes, a, n)).take(3) {
+        s += &format!("\n    written by {}", j.text());
+        for &(b, m) in j.reads.iter().take(8) {
+            let by: Vec<String> = g.iter().rev().filter(|k| over(&k.writes, b, m)).take(4).map(|k| k.text()).collect();
+            s += &format!("\n      reads {b:#x}+{m:#x}: {}; written by\n        {}", both_places(b, m), by.join("\n        "));
+        }
+    }
+    s
+}
+
 fn card(name: &str, c: &Check) {
     static SEEN: parking_lot::Mutex<Vec<(u64, u64, [u32; 3])>> = parking_lot::Mutex::new(Vec::new());
     let slot = c.user[0] as u64 | (c.user[1] as u64) << 32;

@@ -527,6 +527,7 @@ impl Lists {
     pub fn replay(self) {
         let _trace = super::super::timeline::section("replay commands");
         let t = std::time::Instant::now();
+        self.note_played(None, 0, &[]);
         let (ops, words) = self.play();
         STATS[S_BATCHES].fetch_add(1, Ordering::Relaxed);
         STATS[S_OPS].fetch_add(ops, Ordering::Relaxed);
@@ -615,6 +616,20 @@ pub struct Cut {
 }
 
 impl Lists {
+    /// `DS_ARGS_WATCH`: that this batch's lists (`which`; None: both) go to the driver now.
+    fn note_played(&self, which: Option<usize>, into: u64, cuts: &[Cut]) {
+        if super::super::verify::args_watch_on() {
+            let s = self.seams();
+            let cut: Vec<&str> = cuts.iter().map(|c| ["write-back", "leading barrier", "host barrier"][c.kind]).collect();
+            let what = match which {
+                None => "whole",
+                Some(0) => "commands",
+                Some(_) => "prologue",
+            };
+            super::super::verify::note_played(self.0[0].0, format!("{what}{}, run {} pure {}, cut {cut:?}", if into != 0 { format!(" into {into:x}") } else { String::new() }, s.run, s.pure_run != 0));
+        }
+    }
+
     /// The batch's prologue buffer when its list holds commands (0: none).
     pub fn pre_raw(&self) -> u64 {
         if self.0[1].1.as_ref().is_some_and(|l| !l.ops.is_empty()) { self.0[1].0 } else { 0 }
@@ -636,6 +651,7 @@ impl Lists {
     /// `SKIP_END`), without the marked parts `cuts` name.
     pub fn play_part(&mut self, which: usize, into: Option<vk::CommandBuffer>, skip: u8, cuts: &[Cut]) {
         let _trace = super::super::timeline::section("replay commands");
+        self.note_played(Some(which), into.map_or(0, |c| c.as_raw()), cuts);
         let (raw, slot) = &mut self.0[which];
         let Some(mut l) = slot.take() else { return };
         let t = std::time::Instant::now();

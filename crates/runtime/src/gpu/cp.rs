@@ -7482,12 +7482,13 @@ impl Cp {
         if n % 4096 == 4095 {
             crate::info!("args watch: {} records read on the CPU, {} empty, {} of them came late", n + 1, READ[1].load(Ordering::Relaxed), READ[2].load(Ordering::Relaxed));
         }
+        // (Records that stayed so three times running are not watched any more: always empty.)
+        static STAYED: parking_lot::Mutex<Vec<(u64, u32)>> = parking_lot::Mutex::new(Vec::new());
         if !empty {
+            STAYED.lock().retain(|x| x.0 != a);
             return;
         }
         READ[1].fetch_add(1, Ordering::Relaxed);
-        // (Records that stayed so three times are not watched any more: always empty.)
-        static STAYED: parking_lot::Mutex<Vec<(u64, u32)>> = parking_lot::Mutex::new(Vec::new());
         if STAYED.lock().iter().any(|&(x, k)| x == a && k >= 3) {
             return;
         }
@@ -7512,6 +7513,21 @@ impl Cp {
             }
         }
         let end = self.exec.as_ref().map(|e| e.args_state(a, bytes)).unwrap_or_default();
+        // (The first two of a flip, 120 in all.)
+        static TOLD: parking_lot::Mutex<(u64, u32, u32)> = parking_lot::Mutex::new((0, 0, 0));
+        let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+        let tell = {
+            let mut g = TOLD.lock();
+            if g.0 != flip {
+                (g.0, g.1) = (flip, 0);
+            }
+            g.1 += 1;
+            g.2 += (g.1 <= 2) as u32;
+            g.1 <= 2 && g.2 <= 120
+        };
+        if tell && now == w {
+            crate::info!("args watch [{}] flip {flip}: {what} {a:#x} empty: {}", self.name, super::verify::empty_record(a, bytes));
+        }
         crate::info!(
             "args watch [{}] flip {}: {what} {a:#x} read {w:?} on the CPU, waited {waited}, held {}, past a wait {}; {state}; after {} us {now:?}{}; {end}",
             self.name,
