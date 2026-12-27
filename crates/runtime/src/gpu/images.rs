@@ -537,10 +537,35 @@ pub fn meta_layer_bytes(k: &ImageKey) -> Option<u64> {
 pub const HTILE_EXPANDED: u32 = 0xFFFC_000F;
 
 /// The HTILE bytes of one layer of a `width` x `height` depth surface: 4 bytes an 8x8 tile, over
-/// the surface padded to the 512x512 pixels of a metadata block. (Madden 27's own fills: 192 KiB
-/// for 1920x1080, 64 KiB for 960x540, 256 KiB for 2048x2048.)
+/// the surface padded to whole metadata blocks of 1024x512 pixels (32 KiB of HTILE each). The
+/// block is the hardware's (addrlib `GetMetaBlkSize`, depth/stencil, Z swizzles): 2^(m + 4)
+/// pixels, odd bits to the width, where m = max(8 + overlap + P, 8 + P, 11 + P) and P is log2 of
+/// the pipes (one more with RB+); samples and element size cancel out, so 1, 2 or 4 samples and
+/// D16 or D32 take the same block. P = 4 here: m = 15. What titles bind and fill agrees:
+/// Madden 27's fills, 192 KiB for 1920x1080, 64 KiB for 960x540, 256 KiB for 2048x2048; a 1528x864
+/// surface's pass over its HTILE addresses 2048x1024 (its constants: pitch 2048, blocks of 2^10 x
+/// 2^9), 128 KiB. (`tune htile_block 0`: 512x512 blocks, as before: that surface's last 32 KiB was
+/// never marked expanded.)
 fn htile_bytes(width: u32, height: u32) -> u64 {
-    (width.next_multiple_of(512) as u64 / 8) * (height.next_multiple_of(512) as u64 / 8) * 4
+    htile_bytes_in(width, height, super::tune::htile_block())
+}
+
+/// `htile_bytes` with blocks 1024 pixels wide (`wide`) or 512 (`tune htile_block 0`).
+fn htile_bytes_in(width: u32, height: u32, wide: bool) -> u64 {
+    let w = if wide { 1024 } else { 512 };
+    (width.next_multiple_of(w) as u64 / 8) * (height.next_multiple_of(512) as u64 / 8) * 4
+}
+
+#[test]
+fn htile_takes_whole_blocks_of_1024x512_pixels() {
+    // The sizes titles fill and bind: Madden 27's three, and the 1528x864 surface whose pass over
+    // its HTILE addresses 2048x1024 (128 KiB, its last 32 KiB the lower right quarter).
+    let sizes = [(1920, 1080), (960, 540), (2048, 2048), (1528, 864)];
+    assert_eq!(sizes.map(|(w, h)| htile_bytes_in(w, h, true)), [0x30000, 0x10000, 0x40000, 0x20000]);
+    // Blocks 512 wide (as before): the same for the first three, 96 KiB for the last.
+    assert_eq!(sizes.map(|(w, h)| htile_bytes_in(w, h, false)), [0x30000, 0x10000, 0x40000, 0x18000]);
+    // One 8x8 tile is 4 bytes; a block is 32 KiB whatever the surface's samples or format.
+    assert_eq!(htile_bytes_in(1, 1, true), 0x8000);
 }
 
 /// The HTILE blocks [base, base + len), by depth image, whose clear was applied to the image and
@@ -18244,6 +18269,13 @@ impl Images {
             let layer = meta_layer_bytes(key).unwrap_or_else(|| htile_bytes(key.width, key.height));
             let end = meta + layer * key.layers.max(1) as u64;
             blocks.retain(|b| b.0 >= meta && b.0 < end);
+            // A whole-surface block takes the length the surface has now, not the one it had at
+            // its clear: `tune htile_block` switched between the two marks the whole of it at once.
+            for b in &mut blocks {
+                if b.0 == meta && meta_layer_bytes(key).is_none() {
+                    b.1 = end - meta;
+                }
+            }
         }
         HTILE_WAITS.store(!self.htile_cleared.0.is_empty(), std::sync::atomic::Ordering::Relaxed);
         blocks
