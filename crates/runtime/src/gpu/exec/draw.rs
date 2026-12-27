@@ -1630,13 +1630,13 @@ pub(crate) fn draw_samples(cp: &Cp) -> u8 {
 
 /// The registers `draw_samples` reads: AA_CONFIG, CB_TARGET_MASK, CB_SHADER_MASK, DB_Z_INFO,
 /// DB_STENCIL_INFO, then each colour slot's INFO and ATTRIB.
-fn samples_regs(cp: &Cp) -> [u32; 21] {
+fn samples_regs(ctx: &impl Fn(u32) -> u32) -> [u32; 21] {
     let mut k = [0u32; 21];
-    k[0] = ctx_reg(cp, 0x28BE0);
-    (k[1], k[2], k[3], k[4]) = (ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823C), ctx_reg(cp, 0x28040), ctx_reg(cp, 0x28044));
+    k[0] = ctx(0x28BE0);
+    (k[1], k[2], k[3], k[4]) = (ctx(0x28238), ctx(0x2823C), ctx(0x28040), ctx(0x28044));
     for i in 0..8u32 {
-        k[5 + 2 * i as usize] = ctx_reg(cp, 0x28C60 + 0x3C * i + 0x10);
-        k[6 + 2 * i as usize] = ctx_reg(cp, 0x28C60 + 0x3C * i + 0x14);
+        k[5 + 2 * i as usize] = ctx(0x28C60 + 0x3C * i + 0x10);
+        k[6 + 2 * i as usize] = ctx(0x28C60 + 0x3C * i + 0x14);
     }
     k
 }
@@ -1652,7 +1652,11 @@ thread_local! {
 /// 1 a target's format takes no such count (`MS_DRAWS[1]`), 2 the targets' own counts differ from
 /// the draw's (`MS_DRAWS[2]`). (Counted by `ms_fill`, once a draw.)
 fn draw_samples_why(cp: &Cp) -> (u8, u8) {
-    let aa = ctx_reg(cp, 0x28BE0) & 7;
+    samples_from(&|r| ctx_reg(cp, r))
+}
+
+fn samples_from(ctx: &impl Fn(u32) -> u32) -> (u8, u8) {
+    let aa = ctx(0x28BE0) & 7;
     if aa == 0 || !images::ms_real() {
         return (1, 0);
     }
@@ -1660,31 +1664,31 @@ fn draw_samples_why(cp: &Cp) -> (u8, u8) {
     if !cfg!(gpu_vulkan) {
         return (1, 0);
     }
-    let regs = samples_regs(cp);
+    let regs = samples_regs(ctx);
     if let Some((k, v)) = SAMPLES_MEMO.with(|m| m.get()) {
         if k == regs {
             return v;
         }
     }
-    let v = draw_samples_worked(cp, aa);
+    let v = draw_samples_worked(ctx, aa);
     SAMPLES_MEMO.with(|m| m.set(Some((regs, v))));
     v
 }
 
-fn draw_samples_worked(cp: &Cp, aa: u32) -> (u8, u8) {
+fn draw_samples_worked(ctx: &impl Fn(u32) -> u32, aa: u32) -> (u8, u8) {
     let n = 1u8 << aa.min(3);
     // The bound targets' own counts (colour slots enabled in CB_TARGET_MASK & CB_SHADER_MASK with a
     // format: CB_COLORn_ATTRIB.NUM_SAMPLES; the depth surface: DB_Z_INFO.NUM_SAMPLES) must all be
     // the draw's: Vulkan takes no pipeline of 4 samples over a 1-sample attachment, where the
     // hardware draws a 4-sample AA_CONFIG into a 1x target (its NUM_SAMPLES rules there).
-    if !attachments_have(cp, aa.min(3)) {
+    if !attachments_have(ctx, aa.min(3)) {
         return (1, 2);
     }
     #[cfg(gpu_vulkan)]
     {
         let takes = |f: hal::Format| hal::vulkan::takes_samples(f, n, false);
         for i in 0..8u32 {
-            let info = ctx_reg(cp, 0x28C60 + 0x3C * i + 0x10);
+            let info = ctx(0x28C60 + 0x3C * i + 0x10);
             let fmt = (info >> 2) & 0x1F;
             if fmt == 0 {
                 continue;
@@ -1695,7 +1699,7 @@ fn draw_samples_worked(cp: &Cp, aa: u32) -> (u8, u8) {
                 }
             }
         }
-        let (zinfo, sinfo) = (ctx_reg(cp, 0x28040), ctx_reg(cp, 0x28044));
+        let (zinfo, sinfo) = (ctx(0x28040), ctx(0x28044));
         let depth = match (zinfo & 3, sinfo & 1) {
             (0, 0) => None,
             (1, 0) => Some(hal::Format::D16_UNORM),
@@ -1712,17 +1716,17 @@ fn draw_samples_worked(cp: &Cp, aa: u32) -> (u8, u8) {
 
 /// Whether every target the draw binds has `log2` samples by its own register (colour slots
 /// enabled in CB_TARGET_MASK & CB_SHADER_MASK with a format; the depth surface when it has one).
-fn attachments_have(cp: &Cp, log2: u32) -> bool {
-    let mask = ctx_reg(cp, 0x28238) & ctx_reg(cp, 0x2823C);
+fn attachments_have(ctx: &impl Fn(u32) -> u32, log2: u32) -> bool {
+    let mask = ctx(0x28238) & ctx(0x2823C);
     for i in 0..8u32 {
-        if (mask >> (4 * i)) & 0xF == 0 || (ctx_reg(cp, 0x28C60 + 0x3C * i + 0x10) >> 2) & 0x1F == 0 {
+        if (mask >> (4 * i)) & 0xF == 0 || (ctx(0x28C60 + 0x3C * i + 0x10) >> 2) & 0x1F == 0 {
             continue;
         }
-        if (ctx_reg(cp, 0x28C60 + 0x3C * i + 0x14) >> 12) & 7 != log2 {
+        if (ctx(0x28C60 + 0x3C * i + 0x14) >> 12) & 7 != log2 {
             return false;
         }
     }
-    let (zinfo, sinfo) = (ctx_reg(cp, 0x28040), ctx_reg(cp, 0x28044));
+    let (zinfo, sinfo) = (ctx(0x28040), ctx(0x28044));
     !(zinfo & 3 != 0 || sinfo & 1 != 0) || (zinfo >> 2) & 3 == log2
 }
 
@@ -2019,7 +2023,12 @@ pub(crate) fn ms_fill(cp: &Cp, ps: bool) -> u8 {
             if by_surface.is_empty() { String::new() } else { format!("; copies left by surface: {by_surface}") }
         );
     }
-    (n.trailing_zeros() as u8) << 4 | (per_sample as u8) << 7
+    ms_fill_bits(n, per_sample)
+}
+
+fn ms_fill_bits(samples: u8, per_sample: bool) -> u8 {
+    if samples <= 1 { return 0; }
+    (samples.trailing_zeros() as u8) << 4 | (per_sample as u8) << 7
 }
 
 /// The host polygon fill mode (`hal::GfxBuild::fill`: 0 fill, 1 lines, 2 points) of
@@ -2289,6 +2298,8 @@ pub(crate) struct GfxRegs {
     /// gl_BaseInstance (`shaders::with_base_instance`; 17 of 21 keys made ahead differed from
     /// their draws' without it, 2026-11-19).
     base_inst: Option<u16>,
+    /// Sample count and per-sample shading at this point in the scan.
+    sample_fill: u8,
 }
 
 impl GfxRegs {
@@ -2313,6 +2324,11 @@ impl GfxRegs {
             blend: std::array::from_fn(|n| ctx(0x28780 + 4 * n as u32)),
             prim: prim | if shaders::geometry_stage(ctx(0x28B54)) && ctx(0x28B90) & 1 == 0 { GEOMETRY_STAGE } else { 0 },
             base_inst: None,
+            sample_fill: {
+                let (samples, _) = samples_from(&|r| ctx(r));
+                let per_sample = ctx(0x286CC) & 0x11 != 0 && shaders::iterates_samples(ctx(0x28A4C), ctx(0x28804));
+                ms_fill_bits(samples, per_sample)
+            },
         }
     }
 
@@ -2340,6 +2356,30 @@ impl GfxRegs {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.hash(&mut h);
         h.finish()
+    }
+}
+
+fn ahead_fill(g: &GfxRegs, class: u8, pixel: bool) -> u8 {
+    let polygon = if class == 2 { fill_of(g.su_mode) } else { 0 };
+    // Without a pixel stage the attachment count still matters, but sample shading does not.
+    polygon | (g.sample_fill & if pixel { 0xff } else { 0x7f })
+}
+
+#[cfg(test)]
+#[test]
+fn ahead_and_draw_keys_agree_for_one_two_and_four_samples() {
+    let mut g = GfxRegs::capture(&|_| 0, 4);
+    let base = GfxKey { vs: 1, ps: 2, rect_gs: None, colors: [0; MAX_RT], blend: [0; MAX_RT], masks: [0; MAX_RT], depth: 0, topology_class: 2, depth_clamp: 0, fill: 0 };
+    for (samples, pixel_fill, sample_fill) in [(1, 0, 0), (2, 0x10, 0x90), (4, 0x20, 0xa0)] {
+        for (per_sample, expected) in [(false, pixel_fill), (true, sample_fill)] {
+            g.sample_fill = ms_fill_bits(samples, per_sample);
+            assert_eq!(g.sample_fill, expected);
+            let ahead = GfxKey { fill: ahead_fill(&g, 2, true), ..base };
+            let draw = GfxKey { fill: expected, ..base };
+            assert!(ahead == draw, "ahead/draw key mismatch at {samples} samples, per_sample {per_sample}");
+            let no_pixel = GfxKey { fill: ahead_fill(&g, 2, false), ..base };
+            assert!(no_pixel == GfxKey { fill: pixel_fill, ..base });
+        }
     }
 }
 
@@ -2419,7 +2459,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
         depth: depth.map(|d| d.as_raw()).unwrap_or(hal::Format::UNDEFINED.as_raw()),
         topology_class: class,
         depth_clamp: depth_mode_of(g.clip, g.db_override, hal::caps().viewport_clamp),
-        fill: if class == 2 { fill_of(g.su_mode) } else { 0 },
+        fill: ahead_fill(g, class, ps.is_some()),
     };
     let push_mode = match ps {
         Some(p) => super::push_fits(&[vs, p]),
