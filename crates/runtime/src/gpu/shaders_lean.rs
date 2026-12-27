@@ -263,6 +263,7 @@ pub(super) struct LeanPlan {
     nodes: RefCell<Build>,
     res: Vec<Res>,
     fmt_mask: u64,
+    fmt_wide: u64,
     dim3: u64,
     dim2: (u64, u64),
     cmp: u64,
@@ -752,6 +753,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     let has_buffers = plan.resources.iter().any(|r| r.kind == ResKind::Buffer);
     let fmt_mask = if has_buffers { super::LOCAL_FORMATS.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::shared_scan(1, key, || super::format_resources(insts, &plan)))) } else { 0 };
     let compute = stage == Stage::Compute;
+    let fmt_wide = if fmt_mask != 0 && compute { super::LOCAL_WIDE.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::shared_scan(super::WIDE_SCAN, key, || super::wide_formats(insts, &plan)))) } else { 0 };
     let any_image = plan.resources.iter().any(|r| r.kind == ResKind::Image);
     let dim3 = if compute && any_image { super::LOCAL_DIM3.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::d3_resources(insts, &plan))) } else { 0 };
     let dim2 = if any_image { super::LOCAL_DIM2.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::d2_resources(insts, &plan))) } else { (0, 0) };
@@ -765,6 +767,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         nodes: RefCell::new(nodes),
         res,
         fmt_mask,
+        fmt_wide,
         dim3,
         dim2,
         cmp,
@@ -1355,6 +1358,11 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                     } else {
                         (translate::FORMAT_RT, 0)
                     }
+                } else if let Some((format, dst_sel)) = compute.then(|| super::null_format(code_hash, i, &v, lp.fmt_wide)).flatten() {
+                    if format != translate::FORMAT_RT && i < 64 {
+                        specialized |= 1 << i;
+                    }
+                    (format, dst_sel)
                 } else {
                     (v.format, v.dst_sel)
                 };
