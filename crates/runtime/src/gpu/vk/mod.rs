@@ -2162,6 +2162,46 @@ static TRACKED: parking_lot::Mutex<Option<std::collections::HashMap<u64, (&'stat
 /// The owner of buffers in system memory past the limit (`Ctx::system_buffer`).
 const SYSTEM_BUFFERS: &str = "buffers past the video memory limit";
 
+/// Those buffers: (the place in the code that asked, bytes), by memory.
+static SYSTEM_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (&'static str, u32, u64)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+std::thread_local! {
+    /// `AsFull`s alive on this thread.
+    static AS_FULL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While it lives, this thread's video-memory buffers are placed as if the card were full (tests).
+pub struct AsFull(());
+
+impl AsFull {
+    pub fn new() -> Self {
+        AS_FULL.with(|n| n.set(n.get() + 1));
+        AsFull(())
+    }
+}
+
+impl Drop for AsFull {
+    fn drop(&mut self) {
+        AS_FULL.with(|n| n.set(n.get() - 1));
+    }
+}
+
+/// Whether `mem`, asked for in video memory, is one of them.
+pub fn buffer_in_system(mem: vk::DeviceMemory) -> bool {
+    SYSTEM_BY.lock().contains_key(&vk::Handle::as_raw(mem))
+}
+
+/// The status line's part of them, by who asked: those kept are read over the bus until freed.
+fn system_buffers_part() -> String {
+    let mut by: std::collections::BTreeMap<(&'static str, u32), (u64, u64)> = Default::default();
+    for &(file, line, size) in SYSTEM_BY.lock().values() {
+        let e = by.entry((file, line)).or_default();
+        *e = (e.0 + 1, e.1 + size);
+    }
+    let v: Vec<String> = by.iter().map(|((f, l), (n, b))| format!("{}:{l} {n} ({} KiB)", f.rsplit(['/', '\\']).next().unwrap_or(f), b >> 10)).collect();
+    format!("; buffers among them now, by who asked: {}", if v.is_empty() { "none".into() } else { v.join(", ") })
+}
+
 /// Notes an allocation for the census: `name` for a fixed owner, else the caller's place
 /// (`alloc` and the buffer helpers are `#[track_caller]`).
 /// `vkAllocateMemory`, video memory on the account of the limit (`limit`): the one way to it. Slow
@@ -2340,6 +2380,7 @@ impl FreeTracked for ash::Device {
                 limit::LEDGER.freed(size);
             }
             if let Some((SYSTEM_BUFFERS, _, size, _)) = was {
+                SYSTEM_BY.lock().remove(&vk::Handle::as_raw(mem));
                 SYSTEM_STATS[0].fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
                 SYSTEM_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -3105,14 +3146,15 @@ pub fn system_line() -> String {
         return String::new();
     }
     format!(
-        "    system memory for want of video memory: images and buffers {} MiB now ({} placed there in all, at most {} MiB at once, {} textures moved back; up to {} MiB for textures, {} for the rest); refused {} times for want of room or a failed allocation (each refusing that size and more for {GATE_MS} ms)\n",
+        "    system memory for want of video memory: images and buffers {} MiB now ({} placed there in all, at most {} MiB at once, {} textures moved back; up to {} MiB for textures, {} for the rest); refused {} times for want of room or a failed allocation (each refusing that size and more for {GATE_MS} ms){}\n",
         s[0] >> 20,
         s[1],
         SYSTEM_PEAK.load(Relaxed) >> 20,
         s[3],
         limit::system_cap(free_at_start(), SYSTEM_CAP, limit::Class::Texture) >> 20,
         SYSTEM_CAP >> 20,
-        s[2]
+        s[2],
+        system_buffers_part()
     )
 }
 
@@ -3571,7 +3613,7 @@ impl Ctx {
         }
         let ty = self.memory_type(req.memory_type_bits, want).ok_or("no suitable memory type")?;
         let at = std::panic::Location::caller();
-        if self.refuse_alloc(ty, req.size, limit::Class::Frame) || self.limit_refuses(ty, req.size) {
+        if AS_FULL.with(|n| n.get()) > 0 || self.refuse_alloc(ty, req.size, limit::Class::Frame) || self.limit_refuses(ty, req.size) {
             // (Slower to read, but the frame has its buffer: `limit`.)
             if let Some(m) = self.system_buffer(req, want, at) {
                 return Ok(m);
@@ -3610,6 +3652,7 @@ impl Ctx {
         }
         let (m, ty) = self.system_alloc(req.memory_type_bits, req.size, true)?;
         track_mem(m, Some(SYSTEM_BUFFERS), at, req.size, self.is_local(ty));
+        SYSTEM_BY.lock().insert(vk::Handle::as_raw(m), (at.file(), at.line(), req.size));
         SYSTEM_STATS[1].fetch_add(1, Relaxed);
         SYSTEM_COUNT.fetch_add(1, Relaxed);
         SYSTEM_PEAK.fetch_max(SYSTEM_STATS[0].fetch_add(req.size, Relaxed) + req.size, Relaxed);
