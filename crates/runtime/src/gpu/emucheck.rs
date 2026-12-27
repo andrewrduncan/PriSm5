@@ -474,6 +474,10 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
 /// Compares the interpreter's writes with the GPU's (after the dispatch completed).
 pub fn compare(p: Pending) {
     let addr = p.addr;
+    // (A DS_DUMP pc list: this check's pc is in `p.dump`; the next check takes the next pc.)
+    if p.dump.is_some() {
+        super::shaders::dump_step();
+    }
     for e in p.errors.iter().take(5) {
         crate::warn!("emu check: cs {addr:#x}: {e}");
     }
