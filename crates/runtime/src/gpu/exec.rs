@@ -8097,6 +8097,8 @@ fn fused_in_place(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffer
     use super::defer::{SKIP_BEGIN, SKIP_END, end_fused};
     SEAMS[0].fetch_add(1, Ordering::Relaxed);
     note_hoist(&lists, true);
+    // (Nothing is cut here, but the next batch's seam asks what came last.)
+    note_run_order(&lists.iter().map(|l| l.seams()).collect::<Vec<_>>(), true);
     let mut pre_cb = None;
     for (k, l) in lists.iter_mut().enumerate() {
         if k == 0 {
@@ -8169,7 +8171,7 @@ fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffe
     // earlier: `cross_seam`; not when a prologue, with its own leading
     // barrier, comes first.)
     let cross = host.is_none() && cross_seam(&seams[0]);
-    note_run_order(&seams);
+    note_run_order(&seams, false);
     SEAMS[4].fetch_add(seams.iter().filter(|s| s.pure_run != 0).count() as u64, Ordering::Relaxed);
     // Write-backs left to a later one: a pure batch's, when a later batch of
     // the group writes back.
@@ -8515,19 +8517,67 @@ pub static SEAM_APART: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// submission, in different submissions, of those both pure with the later's
 /// leading barrier marked, and of those the earlier without a write-back].
 pub static SEAM_ORDER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// The last main-queue batch handed over: (run, pure, its write-back marked).
-static LAST_RUN: Mutex<(u64, bool, bool)> = Mutex::new((0, false, false));
+/// The last main-queue batch handed over: (run, pure, its write-back marked), and the same without
+/// the batches of groups replayed in place and those without lists (`tune seam_note` 0).
+static LAST_RUN: Mutex<[LastPart; 2]> = Mutex::new([(0, false, false); 2]);
+type LastPart = (u64, bool, bool);
+/// Seams across submissions the second value of `LAST_RUN` allows and the first does not: [the
+/// batch right before is of another run or of none, it is a part of this run].
+static SEAM_STALE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Seamless chunks across submissions: whether the
-/// batch handed over first in its submission meets its run's previous part
-/// without a barrier: that part was the last main-queue batch handed over,
-/// pure and without a write-back (whose kernel would race this one's marks),
-/// and this one is pure with its leading barrier marked (call before
-/// `note_run_order` notes it).
+/// Whether batch `s` right behind `last` meets its run's previous part without a barrier: that part
+/// is pure and without a write-back (whose kernel would race this one's marks), and this one is pure
+/// with its leading barrier marked.
+fn meets(last: LastPart, s: &super::defer::Seams) -> bool {
+    s.run != 0 && s.run == last.0 && last.1 && !last.2 && s.pure_run != 0 && s.has[super::defer::SEAM_LEAD]
+}
+
+/// Seamless chunks across submissions: whether the batch handed over first in its submission meets
+/// its run's previous part (`meets`), the last main-queue batch handed over (call before
+/// `note_run_order` notes this one).
 fn cross_seam(s: &super::defer::Seams) -> bool {
-    use super::defer::SEAM_LEAD;
-    let g = LAST_RUN.lock();
-    s.run != 0 && s.run == g.0 && g.1 && !g.2 && s.pure_run != 0 && s.has[SEAM_LEAD]
+    let g = *LAST_RUN.lock();
+    let [now, before] = g.map(|last| meets(last, s));
+    if before && !now {
+        SEAM_STALE[(g[0].0 == s.run) as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    if super::tune::seam_note() { now } else { before }
+}
+
+/// `LAST_RUN` after `part` (None: a batch without lists, of which nothing is known); `in_place`: in
+/// a group replayed in place.
+fn note_last(g: &mut [LastPart; 2], part: Option<&super::defer::Seams>, in_place: bool) {
+    let p = part.map_or((0, false, false), |s| (s.run, s.pure_run != 0, s.has[super::defer::SEAM_WB]));
+    g[0] = p;
+    if part.is_some() && !in_place {
+        g[1] = p;
+    }
+}
+
+/// A main-queue batch without lists is handed over: no seam behind it.
+fn note_no_lists() {
+    note_last(&mut LAST_RUN.lock(), None, false);
+}
+
+/// A part's leading barrier is cut only if the batch right before it is its run's open part, also
+/// where that batch went in a group replayed in place or had no lists.
+#[test]
+fn a_seam_needs_the_batch_right_before() {
+    let part = |run, pure: bool, wb| super::defer::Seams { has: [wb, true, true], pure_run: if pure { run } else { 0 }, run };
+    let (open, back, impure) = (part(7, true, false), part(7, true, true), part(7, false, false));
+    let mut g = [(0, false, false); 2];
+    let mut after = |steps: &[(Option<&super::defer::Seams>, bool)]| {
+        steps.iter().for_each(|&(p, in_place)| note_last(&mut g, p, in_place));
+        g.map(|last| meets(last, &open))
+    };
+    assert_eq!(after(&[(Some(&open), false)]), [true, true]);
+    // (The second value: what stood there before 2026-12-27.)
+    assert_eq!(after(&[(Some(&open), false), (Some(&open), true), (Some(&impure), true)]), [false, true]);
+    assert_eq!(after(&[(Some(&open), false), (Some(&back), true)]), [false, true]);
+    assert_eq!(after(&[(Some(&open), false), (None, false)]), [false, true]);
+    assert_eq!(after(&[(Some(&open), false), (Some(&part(8, true, false)), true)]), [false, true]);
+    assert_eq!(after(&[(Some(&open), false), (Some(&impure), true), (Some(&open), true)]), [true, true]);
+    assert_eq!(after(&[(Some(&impure), false)]), [false, false]);
 }
 
 /// A main-queue batch handed over on its own (or coalesced with others into
@@ -8547,7 +8597,7 @@ fn replay_main(l: super::defer::Lists, has_pre: bool) {
         cuts.push(Cut { kind: SEAM_LEAD, light: true });
         SEAMS[5].fetch_add(1, Ordering::Relaxed);
     }
-    note_run_order(&[s]);
+    note_run_order(&[s], false);
     if cuts.is_empty() {
         l.replay();
     } else {
@@ -8556,17 +8606,17 @@ fn replay_main(l: super::defer::Lists, has_pre: bool) {
 }
 
 /// Seamless chunks' census: main-queue batches as they are handed over in
-/// order, one submission's at a time (`seams`).
-fn note_run_order(seams: &[super::defer::Seams]) {
-    use super::defer::{SEAM_LEAD, SEAM_WB};
+/// order, one submission's at a time (`seams`; `in_place`: a group replayed in place).
+fn note_run_order(seams: &[super::defer::Seams], in_place: bool) {
+    use super::defer::SEAM_LEAD;
     let mut g = LAST_RUN.lock();
     for (k, s) in seams.iter().enumerate() {
-        if s.run != 0 && s.run == g.0 {
+        if s.run != 0 && s.run == g[0].0 {
             if k == 0 {
                 SEAM_ORDER[1].fetch_add(1, Ordering::Relaxed);
-                if g.1 && s.pure_run != 0 && s.has[SEAM_LEAD] {
+                if g[0].1 && s.pure_run != 0 && s.has[SEAM_LEAD] {
                     SEAM_ORDER[2].fetch_add(1, Ordering::Relaxed);
-                    if !g.2 {
+                    if !g[0].2 {
                         SEAM_ORDER[3].fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -8574,7 +8624,7 @@ fn note_run_order(seams: &[super::defer::Seams]) {
                 SEAM_ORDER[0].fetch_add(1, Ordering::Relaxed);
             }
         }
-        *g = (s.run, s.pure_run != 0, s.has[SEAM_WB]);
+        note_last(&mut g, Some(s), in_place);
     }
 }
 
@@ -8747,6 +8797,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 } else {
                     l.replay();
                 }
+            } else if !specs[i].1.on_c {
+                note_no_lists();
             }
             let (seq, s) = &specs[i];
             let waits = waits_open(s.xwait, s.wait, s.cpu_wait);
@@ -8766,6 +8818,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         if super::tune::submit_fuse_mode() == 2 && batch_value() >= LAST_MAIN_SUBMITTED.load(Ordering::Relaxed) {
             if let Some(l) = specs[i].1.lists.take() {
                 replay_main(l, specs[i].1.pre.is_some());
+            } else {
+                note_no_lists();
             }
             let (seq, s) = &specs[i];
             let waits = waits_open(s.xwait, s.wait, s.cpu_wait);
@@ -8830,6 +8884,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             if let Some(l) = s.lists.take() {
                 let has_pre = s.pre.is_some();
                 replay_main(l, has_pre);
+            } else {
+                note_no_lists();
             }
         }
         let table = match super::pagetable::pending_for(specs[j - 1].0, XQ_SUBMITTED.load(Ordering::Acquire)) {
@@ -34562,13 +34618,16 @@ pub fn status() -> String {
             RUN_HOLDS[1].load(Ordering::Relaxed) / 1000
         )
         + &format!(
-            "    seamless chunks: {} fused groups replayed so, {} prologues moved first, {} seams between a run's pure parts, {} write-backs left to a later batch, {} pure batches, {} seams across submissions, {} host barriers of pure parts without a write-back cut outside groups; merged prologues: {} pairs, {} groups' first batches without their leading barrier; held batches waiting on the GPU for an earlier batch's CPU effects: {}; run parts {} checked, {} pure, not pure by (mid-batch write-backs, CP writes, waited CP writes, timestamps, shadows in, merges, fills, fast clears, home write-backs, actions, promises, mirror mode, held/past/stamps) {:?}; consecutive parts in a fused group left apart by (earlier impure, later impure, later's barrier unmarked, earlier's write-back kept) {:?}; consecutive main-queue parts of one run in one submission {}, in different ones {} (both pure {}, the earlier without a write-back {})\n",
+            "    seamless chunks: {} fused groups replayed so, {} prologues moved first, {} seams between a run's pure parts, {} write-backs left to a later batch, {} pure batches, {} seams across submissions (`tune seam_note` {}; allowed by an older batch than the one before: {} behind another run's or none's, {} behind a part of its run), {} host barriers of pure parts without a write-back cut outside groups; merged prologues: {} pairs, {} groups' first batches without their leading barrier; held batches waiting on the GPU for an earlier batch's CPU effects: {}; run parts {} checked, {} pure, not pure by (mid-batch write-backs, CP writes, waited CP writes, timestamps, shadows in, merges, fills, fast clears, home write-backs, actions, promises, mirror mode, held/past/stamps) {:?}; consecutive parts in a fused group left apart by (earlier impure, later impure, later's barrier unmarked, earlier's write-back kept) {:?}; consecutive main-queue parts of one run in one submission {}, in different ones {} (both pure {}, the earlier without a write-back {})\n",
             SEAMS[0].load(Ordering::Relaxed),
             SEAMS[1].load(Ordering::Relaxed),
             SEAMS[2].load(Ordering::Relaxed),
             SEAMS[3].load(Ordering::Relaxed),
             SEAMS[4].load(Ordering::Relaxed),
             SEAMS[5].load(Ordering::Relaxed),
+            super::tune::seam_note() as u8,
+            SEAM_STALE[0].load(Ordering::Relaxed),
+            SEAM_STALE[1].load(Ordering::Relaxed),
             SEAMS[6].load(Ordering::Relaxed),
             SEAMS[7].load(Ordering::Relaxed),
             SEAMS[8].load(Ordering::Relaxed),
