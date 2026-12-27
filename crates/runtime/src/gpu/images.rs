@@ -18480,6 +18480,15 @@ impl Images {
         for &(b, n) in writes {
             keys.clear();
             self.owned.covered(b, n, |k| keys.push(k));
+            // DS_TRACE_IMAGE: a traced image the write meets without covering it (such a write is
+            // not applied), with the program bound when it was noted.
+            if trace_image_watch() != 0 {
+                for (k, img) in self.map.iter() {
+                    if traced_key(k.base, k.width) && !keys.contains(k) && k.base < b.saturating_add(n) && b < k.base + img.span {
+                        trace_image_event(k, format_args!("GPU buffer write {b:#x}+{n:#x} meets {:#x} of its {:#x} bytes, not applied (program {:#x})", (k.base + img.span).min(b + n) - k.base.max(b), img.span, BINDING_SHADER.with(|s| s.get())));
+                    }
+                }
+            }
             // (A borrowed texture shows its memory: a write over part of it counts too.)
             for (k, _) in self.borrowed.iter() {
                 let span = self.map.get(k).map_or(0, |i| i.span);
@@ -18492,7 +18501,7 @@ impl Images {
                 let span = img.span;
                 self.single_later.remove(&k);
                 if traced_key(k.base, k.width) {
-                    trace_image_event(&k, format_args!("GPU buffer write {b:#x}+{n:#x} covers it (overwritten {})", img.overwritten));
+                    trace_image_event(&k, format_args!("GPU buffer write {b:#x}+{n:#x} covers it (overwritten {}; program {:#x})", img.overwritten, BINDING_SHADER.with(|s| s.get())));
                 }
                 // (Every binding of this range a marked one.)
                 let is_marked = !marked.is_empty() && marked.iter().filter(|&&x| x == (b, n)).count() == writes.iter().filter(|&&x| x == (b, n)).count();
