@@ -12483,12 +12483,16 @@ pub(crate) mod tests {
             let checks = m.types_global_values.iter().any(|i| i.class.opcode == spirv::Op::Constant && i.operands == [Operand::LiteralBit64(0x1FFFF)]);
             (anew, checks)
         };
+        let _alone = HIGH_ADDRESSES_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         set_high_addresses(true);
         let (short, long) = (nops(1), nops(FRESH_HEADER_INSTS));
         set_high_addresses(false);
         assert_eq!(short, (0, false));
         assert!(long.0 > 0 && long.1, "{long:?}");
     }
+
+    /// Held by the tests that set `set_high_addresses` for the whole process: one at a time.
+    static HIGH_ADDRESSES_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Four dwords through a V# from a table, in a long program: the one access as ever, and behind
     /// it one loop for the dwords one by one, which the driver is told to leave a loop. In a short
@@ -12514,6 +12518,7 @@ pub(crate) mod tests {
             let whole = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.operands.contains(&Operand::LiteralBit32(16))).count();
             (kept, whole)
         };
+        let _alone = HIGH_ADDRESSES_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         set_high_addresses(true);
         let (short, long) = (looped(1), looped(FRESH_HEADER_INSTS));
         set_high_addresses(false);

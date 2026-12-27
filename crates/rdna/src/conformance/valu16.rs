@@ -310,7 +310,8 @@ fn family(name: &str, items: &[(Form, &Op)]) -> Case {
 
 /// The generated 16-bit cases.
 pub fn cases() -> Vec<Case> {
-    let scalar = scalar_ops();
+    let mut scalar = scalar_ops();
+    scalar.retain(|(o, _)| super::BEYOND_MSL || o.name != "v_ldexp_f16");
     let mut items = Vec::new();
     for (o, n) in &scalar {
         // Sources low, sources high, the result into the high half.

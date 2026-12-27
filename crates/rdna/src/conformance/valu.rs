@@ -434,11 +434,13 @@ fn dot_ops() -> Vec<Op> {
 
 /// The generated VALU cases.
 pub fn cases() -> Vec<Case> {
-    vec![
+    let dot = super::BEYOND_MSL.then(|| family("f16 dot", &dot_grid(), &dot_ops(), false));
+    let mut v = vec![
         family("f32", &f32_grid(), &f32_ops(), false),
-        family("f16 dot", &dot_grid(), &dot_ops(), false),
         family("f32 compares", &f32_cmp_grid(), &f32_cmp_ops(), true),
         family("integer", &int_grid(), &int_ops(), false),
         family("integer compares", &int_grid(), &int_cmp_ops(), true),
-    ]
+    ];
+    v.extend(dot);
+    v
 }
