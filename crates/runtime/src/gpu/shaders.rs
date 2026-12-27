@@ -8648,7 +8648,10 @@ fn holes_ahead(spec: &mut Spec, plan_key: u64, code_hash: u64, addr: u64, plan: 
     let mut add = 0;
     for (i, r) in resources.iter().enumerate().take(64).filter(|(i, _)| fits >> i & 1 != 0) {
         if let Resolved::Buffer(v) = r {
-            if v.byte_size().is_some_and(|n| super::exec::goes_past_a_hole(v.base, n)) {
+            // (One the mirror serves is placed there up to the hole by its binding, which notes
+            // nothing. Noted here, a program read a buffer through the page table that no binding
+            // had ever sent there.)
+            if v.byte_size().is_some_and(|n| super::exec::goes_past_a_hole(v.base, n) && !super::exec::bound_from_mirror(v.base, n)) {
                 add |= 1 << i;
                 if super::holes::is_scanned() {
                     continue;

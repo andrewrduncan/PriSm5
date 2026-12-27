@@ -253,7 +253,8 @@ static STORE: std::sync::OnceLock<(std::path::PathBuf, Mutex<(HashMap<u64, u64>,
 /// Plan keys prepared with bits from the file this start, and those bits' count (status line).
 static FROM_STORE: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 
-const STORE_HEAD: &str = "DSHOLES1";
+/// (2: a first version's files hold bits of buffers the mirror serves, noted before their binding.)
+const STORE_HEAD: &str = "DSHOLES2";
 
 fn store_on() -> bool {
     std::env::var("DS_HOLES_STORE").ok().as_deref() != Some("0")

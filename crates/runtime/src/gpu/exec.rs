@@ -1856,6 +1856,12 @@ pub(super) fn goes_past_a_hole(base: u64, size: u64) -> bool {
     matches!(mapped_short(base, end), Some(Some(run)) if run > base && super::holes::guest_mapped_behind(run, end, maps_generation()))
 }
 
+/// Whether a read-only binding of [base, base+size) is one the mirror serves (`fe2_place`), in its
+/// span or in slots: asked before the binding, so nothing is placed or given a slot by it.
+pub(super) fn bound_from_mirror(base: u64, size: u64) -> bool {
+    super::fe2::on() && (super::fe2::in_span(base, size) || super::resident::slot_fits(base, size))
+}
+
 /// Where the mapped run at `base` ends when it ends before `end`, so that no import can cover
 /// [base, end) (Some(None): nothing is mapped at `base`); None: it is mapped whole. A title binds
 /// the 4 GiB around its heap at hundreds of commands a frame, which was asked and refused anew at
@@ -13199,6 +13205,9 @@ mod span_lookup_tests {
         exec.wait_own();
         assert_ne!(super::super::holes::at(code + 0x400), 0, "the hole was not noted");
         assert_eq!(super::super::holes::AHEAD.load(Ordering::Relaxed), before + 1, "found by the binding, after the pipeline was made");
+        // Only one no binding takes from the mirror: such a one is cut at the hole and never noted.
+        assert!(super::goes_past_a_hole(table, 1 << 35), "the hole is gone");
+        assert!(!super::bound_from_mirror(table, 1 << 35), "a table of 32 GiB is not placed in the mirror");
         for a in [table, behind, code, out] {
             MEM.lock().unmap_range(a, a + len);
         }
