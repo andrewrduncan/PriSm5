@@ -2263,6 +2263,27 @@ fn published_any(
     flags.iter().any(|&f| f)
 }
 
+/// The surfaces bound without a stencil plane whose image has one (`Images::depth_to_join`): (address,
+/// DB_DEPTH_SIZE_XY). A pipeline made ahead of its draw takes its depth format from here; an
+/// entry gone stale costs a compile.
+static STENCIL_BESIDE: parking_lot::RwLock<Vec<(u64, u32)>> = parking_lot::RwLock::new(Vec::new());
+static STENCIL_BESIDE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn stencil_beside(base: u64, size: u32) -> bool {
+    STENCIL_BESIDE_ANY.load(std::sync::atomic::Ordering::Acquire) && super::tune::one_depth() && STENCIL_BESIDE.read().contains(&(base, size & 0x3FFF_3FFF))
+}
+
+fn note_stencil_beside(s: &Surface) {
+    let k = (s.base, (s.width - 1) | (s.height - 1) << 16);
+    if !stencil_beside(k.0, k.1) {
+        let mut g = STENCIL_BESIDE.write();
+        if !g.contains(&k) {
+            g.push(k);
+        }
+        STENCIL_BESIDE_ANY.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Depth surfaces of 16 bits with stencil, by address: they are held as D32_SFLOAT_S8_UINT (AMD
 /// has no D16_UNORM_S8_UINT), and their color views are still R16 unorm. GTA VI writes each
 /// pixel's material number through such a view and draws each material's tiles with depth equal
@@ -16516,7 +16537,8 @@ impl Images {
         #[cfg(target_os = "linux")]
         if lease::key_reserved(&old) { return Err("depth join involves native image work".into()); }
         let format = hal::Format::D32_SFLOAT_S8_UINT;
-        // (Both there: made while `tune one_depth` was 0. The one with stencil stays.)
+        // (Both there: made while `tune one_depth` was 0, or at once by two recorders of a run,
+        // each finding neither. Which was drawn last is not known; the one with stencil stays.)
         let there = self.by_base.get(&old.base).into_iter().flatten().filter(|k| k.format == format && k.width == old.width && k.height == old.height && !k.ty3d).copied().max_by_key(|k| k.layers);
         let new_key = there.unwrap_or(ImageKey { format, ..old });
         if there.is_none() {
@@ -16568,7 +16590,7 @@ impl Images {
         self.replaced(old, new_key);
         super::exec::bury_images(vec![Evicted { image: prev.image, mem: prev.mem, views: prev.views.values().copied().collect(), bytes: prev.bytes }]);
         DEPTH_JOINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        crate::info!("images: depth {:#x} {}x{} (layers {}, levels {}) bound with stencil and without: one image from now on, at flip {}", old.base, old.width, old.height, old.layers, old.levels, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+        crate::info!("images: depth {:#x} {}x{} (layers {}, levels {}) bound with stencil and without: one image from now on{}, at flip {}", old.base, old.width, old.height, old.layers, old.levels, if there.is_some() { " (both were there: the one with stencil kept)" } else { "" }, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
         Ok(new_key)
     }
 
@@ -21620,6 +21642,9 @@ impl Images {
             }
             key
         };
+        if s.format == hal::Format::D32_SFLOAT && k.format != s.format {
+            note_stencil_beside(s);
+        }
         if !is_depth(k.format) {
             let n = TARGET_STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if self.target_drawn.len() >= 1 << 20 {
@@ -24048,6 +24073,8 @@ mod promote_tests {
         assert_eq!((a.key, b.key), (joined, joined));
         assert_eq!((a.image, a.view), (b.image, b.view), "both forms bind one image");
         assert_eq!(b.format, F::D32_SFLOAT_S8_UINT, "a pipeline's depth format is its image's");
+        assert!(stencil_beside(plain.base, (W - 1) | (H - 1) << 16), "also of one made ahead");
+        assert!(!stencil_beside(plain.base, (W - 1) | H << 16));
         with(|im| {
             assert!(!im.map.contains_key(&old));
             assert!(im.clears_pending(&[joined]) && !im.clears_pending(&[old]), "the clear went with it");

@@ -2043,6 +2043,8 @@ pub(crate) struct GfxRegs {
     target_mask: u32,
     zinfo: u32,
     sinfo: u32,
+    /// Its depth surface has no stencil plane, but its image has (`images::stencil_beside`).
+    stencil_beside: bool,
     dctl: u32,
     db_render: u32,
     sctl: u32,
@@ -2069,6 +2071,7 @@ impl GfxRegs {
             col_format: target_formats(ctx(0x28714), ctx(0x2823C)),
             target_mask: ctx(0x28238) & ctx(0x2823C),
             zinfo: ctx(0x28040),
+            stencil_beside: ctx(0x28040) & 3 == 3 && ctx(0x28044) & 1 == 0 && images::stencil_beside(((ctx(0x28048) as u64) << 8) | ((ctx(0x28068) as u64 & 0xFF) << 40), ctx(0x2801C)),
             sinfo: ctx(0x28044),
             dctl: ctx(0x28800),
             db_render: ctx(0x28000),
@@ -2165,6 +2168,8 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
     let s_write = s_test && (g.refm | g.refm_bf) & 0x00FF_0000 != 0 && g.sctl & 0xFF_FFFF != 0;
     let clear_z = has_z && g.db_render & 1 != 0;
     let clear_s = has_s && g.db_render & 2 != 0;
+    // (The pipeline's depth format is the image's.)
+    let dformat = if g.stencil_beside { Some(hal::Format::D32_SFLOAT_S8_UINT) } else { dformat };
     let depth = if z_test || s_test || clear_z || clear_s { dformat } else { None };
     let mem_writes = vs.tr.plan.resources.iter().any(|r| r.written) || ps.is_some_and(|p| p.tr.plan.resources.iter().any(|r| r.written));
     if !any_color && !z_write && !s_write && !clear_z && !clear_s && !mem_writes {
