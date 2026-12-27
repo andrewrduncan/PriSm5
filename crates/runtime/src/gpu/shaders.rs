@@ -7332,6 +7332,13 @@ fn format_resources(insts: &[rdna::Inst], plan: &Plan) -> u64 {
 /// 3D-addressed sampled images bound 2D or 3D `ImageDim::D3OrD2`. The
 /// precompile, the compile bench and the guess report key them so.
 pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resources: &mut [ResSpec]) {
+    key_learned_as(code, insts, plan, resources, formats_at_run_time(plan.resources.len(), odd_null()));
+}
+
+/// `key_learned`; `many`: `formats_at_run_time`. Specs learned without it held whatever lay in the
+/// slots: 1,320 of 1,898 of GTA VI's large programs (2026-12-27), whose pipelines were made again
+/// in every run while its dispatches waited for a compile slot.
+fn key_learned_as(code: u64, insts: &[rdna::Inst], plan: &Plan, resources: &mut [ResSpec], many: bool) {
     let d3 = d3_resources(insts, plan);
     let (only2d, only2da) = if dim_by_instructions() { d2_resources(insts, plan) } else { (0, 0) };
     let formats = format_resources(insts, plan);
@@ -7339,6 +7346,7 @@ pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resource
         match *r {
             // (A raw buffer's format is not read: specs learned when it was kept.)
             ResSpec::Buffer { .. } if formats & (1 << i.min(63)) == 0 => *r = ResSpec::Buffer { format: 0, dst_sel: 0 },
+            ResSpec::Buffer { format, .. } if many && decodes_at_run_time(format) => *r = ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 },
             // (A program's one format kept, as preparations keep it:
             // `seed_formats` from its learned specs.)
             ResSpec::Buffer { format, dst_sel } if format != 0 && format != translate::FORMAT_RT && translate::rt_format_entry(format as u16) != 0 => {
@@ -7366,7 +7374,13 @@ pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resource
 ///
 /// Nor can a buffer whose format is read have one that does not exist: GTA VI's dispatches scanned
 /// ahead of execution (`compile::run`) find their tables not written yet.
+///
+/// With `odd_null`, nor a sampled texture of a shape its instructions cannot address: preparations
+/// bind none there.
 pub(crate) fn learned_fits(insts: &[rdna::Inst], plan: &Plan, resources: &[ResSpec]) -> bool {
+    if odd_null() && odd_image(insts, plan, resources).is_some_and(|(r, ..)| plan.resources.get(r).is_some_and(|x| !x.written)) {
+        return false;
+    }
     let formats = format_resources(insts, plan);
     let known = |f: u8| f == 0 || f == translate::FORMAT_RT || rdna::format::gfx10(f as u16).is_some();
     resources.iter().enumerate().all(|(i, r)| !matches!(r, ResSpec::Buffer { format, .. } if formats & (1 << i.min(63)) != 0 && !known(*format))) && insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).all(|i| {
@@ -7435,6 +7449,12 @@ fn raw_buffers_keep_no_format_past_64_resources() {
     let mut keyed = vec![buffer(109, 568), buffer(0, 0)];
     key_learned(1, &insts, &plan, &mut keyed);
     assert_eq!(keyed, [buffer(0, 0), buffer(0, 0)]);
+    // (Decoded at run time, whatever format it was learned with; the raw one still has none.)
+    for (format, dst_sel) in [(20, 516), (0, 112), (112, 38), (translate::FORMAT_RT, 0)] {
+        let mut keyed = vec![buffer(109, 568), buffer(format, dst_sel)];
+        key_learned_as(1, &insts, &plan, &mut keyed, true);
+        assert_eq!(keyed, [buffer(0, 0), buffer(translate::FORMAT_RT, 0)], "{format}");
+    }
     assert!(learned_fits(&insts, &plan, &[buffer(109, 568), buffer(20, 516)]), "the raw one's is not read");
     assert!(!learned_fits(&insts, &plan, &[buffer(0, 0), buffer(109, 568)]), "no such format");
     assert_eq!((low_bit(63), low_bit(64), low_bit(120)), (1 << 63, 0, 0));
