@@ -11754,6 +11754,45 @@ pub(crate) mod tests {
         }
     }
 
+    /// Pending case: a 32x32 image, mip 2 (8x8), texel (3,5).
+    /// Normalized host coordinates should be (3/8,5/8), rather than (3/32,5/32).
+    /// No saved program uses this combination. Validate on target hardware before a repair.
+    #[test]
+    #[ignore = "explicit-mip texel sampling needs hardware validation; current size query uses zero"]
+    fn texel_coordinates_at_explicit_mip_two() {
+        use crate::tables::*;
+        use rspirv::{dr::Operand, spirv::Op};
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        for (unrm, sampler) in [(1, ResSpec::Sampler), (0, ResSpec::TexelSampler)] {
+            let words = [
+                0x7e00_02ff, 3.0f32.to_bits(), // v0 = texel x
+                0x7e02_02ff, 5.0f32.to_bits(), // v1 = texel y
+                0x7e04_02ff, 2.0f32.to_bits(), // v2 = explicit mip
+                (0x3c << 26) | (op(MIMG, "image_sample_l") << 18) | (unrm << 12) | (0xf << 8) | (1 << 3),
+                (4 << 8) | (2 << 21),
+                (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18),
+                (4 << 8) | (3 << 16) | (0x80 << 24),
+                0xbf81_0000,
+            ];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 16, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 16;
+            spec.resources = plan.resources.iter().map(|r| match r.kind {
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 },
+                ResKind::Sampler => sampler,
+                _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+            }).collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let module = rspirv::dr::load_words(&out.spirv).unwrap();
+            let zero: Vec<_> = module.types_global_values.iter().filter(|i| i.class.opcode == Op::Constant && i.operands == [Operand::LiteralBit32(0)]).filter_map(|i| i.result_id).collect();
+            let queries: Vec<_> = module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).filter(|i| i.class.opcode == Op::ImageQuerySizeLod).collect();
+            assert_eq!(queries.len(), 1);
+            assert!(!matches!(queries[0].operands.get(1), Some(Operand::IdRef(id)) if zero.contains(id)), "texel normalization queries mip zero instead of the requested mip");
+        }
+    }
+
     /// The level a sample with gradients is counted at (`Spec::lod_stats`) is asked of the image as
     /// it is declared, one with layers and samples too.
     #[test]
