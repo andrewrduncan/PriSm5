@@ -671,6 +671,12 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
             buffer_identity(d, &mut incomplete, buffer, 0);
             unresolved!("image copy fields");
         }
+        Op::ResolveImage(src, a, dst, b, regions) => {
+            tag!("ResolveImage", a.as_raw(), b.as_raw(), regions.n);
+            image_identity(d, &mut incomplete, src);
+            image_identity(d, &mut incomplete, dst);
+            unresolved!("image resolve fields");
+        }
         Op::UpdateBuffer(buffer, offset, span) => {
             tag!("UpdateBuffer", offset);
             d.bytes(items::<u8>(list, span));
