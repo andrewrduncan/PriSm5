@@ -23558,7 +23558,8 @@ impl Images {
         let img = self.map.get_mut(&key).unwrap();
         let mut again = false;
         if mark_storage {
-            if matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && key.layers > 1 && !key.ty3d {
+            // (Also a view of one layer: an array here takes its first layer from it.)
+            if matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && !key.ty3d {
                 let stores = self.layer_stores.entry((key.base, key.width, key.height)).or_default();
                 if stores.len() < (base_layer + layer_count) as usize {
                     stores.resize((base_layer + layer_count) as usize, None);
@@ -24367,8 +24368,8 @@ mod promote_tests {
         assert_eq!(IMAGES_REPLACED.load(std::sync::atomic::Ordering::Acquire), replaced + 1);
     }
 
-    /// Two compute views of one depth array, each ending at the layers it stores: the array takes
-    /// each layer from its own view, not the older copy the other view has of it, and keeps the
+    /// Three compute views of one depth array, each ending at the layers it stores: the array takes
+    /// each layer from its own view, not the older copy another view has of it, and keeps the
     /// layers none stored since. (`tune depth_layers` 0: all from the newest view.)
     #[test]
     #[cfg(gpu_vulkan)]
@@ -24403,9 +24404,10 @@ mod promote_tests {
             assert!(super::super::tune::set("depth_layers", on));
             let mut t = Tsharp::decode(&[0; 8]);
             (t.base, t.format, t.ty, t.width, t.height, t.sw_mode, t.dst_sel) = (base, 22, 13, W, W, 9, 0xfac);
-            // Layer 1 through a view of two layers; 2 and 3 through one of four.
-            let (a, b) = (Tsharp { base_array: 1, depth: 1, ..t }, Tsharp { base_array: 2, depth: 3, ..t });
-            let len = guest_size(&Tsharp { depth: LAYERS - 1, ..t }).unwrap().next_multiple_of(crate::mem::PAGE);
+            // Layer 0 through a view of one layer, 1 through one of two, 2 and 3 through one of four.
+            let view = |base_array, depth| Tsharp { base_array, depth, ..t };
+            let (first, a, b) = (view(0, 1), view(1, 2), view(2, 4));
+            let len = guest_size(&Tsharp { depth: LAYERS, ..t }).unwrap().next_multiple_of(crate::mem::PAGE);
             crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "array views test").unwrap();
             let surface = Surface {
                 base, format: hal::Format::D32_SFLOAT, width: W, height: W, layers: LAYERS, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
@@ -24415,10 +24417,10 @@ mod promote_tests {
             assert_eq!(depth.key.layers, LAYERS);
             (0..LAYERS).for_each(|l| put(depth.image, hal::Aspects::DEPTH, l, 0.5));
             let store = |t: &Tsharp| with(|im| im.view_as(t, true, 1, None).unwrap().1);
-            let (ia, ib) = (store(&a), store(&b));
-            assert_ne!(ia, ib, "two images here for the one array there");
+            let (i0, ia, ib) = (store(&first), store(&a), store(&b));
+            assert!(i0 != ia && ia != ib && i0 != ib, "three images here for the one array there");
             // (Each view's older copy of the other's layer: 0.9.)
-            for (image, layer, v) in [(ia, 0, 0.9), (ia, 1, 0.25), (ib, 0, 0.9), (ib, 1, 0.9), (ib, 2, 0.75), (ib, 3, 0.75)] {
+            for (image, layer, v) in [(i0, 0, 0.2), (ia, 0, 0.9), (ia, 1, 0.25), (ib, 0, 0.9), (ib, 1, 0.9), (ib, 2, 0.75), (ib, 3, 0.75)] {
                 put(image, hal::Aspects::COLOR, layer, v);
             }
             let mut read = |exec: &mut super::super::exec::Exec| -> Vec<f32> {
@@ -24442,12 +24444,12 @@ mod promote_tests {
                 assert_eq!(got, [0.9, 0.9, 0.75, 0.75, 0.5, 0.5], "all of the newest view's");
                 continue;
             }
-            assert_eq!(got, [0.5, 0.25, 0.75, 0.75, 0.5, 0.5]);
+            assert_eq!(got, [0.2, 0.25, 0.75, 0.75, 0.5, 0.5]);
             // Layer 2 drawn in the array since, layer 1 stored again: only that one is taken.
             put(depth.image, hal::Aspects::DEPTH, 2, 0.6);
             store(&a);
             put(ia, hal::Aspects::COLOR, 1, 0.1);
-            assert_eq!(read(&mut exec), [0.5, 0.1, 0.6, 0.75, 0.5, 0.5]);
+            assert_eq!(read(&mut exec), [0.2, 0.1, 0.6, 0.75, 0.5, 0.5]);
         }
         assert!(super::super::tune::set("depth_layers", 1));
     }
