@@ -1897,6 +1897,8 @@ struct DepthMem {
     tiling: PlaneTiling,
     ours: u128,
     pending: u128,
+    /// Some layer is not ours: counted in `DEPTH_WAIT_BUCKETS` (with a region or not yet one).
+    waiting: bool,
     region: Option<(u32, u64)>,
     checked: u64,
 }
@@ -22226,7 +22228,7 @@ impl Images {
             return;
         }
         let Some(tiling) = s.planes[0] else { return };
-        let d = self.depth_mem.entry(key.base).or_insert(DepthMem { tiling, ours: 0, pending: 0, region: None, checked: u64::MAX });
+        let d = self.depth_mem.entry(key.base).or_insert(DepthMem { tiling, ours: 0, pending: 0, waiting: false, region: None, checked: u64::MAX });
         d.tiling = tiling;
         d.pending |= layer_mask(0, key.layers, key.layers);
         self.depth_grown(key);
@@ -22425,36 +22427,49 @@ impl Images {
     /// Watches the memory of depth image `key` (`slice` bytes a layer) while a layer of it is not
     /// ours (`check_depth_waiting` takes a write there), and no longer once all are. A region
     /// already watching the span stays as it is: its news are the look's, which re-arms it before
-    /// it reads (a take of other layers here must not swallow them).
-    fn depth_watch(&mut self, key: ImageKey, slice: u64) {
+    /// it reads (a take of other layers here must not swallow them). One that cannot be made now
+    /// (with page protection, `DS_TRACK=1`, not over unmapped pages) is tried again at each
+    /// look, the base waiting meanwhile. Whether a region was made now.
+    fn depth_watch(&mut self, key: ImageKey, slice: u64) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Relaxed};
-        let Some(d) = self.depth_mem.get_mut(&key.base) else { return };
+        let Some(d) = self.depth_mem.get_mut(&key.base) else { return false };
         let all = layer_mask(0, key.layers, key.layers);
         let span = slice * key.layers as u64;
         let want = d.ours & all != all;
+        if want != d.waiting {
+            d.waiting = want;
+            if want {
+                depth_wait_bucket(key.base).fetch_add(1, AcqRel);
+                DEPTH_WAITING.fetch_add(1, Relaxed);
+            } else {
+                depth_wait_bucket(key.base).fetch_sub(1, AcqRel);
+                DEPTH_WAITING.fetch_sub(1, Relaxed);
+            }
+        }
         if let Some((r, n)) = d.region {
             if want && n == span {
-                return;
+                return false;
             }
             super::track::unwatch(r);
             d.region = None;
-            depth_wait_bucket(key.base).fetch_sub(1, AcqRel);
-            DEPTH_WAITING.fetch_sub(1, Relaxed);
         }
         if want {
             if let Some(r) = super::track::watch(key.base, span) {
                 d.region = Some((r, span));
-                depth_wait_bucket(key.base).fetch_add(1, AcqRel);
-                DEPTH_WAITING.fetch_add(1, Relaxed);
+                return true;
             }
         }
+        false
     }
 
     /// The base of a depth image gone: its `DepthMem` and region go too.
     fn depth_forget(&mut self, base: u64) {
         use std::sync::atomic::Ordering::{AcqRel, Relaxed};
-        if let Some(DepthMem { region: Some((r, _)), .. }) = self.depth_mem.remove(&base) {
+        let Some(d) = self.depth_mem.remove(&base) else { return };
+        if let Some((r, _)) = d.region {
             super::track::unwatch(r);
+        }
+        if d.waiting {
             depth_wait_bucket(base).fetch_sub(1, AcqRel);
             DEPTH_WAITING.fetch_sub(1, Relaxed);
         }
@@ -22469,7 +22484,7 @@ impl Images {
         let t0 = std::time::Instant::now();
         let frame = super::FRAMES.load(Relaxed);
         DEPTH_FRESH.store(false, std::sync::atomic::Ordering::Release);
-        let bases: Vec<u64> = self.depth_mem.iter().filter(|(_, d)| d.region.is_some() || d.pending != 0).map(|(&b, _)| b).collect();
+        let bases: Vec<u64> = self.depth_mem.iter().filter(|(_, d)| d.waiting || d.pending != 0).map(|(&b, _)| b).collect();
         for base in bases {
             let key = self.by_base.get(&base).into_iter().flatten().filter(|k| is_depth(k.format) && !k.ty3d && self.map.contains_key(k)).copied().max_by_key(|k| k.layers);
             let Some(key) = key else {
@@ -22482,6 +22497,10 @@ impl Images {
             let region = d.region;
             let Some((_, slice, _)) = Self::depth_layer_bytes(&key, tiling) else { continue };
             let mut written = 0;
+            // (A region made only now: what came before it is not known, all not ours is taken.)
+            if region.is_none() && self.depth_watch(key, slice) {
+                written = !ours & !pending & layer_mask(0, key.layers, key.layers);
+            }
             if let (true, Some((region, _))) = (look, region) {
                 // (The CPU's write marks of the layers not ours only.)
                 for (first, n) in layer_runs(!ours & layer_mask(0, key.layers, key.layers), key.layers) {
