@@ -1042,6 +1042,17 @@ fn image(i: Image) -> Option<(ImageInfo, &'static ProtocolObject<dyn MTLTexture>
     Some((info, unsafe { IMAGES.object(i.0) }?))
 }
 
+/// A view in its own format of an image whose texture was made in another (a float image made
+/// RG32Uint for its 64-bit atomics, `create_image`): what a render pass clears or draws into.
+fn as_asked(info: &ImageInfo, tex: &ProtocolObject<dyn MTLTexture>) -> Option<Mtl<dyn MTLTexture>> {
+    let (pf, _) = pixel_format(info.format)?;
+    if pf != MTLPixelFormat::RG32Float || tex.pixelFormat() == pf {
+        return None;
+    }
+    let slices = if info.ty == MTLTextureType::Type3D { 1 } else { info.layers as usize };
+    unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices(pf, info.ty, NSRange::new(0, info.levels as usize), NSRange::new(0, slices)) }
+}
+
 fn count(base: u32, n: u32, total: u32) -> u32 {
     if n == Subresources::REMAINING { total.saturating_sub(base) } else { n }
 }
@@ -1677,7 +1688,7 @@ impl GpuBackend for Metal {
         let _internal = Internal::begin(cmd, "copy image");
         let (Some((si, st)), Some((di, dt))) = (image(src), image(dst)) else { return };
         let mut r = rec(cmd);
-        let same = pixel_format(si.format).map(|p| p.0) == pixel_format(di.format).map(|p| p.0);
+        let same = st.pixelFormat() == dt.pixelFormat();
         for c in regions {
             let s3 = si.ty == MTLTextureType::Type3D;
             let d3 = di.ty == MTLTextureType::Type3D;
@@ -1751,6 +1762,7 @@ impl GpuBackend for Metal {
             }
         };
         let mut r = rec(cmd);
+        let asked = as_asked(&di, dt);
         for b in regions {
             let (s, d) = (b.src_subresource, b.dst_subresource);
             let view = unsafe { st.newTextureViewWithPixelFormat_textureType_levels_slices(spf, MTLTextureType::Type2DArray, NSRange::new(s.mip_level as usize, 1), NSRange::new(0, si.layers as usize)) };
@@ -1780,7 +1792,7 @@ impl GpuBackend for Metal {
                 let a = r.ring.write(&args);
                 let rp = MTL4RenderPassDescriptor::new();
                 let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
-                att.setTexture(Some(dt));
+                att.setTexture(Some(asked.as_deref().unwrap_or(dt)));
                 att.setLevel(d.mip_level as usize);
                 att.setSlice((d.base_array_layer + l) as usize);
                 att.setLoadAction(MTLLoadAction::Load);
@@ -1799,6 +1811,7 @@ impl GpuBackend for Metal {
             }
             r.views.push(view);
         }
+        r.views.extend(asked);
     }
     fn clear_color_image(cmd: Cmd, image_: Image, _layout: Layout, value: ClearColor, ranges: &[Subresources]) {
         let _internal = Internal::begin(cmd, "clear color");
@@ -1807,6 +1820,8 @@ impl GpuBackend for Metal {
             once!("metal: clears of {:?} images (not renderable) are not implemented; skipped", info.format);
             return;
         }
+        let asked = as_asked(&info, tex);
+        let tex = asked.as_deref().unwrap_or(tex);
         let mut r = rec(cmd);
         each_target(tex, &info, ranges, |level, slice, plane| {
             let rp = MTL4RenderPassDescriptor::new();
@@ -1822,6 +1837,7 @@ impl GpuBackend for Metal {
                 r.end_render(&e);
             }
         });
+        r.views.extend(asked);
     }
     fn clear_depth_stencil_image(cmd: Cmd, image_: Image, _layout: Layout, depth: f32, stencil: u32, ranges: &[Subresources]) {
         let _internal = Internal::begin(cmd, "clear depth");

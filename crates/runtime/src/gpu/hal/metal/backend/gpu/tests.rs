@@ -1523,12 +1523,12 @@ fn image_atomics_of_64_bits_are_whole() {
     copy.push(0x7E04_0303); // v_mov_b32 v2, v3
     copy.extend(mimg("image_store", 1, 8));
     copy.push(0xBF81_0000);
-    let build = |w: &[u32]| {
+    let build = |w: &[u32], class: tr::NumClass| {
         let code = rdna::decode_program(w).unwrap();
         let plan = rdna::analysis::analyze(&code, 8, 0);
         let mut spec = lds_spec(0);
         (spec.user_sgprs, spec.cs_rsrc2, spec.dump) = (8, 1 << 7, None);
-        spec.resources = plan.resources.iter().map(|_| tr::ResSpec::Image { dim: tr::ImageDim::D2, class: tr::NumClass::Uint, depth: false, order: 0 }).collect();
+        spec.resources = plan.resources.iter().map(|_| tr::ResSpec::Image { dim: tr::ImageDim::D2, class, depth: false, order: 0 }).collect();
         assert_eq!((tr::image_atomic64_res(&code, &plan, &spec), tr::atomic64_fallbacks(&code, &plan, &spec)), (1, [0; 3]));
         let o = tr::translate(&code, &plan, &spec).unwrap();
         assert!(o.warnings.is_empty(), "{:?}", o.warnings);
@@ -1540,15 +1540,15 @@ fn image_atomics_of_64_bits_are_whole() {
         (p, o)
     };
     let other = host(1 << 16);
-    {
-        let format = Format::R32G32_UINT;
+    // (A float image too: hair's motion vectors, the nearest strand's kept by a depth.)
+    for (format, class) in [(Format::R32G32_UINT, tr::NumClass::Uint), (Format::R32G32_SFLOAT, tr::NumClass::Float)] {
         for (name, start) in [("image_atomic_umax", 0u8), ("image_atomic_umin", 0xFF)] {
             let img = image2d(format, 4, 2, 1, 1, ImageUsage::STORAGE);
             let v = [crate::gpu::hal::image_binding(view(img, Format::R64_UINT, ViewUsage::Storage))];
             let up = host(64);
             bytes(&up).fill(start);
             let rb = host(64);
-            let programs = [(build(&race(name)), 1024), (build(&copy), 1)];
+            let programs = [(build(&race(name), class), 1024), (build(&copy, class), 1)];
             one_shot(|c| {
                 M::copy_buffer_to_image(c, up.buffer, img, Layout::General, &[region(Aspects::COLOR, 4, 2, 1, 1)]);
                 for ((p, o), groups) in &programs {
@@ -1573,6 +1573,109 @@ fn image_atomics_of_64_bits_are_whole() {
                 assert_eq!(got[4 + x as usize], want, "{format:?} {name}: texel {x} loaded and stored");
             }
         }
+    }
+    // Such a float image is cleared and copied by its values all the same.
+    let usage = ImageUsage::STORAGE | ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST | ImageUsage::COLOR_TARGET;
+    let (a, plain) = (image2d(Format::R32G32_SFLOAT, 4, 2, 1, 1, usage), image2d(Format::R32G32_SFLOAT, 4, 2, 1, 1, ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST));
+    let rb = host(64);
+    one_shot(|c| {
+        let all = Subresources { aspects: Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+        M::clear_color_image(c, a, Layout::General, ClearColor::Float([1.5, -0.25, 0.0, 0.0]), &[all]);
+        barrier(c);
+        let sub = ImageLayers { aspect_mask: Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+        let whole = ImageCopy { src_subresource: sub, src_offset: Default::default(), dst_subresource: sub, dst_offset: Default::default(), extent: Extent3D { width: 4, height: 2, depth: 1 } };
+        M::copy_image(c, a, Layout::General, plain, Layout::General, &[whole]);
+        barrier(c);
+        M::copy_image_to_buffer(c, plain, Layout::General, rb.buffer, &[region(Aspects::COLOR, 4, 2, 1, 1)]);
+    });
+    assert!(u32s(&rb)[..16].chunks(2).all(|t| t == [1.5f32.to_bits(), (-0.25f32).to_bits()]), "{:x?}", &u32s(&rb)[..16]);
+}
+
+/// 64-bit buffer atomics on a device without them: a pair one lane swaps in is read whole by the
+/// others that poll it with an or of 0 (a chained prefix sum's value and state: GTA VI's tree
+/// building), and sums and bits of many lanes are all kept. Synthetic code, no title data.
+#[test]
+fn buffer_atomics_of_64_bits_are_whole() {
+    use rdna::translate::{self as tr, BindingKind as B};
+    let op = |n: &str| rdna::tables::MUBUF.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+    let mubuf = |n: &str, glc: u32, addr: u32, data: u32| [0x38 << 26 | op(n) << 18 | 1 << 13 | glc << 14, 0x80 << 24 | data << 8 | addr];
+    let vop2 = |op: u32, d: u32, a: u32, b: u32| op << 25 | d << 17 | b << 9 | a;
+    let mov = |d: u32, a: u32| 0x7E00_0200 | d << 17 | a;
+    let (and, or, xor, add, shl) = (0x1B, 0x1C, 0x1D, 0x25, 0x1A);
+    let v = |n: u32| 256 + n;
+    let k = |n: u32| 128 + n;
+    // v4 = the lane's number in the dispatch, v5 = the same; v19 = one of four slots.
+    let mut w = vec![mov(4, 8), vop2(shl, 4, k(6), 4), vop2(add, 4, v(4), 0), mov(5, v(4)), vop2(and, 19, k(3), 0), mov(12, k(0)), mov(20, k(0))];
+    for _ in 0..8 {
+        w.extend(mubuf("buffer_atomic_swap_x2", 0, 19, 4));
+        w.extend([mov(9, k(0)), mov(10, k(0))]);
+        w.extend(mubuf("buffer_atomic_or_x2", 1, 19, 9));
+        w.push(0xBF8C_0000); // s_waitcnt 0
+        w.extend([vop2(xor, 11, v(9), 10), vop2(or, 12, v(11), 12)]);
+        // (And whether it is another lane's: a read the compiler answers with the value just written tests nothing.)
+        w.extend([vop2(xor, 11, v(9), 4), vop2(or, 20, v(11), 20)]);
+        // (Other values the next time.)
+        w.extend([vop2(xor, 4, k(64), 4), vop2(add, 4, v(4), 4), mov(5, v(4))]);
+    }
+    // Slot 8: any difference seen. Slot 7: values of other lanes seen. Slot 5: a sum with carries. Slot 6: a bit in each half.
+    w.push(mov(13, k(8)));
+    w.extend(mubuf("buffer_atomic_or", 0, 13, 12));
+    w.push(mov(13, k(7)));
+    w.extend(mubuf("buffer_atomic_or", 0, 13, 20));
+    w.extend([mov(13, k(5)), mov(14, 193), mov(15, k(0))]); // (193: -1)
+    w.extend(mubuf("buffer_atomic_add_x2", 0, 13, 14));
+    w.extend([mov(16, 8), vop2(and, 16, k(31), 16)]);
+    w.extend([vop2(and, 17, k(31), 0), mov(18, k(1)), vop2(shl, 14, v(17), 18), vop2(shl, 15, v(16), 18), mov(13, k(6))]);
+    w.extend(mubuf("buffer_atomic_or_x2", 0, 13, 14));
+    w.push(0xBF81_0000);
+    let code = rdna::decode_program(&w).unwrap();
+    let plan = rdna::analysis::analyze(&code, 8, 0);
+    let mut spec = lds_spec(0);
+    (spec.user_sgprs, spec.cs_rsrc2, spec.dump) = (8, 1 << 7, None);
+    spec.resources = plan.resources.iter().map(|_| tr::ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+    let o = tr::translate(&code, &plan, &spec).unwrap();
+    assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+    let bindings: Vec<BindingDesc> = o.bindings.iter().map(|b| BindingDesc { binding: b.binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE }).collect();
+    let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 }];
+    let push_constants: &[PushRange] = if o.sgpr_pc.is_some() { &pc } else { &[] };
+    let p = M::build_compute(&ComputeBuild { spirv: &o.spirv, bindings: &bindings, push_mode: true, push_constants, cache_key: None, program_hash: None, temporary: None }).unwrap();
+    let (sgpr, data, other) = (host(1 << 16), host(1 << 16), host(1 << 16));
+    // (The V#: 8 bytes a record.)
+    u32s(&sgpr)[..4].copy_from_slice(&[0, 8 << 16, 1024, 0x16204]);
+    // (Its bound range: bias, stride, bytes, records.)
+    let info = tr::res_info_offset(&plan) as usize;
+    u32s(&sgpr)[info..info + 4].copy_from_slice(&[0, 8, 1 << 16, 1024]);
+    let binds: Vec<(u32, DescKind, BufferRange)> = o
+        .bindings
+        .iter()
+        .map(|b| {
+            let buf = match b.kind {
+                B::SgprData => &sgpr,
+                B::Buffer(_) => &data,
+                _ => &other,
+            };
+            (b.binding, DescKind::StorageBuffer, M::buffer_range(buf.buffer, 0, buf.size))
+        })
+        .collect();
+    let groups = 1024u64;
+    for round in 0..20 {
+        u32s(&data).fill(0);
+        one_shot(|c| {
+            M::bind_pipeline(c, BindPoint::Compute, p.pipeline);
+            M::push_bindings(c, BindPoint::Compute, p.layout, &binds, &[]);
+            if o.sgpr_pc.is_some() {
+                M::push_constants(c, p.layout, ShaderStages::COMPUTE, 0, &[0; 4]);
+            }
+            M::dispatch(c, groups as u32, 1, 1);
+        });
+        let d = u32s(&data);
+        let slot = |i: usize| d[2 * i] as u64 | (d[2 * i + 1] as u64) << 32;
+        assert!(slot(0) != 0 && d[14] != 0, "round {round}: nothing swapped in, or no lane read another's");
+        assert_eq!(
+            (d[16], slot(5), slot(6)),
+            (0, groups * 64 * 0xFFFF_FFFF, u64::MAX),
+            "round {round}: halves of different swaps read together (bits that differed), the sum, the bits"
+        );
     }
 }
 

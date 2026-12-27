@@ -2057,7 +2057,8 @@ pub fn atomic64_fallbacks(code: &[Inst], plan: &Plan, spec: &Spec) -> [u32; 3] {
     for i in code {
         let Some(name) = i.name() else { continue };
         if name.starts_with("buffer_atomic_") && name.ends_with("_x2") && !buffers {
-            n[0] += 1;
+            // (Sums and bits are kept by an atomic on each half.)
+            n[0] += !["add", "sub", "and", "or", "xor"].iter().any(|op| name.strip_prefix("buffer_atomic_").and_then(|x| x.strip_suffix("_x2")) == Some(op)) as u32;
         } else if (name.starts_with("global_atomic_") || name.starts_with("flat_atomic_")) && name.ends_with("_x2") && !buffers {
             n[1] += 1;
         } else if name.starts_with("image_atomic_") && is_image_atomic64(i) && !plan.inst_res.get(&i.pc).is_some_and(|&(ri, _)| ri < 64 && wide & (1 << ri) != 0) {
@@ -2078,8 +2079,8 @@ pub fn is_image_atomic64(i: &Inst) -> bool {
 
 /// Image resources (bit n: resource n) that `code`'s 64-bit image atomics use,
 /// declared R64 when [`image_int64_atomics`] (bound through an R64 view). Not one that also takes
-/// an atomic the device lacks ([`image_int64_minmax`]), and there only an unsigned one: Metal has
-/// them on textures made RG32Uint, none on RG32Float or RG32Sint.
+/// an atomic the device lacks ([`image_int64_minmax`]), and there no signed one: Metal has them on
+/// textures made RG32Uint, as its backend makes the float ones too, none on RG32Sint.
 pub fn image_atomic64_res(code: &[Inst], plan: &Plan, spec: &Spec) -> u64 {
     if !image_int64_atomics() {
         return 0;
@@ -2088,7 +2089,7 @@ pub fn image_atomic64_res(code: &[Inst], plan: &Plan, spec: &Spec) -> u64 {
         code.iter()
             .filter(|i| i.name().is_some_and(|n| n.starts_with("image_atomic_")) && (is_image_atomic64(i) && has_image_atomic64(i)) == has)
             .filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri))
-            .filter(|&ri| ri < 64 && (!image_int64_minmax() || matches!(spec.resources.get(ri), Some(ResSpec::Image { class: NumClass::Uint, .. }))))
+            .filter(|&ri| ri < 64 && (!image_int64_minmax() || matches!(spec.resources.get(ri), Some(ResSpec::Image { class: NumClass::Uint | NumClass::Float, .. }))))
             .fold(0u64, |m, ri| m | 1 << ri)
     };
     if image_int64_minmax() { of(true) & !of(false) } else { of(true) }
@@ -2855,7 +2856,7 @@ pub(crate) struct T<'a> {
     /// with backward branches; see [`LOOP_LIMIT`]).
     pub watchdog: Option<Word>,
     pub loop_ctr: Option<Word>,
-    /// Passes of the outermost loops that wait for other waves (`waits_on_others`); `loop_ctr`
+    /// Passes of the loops that wait for other waves (`waits_on_others`, `polls`); `loop_ctr`
     /// then counts from the last of them on, and no wave stops because another did.
     pub wait_ctr: Option<Word>,
     /// Their consecutive idle passes (with `wait_idle`).
@@ -6688,12 +6689,16 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.loop_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
         tr.stop_at = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
         // (Structured loops only: the dispatcher knows no headers.)
-        // (Only with `wait_idle`, which bounds such a loop's idle waves: the longer limit without
-        // `watchdog_join` could hold the queue past the driver's timeout in a title not looked at.)
-        if wait_idle() > 0 && matches!(spec.stage, Stage::Compute) && !has_pc_ops(code) && !spec.force_dispatcher && !spec.dispatcher_for_loops {
+        // (Those that share out work only with `wait_idle`, which bounds such a loop's idle waves: the
+        // longer limit without `watchdog_join` could hold the queue past the driver's timeout in a
+        // title not looked at. A poll keeps a join of its own, `poll_join`.)
+        if matches!(spec.stage, Stage::Compute) && !has_pc_ops(code) && !spec.force_dispatcher && !spec.dispatcher_for_loops {
             let loops = loop_ranges(code, &block_starts(code)).unwrap_or_default();
-            if loops.iter().any(|&l| waits_on_others(code, &loops, l)) {
+            let shares = wait_idle() > 0 && loops.iter().any(|&l| waits_on_others(code, &loops, l));
+            if shares || loops.iter().any(|&l| polls(code, &loops, l)) {
                 tr.wait_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+            }
+            if shares {
                 tr.idle_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
             }
         }
@@ -8933,6 +8938,24 @@ fn waits_on_others(code: &[Inst], loops: &[(u32, u32)], l: (u32, u32)) -> bool {
     !loops.iter().any(|&(h, e)| h < l.0 && l.0 < e) && code.iter().any(|i| i.pc >= l.0 && i.pc < l.1 && i.glc() && i.name().is_some_and(|n| n.contains("_atomic_")))
 }
 
+/// Whether loop `l`, however deep, only waits for what another wave or workgroup writes: it holds
+/// no other loop, reads memory past the caches (glc) and writes none. A chained prefix sum polls
+/// the partition before its own so (GTA VI's ray tracing library: its radix sorts with a plain
+/// load, two loops deep). Counted with the program's other rounds, a wait of more than ~35 ms was
+/// taken for an endless loop, the sort stopped half done, and the tree built from it had cycles:
+/// every program that walked it then ran to its own limit (Metal, 2026-12-27).
+fn polls(code: &[Inst], loops: &[(u32, u32)], l: (u32, u32)) -> bool {
+    let mut reads = false;
+    for i in code.iter().filter(|i| i.pc >= l.0 && i.pc < l.1) {
+        let Some(n) = i.name() else { continue };
+        if n.contains("_store_") || n.starts_with("ds_") && !n.starts_with("ds_read") {
+            return false;
+        }
+        reads |= i.glc() && ["buffer_load_", "tbuffer_load_", "global_load_", "flat_load_", "buffer_atomic_", "global_atomic_", "flat_atomic_"].iter().any(|p| n.starts_with(p));
+    }
+    reads && !loops.iter().any(|&(h, _)| h > l.0 && h < l.1)
+}
+
 /// Structured control flow (see the module documentation): the blocks of
 /// [lo, hi) in address order, loops as structured loops.
 fn emit_structured(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(u32, u32)]) -> R<()> {
@@ -9217,7 +9240,7 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
 /// limit itself once another invocation was stopped).
 fn watchdog_join(tr: &mut T, n: Word) -> R<Word> {
     let (Some(wd), Some(ctr)) = (tr.watchdog, tr.loop_ctr) else { return Ok(n) };
-    if loop_limit() <= WATCHDOG_JOIN || tr.wait_ctr.is_some() {
+    if loop_limit() <= WATCHDOG_JOIN || tr.idle_ctr.is_some() {
         return Ok(n);
     }
     let bt = tr.t.bool_;
@@ -9240,6 +9263,30 @@ fn watchdog_join(tr: &mut T, n: Word) -> R<Word> {
         ok(tr.b.store(ctr, m, None, []))
     })?;
     e(tr.b.load(u, None, ctr, None, []))
+}
+
+/// `watchdog_join` for a loop that polls (`polls`), whose passes `count` holds: from `loop_limit`
+/// passes on it goes on (to `WAIT_LIMIT` times as many) only while no invocation of the batch was
+/// stopped. What it waits for may never come then, and waits one after another would hold the
+/// queue past the driver's timeout.
+fn poll_join(tr: &mut T, count: Word, n: Word) -> R<Word> {
+    let Some(wd) = tr.watchdog else { return Ok(n) };
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let (first, mask, z) = (tr.u(loop_limit()), tr.u(WATCHDOG_JOIN_EVERY - 1), tr.u(0));
+    let past = e(tr.b.u_greater_than_equal(bt, None, n, first))?;
+    let low = e(tr.b.bitwise_and(u, None, n, mask))?;
+    let tick = e(tr.b.i_equal(bt, None, low, z))?;
+    let check = e(tr.b.logical_and(bt, None, past, tick))?;
+    tr.guarded(check, &mut |tr| {
+        let p = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, z]))?;
+        let scope = tr.u(spirv::Scope::Device as u32);
+        let v = e(tr.b.atomic_load(u, None, p, scope, z))?;
+        let stopped = e(tr.b.i_not_equal(bt, None, v, z))?;
+        let lim = tr.u(loop_limit().saturating_mul(WAIT_LIMIT));
+        let m = e(tr.b.select(u, None, stopped, lim, n))?;
+        ok(tr.b.store(count, m, None, []))
+    })?;
+    e(tr.b.load(u, None, count, None, []))
 }
 
 /// The loop with header `h` over blocks `lo..hi`: repeats while the next
@@ -9277,7 +9324,9 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
     let mut again = e(tr.b.i_equal(bt, None, pc, kh))?;
     if let Some(ctr) = tr.loop_ctr {
         // (A loop with a time limit keeps it, whatever else it waits for.)
-        let waits = tr.wait_ctr.filter(|_| timed.is_none() && loops.iter().find(|l| l.0 == h).is_some_and(|&l| waits_on_others(code, loops, l)));
+        let waits = tr.wait_ctr.filter(|_| timed.is_none() && loops.iter().find(|l| l.0 == h).is_some_and(|&l| tr.idle_ctr.is_some() && waits_on_others(code, loops, l) || polls(code, loops, l)));
+        // (Leaving for want of work is for the loops that share it out: a poll needs its answer.)
+        let shares = loops.iter().find(|l| l.0 == h).is_some_and(|&l| waits_on_others(code, loops, l));
         let count = waits.unwrap_or(ctr);
         let n = e(tr.b.load(tr.t.u32, None, count, None, []))?;
         let (z0, one) = (tr.u(0), tr.u(1));
@@ -9296,7 +9345,7 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
                 let n = if waits.is_some() {
                     let z = tr.u(0);
                     ok(tr.b.store(ctr, z, None, []))?;
-                    n
+                    if shares { n } else { poll_join(tr, count, n)? }
                 } else {
                     watchdog_join(tr, n)?
                 };
@@ -9318,7 +9367,7 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
         again = e(tr.b.logical_and(bt, None, again, go))?;
         if let Some(idle) = tr.idle_ctr {
             let i = e(tr.b.load(tr.t.u32, None, idle, None, []))?;
-            if waits.is_some() {
+            if waits.is_some() && shares {
                 let i = e(tr.b.i_add(tr.t.u32, None, i, one))?;
                 ok(tr.b.store(idle, i, None, []))?;
                 // The program ends there, not stopped (no record).
@@ -13775,6 +13824,27 @@ pub(crate) mod tests {
         };
         assert_eq!(of(1), (true, false));
         assert_eq!(of(0), (false, false));
+        // A plain load past the caches polls, as deep as it may be; one through them, or beside a
+        // store, does not. (buffer_load_dword v0, s[0:3]; buffer_store_dword v0, s[0:3])
+        let polled = |glc: u32, store: bool| {
+            let second = if store { [0xe070_0000, 0x8000_0000] } else { [0xbf80_0000; 2] };
+            let w = [0xe030_0000 | glc << 14, 0x8000_0000, second[0], second[1], 0xbf07_8004, 0xbf85_fffa, 0xbf81_0000];
+            let code = crate::decode_program(&w).unwrap();
+            let loops = loop_ranges(&code, &block_starts(&code)).unwrap();
+            assert_eq!(loops, [(0, 24)]);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 5;
+            let plan = crate::analysis::analyze(&code, 5, 0);
+            spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; plan.resources.len()];
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            // (The longer limit is among its constants.)
+            let long = wellformed::ops(&out.spirv).any(|(op, i)| op == 43 && i.last() == Some(&(LOOP_LIMIT * WAIT_LIMIT)));
+            (polls(&code, &loops, loops[0]), polls(&code, &[(0, 32), (0, 24)], loops[0]), long)
+        };
+        assert_eq!(polled(1, false), (true, true, true));
+        assert_eq!(polled(0, false), (false, false, false));
+        assert_eq!(polled(1, true), (false, false, false));
     }
 
     /// Dual-source blending (`MrtSpec::SOURCE1`): the MRT1 export is the output at location 0,
@@ -14797,7 +14867,7 @@ pub(crate) mod tests {
 
     /// Metal's 64-bit image atomics (`image_int64_minmax`): a maximum that returns nothing is one
     /// marked 64-bit write; one that returns the old value, or shares its image with an exchange,
-    /// or is on a float image, stays on the low 32 bits and is counted.
+    /// stays on the low 32 bits and is counted.
     #[test]
     fn image_atomic64_minmax_only() {
         use crate::tables::*;
@@ -14833,7 +14903,7 @@ pub(crate) mod tests {
         set_image_int64_atomics(false);
         set_image_int64_minmax(false);
         assert_eq!(max, (1, 0, 1, 0));
-        assert_eq!(float, (0, 1, 0, 1));
+        assert_eq!(float, (1, 0, 1, 0));
         assert_eq!(returned, (0, 1, 0, 1));
         assert_eq!(shared, (0, 2, 0, 2));
     }

@@ -483,7 +483,8 @@ pub(super) fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word
             let one = tr.u(1);
             let idx1 = e(tr.b.i_add(u, None, idx, one))?;
             let (p0, inr) = dword_ref(tr, var, idx)?;
-            let wide = if crate::translate::buffer_int64_atomics() { u64_ref(tr, var, idx)? } else { None };
+            let pair = u64_ref(tr, var, idx)?;
+            let wide = if crate::translate::buffer_int64_atomics() { pair } else { None };
             let (p1, inr) = match wide {
                 Some((_, inr64)) => (p0, inr64.or(inr)),
                 None => (dword_ref(tr, var, idx1)?.0, inr),
@@ -500,7 +501,7 @@ pub(super) fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word
             tr.guarded(act, &mut |tr| {
                 let old = match wide {
                     Some((p, _)) => atomic_u64(tr, &op, p, v, cmp)?,
-                    None => atomic_x2(tr, &op, p0, p1, v, cmp)?,
+                    None => buffer_atomic_x2(tr, &op, p0, p1, pair.map(|p| p.0), v, cmp)?,
                 };
                 match old {
                     Some((l, h)) if glc => {

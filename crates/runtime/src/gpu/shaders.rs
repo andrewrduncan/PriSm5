@@ -8344,7 +8344,7 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     let atomic_float_res = rdna::translate::image_atomic_float_res(insts, plan, &key_spec);
     let atomic64_fallbacks = rdna::translate::atomic64_fallbacks(insts, plan, &key_spec);
     if atomic64_fallbacks != [0; 3] {
-        note_atomic64_program(program_hash, atomic64_fallbacks);
+        note_atomic64_program(program_hash, atomic64_fallbacks, insts, plan, &key_spec);
     }
     #[cfg(gpu_metal)]
     let vsharp_candidates = if gpu_vsharp() && key_spec.stage != Stage::Compute && plan.calls.is_empty() {
@@ -8381,7 +8381,7 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
 static ATOMIC64_PROGRAMS: Mutex<Option<(std::collections::HashSet<u64>, [u64; 3])>> = Mutex::new(None);
 static ATOMIC64_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn note_atomic64_program(program: u64, n: [u32; 3]) {
+fn note_atomic64_program(program: u64, n: [u32; 3], insts: &[rdna::Inst], plan: &Plan, spec: &rdna::translate::Spec) {
     let mut g = ATOMIC64_PROGRAMS.lock();
     let (seen, sum) = g.get_or_insert_with(Default::default);
     if !seen.insert(program) {
@@ -8390,6 +8390,16 @@ fn note_atomic64_program(program: u64, n: [u32; 3]) {
     for k in 0..3 {
         sum[k] += n[k] as u64;
     }
+    // (Which: the instruction, its place, whether it returns the old value, its resource.)
+    let list: Vec<String> = insts
+        .iter()
+        .filter(|i| i.name().is_some_and(|n| n.contains("_atomic_") && (n.ends_with("_x2") || rdna::translate::is_image_atomic64(i))))
+        .map(|i| {
+            let r = plan.inst_res.get(&i.pc).map(|&(ri, _)| ri);
+            format!("{} at {:#x} glc {} {:?}", i.name().unwrap_or("?"), i.pc, i.glc(), r.and_then(|r| spec.resources.get(r)))
+        })
+        .collect();
+    crate::info!("gpu: program {program:016x} ({} instructions): {}", insts.len(), list.join("; "));
     crate::info!(
         "gpu: program {program:016x} has 64-bit atomics this device lacks: {} on buffers (a read and a write other waves can come between), {} through flat or global memory (left out), {} on images (on the low 32 bits)",
         n[0], n[1], n[2]

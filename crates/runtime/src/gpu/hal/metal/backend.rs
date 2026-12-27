@@ -663,6 +663,10 @@ impl Backend for Metal {
 
     fn create_image(d: &ImageDesc, _system_first: bool) -> Result<(Image, NoMemory, u64), String> {
         let (pf, _) = pixel_format(d.format).ok_or_else(|| format!("image format {:?} has no Metal format", d.format))?;
+        // (A float image programs write may take 64-bit atomics, which only a texture made RG32Uint
+        // has: made that, its views as asked. GTA VI's hair keeps motion vectors by one.)
+        let as_uint = pf == MTLPixelFormat::RG32Float && d.usage.contains(ImageUsage::STORAGE) && texel_atomics64();
+        let pf = if as_uint { MTLPixelFormat::RG32Uint } else { pf };
         let n = d.depth_or_layers.max(1);
         let (ty, array_len, depth, layers) = match d.dim {
             ImageDim::D3 => (MTLTextureType::Type3D, 1, n, 1),
@@ -706,7 +710,7 @@ impl Backend for Metal {
         // Views in other formats: reinterpretation, the depth-stencil format's stencil view
         // (X32_Stencil8), and the UNORM storage view of an sRGB image.
         let srgb = d.format.name().is_some_and(|n| n.contains("SRGB"));
-        if d.mutable_format || pf == MTLPixelFormat::Depth32Float_Stencil8 || (srgb && d.usage.contains(ImageUsage::STORAGE)) {
+        if d.mutable_format || as_uint || pf == MTLPixelFormat::Depth32Float_Stencil8 || (srgb && d.usage.contains(ImageUsage::STORAGE)) {
             usage |= MTLTextureUsage::PixelFormatView;
         }
         if d.usage.contains(ImageUsage::STORAGE) && matches!(pf, MTLPixelFormat::R32Uint | MTLPixelFormat::R32Sint) {
@@ -816,7 +820,7 @@ impl Backend for Metal {
         } else {
             // (An image's 64-bit atomics: Metal's 64-bit texels are RG32Uint's.)
             let wide = matches!(d.format, Format::R64_UINT | Format::R64_SINT);
-            if wide && ipf != MTLPixelFormat::RG32Uint {
+            if wide && tex.pixelFormat() != MTLPixelFormat::RG32Uint {
                 // (The memory's image was made for another format of 8-byte texels.)
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| crate::warn!("metal: 64-bit atomics on a {:?} image, which Metal does not define", info.format));
