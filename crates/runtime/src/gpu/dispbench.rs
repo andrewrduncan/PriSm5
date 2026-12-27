@@ -16,6 +16,12 @@ pub fn run() -> i32 {
         crate::error!("dispatch bench: Vulkan: {e}");
         return 2;
     }
+    if std::env::var("DS_PIECE_RACE").ok().as_deref() == Some("1") {
+        return match super::piece_race::run() {
+            Ok(()) => 0,
+            Err(e) => { crate::error!("piece race: {e}"); 2 }
+        };
+    }
     if let Some(secs) = std::env::var("DS_SUBMIT_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) {
         return match submit_bench(secs) {
             Ok(()) => 0,

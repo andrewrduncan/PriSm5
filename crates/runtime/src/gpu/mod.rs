@@ -3885,6 +3885,8 @@ pub mod ahead;
 pub mod compbench;
 #[cfg(gpu_vulkan)]
 pub mod dispbench;
+#[cfg(gpu_vulkan)]
+mod piece_race;
 pub mod rundispatch;
 mod rundraw;
 pub mod compile;
