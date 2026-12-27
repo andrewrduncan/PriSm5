@@ -103,9 +103,7 @@ struct Device(hal::BufUsage);
 
 impl Source<hal::Buffer, hal::Memory> for Device {
     fn make(&mut self, bytes: u64) -> Option<Made<hal::Buffer, hal::Memory>> {
-        let t = std::time::Instant::now();
         let (buf, mem) = hal::device_buffer(bytes, self.0).ok()?;
-        super::hitch::note_since(super::hitch::Kind::Memory, t, || format!("a work buffer of {} KiB", bytes >> 10));
         let system = hal::buffer_in_system(&mem);
         Some((buf, mem, system))
     }
