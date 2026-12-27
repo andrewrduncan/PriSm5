@@ -11023,6 +11023,11 @@ impl Cp {
             if super::itemcensus::on() && self.is_main_gfx() {
                 super::itemcensus::flip();
             }
+            if self.is_main_gfx() {
+                if let Some(e) = self.exec.as_mut() {
+                    e.bones_at_flip();
+                }
+            }
             label_event(&self.name, b'F', 0, self.sub_index, 0, at);
             if self.is_main_gfx() {
                 if let Some(e) = self.exec.as_mut() {

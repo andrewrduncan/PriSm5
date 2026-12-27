@@ -950,6 +950,7 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         cp.set_run_writes(run.cp_writes.iter().filter(|w| w.0 < from.0).map(|w| (w.1, w.2)).collect());
         cp.fe2_set_view(run.fe2_view);
         cp.fe2_set_run(run.id, if run.held { run.part_base as usize + i + 1 } else { i + 1 });
+        super::bonewatch::chunk(Some((run.id, i)));
         cp.chunk_start();
         if run.held {
             cp.held_chunk_begin(run.held_writes.clone(), run.held_keys.clone(), run.held_fills.clone());
@@ -964,6 +965,7 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         run.laps.chunk(i, began, (t - run.born).as_nanos() as u64, cp.chunk_costs.as_deref().unwrap_or_default(), run.held);
         cp.chunk_finish();
         cp.fe2_set_run(0, 0);
+        super::bonewatch::chunk(None);
         if run.held {
             let held = cp.held_chunk_end();
             lap(3, &mut t);
@@ -1012,6 +1014,7 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         // Cancelled before its turn or failed (the main command processor
         // executes it from its start): never submitted.
         cp.worker_discard();
+        super::bonewatch::dropped(run.id, i, stale.unwrap_or(if failed { "failed" } else { "cancelled" }));
     }
     if !granted {
         return;

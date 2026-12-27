@@ -19593,6 +19593,8 @@ pub struct Exec {
     /// `barrier` (None: more than `SINCE_MAX`): an indirect dispatch whose
     /// arguments none of them writes needs no barrier of its own.
     since_barrier: Option<Vec<(u64, u64)>>,
+    /// Diagnosis (`bonewatch::due`): what was written that the next full barrier copies.
+    bones_due: u8,
     /// Since that barrier: the guest ranges dispatches read (None: more
     /// than SINCE_MAX), the images they sampled and stored to, whether
     /// they used the global data share, whether a rendering instance began
@@ -21423,6 +21425,7 @@ impl Exec {
                 label_open: false,
                 batch_c: false,
                 since_barrier: Some(Vec::new()),
+                bones_due: 0,
                 since_reads: Some(Vec::new()),
                 cpw_open: Vec::new(),
                 since_img_r: Vec::new(),
@@ -21994,6 +21997,23 @@ impl Exec {
     /// Completion prefix for work submitted by this queue, including its explicit dependencies.
     pub(super) fn last_submitted(&self) -> u64 { self.last_seq }
 
+    /// Diagnosis (`bonewatch`): the frame's draws are recorded; the watched buffers as they left
+    /// them.
+    pub fn bones_at_flip(&mut self) {
+        if !super::bonewatch::on() {
+            return;
+        }
+        let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+        self.begin();
+        if self.recording {
+            self.end_rendering_before_barrier();
+            self.barrier();
+            super::bonewatch::record(self.cmd(), super::bonewatch::Point::End, flip);
+            self.barrier();
+        }
+        super::bonewatch::flipped(flip);
+    }
+
     pub fn submit_for(&mut self, why: &'static str) {
         self.label_close();
         if !self.recording {
@@ -22031,6 +22051,10 @@ impl Exec {
             st.restart();
         }
         self.end_rendering();
+        // (Diagnosis: what the watch still owes, before the batch ends.)
+        if self.bones_due != 0 {
+            self.barrier();
+        }
         st.mark(1);
         st.mark(2);
         // Front end 2: what the batch's work wrote into the mirror goes to
@@ -29128,6 +29152,16 @@ impl Exec {
             *BARRIER_QUEUE_SITES.lock().get_or_insert_with(HashMap::new).entry((class, l.file(), l.line())).or_default() += 1;
         }
         global_barrier(self.cmd());
+        let due = std::mem::take(&mut self.bones_due);
+        if due != 0 {
+            let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+            for (bit, point) in [(1, super::bonewatch::Point::After), (2, super::bonewatch::Point::Before)] {
+                if due & bit != 0 {
+                    super::bonewatch::record(self.cmd(), point, flip);
+                }
+            }
+            global_barrier(self.cmd());
+        }
         if seg_stamps() {
             let qp = self.slots[self.cur].queries;
             let query = self.segs.len() as u32;
@@ -29245,6 +29279,7 @@ impl Exec {
 
     /// A GPU write of [a, a + n) recorded in this batch (`since_barrier`).
     fn note_since(&mut self, a: u64, n: u64) {
+        self.bones_due |= super::bonewatch::due(a, n);
         if let Some(v) = self.since_barrier.as_mut() {
             if v.len() < if super::tune::race_checks() { 4096 } else if unordered_diag() { 65536 } else { SINCE_MAX } {
                 v.push((a, n));
@@ -34285,6 +34320,7 @@ pub fn status() -> String {
         + &super::forward::status_line()
         + &super::par::status()
         + &verify::args_line()
+        + &super::bonewatch::line()
         + &wb_empty_line()
         + &format!(
             "    batches submitted together (`tune submit_coalesce` {}): {} calls with {} batches, {} single submissions with {} batches; fused into one command buffer (`tune submit_fuse` {}): {} submissions with {} batches, {} groups' first batch alone (the main queue idle)

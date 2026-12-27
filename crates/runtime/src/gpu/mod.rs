@@ -3814,6 +3814,7 @@ pub mod forward;
 pub mod hscensus;
 pub mod par;
 mod parstale;
+mod bonewatch;
 pub mod prio;
 pub mod precache;
 pub mod snapkeep;
