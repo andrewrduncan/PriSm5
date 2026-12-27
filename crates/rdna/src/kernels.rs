@@ -403,6 +403,55 @@ pub const WB_BUCKETS: u32 = (MARK_SPAN_BYTES / 4096 >> WB_BUCKET_SHIFT) as u32;
 pub const WB_LAZY_AT: u32 = MARK_AUX_AT + 2 * WB_BUCKETS;
 const _: () = assert!(2 * WB_BUCKETS + WB_BUCKETS / 32 <= MARK_AUX_WORDS);
 
+/// Written-map geometry, in u32 words: a dword bit, three page bitmaps and a fixed list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkLayout {
+    pub words: u32,
+    pub page_bits: u32,
+    pub list: u32,
+    pub aux: u32,
+    pub page_words: u32,
+    pub held: u32,
+    pub total: u32,
+    pub buckets: u32,
+    pub lazy: u32,
+}
+impl MarkLayout {
+    pub fn for_span(span: u64) -> Option<Self> {
+        if span == 0 || span % crate::translate::AREA_UNIT != 0 { return None; }
+        let words = u32::try_from(span / 128).ok()?;
+        let page_words = u32::try_from(span / 4096 / 32).ok()?;
+        let buckets = u32::try_from(span / 4096 >> WB_BUCKET_SHIFT).ok()?;
+        let list = words.checked_add(page_words)?;
+        let aux = list.checked_add(4 + MARK_LIST_CAP)?;
+        let held = aux.checked_add(page_words)?;
+        let total = held.checked_add(page_words)?;
+        let lazy = aux.checked_add(buckets.checked_mul(2)?)?;
+        if 2 * buckets + buckets / 32 > page_words { return None; }
+        Some(Self { words, page_bits: words, list, aux, page_words, held, total, buckets, lazy })
+    }
+}
+#[inline]
+pub fn mark_layout() -> MarkLayout {
+    MarkLayout::for_span(crate::translate::rel_end()).expect("validated mirror span")
+}
+#[test]
+fn mark_layout_covers_extra_pages_without_overlapping_regions() {
+    let base = MarkLayout::for_span(MARK_SPAN_BYTES).unwrap();
+    assert_eq!((base.words, base.page_bits, base.list, base.aux, base.held, base.total, base.buckets, base.lazy),
+        (MARK_WORDS, MARK_PAGE_BITS_AT, MARK_LIST_AT, MARK_AUX_AT, MARK_HELD_AT, MARK_TOTAL_WORDS, WB_BUCKETS, WB_LAZY_AT));
+    for gib in [1, 16, 32] {
+        let m = MarkLayout::for_span(MARK_SPAN_BYTES + (gib << 30)).unwrap();
+        assert_eq!(m.words - base.words, gib as u32 * (1 << 23));
+        assert_eq!(m.list, m.words + m.page_words);
+        assert_eq!(m.held, m.aux + m.page_words);
+        assert_eq!(m.total, m.held + m.page_words);
+        assert!(m.lazy + m.buckets / 32 <= m.held);
+    }
+    assert!(MarkLayout::for_span(u64::MAX).is_none());
+    assert!(MarkLayout::for_span(1 << 40).is_none());
+}
+
 /// Workgroup size of `mirror_gather`: one invocation per mark word of a
 /// page.
 pub const GATHER_LOCAL_SIZE: u32 = 32;
@@ -471,10 +520,10 @@ fn build_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
     let c = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
     let (c0, c1, c2, c3, c5, c31, c32) = (c(&mut b, 0), c(&mut b, 1), c(&mut b, 2), c(&mut b, 3), c(&mut b, 5), c(&mut b, 31), c(&mut b, 32));
-    let list_at = c(&mut b, MARK_LIST_AT);
-    let list_first = c(&mut b, MARK_LIST_AT + 4);
+    let list_at = c(&mut b, crate::kernels::mark_layout().list);
+    let list_first = c(&mut b, crate::kernels::mark_layout().list + 4);
     let list_cap = c(&mut b, MARK_LIST_CAP);
-    let bits_at = c(&mut b, MARK_PAGE_BITS_AT);
+    let bits_at = c(&mut b, crate::kernels::mark_layout().page_bits);
     let rec_dw = c(&mut b, GATHER_MASK_RECORD_DWORDS);
     let hdr = c(&mut b, GATHER_HEADER_DWORDS);
     let scope_sg = c(&mut b, 3);
@@ -763,10 +812,10 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
     let c0_64 = b.constant_bit64(u64t, 0);
     let c8_64 = b.constant_bit64(u64t, 8);
     let c4096_64 = b.constant_bit64(u64t, 4096);
-    let list_at = c(&mut b, MARK_LIST_AT);
-    let list_first = c(&mut b, MARK_LIST_AT + 4);
+    let list_at = c(&mut b, crate::kernels::mark_layout().list);
+    let list_first = c(&mut b, crate::kernels::mark_layout().list + 4);
     let list_cap = c(&mut b, MARK_LIST_CAP);
-    let bits_at = c(&mut b, MARK_PAGE_BITS_AT);
+    let bits_at = c(&mut b, crate::kernels::mark_layout().page_bits);
     let scope_dev = c(&mut b, 1);
     let scope_wg = c(&mut b, 2);
     // AcquireRelease | UniformMemory: the mask words read before any is cleared.
@@ -852,7 +901,7 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
     // (A page past the guest page table is never read there or in the map:
     // stored as unmapped, counted lost. Front end 3's C6 met one: a page
     // number no store's mark gives.)
-    let c_pages = c(&mut b, (crate::translate::REL_END >> crate::translate::PT_PAGE_SHIFT) as u32);
+    let c_pages = c(&mut b, (crate::translate::rel_end() >> crate::translate::PT_PAGE_SHIFT) as u32);
     let page_in = b.u_less_than(bool_, None, page, c_pages)?;
     let page = b.select(u32t, None, page_in, page, c0)?;
     // The page's bit in the zero-known bitmap (push constants 8-9: a bit per
@@ -960,7 +1009,17 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
         let moved = b.constant_bit64(u64t, crate::translate::MIRROR_MOVED >> crate::translate::PT_PAGE_SHIFT);
         let past = b.u_greater_than_equal(bool_, None, page64, at)?;
         let lower = b.i_sub(u64t, None, page64, moved)?;
-        b.select(u64t, None, past, lower, page64)?
+        let place = b.select(u64t, None, past, lower, page64)?;
+        if crate::translate::extra_areas().is_empty() {
+            place
+        } else {
+            let end = b.constant_bit64(u64t, crate::translate::REL_END >> 12);
+            let primary = crate::translate::MIRROR_AREAS[0].1 + crate::translate::MIRROR_AREAS[1].1;
+            let moved = b.constant_bit64(u64t, (crate::translate::REL_END - primary) >> 12);
+            let extra = b.u_greater_than_equal(bool_, None, page64, end)?;
+            let lower = b.i_sub(u64t, None, page64, moved)?;
+            b.select(u64t, None, extra, lower, place)?
+        }
     } else {
         page64
     };
@@ -972,7 +1031,7 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
         let shift = c(&mut b, WB_BUCKET_SHIFT);
         let bucket = b.shift_right_logical(u32t, None, page, shift)?;
         let lw = b.shift_right_logical(u32t, None, bucket, c5)?;
-        let lazy_at = c(&mut b, WB_LAZY_AT);
+        let lazy_at = c(&mut b, crate::kernels::mark_layout().lazy);
         let lwi = b.i_add(u32t, None, lazy_at, lw)?;
         let plw = b.access_chain(p_u, None, marks, [c0, lwi])?;
         let lword = b.load(u32t, None, plw, None, [])?;
@@ -1308,7 +1367,7 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
         let any = b.u_greater_than(bool_, None, total, c0)?;
         let one_at = b.shift_left_logical(u32t, None, c1, hbit)?;
         let wbit = b.select(u32t, None, any, one_at, c0)?;
-        let aux_at = c(&mut b, MARK_AUX_AT);
+        let aux_at = c(&mut b, crate::kernels::mark_layout().aux);
         let awi = b.i_add(u32t, None, aux_at, hw)?;
         let paw = b.access_chain(p_u, None, marks, [c0, awi])?;
         b.atomic_or(u32t, None, paw, scope_dev, sem_none, wbit)?;
@@ -1330,7 +1389,7 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
         let hbit = b.bitwise_and(u32t, None, page, c31)?;
         let one_at = b.shift_left_logical(u32t, None, c1, hbit)?;
         let wbit = b.select(u32t, None, stored, one_at, c0)?;
-        let aux_at = c(&mut b, MARK_AUX_AT);
+        let aux_at = c(&mut b, crate::kernels::mark_layout().aux);
         let awi = b.i_add(u32t, None, aux_at, hw)?;
         let paw = b.access_chain(p_u, None, marks, [c0, awi])?;
         b.atomic_or(u32t, None, paw, scope_dev, sem_none, wbit)?;
@@ -1339,13 +1398,13 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
         // (The page's bucket: its dwords, and the page once when any.)
         let shift = c(&mut b, WB_BUCKET_SHIFT);
         let bucket = b.shift_right_logical(u32t, None, page, shift)?;
-        let dw_at = c(&mut b, MARK_AUX_AT);
+        let dw_at = c(&mut b, crate::kernels::mark_layout().aux);
         let bi = b.i_add(u32t, None, dw_at, bucket)?;
         let pb = b.access_chain(p_u, None, marks, [c0, bi])?;
         b.atomic_i_add(u32t, None, pb, scope_dev, sem_none, add)?;
         let any = b.u_greater_than(bool_, None, add, c0)?;
         let one = b.select(u32t, None, any, c1, c0)?;
-        let pg_at = c(&mut b, MARK_AUX_AT + WB_BUCKETS);
+        let pg_at = c(&mut b, crate::kernels::mark_layout().aux + crate::kernels::mark_layout().buckets);
         let pi = b.i_add(u32t, None, pg_at, bucket)?;
         let pp = b.access_chain(p_u, None, marks, [c0, pi])?;
         b.atomic_i_add(u32t, None, pp, scope_dev, sem_none, one)?;

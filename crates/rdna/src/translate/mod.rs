@@ -921,7 +921,7 @@ pub fn areas_for(windows: &[(u64, u64)]) -> Option<Vec<Area>> {
     let mut out: Vec<Area> = Vec::new();
     let mut at = REL_END;
     for &(lo, hi) in windows {
-        let ok = lo < hi && lo % AREA_UNIT == 0 && hi % AREA_UNIT == 0 && !rel_meets_in(&[], lo, hi) && out.iter().all(|a| hi <= a.guest || lo >= a.guest + a.len);
+        let ok = lo < hi && hi <= PT_SPACE && hi - lo <= 16 * AREA_UNIT && lo % AREA_UNIT == 0 && hi % AREA_UNIT == 0 && !rel_meets_in(&[], lo, hi) && out.iter().all(|a| hi <= a.guest || lo >= a.guest + a.len);
         if !ok || out.len() == EXTRA_AREAS_MAX {
             return None;
         }
@@ -1269,10 +1269,12 @@ thread_local! {
 #[inline]
 pub fn mirror_offset(rel: u64) -> Option<u64> {
     if !block_packed() {
-        return (rel < REL_END).then_some(rel);
+        return (rel < rel_end()).then_some(rel);
     }
     let [(_, first), (at, second)] = MIRROR_AREAS;
-    if rel < first {
+    if (REL_END..rel_end()).contains(&rel) {
+        Some(first + second + rel - REL_END)
+    } else if rel < first {
         Some(rel)
     } else if rel.wrapping_sub(at) < second {
         Some(rel - MIRROR_MOVED)
@@ -1284,19 +1286,52 @@ pub fn mirror_offset(rel: u64) -> Option<u64> {
 /// The byte past PT_BASE that the mirror's byte `off` holds ([`mirror_offset`]'s inverse).
 #[inline]
 pub fn mirror_rel(off: u64) -> u64 {
-    if block_packed() && off >= MIRROR_AREAS[0].1 { off + MIRROR_MOVED } else { off }
+    let primary = MIRROR_AREAS[0].1 + MIRROR_AREAS[1].1;
+    if block_packed() && off >= primary {
+        REL_END + off - primary
+    } else if block_packed() && off >= MIRROR_AREAS[0].1 {
+        off + MIRROR_MOVED
+    } else {
+        off
+    }
 }
 
 /// The mirror's size, and so the zero page's place in the block.
 #[inline]
 pub fn block_zero() -> u64 {
-    if block_packed() { MIRROR_AREAS[0].1 + MIRROR_AREAS[1].1 } else { REL_END }
+    if block_packed() { MIRROR_AREAS[0].1 + MIRROR_AREAS[1].1 + rel_end() - REL_END } else { rel_end() }
 }
+
+/// Page-table offsets for the frozen rel space; unchanged with no extra areas.
+#[inline]
+pub fn pt_feedback() -> u64 { (rel_end() >> PT_PAGE_SHIFT) * 8 }
+#[inline]
+pub fn pt_mirror() -> u64 { pt_feedback() + 8 }
+#[inline]
+pub fn pt_dir() -> u64 { pt_feedback() + 256 }
+#[inline]
+pub fn pt_chunk_reads() -> u64 { PT_REGIONS + 4 * (rel_end() >> PT_REGION_SHIFT) }
 
 /// The page table's place in the block (at the same place within a large page as the zero page).
 #[inline]
 pub fn block_table() -> u64 {
     block_zero() + (2 << 20)
+}
+
+#[test]
+#[ignore = "isolated process: installs a session area layout"]
+fn extra_area_reaches_the_mirror() {
+    let a = PT_END + 5 * AREA_UNIT;
+    assert!(set_extra_areas(&[(a, a + AREA_UNIT)]));
+    set_block_packed(false);
+    assert_eq!(mirror_offset(REL_END), Some(REL_END));
+    assert_eq!(mirror_offset(rel_end() - 1), Some(rel_end() - 1));
+    assert_eq!(block_zero(), rel_end());
+    set_block_packed(true);
+    let primary = MIRROR_AREAS[0].1 + MIRROR_AREAS[1].1;
+    assert_eq!(mirror_offset(REL_END), Some(primary));
+    assert_eq!(mirror_rel(primary), REL_END);
+    assert_eq!(block_zero(), primary + AREA_UNIT);
 }
 
 /// The largest SGPR data a uniform-buffer binding holds (`Spec::sgpr_ubo`;
@@ -1759,6 +1794,12 @@ impl Spec {
         }
         if mem::buf_runs() != 0 {
             (0x4252_554Eu32, mem::buf_runs()).hash(state);
+        }
+        if !extra_areas().is_empty() {
+            0x4152_4541u32.hash(state);
+            for area in extra_areas() {
+                (area.guest, area.len, area.rel).hash(state);
+            }
         }
         // (Where it's pushed: the layout, not an address, so one key serves every start; and
         // the long programs' way, which depends on the driver.)

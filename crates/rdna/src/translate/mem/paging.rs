@@ -38,7 +38,7 @@ pub(in crate::translate) fn load_mirror_address(tr: &mut T, pt: Word) -> R<Word>
 /// mirror's span in front of the page table either way, and without a mirror others' memory is there.
 fn table_mirror(tr: &mut T, pt: Word) -> R<Word> {
     let u64t = tr.t.u64;
-    let off = tr.u64c(crate::translate::PT_MIRROR);
+    let off = tr.u64c(crate::translate::pt_mirror());
     let a = e(tr.b.i_add(u64t, None, pt, off))?;
     let a = checked_address(tr, a)?;
     let p = tr.read_ptr(u64t, a)?;
@@ -191,6 +191,7 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let rel = e(tr.b.i_sub(u64t, None, a, first))?;
     let span = tr.u64c(REL_END);
     let inside = e(tr.b.u_less_than(b, None, rel, span))?;
+    let (rel, inside) = extra_rel(tr, a, rel, inside)?;
     let z64 = tr.u64c(0);
     if tr.spec.pt_linear {
         let inside = mirror_holds(tr, rel, inside)?;
@@ -218,7 +219,7 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let at = e(tr.b.shift_left_logical(u, None, page, three))?;
     // (With `direct` its block's entry of the directory, so that the leaf is the next load.)
     let direct = tr.spec.bvh_hw && crate::translate::bvh::paths() & 2 != 0;
-    let none = if direct { directory_entry(tr, a)? } else { tr.u(PT_DIR as u32) };
+    let none = if direct { directory_entry(tr, a)? } else { tr.u(crate::translate::pt_dir() as u32) };
     let at = e(tr.b.select(u, None, inside, at, none))?;
     let at = e(tr.b.u_convert(u64t, None, at))?;
     let ea = e(tr.b.i_add(u64t, None, pt, at))?;
@@ -275,12 +276,27 @@ pub(super) fn mirror_copy(tr: &mut T, a: Word) -> R<(Word, Word)> {
     let (first, span, z64) = (tr.u64c(PT_BASE), tr.u64c(REL_END), tr.u64c(0));
     let rel = e(tr.b.i_sub(u64t, None, a, first))?;
     let inside = e(tr.b.u_less_than(b, None, rel, span))?;
+    let (rel, inside) = extra_rel(tr, a, rel, inside)?;
     let inside = mirror_holds(tr, rel, inside)?;
     let base = table_mirror(tr, pt)?;
     let there = e(tr.b.i_not_equal(b, None, base, z64))?;
     let go = e(tr.b.logical_and(b, None, inside, there))?;
     let at = mirror_place(tr, rel)?;
     Ok((e(tr.b.i_add(u64t, None, base, at))?, go))
+}
+
+/// Append selected guest windows to the flat table. Empty layouts emit no instructions.
+fn extra_rel(tr: &mut T, a: Word, mut rel: Word, mut inside: Word) -> R<(Word, Word)> {
+    let (u64t, b) = (tr.t.u64, tr.t.bool_);
+    for area in crate::translate::extra_areas() {
+        let (start, len, base) = (tr.u64c(area.guest), tr.u64c(area.len), tr.u64c(area.rel));
+        let off = e(tr.b.i_sub(u64t, None, a, start))?;
+        let yes = e(tr.b.u_less_than(b, None, off, len))?;
+        let at = e(tr.b.i_add(u64t, None, off, base))?;
+        rel = e(tr.b.select(u64t, None, yes, at, rel))?;
+        inside = e(tr.b.logical_or(b, None, inside, yes))?;
+    }
+    Ok((rel, inside))
 }
 
 /// Where the mirror holds the byte `rel` past the span's start, which it does hold
@@ -294,7 +310,13 @@ pub(in crate::translate) fn mirror_place(tr: &mut T, rel: Word) -> R<Word> {
     let (second, moved) = (tr.u64c(MIRROR_AREAS[1].0), tr.u64c(MIRROR_MOVED));
     let past = e(tr.b.u_greater_than_equal(b, None, rel, second))?;
     let lower = e(tr.b.i_sub(u64t, None, rel, moved))?;
-    e(tr.b.select(u64t, None, past, lower, rel))
+    let place = e(tr.b.select(u64t, None, past, lower, rel))?;
+    if crate::translate::extra_areas().is_empty() { return Ok(place); }
+    let end = tr.u64c(crate::translate::REL_END);
+    let moved = tr.u64c(crate::translate::REL_END - MIRROR_AREAS[0].1 - MIRROR_AREAS[1].1);
+    let extra = e(tr.b.u_greater_than_equal(b, None, rel, end))?;
+    let lower = e(tr.b.i_sub(u64t, None, rel, moved))?;
+    e(tr.b.select(u64t, None, extra, lower, place))
 }
 
 /// Whether the mirror holds the byte `rel` past the span's start (`inside`: it is in the span).
@@ -309,7 +331,12 @@ fn mirror_holds(tr: &mut T, rel: Word, inside: Word) -> R<Word> {
     let low = e(tr.b.u_less_than(b, None, rel, first))?;
     let on = e(tr.b.i_sub(u64t, None, rel, at))?;
     let high = e(tr.b.u_less_than(b, None, on, second))?;
-    e(tr.b.logical_or(b, None, low, high))
+    let held = e(tr.b.logical_or(b, None, low, high))?;
+    if crate::translate::extra_areas().is_empty() { return Ok(held); }
+    let (end, len) = (tr.u64c(crate::translate::REL_END), tr.u64c(crate::translate::rel_end() - crate::translate::REL_END));
+    let off = e(tr.b.i_sub(u64t, None, rel, end))?;
+    let extra = e(tr.b.u_less_than(b, None, off, len))?;
+    e(tr.b.logical_or(b, None, held, extra))
 }
 
 /// The offset in the table of the directory's entry for guest address `a`'s block (entry 0 past the
@@ -327,7 +354,7 @@ fn directory_entry(tr: &mut T, a: Word) -> R<Word> {
     let d = e(tr.b.select(u, None, there, d, z))?;
     let three = tr.u(3);
     let d = e(tr.b.shift_left_logical(u, None, d, three))?;
-    let dir = tr.u(PT_DIR as u32);
+    let dir = tr.u(crate::translate::pt_dir() as u32);
     e(tr.b.i_add(u, None, d, dir))
 }
 
@@ -383,7 +410,7 @@ fn count_lookup(tr: &mut T, pt: Word, a: Word) -> R<()> {
 fn count_lookup_now(tr: &mut T, pt: Word, a: Word) -> R<()> {
     use crate::translate::{PT_CHUNK_READS, PT_COUNT_CHUNKS, PT_COUNT_SHIFT, PT_FEEDBACK};
     let (u, u64t) = (tr.t.u32, tr.t.u64);
-    let off = tr.u64c(PT_FEEDBACK);
+    let off = tr.u64c(crate::translate::pt_feedback());
     let fa = e(tr.b.i_add(u64t, None, pt, off))?;
     let p64 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
     let fp = e(tr.b.convert_u_to_ptr(p64, None, fa))?;
@@ -396,7 +423,7 @@ fn count_lookup_now(tr: &mut T, pt: Word, a: Word) -> R<()> {
     let k = e(tr.b.select(u64t, None, big, last, k))?;
     let two = tr.u64c(2);
     let k = e(tr.b.shift_left_logical(u64t, None, k, two))?;
-    let first = tr.u64c(PT_CHUNK_READS);
+    let first = tr.u64c(crate::translate::pt_chunk_reads());
     let k = e(tr.b.i_add(u64t, None, k, first))?;
     let at = e(tr.b.i_add(u64t, None, fb, k))?;
     let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
@@ -450,7 +477,7 @@ fn rare_entry(tr: &mut T, pt: Word, a: Word, rel: Word, inside: Word, first: &[W
         },
         &mut |tr| {
             let three = tr.u64c(3);
-            let dir = tr.u64c(PT_DIR);
+            let dir = tr.u64c(crate::translate::pt_dir());
             let da0 = e(tr.b.i_add(u64t, None, pt, dir))?;
             let leaf = if direct {
                 found
@@ -505,7 +532,7 @@ pub(in crate::translate) fn checked_address(tr: &mut T, a: Word) -> R<Word> {
 fn report_region(tr: &mut T, pt: Word, rel: Word, news: Word) -> R<()> {
     let (u, u64t) = (tr.t.u32, tr.t.u64);
     tr.guarded(news, &mut |tr| {
-        let off = tr.u64c(crate::translate::PT_FEEDBACK);
+        let off = tr.u64c(crate::translate::pt_feedback());
         let at = e(tr.b.i_add(u64t, None, pt, off))?;
         let p64 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
         let p = e(tr.b.convert_u_to_ptr(p64, None, at))?;
@@ -647,7 +674,7 @@ pub(in crate::translate) fn report_miss(tr: &mut T, miss: Word, guest: Word) -> 
     let (u, u64t) = (tr.t.u32, tr.t.u64);
     let pt = page_table(tr)?;
     tr.guarded(miss, &mut |tr| {
-        let off = tr.u64c(crate::translate::PT_FEEDBACK);
+        let off = tr.u64c(crate::translate::pt_feedback());
         let fa = e(tr.b.i_add(u64t, None, pt, off))?;
         let p64 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
         let fp = e(tr.b.convert_u_to_ptr(p64, None, fa))?;

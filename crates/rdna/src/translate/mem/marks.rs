@@ -209,7 +209,7 @@ pub(super) fn held_cleared(tr: &mut T, marks: Word, w: Word, bits: Word) -> R<Wo
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let (five, k10, k31, one, z) = (tr.u(5), tr.u(10), tr.u(31), tr.u(1), tr.u(0));
     let hw = e(tr.b.shift_right_logical(u, None, w, k10))?;
-    let at = tr.u(MARK_HELD_AT);
+    let at = tr.u(crate::kernels::mark_layout().held);
     let hw = e(tr.b.i_add(u, None, at, hw))?;
     let hp = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, hw]))?;
     let hv = e(tr.b.load(u, None, hp, None, []))?;
@@ -458,7 +458,7 @@ pub(super) fn touch_page(tr: &mut T, marks: Word, w: Word) -> R<()> {
     let (five, k31, one, z) = (tr.u(5), tr.u(31), tr.u(1), tr.u(0));
     let page = e(tr.b.shift_right_logical(u, None, w, five))?;
     let pw = e(tr.b.shift_right_logical(u, None, page, five))?;
-    let at = tr.u(MARK_PAGE_BITS_AT);
+    let at = tr.u(crate::kernels::mark_layout().page_bits);
     let pw = e(tr.b.i_add(u, None, at, pw))?;
     let pbit = e(tr.b.bitwise_and(u, None, page, k31))?;
     let pb = e(tr.b.shift_left_logical(u, None, one, pbit))?;
@@ -496,7 +496,7 @@ pub(super) fn touch_set(tr: &mut T, marks: Word, pp: Word, page: Word, pb: Word)
         let (u, b) = (tr.t.u32, tr.t.bool_);
         let z = tr.u(0);
         let one = tr.u(1);
-        let la = tr.u(MARK_LIST_AT);
+        let la = tr.u(crate::kernels::mark_layout().list);
         let pc = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, la]))?;
         let scope = tr.u(spirv::Scope::Device as u32);
         let sem = tr.u(0);
@@ -506,7 +506,7 @@ pub(super) fn touch_set(tr: &mut T, marks: Word, pp: Word, page: Word, pb: Word)
         tr.guarded(room, &mut |tr| {
             let u = tr.t.u32;
             let z = tr.u(0);
-            let l0 = tr.u(MARK_LIST_AT + 4);
+            let l0 = tr.u(crate::kernels::mark_layout().list + 4);
             let li = e(tr.b.i_add(u, None, l0, idx))?;
             let pl = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, li]))?;
             ok(tr.b.store(pl, page, None, []))
