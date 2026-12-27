@@ -15,6 +15,7 @@ pub const SOURCE_HASH: &str = env!("RDNA_SOURCE_HASH");
 
 pub mod analysis;
 pub mod asm;
+pub mod basevertex;
 pub mod bvh;
 pub mod capture;
 pub mod conformance;

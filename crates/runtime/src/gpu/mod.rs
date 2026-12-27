@@ -355,7 +355,7 @@ pub mod tune {
         Tunable { name: "odd_formats", env: "DS_ODD_FORMATS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "rt_first_contents", env: "DS_RT_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "record_firsts", env: "DS_RECORD_FIRSTS", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "base_word", env: "DS_BASE_WORD", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "base_word", env: "DS_BASE_WORD", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1205,12 +1205,13 @@ pub mod tune {
 
     const RECORD_FIRSTS: usize = 301;
 
-    /// An indirect draw's base vertex goes into the register its vertex program declares, and the
-    /// draw starts at vertex 0 (`Cp::put_base_word`). 0: the draw carries it and the register is 0,
-    /// right for programs that add the whole word to their index. Live.
+    /// Which indirect draws get their base vertex in the register their vertex program declares, and
+    /// start at vertex 0 (`cp::base_in_register`). 1: those of programs that do more with the word
+    /// than add it to their index; the others' draws carry it, with 0 in the register: the same
+    /// picture, and the register stays the same from draw to draw. 0: none, 2: all. Live.
     #[inline]
-    pub fn base_word() -> bool {
-        get(BASE_WORD) != 0
+    pub fn base_word() -> u64 {
+        get(BASE_WORD)
     }
 
     const BASE_WORD: usize = 302;
