@@ -25845,10 +25845,14 @@ mod promote_tests {
         const W: u32 = 61;
         const H: u32 = 37;
         // SAFETY: a test run alone, before any thread of the runtime's.
-        unsafe { std::env::set_var("DS_MSAA_REAL", "1") };
+        unsafe {
+            std::env::set_var("DS_MSAA_REAL", "1");
+            std::env::set_var("DS_STENCIL_FEED", "1");
+        }
         crate::hle::kernel::time::init();
         super::super::vk::init().unwrap();
         assert!(super::super::tune::msaa_real() && MS_STORAGE.load(Relaxed), "the device takes multisampled storage");
+        assert!(super::super::tune::stencil_feed());
         let n = (W * H) as usize;
         let (buf, _m, at) = hal::host_buffer(n as u64 * 4, hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC).unwrap();
         let host = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, n) };
