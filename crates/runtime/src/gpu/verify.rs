@@ -48,6 +48,8 @@ enum Kind {
     /// compared with guest memory once the draw's batch completed (its write-backs and every
     /// earlier batch's landed), so a read made before a write it should have waited for shows.
     Args,
+    /// A buffer copied whole into another (`DS_SOURCE_CHECK=1`, `source_check`).
+    Source,
 }
 
 /// `DS_ARGS_CHECK=1` (diagnosis): indirect draws' arguments checked after their batch.
@@ -82,6 +84,80 @@ fn args(name: &str, c: &Check) {
             let flip = c.expected.as_ref().map_or(0, |e| e.0);
             crate::warn!("gpu[{name}] args check: draw arguments at {:#x} (vs {:#x}, flip {flip}) read {:?}, after its batch {:?}", c.addr, c.threads, c.user, now);
         }
+    }
+}
+
+/// `DS_SOURCE_CHECK=1` (diagnosis): programs that copy one buffer of words whole into another
+/// (what a title copies out of its own memory every frame): the source's hash when the submission
+/// arrived, when the dispatch was recorded and when its batch completed, and the destination's then.
+pub fn source_check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SOURCE_CHECK").ok().as_deref() == Some("1"))
+}
+
+/// The sources met so far (the newest first: address, words), and by submission their hashes when
+/// it arrived.
+static SOURCES: parking_lot::Mutex<Vec<(u64, u32)>> = parking_lot::Mutex::new(Vec::new());
+static ARRIVED: parking_lot::Mutex<std::collections::VecDeque<(u64, Vec<(u64, u32, u64)>)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+/// A hash of `n` words at `a` (0: not readable).
+fn words_hash(a: u64, n: u32) -> u64 {
+    if !super::cp::guest_readable(a, 4 * n as u64) {
+        return 0;
+    }
+    let p = ::platform::guestspace::host(a) as *const u32;
+    (0..n as usize).fold(0xcbf2_9ce4_8422_2325, |h: u64, i| (h ^ unsafe { std::ptr::read_volatile(p.add(i)) } as u64).wrapping_mul(0x100_0000_01b3)) | 1
+}
+
+/// The title handed over submission `index` of the graphics queue: what the known sources hold.
+pub fn sources_at_submission(index: u64) {
+    let known = SOURCES.lock().clone();
+    let v = known.into_iter().map(|(a, n)| (a, n, words_hash(a, n))).collect();
+    let mut g = ARRIVED.lock();
+    g.push_back((index, v));
+    if g.len() > 64 {
+        g.pop_front();
+    }
+}
+
+/// The check of a dispatch that copies: exactly two buffers of 4-byte records, as many in both,
+/// one read and one written, of 32 words or more.
+pub fn source_check(p: &Prepared, queue: &str) -> Option<Check> {
+    use super::shaders::Resolved;
+    let [Resolved::Buffer(a), Resolved::Buffer(b)] = &p.resources[..] else { return None };
+    let w = |i: usize| p.tr.plan.resources[i].written;
+    if a.stride != 4 || b.stride != 4 || a.num_records != b.num_records || a.num_records < 32 || w(0) || !w(1) {
+        return None;
+    }
+    let n = a.num_records;
+    {
+        let mut g = SOURCES.lock();
+        g.retain(|s| *s != (a.base, n));
+        g.insert(0, (a.base, n));
+        g.truncate(48);
+    }
+    let running = super::gfx_running();
+    let arrived = ARRIVED.lock().iter().find(|s| s.0 == running).and_then(|s| s.1.iter().find(|x| (x.0, x.1) == (a.base, n)).map(|x| x.2)).unwrap_or(0);
+    let bytes = 4 * n as u64;
+    let path = (super::resident::holds_range(a.base, bytes) as u32) | (super::resident::placed_live(a.base, bytes) as u32) << 1 | (super::resident::chunk_slot(a.base).is_some() as u32) << 2;
+    let now = words_hash(a.base, n);
+    let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+    let _ = queue;
+    let user = vec![n, path, arrived as u32, (arrived >> 32) as u32, now as u32, (now >> 32) as u32, running as u32];
+    Some(Check { kind: Kind::Source, addr: a.base, threads: b.base, user, expected: Some((flip, 0, Vec::new())), writes_mark: 0, overwritten: false, staging: None })
+}
+
+fn source(name: &str, c: &Check) {
+    let n = c.user[0];
+    let (arrived, taken) = (c.user[2] as u64 | (c.user[3] as u64) << 32, c.user[4] as u64 | (c.user[5] as u64) << 32);
+    let (done, dest) = (words_hash(c.addr, n), words_hash(c.threads, n));
+    let known = |h: u64| if h == 0 { "unknown".to_string() } else { format!("{:08x}", h >> 32 ^ h & 0xFFFF_FFFF) };
+    let odd = (arrived != 0 && arrived != taken) || taken != done || (!c.overwritten && dest != taken);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 200_000 {
+        let flip = c.expected.as_ref().map_or(0, |e| e.0);
+        let path = ["import", "mirror", "slot", "mirror", "slot out", "mirror", "slot", "mirror"][c.user[1] as usize & 7];
+        crate::info!("source check{}: flip {flip} submission {} [{name}] {:#x}+{:#x} -> {:#x} ({path}): arrived {}, recorded {}, batch done {}, destination {}{}", if odd { " ODD" } else { "" }, c.user[6], c.addr, 4 * n as u64, c.threads, known(arrived), known(taken), known(done), known(dest), if c.overwritten { " (written again)" } else { "" });
     }
 }
 
@@ -881,6 +957,7 @@ pub fn dest_range(c: &Check) -> (u64, u64) {
         // Compared where the GPU copied both: later writes do not matter.
         Kind::Shared => return (0, 0),
         Kind::Args => return (c.addr, 4 * c.user.len() as u64),
+        Kind::Source => return (c.threads, 4 * c.user[0] as u64),
     };
     (v.base, v.num_records as u64 * v.stride.max(1) as u64)
 }
@@ -889,7 +966,7 @@ pub fn dest_range(c: &Check) -> (u64, u64) {
 /// constant buffer).
 pub fn source_ranges(c: &Check) -> Vec<(u64, u64)> {
     match c.kind {
-        Kind::Fill | Kind::Shared | Kind::Args => Vec::new(),
+        Kind::Fill | Kind::Shared | Kind::Args | Kind::Source => Vec::new(),
         Kind::Copy => {
             let src = Vsharp::decode(&c.user[0..4]);
             let cb = Vsharp::decode(&c.user[8..12]);
@@ -973,6 +1050,10 @@ fn outcome(name: &str, c: &Check, r: Result<String, String>) {
 
 /// Runs a check after the dispatch completed.
 pub fn run(name: &str, c: &Check) {
+    if matches!(c.kind, Kind::Source) {
+        source(name, c);
+        return;
+    }
     if c.overwritten {
         outcome(name, c, Err("unverifiable: destination written again by later work".into()));
         return;
@@ -985,7 +1066,7 @@ pub fn run(name: &str, c: &Check) {
         Kind::Fill => fill(c),
         Kind::Copy => copy(c),
         Kind::Shared => shared(c),
-        Kind::Args => unreachable!(),
+        Kind::Args | Kind::Source => unreachable!(),
     };
     outcome(name, c, r);
 }

@@ -34074,6 +34074,12 @@ impl Exec {
         bound.sized_writes = sized_here;
         bound.marked_writes = marked_here;
         self.recycle(bound);
+        if verify::source_check_on() && indirect.is_none() {
+            if let Some(mut ch) = verify::source_check(&p, &self.name) {
+                ch.writes_mark = self.pending_log.len();
+                self.checks.push(ch);
+            }
+        }
         if let Some(mut ch) = verify::check_for(&p, groups, local).filter(|_| indirect.is_none()) {
             // Expected values as recorded, when no GPU work still writes them.
             let src = verify::source_ranges(&ch);

@@ -3990,6 +3990,11 @@ pub(crate) fn gfx_backlog() -> u64 {
     qs.iter().find(|q| q.id == GFX).map_or(0, |q| q.submitted.load(Ordering::SeqCst).saturating_sub(q.done.load(Ordering::SeqCst)))
 }
 
+/// The number of the title submission the graphics command processor runs now (diagnosis).
+pub(crate) fn gfx_running() -> u64 {
+    QUEUES.lock().iter().find(|q| q.id == GFX).map_or(0, |q| q.done.load(Ordering::SeqCst) + 1)
+}
+
 pub(crate) fn wait_gfx_caught_up(max: std::time::Duration) -> Option<bool> {
     let q = {
         let qs = QUEUES.lock();
@@ -4691,6 +4696,9 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     replay::hold();
     SUBMITS.fetch_add(1, Ordering::Relaxed);
     let q = queue(queue_id);
+    if queue_id == GFX && verify::source_check_on() {
+        verify::sources_at_submission(q.submitted.load(Ordering::SeqCst) + 1);
+    }
     let hashes = if check_submit() { buffers.iter().map(|&(a, n)| buffer_hash(a, n)).collect() } else { Vec::new() };
     let copies = if check_submit() || trace_submit() { buffers.iter().map(|&(a, n)| buffer_copy(a, n)).collect() } else { Vec::new() };
     let mut g = q.pending.lock();
