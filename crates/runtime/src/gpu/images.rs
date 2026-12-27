@@ -2484,7 +2484,7 @@ fn layer_sources(stores: &[Option<LayerStore>], flat: Option<LayerStore>, layers
 
 #[test]
 fn a_depth_array_takes_each_layer_from_the_view_that_stored_it_last() {
-    let view = |layers| ImageKey { base: 0x1000_0000, format: hal::Format::R32_SFLOAT, width: 1024, height: 1024, layers, levels: 1, ty3d: false, cube: false };
+    let view = |layers| ImageKey { base: 0x1000_0000, format: hal::Format::R32_SFLOAT, width: 1024, height: 1024, layers, levels: 1, ty3d: false, cube: false, samples: 1 };
     let s = |layers, seq| Some(LayerStore { by: view(layers), seq });
     // Layer 1 through a view of two layers, then layer 2 through one of three.
     let stores = [None, s(2, 7), s(3, 8)];
@@ -24639,7 +24639,7 @@ mod promote_tests {
             crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "array views test").unwrap();
             let surface = Surface {
                 base, format: hal::Format::D32_SFLOAT, width: W, height: W, layers: LAYERS, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
-                planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0, 1 << 31],
+                planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0, 1 << 31], samples: 1,
             };
             let depth = target(&surface).unwrap();
             assert_eq!(depth.key.layers, LAYERS);
@@ -24708,7 +24708,7 @@ mod promote_tests {
         let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
         let surface = Surface {
             base: 0x7750_0000, format: F::D32_SFLOAT, width: W, height: W, layers: LAYERS as u32, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
-            planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0, 1 << 31],
+            planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0, 1 << 31], samples: 1,
         };
         let image = target(&surface).unwrap();
         let per = meta_layer_bytes(&image.key).expect("metadata laid out layer by layer");
