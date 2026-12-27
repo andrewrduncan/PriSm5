@@ -2280,6 +2280,7 @@ fn res_tokens(res: &[ResSpec]) -> Vec<String> {
         .map(|r| match r {
             ResSpec::Buffer { format, dst_sel } => format!("b{format}/{dst_sel}"),
             ResSpec::Global => "g".into(),
+            ResSpec::ResidentImage { dim, class } => format!("h{}/{}", DIMS.iter().position(|d| d == dim).unwrap_or(1), CLASSES.iter().position(|c| c == class).unwrap_or(0)),
             ResSpec::Sampler => "s".into(),
             ResSpec::TexelSampler => "t".into(),
             ResSpec::Image { dim, class, depth, order } => image_token(dim, class, *depth, *order),
@@ -2293,6 +2294,7 @@ fn res_token(t: &str) -> Option<ResSpec> {
     Some(match (k, nums.as_slice()) {
         ("b", [f, d]) => ResSpec::Buffer { format: u8::try_from(*f).ok()?, dst_sel: u16::try_from(*d).ok()? },
         ("g", []) => ResSpec::Global,
+        ("h", [d, c]) => ResSpec::ResidentImage { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)? },
         ("s", []) => ResSpec::Sampler,
         ("t", []) => ResSpec::TexelSampler,
         ("i", [d, c, z]) => ResSpec::Image { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)?, depth: *z != 0, order: 0 },
@@ -2792,6 +2794,7 @@ mod tests {
                 ResSpec::Global,
                 ResSpec::Sampler,
                 ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Float, depth: true, order: 0 },
+                ResSpec::ResidentImage { dim: ImageDim::Cube, class: NumClass::Uint },
             ],
             batched: true,
             learn: Learn::No,
