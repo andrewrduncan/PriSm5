@@ -282,7 +282,7 @@ pub mod tune {
         Tunable { name: "rays", env: "DS_RAYS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_behind", env: "DS_SUBMIT_BEHIND", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_big", env: "DS_ASYNC_BIG", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "read_mark_end", env: "DS_READ_MARK_END", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "read_mark_end", env: "DS_READ_MARK_END", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "evict_short", env: "DS_EVICT_SHORT", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "evict_by_time", env: "DS_EVICT_BY_TIME", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "own_narrow", env: "DS_OWN_NARROW", default: 1, value: AtomicU64::new(UNSET) },
@@ -1487,7 +1487,8 @@ pub mod tune {
 
     /// A file read marks the textures over its bytes as written once they are there (1), not when
     /// it begins (0; `track::HostWrite`). Marked at the beginning, a texture used meanwhile is
-    /// compared for nothing, and what the read brought is found by the scrubbing only, later.
+    /// uploaded with half its bytes, and what the read brought is found by the scrubbing only,
+    /// later: a streamed level showed foreign colours for a second (2026-12-27).
     #[inline]
     pub fn read_mark_end() -> bool {
         get(READ_MARK_END) != 0

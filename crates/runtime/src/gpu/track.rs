@@ -779,7 +779,8 @@ pub fn host_write(base: u64, len: u64) -> HostWrite {
     }
     // Regions without watched pages (no page protection) learn of the
     // write here.
-    // (`tune read_mark_end`: marked when the bytes are there, as the guard goes. Never with
+    // (`tune read_mark_end`: marked when the bytes are there, as the guard goes, and not now too: a
+    // use meanwhile would read half of them. It keeps what the image holds, whole. Never with
     // protected pages: those are made writable now, so their regions are written now.)
     if protected() || !super::tune::read_mark_end() {
         t.mark_read(base, len);
@@ -791,7 +792,8 @@ pub fn host_write(base: u64, len: u64) -> HostWrite {
 }
 
 /// `tune read_mark_end`: a texture over a file read's bytes is written when they are there, also one
-/// first used during the read; without it when the read begins.
+/// first used during the read; without it when the read begins. Reads in pieces, two at once and
+/// one that fails halfway.
 #[cfg(test)]
 #[test]
 fn a_read_marks_textures_when_its_bytes_are_there() {
@@ -804,12 +806,37 @@ fn a_read_marks_textures_when_its_bytes_are_there() {
     assert!(!is_dirty(at_start));
     let during = add();
     drop(w);
-    super::tune::set("read_mark_end", 0);
     assert_eq!([at_start, during].map(|r| take_dirty(r).unwrap().1.unwrap()), [[(base, 64)], [(base, 64)]]);
+    // In pieces, each a read of its own: each marks its own bytes, once they are there.
+    let first = host_write(base, 64);
+    drop(first);
+    let second = host_write(base + 64, 64);
+    assert_eq!(take_dirty(at_start).unwrap().1.unwrap(), [(base, 64)]);
+    assert!(!is_dirty(at_start));
+    drop(second);
+    assert_eq!(take_dirty(at_start).unwrap().1.unwrap(), [(base + 64, 64)]);
+    // Two at once over the same bytes: what the first brought is taken, the second marks again.
+    let (one, two) = (host_write(base, 64), host_write(base, 128));
+    drop(one);
+    assert_eq!(take_dirty(at_start).unwrap().1.unwrap(), [(base, 64)]);
+    drop(two);
+    assert_eq!(take_dirty(at_start).unwrap().1.unwrap(), [(base, 128)]);
+    // One that fails halfway may have written any of its bytes: all are marked.
+    let failing = || -> Result<(), i32> {
+        let _w = host_write(base, 256);
+        assert!(!is_dirty(at_start));
+        Err(5)
+    };
+    assert!(failing().is_err());
+    assert_eq!(take_dirty(at_start).unwrap().1.unwrap(), [(base, 256)]);
+    // Off: marked as the read begins, not again as it ends.
+    let _ = take_dirty(during);
+    super::tune::set("read_mark_end", 0);
     let w = host_write(base, 64);
     assert!(take_dirty(at_start).is_some());
     drop(w);
     assert!(!is_dirty(at_start));
+    super::tune::set("read_mark_end", 1);
     unwatch(at_start);
     unwatch(during);
 }

@@ -24093,6 +24093,71 @@ mod promote_tests {
         assert!(super::super::tune::set("tex_helpers", helpers));
     }
 
+    /// A texture used while a file read into its memory is under way keeps what it held, whole, and
+    /// has the new bytes at its next use after the read, also of one that failed halfway. Marked as
+    /// the read begins (`tune read_mark_end` 0) the use meanwhile uploads half of them.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_texture_used_during_a_file_read_is_whole_before_and_after() {
+        const N: usize = 32 * 32;
+        // (Writes found by the marks under test, not by page protection.)
+        unsafe { std::env::set_var("DS_TRACK", "0") };
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let base = crate::mem::GUEST_BASE + 0x0400_0000;
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel) = (base, 75, 9, 32, 32, 1, 9, 0xfac);
+        let len = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "read test").unwrap();
+        // (Its texels lie in the first 4 KiB, 8x8 of them after the other.)
+        let bytes = (N * 4) as u64;
+        let put = |from: u64, to: u64, v: u8| unsafe { std::ptr::write_bytes(::platform::guestspace::host(base + from) as *mut u8, v, (to - from) as usize) };
+        let (dst, _m, at) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_DST).unwrap();
+        // Used in a new frame: how many of its texels hold each value.
+        let used = |values: [u8; 2]| {
+            super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            defer_refreshes(false);
+            let image = with(|im| im.view_as(&t, false, 1, None).unwrap().1);
+            finish_refreshes().unwrap();
+            handed_wait();
+            flush_uploads();
+            with(|im| {
+                im.one_shot(|cmd| {
+                    let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                    let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                    let all = hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub, image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: 32, height: 32, depth: 1 } };
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, dst, &[all]);
+                    let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+                });
+            });
+            let got = unsafe { std::slice::from_raw_parts(at as *const u32, N) };
+            values.map(|v| got.iter().filter(|&&x| x == u32::from_ne_bytes([v; 4])).count())
+        };
+        put(0, len, 0x11);
+        assert_eq!(used([0x11, 0x22]), [N, 0]);
+        let read = super::super::track::host_write(base, bytes);
+        put(0, bytes / 2, 0x22);
+        assert_eq!(used([0x11, 0x22]), [N, 0], "during the read");
+        put(bytes / 2, bytes, 0x22);
+        drop(read);
+        assert_eq!(used([0x11, 0x22]), [0, N], "after it");
+        let failed = super::super::track::host_write(base, bytes);
+        put(0, bytes / 2, 0x33);
+        drop(failed);
+        assert_eq!(used([0x22, 0x33]), [N / 2, N / 2], "after one that failed halfway: what is there");
+        assert!(super::super::tune::set("read_mark_end", 0));
+        let read = super::super::track::host_write(base, bytes);
+        put(0, bytes / 2, 0x44);
+        assert_eq!(used([0x22, 0x44]), [N / 2, N / 2], "marked at its beginning: half the new bytes");
+        drop(read);
+        assert!(super::super::tune::set("read_mark_end", 1));
+    }
+
     /// An array and a volume with mips, the GPU's in system memory: neither moves while a batch is
     /// open; after it both are in video memory with every texel, the old image is not freed there
     /// and then but buried, and what a thread remembered of lookups has ended.
