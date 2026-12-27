@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 301] = [
+    static ALL: [Tunable; 302] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -354,6 +354,7 @@ pub mod tune {
         Tunable { name: "seam_note", env: "DS_SEAM_NOTE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "odd_formats", env: "DS_ODD_FORMATS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "rt_first_contents", env: "DS_RT_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "mirror_areas", env: "DS_MIRROR_AREAS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -3764,6 +3765,9 @@ pub mod tune {
     }
 
 
+    /// Optional extra mirror windows; default off until measured.
+    pub fn mirror_areas() -> bool { get(301) != 0 }
+
     /// A switch's value by name; None if unknown.
     pub fn value(name: &str) -> Option<u64> {
         ALL.iter().position(|t| t.name == name).map(get)
@@ -3771,14 +3775,17 @@ pub mod tune {
 
     /// Sets a switch by name; false if unknown.
     pub fn set(name: &str, v: u64) -> bool {
-        match ALL.iter().find(|t| t.name == name) {
-            Some(t) => {
-                t.value.store(v, Ordering::Relaxed);
-                GEN.fetch_add(1, Ordering::AcqRel);
-                true
+        let Some(t) = ALL.iter().find(|t| t.name == name) else { return false };
+        let publish = || {
+            t.value.store(v, Ordering::Relaxed);
+            GEN.fetch_add(1, Ordering::AcqRel);
+        };
+        if name == "mirror_areas" {
+            match super::mirror_areas::switch(v, publish) {
+                Ok(()) => true,
+                Err(e) => { crate::warn!("tune mirror_areas: {e}"); false }
             }
-            None => false,
-        }
+        } else { publish(); true }
     }
 
     /// Sets switch `name` to `v` unless its environment variable is set (a
@@ -3833,6 +3840,7 @@ pub mod fe2;
 #[cfg(gpu_vulkan)]
 pub mod block;
 pub mod mirror_probe;
+pub mod mirror_areas;
 pub mod zk;
 pub mod kco;
 pub mod fe2census;
@@ -4689,6 +4697,7 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     // A frame replay holds the title at the start and end of the frame it
     // records.
     replay::hold();
+    let _area_submission = mirror_areas::submission_guard();
     SUBMITS.fetch_add(1, Ordering::Relaxed);
     let q = queue(queue_id);
     let hashes = if check_submit() { buffers.iter().map(|&(a, n)| buffer_hash(a, n)).collect() } else { Vec::new() };

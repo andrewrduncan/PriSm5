@@ -30,10 +30,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 4096;
-const PAGES: u64 = REL_END / PAGE;
+fn pages() -> u64 { rdna::translate::rel_end() / PAGE }
 /// The bitmap's 32-bit words (a bit per page).
-const WORDS: u64 = PAGES / 32;
-const BITMAP_BYTES: u64 = WORDS * 4;
+fn words() -> u64 { pages() / 32 }
+fn bitmap_bytes() -> u64 { words() * 4 }
 /// Zero stores between copies of the GPU's counters to the host.
 const COUNTER_COPY_EVERY: u64 = 64;
 
@@ -52,7 +52,10 @@ static ZK: OnceLock<Option<Zk>> = OnceLock::new();
 
 /// Bitmap words where a zero store may have set bits (a bit per word): only there do other
 /// writers record clears.
-static TRACKED: [AtomicU64; (WORDS / 64) as usize] = [const { AtomicU64::new(0) }; (WORDS / 64) as usize];
+fn tracked_words() -> &'static [AtomicU64] {
+    static T: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+    T.get_or_init(|| (0..words() / 64).map(|_| AtomicU64::new(0)).collect())
+}
 
 /// Pages the CPU wrote or whose mapping changed since a zero store last handled them (a bit
 /// per page), made at first use.
@@ -64,7 +67,7 @@ static DIRTY: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 fn dirty() -> &'static [AtomicU64] {
-    DIRTY.get_or_init(|| (0..PAGES / 64).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice())
+    DIRTY.get_or_init(|| (0..pages() / 64).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice())
 }
 
 fn audit() -> bool {
@@ -77,7 +80,7 @@ fn audit() -> bool {
 pub fn init() {
     ZK.get_or_init(|| match make() {
         Ok(z) => {
-            crate::info!("zk: zero-known pages on (a {} KiB bitmap; `tune zk`, DS_ZK_AUDIT={})", BITMAP_BYTES >> 10, audit() as u8);
+            crate::info!("zk: zero-known pages on (a {} KiB bitmap; `tune zk`, DS_ZK_AUDIT={})", bitmap_bytes() >> 10, audit() as u8);
             Some(z)
         }
         Err(e) => {
@@ -89,7 +92,7 @@ pub fn init() {
 
 fn make() -> Result<Zk, String> {
     let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
-    let (bits, _m, bits_addr) = hal::device_buffer_addressed(BITMAP_BYTES, usage)?;
+    let (bits, _m, bits_addr) = hal::device_buffer_addressed(bitmap_bytes(), usage)?;
     let cbytes = 4 * rdna::kernels::ZERO_STORE_COUNTERS as u64;
     let (counters, _cm, counters_addr) = hal::device_buffer_addressed(cbytes, usage)?;
     if bits_addr == 0 || counters_addr == 0 {
@@ -170,7 +173,7 @@ fn page_of(a: u64) -> u64 {
 }
 
 fn tracked(w0: u64, w1: u64) -> bool {
-    (w0..w1).any(|w| TRACKED[(w / 64) as usize].load(Ordering::Relaxed) & (1 << (w % 64)) != 0)
+    (w0..w1).any(|w| tracked_words()[(w / 64) as usize].load(Ordering::Relaxed) & (1 << (w % 64)) != 0)
 }
 
 /// Records into `cmd` the bitmap words over pages [p0, p1) cleared (whole words: a page beside
@@ -228,7 +231,7 @@ pub fn cpu_written(pages: &[u64]) {
     for &a in pages {
         if rel_of(a).is_some() {
             let p = page_of(a);
-            if TRACKED[(p / 32 / 64) as usize].load(Ordering::Relaxed) & (1 << (p / 32 % 64)) != 0 {
+            if tracked_words()[(p / 32 / 64) as usize].load(Ordering::Relaxed) & (1 << (p / 32 % 64)) != 0 {
                 d[(p / 64) as usize].fetch_or(1 << (p % 64), Ordering::Relaxed);
             }
         }
@@ -247,7 +250,7 @@ pub fn cpu_dirty_range(base: u64, len: u64) {
         let (p0, p1) = (page_of(lo), page_of(hi - 1) + 1);
         let mut w = p0 / 32;
         while w < p1.div_ceil(32) {
-            if TRACKED[(w / 64) as usize].load(Ordering::Relaxed) & (1 << (w % 64)) != 0 {
+            if tracked_words()[(w / 64) as usize].load(Ordering::Relaxed) & (1 << (w % 64)) != 0 {
                 for p in (w * 32).max(p0)..((w + 1) * 32).min(p1) {
                     d[(p / 64) as usize].fetch_or(1 << (p % 64), Ordering::Relaxed);
                 }
@@ -271,7 +274,7 @@ pub fn record_store(cmd: hal::CmdBuffer, dst: u64, base: u64, len: u64) -> Optio
     // (Marked tracked before the dirty pages are read: a take finding a page written from here
     // on marks it for the next store.)
     for w in p0 / 32..p1.div_ceil(32) {
-        TRACKED[(w / 64) as usize].fetch_or(1 << (w % 64), Ordering::Relaxed);
+        tracked_words()[(w / 64) as usize].fetch_or(1 << (w % 64), Ordering::Relaxed);
     }
     // CPU writes: pages written since their last take (a query that resets nothing) and pages
     // takes found written since the last store here (`DIRTY`).

@@ -1755,14 +1755,14 @@ pub fn mirror() -> Option<(hal::Buffer, u64)> {
 /// Whether the mirror holds guest address `a` (`rdna::translate::mirror_offset`).
 #[inline]
 pub fn holds(a: u64) -> bool {
-    rdna::translate::mirror_offset(rel(a)).is_some()
+    off_of(a).is_some()
 }
 
 /// Whether it holds guest [base, base+size), in one piece.
 #[inline]
 pub fn holds_range(base: u64, size: u64) -> bool {
     let end = base.saturating_add(size);
-    rel_holds(base, end) && (!rdna::translate::block_packed() || size == 0 || matches!((off_of(base), off_of(end - 1)), (Some(a), Some(b)) if b - a == size - 1))
+    super::mirror_areas::address_active(base) && (size == 0 || super::mirror_areas::address_active(end - 1)) && rel_holds(base, end) && (!rdna::translate::block_packed() || size == 0 || matches!((off_of(base), off_of(end - 1)), (Some(a), Some(b)) if b - a == size - 1))
 }
 
 /// Whether the mirror holds guest [base, base+size) in one piece, in the span or in slots (slots
@@ -1781,7 +1781,8 @@ pub fn placed_live(base: u64, size: u64) -> bool {
 
 #[inline]
 fn off_of(a: u64) -> Option<u64> {
-    rdna::translate::mirror_offset(rel(a))
+    if !super::mirror_areas::address_active(a) { return None; }
+    rdna::translate::mirror_offset(rdna::translate::rel_of(a)?)
 }
 
 /// The place in the mirror's buffer of guest address `a`, None where it holds none (chunk table,
@@ -2456,7 +2457,8 @@ fn held_parts_in(lo: u64, hi: u64, packed: bool) -> impl Iterator<Item = (u64, u
     } else {
         [(MIRROR_BASE, MIRROR_END), (MIRROR_END, MIRROR_END)]
     };
-    areas.into_iter().map(move |(a, e)| (lo.max(a), hi.min(e))).filter(|(a, e)| a < e)
+    areas.into_iter().chain(rdna::translate::extra_areas().iter().map(|a| (a.guest, a.guest + a.len)))
+        .map(move |(a, e)| (lo.max(a), hi.min(e))).filter(|(a, e)| a < e)
 }
 
 /// Where the places of a range [first, last] (pages of `page` bytes) end for its granules: the
@@ -2483,7 +2485,13 @@ fn a_range_over_two_slots_is_backed_to_its_end() {
 /// The place where the area holding place `at` ends (in places).
 fn area_end(at: u64, packed: bool) -> u64 {
     let first = rdna::translate::MIRROR_AREAS[0].1;
-    if packed && at < first { first } else if packed { first + rdna::translate::MIRROR_AREAS[1].1 } else { REL_END }
+    let primary = first + rdna::translate::MIRROR_AREAS[1].1;
+    let rel = if packed && at >= primary { REL_END + at - primary } else { at };
+    if rel >= REL_END {
+        let extra = rdna::translate::extra_areas().iter().find(|a| (a.rel..a.rel + a.len).contains(&rel));
+        if let Some(a) = extra { return a.rel + a.len - REL_END + if packed { primary } else { REL_END }; }
+    }
+    if packed && at < first { first } else if packed { primary } else { rdna::translate::rel_end() }
 }
 
 #[test]
@@ -2607,11 +2615,11 @@ pub fn make_for_fe2_noted(note: &dyn Fn(&str)) -> Result<String, String> {
     }
     note("mirror: read back");
     if MARKS.get().is_none() {
-        note(&format!("written-bit maps: making them ({} MiB each)", MARK_BYTES >> 20));
+        note(&format!("written-bit maps: making them ({} MiB each)", mark_bytes() >> 20));
         make_marks()?;
         note("written-bit maps: made");
     }
-    Ok(format!("mirror of {} GiB (sparse pages of {} KiB), written-bit map of {} MiB", rdna::translate::block_zero() >> 30, m.page >> 10, MARK_BYTES >> 20))
+    Ok(format!("mirror of {} GiB (sparse pages of {} KiB), written-bit map of {} MiB", rdna::translate::block_zero() >> 30, m.page >> 10, mark_bytes() >> 20))
 }
 
 /// Shared while pages are armed: mapping changes exclude it (`remap_guard`).
@@ -3533,7 +3541,7 @@ fn zero_mark_pages(sm: &SparseMarks, pages: &[u64]) -> Result<(), String> {
     one_off_side(|cmd: hal::CmdBuffer| {
         for &b in &sm.bufs {
             for &k in pages {
-                hal::Cmd::raw(cmd).fill_buffer(b, k * sm.page, sm.page.min(MARK_BYTES - k * sm.page), 0);
+                hal::Cmd::raw(cmd).fill_buffer(b, k * sm.page, sm.page.min(mark_bytes() - k * sm.page), 0);
             }
         }
     })
@@ -3685,6 +3693,7 @@ fn make_mirror(note: &dyn Fn(&str)) -> Result<Mirror, String> {
 /// The mirror in the size the session's block has now.
 #[cfg(gpu_vulkan)]
 fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
+    super::mirror_areas::freeze();
     let c = ctx();
     let held = rdna::translate::block_zero();
     // (Behind the mirror the zero page and the page table, reached from its address: `block`; behind
@@ -3695,7 +3704,7 @@ fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
     // mirror and its written-bit maps, one or two, `make_sparse_marks`.)
     // (And the guard band behind it all, address space alone: `block::GUARD`; left out where the
     // device's sparse address space has no room for it, or the buffer cannot be made with it.)
-    let marks = MARK_BYTES * (1 + c.compute.is_some() as u64);
+    let marks = mark_bytes() * (1 + c.compute.is_some() as u64);
     let mut guard = super::block::guard();
     if c.limits.sparse_address_space_size < size + guard + marks {
         guard = 0;
@@ -3735,7 +3744,7 @@ fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
         return Err("no device-local memory type for the mirror".into());
     };
     // (By place: the span's, and the slots' behind the block.)
-    let pages = (REL_END.max(size) / req.alignment) as usize;
+    let pages = (rdna::translate::rel_end().max(size) / req.alignment) as usize;
     // (Its device address too, when buffers have them: device faults name device addresses,
     // `vk::describe_address`.)
     let va = if c.device_addresses { hal::buffer_address(buf) } else { 0 };
@@ -4656,7 +4665,7 @@ fn restore_draining(g: &mut Backing, m: &Mirror, w0: u64, w1: u64) {
 pub fn marks_mib() -> u64 {
     match SPARSE_MARKS.get() {
         Some(sm) => (MARK_PAGES.load(Ordering::Relaxed) * sm.page) >> 20,
-        None => (MARKS.get().is_some() as u64 + MARKS_C.get().is_some() as u64) * (MARK_BYTES >> 20),
+        None => (MARKS.get().is_some() as u64 + MARKS_C.get().is_some() as u64) * (mark_bytes() >> 20),
     }
 }
 
@@ -5318,7 +5327,7 @@ static MODE2: AtomicBool = AtomicBool::new(false);
 /// The mirror's state of the page holding `addr` (diagnosis): (GPU-dirty: written by GPU work
 /// and not yet back in guest memory, GPU-protected), None outside the mirror or without one.
 pub fn page_state(addr: u64) -> Option<(bool, bool)> {
-    if !mirror_mode() || addr < MIRROR_BASE || addr >= MIRROR_END {
+    if !mirror_mode() || rdna::translate::rel_of(addr).is_none() {
         return None;
     }
     let c = chunk(addr, false)?;
@@ -5332,7 +5341,7 @@ pub fn mirror_mode() -> bool {
 
 /// Bytes of the written-bit map (`rdna::kernels::MARK_TOTAL_WORDS`: one bit
 /// per dword of the mirror's span, one per page, the touched-page list).
-pub const MARK_BYTES: u64 = 4 * rdna::kernels::MARK_TOTAL_WORDS as u64;
+pub fn mark_bytes() -> u64 { 4 * rdna::kernels::mark_layout().total as u64 }
 const _: () = assert!(MIRROR_END - MIRROR_BASE == rdna::kernels::MARK_SPAN_BYTES);
 /// The written-bit map (video memory, zeroed by mirror mode's self-test),
 /// and the compute family's queue's own (ordered async compute: batches
@@ -6254,8 +6263,7 @@ pub fn gpu_protected_or_dirty(base: u64, len: u64) -> bool {
         return false;
     }
     let Some(end) = base.checked_add(len) else { return true; };
-    let lo = (base & !(PAGE - 1)).max(MIRROR_BASE);
-    let hi = end.min(MIRROR_END);
+    for (lo,hi) in rel_pieces(base & !(PAGE-1),end) {
     let mut page = lo;
     while page < hi {
         if let Some(c) = chunk(page, false) {
@@ -6265,6 +6273,7 @@ pub fn gpu_protected_or_dirty(base: u64, len: u64) -> bool {
             }
         }
         page += PAGE;
+    }
     }
     false
 }
@@ -6606,7 +6615,7 @@ fn owned_self_test() -> Result<String, String> {
     let queue = if rb.copy { "copy queue" } else { "main queue" };
     *READBACK.lock() = Some(rb);
     make_marks()?;
-    Ok(format!("read-back context on the {queue}, written-bit map of {} MiB", MARK_BYTES >> 20))
+    Ok(format!("read-back context on the {queue}, written-bit map of {} MiB", mark_bytes() >> 20))
 }
 
 /// The written-bit maps, made zeroed (`marks`; the compute family's queue's
@@ -6619,11 +6628,11 @@ fn make_marks() -> Result<(), String> {
     if let (true, Some(m)) = (hal::caps().sparse, MIRROR.get()) {
         match make_sparse_marks(m) {
             Ok(()) => return Ok(()),
-            Err(e) => crate::warn!("resident: sparse written-bit maps: {e}; dense ones of {} MiB each instead", MARK_BYTES >> 20),
+            Err(e) => crate::warn!("resident: sparse written-bit maps: {e}; dense ones of {} MiB each instead", mark_bytes() >> 20),
         }
     }
     let make = || -> Result<hal::Buffer, String> {
-        let (buf, _mem) = hal::device_buffer(MARK_BYTES, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::INDIRECT)?;
+        let (buf, _mem) = hal::device_buffer(mark_bytes(), hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::INDIRECT)?;
         // Zeroed; the touched-page list's header [count, 1, 1, 0] is the list
         // gather's indirect dispatch.
         let header: Vec<u8> = [0u32, 1, 1, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -6631,7 +6640,7 @@ fn make_marks() -> Result<(), String> {
             hal::Cmd::raw(cmd).fill_buffer(buf, 0, hal::WHOLE_SIZE, 0);
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
-            hal::Cmd::raw(cmd).update_buffer(buf, rdna::kernels::MARK_LIST_AT as u64 * 4, &header);
+            hal::Cmd::raw(cmd).update_buffer(buf, rdna::kernels::mark_layout().list as u64 * 4, &header);
         })?;
         Ok(buf)
     };
@@ -6653,11 +6662,11 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
     let n = 1 + c.compute.is_some() as usize;
     let mut bufs = Vec::new();
     for _ in 0..n {
-        let mut bi = vk::BufferCreateInfo::default().size(MARK_BYTES).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+        let mut bi = vk::BufferCreateInfo::default().size(mark_bytes()).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
         if c.families.len() > 1 {
             bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&c.families);
         }
-        bufs.push(unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer (sparse, {} MiB): {e}", MARK_BYTES >> 20))?);
+        bufs.push(unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer (sparse, {} MiB): {e}", mark_bytes() >> 20))?);
     }
     let drop_all = |bufs: &[hal::Buffer]| unsafe {
         for &b in bufs {
@@ -6665,16 +6674,16 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
         }
     };
     let req = unsafe { c.device.get_buffer_memory_requirements(bufs[0]) };
-    if req.alignment != m.page || req.memory_type_bits & (1 << m.mem_type) == 0 || (MARK_WORDS_BYTES % req.alignment) != 0 {
+    if req.alignment != m.page || req.memory_type_bits & (1 << m.mem_type) == 0 || (mark_words_bytes() % req.alignment) != 0 {
         drop_all(&bufs);
         return Err(format!("sparse page {} KiB, memory types {:#x} (the mirror's: {} KiB, type {})", req.alignment >> 10, req.memory_type_bits, m.page >> 10, m.mem_type));
     }
     let page = req.alignment;
-    let pages = MARK_BYTES.div_ceil(page);
+    let pages = mark_bytes().div_ceil(page);
     let mut g = m.blocks.lock();
     g.mark_claimed = vec![0; (pages as usize).div_ceil(64)];
     let mut alloc_ns = 0u64;
-    let mut list: Vec<u64> = ((MARK_WORDS_BYTES / page)..pages).collect();
+    let mut list: Vec<u64> = ((mark_words_bytes() / page)..pages).collect();
     let sm = SparseMarks { bufs: bufs.clone(), page };
     // (`backed` by place, the map by guest page: `claim_mark_page`.)
     for p in 0..rdna::translate::block_zero() / m.page {
@@ -6715,13 +6724,13 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
         // whole number of pages.)
         for &b in &bufs {
             for &k in &list {
-                hal::Cmd::raw(cmd).fill_buffer(b, k * page, page.min(MARK_BYTES - k * page), 0);
+                hal::Cmd::raw(cmd).fill_buffer(b, k * page, page.min(mark_bytes() - k * page), 0);
             }
         }
         let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
         for &b in &bufs {
-            hal::Cmd::raw(cmd).update_buffer(b, rdna::kernels::MARK_LIST_AT as u64 * 4, &header);
+            hal::Cmd::raw(cmd).update_buffer(b, rdna::kernels::mark_layout().list as u64 * 4, &header);
         }
     })?;
     MARK_PAGES.fetch_add((list.len() * n) as u64, Ordering::Relaxed);
@@ -6731,7 +6740,7 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
     }
     let _ = SPARSE_MARKS.set(sm);
     drop(g);
-    crate::info!("resident: written-bit maps sparse ({n} of {} MiB each, pages of {} KiB; {} MiB bound now)", MARK_BYTES >> 20, page >> 10, (list.len() as u64 * n as u64 * page) >> 20);
+    crate::info!("resident: written-bit maps sparse ({n} of {} MiB each, pages of {} KiB; {} MiB bound now)", mark_bytes() >> 20, page >> 10, (list.len() as u64 * n as u64 * page) >> 20);
     Ok(())
 }
 
@@ -6742,7 +6751,7 @@ fn make_sparse_marks(_m: &Mirror) -> Result<(), String> {
 
 /// The written-bit map's bytes of dword bits (`rdna::kernels::MARK_WORDS`):
 /// the part a sparse map binds with the mirror's pages.
-const MARK_WORDS_BYTES: u64 = 4 * rdna::kernels::MARK_WORDS as u64;
+fn mark_words_bytes() -> u64 { 4 * rdna::kernels::mark_layout().words as u64 }
 
 /// Runs `record` in a one-off command buffer on the main queue and waits
 /// (front end 2's self-test).

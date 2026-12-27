@@ -231,6 +231,7 @@ pub fn set_store(path: std::path::PathBuf) {
     // (Compile times beside the learned specs: they outlive translator versions as these do.)
     if let Some(dir) = path.parent() {
         super::ctimes::open(dir);
+        super::mirror_areas::open(dir);
     }
     let _ = STORE.set(path);
 }
@@ -276,6 +277,7 @@ fn live_done() {
 /// cutscenes with it (pa5, 2026-12-20): 964 compute and 433 graphics pipelines made 5.9 s
 /// after the list, first uses without a pipeline 573 -> 86 compute, 584 -> 371 graphics.
 pub fn pipelines_ahead() {
+    if super::mirror_areas::waiting() { return; }
     if super::tune::precompile() >= 2 || TR_ONLY.load(Ordering::Relaxed) || std::env::var("DS_PIPE_AHEAD").ok().as_deref() == Some("0") {
         return;
     }
@@ -401,6 +403,7 @@ pub fn tr_ahead_wanted() -> bool {
 }
 
 pub fn translate_ahead() {
+    if super::mirror_areas::waiting() { return; }
     let env = std::env::var("DS_TR_AHEAD").ok();
     let on = match env.as_deref() {
         Some("1") => super::trcache::fresh(),
@@ -1056,6 +1059,7 @@ fn append_line(line: &str) {
 
 /// The title created a compute shader object for the program at `addr`.
 pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
+    if super::mirror_areas::waiting() { return; }
     STATS[OBJECTS].fetch_add(1, Ordering::Relaxed);
     // (`DS_COMPILE_TRACE=1`: when, against the program's first dispatch,
     // the lead a pipeline made from the object would have.)
@@ -1080,6 +1084,7 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
 /// at `addr`: learned graphics pipelines of its program are made once the
 /// other stage's program has an object too.
 pub fn created_graphics(addr: u64) {
+    if super::mirror_areas::waiting() { return; }
     if super::tune::precompile() >= 2 {
         QUEUE.lock().fresh.push_back(addr);
         CV.notify_one();

@@ -800,6 +800,140 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// One process owns its session layout. Exercise both appended areas, the packed
+    /// mirror, written masks, computed-address reads, live fallback and next-start learning.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires RADV, dma-buf imports and DS_SECTIONS=1; run alone under GPU lock"]
+    fn extra_mirror_areas_preserve_stores_and_live_fallback() {
+        use rdna::{asm::{Asm, Src::*}, translate::{AREA_UNIT, PT_END}};
+        unsafe {
+            for (k,v) in [("DS_GPU","1"),("DS_FE2","1"),("DS_TRACK","1"),("DS_MIRROR_AREAS","1")] {
+                std::env::set_var(k,v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let windows = [PT_END + 5*AREA_UNIT, PT_END + 40*AREA_UNIT];
+        for a in windows {
+            crate::mem::MEM.lock().map(a+(64<<20),0x10000,crate::mem::VmaKind::Flexible,prot,0,0,"area selection test").unwrap();
+        }
+        let store_dir = std::env::temp_dir().join(format!("prism5-mirror-areas-{}",std::process::id()));
+        std::fs::create_dir_all(&store_dir).unwrap();
+        crate::gpu::mirror_areas::open(&store_dir);
+        assert!(crate::gpu::exec::enabled());
+        assert!(rdna::translate::extra_areas().is_empty(), "no layout before real work");
+        const N: usize = 64;
+        const SENTINEL: u32 = 0xa57e_91c3;
+        let bytes = |w: Vec<u32>| w.into_iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        let make = |from: u64, global: bool, wave64: bool| {
+            let input = 0x100000u64;
+            let output = 0x200000u64;
+            let (code,user): (Vec<u32>,Vec<u32>) = if global {
+                let mut a = Asm::new();
+                a.vop2("v_lshlrev_b32",1,I(2),0);
+                a.vop1("v_mov_b32",4,S(0));
+                a.vop1("v_mov_b32",5,S(1));
+                a.vop2("v_add_u32",4,V(4),1);
+                a.global("global_load_dword",6,4,0,None,0);
+                a.sopp("s_waitcnt",0);
+                a.mubuf("buffer_store_dword",6,1,4,I(0),0,true,false);
+                a.end();
+                (a.words(),[input as u32,0,0,0].into_iter().chain(rdna::conformance::raw_buffer(output,4*N as u32)).collect())
+            } else {
+                let code = vec![0x3402_0082,0xE030_1000,0x8000_0201,0xBF8C_0000,0xE070_1000,0x8001_0201,0xBF81_0000];
+                (code,rdna::conformance::raw_buffer(input,4*N as u32).into_iter().chain(rdna::conformance::raw_buffer(output,4*N as u32)).collect())
+            };
+            super::Dispatch { wave64, rsrc1:super::RSRC1_TITLE, rsrc2:(user.len() as u32)<<1,
+                threads:[N as u32,1,1], groups:[1,1,1], sized:None,lds:0,code_orig:0,code,user,
+                buffers:vec![(input,bytes((0..N as u32).collect())),(output,bytes(vec![SENTINEL;N+2]))],
+                computes_addresses:global, from:Some(from) }
+        };
+        // First bound dispatch needs no pre-import table; the real submission selects the layout.
+        let first = make(windows[0]+(4<<20),false,false);
+        let placed = first.place().unwrap();
+        let got = first.send(&placed).unwrap().0;
+        assert_eq!(super::words(&got[1]), (0..N as u32).chain([SENTINEL;2]).collect::<Vec<_>>());
+        assert_eq!(rdna::translate::extra_areas().len(),2);
+        assert!(crate::gpu::fe2::on());
+        for (round,mode) in [1,0,1,0,1].into_iter().enumerate() {
+            assert!(crate::gpu::tune::set("mirror_areas",mode));
+            for from in windows.map(|a|a+(8<<20)) {
+                for global in [false,true] {
+                    for wave64 in [false,true] {
+                        let d = make(from,global,wave64);
+                        let bufs = d.place().unwrap();
+                        let want:Vec<u32> = (0..N as u32).map(|i| (round as u32+1)*0x10000+i).collect();
+                        unsafe { std::ptr::copy_nonoverlapping(want.as_ptr(),::platform::guestspace::host(bufs[0].at) as *mut u32,N); }
+                        let got = d.send(&bufs).unwrap().0;
+                        assert_eq!(super::words(&got[1]),want.iter().copied().chain([SENTINEL;2]).collect::<Vec<_>>(),"mode {mode}, global {global}, wave64 {wave64}, at {:#x}: {}",bufs[1].at,failure_evidence(bufs[1].at,4*N as u64));
+                        assert_eq!(crate::gpu::resident::holds(bufs[1].at),mode!=0);
+                    }
+                }
+            }
+        }
+        // A guest just beyond the primary span must not alias an appended rel offset.
+        let gap = make(PT_END+(64<<20),true,false);
+        let got = gap.run().unwrap();
+        assert_eq!(super::words(&got[1]),(0..N as u32).chain([SENTINEL;2]).collect::<Vec<_>>());
+        assert!(!crate::gpu::resident::holds(PT_END+(64<<20)));
+        // A committed GPU mapping arriving after freeze falls back, then teaches the next start.
+        let late = PT_END+80*AREA_UNIT+(64<<20);
+        crate::mem::MEM.lock().map(late,2<<20,crate::mem::VmaKind::Flexible,prot,0,0,"late area test").unwrap();
+        let d = make(late+(4<<20),true,false);
+        let mut bufs = d.place().unwrap();
+        bufs[0].at=late;
+        bufs[1].at=late+0x10000;
+        for (i,(_,data)) in d.buffers.iter().enumerate() {
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(),::platform::guestspace::host(bufs[i].at) as *mut u8,data.len()); }
+        }
+        assert!(!crate::gpu::resident::holds(late));
+        let got=d.send(&bufs).unwrap().0;
+        assert_eq!(super::words(&got[1]),(0..N as u32).chain([SENTINEL;2]).collect::<Vec<_>>());
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(6);
+        let learned=loop {
+            let s=std::fs::read_to_string(store_dir.join("mirror-areas.txt")).unwrap_or_default();
+            if s.contains(&format!("{:x} ",late & !(AREA_UNIT-1))) { break s; }
+            assert!(std::time::Instant::now()<deadline,"late used mapping was not learned: {s}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        eprintln!("next layout: {learned}");
+        // Writer owns the temporary store until this isolated process exits.
+    }
+
+    /// Control for computed-address stores: no extra areas and unchanged primary translation.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "diagnosis: RADV and DS_SECTIONS=1, run alone under GPU lock"]
+    fn primary_unknown_global_stores_after_mapping_changes() {
+        use rdna::asm::{Asm,Src::*};
+        unsafe { for (k,v) in [("DS_GPU","1"),("DS_FE2","1"),("DS_TRACK","1"),("DS_MIRROR_AREAS","0")] { std::env::set_var(k,v); } }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        assert!(crate::gpu::exec::enabled() && crate::gpu::fe2::on());
+        assert!(rdna::translate::extra_areas().is_empty());
+        let mut a=Asm::new();
+        a.vop2("v_lshlrev_b32",1,I(2),0);
+        a.vop1("v_mov_b32",4,S(0)); a.vop1("v_mov_b32",5,S(1));
+        a.vop2("v_add_u32",4,V(4),1);
+        a.global("global_load_dword",6,4,0,None,0); a.sopp("s_waitcnt",0);
+        a.vop1("v_mov_b32",4,S(2)); a.vop1("v_mov_b32",5,S(3));
+        a.vop2("v_add_u32",4,V(4),1);
+        a.global("global_store_dword",0,4,6,None,0); a.end();
+        let bytes=|w:Vec<u32>|w.into_iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>();
+        for round in 0..16 {
+            let want:Vec<u32>=(0..64).map(|i| (round+1)*0x10000+i).collect();
+            let d=super::Dispatch { wave64:round%2!=0,rsrc1:super::RSRC1_TITLE,rsrc2:8,
+                threads:[64,1,1],groups:[1,1,1],sized:None,lds:0,code_orig:0,code:a.words(),
+                user:vec![0x100000,0,0x200000,0],
+                buffers:vec![(0x100000,bytes(want.clone())),(0x200000,bytes(vec![0xa57e91c3;64]))],
+                computes_addresses:true,from:Some(rdna::translate::PT_BASE+(8<<30)) };
+            let (got,at)=d.run_placed().unwrap();
+            assert_eq!(super::words(&got[1]),want,"primary round {round}: {}",failure_evidence(at[1],256));
+        }
+    }
+
     /// What a program stores into a buffer reaches guest memory from both areas of the small block:
     /// in the second one a byte's place in the mirror is not its guest offset, and its marks named
     /// another page, so the write-back left the stores in the mirror.

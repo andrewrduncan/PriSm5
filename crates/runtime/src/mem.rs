@@ -3062,6 +3062,7 @@ impl GuestMemoryHooks for RuntimeMemoryHooks {
     }
 
     fn note_committed_mapping(&self, table: &MappingTable, request: MapRequest<'_>) {
+        crate::gpu::mirror_areas::mapped(request.addr, request.size, request.kind, request.prot);
         let MapRequest { addr, size, kind, phys, name, .. } = request;
         if kind != VmaKind::Reserved {
             // Alignment of mappings (64 KiB: what section views may need);

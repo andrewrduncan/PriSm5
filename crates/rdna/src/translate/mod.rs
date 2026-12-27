@@ -3228,6 +3228,7 @@ pub(crate) struct T<'a> {
     pub pt_addr: Option<Word>,
     /// The mirror's device address ([`PT_MIRROR`]), once loaded where every use sees it.
     pub mirror_addr: Option<Word>,
+    pub area_mask: Option<Word>,
     /// Experiment (`bvh::paths` 4): the device address of guest address 0, were all memory in one piece.
     pub one_piece: Option<Word>,
     /// Set while a lookup in the page table is to tell whether the next page lies behind its own
@@ -6526,6 +6527,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         batch_wg: None,
         pt_addr: None,
         mirror_addr: None,
+        area_mask: None,
         one_piece: None,
         next_page: None,
         rt_vsharp: None,

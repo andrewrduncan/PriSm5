@@ -205,7 +205,6 @@ pub(super) fn mark_dwords_once(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> 
 /// region changes only between batches (the runtime's copies), so a plain
 /// load.
 pub(super) fn held_cleared(tr: &mut T, marks: Word, w: Word, bits: Word) -> R<Word> {
-    use crate::kernels::MARK_HELD_AT;
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let (five, k10, k31, one, z) = (tr.u(5), tr.u(10), tr.u(31), tr.u(1), tr.u(0));
     let hw = e(tr.b.shift_right_logical(u, None, w, k10))?;
@@ -450,7 +449,6 @@ pub(super) fn mark_lead(tr: &mut T, marks: Word, w: Word, or0: Word, or1: Option
 /// (`kernels::MARK_LIST_AT`; past MARK_LIST_CAP entries only counted: a
 /// range gather takes the rest).
 pub(super) fn touch_page(tr: &mut T, marks: Word, w: Word) -> R<()> {
-    use crate::kernels::MARK_PAGE_BITS_AT;
     if tr.spec.marks_untouched {
         return Ok(());
     }
@@ -484,7 +482,7 @@ pub(super) fn touch_page(tr: &mut T, marks: Word, w: Word) -> R<()> {
 /// `touch_page`'s atomic on the page-bits word `pp` setting bit `pb` of page
 /// `page`, and the list append when it found the bit clear.
 pub(super) fn touch_set(tr: &mut T, marks: Word, pp: Word, page: Word, pb: Word) -> R<()> {
-    use crate::kernels::{MARK_LIST_AT, MARK_LIST_CAP};
+    use crate::kernels::MARK_LIST_CAP;
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let z = tr.u(0);
     let scope = tr.u(spirv::Scope::Device as u32);

@@ -821,7 +821,7 @@ fn wanted_on() -> bool {
 
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    let on = *ON.get_or_init(|| {
         if !wanted_on() {
             return false;
         }
@@ -831,13 +831,6 @@ pub fn enabled() -> bool {
                 super::mirror_probe::report();
                 super::reconv::check();
                 super::reconv::nan_check();
-                super::resident::init();
-                super::fe2::init();
-                // (After front end 2, which makes the mirror where residency is off.)
-                super::fixedva::init();
-                super::resident::section_test_maybe();
-                super::resident::mixed_test_maybe();
-                super::resident::protect_test_maybe();
                 true
             }
             Err(e) => {
@@ -847,7 +840,27 @@ pub fn enabled() -> bool {
                 crate::no_gpu_exit(&format!("Vulkan: {e}"))
             }
         }
-    })
+    });
+    if on && !super::mirror_areas::waiting() { init_memory(); }
+    on
+}
+
+/// Optional areas delay geometry until the first real submission needs GPU execution.
+fn init_memory() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+                super::resident::init();
+                super::fe2::init();
+                // (After front end 2, which makes the mirror where residency is off.)
+                super::fixedva::init();
+                if super::tune::mirror_areas() {
+                    super::precompile::translate_ahead();
+                    super::precompile::pipelines_ahead();
+                }
+                super::resident::section_test_maybe();
+                super::resident::mixed_test_maybe();
+                super::resident::protect_test_maybe();
+    });
 }
 
 /// Imported guest-memory window.
@@ -3147,6 +3160,7 @@ fn a_slot_placement_keeps_its_window_for_the_page_table() {
 /// without a mapping, `pagetable::page_in_misses`), so that later commands find it mapped:
 /// the 2 MiB block around it, within what the title has mapped. Also the bytes imported.
 pub(super) fn import_missed(a: u64) -> (Missed, u64) {
+    super::mirror_areas::used(a,0x1000);
     const STEP: u64 = 2 << 20;
     if window_of(a).is_some() {
         table_blocks().note(a);
@@ -3930,7 +3944,7 @@ fn audit_mirror(buf: hal::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) ->
                 let off = p - super::resident::MIRROR_BASE;
                 let dword_at = off / 128;
                 let page = off / 4096;
-                let page_word_at = (rdna::kernels::MARK_PAGE_BITS_AT as u64 + page / 32) * 4;
+                let page_word_at = (rdna::kernels::mark_layout().page_bits as u64 + page / 32) * 4;
                 let fams: Vec<(&str, Option<hal::Buffer>)> = vec![("main", super::resident::marks_for(false)), ("compute", super::resident::marks_for(true))];
                 let slot = |k: usize| ((2 * AUDIT_SPANS - 4 + k) * 4096) as u64;
                 let ok = super::resident::one_off_now(|cmd| {
@@ -4305,7 +4319,7 @@ pub fn pt_audit() -> String {
 /// One scan (`pt_audit`); its mismatches (guest page, kind) go to `bad`.
 fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> String {
     let Some((tbuf, table_at)) = super::pagetable::buffer() else { return "no guest page table".into() };
-    let entries = REL_END >> rdna::translate::PT_PAGE_SHIFT;
+    let entries = rdna::translate::rel_end() >> rdna::translate::PT_PAGE_SHIFT;
     let bytes = entries * 8;
     let (hb, hmem, hptr) = match hal::host_buffer(bytes, hal::BufUsage::TRANSFER_DST) {
         Ok(x) => x,
@@ -5760,6 +5774,7 @@ fn import_log() -> bool {
 /// import over the same window waits for the one in progress instead.
 #[track_caller]
 fn import_span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
+    super::mirror_areas::used(base, size);
     import_span_win(base, size, 0)
 }
 
@@ -21866,7 +21881,7 @@ impl Exec {
             // batch whose work marks ends with one, and all batches run in
             // order; entries left over would only be written back again.)
             if let Some(m) = super::resident::marks().filter(|_| !super::fe2::scatter_resets()) {
-                hal::Cmd::raw(self.cmd()).fill_buffer(m, rdna::kernels::MARK_LIST_AT as u64 * 4, 4, 0);
+                hal::Cmd::raw(self.cmd()).fill_buffer(m, rdna::kernels::mark_layout().list as u64 * 4, 4, 0);
             }
         }
         self.fe2_marked = false;
@@ -24365,7 +24380,7 @@ impl Exec {
         hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
         self.dyncache.cs_pipeline = pipe.pipeline;
         let set = self.alloc_set(pipe.set_layout)?;
-        let infos = [hal::BufferRange { buffer: marks, offset: 0, range: res::MARK_BYTES }, hal::BufferRange { buffer: obuf, offset: 0, range: hal::WHOLE_SIZE }];
+        let infos = [hal::BufferRange { buffer: marks, offset: 0, range: res::mark_bytes() }, hal::BufferRange { buffer: obuf, offset: 0, range: hal::WHOLE_SIZE }];
         let writes: Vec<(u32, hal::DescKind, hal::BufferRange)> = infos.iter().enumerate().map(|(k, info)| (k as u32, hal::DescKind::StorageBuffer, *info)).collect();
         let push = |v: [u32; 4]| {
             let pc: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -24377,7 +24392,7 @@ impl Exec {
         }
         // The touched-page list (its header is the dispatch's arguments).
         push([0, cap, 0, 1]);
-        hal::Cmd::raw(cmd).dispatch_indirect(marks, rdna::kernels::MARK_LIST_AT as u64 * 4);
+        hal::Cmd::raw(cmd).dispatch_indirect(marks, rdna::kernels::mark_layout().list as u64 * 4);
         // Ranges an earlier gather left marks in, by range (after the list:
         // its pages' records come first).
         if !regather.is_empty() {
@@ -31203,7 +31218,7 @@ impl Exec {
                     BindingKind::Marks => bound.bufs.push((
                         b.binding,
                         match super::resident::marks_for(self.batch_c) {
-                            Some(m) => hal::BufferRange { buffer: m, offset: 0, range: super::resident::MARK_BYTES },
+                            Some(m) => hal::BufferRange { buffer: m, offset: 0, range: super::resident::mark_bytes() },
                             None => hal::BufferRange { buffer: fx.dummy, offset: 0, range: DUMMY_BYTES },
                         },
                     )),

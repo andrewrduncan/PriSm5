@@ -25,14 +25,14 @@ use crate::gpu::hal;
 use parking_lot::Mutex;
 #[cfg(gpu_vulkan)]
 use rdna::translate::{block_table, block_zero};
-use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
+use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
-const PAGES: u64 = REL_END >> PT_PAGE_SHIFT;
+fn flat_pages() -> u64 { rdna::translate::rel_end() >> PT_PAGE_SHIFT }
 /// The table's size (8 bytes per page), then the feedback words' address, then the directory.
-pub const BYTES: u64 = PT_DIR + (PT_SPACE >> PT_DIR_SHIFT) * 8;
-const _: () = assert!(PT_DIR == PAGES * 8 + 256);
+pub fn bytes() -> u64 { rdna::translate::pt_dir() + (PT_SPACE >> PT_DIR_SHIFT) * 8 }
+const _: () = assert!(PT_DIR == (REL_END >> PT_PAGE_SHIFT) * 8 + 256);
 // (Memory a title can have and the directory does not cover reads 0 in every program.)
 const _: () = assert!(PT_SPACE == crate::mem::GUEST_END && PT_SPACE % (1 << PT_DIR_SHIFT) == 0);
 /// Entries of a leaf (4 KiB).
@@ -45,25 +45,50 @@ const POOL_LEAVES: u64 = 1024;
 pub(super) const PAST: u64 = 8;
 
 /// The regions programs report reading (`PT_REGION_SHIFT`), and the feedback words with theirs.
-const REGIONS: usize = (REL_END >> PT_REGION_SHIFT) as usize;
-const FEEDBACK_BYTES: u64 = rdna::translate::PT_CHUNK_READS + 4 * rdna::translate::PT_COUNT_CHUNKS;
-const _: () = assert!(rdna::translate::PT_CHUNK_READS == PT_REGIONS + 4 * REGIONS as u64);
+fn region_count() -> usize { (rdna::translate::rel_end() >> PT_REGION_SHIFT) as usize }
+fn feedback_bytes() -> u64 { rdna::translate::pt_chunk_reads() + 4 * rdna::translate::PT_COUNT_CHUNKS }
+
 const REGION_PAGES: u64 = 1 << (PT_REGION_SHIFT - PT_PAGE_SHIFT);
 
 /// The regions programs were found to read, 64 a word (`note_regions`).
-static KNOWN: [AtomicU64; REGIONS.div_ceil(64)] = [const { AtomicU64::new(0) }; REGIONS.div_ceil(64)];
+// Keep the primary prefix stable even if a CPU query precedes area selection.
+const PRIMARY_REGION_WORDS: usize = ((REL_END >> PT_REGION_SHIFT) as usize).div_ceil(64);
+struct KnownRegions {
+    primary: [AtomicU64; PRIMARY_REGION_WORDS],
+    extra: std::sync::OnceLock<Box<[AtomicU64]>>,
+}
+static KNOWN: KnownRegions = KnownRegions {
+    primary: [const { AtomicU64::new(0) }; PRIMARY_REGION_WORDS],
+    extra: std::sync::OnceLock::new(),
+};
+impl KnownRegions {
+    fn extra(&self) -> &[AtomicU64] {
+        if region_count().div_ceil(64) == PRIMARY_REGION_WORDS { return &[]; }
+        self.extra.get_or_init(|| (PRIMARY_REGION_WORDS..region_count().div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+    }
+    fn len(&self) -> usize { self.primary.len() + self.extra().len() }
+    fn iter(&self) -> impl Iterator<Item = &AtomicU64> { self.primary.iter().chain(self.extra().iter()) }
+}
+impl std::ops::Index<usize> for KnownRegions {
+    type Output = AtomicU64;
+    fn index(&self, i: usize) -> &AtomicU64 {
+        if i < PRIMARY_REGION_WORDS { &self.primary[i] } else { &self.extra()[i-PRIMARY_REGION_WORDS] }
+    }
+}
+fn known_regions() -> &'static KnownRegions { &KNOWN }
+
 
 /// Whether programs read the region of the table's page `page`.
 fn known(page: u64) -> bool {
     let r = (page / REGION_PAGES) as usize;
-    KNOWN[r / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0
+    known_regions()[r / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0
 }
 
 /// Whether programs were found to read any region of guest [start, end) through the table
 /// (`KNOWN`, from the feedback words). No binding names such memory, so no use of it stamps its
 /// import window (`exec::read_through_table` asks here as well as after misses).
 pub(super) fn programs_read(start: u64, end: u64) -> bool {
-    rel_pieces(start, end).any(|(a, b)| (rel(a) >> PT_REGION_SHIFT..=rel(b - 1) >> PT_REGION_SHIFT).any(|r| KNOWN[r as usize / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0))
+    rel_pieces(start, end).any(|(a, b)| (rel(a) >> PT_REGION_SHIFT..=rel(b - 1) >> PT_REGION_SHIFT).any(|r| known_regions()[r as usize / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0))
 }
 
 /// The regions programs were found to read, as ranges of guest memory.
@@ -73,7 +98,7 @@ pub(super) fn regions_read() -> Vec<(u64, u64)> {
         let w = w.load(Ordering::Relaxed);
         (0..64u64).filter(move |b| w >> b & 1 != 0).map(move |b| region(64 * k as u64 + b))
     };
-    KNOWN.iter().enumerate().flat_map(bits).collect()
+    known_regions().iter().enumerate().flat_map(bits).collect()
 }
 
 /// Forgets `regions` (`regions_read`'s), which the title has nothing mapped in: their entries are
@@ -88,7 +113,7 @@ pub(super) fn forget_regions(regions: &[(u64, u64)]) {
             unsafe { std::ptr::write_volatile(t.feedback.add(PT_REGIONS as usize / 4 + r), 0) };
         }
         let _p = PENDING.lock();
-        KNOWN[r / 64].fetch_and(!(1 << (r % 64)), Ordering::Relaxed);
+        known_regions()[r / 64].fetch_and(!(1 << (r % 64)), Ordering::Relaxed);
     }
 }
 
@@ -100,7 +125,7 @@ fn a_region_programs_reported_is_read_and_no_other() {
     let a = PT_END - 3 * size;
     let r = (rel(a) >> PT_REGION_SHIFT) as usize;
     assert!(!programs_read(a, a + size));
-    KNOWN[r / 64].fetch_or(1 << (r % 64), Ordering::Relaxed);
+    known_regions()[r / 64].fetch_or(1 << (r % 64), Ordering::Relaxed);
     assert!(programs_read(a, a + size) && programs_read(a - size, a + 1) && programs_read(a + size - 1, a + 4 * size));
     assert!(!programs_read(a + size, a + 2 * size) && !programs_read(a - size, a), "beside it");
     assert!(!programs_read(a, a) && !programs_read(PT_END, PT_END + size) && !programs_read(0, PT_BASE), "empty, or outside the table");
@@ -130,7 +155,7 @@ pub fn count_lookups() {
     let mut sum = [0u64; 3];
     for c in 0..n {
         // SAFETY: host-visible u32s the shaders add to (`PT_CHUNK_READS`).
-        let now = unsafe { std::ptr::read_volatile(t.feedback.add(rdna::translate::PT_CHUNK_READS as usize / 4 + c)) };
+        let now = unsafe { std::ptr::read_volatile(t.feedback.add(rdna::translate::pt_chunk_reads() as usize / 4 + c)) };
         let d = now.wrapping_sub(last[c]) as u64;
         last[c] = now;
         if d == 0 {
@@ -157,8 +182,8 @@ pub fn count_lookups() {
 /// their pages are checked and read in the mirror (`point_at_mirror`).
 pub fn note_regions() {
     let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return };
-    for (k, w) in KNOWN.iter().enumerate() {
-        for b in 0..64.min(REGIONS - k * 64) {
+    for (k, w) in known_regions().iter().enumerate() {
+        for b in 0..64.min(region_count() - k * 64) {
             let r = k * 64 + b;
             // SAFETY: host-visible words the shaders store 1 into.
             if w.load(Ordering::Relaxed) >> b & 1 != 0 || unsafe { std::ptr::read_volatile(t.feedback.add(PT_REGIONS as usize / 4 + r)) } == 0 {
@@ -325,7 +350,16 @@ static LEAVES: std::sync::LazyLock<Mutex<Leaves>> = std::sync::LazyLock::new(Def
 fn blocks(guest: u64, len: u64) -> Vec<(u64, u64, u64, u64)> {
     let end = guest.saturating_add(len).min(PT_SPACE);
     let mut v = Vec::new();
-    for (lo, hi) in [(guest, end.min(PT_BASE)), (guest.max(PT_END), end)] {
+    let mut covered: Vec<_> = rel_pieces(guest, end).collect();
+    covered.sort_unstable();
+    let mut outside = Vec::new();
+    let mut cursor = guest;
+    for (a,b) in covered {
+        if cursor < a { outside.push((cursor,a)); }
+        cursor = cursor.max(b);
+    }
+    if cursor < end { outside.push((cursor,end)); }
+    for (lo, hi) in outside {
         let mut a = lo & !(PAGE - 1);
         while a < hi {
             let block = a >> PT_DIR_SHIFT;
@@ -372,7 +406,7 @@ fn outside_runs(l: &mut Leaves, runs: &mut Vec<Run>, guest: u64, len: u64, dev: 
                 // Its entries cleared, then the directory's entry.
                 let (pool, k) = (x / POOL_LEAVES, x % POOL_LEAVES);
                 runs.push(Run { buf: pool as u32 + 1, first: k * LEAF, n: LEAF, dev: 0 });
-                runs.push(Run::table(PT_DIR / 8 + block, 1, l.pools[pool as usize].1 + k * LEAF * 8));
+                runs.push(Run::table(rdna::translate::pt_dir() / 8 + block, 1, l.pools[pool as usize].1 + k * LEAF * 8));
                 x
             }
         };
@@ -453,6 +487,7 @@ static UPDATER: Mutex<Option<Updater>> = Mutex::new(None);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn table() -> Option<&'static Table> {
+    if super::mirror_areas::waiting() { return None; }
     TABLE
         .get_or_init(|| {
             if !hal::caps().device_addresses {
@@ -465,22 +500,22 @@ fn table() -> Option<&'static Table> {
             #[cfg(gpu_vulkan)]
             let made = super::block::tail().map(|t| (t.buf, t.at + (block_table() - block_zero()), super::block::base().wrapping_add(block_table())));
             #[cfg(not(gpu_vulkan))]
-            let made = hal::device_buffer_addressed(BYTES + PAST, usage).map(|(b, _, va)| (b, 0, va));
+            let made = hal::device_buffer_addressed(bytes() + PAST, usage).map(|(b, _, va)| (b, 0, va));
             let (buf, at, va) = match made {
                 Ok(x) => x,
                 Err(e) => {
-                    crate::warn!("gpu: guest page table ({} MiB): {e}", BYTES >> 20);
+                    crate::warn!("gpu: guest page table ({} MiB): {e}", bytes() >> 20);
                     return None;
                 }
             };
-            let (_fbuf, _fmem, fptr) = match hal::host_buffer(FEEDBACK_BYTES, hal::BufUsage::STORAGE) {
+            let (_fbuf, _fmem, fptr) = match hal::host_buffer(feedback_bytes(), hal::BufUsage::STORAGE) {
                 Ok(x) => x,
                 Err(e) => {
                     crate::warn!("gpu: guest page table feedback: {e}");
                     return None;
                 }
             };
-            unsafe { std::ptr::write_bytes(fptr, 0, FEEDBACK_BYTES as usize) };
+            unsafe { std::ptr::write_bytes(fptr, 0, feedback_bytes() as usize) };
             // SAFETY: host-visible, 8-byte aligned; no shader has the buffer's address yet.
             unsafe { AtomicU64::from_ptr(fptr.add(PT_MISS_MIX as usize) as *mut u64) }.store(miss_mix(0), Ordering::Relaxed);
             let fva = hal::buffer_address(_fbuf);
@@ -490,13 +525,17 @@ fn table() -> Option<&'static Table> {
                 let cmd = hal::allocate_cmds(pool, 1).ok()?[0];
                 let fence = hal::create_fence(false).ok()?;
                 hal::begin(cmd, true).ok();
-                hal::Cmd::raw(cmd).fill_buffer(buf, at, BYTES + PAST, 0);
+                hal::Cmd::raw(cmd).fill_buffer(buf, at, bytes() + PAST, 0);
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
-                hal::Cmd::raw(cmd).update_buffer(buf, at + PT_FEEDBACK, &fva.to_le_bytes());
+                hal::Cmd::raw(cmd).update_buffer(buf, at + rdna::translate::pt_feedback(), &fva.to_le_bytes());
                 let mirror = super::resident::mirror_address();
                 MIRROR_AT.store(mirror, Ordering::Relaxed);
-                hal::Cmd::raw(cmd).update_buffer(buf, at + PT_MIRROR, &mirror.to_le_bytes());
+                hal::Cmd::raw(cmd).update_buffer(buf, at + rdna::translate::pt_mirror(), &mirror.to_le_bytes());
+                if !rdna::translate::extra_areas().is_empty() {
+                    let mask = (1u64 << rdna::translate::extra_areas().len()) - 1;
+                    hal::Cmd::raw(cmd).update_buffer(buf, at + rdna::translate::pt_feedback() + 16, &mask.to_le_bytes());
+                }
                 hal::end(cmd).ok();
                 if hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() {
                     hal::wait_fence_done(fence, u64::MAX).ok();
@@ -505,7 +544,7 @@ fn table() -> Option<&'static Table> {
                 hal::destroy_cmd_pool(pool);
             }
             // (The device address too: two starts' logs say whether the driver gave the same, issue #7.)
-            crate::info!("gpu: guest page table made ({} MiB for {:#x}..{:#x}, {} KiB pages; device address {va:#x})", BYTES >> 20, PT_BASE, PT_END, PAGE >> 10);
+            crate::info!("gpu: guest page table made ({} MiB for {:#x}..{:#x}, {} KiB pages; device address {va:#x})", bytes() >> 20, PT_BASE, PT_END, PAGE >> 10);
             Some(Table { buf, at, va, feedback: ::platform::guestspace::host(fptr as u64) as *mut u32 })
         })
         .as_ref()
@@ -539,10 +578,12 @@ pub(super) fn buffer() -> Option<(hal::Buffer, u64)> {
 
 /// The pages of guest [guest, guest+len) clipped to the table: (first page,
 /// pages, the clipped range's start).
-fn pages(guest: u64, len: u64) -> Option<(u64, u64, u64)> {
-    let lo = guest.max(PT_BASE) & !(PAGE - 1);
-    let hi = guest.saturating_add(len).min(PT_END).next_multiple_of(PAGE);
-    (hi > lo).then(|| (rel(lo) >> PT_PAGE_SHIFT, (hi - lo) >> PT_PAGE_SHIFT, lo))
+fn pages(guest: u64, len: u64) -> impl Iterator<Item = (u64, u64, u64)> {
+    rel_pieces(guest, guest.saturating_add(len)).map(|(lo, hi)| {
+        let lo = lo & !(PAGE - 1);
+        let hi = hi.next_multiple_of(PAGE);
+        (rel(lo) >> PT_PAGE_SHIFT, (hi - lo) >> PT_PAGE_SHIFT, lo)
+    })
 }
 
 /// Guest [guest, guest+len) is at device address `dev` (its first byte)
@@ -552,7 +593,7 @@ pub fn map(guest: u64, len: u64, dev: u64) {
         return;
     }
     STATS[0].fetch_add(push_outside(guest, len, dev), Ordering::Relaxed);
-    let Some((first, n, lo)) = pages(guest, len) else { return };
+    for (first, n, lo) in pages(guest, len) {
     // The device address of page `lo` (import windows start on a page).
     let d = dev.wrapping_add(lo.wrapping_sub(guest));
     let mut p = PENDING.lock();
@@ -560,6 +601,7 @@ pub fn map(guest: u64, len: u64, dev: u64) {
     not_mirrored(first, n);
     drop(p);
     STATS[0].fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 /// Guest [guest, guest+len) is no longer mapped from the next batch on.
@@ -568,13 +610,14 @@ pub fn unmap(guest: u64, len: u64) {
         return;
     }
     STATS[1].fetch_add(push_outside(guest, len, 0), Ordering::Relaxed);
-    let Some((first, n, _)) = pages(guest, len) else { return };
+    for (first, n, _) in pages(guest, len) {
     let mut p = PENDING.lock();
     p.push(Run::table(first, n, 0));
     not_mirrored(first, n);
     super::dmempool::note(first, n, false);
     drop(p);
     STATS[1].fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 /// Clears guest [guest, guest+len) and maps `maps` (guest, bytes, device
@@ -594,7 +637,7 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     let mut p = PENDING.lock();
     p.extend(runs);
     if len > 0 {
-        if let Some((first, n, _)) = pages(guest, len) {
+        for (first, n, _) in pages(guest, len) {
             p.push(Run::table(first, n, 0));
             not_mirrored(first, n);
             super::dmempool::note(first, n, false);
@@ -602,7 +645,7 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
         }
     }
     for &(g, l, dev) in maps {
-        if let Some((first, n, lo)) = pages(g, l) {
+        for (first, n, lo) in pages(g, l) {
             p.push(Run::table(first, n, dev.wrapping_add(lo.wrapping_sub(g))));
             not_mirrored(first, n);
             super::dmempool::note(first, n, true);
@@ -692,8 +735,8 @@ pub fn leading_into(guest: u64, end: u64, va: u64, len: u64) -> AtFree {
     let (of, copy) = (LEAVES.lock().of.clone(), LEAF_COPY.lock());
     let mut a = guest & !(PAGE - 1);
     while a < end {
-        let (e, buf, at) = if (PT_BASE..PT_END).contains(&a) {
-            let k = (a - PT_BASE) >> PT_PAGE_SHIFT;
+        let (e, buf, at) = if let Some(r) = rel_of(a) {
+            let k = r >> PT_PAGE_SHIFT;
             (entries.get(k as usize).copied().unwrap_or(0) & !PT_FLAGS, 0, k)
         } else if let Some(&leaf) = of.get(&(a >> PT_DIR_SHIFT)) {
             let (buf, k) = ((leaf / POOL_LEAVES) as u32 + 1, leaf % POOL_LEAVES * LEAF + (a >> PT_PAGE_SHIFT) % LEAF);
@@ -1007,12 +1050,12 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
     // pages again and again), which filled the GTT and lost the device.
     let mut entries = ENTRIES.lock();
     if entries.is_empty() {
-        *entries = vec![0; PAGES as usize];
+        *entries = vec![0; flat_pages() as usize];
     }
     let mut spans: Vec<(u64, u64)> = Vec::new();
     let mut others: Vec<Run> = Vec::new();
     for r in &runs {
-        if r.buf == 0 && r.first < PAGES {
+        if r.buf == 0 && r.first < flat_pages() {
             apply(&mut entries[r.first as usize..(r.first + r.n) as usize], r.first, r.dev);
             spans.push((r.first, r.first + r.n));
         } else {
@@ -1254,6 +1297,7 @@ pub fn page_in_misses() {
     static ONE: Alone = Alone::new();
     let Some(pass) = ONE.enter() else { return };
     let addresses = take_misses();
+    for &a in &addresses { super::mirror_areas::used(a, PAGE); }
     if addresses.is_empty() {
         return;
     }
@@ -1332,7 +1376,7 @@ static PAGED_IN: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(test, gpu_vulkan))]
 pub fn hand_out_mirror(va: u64) -> Result<(), String> {
     let t = table().ok_or("no table")?;
-    super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).update_buffer(t.buf, t.at + PT_MIRROR, &va.to_le_bytes()))
+    super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).update_buffer(t.buf, t.at + rdna::translate::pt_mirror(), &va.to_le_bytes()))
 }
 
 /// Diagnosis: the table's entry for guest page `guest` as the GPU sees it
@@ -1441,7 +1485,7 @@ pub fn audit_outside() -> String {
             Err(e) => return e,
         }
     }
-    let dir = match read(t.buf, t.at + PT_DIR, (PT_SPACE >> PT_DIR_SHIFT) * 8) {
+    let dir = match read(t.buf, t.at + rdna::translate::pt_dir(), (PT_SPACE >> PT_DIR_SHIFT) * 8) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -1542,7 +1586,7 @@ pub fn status() -> String {
         super::exec::TRIM_EVICTED[0].load(Ordering::Relaxed),
         super::exec::TRIM_EVICTED[1].load(Ordering::Relaxed) >> 20,
         super::exec::TRIM_EVICTED[2].load(Ordering::Relaxed),
-        KNOWN.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum::<u32>(),
+        known_regions().iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum::<u32>(),
         MIRROR_STATS[0].load(Ordering::Relaxed),
         MIRROR_STATS[7].load(Ordering::Relaxed),
         MIRROR_STATS[1].load(Ordering::Relaxed),
@@ -1603,4 +1647,44 @@ mod tests {
         // (Where GTA VI maps its streamed memory.)
         assert_eq!(blocks(0x405_D767_E000, PAGE), vec![(0x405_D767_E000 >> PT_DIR_SHIFT, 0x7E, 1, 0x405_D767_E000)]);
     }
+}
+
+/// Only with title submissions paused and all queues retired.
+pub(super) fn clear_extra_flags() -> Result<(), String> {
+    {
+        let mut pending = PENDING.lock();
+        for a in rdna::translate::extra_areas() {
+            let (first,n) = (a.rel >> PT_PAGE_SHIFT, a.len >> PT_PAGE_SHIFT);
+            pending.push(Run::table(first,n,FLAG_OFF));
+            not_mirrored(first,n);
+        }
+        LOOKED.store(0, Ordering::Release);
+    }
+    submit_pending(0)
+}
+
+pub(super) fn set_area_mask(mask: u64) -> Result<(), String> {
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return Ok(()) };
+    super::resident::one_off_now(|cmd| {
+        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+        hal::Cmd::raw(cmd).update_buffer(t.buf, t.at + rdna::translate::pt_feedback() + 16, &mask.to_le_bytes());
+        let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+    })
+}
+
+#[test]
+#[ignore = "isolated process: installs a session area layout"]
+fn extra_pages_use_flat_entries_and_are_excluded_from_directory_leaves() {
+    let unit = rdna::translate::AREA_UNIT;
+    let a = PT_END + 5*unit;
+    assert_eq!(known_regions().len(), PRIMARY_REGION_WORDS);
+    assert!(rdna::translate::set_extra_areas(&[(a,a+unit)]));
+    assert_eq!(pages(a,2*PAGE).collect::<Vec<_>>(), [(REL_END/PAGE,2,a)]);
+    assert_eq!(pages(a-PAGE,3*PAGE).collect::<Vec<_>>(), [(REL_END/PAGE,2,a)]);
+    assert_eq!(blocks(a-PAGE,3*PAGE).iter().map(|x| (x.2,x.3)).collect::<Vec<_>>(), [(1,a-PAGE)]);
+    assert_eq!(flat_pages(), (REL_END+unit)/PAGE);
+    assert_eq!(bytes(), PT_DIR + 2*(1<<20) + (PT_SPACE >> PT_DIR_SHIFT)*8);
+    assert_eq!(known_regions().len(), region_count().div_ceil(64));
 }

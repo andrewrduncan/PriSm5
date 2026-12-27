@@ -195,6 +195,7 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let z64 = tr.u64c(0);
     if tr.spec.pt_linear {
         let inside = mirror_holds(tr, rel, inside)?;
+        let inside = active_area(tr, rel, inside)?;
         let rel = e(tr.b.select(u64t, None, inside, rel, z64))?;
         let rel = mirror_place(tr, rel)?;
         let base = match linear {
@@ -248,6 +249,7 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let one = tr.u64c(PT_IN_MIRROR);
     let flag = e(tr.b.bitwise_and(u64t, None, entry, one))?;
     let flagged = e(tr.b.i_not_equal(b, None, flag, z64))?;
+    let flagged = active_area(tr, rel, flagged)?;
     let base = match tr.mirror_addr {
         Some(x) => x,
         None => load_mirror_address(tr, pt)?,
@@ -278,11 +280,53 @@ pub(super) fn mirror_copy(tr: &mut T, a: Word) -> R<(Word, Word)> {
     let inside = e(tr.b.u_less_than(b, None, rel, span))?;
     let (rel, inside) = extra_rel(tr, a, rel, inside)?;
     let inside = mirror_holds(tr, rel, inside)?;
+    let inside = active_area(tr, rel, inside)?;
     let base = table_mirror(tr, pt)?;
     let there = e(tr.b.i_not_equal(b, None, base, z64))?;
     let go = e(tr.b.logical_and(b, None, inside, there))?;
     let at = mirror_place(tr, rel)?;
     Ok((e(tr.b.i_add(u64t, None, base, at))?, go))
+}
+
+/// Active-area bits live in the table's spare header. Linear profiles are handed the mirror
+/// address, so their table is behind it rather than at the handed address.
+fn load_area_mask(tr: &mut T) -> R<Word> {
+    let u64t = tr.t.u64;
+    let mut pt = page_table(tr)?;
+    if tr.spec.pt_linear {
+        let off = tr.u64c(crate::translate::block_table());
+        pt = e(tr.b.i_add(u64t, None, pt, off))?;
+    }
+    let off = tr.u64c(crate::translate::pt_feedback() + 16);
+    let at = e(tr.b.i_add(u64t, None, pt, off))?;
+    let ptr = tr.read_ptr(u64t, at)?;
+    let (ma, ops) = aligned(8);
+    e(tr.b.load(u64t, None, ptr, ma, ops))
+}
+
+fn preload_area_mask(tr: &mut T) -> R<()> {
+    if !crate::translate::extra_areas().is_empty() { tr.area_mask = Some(load_area_mask(tr)?); }
+    Ok(())
+}
+
+/// Primary pages stay enabled. Extra pages use their live bit; no-area profiles emit nothing.
+fn active_area(tr: &mut T, rel: Word, go: Word) -> R<Word> {
+    if crate::translate::extra_areas().is_empty() { return Ok(go); }
+    let (u64t, b) = (tr.t.u64, tr.t.bool_);
+    let mask = match tr.area_mask { Some(m) => m, None => load_area_mask(tr)? };
+    let end = tr.u64c(crate::translate::REL_END);
+    let mut on = e(tr.b.u_less_than(b, None, rel, end))?;
+    let zero = tr.u64c(0);
+    for (i, area) in crate::translate::extra_areas().iter().enumerate() {
+        let (base,len,bit) = (tr.u64c(area.rel),tr.u64c(area.len),tr.u64c(1 << i));
+        let off = e(tr.b.i_sub(u64t,None,rel,base))?;
+        let inside = e(tr.b.u_less_than(b,None,off,len))?;
+        let bit = e(tr.b.bitwise_and(u64t,None,mask,bit))?;
+        let set = e(tr.b.i_not_equal(b,None,bit,zero))?;
+        let yes = e(tr.b.logical_and(b,None,inside,set))?;
+        on = e(tr.b.logical_or(b,None,on,yes))?;
+    }
+    e(tr.b.logical_and(b,None,go,on))
 }
 
 /// Append selected guest windows to the flat table. Empty layouts emit no instructions.
@@ -336,7 +380,8 @@ fn mirror_holds(tr: &mut T, rel: Word, inside: Word) -> R<Word> {
     let (end, len) = (tr.u64c(crate::translate::REL_END), tr.u64c(crate::translate::rel_end() - crate::translate::REL_END));
     let off = e(tr.b.i_sub(u64t, None, rel, end))?;
     let extra = e(tr.b.u_less_than(b, None, off, len))?;
-    e(tr.b.logical_or(b, None, held, extra))
+    let held = e(tr.b.logical_or(b, None, held, extra))?;
+    e(tr.b.logical_and(b, None, inside, held))
 }
 
 /// The offset in the table of the directory's entry for guest address `a`'s block (entry 0 past the
@@ -408,7 +453,7 @@ fn count_lookup(tr: &mut T, pt: Word, a: Word) -> R<()> {
 }
 
 fn count_lookup_now(tr: &mut T, pt: Word, a: Word) -> R<()> {
-    use crate::translate::{PT_CHUNK_READS, PT_COUNT_CHUNKS, PT_COUNT_SHIFT, PT_FEEDBACK};
+    use crate::translate::{PT_COUNT_CHUNKS, PT_COUNT_SHIFT};
     let (u, u64t) = (tr.t.u32, tr.t.u64);
     let off = tr.u64c(crate::translate::pt_feedback());
     let fa = e(tr.b.i_add(u64t, None, pt, off))?;
@@ -462,7 +507,7 @@ fn load_entries(tr: &mut T, at: Word, n: usize) -> R<Vec<Word>> {
 /// next page's lies in another leaf).
 #[allow(clippy::too_many_arguments)]
 fn rare_entry(tr: &mut T, pt: Word, a: Word, rel: Word, inside: Word, first: &[Word], direct: bool) -> R<Vec<Word>> {
-    use crate::translate::{PT_DIR, PT_DIR_SHIFT, PT_PAGE_SHIFT, PT_SPACE};
+    use crate::translate::{PT_DIR_SHIFT, PT_PAGE_SHIFT, PT_SPACE};
     let (u64t, b) = (tr.t.u64, tr.t.bool_);
     let z64 = tr.u64c(0);
     let found = first[0];
@@ -844,6 +889,7 @@ pub fn preload_addresses(tr: &mut T) -> R<()> {
         tr.addr_vals.insert(r, (base, range));
     }
     tr.zero_addr = Some(zero_page(tr)?);
+    if tr.spec.gpu_loads != 0 || tr.spec.gpu_res != 0 || tr.guest_access { preload_area_mask(tr)?; }
     if tr.spec.gpu_loads != 0 || tr.spec.gpu_res != 0 {
         let pt = page_table(tr)?;
         tr.pt_addr = Some(pt);
@@ -863,6 +909,7 @@ pub fn preload_addresses(tr: &mut T) -> R<()> {
 /// without `Spec::addresses` that walks a ray's tree: it looks a node up at every step of a loop, and
 /// each lookup would load them.
 pub fn preload_table(tr: &mut T) -> R<()> {
+    preload_area_mask(tr)?;
     let pt = page_table(tr)?;
     let zero = zero_page(tr)?;
     let mirror = load_mirror_address(tr, pt)?;

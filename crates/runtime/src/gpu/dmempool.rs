@@ -57,7 +57,7 @@ static IMPORTING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 static BITS: std::sync::OnceLock<Box<[AtomicU64]>> = std::sync::OnceLock::new();
 
 fn bits() -> &'static [AtomicU64] {
-    BITS.get_or_init(|| (0..(REL_END >> PT_PAGE_SHIFT).div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+    BITS.get_or_init(|| (0..(rdna::translate::rel_end() >> PT_PAGE_SHIFT).div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
 }
 
 /// Table pages [first, first+n) are mapped by the pool (`set`) or left the table.
