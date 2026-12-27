@@ -2656,6 +2656,9 @@ pub struct DataLoad {
 /// instruction names). Keyed by (plan key, scan).
 static SCANS: [parking_lot::Mutex<Option<super::fx::Map<(u64, u8), u64>>>; 16] = [const { parking_lot::Mutex::new(None) }; 16];
 
+/// `shared_scan`'s kind of `wide_formats`.
+const WIDE_SCAN: u8 = 2;
+
 fn shared_scan(kind: u8, key: u64, f: impl FnOnce() -> u64) -> u64 {
     let shard = &SCANS[((key ^ (key >> 29)) % 16) as usize];
     if let Some(v) = shard.lock().as_ref().and_then(|m| m.get(&(key, kind)).copied()) {
@@ -3866,6 +3869,57 @@ fn single_format(code: u64, res: usize, format: u8, dst_sel: u16) -> bool {
         return shared == want;
     }
     false
+}
+
+/// The format and swizzle a null V# (no records, no format) of a compute program's formatted buffer
+/// is keyed by: its resource's one format where that is known, so that a slot bound later, or not
+/// always, keys one translation and not two. Every read of it is out of range and gives 0 whatever
+/// the format, but for a component the swizzle makes 1: then (and with no format known) None, and
+/// the null V# keys its own. GTA VI's deferred programs: 106 of 569 versions, 15 s each on Metal
+/// (2026-12-27). `DS_NULL_FMT=0`: off.
+fn null_format(code: u64, res: usize, v: &Vsharp, loads: u64) -> Option<(u8, u16)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if v.format != 0 || v.byte_size() != Some(0) || !*ON.get_or_init(|| std::env::var("DS_NULL_FMT").ok().as_deref() != Some("0")) {
+        return None;
+    }
+    if FMT_FORCE_RT.with(|c| c.get()) {
+        return Some((translate::FORMAT_RT, 0));
+    }
+    let key = (code, res);
+    let seen = FMT_LOCAL.with(|l| l.borrow().get(&key).copied()).or_else(|| FMT_SEEN.read().as_ref().and_then(|m| m.get(&key).copied()))?;
+    if seen == FMT_MULTI {
+        return Some((translate::FORMAT_RT, 0));
+    }
+    let (format, dst_sel) = ((seen >> 16) as u8, seen as u16);
+    // (No component read is the constant 1; the fourth often is one, and seldom read.)
+    let one = |c: u32| dst_sel >> (3 * c) & 7 == 1;
+    (!(0..3).any(one) && !(one(3) && loads & (1 << res.min(63)) != 0)).then_some((format, dst_sel))
+}
+
+/// The resources with a formatted load of all four components (a bit each, all past 63 one).
+fn wide_formats(insts: &[rdna::Inst], plan: &Plan) -> u64 {
+    insts.iter().fold(0, |m, i| {
+        let wide = i.name().is_some_and(|n| n.strip_prefix('t').unwrap_or(n).strip_prefix("buffer_load_format_").is_some_and(|c| c.ends_with("xyzw")));
+        match plan.inst_res.get(&i.pc) {
+            Some(&(r, _)) if wide => m | 1 << r.min(63),
+            _ => m,
+        }
+    })
+}
+
+#[test]
+fn a_null_buffer_takes_its_slots_format() {
+    let code = 0x5CA4_0002;
+    let null = Vsharp::decode(&[0; 4]);
+    assert_eq!(null_format(code, 3, &null, 0), None, "no format known");
+    assert!(single_format(code, 3, 20, 516));
+    assert_eq!(null_format(code, 3, &null, 0), Some((20, 516)));
+    assert_eq!(null_format(code, 3, &null, 1 << 3), None, "its fourth component, the constant 1, is read");
+    let mut bound = null;
+    bound.num_records = 1;
+    assert_eq!(null_format(code, 3, &bound, 0), None, "not null");
+    assert!(!single_format(code, 3, 13, 516));
+    assert_eq!(null_format(code, 3, &null, 0), Some((translate::FORMAT_RT, 0)), "several formats: read at run time");
 }
 
 /// Specialized compute keys whose translation and pipeline are being made
@@ -7240,6 +7294,8 @@ pub fn reset_repeats() {
 thread_local! {
     /// `format_resources` per plan.
     static LOCAL_FORMATS: std::cell::RefCell<super::fx::Map<u64, u64>> = std::cell::RefCell::new(super::fx::Map::default());
+    /// `wide_formats` by plan key.
+    static LOCAL_WIDE: std::cell::RefCell<super::fx::Map<u64, u64>> = std::cell::RefCell::new(super::fx::Map::default());
     /// `d3_resources` per plan.
     static LOCAL_DIM3: std::cell::RefCell<super::fx::Map<u64, u64>> = std::cell::RefCell::new(super::fx::Map::default());
     /// `d2_resources` per plan.
@@ -9986,6 +10042,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     } else {
         0
     };
+    let fmt_wide = if fmt_mask != 0 && spec.stage == Stage::Compute { LOCAL_WIDE.with(|c| *c.borrow_mut().entry(plan_key).or_insert_with(|| shared_scan(WIDE_SCAN, plan_key, || wide_formats(&insts, &plan)))) } else { 0 };
     // Buffers specialized to their one format (a bit per resource):
     // `fmt_run_time` while their translation is missing.
     let mut specialized = 0u64;
@@ -10094,6 +10151,11 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     } else {
                         (translate::FORMAT_RT, 0)
                     }
+                } else if let Some((format, dst_sel)) = (spec.stage == Stage::Compute).then(|| null_format(code_hash, i, &v, fmt_wide)).flatten() {
+                    if format != translate::FORMAT_RT && i < 64 {
+                        specialized |= 1 << i;
+                    }
+                    (format, dst_sel)
                 } else {
                     (v.format, v.dst_sel)
                 };

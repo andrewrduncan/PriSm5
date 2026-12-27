@@ -9843,6 +9843,10 @@ impl Cp {
                                 }
                             }
                         };
+                        if n == 1 {
+                            // (Its code too: `<run folder>/shaders/<address>.bin`.)
+                            super::capture::save_program(cs);
+                        }
                         if n <= 8 {
                             let mut lines = Vec::new();
                             if let Ok(p) = super::shaders::prepare_compute(self, true) {
