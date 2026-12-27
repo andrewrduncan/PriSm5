@@ -541,11 +541,13 @@ fn vblank_thread() {
         let generating = crate::gpu::framegen::enabled();
         #[cfg(windows)]
         let generating = crate::gpu::upscale::framegen::active();
+        // (Paused, the panel over the last picture moves as the player does.)
+        let paused = crate::userpause::held();
         if tick
             && show.is_none()
-            && crate::shaderprog::standstill(now.saturating_duration_since(last_flip))
-            && now.saturating_duration_since(last_again) >= Duration::from_millis(250)
-            && !generating
+            && (crate::shaderprog::standstill(now.saturating_duration_since(last_flip)) || paused)
+            && now.saturating_duration_since(last_again) >= Duration::from_millis(if paused { 30 } else { 250 })
+            && (!generating || paused)
             && let Some(b) = current
             && crate::gpu::images::IMAGES.try_lock().is_some()
         {

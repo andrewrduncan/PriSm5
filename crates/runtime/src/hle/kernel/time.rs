@@ -97,15 +97,35 @@ pub fn set_clock_div(n: u32) -> u32 {
     n
 }
 
-/// The title's time stands still from now on (`gpu::shaderpause`), every source of it: process
-/// time, the clocks, the library's TSC counter and translated `rdtsc`. Until `run_clock`.
-pub fn stop_clock() {
-    set_stopped(true);
+/// Who holds the title's time (`stop_clock`): it goes on once nobody does.
+#[derive(Clone, Copy)]
+pub enum Stop {
+    /// A frame waits for shaders (`gpu::shaderpause`).
+    Shaders = 1,
+    /// The panel is open, or another window in front (`userpause`).
+    User = 2,
 }
 
-/// The title's time goes on from where `stop_clock` left it.
-pub fn run_clock() {
-    set_stopped(false);
+static STOPS: parking_lot::Mutex<u32> = parking_lot::Mutex::new(0);
+
+/// The title's time stands still from now on, every source of it: process time, the clocks, the
+/// library's TSC counter and translated `rdtsc`. Until `run_clock` for each `who` that asked.
+pub fn stop_clock(who: Stop) {
+    let mut g = STOPS.lock();
+    if *g == 0 {
+        set_stopped(true);
+    }
+    *g |= who as u32;
+}
+
+/// The title's time goes on from where it stood, unless someone else still holds it.
+pub fn run_clock(who: Stop) {
+    let mut g = STOPS.lock();
+    let was = *g;
+    *g &= !(who as u32);
+    if was != 0 && *g == 0 {
+        set_stopped(false);
+    }
 }
 
 fn set_stopped(stop: bool) {

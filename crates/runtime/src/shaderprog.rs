@@ -88,7 +88,8 @@ pub fn reload() -> bool {
     if changed {
         crate::info!("shaderprog: {}", if off { "off" } else { "on" });
     }
-    changed
+    // (The pause settings are kept and shown with this one.)
+    crate::userpause::reload() || changed
 }
 
 /// The queues' work at one moment.

@@ -90,11 +90,11 @@ pub fn tick(since_frame: Duration) {
     }
     match PAUSE.lock().step(Instant::now(), since_frame, crate::shaderprog::waiting() > 0) {
         Some(Turn::Stop) => {
-            crate::hle::kernel::time::stop_clock();
+            crate::hle::kernel::time::stop_clock(crate::hle::kernel::time::Stop::Shaders);
             PAUSED.store(true, Ordering::Release);
         }
         Some(Turn::Go(d, hit)) => {
-            crate::hle::kernel::time::run_clock();
+            crate::hle::kernel::time::run_clock(crate::hle::kernel::time::Stop::Shaders);
             PAUSED.store(false, Ordering::Release);
             let mut t = TOTAL.lock();
             *t = (t.0 + 1, t.1 + d);
