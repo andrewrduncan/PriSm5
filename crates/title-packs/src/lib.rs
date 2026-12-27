@@ -77,14 +77,37 @@ mod tests {
         }
     }
 
-    /// Learned texture tables grow in the one title that needs them, on every system.
+    /// Learned texture tables grow in the titles that need them, on every system.
     #[test]
     fn tables_grow_in_the_title_that_needs_them() {
         let grows = |id: &str, mac| defaults(id, mac).contains(&("DS_LEARN_GROW", "1"));
+        let need = ["PPSA31246", "PPSA01649"];
         for f in named("env.defaults") {
-            assert_eq!([false, true].map(|mac| grows(f.pack, mac)), [f.pack == "PPSA31246"; 2], "{}", f.pack);
+            assert_eq!([false, true].map(|mac| grows(f.pack, mac)), [need.contains(&f.pack); 2], "{}", f.pack);
         }
-        assert!(grows("PPSA31246", false) && !grows("PPSA35889", false));
+        assert!(need.iter().all(|id| grows(id, false)) && !grows("PPSA35889", false));
+    }
+
+    /// The local network (sockets inside the process alone) only in the title whose session needs
+    /// its game port offline, on every system.
+    #[test]
+    fn the_local_network_is_on_in_the_title_that_needs_it() {
+        let on = |id: &str, mac| defaults(id, mac).contains(&("DS_LOCAL_NET", "1"));
+        for f in named("env.defaults") {
+            assert_eq!([false, true].map(|mac| on(f.pack, mac)), [f.pack == "PPSA01649"; 2], "{}", f.pack);
+        }
+    }
+
+    /// Zero fills stored whole and stencils fed from colour views only in the title that needs
+    /// them (both against the defaults, which other titles keep), on every system.
+    #[test]
+    fn fills_and_stencil_feeds_in_the_title_that_needs_them() {
+        for (key, value) in [("DS_FILL_PARTIAL", "0"), ("DS_STENCIL_FEED", "1")] {
+            for f in named("env.defaults") {
+                let set = [false, true].map(|mac| defaults(f.pack, mac).contains(&(key, value)));
+                assert_eq!(set, [f.pack == "PPSA01649"; 2], "{}: {key}", f.pack);
+            }
+        }
     }
 
     #[test]

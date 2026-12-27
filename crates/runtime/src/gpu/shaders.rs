@@ -242,6 +242,35 @@ pub fn culls_primitives(addr: u64) -> bool {
     })
 }
 
+thread_local! {
+    /// `base_vertex_added`'s answers: program address -> (its code's hash, slot, answer).
+    static BASE_ADDED: std::cell::RefCell<prism_util::fx::Map<u64, (u64, u32, bool)>> = std::cell::RefCell::new(Default::default());
+}
+
+/// Whether the vertex program at `addr` only adds its base-vertex word (user-data word `slot`) to
+/// its vertex index (`rdna::basevertex::added_only`). One that can't be read counts as doing so.
+pub fn base_vertex_added(addr: u64, slot: u32) -> bool {
+    let Ok((insts, hash)) = program_local(addr) else { return true };
+    BASE_ADDED.with(|c| {
+        let mut c = c.borrow_mut();
+        match c.get(&addr) {
+            Some(&(h, s, v)) if (h, s) == (hash, slot) => v,
+            _ => {
+                // (A primitive shader's user data starts at s8.)
+                let v = rdna::basevertex::added_only(&insts, 8 + slot as u16);
+                c.insert(addr, (hash, slot, v));
+                if !v {
+                    static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+                    if SEEN.lock().get_or_insert_with(Default::default).insert(addr) {
+                        crate::info!("gpu: vertex program {addr:#x} does more with its base-vertex word (user-data slot {slot}) than add it to its index: its draws get it in the register");
+                    }
+                }
+                v
+            }
+        }
+    })
+}
+
 /// Runs `f` with the vertex stages it prepares taking user-data word `slot`
 /// from the draw's start instance on the GPU (`Spec::base_instance_sgpr`:
 /// indexed indirect draws whose arguments the GPU reads).
@@ -830,6 +859,29 @@ fn ptr_hash(p: &Ptr) -> u64 {
             w.hash(&mut h);
             h.finish()
         }
+    }
+}
+
+#[cfg(test)]
+mod odd_format_tests {
+    use super::*;
+
+    fn v(format: u32, base: u32, records: u32) -> Vsharp {
+        Vsharp::decode(&[base, 0, records, 0xFAC | (format << 12)])
+    }
+
+    #[test]
+    fn odd_formats_are_the_table_gap_and_a_used_format_zero() {
+        // 77 (32_32_32_32_FLOAT) and 128 (8_SRGB) exist; 78-127 do not.
+        assert!(!odd_format(&v(77, 0x1000, 4)));
+        assert!(odd_format(&v(78, 0x1000, 4)));
+        assert!(odd_format(&v(96, 0x1000, 4)));
+        assert!(odd_format(&v(127, 0, 0)));
+        // Format 0: an all-zero descriptor is unbound; one with a base or records is odd.
+        assert!(!odd_format(&v(0, 0, 0)));
+        assert!(odd_format(&v(0, 0x1000, 0)));
+        assert!(odd_format(&v(0, 0, 16)));
+        assert_eq!(v(96, 0, 0).format, 96);
     }
 }
 
@@ -4305,6 +4357,63 @@ pub fn fmt_census_lines() -> String {
     out
 }
 
+/// V#s of formatted accesses whose FORMAT names no gfx10 format: 78-127 (the table jumps from
+/// 77 to 128, `rdna::format`), or 0 on a descriptor with a base or records (an all-zero V# is an
+/// unbound one). Counted per format; the first three of each are logged with their four words
+/// and where the words were read from, to tell a format missing from the table from a
+/// descriptor read from the wrong place (`odd_format_line`).
+static ODD_FORMATS: Mutex<Option<std::collections::BTreeMap<u8, u64>>> = Mutex::new(None);
+
+/// Image resources prepared from a 128-bit T# (MIMG r128: four words, the upper four read as 0):
+/// [all, those naming an image].
+static R128_IMAGES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Status line of `R128_IMAGES` (empty while none was prepared).
+pub fn r128_line() -> String {
+    let [n, real] = R128_IMAGES.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    if n == 0 {
+        return String::new();
+    }
+    format!("    images from 128-bit T#s (r128): {n} preparations, {real} naming an image\n")
+}
+
+/// Whether a formatted access's V# names no gfx10 format (see `ODD_FORMATS`).
+pub fn odd_format(v: &Vsharp) -> bool {
+    (78..=127).contains(&v.format) || (v.format == 0 && (v.base != 0 || v.num_records != 0))
+}
+
+fn note_odd_format(stage: Stage, addr: u64, code: u64, res: usize, v: &Vsharp, from: &dyn std::fmt::Debug) {
+    if !odd_format(v) {
+        return;
+    }
+    let n = {
+        let mut g = ODD_FORMATS.lock();
+        let e = g.get_or_insert_with(Default::default).entry(v.format).or_insert(0);
+        *e += 1;
+        *e
+    };
+    if n <= 3 {
+        crate::warn!(
+            "odd buffer format {}: {stage:?} shader {addr:#x} (code {code:016x}) resource {res}: V# {:08x?} (base {:#x}, stride {}, records {}, dst_sel {:#05x}, oob {}) read from {from:?}",
+            v.format,
+            v.raw,
+            v.base,
+            v.stride,
+            v.num_records,
+            v.dst_sel,
+            v.oob_select
+        );
+    }
+}
+
+/// The status line of `ODD_FORMATS` (empty while none was seen).
+pub fn odd_format_line() -> String {
+    let g = ODD_FORMATS.lock();
+    let Some(m) = g.as_ref().filter(|m| !m.is_empty()) else { return String::new() };
+    let parts: Vec<String> = m.iter().map(|(f, n)| format!("{f} x{n}")).collect();
+    format!("    buffer formats naming no gfx10 format (formatted accesses, preparations): {}\n", parts.join(", "))
+}
+
 pub fn prep_parts_line() -> String {
     let hz = super::threadcpu::tsc_hz();
     let mut s = lean::status() + &tmpl_census_line();
@@ -6022,7 +6131,7 @@ pub const PS_BINDING_BASE: u32 = 128;
 
 /// NGG primitive shader: program in the ES registers, resources and user
 /// data in the GS ones (gfx10.3 register database).
-const ES_PGM_LO: u32 = 0xC8;
+pub const ES_PGM_LO: u32 = 0xC8;
 /// The geometry stage's program address: a fused pair's back half (`fused_back`).
 const GS_PGM_LO: u32 = 0x88;
 const GS_RSRC2: u32 = 0x8B;
@@ -7355,6 +7464,28 @@ pub(crate) fn learned_fits(insts: &[rdna::Inst], plan: &Plan, resources: &[ResSp
             _ => true,
         }
     })
+}
+
+/// Whether a graphics stage's buffers name a format that does not exist, or a swizzle without a
+/// format or of reserved selectors: the bytes of a table nobody has written yet, read as V#s.
+/// (Raw buffers are keyed without a format: `format_resources`.)
+pub(crate) fn odd_formats(resources: &[ResSpec]) -> bool {
+    resources.iter().any(|r| match *r {
+        ResSpec::Buffer { format, .. } if format == translate::FORMAT_RT => false,
+        ResSpec::Buffer { format: 0, dst_sel } => dst_sel != 0,
+        ResSpec::Buffer { format, dst_sel } => rdna::format::gfx10(format as u16).is_none() || (0..4).any(|c| matches!(dst_sel >> (3 * c) & 7, 2 | 3)),
+        _ => false,
+    })
+}
+
+#[test]
+fn unwritten_tables_name_odd_formats() {
+    let b = |format, dst_sel| odd_formats(&[ResSpec::Buffer { format: 0, dst_sel: 0 }, ResSpec::Buffer { format, dst_sel }]);
+    // Null V#s, formats and swizzles as titles bind them, and the format read at run time.
+    assert!(!b(0, 0) && !b(77, 0xFAC) && !b(5, 516) && !b(64, 556) && !b(translate::FORMAT_RT, 0));
+    // A swizzle without a format, a format past the table, a reserved selector.
+    assert!(b(0, 32) && b(0, 2880) && b(127, 0xFAC) && b(77, 0o7624) && b(64, 193));
+    assert!(!odd_formats(&[ResSpec::Global, ResSpec::Sampler]));
 }
 
 /// `learned_fits` of a compute stage prepared from registers scanned ahead.
@@ -10174,6 +10305,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             ResKind::RuntimeImage => return Err(format!("{:?} shader {addr:#x}: run-time image {i} reached the resolved ones", spec.stage)),
             ResKind::Buffer => {
                 let mut v = Vsharp::decode(&w);
+                if fmt_mask & (1 << i.min(63)) != 0 && !res.runtime {
+                    note_odd_format(spec.stage, addr, code_hash, i, &v, &res.dwords);
+                }
                 if res.picked {
                     note_picked(code_hash, addr, i, &v);
                 }
@@ -10228,6 +10362,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
             ResKind::Image => {
                 let mut t = Tsharp::decode(&w);
+                if res.dwords.len() == 4 {
+                    R128_IMAGES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if t.has_address() && t.dim().is_some() {
+                        R128_IMAGES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 // A null T# (no address, or a type that is no image's: an unused slot the title
                 // left zero) reads 0, as on the hardware; it is bound with its instructions'
                 // dimension. So is any entry picked from a table that the program does not reach

@@ -879,7 +879,7 @@ impl super::Exec {
                 // (The counts, and the record's, by the batch's prologue.)
                 use rdna::kernels::{ARGS_RECORD, ARGS_TRIS, ARGS_TRIS_INDEXED};
                 let (kind, indices) = if size == 0 { (ARGS_TRIS, 0) } else { (ARGS_TRIS_INDEXED, a.count) };
-                let (buf, at, _) = self.args_record(args, kind, group, indices, (size | ((prim == 4) as u32) << 8, va))?;
+                let (buf, at, _) = self.args_record(args, kind, cp.args_flags(), group, indices, (size | ((prim == 4) as u32) << 8, va))?;
                 hal::Cmd::raw(cmd).draw_mesh_tasks_indirect(buf, at, 1, 4 * ARGS_RECORD);
             }
             None => hal::Cmd::raw(cmd).draw_mesh_tasks(tris.div_ceil(group), a.instances, 1),
@@ -1718,7 +1718,9 @@ pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
         meta: if zinfo & (1 << 29) != 0 { ((ctx_reg(cp, 0x28014) as u64) << 8) | ((ctx_reg(cp, 0x28078) as u64 & 0xFF) << 40) } else { 0 },
         meta_extent: None,
         cmask: false,
-        clear: [ctx_reg(cp, 0x2802C), (ctx_reg(cp, 0x28028) & 0xFF) | (sinfo >> 29 & 1) << 31],
+        // (No stencil plane: its clears leave stencil alone, which its image may have,
+        // `Images::depth_to_join`.)
+        clear: [ctx_reg(cp, 0x2802C), (ctx_reg(cp, 0x28028) & 0xFF) | (sinfo >> 29 & 1 | !sinfo & 1) << 31],
     })
 }
 
@@ -2041,6 +2043,8 @@ pub(crate) struct GfxRegs {
     target_mask: u32,
     zinfo: u32,
     sinfo: u32,
+    /// Its depth surface has no stencil plane, but its image has (`images::stencil_beside`).
+    stencil_beside: bool,
     dctl: u32,
     db_render: u32,
     sctl: u32,
@@ -2067,6 +2071,7 @@ impl GfxRegs {
             col_format: target_formats(ctx(0x28714), ctx(0x2823C)),
             target_mask: ctx(0x28238) & ctx(0x2823C),
             zinfo: ctx(0x28040),
+            stencil_beside: ctx(0x28040) & 3 == 3 && ctx(0x28044) & 1 == 0 && images::stencil_beside(ctx(0x2801C)),
             sinfo: ctx(0x28044),
             dctl: ctx(0x28800),
             db_render: ctx(0x28000),
@@ -2163,6 +2168,8 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
     let s_write = s_test && (g.refm | g.refm_bf) & 0x00FF_0000 != 0 && g.sctl & 0xFF_FFFF != 0;
     let clear_z = has_z && g.db_render & 1 != 0;
     let clear_s = has_s && g.db_render & 2 != 0;
+    // (The pipeline's depth format is the image's.)
+    let dformat = if g.stencil_beside { Some(hal::Format::D32_SFLOAT_S8_UINT) } else { dformat };
     let depth = if z_test || s_test || clear_z || clear_s { dformat } else { None };
     let mem_writes = vs.tr.plan.resources.iter().any(|r| r.written) || ps.is_some_and(|p| p.tr.plan.resources.iter().any(|r| r.written));
     if !any_color && !z_write && !s_write && !clear_z && !clear_s && !mem_writes {
@@ -4555,6 +4562,9 @@ impl Exec {
                         let m = (target_mask >> (4 * i)) & 0xF;
                         let Some(s) = surfs[i as usize] else { continue };
                         let t = if layered { images::target_layers(&s, view_layers(reg(0x28C60 + 0x3C * i + 0xC)))? } else { images::target(&s)? };
+                        // A target this lookup made takes its first contents from its memory
+                        // (`images::first_contents`).
+                        images::first_contents(t.key, (reg(0x28EE0 + 4 * i) >> 14) & 0x1F, s.meta != 0 && !s.cmask);
                         if colors.iter().flatten().any(|c| c.view == t.view) {
                             self.report(format!("color target {:#x} bound to two MRT slots (second ignored)", s.base));
                             continue;
@@ -4637,6 +4647,15 @@ impl Exec {
                             return Err(super::STOPPED.into());
                         }
                         images::with(|im| im.grow_layers(old, s.layers))?;
+                    }
+                    // The same surface without a stencil plane so far: one image from here on.
+                    if let Some(old) = images::depth_to_join(s) {
+                        self.end_rendering();
+                        self.flush_for("depth join");
+                        if self.stopped {
+                            return Err(super::STOPPED.into());
+                        }
+                        images::with(|im| im.join_depth(old, s))?;
                     }
                 }
                 let depth = if z_test || s_test || clear_z || clear_s {
@@ -4724,6 +4743,8 @@ impl Exec {
                 };
                 let cached = gfx_pipe_use(hkey);
                 let frame = crate::gpu::FRAMES.load(Ordering::Relaxed);
+                // (Whether this draw makes its pipeline: `odd_formats` 2 counts it.)
+                let mut made_here = false;
                 let Pipe { pipeline, layout, set_layout, push } = match cached {
                     Some(x) => x,
                     None => {
@@ -4827,12 +4848,16 @@ impl Exec {
                                 crate::info!("first use: vs {:#x} ps {ps_addr:#x} key {hkey:#x}: {d}", vs.addr);
                             }
                         }
+                        made_here = created.get();
                         GFX_FIRST_USES[0].fetch_add(1, Ordering::Relaxed);
                         GFX_FIRST_USES[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         p
                     }
                 };
                 super::super::pipeuse::note(hkey);
+                if super::super::tune::odd_formats() == 2 && (shaders::odd_formats(&vs.tr.spec.resources) || ps.as_ref().is_some_and(|p| shaders::odd_formats(&p.tr.spec.resources))) {
+                    crate::gpu::compile::note_odd_draw(hkey, made_here);
+                }
                 // The frames each target was drawn into (`async_gfx`).
                 for t in colors.iter().flatten() {
                     if t.used.stamp_drawn(frame) {
@@ -4968,9 +4993,9 @@ impl Exec {
         let gpu_args = match a.gpu {
             // (With the draw's record: `draw_triangle_subgroups`.)
             Some(_) if tri_mesh => None,
-            Some(at) if vs.tr.spec.ngg_mesh => Some(self.args_record(at, rdna::kernels::ARGS_MESH, mesh_group, 0, (0, 0))?),
-            Some(at) if a.index.is_some() => Some(self.args_record(at, rdna::kernels::ARGS_INDEXED, 0, a.count, (0, 0))?),
-            Some(at) => Some(self.args_record(at, rdna::kernels::ARGS_PLAIN, 0, 0, (0, 0))?),
+            Some(at) if vs.tr.spec.ngg_mesh => Some(self.args_record(at, rdna::kernels::ARGS_MESH, cp.args_flags(), mesh_group, 0, (0, 0))?),
+            Some(at) if a.index.is_some() => Some(self.args_record(at, rdna::kernels::ARGS_INDEXED, cp.args_flags(), 0, a.count, (0, 0))?),
+            Some(at) => Some(self.args_record(at, rdna::kernels::ARGS_PLAIN, cp.args_flags(), 0, 0, (0, 0))?),
             None => None,
         };
         // Indices in guest memory that a resident shadow holds newer data for.

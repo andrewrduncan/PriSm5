@@ -1180,6 +1180,7 @@ fn reap_spans() {
     give_back_guest();
     let t_spans = t.elapsed();
     reap_dead_images();
+    super::workbufs::reap();
     reap_dead_pipes();
     maybe_evict_pipes();
     let t_images = t.elapsed();
@@ -8100,6 +8101,8 @@ fn fused_in_place(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffer
     use super::defer::{SKIP_BEGIN, SKIP_END, end_fused};
     SEAMS[0].fetch_add(1, Ordering::Relaxed);
     note_hoist(&lists, true);
+    // (Nothing is cut here, but the next batch's seam asks what came last.)
+    note_run_order(&lists.iter().map(|l| l.seams()).collect::<Vec<_>>(), true);
     let mut pre_cb = None;
     for (k, l) in lists.iter_mut().enumerate() {
         if k == 0 {
@@ -8172,7 +8175,7 @@ fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffe
     // earlier: `cross_seam`; not when a prologue, with its own leading
     // barrier, comes first.)
     let cross = host.is_none() && cross_seam(&seams[0]);
-    note_run_order(&seams);
+    note_run_order(&seams, false);
     SEAMS[4].fetch_add(seams.iter().filter(|s| s.pure_run != 0).count() as u64, Ordering::Relaxed);
     // Write-backs left to a later one: a pure batch's, when a later batch of
     // the group writes back.
@@ -8518,19 +8521,67 @@ pub static SEAM_APART: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// submission, in different submissions, of those both pure with the later's
 /// leading barrier marked, and of those the earlier without a write-back].
 pub static SEAM_ORDER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// The last main-queue batch handed over: (run, pure, its write-back marked).
-static LAST_RUN: Mutex<(u64, bool, bool)> = Mutex::new((0, false, false));
+/// The last main-queue batch handed over: (run, pure, its write-back marked), and the same without
+/// the batches of groups replayed in place and those without lists (`tune seam_note` 0).
+static LAST_RUN: Mutex<[LastPart; 2]> = Mutex::new([(0, false, false); 2]);
+type LastPart = (u64, bool, bool);
+/// Seams across submissions the second value of `LAST_RUN` allows and the first does not: [the
+/// batch right before is of another run or of none, it is a part of this run].
+static SEAM_STALE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Seamless chunks across submissions: whether the
-/// batch handed over first in its submission meets its run's previous part
-/// without a barrier: that part was the last main-queue batch handed over,
-/// pure and without a write-back (whose kernel would race this one's marks),
-/// and this one is pure with its leading barrier marked (call before
-/// `note_run_order` notes it).
+/// Whether batch `s` right behind `last` meets its run's previous part without a barrier: that part
+/// is pure and without a write-back (whose kernel would race this one's marks), and this one is pure
+/// with its leading barrier marked.
+fn meets(last: LastPart, s: &super::defer::Seams) -> bool {
+    s.run != 0 && s.run == last.0 && last.1 && !last.2 && s.pure_run != 0 && s.has[super::defer::SEAM_LEAD]
+}
+
+/// Seamless chunks across submissions: whether the batch handed over first in its submission meets
+/// its run's previous part (`meets`), the last main-queue batch handed over (call before
+/// `note_run_order` notes this one).
 fn cross_seam(s: &super::defer::Seams) -> bool {
-    use super::defer::SEAM_LEAD;
-    let g = LAST_RUN.lock();
-    s.run != 0 && s.run == g.0 && g.1 && !g.2 && s.pure_run != 0 && s.has[SEAM_LEAD]
+    let g = *LAST_RUN.lock();
+    let [now, before] = g.map(|last| meets(last, s));
+    if before && !now {
+        SEAM_STALE[(g[0].0 == s.run) as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    if super::tune::seam_note() { now } else { before }
+}
+
+/// `LAST_RUN` after `part` (None: a batch without lists, of which nothing is known); `in_place`: in
+/// a group replayed in place.
+fn note_last(g: &mut [LastPart; 2], part: Option<&super::defer::Seams>, in_place: bool) {
+    let p = part.map_or((0, false, false), |s| (s.run, s.pure_run != 0, s.has[super::defer::SEAM_WB]));
+    g[0] = p;
+    if part.is_some() && !in_place {
+        g[1] = p;
+    }
+}
+
+/// A main-queue batch without lists is handed over: no seam behind it.
+fn note_no_lists() {
+    note_last(&mut LAST_RUN.lock(), None, false);
+}
+
+/// A part's leading barrier is cut only if the batch right before it is its run's open part, also
+/// where that batch went in a group replayed in place or had no lists.
+#[test]
+fn a_seam_needs_the_batch_right_before() {
+    let part = |run, pure: bool, wb| super::defer::Seams { has: [wb, true, true], pure_run: if pure { run } else { 0 }, run };
+    let (open, back, impure) = (part(7, true, false), part(7, true, true), part(7, false, false));
+    let mut g = [(0, false, false); 2];
+    let mut after = |steps: &[(Option<&super::defer::Seams>, bool)]| {
+        steps.iter().for_each(|&(p, in_place)| note_last(&mut g, p, in_place));
+        g.map(|last| meets(last, &open))
+    };
+    assert_eq!(after(&[(Some(&open), false)]), [true, true]);
+    // (The second value: what stood there before 2026-12-27.)
+    assert_eq!(after(&[(Some(&open), false), (Some(&open), true), (Some(&impure), true)]), [false, true]);
+    assert_eq!(after(&[(Some(&open), false), (Some(&back), true)]), [false, true]);
+    assert_eq!(after(&[(Some(&open), false), (None, false)]), [false, true]);
+    assert_eq!(after(&[(Some(&open), false), (Some(&part(8, true, false)), true)]), [false, true]);
+    assert_eq!(after(&[(Some(&open), false), (Some(&impure), true), (Some(&open), true)]), [true, true]);
+    assert_eq!(after(&[(Some(&impure), false)]), [false, false]);
 }
 
 /// A main-queue batch handed over on its own (or coalesced with others into
@@ -8550,7 +8601,7 @@ fn replay_main(l: super::defer::Lists, has_pre: bool) {
         cuts.push(Cut { kind: SEAM_LEAD, light: true });
         SEAMS[5].fetch_add(1, Ordering::Relaxed);
     }
-    note_run_order(&[s]);
+    note_run_order(&[s], false);
     if cuts.is_empty() {
         l.replay();
     } else {
@@ -8559,17 +8610,17 @@ fn replay_main(l: super::defer::Lists, has_pre: bool) {
 }
 
 /// Seamless chunks' census: main-queue batches as they are handed over in
-/// order, one submission's at a time (`seams`).
-fn note_run_order(seams: &[super::defer::Seams]) {
-    use super::defer::{SEAM_LEAD, SEAM_WB};
+/// order, one submission's at a time (`seams`; `in_place`: a group replayed in place).
+fn note_run_order(seams: &[super::defer::Seams], in_place: bool) {
+    use super::defer::SEAM_LEAD;
     let mut g = LAST_RUN.lock();
     for (k, s) in seams.iter().enumerate() {
-        if s.run != 0 && s.run == g.0 {
+        if s.run != 0 && s.run == g[0].0 {
             if k == 0 {
                 SEAM_ORDER[1].fetch_add(1, Ordering::Relaxed);
-                if g.1 && s.pure_run != 0 && s.has[SEAM_LEAD] {
+                if g[0].1 && s.pure_run != 0 && s.has[SEAM_LEAD] {
                     SEAM_ORDER[2].fetch_add(1, Ordering::Relaxed);
-                    if !g.2 {
+                    if !g[0].2 {
                         SEAM_ORDER[3].fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -8577,7 +8628,7 @@ fn note_run_order(seams: &[super::defer::Seams]) {
                 SEAM_ORDER[0].fetch_add(1, Ordering::Relaxed);
             }
         }
-        *g = (s.run, s.pure_run != 0, s.has[SEAM_WB]);
+        note_last(&mut g, Some(s), in_place);
     }
 }
 
@@ -8745,6 +8796,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 } else {
                     l.replay();
                 }
+            } else if !specs[i].1.on_c {
+                note_no_lists();
             }
             let (seq, s) = &specs[i];
             let waits = waits_open(s.xwait, s.wait, s.cpu_wait);
@@ -8764,6 +8817,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         if super::tune::submit_fuse_mode() == 2 && batch_value() >= LAST_MAIN_SUBMITTED.load(Ordering::Relaxed) {
             if let Some(l) = specs[i].1.lists.take() {
                 replay_main(l, specs[i].1.pre.is_some());
+            } else {
+                note_no_lists();
             }
             let (seq, s) = &specs[i];
             let waits = waits_open(s.xwait, s.wait, s.cpu_wait);
@@ -8828,6 +8883,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             if let Some(l) = s.lists.take() {
                 let has_pre = s.pre.is_some();
                 replay_main(l, has_pre);
+            } else {
+                note_no_lists();
             }
         }
         let table = match super::pagetable::pending_for(specs[j - 1].0, XQ_SUBMITTED.load(Ordering::Acquire)) {
@@ -10448,7 +10505,7 @@ fn own_waits_line(flips: u64) -> String {
 
 /// The status line for indirect draws' arguments (`ARGS_ON_GPU`, `ARGS_REFUSED`).
 pub fn draw_args_line() -> String {
-    format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}), triangles the program culls {:?}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), pair(&ARGS_REFUSED[5]))
+    format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
 }
 
 fn flush_for_line(flips: u64) -> String {
@@ -11906,6 +11963,59 @@ fn args_pipe() -> Result<&'static super::images::DetilePipe, String> {
     .map_err(|e| e.clone())
 }
 
+/// `rdna::kernels::draw_args` on the card: the words its flags name are left out of plain, indexed,
+/// mesh and triangle draws; everything else is as without them.
+#[cfg(gpu_vulkan)]
+#[test]
+#[ignore = "needs a GPU"]
+fn a_record_read_on_the_card_leaves_out_untaken_words() {
+    use rdna::kernels::{ARGS_INDEXED, ARGS_MESH, ARGS_NO_BASE, ARGS_NO_INSTANCE, ARGS_PLAIN, ARGS_TRIS, ARGS_TRIS_INDEXED};
+    crate::hle::kernel::time::init();
+    super::vk::init().unwrap();
+    let (buf, _m, p) = hal::host_buffer(4096, hal::BufUsage::STORAGE | hal::BufUsage::ADDRESS).unwrap();
+    let at = hal::buffer_address(buf);
+    let p = p as *mut u32;
+    let pipe = args_pipe().unwrap();
+    let run = |kind: u32, record: [u32; 5]| -> ([u32; 8], [u32; 8]) {
+        // The arguments at 0, the draw's at 64, a triangle draw's record at 128 (its indices' address first).
+        unsafe {
+            std::slice::from_raw_parts_mut(p, 64).fill(0xDEAD_BEEF);
+            std::slice::from_raw_parts_mut(p, 5).copy_from_slice(&record);
+            std::slice::from_raw_parts_mut(p.add(32), 2).copy_from_slice(&[0x1000, 0]);
+        }
+        let (dst, rec) = (at + 64, at + 128);
+        let pc = [at as u32, (at >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, 64, 0, 2 | 256, rec as u32, (rec >> 32) as u32];
+        super::images::with(|im| {
+            im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+                cmd.push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &pc.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+                cmd.dispatch(1, 1, 1);
+                let host = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::HOST_READ);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::HOST, &[host], &[]);
+            })
+        });
+        unsafe { (p.add(16).cast::<[u32; 8]>().read_volatile(), p.add(32).cast::<[u32; 8]>().read_volatile()) }
+    };
+    for flags in 0..4 {
+        let (no_base, no_first) = (flags & 1 != 0, flags & 2 != 0);
+        let f = no_base as u32 * ARGS_NO_BASE | no_first as u32 * ARGS_NO_INSTANCE;
+        let base = |v: u32| if no_base { 0 } else { v };
+        let first = |v: u32| if no_first { 0 } else { v };
+        // Plain: count, instances, first vertex, first instance.
+        assert_eq!(run(ARGS_PLAIN | f, [1138, 1, 1, 7, 9]).0[..4], [1138, 1, base(1), first(7)], "plain, flags {f}");
+        // Indexed: count, instances, first index, base vertex, first instance.
+        assert_eq!(run(ARGS_INDEXED | f, [36, 2, 30, 40, 50]).0[..5], [36, 2, 30, base(40), first(50)], "indexed, flags {f}");
+        // Points as workgroups of 64: what the stage reads lies behind the counts.
+        assert_eq!(run(ARGS_MESH | f, [130, 2, 1, 7, 9]).0[..7], [3, 2, 1, 0, 130, base(1), first(7)], "mesh, flags {f}");
+        // Triangles: the record's index address, count, start, vertex offset and first instance.
+        let (groups, record) = run(ARGS_TRIS | f, [300, 1, 6, 7, 9]);
+        assert_eq!((groups[0], &record[4..]), (2, &[300, base(6), 0, first(7)][..]), "triangles, flags {f}");
+        let (groups, record) = run(ARGS_TRIS_INDEXED | f, [300, 1, 30, 40, 50]);
+        assert_eq!((groups[0], record[0], &record[4..]), (2, 0x1000 + 60, &[300, 0, base(40), first(50)][..]), "indexed triangles, flags {f}");
+    }
+}
+
 /// Slots of `Exec::clamp_args` (16 bytes each, one more for sizes no program reads), used in turn: far more than the indirect dispatches
 /// clamped in the batches a slot's frames have in flight.
 const CLAMP_SLOTS: u32 = 4096;
@@ -13087,9 +13197,34 @@ mod float_modes_tests {
     }
 }
 
+/// Clears of targets first bound inside a parallel run that a recorder met: [applied there
+/// (`tune first_clears` 0), left to the main command processor (the chunk stopped)].
+pub(crate) static FIRST_CLEARS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 #[cfg(all(test, gpu_vulkan))]
 mod span_lookup_tests {
     use super::*;
+
+    /// A clear found when its target was first bound, inside a parallel run, is not the
+    /// recorder's to apply, whichever binds the target first: its chunk stops and the clear stays
+    /// pending for the main command processor, which records the chunk again in command order.
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_clear_found_inside_a_run_is_left_to_the_main_command_processor() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let key = super::super::images::ImageKey { base: 0x20_02f2_0000, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false };
+        let pending = || super::super::images::with(|im| im.clears_pending(&[key]));
+        let mut worker = super::Exec::new("first-clear-worker").unwrap();
+        worker.set_deferred();
+        super::super::images::with(|im| im.note_first_clear(key, 0x20_0379_0000));
+        worker.resolve_fast_clears(&[key]);
+        assert!(worker.stopped, "the chunk stops at the target");
+        assert!(pending(), "and leaves the clear");
+        let mut main = super::Exec::new("first-clear-main").unwrap();
+        main.resolve_fast_clears(&[key]);
+        assert!(!main.stopped && !pending(), "the main command processor takes it");
+    }
 
     /// A fast clear resolved outside any draw (`Cp::par_plan`) by an executor with no batch open
     /// looks its images up with the executor's number published (`OpenGen`): an image buried
@@ -16178,6 +16313,8 @@ pub(super) fn profiling() -> bool {
 /// goes to the command processor's held executor (`Exec::merge_held_chunk`).
 #[derive(Default)]
 pub struct HeldChunk {
+    /// `images::IMAGES_REPLACED` when it began.
+    pub images_at: u64,
     /// Its batches (the last ones its executor closed).
     pub batches: usize,
     /// What they write.
@@ -19478,6 +19615,8 @@ pub struct Exec {
     /// A parallel worker's executor: the guest memory the CPU read for its chunk's commands
     /// (descriptors, constants, sizes), checked at the chunk's turn (`par::commit`).
     pub chunk_reads: Vec<(u64, u64)>,
+    /// A parallel worker's executor: `images::IMAGES_REPLACED` when its chunk began.
+    pub images_at: u64,
     /// A parallel worker's executor: the ranges its chunk's commands read from slots (chunk table
     /// step 3), checked at the chunk's turn against the earlier chunks' writes: a write recorded
     /// later by another worker throws the slot out only for what is placed after it.
@@ -19509,9 +19648,9 @@ pub struct Exec {
     /// The metadata its commands' textures and targets name (`metas_filled`).
     held_metas: HashSet<u64>,
     /// `clear_on_gpu`'s buffers with their sizes.
-    clear_bufs: Vec<(hal::Buffer, u64)>,
+    clear_bufs: super::workbufs::WorkBuffer,
     /// `reload_on_gpu`'s buffers with their sizes: the tiled bytes', the rows', the gate's.
-    reload_bufs: [Vec<(hal::Buffer, u64)>; 3],
+    reload_bufs: [super::workbufs::WorkBuffer; 3],
     /// The images its commands used.
     held_keys: HashSet<super::images::ImageKey>,
     /// A held executor's stretch: what the held runs' chunks it collected write (their batches
@@ -21396,6 +21535,7 @@ impl Exec {
                 past_up: HashSet::new(),
                 par_writes: None,
                 chunk_reads: Vec::new(),
+                images_at: 0,
                 chunk_slot_reads: Vec::new(),
                 stale_reads: Vec::new(),
                 stale_writes: Vec::new(),
@@ -21408,7 +21548,7 @@ impl Exec {
                 held_singles: Default::default(),
                 held_later: Vec::new(),
                 held_metas: HashSet::new(),
-                clear_bufs: Vec::new(),
+                clear_bufs: Default::default(),
                 reload_bufs: Default::default(),
                 held_keys: HashSet::new(),
                 held_extra: super::ranges::Ranges::new(),
@@ -25434,6 +25574,16 @@ impl Exec {
         if keys.is_empty() || !pending_for(keys) || !super::images::with(|im| im.clears_pending(keys)) {
             return;
         }
+        // (A parallel recorder: a clear found inside its run belongs to the run's first use of the
+        // image in command order, which only the main command processor knows.)
+        if self.deferred && super::images::with(|im| im.first_clear_pending(keys)) {
+            let stop = super::tune::first_clears();
+            FIRST_CLEARS[stop as usize].fetch_add(1, Ordering::Relaxed);
+            if stop {
+                self.stop("fast clear (of a target first bound in the run)");
+                return;
+            }
+        }
         note_clear_resolve(self.rendering.is_some());
         self.end_rendering();
         // The metadata write may still be in flight: read it back after the
@@ -25444,8 +25594,7 @@ impl Exec {
         if check || !super::images::with(|im| im.clears_known(keys)) {
             if !check && self.clear_on_gpu(keys) {
                 // (Those whose value a fill gave.)
-                let clears = super::images::with(|im| im.take_clears(keys));
-                self.record_fast_clears(clears, false);
+                self.take_and_clear(keys, false);
                 return;
             }
             if self.stopped {
@@ -25456,9 +25605,44 @@ impl Exec {
                 return;
             }
         }
-        let clears = super::images::with(|im| im.take_clears(keys));
         CLEAR_VIA.with(|v| v.set(RESOLVE_SITE.with(|s| s.get())));
+        self.take_and_clear(keys, check);
+    }
+
+    /// Takes the clears pending for `keys` and records them. They are announced (`fixed_here`)
+    /// before they stop counting as pending: a queue that takes one keeps it in the batch it still
+    /// records, and another queue's draw into the image, with nothing pending to see, was
+    /// submitted before it; the clear then wiped what the draw had written.
+    fn take_and_clear(&mut self, keys: &[super::images::ImageKey], check: bool) {
+        let mut told = None;
+        if super::images::clear_order() {
+            let pending: Vec<super::images::ImageKey> = super::images::with(|im| keys.iter().filter(|k| im.clears_pending(std::slice::from_ref(k))).copied().collect());
+            if !pending.is_empty() && (self.held || self.deferred) {
+                // (A recorder's batches wait for the main command processor: not announced.)
+                CLEARS_TOLD[1].fetch_add(1, Ordering::Relaxed);
+            } else if !pending.is_empty() && fixes_open() {
+                // (A submission takes the announcement back: what may end the batch, or needs one
+                // open, comes before it. From here to the last clear nothing submits.)
+                self.xq_image_work();
+                self.begin();
+                if self.recording {
+                    told = Some((self.fixes_here, self.batch_count));
+                    self.fixed_here(pending.into_iter(), "fast clear");
+                    CLEARS_TOLD[0].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let clears = super::images::with(|im| im.take_clears(keys));
+        let none = clears.is_empty();
         self.record_fast_clears(clears, check);
+        let Some((had, batch)) = told else { return };
+        if !self.recording || self.batch_count != batch {
+            CLEARS_TOLD[2].fetch_add(1, Ordering::Relaxed);
+            self.report("a batch ended between a fast clear's announcement and the clear".into());
+        } else if none && !had {
+            // (Another queue took them in between: nobody has to wait for this batch.)
+            self.fixes_queued();
+        }
     }
 
     /// Records the fast clears pending for `keys` by shader writes that may have reached their
@@ -25695,16 +25879,9 @@ impl Exec {
         (start <= base && end >= base.checked_add(size)?).then_some((buf, base - start))
     }
 
-    /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions; outgrown ones stay, as
-    /// `reload_buffers`'s do.
+    /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions, as `reload_buffers`'s.
     fn clear_regions(&mut self, need: u64) -> Option<hal::Buffer> {
-        if let Some(&(b, _)) = self.clear_bufs.last().filter(|b| b.1 >= need) {
-            return Some(b);
-        }
-        let n = need.next_power_of_two().max(64 << 10);
-        let (b, _) = hal::device_buffer(n, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::PREDICATE).ok()?;
-        self.clear_bufs.push((b, n));
-        Some(b)
+        self.clear_bufs.get(need.max(64 << 10), hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::PREDICATE)
     }
 
     /// A target bound now with metadata `meta` (a draw's colour or depth target): a fast clear
@@ -25730,7 +25907,7 @@ impl Exec {
                         if super::images::trace_clears() {
                             crate::info!("trace clears: held claim transfer {o:?} -> {key:?}, metadata {meta:#x}, pending {e:?}, destination words {clear:08x?} [{}]", self.name);
                         }
-                        super::images::merge_pending(&mut self.held_clears, key, e);
+                        super::images::merge_pending(&mut self.held_clears, key, super::images::moved_clear(e, &o, &key));
                         super::images::META_CLAIMS[1].fetch_add(1, Ordering::Relaxed);
                         self.held_claimed.insert(meta, (key, clear));
                     }
@@ -25768,13 +25945,13 @@ impl Exec {
         }
         // A layered depth surface whose metadata is laid out a layer after another
         // (`images::meta_layer_bytes`): each run of the layers its metadata writes reached is
-        // cleared alone, its value read from its own first layer's metadata.
+        // cleared alone; of unknown value each layer is, by its own metadata (`images::clear_runs`).
         let mut runs: Vec<(super::images::FastClear, Option<(u32, u32)>)> = Vec::with_capacity(clears.len());
         for c in clears {
-            match (c.layers, super::images::meta_layer_bytes(&c.key)) {
+            match (super::images::clear_mask(&c.key, c.layers, c.known.is_some()), super::images::meta_layer_bytes(&c.key)) {
                 (0, _) | (_, None) => runs.push((c, None)),
                 (mask, Some(per)) => {
-                    for (start, count) in super::images::layer_runs(mask, c.key.layers) {
+                    for (start, count) in super::images::clear_runs(mask, c.key.layers, c.known.is_some()) {
                         let mut part = c;
                         part.meta = c.meta + start as u64 * per;
                         runs.push((part, Some((start, count))));
@@ -26143,7 +26320,7 @@ impl Exec {
                     _ => return no(4),
                 }
             }
-            let (t, l) = r.buffer_sizes();
+            let (t, l) = r.buffer_sizes(from.last().map_or(0, |f| f.1));
             need = [need[0].max(t), need[1].max(l), need[2].max(r.gate_size())];
         }
         let Some(bufs) = self.reload_buffers(need) else { return no(5) };
@@ -26294,19 +26471,14 @@ impl Exec {
     }
 
     /// Video-memory buffers of at least `need` bytes for `reload_on_gpu`: this executor's, used by
-    /// one reload after the other. Outgrown ones stay (batches under way use them; sizes double).
+    /// one reload after the other (`workbufs`). The first is a stand-in when nothing is copied
+    /// there (`GpuReload::buffer_sizes`).
     fn reload_buffers(&mut self, need: [u64; 3]) -> Option<[hal::Buffer; 3]> {
-        let get = |v: &mut Vec<(hal::Buffer, u64)>, n: u64| {
-            if let Some(&(b, _)) = v.last().filter(|b| b.1 >= n) {
-                return Some(b);
-            }
-            let n = n.next_power_of_two().max(1 << 20);
-            let (b, _) = hal::device_buffer(n, hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).ok()?;
-            v.push((b, n));
-            Some(b)
-        };
+        let usage = hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
         let [t, l, g] = &mut self.reload_bufs;
-        Some([get(t, need[0])?, get(l, need[1])?, get(g, need[2])?])
+        let gate = g.get(need[2].max(1 << 20), usage)?;
+        let tiled = if need[0] == 0 { gate } else { t.get(need[0].max(1 << 20), usage)? };
+        Some([tiled, l.get(need[1].max(1 << 20), usage)?, gate])
     }
 
     /// Reloads images among `keys` whose guest bytes GPU buffer writes or CP
@@ -26750,6 +26922,9 @@ impl Exec {
                 (true, true) => (FLOATS_AT, 0),
             };
             for layer in 0..d.layers {
+                if !d.only.has(layer) {
+                    continue;
+                }
                 let mut y = 0;
                 while y < d.height {
                     let h = band.min(d.height - y);
@@ -26928,7 +27103,8 @@ impl Exec {
     /// A record `rdna::kernels::draw_args` makes, in this batch's prologue, of the indirect
     /// arguments at guest `a`: the buffer, its offset there and its device address.
     /// `tris`: for a draw of triangles its index size (| 256: a list) and its record's address.
-    pub(super) fn args_record(&mut self, a: u64, kind: u32, group: u32, indices: u32, tris: (u32, u64)) -> Result<(hal::Buffer, u64, u64), String> {
+    /// `flags`: `ARGS_NO_BASE`, `ARGS_NO_INSTANCE` (`Cp::args_flags`).
+    pub(super) fn args_record(&mut self, a: u64, kind: u32, flags: u32, group: u32, indices: u32, tris: (u32, u64)) -> Result<(hal::Buffer, u64, u64), String> {
         args_pipe()?;
         let bytes = if matches!(kind, rdna::kernels::ARGS_INDEXED | rdna::kernels::ARGS_TRIS_INDEXED) { 20 } else { 16 };
         let unmapped = || format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)");
@@ -26951,7 +27127,7 @@ impl Exec {
         self.args_next += 1;
         let dst = va + at;
         let _ = self.open_pre();
-        self.pre_args.push([src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, group, indices, tris.0, tris.1 as u32, (tris.1 >> 32) as u32]);
+        self.pre_args.push([src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, kind | flags, group, indices, tris.0, tris.1 as u32, (tris.1 >> 32) as u32]);
         ARGS_ON_GPU[(kind as usize).min(3)].fetch_add(1, Ordering::Relaxed);
         Ok((buf, at, dst))
     }
@@ -29884,6 +30060,7 @@ impl Exec {
             writes.extend(&b.writes);
         }
         let h = HeldChunk {
+            images_at: self.images_at,
             batches: self.closed.len() - first,
             writes,
             reads: std::mem::take(&mut self.held_reads),
@@ -30043,6 +30220,7 @@ impl Exec {
     /// the bounded ones) and of a fill (`Images::notes_for`).
     fn held_note(&mut self, writes: &[(u64, u64)], sized: &[(u64, u64)], fill: Option<((u64, u64), u32)>) {
         let (clears, over, loose) = super::images::with(|im| {
+            im.note_recent_writes(sized);
             let (c, o) = im.notes_for(writes, sized, fill);
             (c, o, fill.filter(|&((base, len), _)| im.fill_is_loose(base, len)))
         });
@@ -30159,6 +30337,14 @@ impl Exec {
     /// Whether a closed batch copies pages into the mirror that `writes` writes.
     pub fn closed_uploads_over(&self, writes: &super::ranges::Ranges) -> bool {
         self.closed.iter().any(|b| b.fe2_up.iter().any(|&(a, e)| writes.overlaps(a, e - a)))
+    }
+
+    /// Whether what it recorded held (closed batches and the open one) copies pages into the mirror
+    /// that `writes`, work before it, writes: whole pages as guest memory last had them, over what
+    /// that work left there (as for a chunk, `par::commit`). Recorded again once those writes are
+    /// known, it finds the pages current.
+    pub fn held_uploads_over(&self, writes: &super::ranges::Ranges) -> bool {
+        self.closed_uploads_over(writes) || self.fe2_up.iter().any(|&(a, e)| writes.overlaps(a, e - a))
     }
 
     /// Diagnosis (`gpu::parstale`): its chunk was dropped, `writes` being the run's earlier parts'.
@@ -34141,6 +34327,10 @@ impl Drop for Exec {
 /// pricing the clears' breaks (FINDINGS.md 2026-11-21 night).
 static CLEAR_RESOLVES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Clears a queue took: [announced to the others, by a parallel or held recorder (not announced),
+/// a batch ended before the clear was in it (never meant)] (`Exec::take_and_clear`).
+static CLEARS_TOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 fn note_clear_resolve(rendering: bool) {
     CLEAR_RESOLVES[0].fetch_add(1, Ordering::Relaxed);
     if rendering {
@@ -34150,9 +34340,13 @@ fn note_clear_resolve(rendering: bool) {
 
 fn clear_pass_line() -> String {
     format!(
-        "    fast-clear resolutions: {}, {} of them ending a rendering instance\n",
+        "    fast-clear resolutions: {}, {} of them ending a rendering instance; clears noted while the image's earlier one was decided, left pending {}; clears announced to the other queues {}, taken by a recorder {}, their batch ended before {}\n",
         CLEAR_RESOLVES[0].load(Ordering::Relaxed),
-        CLEAR_RESOLVES[1].load(Ordering::Relaxed)
+        CLEAR_RESOLVES[1].load(Ordering::Relaxed),
+        super::images::CLEARS_NOTED_SINCE.load(Ordering::Relaxed),
+        CLEARS_TOLD[0].load(Ordering::Relaxed),
+        CLEARS_TOLD[1].load(Ordering::Relaxed),
+        CLEARS_TOLD[2].load(Ordering::Relaxed)
     )
 }
 
@@ -34209,7 +34403,7 @@ fn own_lane_line() -> String {
 }
 
 pub fn status() -> String {
-    tess_line() + &own_lane_line() + &heap_window_line() + &runtime_writes_line() + &format!(
+    tess_line() + &super::shaders::odd_format_line() + &own_lane_line() + &heap_window_line() + &runtime_writes_line() + &format!(
         "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),
@@ -34342,13 +34536,16 @@ pub fn status() -> String {
             RUN_HOLDS[1].load(Ordering::Relaxed) / 1000
         )
         + &format!(
-            "    seamless chunks: {} fused groups replayed so, {} prologues moved first, {} seams between a run's pure parts, {} write-backs left to a later batch, {} pure batches, {} seams across submissions, {} host barriers of pure parts without a write-back cut outside groups; merged prologues: {} pairs, {} groups' first batches without their leading barrier; held batches waiting on the GPU for an earlier batch's CPU effects: {}; run parts {} checked, {} pure, not pure by (mid-batch write-backs, CP writes, waited CP writes, timestamps, shadows in, merges, fills, fast clears, home write-backs, actions, promises, mirror mode, held/past/stamps) {:?}; consecutive parts in a fused group left apart by (earlier impure, later impure, later's barrier unmarked, earlier's write-back kept) {:?}; consecutive main-queue parts of one run in one submission {}, in different ones {} (both pure {}, the earlier without a write-back {})\n",
+            "    seamless chunks: {} fused groups replayed so, {} prologues moved first, {} seams between a run's pure parts, {} write-backs left to a later batch, {} pure batches, {} seams across submissions (`tune seam_note` {}; allowed by an older batch than the one before: {} behind another run's or none's, {} behind a part of its run), {} host barriers of pure parts without a write-back cut outside groups; merged prologues: {} pairs, {} groups' first batches without their leading barrier; held batches waiting on the GPU for an earlier batch's CPU effects: {}; run parts {} checked, {} pure, not pure by (mid-batch write-backs, CP writes, waited CP writes, timestamps, shadows in, merges, fills, fast clears, home write-backs, actions, promises, mirror mode, held/past/stamps) {:?}; consecutive parts in a fused group left apart by (earlier impure, later impure, later's barrier unmarked, earlier's write-back kept) {:?}; consecutive main-queue parts of one run in one submission {}, in different ones {} (both pure {}, the earlier without a write-back {})\n",
             SEAMS[0].load(Ordering::Relaxed),
             SEAMS[1].load(Ordering::Relaxed),
             SEAMS[2].load(Ordering::Relaxed),
             SEAMS[3].load(Ordering::Relaxed),
             SEAMS[4].load(Ordering::Relaxed),
             SEAMS[5].load(Ordering::Relaxed),
+            super::tune::seam_note() as u8,
+            SEAM_STALE[0].load(Ordering::Relaxed),
+            SEAM_STALE[1].load(Ordering::Relaxed),
             SEAMS[6].load(Ordering::Relaxed),
             SEAMS[7].load(Ordering::Relaxed),
             SEAMS[8].load(Ordering::Relaxed),
@@ -34433,6 +34630,7 @@ pub fn status() -> String {
         + &super::images::tex_census_line()
         + &super::images::helpers_status()
         + &super::firsttex::status_line()
+        + &super::images::first_contents_line()
         + &super::images::lockfree_due_line()
         + &super::images::fill_index_line()
         + &bind_census_line()

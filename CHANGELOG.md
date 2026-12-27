@@ -1,5 +1,101 @@
 # Changelog
 
+## 0.2.7
+
+The flickering strip on Resident Evil Requiem's title screen is gone, and Ghost of Yōtei shows its proper colours on an HDR screen.
+
+### Updating
+
+Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. Settings and
+saves stay where they are.
+
+Coming from 0.2.6, the translated shaders are kept, but the first start of a game can stutter more than usual:
+part of the preparation is done again. Coming from an older version, the first start is slower, because all of
+a game's shaders are prepared again.
+
+### Resident Evil Requiem
+
+- On the title screen, the shadows on the pinboard beside the menu text no longer flicker ([#85](https://github.com/andrewrduncan/PriSm5/issues/85)).
+- Still wrong in the opening office scene: one white picture in the first close-up, and right after a camera cut single
+  pictures can lack a few parts or show a dark rectangle at the top left. Leaves on the street blur
+  ([#83](https://github.com/andrewrduncan/PriSm5/issues/83)).
+
+### Ghost of Yōtei
+
+- On an HDR screen the game now sees that HDR is on and uses it. The grey veil over the picture is gone.
+- Still wrong: hair comes loose from the head in motion ([#73](https://github.com/andrewrduncan/PriSm5/issues/73)). We are working on it now.
+
+## 0.2.6
+
+Resident Evil Requiem's opening office scene flickers far less, faces show in close-ups, and Call of Duty: Modern Warfare 4
+loses two picture faults.
+
+### Updating
+
+Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. Settings and
+saves stay where they are.
+
+**The first start of a game after this update is slower**: PriSm5 has to prepare the game's shaders
+again. A small box in the corner shows that it is at work. Big games take longest; let it finish, what is prepared is kept.
+
+### Resident Evil Requiem
+
+- In the opening office scene, the floor and objects no longer go missing for single pictures ([#82](https://github.com/andrewrduncan/PriSm5/issues/82)).
+- When the camera cuts to another view, the room is there at once instead of one picture late.
+- Faces show in close-ups. Until now a white area stood in their place for the whole shot.
+- Still wrong: one white picture in the first close-up, a strip beside the menu text flickers on the title
+  screen, and leaves on the street blur ([#83](https://github.com/andrewrduncan/PriSm5/issues/83)). We are working on the title screen now.
+
+### Call of Duty: Modern Warfare 4
+
+- The dark block at the lower right of the picture is gone.
+- The floor and the lamps of the first mission's shop are drawn; the floor is still too bright.
+- Still wrong: black patches on the ceiling ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)). It is slow, and it can still lose the graphics card.
+
+### NBA 2K27
+
+- Still wrong: right after the first load, the player in the main menu is torn for a few pictures ([#84](https://github.com/andrewrduncan/PriSm5/issues/84)).
+
+## 0.2.5
+
+Call of Duty: Modern Warfare 4 gets into its first mission without any test options, Resident Evil Requiem no
+longer loses parts of its street, and Ghost of Yōtei flickers less.
+
+### Updating
+
+Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. Settings and
+saves stay where they are.
+
+**The first two starts of a game after this update are slower**, as after 0.2.4: PriSm5 has to prepare the game's shaders
+again. A small box in the corner shows that it is at work. Big games take longest; let it finish, what is prepared is kept.
+
+### Resident Evil Requiem
+
+- Parts of the street no longer go missing for single pictures ([#80](https://github.com/andrewrduncan/PriSm5/issues/80)).
+- Still wrong: small things such as leaves on the ground flicker, and it flickers in the opening office scene; we are
+  working on that now. Now and then a person's clothing is torn into long spikes for a single picture ([#81](https://github.com/andrewrduncan/PriSm5/issues/81)).
+
+### Call of Duty: Modern Warfare 4
+
+- **The first mission now starts with the standard settings.** Up to 0.2.4 the game stopped before it unless test options
+  were on; the 0.2.4 notes should have said so. PriSm5 now turns on what this game needs by itself.
+- The products on the shelves of the first mission's shop have their colours; most were black ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)).
+- Still wrong: black patches on the ceiling and a dark block at the lower right of the picture. It is slow, and it can
+  still lose the graphics card.
+
+### Ghost of Yōtei
+
+- One cause of the flicker is repaired: people and haze could vanish for a single picture when the game changed the
+  size of its fire and smoke layer.
+- Bark and other surfaces no longer show coloured patches for a moment while their textures load.
+- Still wrong: hair trails behind the head in motion ([#73](https://github.com/andrewrduncan/PriSm5/issues/73)), and dark blotches can show in smoke
+  ([#74](https://github.com/andrewrduncan/PriSm5/issues/74)). Free play is still not reached.
+
+### Other games
+
+- When the graphics card's memory had been full for a moment, a game could stay slow until it was restarted. It now
+  moves its data back once there is room.
+
 ## 0.2.4
 
 Ghost of Yōtei has its faces and its ground back, and Call of Duty: Modern Warfare 4 loses the giant pieces that covered

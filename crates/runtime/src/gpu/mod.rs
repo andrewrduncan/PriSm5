@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 298] = [
+    static ALL: [Tunable; 308] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -282,7 +282,7 @@ pub mod tune {
         Tunable { name: "rays", env: "DS_RAYS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_behind", env: "DS_SUBMIT_BEHIND", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_big", env: "DS_ASYNC_BIG", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "read_mark_end", env: "DS_READ_MARK_END", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "read_mark_end", env: "DS_READ_MARK_END", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "evict_short", env: "DS_EVICT_SHORT", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "evict_by_time", env: "DS_EVICT_BY_TIME", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "own_narrow", env: "DS_OWN_NARROW", default: 1, value: AtomicU64::new(UNSET) },
@@ -351,6 +351,16 @@ pub mod tune {
         Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "seam_note", env: "DS_SEAM_NOTE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "odd_formats", env: "DS_ODD_FORMATS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "rt_first_contents", env: "DS_RT_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "record_firsts", env: "DS_RECORD_FIRSTS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "base_word", env: "DS_BASE_WORD", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "first_clears", env: "DS_FIRST_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "one_depth", env: "DS_ONE_DEPTH", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "htile_block", env: "DS_HTILE_BLOCK", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "clear_each", env: "DS_CLEAR_EACH", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "depth_layers", env: "DS_DEPTH_LAYERS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1049,6 +1059,13 @@ pub mod tune {
         get(STENCIL_FEED) != 0
     }
 
+    /// `DS_SEAM_NOTE` (live, default 1): a run's part loses its leading barrier across submissions
+    /// only behind its previous part (`exec::cross_seam`). 0: also with other batches between them
+    /// that went in a group replayed in place or had no lists, as before 2026-12-27.
+    pub fn seam_note() -> bool {
+        get(SEAM_NOTE) != 0
+    }
+
     /// `DS_FUSE_IN_PLACE` (live, default 1): a fused group (`submit_fuse`) plays each batch's
     /// prologue right before its own commands, every barrier kept (`exec::fused_in_place`).
     /// 0: all the group's prologues first, the barriers between them cut
@@ -1161,6 +1178,96 @@ pub mod tune {
     }
 
     const GS_MESH: usize = 297;
+    const SEAM_NOTE: usize = 298;
+
+    /// Graphics stages prepared ahead of their draws whose vertex or typed buffers name formats
+    /// that do not exist (`shaders::odd_formats`: their tables are not written yet). 1: no
+    /// pipeline is made ahead for them, and learned recipes that hold one are passed over (they
+    /// stay in the store); the draw itself makes what it binds, as ever. 0: made and learned like
+    /// any other. 2: as 0, counting the keys that scans queue and that draws use.
+    pub fn odd_formats() -> u64 {
+        get(ODD_FORMATS)
+    }
+
+    const ODD_FORMATS: usize = 299;
+
+    /// A colour target a draw's lookup makes takes its first contents from its memory when the
+    /// card wrote it since our last image at that base, or nothing of ours was there
+    /// (`Images::first_contents`). 0: made empty, as before. Live (targets made from then on).
+    pub fn rt_first_contents() -> bool {
+        get(RT_FIRST_CONTENTS) != 0
+    }
+
+    const RT_FIRST_CONTENTS: usize = 300;
+
+    /// An indirect draw leaves out the base vertex and first instance of its record that no register
+    /// takes, neither one its packet names nor one its vertex program declares
+    /// (`cp::firsts_taken`). 0: added to the vertex index and the instance id, as before. Live.
+    #[inline]
+    pub fn record_firsts() -> bool {
+        get(RECORD_FIRSTS) != 0
+    }
+
+    const RECORD_FIRSTS: usize = 301;
+
+    /// Which indirect draws get their base vertex in the register their vertex program declares, and
+    /// start at vertex 0 (`cp::base_in_register`). 1: those of programs that do more with the word
+    /// than add it to their index; the others' draws carry it, with 0 in the register: the same
+    /// picture, and the register stays the same from draw to draw. 0: none, 2: all. Live.
+    #[inline]
+    pub fn base_word() -> u64 {
+        get(BASE_WORD)
+    }
+
+    const BASE_WORD: usize = 302;
+
+    /// A fast clear found when its target is first bound (`Images::first_clears`) is left to the
+    /// main command processor: a parallel recorder that meets it stops its chunk. 0: whoever
+    /// binds the target first applies it, as before. Live.
+    #[inline]
+    pub fn first_clears() -> bool {
+        get(FIRST_CLEARS) != 0
+    }
+
+    const FIRST_CLEARS: usize = 303;
+
+    /// A depth surface bound with stencil and without is one image (`Images::depth_to_join`).
+    /// 0: an image for each form, neither seeing the other's draws and clears, as before. Live.
+    #[inline]
+    pub fn one_depth() -> bool {
+        get(ONE_DEPTH) != 0
+    }
+
+    const ONE_DEPTH: usize = 304;
+
+    /// A clear of unknown value over several layers of a depth array is decided layer by layer
+    /// (`images::clear_runs`). 0: consecutive layers together, by the first one's metadata, as
+    /// before. Live.
+    #[inline]
+    pub fn clear_each() -> bool {
+        get(CLEAR_EACH) != 0
+    }
+
+    const CLEAR_EACH: usize = 306;
+
+    /// A depth array takes each layer from the colour view that stored it last
+    /// (`images::layer_sources`). 0: all from the newest view, as before. Live.
+    #[inline]
+    pub fn depth_layers() -> bool {
+        get(DEPTH_LAYERS) != 0
+    }
+
+    const DEPTH_LAYERS: usize = 307;
+
+    /// A depth surface's HTILE takes whole blocks of 1024x512 pixels (`images::htile_bytes`), as the
+    /// hardware lays it out; 0: blocks of 512x512, as before 2026-12-27 (a 1528x864 surface's last
+    /// 32 KiB was never marked expanded and kept the title's clear code: a quarter of the screen
+    /// read as cleared by the title's own pass over HTILE).
+    pub fn htile_block() -> bool {
+        get(HTILE_BLOCK) != 0
+    }
+
+    const HTILE_BLOCK: usize = 305;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1466,7 +1573,8 @@ pub mod tune {
 
     /// A file read marks the textures over its bytes as written once they are there (1), not when
     /// it begins (0; `track::HostWrite`). Marked at the beginning, a texture used meanwhile is
-    /// compared for nothing, and what the read brought is found by the scrubbing only, later.
+    /// uploaded with half its bytes, and what the read brought is found by the scrubbing only,
+    /// later: a streamed level showed foreign colours for a second (2026-12-27).
     #[inline]
     pub fn read_mark_end() -> bool {
         get(READ_MARK_END) != 0
@@ -1716,6 +1824,12 @@ pub mod tune {
         assert_eq!(ALL[IMAGE_RELOAD_GPU].name, "image_reload_gpu");
         assert_eq!(ALL[CLEAR_GPU].name, "clear_gpu");
         assert_eq!(ALL[DRAW_ARGS_GPU].name, "draw_args_gpu");
+        assert_eq!(ALL[RECORD_FIRSTS].name, "record_firsts");
+        assert_eq!(ALL[BASE_WORD].name, "base_word");
+        assert_eq!(ALL[FIRST_CLEARS].name, "first_clears");
+        assert_eq!(ALL[ONE_DEPTH].name, "one_depth");
+        assert_eq!(ALL[CLEAR_EACH].name, "clear_each");
+        assert_eq!(ALL[DEPTH_LAYERS].name, "depth_layers");
         assert_eq!(ALL[ADOPT_WRITTEN].name, "adopt_written");
         assert_eq!(ALL[FORWARD_CP].name, "forward_cp");
         assert_eq!(ALL[CLEARED_READS].name, "cleared_reads");
@@ -1807,6 +1921,10 @@ pub mod tune {
         assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
+        assert_eq!(ALL[SEAM_NOTE].name, "seam_note");
+        assert_eq!(ALL[ODD_FORMATS].name, "odd_formats");
+        assert_eq!(ALL[RT_FIRST_CONTENTS].name, "rt_first_contents");
+        assert_eq!(ALL[HTILE_BLOCK].name, "htile_block");
     }
 
     #[cfg(test)]
@@ -3839,6 +3957,7 @@ mod sysstock;
 mod segreserve;
 mod stagesupply;
 mod copysupply;
+mod workbufs;
 pub mod timeline;
 pub mod titlestamps;
 pub mod replay;
@@ -5310,6 +5429,8 @@ pub fn status_ex(with_stacks: bool) -> String {
     }
     s.push_str(&exec::own_narrow_line()); s.push_str(&exec::draw_args_line()); s.push_str(&exec::draw::strips_line());
     s.push_str(&cp::cond_narrow_line());
+    s.push_str(&cp::pred_line());
+    s.push_str(&shaders::r128_line());
     if odd != 0 {
         s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
     }

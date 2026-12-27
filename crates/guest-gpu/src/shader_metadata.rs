@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 pub struct DrawSlots {
     pub base_vertex: Option<u8>,
     pub start_instance: Option<u8>,
+    /// Its shader object says which of the two it takes (false: not known).
+    pub known: bool,
 }
 
 struct ShaderRegistry {
@@ -83,7 +85,7 @@ pub fn draw_slots(addr: u64, plan_fast: impl FnOnce() -> bool) -> DrawSlots {
     // mostly keep their shader: the last answer is checked first (the map
     // lookup was ~10% of the graphics CP's busy time at a vista).
     thread_local! {
-        static LAST: std::cell::Cell<(u64, u64, DrawSlots)> = const { std::cell::Cell::new((u64::MAX, u64::MAX, DrawSlots { base_vertex: None, start_instance: None })) };
+        static LAST: std::cell::Cell<(u64, u64, DrawSlots)> = const { std::cell::Cell::new((u64::MAX, u64::MAX, DrawSlots { base_vertex: None, start_instance: None, known: false })) };
         static MEMO: std::cell::RefCell<(u64, prism_util::fx::Map<u64, DrawSlots>)> = std::cell::RefCell::new((u64::MAX, Default::default()));
     }
     let g = SHADERS_GEN.load(std::sync::atomic::Ordering::Acquire);
@@ -161,13 +163,13 @@ mod tests {
         let addr = 0x1234_5600;
         let fast = || true;
         assert_eq!(instance_offset_slot(addr, fast), None);
-        register_shader(addr, 2, 32, || DrawSlots { base_vertex: Some(4), start_instance: Some(5) });
+        register_shader(addr, 2, 32, || DrawSlots { base_vertex: Some(4), start_instance: Some(5), known: true });
         let registration = shader_registration(addr).unwrap();
         assert_eq!(shader_code_size(addr), Some(32));
         assert_eq!(base_vertex_slot(addr, fast), Some(4));
         assert_eq!(instance_offset_slot(addr, fast), Some(5));
         assert_eq!(instance_offset_slot(addr, fast), Some(5));
-        std::thread::spawn(move || register_shader(addr, 2, 64, || DrawSlots { base_vertex: None, start_instance: Some(7) }))
+        std::thread::spawn(move || register_shader(addr, 2, 64, || DrawSlots { base_vertex: None, start_instance: Some(7), known: true }))
             .join().unwrap();
         assert!(shader_registration(addr).unwrap() > registration);
         assert_eq!(shader_code_size(addr), Some(64));

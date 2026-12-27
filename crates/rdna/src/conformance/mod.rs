@@ -115,6 +115,11 @@ pub fn sized_cases() -> Vec<(Case, u32)> {
     cases::sized()
 }
 
+/// Whether the cases have the instructions the direct MSL translator (`shader-msl`) does not know
+/// yet (v_dot2c_f32_f16, v_ldexp_f16): on a Mac its own test runs every case and allows none it
+/// can't translate.
+const BEYOND_MSL: bool = cfg!(not(target_os = "macos"));
+
 /// The interpreter's run of `case`: the output buffer.
 pub fn run_emu(case: &Case) -> Result<Vec<u32>, String> {
     struct Mem {

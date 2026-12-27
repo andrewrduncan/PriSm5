@@ -48,6 +48,13 @@ fn output_resolution() -> u32 {
 /// The vblank rate while the frame rate is uncapped (`tune uncapped`, the PC tab's Frame Rate
 /// Limit): well above what the title renders at, so a frame is shown as soon as it is done.
 pub const UNCAPPED_HZ: f64 = 240.0;
+/// The variable-refresh status block (`videoout_vrr_status_get`): all zero (fixed rate) but word 1,
+/// the dynamic range the output status reports.
+fn write_vrr_status(block: &mut [u8], range: u32) {
+    block.fill(0);
+    block[4..8].copy_from_slice(&range.to_le_bytes());
+}
+
 /// Dynamic range values of the output status: SDR, and HDR (HDR10).
 const RANGE_SDR: u32 = 1;
 const RANGE_HDR: u32 = 2;
@@ -761,10 +768,13 @@ sysv! {
     /// opening the port, before registering buffers; presentation is at a fixed rate, so there
     /// is no variable-refresh state to set up.
     fn videoout_vrr_status_setup() -> i32 { 0 }
-    /// libSceVideoOutVrrStatus export gWT7X8H0bYs (name not known): the port's variable-refresh
-    /// status into the title's block (Ghost of Yotei reads words up to 0x36 and takes "2" at 4
-    /// and bit 4 at 0x10 as variable refresh in use). Presentation runs at a fixed rate: all
-    /// zero, no variable refresh.
+    /// libSceVideoOutVrrStatus export gWT7X8H0bYs (name not known): the port's output status into
+    /// the title's 0x38-byte block. Word 1 (+4) is the output's dynamic range, as in
+    /// sceVideoOutGetOutputStatus (2 = HDR): a title picks its display buffers' format (HDR10 or
+    /// SDR) and the gamma it asks of sceVideoOutAdjustColor (1.0 in HDR) by "2 at 4", and with 0
+    /// there stays in SDR on an HDR screen. Bit 4 of the word at 0x10 is variable refresh in use
+    /// (then the words at 0x30-0x35 are read); presentation runs at a fixed rate, so it and the
+    /// rest stay 0.
     /// libSceVideoOutVrrStatus export LibwuIonIBw (name not known): a setter, called as
     /// (object, value, 0) in a row of such calls on one object made by the title just after
     /// opening the port, its result not read. Presentation is at
@@ -780,7 +790,7 @@ sysv! {
     fn videoout_vrr_status_get(h: i32, st: *mut u8) -> i32 {
         if st.is_null() { return ERR_INVALID_ADDRESS; }
         port(h, |_| {
-            std::ptr::write_bytes(st, 0, 0x38);
+            write_vrr_status(std::slice::from_raw_parts_mut(st, 0x38), dynamic_range());
             0
         }).unwrap_or_else(|e| e)
     }
@@ -1338,6 +1348,22 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     }
 }
 
+
+#[cfg(test)]
+mod vrr_status_tests {
+    /// Word 1 is the output status's dynamic range: 2 when HDR is reported, 1 for SDR; the rest
+    /// (variable refresh) stays 0.
+    #[test]
+    fn the_status_block_carries_the_dynamic_range() {
+        for range in [super::RANGE_HDR, super::RANGE_SDR] {
+            let mut b = [0xAAu8; 0x38];
+            super::write_vrr_status(&mut b, range);
+            assert_eq!(u32::from_le_bytes([b[4], b[5], b[6], b[7]]), range);
+            assert!(b[..4].iter().chain(&b[8..]).all(|&x| x == 0));
+        }
+        assert_eq!(super::RANGE_HDR, 2);
+    }
+}
 
 #[cfg(all(test, unix))]
 mod close_tests {

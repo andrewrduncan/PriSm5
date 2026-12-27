@@ -1645,6 +1645,32 @@ fn start_instance_register(named: u32, sh: &[u32], ctx: &[u32]) -> u32 {
     crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&ScanRegs { sh, ctx })).map_or(0, |s| 0x8C + s)
 }
 
+/// Indirect draws whose record, read by the CPU, named a [base vertex, first instance] that no
+/// register of the program takes (`firsts_taken`), counted with `tune record_firsts` 0 too.
+pub static FIRSTS_UNTAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+thread_local! {
+    /// The draws this thread's command processors made.
+    static DRAWN: std::cell::RefCell<Vec<super::exec::DrawArgs>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Registers changed by `Cp::put_base_word`.
+pub static BASE_WORDS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether an indirect draw's [base vertex, first instance] reach its vertex program: the command
+/// processor writes them to the registers the packet names, or, where it names none, to those the
+/// program's shader object declares (`slots`); the vertex index and the instance id count from 0
+/// without them. A record may hold anything in a word nobody takes: one made for a dispatch
+/// ([groups, 1, 1, 0]) and drawn as well has 1 for its first vertex, and starting there the draw
+/// missed its first point. Taken as before where the program's slots are not known.
+fn firsts_taken(named: ir::Locations, slots: guest_gpu::shader_metadata::DrawSlots) -> [bool; 2] {
+    [
+        named.base_vertex != 0 || slots.base_vertex.is_some() || !slots.known,
+        named.start_instance != 0 || slots.start_instance.is_some() || !slots.known,
+    ]
+}
+
 /// The SH register an indirect draw's base vertex goes to and what is written there: the register
 /// its packet names gets `bv`. Where it names none (our Agc builders), the draw made from the record
 /// carries the base vertex, so the vertex ids have it: the slot in which the bound program adds one
@@ -1655,7 +1681,21 @@ fn base_vertex_write(named: u32, bv: u32, sh: &[u32], ctx: &[u32]) -> (u32, u32)
     if named != 0 {
         return (named, bv);
     }
-    (crate::hle::libs::agc::base_vertex_slot(super::shaders::ngg_addr_of(&ScanRegs { sh, ctx })).map_or(0, |s| 0x8C + s), 0)
+    let addr = super::shaders::ngg_addr_of(&ScanRegs { sh, ctx });
+    let Some(slot) = crate::hle::libs::agc::base_vertex_slot(addr) else { return (0, 0) };
+    // (The word itself, and the draw is made without it: `Cp::put_base_word`.)
+    (0x8C + slot, if bv != 0 && base_in_register(addr, slot) { bv } else { 0 })
+}
+
+/// Whether indirect draws of the vertex program at `addr` get their base vertex in the register it
+/// declares (user-data word `slot`) and start at vertex 0, as on the console, rather than carry it
+/// (`tune base_word`).
+fn base_in_register(addr: u64, slot: u32) -> bool {
+    match super::tune::base_word() {
+        0 => false,
+        1 => !super::shaders::base_vertex_added(addr, slot),
+        _ => true,
+    }
 }
 
 /// Packets that leave a run open (state only; see `Cp::scan_commands`).
@@ -3465,7 +3505,7 @@ pub fn classes_line() -> String {
         if k[7] > 0 {
             s.push_str(&format!("    reload check, old way (tune image_reload_gpu 3): {} checked, sources moved by the next drain after the CPU read them {} ({} bytes)\n", k[7], k[8], k[9]));
         }
-        s.push_str(&format!("    fast clears decided in the command stream per flip: {}; left before (parallel recorder, compute batch, off/other) [{}]\n", c.join(", "), left.join(", ")));
+        s.push_str(&format!("    fast clears decided in the command stream per flip: {}; left before (parallel recorder, compute batch, off/other) [{}]; of targets first bound inside a parallel run: applied by a recorder {}, its chunk stopped {}; depth images joined with their form with stencil {}\n", c.join(", "), left.join(", "), super::exec::FIRST_CLEARS[0].load(Ordering::Relaxed), super::exec::FIRST_CLEARS[1].load(Ordering::Relaxed), super::images::DEPTH_JOINS.load(Ordering::Relaxed)));
         s.push_str(&super::exec::clear_check_line());
         let (ns, n) = (RELOAD_CPU[0].load(Ordering::Relaxed), RELOAD_CPU[1].load(Ordering::Relaxed));
         s.push_str(&format!("    overwritten images' reloads in the command stream per flip: {}; on the CPU after a drain {:.2} a flip, {:.2} ms a flip ({:.0} us each)\n", g.join(", "), n as f64 / flips, ns as f64 / flips / 1e6, ns as f64 / n.max(1) as f64 / 1e3));
@@ -4167,6 +4207,9 @@ impl Cp {
     /// and the rest are left to the main command processor), or None.
     pub fn run_chunk(&mut self, from: super::par::Place, to: super::par::Place) -> Option<super::par::Place> {
         self.multi_first = from;
+        if let Some(e) = self.exec.as_mut() {
+            e.images_at = super::images::IMAGES_REPLACED.load(Ordering::Acquire);
+        }
         let stopped = self.run_chunk_packets(from.0, to);
         self.multi_to = u32::MAX;
         stopped.map(|at| (at, self.multi_draw_at(at)))
@@ -4742,6 +4785,9 @@ impl Cp {
     /// copy such pages into the mirror or read them from copies made at their start, or the CPU read
     /// them for it (`par::commit`).
     pub fn worker_stale(&self, writes: &super::ranges::Ranges) -> Option<&'static str> {
+        if self.exec.as_ref().is_some_and(|e| e.images_at != super::images::IMAGES_REPLACED.load(Ordering::Acquire)) {
+            return Some("an image replaced since it was recorded");
+        }
         let e = self.exec.as_ref().filter(|_| !writes.is_empty())?;
         if e.closed_uploads_over(writes) {
             Some("uploads over earlier writes")
@@ -5860,9 +5906,11 @@ impl Cp {
             return self.unheld_collect(&run, i, from, to, done, taken);
         }
         // An earlier chunk of the run filled metadata this one names: recorded again here from its
-        // start (the registers are the chunk before's end), the rest of the run cancelled.
-        if done.held.as_deref().is_some_and(|h| self.exec.as_ref().is_some_and(|e| e.chunk_missed_fill(h, &run.held_fills))) {
-            note_why(&HELD_DROPS, "metadata an earlier chunk filled");
+        // start (the registers are the chunk before's end), the rest of the run cancelled. So is one
+        // that may name an image replaced since it began (`images::IMAGES_REPLACED`).
+        let replaced = done.held.as_deref().is_some_and(|h| h.images_at != super::images::IMAGES_REPLACED.load(Ordering::Acquire));
+        if replaced || done.held.as_deref().is_some_and(|h| self.exec.as_ref().is_some_and(|e| e.chunk_missed_fill(h, &run.held_fills))) {
+            note_why(&HELD_DROPS, if replaced { "an image replaced since it was recorded" } else { "metadata an earlier chunk filled" });
             if let Some(w) = self.past_wait.as_deref_mut() {
                 w.segs.push(HeldSeg::Cp(marker));
             }
@@ -5922,7 +5970,9 @@ impl Cp {
                 None => self.par.as_ref().and_then(|p| p.unheld.as_deref()),
             };
             if let (Some(u), Some(e)) = (u, self.exec.as_mut()) {
-                verdict = if h.reads.iter().any(|&(a, n)| u.writes.overlaps(a, n)) {
+                verdict = if h.images_at != super::images::IMAGES_REPLACED.load(Ordering::Acquire) {
+                    Err("an image replaced since it was recorded")
+                } else if h.reads.iter().any(|&(a, n)| u.writes.overlaps(a, n)) {
                     Err("read what other queues wrote")
                 } else if super::exec::metas_filled(&h.metas, &u.writes) {
                     Err("metadata other queues wrote, of no image known")
@@ -6276,6 +6326,8 @@ impl Cp {
             Some("shutdown")
         } else if conflict {
             Some("read what other queues wrote")
+        } else if e.held_uploads_over(&writes) {
+            Some("uploads over what other queues wrote")
         } else if super::exec::metas_filled(e.held_metas(), &writes) {
             Some("metadata other queues wrote, of no image known")
         } else if !e.held_keys().is_empty() && super::images::any_pending() && {
@@ -6452,7 +6504,7 @@ impl Cp {
     /// Recording past a run stopped (`HeldCp::stop`): the run's chunks are
     /// collected as `par_collect` does and checked: no chunk stopped, the
     /// end state the same as walked, no CPU read past the run of what the
-    /// chunks wrote, no image used past it with a fast clear or reload
+    /// chunks wrote nor a page of it copied into the mirror, no image used past it with a fast clear or reload
     /// pending (the chunks note theirs while they record). Then what was
     /// recorded past the run goes to the GPU after the chunks
     /// (`Exec::past_commit`) and execution goes on at the stop; else it is
@@ -6507,6 +6559,8 @@ impl Cp {
             Some("end state")
         } else if writes.overlaps_any(e.held_reads()) {
             Some("read the run's writes")
+        } else if e.held_uploads_over(&writes) {
+            Some("uploads over the run's writes")
         } else if super::exec::metas_filled(e.held_metas(), &writes) {
             Some("metadata the run wrote, of no image known")
         } else if !e.held_keys().is_empty() && super::images::any_pending() && {
@@ -7034,10 +7088,11 @@ impl Cp {
                         }
                         let inst_loc = start_instance_register(locations.start_instance, &st.sh, &st.ctx);
                         let base = base_vertex_write(locations.base_vertex, 0, &st.sh, &st.ctx).0;
+                        let takes = locations.base_vertex != 0 || base != 0 && base_in_register(super::shaders::ngg_addr_of(&ScanRegs { sh: &st.sh, ctx: &st.ctx }), base - 0x8C);
                         let registers = move |i: u64| {
                             let a = first + i * stride + if indexed { 12 } else { 8 };
                             let (bv, si) = unsafe { (rd32(a), rd32(a + 4)) };
-                            [(base, if locations.base_vertex != 0 { bv } else { 0 }), (inst_loc, si), draw_index.register(i as u32).unwrap_or((0, 0))]
+                            [(base, if takes { bv } else { 0 }), (inst_loc, si), draw_index.register(i as u32).unwrap_or((0, 0))]
                         };
                         for (loc, v) in registers(0).into_iter().filter(|r| r.0 != 0) {
                             st.write(Bank::Shader, loc as usize, v);
@@ -7698,6 +7753,8 @@ impl Cp {
     }
 
     fn draw(&mut self, args: super::exec::DrawArgs) {
+        #[cfg(test)]
+        DRAWN.with(|d| d.borrow_mut().push(args));
         if let Some(c) = &self.ir_check {
             c.draw(&args);
         }
@@ -8103,6 +8160,59 @@ impl Cp {
         crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr(self)).map_or(0, |s| GS_USER_DATA + s)
     }
 
+    /// An indirect draw's base vertex and first instance as it is drawn with them (`firsts_taken`,
+    /// `tune record_firsts`).
+    fn record_firsts(&self, named: ir::Locations, base: i32, first: u32) -> (i32, u32) {
+        if (base, first) == (0, 0) {
+            return (0, 0);
+        }
+        let taken = firsts_taken(named, crate::hle::libs::agc::draw_slots(super::shaders::ngg_addr(self)));
+        let untaken = [!taken[0] && base != 0, !taken[1] && first != 0];
+        for (n, _) in FIRSTS_UNTAKEN.iter().zip(untaken).filter(|u| u.1) {
+            n.fetch_add(1, Ordering::Relaxed);
+        }
+        if !super::tune::record_firsts() {
+            return (base, first);
+        }
+        (if untaken[0] { 0 } else { base }, if untaken[1] { 0 } else { first })
+    }
+
+    /// The same for a draw whose record the GPU reads: `rdna::kernels::draw_args`' flags. (Its
+    /// packet names no registers.)
+    pub(super) fn args_flags(&self) -> u32 {
+        if !super::tune::record_firsts() {
+            return 0;
+        }
+        let [base, first] = firsts_taken(ir::Locations { base_vertex: 0, start_instance: 0 }, crate::hle::libs::agc::draw_slots(super::shaders::ngg_addr(self)));
+        (if base { 0 } else { rdna::kernels::ARGS_NO_BASE }) | (if first { 0 } else { rdna::kernels::ARGS_NO_INSTANCE })
+    }
+
+    /// The register an indirect draw's base vertex goes to where its packet names none
+    /// (`base_in_register`); 0: none, the draw carries it.
+    fn base_register(&self) -> u32 {
+        let addr = super::shaders::ngg_addr(self);
+        crate::hle::libs::agc::base_vertex_slot(addr).filter(|&s| base_in_register(addr, s)).map_or(0, |s| 0x8C + s)
+    }
+
+    /// `tune base_word`: puts an indirect draw's base vertex into the register its vertex program
+    /// declares, where the packet names none, as the command processor does; whether it did: the
+    /// draw's own is 0 then. A program need not add the whole word to its index: one takes the low
+    /// 23 bits for its first vertex and the high 8 for an entry of its constants.
+    fn put_base_word(&mut self, named: u32, bv: u32) -> bool {
+        if named != 0 {
+            return false;
+        }
+        let (r, v) = base_vertex_write(0, bv, &self.regs.sh, &self.regs.ctx);
+        // (A word of 0 as well: the packet's draw before may have left its own.)
+        if r != 0 && self.reg(Space::Sh, r) != v {
+            // (A repeat of the draw before would read the word it had.)
+            self.repeat_ok = false;
+            self.set_reg(Space::Sh, r, v);
+            BASE_WORDS.fetch_add(1, Ordering::Relaxed);
+        }
+        v != 0
+    }
+
     /// Before an indirect draw whose packet names no base-vertex register (`base_vertex_write`).
     #[inline]
     fn clear_base_vertex(&mut self, named: u32) {
@@ -8305,6 +8415,9 @@ impl Cp {
                 self.set_reg(Space::Sh, vtx_loc, bv);
             }
             let mut args = args;
+            let bv = if self.put_base_word(vtx_loc, bv) { 0 } else { bv };
+            let (base, first) = self.record_firsts(locations, bv as i32, si);
+            (args.base_vertex, args.first_instance) = (Some(base), first);
             if inst_loc != 0 {
                 self.set_reg(Space::Sh, inst_loc, si);
                 args.first_instance = 0;
@@ -8403,6 +8516,18 @@ impl Cp {
             o => return Some((true, format!("op {o}"))),
         };
         Some((if pr.cond == 1 { visible } else { !visible }, what))
+    }
+
+    /// Whether a predicated draw or dispatch is skipped (`pred_value`), counted in `PRED_SEEN`.
+    fn pred_counted(&self) -> bool {
+        let v = self.pred_value();
+        let kind = match self.pred {
+            None => 0,
+            Some(p) => (p.op as usize).min(5),
+        };
+        let skip = matches!(v, Some((false, _)));
+        PRED_SEEN[kind][skip as usize].fetch_add(1, Ordering::Relaxed);
+        skip
     }
 
     /// Index size in bytes (VGT_INDEX_TYPE), None for 8-bit indices.
@@ -9134,7 +9259,12 @@ impl Cp {
     fn ir_record(&mut self, a: u64, words: [u32; 5]) {
         if self.ir_check.is_some() {
             let loc = self.instance_offset_loc();
-            self.ir_check.as_mut().unwrap().indirect_record(a, words, loc);
+            let kept = match self.ir_check.as_ref().unwrap().locations() {
+                Some(named) if super::tune::record_firsts() => firsts_taken(named, crate::hle::libs::agc::draw_slots(super::shaders::ngg_addr(self))),
+                _ => [true; 2],
+            };
+            let base = self.base_register();
+            self.ir_check.as_mut().unwrap().indirect_record(a, words, loc, kept, base);
         }
     }
 
@@ -9230,7 +9360,7 @@ impl Cp {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
                 self.note("multi-instanced draws are not rendered yet");
             }
-            Op::Draw(_) | Op::Dispatch(_) if node.predicated() && matches!(self.pred_value(), Some((false, _))) => {
+            Op::Draw(_) | Op::Dispatch(_) if node.predicated() && self.pred_counted() => {
                 // Predicated and the predicate says skip (SET_PREDICATION; occlusion results
                 // from `zpass_dump` always read visible, so only memory predicates skip).
                 PRED_SKIPS.fetch_add(1, Ordering::Relaxed);
@@ -9277,6 +9407,9 @@ impl Cp {
                         } else if super::shaders::culls_primitives(super::shaders::ngg_addr(self)) && super::shaders::draws_fused(self) {
                             // (A joined pair's triangles are assembled from arguments the CPU knows.)
                             6
+                        } else if self.base_register() != 0 {
+                            // (The word goes into a register: the CPU has to know it.)
+                            1
                         } else if slot != 0 && !self.cpu_args_base_ok(0, slot) {
                             2
                         } else if super::capture::capturing() || super::verify::args_check_on() {
@@ -9361,6 +9494,9 @@ impl Cp {
                                 // The start instance as Vulkan's first instance
                                 // (`tune cpu_args_base`): drawn here.
                                 Some(sz) if ok => {
+                                    let bv = if self.put_base_word(vtx_loc, w[3]) { 0 } else { w[3] };
+                                    let (base, _) = self.record_firsts(locations, bv as i32, w[4]);
+                                    let w = [w[0], w[1], w[2], base as u32, w[4]];
                                     multi = Some(self.draw_cpu_args_base(w, sz, inst_loc));
                                     None
                                 }
@@ -9377,7 +9513,10 @@ impl Cp {
                                 self.set_reg(Space::Sh, inst_loc, si);
                             }
                         }
-                        args.map(|(mut a, _, _)| {
+                        args.map(|(mut a, bv, si)| {
+                            let bv = if self.put_base_word(vtx_loc, bv) { 0 } else { bv };
+                            let (base, first) = self.record_firsts(locations, bv as i32, si);
+                            (a.base_vertex, a.first_instance) = (Some(base), first);
                             if inst_loc != 0 {
                                 a.first_instance = 0;
                             }
@@ -9399,6 +9538,8 @@ impl Cp {
                         super::drawring::note(super::shaders::ngg_addr(self), super::shaders::ps_addr(self), opcode as u64, [a.count, a.instances, 0, 0, 0], a.index.map_or(0, |i| i.0), self.index_count);
                     }
                 }
+                // (Drawn already: multi-draws and draws given their start instance.)
+                let drawn_here = multi.is_some();
                 self.last_draw = multi.take().map_or(std::borrow::Cow::Borrowed("not executed"), std::borrow::Cow::Owned);
                 let args_checked = self.args_checked.take();
                 // DS_NATIVE_GFX: census/shadow draws; replace mode hands back a draw to run
@@ -9476,6 +9617,14 @@ impl Cp {
                         self.note("draws with 8-bit indices are not rendered yet")
                     }
                     None => {}
+                }
+                if drawn_here && (super::capture::draw_dumps() || super::capture::watching() || super::capture::listed_draw(self)) {
+                    // Per-draw target dumps after a draw recorded above: complete it first too,
+                    // else the read shows the work up to the draw before (completed by this
+                    // draw's own wait for its arguments).
+                    if let Some(e) = self.exec.as_mut() {
+                        e.flush();
+                    }
                 }
                 // (`DS_ARGS_CHECK`: the arguments read, checked when the draw's batch completes.)
                 if let Some((aa, w)) = args_checked {
@@ -11256,6 +11405,21 @@ fn trace_set_base() -> bool {
 /// Draws and dispatches predication skipped.
 static PRED_SKIPS: AtomicU64 = AtomicU64::new(0);
 
+/// Draws and dispatches with the predicate bit, by the SET_PREDICATION operation in force (0 none
+/// set, 1 zpass, 2 primitive counts, 3 bool64, 4 bool32, 5 another): [executed, skipped].
+static PRED_SEEN: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+
+/// Status line of `PRED_SEEN` (empty while no packet had the predicate bit).
+pub fn pred_line() -> String {
+    let v = PRED_SEEN.each_ref().map(|k| k.each_ref().map(|c| c.load(Ordering::Relaxed)));
+    if v.iter().flatten().sum::<u64>() == 0 {
+        return String::new();
+    }
+    let names = ["none set", "zpass", "primitive counts", "bool64", "bool32", "other"];
+    let parts: Vec<String> = v.iter().zip(names).filter(|(k, _)| k[0] + k[1] > 0).map(|(k, n)| format!("{n} {} run / {} skipped", k[0], k[1])).collect();
+    format!("    predicated draws and dispatches, by predication: {}\n", parts.join(", "))
+}
+
 /// The value of the next occlusion-counter dump (bit 63: valid). The samples drawn are not counted;
 /// the counter only grows, by a large step per dump, so every begin/end pair reads "visible":
 /// queries never hide geometry, and predication on them always draws (`Cp::pred_value`).
@@ -12264,6 +12428,137 @@ mod ir_check_tests {
         packet(&mut gfx, op::DRAW_INDIRECT, &[0, 0, 0, 2]);
         packet(&mut gfx, op::DRAW_INDEX_INDIRECT, &[0, 0, 0, 0]);
         packet(&mut gfx, op::DRAW_INDEX_INDIRECT_MULTI, &[0, 0, 0, 0, 2, 0, 0, 20, 0]);
+    }
+
+    /// A record's base vertex and first instance are left out of the draw where no register takes
+    /// them, each by itself, in plain and indexed draws, single and multi. (In a child process: it
+    /// reserves guest memory.)
+    #[test]
+    fn a_records_untaken_first_vertex_is_left_out() {
+        use crate::mem::{self, VmaKind, MEM, PAGE};
+        use guest_gpu::shader_metadata::{register_shader, DrawSlots};
+        const CHILD: &str = "PRISM5_RECORD_FIRSTS_TEST";
+        if let Ok(on) = std::env::var(CHILD) {
+            let (on, word) = (on != "0", on == "2");
+            mem::reserve_guest_range().unwrap();
+            let at = {
+                let mut m = MEM.lock();
+                let va = m.find_free(mem::MMAP_BASE, PAGE, PAGE, mem::TITLE_END).unwrap();
+                m.map(va, PAGE, VmaKind::Flexible, mem::PROT_CPU_READ | 2, 0, 0, "arguments test").unwrap();
+                va
+            };
+            // A dispatch's record drawn as well: [points, 1, 1, 0]; then one with every word set.
+            let words = [1138u32, 1, 1, 0, 0, 6, 2, 30, 40, 50];
+            words.iter().enumerate().for_each(|(k, &w)| unsafe { (::platform::guestspace::host(at + 4 * k as u64) as *mut u32).write(w) });
+            let slots = |base_vertex, start_instance, known| DrawSlots { base_vertex, start_instance, known };
+            // The base vertex and the first instance of: the dispatch's record; the plain draw's
+            // (30, 40, 50 are its first vertex, its first instance and nothing); the indexed one's
+            // (first index, base vertex, first instance). A first instance with a slot is in its register.
+            let programs = [
+                (0x1000_0000u64, slots(None, None, true), [(0, 0), (0, 0), (0, 0)]),
+                (0x1001_0000, slots(Some(3), None, true), [(1, 0), (30, 0), (40, 0)]),
+                (0x1002_0000, slots(None, Some(4), true), [(0, 0), (0, 0), (0, 0)]),
+                (0x1003_0000, slots(Some(3), Some(4), true), [(1, 0), (30, 0), (40, 0)]),
+                (0x1004_0000, slots(None, None, false), [(1, 0), (30, 40), (40, 50)]),
+            ];
+            let before = [(1, 0), (30, 40), (40, 50)];
+            for (program, slots, after) in programs {
+                register_shader(program, 2, 256, || slots);
+                let mut want: Vec<(i32, u32)> = if on { after.to_vec() } else { before.iter().map(|&(b, f)| (b, if slots.start_instance.is_some() { 0 } else { f })).collect() };
+                if word && slots.base_vertex.is_some() {
+                    want.iter_mut().for_each(|w| w.0 = 0);
+                }
+                for multi in [false, true] {
+                    let mut cp = checked();
+                    packet(&mut cp, op::SET_SH_REG, &[super::super::shaders::ES_PGM_LO, (program >> 8) as u32, 0]);
+                    packet(&mut cp, op::INDEX_TYPE, &[1]);
+                    packet(&mut cp, op::SET_BASE, &[1, at as u32, (at >> 32) as u32]);
+                    DRAWN.with(|d| d.borrow_mut().clear());
+                    for (plain, offset) in [(true, 0), (true, 20), (false, 20)] {
+                        match (multi, plain) {
+                            (false, true) => packet(&mut cp, op::DRAW_INDIRECT, &[offset, 0, 0, 2]),
+                            (false, false) => packet(&mut cp, op::DRAW_INDEX_INDIRECT, &[offset, 0, 0, 0]),
+                            (true, true) => packet(&mut cp, op::DRAW_INDIRECT_MULTI, &[offset, 0, 0, 0, 1, 0, 0, 16, 2]),
+                            (true, false) => packet(&mut cp, op::DRAW_INDEX_INDIRECT_MULTI, &[offset, 0, 0, 0, 1, 0, 0, 20, 0]),
+                        }
+                    }
+                    let got: Vec<(i32, u32)> = DRAWN.with(|d| d.borrow().iter().map(|a| (a.base_vertex.unwrap(), a.first_instance)).collect());
+                    assert_eq!(got, want, "{slots:?}, multi {multi}, record_firsts {on}");
+                    if slots.base_vertex.is_some() {
+                        assert_eq!(cp.reg(Space::Sh, 0x8C + 3), if word { 40 } else { 0 }, "the base vertex in its register");
+                    }
+                    if slots.start_instance.is_some() {
+                        assert_eq!(cp.reg(Space::Sh, 0x8C + 4), 50, "the first instance in its register");
+                    }
+                }
+            }
+            return;
+        }
+        for on in ["1", "0", "2"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gpu::cp::ir_check_tests::a_records_untaken_first_vertex_is_left_out", "--nocapture"])
+                .env(CHILD, on)
+                .env("DS_RECORD_FIRSTS", if on == "0" { "0" } else { "1" })
+                .env("DS_BASE_WORD", if on == "2" { "2" } else { "0" })
+                .env("DS_GPU", "0")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    /// Each draw of a multi-draw has its own record's base vertex in the declared register, 0 after
+    /// another's too, and starts at vertex 0. (In a child process: it reserves guest memory.)
+    #[test]
+    fn a_multi_draws_base_words_go_into_the_declared_register() {
+        use crate::mem::{self, VmaKind, MEM, PAGE};
+        use guest_gpu::shader_metadata::{register_shader, DrawSlots};
+        const CHILD: &str = "PRISM5_BASE_WORDS_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gpu::cp::ir_check_tests::a_multi_draws_base_words_go_into_the_declared_register", "--nocapture"])
+                .env(CHILD, "1")
+                .env("DS_BASE_WORD", "2")
+                .env("DS_GPU", "0")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        mem::reserve_guest_range().unwrap();
+        let at = {
+            let mut m = MEM.lock();
+            let va = m.find_free(mem::MMAP_BASE, PAGE, PAGE, mem::TITLE_END).unwrap();
+            m.map(va, PAGE, VmaKind::Flexible, mem::PROT_CPU_READ | 2, 0, 0, "arguments test").unwrap();
+            va
+        };
+        let words = [0x0200_004E, 0, 7u32];
+        words.iter().flat_map(|&w| [258u32, 1, 444, w, 0]).enumerate().for_each(|(k, w)| unsafe { (::platform::guestspace::host(at + 4 * k as u64) as *mut u32).write(w) });
+        register_shader(0x1000_0000, 2, 256, || DrawSlots { base_vertex: Some(3), start_instance: Some(4), known: true });
+        for n in 1..=3 {
+            let mut cp = checked();
+            packet(&mut cp, op::SET_SH_REG, &[super::super::shaders::ES_PGM_LO, 0x1000_0000 >> 8, 0]);
+            packet(&mut cp, op::INDEX_TYPE, &[1]);
+            packet(&mut cp, op::SET_BASE, &[1, at as u32, (at >> 32) as u32]);
+            DRAWN.with(|d| d.borrow_mut().clear());
+            packet(&mut cp, op::DRAW_INDEX_INDIRECT_MULTI, &[0, 0, 0, 0, n, 0, 0, 20, 0]);
+            assert_eq!(cp.reg(Space::Sh, 0x8C + 3), words[n as usize - 1], "after {n} draws");
+            assert!(DRAWN.with(|d| d.borrow().len() == n as usize && d.borrow().iter().all(|a| a.base_vertex == Some(0))));
+        }
+    }
+
+    /// A register the packet names takes its word whatever the program declares.
+    #[test]
+    fn a_named_register_takes_the_first_vertex() {
+        use guest_gpu::shader_metadata::DrawSlots;
+        let named = |base_vertex, start_instance| ir::Locations { base_vertex, start_instance };
+        let none = DrawSlots { base_vertex: None, start_instance: None, known: true };
+        assert_eq!(firsts_taken(named(0, 0), none), [false, false]);
+        assert_eq!(firsts_taken(named(0x8C, 0), none), [true, false]);
+        assert_eq!(firsts_taken(named(0, 0x8D), none), [false, true]);
+        assert_eq!(firsts_taken(named(0, 0), DrawSlots::default()), [true, true]);
     }
 
     /// A run's chunks that begin and end inside a multi-draw packet execute each of its draws once,
