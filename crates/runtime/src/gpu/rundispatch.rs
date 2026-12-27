@@ -996,6 +996,75 @@ mod tests {
         }
     }
 
+    /// A depth comparison of a colour image (emulated, `compare_texels`) with a reference outside
+    /// 0..1: a fixed-point image (16_UNORM) has the reference clamped first, as the hardware does, so
+    /// 1.5 against a stored 1.0 is EQUAL, not GREATER, and -0.5 against 0 likewise; a float image
+    /// (32_FLOAT) compares the reference as it is. All eight DEPTH_COMPARE_FUNCs, one dispatch each.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_compare_of_a_fixed_point_image_clamps_its_reference() {
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled(), "a device");
+        let [table, out, image]: [u64; 3] = [0x10_0000, 0x20_0000, 0x40_0000];
+        const SIDE: u32 = 4;
+        // (format, the texel's bytes repeated over the image, its value, the reference)
+        let cases: [(u32, Vec<u8>, f32, f32); 3] = [
+            (7, 0xFFFFu16.to_le_bytes().to_vec(), 1.0, 1.5),
+            (7, 0u16.to_le_bytes().to_vec(), 0.0, -0.5),
+            (22, 1.0f32.to_le_bytes().to_vec(), 1.0, 1.5),
+        ];
+        for (format, texel, value, zref) in cases {
+            for func in 0..8u32 {
+                let d = super::Dispatch {
+                    wave64: false,
+                    rsrc1: super::RSRC1_TITLE,
+                    rsrc2: 12 << 1,
+                    threads: [1, 1, 1],
+                    groups: [1, 1, 1],
+                    sized: None,
+                    lds: 0,
+                    code_orig: 0,
+                    code: vec![
+                        0xF40C_0400, 0xFA00_0000,                         // s_load_dwordx8 s[16:23], s[0:1], 0
+                        0x7E08_02FF, zref.to_bits(),                      // v_mov_b32 v4, the reference
+                        0x7E0A_02FF, 0.5f32.to_bits(),                    // v_mov_b32 v5, 0.5
+                        0x7E0C_02FF, 0.5f32.to_bits(),                    // v_mov_b32 v6, 0.5
+                        0xBF8C_0000,                                      // s_waitcnt 0
+                        0xF0BC_0108, 0x0044_0704,                         // image_sample_c_lz v7, v[4:6], s[16:23], s[8:11] (2D)
+                        0xBF8C_0000,                                      // s_waitcnt 0
+                        0x3410_0082,                                      // v_lshlrev_b32 v8, 2, v0
+                        0xE070_1000, 0x8001_0708,                         // buffer_store_dword v7, v8, s[4:7] offen
+                        0xBF81_0000,                                      // s_endpgm
+                    ],
+                    // (The sampler: the nearest texel, clamped to the edge, DEPTH_COMPARE_FUNC `func`.)
+                    user: [table as u32, 0, 0, 0].into_iter().chain(rdna::conformance::raw_buffer(out, 4)).chain([0x92 | func << 12, 0, 0, 0]).collect(),
+                    buffers: vec![(table, vec![0; 32]), (out, vec![0; 4]), (image, texel.iter().copied().cycle().take(64 * 64 * 4).collect())],
+                    computes_addresses: true,
+                    from: Some(rdna::translate::PT_BASE + (1 << 30)),
+                };
+                let placed = d.place().unwrap();
+                let (at, w, h) = (placed[2].at, SIDE - 1, SIDE - 1);
+                // Linear, one level, 2D (TYPE 9).
+                let t = [(at >> 8) as u32, (at >> 40) as u32 & 0xFF | format << 20 | (w & 3) << 30, w >> 2 | h << 14, 0xFAC | 9 << 28, 0, 0, 0, 0];
+                for (i, &w) in t.iter().enumerate() {
+                    // SAFETY: the table placed above, eight dwords.
+                    unsafe { (::platform::guestspace::host(placed[0].at) as *mut u32).add(i).write_volatile(w) };
+                }
+                let got = f32::from_bits(super::words(&d.send(&placed).unwrap().0[1])[0]);
+                let r = if format == 7 { zref.clamp(0.0, 1.0) } else { zref };
+                let pass = [false, r < value, r == value, r <= value, r > value, r != value, r >= value, true][func as usize];
+                assert_eq!(got, if pass { 1.0 } else { 0.0 }, "format {format}, texel {value}, reference {zref}, function {func}");
+            }
+        }
+    }
+
     /// Stores through a V# only the program knows (it lies in a table at an index read from memory),
     /// into a page no binding ever named: the mirror, sparse, has no memory there, and the store
     /// made to its copy too is dropped by the card. Guest memory has the values. Then the page is

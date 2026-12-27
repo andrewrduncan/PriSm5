@@ -786,7 +786,10 @@ pub(super) fn gather_level(tr: &mut T, ins: &Inst, image: Word, simg: Word, coor
 /// (word0[14:12], `ref func texel` as the hardware and Vulkan define it) and,
 /// for samples, filters the four results bilinearly (LINEAR mag filter,
 /// word2[20]; PCF as the hardware does) or takes the nearest one. Gathers
-/// return the four comparisons. The result is (r, 0, 0, 1) for samples.
+/// return the four comparisons. The result is (r, 0, 0, 1) for samples. A fixed-point image
+/// (T# FORMAT 1 = 8_UNORM, 7 = 16_UNORM, word1[28:20]) has its reference clamped to 0..1 first,
+/// NaN to 0, as the hardware does for fixed-point depth (and Vulkan for UNORM depth): an empty
+/// shadow texel holds 1.0, which a reference past 1 would otherwise pass as GREATER.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, zref: Word, arrayed: bool, gather: bool, goff: Option<Operand>, texels: Option<Word>) -> R<Word> {
     let f = tr.t.f32;
@@ -805,6 +808,19 @@ pub(super) fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, co
     let sb = ins.mimg_ssamp() as u32;
     let w0 = tr.sreg(sb)?;
     let w2 = tr.sreg(sb + 2)?;
+    let zref = {
+        let t1 = tr.sreg(ins.mimg_srsrc() as u32 + 1)?;
+        let (k20, kmask) = (tr.u(20), tr.u(0x1ff));
+        let fmt = e(tr.b.shift_right_logical(u, None, t1, k20))?;
+        let fmt = e(tr.b.bitwise_and(u, None, fmt, kmask))?;
+        let (k1, k7) = (tr.u(1), tr.u(7));
+        let is8 = e(tr.b.i_equal(bt, None, fmt, k1))?;
+        let is16 = e(tr.b.i_equal(bt, None, fmt, k7))?;
+        let fixed = e(tr.b.logical_or(bt, None, is8, is16))?;
+        let (lo, hi) = (tr.f(0.0), tr.f(1.0));
+        let clamped = tr.glsl3(f, GLOp::NClamp, zref, lo, hi)?;
+        e(tr.b.select(f, None, fixed, clamped, zref))?
+    };
     let k12 = tr.u(12);
     let k7 = tr.u(7);
     let func = e(tr.b.shift_right_logical(u, None, w0, k12))?;
