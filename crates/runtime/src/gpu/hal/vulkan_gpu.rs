@@ -951,7 +951,7 @@ fn build_graphics_checked(
         let tsi = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(3);
         let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
         // (Lines and points need fillModeNonSolid; without it, filled.)
-        let polygon = match b.fill {
+        let polygon = match b.fill & 0xF {
             1 if crate::gpu::vk::FILL_NON_SOLID.load(std::sync::atomic::Ordering::Relaxed) => vk::PolygonMode::LINE,
             2 if crate::gpu::vk::FILL_NON_SOLID.load(std::sync::atomic::Ordering::Relaxed) => vk::PolygonMode::POINT,
             _ => vk::PolygonMode::FILL,
@@ -964,7 +964,10 @@ fn build_graphics_checked(
         if range_clamp {
             rs = rs.push_next(&mut clip_state);
         }
-        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        // (`fill` bits 4-5: log2 of the samples, bit 7: shaded once a sample; `draw::ms_fill`.)
+        let samples = super::vulkan::sample_count(1 << (b.fill >> 4 & 3));
+        let per_sample = b.fill & 0x80 != 0 && samples != vk::SampleCountFlags::TYPE_1;
+        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples).sample_shading_enable(per_sample).min_sample_shading(if per_sample { 1.0 } else { 0.0 });
         let ds = vk::PipelineDepthStencilStateCreateInfo::default();
         let atts: Vec<vk::PipelineColorBlendAttachmentState> = b
             .blend

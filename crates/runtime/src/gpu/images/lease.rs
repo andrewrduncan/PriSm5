@@ -297,7 +297,7 @@ mod tests {
     use crate::gpu::hal::Format;
 
     fn footprint(base: u64, stencil: u64) -> Footprint {
-        let key = ImageKey { base, format: Format::D32_SFLOAT_S8_UINT, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+        let key = ImageKey { base, format: Format::D32_SFLOAT_S8_UINT, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
         Footprint { keys: vec![key], images: Vec::new(), planes: vec![(base, 0x4000), (stencil, 0x2000)], metadata: vec![(base + 0x10000, None)] }
     }
 
