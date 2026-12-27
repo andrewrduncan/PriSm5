@@ -9263,6 +9263,8 @@ fn a_fill_covers_every_metadata_inside_it() {
 /// B10G11R11 image, one texel of each of its 128x128 blocks copied on the card, without a wait,
 /// and read some flips later: which blocks still hold the colour new targets start with.
 struct BlockTap {
+    /// Two whole blocks of each look, (1, 0) and (7, 0), of 4-byte 1920x1080 images.
+    whole: Option<(hal::Buffer, usize)>,
     buf: hal::Buffer,
     ptr: *mut u8,
     next: u64,
@@ -9273,6 +9275,8 @@ static BLOCK_TAP: Mutex<Option<BlockTap>> = Mutex::new(None);
 static BLOCK_TAP_PENDING: AtomicU64 = AtomicU64::new(0);
 const BLOCK_TAP_SLOTS: u64 = 4096;
 const BLOCK_TAP_SLOT: u64 = 2048;
+const BLOCK_TAP_WHOLE: u64 = 2 * 128 * 128 * 4;
+const BLOCK_TAP_WHOLES: u64 = 1024;
 thread_local! {
     /// The images sampled by the draws of the pass being recorded on this thread, to be looked at
     /// once it has ended: (image, base, bytes a texel, scale).
@@ -9314,7 +9318,21 @@ impl Exec {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            let what = format!("{what} green {green} top {} bottom {}", row(0), row(8));
+            // The texels of the two whole blocks that are plain red (as made), or far more red than
+            // green; the first few of the red block and whether they lie on a grid.
+            let whole = t.whole.filter(|_| texel == 4 && !what.contains(" x2 ")).map_or(String::new(), |(_, p)| {
+                let word = |b: u64, k: u64| unsafe { std::ptr::read_volatile((p as u64 + (n % BLOCK_TAP_WHOLES) * BLOCK_TAP_WHOLE + b * 65536 + 4 * k) as *const u32) };
+                let part = |b: u64| {
+                    let plain: Vec<u64> = (0..16384).filter(|&k| word(b, k) == BLOCK_TAP_RED).collect();
+                    let reddish = (0..16384).filter(|&k| { let w = word(b, k); (w >> 6) & 31 >= 18 && (w & 0x7ff) > ((w >> 11) & 0x7ff) + 192 }).count();
+                    let first: Vec<(u64, u64)> = plain.iter().take(6).map(|k| (k % 128, k / 128)).collect();
+                    let rows = plain.iter().map(|k| k / 128).collect::<HashSet<_>>().len();
+                    let columns = plain.iter().map(|k| k % 128).collect::<HashSet<_>>().len();
+                    format!("plain {} (rows {rows}, columns {columns}, first {first:?}) reddish {reddish}", plain.len())
+                };
+                format!(" WHOLE block1 {} ; block7 {} ;", part(0), part(1))
+            });
+            let what = format!("{what}{whole} green {green} top {} bottom {}", row(0), row(8));
             let red: Vec<(u64, u64)> = (0..135).filter(|&k| at(k) == BLOCK_TAP_RED).map(|k| (k % 15, k / 15)).collect();
             let zero = (0..135).filter(|&k| at(k) == 0).count();
             if red.len() > 40 {
@@ -9331,7 +9349,8 @@ impl Exec {
             let mut g = BLOCK_TAP.lock();
             if g.is_none() {
                 let Ok((buf, _mem, ptr)) = hal::host_buffer(BLOCK_TAP_SLOTS * BLOCK_TAP_SLOT, hal::BufUsage::TRANSFER_DST) else { return };
-                *g = Some(BlockTap { buf, ptr: ptr as *mut u8, next: 0, pending: Default::default() });
+                let whole = hal::host_buffer(BLOCK_TAP_WHOLES * BLOCK_TAP_WHOLE, hal::BufUsage::TRANSFER_DST).ok().map(|w| (w.0, w.2 as usize));
+                *g = Some(BlockTap { whole, buf, ptr: ptr as *mut u8, next: 0, pending: Default::default() });
             }
             let t = g.as_mut().unwrap();
             if t.pending.len() as u64 >= BLOCK_TAP_SLOTS {
@@ -9341,7 +9360,7 @@ impl Exec {
             t.next += 1;
             t.pending.push_back((n, super::FRAMES.load(Ordering::Relaxed), what, texel));
             BLOCK_TAP_PENDING.fetch_add(1, Ordering::Relaxed);
-            (t.buf, (n % BLOCK_TAP_SLOTS) * BLOCK_TAP_SLOT)
+            (t.buf, (n % BLOCK_TAP_SLOTS) * BLOCK_TAP_SLOT, t.whole.map(|w| (w.0, (n % BLOCK_TAP_WHOLES) * BLOCK_TAP_WHOLE)))
         };
         let regions: Vec<hal::BufferImageCopy> = (0..135u32)
             .map(|k| hal::BufferImageCopy {
@@ -9355,6 +9374,21 @@ impl Exec {
             .collect();
         self.barrier();
         hal::Cmd::raw(self.cmd()).copy_image_to_buffer(image, hal::Layout::General, slot.0, &regions);
+        if let Some((buf, at)) = slot.2.filter(|_| texel == 4 && scale == 1) {
+            let regions: Vec<hal::BufferImageCopy> = [1i32, 7]
+                .iter()
+                .enumerate()
+                .map(|(k, &x)| hal::BufferImageCopy {
+                    buffer_offset: at + 65536 * k as u64,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                    image_offset: hal::Offset3D { x: 128 * x, y: 0, z: 0 },
+                    image_extent: hal::Extent3D { width: 128, height: 128, depth: 1 },
+                })
+                .collect();
+            hal::Cmd::raw(self.cmd()).copy_image_to_buffer(image, hal::Layout::General, buf, &regions);
+        }
         self.barrier();
     }
 
