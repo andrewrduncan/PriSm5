@@ -8651,7 +8651,14 @@ fn holes_ahead(spec: &mut Spec, plan_key: u64, code_hash: u64, addr: u64, plan: 
             // (One the mirror serves is placed there up to the hole by its binding, which notes
             // nothing. Noted here, a program read a buffer through the page table that no binding
             // had ever sent there.)
-            if v.byte_size().is_some_and(|n| super::exec::goes_past_a_hole(v.base, n) && !super::exec::bound_from_mirror(v.base, n)) {
+            if v.byte_size().is_some_and(|n| super::exec::goes_past_a_hole(v.base, n) && {
+                let mirror = super::exec::bound_from_mirror(v.base, n);
+                static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                    crate::info!("gpu: program {addr:#x}: resource {i}, {:#x}+{n:#x}, has a hole before its pipeline is made: {}", v.base, if mirror { "the mirror serves it" } else { "read through the page table" });
+                }
+                !mirror
+            }) {
                 add |= 1 << i;
                 if super::holes::is_scanned() {
                     continue;
