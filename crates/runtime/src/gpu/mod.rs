@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 302] = [
+    static ALL: [Tunable; 303] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -355,6 +355,7 @@ pub mod tune {
         Tunable { name: "odd_formats", env: "DS_ODD_FORMATS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "rt_first_contents", env: "DS_RT_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "htile_block", env: "DS_HTILE_BLOCK", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "equal_test", env: "DS_EQUAL_TEST", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1204,6 +1205,16 @@ pub mod tune {
 
     const HTILE_BLOCK: usize = 301;
 
+    /// Diagnosis of EQUAL tests, live: bit 0: a depth EQUAL test without depth writes passes at
+    /// or in front of the stored depth (the side of the depth clear value) with a bias of one unit
+    /// towards the viewer, as `eqbias 1`; bit 1: a stencil EQUAL test always passes. 0: as the
+    /// title asks. (Which of the two drops a draw that should have drawn.)
+    pub fn equal_test() -> u64 {
+        get(EQUAL_TEST)
+    }
+
+    const EQUAL_TEST: usize = 302;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1854,6 +1865,7 @@ pub mod tune {
         assert_eq!(ALL[ODD_FORMATS].name, "odd_formats");
         assert_eq!(ALL[RT_FIRST_CONTENTS].name, "rt_first_contents");
         assert_eq!(ALL[HTILE_BLOCK].name, "htile_block");
+        assert_eq!(ALL[EQUAL_TEST].name, "equal_test");
     }
 
     #[cfg(test)]

@@ -5349,7 +5349,9 @@ impl Exec {
                 // depth writes pass a little in front of the stored depth instead
                 // (reversed Z when the depth clear value is 0); `always`: they
                 // always pass (do the draw's fragments exist at all?).
-                let eq_bias = equal_bias().filter(|_| z_test && !z_write && (dctl >> 4) & 7 == 2);
+                // (`tune equal_test` bit 0: the same with one unit, live.)
+                let eq_test = super::super::tune::equal_test();
+                let eq_bias = equal_bias().or((eq_test & 1 != 0).then_some(1.0)).filter(|_| z_test && !z_write && (dctl >> 4) & 7 == 2);
                 let reversed = f32r(reg(0x2802C)) == 0.0;
                 let z_always = z_test && ztest_always(ps_addr).is_some();
                 let zop = match eq_bias {
@@ -5371,6 +5373,9 @@ impl Exec {
                 let bfunc = if back { (dctl >> 20) & 7 } else { ffunc };
                 let bs = if back { sctl >> 12 } else { sctl };
                 let rb = if back { refm_bf } else { refm };
+                // (`tune equal_test` bit 1: a stencil EQUAL test always passes.)
+                let func_of = |f: u32| if eq_test & 2 != 0 && f == 2 { 7 } else { f };
+                let (ffunc, bfunc) = (func_of(ffunc), func_of(bfunc));
                 let face = |w: u32, func: u32, refs: u32| hal::StencilFaceState {
                     fail: stencil_op(w),
                     pass: stencil_op(w >> 4),
