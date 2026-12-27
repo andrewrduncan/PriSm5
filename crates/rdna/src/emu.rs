@@ -738,6 +738,11 @@ impl<'a, E: Env> Group<'a, E> {
         Ok(())
     }
 
+    /// The bits of a lane mask this wave size has.
+    fn lane_mask(&self) -> u64 {
+        if self.lanes >= 64 { !0 } else { (1u64 << self.lanes) - 1 }
+    }
+
     fn sopp(&mut self, w: usize, ins: &Inst, name: &str) -> R<()> {
         let wv = &self.waves[w];
         let take = match name {
@@ -748,8 +753,10 @@ impl<'a, E: Env> Group<'a, E> {
             "s_branch" => true,
             "s_cbranch_scc0" => !wv.scc,
             "s_cbranch_scc1" => wv.scc,
-            "s_cbranch_vccz" => wv.s64(VCC) == 0,
-            "s_cbranch_vccnz" => wv.s64(VCC) != 0,
+            // (Wave32 tests vcc_lo only: vcc_hi is an ordinary register there, and programs keep
+            // other values in it: MW4's fog march saves exec in it, and the branch was never taken.)
+            "s_cbranch_vccz" => wv.s64(VCC) & self.lane_mask() == 0,
+            "s_cbranch_vccnz" => wv.s64(VCC) & self.lane_mask() != 0,
             "s_cbranch_execz" => wv.exec() == 0,
             "s_cbranch_execnz" => wv.exec() != 0,
             "s_barrier" => {
@@ -3527,6 +3534,22 @@ mod volume_tests {
         assert_eq!(g.waves[0].v[4][0], 0);
         for l in 1..64 {
             assert_eq!(g.waves[0].v[4][l], l as u32 + 100);
+        }
+    }
+
+    /// Wave32's vccz and vccnz test vcc_lo alone: vcc_hi is an ordinary register there (MW4's fog
+    /// march keeps the saved exec in it); wave64 tests both halves.
+    #[test]
+    fn wave32_vcc_branches_ignore_vcc_hi() {
+        // s_mov_b32 vcc_lo, 0; s_mov_b32 vcc_hi, -1; s_cbranch_vccz +1; s_mov_b32 s0, 1;
+        // s_cbranch_vccnz +1; s_mov_b32 s1, 1; s_endpgm
+        let words = [0xBEEA_0380u32, 0xBEEB_03C1, 0xBF86_0001, 0xBE80_0381, 0xBF87_0001, 0xBE81_0381, 0xBF81_0000];
+        let p = crate::decode_program(&words).unwrap();
+        for (wave64, s0, s1) in [(false, 0, 1), (true, 1, 0)] {
+            let mut e = NoMem;
+            let mut g = Group::new(&p, &mut e, Launch { wave64, ..launch() });
+            g.run(100).unwrap();
+            assert_eq!((g.waves[0].s[0], g.waves[0].s[1]), (s0, s1), "wave64 {wave64}");
         }
     }
 
