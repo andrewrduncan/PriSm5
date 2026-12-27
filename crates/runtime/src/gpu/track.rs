@@ -855,8 +855,14 @@ fn events_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_UPLOAD_CHECK").ok().as_deref() == Some("1"))
 }
 
+/// Diagnosis (`DS_BUF_WATCH`, `exec::buf_watch_aim`): a guest range [start, end) whose noted
+/// writes are kept whether or not a tracked region is under them.
+pub static DIAG_WATCH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 fn note_event(what: &'static str, base: u64, len: u64) {
-    if !events_on() || !may_have_region(base, len) {
+    let (ws, we) = (DIAG_WATCH[0].load(Ordering::Relaxed), DIAG_WATCH[1].load(Ordering::Relaxed));
+    let watched = ws < we && base < we && ws < base.saturating_add(len.max(1));
+    if !watched && (!events_on() || !may_have_region(base, len)) {
         return;
     }
     let mut e = EVENTS.lock();

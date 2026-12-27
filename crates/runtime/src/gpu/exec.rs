@@ -13939,7 +13939,9 @@ fn report_release_fault(_queue: &str, report: impl FnOnce()) {
 /// Reports invocations the loop watchdog stopped (after each completed
 /// batch): once per program, which is saved for analysis.
 fn check_watchdog(queue: &str, shaders: &[u64]) {
+    event_range_pinned();
     gds_watch(queue, shaders);
+    buf_watch(queue, shaders);
     let p = WATCHDOG_PTR.load(Ordering::Acquire);
     if p.is_null() {
         return;
@@ -13970,6 +13972,207 @@ fn gds_watch(queue: &str, shaders: &[u64]) {
     }
 }
 
+/// Diagnosis (`DS_BUF_WATCH=<hex address>:<bytes>:<limit>`, or `cs:...`, `buf_watch_aim`): after each completed batch, the
+/// dwords of that guest range as the CPU reads them; logged when the count of dwords over
+/// `limit` or the largest one grows, with the batch's shaders and the first such dword's index and
+/// value, and every 300 flips while any is over. A count a list kernel loops on that
+/// grows a little each frame was never cleared; one that jumps was written over (Madden 27's
+/// per-tile counts, 3.1 million where hundreds belong, 12-24).
+fn buf_watch(queue: &str, shaders: &[u64]) {
+    static SPEC: std::sync::OnceLock<Option<(u64, usize, u32)>> = std::sync::OnceLock::new();
+    let Some((addr, len, limit)) = *SPEC.get_or_init(|| {
+        let v = std::env::var("DS_BUF_WATCH").ok()?;
+        if let Some(rest) = v.strip_prefix("cs:") {
+            let l = rest.split(':').nth(2).and_then(|x| x.trim().parse::<u32>().ok()).unwrap_or(100_000);
+            crate::info!("gpu: buffer watch on the buffer cs {rest} names, dwords over {l} (DS_BUF_WATCH)");
+            return Some((0, 0, l));
+        }
+        let mut it = v.split(':');
+        let a = u64::from_str_radix(it.next()?.trim().trim_start_matches("0x"), 16).ok()?;
+        let n = it.next()?.trim().parse::<usize>().ok()?;
+        let l = it.next().and_then(|x| x.trim().parse::<u32>().ok()).unwrap_or(100_000);
+        crate::info!("gpu: buffer watch on {a:#x}, {n} bytes, dwords over {l} (DS_BUF_WATCH)");
+        Some((a, n.min(16 << 20) & !3, l))
+    }) else {
+        return;
+    };
+    // (Aimed by a dispatch, `buf_watch_aim`: the buffer it names now.)
+    let (addr, len) = match BUF_WATCH_AT.lock().as_ref() {
+        Some(&at) => at,
+        None if addr != 0 => (addr, len),
+        None => return,
+    };
+    static STATE: Mutex<(u64, u32, u64)> = Mutex::new((0, 0, 0));
+    let mut bytes = vec![0u8; len];
+    // (Any backend: the CPU's view of guest memory, as the GPU's writes leave it once the batch is done.)
+    if !super::cp::guest_readable(addr, len as u64) || unsafe { crate::platform::sys::read_memory(addr, bytes.as_mut_ptr().cast(), len) } != len as isize {
+        return;
+    }
+    let (mut over, mut max, mut first) = (0u64, 0u32, None);
+    for (k, c) in bytes.chunks_exact(4).enumerate() {
+        let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        if v > limit {
+            over += 1;
+            first.get_or_insert((k, v));
+        }
+        max = max.max(v);
+    }
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let mut st = STATE.lock();
+    let grew = over > st.0 || (over > 0 && max > st.1);
+    let due = over > 0 && flip >= st.2 + 300;
+    if grew || due {
+        *st = (st.0.max(over), st.1.max(max), flip);
+        let last: Vec<String> = shaders.iter().map(|a| format!("{a:#x}")).collect();
+        let (k, v) = first.unwrap_or((0, 0));
+        crate::warn!(
+            "gpu[{queue}]: buffer watch {addr:#x}: {over} dword(s) over {limit}, largest {max:#x}, first at index {k} = {v:#x}, at flip {flip} (batch shaders {})",
+            last.join(" ")
+        );
+        // (The writes noted over it in the last 3 s: CPU writes the write watch caught, host
+        // writes, GPU writes as completed, commits and decommits; `track::DIAG_WATCH`.)
+        let since = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3)).unwrap_or_else(std::time::Instant::now);
+        let ev = super::track::events_since(addr, len as u64, since);
+        crate::warn!("gpu[{queue}]: buffer watch {addr:#x}: {} write(s) noted over it in the last 3 s: {}", ev.len(), ev.iter().rev().take(24).cloned().collect::<Vec<_>>().join("; "));
+    }
+}
+
+/// `DS_BUF_WATCH_ALSO=<program hex>[,...]` (diagnosis, beside `DS_BUF_WATCH`): each dispatch of
+/// those programs whose descriptor table moved logs the buffers of its V#s 0x40-0x110, its queue
+/// and flip (another queue's writer over the watched buffer: an async job the title orders with
+/// labels).
+fn buf_watch_also(p: &super::shaders::Prepared, queue: &str) {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| std::env::var("DS_BUF_WATCH_ALSO").unwrap_or_default().split(',').filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect());
+    let u = p.user.words();
+    if !list.contains(&p.addr) || u.len() < 2 {
+        return;
+    }
+    let table = u[0] as u64 | (u[1] as u64 & 0xffff) << 32;
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    for o in (0x40u64..=0x110).step_by(16) {
+        let mut d = [0u8; 16];
+        if !(super::cp::guest_readable(table + o, 16) && unsafe { crate::platform::sys::read_memory(table + o, d.as_mut_ptr().cast(), 16) } == 16) {
+            continue;
+        }
+        let x = |k: usize| u32::from_le_bytes([d[4 * k], d[4 * k + 1], d[4 * k + 2], d[4 * k + 3]]);
+        let b = x(0) as u64 | (x(1) as u64 & 0xffff) << 32;
+        let n = x(2) as u64 * (((x(1) >> 16) & 0x3fff) as u64).max(1);
+        if n == 0 {
+            continue;
+        }
+        buf_watch_cross(&format!("{queue} cs {:#x} +{o:#x}", p.addr), b, b + n, flip);
+    }
+}
+
+/// Recent ranges of the programs `DS_BUF_WATCH_ALSO` names and of the watched buffer, each with
+/// its flip: a pair over each other within 3 flips is logged (the first 200).
+fn buf_watch_cross(what: &str, a: u64, b: u64, flip: u64) {
+    static RECENT: Mutex<std::collections::VecDeque<(String, u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+    static N: AtomicU64 = AtomicU64::new(0);
+    let watched = what.starts_with("watched");
+    let mut g = RECENT.lock();
+    while g.front().is_some_and(|e| e.3 + 3 < flip) {
+        g.pop_front();
+    }
+    for e in g.iter() {
+        // (One side the watched buffer, the other a program's range.)
+        if e.0.starts_with("watched") == watched || !(e.1 < b && a < e.2) {
+            continue;
+        }
+        if N.fetch_add(1, Ordering::Relaxed) < 200 {
+            crate::warn!("gpu: buffer watch cross: {what} {a:#x}..{b:#x} at flip {flip} over {} {:#x}..{:#x} at flip {}", e.0, e.1, e.2, e.3);
+        }
+    }
+    if g.len() < 100_000 {
+        g.push_back((what.to_string(), a, b, flip));
+    }
+}
+
+/// `DS_EVENT_RANGE=<lo hex>:<hi hex>` (diagnosis): `track::DIAG_WATCH` set to it for the run,
+/// in place of the buffers `buf_watch_aim` follows. Whether it is set.
+fn event_range_pinned() -> bool {
+    static PIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PIN.get_or_init(|| {
+        let Some((lo, hi)) = std::env::var("DS_EVENT_RANGE").ok().and_then(|v| {
+            let (a, b) = v.split_once(':')?;
+            Some((u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()?, u64::from_str_radix(b.trim().trim_start_matches("0x"), 16).ok()?))
+        }) else {
+            return false;
+        };
+        super::track::DIAG_WATCH[0].store(lo, Ordering::Relaxed);
+        super::track::DIAG_WATCH[1].store(hi, Ordering::Relaxed);
+        crate::info!("gpu: writes noted over {lo:#x}..{hi:#x} (DS_EVENT_RANGE)");
+        true
+    })
+}
+
+/// The range `buf_watch` reads, as the last dispatch of the program it names left it.
+static BUF_WATCH_AT: Mutex<Option<(u64, usize)>> = Mutex::new(None);
+
+/// `DS_BUF_WATCH=cs:<program hex>:<table offset hex>[:<limit>]`: the watched range is the buffer
+/// whose V# sits at that offset in the table that program's user SGPRs 0-1 point to, read at each
+/// of its dispatches (an address that moves from run to run). `0x7131e42800:90` is Madden 27's
+/// per-tile counts.
+fn buf_watch_aim(p: &super::shaders::Prepared, queue: &str) {
+    buf_watch_also(p, queue);
+    static AIM: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    let Some((prog, off)) = *AIM.get_or_init(|| {
+        let v = std::env::var("DS_BUF_WATCH").ok()?;
+        let mut it = v.strip_prefix("cs:")?.split(':');
+        let a = u64::from_str_radix(it.next()?.trim().trim_start_matches("0x"), 16).ok()?;
+        let o = u64::from_str_radix(it.next()?.trim().trim_start_matches("0x"), 16).ok()?;
+        Some((a, o))
+    }) else {
+        return;
+    };
+    let u = p.user.words();
+    if p.addr != prog || u.len() < 2 {
+        return;
+    }
+    let table = u[0] as u64 | (u[1] as u64 & 0xffff) << 32;
+    let mut v = [0u8; 16];
+    if !super::cp::guest_readable(table + off, 16) || unsafe { crate::platform::sys::read_memory(table + off, v.as_mut_ptr().cast(), 16) } != 16 {
+        return;
+    }
+    let w = |k: usize| u32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]]);
+    let base = w(0) as u64 | (w(1) as u64 & 0xffff) << 32;
+    let stride = ((w(1) >> 16) & 0x3fff) as u64;
+    let bytes = (w(2) as u64 * stride.max(1)).min(16 << 20) as usize & !3;
+    buf_watch_cross(&format!("watched (cs {prog:#x} +{off:#x})"), base, base + bytes as u64, super::FRAMES.load(Ordering::Relaxed));
+    let mut g = BUF_WATCH_AT.lock();
+    if !event_range_pinned() {
+        // (Writes noted over this buffer and the one it alternates with frame by frame: both, as
+        // one span when they are near.)
+        use super::track::DIAG_WATCH;
+        let (ps, pe) = g.map_or((base, base + bytes as u64), |(b, n)| (b, b + n as u64));
+        let (lo, hi) = (ps.min(base), pe.max(base + bytes as u64));
+        let (lo, hi) = if hi - lo <= 64 << 20 { (lo, hi) } else { (base, base + bytes as u64) };
+        DIAG_WATCH[0].store(lo, Ordering::Relaxed);
+        DIAG_WATCH[1].store(hi, Ordering::Relaxed);
+    }
+    if *g != Some((base, bytes)) {
+        // (The image cache's images over it: memory a title's transient pool hands to a target in
+        // one pass and to this buffer in the next.)
+        let over = super::images::with(|im| im.covering_report(base, bytes as u64));
+        // (Every V# of the table from 0x40 to 0x110: the program's other buffers, an output over
+        // an input being a race within the dispatch.)
+        let mut all = Vec::new();
+        for o in (0x40u64..=0x110).step_by(16) {
+            let mut d = [0u8; 16];
+            if super::cp::guest_readable(table + o, 16) && unsafe { crate::platform::sys::read_memory(table + o, d.as_mut_ptr().cast(), 16) } == 16 {
+                let x = |k: usize| u32::from_le_bytes([d[4 * k], d[4 * k + 1], d[4 * k + 2], d[4 * k + 3]]);
+                let b = x(0) as u64 | (x(1) as u64 & 0xffff) << 32;
+                let n = x(2) as u64 * (((x(1) >> 16) & 0x3fff) as u64).max(1);
+                all.push(format!("+{o:#x} {b:#x}..{:#x}", b + n));
+            }
+        }
+        crate::info!("gpu[{queue}]: buffer watch: cs {prog:#x}'s buffers at flip {}: {}", super::FRAMES.load(Ordering::Relaxed), all.join(", "));
+        crate::info!("gpu: buffer watch aimed at {base:#x}, {bytes} bytes (V# at table {table:#x} + {off:#x} of cs {prog:#x}); images over it: [{over}]");
+        *g = Some((base, bytes));
+    }
+}
+
 #[cold]
 fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
     let addr = unsafe { std::ptr::read_volatile(p.add(1)) as u64 | (std::ptr::read_volatile(p.add(2)) as u64) << 32 };
@@ -13990,6 +14193,7 @@ fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
         .map(|(k, v)| format!("s{k}={v:#x}"))
         .chain(vgprs.iter().enumerate().filter(|(_, v)| **v != 0).map(|(k, v)| format!("v{k}={v:#x}")))
         .collect();
+    watchdog_buffers(queue, addr, &sgprs);
     // (Per program the flip of its last line; with its VGPRs kept, for diagnosis, one again every
     // 100 flips: the first one may be of data still arriving.)
     static SEEN: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
@@ -14027,6 +14231,53 @@ fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
         list.join(" "),
         regs.join(" ")
     );
+}
+
+/// Diagnosis (with `DS_WATCHDOG_SGPRS=1`, the first 40 stops): the buffers whose V#s sit in the
+/// stopped invocation's SGPRs (four aligned words whose base is in guest memory), each with what
+/// is there once its batch is done: the dwords over 65536 in it and the first, the image cache's
+/// images over it, and the writes noted over it in the last 3 s (`track::DIAG_WATCH`, pinned by
+/// `DS_EVENT_RANGE=<lo hex>:<hi hex>`). A list kernel that loops on a count it read shows which
+/// buffer it read and whose bytes were there (Madden 27's tile lists, 12-25).
+fn watchdog_buffers(queue: &str, prog: u64, sgprs: &[u32]) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if sgprs.iter().all(|&v| v == 0) || N.fetch_add(1, Ordering::Relaxed) >= 40 {
+        return;
+    }
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let since = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3)).unwrap_or_else(std::time::Instant::now);
+    for k in (0..sgprs.len().saturating_sub(3)).step_by(4) {
+        let (w0, w1, w2) = (sgprs[k], sgprs[k + 1], sgprs[k + 2]);
+        let base = w0 as u64 | (w1 as u64 & 0xffff) << 32;
+        let stride = ((w1 >> 16) & 0x3fff) as u64;
+        let bytes = (w2 as u64 * stride.max(1)).min(64 << 20);
+        if base >> 32 == 0 || base >> 40 != 0 || bytes < 4 || !super::cp::guest_readable(base, bytes) {
+            continue;
+        }
+        let mut b = vec![0u8; bytes as usize & !3];
+        if unsafe { crate::platform::sys::read_memory(base, b.as_mut_ptr().cast(), b.len()) } != b.len() as isize {
+            continue;
+        }
+        let (mut over, mut first) = (0u64, None);
+        for (i, c) in b.chunks_exact(4).enumerate() {
+            let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            if v > 65536 {
+                over += 1;
+                first.get_or_insert((i, v));
+            }
+        }
+        let head: Vec<String> = b.chunks_exact(4).take(8).map(|c| format!("{:#x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+        let images = super::images::with(|im| im.covering_report(base, bytes));
+        let ev = super::track::events_since(base, bytes, since);
+        crate::warn!(
+            "gpu[{queue}]: loop watchdog {prog:#x} at flip {flip}: s[{k}:{}] buffer {base:#x}+{bytes:#x} (stride {stride}): {over} dword(s) over 65536{}; first words {}; images over it: [{images}]; {} write(s) noted in the last 3 s: {}",
+            k + 3,
+            first.map(|(i, v)| format!(", first at index {i} = {v:#x}")).unwrap_or_default(),
+            head.join(" "),
+            ev.len(),
+            ev.iter().rev().take(16).cloned().collect::<Vec<_>>().join("; ")
+        );
+    }
 }
 
 struct Slot {
@@ -30293,8 +30544,14 @@ impl Exec {
                     && ((super::tune::fill_skip() && super::images::with(|im| im.fill_covered(base, len))) || super::tune::skip_copies() & 8 != 0);
                 if skip {
                     self.flush_resident(Some(&[(base, len)]))?;
-                    FILL_SKIPS[0].fetch_add(1, Ordering::Relaxed);
+                    let n = FILL_SKIPS[0].fetch_add(1, Ordering::Relaxed);
                     FILL_SKIPS[1].fetch_add(len, Ordering::Relaxed);
+                    // (Each of the first 64, with the images it counted on: a title that adds into
+                    // the zeros afterwards with buffer atomics reads what the images left.)
+                    if n < 64 {
+                        let report = super::images::with(|im| im.covering_report(base, len));
+                        crate::info!("gpu[{}]: zero fill {base:#x}+{len:#x} by cs {:#x} left out (`tune fill_skip`): only GPU-written images under it: [{report}]", self.name, p.addr);
+                    }
                 } else if v == 0 && len >= FILL_SKIP_MIN && profiling() {
                     zero_fill_census(base, len);
                     // Why a large zero fill stores into guest memory (a range's
@@ -30464,6 +30721,7 @@ impl Exec {
         let set = if push { None } else { Some(self.alloc_set(set_layout)?) };
         lap.mark(8);
         disasm_once(&p);
+        buf_watch_aim(&p, &self.name);
         let writes_here = std::mem::take(&mut bound.writes);
         let sized_here = std::mem::take(&mut bound.sized_writes);
         let marked_here = std::mem::take(&mut bound.marked_writes);

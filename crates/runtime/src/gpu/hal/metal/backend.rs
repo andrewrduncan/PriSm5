@@ -505,6 +505,10 @@ impl Backend for Metal {
             rdna::translate::set_loop_limit(n);
             crate::info!("gpu: loop watchdog limit {n} blocks per invocation (DS_LOOP_LIMIT)");
         }
+        if let Some(n) = std::env::var("DS_WATCHDOG_JOIN").ok().and_then(|v| v.parse::<u32>().ok()) {
+            rdna::translate::set_watchdog_join(n);
+            crate::info!("gpu: loop watchdog join after {} blocks once an invocation was stopped (DS_WATCHDOG_JOIN)", rdna::translate::watchdog_join_at().0);
+        }
         rdna::translate::set_native_f16(true);
         crate::info!("metal: f16 conversions native: {}", rdna::translate::native_f16());
         // Clip distances are MSL's `[[clip_distance]]` (vertex and mesh stages); MSL has no cull
@@ -573,6 +577,8 @@ impl Backend for Metal {
             // (Metal's depth clip mode clamps or clips, not both.)
             viewport_clamp: false,
             cheap_batches: false,
+            // (Apple silicon: one memory pool, `Storage` above.)
+            shared_memory: true,
             import_align: import_align(),
         }
     }

@@ -1888,6 +1888,24 @@ pub fn loop_limit() -> u32 {
 pub const WATCHDOG_JOIN: u32 = 1 << 14;
 /// How often (in blocks) a long-looping invocation reads the record.
 pub const WATCHDOG_JOIN_EVERY: u32 = 1 << 12;
+/// The join's threshold translations use: [`WATCHDOG_JOIN`] unless set (`set_watchdog_join`,
+/// `DS_WATCHDOG_JOIN`, a power of two of at least 64). Lower, the invocations of a batch after
+/// the first stopped one end sooner: a kernel that loops on a bad count in tens of thousands of
+/// invocations at 2^14 blocks each held Madden 27's queue for 12 s (device lost, 12-25).
+static WATCHDOG_JOIN_SET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_watchdog_join(n: u32) {
+    WATCHDOG_JOIN_SET.store(if n.is_power_of_two() && n >= 64 { n } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// (threshold, how often past it the record is read): the read every quarter of the threshold,
+/// at most every `WATCHDOG_JOIN_EVERY` blocks.
+pub fn watchdog_join_at() -> (u32, u32) {
+    match WATCHDOG_JOIN_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => (WATCHDOG_JOIN, WATCHDOG_JOIN_EVERY),
+        n => (n, (n / 4).min(WATCHDOG_JOIN_EVERY)),
+    }
+}
 /// Size of the watchdog binding in dwords (`LOOP_LIMIT`'s record).
 pub const WATCHDOG_DWORDS: u32 = WATCHDOG_VGPRS_AT + WATCHDOG_VGPRS;
 /// The first of the record's VGPR dwords (`watchdog_vgprs`).
@@ -8486,14 +8504,15 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
 /// limit itself once another invocation was stopped).
 fn watchdog_join(tr: &mut T, n: Word) -> R<Word> {
     let (Some(wd), Some(ctr)) = (tr.watchdog, tr.loop_ctr) else { return Ok(n) };
-    if loop_limit() <= WATCHDOG_JOIN {
+    let (join, every) = watchdog_join_at();
+    if loop_limit() <= join {
         return Ok(n);
     }
     let bt = tr.t.bool_;
     let u = tr.t.u32;
-    let kj = tr.u(WATCHDOG_JOIN);
+    let kj = tr.u(join);
     let past = e(tr.b.u_greater_than_equal(bt, None, n, kj))?;
-    let mask = tr.u(WATCHDOG_JOIN_EVERY - 1);
+    let mask = tr.u(every - 1);
     let low = e(tr.b.bitwise_and(u, None, n, mask))?;
     let z = tr.u(0);
     let tick = e(tr.b.i_equal(bt, None, low, z))?;

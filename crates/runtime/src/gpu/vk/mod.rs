@@ -443,6 +443,10 @@ pub fn init() -> Result<(), String> {
         rdna::translate::set_loop_limit(n);
         crate::info!("gpu: loop watchdog limit {n} blocks per invocation (DS_LOOP_LIMIT)");
     }
+    if let Some(n) = std::env::var("DS_WATCHDOG_JOIN").ok().and_then(|v| v.parse::<u32>().ok()) {
+        rdna::translate::set_watchdog_join(n);
+        crate::info!("gpu: loop watchdog join after {} blocks once an invocation was stopped (DS_WATCHDOG_JOIN)", rdna::translate::watchdog_join_at().0);
+    }
     if CTX.get().is_some() {
         return Ok(());
     }
