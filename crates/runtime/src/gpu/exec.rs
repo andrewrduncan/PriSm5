@@ -9955,6 +9955,9 @@ struct Bound {
     stencil_views: Vec<hal::Image>,
     /// Buffers bound through a VRAM shadow (copied in before, out after).
     shadows: Vec<Shadow>,
+    /// Its buffer bindings' guest ranges and what was bound for them (`passdata`).
+    #[cfg(gpu_vulkan)]
+    placed: Vec<super::passdata::Placed>,
     /// Where each buffer binding was placed (DS_PROFILE_GPU): (Placement,
     /// bound bytes, written).
     placements: Vec<(Placement, u64, bool)>,
@@ -14685,6 +14688,53 @@ pub(in crate::gpu) fn retire_native_raw_writes(writes: &super::ranges::Ranges) {
 pub fn pending_writes(base: u64, size: u64) -> Option<u64> {
     let r = [(base, size)];
     INFLIGHT.latest(&r).max(CP_WRITES.latest(&r))
+}
+
+/// `tune queue_serial`'s flag `0x1000`: deferred executors take the wait too; without it only
+/// immediate ones do.
+const SERIAL_DEFERRED: u64 = 0x1000;
+
+/// `queue_serial`: each queue's latest batch, by executor name (the sequence its submission saw as
+/// next while holding the lock: no other queue that takes the wait hands over while it is held).
+static QUEUE_SERIAL: Mutex<std::collections::BTreeMap<String, u64>> = Mutex::new(std::collections::BTreeMap::new());
+/// Its [waits, waits ended by the 2 s limit]: a batch waiting on the card for work not yet handed
+/// over cannot deadlock it.
+static QUEUE_SERIAL_N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether a submission takes `tune queue_serial`'s wait: immediate executors always, deferred ones
+/// with `SERIAL_DEFERRED`, parallel workers never.
+fn serial_takes(v: u64, deferred: bool, par_worker: bool) -> bool {
+    !par_worker && (!deferred || v & SERIAL_DEFERRED != 0)
+}
+
+/// The batch that must be complete before executor `name` hands over its own, `next` (0: none),
+/// from each queue's latest batch `last`. 1: every earlier batch. `0x100 | q`: the graphics queue
+/// waits for compute queue q's latest (q 0: every one's), `0x200 | q`: compute queue q waits for
+/// the graphics queue's latest, `0x300 | q`: both.
+fn serial_wait_for(v: u64, name: &str, last: &std::collections::BTreeMap<String, u64>, next: u64) -> u64 {
+    let id = |n: &str| n.strip_prefix("gpu-acb0x").and_then(|h| u64::from_str_radix(h, 16).ok());
+    let q = v & 0xFF;
+    let named = |n: &str| id(n).is_some_and(|i| q == 0 || i == q);
+    if v == 1 {
+        next.saturating_sub(1)
+    } else if v & 0x100 != 0 && name == "gpu-gfx" {
+        last.iter().filter(|(n, _)| named(n)).map(|(_, &s)| s).max().unwrap_or(0)
+    } else if v & 0x200 != 0 && named(name) {
+        last.get("gpu-gfx").copied().unwrap_or(0)
+    } else {
+        0
+    }
+}
+#[cfg(test)]
+#[test]
+fn a_serial_queue_waits_for_what_it_names() {
+    let last = std::collections::BTreeMap::from([("gpu-gfx".to_string(), 10), ("gpu-acb0x28".to_string(), 7), ("gpu-acb0x38".to_string(), 9)]);
+    let w = |v, n| serial_wait_for(v, n, &last, 12);
+    assert_eq!((w(1, "gpu-gfx"), w(1, "gpu-acb0x28")), (11, 11));
+    assert_eq!((w(0x100, "gpu-gfx"), w(0x128, "gpu-gfx"), w(0x128, "gpu-acb0x28")), (9, 7, 0));
+    assert_eq!((w(0x238, "gpu-acb0x38"), w(0x238, "gpu-acb0x28"), w(0x200, "gpu-gfx")), (10, 0, 0));
+    assert_eq!((w(0x338, "gpu-gfx"), w(0x338, "gpu-acb0x38")), (9, 10));
+    assert!(serial_takes(0x1001, true, false) && !serial_takes(1, true, false) && serial_takes(1, false, false) && !serial_takes(0x1001, true, true));
 }
 
 /// `wait_done` for at most `max`; whether batch `seq` completed.
@@ -21973,6 +22023,23 @@ impl Exec {
             super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("deferred CP writes (batch {})", self.submit_after));
             st.restart();
         }
+        let serial = super::tune::queue_serial();
+        let _serial = (serial != 0 && serial_takes(serial, self.deferred, self.par_worker)).then(|| {
+            let mut g = QUEUE_SERIAL.lock();
+            let upto = serial_wait_for(serial & !SERIAL_DEFERRED, &self.name, &g, next_seq());
+            g.insert(self.name.clone(), next_seq());
+            let n = QUEUE_SERIAL_N[0].fetch_add(1, Ordering::Relaxed);
+            if !wait_done_for(upto, std::time::Duration::from_secs(2)) {
+                let t = QUEUE_SERIAL_N[1].fetch_add(1, Ordering::Relaxed);
+                if t < 20 {
+                    crate::warn!("gpu[{}]: queue_serial: earlier batches not done after 2 s (done {}, next {}); submitted anyway", self.name, done_seq(), next_seq());
+                }
+            }
+            if n % 2000 == 0 {
+                crate::info!("gpu: queue_serial: {} waits, {} ended by the limit", n + 1, QUEUE_SERIAL_N[1].load(Ordering::Relaxed));
+            }
+            g
+        });
         self.end_rendering();
         st.mark(1);
         st.mark(2);
@@ -31074,6 +31141,11 @@ impl Exec {
                                     info.range = exact;
                                 }
                             }
+                        }
+                        #[cfg(gpu_vulkan)]
+                        if super::passdata::on() && info.buffer != fx.dummy && info.buffer != hal::Buffer::default() {
+                            let room = if info.range == hal::WHOLE_SIZE { bound_size } else { info.range.saturating_sub(bias) };
+                            bound.placed.push(super::passdata::Placed { base, size: bound_size.min(room), buffer: info.buffer, offset: info.offset + bias });
                         }
                         let ri = res_info + RES_INFO_DWORDS as usize * i;
                         p.sgpr_data[ri] = bias as u32;

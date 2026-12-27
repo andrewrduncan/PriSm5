@@ -351,6 +351,7 @@ pub mod tune {
         Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "queue_serial", env: "DS_QUEUE_SERIAL", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1162,6 +1163,13 @@ pub mod tune {
 
     const GS_MESH: usize = 297;
 
+    /// Diagnosis, live: the queues' batches run one after the other (`exec::serial_wait_for`).
+    pub fn queue_serial() -> u64 {
+        get(QUEUE_SERIAL)
+    }
+
+    const QUEUE_SERIAL: usize = 298;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1769,6 +1777,7 @@ pub mod tune {
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
         assert_eq!(ALL[MULTI_SHARE].name, "multi_share");
         assert_eq!((ALL[TESS].name, ALL[GS_MESH].name), ("tess", "gs_mesh"));
+        assert_eq!(ALL[QUEUE_SERIAL].name, "queue_serial");
         assert_eq!((ALL[TESS].default, ALL[GS_MESH].default), if cfg!(gpu_metal) { (0, 0) } else { (1, 1) });
         assert_eq!(ALL[TEXTURES_BACK].name, "textures_back");
         assert_eq!(ALL[EMPTY_SLABS].name, "empty_slabs");
@@ -3797,6 +3806,8 @@ pub mod snapkeep;
 pub mod fe2;
 #[cfg(gpu_vulkan)]
 pub mod block;
+#[cfg(gpu_vulkan)]
+pub mod passdata;
 pub mod mirror_probe;
 pub mod zk;
 pub mod kco;

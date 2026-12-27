@@ -88,7 +88,7 @@ pub fn run_line(line: &str) -> Result<Vec<String>, (String, Vec<String>)> {
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "uinodes", "uistack",
-    "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "aliases", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
+    "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "aliases", "breaklog", "loglevel", "ime", "overlay", "eqbias", "passdata", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
@@ -293,6 +293,14 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 let on = line.split_whitespace().nth(2) != Some("off");
                 crate::overlay::TEST.store(on, std::sync::atomic::Ordering::Relaxed);
                 info!("overlay test: the sample box {}", if on { "shown" } else { "hidden" });
+                Ok(())
+            }
+            #[cfg(gpu_vulkan)]
+            "passdata" => {
+                // Diagnosis: `passdata on|off` (`gpu::passdata`).
+                let on = parts.next() == Some("on");
+                gpu::passdata::set(on);
+                info!("pass data: {}", if on { "on" } else { "off" });
                 Ok(())
             }
             "eqbias" => {
