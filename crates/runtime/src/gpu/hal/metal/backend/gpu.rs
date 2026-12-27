@@ -819,6 +819,56 @@ fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, 
     if let Some(c) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return Ok(c.clone());
     }
+    if let Some(e) = REFUSED.lock().unwrap().known(key) {
+        return Err(e);
+    }
+    let r = compile_compute_new(spirv, dispatch_base);
+    match &r {
+        Ok(c) => {
+            CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, c.clone());
+        }
+        Err(e) => REFUSED.lock().unwrap().note(key, e),
+    }
+    r
+}
+
+/// Programs Metal made no pipeline from.
+static REFUSED: Mutex<Refused> = Mutex::new(Refused(std::collections::BTreeMap::new()));
+
+/// Failed builds by program: how many, and the last one's error. After `TRIES` the error is given
+/// without another build: GTA VI dispatches a program every frame that Apple's compiler gives up on
+/// after 6 s ("Internal compiler error"), and each frame took 12 s, one build for the dispatch and
+/// one more for the thread that had waited for it (2026-12-27). Not after the first: the compiler
+/// is a process of its own, which can also fail for want of memory.
+struct Refused(std::collections::BTreeMap<u64, (u32, String)>);
+
+impl Refused {
+    const TRIES: u32 = 2;
+
+    fn known(&self, key: u64) -> Option<String> {
+        self.0.get(&key).filter(|(n, _)| *n >= Self::TRIES).map(|(_, e)| e.clone())
+    }
+
+    fn note(&mut self, key: u64, error: &str) {
+        let e = self.0.entry(key).or_default();
+        *e = (e.0 + 1, error.to_string());
+        if e.0 == Self::TRIES {
+            crate::warn!("metal: a compute program failed to build {} times, its dispatches are left out from now on: {error}", Self::TRIES);
+        }
+    }
+}
+
+#[test]
+fn a_program_that_fails_to_build_is_not_built_for_ever() {
+    let mut r = Refused(Default::default());
+    assert_eq!(r.known(7), None);
+    r.note(7, "first");
+    assert_eq!(r.known(7), None, "one failure can be the compiler's process");
+    r.note(7, "second");
+    assert_eq!((r.known(7).as_deref(), r.known(8)), (Some("second"), None));
+}
+
+fn compile_compute_new(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, String> {
     // (Big programs a few at a time, and `DS_COMPILE_WORKERS`, as on Vulkan: `compile::big_permit`.)
     // One the store holds whole is only read: it takes no turn.
     let store = super::super::store::global();
@@ -854,16 +904,14 @@ fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, 
     if threads > state.maxTotalThreadsPerThreadgroup() {
         return Err(format!("workgroup of {threads} threads: the pipeline takes at most {}", state.maxTotalThreadsPerThreadgroup()));
     }
-    let c = Arc::new(Compiled {
+    Ok(Arc::new(Compiled {
         simd: state.threadExecutionWidth(),
         state,
         layout: msl.layout.clone(),
         local: MTLSize { width: x as usize, height: y as usize, depth: z as usize },
         push_constants: msl.push_constants,
         dispatch_base,
-    });
-    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, c.clone());
-    Ok(c)
+    }))
 }
 
 /// The internal kernels (non-byte buffer fills).
