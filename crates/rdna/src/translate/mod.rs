@@ -10501,6 +10501,47 @@ pub(crate) mod tests {
         }
     }
 
+    /// Workgroup memory is declared as large as the program asks (15488 and 16128 dwords
+    /// were cut to 12288 once, so dwords past 48 KiB read 0); past the hardware's 16384 dwords
+    /// without `lds_device` the translation fails instead.
+    #[test]
+    fn workgroup_memory_has_the_size_the_program_asks_for() {
+        let words = [
+            0xd834_0000, 0x0000_0001, // ds_write_b32 v1, v0
+            0xbf81_0000,              // s_endpgm
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let declared = |dwords: u32| -> Result<Vec<u32>, String> {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.cs_rsrc2 = (dwords / 128) << 15;
+            let out = translate(&code, &plan, &spec)?;
+            spirv_val(&out.spirv).unwrap();
+            assert!(!out.warnings.iter().any(|w| w.contains("clamped")), "{:?}", out.warnings);
+            // Lengths of the arrays, from OpTypeArray (28) and the OpConstant (43) it names.
+            let (mut consts, mut arrays, mut i) = (std::collections::HashMap::new(), Vec::new(), 5);
+            while i < out.spirv.len() {
+                let n = ((out.spirv[i] >> 16) as usize).max(1);
+                match out.spirv[i] & 0xFFFF {
+                    43 if n == 4 => {
+                        consts.insert(out.spirv[i + 2], out.spirv[i + 3]);
+                    }
+                    28 => arrays.push(out.spirv[i + 3]),
+                    _ => {}
+                }
+                i += n;
+            }
+            Ok(arrays.iter().filter_map(|id| consts.get(id).copied()).collect())
+        };
+        for dwords in [15488, 16128] {
+            let lens = declared(dwords).unwrap();
+            assert!(lens.contains(&dwords), "{dwords}: {lens:?}");
+            assert!(!lens.contains(&12288), "{dwords}: {lens:?}");
+        }
+        let err = declared(16512).unwrap_err();
+        assert!(err.contains("16512"), "{err}");
+    }
+
     /// A returning LDS atomic of a wave64 runs for lanes 0-31, then past a workgroup barrier for
     /// lanes 32-63: its results rank the lanes in their order. One that returns nothing, or a
     /// wave32's, is a single atomic.

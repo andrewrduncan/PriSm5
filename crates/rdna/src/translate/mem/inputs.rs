@@ -220,11 +220,17 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                     tr.lds_locks = Some(lds_dwords);
                 }
             } else if lds_dwords > 0 {
-                let n = lds_dwords.min(12288);
-                if n < lds_dwords {
-                    tr.warn(format!("LDS of {lds_dwords} dwords clamped to {n}"));
+                // The size the program asks for. The caller sends what doesn't fit the device's
+                // workgroup memory (with room for the locks) to device memory (`lds_device`), so
+                // within that limit nothing is cut: Metal's 32 KiB and the 64 KiB of the
+                // others alike. A larger size here (over the 64 KiB of the hardware) is a
+                // caller's error, not something to drop silently: dwords past a clamp read 0
+                // and lose their writes.
+                if lds_dwords > crate::translate::LDS_SLICE_DWORDS {
+                    return Err(format!("LDS of {lds_dwords} dwords in workgroup memory: more than {} (lds_device not set)", crate::translate::LDS_SLICE_DWORDS));
                 }
-                // (32 KiB: what Metal has a workgroup, and most of the others.)
+                let n = lds_dwords;
+                // (Locks only under 32 KiB, as before.)
                 let locks = locked && n + LDS_LOCKS <= 8192;
                 let len = tr.u(if locks { n + LDS_LOCKS } else { n });
                 let arr = tr.b.type_array(tr.t.u32, len);
