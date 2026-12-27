@@ -12,6 +12,9 @@ The CPU oracle uses separate endpoint comparisons, with boundary tests including
 high-word underflow and the largest address.
 
 The GPU runner supplies the iteration count, seed and address mask after compilation.
+`DS_RACE_ITERS` sets1..16384 iterations (default4096); the run logs this parameter.
+`DS_RACE_PIECE=directory` selects the directory limit check; the default is the primary
+span check. The former preserves rejection of addresses that wrap a truncated block index.
 One group of64 invocations runs four dependent pieces per iteration;64 groups run
 four independent chains each. Every final chain value is stored. Each pair shares
 fresh runtime inputs. Complete A/B output equality is checked every round; the first
