@@ -1849,6 +1849,13 @@ fn what_a_program_reads_beside_its_stores_counts() {
     assert!(!read_beside(true, record, record));
 }
 
+/// Whether [base, base+size) goes on past a hole in the guest's mappings now (`holes`): bound, it
+/// would be cut at the first one with more of the guest's memory behind.
+pub(super) fn goes_past_a_hole(base: u64, size: u64) -> bool {
+    let Some(end) = base.checked_add(size).filter(|_| base != 0 && size != 0) else { return false };
+    matches!(mapped_short(base, end), Some(Some(run)) if run > base && super::holes::guest_mapped_behind(run, end, maps_generation()))
+}
+
 /// Where the mapped run at `base` ends when it ends before `end`, so that no import can cover
 /// [base, end) (Some(None): nothing is mapped at `base`); None: it is mapped whole. A title binds
 /// the 4 GiB around its heap at hundreds of commands a frame, which was asked and refused anew at
@@ -13134,7 +13141,10 @@ mod span_lookup_tests {
             0xE078_0000, 0x8001_0100, 0xBF81_0000,
         ];
         for (k, w) in words.into_iter().enumerate() {
-            unsafe { (::platform::guestspace::host(code as u64) as *mut u32).add(k).write_volatile(w) };
+            // (And a copy of it, first run once the hole is there.)
+            for at in [code, code + 0x400] {
+                unsafe { (::platform::guestspace::host(at as u64) as *mut u32).add(k).write_volatile(w) };
+            }
         }
         let mut cp = super::super::cp::Cp::new("large-table", true);
         let raw = |a: u64, bytes: u64| [a as u32, (a >> 32) as u32, bytes as u32, 3 << 28 | 20 << 12 | 0xFAC];
@@ -13174,6 +13184,16 @@ mod span_lookup_tests {
         reads("with a hole");
         assert_ne!(super::super::holes::at(code), 0, "the hole was never noted");
         reads("through the page table");
+        // A program that meets the hole at its first command: known before its pipeline is made.
+        let before = super::super::holes::AHEAD.load(Ordering::Relaxed);
+        cp.write_reg(Space::Sh, 0x20C, ((code + 0x400) >> 8) as u32);
+        (0..4).for_each(|k| unsafe { out_w.add(k).write_volatile(0xDEAD) });
+        exec.begin();
+        exec.dispatch(&cp, [1, 1, 1], 1 | 1 << 15);
+        exec.submit_for("large table test");
+        exec.wait_own();
+        assert_ne!(super::super::holes::at(code + 0x400), 0, "the hole was not noted");
+        assert_eq!(super::super::holes::AHEAD.load(Ordering::Relaxed), before + 1, "found by the binding, after the pipeline was made");
         for a in [table, behind, code, out] {
             MEM.lock().unmap_range(a, a + len);
         }

@@ -30,6 +30,9 @@ static FOUND_N: AtomicU64 = AtomicU64::new(0);
 /// that left bits out for not fitting their plan (for the status line).
 pub static HOLES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// Preparations that found a hole themselves, before a pipeline was made (`shaders::holes_ahead`).
+pub static AHEAD: AtomicU64 = AtomicU64::new(0);
+
 /// Notes made (`FOUND`'s generation: each thread's copy holds while it stands).
 static NOTES: AtomicU64 = AtomicU64::new(0);
 
@@ -418,7 +421,7 @@ pub fn line() -> String {
     }
     let misfit = if misfit > 0 { format!("; {misfit} preparations left bits out that their plan doesn't read as buffers") } else { String::new() };
     let stored = FROM_STORE.lock().as_ref().map_or(String::new(), |m| format!("; from earlier starts: {} buffers in {} programs", m.values().map(|b| b.count_ones()).sum::<u32>(), m.len()));
-    format!("    buffers past a hole in the guest's mappings, read through the page table: {r} in {p} programs ({first} in programs that read nothing else through it), {n} stage preparations (front end 2's mirror off for them){misfit}{stored}\n")
+    format!("    buffers past a hole in the guest's mappings, read through the page table: {r} in {p} programs ({first} in programs that read nothing else through it), {n} stage preparations (front end 2's mirror off for them){misfit}{stored}; {} found before a pipeline was made\n", AHEAD.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
