@@ -4537,8 +4537,10 @@ pub struct Stamps {
     /// (`stamp_stencil`: a draw that writes or clears the stencil, a clear or copy with the
     /// stencil aspect). Depth-only draws, clears and copies leave it (`stencil_written_last`).
     stencil_order: std::sync::atomic::AtomicU64,
-    /// The batch that looked it up last (`Unsent`; 0: none).
+    /// The batch that looked it up last (`Unsent`; 0: none), and the one before that: a lookup
+    /// notes its own batch before the upload it asks for.
     batch: std::sync::atomic::AtomicU64,
+    batch_before: std::sync::atomic::AtomicU64,
 }
 
 /// A batch from its opening until it is submitted or dropped, for `UPLOADS_UNDER`.
@@ -4579,8 +4581,11 @@ impl Drop for Unsent {
 pub static UPLOADS_UNDER: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 fn count_upload_under(used: &UseStamp) {
-    let last = used.0.batch.load(std::sync::atomic::Ordering::Relaxed);
-    if last == 0 || last == RECORDS.with(|r| r.get()) {
+    let mut last = used.0.batch.load(std::sync::atomic::Ordering::Relaxed);
+    if last == RECORDS.with(|r| r.get()) {
+        last = used.0.batch_before.load(std::sync::atomic::Ordering::Relaxed);
+    }
+    if last == 0 {
         return;
     }
     if let Some(&closed) = UNSENT.lock().get(&last) {
@@ -4593,7 +4598,7 @@ static WRITE_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 impl UseStamp {
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0), stencil_order: std::sync::atomic::AtomicU64::new(0), batch: std::sync::atomic::AtomicU64::new(0) })))
+        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0), stencil_order: std::sync::atomic::AtomicU64::new(0), batch: std::sync::atomic::AtomicU64::new(0), batch_before: std::sync::atomic::AtomicU64::new(0) })))
     }
 
     /// Notes a use in `frame` (one store per image and frame).
@@ -4601,7 +4606,8 @@ impl UseStamp {
     pub fn stamp(&self, frame: u64) {
         let batch = RECORDS.with(|r| r.get());
         if self.0.batch.load(std::sync::atomic::Ordering::Relaxed) != batch {
-            self.0.batch.store(batch, std::sync::atomic::Ordering::Relaxed);
+            let last = self.0.batch.swap(batch, std::sync::atomic::Ordering::Relaxed);
+            self.0.batch_before.store(last, std::sync::atomic::Ordering::Relaxed);
         }
         if self.0.used.load(std::sync::atomic::Ordering::Relaxed) < frame {
             self.0.used.store(frame, std::sync::atomic::Ordering::Relaxed);
