@@ -109,6 +109,22 @@ pub(super) fn cs_addr(cp: &Cp) -> u64 {
     ((cp.reg(Space::Sh, 0x20C) as u64) | ((cp.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8
 }
 
+/// The interpreter's wave order between barriers: `DS_EMU_ORDER` 0 interleaved (default), 1 reversed,
+/// 2 each wave alone to the barrier, last first (`rdna::emu::WaveOrder`).
+fn wave_order() -> rdna::emu::WaveOrder {
+    match std::env::var("DS_EMU_ORDER").ok().as_deref().map(str::trim) {
+        Some("1") => rdna::emu::WaveOrder::Reversed,
+        Some("2") => rdna::emu::WaveOrder::WholeLastFirst,
+        _ => rdna::emu::WaveOrder::Interleaved,
+    }
+}
+
+/// Where both versions of a check that differs go: the run folder, else `DS_EMU_OUT` (a test
+/// replaying a saved dispatch has no run folder).
+fn out_dir() -> Option<std::path::PathBuf> {
+    crate::run_dir().map(|d| d.to_path_buf()).or_else(|| std::env::var_os("DS_EMU_OUT").map(std::path::PathBuf::from))
+}
+
 /// Dispatches checked per shader: `DS_EMU_CHECK_N` (default 3).
 fn checks_per_shader() -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -479,6 +495,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         let mut regs: Dump = HashMap::new();
         {
             let mut grp = rdna::emu::Group::new(&insts, &mut env, l);
+            grp.order = wave_order();
             let r = &mut regs;
             grp.trace = Some(Box::new(move |w, ins: &rdna::Inst, s: &[u32; 128], v: &[[u32; 64]]| {
                 if ins.pc == pc {
@@ -528,6 +545,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         let lanes = if l.wave64 { 64 } else { 32 };
         let seen: std::sync::Arc<std::sync::Mutex<Vec<(usize, Vec<Vec<u32>>)>>> = Default::default();
         let mut grp = rdna::emu::Group::new(&insts, &mut env, l);
+        grp.order = wave_order();
         if let (true, Some((pc, _)), false) = (dump_all, super::shaders::dump_for(addr), dump_v.is_empty()) {
             let (seen, dump_v) = (seen.clone(), dump_v.clone());
             grp.trace = Some(Box::new(move |w, ins: &rdna::Inst, _s: &[u32; 128], v: &[[u32; 64]]| {
@@ -664,7 +682,7 @@ pub fn compare(p: Pending) {
             // Both versions of the written ranges, for offline comparison
             // (e.g. appended records in another order): segments of
             // [u64 address, u64 length, bytes], interpreter then GPU.
-            if let Some(dir) = crate::run_dir() {
+            if let Some(dir) = out_dir() {
                 static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let k = SEQ.fetch_add(1, Ordering::Relaxed);
                 let (mut cpu, mut gpu) = (Vec::new(), Vec::new());

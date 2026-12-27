@@ -141,6 +141,21 @@ pub struct Group<'a, E: Env> {
     pub steps: u64,
     /// Optional per-instruction trace callback input: (wave, pc).
     pub trace: Option<Box<dyn FnMut(u32, &Inst, &[u32; 128], &[[u32; 64]]) + 'a>>,
+    /// The order the waves take between barriers (`WaveOrder`): each is one the hardware may take.
+    pub order: WaveOrder,
+}
+
+/// How the interpreter's waves take turns between barriers. A program whose result depends on
+/// the order (LDS or memory shared without a barrier) gives other results under another one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WaveOrder {
+    /// One instruction each, first wave first.
+    #[default]
+    Interleaved,
+    /// One instruction each, last wave first.
+    Reversed,
+    /// Each wave alone up to the barrier (or its end), last wave first.
+    WholeLastFirst,
 }
 
 type R<T> = Result<T, String>;
@@ -533,7 +548,7 @@ impl<'a, E: Env> Group<'a, E> {
             waves.push(wave);
         }
         let lds = vec![0u8; launch.lds_bytes.max(4) as usize];
-        Group { code, gds: vec![0; crate::translate::GDS_BYTES as usize], index, env, lds, waves, scratch: HashMap::default(), lanes, launch, steps: 0, trace: None }
+        Group { code, gds: vec![0; crate::translate::GDS_BYTES as usize], index, env, lds, waves, scratch: HashMap::default(), lanes, launch, steps: 0, trace: None, order: WaveOrder::Interleaved }
     }
 
     /// Runs the group to completion (or until `max_steps` instructions).
@@ -543,11 +558,16 @@ impl<'a, E: Env> Group<'a, E> {
             let mut progressed = false;
             loop {
                 let mut any = false;
-                for w in 0..self.waves.len() {
-                    if !self.waves[w].done && !self.waves[w].at_barrier {
+                let n = self.waves.len();
+                for k in 0..n {
+                    let w = if self.order == WaveOrder::Interleaved { k } else { n - 1 - k };
+                    while !self.waves[w].done && !self.waves[w].at_barrier {
                         self.step(w)?;
                         any = true;
                         progressed = true;
+                        if self.order != WaveOrder::WholeLastFirst || self.steps > max_steps {
+                            break;
+                        }
                     }
                 }
                 if self.steps > max_steps {
@@ -3711,6 +3731,36 @@ mod volume_tests {
                     let got = wv.s[crate::OP_VCC_LO as usize] as u64 | (wv.s[crate::OP_VCC_LO as usize + 1] as u64) << 32;
                     assert_eq!(got, if wave64 { mask } else { mask | 0x5A5A << 32 }, "{name} wave64 {wave64}");
                 }
+            }
+        }
+    }
+
+    /// The waves' order between barriers (`WaveOrder`): two waves of 32 store their lane ids to one
+    /// LDS dword and read it back before the barrier, then again after it. Before it, each order
+    /// gives its own value (the last store so far); after it, the last wave to store wins.
+    #[test]
+    fn wave_orders_take_their_turns_between_barriers() {
+        use crate::asm::{Asm, Src::*};
+        let mut a = Asm::new();
+        a.vop1("v_mov_b32", 1, I(0));
+        a.ds("ds_write_b32", 0, 1, 0, 0, 0);
+        a.sopp("s_waitcnt", 0);
+        a.ds("ds_read_b32", 2, 1, 0, 0, 0);
+        a.sopp("s_waitcnt", 0);
+        a.sopp("s_barrier", 0);
+        a.ds("ds_read_b32", 3, 1, 0, 0, 0);
+        a.sopp("s_waitcnt", 0);
+        a.end();
+        let p = crate::decode_program(&a.words()).unwrap();
+        // (order, before the barrier per wave, after it)
+        for (order, before, after) in [(WaveOrder::Interleaved, [63, 63], 63), (WaveOrder::Reversed, [31, 31], 31), (WaveOrder::WholeLastFirst, [31, 63], 31)] {
+            let mut e = Volume { nan: false };
+            let mut g = Group::new(&p, &mut e, Launch { wave64: false, local_size: [64, 1, 1], ..launch() });
+            g.order = order;
+            g.run(1000).unwrap();
+            for w in 0..2 {
+                assert_eq!(g.waves[w].v[2][0], before[w], "{order:?}: wave {w} before the barrier");
+                assert_eq!(g.waves[w].v[3][5], after, "{order:?}: wave {w} after the barrier");
             }
         }
     }

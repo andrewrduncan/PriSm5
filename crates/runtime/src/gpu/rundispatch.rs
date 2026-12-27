@@ -907,9 +907,10 @@ mod tests {
         };
         let bytes = std::fs::read(&path).unwrap();
         let s = crate::gpu::emucheck::SavedDispatch::from_words(&super::words(&bytes)).unwrap();
+        let runs: usize = std::env::var("DS_PAGES_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
         // SAFETY: a test run alone, before any thread of the runtime's.
         unsafe {
-            for (k, v) in [("DS_GPU", "1".to_string()), ("DS_FE2", "1".to_string()), ("DS_EMU_CHECK", format!("{:x}:1", s.code_orig)), ("DS_EMU_CHECK_N", "1".to_string())] {
+            for (k, v) in [("DS_GPU", "1".to_string()), ("DS_FE2", "1".to_string()), ("DS_EMU_CHECK", format!("{:x}:1", s.code_orig)), ("DS_EMU_CHECK_N", runs.to_string())] {
                 std::env::set_var(k, v);
             }
         }
@@ -919,8 +920,12 @@ mod tests {
         assert!(crate::gpu::exec::enabled());
         let d = super::Dispatch::from_saved(&s);
         eprintln!("saved dispatch {:#x}: {} pages in {} runs, groups {:?}, threads {:?}", s.code_orig, s.pages.len(), d.buffers.len(), d.groups, d.threads);
-        d.run_original().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        // (`DS_PAGES_RUNS`: the same dispatch again from its pages, each checked: the card against
+        // itself. With `DS_EMU_OUT` both versions of each go there.)
+        for _ in 0..runs {
+            d.run_original().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
         let lines: Vec<String> = crate::log::tap_read(0).0.into_iter().filter(|l| l.contains("emu check")).collect();
         for l in &lines {
             eprintln!("{l}");
