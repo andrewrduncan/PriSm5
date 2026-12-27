@@ -77,6 +77,16 @@ mod tests {
         }
     }
 
+    /// Learned texture tables grow in the one title that needs them, on every system.
+    #[test]
+    fn tables_grow_in_the_title_that_needs_them() {
+        let grows = |id: &str, mac| defaults(id, mac).contains(&("DS_LEARN_GROW", "1"));
+        for f in named("env.defaults") {
+            assert_eq!([false, true].map(|mac| grows(f.pack, mac)), [f.pack == "PPSA31246"; 2], "{}", f.pack);
+        }
+        assert!(grows("PPSA31246", false) && !grows("PPSA35889", false));
+    }
+
     #[test]
     fn packs_are_named_by_a_title_id() {
         assert!(!super::FILES.is_empty());

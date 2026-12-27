@@ -435,6 +435,8 @@ fn load() {
                 } else if let Some(r) = line.strip_prefix("G ").and_then(parse_gfx) {
                     if dead.contains(&recipe_digest(&r)) {
                         GFX_DEAD[1].fetch_add(1, Ordering::Relaxed);
+                    } else if !super::tablelearn::serves_here(r.vs_seen.learn) || r.ps_seen.as_ref().is_some_and(|p| !super::tablelearn::serves_here(p.learn)) {
+                        // (Made ahead it would be a pipeline no draw asks for.)
                     } else if g.set.insert(r.clone()) {
                         add_recipe(&mut g, rank, r);
                         STATS[LOADED].fetch_add(1, Ordering::Relaxed);
@@ -447,6 +449,7 @@ fn load() {
                     // preparation is made again), kept under the hash its words give; one
                     // recorded under another counted, a sign that the hasher changed.)
                     match parse_exact(rest) {
+                        Some(Ok((_, _, spec))) if !super::tablelearn::serves_here(spec.learn) => {}
                         Some(Ok((h, sh, spec))) => {
                             let got = spec_hash_of(&spec);
                             if got != sh {
@@ -463,7 +466,7 @@ fn load() {
                             EXACT_STATS[3].fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                } else if let Some((h, s)) = parse(line).filter(|(_, s)| local_ok(s.local)) {
+                } else if let Some((h, s)) = parse(line).filter(|(_, s)| local_ok(s.local) && super::tablelearn::serves_here(s.learn)) {
                     let v = &mut m.entry(h).or_insert_with(|| (rank, Vec::new())).1;
                     if !v.contains(&s) {
                         v.push(s);
