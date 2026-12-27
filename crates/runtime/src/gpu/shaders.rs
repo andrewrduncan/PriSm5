@@ -411,7 +411,7 @@ thread_local! {
     /// capacity instead of doubling from empty (their growth was ~4% of the
     /// graphics command processor's busy samples, run 20261013-143720).
     static READ_HINTS: std::cell::RefCell<super::fx::Map<u64, [u32; 3]>> = std::cell::RefCell::new(super::fx::Map::default());
-    static LOCAL_TRANSLATIONS: std::cell::RefCell<HashMap<(u64, u64), Arc<Translated>>> = std::cell::RefCell::new(HashMap::new());
+    static LOCAL_TRANSLATIONS: std::cell::RefCell<super::fx::Map<(u64, u64), Arc<Translated>>> = std::cell::RefCell::new(super::fx::Map::default());
     /// Translations by (plan key, fast hash of the specialization), checked
     /// by comparing the specialization: SipHashing the whole Spec for every
     /// command took about a microsecond per stage.
