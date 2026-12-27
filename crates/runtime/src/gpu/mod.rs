@@ -360,7 +360,7 @@ pub mod tune {
         Tunable { name: "one_depth", env: "DS_ONE_DEPTH", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "htile_block", env: "DS_HTILE_BLOCK", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_each", env: "DS_CLEAR_EACH", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "depth_layers", env: "DS_DEPTH_LAYERS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "depth_layers", env: "DS_DEPTH_LAYERS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every

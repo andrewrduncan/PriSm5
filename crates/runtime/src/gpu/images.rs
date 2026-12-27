@@ -2341,6 +2341,31 @@ pub fn note_depth16(base: u64, yes: bool) {
     depth_side_changed(base);
 }
 
+/// Layers of an array, a bit each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LayerSet([u64; 4]);
+
+impl LayerSet {
+    /// The most layers one tells apart.
+    pub const MOST: u32 = 256;
+    /// Every layer, also past `MOST`.
+    pub const ALL: LayerSet = LayerSet([u64::MAX; 4]);
+
+    pub fn of(layers: &[u32]) -> LayerSet {
+        let mut s = LayerSet([0; 4]);
+        layers.iter().for_each(|&l| s.add(l));
+        s
+    }
+
+    fn add(&mut self, layer: u32) {
+        self.0[layer as usize / 64] |= 1 << (layer % 64);
+    }
+
+    pub fn has(&self, layer: u32) -> bool {
+        self.0.get(layer as usize / 64).map_or(*self == LayerSet::ALL, |w| w >> (layer % 64) & 1 == 1)
+    }
+}
+
 /// A store into a layer of a depth array through a colour view: the view's image and the store's
 /// number (`Image::write_gen`).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -2350,21 +2375,21 @@ struct LayerStore {
 }
 
 /// Where a depth array of `layers` layers takes each from that was stored through a colour view
-/// after `taken`: (the view's image, the layers it stored last, a bit each, its last store). A title
+/// after `taken`: (the view's image, the layers it stored last, a bit each). A title
 /// that stores one layer at a time binds a view that ends at that layer, so the array has colour
 /// images of several layer counts here, and each holds only its own stores. None when the newest
 /// write (`newest`) is not one of these stores, or for more layers than a mask holds: the newest
 /// image is taken whole.
-fn layer_sources(stores: &[Option<LayerStore>], layers: u32, taken: u64, newest: u64) -> Vec<(ImageKey, u64, u64)> {
-    let mut out: Vec<(ImageKey, u64, u64)> = Vec::new();
-    if layers <= 1 || layers > 64 || !stores.iter().flatten().any(|s| s.seq == newest) {
+fn layer_sources(stores: &[Option<LayerStore>], layers: u32, taken: u64, newest: u64) -> Vec<(ImageKey, LayerSet)> {
+    let mut out: Vec<(ImageKey, LayerSet)> = Vec::new();
+    if layers <= 1 || layers > LayerSet::MOST || !stores.iter().flatten().any(|s| s.seq == newest) {
         return out;
     }
     for (l, s) in stores.iter().enumerate().take(layers as usize) {
         let Some(s) = s.filter(|s| s.seq > taken) else { continue };
         match out.iter_mut().find(|o| o.0 == s.by) {
-            Some(o) => (o.1, o.2) = (o.1 | 1 << l, o.2.max(s.seq)),
-            None => out.push((s.by, 1 << l, s.seq)),
+            Some(o) => o.1.add(l as u32),
+            None => out.push((s.by, LayerSet::of(&[l as u32]))),
         }
     }
     out
@@ -2376,11 +2401,16 @@ fn a_depth_array_takes_each_layer_from_the_view_that_stored_it_last() {
     let s = |layers, seq| Some(LayerStore { by: view(layers), seq });
     // Layer 1 through a view of two layers, then layer 2 through one of three.
     let stores = [None, s(2, 7), s(3, 8)];
-    assert_eq!(layer_sources(&stores, 32, 5, 8), [(view(2), 0b010, 7), (view(3), 0b100, 8)], "each from its own image");
-    assert_eq!(layer_sources(&stores, 32, 7, 8), [(view(3), 0b100, 8)], "one taken already stays as the array has it");
-    assert_eq!(layer_sources(&stores, 2, 5, 8), [(view(2), 0b010, 7)], "an array of two layers has no third");
+    let set = LayerSet::of;
+    assert_eq!(layer_sources(&stores, 32, 5, 8), [(view(2), set(&[1])), (view(3), set(&[2]))], "each from its own image");
+    assert_eq!(layer_sources(&stores, 32, 7, 8), [(view(3), set(&[2]))], "one taken already stays as the array has it");
+    assert_eq!(layer_sources(&stores, 2, 5, 8), [(view(2), set(&[1]))], "an array of two layers has no third");
     assert!(layer_sources(&stores, 32, 5, 9).is_empty(), "written otherwise since: the newest image whole");
-    assert!(layer_sources(&stores, 80, 5, 8).is_empty());
+    let mut many = vec![None; 256];
+    (many[70], many[255]) = (s(71, 7), s(256, 8));
+    assert_eq!(layer_sources(&many, 256, 5, 8), [(view(71), set(&[70])), (view(256), set(&[255]))], "as many layers as an atlas has");
+    assert!(set(&[70, 255]).has(255) && !set(&[70, 255]).has(6) && LayerSet::ALL.has(300));
+    assert!(layer_sources(&many, 300, 5, 8).is_empty());
     assert!(layer_sources(&stores, 1, 5, 8).is_empty());
 }
 
@@ -2443,7 +2473,7 @@ pub struct DepthCopy {
     /// The layers it takes, a bit each (`tune depth_layers`): those stored through the view since
     /// the last copy. The view's others hold what it had when they were stored last, the depth
     /// image's the draws made since. All: not known.
-    pub only: u64,
+    pub only: LayerSet,
     /// Bytes per texel of the color view (and of the buffer the copy passes through).
     pub texel: u32,
     /// The depth image holds 16-bit depth as 32-bit floats (`is_depth16`): converted on the way.
@@ -17797,7 +17827,7 @@ impl Images {
                 .filter(|i| i.gpu_written && i.key.format == feed && !i.key.ty3d && i.key.width == k.width && i.key.height == k.height && i.write_gen > dst.block_gen)
                 .max_by_key(|i| i.write_gen);
             let Some(src) = src else { continue };
-            let copy = |src: &Image, only: u64, seq: u64| DepthCopy {
+            let copy = |src: &Image, only: LayerSet, seq: u64| DepthCopy {
                 key: *k,
                 dst: dst.image,
                 src: src.image,
@@ -17813,11 +17843,11 @@ impl Images {
             let stores = if super::tune::depth_layers() { self.layer_stores.get(&(k.base, k.width, k.height)) } else { None };
             let from = stores.map_or(Vec::new(), |s| layer_sources(s, k.layers, dst.block_gen, src.write_gen));
             if from.is_empty() {
-                out.push(copy(src, u64::MAX, src.write_gen));
+                out.push(copy(src, LayerSet::ALL, src.write_gen));
                 continue;
             }
             // (One no longer in the cache: its layers are as they were, as before.)
-            for (by, only, _) in &from {
+            for (by, only) in &from {
                 if let Some(i) = self.map.get(by) {
                     out.push(copy(i, *only, src.write_gen));
                 }
@@ -17854,7 +17884,7 @@ impl Images {
         if f.write_gen > d.block_gen && !known {
             return None;
         }
-        let copy = DepthCopy { key: d.key, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: d.key.layers.min(feed.layers).max(1), only: u64::MAX, texel: if feed.format == hal::Format::R32_SFLOAT { 4 } else { 2 }, convert: feed.format == hal::Format::R16_UNORM && d.key.format == hal::Format::D32_SFLOAT_S8_UINT, seq: f.write_gen, stencil: None };
+        let copy = DepthCopy { key: d.key, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: d.key.layers.min(feed.layers).max(1), only: LayerSet::ALL, texel: if feed.format == hal::Format::R32_SFLOAT { 4 } else { 2 }, convert: feed.format == hal::Format::R16_UNORM && d.key.format == hal::Format::D32_SFLOAT_S8_UINT, seq: f.write_gen, stencil: None };
         #[cfg(target_os = "linux")]
         if reserved_image_handles(&[copy.src, copy.dst]) { return None; }
         Some((copy, pending.is_some()))
@@ -17876,7 +17906,7 @@ impl Images {
         if !self.stencil_written_last(&dk, feed) && !known {
             return None;
         }
-        let copy = DepthCopy { key: dk, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: dk.layers.min(feed.layers).max(1), only: u64::MAX, texel: 1, convert: false, seq: f.write_gen, stencil: Some(feed.base) };
+        let copy = DepthCopy { key: dk, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: dk.layers.min(feed.layers).max(1), only: LayerSet::ALL, texel: 1, convert: false, seq: f.write_gen, stencil: Some(feed.base) };
         #[cfg(target_os = "linux")]
         if reserved_image_handles(&[copy.src, copy.dst]) { return None; }
         Some((copy, pending.is_some()))
@@ -17906,7 +17936,7 @@ impl Images {
         if out.iter().any(|c| reserved_image_handles(&[c.src, c.dst])) { return Vec::new(); }
         for c in &out {
             if traced_key(c.key.base, c.key.width) {
-                trace_image_event(&c.key, format_args!("depth copy into it, {} layers, of them {:#x}, store {}, last stores by layer (layer, layers of the view, store) {:?}", c.layers, c.only, c.seq, self.layer_stores.get(&(c.key.base, c.key.width, c.key.height)).into_iter().flatten().enumerate().filter_map(|(l, s)| s.map(|s| (l, s.by.layers, s.seq))).collect::<Vec<_>>()));
+                trace_image_event(&c.key, format_args!("depth copy into it, {} layers, of them {:x?}, store {}, last stores by layer (layer, layers of the view, store) {:?}", c.layers, c.only, c.seq, self.layer_stores.get(&(c.key.base, c.key.width, c.key.height)).into_iter().flatten().enumerate().filter_map(|(l, s)| s.map(|s| (l, s.by.layers, s.seq))).collect::<Vec<_>>()));
             }
             if let Some(i) = self.map.get_mut(&c.key) {
                 i.block_gen = i.block_gen.max(c.seq);
@@ -24310,6 +24340,91 @@ mod promote_tests {
         assert_eq!((b.key, b.image), (first.key, first.image));
         assert!(with(|im| im.plain_made.is_empty()));
         assert_eq!(IMAGES_REPLACED.load(std::sync::atomic::Ordering::Acquire), replaced + 1);
+    }
+
+    /// Two compute views of one depth array, each ending at the layers it stores: the array takes
+    /// each layer from its own view, not the older copy the other view has of it, and keeps the
+    /// layers none stored since. (`tune depth_layers` 0: all from the newest view.)
+    #[test]
+    #[cfg(gpu_vulkan)]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_depth_array_takes_its_layers_from_the_views_that_stored_them() {
+        const W: u32 = 256;
+        const LAYERS: u32 = 6;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let n = (W * W) as usize;
+        let (buf, _mem, ptr) = hal::host_buffer((n * 4) as u64, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
+        let host = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, n) };
+        let region = |aspect_mask, layer| hal::BufferImageCopy {
+            buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask, mip_level: 0, base_array_layer: layer, layer_count: 1 },
+            image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: W, height: W, depth: 1 },
+        };
+        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        let mut put = |image: hal::Image, aspect, layer: u32, v: f32| {
+            host.fill(v);
+            with(|im| im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                cmd.copy_buffer_to_image(buf, image, hal::Layout::General, &[region(aspect, layer)]);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+            }));
+        };
+        let mut exec = super::super::exec::Exec::new("array-views-test").unwrap();
+        for (on, base) in [(1, crate::mem::GUEST_BASE + 0x1000_0000), (0, crate::mem::GUEST_BASE + 0x1200_0000)] {
+            assert!(super::super::tune::set("depth_layers", on));
+            let mut t = Tsharp::decode(&[0; 8]);
+            (t.base, t.format, t.ty, t.width, t.height, t.sw_mode, t.dst_sel) = (base, 22, 13, W, W, 9, 0xfac);
+            // Layer 1 through a view of two layers; 2 and 3 through one of four.
+            let (a, b) = (Tsharp { base_array: 1, depth: 1, ..t }, Tsharp { base_array: 2, depth: 3, ..t });
+            let len = guest_size(&Tsharp { depth: LAYERS - 1, ..t }).unwrap().next_multiple_of(crate::mem::PAGE);
+            crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "array views test").unwrap();
+            let surface = Surface {
+                base, format: hal::Format::D32_SFLOAT, width: W, height: W, layers: LAYERS, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
+                planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0, 1 << 31],
+            };
+            let depth = target(&surface).unwrap();
+            assert_eq!(depth.key.layers, LAYERS);
+            (0..LAYERS).for_each(|l| put(depth.image, hal::Aspects::DEPTH, l, 0.5));
+            let store = |t: &Tsharp| with(|im| im.view_as(t, true, 1, None).unwrap().1);
+            let (ia, ib) = (store(&a), store(&b));
+            assert_ne!(ia, ib, "two images here for the one array there");
+            // (Each view's older copy of the other's layer: 0.9.)
+            for (image, layer, v) in [(ia, 0, 0.9), (ia, 1, 0.25), (ib, 0, 0.9), (ib, 1, 0.9), (ib, 2, 0.75), (ib, 3, 0.75)] {
+                put(image, hal::Aspects::COLOR, layer, v);
+            }
+            let mut read = |exec: &mut super::super::exec::Exec| -> Vec<f32> {
+                exec.sync_depth_views(&[depth.key]);
+                exec.flush_for("array views test");
+                assert!(!exec.stopped);
+                (0..LAYERS).map(|l| {
+                    with(|im| im.one_shot(|cmd| {
+                        let cmd = hal::Cmd::raw(cmd);
+                        cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                        cmd.copy_image_to_buffer(depth.image, hal::Layout::General, buf, &[region(hal::Aspects::DEPTH, l)]);
+                        cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+                    }));
+                    let got = unsafe { std::slice::from_raw_parts(ptr as *const f32, n) };
+                    assert!(got.iter().all(|v| *v == got[0]), "layer {l}: one value");
+                    got[0]
+                }).collect()
+            };
+            let got = read(&mut exec);
+            if on == 0 {
+                assert_eq!(got, [0.9, 0.9, 0.75, 0.75, 0.5, 0.5], "all of the newest view's");
+                continue;
+            }
+            assert_eq!(got, [0.5, 0.25, 0.75, 0.75, 0.5, 0.5]);
+            // Layer 2 drawn in the array since, layer 1 stored again: only that one is taken.
+            put(depth.image, hal::Aspects::DEPTH, 2, 0.6);
+            store(&a);
+            put(ia, hal::Aspects::COLOR, 1, 0.1);
+            assert_eq!(read(&mut exec), [0.5, 0.1, 0.6, 0.75, 0.5, 0.5]);
+        }
+        assert!(super::super::tune::set("depth_layers", 1));
     }
 
     /// A write that reached the metadata of a depth array's four layers, of which only the first
