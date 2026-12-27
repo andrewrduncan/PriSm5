@@ -9520,7 +9520,15 @@ impl Cp {
                         Draw::Auto { count } => format!("DRAW_INDEX_AUTO count {count} instances {}", self.num_instances),
                         Draw::IndexOffset { count, first } => format!("DRAW_INDEX_OFFSET_2 count {count} offset {first} base {:#x}", self.index_base),
                         Draw::MultiAuto if self.list_mode => format!("multi-auto draw opcode {opcode:#x}"),
-                        _ => format!("indirect draw opcode {opcode:#x} offset {:#x} base {:#x}{}", p(0), self.draw_indirect_base, indirect.take().map(|s| format!(" {s}")).unwrap_or_default()),
+                        // (With the packet's words: which registers it names for the base vertex,
+                        // the first instance and the draw index (0: none).)
+                        _ => format!(
+                            "indirect draw opcode {opcode:#x} offset {:#x} base {:#x} words [{}]{}",
+                            p(0),
+                            self.draw_indirect_base,
+                            (0..(((h >> 16) & 0x3FFF) as u64 + 1).min(10)).map(|i| format!("{:08x}", p(i))).collect::<Vec<_>>().join(" "),
+                            indirect.take().map(|s| format!(" {s}")).unwrap_or_default()
+                        ),
                     };
                     let what = match (h & 1 != 0).then(|| self.pred_value()) {
                         Some(Some((d, w))) => format!("{what} predicated ({w}: {})", if d { "draw" } else { "skip" }),
