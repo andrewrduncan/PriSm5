@@ -9259,7 +9259,110 @@ fn a_fill_covers_every_metadata_inside_it() {
     assert!(!missed_fill([(0x8000, 0x100)].into_iter(), &metas, &[]));
 }
 
+/// `DS_TRACE_IMAGE_NEW` (diagnosis): after each pass or dispatch that wrote a 1920x1080
+/// B10G11R11 image, one texel of each of its 128x128 blocks copied on the card, without a wait,
+/// and read some flips later: which blocks still hold the colour new targets start with.
+struct BlockTap {
+    buf: hal::Buffer,
+    ptr: *mut u8,
+    next: u64,
+    pending: std::collections::VecDeque<(u64, u64, String)>,
+}
+unsafe impl Send for BlockTap {}
+static BLOCK_TAP: Mutex<Option<BlockTap>> = Mutex::new(None);
+static BLOCK_TAP_PENDING: AtomicU64 = AtomicU64::new(0);
+const BLOCK_TAP_SLOTS: u64 = 4096;
+const BLOCK_TAP_SLOT: u64 = 1024;
+/// 50.0 in red alone, as B10G11R11 keeps it.
+const BLOCK_TAP_RED: u32 = 0x524;
+
 impl Exec {
+    /// Prints the block taps old enough to be done on the card.
+    fn block_tap_print(&self) {
+        if BLOCK_TAP_PENDING.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let now = super::FRAMES.load(Ordering::Relaxed);
+        let mut g = BLOCK_TAP.lock();
+        let Some(t) = g.as_mut() else { return };
+        while t.pending.front().is_some_and(|p| now >= p.1 + 10) {
+            let (n, flip, what) = t.pending.pop_front().unwrap();
+            BLOCK_TAP_PENDING.fetch_sub(1, Ordering::Relaxed);
+            let at = |k: u64| unsafe { std::ptr::read_volatile(t.ptr.add(((n % BLOCK_TAP_SLOTS) * BLOCK_TAP_SLOT + 4 * k) as usize) as *const u32) };
+            let red: Vec<(u64, u64)> = (0..135).filter(|&k| at(k) == BLOCK_TAP_RED).map(|k| (k % 15, k / 15)).collect();
+            let zero = (0..135).filter(|&k| at(k) == 0).count();
+            if red.len() > 40 {
+                crate::info!("block tap {n} flip {flip} {what}: {} red, {zero} zero", red.len());
+            } else {
+                crate::info!("block tap {n} flip {flip} {what}: {} red {red:?}, {zero} zero", red.len());
+            }
+        }
+    }
+
+    fn block_tap(&mut self, image: hal::Image, base: u64, by: std::fmt::Arguments) {
+        let what = format!("{base:#x} after {by} packet {:#x} run {:?} batch {} [{}]", CUR_PACKET.with(|c| c.get()), self.fe2_run, self.batch_count, self.name);
+        let slot = {
+            let mut g = BLOCK_TAP.lock();
+            if g.is_none() {
+                let Ok((buf, _mem, ptr)) = hal::host_buffer(BLOCK_TAP_SLOTS * BLOCK_TAP_SLOT, hal::BufUsage::TRANSFER_DST) else { return };
+                *g = Some(BlockTap { buf, ptr: ptr as *mut u8, next: 0, pending: Default::default() });
+            }
+            let t = g.as_mut().unwrap();
+            if t.pending.len() as u64 >= BLOCK_TAP_SLOTS {
+                return;
+            }
+            let n = t.next;
+            t.next += 1;
+            t.pending.push_back((n, super::FRAMES.load(Ordering::Relaxed), what));
+            BLOCK_TAP_PENDING.fetch_add(1, Ordering::Relaxed);
+            (t.buf, (n % BLOCK_TAP_SLOTS) * BLOCK_TAP_SLOT)
+        };
+        let regions: Vec<hal::BufferImageCopy> = (0..135u32)
+            .map(|k| hal::BufferImageCopy {
+                buffer_offset: slot.1 + 4 * k as u64,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                image_offset: hal::Offset3D { x: (64 + 128 * (k % 15)) as i32, y: (28 + 128 * (k / 15)) as i32, z: 0 },
+                image_extent: hal::Extent3D { width: 1, height: 1, depth: 1 },
+            })
+            .collect();
+        self.barrier();
+        hal::Cmd::raw(self.cmd()).copy_image_to_buffer(image, hal::Layout::General, slot.0, &regions);
+        self.barrier();
+    }
+
+    /// The block taps of a pass that has just ended.
+    fn block_tap_pass(&mut self, r: &draw::Rendering) {
+        self.block_tap_print();
+        if !super::images::trace_new_open() {
+            return;
+        }
+        let ps = self.batch_shaders.last().copied().unwrap_or(0) & !DRAW_KEY;
+        for t in r.colors.iter().flatten() {
+            if (t.width, t.height, t.format) == (1920, 1080, hal::Format::B10G11R11_UFLOAT_PACK32) {
+                let wrote = r.written.contains(&t.image);
+                self.block_tap(t.image, t.key.base, format_args!("pass (last {ps:#x}, written {wrote})"));
+            }
+        }
+    }
+
+    /// The block taps of a dispatch just recorded.
+    fn block_tap_cs(&mut self, p: &Prepared, indirect: Option<u64>, groups: [u32; 3]) {
+        if !super::images::trace_new_open() {
+            return;
+        }
+        for (i, r) in p.resources.iter().enumerate() {
+            let Resolved::Image(t) = r else { continue };
+            if !matches!(t.format, 20 | 36) || (t.width, t.height) != (1920, 1080) || !p.tr.plan.resources.get(i).is_some_and(|x| x.written) {
+                continue;
+            }
+            let frame = super::FRAMES.load(Ordering::Relaxed);
+            let Ok((_, image)) = super::images::with(|im| im.view(t, false, frame)) else { continue };
+            self.block_tap(image, t.base, format_args!("dispatch {:#x} groups {groups:?} indirect {indirect:x?}", p.addr));
+        }
+    }
+
     fn tap_cs(&mut self, p: &Prepared, bound: &Bound) {
         let list = tap_list();
         if list.is_empty() {
@@ -34066,6 +34169,7 @@ impl Exec {
         self.rt_stored |= p.tr.plan.resources.iter().any(|r| r.runtime && r.written);
         trace_cs_images(&self.name, &p, &bound);
         self.tap_cs(&p, &bound);
+        self.block_tap_cs(&p, indirect, groups);
         self.tap_recs(&p, &bound);
         self.tap_hist(&p, &bound);
         if let Some((buf, off)) = args.filter(|_| tap_args_list().contains(&p.addr)) {

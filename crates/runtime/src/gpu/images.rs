@@ -282,6 +282,15 @@ static TRACE_FIRST_OVERWRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic
 
 static TRACE_NEW_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether the image trace after new targets is asked for, and whether its window is open now.
+pub fn trace_new_on() -> bool {
+    trace_new_from() != u64::MAX
+}
+
+pub fn trace_new_open() -> bool {
+    trace_new_on() && super::FRAMES.load(std::sync::atomic::Ordering::Relaxed) <= TRACE_NEW_UNTIL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn trace_new_from() -> u64 {
     static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *FROM.get_or_init(|| std::env::var("DS_TRACE_IMAGE_NEW").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(u64::MAX))

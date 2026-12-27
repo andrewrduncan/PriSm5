@@ -3638,9 +3638,12 @@ impl Exec {
     /// visible to later commands.
     #[track_caller]
     pub(super) fn end_rendering(&mut self) {
-        if self.rendering.take().is_some() {
+        if let Some(r) = self.rendering.take() {
             self.pair_ring_n = 0;
             hal::Cmd::raw(self.cmd()).end_rendering();
+            if super::super::images::trace_new_on() {
+                self.block_tap_pass(&r);
+            }
             self.ops[super::OP_PASS_ENDS] += 1;
             if super::super::tune::skip_barriers() & 1 == 0 {
                 self.barrier();
@@ -3658,8 +3661,11 @@ impl Exec {
     pub(super) fn end_rendering_before_barrier(&mut self) {
         if !super::super::tune::merge_barriers() {
             self.end_rendering();
-        } else if self.rendering.take().is_some() {
+        } else if let Some(r) = self.rendering.take() {
             hal::Cmd::raw(self.cmd()).end_rendering();
+            if super::super::images::trace_new_on() {
+                self.block_tap_pass(&r);
+            }
             self.ops[super::OP_PASS_ENDS] += 1;
             MERGED_PASS_BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
