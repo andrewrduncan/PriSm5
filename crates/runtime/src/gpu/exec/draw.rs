@@ -2673,6 +2673,38 @@ struct InlineSlot {
     cv: parking_lot::Condvar,
 }
 
+impl InlineSlot {
+    fn wait_result(&self, wait_ns: Option<u64>) -> Option<Result<Pipe, String>> {
+        let deadline = wait_ns.map(|ns| std::time::Instant::now() + std::time::Duration::from_nanos(ns));
+        let mut st = self.state.lock();
+        while st.0.is_none() {
+            match deadline {
+                Some(deadline) => {
+                    if self.cv.wait_until(&mut st, deadline).timed_out() { break; }
+                }
+                None => self.cv.wait(&mut st),
+            }
+        }
+        st.0.take()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn required_pipeline_waits_for_the_helpers_result() {
+    let slot = std::sync::Arc::new(InlineSlot { state: parking_lot::Mutex::new((None, false)), cv: parking_lot::Condvar::new() });
+    assert!(slot.wait_result(Some(0)).is_none());
+    let helper_slot = slot.clone();
+    let helper = std::thread::spawn(move || {
+        helper_slot.state.lock().0 = Some(Err("driver compile failed".into()));
+        helper_slot.cv.notify_one();
+    });
+    let result = slot.wait_result(None).expect("a required pipeline must finish");
+    assert!(matches!(result, Err(ref e) if e == "driver compile failed"));
+    assert!(!slot.state.lock().1, "a required draw must not be left out");
+    helper.join().unwrap();
+}
+
 static INLINE_JOBS: parking_lot::Mutex<std::collections::VecDeque<(GfxJob, std::sync::Arc<InlineSlot>)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
 static INLINE_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 static INLINE_HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2680,12 +2712,13 @@ static INLINE_HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// recording threads' first draws).
 const INLINE_HELPERS_MAX: usize = 4;
 
-/// Makes a stored pipeline for a draw within the time it may wait (`inline_ok`): Ok(Some) when
+/// Makes a pipeline on a helper. `None` waits until completion for a required draw;
+/// `Some` limits a stored pipeline to the time it may wait (`inline_ok`): Ok(Some) when
 /// made in time; Ok(None) when one creation alone would pass the frame's budget (a stored binary
 /// the driver takes long over: 75 ms once, 2026-12-12), the draw then left out while the
 /// creation goes on in the background. The creation runs on a helper thread, since a
 /// creation under way cannot be stopped.
-fn inline_make(job: GfxJob, wait_ns: u64) -> Result<Option<Pipe>, String> {
+fn inline_make(job: GfxJob, wait_ns: Option<u64>) -> Result<Option<Pipe>, String> {
     let (hkey, vs_addr) = (job.hkey, job.vs.1);
     let slot = std::sync::Arc::new(InlineSlot { state: parking_lot::Mutex::new((None, false)), cv: parking_lot::Condvar::new() });
     INLINE_JOBS.lock().push_back((job, slot.clone()));
@@ -2710,27 +2743,22 @@ fn inline_make(job: GfxJob, wait_ns: u64) -> Result<Option<Pipe>, String> {
             if n == 0 {
                 // (No helper at all: the draw makes it itself, as before.)
                 crate::warn!("gpu: no inline graphics pipeline helper ({e})");
-                let job = INLINE_JOBS.lock().pop_back().map(|(j, _)| j);
-                return match job {
-                    Some(j) => gfx_pipe_with(&j.key, j.hkey, (&*j.vs.0, j.vs.1), j.ps.as_ref().map(|p| (&*p.0, p.1)), j.push_mode, &std::cell::Cell::new(false)).map(Some),
-                    None => Ok(None),
+                let job = {
+                    let mut jobs = INLINE_JOBS.lock();
+                    let index = jobs.iter().position(|(_, s)| std::sync::Arc::ptr_eq(s, &slot));
+                    index.and_then(|i| jobs.remove(i)).map(|(j, _)| j)
                 };
+                if let Some(j) = job {
+                    return gfx_pipe_with(&j.key, j.hkey, (&*j.vs.0, j.vs.1), j.ps.as_ref().map(|p| (&*p.0, p.1)), j.push_mode, &std::cell::Cell::new(false)).map(Some);
+                }
+                // Another helper already took this job; wait on this slot below.
             }
             break;
         }
     }
     INLINE_CV.notify_one();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_nanos(wait_ns);
-    {
-        let mut st = slot.state.lock();
-        while st.0.is_none() {
-            if slot.cv.wait_until(&mut st, deadline).timed_out() {
-                break;
-            }
-        }
-        if let Some(r) = st.0.take() {
-            return r.map(Some);
-        }
+    if let Some(r) = slot.wait_result(wait_ns) {
+        return r.map(Some);
     }
     // Not made in time: pending (its draws left out) until the helper makes it. (`ASYNC_GFX`
     // first, as the helper locks them: made meanwhile, it is taken.)
@@ -2745,7 +2773,7 @@ fn inline_make(job: GfxJob, wait_ns: u64) -> Result<Option<Pipe>, String> {
     a.inline_late.insert(hkey);
     INLINE_STATS[3].fetch_add(1, Ordering::Relaxed);
     if compile_trace() {
-        crate::info!("first use: vs {vs_addr:#x} key {hkey:#x}: its stored pipeline not made within {} ms, left to the background", wait_ns / 1_000_000);
+        crate::info!("first use: vs {vs_addr:#x} key {hkey:#x}: its stored pipeline not made within {} ms, left to the background", wait_ns.unwrap_or(0) / 1_000_000);
     }
     Ok(None)
 }
@@ -5036,7 +5064,7 @@ impl Exec {
                                     let (reserved, wait_ns) = stored_inline.unwrap();
                                     let t = std::time::Instant::now();
                                     let job = GfxJob { key, hkey, vs: (vs.tr.0.clone(), vs.addr), ps: ps.as_ref().map(|p| (p.tr.0.clone(), p.addr)), push_mode, stored: true, queued: t };
-                                    let r = inline_make(job, wait_ns);
+                                    let r = inline_make(job, Some(wait_ns));
                                     inline_spent(frame as u64, reserved, t.elapsed().as_nanos() as u64);
                                     match r? {
                                         Some(p) => inline_made = Some(p),
@@ -5087,7 +5115,12 @@ impl Exec {
                         let created = std::cell::Cell::new(inline_made.is_some());
                         let p = match inline_made {
                             Some(p) => p,
-                            None => gfx_pipe_with(&key, hkey, (&**vs.tr, vs.addr), ps.as_ref().map(|p| (&**p.tr, p.addr)), push_mode, &created)?,
+                            None => {
+                                let job = GfxJob { key, hkey, vs: (vs.tr.0.clone(), vs.addr), ps: ps.as_ref().map(|p| (p.tr.0.clone(), p.addr)), push_mode, stored: crate::gpu::pcache::stored_cheap('g', hkey), queued: t };
+                                // This draw must run: keep waiting for its helper instead of
+                                // spending the drawing thread on a cold driver compile.
+                                inline_make(job, None)?.ok_or_else(|| "required graphics pipeline helper returned no pipeline".to_string())?
+                            },
                         };
                         if compile_trace() {
                             crate::info!("first use: vs {:#x} ps {ps_addr:#x} key {hkey:#x} after {} ms{}", vs.addr, t.elapsed().as_millis(), if created.get() { "" } else { " (made by another thread)" });
