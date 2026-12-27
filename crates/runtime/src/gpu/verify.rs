@@ -48,6 +48,48 @@ enum Kind {
     /// compared with guest memory once the draw's batch completed (its write-backs and every
     /// earlier batch's landed), so a read made before a write it should have waited for shows.
     Args,
+    /// An indirect dispatch's group counts as the GPU took them (`DS_ARGS_WATCH=1`).
+    Card,
+}
+
+/// `DS_ARGS_WATCH=1` (diagnosis): empty indirect records the CPU read are watched for 20 ms
+/// (`Cp::watch_args`), and the group counts the GPU read itself are logged when its batch completes.
+pub fn args_watch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_ARGS_WATCH").ok().as_deref() == Some("1"))
+}
+
+/// The counts at `slot` (host memory the GPU wrote, `Exec::clamp_indirect`) of the dispatch of `cs`
+/// with its arguments at `addr`; `threads`: guest memory holds threads, not groups.
+pub fn card_args(addr: u64, cs: u64, slot: u64, threads: bool, flip: u64) -> Check {
+    Check { kind: Kind::Card, addr, threads: cs, user: vec![slot as u32, (slot >> 32) as u32, threads as u32], expected: Some((flip, 0, Vec::new())), writes_mark: 0, overwritten: false, staging: None }
+}
+
+fn card(name: &str, c: &Check) {
+    static SEEN: parking_lot::Mutex<Vec<(u64, u64, [u32; 3])>> = parking_lot::Mutex::new(Vec::new());
+    let slot = c.user[0] as u64 | (c.user[1] as u64) << 32;
+    // SAFETY: a slot of a host-visible buffer that lives as long as its executor; the batch completed.
+    let took: [u32; 3] = std::array::from_fn(|k| unsafe { std::ptr::read_volatile((::platform::guestspace::host(slot) as *const u32).add(k)) });
+    let now: Option<[u32; 3]> = super::cp::guest_readable(c.addr, 12).then(|| std::array::from_fn(|k| unsafe { std::ptr::read_volatile((::platform::guestspace::host(c.addr) as *const u32).add(k)) }));
+    let empty = took.contains(&0);
+    let differs = c.user[2] == 0 && now.is_some_and(|n| n != took);
+    // (Per record and program: dispatches, empty ones, ones guest memory differs from.)
+    let n = {
+        let mut g = SEEN.lock();
+        let i = g.iter().position(|x| (x.0, x.1) == (c.addr, c.threads)).unwrap_or_else(|| {
+            g.push((c.addr, c.threads, [0; 3]));
+            g.len() - 1
+        });
+        let n = &mut g[i].2;
+        n[0] += 1;
+        n[1] += empty as u32;
+        n[2] += differs as u32;
+        *n
+    };
+    if n[0] <= 4 || n[0] % 256 == 0 || (differs && n[2] <= 32) {
+        let flip = c.expected.as_ref().map_or(0, |e| e.0);
+        crate::info!("args watch [{name}] flip {flip}: dispatch of cs {:#x} at {:#x}: the GPU took {took:?}, guest memory after its batch {now:?}{} (so far {} dispatches, {} empty, {} differing)", c.threads, c.addr, if differs { " DIFFERS" } else { "" }, n[0], n[1], n[2]);
+    }
 }
 
 /// `DS_ARGS_CHECK=1` (diagnosis): indirect draws' arguments checked after their batch.
@@ -824,6 +866,7 @@ pub fn dest_range(c: &Check) -> (u64, u64) {
         // Compared where the GPU copied both: later writes do not matter.
         Kind::Shared => return (0, 0),
         Kind::Args => return (c.addr, 4 * c.user.len() as u64),
+        Kind::Card => return (c.addr, 12),
     };
     (v.base, v.num_records as u64 * v.stride.max(1) as u64)
 }
@@ -832,7 +875,7 @@ pub fn dest_range(c: &Check) -> (u64, u64) {
 /// constant buffer).
 pub fn source_ranges(c: &Check) -> Vec<(u64, u64)> {
     match c.kind {
-        Kind::Fill | Kind::Shared | Kind::Args => Vec::new(),
+        Kind::Fill | Kind::Shared | Kind::Args | Kind::Card => Vec::new(),
         Kind::Copy => {
             let src = Vsharp::decode(&c.user[0..4]);
             let cb = Vsharp::decode(&c.user[8..12]);
@@ -916,6 +959,10 @@ fn outcome(name: &str, c: &Check, r: Result<String, String>) {
 
 /// Runs a check after the dispatch completed.
 pub fn run(name: &str, c: &Check) {
+    if matches!(c.kind, Kind::Card) {
+        card(name, c);
+        return;
+    }
     if c.overwritten {
         outcome(name, c, Err("unverifiable: destination written again by later work".into()));
         return;
@@ -928,7 +975,7 @@ pub fn run(name: &str, c: &Check) {
         Kind::Fill => fill(c),
         Kind::Copy => copy(c),
         Kind::Shared => shared(c),
-        Kind::Args => unreachable!(),
+        Kind::Args | Kind::Card => unreachable!(),
     };
     outcome(name, c, r);
 }
