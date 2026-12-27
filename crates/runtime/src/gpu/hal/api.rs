@@ -116,7 +116,8 @@ pub struct ImageDesc {
     pub mutable_format: bool,
     /// A block-compressed image whose blocks are also stored through views of their size, a texel a
     /// block (`Images::placed`).
-    pub block_views: bool,
+    pub block_views: bool,    /// Samples a texel (1; 2/4/8 for a multisampled target, one level, `tune msaa_real`).
+    pub samples: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
