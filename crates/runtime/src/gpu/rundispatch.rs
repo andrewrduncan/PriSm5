@@ -203,6 +203,73 @@ impl Dispatch {
         self.send(&self.place()?)
     }
 
+    /// `run` with every buffer and the program at its original address (a saved dispatch's pages,
+    /// `emucheck::SavedDispatch`: descriptors and pointers inside them stay right). The program is
+    /// written over the buffers where they hold it.
+    pub fn run_original(&self) -> Result<Vec<Vec<u8>>, String> {
+        let mut bufs = Vec::with_capacity(self.buffers.len() + 1);
+        for (k, (orig, data)) in self.buffers.iter().enumerate() {
+            let at = memory_from(*orig, data.len() as u64, &format!("run-dispatch buffer {k}"))?;
+            if at != *orig {
+                return Err(format!("buffer {k}: {orig:#x} taken, placed at {at:#x}"));
+            }
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ::platform::guestspace::host(at) as *mut u8, data.len()) };
+            bufs.push(Buffer { orig: *orig, len: data.len() as u64, at });
+        }
+        let len = self.code.len() as u64 * 4;
+        let inside = bufs.iter().any(|b| self.code_orig >= b.at && self.code_orig + len <= b.at + b.len);
+        if !inside {
+            let at = memory_from(self.code_orig, len, "run-dispatch program")?;
+            if at != self.code_orig {
+                return Err(format!("program: {:#x} taken, placed at {at:#x}", self.code_orig));
+            }
+        }
+        unsafe { std::ptr::copy_nonoverlapping(self.code.as_ptr(), ::platform::guestspace::host(self.code_orig) as *mut u32, self.code.len()) };
+        bufs.push(Buffer { orig: self.code_orig, len, at: self.code_orig });
+        self.send(&bufs).map(|(bytes, _)| bytes)
+    }
+
+    /// A saved dispatch (`emucheck::SavedDispatch`) as one: its pages joined into runs of whole
+    /// guest pages (the gaps zeros), for `run_original`.
+    pub(crate) fn from_saved(s: &super::emucheck::SavedDispatch) -> Dispatch {
+        let mut buffers: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (a, bytes) in &s.pages {
+            let start = a & !(mem::PAGE - 1);
+            match buffers.last_mut() {
+                Some((b, data)) if start <= *b + data.len() as u64 => {
+                    let end = (a + 0x1000 - *b) as usize;
+                    if data.len() < end {
+                        data.resize(end.next_multiple_of(mem::PAGE as usize), 0);
+                    }
+                    let o = (a - *b) as usize;
+                    data[o..o + 0x1000].copy_from_slice(bytes);
+                }
+                _ => {
+                    let mut data = vec![0u8; mem::PAGE as usize];
+                    let o = (a - start) as usize;
+                    data[o..o + 0x1000].copy_from_slice(bytes);
+                    buffers.push((start, data));
+                }
+            }
+        }
+        let local = s.local.map(|n| n.max(1));
+        Dispatch {
+            wave64: s.wave64,
+            rsrc1: s.rsrc1,
+            rsrc2: s.rsrc2,
+            threads: local,
+            groups: s.groups,
+            sized: s.sized,
+            lds: ((s.rsrc2 >> 15) & 0x1FF) * 512,
+            code_orig: s.code_orig,
+            code: s.code.clone(),
+            user: s.user.clone(),
+            buffers,
+            computes_addresses: true,
+            from: None,
+        }
+    }
+
     /// The buffers and, last, the program in fresh guest memory.
     fn place(&self) -> Result<Vec<Buffer>, String> {
         if self.user.len() > 16 {
@@ -800,6 +867,67 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// A saved dispatch's pages become runs of whole guest pages at their own addresses, the gaps
+    /// zeros, neighbours joined.
+    #[test]
+    fn a_saved_dispatchs_pages_join_into_whole_guest_pages() {
+        let page = crate::mem::PAGE;
+        let s = crate::gpu::emucheck::SavedDispatch {
+            wave64: true,
+            rsrc1: 0,
+            rsrc2: 4 << 15,
+            local: [512, 0, 0],
+            groups: [1, 1, 1],
+            sized: None,
+            user: vec![0; 16],
+            code_orig: 0x80_0000_0000,
+            code: vec![0xBF81_0000],
+            pages: vec![(0x20_0000_1000, vec![1; 0x1000]), (0x20_0000_2000, vec![2; 0x1000]), (0x20_0000_0000 + 5 * page + 0x1000, vec![3; 0x1000])],
+        };
+        let d = super::Dispatch::from_saved(&s);
+        assert_eq!((d.threads, d.lds, d.computes_addresses), ([512, 1, 1], 2048, true));
+        let at = |a: u64| d.buffers.iter().find_map(|(b, data)| (a >= *b && a < b + data.len() as u64).then(|| data[(a - b) as usize]));
+        assert_eq!((at(0x20_0000_1000), at(0x20_0000_2fff), at(0x20_0000_0000 + 5 * page + 0x1000)), (Some(1), Some(2), Some(3)));
+        assert!(d.buffers.iter().all(|(b, data)| b % page == 0 && data.len() as u64 % page == 0), "whole guest pages");
+        assert_eq!(at(0x20_0000_0000), Some(0), "a gap in a guest page is zeros");
+    }
+
+    /// `DS_PAGES_FILE=<emucheck_<shader>_<n>_pages.bin>` (diagnosis, a saved dispatch of a title,
+    /// `DS_EMU_PAGES`): the dispatch runs alone on the card from the pages it read, at their own
+    /// addresses, and the interpreter runs over the same bytes (`DS_EMU_CHECK`): their differences
+    /// are the translation's, no race of the title's. With `DS_DUMP=<shader>:<pc>:0,0,0` the
+    /// registers after that pc are compared too. The check's lines are printed.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports, DS_SECTIONS=1 and DS_PAGES_FILE; run alone under the GPU lock"]
+    fn a_saved_dispatch_runs_alone_from_its_pages() {
+        let Ok(path) = std::env::var("DS_PAGES_FILE") else {
+            eprintln!("DS_PAGES_FILE not set");
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        let s = crate::gpu::emucheck::SavedDispatch::from_words(&super::words(&bytes)).unwrap();
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_GPU", "1".to_string()), ("DS_FE2", "1".to_string()), ("DS_EMU_CHECK", format!("{:x}:1", s.code_orig)), ("DS_EMU_CHECK_N", "1".to_string())] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::log::tap_on();
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled());
+        let d = super::Dispatch::from_saved(&s);
+        eprintln!("saved dispatch {:#x}: {} pages in {} runs, groups {:?}, threads {:?}", s.code_orig, s.pages.len(), d.buffers.len(), d.groups, d.threads);
+        d.run_original().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let lines: Vec<String> = crate::log::tap_read(0).0.into_iter().filter(|l| l.contains("emu check")).collect();
+        for l in &lines {
+            eprintln!("{l}");
+        }
+        assert!(lines.iter().any(|l| l.contains("interpreted")), "the interpreter ran over the pages");
+    }
+
     /// What a program stores into a buffer reaches guest memory from both areas of the small block:
     /// in the second one a byte's place in the mirror is not its guest offset, and its marks named
     /// another page, so the write-back left the stores in the mirror.

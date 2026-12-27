@@ -59,6 +59,8 @@ fn parse(v: &str) -> Option<Cfg> {
 
 /// Sequence of `DS_EMU_RES_DUMP` dumps.
 static RES_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Sequence of `DS_EMU_PAGES` files.
+static PAGES_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Sequence of `DS_DUMP_MEM` snapshots.
 static MEM_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -139,6 +141,9 @@ struct Env {
     written_images: HashMap<u64, [u32; 8]>,
     unmapped: u32,
     missing_images: u32,
+    /// `DS_EMU_PAGES=1`: each guest page (4 KiB) the interpreter read, as it first found it
+    /// (`pages_file`).
+    pages: Option<BTreeMap<u64, Vec<u8>>>,
 }
 
 impl Env {
@@ -161,6 +166,9 @@ impl rdna::emu::Env for Env {
             return true;
         }
         unsafe { std::ptr::copy_nonoverlapping(::platform::guestspace::host(addr as u64) as *const u8, out.as_mut_ptr(), out.len()) };
+        if let Some(pages) = self.pages.as_mut() {
+            note_pages(pages, addr, out.len() as u64);
+        }
         for (k, b) in out.iter_mut().enumerate() {
             if let Some(&x) = self.writes.get(&(addr + k as u64)) {
                 *b = x;
@@ -209,6 +217,96 @@ impl rdna::emu::Env for Env {
         self.written_images.insert(base, *t);
         self.texels.insert((base, x, y), raw);
     }
+}
+
+/// Snapshots the 4 KiB pages of `[addr, addr + len)` not in `pages` yet (guest memory is never
+/// written by the interpreter: as the dispatch finds it).
+fn note_pages(pages: &mut BTreeMap<u64, Vec<u8>>, addr: u64, len: u64) {
+    let mut p = addr & !0xFFF;
+    while p < addr + len.max(1) {
+        if !pages.contains_key(&p) && super::cp::guest_readable(p, 0x1000) {
+            pages.insert(p, unsafe { std::slice::from_raw_parts(::platform::guestspace::host(p) as *const u8, 0x1000) }.to_vec());
+        }
+        p += 0x1000;
+    }
+}
+
+/// The magic word of a pages file (`pages_file`): "PGS1".
+pub(crate) const PAGES_MAGIC: u32 = 0x3153_4750;
+
+/// What a pages file holds: a dispatch whose every group was interpreted, with everything it reads.
+pub(crate) struct SavedDispatch {
+    pub wave64: bool,
+    pub rsrc1: u32,
+    pub rsrc2: u32,
+    pub local: [u32; 3],
+    pub groups: [u32; 3],
+    /// The size in threads (USE_THREAD_DIMENSIONS), if the dispatch gave it so.
+    pub sized: Option<[u32; 3]>,
+    pub user: Vec<u32>,
+    pub code_orig: u64,
+    pub code: Vec<u32>,
+    /// (Address, 4 KiB.)
+    pub pages: Vec<(u64, Vec<u8>)>,
+}
+
+impl SavedDispatch {
+    /// Little-endian words: magic, wave64, RSRC1, RSRC2, local size x/y/z, groups x/y/z, sized
+    /// (0/1) and threads x/y/z, 16 user-data dwords, the program's address (lo, hi), its dword
+    /// count and dwords, the page count and per page its address (lo, hi) and 1024 dwords.
+    pub fn to_words(&self) -> Vec<u32> {
+        let mut w = vec![PAGES_MAGIC, self.wave64 as u32, self.rsrc1, self.rsrc2];
+        w.extend(self.local);
+        w.extend(self.groups);
+        w.push(self.sized.is_some() as u32);
+        w.extend(self.sized.unwrap_or([0; 3]));
+        w.extend((0..16).map(|i| self.user.get(i).copied().unwrap_or(0)));
+        w.extend([self.code_orig as u32, (self.code_orig >> 32) as u32, self.code.len() as u32]);
+        w.extend(&self.code);
+        w.push(self.pages.len() as u32);
+        for (a, bytes) in &self.pages {
+            w.extend([*a as u32, (*a >> 32) as u32]);
+            w.extend(bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        }
+        w
+    }
+
+    pub fn from_words(w: &[u32]) -> Result<SavedDispatch, String> {
+        let mut i = 0usize;
+        let mut take = |n: usize| -> Result<&[u32], String> {
+            let s = w.get(i..i + n).ok_or_else(|| format!("pages file ends at word {i}"))?;
+            i += n;
+            Ok(s)
+        };
+        let h = take(15)?;
+        if h[0] != PAGES_MAGIC {
+            return Err("not a pages file".into());
+        }
+        let (wave64, rsrc1, rsrc2, local, groups) = (h[1] != 0, h[2], h[3], [h[4], h[5], h[6]], [h[7], h[8], h[9]]);
+        let sized = (h[10] != 0).then(|| [h[11], h[12], h[13]]);
+        let mut user = vec![h[14]];
+        user.extend(take(15)?);
+        let c = take(3)?;
+        let (code_orig, n) = (c[0] as u64 | (c[1] as u64) << 32, c[2] as usize);
+        let code = take(n)?.to_vec();
+        let np = take(1)?[0] as usize;
+        let mut pages = Vec::with_capacity(np);
+        for _ in 0..np {
+            let a = take(2)?;
+            let a = a[0] as u64 | (a[1] as u64) << 32;
+            pages.push((a, take(1024)?.iter().flat_map(|x| x.to_le_bytes()).collect()));
+        }
+        Ok(SavedDispatch { wave64, rsrc1, rsrc2, local, groups, sized, user, code_orig, code, pages })
+    }
+}
+
+#[test]
+fn a_saved_dispatch_reads_back_as_written() {
+    let d = SavedDispatch { wave64: true, rsrc1: 1, rsrc2: 2, local: [512, 1, 1], groups: [1, 1, 1], sized: Some([500, 1, 1]), user: (0..16).collect(), code_orig: 0x80_0016_1500, code: vec![7, 8, 9], pages: vec![(0x20_0967_1000, vec![5; 0x1000]), (0x50_cf78_1000, (0..0x1000).map(|k| k as u8).collect())] };
+    let e = SavedDispatch::from_words(&d.to_words()).unwrap();
+    assert_eq!((e.wave64, e.rsrc1, e.rsrc2, e.local, e.groups, e.sized, &e.user, e.code_orig, &e.code), (true, 1, 2, [512, 1, 1], [1, 1, 1], Some([500, 1, 1]), &d.user, d.code_orig, &d.code));
+    assert_eq!(e.pages, d.pages);
+    assert!(SavedDispatch::from_words(&d.to_words()[..40]).is_err());
 }
 
 /// Interpreter registers after the dump instruction (`DS_DUMP`), per wave:
@@ -364,7 +462,9 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         probe: super::shaders::probe_for(addr),
     };
     let n = (c.groups as u64).min(total).max(1);
-    let mut env = Env { writes: BTreeMap::new(), images: HashMap::new(), texels: HashMap::new(), written_images: HashMap::new(), unmapped: 0, missing_images: 0 };
+    // `DS_EMU_PAGES=1`: the pages the interpreter reads, for `pages_file`.
+    let pages = (std::env::var("DS_EMU_PAGES").ok().as_deref() == Some("1")).then(BTreeMap::new);
+    let mut env = Env { writes: BTreeMap::new(), images: HashMap::new(), texels: HashMap::new(), written_images: HashMap::new(), unmapped: 0, missing_images: 0, pages };
     let mut errors = Vec::new();
     let mut steps = 0;
     let mut per_group: Vec<(u64, [u32; 3])> = Vec::new();
@@ -465,6 +565,25 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
     per_group.sort_unstable_by(|a, b| b.cmp(a));
     let median = per_group.get(per_group.len() / 2).map_or(0, |x| x.0);
     crate::info!("emu check: cs {addr:#x}: interpreted {n} of {total} groups ({steps} instructions, {} ms; a group's median {median}, most {:?})", t0.elapsed().as_millis(), &per_group[..per_group.len().min(3)]);
+    // `DS_EMU_PAGES=1`: with every group interpreted, the dispatch and the pages it read (its
+    // program's too) to emucheck_<shader>_<n>_pages.bin: it runs again alone on the card from them
+    // (`rundispatch`'s saved-dispatch test), the interpreter on the same bytes.
+    if let (Some(pages), Some(dir)) = (env.pages.as_ref(), crate::run_dir()) {
+        let k = PAGES_SEQ.fetch_add(1, Ordering::Relaxed);
+        if n != total || !env.images.is_empty() || !env.texels.is_empty() {
+            crate::info!("emu check: cs {addr:#x}: no pages file {k}: {n} of {total} groups interpreted, {} images read, {} texels written", env.images.len(), env.texels.len());
+        } else {
+            let size = insts.last().map_or(0, |l| (l.pc + 4 * l.len as u32) as u64);
+            let code: Vec<u32> = if super::cp::guest_readable(addr, size) { unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr) as *const u32, (size / 4) as usize) }.to_vec() } else { Vec::new() };
+            let mut pages = pages.clone();
+            note_pages(&mut pages, addr, size);
+            let saved = SavedDispatch { wave64: launch.wave64, rsrc1: sh(0x212), rsrc2, local, groups, sized: sized.then_some(threads), user: launch.user.clone(), code_orig: addr, code, pages: pages.into_iter().collect() };
+            let words = saved.to_words();
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::write(dir.join(format!("emucheck_{addr:x}_{k}_pages.bin")), bytes);
+            crate::info!("emu check: cs {addr:#x}: pages file {k}: {} pages, {} program dwords", saved.pages.len(), saved.code.len());
+        }
+    }
     if stop == "interp" {
         return None;
     }
