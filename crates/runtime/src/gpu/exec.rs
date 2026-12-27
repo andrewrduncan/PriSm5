@@ -13247,7 +13247,7 @@ mod span_lookup_tests {
         assert!(super::super::pagetable::address() != 0, "a device without the guest page table");
         let len = 0x1_0000u64.next_multiple_of(PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
-        const PAGES: u64 = 24;
+        const PAGES: u64 = 25;
         let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, (PAGES + 4) * len, PAGE, 3).unwrap();
         let at = crate::mem::MMAP_BASE + 0xF000_0000;
         let (code, src, out, mid) = (at, at + 0x1000_0000, at + 0x2000_0000, at + 0x3000_0000);
@@ -13359,6 +13359,106 @@ mod span_lookup_tests {
                 (get(out), 0x2200 + k as u32)
             })
             .collect();
+        // The writer recorded first, but behind the reader in order: the reader sees the title's word.
+        let ahead_of: Vec<_> = (16..18)
+            .map(|k| {
+                put(page(k), 0x1100 + k as u32);
+                put(src, 0x2200 + k as u32);
+                put(out, 0xDEAD);
+                super::super::precache::end_scope(1);
+                let cps = [command(reader, whole(page(k)), out), command(writer, raw(src), page(k))];
+                for i in [1, 0] {
+                    let e = &mut workers[i];
+                    e.fe2_run = (0xB_0000 + k, i as u32 + 1);
+                    e.begin();
+                    e.dispatch(&cps[i], [1, 1, 1], 1 | 1 << 15);
+                    assert!(!e.stopped, "chunk {} stopped: {}", i + 1, e.stop_why);
+                    e.close();
+                    e.fe2_run = (0, 0);
+                }
+                for e in &mut workers[..2] {
+                    assert!(e.submit_closed().is_some());
+                }
+                workers[..2].iter_mut().for_each(|e| e.wait_own());
+                (get(out), 0x1100 + k as u32)
+            })
+            .collect();
+        // Written and read in one batch.
+        let one: Vec<_> = (18..20)
+            .map(|k| {
+                put(page(k), 0x1100 + k as u32);
+                put(src, 0x2200 + k as u32);
+                put(out, 0xDEAD);
+                super::super::precache::end_scope(1);
+                let e = &mut workers[0];
+                e.fe2_run = (0xC_0000 + k, 1);
+                e.begin();
+                e.dispatch(&command(writer, raw(src), page(k)), [1, 1, 1], 1 | 1 << 15);
+                e.barrier();
+                e.dispatch(&command(reader, whole(page(k)), out), [1, 1, 1], 1 | 1 << 15);
+                assert!(!e.stopped, "stopped: {}", e.stop_why);
+                e.close();
+                e.fe2_run = (0, 0);
+                assert!(e.submit_closed().is_some());
+                e.wait_own();
+                (get(out), 0x2200 + k as u32)
+            })
+            .collect();
+        // A page that leaves the mirror: GPU work wrote its first word, a chunk that reads it is
+        // recorded, the title's CPU writes another word of the page, a second reader is recorded.
+        // Both must see the GPU's word. `queued`: the writer's batch is queued before (not waited
+        // for), else it is the first chunk. (Told, not asserted: the change back is queued for all
+        // batches at once still.)
+        let back: Vec<_> = (20..24)
+            .map(|k| {
+                let queued = k & 1 == 0;
+                put(page(k), 0x1100 + k as u32);
+                put(src, 0x2200 + k as u32);
+                (0..2).for_each(|i| put(out + 0x100 * i, 0xDEAD));
+                super::super::precache::end_scope(1);
+                let cps = [command(writer, raw(src), page(k)), command(reader, whole(page(k)), out), command(reader, whole(page(k)), out + 0x100)];
+                for (i, cp) in cps.iter().enumerate() {
+                    if i == 2 {
+                        put(page(k) + 0x200, 0x3300 + k as u32);
+                        super::super::precache::end_scope(1);
+                    }
+                    let e = &mut workers[i];
+                    e.fe2_run = (0xD_0000 + k, i as u32 + 1);
+                    e.begin();
+                    e.dispatch(cp, [1, 1, 1], 1 | 1 << 15);
+                    assert!(!e.stopped, "chunk {} stopped: {}", i + 1, e.stop_why);
+                    e.close();
+                    e.fe2_run = (0, 0);
+                    if i == 0 && queued {
+                        assert!(e.submit_closed().is_some());
+                    }
+                }
+                for e in &mut workers[queued as usize..] {
+                    assert!(e.submit_closed().is_some());
+                }
+                workers.iter_mut().for_each(|e| e.wait_own());
+                (queued, [get(out), get(out + 0x100)], 0x2200 + k as u32)
+            })
+            .collect();
+        // A page only a fill of the mirror puts there: nothing is ever uploaded for it.
+        let filled = {
+            put(page(24), 0x1118);
+            put(out, 0xDEAD);
+            super::super::precache::end_scope(1);
+            main.begin();
+            assert_eq!(main.fill_mirror_only(page(24), len, 0x2218), Ok(true), "no fill of the mirror");
+            main.submit_for("table order test");
+            main.begin();
+            main.dispatch(&command(reader, whole(page(24)), out), [1, 1, 1], 1 | 1 << 15);
+            main.submit_for("table order test");
+            main.wait_own();
+            get(out)
+        };
+        eprintln!("table order: a fill of the mirror alone, read by the next batch: {filled:#x}, wanted 0x2218");
+        eprintln!("table order: recorded after a writer that comes behind it (read, wanted): {ahead_of:x?}; written and read in one batch: {one:x?}");
+        for (queued, got, want) in &back {
+            eprintln!("table order, page leaves the mirror, writer {}: read {got:x?}, wanted {want:#x}: {}", if *queued { "queued before" } else { "the first chunk" }, if got.iter().all(|g| g == want) { "right" } else { "WRONG" });
+        }
         // Two queues. `table`: read through the table, else bound; `cpu`: the title's CPU writes the
         // page, else the other queue's work does. (What was read, wanted, whether the check found it.)
         let (mut gfx, mut acb) = (super::Exec::new("gpu-gfx").unwrap(), super::Exec::new("gpu-acb0x20").unwrap());
@@ -13417,6 +13517,9 @@ mod span_lookup_tests {
             MEM.lock().unmap_range(a, a + n);
         }
         assert!(found.iter().all(|x| x.0 == x.1), "a reader saw its page as a later chunk's recording left the table");
+        assert_eq!(filled, 0x2218, "a batch did not see a fill of the mirror queued before it");
+        assert!(ahead_of.iter().all(|x| x.0 == x.1), "a reader saw its page in the mirror ahead of the batch that brings it there");
+        assert!(one.iter().all(|x| x.0 == x.1), "a batch did not see what it wrote itself");
         assert!(late.iter().all(|x| x.0 == x.1), "a reader recorded before the writer did not see its write");
         let missed = |t: bool| two.iter().filter(|(table, x)| *table == t && x.0 != x.1 && !x.2).count();
         assert_eq!(missed(false), 0, "bound buffers: the test itself is wrong");
