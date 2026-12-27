@@ -10011,7 +10011,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // view where null descriptors are allowed (robustness2), with its instructions'
                 // dimension. Refused before, the whole dispatch was skipped and the frame after
                 // it went black.
-                if res.written && null && super::hal::caps().robust_null {
+                if res.written && null && super::hal::caps().null_images {
                     if NULL_STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
                         crate::info!("shaders: {:?} shader {addr:#x} writes image resource {i} through a null T# (type {}): bound as a null storage view, its stores dropped", spec.stage, t.ty);
                     }

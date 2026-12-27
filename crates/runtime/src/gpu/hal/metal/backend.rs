@@ -574,6 +574,8 @@ impl Backend for Metal {
             draw_parameters: std::env::var("DS_DRAW_PARAMETERS").is_ok_and(|v| v == "1"),
             max_uniform_range: 1 << 27,
             robust_null: false,
+            // (A 1x1 stand-in per shape, `gpu::null_texture`: Metal drops stores outside it.)
+            null_images: true,
             barycentric: false,
             bary_gs: per_vertex_mesh(),
             bary_tess: false,
