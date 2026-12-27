@@ -72,22 +72,21 @@ fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32, kind
 /// `DS_FIXED_MOVE=1` (macOS, experiment): a fixed mapping over memory the host held at the
 /// start goes where there is room instead, and the title is given that address. A native
 /// Apple silicon process has the system's shared library cache at ~11.8-13.4 GiB and a kernel
-/// guard at 63-448 GiB; the PS5 C library maps its heap at a fixed 12 GiB (Astro Bot). The
-/// title's own modules count too: they sit higher than on the console (`mem::MODULE_BASE`), where
-/// GTA VI reserves a pool. Only right when the title takes the address it is given back.
+/// guard at 63-448 GiB; the PS5 C library maps its heap at a fixed 12 GiB (Astro Bot). Only
+/// right when the title takes the address it is given back.
 fn host_held_fixed(st: &MemState, hint: u64, size: u64, align: u64) -> Option<u64> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !cfg!(target_os = "macos") || !*ON.get_or_init(|| std::env::var("DS_FIXED_MOVE").is_ok_and(|v| v == "1")) {
         return None;
     }
-    let held = st.vmas.range(..hint + size).rev().take_while(|(_, v)| v.end() > hint).any(|(_, v)| v.host_hole() || v.kind == VmaKind::Module);
+    let held = st.vmas.range(..hint + size).rev().take_while(|(_, v)| v.end() > hint).any(|(_, v)| v.host_hole());
     if !held {
         return None;
     }
     let a = st.find_free(hint, size, align.max(2 << 20), mem::TITLE_END)?;
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
-        crate::info!("map: fixed {hint:#x}+{size:#x} lies in memory the host or the title's modules hold; placed at {a:#x} (`DS_FIXED_MOVE`)");
+        crate::info!("map: fixed {hint:#x}+{size:#x} lies in memory the host holds; placed at {a:#x} (`DS_FIXED_MOVE`)");
     }
     Some(a)
 }
