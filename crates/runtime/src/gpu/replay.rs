@@ -152,6 +152,14 @@ pub(super) fn digest_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_HAL_DIGEST").ok().as_deref() == Some("1"))
 }
 
+static ITERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The replay's iteration that runs now, from 1 (0: none), for diagnosis lines: the title's flip
+/// count stands still meanwhile.
+pub(super) fn iteration() -> u64 {
+    ITERATION.load(Ordering::Relaxed)
+}
+
 /// `DS_REPLAY_PICTURE=1` (diagnosis): after each iteration the display buffer shown last (the
 /// frame's own, which the iteration renders again) is read back and hashed; each new hash's
 /// picture is written as `replay-<iteration>.png` (8 at most, or as many as the
@@ -545,6 +553,7 @@ pub fn start(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) -> 
             drive(iterations, ab, timeline.min(iterations));
             RECORDING.store(false, Ordering::SeqCst);
             REPLAYING.store(false, Ordering::SeqCst);
+    ITERATION.store(0, Ordering::SeqCst);
             set_phase(Phase::Off);
             ACTIVE.store(false, Ordering::SeqCst);
         }),
@@ -665,6 +674,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
     super::shaders::prep_memo_clear();
     REPLAYING.store(true, Ordering::SeqCst);
     for i in 0..iterations {
+        ITERATION.store(i as u64 + 1, Ordering::SeqCst);
         let value = ab.as_ref().map(|(name, a, b)| {
             let v = if i % 2 == 0 { *a } else { *b };
             super::tune::set(name, v);
@@ -749,6 +759,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         crate::info!("replay pictures: {} distinct over {} iterations and the recorded frame", pictures.len(), runs.len());
     }
     REPLAYING.store(false, Ordering::SeqCst);
+    ITERATION.store(0, Ordering::SeqCst);
     // The title's view as at the hold.
     write_back(&bufs_end);
     write_back(&end);

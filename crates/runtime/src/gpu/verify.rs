@@ -141,7 +141,7 @@ pub fn source_check(p: &Prepared, queue: &str) -> Option<Check> {
     let bytes = 4 * n as u64;
     let path = (super::resident::holds_range(a.base, bytes) as u32) | (super::resident::placed_live(a.base, bytes) as u32) << 1 | (super::resident::chunk_slot(a.base).is_some() as u32) << 2;
     let now = words_hash(a.base, n);
-    let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+    let flip = check_flip();
     let _ = queue;
     let user = vec![n, path, arrived as u32, (arrived >> 32) as u32, now as u32, (now >> 32) as u32, running as u32];
     Some(Check { kind: Kind::Source, addr: a.base, threads: b.base, user, expected: Some((flip, 0, Vec::new())), writes_mark: 0, overwritten: false, staging: None })
@@ -158,6 +158,15 @@ fn source(name: &str, c: &Check) {
         let flip = c.expected.as_ref().map_or(0, |e| e.0);
         let path = ["import", "mirror", "slot", "mirror", "slot out", "mirror", "slot", "mirror"][c.user[1] as usize & 7];
         crate::info!("source check{}: flip {flip} submission {} [{name}] {:#x}+{:#x} -> {:#x} ({path}): arrived {}, recorded {}, batch done {}, destination {}{}", if odd { " ODD" } else { "" }, c.user[6], c.addr, 4 * n as u64, c.threads, known(arrived), known(taken), known(done), known(dest), if c.overwritten { " (written again)" } else { "" });
+    }
+}
+
+/// The flip being recorded; in a frame replay with its iteration as the last three digits.
+fn check_flip() -> u64 {
+    let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+    match super::replay::iteration() {
+        0 => flip,
+        i => flip * 1000 + i,
     }
 }
 
@@ -191,7 +200,7 @@ static MULTI: parking_lot::Mutex<Option<Multi>> = parking_lot::Mutex::new(None);
 /// A word that changed names the flip it was read in before, the work the read waited for and the
 /// last flip in which any was seen: a word nothing was to write shows that flip's result.
 pub fn note_multi(addr: u64, zero: bool, kind: usize, writer: Writer) {
-    let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+    let flip = check_flip();
     let mut g = MULTI.lock();
     let m = g.get_or_insert_with(Multi::default);
     if m.flip != flip {
