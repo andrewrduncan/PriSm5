@@ -189,10 +189,10 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let pt = page_table(tr)?;
     let first = tr.u64c(PT_BASE);
     let rel = e(tr.b.i_sub(u64t, None, a, first))?;
-    let span = tr.u64c(PT_END - PT_BASE);
-    let inside = e(tr.b.u_less_than(b, None, rel, span))?;
     let z64 = tr.u64c(0);
     if tr.spec.pt_linear {
+        let span = tr.u64c(PT_END - PT_BASE);
+        let inside = e(tr.b.u_less_than(b, None, rel, span))?;
         let inside = mirror_holds(tr, rel, inside)?;
         let rel = e(tr.b.select(u64t, None, inside, rel, z64))?;
         let rel = mirror_place(tr, rel)?;
@@ -207,15 +207,11 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
         let dev = e(tr.b.i_add(u64t, None, base, rel))?;
         return Ok((dev, None, inside));
     }
+    let (inside, at) = table_index(tr, a, rel)?;
     if crate::translate::pt_count() {
         count_lookup(tr, pt, a)?;
     }
     // (Outside the span: the directory's entry 0, always 0.)
-    let sh = tr.u64c(PT_PAGE_SHIFT as u64);
-    let page = e(tr.b.shift_right_logical(u64t, None, rel, sh))?;
-    let page = e(tr.b.u_convert(u, None, page))?;
-    let three = tr.u(3);
-    let at = e(tr.b.shift_left_logical(u, None, page, three))?;
     // (With `direct` its block's entry of the directory, so that the leaf is the next load.)
     let direct = tr.spec.bvh_hw && crate::translate::bvh::paths() & 2 != 0;
     let none = if direct { directory_entry(tr, a)? } else { tr.u(PT_DIR as u32) };
@@ -254,6 +250,46 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let at = mirror_place(tr, rel)?;
     let there = e(tr.b.i_add(u64t, None, base, at))?;
     Ok((home, Some((flagged, there)), mapped))
+}
+
+/// Whether `a` is in the table's span, and its page entry's byte offset (used only inside).
+/// Both supported spans start and end at 4 GiB boundaries. Subtracting their high words needs
+/// no low-word borrow; the range check on that difference is the full unsigned 64-bit check.
+/// The split offset avoids a cross-word 64-bit shift by 12. Keep `rel` for mirrors/rare entries.
+fn table_index(tr: &mut T, a: Word, rel: Word) -> R<(Word, Word)> {
+    use crate::translate::{PT_BASE, PT_END, PT_PAGE_SHIFT};
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    if crate::translate::pt_index32() {
+        const {
+            assert!(PT_BASE & 0xffff_ffff == 0 && PT_END & 0xffff_ffff == 0);
+            assert!(PT_PAGE_SHIFT == 12);
+            assert!(((PT_END - PT_BASE) >> PT_PAGE_SHIFT) * 8 <= u32::MAX as u64);
+        }
+        let k32 = tr.u64c(32);
+        let hi = e(tr.b.shift_right_logical(u64t, None, a, k32))?;
+        let hi = e(tr.b.u_convert(u, None, hi))?;
+        let base_hi = tr.u((PT_BASE >> 32) as u32);
+        let hi = e(tr.b.i_sub(u, None, hi, base_hi))?;
+        let span_hi = tr.u(((PT_END - PT_BASE) >> 32) as u32);
+        let inside = e(tr.b.u_less_than(b, None, hi, span_hi))?;
+        let k23 = tr.u(23);
+        let top = e(tr.b.shift_left_logical(u, None, hi, k23))?;
+        let lo = e(tr.b.u_convert(u, None, a))?;
+        let k12 = tr.u(12);
+        let lo = e(tr.b.shift_right_logical(u, None, lo, k12))?;
+        let k3 = tr.u(3);
+        let lo = e(tr.b.shift_left_logical(u, None, lo, k3))?;
+        let at = e(tr.b.bitwise_or(u, None, top, lo))?;
+        return Ok((inside, at));
+    }
+    let span = tr.u64c(PT_END - PT_BASE);
+    let inside = e(tr.b.u_less_than(b, None, rel, span))?;
+    let sh = tr.u64c(PT_PAGE_SHIFT as u64);
+    let page = e(tr.b.shift_right_logical(u64t, None, rel, sh))?;
+    let page = e(tr.b.u_convert(u, None, page))?;
+    let three = tr.u(3);
+    let at = e(tr.b.shift_left_logical(u, None, page, three))?;
+    Ok((inside, at))
 }
 
 /// The two places that hold a guest page: its own memory, and the mirror.
