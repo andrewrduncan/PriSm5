@@ -1306,6 +1306,132 @@ mod tests {
         }
     }
 
+    /// Counts and a record made from them, many times over on the same two buffers, as a tile
+    /// classifier's are: both cleared, a barrier, counted, a barrier, the record written from the
+    /// count, a barrier, the record read. With the batch ended after every N commands the end falls
+    /// on each place of the five in turn, and the batches meet in fused submissions of both kinds.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_record_made_from_counts_is_right_wherever_a_batch_ends() {
+        use crate::hle::libs::agc_cmd;
+        use rdna::asm::{Asm, Src};
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_BLOCK_GIB", "42"), ("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        const ROUNDS: usize = 120;
+        const GROUPS: u32 = 576;
+        let program = |f: &dyn Fn(&mut Asm)| {
+            let mut a = Asm::new();
+            a.vop2("v_lshlrev_b32", 1, Src::I(2), 0); // v1 = lane * 4
+            f(&mut a);
+            a.end();
+            let at = super::guest(crate::mem::PAGE, "a chain's program").unwrap();
+            for (i, w) in a.words().into_iter().enumerate() {
+                // SAFETY: the page allocated above.
+                unsafe { (::platform::guestspace::host(at) as *mut u32).add(i).write_volatile(w) };
+            }
+            at
+        };
+        let clear = program(&|a| {
+            a.vop1("v_mov_b32", 2, Src::I(0));
+            a.mubuf("buffer_store_dword", 2, 1, 0, Src::I(0), 0, true, false);
+        });
+        let count = program(&|a| {
+            a.vop1("v_mov_b32", 2, Src::I(1));
+            a.vop1("v_mov_b32", 3, Src::I(0));
+            a.mubuf("buffer_atomic_add", 2, 3, 0, Src::I(0), 0, true, false);
+        });
+        // (Every lane's dword: the count, dword 0 of s[4:7].)
+        let write = program(&|a| {
+            a.vop1("v_mov_b32", 3, Src::I(0));
+            a.mubuf("buffer_load_dword", 2, 3, 4, Src::I(0), 0, true, false);
+            a.sopp("s_waitcnt", 0);
+            a.mubuf("buffer_store_dword", 2, 1, 0, Src::I(0), 0, true, false);
+        });
+        let copy = program(&|a| {
+            a.mubuf("buffer_load_dword", 2, 1, 4, Src::I(0), 0, true, false);
+            a.sopp("s_waitcnt", 0);
+            a.mubuf("buffer_store_dword", 2, 1, 0, Src::I(0), 0, true, false);
+        });
+        let counts = super::title_memory(crate::mem::PAGE, "counts").unwrap();
+        let record = super::title_memory(crate::mem::PAGE, "record").unwrap();
+        let v = |at: u64, n: u32| rdna::conformance::raw_buffer(at, n);
+        let run = || -> Vec<u32> {
+            let len = (ROUNDS * 16) as u64;
+            let out = super::title_memory(len, "what each round read").unwrap();
+            let label = super::guest(crate::mem::PAGE, "a chain's label").unwrap();
+            // SAFETY: allocated above.
+            unsafe { (::platform::guestspace::host(label) as *mut u32).write_volatile(0) };
+            let cb_len = 1u64 << 20;
+            let cb_mem = super::guest(cb_len, "a chain's commands").unwrap();
+            let mut cb = [cb_mem, cb_mem + cb_len, cb_mem, cb_mem + cb_len, 0, 0, 0u64, 0];
+            let cbp = cb.as_mut_ptr();
+            let set = |offset: u32, w: &[u32]| assert_ne!(unsafe { agc_cmd::sceAgcCbSetShRegisterRangeDirect(cbp as u64, offset, w.as_ptr(), w.len() as u32) }, 0);
+            let dispatch = |code: u64, threads: u32, groups: u32, user: &[u32]| {
+                set(super::NUM_THREAD_X, &[threads, 1, 1]);
+                set(super::PGM_LO, &[(code >> 8) as u32, (code >> 40) as u32]);
+                set(super::PGM_RSRC1, &[super::RSRC1_TITLE, (user.len() as u32) << 1]);
+                set(super::RESOURCE_LIMITS, &[0]);
+                set(super::USER_DATA_0, user);
+                assert_ne!(unsafe { agc_cmd::sceAgcCbDispatch(cbp as u64, groups, 1, 1, 0x8000) }, 0);
+            };
+            // (CS_PARTIAL_FLUSH and an acquire of all memory, as titles order such steps.)
+            let barrier = || {
+                // SAFETY: the writers' cursor, inside the buffer allocated above.
+                unsafe {
+                    let at = cbp.add(2).read_volatile();
+                    let w = [0xC000_4600, 0x407, 0xC006_5800, 0, 0xFFFF_FFFF, 0xFF, 0, 0, 0xA, 0x380u32];
+                    for (i, x) in w.into_iter().enumerate() {
+                        (::platform::guestspace::host(at) as *mut u32).add(i).write_volatile(x);
+                    }
+                    cbp.add(2).write_volatile(at + 4 * w.len() as u64);
+                }
+            };
+            for k in 0..ROUNDS {
+                dispatch(clear, 64, 1, &v(counts, 256));
+                dispatch(clear, 64, 1, &v(record, 256));
+                barrier();
+                dispatch(count, 64, GROUPS, &v(counts, 256));
+                barrier();
+                dispatch(write, 4, 1, &[v(record, 256), v(counts, 256)].concat());
+                barrier();
+                dispatch(copy, 4, 1, &[v(out + 16 * k as u64, 16), v(record, 256)].concat());
+                barrier();
+            }
+            assert_ne!(unsafe { agc_cmd::sceAgcCbReleaseMem(cbp as u64, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) }, 0);
+            // SAFETY: as above.
+            let dwords = ((unsafe { cbp.add(2).read_volatile() } - cb_mem) / 4) as u32;
+            crate::gpu::submit(crate::gpu::GFX, vec![(cb_mem, dwords)]);
+            crate::gpu::enqueue(crate::gpu::GFX, Vec::new(), Some(crate::gpu::Ctl::Finish));
+            super::wait_label(label, cb_mem, dwords).unwrap();
+            // SAFETY: allocated above.
+            super::words(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(out) as *const u8, len as usize) })
+        };
+        let mut wrong = Vec::new();
+        for (in_place, note) in [(1, 1), (0, 1), (0, 0)] {
+            crate::gpu::tune::set("fuse_in_place", in_place);
+            crate::gpu::tune::set("seam_note", note);
+            for every in 0..=6 {
+                crate::gpu::tune::set("split_every", every);
+                let got = run();
+                let bad: Vec<(usize, &[u32])> = got.chunks(4).enumerate().filter(|(_, r)| r.iter().any(|&x| x != 64 * GROUPS)).collect();
+                println!("fuse_in_place {in_place}, seam_note {note}, a batch every {every} commands: {} of {ROUNDS} records wrong {:?}", bad.len(), &bad[..bad.len().min(4)]);
+                if !bad.is_empty() {
+                    wrong.push((in_place, note, every, bad.len()));
+                }
+            }
+        }
+        for l in crate::gpu::exec::status().lines().filter(|l| l.contains("fused") || l.contains("seamless")) {
+            println!("{}", &l[..l.len().min(400)]);
+        }
+        assert!(wrong.is_empty(), "(fuse_in_place, seam_note, split_every, wrong records) {wrong:?}");
+    }
+
     /// An import above the table's span (reached through the directory and a leaf) dropped as its
     /// pages change and imported again: a program that reads it at an address it computes reads
     /// the bytes now there after each drop, and at the free of each dropped import no entry leads
