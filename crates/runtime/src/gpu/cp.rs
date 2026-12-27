@@ -6972,6 +6972,9 @@ impl Cp {
                 // (A copy by the command processor and its wait for the ones before change no
                 // state the scan keeps.)
                 Op::Sync(IrSync::PfpSyncMe) | Op::Memory(Memory::Dma(_)) if whole => sync = true,
+                // (So does its copy of a word, but to a register: a title's timestamps ended one scan
+                // in four at a cold start.)
+                Op::Memory(Memory::Copy { destination, .. }) if whole && destination != 0 => sync = true,
                 // As the command processor goes: into the buffer, and after a called one back.
                 Op::Control(Control::Buffer { address, words, chain }) if goes_on.is_some() => {
                     match path.enter(address, words, (!chain).then_some((next, end))) {
