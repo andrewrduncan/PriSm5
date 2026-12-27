@@ -1014,6 +1014,64 @@ mod tests {
         assert_eq!(mirror(), before, "a store went to where the mirror would be");
     }
 
+    /// Workgroup memory past 48 KiB: two groups of 64 lanes with 16128 dwords of LDS each write
+    /// dwords 12288..16127 (60 a lane, `(group << 16 | lane) + k`), and after a barrier each lane
+    /// sums the 60 its mirror lane (63 - lane) wrote. A size cut to 12288 dwords read 0 there.
+    #[test]
+    #[ignore = "requires a RADV GPU; run alone under the GPU lock"]
+    fn workgroup_memory_past_48_kib_holds_what_the_group_wrote() {
+        use rdna::asm::{Asm, Src};
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe { std::env::set_var("DS_GPU", "1") };
+        crate::mem::reserve_guest_range().unwrap();
+        const AT: u64 = 0x1_0000;
+        const K: u32 = 60;
+        let mut a = Asm::new();
+        a.vop2("v_lshlrev_b32", 1, Src::I(2), 0); // v1 = lane * 4
+        a.vop1("v_mov_b32", 3, Src::S(4)); // the group (TGID_X in s4)
+        a.vop2("v_lshlrev_b32", 3, Src::I(16), 3);
+        a.vop2("v_or_b32", 2, Src::V(3), 0); // v2 = group << 16 | lane
+        for k in 0..K {
+            a.ds("ds_write_b32", 0, 1, 2, 0, ((12288 + 64 * k) * 4) as u16);
+            a.vop2("v_add_u32", 2, Src::I(1), 2);
+        }
+        a.sopp("s_waitcnt", 0xC07F);
+        a.sopp("s_barrier", 0);
+        a.vop2("v_sub_u32", 4, Src::I(63), 0);
+        a.vop2("v_lshlrev_b32", 4, Src::I(2), 4); // v4 = (63 - lane) * 4
+        a.vop1("v_mov_b32", 6, Src::I(0));
+        for k in 0..K {
+            a.ds("ds_read_b32", 5, 4, 0, 0, ((12288 + 64 * k) * 4) as u16);
+            a.sopp("s_waitcnt", 0xC07F);
+            a.vop2("v_add_u32", 6, Src::V(5), 6);
+        }
+        a.vop1("v_mov_b32", 7, Src::S(4));
+        a.vop2("v_lshlrev_b32", 7, Src::I(6), 7);
+        a.vop2("v_add_u32", 7, Src::V(7), 0);
+        a.vop2("v_lshlrev_b32", 7, Src::I(2), 7); // v7 = (group * 64 + lane) * 4
+        a.mubuf("buffer_store_dword", 6, 7, 0, Src::I(0), 0, true, false);
+        a.end();
+        let d = super::Dispatch {
+            wave64: false,
+            rsrc1: super::RSRC1_TITLE,
+            // 4 user SGPRs, TGID_X_EN.
+            rsrc2: 4 << 1 | 1 << 7,
+            threads: [64, 1, 1],
+            groups: [2, 1, 1],
+            sized: None,
+            lds: 16128 * 4,
+            code_orig: 0,
+            code: a.words(),
+            user: rdna::conformance::raw_buffer(AT, 128 * 4).to_vec(),
+            buffers: vec![(AT, vec![0xEE; 128 * 4])],
+            computes_addresses: false,
+            from: None,
+        };
+        let got = super::words(&d.run().unwrap()[0]);
+        let want: Vec<u32> = (0..128u32).map(|i| (i / 64) << 16 | (63 - i % 64)).map(|w| K * w + K * (K - 1) / 2).collect();
+        assert_eq!(got, want);
+    }
+
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn stores_reach_guest_memory_from_both_areas_of_the_small_block() {
