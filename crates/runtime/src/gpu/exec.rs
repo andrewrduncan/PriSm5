@@ -11721,6 +11721,14 @@ mod unseen_tests {
         assert_eq!(from_images, ["tap_cs", "linear_write_back", "feed_stencil", "copy_depth_planes"]);
     }
 
+    /// Pages are marked as written by GPU work only where the batch notes them (`mark_wrote`): one
+    /// marked elsewhere would never count as queued (`fe2::work_queued`).
+    #[test]
+    fn pages_are_marked_written_in_one_place() {
+        let call = concat!("fe2::gpu_", "wrote(");
+        assert_eq!(include_str!("exec.rs").matches(call).count(), 1);
+    }
+
     /// A clamp is freed only when every kind its batch had is.
     #[test]
     fn a_clamp_is_freed_by_all_its_kinds() {
@@ -19386,6 +19394,9 @@ pub struct Exec {
     /// work recorded since the last write-back marks dwords, and the word
     /// generations taken when the batch is queued (scratch).
     fe2_up: Vec<(u64, u64)>,
+    /// Whole pages placed for this batch's writes, by whatever writes them (every
+    /// `fe2::gpu_wrote`: `mark_wrote`): in the mirror for work behind it once it is queued.
+    fe2_ours: Vec<(u64, u64)>,
     /// Front end 2: the parallel run and part this executor records (`par::
     /// Run::id`, 0: none; part 0 the main command processor's own, parts
     /// past `fe2::RUN_CHUNKS` share nothing): its pages an earlier part or
@@ -21144,6 +21155,8 @@ struct Closed {
     /// other batches once it is queued, and the imports they read
     /// (`Exec::fe2_spans`).
     fe2_up: Vec<(u64, u64)>,
+    /// `Exec::fe2_ours` of the batch.
+    fe2_ours: Vec<(u64, u64)>,
     /// The buffers it reads from copies made at its start (`Exec::pre_copy`).
     copied: Vec<(u64, u64)>,
     fe2_spans: Vec<(u64, hal::Buffer)>,
@@ -21498,6 +21511,7 @@ impl Exec {
                 own_pages: std::collections::BTreeMap::new(),
                 own_seen: None,
                 fe2_up: Vec::new(),
+                fe2_ours: Vec::new(),
                 fe2_run: (0, 0),
                 fe2_spans: Vec::new(),
                 fe2_mine: Default::default(),
@@ -22464,11 +22478,12 @@ impl Exec {
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
             let own = self.take_own();
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, own, fe2_up: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, own, fe2_up: Vec::new(), fe2_ours: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
                 b.fe2_up = std::mem::take(&mut self.fe2_up);
+                b.fe2_ours = std::mem::take(&mut self.fe2_ours);
                 b.copied = self.pres.keys().copied().collect();
                 b.fe2_spans = std::mem::take(&mut self.fe2_spans);
             }
@@ -22538,7 +22553,7 @@ impl Exec {
             let (up, gens) = (self.fe2_up.clone(), self.fe2_gens.clone());
             actions.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
         }
-        let own = super::pagetable::own_queued(self.take_own(), &self.fe2_up, &self.pending);
+        let own = super::pagetable::own_queued(self.take_own(), &self.fe2_up, &self.fe2_ours);
         let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &self.pending, ups: &self.fe2_up, dep: self.xq_dep, why: self.xq_why, images: self.xq_img, pre_on_c });
         if let Some(w) = &self.par_writes {
             w.lock().extend(&self.pending);
@@ -22555,7 +22570,7 @@ impl Exec {
             let _ = seq;
             Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited, own, xwait: 0, cpu_wait, name })
         });
-        super::pagetable::work_queued(&self.fe2_up, &self.pending);
+        super::pagetable::work_queued(&std::mem::take(&mut self.fe2_ours));
         note_batch_disp(&self.name, seq, std::mem::take(&mut self.batch_disp));
         if !self.watch_tags.is_empty() {
             crate::info!("watch batch #{seq} [{}]: {}", self.name, std::mem::take(&mut self.watch_tags).join("; "));
@@ -22729,6 +22744,7 @@ impl Exec {
         self.resident.clear();
         super::resident::dropped(&std::mem::take(&mut self.res_pages));
         self.fe2_up.clear();
+        self.fe2_ours.clear();
         self.take_own();
         self.fe2_spans.clear();
         self.fe2_mine.clear();
@@ -23622,7 +23638,7 @@ impl Exec {
         }
         self.fe2_min_want = self.fe2_min_want.min(want);
         if written {
-            super::fe2::gpu_wrote(base & !(4096 - 1), (base + size).next_multiple_of(4096));
+            self.mark_wrote(base & !(4096 - 1), (base + size).next_multiple_of(4096));
             self.fe2_marked = true;
             if wb_empty_census() && !super::fe2::c4_all_held(base, base + size) {
                 self.wb_unheld |= 1u64 << crate::engine::owner(base).min(63);
@@ -23979,7 +23995,7 @@ impl Exec {
         let r = super::fe2::ensure(lo, hi, want, ep, written, &|p| (!mine.is_empty() && mine.contains(&p)) || (run.0 != 0 && super::fe2::run_shared(p, run.0, run.1)), mine_any, &mut |a, b| self.fe2_upload(mbuf, a, b, &mut up), &fe2_armable);
         super::fe2::probe_ns(super::fe2::P_ENSURE_NS, pe);
         if written {
-            super::fe2::gpu_wrote(lo, hi);
+            self.mark_wrote(lo, hi);
         }
         // Past a label wait the CPU may write the pages it rewrites every
         // frame again before the label (FINDINGS.md 2026-10-29): a small
@@ -25360,7 +25376,7 @@ impl Exec {
             self.dispatched = false;
         }
         hal::Cmd::raw(cmd).fill_buffer(m, super::resident::mirror_at(base), len, v);
-        super::fe2::gpu_wrote(base & !4095, (base + len).next_multiple_of(4096));
+        self.mark_wrote(base & !4095, (base + len).next_multiple_of(4096));
         self.note_copied(base, len);
         if audit_ms() != 0 {
             note_mirror_only(base, len);
@@ -29671,6 +29687,17 @@ impl Exec {
     }
 
 
+    /// Pages [lo, hi) are placed for a write of the batch being recorded: the only way to
+    /// `fe2::gpu_wrote`, so that no such page is missing when the batch is queued.
+    #[inline]
+    fn mark_wrote(&mut self, lo: u64, hi: u64) {
+        super::fe2::gpu_wrote(lo, hi);
+        // (The same pool is placed over and over.)
+        if !self.fe2_ours.last().is_some_and(|&(a, b)| a <= lo && hi <= b) {
+            self.fe2_ours.push((lo, hi));
+        }
+    }
+
     /// The page table flags of the batch being closed (`SubmitSpec::own`).
     fn take_own(&mut self) -> super::pagetable::OwnFlags {
         self.own_seen = None;
@@ -30478,7 +30505,7 @@ impl Exec {
                 (b.xq.0, b.xq.1)
             };
             super::images::handed_wait();
-            let flags = super::pagetable::own_queued(b.own, &b.fe2_up, &b.writes);
+            let flags = super::pagetable::own_queued(b.own, &b.fe2_up, &b.fe2_ours);
             let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &b.writes, ups: &b.fe2_up, dep: xdep, why: xwhy, images: b.xq.2, pre_on_c });
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             let mut acts: Vec<Action> = b.eager_action.into_iter().collect();
@@ -30500,7 +30527,7 @@ impl Exec {
                 // (Deferred recording: `submit_specs` plays the lists.)
                 Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited: false, own: flags, xwait: 0, cpu_wait, name })
             });
-            super::pagetable::work_queued(&b.fe2_up, &b.writes);
+            super::pagetable::work_queued(&b.fe2_ours);
             if !b.watch_tags.is_empty() {
                 crate::info!("watch batch #{seq} [{}] (closed): {}", self.name, b.watch_tags.join("; "));
             }

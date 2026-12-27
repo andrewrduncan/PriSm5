@@ -3450,7 +3450,7 @@ pub fn queued_word(a: u64) -> u64 {
     })
 }
 
-/// A batch was queued that writes or uploads guest [lo, hi) (whole pages): `Chunk::queued`.
+/// A batch was queued that writes guest [lo, hi) (whole pages): `Chunk::queued`.
 pub fn work_queued(lo: u64, hi: u64) {
     let mut a = lo;
     while a < hi {
