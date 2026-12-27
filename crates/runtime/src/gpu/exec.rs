@@ -13220,6 +13220,10 @@ mod span_lookup_tests {
     /// the commands in their order leave: a reader submitted before the next ones are recorded (the
     /// control); a reader whose page a later chunk writes and a third one reads, both recorded
     /// before the first is submitted; a reader recorded before the earlier chunk that writes its page.
+    /// Then two queues, each its own recorder, the reader recorded ahead of the label it waits for
+    /// (`Exec::past_begin_growing`): meanwhile the other queue's work writes its page, or the title's
+    /// CPU does. There the command processor's check before the commit (`Exec::past_current_for`) may
+    /// find it, and records the work again; the same with a bound buffer in place of the table.
     #[cfg(target_os = "linux")]
     #[cfg(gpu_vulkan)]
     #[test]
@@ -13235,7 +13239,7 @@ mod span_lookup_tests {
         assert!(super::super::pagetable::address() != 0, "a device without the guest page table");
         let len = 0x1_0000u64.next_multiple_of(PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
-        const PAGES: u64 = 8;
+        const PAGES: u64 = 24;
         let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, (PAGES + 4) * len, PAGE, 3).unwrap();
         let at = crate::mem::MMAP_BASE + 0xF000_0000;
         let (code, src, out, mid) = (at, at + 0x1000_0000, at + 0x2000_0000, at + 0x3000_0000);
@@ -13324,7 +13328,7 @@ mod span_lookup_tests {
         assert_eq!(control, control_want, "one chunk after the other: the test itself is wrong");
         let found: Vec<_> = (2..5).map(|k| first_reader(k, false)).collect();
         // The reader recorded first, the writer before it in order.
-        let late: Vec<_> = (5..PAGES)
+        let late: Vec<_> = (5..8)
             .map(|k| {
                 put(page(k), 0x1100 + k as u32);
                 put(src, 0x2200 + k as u32);
@@ -13347,12 +13351,68 @@ mod span_lookup_tests {
                 (get(out), 0x2200 + k as u32)
             })
             .collect();
+        // Two queues. `table`: read through the table, else bound; `cpu`: the title's CPU writes the
+        // page, else the other queue's work does. (What was read, wanted, whether the check found it.)
+        let (mut gfx, mut acb) = (super::Exec::new("gpu-gfx").unwrap(), super::Exec::new("gpu-acb0x20").unwrap());
+        let mut ahead = |k: u64, gfx_reads: bool, table: bool, cpu: bool| {
+            let (reads, writes) = if gfx_reads { (&mut gfx, &mut acb) } else { (&mut acb, &mut gfx) };
+            let now = |e: &mut super::Exec, cp: &super::super::cp::Cp| {
+                e.begin();
+                e.dispatch(cp, [1, 1, 1], 1 | 1 << 15);
+                e.submit_for("table order test");
+                e.wait_own();
+            };
+            put(page(k), 0x1100 + k as u32);
+            put(src, 0x2200 + k as u32);
+            super::super::precache::end_scope(1);
+            let bound = command(writer, raw(page(k)), out);
+            let cp = if table { command(reader, whole(page(k)), out) } else { bound };
+            if cpu {
+                // (The page is current in the mirror, and the table says so.)
+                now(reads, &command(writer, raw(page(k)), out));
+                now(reads, &cp);
+                assert_eq!(get(out), 0x1100 + k as u32, "page {k} before");
+            }
+            put(out, 0xDEAD);
+            reads.past_begin_growing();
+            reads.begin();
+            reads.dispatch(&cp, [1, 1, 1], 1 | 1 << 15);
+            let refused = reads.stopped;
+            reads.close();
+            if cpu {
+                put(page(k), 0x2200 + k as u32);
+            } else {
+                now(writes, &command(writer, raw(src), page(k)));
+            }
+            super::super::precache::end_scope(1);
+            let need = super::super::precache::epoch() as u32;
+            // (As `Cp::past_wait_settle` asks.)
+            let found = refused || (reads.past_checks_want() < need && !reads.past_current_for(need));
+            if refused {
+                reads.past_drop();
+            } else {
+                reads.past_commit();
+                reads.wait_own();
+            }
+            (get(out), 0x2200 + k as u32, found)
+        };
+        let mut two = Vec::new();
+        for (i, (table, cpu)) in [(false, false), (true, false), (false, true), (true, true)].into_iter().enumerate() {
+            for (j, gfx_reads) in [true, false].into_iter().enumerate() {
+                let x = ahead(8 + 2 * i as u64 + j as u64, gfx_reads, table, cpu);
+                eprintln!("two queues: read on {} {}, written by {}: read {:#x}, wanted {:#x}, found by the check: {}", if gfx_reads { "gfx" } else { "compute" }, if table { "through the table" } else { "bound" }, if cpu { "the CPU" } else { "the other queue" }, x.0, x.1, x.2);
+                two.push((table, x));
+            }
+        }
         eprintln!("table order: read before a later chunk's write [first, last reader], wanted: {found:x?}; recorded before the earlier writer (read, wanted): {late:x?}");
         for (a, n) in [(code, len), (src, len), (out, len), (mid, PAGES * len), (behind, len)] {
             MEM.lock().unmap_range(a, a + n);
         }
         assert!(found.iter().all(|x| x.0 == x.1), "a reader saw its page as a later chunk's recording left the table");
         assert!(late.iter().all(|x| x.0 == x.1), "a reader recorded before the writer did not see its write");
+        let missed = |t: bool| two.iter().filter(|(table, x)| *table == t && x.0 != x.1 && !x.2).count();
+        assert_eq!(missed(false), 0, "bound buffers: the test itself is wrong");
+        assert_eq!(missed(true), 0, "read through the table ahead of a label: old data, and the check did not find it");
     }
 
     /// Two chunks of a parallel run read the same page: the first uploads it, the second leaves it to
