@@ -5560,6 +5560,7 @@ impl Cp {
                     _ => merged.push((a, n)),
                 }
             }
+            self.args_wait_all(true);
             if cpu_args || !self.args_submitted(&merged) {
                 self.sync_reads(&merged);
             }
@@ -5588,6 +5589,7 @@ impl Cp {
                     _ => merged.push((a, e - a)),
                 }
             }
+            self.args_wait_all(true);
             if cpu_args || !self.args_submitted(&merged) {
                 self.sync_reads(&merged);
             }
@@ -7470,6 +7472,32 @@ impl Cp {
         waited
     }
 
+    /// `tune args_wait`: before a CPU read of indirect arguments or counts (`plan`: before a
+    /// parallel run whose chunks read them), all GPU work submitted and completed, this queue's and
+    /// every other queue's (`wait_other_queues`), counted. A parallel recorder's reads are counted
+    /// only: its run was waited for before it began. A held stretch is not waited for.
+    fn args_wait_all(&mut self, plan: bool) {
+        if !super::tune::args_wait() {
+            return;
+        }
+        let c = &super::ARGS_WAIT;
+        if self.exec.as_ref().is_some_and(|e| e.is_deferred()) {
+            c[3].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if self.held.is_some() || self.past.is_some() || self.past_wait.is_some() {
+            c[4].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let t0 = Instant::now();
+        self.sync();
+        if super::wait_other_queues() {
+            c[1].fetch_add(1, Ordering::Relaxed);
+        }
+        c[if plan { 5 } else { 0 }].fetch_add(1, Ordering::Relaxed);
+        c[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
     /// Completes all GPU work recorded so far and its deferred effects.
     pub fn finish(&mut self) {
         self.sync();
@@ -8254,6 +8282,7 @@ impl Cp {
         if let Some(ca) = count_address {
             MDI_COUNT_FROM_MEMORY.fetch_add(1, Ordering::Relaxed);
             // The count may have been written by earlier GPU work.
+            self.args_wait_all(false);
             self.sync_reads(&[(ca, 4)]);
             let mem = if guest_readable(ca, 4) { Some(unsafe { rd32(ca) }) } else { None };
             count_src = format!("max {count}, memory {ca:#x} = {mem:?}");
@@ -8274,6 +8303,7 @@ impl Cp {
         // So may the arguments.
         if count > 0 {
             let first = self.draw_indirect_base + offset as u64;
+            self.args_wait_all(false);
             self.sync_reads(&[(first, (count.min(1 << 16) as u64 - 1) * stride + rec)]);
         }
         let size = if indexed { self.index_size() } else { Some(0) };
@@ -9324,6 +9354,7 @@ impl Cp {
                                 }
                             }
                         }
+                        self.args_wait_all(false);
                         let t0 = Instant::now();
                         if self.sync_reads(&[(a, Draw::record_bytes(indexed))]) {
                             {
@@ -9612,6 +9643,7 @@ impl Cp {
                     gpu_read = gpu;
                     if !gpu {
                         // Arguments may have been written by earlier GPU work.
+                        self.args_wait_all(false);
                         self.sync_reads(&[(a, 12)]);
                         // (Mapped now, not only in the guest's range: a title unmapped them while a
                         // capture held this queue back, and the read ended the program.)

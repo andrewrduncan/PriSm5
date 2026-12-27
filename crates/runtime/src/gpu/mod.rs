@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 301] = [
+    static ALL: [Tunable; 302] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -354,6 +354,7 @@ pub mod tune {
         Tunable { name: "seam_note", env: "DS_SEAM_NOTE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "odd_formats", env: "DS_ODD_FORMATS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "rt_first_contents", env: "DS_RT_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "args_wait", env: "DS_ARGS_WAIT", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1193,6 +1194,16 @@ pub mod tune {
 
     const RT_FIRST_CONTENTS: usize = 300;
 
+    /// `tune args_wait` (diagnosis, live, default 0): before every CPU read of indirect draw or
+    /// dispatch arguments and counts, and before a parallel run whose chunks read them, all GPU work
+    /// is submitted and completed: this queue's and every other queue's submissions (`Cp::args_wait_all`).
+    /// No overlap test: whether one-frame dropouts come from arguments read before their writer ended.
+    pub fn args_wait() -> bool {
+        get(ARGS_WAIT) != 0
+    }
+
+    const ARGS_WAIT: usize = 301;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1842,6 +1853,7 @@ pub mod tune {
         assert_eq!(ALL[SEAM_NOTE].name, "seam_note");
         assert_eq!(ALL[ODD_FORMATS].name, "odd_formats");
         assert_eq!(ALL[RT_FIRST_CONTENTS].name, "rt_first_contents");
+        assert_eq!(ALL[ARGS_WAIT].name, "args_wait");
     }
 
     #[cfg(test)]
@@ -4443,6 +4455,43 @@ struct Queue {
 
 static QUEUES: Mutex<Vec<&'static Queue>> = Mutex::new(Vec::new());
 
+/// `tune args_wait`: CPU reads that waited for all queues (on the queue's own command processor),
+/// those that gave up on another queue after `ARGS_WAIT_MAX`, the time waited (ns), reads on a
+/// parallel recorder (its run was waited for before it began), reads in a held stretch (not
+/// waited: it may be recorded again), parallel runs waited for before they began.
+pub(in crate::gpu) static ARGS_WAIT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const ARGS_WAIT_MAX: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Waits until every other queue has completed what was submitted to it so far, unless its
+/// command processor polls a label (it may wait for us) or `ARGS_WAIT_MAX` passed: whether it
+/// gave up. The calling command processor's own queue is passed over (its current submission
+/// is the one running).
+pub(in crate::gpu) fn wait_other_queues() -> bool {
+    let me = unsafe { crate::platform::os::Win32::System::Threading::GetCurrentThreadId() };
+    let snap: Vec<(&'static Queue, u64)> = QUEUES.lock().iter().filter(|q| q.tid.load(Ordering::Relaxed) != me).map(|q| (*q, q.submitted.load(Ordering::SeqCst))).collect();
+    let t0 = std::time::Instant::now();
+    for (q, n) in snap {
+        let mut g = q.pending.lock();
+        while q.done.load(Ordering::SeqCst) < n && !q.cp_waiting.load(Ordering::SeqCst) {
+            let left = ARGS_WAIT_MAX.saturating_sub(t0.elapsed());
+            if left.is_zero() {
+                return true;
+            }
+            q.done_cv.wait_for(&mut g, left.min(std::time::Duration::from_millis(2)));
+        }
+    }
+    false
+}
+
+/// The status line of `tune args_wait` (empty while it never applied).
+pub(crate) fn args_wait_line() -> String {
+    let v: Vec<u64> = ARGS_WAIT.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if v.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    format!("    arguments after all GPU work (`tune args_wait`): {} CPU reads waited ({:.1} ms in all), {} gave up on another queue after {} ms; {} parallel runs waited for before they began, {} reads on their recorders; {} reads in a held stretch not waited for\n", v[0], v[2] as f64 / 1e6, v[1], ARGS_WAIT_MAX.as_millis(), v[5], v[3], v[4])
+}
+
 fn queue(id: u32) -> &'static Queue {
     let mut qs = QUEUES.lock();
     if let Some(q) = qs.iter().find(|q| q.id == id) {
@@ -5382,3 +5431,45 @@ pub mod framegen;
 #[cfg(gpu_metal)]
 #[path = "hal/metal/framegen.rs"]
 pub mod framegen;
+
+#[cfg(test)]
+mod args_wait_tests {
+    use super::*;
+
+    fn lagging_queue(id: u32, submitted: u64, done: u64, polling: bool) -> &'static Queue {
+        Box::leak(Box::new(Queue {
+            id,
+            pending: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            done: AtomicU64::new(done),
+            submitted: AtomicU64::new(submitted),
+            done_cv: Condvar::new(),
+            cp_waiting: std::sync::atomic::AtomicBool::new(polling),
+            tid: std::sync::atomic::AtomicU32::new(1),
+        }))
+    }
+
+    /// The wait for every other queue passes over one polling a label (it may wait for us), ends
+    /// once a lagging one completes its submissions, and gives up after `ARGS_WAIT_MAX`.
+    #[test]
+    fn the_wait_for_other_queues_ends_when_they_are_done_and_never_hangs() {
+        let polling = lagging_queue(0x7001, 5, 2, true);
+        let late = lagging_queue(0x7002, 3, 2, false);
+        let stuck = lagging_queue(0x7003, 9, 0, false);
+        QUEUES.lock().extend([polling, late]);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            late.done.store(3, Ordering::SeqCst);
+            late.done_cv.notify_all();
+        });
+        let t0 = std::time::Instant::now();
+        assert!(!wait_other_queues(), "a polling queue and one that completes: no give-up");
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(5), "it waited for the lagging queue");
+        t.join().unwrap();
+        QUEUES.lock().push(stuck);
+        let t0 = std::time::Instant::now();
+        assert!(wait_other_queues(), "a queue that never completes: given up");
+        assert!(t0.elapsed() < ARGS_WAIT_MAX * 4);
+        QUEUES.lock().retain(|q| ![0x7001, 0x7002, 0x7003].contains(&q.id));
+    }
+}
