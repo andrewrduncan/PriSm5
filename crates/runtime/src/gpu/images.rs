@@ -16971,7 +16971,7 @@ impl Images {
         array_to_grow(at.iter().map(|k| (*k, self.map.get(k).is_some_and(|i| i.gpu_written))), want)
     }
 
-    /// A GPU-written color image at `key`'s address (size, format, levels) with fewer layers than
+    /// A GPU-written color image at `key`'s address (size, compatible format, levels and tiling) with fewer layers than
     /// `key`, while an image of `key` itself exists (uploaded from guest memory, or written): two
     /// images for one array. The title writes an array through a one-layer view and reads it
     /// whole (Astro Bot's procedural sky table, 10240x320, layer 0 written each frame, layer 1
@@ -16983,9 +16983,15 @@ impl Images {
         if key.ty3d || key.layers <= 1 || !Self::depth_family(key.format).is_empty() || !self.map.contains_key(key) {
             return None;
         }
-        let same = |k: &ImageKey| k.width == key.width && k.height == key.height && !k.ty3d && k.format == key.format && k.levels == key.levels;
+        let same = |k: &ImageKey| k.width == key.width && k.height == key.height && !k.ty3d && view_compatible(k.format, key.format) && k.levels == key.levels && k.cube == key.cube;
         let at = self.by_base.get(&key.base)?;
-        at.iter().filter(|k| same(k) && k.layers < key.layers && self.map.get(k).is_some_and(|i| i.gpu_written)).copied().max_by_key(|k| k.layers)
+        at.iter().filter(|k| same(k) && k.layers < key.layers && self.map.get(k).is_some_and(|i| {
+            i.gpu_written && match (i.layout, self.map[key].layout) {
+                (Some(a), Some(b)) => a.sw_mode == b.sw_mode,
+                // Without guest layout information, preserve the existing same-format rule.
+                _ => k.format == key.format,
+            }
+        })).copied().max_by_key(|k| k.layers)
     }
 
     /// The array `old` with the layers a store through `t` names (`store_to_grow`): a new image
@@ -17015,7 +17021,7 @@ impl Images {
         Ok(())
     }
 
-    /// Copies image `old`'s layers into image `into` (same address, size, format, levels; more
+    /// Copies image `old`'s layers into image `into` (same address, size, compatible format, levels; more
     /// layers), which becomes GPU-written, and drops `old` (`color_to_merge`). The caller has
     /// completed the work that used them.
     pub fn merge_layers(&mut self, old: ImageKey, into: ImageKey) -> Result<(), String> {
@@ -17072,6 +17078,8 @@ impl Images {
             }
         }
         self.gpu_bases.insert(into.base);
+        // The enlarged image owns the range now; later writes must reload it too.
+        self.index_owned(into);
         self.note_gen += 1;
         NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         gpu_images_changed(10);
@@ -30445,3 +30453,7 @@ mod export_lease_tests {
     }
 
 }
+
+#[cfg(test)]
+#[path = "images_array_views_tests.rs"]
+mod array_views_tests;
