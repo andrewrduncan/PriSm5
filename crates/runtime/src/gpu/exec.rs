@@ -25851,7 +25851,7 @@ impl Exec {
             match (c.layers, super::images::meta_layer_bytes(&c.key)) {
                 (0, _) | (_, None) => runs.push((c, None)),
                 (mask, Some(per)) => {
-                    for (start, count) in super::images::layer_runs(mask, c.key.layers) {
+                    for (start, count) in super::images::clear_runs(mask, c.key.layers, c.known.is_some()) {
                         let mut part = c;
                         part.meta = c.meta + start as u64 * per;
                         runs.push((part, Some((start, count))));

@@ -3971,9 +3971,21 @@ fn gated_parts(k: &ImageKey, layers: u128) -> Option<Vec<(u64, u32, u32)>> {
     }
     let parts = match (layers, meta_layer_bytes(k)) {
         (0, _) | (_, None) => vec![(0, 0, k.layers)],
-        (mask, Some(per)) => layer_runs(mask, k.layers).into_iter().map(|(first, n)| (first as u64 * per, first, n)).collect(),
+        (mask, Some(per)) => clear_runs(mask, k.layers, false).into_iter().map(|(first, n)| (first as u64 * per, first, n)).collect(),
     };
     (k.levels * parts.iter().map(|p| p.2).sum::<u32>() <= GATED_VIEWS_MAX).then_some(parts)
+}
+
+/// `layer_runs` for a clear of the layers in `mask`. One of unknown value (`known` false) is
+/// decided layer by layer, each by its own metadata: a write that reached the metadata of all
+/// layers (a job that stores into two layers of a shadow map binds it whole) says of none that it
+/// was cleared, and the first layer's code would clear the ones after it (`tune clear_each`).
+pub fn clear_runs(mask: u128, layers: u32, known: bool) -> Vec<(u32, u32)> {
+    let runs = layer_runs(mask, layers);
+    if known || !super::tune::clear_each() {
+        return runs;
+    }
+    runs.into_iter().flat_map(|(first, n)| (first..first + n).map(|l| (l, 1))).collect()
 }
 
 /// The runs of consecutive layers in `mask`, of `layers` layers: (first, count).
@@ -12465,10 +12477,11 @@ fn gated_clears_reach_every_level_and_layer() {
     assert_eq!(layer_runs(0b1011_0110, 8), [(1, 2), (4, 2), (7, 1)]);
     assert_eq!(layer_runs(0b1011_0110, 5), [(1, 2), (4, 1)], "layers it has not are left out");
     assert_eq!(layer_runs(u128::MAX, 200), [(0, 128)]);
-    // A layered depth surface: each run's code at its first layer's metadata.
+    // A layered depth surface: each layer's code at its own metadata.
     let depth = ImageKey { format: hal::Format::D32_SFLOAT, width: 1024, height: 1024, layers: 4, levels: 1, ..key };
     let per = meta_layer_bytes(&depth).expect("laid out layer by layer");
-    assert_eq!(gated_parts(&depth, 0b1101), Some(vec![(0, 0, 1), (2 * per, 2, 2)]));
+    assert_eq!(gated_parts(&depth, 0b1101), Some(vec![(0, 0, 1), (2 * per, 2, 1), (3 * per, 3, 1)]));
+    assert_eq!(clear_runs(0b1101, 4, true), [(0, 1), (2, 2)], "one value for all of them: together");
 }
 
 #[test]
