@@ -16771,7 +16771,7 @@ impl Images {
         if there.is_none() {
             let size: u64 = (0..old.levels).map(|m| (old.width >> m).max(1) as u64 * (old.height >> m).max(1) as u64 * 4).sum::<u64>() * old.layers as u64;
             let (image, mem, bytes) = self.create_in(new_key, big_on_small_card(&new_key))?;
-            self.to_general_as(image, format, self.first_depth(s));
+            self.to_general_as(image, format, self.first_depth(s), [0.0; 4]);
             // (Images of different formats are copied through a buffer: 4-byte texels both ways.)
             let buf = match self.detile_take(size) {
                 Ok(b) => b,
