@@ -5741,6 +5741,7 @@ impl Exec {
                 if self.held {
                     self.held_note(&[], &b.sized_writes, None);
                 } else {
+                    crate::gpu::images::recording_batch(self.batch_count);
                     crate::gpu::images::with(|im| im.note_overwrites_marked(&b.sized_writes, &b.marked_writes));
                 }
             }

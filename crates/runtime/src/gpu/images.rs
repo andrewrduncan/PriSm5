@@ -17144,6 +17144,7 @@ impl Images {
         if has_stencil(key.format) && super::tune::stencil_feed() {
             let at = STENCIL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             self.clear_noted.insert(key, at);
+            noted_by(key.base, true);
         }
     }
 
@@ -17180,7 +17181,7 @@ impl Images {
     /// with it. A clear noted since keeps its number for its own turn.
     pub fn stencil_fast_cleared(&mut self, depth: &ImageKey, epoch: Option<u64>) {
         let now = self.clear_noted.get(depth).copied();
-        if now.is_some() && note_stays(Settles::Stencil, epoch.unwrap_or(0), now.unwrap_or(0), note_order()) {
+        if now.is_some() && note_stays(Settles::Stencil, Some(depth), epoch.unwrap_or(0), now.unwrap_or(0), note_order()) {
             if self.stencil_due.get(depth).is_some_and(|&(_, w)| epoch.is_some_and(|c| c > w)) {
                 self.drop_stencil_feed(depth);
             }
@@ -18633,6 +18634,7 @@ impl Images {
                 }
                 OVERWRITE_BY.lock().insert(k.base, (b, n));
                 *OVER_NOTES.lock().entry(k.base).or_default() += 1;
+                noted_by(k.base, false);
             }
         }
     }
@@ -18910,7 +18912,7 @@ impl Images {
         let same: Vec<ImageKey> = same.into_iter().map(|(k, _)| k).filter(|k| {
             let now = over_notes(k.base);
             let then = notes.iter().find(|n| n.0 == *k).map_or(now, |n| n.1);
-            !self.map.get(k).is_some_and(|i| i.overwritten) || !note_stays(Settles::HeldClear, then, now, note_order())
+            !self.map.get(k).is_some_and(|i| i.overwritten) || !note_stays(Settles::HeldClear, Some(k), then, now, note_order())
         }).collect();
         self.single_settled(&same);
         if !gone.is_empty() {
@@ -20425,7 +20427,7 @@ impl Images {
     /// `clear_supersedes_overwrite` for work recorded since `notes` writes were noted over `k`'s
     /// memory (`over_notes`): one noted since is not covered by it, its mark stays.
     pub fn supersedes_overwrite_noted(&mut self, k: &ImageKey, notes: u64, at: Settles) {
-        if self.map.get(k).is_some_and(|i| i.overwritten) && !note_stays(at, notes, over_notes(k.base), note_order()) {
+        if self.map.get(k).is_some_and(|i| i.overwritten) && !note_stays(at, Some(k), notes, over_notes(k.base), note_order()) {
             self.clear_supersedes_overwrite(k);
         }
     }
@@ -20650,7 +20652,7 @@ impl Images {
         let renewed: Vec<ImageKey> = first_mentions(keys).filter(|k| self.map.get(k).is_some_and(|i| i.overwritten)).filter(|k| {
             let then = keys.iter().position(|x| x == *k).and_then(|i| notes.get(i)).copied();
             let now = over_notes(k.base);
-            note_stays(Settles::CpuReload, then.unwrap_or(now), now, note_order())
+            note_stays(Settles::CpuReload, Some(k), then.unwrap_or(now), now, note_order())
         }).copied().collect();
         self.reload_marked(keys);
         for k in &renewed {
@@ -24920,14 +24922,40 @@ pub static NOTES_RENEWED: [[std::sync::atomic::AtomicU64; 2]; 5] = [const { [con
 
 /// The note listed as `then` is settled at `at`, and is `now`: whether it stays, having been
 /// renewed. Counted either way.
-fn note_stays(at: Settles, then: u64, now: u64, order: bool) -> bool {
+fn note_stays(at: Settles, k: Option<&ImageKey>, then: u64, now: u64, order: bool) -> bool {
     let c = &NOTES_RENEWED[at as usize];
     c[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if then == now {
         return false;
     }
-    c[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let n = c[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // (Which of the two the title meant last is not known here: both sides said for the first 20.)
+    if let Some(k) = k.filter(|_| n < 20) {
+        let by = NOTED_BY.lock().get(&(k.base, at == Settles::Stencil)).map_or("not known".into(), |(t, batch, seq, when)| {
+            format!("{} batch {batch} (next submission {seq}), {:.2} ms ago", t.name().unwrap_or("?"), when.elapsed().as_secs_f64() * 1e3)
+        });
+        crate::info!("notes: {at:?}: image {:#x} {}x{} {:?} renewed by {by}; settled by {} batch {} (next submission {}); the newer note {}",
+            k.base, k.width, k.height, k.format, std::thread::current().name().unwrap_or("?"), RECORDS_BATCH.get(), super::exec::next_seq(), if order { "stays" } else { "goes with it" });
+    }
     order
+}
+
+thread_local! {
+    /// The number of the batch the executor of this thread records (`recording_batch`).
+    static RECORDS_BATCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Said before work notes or settles something, for the report of `note_stays`.
+pub fn recording_batch(n: u64) {
+    RECORDS_BATCH.set(n);
+}
+
+/// Who noted a write over the images at a base, or (true) a clear of their stencil, last: the
+/// thread, its batch, the next submission's number then, and when.
+static NOTED_BY: parking_lot::Mutex<std::collections::BTreeMap<(u64, bool), (std::thread::Thread, u64, u64, std::time::Instant)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+fn noted_by(base: u64, stencil: bool) {
+    NOTED_BY.lock().insert((base, stencil), (std::thread::current(), RECORDS_BATCH.get(), super::exec::next_seq(), std::time::Instant::now()));
 }
 
 #[test]
@@ -24935,9 +24963,9 @@ fn a_renewed_note_stays_and_is_counted_with_the_order_off_too() {
     use std::sync::atomic::Ordering::Relaxed;
     let c = &NOTES_RENEWED[Settles::Copy as usize];
     let before = [c[0].load(Relaxed), c[1].load(Relaxed)];
-    assert!(!note_stays(Settles::Copy, 4, 4, true));
-    assert!(note_stays(Settles::Copy, 4, 5, true));
-    assert!(!note_stays(Settles::Copy, 4, 5, false));
+    assert!(!note_stays(Settles::Copy, None, 4, 4, true));
+    assert!(note_stays(Settles::Copy, None, 4, 5, true));
+    assert!(!note_stays(Settles::Copy, None, 4, 5, false));
     assert!(c[0].load(Relaxed) >= before[0] + 3 && c[1].load(Relaxed) >= before[1] + 2);
 }
 

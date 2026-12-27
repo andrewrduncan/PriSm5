@@ -25474,6 +25474,7 @@ impl Exec {
                 }
             }
         }
+        super::images::recording_batch(self.batch_count);
         let clears = super::images::with(|im| im.take_clears(keys));
         let none = clears.is_empty();
         self.record_fast_clears(clears, check);
@@ -26408,6 +26409,7 @@ impl Exec {
         if self.stop_image == 0 && super::tune::cp_classes() {
             self.stop_image = keys.iter().find(|k| super::images::with(|im| im.overwrites_pending(std::slice::from_ref(k)))).map_or(keys[0].base, |k| k.base);
         }
+        super::images::recording_batch(self.batch_count);
         let notes: Vec<u64> = keys.iter().map(|k| super::images::over_notes(k.base)).collect();
         self.flush_for("overwritten image");
         if self.stopped {
@@ -29777,6 +29779,7 @@ impl Exec {
         self.stop_image = 0;
         // (Single-colour clears settled before the overwrites: a write after one still reloads.)
         // (Those whose image was replaced since go back into the overwrites.)
+        super::images::recording_batch(self.batch_count);
         let singles = self.held_singles.take();
         let notes = self.held_singles.take_notes();
         if !singles.is_empty() {
@@ -33219,6 +33222,7 @@ impl Exec {
                     None
                 };
                 if skip || self.fill_in_place_parts(base, len, v, parts.as_deref())? {
+                    super::images::recording_batch(self.batch_count);
                     let zeroed = if self.held {
                         self.held_fill(base, len, v)
                     } else {
@@ -33349,6 +33353,7 @@ impl Exec {
         let writes_here = std::mem::take(&mut bound.writes);
         let sized_here = std::mem::take(&mut bound.sized_writes);
         let marked_here = std::mem::take(&mut bound.marked_writes);
+        super::images::recording_batch(self.batch_count);
         let fill = verify::fill_value(&p);
         // The same writes as this executor's last dispatch, with nothing
         // changed since in the structures they were noted in. The notes
