@@ -209,7 +209,10 @@ impl Dispatch {
     pub fn run_original(&self) -> Result<Vec<Vec<u8>>, String> {
         let mut bufs = Vec::with_capacity(self.buffers.len() + 1);
         for (k, (orig, data)) in self.buffers.iter().enumerate() {
-            let at = memory_from(*orig, data.len() as u64, &format!("run-dispatch buffer {k}"))?;
+            // (Run again: the buffers are still mapped there from the last run and take their
+            // contents from the pages anew.)
+            let again = super::cp::guest_readable(*orig, data.len() as u64);
+            let at = if again { *orig } else { memory_from(*orig, data.len() as u64, &format!("run-dispatch buffer {k}"))? };
             if at != *orig {
                 return Err(format!("buffer {k}: {orig:#x} taken, placed at {at:#x}"));
             }
@@ -218,7 +221,7 @@ impl Dispatch {
         }
         let len = self.code.len() as u64 * 4;
         let inside = bufs.iter().any(|b| self.code_orig >= b.at && self.code_orig + len <= b.at + b.len);
-        if !inside {
+        if !inside && !super::cp::guest_readable(self.code_orig, len) {
             let at = memory_from(self.code_orig, len, "run-dispatch program")?;
             if at != self.code_orig {
                 return Err(format!("program: {:#x} taken, placed at {at:#x}", self.code_orig));
