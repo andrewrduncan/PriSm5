@@ -965,7 +965,10 @@ mod tests {
     /// barrier in the body, `v37 -= 1`, back. Every invocation counts its passes: 10, and the
     /// byte 9. Once without LDS, once with LDS around the barrier (translated in lockstep, as the
     /// hair's programs are); the interpreter ran that program's loop 10 times, the card once.
-    fn solver_loop_case(lds: bool) {
+    /// `vcc_saved`: as that program, the body keeps EXEC in VCC (all lanes: VCC all ones) and
+    /// restores it before the count down, so the top's compare must replace both halves of VCC:
+    /// the card ran a pass with the count at -1 in every lane there (jt9n7).
+    fn solver_loop_case(lds: bool, vcc_saved: bool) {
         use rdna::asm::{Asm, Src};
         crate::mem::reserve_guest_range().unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
@@ -993,6 +996,10 @@ mod tests {
         if lds {
             a.ds("ds_read_b32", 6, 5, 0, 0, 0);
             a.sopp("s_waitcnt", 0);
+        }
+        if vcc_saved {
+            a.sop1("s_mov_b64", rdna::OP_VCC_LO, Src::S(rdna::OP_EXEC_LO));
+            a.sop1("s_mov_b64", rdna::OP_EXEC_LO, Src::S(rdna::OP_VCC_LO));
         }
         a.vop2("v_add_u32", 2, Src::I(1), 2);
         a.vop2("v_add_u32", 37, Src::I(-1), 37);
@@ -1024,20 +1031,34 @@ mod tests {
         let passes: Vec<u32> = got.iter().step_by(2).copied().collect();
         let byte: Vec<u32> = got.iter().skip(1).step_by(2).copied().collect();
         let odd = |v: &[u32], want: u32| v.iter().enumerate().filter(|(_, x)| **x != want).take(4).map(|(i, x)| format!("{i}: {x:#x}")).collect::<Vec<_>>();
-        assert!(byte.iter().all(|&x| x == 9), "SDWA BYTE_2 of 0x00090000 (lds {lds}): {:?}", odd(&byte, 9));
-        assert!(passes.iter().all(|&x| x == 10), "passes (lds {lds}): {:?}", odd(&passes, 10));
+        assert!(byte.iter().all(|&x| x == 9), "SDWA BYTE_2 of 0x00090000 (lds {lds}, vcc_saved {vcc_saved}): {:?}", odd(&byte, 9));
+        assert!(passes.iter().all(|&x| x == 10), "passes (lds {lds}, vcc_saved {vcc_saved}): {:?}", odd(&passes, 10));
     }
 
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn a_wave64_solver_loop_runs_its_byte_counted_passes() {
-        solver_loop_case(false);
+        solver_loop_case(false, false);
     }
 
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn a_wave64_solver_loop_in_lockstep_runs_its_byte_counted_passes() {
-        solver_loop_case(true);
+        solver_loop_case(true, false);
+    }
+
+    /// The lockstep loop with EXEC kept in VCC in the body, as the hair's first stage has it.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_wave64_solver_loop_in_lockstep_keeping_exec_in_vcc_runs_its_byte_counted_passes() {
+        solver_loop_case(true, true);
+    }
+
+    /// The same without LDS.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_wave64_solver_loop_keeping_exec_in_vcc_runs_its_byte_counted_passes() {
+        solver_loop_case(false, true);
     }
 
     fn register_dump_case(wave64: bool, threads: u32, lds: bool) {
