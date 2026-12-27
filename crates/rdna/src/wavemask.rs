@@ -805,9 +805,16 @@ pub fn lane_pattern_at(code: &[Inst], wave64: bool) -> Option<u32> {
             }
             Enc::Sopk if name == "s_movk_i32" => put(pat, ins.sdst(), !matches!(ins.w0 & 0xFFFF, 0 | 0xFFFF), false),
             _ => {
-                // Any other scalar write ends a pattern there: found by what `step` writes.
+                // A branch on VCC reads it as a mask.
+                hit |= matches!(name, "s_cbranch_vccz" | "s_cbranch_vccnz") && pat[OP_VCC_LO as usize];
+                // A scalar load's value may hold any lanes' bits (a list of lane masks in memory:
+                // a writer that set EXEC from its group's 64-bit mask ran every lane by the mask's
+                // bit 0 outside wave-mask mode, and a group without lane 0 stored nothing). It
+                // counts only where it reaches a use as a mask, as a constant's does. Any other
+                // scalar write ends a pattern there: found by what `step` writes.
+                let loaded = ins.enc == Enc::Smem;
                 for r in scalar_writes(ins, wave64) {
-                    put(pat, r, false, false);
+                    put(pat, r, loaded, false);
                 }
             }
         }
@@ -1177,6 +1184,42 @@ mod tests {
             assert_eq!(code[0].base_name(), Some("s_mov_b64"));
             assert!(!lane_patterns(&code, true));
         }
+    }
+
+    /// A lane mask loaded from memory: written to EXEC straight (a table writer's shape) or
+    /// through `s_and_b64` with EXEC, or branched on in VCC, needs the wave's whole masks, in a
+    /// wave of 64 and of 32; a loaded value used otherwise (an offset) does not.
+    #[test]
+    fn loaded_lane_masks_are_found() {
+        let names = |code: &[Inst]| code.iter().map(|i| i.base_name().unwrap_or("?")).collect::<Vec<_>>();
+        // s_buffer_load_dwordx2 s[8:9], s[0:3], 0 ; s_waitcnt 0 ; s_mov_b64 exec, s[8:9] ;
+        // s_buffer_load_dword s10, s[0:3], 8 ; s_endpgm
+        let straight = [0xF424_0200, 0xFA00_0000, 0xBF8C_0000, 0xBEFE_0408, 0xF420_0280, 0xFA00_0008, 0xBF81_0000];
+        let code = crate::decode_program(&straight).unwrap();
+        assert_eq!(names(&code), ["s_buffer_load_dwordx2", "s_waitcnt", "s_mov_b64", "s_buffer_load_dword", "s_endpgm"]);
+        assert_eq!(lane_pattern_at(&code, true), Some(code[2].pc));
+        // Through s_and_b64 exec, exec, s[8:9].
+        let mut through = straight;
+        through[3] = 0x87FE_087E;
+        let code = crate::decode_program(&through).unwrap();
+        assert_eq!(code[2].base_name(), Some("s_and_b64"));
+        assert!(lane_patterns(&code, true));
+        // A wave of 32: s_buffer_load_dword s8 ; s_mov_b32 exec_lo, s8.
+        let w32 = [0xF420_0200, 0xFA00_0000, 0xBF8C_0000, 0xBEFE_0308, 0xBF81_0000];
+        let code = crate::decode_program(&w32).unwrap();
+        assert_eq!(names(&code), ["s_buffer_load_dword", "s_waitcnt", "s_mov_b32", "s_endpgm"]);
+        assert!(lane_patterns(&code, false));
+        // In VCC, branched on: s_mov_b64 vcc, s[8:9] ; s_cbranch_vccz +0.
+        let vcc = [0xF424_0200, 0xFA00_0000, 0xBF8C_0000, 0xBEEA_0408, 0xBF86_0000, 0xBF81_0000];
+        let code = crate::decode_program(&vcc).unwrap();
+        assert_eq!(names(&code), ["s_buffer_load_dwordx2", "s_waitcnt", "s_mov_b64", "s_cbranch_vccz", "s_endpgm"]);
+        assert_eq!(lane_pattern_at(&code, true), Some(code[3].pc));
+        // Not a mask: the loaded dwords an offset (v_add_u32 v1, s8, v1 ; s_add_u32 s10, s9, 4).
+        let offset = [0xF424_0200, 0xFA00_0000, 0xBF8C_0000, 0x4A02_0208, 0x800A_8409, 0xBF81_0000];
+        let code = crate::decode_program(&offset).unwrap();
+        assert_eq!(names(&code), ["s_buffer_load_dwordx2", "s_waitcnt", "v_add_u32", "s_add_u32", "s_endpgm"]);
+        assert!(!lane_patterns(&code, true));
+        assert!(!lane_patterns(&code, false));
     }
 
     fn enc_vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
