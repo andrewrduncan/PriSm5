@@ -939,7 +939,7 @@ mod tests {
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn a_register_dump_reaches_the_debug_buffer() {
-        register_dump_case(false, 64);
+        register_dump_case(false, 64, false);
     }
 
     /// The same as wave64 in a group of 1024 (16 waves), as the hair's physics programs run: the
@@ -947,14 +947,32 @@ mod tests {
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn a_wave64_register_dump_of_a_group_of_1024_reaches_the_debug_buffer() {
-        register_dump_case(true, 1024);
+        register_dump_case(true, 1024, false);
     }
 
-    fn register_dump_case(wave64: bool, threads: u32) {
+    /// The same with LDS between barriers, so that the program is translated in lockstep (LDS,
+    /// no wave scalars), as the hair's physics programs are: their dumps came back empty with the
+    /// debug buffer bound.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_lockstep_register_dump_of_a_group_of_1024_reaches_the_debug_buffer() {
+        register_dump_case(true, 1024, true);
+    }
+
+    fn register_dump_case(wave64: bool, threads: u32, lds: bool) {
         use rdna::asm::{Asm, Src};
         let mut a = Asm::new();
         a.vop2("v_add_u32", 1, Src::L(0x100), 0);
         a.vop1("v_mov_b32", 2, Src::V(1));
+        if lds {
+            // v3 = 4 * index; LDS[v3] = v1; barrier; v4 = LDS[v3].
+            a.vop2("v_lshlrev_b32", 3, Src::L(2), 0);
+            a.ds("ds_write_b32", 0, 3, 1, 0, 0);
+            a.sopp("s_waitcnt", 0);
+            a.sopp("s_barrier", 0);
+            a.ds("ds_read_b32", 4, 3, 0, 0, 0);
+            a.sopp("s_waitcnt", 0);
+        }
         // (Padding past the 256 bytes the code hash names a program by.)
         for _ in 0..70 {
             a.sopp("s_nop", 0);
@@ -977,7 +995,7 @@ mod tests {
             threads: [threads, 1, 1],
             groups: [1, 1, 1],
             sized: None,
-            lds: 0,
+            lds: if lds { threads * 4 } else { 0 },
             code_orig: 0,
             code,
             user: vec![],
