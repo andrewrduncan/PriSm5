@@ -809,6 +809,7 @@ fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, 
     // (Big programs a few at a time, and `DS_COMPILE_WORKERS`, as on Vulkan: `compile::big_permit`.)
     let _big = crate::gpu::compile::big_permit(spirv.len());
     let _permit = crate::gpu::compile::driver_permit();
+    let _making = crate::gpu::pcache::making();
     let store = super::super::store::global();
     let msl = store.to_msl(spirv, dispatch_base)?;
     if msl.stage != shader::Stage::Compute {
@@ -1078,11 +1079,13 @@ impl GpuBackend for Metal {
     }
     fn build_graphics(b: &GfxBuild) -> Result<Built<Pipeline, PipelineLayout, BindLayout>, String> {
         dump_stages(b.stages.iter().map(|s| s.spirv));
+        let making = crate::gpu::pcache::making();
         let gfx = render::compile(b).map_err(|e| {
             let e = format!("{e} ({})", (b.describe)());
             dump_failure('g', b.stages.iter().map(|s| s.spirv), &e);
             e
         })?;
+        drop(making);
         let set_layout = Self::create_bind_layout(b.bindings, b.push_mode)?;
         let layout = match Self::create_pipeline_layout(Some(set_layout), b.push_constants) {
             Ok(l) => l,
