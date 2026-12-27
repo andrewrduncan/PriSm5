@@ -2946,6 +2946,9 @@ impl<'a, E: Env> Group<'a, E> {
                         (0, 0, 0)
                     };
                     let zref = if mods.compare { f(ar(mods.offset as usize)) } else { 0.0 };
+                    // (A fixed-point image, FORMAT 1 = 8_UNORM or 7 = 16_UNORM: the reference clamped
+                    // to 0..1, NaN to 0, as the hardware does for fixed-point depth.)
+                    let zref = if mods.compare && matches!(t.format, 1 | 7) { if zref.is_nan() { 0.0 } else { zref.clamp(0.0, 1.0) } } else { zref };
                     let (uu, vv) = (f(ar(k0)), f(ar(k0 + 1)));
                     let slice = if dim == 5 { f(ar(k0 + 2)).round().max(0.0) as u32 } else { 0 };
                     let lod_in = if mods.lod { f(ar(k0 + if dim == 5 || dim == 2 { 3 } else { 2 })) } else { 0.0 };
