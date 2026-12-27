@@ -78,6 +78,21 @@ pub fn compiling_quiet() -> u64 {
     QUIET_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Of [`compiling`], those Apple's compiler works on now ([`from_source`]): the others are loaded
+/// from what an earlier start saved.
+pub fn compiling_source() -> u64 {
+    SOURCE_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Work of Apple's compiler, until dropped (a library's source, a pipeline no archive holds).
+pub fn from_source() -> Making {
+    let c = if QUIET.with(|q| q.get()) { &SOURCE_QUIET } else { &SOURCE_ACTIVE };
+    c.fetch_add(1, Ordering::Relaxed);
+    Making(c)
+}
+
+static SOURCE_ACTIVE: AtomicU64 = AtomicU64::new(0);
+static SOURCE_QUIET: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static QUIET_ACTIVE: AtomicU64 = AtomicU64::new(0);
 

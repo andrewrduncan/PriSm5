@@ -70,6 +70,11 @@ pub fn compiling() -> u64 {
     SOURCE_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// [`compiling`]: it counts nothing else here (on Metal it counts loads too).
+pub fn compiling_source() -> u64 {
+    compiling()
+}
+
 /// Pipelines being compiled from source now on quiet threads (`quiet_thread`), which
 /// [`compiling`] leaves out.
 pub fn compiling_quiet() -> u64 {
