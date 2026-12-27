@@ -1720,8 +1720,17 @@ fn host_write_end_in(lo: u64, hi: u64) {
     }
 }
 
+/// The upload batch of the page holding `addr` (0: none pending or done since its last change),
+/// for diagnosis (`age`).
+pub fn upload_seq(addr: u64) -> u64 {
+    chunk(addr, false).map_or(0, |c| c.seqs[idx(addr)].load(Ordering::Acquire))
+}
+
 /// The batch that uploads `pages` was submitted as `seq`.
 pub fn submitted(pages: &[u64], seq: u64) {
+    if super::age::on() {
+        super::age::uploaded(pages, seq);
+    }
     for &p in pages {
         if let Some(c) = chunk(p, false) {
             let _ = c.seqs[idx(p)].compare_exchange(PENDING, seq, Ordering::AcqRel, Ordering::Acquire);

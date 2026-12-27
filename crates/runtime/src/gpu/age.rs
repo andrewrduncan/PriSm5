@@ -63,9 +63,21 @@ fn values() -> String {
             *v = f32::from_bits(unsafe { std::ptr::read_volatile(::platform::guestspace::host(a + 4 * k as u64) as *const u32) });
         }
         let t = translation(&m);
-        out.push(format!("{a:#x}:({:.4},{:.4},{:.4})", t[0], t[1], t[2]));
+        // (The page's copy in the mirror, which the card binds where it reads through the
+        // table: its state bits (1 valid, 2 armed, 8 host, 16 volatile, 32 GPU-written, 64
+        // clean) and its upload batch.)
+        out.push(format!("{a:#x}:({:.4},{:.4},{:.4})s{:02x}u{}", t[0], t[1], t[2], super::resident::state(a), super::resident::upload_seq(a)));
     }
     out.join(" ")
+}
+
+/// An upload batch `seq` of mirror pages submitted now: logged when it holds a listed bone's
+/// page, with the bone's value as guest memory holds it at this moment (what the copy gets).
+pub fn uploaded(pages: &[u64], seq: u64) {
+    let hit: Vec<u64> = bones().iter().copied().filter(|&a| pages.iter().any(|&p| a & !0xfff == p & !0xfff)).collect();
+    if !hit.is_empty() && room() {
+        crate::info!("age: upload #{seq} of {} pages holds bones {:x?} at {} {}", pages.len(), hit, stamp(), values());
+    }
 }
 
 fn stamp() -> String {
