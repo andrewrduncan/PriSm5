@@ -404,6 +404,48 @@ pub fn set_image_dumps(bases: Vec<u64>) {
 /// (overrides `DS_CAPTURE_DRAWS`).
 static DRAW_RANGE: Mutex<Option<(u64, u64)>> = Mutex::new(None);
 
+/// How many layers of a 2D array a capture writes raw, one file each, when one layer is
+/// `layer_bytes`: all that fit `budget` (`DS_CAPTURE_LAYER_BYTES`, default 64 MiB: a light
+/// list of 16x16-pixel tiles with 256 layers is 5 MiB, a 4K target's history 66 MiB a layer).
+fn layers_within(layer_bytes: u64, layers: u32, budget: u64) -> u32 {
+    if layer_bytes == 0 {
+        return layers;
+    }
+    (budget / layer_bytes).min(layers as u64) as u32
+}
+
+fn layer_budget() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("DS_CAPTURE_LAYER_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(64 << 20))
+}
+
+/// Every layer of a listed 2D array after a dispatch wrote it, raw, while the budget lasts
+/// (layer 0 is the plain dump's): which tile of which list holds what.
+fn dump_layers(dir: &std::path::Path, name: &str, t: &super::desc::Tsharp, s: &mut String) {
+    if t.ty != 13 || t.depth <= 1 {
+        return;
+    }
+    let (first, n) = (t.base_array as u32, t.depth as u32);
+    let mut written = 0;
+    for l in first.max(1)..n {
+        match super::images::with(|im| im.snapshot_layer(t, l)) {
+            Ok((k, raw)) => {
+                if written == 0 && layers_within(raw.len() as u64, n - first, layer_budget()) < n - first {
+                    let _ = writeln!(s, "      layers of {:#x}: {} of them past DS_CAPTURE_LAYER_BYTES, not written", t.base, n - first);
+                    return;
+                }
+                let _ = std::fs::write(dir.join(name.replace(".png", &format!("_l{l}_{}x{}x{}.raw", k.width, k.height, super::images::texel_bytes(k.format)))), raw);
+                written += 1;
+            }
+            Err(e) => {
+                let _ = writeln!(s, "      layer {l} of {:#x}: {e}", t.base);
+                return;
+            }
+        }
+    }
+    let _ = writeln!(s, "      layers of {:#x} after dispatch: {} more raw ({}..{})", t.base, written, first.max(1), n);
+}
+
 pub fn set_draw_range(r: (u64, u64)) {
     *DRAW_RANGE.lock() = Some(r);
 }
@@ -1369,6 +1411,9 @@ pub fn dispatch(cp: &Cp, what: &str) {
                         if let Ok((raw, w, h, texel)) = super::images::with(|im| im.snapshot_raw(t)) {
                             let _ = std::fs::write(dir.join(name.replace(".png", &format!("_{w}x{h}x{texel}.raw"))), raw);
                         }
+                        if !only.is_empty() {
+                            dump_layers(&dir, &name, t, &mut s);
+                        }
                     }
                     // The watched pixel (scaled from the presented image's size).
                     let watch = watched.and_then(|(x, y)| watch_image(t, x, y, false));
@@ -1394,6 +1439,15 @@ pub fn dispatch(cp: &Cp, what: &str) {
 
 #[cfg(test)]
 mod saved_tests {
+    #[test]
+    fn a_light_lists_layers_fit_and_a_large_history_does_not() {
+        // 96x54 R32 tiles, 256 lists: 5.3 MB in all, inside the 64 MiB default.
+        assert_eq!(super::layers_within(96 * 54 * 4, 256, 64 << 20), 256);
+        // Eight 3840x2160 RGBA16F layers: only what fits.
+        assert_eq!(super::layers_within(3840 * 2160 * 8, 8, 64 << 20), 1);
+        assert_eq!(super::layers_within(0, 4, 64 << 20), 4);
+    }
+
     #[test]
     fn watched_texels_compare_per_pixel_and_per_capture() {
         super::watch_reset();
