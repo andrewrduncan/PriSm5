@@ -734,6 +734,11 @@ pub struct Spec {
     /// pixel shading waits (`pops_waits`) then runs its body as one ordered critical section
     /// (`PixelInterlockOrderedEXT`), as the console orders them; without it the waits only pass.
     pub pops_interlock: bool,
+    /// Multisampled resources (T# types 14/15, instruction dims 6/7) are multisampled images on
+    /// the host (the runtime's `tune msaa_real`): declared `MS`, and every access names its sample
+    /// (the instruction's fragment coordinate, sample 0 for sampling instructions). false: they are
+    /// single-sampled images, and a sample index reads and writes the one texel (`mem::image`).
+    pub ms_real: bool,
     /// Compute: the device's subgroups can be the program's waves: 32 lanes, or 64 for a module
     /// that asks for them ([`WAVE_SUBGROUPS_MARK`]), and it reconverges maximally (`VK_KHR_shader_maximal_reconvergence`): the invocations a block
     /// runs together are the lanes EXEC has on. A single wave whose lockstep comes only from
@@ -5539,6 +5544,7 @@ impl Spec {
             pt_linear: false,
             lds_device: false,
             pops_interlock: false,
+            ms_real: false,
             wave_sg64: false,
             pair_waves: false,
             partial: false,
@@ -6498,13 +6504,19 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                     ImageDim::Cube => (spirv::Dim::DimCube, 0, 0),
                     ImageDim::CubeArray => (spirv::Dim::DimCube, 1, 0),
                     ImageDim::D1Array | ImageDim::D2Array => (spirv::Dim::Dim2D, 1, 0),
-                    // (Multisampled resources are single-sampled images on the host: the runtime
-                    // makes no multisampled image, and a multisampled declaration never matched
-                    // the image bound. Sample fetches read level 0, `mem::ms_fetch`.)
-                    ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0, 0),
-                    ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1, 0),
+                    // (Without `ms_real`, multisampled resources are single-sampled images on the
+                    // host: a multisampled declaration would not match the image bound. Sample
+                    // fetches read level 0, `mem::ms_fetch`. With it they are multisampled.)
+                    ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0, tr.spec.ms_real as u32),
+                    ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1, tr.spec.ms_real as u32),
                 };
                 let storage = r.written;
+                if ms == 1 && storage {
+                    tr.b.capability(Capability::StorageImageMultisample);
+                    if arrayed == 1 {
+                        tr.b.capability(Capability::ImageMSArray);
+                    }
+                }
                 let mips = storage && spec.mip_views && mip_res.contains(&i);
                 let format = match (atomic_res.contains(&i), class) {
                     _ if wide && class == NumClass::Uint => spirv::ImageFormat::R64ui,
@@ -9938,6 +9950,7 @@ impl Spec {
             pt_linear,
             lds_device,
             pops_interlock,
+            ms_real,
             wave_sg64,
             pair_waves,
             partial,
@@ -9994,6 +10007,7 @@ impl Spec {
             *bvh_hw,
             *pair_waves,
             *pops_interlock,
+            *ms_real,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -10289,6 +10303,7 @@ impl Spec {
             bvh_hw: f(42),
             pair_waves: f(43),
             pops_interlock: f(44),
+            ms_real: f(45),
             base_instance_sgpr,
             sgpr_pc,
             addresses: f(20),
@@ -10393,6 +10408,7 @@ pub(crate) mod tests {
         s.pt_linear = b();
         s.lds_device = b();
         s.pops_interlock = b();
+        s.ms_real = b();
         s.wave_sg64 = b();
         s.pair_waves = b();
         s.partial = b();
@@ -11517,7 +11533,11 @@ pub(crate) mod tests {
             for inst in 0..8u32 {
                 for dim in [D1, D2, D3, Cube, D1Array, D2Array, D2Msaa, D2MsaaArray, CubeArray] {
                     for class in [NumClass::Float, NumClass::Uint] {
-                        for pixel in [false, true] {
+                        for (pixel, ms_real) in [(false, false), (true, false), (false, true), (true, true)] {
+                            // (`ms_real` changes only multisampled resources.)
+                            if ms_real && !matches!(dim, D2Msaa | D2MsaaArray) {
+                                continue;
+                            }
                             let words = [(0x3C << 26) | ((op.0 as u32) << 18) | (1 << 8) | (inst << 3), 4 << 8 | 2 << 21, 0xBF81_0000];
                             let Ok(code) = crate::decode_program(&words) else { continue };
                             let plan = crate::analysis::analyze(&code, 12, 0);
@@ -11525,6 +11545,7 @@ pub(crate) mod tests {
                             if pixel {
                                 spec.stage = Stage::Fragment;
                             }
+                            spec.ms_real = ms_real;
                             spec.user_sgprs = 12;
                             spec.resources = plan.resources.iter().map(|r| match r.kind {
                                 ResKind::Image => ResSpec::Image { dim, class, depth: false, order: 0 },
@@ -11533,7 +11554,7 @@ pub(crate) mod tests {
                             let Ok(out) = translate(&code, &plan, &spec) else { continue };
                             made += 1;
                             if let Err(e) = spirv_val(&out.spirv) {
-                                bad.push(format!("{name} DIM {inst} on {dim:?} {class:?} pixel {pixel}: {}", e.lines().next().unwrap_or("")));
+                                bad.push(format!("{name} DIM {inst} on {dim:?} {class:?} pixel {pixel} ms_real {ms_real}: {}", e.lines().next().unwrap_or("")));
                             }
                         }
                     }
@@ -11542,6 +11563,38 @@ pub(crate) mod tests {
         }
         assert!(made > 1000, "{made} modules");
         assert!(bad.is_empty(), "{} of {made} invalid:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    /// With `ms_real` a multisampled resource is a multisampled image (MS 1) and a dim-6 load or
+    /// store names the sample its third coordinate holds; without it the image is single-sampled
+    /// and no sample is named (as before 2026-12-27).
+    #[test]
+    fn ms_real_keeps_the_sample_of_a_multisampled_access() {
+        use crate::tables::*;
+        for name in ["image_load", "image_store"] {
+            let op = MIMG.iter().find(|(_, x)| x.split('/').next() == Some(name)).unwrap().0 as u32;
+            for ms_real in [false, true] {
+                let words = [(0x3C << 26) | (op << 18) | (1 << 8) | (6 << 3), 4 << 8 | 2 << 21, 0xBF81_0000];
+                let code = crate::decode_program(&words).unwrap();
+                let plan = crate::analysis::analyze(&code, 12, 0);
+                let mut spec = cs_spec([64, 1, 1]);
+                spec.user_sgprs = 12;
+                spec.ms_real = ms_real;
+                spec.resources = plan.resources.iter().map(|r| match r.kind {
+                    ResKind::Image => ResSpec::Image { dim: ImageDim::D2Msaa, class: NumClass::Float, depth: false, order: 0 },
+                    _ => ResSpec::Sampler,
+                }).collect();
+                let out = translate(&code, &plan, &spec).unwrap();
+                spirv_val(&out.spirv).unwrap();
+                let m = rspirv::dr::load_words(&out.spirv).unwrap();
+                let ms = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::TypeImage).any(|i| matches!(i.operands.get(4), Some(rspirv::dr::Operand::LiteralBit32(1))));
+                // (A load of an image the program does not write is a fetch.)
+                let want: &[spirv::Op] = if name == "image_store" { &[spirv::Op::ImageWrite] } else { &[spirv::Op::ImageRead, spirv::Op::ImageFetch] };
+                let acc = m.all_inst_iter().find(|i| want.contains(&i.class.opcode)).unwrap_or_else(|| panic!("{name}: no {want:?}"));
+                let sample = acc.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::ImageOperands(y) if y.contains(spirv::ImageOperands::SAMPLE)));
+                assert_eq!((ms, sample), (ms_real, ms_real), "{name} ms_real {ms_real}");
+            }
+        }
     }
 
     /// Samples with gradients take the level a cube's name, and keep to a finest level given.

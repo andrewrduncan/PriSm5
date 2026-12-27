@@ -273,6 +273,11 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
     // largest level, which is the one sampled unless the instruction names another.
     let texels = !matches!(rdim, ImageDim::Cube | ImageDim::CubeArray) && (ins.mimg_unorm() || matches!(tr.spec.resources.get(sidx), Some(ResSpec::TexelSampler)));
     let has_lz = has("lz") || texels;
+    // A multisampled host image (`Spec::ms_real`): sampling instructions fetch its sample 0
+    // (`ms_fetch`); it takes no level, so no size of a level is asked for on the way.
+    let ms_host = tr.spec.ms_real
+        && matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray)
+        && tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| !tr.runtime_images.contains_key(&r) && !tr.image_tables.contains_key(&r));
     // Vulkan compares only on depth formats (on the RTX 4090 not R16_UNORM,
     // R16/R32_SFLOAT): comparisons on color views are emulated with a plain
     // sampler (`compare_texels`).
@@ -359,7 +364,7 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
     let cube = matches!(rdim, ImageDim::Cube | ImageDim::CubeArray);
     // Vulkan's own samplers for texels take no level of detail from the pixels around, no offset and
     // no array: divided here instead. (A title's glyphs were sampled 23 images to the right.)
-    if texels {
+    if texels && !ms_host {
         let space = match idim {
             ImageDim::D1 | ImageDim::D1Array => 1,
             ImageDim::D3 | ImageDim::Cube => 3,
@@ -369,7 +374,7 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
         texels_to_unit(tr, image, rdim, &mut cs[..n])?;
     }
     // (Gradients choose no level then.)
-    let mut derivs = derivs.filter(|_| !texels);
+    let mut derivs = derivs.filter(|_| !texels && !ms_host);
     let coord = if cube {
         // A cube instruction gives face coordinates from 1 to 2 and slice * 8 + face. Any other reads
         // the faces as an array's layers: coordinates from 0 to 1, slice * 6 + face.
@@ -455,7 +460,7 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
         }
     };
     if get_lod {
-        if tr.spec.stage != Stage::Fragment {
+        if tr.spec.stage != Stage::Fragment || ms_host {
             tr.warn(format!("{:#x}: image_get_lod outside fragment shaders returns 0", ins.pc));
             let z = tr.f(0.0);
             let r = e(tr.b.composite_construct(tr.t.v4f, None, [z, z, z, z]))?;
@@ -611,7 +616,7 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
     }
     let m = if mask == ImageOperands::NONE { None } else { Some(mask) };
     let d3 = matches!(rdim, ImageDim::D3 | ImageDim::D3OrD2);
-    let res = if (gather || has_c) && d3 || has_c && res_ty != tr.t.v4f {
+    let res = if (gather || has_c) && (d3 || ms_host) || has_c && res_ty != tr.t.v4f {
         // (SPIR-V gathers from 2D and cube images only, and compares on neither 3D nor integer
         // ones; GTA VI's cs 4ee0a5ddfd2fdbe2 gathers 2D where some dispatches bind a 3D texture.
         // The module was refused, and RADV crashed.)
@@ -659,7 +664,7 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
         // A sample of a multisampled resource (learned specs of four programs,
         // e.g. cs 0xffafd65f8762677f): SPIR-V samples none, so sample 0 of
         // the texel the coordinates fall in is fetched.
-        ms_fetch(tr, image, coord, rdim == ImageDim::D2MsaaArray, res_ty)?
+        ms_fetch(tr, image, coord, rdim == ImageDim::D2MsaaArray, res_ty, ms_host, texels)?
     } else if explicit {
         e(tr.b.image_sample_explicit_lod(res_ty, None, simg, coord, mask, operands))?
     } else {
