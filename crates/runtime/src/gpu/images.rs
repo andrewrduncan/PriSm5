@@ -21734,6 +21734,11 @@ impl Images {
         }
         self.spans.insert(key.base, img.span.max(1), key);
         self.scrub_set.insert(key);
+        // (A multisampled image named by its surface: a copy left out says which, `tune msaa_real`.)
+        #[cfg(gpu_vulkan)]
+        if key.samples > 1 {
+            hal::vulkan::name_ms_image(img.image, hal::vulkan::MsSurface { base: key.base, format: key.format, width: key.width, height: key.height, samples: key.samples });
+        }
         match self.map.insert(key, img) {
             None => self.by_base.entry(key.base).or_default().push(key),
             Some(old) => {
@@ -24660,6 +24665,143 @@ mod promote_tests {
         assert_eq!(fed(0), f1 + 1, "fed from 1-byte texels");
         let s = stencil();
         assert!(s == want, "1-byte texels copied straight: first difference at {:?}", s.iter().zip(&want).position(|(a, b)| a != b));
+    }
+    /// A 4-sample stencil fed from the colour image over its plane (`tune stencil_feed` with
+    /// `tune msaa_real`; MW4's 4x stencil of 0x18456b0000): one texel holds a pixel's four
+    /// samples, byte s = sample s, and each sample takes its own byte (`Exec::feed_stencil_samples`).
+    /// Four bytes per texel, rotated by pixel, then four draws that test stencil EQUAL to one byte
+    /// each and write 16^k (sample number + 1) to a 4x colour target: its resolve tells which
+    /// sample passed which draw at every pixel. The draws also test depth LESS against the
+    /// 0.25 cleared before the feed: the feed leaves depth as it was. Both ways: stencil export
+    /// (when the device has it) and the eight draws, one a bit.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_multisampled_stencil_takes_each_samples_byte_from_the_colour_image() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const W: u32 = 61;
+        const H: u32 = 37;
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe { std::env::set_var("DS_MSAA_REAL", "1") };
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        assert!(super::super::tune::msaa_real() && MS_STORAGE.load(Relaxed), "the device takes multisampled storage");
+        let n = (W * H) as usize;
+        let (buf, _m, at) = hal::host_buffer(n as u64 * 4, hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC).unwrap();
+        let host = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, n) };
+        let dk = ImageKey { base: 0x7500_0000, format: hal::Format::D32_SFLOAT_S8_UINT, width: W, height: H, layers: 1, levels: 1, ty3d: false, cube: false, samples: 4 };
+        let rk = ImageKey { base: 0x7600_0000, format: hal::Format::R32_UINT, samples: 1, ..dk };
+        let ck = ImageKey { base: 0x7800_0000, format: hal::Format::R32_SFLOAT, ..dk };
+        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        let (target, cview) = with(|im| {
+            for k in [dk, rk, ck] {
+                let (image, mem, bytes) = im.create_in(k, false).unwrap();
+                im.to_general(image, k.format);
+                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 1, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: n as u64 * 4, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+            }
+            assert_eq!((hal::vulkan::image_samples(im.map[&dk].image), hal::vulkan::image_samples(im.map[&ck].image)), (4, 4), "4-sample depth and colour images");
+            im.stencil_of.insert(rk.base, dk);
+            let view = im.attachment_view(dk, dk.format, 0, 0).unwrap();
+            let cview = im.attachment_view(ck, ck.format, 0, 0).unwrap();
+            (Target { key: dk, image: im.map[&dk].image, view, used: UseStamp::new(0), format: dk.format, width: W, height: H, layers: 1 }, cview)
+        });
+        let area = hal::Rect { x: 0, y: 0, width: W, height: H };
+        let datt = hal::DepthAttachment { view: target.view, load: hal::LoadOp::Load, clear_depth: 0.0, clear_stencil: 0, depth: true, stencil: true };
+        let catt = [Some(hal::ColorAttachment { view: cview, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })];
+        let (vs, fs) = (rdna::kernels::fullscreen_vs(), rdna::kernels::sample_weighted_fs());
+        let (pipeline, layout) = hal::vulkan_gpu::own_graphics_pipeline(&hal::vulkan_gpu::OwnGfx {
+            vs: &vs,
+            fs: &fs,
+            colors: &[ck.format],
+            depth: dk.format,
+            samples: 4,
+            per_sample: true,
+            stencil: Some((hal::CompareOp::Equal, hal::StencilOp::Keep)),
+            depth_test: Some(hal::CompareOp::Less),
+            pc_bytes: 4,
+        })
+        .unwrap();
+        let mut exec = super::super::exec::Exec::new("gpu-gfx").unwrap();
+        let fed = |k: usize| super::super::exec::STENCIL_FEEDS[k].load(Relaxed);
+        let export = super::super::vk::STENCIL_EXPORT.load(Relaxed);
+        for (by_bits, bytes, rot) in [(false, [0x21u8, 0x5A, 0x93, 0xEC], (1usize, 1usize, 0usize)), (true, [0x00, 0xFF, 0x7E, 0x81], (1, 2, 1))] {
+            let rot_of = |x: usize, y: usize| (x * rot.0 + y * rot.1 + rot.2) % 4;
+            // Depth 0.25, stencil 0, colour 0.
+            with(|im| {
+                im.one_shot(|cmd| {
+                    let c = hal::Cmd::raw(cmd);
+                    c.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                    c.begin_rendering(&hal::RenderingDesc { colors: &catt, depth: Some(datt), area, layers: 1 });
+                    c.clear_attachments(&[hal::ClearAttachment::DepthStencil(0.25, 0), hal::ClearAttachment::Color { index: 0, value: hal::ClearColor::Float([0.0; 4]) }], &[area]);
+                    c.end_rendering();
+                    c.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                });
+            });
+            // The colour image: pixel (x, y)'s sample s holds bytes[(s + rot) % 4].
+            for (i, w) in host.iter_mut().enumerate() {
+                let r = rot_of(i % W as usize, i / W as usize);
+                *w = u32::from_le_bytes(std::array::from_fn(|s| bytes[(s + r) % 4]));
+            }
+            with(|im| {
+                let r = im.map[&rk].image;
+                let region = hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 }, image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: W, height: H, depth: 1 } };
+                im.one_shot(|cmd| {
+                    let c = hal::Cmd::raw(cmd);
+                    c.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                    c.copy_buffer_to_image(buf, r, hal::Layout::General, &[region]);
+                    c.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                });
+                im.note_stencil_view_write(&rk);
+            });
+            super::super::exec::STENCIL_FEED_BY_BITS.store(by_bits, Relaxed);
+            let way = if export && !by_bits { 5 } else { 6 };
+            let (f0, w0) = (fed(0), fed(way));
+            assert!(exec.feed_stencil(&target, 4));
+            exec.submit_for("multisampled stencil feed test");
+            exec.wait_own();
+            assert_eq!((fed(0), fed(way)), (f0 + 1, w0 + 1), "fed, the {} way", if way == 5 { "export" } else { "eight-draw" });
+            // Draw k passes where the stencil is bytes[k] and adds 16^k (s + 1) to sample s.
+            with(|im| {
+                im.one_shot(|cmd| {
+                    let c = hal::Cmd::raw(cmd);
+                    c.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                    c.begin_rendering(&hal::RenderingDesc { colors: &catt, depth: Some(datt), area, layers: 1 });
+                    c.bind_pipeline(hal::BindPoint::Graphics, pipeline);
+                    c.set_viewport(hal::Viewport { x: 0.0, y: 0.0, width: W as f32, height: H as f32, min_depth: 0.0, max_depth: 1.0 });
+                    c.set_scissor(area);
+                    for (k, &b) in bytes.iter().enumerate() {
+                        for f in [hal::StencilFace::Front, hal::StencilFace::Back] {
+                            c.set_stencil_write_mask(f, 0);
+                            c.set_stencil_reference(f, b as u32);
+                        }
+                        c.push_constants(layout, hal::ShaderStages::FRAGMENT, 0, &(1u32 << (4 * k)).to_le_bytes());
+                        c.draw(3, 1, 0, 0);
+                    }
+                    c.end_rendering();
+                    c.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                });
+            });
+            let r0 = MS_READ_RESOLVED.load(Relaxed);
+            let got = with(|im| {
+                let image = im.map[&ck].image;
+                im.read_back(image, ck.format, W, H)
+            })
+            .unwrap();
+            assert!(MS_READ_RESOLVED.load(Relaxed) > r0, "the 4x colour resolved for the read");
+            let mut bad = Vec::new();
+            for (i, v) in got.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).enumerate() {
+                let r = rot_of(i % W as usize, i / W as usize);
+                // Draw k passes at the sample s with (s + r) % 4 == k.
+                let want: u32 = (0..4u32).map(|k| (1u32 << (4 * k)) * (((k as usize + 4 - r) % 4) as u32 + 1)).sum();
+                if v != want as f32 / 4.0 {
+                    bad.push((i % W as usize, i / W as usize, v, want as f32 / 4.0));
+                }
+            }
+            assert!(bad.is_empty(), "the {} way: {} of {n} pixels wrong (x, y, got, want): {:?}", if way == 5 { "export" } else { "eight-draw" }, bad.len(), &bad[..bad.len().min(8)]);
+            eprintln!("multisampled stencil feed, the {} way: {n} pixels, every sample its byte; depth kept", if way == 5 { "export" } else { "eight-draw" });
+        }
+        super::super::exec::STENCIL_FEED_BY_BITS.store(false, Relaxed);
+        assert!(export, "the device has VK_EXT_shader_stencil_export (the export way ran)");
     }
 
     /// Targets cleared as a pass begins (the driver's fast clear, its compression kept) and drawn on
