@@ -25344,8 +25344,7 @@ impl Exec {
         if check || !super::images::with(|im| im.clears_known(keys)) {
             if !check && self.clear_on_gpu(keys) {
                 // (Those whose value a fill gave.)
-                let clears = super::images::with(|im| im.take_clears(keys));
-                self.record_fast_clears(clears, false);
+                self.take_and_clear(keys, false);
                 return;
             }
             if self.stopped {
@@ -25356,9 +25355,26 @@ impl Exec {
                 return;
             }
         }
-        let clears = super::images::with(|im| im.take_clears(keys));
         CLEAR_VIA.with(|v| v.set(RESOLVE_SITE.with(|s| s.get())));
+        self.take_and_clear(keys, check);
+    }
+
+    /// Takes the clears pending for `keys` and records them. They are announced (`fixed_here`)
+    /// before they stop counting as pending: a queue that takes one keeps it in the batch it still
+    /// records, and another queue's draw into the image, with nothing pending to see, was
+    /// submitted before it; the clear then wiped what the draw had written.
+    fn take_and_clear(&mut self, keys: &[super::images::ImageKey], check: bool) {
+        let told = fixes_open() && !self.held && !self.deferred && super::images::clear_order();
+        if told {
+            let pending: Vec<super::images::ImageKey> = super::images::with(|im| keys.iter().filter(|k| im.clears_pending(std::slice::from_ref(k))).copied().collect());
+            self.fixed_here(pending.into_iter(), "fast clear");
+        }
+        let clears = super::images::with(|im| im.take_clears(keys));
         self.record_fast_clears(clears, check);
+        // (Nothing recorded and no batch open: nobody has to wait for one.)
+        if told && !self.recording {
+            self.fixes_queued();
+        }
     }
 
     /// Records the fast clears pending for `keys` by shader writes that may have reached their
@@ -34028,9 +34044,10 @@ fn note_clear_resolve(rendering: bool) {
 
 fn clear_pass_line() -> String {
     format!(
-        "    fast-clear resolutions: {}, {} of them ending a rendering instance\n",
+        "    fast-clear resolutions: {}, {} of them ending a rendering instance; clears noted while the image's earlier one was decided, left pending {}\n",
         CLEAR_RESOLVES[0].load(Ordering::Relaxed),
-        CLEAR_RESOLVES[1].load(Ordering::Relaxed)
+        CLEAR_RESOLVES[1].load(Ordering::Relaxed),
+        super::images::CLEARS_NOTED_SINCE.load(Ordering::Relaxed)
     )
 }
 
