@@ -1199,6 +1199,8 @@ pub mod tr_set {
     pub const MARK_RUNS: u32 = 1024;
     /// [`super::info_once`].
     pub const INFO_ONCE: u32 = 2048;
+    /// Diagnosis: retain the unrounded host group for partial-wave programs.
+    pub const NO_WHOLE_WAVES: u32 = 4096;
 }
 
 thread_local! {
@@ -1260,6 +1262,32 @@ impl Spec {
 /// The set in force on this thread (0: none given, the environment's switches).
 pub(crate) fn tr_set_now() -> u32 {
     TR_SET.with(|c| c.get())
+}
+
+/// Partial compute waves keep every hardware lane available. The diagnostic switch is
+/// included in the specialization hash, including when selected through `tr_set`.
+fn whole_waves() -> bool {
+    if let Some(off) = tr_set_says(tr_set::NO_WHOLE_WAVES) {
+        return !off;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_WHOLE_WAVES").ok().as_deref() != Some("0"))
+}
+
+/// A partial last wave needs real invocations when lanes can be read or EXEC widened.
+/// EXEC restores are conservatively included: their saved mask may have been computed.
+fn whole_wave_workgroup(spec: &Spec, code: &[Inst]) -> bool {
+    let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+    let wave = if spec.wave64 { 64 } else { 32 };
+    spec.stage == Stage::Compute && !spec.ngg_mesh && threads % wave != 0
+        && with_tr_set(spec.set_in_force(), whole_waves)
+        && code.iter().any(|i| {
+            let n = i.base_name().unwrap_or("");
+            matches!(i.ext, crate::Ext::Dpp16(_) | crate::Ext::Dpp8(..))
+                || matches!(n, "v_readlane_b32" | "v_readfirstlane_b32" | "v_permlane16_b32" | "v_permlanex16_b32" | "ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")
+                || n.contains("saveexec") || n.contains("wrexec")
+                || matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk) && (crate::OP_EXEC_LO..=crate::OP_EXEC_HI).contains(&i.sdst())
+        })
 }
 
 /// Translation variable ([`tr_set::MARK_RUNS`] of a given set; off otherwise): a store's write
@@ -1424,6 +1452,9 @@ impl Spec {
             if self.pos_xform > 0xFF {
                 (self.pos_xform >> 8).hash(state);
             }
+        }
+        if self.stage == Stage::Compute && !whole_waves() {
+            0x5756_4f46u32.hash(state);
         }
         self.stage.hash(state);
         self.user_sgprs.hash(state);
@@ -2699,6 +2730,8 @@ pub(crate) struct T<'a> {
     pub xchg_ctr: Option<Word>,
     /// Blocks every invocation of the workgroup executes alike (barriers allowed).
     pub uniformity: crate::uniform::Uniformity,
+    /// Host group includes the otherwise absent lanes of its last hardware wave.
+    pub whole_wave: bool,
     /// Lockstep mode (see the module documentation).
     pub lockstep: bool,
     /// Lockstep ballots: workgroup u32[6] (three rotating (lo, hi) slots)
@@ -4125,8 +4158,13 @@ impl<'a> T<'a> {
     }
 
     /// Entries of one slot of `xchg`: the workgroup's invocations, at least a wave.
+    pub fn host_threads(&self) -> u32 {
+        let n = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>();
+        if self.whole_wave { n.next_multiple_of(if self.spec.wave64 { 64 } else { 32 }) } else { n }
+    }
+
     fn xchg_len(&self) -> u32 {
-        self.spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>().max(64)
+        self.host_threads().max(64)
     }
 
     /// The offset (`len` entries a slot) of the slot this wave64 exchange uses, toggling the
@@ -4212,7 +4250,7 @@ impl<'a> T<'a> {
         };
         let first = e(self.b.select(u, None, any, lsb, z))?;
         let (val, _) = self.lane_fetch(v, first)?;
-        let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+        let threads = self.host_threads();
         let compute = self.spec.stage == Stage::Compute;
         if !self.spec.wave64 || (compute && threads <= 32) {
             return Ok(val);
@@ -4462,7 +4500,7 @@ impl<'a> T<'a> {
     /// the lower half goes first and a barrier holds the upper one back. Divergent code can hold
     /// no barrier: there the halves stay unordered.
     pub fn in_lane_order(&mut self, pc: u32, returns: bool, act: Word, f: &mut dyn FnMut(&mut T) -> R<()>) -> R<()> {
-        let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+        let threads = self.host_threads();
         if self.pair && returns {
             // Pair waves: the lower half first, then (after the pair passes, so its atomics are
             // done) the upper. Both halves are here: their branches are the wave's.
@@ -5073,7 +5111,7 @@ pub fn subgroup_appends(code: &[Inst], spec: &Spec) -> Result<Appends, &'static 
         return Err("not a compute program");
     }
     let wave64 = spec.wave64;
-    let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec), starts_full(spec));
+    let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec), starts_full(spec, code));
     let starts = block_starts(code);
     // Whether code[i..j] lies in one block.
     let one_block = |i: usize, j: usize| code[i + 1..=j].iter().all(|p| !starts.contains(&p.pc));
@@ -5191,7 +5229,7 @@ fn wave_ranks(code: &[Inst], spec: &Spec) -> Option<Appends> {
         return None;
     }
     let ballots = crate::wavemask::ballots_for(code, false, &reads)?;
-    let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec), starts_full(spec));
+    let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec), starts_full(spec, code));
     if !ballots.iter().chain(&reads).all(|&pc| u.is_uniform(pc)) || crate::wavemask::reads_mask_values_except(code, false, &ballots) {
         return None;
     }
@@ -5978,7 +6016,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let sg = ranked.unwrap_or(sg);
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
     // A single wave in subgroups of 64 whose cross-lane operations they cover: no lockstep.
-    let wave_plan = if lockstep && (one_wave || native_waves()) && spec.wave_sg64 && !spec.partial && !(spec.ngg_mesh && spec.fused_back != 0) { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
+    let wave_plan = if lockstep && (one_wave || native_waves()) && spec.wave_sg64 && !spec.partial && !whole_wave_workgroup(spec, code) && !(spec.ngg_mesh && spec.fused_back != 0) { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
     let lockstep = lockstep && wave_plan.is_none();
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
@@ -6111,7 +6149,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         xchg: None,
         xchg_first: None,
         xchg_ctr: None,
-        uniformity: crate::uniform::analyze_with(code, wave_dependent_sgprs(&spec), starts_full(&spec)),
+        uniformity: crate::uniform::analyze_with(code, wave_dependent_sgprs(&spec), starts_full(&spec, code)),
+        whole_wave: whole_wave_workgroup(spec, code),
         lockstep: false,
         fmt_table: None,
         rt_format: None,
@@ -6613,12 +6652,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     }
     // Lockstep mode (see the module documentation).
     tr.lockstep = lockstep;
-    if spec.known_active && !spec.partial && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
+    if spec.known_active && !spec.partial && !tr.whole_wave && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
         tr.known_active = active::known_active(code, spec.wave64, !tr.sg_waves, &tr.sg);
     }
     // Subgroup waves the workgroup fills: where every lane is on.
     let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
-    if spec.known_active && tr.sg_waves && starts_full(spec) && threads % if spec.wave64 { 64 } else { 32 } == 0 {
+    if spec.known_active && tr.sg_waves && starts_full(spec, code) && threads % if spec.wave64 { 64 } else { 32 } == 0 {
         tr.known_active = active::wave_active(code, spec.wave64);
     }
     if spec.wave64 && spec.stage == Stage::Compute && !tr.sg_waves {
@@ -6865,6 +6904,23 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.workgroup_barrier(Why::Init)?;
     }
 
+    if tr.whole_wave {
+        // Scalar instructions and barriers run in added invocations too. Only EXEC starts off.
+        let idx = tr.local_index.ok_or("padded workgroup without local index")?;
+        let n = tr.u(spec.cs_local_size.iter().map(|&x| x.max(1)).product());
+        let on = e(tr.b.u_less_than(tr.t.bool_, None, idx, n))?;
+        if tr.sg_waves {
+            let (lo, hi) = tr.subgroup_ballot(on)?;
+            tr.set_sreg(crate::OP_EXEC_LO as u32, lo)?;
+            tr.set_sreg(crate::OP_EXEC_HI as u32, hi)?;
+        } else if !tr.wave_masks {
+            let (one, zero) = (tr.u(1), tr.u(0));
+            let lo = e(tr.b.select(tr.t.u32, None, on, one, zero))?;
+            tr.set_sreg(crate::OP_EXEC_LO as u32, lo)?;
+            tr.set_sreg(crate::OP_EXEC_HI as u32, zero)?;
+        }
+        // Single-wave mask mode already starts with exactly the guest thread bits.
+    }
     if spec.partial && spec.stage == Stage::Compute {
         start_partial(&mut tr)?;
     }
@@ -6991,7 +7047,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
             }
         }
         Stage::Compute => {
-            let l = spec.cs_local_size;
+            let l = if tr.whole_wave { [tr.host_threads(), 1, 1] } else { spec.cs_local_size };
             tr.b.execution_mode(func, ExecutionMode::LocalSize, [l[0].max(1), l[1].max(1), l[2].max(1)]);
         }
         Stage::Vertex => {}
@@ -7287,7 +7343,7 @@ fn lockstep_census_as_set(spec: &Spec, code: &[Inst]) -> String {
         + &{
             // Branches a wave takes as one on a condition its lanes differ in (VCC or the
             // condition code, not EXEC): each lane alone takes them for itself.
-            let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec), starts_full(spec));
+            let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec), starts_full(spec, code));
             let at: Vec<u32> = code
                 .iter()
                 .filter(|i| u.divergent_branches.contains(&i.pc) && matches!(i.base_name(), Some("s_cbranch_vccz" | "s_cbranch_vccnz" | "s_cbranch_scc0" | "s_cbranch_scc1")))
@@ -7664,6 +7720,11 @@ fn start_partial(tr: &mut T) -> R<()> {
         let ok_ = e(tr.b.logical_or(bt, None, inside, none))?;
         on = e(tr.b.logical_and(bt, None, on, ok_))?;
     }
+    if tr.whole_wave {
+        let n = tr.u(size.iter().product());
+        let inside = e(tr.b.u_less_than(bt, None, idx, n))?;
+        on = e(tr.b.logical_and(bt, None, on, inside))?;
+    }
     let (lo, hi) = if tr.sg_waves {
         tr.subgroup_ballot(on)?
     } else if tr.wave_masks {
@@ -7715,8 +7776,8 @@ fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -
 
 /// Whether every lane of the workgroup is on when the program starts: compute, but for a
 /// dispatch that may end inside a workgroup ([`Spec::partial`]).
-fn starts_full(spec: &Spec) -> bool {
-    spec.stage == Stage::Compute && !spec.partial
+fn starts_full(spec: &Spec, code: &[Inst]) -> bool {
+    spec.stage == Stage::Compute && !spec.partial && !whole_wave_workgroup(spec, code)
 }
 
 /// SGPRs a program starts with that differ between the waves of its workgroup: an NGG
@@ -15517,3 +15578,6 @@ mod census {
         s
     }
 }
+
+#[cfg(test)]
+mod partial_wave_tests;

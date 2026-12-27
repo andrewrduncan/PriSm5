@@ -296,14 +296,16 @@ fn one(req: &[u32]) -> Result<Vec<u32>, String> {
 pub fn conformance() -> i32 {
     use rdna::conformance as c;
     let mut failed = 0;
-    let whole = c::cases().into_iter().map(|c| (c, None));
-    let cases: Vec<_> = whole.chain(c::sized_cases().into_iter().map(|(c, n)| (c, Some([n, 1, 1])))).collect();
-    for (case, sized) in &cases {
+    let whole = c::cases().into_iter().map(|c| { let shape = [c.threads(), 1, 1]; (c, None, shape) });
+    let sized = c::sized_cases().into_iter().map(|(c, n)| { let shape = [c.threads(), 1, 1]; (c, Some([n, 1, 1]), shape) });
+    let partial = c::partial_wave_cases().into_iter().map(|(c, shape)| (c, None, shape));
+    let cases: Vec<_> = whole.chain(sized).chain(partial).collect();
+    for (case, sized, shape) in &cases {
         let d = Dispatch {
             wave64: case.wave64,
             rsrc1: RSRC1_TITLE,
-            rsrc2: case.rsrc2(),
-            threads: [case.threads(), 1, 1],
+            rsrc2: case.rsrc2() | if shape[1] > 1 || shape[2] > 1 { 2 << 11 } else { 0 },
+            threads: *shape,
             groups: [1, 1, 1],
             sized: *sized,
             lds: case.lds,
@@ -823,6 +825,31 @@ mod tests {
             crate::gpu::pagetable::read_entry(at),
             crate::gpu::exec::window_of(at),
         )
+    }
+
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run alone under the GPU lock with DS_SECTIONS=1"]
+    fn partial_wave_lanes_remain_available() {
+        unsafe {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1")] { std::env::set_var(k, v); }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        use rdna::conformance as c;
+        for (case, shape) in c::partial_wave_cases() {
+            let d = super::Dispatch {
+                wave64: case.wave64, rsrc1: super::RSRC1_TITLE,
+                rsrc2: case.rsrc2() | 2 << 11, threads: shape, groups: [1; 3],
+                sized: None, lds: case.lds, code_orig: 0, code: case.code.clone(),
+                user: case.user_data(c::INPUT_BASE, c::OUTPUT_BASE),
+                buffers: vec![(c::INPUT_BASE, vec![0; 4]), (c::OUTPUT_BASE, vec![c::UNWRITTEN; case.expect.len()].iter().flat_map(|w| w.to_le_bytes()).collect())],
+                computes_addresses: false, from: None,
+            };
+            let got = super::words(&d.run().unwrap()[1]);
+            assert_eq!(got, case.expect, "{}", case.name);
+            eprintln!("PASS {}", case.name);
+        }
     }
 
     /// A run-time image (`rtimages`): its T# lies in a table at an index the program reads from

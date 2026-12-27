@@ -17,6 +17,7 @@
 
 mod cases;
 pub mod masks;
+mod partial_wave;
 pub mod rays;
 pub mod valu;
 pub mod valu16;
@@ -115,6 +116,11 @@ pub fn sized_cases() -> Vec<(Case, u32)> {
     cases::sized()
 }
 
+/// Partial guest groups: surplus wave lanes start outside EXEC and remain available.
+pub fn partial_wave_cases() -> Vec<(Case, [u32; 3])> {
+    if BEYOND_MSL { partial_wave::cases() } else { Vec::new() }
+}
+
 /// Whether the cases have the instructions the direct MSL translator (`shader-msl`) does not know
 /// yet (v_dot2c_f32_f16, v_ldexp_f16): on a Mac its own test runs every case and allows none it
 /// can't translate.
@@ -122,6 +128,11 @@ const BEYOND_MSL: bool = cfg!(not(target_os = "macos"));
 
 /// The interpreter's run of `case`: the output buffer.
 pub fn run_emu(case: &Case) -> Result<Vec<u32>, String> {
+    run_emu_with_shape(case, [case.threads(), 1, 1])
+}
+
+/// The independent interpreter, with the actual guest workgroup shape.
+pub fn run_emu_with_shape(case: &Case, local_size: [u32; 3]) -> Result<Vec<u32>, String> {
     struct Mem {
         input: Vec<u8>,
         output: Vec<u8>,
@@ -162,8 +173,8 @@ pub fn run_emu(case: &Case) -> Result<Vec<u32>, String> {
     let prog = crate::decode_program(&case.code).map_err(|e| e.0)?;
     let launch = Launch {
         wave64: case.wave64,
-        local_size: [case.threads(), 1, 1],
-        rsrc2: case.rsrc2(),
+        local_size,
+        rsrc2: case.rsrc2() | if local_size[1] > 1 || local_size[2] > 1 { 2 << 11 } else { 0 },
         user: case.user_data(INPUT_BASE, OUTPUT_BASE),
         group: [0; 3],
         threads: [0; 3],
@@ -333,5 +344,16 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+}
+
+#[cfg(test)]
+mod partial_wave_tests {
+    #[test]
+    fn spare_lanes_and_minimum_follow_the_wave_rule() {
+        for (case, shape) in super::partial_wave_cases() {
+            let got = super::run_emu_with_shape(&case, shape).unwrap();
+            assert_eq!(got, case.expect, "{}", case.name);
+        }
     }
 }
