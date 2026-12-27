@@ -300,6 +300,48 @@ pub fn retry_leaves() {
     }
 }
 
+/// The list of where entries lead: a map over part of a range keeps the rest, a clear cuts it out,
+/// and a device range finds exactly the guest pages that lead into it, clipped to it.
+#[cfg(test)]
+#[test]
+fn leads_follow_maps_and_clears() {
+    let p = PAGE;
+    let mut l = Leads::new();
+    l.set(0x10 * p, 0x20 * p, 0x1000_0000);
+    // (A later map over its middle, elsewhere; a clear over its tail.)
+    l.set(0x14 * p, 0x16 * p, 0x2000_0000);
+    l.set(0x1e * p, 0x22 * p, 0);
+    assert_eq!(l.len(), 3);
+    let into = |va, len| l.into(va, len).into_iter().map(|(a, b, _)| (a / p, b / p)).collect::<Vec<_>>();
+    // The first import: its pages before and after the later map, less the cleared tail.
+    assert_eq!(into(0x1000_0000, 0x10 * p), [(0x10, 0x14), (0x16, 0x1e)]);
+    // Only the part of it that a device range covers.
+    assert_eq!(into(0x1000_0000 + 2 * p, 3 * p), [(0x12, 0x14)]);
+    assert_eq!(into(0x2000_0000, 0x100 * p), [(0x14, 0x16)]);
+    assert!(into(0x3000_0000, 0x10 * p).is_empty());
+    l.set(0, 0x100 * p, 0);
+    assert_eq!(l.len(), 0);
+}
+
+/// An entry a window listed now maps at the same address on purpose stays: only the others count as
+/// leading into the import at its free; one the window maps elsewhere counts.
+#[cfg(test)]
+#[test]
+fn entries_a_window_maps_on_purpose_are_not_leading_at_a_free() {
+    let p = PAGE;
+    let mut l = Leads::new();
+    l.set(0x10 * p, 0x18 * p, 0x1000_0000);
+    // A window over pages 0x12..0x14 at the same address; one over 0x16..0x18 at another.
+    let window = |a: u64| match a / p {
+        0x12..0x14 => Some((0x12 * p, 0x14 * p, 0x1000_0000 + 2 * p)),
+        0x16..0x18 => Some((0x16 * p, 0x18 * p, 0x5000_0000)),
+        _ => None,
+    };
+    let got = leading_ranges_with(&l, 0x1000_0000, 0x8 * p, window);
+    assert_eq!(got.iter().map(|&(a, b)| (a / p, b / p)).collect::<Vec<_>>(), [(0x10, 0x12), (0x14, 0x18)]);
+    assert!(leading_ranges_with(&Leads::new(), 0x1000_0000, 0x8 * p, window).is_empty());
+}
+
 /// Runs of a recording that failed go back in front of the runs queued meanwhile, in their order:
 /// none is lost, and a later run of the same page still wins.
 #[cfg(test)]
@@ -564,6 +606,7 @@ pub fn map(guest: u64, len: u64, dev: u64) {
         return;
     }
     STATS[0].fetch_add(push_outside(guest, len, dev), Ordering::Relaxed);
+    lead(guest, len, dev);
     let Some((first, n, lo)) = pages(guest, len) else { return };
     // The device address of page `lo` (import windows start on a page).
     let d = dev.wrapping_add(lo.wrapping_sub(guest));
@@ -574,12 +617,20 @@ pub fn map(guest: u64, len: u64, dev: u64) {
     STATS[0].fetch_add(n, Ordering::Relaxed);
 }
 
+/// `LEADS` for the whole pages of guest [guest, guest+len), their first byte at device `dev` (0:
+/// cleared), as `map`, `unmap` and `repoint` queue them (the table's span and the leaves alike).
+fn lead(guest: u64, len: u64, dev: u64) {
+    let (lo, hi) = (guest & !(PAGE - 1), guest.saturating_add(len).next_multiple_of(PAGE));
+    LEADS.lock().set(lo, hi, if dev == 0 { 0 } else { dev.wrapping_add(lo.wrapping_sub(guest)) });
+}
+
 /// Guest [guest, guest+len) is no longer mapped from the next batch on.
 pub fn unmap(guest: u64, len: u64) {
     if !made() {
         return;
     }
     STATS[1].fetch_add(push_outside(guest, len, 0), Ordering::Relaxed);
+    lead(guest, len, 0);
     let Some((first, n, _)) = pages(guest, len) else { return };
     let mut p = PENDING.lock();
     p.push(Run::table(first, n, 0));
@@ -621,6 +672,130 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
             STATS[0].fetch_add(n, Ordering::Relaxed);
         }
     }
+    drop((p, l));
+    if len > 0 {
+        lead(guest, len, 0);
+    }
+    for &(g, n, dev) in maps {
+        lead(g, n, dev);
+    }
+}
+
+/// Where the table's entries lead, by guest range, as the updates were queued: [start, end) of whole
+/// pages at device address `dev` (of `start`). Kept at every map, clear and repoint, so that an
+/// import's free finds the entries still leading into it (`leading_ranges`) with memory per range
+/// mapped, not per page (a copy of the entries: 8 bytes a page, `DS_PT_FREE_CHECK`). Its lock is
+/// taken with no other held.
+#[derive(Default)]
+pub(crate) struct Leads {
+    /// start -> (end, dev).
+    by_guest: std::collections::BTreeMap<u64, (u64, u64)>,
+    /// (dev, start), for the ranges leading into a device range.
+    by_dev: std::collections::BTreeSet<(u64, u64)>,
+    /// The longest range ever kept: where `into` starts looking.
+    longest: u64,
+}
+
+impl Leads {
+    pub(crate) const fn new() -> Leads {
+        Leads { by_guest: std::collections::BTreeMap::new(), by_dev: std::collections::BTreeSet::new(), longest: 0 }
+    }
+
+    fn put(&mut self, s: u64, e: u64, dev: u64) {
+        self.by_guest.insert(s, (e, dev));
+        self.by_dev.insert((dev, s));
+        self.longest = self.longest.max(e - s);
+    }
+
+    /// Guest [s, e) leads to `dev` (of `s`) from now on; 0: to nothing (cleared). Ranges it covers
+    /// in part keep their other parts.
+    pub(crate) fn set(&mut self, s: u64, e: u64, dev: u64) {
+        if e <= s {
+            return;
+        }
+        // (Disjoint and in order: going down from `e`, the ends fall too.)
+        let over: Vec<(u64, u64, u64)> = self.by_guest.range(..e).rev().take_while(|(_, &(end, _))| end > s).map(|(&a, &(end, d))| (a, end, d)).collect();
+        for (a, end, d) in over {
+            self.by_guest.remove(&a);
+            self.by_dev.remove(&(d, a));
+            if a < s {
+                self.put(a, s, d);
+            }
+            if end > e {
+                self.put(e, end, d.wrapping_add(e - a));
+            }
+        }
+        if dev != 0 {
+            self.put(s, e, dev);
+        }
+    }
+
+    /// The guest pieces whose entries lead into device [va, va+len): (start, end, device address of
+    /// start), in device order.
+    pub(crate) fn into(&self, va: u64, len: u64) -> Vec<(u64, u64, u64)> {
+        let end = va.saturating_add(len);
+        let mut out = Vec::new();
+        for &(d, s) in self.by_dev.range((va.saturating_sub(self.longest), 0)..(end, 0)) {
+            let Some(&(e, _)) = self.by_guest.get(&s) else { continue };
+            let (lo, hi) = (d.max(va), d.saturating_add(e - s).min(end));
+            if lo < hi {
+                out.push((s + (lo - d), s + (hi - d), lo));
+            }
+        }
+        out
+    }
+
+    /// Ranges kept.
+    pub(crate) fn len(&self) -> usize {
+        self.by_guest.len()
+    }
+}
+
+static LEADS: Mutex<Leads> = Mutex::new(Leads::new());
+
+/// The guest ranges (whole pages) whose entries, as queued, still lead into device [va, va+len),
+/// less the pages that a window listed now maps at the same address on purpose (`on_purpose`: the
+/// window holding a guest address, (start, end, device address of start), `exec::window_of`).
+pub(crate) fn leading_ranges_with(leads: &Leads, va: u64, len: u64, on_purpose: impl Fn(u64) -> Option<(u64, u64, u64)>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (g0, g1, d0) in leads.into(va, len) {
+        let mut a = g0;
+        while a < g1 {
+            match on_purpose(a) {
+                Some((s, e, w)) if w.wrapping_add(a - s) == d0 + (a - g0) && e > a => a = e.min(g1),
+                _ => {
+                    match out.last_mut() {
+                        Some(last) if last.1 == a => last.1 = a + PAGE,
+                        _ => out.push((a, a + PAGE)),
+                    }
+                    a += PAGE;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `leading_ranges_with` for the table's queued entries and the windows listed now.
+pub(crate) fn leading_ranges(va: u64, len: u64) -> Vec<(u64, u64)> {
+    if !made() || va == 0 || len == 0 {
+        return Vec::new();
+    }
+    // (The pieces first, under the list's lock alone; the windows after it.)
+    let pieces = {
+        let l = LEADS.lock();
+        let mut one = Leads::new();
+        for (g0, g1, d0) in l.into(va, len) {
+            one.put(g0, g1, d0);
+        }
+        one
+    };
+    leading_ranges_with(&pieces, va, len, super::exec::window_of)
+}
+
+/// Ranges in `LEADS` (for the status line).
+pub(crate) fn leads_kept() -> usize {
+    LEADS.lock().len()
 }
 
 /// The mirror's address the table holds (`PT_MIRROR`; 0: there was no mirror, nothing is flagged).
@@ -1568,6 +1743,7 @@ pub fn status() -> String {
             STALE_AT_FREE[2].load(Ordering::Relaxed)
         ),
     };
+    let stale = format!("{stale}; {}", super::exec::leading_at_free_status());
     let line = format!(
         "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), kept in pieces {} ({} MiB kept, {} MiB of changed pages imported again; pieces joined again once settled {}, {} MiB), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),
