@@ -1625,22 +1625,60 @@ pub(crate) static MS_DRAWS: [std::sync::atomic::AtomicU64; 3] = [std::sync::atom
 /// 1 without `tune msaa_real`, and 1 when a bound colour target's or the depth surface's
 /// format takes no such count (the attachments of one draw must agree: all single-sampled).
 pub(crate) fn draw_samples(cp: &Cp) -> u8 {
+    draw_samples_why(cp).0
+}
+
+/// The registers `draw_samples` reads: AA_CONFIG, CB_TARGET_MASK, CB_SHADER_MASK, DB_Z_INFO,
+/// DB_STENCIL_INFO, then each colour slot's INFO and ATTRIB.
+fn samples_regs(cp: &Cp) -> [u32; 21] {
+    let mut k = [0u32; 21];
+    k[0] = ctx_reg(cp, 0x28BE0);
+    (k[1], k[2], k[3], k[4]) = (ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823C), ctx_reg(cp, 0x28040), ctx_reg(cp, 0x28044));
+    for i in 0..8u32 {
+        k[5 + 2 * i as usize] = ctx_reg(cp, 0x28C60 + 0x3C * i + 0x10);
+        k[6 + 2 * i as usize] = ctx_reg(cp, 0x28C60 + 0x3C * i + 0x14);
+    }
+    k
+}
+
+thread_local! {
+    /// The last `draw_samples_why` answer and the registers it was worked out from: a draw asks
+    /// up to ten times (each colour slot, depth, `ms_fill`), each check of a format behind
+    /// `hal::vulkan::takes_samples`'s lock; worked out once while its registers stay.
+    static SAMPLES_MEMO: std::cell::Cell<Option<([u32; 21], (u8, u8))>> = const { std::cell::Cell::new(None) };
+}
+
+/// `draw_samples` and why it is 1 for a draw that asks for more: 0 it is not (or asks for 1),
+/// 1 a target's format takes no such count (`MS_DRAWS[1]`), 2 the targets' own counts differ from
+/// the draw's (`MS_DRAWS[2]`). (Counted by `ms_fill`, once a draw.)
+fn draw_samples_why(cp: &Cp) -> (u8, u8) {
     let aa = ctx_reg(cp, 0x28BE0) & 7;
     if aa == 0 || !images::ms_real() {
-        return 1;
+        return (1, 0);
     }
     // (Other backends keep every target single-sampled.)
     if !cfg!(gpu_vulkan) {
-        return 1;
+        return (1, 0);
     }
+    let regs = samples_regs(cp);
+    if let Some((k, v)) = SAMPLES_MEMO.with(|m| m.get()) {
+        if k == regs {
+            return v;
+        }
+    }
+    let v = draw_samples_worked(cp, aa);
+    SAMPLES_MEMO.with(|m| m.set(Some((regs, v))));
+    v
+}
+
+fn draw_samples_worked(cp: &Cp, aa: u32) -> (u8, u8) {
     let n = 1u8 << aa.min(3);
     // The bound targets' own counts (colour slots enabled in CB_TARGET_MASK & CB_SHADER_MASK with a
     // format: CB_COLORn_ATTRIB.NUM_SAMPLES; the depth surface: DB_Z_INFO.NUM_SAMPLES) must all be
     // the draw's: Vulkan takes no pipeline of 4 samples over a 1-sample attachment, where the
     // hardware draws a 4-sample AA_CONFIG into a 1x target (its NUM_SAMPLES rules there).
     if !attachments_have(cp, aa.min(3)) {
-        MS_DRAWS[2].fetch_add(1, Ordering::Relaxed);
-        return 1;
+        return (1, 2);
     }
     #[cfg(gpu_vulkan)]
     {
@@ -1653,8 +1691,7 @@ pub(crate) fn draw_samples(cp: &Cp) -> u8 {
             }
             if let Some(f) = images::cb_format(fmt, (info >> 8) & 7, (info >> 11) & 3) {
                 if !takes(f) {
-                    MS_DRAWS[1].fetch_add(1, Ordering::Relaxed);
-                    return 1;
+                    return (1, 1);
                 }
             }
         }
@@ -1667,11 +1704,10 @@ pub(crate) fn draw_samples(cp: &Cp) -> u8 {
             _ => None,
         };
         if depth.is_some_and(|f| !takes(f)) {
-            MS_DRAWS[1].fetch_add(1, Ordering::Relaxed);
-            return 1;
+            return (1, 1);
         }
     }
-    n
+    (n, 0)
 }
 
 /// Whether every target the draw binds has `log2` samples by its own register (colour slots
@@ -1912,19 +1948,58 @@ pub(crate) fn depth_mode_of(clip: u32, over: u32, viewport_clamp: bool) -> u8 {
 
 /// Per-sample pixel programs (`ms_fill` bit 7) in multisampled draws, counted.
 pub(crate) static MS_SAMPLE_RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Draws with a colour target whose CB_COLORn_ATTRIB NUM_FRAGMENTS (bits 15-16, the samples it
+/// stores) differs from its NUM_SAMPLES (bits 12-14, the coverage samples: EQAA).
+pub(crate) static MS_EQAA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts an EQAA draw (`MS_EQAA`) and logs the first. (Our multisampled images hold NUM_SAMPLES
+/// samples; the console stores NUM_FRAGMENTS of them.)
+fn note_eqaa(cp: &Cp) {
+    let mask = ctx_reg(cp, 0x28238) & ctx_reg(cp, 0x2823C);
+    for i in 0..8u32 {
+        if (mask >> (4 * i)) & 0xF == 0 || (ctx_reg(cp, 0x28C60 + 0x3C * i + 0x10) >> 2) & 0x1F == 0 {
+            continue;
+        }
+        let a = ctx_reg(cp, 0x28C60 + 0x3C * i + 0x14);
+        let (samples, frags) = ((a >> 12) & 7, (a >> 15) & 3);
+        if samples != frags {
+            if MS_EQAA.fetch_add(1, Ordering::Relaxed) == 0 {
+                crate::info!("msaa_real: first EQAA draw: colour slot {i} has 2^{samples} samples, 2^{frags} stored fragments (ATTRIB {a:#x})");
+            }
+            return;
+        }
+    }
+}
+
+/// Multisampled draws whose pixel program interpolates at the sample in a draw that does not
+/// iterate its samples (run once a pixel).
+pub(crate) static MS_SAMPLE_NO_ITER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The multisampling part of a pipeline key's `fill` byte (`tune msaa_real`): bits 4-5 log2 of
-/// the draw's samples (`draw_samples`), bit 7 set when the pixel program interpolates at the
-/// sample (SPI_PS_INPUT_ENA PERSP_SAMPLE or LINEAR_SAMPLE): it then runs once a sample. (A
-/// program that reads the sample, ANCILLARY, runs once a sample through `SampleId` itself.)
+/// the draw's samples (`draw_samples`), bit 7 set when the draw iterates its samples
+/// (`shaders::iterates_samples`: PA_SC_MODE_CNTL_1 PS_ITER_SAMPLE, DB_EQAA PS_ITER_SAMPLES) and
+/// its pixel program interpolates at the sample (SPI_PS_INPUT_ENA PERSP_SAMPLE or
+/// LINEAR_SAMPLE): it then runs once a sample, as on the console. Without iteration the console
+/// runs it once a pixel; such draws are counted (`MS_SAMPLE_NO_ITER`). (A program that reads the
+/// sample, ANCILLARY, in an iterating draw runs once a sample through `SampleId` itself.)
 pub(crate) fn ms_fill(cp: &Cp, ps: bool) -> u8 {
-    let n = draw_samples(cp);
+    let (n, why) = draw_samples_why(cp);
+    if why != 0 {
+        MS_DRAWS[why as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    if ctx_reg(cp, 0x28BE0) & 7 != 0 && images::ms_real() {
+        note_eqaa(cp);
+    }
     if n <= 1 {
         return 0;
     }
-    let per_sample = ps && ctx_reg(cp, 0x286CC) & 0x11 != 0;
+    let at_sample = ps && ctx_reg(cp, 0x286CC) & 0x11 != 0;
+    let iterates = crate::gpu::shaders::iterates_samples(ctx_reg(cp, 0x28A4C), ctx_reg(cp, 0x28804));
+    let per_sample = at_sample && iterates;
     if per_sample {
         MS_SAMPLE_RATE.fetch_add(1, Ordering::Relaxed);
+    } else if at_sample {
+        MS_SAMPLE_NO_ITER.fetch_add(1, Ordering::Relaxed);
     }
     let k = MS_DRAWS[0].fetch_add(1, Ordering::Relaxed) + 1;
     if k.is_power_of_two() {
@@ -1938,8 +2013,8 @@ pub(crate) fn ms_fill(cp: &Cp, ps: bool) -> u8 {
         #[cfg(not(gpu_vulkan))]
         let by_surface = String::new();
         crate::info!(
-            "msaa_real: {k} multisampled draws ({} of them shaded once a sample), {} left single-sampled (a format without the count), {} calls single-sampled for 1x targets; images made {} ({} without storage); copies left {}; resolves {} done, {} left; not written back {}; table entries of other samples {}, kept out of the heap {}{}",
-            r(&MS_SAMPLE_RATE), r(&MS_DRAWS[1]), r(&MS_DRAWS[2]), r(&images::MS_IMAGES_MADE), r(&images::MS_NO_STORAGE),
+            "msaa_real: {k} multisampled draws ({} of them shaded once a sample, {} at the sample but once a pixel: no iteration), EQAA draws {}, ANCILLARY programs once a pixel {} / once a sample {}, {} left single-sampled (a format without the count), {} calls single-sampled for 1x targets; images made {} ({} without storage); copies left {}; resolves {} done, {} left; not written back {}; table entries of other samples {}, kept out of the heap {}{}",
+            r(&MS_SAMPLE_RATE), r(&MS_SAMPLE_NO_ITER), r(&MS_EQAA), r(&crate::gpu::shaders::PS_ANCILLARY_ITER[0]), r(&crate::gpu::shaders::PS_ANCILLARY_ITER[1]), r(&MS_DRAWS[1]), r(&MS_DRAWS[2]), r(&images::MS_IMAGES_MADE), r(&images::MS_NO_STORAGE),
             copies, r(&MS_RESOLVES[0]), r(&MS_RESOLVES[1]), r(&images::MS_NOT_WRITTEN_BACK), r(&images::MS_TABLE_MISMATCH), r(&images::MS_HEAP_LEFT),
             if by_surface.is_empty() { String::new() } else { format!("; copies left by surface: {by_surface}") }
         );
