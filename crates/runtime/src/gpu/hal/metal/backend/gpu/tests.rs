@@ -1268,6 +1268,7 @@ fn lds_spec(pc: u32) -> rdna::translate::Spec {
         pt_linear: false,
         lds_device: false,
         pops_interlock: false,
+        ms_real: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
