@@ -21922,6 +21922,10 @@ impl Images {
         } else {
             let (image, mem, bytes) = self.create_in(key, big_on_small_card(&key))?;
             let first = self.first_depth(s);
+            #[cfg(gpu_vulkan)]
+            if key.width >= 1920 {
+                super::exec::dropped::took(&format!("target {:#x} {}x{} {:?}", key.base, key.width, key.height, key.format), &mem, bytes);
+            }
             let poison = target_poison(&key);
             if let Some(c) = poison {
                 crate::info!("images: render target {:#x} {}x{} {:?} starts full of {c:?} at flip {} (DS_POISON_TARGETS)", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));

@@ -1459,6 +1459,83 @@ pub(crate) fn quiet_done(t: &mut QuietTicket) -> bool {
     matches!(t.seq, Some(s) if done_seq() >= s) && !DEVICE_LOST.load(Ordering::Relaxed)
 }
 
+/// Diagnosis (`DS_KEEP_DROPPED_MIB=<n>`): images the reaper would destroy are kept, the oldest
+/// destroyed once more than that is held, so that no new image gets memory the card may still
+/// read; `DS_LOG_DROPPED=1`: whose memory each new target took (`dropped::took`).
+#[cfg(gpu_vulkan)]
+pub(crate) mod dropped {
+    use super::super::images::Evicted;
+    use std::collections::VecDeque;
+    use std::sync::OnceLock;
+
+    static KEPT: parking_lot::Mutex<(VecDeque<Evicted>, u64, u64)> = parking_lot::Mutex::new((VecDeque::new(), 0, 0));
+    /// The last images destroyed: memory, offset, bytes, flip.
+    static GONE: parking_lot::Mutex<VecDeque<(ash::vk::DeviceMemory, u64, u64, u64)>> = parking_lot::Mutex::new(VecDeque::new());
+
+    fn limit() -> u64 {
+        static LIMIT: OnceLock<u64> = OnceLock::new();
+        *LIMIT.get_or_init(|| std::env::var("DS_KEEP_DROPPED_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20)
+    }
+
+    fn logged() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DS_LOG_DROPPED").is_ok_and(|v| v == "1"))
+    }
+
+    /// Those of `ready` to destroy now, with the kept ones past the limit.
+    pub(super) fn keep(ready: Vec<Evicted>) -> Vec<Evicted> {
+        let flip = super::super::FRAMES.load(super::Ordering::Relaxed);
+        let out = if limit() == 0 || ready.is_empty() {
+            ready
+        } else {
+            let mut g = KEPT.lock();
+            let mut out = Vec::new();
+            for e in ready {
+                g.1 += e.bytes;
+                g.0.push_back(e);
+            }
+            while g.1 > limit() {
+                let Some(e) = g.0.pop_front() else { break };
+                g.1 -= e.bytes;
+                g.2 += 1;
+                out.push(e);
+            }
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if flip >= SAID.load(super::Ordering::Relaxed) + 60 {
+                SAID.store(flip, super::Ordering::Relaxed);
+                crate::info!("dropped images: flip {flip}: {} kept, {} MiB; {} destroyed past the limit", g.0.len(), g.1 >> 20, g.2);
+            }
+            out
+        };
+        if logged() && !out.is_empty() {
+            let mut g = GONE.lock();
+            for e in &out {
+                g.push_back((e.mem.memory, e.mem.offset, e.bytes, flip));
+            }
+            while g.len() > 4096 {
+                g.pop_front();
+            }
+        }
+        out
+    }
+
+    /// The memory a new target got, and the destroyed images that had it in the last 30 flips.
+    pub(crate) fn took(what: &str, mem: &super::super::slab::Mem, bytes: u64) {
+        if !logged() {
+            return;
+        }
+        let flip = super::super::FRAMES.load(super::Ordering::Relaxed);
+        let (a, b) = (mem.offset, mem.offset + bytes);
+        let had: Vec<String> = GONE
+            .lock()
+            .iter()
+            .filter(|g| g.0 == mem.memory && g.1 < b && a < g.1 + g.2 && g.3 + 30 >= flip)
+            .map(|g| format!("{:#x}+{:#x} destroyed at flip {}", g.1, g.2, g.3))
+            .collect();
+        crate::info!("dropped images: {what} at flip {flip} took {:?} {a:#x}+{bytes:#x}, before: [{}]", mem.memory, had.join("; "));
+    }
+}
+
 fn reap_dead_images() {
     if IMAGE_GRAVE_LEN.load(Ordering::Acquire) == 0 {
         return;
@@ -1496,6 +1573,8 @@ fn reap_dead_images() {
         IMAGE_GRAVE_LEN.store(g.len() as u64, Ordering::Release);
         out
     };
+    #[cfg(gpu_vulkan)]
+    let ready = dropped::keep(ready);
     for img in ready {
         super::images::forget_floors(&img.views);
         for &v in &img.views {
