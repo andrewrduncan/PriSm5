@@ -1326,6 +1326,18 @@ pub fn dispatch(cp: &Cp, what: &str) {
                     let _ = std::fs::write(dir.join(&name), bytes);
                     let _ = writeln!(s, "      buffer after dispatch: {name} ({n} bytes, {nz} non-zero)");
                 }
+                // The user-data table the program loads its constants from through s[0:1] (not a V#).
+                let rsrc2 = cp.reg(Space::Sh, 0x213);
+                let n = ((rsrc2 >> 1) & 0x1F) | (((rsrc2 >> 27) & 1) << 5);
+                if let (Some(at), Some(dir)) = (user_table(n, cp.reg(Space::Sh, 0x240), cp.reg(Space::Sh, 0x241)), &dir) {
+                    if let Some(len) = [4096u64, 2048, 1024, 512, 256].into_iter().find(|&l| super::cp::guest_readable(at, l)) {
+                        let _ = std::fs::create_dir_all(dir);
+                        let name = format!("{}_{:04}_{:010x}_user_{at:010x}.bin", c.flip, c.events, p.addr);
+                        let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(at) as *const u8, len as usize) };
+                        let _ = std::fs::write(dir.join(&name), bytes);
+                        let _ = writeln!(s, "      user table: {name} ({len} bytes)");
+                    }
+                }
             }
             let watched = *WATCH_PIXEL.lock();
             if !dumps && super::exec::enabled() {
@@ -1392,6 +1404,13 @@ pub fn dispatch(cp: &Cp, what: &str) {
     c.text.push_str(&s);
 }
 
+/// The address of a compute program's user-data table: user SGPRs 0 and 1 hold it (low, high), when
+/// the program has at least two.
+fn user_table(user_sgprs: u32, lo: u32, hi: u32) -> Option<u64> {
+    let at = (hi as u64) << 32 | lo as u64;
+    (user_sgprs >= 2 && at != 0).then_some(at)
+}
+
 /// The raw texels of the image a T# resolves to after a dispatch, with the file name's ending: mip 0
 /// of layer 0 as `_<w>x<h>x<bytes per texel>.raw`, or a volume (3D) with all its slices in order as
 /// `_v<slices>_<w>x<h>x<bytes per texel>.raw`, as the inputs' dumps name theirs.
@@ -1422,6 +1441,13 @@ mod saved_tests {
     fn shader_capture_without_a_run_directory_is_skipped() {
         assert!(crate::run_dir().is_none());
         assert!(super::save_program(0x1000).is_none());
+    }
+
+    #[test]
+    fn the_user_table_is_the_first_two_user_registers() {
+        assert_eq!(super::user_table(2, 0x106b_ac60, 0x20), Some(0x20_106b_ac60));
+        assert_eq!(super::user_table(1, 0x106b_ac60, 0x20), None, "one register: no pointer");
+        assert_eq!(super::user_table(4, 0, 0), None);
     }
 
     /// A pointer's few bytes do not keep the buffer at the same address from being saved.
