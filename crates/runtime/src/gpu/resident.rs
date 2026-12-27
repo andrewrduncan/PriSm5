@@ -2539,12 +2539,15 @@ pub fn mirror_buffer() -> Option<(hal::Buffer, u64)> {
 }
 
 /// The block's sparse buffer's size without its guard band (`block::GUARD`), 0 before it is made.
+#[cfg(gpu_vulkan)]
 static BLOCK_EXTENT: AtomicU64 = AtomicU64::new(0);
 /// Its guard band as made (0: none).
+#[cfg(gpu_vulkan)]
 static BLOCK_GUARD: AtomicU64 = AtomicU64::new(0);
 
 /// What lies at byte `off` of the mirror's sparse buffer, from the zero page on (`block::place_of`
 /// with this session's slots and sizes), for a device fault's report; None before it is made.
+#[cfg(gpu_vulkan)]
 pub fn block_place(off: u64) -> Option<String> {
     let end = BLOCK_EXTENT.load(Ordering::Acquire);
     if end == 0 {
