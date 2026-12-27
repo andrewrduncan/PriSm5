@@ -2877,15 +2877,16 @@ impl<'a, E: Env> Group<'a, E> {
                     // plain sampling: no derivatives in compute), as the sampler filters: point
                     // or bilinear texels, no, nearest or linear mips, its LOD clamp and wrap
                     // modes (the check of the spawn programs, 2026-11-14).
-                    if dim != 1 && dim != 2 && dim != 5 {
+                    if dim != 0 && dim != 1 && dim != 2 && dim != 5 {
                         return Err(format!("{:#x}: {name} (dim {dim}) not emulated", ins.pc));
                     }
                     if !float {
                         return Err(format!("{:#x}: {name} of an integer format not emulated", ins.pc));
                     }
-                    let (uu, vv) = (f(ar(0)), f(ar(1)));
+                    // (1D: one coordinate, the row's middle; the next register is the LOD or not ours.)
+                    let (uu, vv) = (f(ar(0)), if dim == 0 { if ins.mimg_unorm() || bits(samp[0], 15, 1) != 0 { 0.5 } else { 0.5 / t.height.max(1) as f32 } } else { f(ar(1)) });
                     let slice = if dim == 5 { f(ar(2)).round().max(0.0) as u32 } else { 0 };
-                    let lod_in = if name == "image_sample_l" { f(ar(if dim == 5 || dim == 2 { 3 } else { 2 })) } else { 0.0 };
+                    let lod_in = if name == "image_sample_l" { f(ar(match dim { 5 | 2 => 3, 0 => 1, _ => 2 })) } else { 0.0 };
                     let span = t.last_level.saturating_sub(t.base_level);
                     let (min_lod, max_lod) = (bits(samp[1], 0, 12) as f32 / 256.0, bits(samp[1], 12, 12) as f32 / 256.0);
                     let lod = lod_in.max(min_lod).min(max_lod).clamp(0.0, span as f32);
@@ -3321,6 +3322,21 @@ mod volume_tests {
             }
         }
     }
+    /// A 1D sample reads one coordinate: the register after it (MW4's fog march keeps other
+    /// values there) changes nothing.
+    #[test]
+    fn one_dimensional_sampling_reads_one_coordinate() {
+        let mut e = Volume { nan: false };
+        let mut g = Group::new(&[], &mut e, launch());
+        // Synthetic 1D R32_FLOAT of 1 texel, identity R swizzle, clamp sampler.
+        g.waves[0].s[..8].copy_from_slice(&[0, 22 << 20, 0, (8 << 28) | 0x924, 0, 0, 0, 0]);
+        g.waves[0].s[12] = 2 | (2 << 3) | (2 << 6);
+        g.waves[0].v[0] = [0.5f32.to_bits(); 64];
+        g.waves[0].v[1] = [f32::NAN.to_bits(); 64];
+        g.image(0, &ins(Enc::Mimg, 1 << 8, (3 << 21) | (4 << 8)), "image_sample_lz").unwrap();
+        assert_eq!(f32::from_bits(g.waves[0].v[4][0]), 2.0);
+    }
+
     #[test]
     fn lane_addressed_spill_keeps_both_wave64_halves_and_exec_mask() {
         let mut e = Volume { nan: false };
