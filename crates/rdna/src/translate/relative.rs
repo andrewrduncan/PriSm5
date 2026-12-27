@@ -313,8 +313,15 @@ fn vector_values(code: &[Inst], start: usize, at: usize, operand: u16, depth: u3
     }
 }
 
+/// Diagnosis build: both forms in one program. `DS_NEW_REGS=1` takes the new one; otherwise the
+/// register files become arrays where they did in 0.2.3.
+pub fn new_regs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(test) || std::env::var("DS_NEW_REGS").ok().as_deref() == Some("1"))
+}
+
 /// Selects a program's relative reads may emit in all before its VGPRs become an array.
-const MAX_SELECTS: usize = 8192;
+const MAX_SELECTS: [usize; 2] = [4096, 8192];
 
 /// VGPRs the hardware may fill before a program starts: part of `read_candidates`, written or not.
 const INITIAL: u32 = 32;
@@ -359,12 +366,12 @@ pub(crate) fn read_candidates(code: &[Inst]) -> Option<Reads> {
     let targets = jumps(code);
     let zeros: HashMap<u32, u32> = sites
         .iter()
-        .filter(|_| known)
+        .filter(|_| known && new_regs())
         .map(|&k| (code[k].pc, low_zeros(code, &names, &targets, k, OP_M0, 0).min(MAX_ZEROS)))
         .filter(|&(_, z)| z != 0)
         .collect();
     let selects: usize = sites.iter().map(|&k| regs.len() >> zeros.get(&code[k].pc).copied().unwrap_or(0)).sum();
-    (selects <= MAX_SELECTS).then_some(Reads { regs, zeros })
+    (selects <= MAX_SELECTS[new_regs() as usize]).then_some(Reads { regs, zeros })
 }
 
 /// How many low bits of scalar register `reg` are clear just before `code[at]`, whatever its value:

@@ -55,5 +55,8 @@ fn main() {
             h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
         }
     }
-    println!("cargo:rustc-env=RDNA_SOURCE_HASH={h:016x}");
+    // DIAGNOSIS BUILD, never for main: 0.2.3's own value, so that its test homes' stores stay warm.
+    // Without `DS_NEW_REGS` the translations mean the same; with it they are kept apart by name.
+    let _ = h;
+    println!("cargo:rustc-env=RDNA_SOURCE_HASH=94752122eb298edb");
 }

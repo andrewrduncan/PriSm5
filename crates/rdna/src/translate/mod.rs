@@ -74,7 +74,7 @@ mod mem;
 pub use mem::exports_fit;
 pub mod tess;
 pub mod native;
-pub(crate) mod relative;
+pub mod relative;
 pub use relative::loops_count;
 #[cfg(test)]
 mod wellformed;
@@ -6551,11 +6551,15 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // A file addressed relatively needs to be an array; otherwise one variable per register (zero).
     let relative = |file: &str| code.iter().any(|i| i.name().is_some_and(|n| n.starts_with(file)));
     let (rel_s, rel_v) = (relative("s_movrel"), relative("v_movrel"));
+    let any = (rel_s || rel_v) && !relative::new_regs();
+    let (rel_s, rel_v) = (rel_s || any, rel_v || any);
     // (Unless each relative move's M0 has few known values: then they select among their
     // candidate registers, `relative::m0_sets`; arrays went to scratch memory.)
     let sets = if rel_v && spec.reg_vars { relative::m0_sets(code) } else { None };
     let reads = if rel_v && spec.reg_vars && sets.is_none() { relative::read_candidates(code) } else { None };
     let z = tr.u(0);
+    // (0.2.3's form: both files are arrays or neither.)
+    let rel_s = rel_s && (relative::new_regs() || (sets.is_none() && reads.is_none()));
     if rel_s || !spec.reg_vars {
         tr.sgpr = tr.b.variable(p_arr_s, None, StorageClass::Function, None);
     } else {
