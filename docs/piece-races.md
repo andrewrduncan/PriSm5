@@ -69,3 +69,17 @@ joined saved compute programs retain their allocated VGPR counts; two use fewer
 spilled SGPRs. Their total instruction deltas are0,+12,-5, and one static throughput
 estimate rises about0.12%, so the countercheck is not a real-program speed claim.
 The gfx1201 counterpart and title-level measurements remain outside this result.
+
+On the0.2.7 base16f8e15db,4096-iteration fresh runs confirm both bounds forms in all160
+measured pairs. Span dependent cost is12.809→9.165ns/piece; directory cost is
+5.539→2.939ns/piece. Directory driver instructions fall91→82 for dependent chains
+and95→85 for independent chains; the latter uses36 rather than24 allocated VGPRs,
+with no spills. The combined three-program countercheck retains all allocated
+VGPR counts and reduces two existing SGPR spill counts94→93 and89→87. A static
+throughput estimate rises0.12% in one program; no real-program execution time is
+claimed. gfx1201 remains untested here.
+
+`cpu_page_walk_race` places mask alternatives inside a relaxed mark-load and
+population-count loop. Per-page oracle checks and an identical-code control
+accompany short/long ranges and both query dependencies. The wide-mask alternative
+loses every pair in these contexts, so the production mask stays unchanged.
