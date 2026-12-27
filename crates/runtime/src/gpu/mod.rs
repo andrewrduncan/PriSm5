@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 298] = [
+    static ALL: [Tunable; 299] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -351,6 +351,7 @@ pub mod tune {
         Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "seam_note", env: "DS_SEAM_NOTE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1049,6 +1050,13 @@ pub mod tune {
         get(STENCIL_FEED) != 0
     }
 
+    /// `DS_SEAM_NOTE` (live, default 1): a run's part loses its leading barrier across submissions
+    /// only behind its previous part (`exec::cross_seam`). 0: also with other batches between them
+    /// that went in a group replayed in place or had no lists, as before 2026-12-27.
+    pub fn seam_note() -> bool {
+        get(SEAM_NOTE) != 0
+    }
+
     /// `DS_FUSE_IN_PLACE` (live, default 1): a fused group (`submit_fuse`) plays each batch's
     /// prologue right before its own commands, every barrier kept (`exec::fused_in_place`).
     /// 0: all the group's prologues first, the barriers between them cut
@@ -1161,6 +1169,7 @@ pub mod tune {
     }
 
     const GS_MESH: usize = 297;
+    const SEAM_NOTE: usize = 298;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1807,6 +1816,7 @@ pub mod tune {
         assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
+        assert_eq!(ALL[SEAM_NOTE].name, "seam_note");
     }
 
     #[cfg(test)]
