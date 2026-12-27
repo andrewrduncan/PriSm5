@@ -77,8 +77,8 @@ pub fn listed(prog: u64) -> bool {
 /// as `base` and r/w.
 pub fn palettes(p: &super::shaders::Prepared) -> String {
     let mut out = Vec::new();
-    // (`DS_AGE_ALL=1`: every buffer, with its stride, and the first eight dwords of each
-    // constant block.)
+    // (`DS_AGE_ALL=1`: every buffer, with its stride, and the first 64 dwords of each constant
+    // block: a frame's time step and reset flags sit there.)
     static ALL: OnceLock<bool> = OnceLock::new();
     let all = *ALL.get_or_init(|| std::env::var("DS_AGE_ALL").ok().as_deref() == Some("1"));
     for (i, r) in p.resources.iter().enumerate() {
@@ -88,7 +88,7 @@ pub fn palettes(p: &super::shaders::Prepared) -> String {
             super::shaders::Resolved::Buffer(v) if v.stride == 48 && !all => out.push(format!("{i}:{:#x}{rw}", v.base)),
             super::shaders::Resolved::Buffer(v) if all => out.push(format!("{i}:{:#x}/{}{rw}", v.base, v.stride)),
             super::shaders::Resolved::Global(a, _) if all => {
-                let words: Vec<String> = (0..8u64)
+                let words: Vec<String> = (0..64u64)
                     .filter(|k| super::cp::guest_readable(a + 4 * k, 4))
                     .map(|k| format!("{:08x}", unsafe { std::ptr::read_volatile(::platform::guestspace::host(a + 4 * k) as *const u32) }))
                     .collect();
