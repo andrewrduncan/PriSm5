@@ -6446,6 +6446,12 @@ pub(super) fn compute_key_prepared(key: u64) -> bool {
     super::pcache::stored_for_precompile('c', push_key(key, true)) || super::pcache::stored_for_precompile('c', push_key(key, false))
 }
 
+/// Whether a recent session used translation key `key`'s compute pipeline, in either push mode
+/// (`pipeuse::recent`).
+pub(super) fn compute_key_recent(key: u64) -> bool {
+    [true, false].into_iter().any(|m| super::pipeuse::recent(push_key(key, m)))
+}
+
 /// The place of translation key `key`'s compute pipeline among those the last sessions used
 /// (`pipeuse::ahead_rank`), in a push mode whose pipeline the store holds: what a session's
 /// start makes ahead (`precompile::pipelines_ahead`). None: not used then, or not stored.
