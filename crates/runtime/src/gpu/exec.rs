@@ -9332,6 +9332,15 @@ impl Exec {
                 };
                 format!(" WHOLE block1 {} ; block7 {} ;", part(0), part(1))
             });
+            // The red block's plain red texels as a picture: a bit each, a row of 32 hex digits.
+            if let Some((_, p)) = t.whole.filter(|_| texel == 4 && !what.contains(" x2 ")) {
+                static MAPS: AtomicU64 = AtomicU64::new(0);
+                let word = |k: u64| unsafe { std::ptr::read_volatile((p as u64 + (n % BLOCK_TAP_WHOLES) * BLOCK_TAP_WHOLE + 4 * k) as *const u32) };
+                let map: Vec<u128> = (0..128u64).map(|y| (0..128u64).fold(0u128, |m, x| m << 1 | (word(128 * y + x) == BLOCK_TAP_RED) as u128)).collect();
+                if map.iter().any(|&r| r != 0) && MAPS.fetch_add(1, Ordering::Relaxed) < 60 {
+                    crate::info!("block map {n} flip {flip}: {}", map.iter().map(|r| format!("{r:032x}")).collect::<Vec<_>>().join(" "));
+                }
+            }
             let what = format!("{what}{whole} green {green} top {} bottom {}", row(0), row(8));
             let red: Vec<(u64, u64)> = (0..135).filter(|&k| at(k) == BLOCK_TAP_RED).map(|k| (k % 15, k / 15)).collect();
             let zero = (0..135).filter(|&k| at(k) == 0).count();
@@ -9390,6 +9399,16 @@ impl Exec {
             hal::Cmd::raw(self.cmd()).copy_image_to_buffer(image, hal::Layout::General, buf, &regions);
         }
         self.barrier();
+    }
+
+    /// Every dispatch near a new target, with its groups and what became of it.
+    fn block_tap_groups(&self, cp: &Cp, groups: [u32; 3], indirect: Option<u64>, how: &str) {
+        if super::images::trace_new_open() {
+            crate::info!(
+                "block groups flip {} cs {:#x} packet {:#x} groups {groups:?} arguments {indirect:x?} read by the processor {} {how} run {:?} [{}]",
+                super::FRAMES.load(Ordering::Relaxed), cs_addr(cp), CUR_PACKET.with(|c| c.get()), CPU_INDIRECT.with(|c| c.get()), self.fe2_run, self.name
+            );
+        }
     }
 
     /// A draw just recorded into a 1920x1080 B10G11R11 target that samples few images: names them,
@@ -32966,6 +32985,9 @@ impl Exec {
         };
         if none {
             // (An earlier chunk that did write them has this one recorded again: `worker_stale`.)
+            if super::images::trace_new_open() {
+                crate::info!("block groups flip {} arguments {args:#x} packet {:#x} LEFT OUT by a worker run {:?} [{}]", super::FRAMES.load(Ordering::Relaxed), CUR_PACKET.with(|c| c.get()), self.fe2_run, self.name);
+            }
             self.chunk_reads.push((args, 12));
         }
         none
@@ -32989,8 +33011,10 @@ impl Exec {
         // ~7 per flip there).
         if indirect.is_none() && groups.contains(&0) {
             ZERO_GROUPS[CPU_INDIRECT.with(|c| c.get()) as usize].fetch_add(1, Ordering::Relaxed);
+            self.block_tap_groups(cp, groups, indirect, "no groups");
             return Ok(());
         }
+        self.block_tap_groups(cp, groups, indirect, "recorded");
         let kind = self.cs_kind(indirect.is_some());
         let first = self.batch_shaders.is_empty();
         super::fe2::set_first_command(first);
