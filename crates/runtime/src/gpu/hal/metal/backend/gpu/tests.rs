@@ -1679,6 +1679,91 @@ fn buffer_atomics_of_64_bits_are_whole() {
     }
 }
 
+/// Passes that each take from memory where to write, as the pass before left it (GTA VI's tree
+/// building), recorded one after another without the CPU between them: with
+/// `GpuLoads::Vsharps` the program makes that V# itself and stores through the guest page table.
+/// Each pass writes its number at the address the last one named and names the next. Synthetic
+/// code, no title data.
+#[test]
+fn passes_write_where_the_pass_before_them_said() {
+    use rdna::analysis::GpuLoads;
+    use rdna::translate::{self as tr, BindingKind as B};
+    let sop2 = |op: u32, d: u32, a: u32, b: u32| 0x8000_0000 | op << 23 | d << 16 | b << 8 | a;
+    let smov = |d: u32, a: u32| 0xBE80_0300 | d << 16 | a;
+    let vmov = |d: u32, a: u32| 0x7E00_0200 | d << 17 | a;
+    let w = [
+        0xF400_0200, 0xFA00_008C, // s_load_dword s8, s[0:1], 0x8c
+        0xBF8C_0000, // s_waitcnt 0
+        sop2(30, 9, 8, 131), // s_lshl_b32 s9, s8, 3
+        sop2(0, 4, 0, 9), // s_add_u32 s4, s0, s9
+        sop2(4, 5, 1, 128), // s_addc_u32 s5, s1, 0
+        smov(6, 192), smov(7, 255), 0x16204, // 64 bytes
+        smov(12, 0), smov(13, 1), smov(14, 255), 0x100, smov(15, 255), 0x16204, // the header's V#
+        vmov(1, 128), vmov(2, 8), // v1 = 0, v2 = s8
+        0xE070_1000, 0x8001_0201, // buffer_store_dword v2, v1, s[4:7], 0 offen
+        0x7E06_0208, 0x4A06_0682, // v_mov_b32 v3, s8; v_add_nc_u32 v3, 2, v3
+        0xE070_108C, 0x8003_0301, // buffer_store_dword v3, v1, s[12:15], 0 offen offset:0x8c
+        0xBF81_0000,
+    ];
+    let code = rdna::decode_program(&w).unwrap();
+    let plan = rdna::analysis::analyze_opts(&code, 2, 0, GpuLoads::Vsharps, false);
+    assert!(plan.errors.is_empty() && plan.loads.is_empty(), "{:?} {:?}", plan.errors, plan.loads);
+    assert_eq!(plan.resources.iter().filter(|r| r.runtime && r.written).count(), 1, "{:?}", plan.resources);
+    let mut spec = lds_spec(0);
+    (spec.cs_rsrc2, spec.dump, spec.wave64, spec.cs_local_size) = (0, None, false, [1, 1, 1]);
+    spec.resources = plan.resources.iter().map(|r| tr::ResSpec::Buffer { format: if r.runtime { tr::FORMAT_RT } else { 0 }, dst_sel: 0 }).collect();
+    let o = tr::translate(&code, &plan, &spec).unwrap();
+    assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+    let bindings: Vec<BindingDesc> = o.bindings.iter().map(|b| BindingDesc { binding: b.binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE }).collect();
+    let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 }];
+    let push_constants: &[PushRange] = if o.sgpr_pc.is_some() { &pc } else { &[] };
+    let p = M::build_compute(&ComputeBuild { spirv: &o.spirv, bindings: &bindings, push_mode: true, push_constants, cache_key: None, program_hash: None, temporary: None }).unwrap();
+    const PASSES: u32 = 128;
+    const FIRST: u32 = 32;
+    let (sgpr, data, other) = (host(1 << 16), host(1 << 16), host(1 << 16));
+    // (One guest page, the table's second, held by `data`'s first; the rest of the table is 0.)
+    let table = host(tr::PT_DIR + (tr::PT_SPACE >> tr::PT_DIR_SHIFT) * 8);
+    let (at, dev) = (tr::PT_BASE + 4096, M::buffer_address(data.buffer));
+    assert_eq!(dev % 4096, 0);
+    u32s(&table)[2..4].copy_from_slice(&[(dev | tr::PT_KNOWN) as u32, (dev >> 32) as u32]);
+    u32s(&sgpr)[..2].copy_from_slice(&[at as u32, (at >> 32) as u32]);
+    let header = tr::addr_info_offset(&plan) as usize;
+    let (zero, pt) = (M::buffer_address(other.buffer), M::buffer_address(table.buffer));
+    u32s(&sgpr)[header..header + 4].copy_from_slice(&[zero as u32, (zero >> 32) as u32, pt as u32, (pt >> 32) as u32]);
+    let info = tr::res_info_offset(&plan) as usize;
+    for (r, _) in plan.resources.iter().enumerate().filter(|(_, r)| !r.runtime) {
+        u32s(&sgpr)[info + 4 * r..info + 4 * r + 4].copy_from_slice(&[0, 0, 4096, 4096]);
+    }
+    u32s(&data)[0x8C / 4] = FIRST;
+    let binds: Vec<(u32, DescKind, BufferRange)> = o
+        .bindings
+        .iter()
+        .map(|b| {
+            let buf = match b.kind {
+                B::SgprData => &sgpr,
+                B::Buffer(_) => &data,
+                _ => &other,
+            };
+            (b.binding, DescKind::StorageBuffer, M::buffer_range(buf.buffer, 0, buf.size))
+        })
+        .collect();
+    one_shot(|c| {
+        M::bind_pipeline(c, BindPoint::Compute, p.pipeline);
+        M::push_bindings(c, BindPoint::Compute, p.layout, &binds, &[]);
+        if o.sgpr_pc.is_some() {
+            M::push_constants(c, p.layout, ShaderStages::COMPUTE, 0, &[0; 4]);
+        }
+        for _ in 0..PASSES {
+            M::dispatch(c, 1, 1, 1);
+            barrier(c);
+        }
+    });
+    let d = u32s(&data);
+    assert_eq!(d[0x8C / 4], FIRST + 2 * PASSES, "the last pass's word");
+    let got: Vec<u32> = (0..PASSES).map(|k| d[2 * (FIRST + 2 * k) as usize]).collect();
+    assert_eq!(got, (0..PASSES).map(|k| FIRST + 2 * k).collect::<Vec<_>>());
+}
+
 /// Waves of 64 as pairs of simdgroups (`rdna`'s `pair_waves_refusal`) in a workgroup of two
 /// waves: a mask counted whole, a ds_bpermute (within each half, as on the console), lanes of
 /// either half read by both, and the lower half's value added in the upper half alone, as a
