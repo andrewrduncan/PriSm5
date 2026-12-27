@@ -124,6 +124,9 @@ fn both_places(a: u64, n: u64) -> String {
         return "not readable".into();
     }
     let guest: Vec<u32> = (0..n / 4).map(|i| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a + 4 * i) as *const u32) }).collect();
+    if !super::resident::placed_range(a, n) {
+        return format!("guest {}; not in the mirror", show(&guest));
+    }
     let mirror = match super::resident::readback_now(a, n) {
         Ok(b) => {
             let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -138,13 +141,23 @@ fn both_places(a: u64, n: u64) -> String {
 /// it now (no work that writes the record is unfinished: the caller waited).
 pub fn empty_record(a: u64, n: u64) -> String {
     let over = |v: &[(u64, u64)], a: u64, n: u64| v.iter().any(|&(b, m)| b < a + n && a < b + m);
-    let g = JOBS.lock();
-    let mut s = format!("the record: {}", both_places(a, n));
-    for j in g.iter().rev().filter(|j| over(&j.writes, a, n)).take(3) {
-        s += &format!("\n    written by {}", j.text());
-        for &(b, m) in j.reads.iter().take(8) {
-            let by: Vec<String> = g.iter().rev().filter(|k| over(&k.writes, b, m)).take(4).map(|k| k.text()).collect();
-            s += &format!("\n      reads {b:#x}+{m:#x}: {}; written by\n        {}", both_places(b, m), by.join("\n        "));
+    // (Texts first, then the readbacks: they wait for the card, and recording threads want the lock.)
+    let mut parts: Vec<(String, Option<(u64, u64)>)> = vec![("the record: ".into(), Some((a, n)))];
+    {
+        let g = JOBS.lock();
+        for j in g.iter().rev().filter(|j| over(&j.writes, a, n)).take(3) {
+            parts.push((format!("\n    written by {}", j.text()), None));
+            for &(b, m) in j.reads.iter().take(8) {
+                let by: Vec<String> = g.iter().rev().filter(|k| over(&k.writes, b, m)).take(4).map(|k| k.text()).collect();
+                parts.push((format!("\n      reads {b:#x}+{m:#x}, written by\n        {}\n        now ", by.join("\n        ")), Some((b, m))));
+            }
+        }
+    }
+    let mut s = String::new();
+    for (text, at) in parts {
+        s += &text;
+        if let Some((b, m)) = at {
+            s += &both_places(b, m);
         }
     }
     s

@@ -33303,11 +33303,11 @@ impl Exec {
         let set = if push { None } else { Some(self.alloc_set(set_layout)?) };
         lap.mark(8);
         disasm_once(&p);
-        let fill_here = fill.is_some();
         let writes_here = std::mem::take(&mut bound.writes);
         let sized_here = std::mem::take(&mut bound.sized_writes);
         let marked_here = std::mem::take(&mut bound.marked_writes);
         let fill = verify::fill_value(&p);
+        let fill_here = fill.is_some();
         // The same writes as this executor's last dispatch, with nothing
         // changed since in the structures they were noted in. The notes
         // themselves move none of these generations: read before them, a
