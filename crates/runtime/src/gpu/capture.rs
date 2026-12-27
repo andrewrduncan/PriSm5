@@ -446,6 +446,31 @@ fn dump_layers(dir: &std::path::Path, name: &str, t: &super::desc::Tsharp, s: &m
     let _ = writeln!(s, "      layers of {:#x} after dispatch: {} more raw ({}..{})", t.base, written, first.max(1), n);
 }
 
+/// Every mip of a listed 3D image after a dispatch, each with all its slices, raw, within the
+/// layer budget (`DS_CAPTURE_LAYER_BYTES`): a volume built mip by mip, whose unwritten slab
+/// would show as a constant.
+fn dump_mips(dir: &std::path::Path, name: &str, t: &super::desc::Tsharp, s: &mut String) {
+    if t.ty != 10 {
+        return;
+    }
+    let mut left = layer_budget();
+    let mut written = Vec::new();
+    for l in 0..=t.max_mip {
+        match super::images::with(|im| im.snapshot_slices(t, l, left)) {
+            Ok((raw, w, h, n, texel)) => {
+                left -= raw.len() as u64;
+                let _ = std::fs::write(dir.join(name.replace(".png", &format!("_m{l}_{w}x{h}x{n}x{texel}.raw"))), raw);
+                written.push(l);
+            }
+            Err(e) => {
+                let _ = writeln!(s, "      mip {l} of {:#x}: {e}", t.base);
+                break;
+            }
+        }
+    }
+    let _ = writeln!(s, "      mips of {:#x} after dispatch, all slices raw: {written:?}", t.base);
+}
+
 pub fn set_draw_range(r: (u64, u64)) {
     *DRAW_RANGE.lock() = Some(r);
 }
@@ -1413,6 +1438,7 @@ pub fn dispatch(cp: &Cp, what: &str) {
                         }
                         if !only.is_empty() {
                             dump_layers(&dir, &name, t, &mut s);
+                            dump_mips(&dir, &name, t, &mut s);
                         }
                     }
                     // The watched pixel (scaled from the presented image's size).
