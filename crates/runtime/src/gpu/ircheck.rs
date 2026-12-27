@@ -124,6 +124,8 @@ struct Record {
     number: u32,
     /// Whether the draw is made with its base vertex and its first instance (`cp::firsts_taken`).
     kept: [bool; 2],
+    /// The register its base vertex goes to though the packet names none (`tune base_word`; 0: none).
+    base: u32,
 }
 
 /// Why a list was sealed: ARCH-SPEC §10's front-end barriers, the end of a command buffer the title
@@ -324,6 +326,7 @@ impl IrCheck {
                     _ => None,
                 };
                 let named = (locations.base_vertex != 0 && (index, value) == (locations.base_vertex, bv))
+                    || (r.base != 0 && (index, value) == (r.base, bv))
                     || (r.start_instance != 0 && (index, value) == (r.start_instance, si))
                     || number == Some((index, value));
                 assert!(space == Space::Sh && named, "IR check: {d:x?} of {:x?} wrote {space:?} register {index:#x} = {value:#x}", r.words);
@@ -345,7 +348,7 @@ impl IrCheck {
     /// The argument record the command processor read at `address` for the draw it makes next.
     #[cold]
     #[inline(never)]
-    pub fn indirect_record(&mut self, address: u64, words: [u32; 5], shader_location: u32, kept: [bool; 2]) {
+    pub fn indirect_record(&mut self, address: u64, words: [u32; 5], shader_location: u32, kept: [bool; 2], base: u32) {
         let base = self.builder.state().registers.control().draw_indirect_base;
         let (first, number, locations) = match self.node.map(|n| n.op) {
             Some(Op::Draw(Draw::Indirect { offset, locations, .. })) => (base + u64::from(offset), 0, locations),
@@ -360,7 +363,8 @@ impl IrCheck {
         };
         assert_eq!(first, address, "IR check: an indirect record's address");
         let start_instance = if locations.start_instance != 0 { locations.start_instance } else { shader_location };
-        self.record = Some(Record { words, start_instance, number, kept });
+        let base = if locations.base_vertex == 0 { base } else { 0 };
+        self.record = Some(Record { words, start_instance, number, kept: [kept[0] && base == 0, kept[1]], base });
         count(3);
     }
 

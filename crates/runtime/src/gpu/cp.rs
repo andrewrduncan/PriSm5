@@ -1655,6 +1655,9 @@ thread_local! {
     static DRAWN: std::cell::RefCell<Vec<super::exec::DrawArgs>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Registers changed by `Cp::put_base_word`.
+pub static BASE_WORDS: AtomicU64 = AtomicU64::new(0);
+
 /// Whether an indirect draw's [base vertex, first instance] reach its vertex program: the command
 /// processor writes them to the registers the packet names, or, where it names none, to those the
 /// program's shader object declares (`slots`); the vertex index and the instance id count from 0
@@ -1678,7 +1681,9 @@ fn base_vertex_write(named: u32, bv: u32, sh: &[u32], ctx: &[u32]) -> (u32, u32)
     if named != 0 {
         return (named, bv);
     }
-    (crate::hle::libs::agc::base_vertex_slot(super::shaders::ngg_addr_of(&ScanRegs { sh, ctx })).map_or(0, |s| 0x8C + s), 0)
+    // (`tune base_word`: the word itself, and the draw is made without it, `Cp::put_base_word`.)
+    let bv = if super::tune::base_word() { bv } else { 0 };
+    (crate::hle::libs::agc::base_vertex_slot(super::shaders::ngg_addr_of(&ScanRegs { sh, ctx })).map_or(0, |s| 0x8C + s), bv)
 }
 
 /// Packets that leave a run open (state only; see `Cp::scan_commands`).
@@ -7061,10 +7066,11 @@ impl Cp {
                         }
                         let inst_loc = start_instance_register(locations.start_instance, &st.sh, &st.ctx);
                         let base = base_vertex_write(locations.base_vertex, 0, &st.sh, &st.ctx).0;
+                        let takes = locations.base_vertex != 0 || super::tune::base_word();
                         let registers = move |i: u64| {
                             let a = first + i * stride + if indexed { 12 } else { 8 };
                             let (bv, si) = unsafe { (rd32(a), rd32(a + 4)) };
-                            [(base, if locations.base_vertex != 0 { bv } else { 0 }), (inst_loc, si), draw_index.register(i as u32).unwrap_or((0, 0))]
+                            [(base, if takes { bv } else { 0 }), (inst_loc, si), draw_index.register(i as u32).unwrap_or((0, 0))]
                         };
                         for (loc, v) in registers(0).into_iter().filter(|r| r.0 != 0) {
                             st.write(Bank::Shader, loc as usize, v);
@@ -8159,9 +8165,33 @@ impl Cp {
         (if base { 0 } else { rdna::kernels::ARGS_NO_BASE }) | (if first { 0 } else { rdna::kernels::ARGS_NO_INSTANCE })
     }
 
+    /// `tune base_word`: puts an indirect draw's base vertex into the register its vertex program
+    /// declares, where the packet names none, as the command processor does; whether it did: the
+    /// draw's own is 0 then. A program need not add the whole word to its index: one takes the low
+    /// 23 bits for its first vertex and the high 8 for an entry of its constants.
+    fn put_base_word(&mut self, named: u32, bv: u32) -> bool {
+        if named != 0 || !super::tune::base_word() {
+            return false;
+        }
+        let (r, v) = base_vertex_write(0, bv, &self.regs.sh, &self.regs.ctx);
+        if r == 0 {
+            return false;
+        }
+        if self.reg(Space::Sh, r) != v {
+            // (A repeat of the draw before would read the word it had.)
+            self.repeat_ok = false;
+            self.set_reg(Space::Sh, r, v);
+            BASE_WORDS.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+
     /// Before an indirect draw whose packet names no base-vertex register (`base_vertex_write`).
     #[inline]
     fn clear_base_vertex(&mut self, named: u32) {
+        if super::tune::base_word() {
+            return;
+        }
         let (r, v) = base_vertex_write(named, 0, &self.regs.sh, &self.regs.ctx);
         if named == 0 && r != 0 && self.reg(Space::Sh, r) != v {
             self.set_reg(Space::Sh, r, v);
@@ -8361,6 +8391,7 @@ impl Cp {
                 self.set_reg(Space::Sh, vtx_loc, bv);
             }
             let mut args = args;
+            let bv = if self.put_base_word(vtx_loc, bv) { 0 } else { bv };
             let (base, first) = self.record_firsts(locations, bv as i32, si);
             (args.base_vertex, args.first_instance) = (Some(base), first);
             if inst_loc != 0 {
@@ -9208,7 +9239,8 @@ impl Cp {
                 Some(named) if super::tune::record_firsts() => firsts_taken(named, crate::hle::libs::agc::draw_slots(super::shaders::ngg_addr(self))),
                 _ => [true; 2],
             };
-            self.ir_check.as_mut().unwrap().indirect_record(a, words, loc, kept);
+            let base = if super::tune::base_word() { base_vertex_write(0, 0, &self.regs.sh, &self.regs.ctx).0 } else { 0 };
+            self.ir_check.as_mut().unwrap().indirect_record(a, words, loc, kept, base);
         }
     }
 
@@ -9351,6 +9383,9 @@ impl Cp {
                         } else if super::shaders::culls_primitives(super::shaders::ngg_addr(self)) && super::shaders::draws_fused(self) {
                             // (A joined pair's triangles are assembled from arguments the CPU knows.)
                             6
+                        } else if super::tune::base_word() && base_vertex_write(0, 0, &self.regs.sh, &self.regs.ctx).0 != 0 {
+                            // (The word goes into a register: the CPU has to know it.)
+                            1
                         } else if slot != 0 && !self.cpu_args_base_ok(0, slot) {
                             2
                         } else if super::capture::capturing() || super::verify::args_check_on() {
@@ -9435,7 +9470,8 @@ impl Cp {
                                 // The start instance as Vulkan's first instance
                                 // (`tune cpu_args_base`): drawn here.
                                 Some(sz) if ok => {
-                                    let (base, _) = self.record_firsts(locations, w[3] as i32, w[4]);
+                                    let bv = if self.put_base_word(vtx_loc, w[3]) { 0 } else { w[3] };
+                                    let (base, _) = self.record_firsts(locations, bv as i32, w[4]);
                                     let w = [w[0], w[1], w[2], base as u32, w[4]];
                                     multi = Some(self.draw_cpu_args_base(w, sz, inst_loc));
                                     None
@@ -9454,6 +9490,7 @@ impl Cp {
                             }
                         }
                         args.map(|(mut a, bv, si)| {
+                            let bv = if self.put_base_word(vtx_loc, bv) { 0 } else { bv };
                             let (base, first) = self.record_firsts(locations, bv as i32, si);
                             (a.base_vertex, a.first_instance) = (Some(base), first);
                             if inst_loc != 0 {
@@ -12374,7 +12411,7 @@ mod ir_check_tests {
         use guest_gpu::shader_metadata::{register_shader, DrawSlots};
         const CHILD: &str = "PRISM5_RECORD_FIRSTS_TEST";
         if let Ok(on) = std::env::var(CHILD) {
-            let on = on == "1";
+            let (on, word) = (on != "0", on == "2");
             mem::reserve_guest_range().unwrap();
             let at = {
                 let mut m = MEM.lock();
@@ -12399,7 +12436,10 @@ mod ir_check_tests {
             let before = [(1, 0), (30, 40), (40, 50)];
             for (program, slots, after) in programs {
                 register_shader(program, 2, 256, || slots);
-                let want: Vec<(i32, u32)> = if on { after.to_vec() } else { before.iter().map(|&(b, f)| (b, if slots.start_instance.is_some() { 0 } else { f })).collect() };
+                let mut want: Vec<(i32, u32)> = if on { after.to_vec() } else { before.iter().map(|&(b, f)| (b, if slots.start_instance.is_some() { 0 } else { f })).collect() };
+                if word && slots.base_vertex.is_some() {
+                    want.iter_mut().for_each(|w| w.0 = 0);
+                }
                 for multi in [false, true] {
                     let mut cp = checked();
                     packet(&mut cp, op::SET_SH_REG, &[super::super::shaders::ES_PGM_LO, (program >> 8) as u32, 0]);
@@ -12416,6 +12456,9 @@ mod ir_check_tests {
                     }
                     let got: Vec<(i32, u32)> = DRAWN.with(|d| d.borrow().iter().map(|a| (a.base_vertex.unwrap(), a.first_instance)).collect());
                     assert_eq!(got, want, "{slots:?}, multi {multi}, record_firsts {on}");
+                    if slots.base_vertex.is_some() {
+                        assert_eq!(cp.reg(Space::Sh, 0x8C + 3), if word { 40 } else { 0 }, "the base vertex in its register");
+                    }
                     if slots.start_instance.is_some() {
                         assert_eq!(cp.reg(Space::Sh, 0x8C + 4), 50, "the first instance in its register");
                     }
@@ -12423,11 +12466,12 @@ mod ir_check_tests {
             }
             return;
         }
-        for on in ["1", "0"] {
+        for on in ["1", "0", "2"] {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "gpu::cp::ir_check_tests::a_records_untaken_first_vertex_is_left_out", "--nocapture"])
                 .env(CHILD, on)
-                .env("DS_RECORD_FIRSTS", on)
+                .env("DS_RECORD_FIRSTS", if on == "0" { "0" } else { "1" })
+                .env("DS_BASE_WORD", if on == "2" { "1" } else { "0" })
                 .env("DS_GPU", "0")
                 .output()
                 .unwrap();
