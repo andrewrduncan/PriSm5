@@ -3037,7 +3037,7 @@ fn build_fullscreen_vs() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
     let void = b.type_void();
     let i32t = b.type_int(32, 1);
-    let f32t = b.type_float(32);
+    let f32t = b.type_float(32, None);
     let v4 = b.type_vector(f32t, 4);
     let p_in = b.type_pointer(None, StorageClass::Input, i32t);
     let p_out = b.type_pointer(None, StorageClass::Output, v4);
@@ -3098,7 +3098,7 @@ fn build_stencil_feed_fs(export: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
     let u32t = b.type_int(32, 0);
     let i32t = b.type_int(32, 1);
     let u64t = b.type_int(64, 0);
-    let f32t = b.type_float(32);
+    let f32t = b.type_float(32, None);
     let v4 = b.type_vector(f32t, 4);
     let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
     let pc = b.type_struct(vec![u32t; STENCIL_FEED_PC_WORDS as usize]);
@@ -3208,7 +3208,7 @@ fn build_sample_weighted_fs() -> Result<Vec<u32>, rspirv::dr::Error> {
     let void = b.type_void();
     let u32t = b.type_int(32, 0);
     let i32t = b.type_int(32, 1);
-    let f32t = b.type_float(32);
+    let f32t = b.type_float(32, None);
     let v4 = b.type_vector(f32t, 4);
     let pc = b.type_struct(vec![u32t]);
     b.decorate(pc, Decoration::Block, []);
