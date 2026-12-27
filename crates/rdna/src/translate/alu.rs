@@ -201,30 +201,42 @@ fn unsupported(tr: &mut T, ins: &Inst) {
     tr.warn(format!("{:#x}: unsupported {}", ins.pc, ins.name().unwrap_or("<unknown>")));
 }
 
-/// The VGPR with number `idx` (its low 8 bits) of those in `regs` (ascending, alike above `bit`,
-/// not empty): a tree of selects on the index's bits, from `bit` down. Another number gives one of
+/// Which of the low 8 bits of `idx` are set, of those that tell some of `regs` apart.
+fn index_bits(tr: &mut T, idx: Word, regs: &[u32]) -> R<[Option<Word>; 8]> {
+    let mut out = [None; 8];
+    for (bit, out) in out.iter_mut().enumerate() {
+        let ones = regs.iter().filter(|&r| r >> bit & 1 != 0).count();
+        if ones != 0 && ones != regs.len() {
+            let (m, z) = (tr.u(1 << bit), tr.u(0));
+            let x = e(tr.b.bitwise_and(tr.t.u32, None, idx, m))?;
+            *out = Some(e(tr.b.i_not_equal(tr.t.bool_, None, x, z))?);
+        }
+    }
+    Ok(out)
+}
+
+/// The VGPR whose number has the low bits `bits` (`index_bits`) of those in `regs` (ascending, alike
+/// above `bit`, not empty): a tree of selects, from `bit` down. Another number gives one of
 /// them: nothing in the program writes that register. Where the index is one value for the
 /// subgroup (native waves: M0 as the hardware holds it), the tree's upper levels branch on it:
 /// seven scalar branches for the 115 vector selects GTA VI's lighting programs had a read.
-fn select_vreg(tr: &mut T, idx: Word, regs: &[u32], bit: u32) -> R<Word> {
+fn select_vreg(tr: &mut T, bits: &[Option<Word>; 8], regs: &[u32], bit: u32) -> R<Word> {
     if let [r] = regs {
         return tr.vreg(*r);
     }
     let (low, high) = regs.split_at(regs.partition_point(|r| r >> bit & 1 == 0));
+    let u = tr.t.u32;
     match (low, high) {
-        (some, []) | ([], some) => select_vreg(tr, idx, some, bit - 1),
+        (some, []) | ([], some) => select_vreg(tr, bits, some, bit - 1),
         _ if tr.native_wave && regs.len() > 4 => {
-            let (u, bt) = (tr.t.u32, tr.t.bool_);
-            let (m, z) = (tr.u(1 << bit), tr.u(0));
-            let x = e(tr.b.bitwise_and(u, None, idx, m))?;
-            let set = e(tr.b.i_not_equal(bt, None, x, z))?;
+            let set = bits[bit as usize].ok_or("a bit of a relative read's index")?;
             let (then, other, merge) = (tr.b.id(), tr.b.id(), tr.b.id());
             ok(tr.b.selection_merge(merge, spirv::SelectionControl::DONT_FLATTEN))?;
             ok(tr.b.branch_conditional(set, then, other, []))?;
             let mut ways = Vec::new();
             for (label, side) in [(then, high), (other, low)] {
                 e(tr.b.begin_block(Some(label)))?;
-                let v = select_vreg(tr, idx, side, bit - 1)?;
+                let v = select_vreg(tr, bits, side, bit - 1)?;
                 ways.push((v, tr.current_label()?));
                 ok(tr.b.branch(merge))?;
             }
@@ -232,13 +244,10 @@ fn select_vreg(tr: &mut T, idx: Word, regs: &[u32], bit: u32) -> R<Word> {
             e(tr.b.phi(u, None, ways))
         }
         _ => {
-            let a = if bit == 0 { tr.vreg(low[0])? } else { select_vreg(tr, idx, low, bit - 1)? };
-            let b = if bit == 0 { tr.vreg(high[0])? } else { select_vreg(tr, idx, high, bit - 1)? };
-            let (u, bt) = (tr.t.u32, tr.t.bool_);
-            let m = tr.u(1 << bit);
-            let z = tr.u(0);
-            let x = e(tr.b.bitwise_and(u, None, idx, m))?;
-            let set = e(tr.b.i_not_equal(bt, None, x, z))?;
+            let set = bits[bit as usize].ok_or("a bit of a relative read's index")?;
+            // (At bit 0 each side is one register.)
+            let a = select_vreg(tr, bits, low, bit.saturating_sub(1))?;
+            let b = select_vreg(tr, bits, high, bit.saturating_sub(1))?;
             e(tr.b.select(u, None, set, b, a))
         }
     }
@@ -2564,13 +2573,12 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let pt = tr.t.fn_u32;
             let k255 = tr.u(255);
             let val = match (soff, v.src[0]) {
-                (Some(off), sv) if sv >= 256 && !tr.rel_reads.is_empty() => {
+                (Some(off), sv) if sv >= 256 && !tr.rel_reads.regs.is_empty() => {
                     let base = tr.u((sv - 256) as u32);
                     let idx = e(tr.b.i_add(u, None, base, off))?;
-                    let regs = std::mem::take(&mut tr.rel_reads);
-                    let r = select_vreg(tr, idx, &regs, 7);
-                    tr.rel_reads = regs;
-                    r?
+                    let regs = tr.rel_reads.at(ins.pc, (sv - 256) as u32);
+                    let bits = index_bits(tr, idx, &regs)?;
+                    select_vreg(tr, &bits, &regs, 7)?
                 }
                 (Some(off), sv) if sv >= 256 => {
                     let base = tr.u((sv - 256) as u32);
