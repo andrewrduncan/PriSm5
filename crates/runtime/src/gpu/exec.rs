@@ -12624,6 +12624,12 @@ fn done_seq() -> u64 {
     DONE_ATOMIC.load(Ordering::Acquire)
 }
 
+/// Batches up to `seq` count as complete (tests without a card).
+#[cfg(test)]
+pub(super) fn test_done(seq: u64) {
+    DONE_ATOMIC.store(seq, Ordering::Release);
+}
+
 /// The completed sequence's address (code inserted into the title compares it: `cullread`).
 pub fn done_atomic_addr() -> u64 {
     &DONE_ATOMIC as *const AtomicU64 as u64
@@ -22435,7 +22441,7 @@ impl Exec {
         self.open_writes_now();
         st.mark(8);
         for (a, v, n) in std::mem::take(&mut self.pending_promises) {
-            super::cp::promise(seq, a, v, n, false, self.promise_view());
+            super::cp::promise(&self.name, seq, a, v, n, false, self.promise_view());
         }
         if let Some(m) = UNSUBMITTED_LABELS.lock().as_mut() {
             m.retain(|_, f| !std::sync::Arc::ptr_eq(f, &self.submit_request));
@@ -30358,7 +30364,7 @@ impl Exec {
             self.inflight.insert_all(seq, &b.writes);
             // (After its writes are noted, as `submit_for` does.)
             for (a, v, n) in b.promises {
-                super::cp::promise(seq, a, v, n, false, self.promise_view());
+                super::cp::promise(&self.name, seq, a, v, n, false, self.promise_view());
             }
             self.own_gen += 1;
             self.clean_evict(b.writes.iter());
