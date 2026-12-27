@@ -26954,6 +26954,9 @@ impl Exec {
         let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
         // (A draw left out for a count of zero may stand before its batch's first command: checked
         // with the next one's.)
+        // (Those a worker met before its chunk's first command, and never recorded one, waited for a
+        // later flip's batch: by then other work had used the memory again.)
+        self.checks_later.retain(|c| verify::check_flip_of(c) + 1 >= flip);
         self.checks_later.push(verify::args_check(addr, words, vs, flip));
         if self.recording {
             self.checks.append(&mut self.checks_later);

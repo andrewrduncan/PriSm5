@@ -67,6 +67,11 @@ pub fn args_check(addr: u64, words: &[u32], vs: u64, flip: u64) -> Check {
     Check { kind: Kind::Args, addr, threads: vs, user: words.to_vec(), expected: Some((flip, 0, Vec::new())), writes_mark: 0, overwritten: false, staging: None }
 }
 
+/// The flip an arguments check was made in.
+pub fn check_flip_of(c: &Check) -> u64 {
+    c.expected.as_ref().map_or(0, |e| e.0)
+}
+
 fn args(name: &str, c: &Check) {
     ARGS_CHECKS[0].fetch_add(1, Ordering::Relaxed);
     if c.overwritten {
@@ -134,7 +139,7 @@ pub fn source_check(p: &Prepared, queue: &str) -> Option<Check> {
         let mut g = SOURCES.lock();
         g.retain(|s| *s != (a.base, n));
         g.insert(0, (a.base, n));
-        g.truncate(48);
+        g.truncate(512);
     }
     let running = super::gfx_running();
     let arrived = ARRIVED.lock().iter().find(|s| s.0 == running).and_then(|s| s.1.iter().find(|x| (x.0, x.1) == (a.base, n)).map(|x| x.2)).unwrap_or(0);
