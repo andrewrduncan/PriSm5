@@ -33,6 +33,21 @@ pub use dcc_overlap::{NativeDccMetadataExtent, NativeDccOverlapSnapshot, Prepare
 /// plane's newer image: `Images::newer_depth`): the
 /// per-thread lookup memos (`tls`) and the global write notes depend on it.
 pub static LOOKUP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// The device stores multisampled images by sample (shaderStorageImageMultisample with
+/// sampleRateShading; set when the device is made).
+pub static MS_STORAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Multisampled targets are multisampled images (`tune msaa_real`), on a device that stores them
+/// by sample (`MS_STORAGE`); else every image is single-sampled. Every user asks this one.
+#[inline]
+pub fn ms_real() -> bool {
+    super::tune::msaa_real() && MS_STORAGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Multisampled images made (`tune msaa_real`), and of them those made without storage use.
+pub static MS_IMAGES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MS_NO_STORAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Multisampled images dropped without their contents written back to guest memory.
+pub static MS_NOT_WRITTEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Changes when the GPU-written images (render targets, storage images,
 /// their aliases at the same addresses) change: what `Images::depth_view`
 /// answers for a texture depends only on them (texture keys have color
@@ -684,7 +699,7 @@ impl ClearedHtile {
 
 #[test]
 fn a_cleared_htile_is_marked_once_after_its_clear() {
-    let key = |base| ImageKey { base, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false };
+    let key = |base| ImageKey { base, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
     assert_eq!([htile_bytes(1920, 1080), htile_bytes(960, 540), htile_bytes(2048, 2048)], [0x30000, 0x10000, 0x40000]);
     assert_eq!(htile_clears(HTILE_EXPANDED, false), (false, false));
     assert_eq!(htile_clears(HTILE_EXPANDED, true), (false, false));
@@ -707,7 +722,7 @@ fn a_cleared_htile_is_marked_once_after_its_clear() {
 /// while it waits, whatever else comes and goes in its slot.
 #[test]
 fn a_targets_htile_wait_is_seen_without_the_lock() {
-    let key = |base: u64| ImageKey { base, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false };
+    let key = |base: u64| ImageKey { base, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
     // (Slots apart from the other HTILE test's keys, whose caches run beside this one.)
     let (a, b) = (key(0x7a51_3000), key(0x7a52_3000));
     assert!(htile_slot(&a) != htile_slot(&key(1)) && htile_slot(&b) != htile_slot(&key(1)));
@@ -898,7 +913,7 @@ mod first_contents_card_tests {
                 meta: 0,
                 meta_extent: None,
                 cmask: false,
-                clear: [0, 0],
+                clear: [0, 0], samples: 1,
             };
             let span = super::target_tsharp(&super::Images::key_of(&super::Tsharp::decode(&[(at >> 8) as u32, ((at >> 40) & 0xFF) as u32 | 0xc4700000, 0x0074c0cf, 0x91b00fac, 0, 0, 0, 0])).unwrap(), 27).and_then(|t| super::guest_size(&t)).unwrap();
             assert!(span <= len / 2);
@@ -970,7 +985,7 @@ mod clear_tests {
     use super::*;
 
     fn key(base: u64) -> ImageKey {
-        ImageKey { base, format: hal::Format::R8_UNORM, width: 512, height: 512, layers: 1, levels: 1, ty3d: false, cube: false }
+        ImageKey { base, format: hal::Format::R8_UNORM, width: 512, height: 512, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 }
     }
 
     /// A stale tail view: the 64x64 view of a title-screen texture's
@@ -980,7 +995,7 @@ mod clear_tests {
     /// guest bytes as they were, still takes them, and so does a view never copied anywhere.
     #[test]
     fn stale_tail_view_blocks_are_refused() {
-        let tex = |format, w| ImageKey { base: 0x5000_0000, format, width: w, height: w, layers: 1, levels: 1, ty3d: false, cube: false };
+        let tex = |format, w| ImageKey { base: 0x5000_0000, format, width: w, height: w, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
         let old = tex(hal::Format::BC7_UNORM_BLOCK, 2048);
         let new = tex(hal::Format::BC6H_UFLOAT_BLOCK, 512);
         // Packed at generation 5 and copied into the old texture then.
@@ -1000,7 +1015,7 @@ mod clear_tests {
         // Only tiled 8- or 16-byte-texel 2D storage images are noted as possible block views.
         let mut t = Tsharp::decode(&[0; 8]);
         t.sw_mode = 9;
-        let view = |format| ImageKey { base: 0x5000_0000, format, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+        let view = |format| ImageKey { base: 0x5000_0000, format, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
         assert!(may_be_block_view(&view(hal::Format::R32G32B32A32_UINT), &t));
         assert!(may_be_block_view(&view(hal::Format::R32G32_UINT), &t));
         assert!(!may_be_block_view(&view(hal::Format::R32_UINT), &t));
@@ -1025,7 +1040,7 @@ mod clear_tests {
         let mut a = key(0x1000); a.width = 384; a.height = 216;
         let mut b = a; b.width = 240; b.height = 135;
         let surface = Surface { base: a.base, format: a.format, width: a.width, height: a.height,
-            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None; 2], meta: 0x8000, meta_extent: None, cmask: false, clear: [0; 2] };
+            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None; 2], meta: 0x8000, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         let target = Target { key: a, image: hal::Image::default(), view: hal::ImageView::default(),
             used: UseStamp::new(0), format: a.format, width: a.width, height: a.height, layers: 1 };
         let mut metadata = std::collections::BTreeMap::new();
@@ -1195,7 +1210,7 @@ mod clear_tests {
     /// An array drawn a layer at a time is one image that grows, not an image a layer.
     #[test]
     fn colour_arrays_grow() {
-        let k = |layers, format| ImageKey { base: 0x1000, format, width: 260, height: 260, layers, levels: 1, ty3d: false, cube: false };
+        let k = |layers, format| ImageKey { base: 0x1000, format, width: 260, height: 260, layers, levels: 1, ty3d: false, cube: false, samples: 1 };
         let (srgb, unorm, r16) = (hal::Format::B8G8R8A8_SRGB, hal::Format::B8G8R8A8_UNORM, hal::Format::R16_UNORM);
         let at = [(k(1, srgb), true), (k(2, srgb), true)];
         assert_eq!(array_to_grow(at.iter().copied(), &k(3, srgb)), Some(k(2, srgb)));
@@ -1212,7 +1227,7 @@ mod clear_tests {
     #[test]
     fn layer_clears() {
         // The shadow atlas: 1024x1024 D32, 80 layers, 64 KiB of HTILE a layer.
-        let atlas = ImageKey { base: 0x10_ab90_0000, format: hal::Format::D32_SFLOAT, width: 1024, height: 1024, layers: 80, levels: 1, ty3d: false, cube: false };
+        let atlas = ImageKey { base: 0x10_ab90_0000, format: hal::Format::D32_SFLOAT, width: 1024, height: 1024, layers: 80, levels: 1, ty3d: false, cube: false, samples: 1 };
         let per = meta_layer_bytes(&atlas).unwrap();
         assert_eq!(per, 0x10000);
         let m = 0x10_0820_0000u64;
@@ -1241,7 +1256,7 @@ mod clear_tests {
     /// the layers it filled, and fills of other values over other layers take none.
     #[test]
     fn layer_merges() {
-        let atlas = ImageKey { base: 0x10_ab90_0000, format: hal::Format::D32_SFLOAT, width: 1024, height: 1024, layers: 80, levels: 1, ty3d: false, cube: false };
+        let atlas = ImageKey { base: 0x10_ab90_0000, format: hal::Format::D32_SFLOAT, width: 1024, height: 1024, layers: 80, levels: 1, ty3d: false, cube: false, samples: 1 };
         let m = 0x10_0820_0000u64;
         let mut c: HashMap<ImageKey, PendingClear> = HashMap::default();
         // Layer 3 filled, then an unknown write reaching layer 5 only: layer 3's value is not
@@ -1356,8 +1371,37 @@ fn attachment_view_key(format: hal::Format, mip: u32, layer: u32) -> (hal::Forma
     (format, hal::ViewDim::D2, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u32)
 }
 
+/// The image key of a colour or depth surface: a multisampled one (`Surface::samples`) has
+/// one level.
+pub fn surface_image_key(s: &Surface) -> ImageKey {
+    let ms = s.samples > 1;
+    ImageKey {
+        base: s.base,
+        format: s.format,
+        width: s.width,
+        height: s.height,
+        layers: s.layers.max(1),
+        levels: if ms { 1 } else { s.levels.max(1) },
+        ty3d: s.ty3d && !ms,
+        cube: false,
+        samples: s.samples.max(1),
+    }
+}
+
+#[test]
+fn a_multisampled_surface_is_another_image_of_one_level() {
+    let s = Surface { base: 0x18_4c2b_0000, format: hal::Format::B10G11R11_UFLOAT_PACK32, width: 1528, height: 864, layers: 1, levels: 3, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0, 0], samples: 1 };
+    let ms = Surface { samples: 4, ..s };
+    let (k1, k4) = (surface_image_key(&s), surface_image_key(&ms));
+    assert_eq!((k1.samples, k1.levels), (1, 3));
+    assert_eq!((k4.samples, k4.levels), (4, 1));
+    assert_ne!(k1, k4);
+    assert_ne!(surface_key(&s), surface_key(&ms), "the target memo tells them apart");
+}
+
 fn surface_key(s: &Surface) -> SurfaceKey {
-    (s.base, s.format.as_raw(), s.width, s.height, s.layers, s.levels, s.ty3d, s.mip, s.slice, s.stencil_base, (s.meta, s.meta_extent), s.clear)
+    // (Samples in the levels' high byte: a multisampled target is another image.)
+    (s.base, s.format.as_raw(), s.width, s.height, s.layers, s.levels | (s.samples as u32) << 24, s.ty3d, s.mip, s.slice, s.stencil_base, (s.meta, s.meta_extent), s.clear)
 }
 
 /// Register a target's clear-metadata binding. Attachment and fixed-draw memos must not
@@ -1602,7 +1646,7 @@ fn key_range_reserved(k: &ImageKey, known: u64) -> bool {
 #[cfg(target_os = "linux")]
 fn reserved_surface(s: &Surface) -> bool {
     if !lease::any() { return false; }
-    let key = ImageKey { base: s.base, format: s.format, width: s.width, height: s.height, layers: s.layers.max(1), levels: s.levels.max(1), ty3d: s.ty3d, cube: false };
+    let key = surface_image_key(s);
     let overlaps = |base, plane| key_span_bound(&key, plane).map_or_else(|| lease::base_reserved(base), |span| lease::planes_conflict(&[(base, span)]));
     lease::key_reserved(&key) || overlaps(s.base, s.planes[0])
         || (s.stencil_base != 0 && overlaps(s.stencil_base, s.planes[1]))
@@ -1669,7 +1713,27 @@ fn dummy_dim(dim: rdna::translate::ImageDim) -> hal::ViewDim {
 
 /// `Images::dummy_view` from this thread's memo.
 pub fn dummy_hit((dim, class): (rdna::translate::ImageDim, rdna::translate::NumClass)) -> Option<hal::ImageView> {
+    #[cfg(gpu_vulkan)]
+    if ms_dummy(dim) {
+        return ms_dummy_hit((dim == rdna::translate::ImageDim::D2MsaaArray) as u8 | (class as u8) << 1);
+    }
     DUMMY_VIEWS.with(|c| c.borrow()[class as usize][dummy_dim(dim) as usize])
+}
+
+/// A program's multisampled image declaration is a multisampled image (`tune msaa_real`,
+/// `rdna::translate::Spec::ms_real`): its dummy is one too (`Images::ms_dummy_view`).
+#[cfg_attr(not(gpu_vulkan), allow(dead_code))]
+fn ms_dummy(dim: rdna::translate::ImageDim) -> bool {
+    matches!(dim, rdna::translate::ImageDim::D2Msaa | rdna::translate::ImageDim::D2MsaaArray) && ms_real()
+}
+
+/// The multisampled dummy views made, by (arrayed | number class << 1).
+#[cfg(gpu_vulkan)]
+static MS_DUMMIES: std::sync::Mutex<Vec<(u8, hal::ImageView)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(gpu_vulkan)]
+fn ms_dummy_hit(at: u8) -> Option<hal::ImageView> {
+    MS_DUMMIES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|x| x.0 == at).map(|x| x.1)
 }
 
 /// `DS_TSHARP_DIFF=1` (diagnosis): a T# this thread's view memo did not
@@ -2071,8 +2135,8 @@ pub fn color_to_grow(s: &Surface) -> Option<ImageKey> {
     if s.ty3d || s.layers <= 1 {
         return None;
     }
-    let key = ImageKey { base: s.base, format: s.format, width: s.width, height: s.height, layers: s.layers, levels: s.levels.max(1), ty3d: false, cube: false };
-    let k = (s.base, s.width, s.height, s.format.as_raw(), s.layers | key.levels << 16);
+    let key = ImageKey { ty3d: false, ..surface_image_key(s) };
+    let k = (s.base, s.width, s.height, s.format.as_raw(), s.layers | key.levels << 16 | (s.samples as u32) << 28);
     if let Some(r) = tls(|m| m.grows.get(&k).copied()) {
         return r;
     }
@@ -3474,7 +3538,7 @@ mod held_singles_tests {
     use std::collections::HashSet;
 
     fn key(base: u64) -> ImageKey {
-        ImageKey { base, format: hal::Format::R8G8B8A8_UNORM, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, cube: false }
+        ImageKey { base, format: hal::Format::R8G8B8A8_UNORM, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 }
     }
 
     fn img(raw: u64) -> hal::Image {
@@ -3548,7 +3612,7 @@ mod held_single_images_tests {
     use super::*;
 
     fn add(im: &mut Images, base: u64, raw: u64, overwritten: bool) -> ImageKey {
-        let key = ImageKey { base, format: hal::Format::R8G8B8A8_UNORM, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, cube: false };
+        let key = ImageKey { base, format: hal::Format::R8G8B8A8_UNORM, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
         im.map.insert(key, Image { image: <hal::Image as hal::AsRaw>::from_raw(raw), key, views: HashMap::default(), gpu_written: true,
             source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
             write_gen: 0, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None,
@@ -4125,7 +4189,8 @@ pub struct Surface {
     /// a 4x4 quad, set where the quad was drawn; 0 a tile still holding the clear colour.
     pub cmask: bool,
     /// Clear values: CB_COLOR_CLEAR_WORD0/1, or DB_DEPTH_CLEAR and DB_STENCIL_CLEAR.
-    pub clear: [u32; 2],
+    pub clear: [u32; 2],    /// Samples the draw renders it with (PA_SC_AA_CONFIG, `tune msaa_real`; else 1).
+    pub samples: u8,
 }
 
 /// A fast clear found pending for an image: its metadata and clear values.
@@ -4391,7 +4456,7 @@ fn a_kept_no_answers_as_card_range_with_the_size_worked_out_once_per_image_and_t
         x ^= x << 17;
         x
     };
-    let key = |base: u64| ImageKey { base, format: hal::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+    let key = |base: u64| ImageKey { base, format: hal::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
     // (The T#s: some sizes under the bound, some past it, one with none; images 0..6 at keys 0..4.)
     let ts: Vec<Tsharp> = (0..5).map(|i| Tsharp { base: 0x10_0000, min_lod: i, ..Tsharp::decode(&[0; 8]) }).collect();
     let size_of = |t: &Tsharp| [Some(16 << 10), Some(CARD_HASH_MAX), Some(CARD_HASH_MAX + 1), Some(8 << 20), None][t.min_lod as usize];
@@ -4563,7 +4628,7 @@ fn block_viewable(k: &ImageKey) -> bool {
 
 #[test]
 fn only_single_level_pools_take_block_stores() {
-    let pool = ImageKey { width: 11440, height: 11440, layers: 1, levels: 1, format: hal::Format::BC3_UNORM_BLOCK, base: 0x1000, ty3d: false, cube: false };
+    let pool = ImageKey { width: 11440, height: 11440, layers: 1, levels: 1, format: hal::Format::BC3_UNORM_BLOCK, base: 0x1000, ty3d: false, cube: false, samples: 1 };
     if !block_views_on() {
         return;
     }
@@ -4788,7 +4853,7 @@ mod meta_now_tests {
     use super::*;
 
     fn key(base: u64) -> ImageKey {
-        ImageKey { base, width: 64, height: 64, layers: 1, levels: 1, format: hal::Format::R8G8B8A8_UNORM, ty3d: false, cube: false }
+        ImageKey { base, width: 64, height: 64, layers: 1, levels: 1, format: hal::Format::R8G8B8A8_UNORM, ty3d: false, cube: false, samples: 1 }
     }
 
     #[test]
@@ -5008,6 +5073,9 @@ pub struct ImageKey {
     pub levels: u32,
     pub ty3d: bool,
     pub cube: bool,
+    /// Samples a texel: 1, or the 2/4/8 of a target the title draws multisampled (`tune
+    /// msaa_real`); a multisampled image has one level and no buffer copies (`ms_images`).
+    pub samples: u8,
 }
 
 pub struct Image {
@@ -5454,7 +5522,7 @@ fn what_parts(k: &ImageKey, placed: bool, i: &SameMemory) -> usize {
 fn second_images_count_once_by_what_parts_them() {
     use hal::Format as F;
     let image = |base: u64, (width, height): (u32, u32), format: F, mib: u64| SameMemory {
-        key: ImageKey { base, format, width, height, layers: 1, levels: 1, ty3d: false, cube: false },
+        key: ImageKey { base, format, width, height, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 },
         end: base + (mib << 20),
         bytes: mib << 20,
         written: true,
@@ -5723,7 +5791,7 @@ fn own_bytes(k: &ImageKey, guest: Option<u64>) -> Option<u64> {
 #[cfg(test)]
 #[test]
 fn own_bytes_are_a_lower_bound() {
-    let k = |format, width, height| ImageKey { base: 0x1000_0000, format, width, height, layers: 1, levels: 1, ty3d: false, cube: false };
+    let k = |format, width, height| ImageKey { base: 0x1000_0000, format, width, height, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
     // A table, 360x1 R32: its packed texels.
     assert_eq!(own_bytes(&k(hal::Format::R32_SFLOAT, 360, 1), None), Some(1440));
     // R3's D32S8 target, 384x384: no lower bound from the host's 8 bytes (real: 0x90000), so an
@@ -5847,7 +5915,7 @@ fn covers_whole(k: &ImageKey) -> bool {
 #[cfg(test)]
 #[test]
 fn an_image_of_several_layers_or_levels_covers_nothing_for_certain() {
-    let k = ImageKey { base: 0x1000_0000, format: hal::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+    let k = ImageKey { base: 0x1000_0000, format: hal::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
     assert!(covers_whole(&k));
     for other in [ImageKey { layers: 4, ..k }, ImageKey { levels: 3, ..k }, ImageKey { ty3d: true, layers: 8, ..k }, ImageKey { cube: true, layers: 6, ..k }] {
         assert!(!covers_whole(&other));
@@ -8484,7 +8552,7 @@ fn old_sample_into(m: &mut HashMap<ImageKey, [u64; 4]>, key: &ImageKey, frame: u
 #[test]
 fn old_samples_count_binds_and_frames_apart() {
     let mut m = HashMap::default();
-    let k = ImageKey { base: 0x1000, format: hal::Format::R8_UNORM, width: 512, height: 512, layers: 1, levels: 1, ty3d: false, cube: false };
+    let k = ImageKey { base: 0x1000, format: hal::Format::R8_UNORM, width: 512, height: 512, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
     for f in [5, 5, 5, 6, 9] {
         old_sample_into(&mut m, &k, f);
     }
@@ -12750,7 +12818,7 @@ fn only_textures_the_command_stream_can_load_are_taken_over() {
 
 #[test]
 fn gated_clears_reach_every_level_and_layer() {
-    let key = ImageKey { base: 0x1000_0000, format: hal::Format::R8G8B8A8_UNORM, width: 256, height: 256, layers: 6, levels: 4, ty3d: false, cube: false };
+    let key = ImageKey { base: 0x1000_0000, format: hal::Format::R8G8B8A8_UNORM, width: 256, height: 256, layers: 6, levels: 4, ty3d: false, cube: false, samples: 1 };
     assert_eq!(gated_parts(&key, 0), Some(vec![(0, 0, 6)]));
     assert_eq!(gated_parts(&ImageKey { ty3d: true, ..key }, 0), None, "a volume: the CPU's");
     assert_eq!(gated_parts(&ImageKey { layers: 128, ..key }, 0), None, "too many clears");
@@ -12777,7 +12845,7 @@ fn gated_clears_reach_every_level_and_layer() {
 
 #[test]
 fn lower_level_stores_leave_the_top_level_to_memory() {
-    let key = ImageKey { base: 0x1000_0000, format: hal::Format::R8G8B8A8_UNORM, width: 128, height: 128, layers: 1, levels: 8, ty3d: false, cube: false };
+    let key = ImageKey { base: 0x1000_0000, format: hal::Format::R8G8B8A8_UNORM, width: 128, height: 128, layers: 1, levels: 8, ty3d: false, cube: false, samples: 1 };
     assert!((1..8).all(|l| follows_memory(&key, l)));
     assert!(!follows_memory(&key, 0), "the top level stored: the GPU's");
     assert!(!follows_memory(&key, 8), "no such level");
@@ -14998,7 +15066,8 @@ impl Images {
         let _texture = TextureAlloc::new();
         let pressure = !storage && (under_pressure() || OVER_HIGH.load(std::sync::atomic::Ordering::Relaxed));
         // Without its top level on a small card (`TOP_OUT`); whole when that cannot be made.
-        let drop = if storage { 0 } else { top_out_wanted(&key) };
+        // (A multisampled texture is made whole: it has one level.)
+        let drop = if storage || key.samples > 1 { 0 } else { top_out_wanted(&key) };
         if drop > 0 {
             match self.create_top_out(key, pressure, drop) {
                 Ok(Some(r)) => {
@@ -15179,7 +15248,7 @@ impl Images {
             usage: hal::ImageUsage::SAMPLED | hal::ImageUsage::TRANSFER_DST | hal::ImageUsage::TRANSFER_SRC,
             cube: false,
             mutable_format: true,
-            block_views: false,
+            block_views: false, samples: 1,
         };
         let t0 = std::time::Instant::now();
         let Some((image, mem, at, whole)) = hal::metal::backend::create_image_without_top(&d, drop)? else { return Ok(None) };
@@ -15231,12 +15300,23 @@ impl Images {
         use hal::Backend;
         // Every use the format supports, for whatever binds the image later.
         let caps = hal::B::format_caps(key.format);
+        let ms = key.samples > 1;
+        // A multisampled image (`tune msaa_real`): stored by sample only where the device takes
+        // multisampled storage of its storage format (`MS_STORAGE`, `takes_samples`).
+        #[cfg(gpu_vulkan)]
+        let ms_storage = !ms || MS_STORAGE.load(std::sync::atomic::Ordering::Relaxed) && hal::vulkan::takes_samples(storage_format(key.format), key.samples, true);
+        #[cfg(not(gpu_vulkan))]
+        let ms_storage = !ms;
         let mut usage = hal::ImageUsage::TRANSFER_DST | hal::ImageUsage::TRANSFER_SRC;
         if caps.contains(hal::FormatCaps::SAMPLED) {
             usage |= hal::ImageUsage::SAMPLED;
         }
         if !is_depth(key.format) && hal::B::format_caps(storage_format(key.format)).contains(hal::FormatCaps::STORAGE) {
-            usage |= hal::ImageUsage::STORAGE;
+            if ms_storage {
+                usage |= hal::ImageUsage::STORAGE;
+            } else {
+                MS_NO_STORAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         if caps.contains(hal::FormatCaps::COLOR_TARGET) {
             usage |= hal::ImageUsage::COLOR_TARGET;
@@ -15244,7 +15324,7 @@ impl Images {
         if caps.contains(hal::FormatCaps::DEPTH_TARGET) {
             usage |= hal::ImageUsage::DEPTH_TARGET;
         }
-        if block_viewable(&key) {
+        if block_viewable(&key) && !ms {
             usage |= hal::ImageUsage::STORAGE;
         }
         let d = hal::ImageDesc {
@@ -15253,12 +15333,16 @@ impl Images {
             width: key.width,
             height: key.height,
             depth_or_layers: key.layers,
-            levels: key.levels,
+            levels: if ms { 1 } else { key.levels },
             usage,
-            cube: key.cube && key.layers % 6 == 0,
+            cube: key.cube && key.layers % 6 == 0 && !ms,
             mutable_format: !is_depth(key.format),
-            block_views: block_viewable(&key),
+            block_views: block_viewable(&key) && !ms,
+            samples: key.samples.max(1),
         };
+        if ms {
+            MS_IMAGES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         hal::B::create_guest_image(&d, system_first, purpose).map_err(|e| format!("{e} ({key:?})"))
     }
 
@@ -16784,6 +16868,10 @@ impl Images {
 
     /// A 1x1 zero image view of a dimension (unused image table entries).
     pub fn dummy_view(&mut self, (dim, class): (rdna::translate::ImageDim, rdna::translate::NumClass)) -> Result<hal::ImageView, String> {
+        #[cfg(gpu_vulkan)]
+        if ms_dummy(dim) {
+            return self.ms_dummy_view(dim, class);
+        }
         let vt = dummy_dim(dim);
         let layers = if matches!(vt, hal::ViewDim::Cube | hal::ViewDim::CubeArray) { 6 } else { 1 };
         let ty3d = vt == hal::ViewDim::D3;
@@ -16796,7 +16884,7 @@ impl Images {
             rdna::translate::NumClass::Sint => hal::Format::R8G8B8A8_SINT,
             rdna::translate::NumClass::Uint => hal::Format::R8G8B8A8_UINT,
         };
-        let key = ImageKey { base: 0, format, width: 1, height: 1, layers, levels: 1, ty3d, cube: layers == 6 };
+        let key = ImageKey { base: 0, format, width: 1, height: 1, layers, levels: 1, ty3d, cube: layers == 6, samples: 1 };
         let (image, _, _) = self.create(key)?;
         self.to_general(image, key.format);
         use hal::Backend;
@@ -16810,6 +16898,37 @@ impl Images {
         };
         let v = hal::B::create_view(image, &d).map_err(|e| format!("dummy view {vt:?}: {e}"))?;
         self.dummies.insert((vt, class), v);
+        Ok(v)
+    }
+
+    /// `dummy_view` for a program that declares a multisampled image (`tune msaa_real`): a
+    /// 1x1 zero image of 4 samples (a single-sampled one would not match the declaration).
+    #[cfg(gpu_vulkan)]
+    fn ms_dummy_view(&mut self, dim: rdna::translate::ImageDim, class: rdna::translate::NumClass) -> Result<hal::ImageView, String> {
+        let at = (dim == rdna::translate::ImageDim::D2MsaaArray) as u8 | (class as u8) << 1;
+        if let Some(v) = ms_dummy_hit(at) {
+            return Ok(v);
+        }
+        let format = match class {
+            rdna::translate::NumClass::Float => hal::Format::R8G8B8A8_UNORM,
+            rdna::translate::NumClass::Sint => hal::Format::R8G8B8A8_SINT,
+            rdna::translate::NumClass::Uint => hal::Format::R8G8B8A8_UINT,
+        };
+        let key = ImageKey { base: 0, format, width: 1, height: 1, layers: 1, levels: 1, ty3d: false, cube: false, samples: 4 };
+        let (image, _, _) = self.create(key)?;
+        self.to_general(image, key.format);
+        use hal::Backend;
+        let vt = if at & 1 != 0 { hal::ViewDim::D2Array } else { hal::ViewDim::D2 };
+        let d = hal::ViewDesc {
+            format: key.format,
+            dim: vt,
+            swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
+            range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
+            usage: hal::ViewUsage::Any,
+            min_lod: 0.0,
+        };
+        let v = hal::B::create_view(image, &d).map_err(|e| format!("multisampled dummy view {vt:?}: {e}"))?;
+        MS_DUMMIES.lock().unwrap_or_else(|e| e.into_inner()).push((at, v));
         Ok(v)
     }
 
@@ -16830,7 +16949,10 @@ impl Images {
             10 | 11 | 12 | 13 | 15 => t.depth.max(1),
             _ => 1,
         };
-        Some(ImageKey { base: t.base, format, width: t.width, height: t.height, layers, levels, ty3d, cube })
+        // A multisampled texture (types 14/15: LAST_LEVEL holds log2 of its samples) is the
+        // multisampled image its target was with `tune msaa_real`.
+        let samples = if matches!(t.ty, 14 | 15) && ms_real() { 1u8 << (t.raw[3] >> 16 & 0xF).min(3) } else { 1 };
+        Some(ImageKey { base: t.base, format, width: t.width, height: t.height, layers, levels, ty3d, cube, samples })
     }
 
     /// The depth image at `base` (size, format family, mips) with the most
@@ -17221,7 +17343,7 @@ impl Images {
     fn depth_alias(&self, key: &ImageKey) -> Option<ImageKey> {
         use hal::Format as F;
         if key.format == F::R8_UINT {
-            return self.stencil_of.get(&key.base).filter(|k| k.width == key.width && k.height == key.height && k.layers >= key.layers && self.map.contains_key(k)).copied();
+            return self.stencil_of.get(&key.base).filter(|k| k.width == key.width && k.height == key.height && k.layers >= key.layers && k.samples == key.samples && self.map.contains_key(k)).copied();
         }
         let depths: &[hal::Format] = match key.format {
             F::R32_SFLOAT => &[F::D32_SFLOAT, F::D32_SFLOAT_S8_UINT],
@@ -17234,7 +17356,7 @@ impl Images {
             .get(&key.base)?
             .iter()
             .filter(|k| {
-                self.map.get(k).is_some_and(|i| i.gpu_written) && k.width == key.width && k.height == key.height && k.layers >= key.layers && !k.ty3d && !key.ty3d && depths.contains(&k.format)
+                self.map.get(k).is_some_and(|i| i.gpu_written) && k.width == key.width && k.height == key.height && k.layers >= key.layers && !k.ty3d && !key.ty3d && k.samples == key.samples && depths.contains(&k.format)
             })
             .copied()
             .max_by_key(|k| k.layers)
@@ -17660,7 +17782,7 @@ impl Images {
             .get(&key.base)?
             .iter()
             .filter_map(|k| self.map.get(k))
-            .filter(|i| i.gpu_written && !i.key.ty3d && depth_feed_format(&i.key) == Some(key.format) && i.key.width == key.width && i.key.height == key.height && i.key.layers >= key.layers && i.block_gen >= f.write_gen)
+            .filter(|i| i.gpu_written && !i.key.ty3d && i.key.samples == key.samples && depth_feed_format(&i.key) == Some(key.format) && i.key.width == key.width && i.key.height == key.height && i.key.layers >= key.layers && i.block_gen >= f.write_gen)
             .max_by_key(|i| i.block_gen)
             .map(|i| i.key)
     }
@@ -21157,6 +21279,12 @@ impl Images {
         let k = img.key;
         let base_line = self.card_bytes.remove(&k);
         self.card_no.remove(&k);
+        // A multisampled image (`tune msaa_real`) goes to no buffer: nothing is written back, its
+        // guest memory keeps what it had (counted).
+        if k.samples > 1 {
+            MS_NOT_WRITTEN_BACK.fetch_add(1, Relaxed);
+            return;
+        }
         let t = img.layout.filter(|t| Self::key_of(t) == Some(k));
         let kind = t.is_some_and(|t| k.layers == 1 && !k.ty3d && !is_depth(k.format) && !is_block(t.format)) && !self.pending_clears.contains_key(&k);
         let bytes = k.width as u64 * k.height as u64 * texel_bytes(k.format) as u64;
@@ -21401,7 +21529,7 @@ impl Images {
         let k = c.dst;
         let s = Surface {
             base: k.base, format: k.format, width: k.width, height: k.height, layers: k.layers, levels: k.levels, ty3d: k.ty3d, mip: 0, slice: 0, stencil_base: 0,
-            planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2],
+            planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1,
         };
         let at = self.surface_image(&s)?;
         self.unplace(&at, false, "copied into with its memory");
@@ -22143,6 +22271,7 @@ impl Images {
                     && k.layers >= key.layers
                     && k.levels >= key.levels
                     && k.ty3d == key.ty3d
+                    && k.samples == key.samples
                     && view_compatible(k.format, key.format)
             })
             .copied()
@@ -22154,7 +22283,7 @@ impl Images {
         if key.format != hal::Format::D32_SFLOAT || !super::tune::one_depth() || is_depth16(key.base) {
             return None;
         }
-        let of = |k: &&ImageKey| k.format == hal::Format::D32_SFLOAT_S8_UINT && k.width == key.width && k.height == key.height && k.layers >= key.layers && k.levels >= key.levels && k.ty3d == key.ty3d;
+        let of = |k: &&ImageKey| k.format == hal::Format::D32_SFLOAT_S8_UINT && k.width == key.width && k.height == key.height && k.layers >= key.layers && k.levels >= key.levels && k.ty3d == key.ty3d && k.samples == key.samples;
         self.by_base.get(&key.base)?.iter().filter(of).copied().max_by_key(|k| (k.levels, k.layers))
     }
 
@@ -22162,7 +22291,7 @@ impl Images {
     /// surface, an alias of it (same address and size, compatible format), or
     /// a new zero-filled image. Marked GPU-written.
     fn existing_surface_key(&self, s: &Surface) -> (ImageKey, Option<ImageKey>) {
-        let mut key = ImageKey { base: s.base, format: s.format, width: s.width, height: s.height, layers: s.layers.max(1), levels: s.levels.max(1), ty3d: s.ty3d, cube: false };
+        let mut key = surface_image_key(s);
         let existing = if self.map.contains_key(&key) { Some(key) } else { self.alias(&key, false).or_else(|| self.joined_depth(&key)) };
         if existing.is_none() && key.format == hal::Format::D32_SFLOAT && !key.ty3d && !is_depth16(key.base) && stencil_beside(size_xy(&key)) {
             key.format = hal::Format::D32_SFLOAT_S8_UINT;
@@ -24839,7 +24968,7 @@ mod dry_lookup_tests {
             im.gpu_bases.insert(key.base);
             used
         }
-        let depth = ImageKey { base: DEPTH, format: hal::Format::D32_SFLOAT_S8_UINT, width: 64, height: 32, layers: 1, levels: 1, ty3d: false, cube: false };
+        let depth = ImageKey { base: DEPTH, format: hal::Format::D32_SFLOAT_S8_UINT, width: 64, height: 32, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
         let view = ImageKey { base: PLANE, format: hal::Format::R8_UINT, ..depth };
         let depth_drawn = add(&mut im, depth, 1);
         let view_stored = add(&mut im, view, 2);
@@ -24985,7 +25114,7 @@ mod promote_tests {
         const H: u32 = 48;
         let surface = |format, stencil_base| Surface {
             base: 0x7710_0000, format, width: W, height: H, layers: 2, levels: 1, ty3d: false, mip: 0, slice: 1, stencil_base,
-            planes: [None, None], meta: 0x7718_0000, meta_extent: None, cmask: false, clear: [0, 1 << 31],
+            planes: [None, None], meta: 0x7718_0000, meta_extent: None, cmask: false, clear: [0, 1 << 31], samples: 1,
         };
         let (plain, both) = (surface(F::D32_SFLOAT, 0), surface(F::D32_SFLOAT_S8_UINT, 0x7714_0000));
         assert_eq!(depth_to_join(&plain), None);
@@ -25345,7 +25474,7 @@ mod promote_tests {
     }
 
     fn key(base: u64, layers: u32, levels: u32, ty3d: bool) -> ImageKey {
-        ImageKey { base, format: hal::Format::R32_UINT, width: 64, height: 32, layers, levels, ty3d, cube: false }
+        ImageKey { base, format: hal::Format::R32_UINT, width: 64, height: 32, layers, levels, ty3d, cube: false, samples: 1 }
     }
 
     #[test]
@@ -25411,7 +25540,7 @@ mod promote_tests {
         let size = (N * N * 16) as u64;
         let (buf, _m, at) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC).unwrap();
         let bytes = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, size as usize / 4) };
-        let view = ImageKey { base: 0x7500_0000, format: hal::Format::R32G32B32A32_UINT, width: N, height: N, layers: 1, levels: 1, ty3d: false, cube: false };
+        let view = ImageKey { base: 0x7500_0000, format: hal::Format::R32G32B32A32_UINT, width: N, height: N, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
         let pool = ImageKey { format: hal::Format::BC3_UNORM_BLOCK, width: N * 4, height: N * 4, ..view };
         assert!(block_viewable(&pool));
         let (blocks, stale) = (|i: usize| (i as u32).wrapping_mul(0x9e37_79b1) | 1, |i: usize| !(i as u32));
@@ -25503,8 +25632,8 @@ mod promote_tests {
         let n = (W * H) as usize;
         let (buf, _m, at) = hal::host_buffer(n as u64 * 4, hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC).unwrap();
         let host = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, n) };
-        let dk = ImageKey { base: 0x7500_0000, format: hal::Format::D32_SFLOAT_S8_UINT, width: W, height: H, layers: 1, levels: 1, ty3d: false, cube: false };
-        let rk = ImageKey { base: 0x7600_0000, format: hal::Format::R32_UINT, width: W, height: H, layers: 1, levels: 1, ty3d: false, cube: false };
+        let dk = ImageKey { base: 0x7500_0000, format: hal::Format::D32_SFLOAT_S8_UINT, width: W, height: H, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
+        let rk = ImageKey { base: 0x7600_0000, format: hal::Format::R32_UINT, width: W, height: H, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
         let whole = |aspect| hal::BufferImageCopy {
             buffer_offset: 0,
             buffer_row_length: 0,
@@ -25640,7 +25769,7 @@ mod promote_tests {
         let part = hal::Rect { x: 100, y: 200, width: 1000, height: 700 };
         let later = hal::Rect { x: 3000, y: 1000, width: 64, height: 64 };
         for (base, format) in [(0x7300_0000, hal::Format::B10G11R11_UFLOAT_PACK32), (0x7400_0000, hal::Format::D32_SFLOAT)] {
-            let k = ImageKey { base, format, width: W, height: H, layers: 1, levels: 1, ty3d: false, cube: false };
+            let k = ImageKey { base, format, width: W, height: H, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
             let depth = is_depth(format);
             with(|im| {
                 let (image, mem, bytes) = im.create_in(k, true).unwrap();
@@ -25863,7 +25992,7 @@ mod promote_tests {
             // (Drawn to as a target in between, a layer the stores' list knows nothing of: with the
             // next store into another layer the texture gets both.)
             let k = Images::key_of(&view).unwrap();
-            let target = Surface { base, format: k.format, width: 32, height: 32, layers: LAYERS, levels: 1, ty3d: false, mip: 0, slice: 5, stencil_base: 0, planes: [None; 2], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+            let target = Surface { base, format: k.format, width: 32, height: 32, layers: LAYERS, levels: 1, ty3d: false, mip: 0, slice: 5, stencil_base: 0, planes: [None; 2], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
             with(|im| {
                 assert!(im.map[&k].layer_gens.is_some());
                 assert_eq!(im.surface_image(&target).unwrap(), k);
@@ -26220,7 +26349,7 @@ mod promote_tests {
         crate::hle::kernel::time::init();
         super::super::vk::init().unwrap();
         let (base, meta) = (0x7b10_0000, 0x7b80_0000);
-        let wide = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0, 0] };
+        let wide = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0, 0], samples: 1 };
         let narrow = Surface { format: hal::Format::R32_SFLOAT, ..wide };
         assert!(meta_claim_enabled(wide.format), "colour claims are on by default");
         let full = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
@@ -26542,7 +26671,7 @@ mod refresh_completion_tests {
 
     fn pending(base: u64) -> (Images, RefreshJob) {
         let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
-        let key = ImageKey { base, format: hal::Format::R8_UNORM, width: 32, height: 32, layers: 1, levels: 1, ty3d: false, cube: false };
+        let key = ImageKey { base, format: hal::Format::R8_UNORM, width: 32, height: 32, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
         let region = super::super::track::watch(base, 4096).unwrap();
         let image = hal::Image::default();
         let mut t = Tsharp::decode(&[0; 8]);
@@ -26567,7 +26696,7 @@ mod refresh_completion_tests {
         const DEPTH: u64 = 0x20_02f6_0000;
         const PLANE: u64 = 0x20_018f_0000;
         let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
-        let depth = ImageKey { base: DEPTH, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false };
+        let depth = ImageKey { base: DEPTH, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
         let view = ImageKey { base: PLANE, format: hal::Format::R8_UINT, ..depth };
         let small = ImageKey { base: PLANE, format: hal::Format::B10G11R11_UFLOAT_PACK32, width: 15, height: 8, ..depth };
         for (key, gpu_written) in [(depth, true), (view, false), (small, true)] {
@@ -26640,7 +26769,7 @@ mod refresh_completion_tests {
         const TO: u64 = 0x7a_1a80_0000;
         const BYTES: u64 = 0x24_0000;
         let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
-        let src = ImageKey { base: FROM, format: hal::Format::B10G11R11_UFLOAT_PACK32, width: 256, height: 256, layers: 6, levels: 5, ty3d: false, cube: false };
+        let src = ImageKey { base: FROM, format: hal::Format::B10G11R11_UFLOAT_PACK32, width: 256, height: 256, layers: 6, levels: 5, ty3d: false, cube: false, samples: 1 };
         let read = ImageKey { base: TO, cube: true, ..src };
         for (key, gpu_written) in [(src, true), (read, false)] {
             im.map.insert(key, Image {
@@ -26882,7 +27011,7 @@ mod export_lease_tests {
     fn unordered_native_writes_prevent_overlap_admission() {
         use ash::vk::Handle;
         let image = |handle, generation| Image {
-            image: hal::Image::from_raw(handle), key: ImageKey { base: 0, format: hal::Format::R8G8_UNORM, width: 160, height: 90, layers: 1, levels: 1, ty3d: false, cube: false },
+            image: hal::Image::from_raw(handle), key: ImageKey { base: 0, format: hal::Format::R8G8_UNORM, width: 160, height: 90, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 },
             views: Default::default(), gpu_written: true, source: None, hashes: None, checked_frame: 0,
             write_gen: generation, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: vec![generation], span: 65536, volume_guest_span: 0, layout: None, overwritten: false, writer: 0,
             source_gen: None, native_source_gen: None, mem: super::super::slab::Mem::test_empty(), bytes: 36864, used: UseStamp::new(0),
@@ -26908,7 +27037,7 @@ mod export_lease_tests {
         crate::hle::kernel::time::init();
         super::super::vk::init().unwrap();
         let base = 0x7a10_0000;
-        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0, 0] };
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0, 0], samples: 1 };
         with(|im| im.surface_image(&surface)).unwrap();
         base
     }
@@ -26922,7 +27051,7 @@ mod export_lease_tests {
         assert!(BATCHED.lock().as_ref().is_none_or(|b| b.open.is_none()), "release must submit the open upload batch");
         unsafe { lease.cancel() }.unwrap();
         let base = 0x7a20_0000;
-        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0, 0] };
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0, 0], samples: 1 };
         with(|im| im.surface_image(&surface)).unwrap();
         assert!(BATCHED.lock().as_ref().is_some_and(|b| b.open.is_some()));
         let point = super::super::exec::next_seq().saturating_sub(1);
@@ -27185,7 +27314,7 @@ mod export_lease_tests {
     #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
     fn exact_colour_target_survives_ambiguous_base() {
         let base = prepare();
-        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         let other = Surface { format: hal::Format::R32_SFLOAT, width: 64, height: 64, ..surface };
         let other_key = with(|im| im.surface_image(&other)).unwrap();
         let request = prepare_native_colour_target(&surface, 0x100000).unwrap();
@@ -27233,7 +27362,7 @@ mod export_lease_tests {
             im.reap(0, 0);
             assert_eq!(im.map[&key].mem.export_handle(), ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
         });
-        let surface = Surface { base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let surface = Surface { base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         let target = prepare_native_colour_target(&surface, span).unwrap();
         native_colour_fill(target, [1.0, 0.5, 0.25, 0.0]).unwrap();
         let original = native_colour_snapshot(target).unwrap();
@@ -27275,7 +27404,7 @@ mod export_lease_tests {
         prepare();
         let base = 0x7a50_0000;
         let span = 8_847_360;
-        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1920, height: 540, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1920, height: 540, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         assert!(prepare_native_colour_program_target(&surface, span).is_err());
         with(|im| assert!(im.existing_surface_key(&surface).1.is_none()));
         let ordinary = prepare_native_colour_target(&surface, span).unwrap();
@@ -27299,7 +27428,7 @@ mod export_lease_tests {
     fn gfx1201_optimal_colour_layout_query() {
         prepare();
         let base = 0x7a20_0000;
-        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1920, height: 540, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1920, height: 540, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         let target = prepare_native_colour_target(&surface, 8_847_360).unwrap();
         let layout = super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x01018000, fdcc_control: Some(0x10000044) };
         assert_eq!(native_colour_layout(target).unwrap(), layout);
@@ -27346,7 +27475,7 @@ mod export_lease_tests {
         assert_eq!((es.len(), ps.len(), reference.len()), (280, 412, 1920 * 540 * 8));
         prepare();
         let surface = Surface { base: 0x7a20_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 1920, height: 540,
-            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         let target = prepare_native_colour_target(&surface, 8_847_360).unwrap();
         let _mapping = crate::mem::try_mapping_read().expect("fixture mapping exclusion");
         assert_eq!(native_colour_layout(target).unwrap(), super::super::vk::image_export::ColourLayout::DrmModifier(0));
@@ -27525,7 +27654,7 @@ mod export_lease_tests {
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "exact target sibling native write test").unwrap();
         unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(base as u64) as *mut u32, span as usize / 4).fill(0x40000000); }
-        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         let target_key = with(|im| im.surface_image(&surface)).unwrap();
         with(|im| assert_eq!(im.fill_at(base, 0.0), 1));
         let sibling_key = Images::key_of(&sibling).unwrap();
@@ -27633,7 +27762,7 @@ mod export_lease_tests {
     #[ignore = "stock-only gfx1201 RADV GPU, DS_IMAGE_EXPORT=1 DS_NATIVE_GFX_GFX12_OPTIMAL=1; run under GPU lock"]
     fn gfx1201_optimal_colour_4k_layout_query() {
         prepare();
-        let surface = Surface { base: 0x7a20_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let surface = Surface { base: 0x7a20_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         let target = prepare_native_colour_target(&surface, 66_846_720).unwrap();
         let layout = super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x01018000, fdcc_control: Some(0x10000044) };
         assert_eq!(native_colour_layout(target).unwrap(), layout);
@@ -27677,7 +27806,7 @@ mod export_lease_tests {
         crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "4K colour DCC token data").unwrap();
         crate::mem::MEM.lock().map(meta, meta_span, crate::mem::VmaKind::Internal, prot, 0, 0, "4K colour DCC token metadata").unwrap();
         unsafe { std::ptr::write_bytes(::platform::guestspace::host(meta as u64) as *mut u8, 0x55, meta_span as usize); }
-        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0; 2] };
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(2);
         let ordinary = prepare_native_colour_target(&surface, span).unwrap();
         assert_eq!(native_colour_transaction(ordinary, deadline(), |access| access.layout()).err().as_deref(),
@@ -27771,7 +27900,7 @@ mod export_lease_tests {
         let meta = base + 0x1000_0000;
         let span = 66_846_720;
         let meta_span = 0x48000;
-        let a = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: Some(meta_span), cmask: false, clear: [0; 2] };
+        let a = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: Some(meta_span), cmask: false, clear: [0; 2], samples: 1 };
         let b = Surface { base: base - 0x1950000, width: 2560, height: 1440, meta: meta + 0x2a000, meta_extent: Some(0x1e000), ..a };
         let c = Surface { base: base + 0x3340000, format: hal::Format::R8G8B8A8_UNORM, meta: meta + 0x1b000, meta_extent: Some(0xf000), ..b };
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
@@ -27925,7 +28054,7 @@ mod export_lease_tests {
         let mut targets = Vec::new();
         let mut keys = Vec::new();
         for base in [0x8000_0000, 0x8100_0000] {
-            let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+            let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
             let key = with(|im| im.surface_image(&surface)).unwrap();
             keys.push(key);
             let mut tex = Tsharp::decode(&[0; 8]);
@@ -27961,7 +28090,7 @@ mod export_lease_tests {
             assert_eq!(bytes.len(), 1280 * 720 * 8);
             assert!(bytes.iter().all(|&byte| byte == 0));
         }
-        let surface = Surface { base: 0x8200_0000, format: hal::Format::D32_SFLOAT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [Some(PlaneTiling { sw: 24, elem_log2: 2 }), None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let surface = Surface { base: 0x8200_0000, format: hal::Format::D32_SFLOAT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [Some(PlaneTiling { sw: 24, elem_log2: 2 }), None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         let depth_key = with(|im| im.surface_image(&surface)).unwrap();
         let request = NativeDepthRequest { depth_base: surface.base, depth_span: 0x0100_0000, stencil_base: 0, stencil_span: 0 };
         let lease = unsafe { export_draw_targets_why(&[], &[], &[], Some(request), None) }.unwrap();
@@ -27984,7 +28113,7 @@ mod export_lease_tests {
         for (i, format) in [hal::Format::D16_UNORM, hal::Format::D32_SFLOAT, hal::Format::D32_SFLOAT_S8_UINT].into_iter().enumerate() {
             let base = 0x7b00_0000 + i as u64 * 0x0200_0000;
             let stencil_base = if has_stencil(format) { base + 0x0100_0000 } else { 0 };
-            let surface = Surface { base, format, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base, planes: [Some(PlaneTiling { sw: 0, elem_log2: if format == hal::Format::D16_UNORM { 1 } else { 2 } }), (stencil_base != 0).then_some(PlaneTiling { sw: 0, elem_log2: 0 })], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+            let surface = Surface { base, format, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base, planes: [Some(PlaneTiling { sw: 0, elem_log2: if format == hal::Format::D16_UNORM { 1 } else { 2 } }), (stencil_base != 0).then_some(PlaneTiling { sw: 0, elem_log2: 0 })], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
             with(|im| im.surface_image(&surface)).unwrap();
             let request = NativeDepthRequest { depth_base: base, depth_span: 0x0100_0000, stencil_base, stencil_span: if stencil_base != 0 { 0x0040_0000 } else { 0 } };
             if stencil_base != 0 {
@@ -28019,7 +28148,7 @@ mod export_lease_tests {
     #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
     fn sampled_rgba16f_colour_target_handoff() {
         let target = prepare();
-        let surface = Surface { base: 0x9000_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let surface = Surface { base: 0x9000_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         let key = with(|im| im.surface_image(&surface)).unwrap();
         with(|im| {
             let image = im.map[&key].image;
@@ -28425,7 +28554,7 @@ mod export_lease_tests {
         // The sibling is now unsequenced. Confirm the translated full lookup
         // remains an action-free hit of the originally selected sample.
         with(|im| {
-            let surface = Surface { base, format: array_key.format, width: array_key.width, height: array_key.height, layers: array_key.layers, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+            let surface = Surface { base, format: array_key.format, width: array_key.width, height: array_key.height, layers: array_key.layers, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
             assert_eq!(im.surface_image(&surface).unwrap(), array_key);
             assert!(im.map[&array_key].unsequenced_write);
         });
@@ -28548,7 +28677,7 @@ mod export_lease_tests {
                 im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
                 im.reap(0, 0);
             }
-            let surface = Surface { base: tex.base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+            let surface = Surface { base: tex.base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
             assert_eq!(im.surface_image(&surface).unwrap(), key);
             let color = im.map[&key].image;
             let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
@@ -28970,7 +29099,7 @@ mod export_lease_tests {
             });
             image
         });
-        let surface = Surface { base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let surface = Surface { base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         assert_eq!(with(|im| im.target(&surface)).unwrap().image, image);
         let lease = unsafe { export_draw_why(base, span, &[]) }.unwrap();
         assert_eq!(lease.backing.colour_layout, super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x0106c000, fdcc_control: None });
@@ -29311,7 +29440,7 @@ mod export_lease_tests {
             (0x9400_0000, hal::Format::R16G16B16A16_SFLOAT, 2560, 1440),
             (0x9800_0000, hal::Format::R8G8B8A8_SRGB, 2048, 2048),
         ] {
-            let surface = Surface { base, format, width, height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+            let surface = Surface { base, format, width, height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
             let key = with(|im| im.surface_image(&surface)).unwrap();
             assert_eq!(with(|im| im.map[&key].mem.export_handle()), ash::vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
             let lease = unsafe { export(base) }.expect("attachment-first colour backing");
@@ -29586,7 +29715,7 @@ mod export_lease_tests {
         let color = prepare();
         let base = 0x8000_0000;
         let stencil_base = 0x8400_0000;
-        let surface = Surface { base, format: hal::Format::D32_SFLOAT_S8_UINT, width: 2560, height: 1440, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base, planes: [Some(PlaneTiling { sw: 24, elem_log2: 2 }), Some(PlaneTiling { sw: 24, elem_log2: 0 })], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let surface = Surface { base, format: hal::Format::D32_SFLOAT_S8_UINT, width: 2560, height: 1440, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base, planes: [Some(PlaneTiling { sw: 24, elem_log2: 2 }), Some(PlaneTiling { sw: 24, elem_log2: 0 })], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         let key = with(|im| im.surface_image(&surface)).unwrap();
         let mut tex = Tsharp::decode(&[0x0384e800, 0xc1600000, 0x0167c27f, 0x91800924, 0, 0x00700000, 0, 0]);
         tex.base = base;
@@ -29628,7 +29757,7 @@ mod export_lease_tests {
     #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
     fn dcc_lease_checks_binding_and_invalidates_old_clear_hints() {
         let base = prepare();
-        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0x7a50_0000, meta_extent: None, cmask: false, clear: [0; 2] };
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0x7a50_0000, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         let mut unbound = unsafe { export(base) }.unwrap();
         assert!(!unbound.admit_dcc_surface(&surface));
         unsafe { unbound.cancel() }.unwrap();
@@ -29667,7 +29796,7 @@ mod export_lease_tests {
     #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; deliberate device-stop, run alone under GPU lock"]
     fn dcc_remap_invalidates_hints_and_stops_replay() {
         let base = prepare();
-        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0x7a50_0000, meta_extent: None, cmask: false, clear: [0; 2] };
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0x7a50_0000, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         prepare_native_dcc_target(&surface).unwrap();
         let mut lease = unsafe { export(base) }.unwrap();
         assert!(lease.admit_dcc_surface(&surface));
@@ -29715,7 +29844,7 @@ mod export_lease_tests {
         crate::mem::reserve_guest_range().unwrap();
         let color = prepare();
         let color_key = with(|im| im.by_base[&color][0]);
-        let other = Surface { base: 0x7b00_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let other = Surface { base: 0x7b00_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         let other_key = with(|im| im.surface_image(&other)).unwrap();
         let (storage_key, storage_tex) = storage_fixture(0x7d00_0000, 64, 64);
         let draw = unsafe { export_with_span(color, 0x100000).unwrap().detach().ok().unwrap() };
@@ -29821,7 +29950,7 @@ mod export_lease_tests {
     }
 
     fn storage_fixture(base: u64, width: u32, height: u32) -> (ImageKey, Tsharp) {
-        let surface = Surface { base, format: hal::Format::R32_UINT, width, height, layers: 4, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let surface = Surface { base, format: hal::Format::R32_UINT, width, height, layers: 4, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
         let key = with(|im| im.surface_image(&surface)).unwrap();
         let mut tex = Tsharp::decode(&[0; 8]);
         tex.base = base;
@@ -30135,7 +30264,7 @@ mod export_lease_tests {
             im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
             im.reap(0, 0);
             assert_eq!(im.map[&key].mem.export_handle(), ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-            let surface = Surface { base: tex.base, format: key.format, width: tex.width, height: tex.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0; 2] };
+            let surface = Surface { base: tex.base, format: key.format, width: tex.width, height: tex.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
             assert_eq!(im.surface_image(&surface).unwrap(), key);
         });
         let before = with(|im| im.map[&key].write_gen);
@@ -30197,7 +30326,7 @@ mod export_lease_tests {
         with(|im| {
             im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
             im.reap(0, 0);
-            let surface = Surface { base: tex.base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0; 2] };
+            let surface = Surface { base: tex.base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
             assert_eq!(im.surface_image(&surface).unwrap(), key);
         });
         assert!(prepare_native_storage(&tex).is_none());
@@ -30225,7 +30354,7 @@ mod export_lease_tests {
         assert!(with(|im| im.native_dcc_unknown.contains(&meta)));
         assert!(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(meta as u64) as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0x55));
         with(|im| {
-            let sibling = Surface { base: tex.base, format: key.format, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+            let sibling = Surface { base: tex.base, format: key.format, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
             let sibling_key = im.surface_image(&sibling).unwrap();
             assert_ne!(sibling_key, key);
             let sibling = &im.map[&sibling_key];
@@ -30268,7 +30397,7 @@ mod export_lease_tests {
         let sibling_key = with(|im| {
             let (_, image, _) = im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
             im.reap(0, 0);
-            let surface = Surface { base: tex.base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0; 2] };
+            let surface = Surface { base: tex.base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0; 2], samples: 1 };
             assert_eq!(im.surface_image(&surface).unwrap(), key);
             clear(im, image, [1.0, 0.0, 0.0, 0.0]);
             let sibling = Surface { width: 64, height: 64, meta: 0, ..surface };
