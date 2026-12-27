@@ -40,25 +40,30 @@ static DIV: AtomicU32 = AtomicU32::new(1);
 /// Whether the title's time has ever been scaled: from then on it is `Scale`'s, never the host's.
 static SCALED: AtomicBool = AtomicBool::new(false);
 /// The title's time and the real time (both since the start) at the last change of the divisor.
-static SCALE: parking_lot::RwLock<Scale> = parking_lot::RwLock::new(Scale { guest: Duration::ZERO, real: Duration::ZERO, div: 1 });
+static SCALE: parking_lot::RwLock<Scale> = parking_lot::RwLock::new(Scale { guest: Duration::ZERO, real: Duration::ZERO, div: 1, stopped: false });
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Scale {
     guest: Duration,
     real: Duration,
     div: u32,
+    /// The title's time stands still at `guest` (`stop_clock`).
+    stopped: bool,
 }
 
 impl Scale {
     /// The title's time at real time `real` (since the start): from the last change at 1/div.
     fn guest_at(&self, real: Duration) -> Duration {
+        if self.stopped {
+            return self.guest;
+        }
         self.guest + real.saturating_sub(self.real) / self.div
     }
 
     /// The scale after a change to `div` at real time `real`: the title's time goes on from where
     /// it is (never backwards), at the new rate.
     fn rebased(&self, real: Duration, div: u32) -> Scale {
-        Scale { guest: self.guest_at(real).max(self.guest), real: real.max(self.real), div: div.clamp(1, 16) }
+        Scale { guest: self.guest_at(real).max(self.guest), real: real.max(self.real), div: div.clamp(1, 16), stopped: self.stopped }
     }
 }
 
@@ -69,7 +74,7 @@ fn boot_div() {
         let n = div_of(std::env::var("DS_GUEST_CLOCK_DIV").ok().as_deref());
         if n > 1 {
             crate::info!("the title's clock runs {n} times slower than real time (DS_GUEST_CLOCK_DIV, diagnosis)");
-            *SCALE.write() = Scale { guest: Duration::ZERO, real: Duration::ZERO, div: n };
+            *SCALE.write() = Scale { guest: Duration::ZERO, real: Duration::ZERO, div: n, stopped: false };
             DIV.store(n, Ordering::Relaxed);
             SCALED.store(true, Ordering::Release);
         }
@@ -90,6 +95,28 @@ pub fn set_clock_div(n: u32) -> u32 {
     SCALED.store(true, Ordering::Release);
     crate::info!("the title's clock runs {n} times slower than real time from its {:.3} s on (tune guest_clock_div)", g.guest.as_secs_f64());
     n
+}
+
+/// The title's time stands still from now on (`gpu::shaderpause`), every source of it: process
+/// time, the clocks, the library's TSC counter and translated `rdtsc`. Until `run_clock`.
+pub fn stop_clock() {
+    set_stopped(true);
+}
+
+/// The title's time goes on from where `stop_clock` left it.
+pub fn run_clock() {
+    set_stopped(false);
+}
+
+fn set_stopped(stop: bool) {
+    boot_div();
+    let real = CLOCK.get().map_or(Duration::ZERO, |c| c.start.elapsed());
+    let mut g = SCALE.write();
+    *g = Scale { stopped: stop, ..g.rebased(real, g.div) };
+    SCALED.store(true, Ordering::Release);
+    // (Elsewhere the title's own `rdtsc` is the host's instruction: it runs on.)
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    recomp::interp::stop_tsc(stop);
 }
 
 /// `DS_GUEST_CLOCK_DIV`'s value as the divisor: 2 to 16, anything else 1 (off).
@@ -406,10 +433,21 @@ mod tests {
         assert_eq!(Duration::from_micros(17_500) * n, d);
     }
 
+    /// `stop_clock`: the title's time stands still, and goes on from there at the same rate.
+    #[test]
+    fn a_stopped_clock_stands_still_and_goes_on_from_there() {
+        let sec = Duration::from_secs;
+        let s = Scale { guest: Duration::ZERO, real: Duration::ZERO, div: 2, stopped: false };
+        let stopped = Scale { stopped: true, ..s.rebased(sec(10), 2) };
+        assert_eq!((stopped.guest_at(sec(10)), stopped.guest_at(sec(70))), (sec(5), sec(5)));
+        let again = Scale { stopped: false, ..stopped.rebased(sec(70), 2) };
+        assert_eq!((again.guest_at(sec(70)), again.guest_at(sec(74))), (sec(5), sec(7)));
+    }
+
     #[test]
     fn the_divisor_changes_live_and_time_never_goes_back() {
         let ms = Duration::from_millis;
-        let s = Scale { guest: Duration::ZERO, real: Duration::ZERO, div: 1 };
+        let s = Scale { guest: Duration::ZERO, real: Duration::ZERO, div: 1, stopped: false };
         // At real time first: the title's time is the real time.
         assert_eq!(s.guest_at(ms(10_000)), ms(10_000));
         // To 4 at 10 s: from 10 s of the title's time on, a quarter as fast.

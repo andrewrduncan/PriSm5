@@ -77,6 +77,7 @@ pub fn boundary(kind: Boundary) {
     let q = super::queue(super::GFX);
     let target = PREV.swap(q.submitted.load(Ordering::SeqCst), Ordering::SeqCst);
     let n = STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    super::shaderpause::boundary(|| q.done.load(Ordering::SeqCst) < target);
     // (Off: the boundaries and the lag are still counted and logged.)
     if let Some(max) = max_wait().filter(|_| q.done.load(Ordering::SeqCst) < target) {
         let t0 = std::time::Instant::now();

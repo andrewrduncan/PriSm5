@@ -116,6 +116,11 @@ fn sample() -> Sample {
     Sample { waiting: (cq + pq + gq + aq) as u64 + busy, done: cd + pd + gd + ad, left_out: gl + al, building }
 }
 
+/// Shader jobs queued or being done now.
+pub fn waiting() -> u64 {
+    sample().waiting
+}
+
 /// What the box says.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shown {

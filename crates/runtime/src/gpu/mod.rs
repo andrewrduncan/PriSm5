@@ -20,6 +20,7 @@ pub mod front;
 pub mod ircheck;
 pub mod labelhold;
 pub mod pace;
+pub mod shaderpause;
 pub mod desc;
 pub mod emucheck;
 pub mod drawring;
