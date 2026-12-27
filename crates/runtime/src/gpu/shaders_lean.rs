@@ -263,6 +263,8 @@ pub(super) struct LeanPlan {
     nodes: RefCell<Build>,
     res: Vec<Res>,
     fmt_mask: u64,
+    /// `super::formats_at_run_time`.
+    many: bool,
     fmt_wide: u64,
     dim3: u64,
     dim2: (u64, u64),
@@ -767,6 +769,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         nodes: RefCell::new(nodes),
         res,
         fmt_mask,
+        many: compute && super::formats_at_run_time(plan.resources.len(), super::odd_null()),
         fmt_wide,
         dim3,
         dim2,
@@ -1337,6 +1340,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                     if formatted { (translate::FORMAT_RT, 0) } else { (0, 0) }
                 } else if lp.fmt_mask & (1 << i.min(63)) == 0 {
                     (0, 0)
+                } else if lp.many && super::decodes_at_run_time(v.format) {
+                    (translate::FORMAT_RT, 0)
                 } else if compute && translate::rt_format_entry(v.format as u16) != 0 {
                     let want = (v.format as u32) << 16 | v.dst_sel as u32;
                     let fgen = super::FMT_GEN.with(|g| g.get());
