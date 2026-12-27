@@ -1718,7 +1718,9 @@ pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
         meta: if zinfo & (1 << 29) != 0 { ((ctx_reg(cp, 0x28014) as u64) << 8) | ((ctx_reg(cp, 0x28078) as u64 & 0xFF) << 40) } else { 0 },
         meta_extent: None,
         cmask: false,
-        clear: [ctx_reg(cp, 0x2802C), (ctx_reg(cp, 0x28028) & 0xFF) | (sinfo >> 29 & 1) << 31],
+        // (No stencil plane: its clears leave stencil alone, which its image may have,
+        // `Images::depth_to_join`.)
+        clear: [ctx_reg(cp, 0x2802C), (ctx_reg(cp, 0x28028) & 0xFF) | (sinfo >> 29 & 1 | !sinfo & 1) << 31],
     })
 }
 
@@ -4640,6 +4642,15 @@ impl Exec {
                             return Err(super::STOPPED.into());
                         }
                         images::with(|im| im.grow_layers(old, s.layers))?;
+                    }
+                    // The same surface without a stencil plane so far: one image from here on.
+                    if let Some(old) = images::depth_to_join(s) {
+                        self.end_rendering();
+                        self.flush_for("depth join");
+                        if self.stopped {
+                            return Err(super::STOPPED.into());
+                        }
+                        images::with(|im| im.join_depth(old, s))?;
                     }
                 }
                 let depth = if z_test || s_test || clear_z || clear_s {

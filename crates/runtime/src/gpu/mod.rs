@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 304] = [
+    static ALL: [Tunable; 305] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -357,6 +357,7 @@ pub mod tune {
         Tunable { name: "record_firsts", env: "DS_RECORD_FIRSTS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "base_word", env: "DS_BASE_WORD", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_clears", env: "DS_FIRST_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "one_depth", env: "DS_ONE_DEPTH", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1227,6 +1228,15 @@ pub mod tune {
 
     const FIRST_CLEARS: usize = 303;
 
+    /// A depth surface bound with stencil and without is one image (`Images::depth_to_join`).
+    /// 0: an image for each form, neither seeing the other's draws and clears, as before. Live.
+    #[inline]
+    pub fn one_depth() -> bool {
+        get(ONE_DEPTH) != 0
+    }
+
+    const ONE_DEPTH: usize = 304;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1785,6 +1795,7 @@ pub mod tune {
         assert_eq!(ALL[RECORD_FIRSTS].name, "record_firsts");
         assert_eq!(ALL[BASE_WORD].name, "base_word");
         assert_eq!(ALL[FIRST_CLEARS].name, "first_clears");
+        assert_eq!(ALL[ONE_DEPTH].name, "one_depth");
         assert_eq!(ALL[ADOPT_WRITTEN].name, "adopt_written");
         assert_eq!(ALL[FORWARD_CP].name, "forward_cp");
         assert_eq!(ALL[CLEARED_READS].name, "cleared_reads");

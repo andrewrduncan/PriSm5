@@ -3505,7 +3505,7 @@ pub fn classes_line() -> String {
         if k[7] > 0 {
             s.push_str(&format!("    reload check, old way (tune image_reload_gpu 3): {} checked, sources moved by the next drain after the CPU read them {} ({} bytes)\n", k[7], k[8], k[9]));
         }
-        s.push_str(&format!("    fast clears decided in the command stream per flip: {}; left before (parallel recorder, compute batch, off/other) [{}]; of targets first bound inside a parallel run: applied by a recorder {}, its chunk stopped {}\n", c.join(", "), left.join(", "), super::exec::FIRST_CLEARS[0].load(Ordering::Relaxed), super::exec::FIRST_CLEARS[1].load(Ordering::Relaxed)));
+        s.push_str(&format!("    fast clears decided in the command stream per flip: {}; left before (parallel recorder, compute batch, off/other) [{}]; of targets first bound inside a parallel run: applied by a recorder {}, its chunk stopped {}; depth images joined with their form with stencil {}\n", c.join(", "), left.join(", "), super::exec::FIRST_CLEARS[0].load(Ordering::Relaxed), super::exec::FIRST_CLEARS[1].load(Ordering::Relaxed), super::images::DEPTH_JOINS.load(Ordering::Relaxed)));
         s.push_str(&super::exec::clear_check_line());
         let (ns, n) = (RELOAD_CPU[0].load(Ordering::Relaxed), RELOAD_CPU[1].load(Ordering::Relaxed));
         s.push_str(&format!("    overwritten images' reloads in the command stream per flip: {}; on the CPU after a drain {:.2} a flip, {:.2} ms a flip ({:.0} us each)\n", g.join(", "), n as f64 / flips, ns as f64 / flips / 1e6, ns as f64 / n.max(1) as f64 / 1e3));
