@@ -7920,7 +7920,7 @@ fn note_copy_waits(own: bool, wait: u64) {
 /// there after all the main queue's work so far. Called in sequence order
 /// (`push_batch`): the timelines' signals increase.
 #[allow(clippy::too_many_arguments)]
-fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuffer>, cmd: hal::CmdBuffer, wait: u64, on_c: bool, pre_on_c: bool, xwait: u64, cpu_wait: u64) -> Result<(), String> {
+fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuffer>, cmd: hal::CmdBuffer, wait: u64, on_c: bool, pre_on_c: bool, xwait: u64, cpu_wait: u64, upto: u64) -> Result<(), String> {
     // (The batch-start copies' supply grows here when its room ran low: never while recording.)
     super::copysupply::top_up();
     #[cfg(target_os = "linux")]
@@ -7936,7 +7936,7 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
     };
     // (Texture uploads first, as when they were submitted ahead of the batch; with a compute queue,
     // which `on_c` implies, still by themselves: `images::uploads_for`.)
-    let uploads = super::images::uploads_for(seq, !on_c);
+    let uploads = super::images::uploads_for(seq, !on_c, upto);
     note_unstamped(seq, table.is_some());
     SUBMIT_KIND.with(|k| k.set(if xpre.is_some() { 1 } else if wait > 0 { 2 } else { 0 }));
     let tl = hal::timelines();
@@ -8023,6 +8023,8 @@ pub(super) struct SubmitSpec {
     /// Pages it reads in the mirror through the page table, and no batch before it may
     /// (`pagetable::own_flags`): their flags go right ahead of it, so it begins its group.
     own: super::pagetable::OwnFlags,
+    /// The texture uploads it takes ahead of it (`images::seal_uploads`).
+    uploads: u64,
     xwait: u64,
     /// The batch whose deferred effects must have run first (0: none;
     /// `Exec::order_after_cpu`).
@@ -8693,7 +8695,7 @@ fn joins_group(s: &SubmitSpec) -> bool {
 fn a_batch_whose_prologue_reads_is_not_fused_behind_another() {
     let spec = |pre_reads| SubmitSpec {
         xpre: None, pre: None, cmd: hal::CmdBuffer::default(), lists: None, wait: 0, on_c: false, pre_on_c: false,
-        pre_reads, awaited: false, own: Vec::new(), xwait: 0, cpu_wait: 0, name: String::new(),
+        pre_reads, awaited: false, own: Vec::new(), uploads: u64::MAX, xwait: 0, cpu_wait: 0, name: String::new(),
     };
     assert!(joins_group(&spec(false)));
     assert!(!joins_group(&spec(true)));
@@ -8734,7 +8736,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         }
         let mut j = i + 1;
         if plain(&specs[i].1) {
-            while j < specs.len() && j - i < max && joins_group(&specs[j].1) && !ends_group(&specs[j - 1]) {
+            while j < specs.len() && j - i < max && joins_group(&specs[j].1) && !super::images::uploads_between(specs[i].1.uploads, specs[j].1.uploads) && !ends_group(&specs[j - 1]) {
                 j += 1;
             }
         }
@@ -8750,7 +8752,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             }
             let (seq, s) = &specs[i];
             let waits = waits_open(s.xwait, s.wait, s.cpu_wait);
-            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
+            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.uploads) {
                 fail(e, &s.name);
                 return;
             }
@@ -8769,7 +8771,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             }
             let (seq, s) = &specs[i];
             let waits = waits_open(s.xwait, s.wait, s.cpu_wait);
-            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
+            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.uploads) {
                 fail(e, &s.name);
                 return;
             }
@@ -8804,7 +8806,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                     return;
                 }
             };
-            let uploads = super::images::uploads_for(specs[j - 1].0, true);
+            let uploads = super::images::uploads_for(specs[j - 1].0, true, specs[i].1.uploads);
             note_unstamped(specs[i].0, table.is_some());
             let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
             let cmds: Vec<hal::CmdBuffer> = match group_pre {
@@ -8841,15 +8843,13 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         };
         // (Texture uploads recorded batched ahead of them, as `submit_batch`
         // has them: the batches may use those images.)
-        let uploads = super::images::uploads_for(specs[j - 1].0, true);
+        let uploads = super::images::uploads_for(specs[j - 1].0, true, specs[i].1.uploads);
         note_unstamped(specs[i].0, table.is_some());
         let mut cmds: Vec<Vec<hal::CmdBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
         if let Some(t) = table {
             cmds[0].insert(0, t);
         }
-        if let Some(u) = uploads {
-            cmds[0].insert(0, u);
-        }
+        cmds[0].splice(0..0, uploads);
         let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
         // (One submission for the group when no later batch of it waits for work not done yet,
         // as fusion requires: its command buffers in order, the group's waits on the first, the
@@ -13650,7 +13650,8 @@ mod span_lookup_tests {
             workers.iter_mut().for_each(|e| e.wait_own());
             let (got, want) = ([get(out), get(out + 0x100)], [0x1100 + k as u32, 0x2200 + k as u32]);
             eprintln!("upload order: recorded before the texture changed, and after; {}: read {got:x?}, wanted {want:x?}; sent {sent:?}, stopped {first:?} {second:?}; uploads that rode {}: {}", if other { "another batch between" } else { "nothing between" }, rode() - r, if got == want { "right" } else { "WRONG" });
-            if second.is_empty() && got[1] != want[1] {
+            // (With `upload_own` the first keeps its own, unless a later batch went ahead of it.)
+            if second.is_empty() && got[1] != want[1] || super::super::tune::upload_own() && !other && first.is_empty() && got != want {
                 bad.push((k, got, want));
             }
         }
@@ -21404,6 +21405,8 @@ unsafe impl Send for Exec {}
 
 /// A batch a deferred executor closed (see `Exec::deferred`).
 struct Closed {
+    /// `SubmitSpec::uploads`.
+    uploads: u64,
     slot: usize,
     /// Its write-backs without an import (`Exec::fallback`), stored at its completion.
     fallback: Option<super::fe2::Fallback>,
@@ -22766,7 +22769,7 @@ impl Exec {
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
             let own = self.take_own();
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, own, fe2_up: Vec::new(), fe2_ours: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
+            self.closed.push(Closed { slot: i, uploads: super::images::seal_uploads(), fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, own, fe2_up: Vec::new(), fe2_ours: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
@@ -22856,7 +22859,7 @@ impl Exec {
             }
             // (Deferred recording: `submit_specs` plays the lists.)
             let _ = seq;
-            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited, own, xwait: 0, cpu_wait, name })
+            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited, own, uploads: u64::MAX, xwait: 0, cpu_wait, name })
         });
         super::pagetable::work_queued(&std::mem::take(&mut self.fe2_ours));
         note_batch_disp(&self.name, seq, std::mem::take(&mut self.batch_disp));
@@ -30813,7 +30816,7 @@ impl Exec {
                     return None;
                 }
                 // (Deferred recording: `submit_specs` plays the lists.)
-                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited: false, own: flags, xwait: 0, cpu_wait, name })
+                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited: false, own: flags, uploads: b.uploads, xwait: 0, cpu_wait, name })
             });
             super::pagetable::work_queued(&b.fe2_ours);
             if !b.watch_tags.is_empty() {

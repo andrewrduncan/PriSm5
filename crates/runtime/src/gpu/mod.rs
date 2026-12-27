@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 299] = [
+    static ALL: [Tunable; 300] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -352,6 +352,7 @@ pub mod tune {
         Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "pt_own", env: "DS_PT_OWN", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "upload_own", env: "DS_UPLOAD_OWN", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -535,6 +536,11 @@ pub mod tune {
     /// that reads them (`pagetable::own_flags`); 0: for all batches at once, as before 2026-12-27.
     pub fn pt_own() -> bool {
         get(PT_OWN) != 0
+    }
+
+    /// A closed batch takes only the texture uploads recorded before it closed (`images::seal_uploads`).
+    pub fn upload_own() -> bool {
+        get(UPLOAD_OWN) != 0
     }
 
     /// Commands that read guest memory through the page table look at the mirror's chunks only
@@ -1169,6 +1175,7 @@ pub mod tune {
 
     const GS_MESH: usize = 297;
     const PT_OWN: usize = 298;
+    const UPLOAD_OWN: usize = 299;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1816,6 +1823,7 @@ pub mod tune {
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
         assert_eq!(ALL[PT_OWN].name, "pt_own");
+        assert_eq!(ALL[UPLOAD_OWN].name, "upload_own");
     }
 
     #[cfg(test)]

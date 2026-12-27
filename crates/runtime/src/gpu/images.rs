@@ -7192,6 +7192,8 @@ struct Batched {
     pool: hal::CmdPool,
     /// The open command buffer, its fence, the staging it reads, its bytes.
     open: Option<(hal::CmdBuffer, hal::Fence, Vec<StageMem>, u64)>,
+    /// Ended when a batch closed (`seal_uploads`), oldest first, each before `open`; not submitted.
+    sealed: std::collections::VecDeque<(hal::CmdBuffer, hal::Fence, Vec<StageMem>, u64)>,
     /// In flight: as `open`, and the main queue's batch it went first in (`uploads_for`; None: a
     /// submission of its own, done when its fence is).
     inflight: std::collections::VecDeque<(hal::CmdBuffer, hal::Fence, Vec<StageMem>, u64, Option<u64>)>,
@@ -7364,10 +7366,23 @@ fn staging_free(StageMem { buf, mem, range }: StageMem) {
 }
 
 impl Batched {
-    /// Submits the open command buffer, if any, to the main queue.
+    /// Ends the open command buffer, if any: later uploads go into another.
+    fn seal(&mut self) {
+        if let Some(o) = self.open.take() {
+            hal::end(o.0).ok();
+            self.sealed.push_back(o);
+        }
+    }
+
+    /// Submits the sealed command buffers and the open one, if any, to the main queue.
     fn submit_open(&mut self) {
-        let Some((cmd, fence, held, bytes)) = self.open.take() else { return };
-        hal::end(cmd).ok();
+        self.seal();
+        while let Some(o) = self.sealed.pop_front() {
+            self.submit_ended(o);
+        }
+    }
+
+    fn submit_ended(&mut self, (cmd, fence, held, bytes): (hal::CmdBuffer, hal::Fence, Vec<StageMem>, u64)) {
         super::exec::sent_unstamped();
         match hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)) {
             Ok(()) => {
@@ -7402,7 +7417,7 @@ impl Batched {
                     None => hal::fence_status(fence).unwrap_or(true),
                 };
             if !done {
-                let bytes: u64 = self.inflight.iter().map(|x| x.3).sum::<u64>() + self.open.as_ref().map_or(0, |o| o.3);
+                let bytes: u64 = self.inflight.iter().map(|x| x.3).sum::<u64>() + self.sealed.iter().chain(&self.open).map(|o| o.3).sum::<u64>();
                 if bytes <= max_bytes {
                     break;
                 }
@@ -7420,7 +7435,7 @@ impl Batched {
             }
             let Some((cmd, fence, held, _, _)) = self.inflight.pop_front() else { break };
             // (Done, and with it every one opened before those still here.)
-            let left = self.inflight.len() as u64 + self.open.is_some() as u64;
+            let left = (self.inflight.len() + self.sealed.len()) as u64 + self.open.is_some() as u64;
             UPLOADS_NUMBERED.fetch_max(UPLOADS_OPENED.load(SeqCst) - left, SeqCst);
             free_batched(held);
             {
@@ -7473,7 +7488,7 @@ fn record_batched(staging: Option<StageMem>, bytes: u64, f: &dyn Fn(hal::CmdBuff
     let mut g = BATCHED.lock();
     if g.is_none() {
         let pool = hal::create_cmd_pool(hal::Queue::Main, true).map_err(|e| format!("batched uploads' pool: {e}"))?;
-        *g = Some(Batched { pool, open: None, inflight: Default::default(), spare: Vec::new() });
+        *g = Some(Batched { pool, open: None, sealed: Default::default(), inflight: Default::default(), spare: Vec::new() });
     }
     let Some(b) = g.as_mut() else { return Err("no batched uploads".into()) };
     b.reap(BATCHED_MAX_BYTES.saturating_sub(bytes));
@@ -7513,11 +7528,12 @@ fn upload_ride() -> bool {
 /// The open batched uploads as a command buffer to go first in the main queue's submission of batch
 /// `seq` (the one that signals it), as page table updates do (`pagetable::pending_for`); None: none
 /// open, or they were submitted by themselves (`flush_uploads`: switch off, or a compute queue).
-/// `main`: that batch itself goes to the main queue.
+/// `main`: that batch itself goes to the main queue. `upto`: only the first so many ever opened
+/// (`seal_uploads`), oldest first.
 /// (The copy queue's part of a batch never waited for the main queue's uploads, then or now: it
 /// copies into the batch's own buffers. A parallel run's batches are submitted by the same paths,
 /// `exec::submit_specs`: review GH-42.)
-pub fn uploads_for(seq: u64, main: bool) -> Option<hal::CmdBuffer> {
+pub fn uploads_for(seq: u64, main: bool, upto: u64) -> Vec<hal::CmdBuffer> {
     // (The untiling's submissions the main queue has already run ahead of a batch there: its end is
     // theirs too. Not only as the next untiling finds them done (`Images::reap`): a scene without
     // new large textures would keep every image and import window dropped since. A batch on the
@@ -7527,27 +7543,68 @@ pub fn uploads_for(seq: u64, main: bool) -> Option<hal::CmdBuffer> {
     }
     if !upload_ride() || hal::timelines().compute.is_some() {
         flush_uploads();
-        return None;
+        return Vec::new();
     }
     let _trace = super::timeline::section("submit uploads");
     if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-        return None;
+        return Vec::new();
     }
     let mut g = BATCHED.lock();
-    let b = g.as_mut()?;
-    let ride = b.open.take().map(|(cmd, fence, held, bytes)| {
-        hal::end(cmd).ok();
+    let Some(b) = g.as_mut() else { return Vec::new() };
+    let opened = UPLOADS_OPENED.load(SeqCst);
+    if upto >= opened {
+        b.seal();
+    }
+    // (Counted from 1 as opened; the oldest not submitted yet is this one.)
+    let mut at = opened - (b.sealed.len() + b.open.is_some() as usize) as u64;
+    let mut ride = Vec::new();
+    while at < upto {
+        let Some((cmd, fence, held, bytes)) = b.sealed.pop_front() else { break };
+        at += 1;
         super::exec::sent_unstamped();
         b.inflight.push_back((cmd, fence, held, bytes, Some(seq)));
         // (`seq` was given out before this: whoever sees the store counts it among the submissions.)
-        UPLOADS_NUMBERED.store(UPLOADS_OPENED.load(SeqCst), SeqCst);
+        UPLOADS_NUMBERED.fetch_max(at, SeqCst);
         BATCHED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         UPLOADS_RODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        cmd
-    });
+        ride.push(cmd);
+    }
+    UPLOADS_LEFT.fetch_add((!b.sealed.is_empty() || b.open.is_some()) as u64, std::sync::atomic::Ordering::Relaxed);
     b.reap(u64::MAX);
     ride
 }
+
+/// A batch closes that is submitted later (`exec::Closed`): the uploads recorded up to now, as
+/// `uploads_for`'s `upto`. None recorded after this is one it reads, and one it takes ahead of
+/// itself would give the images it samples their next contents (`tune upload_own`; off: all, as
+/// ever). Not only those it asked for itself: it may sample an image another batch's upload fills.
+pub fn seal_uploads() -> u64 {
+    // (A helper's upload for it may be recorded after this, `handed_wait`: it takes all then.)
+    if !super::tune::upload_own() || HANDED.lock().iter().any(|w| !*w.done.lock()) {
+        return u64::MAX;
+    }
+    let mut g = BATCHED.lock();
+    if let Some(b) = g.as_mut() {
+        b.seal();
+    }
+    UPLOADS_OPENED.load(SeqCst)
+}
+
+/// Whether uploads wait that a batch taking them `upto` has to have ahead of it, and one taking
+/// them up to `first` leaves: it can't go behind that one in one submission.
+pub fn uploads_between(first: u64, upto: u64) -> bool {
+    if first >= upto || BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return false;
+    }
+    BATCHED.lock().as_ref().is_some_and(|b| {
+        let opened = UPLOADS_OPENED.load(SeqCst);
+        let gone = opened - (b.sealed.len() + b.open.is_some() as usize) as u64;
+        gone.max(first) < opened.min(upto)
+    })
+}
+
+/// Batches that left uploads recorded after they closed to a later one (`seal_uploads`).
+pub static UPLOADS_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Command buffers of batched uploads that went first in a batch's submission (`uploads_for`).
 pub static UPLOADS_RODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -23126,7 +23183,7 @@ impl Images {
             gpu
         };
         format!(
-            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers ({} first in a batch's submission, `DS_UPLOAD_RIDE`), {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait; {} after a fill of one texel, `tune fill_formats`), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}{ages}; {}\n",
+            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers ({} first in a batch's submission, `DS_UPLOAD_RIDE`; {} batches left later ones), {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait; {} after a fill of one texel, `tune fill_formats`), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}{ages}; {}\n",
             self.map.len(),
             IMAGE_BYTES.load(Relaxed) >> 20,
             self.map.values().filter(|i| i.gpu_written).count(),
@@ -23155,6 +23212,7 @@ impl Images {
             BATCHED_STATS[0].load(Relaxed),
             BATCHED_STATS[1].load(Relaxed),
             UPLOADS_RODE.load(Relaxed),
+            UPLOADS_LEFT.load(Relaxed),
             BATCHED_STATS[2].load(Relaxed),
             UPLOAD_TABLE[0].load(Relaxed),
             UPLOAD_TABLE[2].load(Relaxed),
@@ -23459,9 +23517,9 @@ mod promote_tests {
         let dropped = Uploads::opened();
         assert!(dropped.own >= 1);
         assert!(!Uploads::settled().cover(dropped), "no batch after it yet");
-        assert!(uploads_for(1, false).is_none());
+        assert!(uploads_for(1, false, u64::MAX).is_empty());
         assert!(!Uploads::settled().cover(dropped), "a batch on the compute queue may end before it");
-        assert!(uploads_for(2, true).is_none());
+        assert!(uploads_for(2, true, u64::MAX).is_empty());
         assert!(Uploads::settled().cover(dropped), "batch 2 ends after it: with that the image goes");
     }
 
