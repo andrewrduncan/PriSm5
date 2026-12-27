@@ -3968,6 +3968,7 @@ pub mod trcache;
 pub mod aside;
 pub mod pool;
 pub mod lodstats;
+mod tablecensus;
 pub mod tablelearn;
 #[cfg_attr(gpu_metal, path = "off/pstats.rs")]
 pub mod pstats;

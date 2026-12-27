@@ -12454,6 +12454,9 @@ fn releaser_thread(q: usize) {
             collect_timestamps(r.bq, r.queries, &r.shaders, &r.name, r.seq, &r.segs, &r.ops);
             check_watchdog(&r.name, &r.shaders);
             super::tablelearn::collect();
+            if super::tablecensus::on() {
+                super::tablecensus::flip();
+            }
             super::timeline::end(release_track, tl, || format!("release diagnostics #{}", r.seq));
             let ms = r.submitted.elapsed().as_millis();
             if ms >= 250 {

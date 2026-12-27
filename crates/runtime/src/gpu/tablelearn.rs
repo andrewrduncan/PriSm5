@@ -133,6 +133,9 @@ pub fn set_notes(p: *mut u32) {
 /// entries the table has, and the offset of the k-th (none: before offset 0). `most`: how often it
 /// may grow; with the rest, how often it has.
 pub fn list(id: (u64, u32), base: u64, room: u64, of: (u64, impl Fn(u64) -> Option<u32>), most: u8) -> (u32, Vec<u32>, u8) {
+    if super::tablecensus::on() && let (Some(a), Some(b)) = (of.1(of.0.saturating_sub(2)), of.1(of.0.saturating_sub(1))) {
+        super::tablecensus::table(base, room, b.saturating_sub(a));
+    }
     let mut g = TABLES.lock();
     let t = g.get_or_insert_with(Tables::default);
     let n = match t.by.get(&id) {
@@ -262,6 +265,9 @@ pub fn collect() {
         let learned = whole && {
             let e = &mut t.all[n as usize - 1];
             let at = e.base + off as u64;
+            if super::tablecensus::on() {
+                super::tablecensus::miss(at);
+            }
             // (One that names no texture yet is bound too while that takes no other's place: it
             // reads empty, and as what the title puts there from then on. Left out, its lanes note
             // it in every frame, and an offset of the same slot whose lanes come earlier in the

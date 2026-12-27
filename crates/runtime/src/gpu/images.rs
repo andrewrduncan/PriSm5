@@ -15219,6 +15219,9 @@ impl Images {
     }
 
     fn create_in(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
+        if super::tablecensus::on() {
+            super::tablecensus::made(&key);
+        }
         self.create_in_mode(key, system_first, hal::GuestImageUse::Target)
     }
 
