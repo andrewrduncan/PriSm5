@@ -825,6 +825,94 @@ mod tests {
         )
     }
 
+    /// `stores_reach_guest_memory_from_both_areas_of_the_small_block` in a loop, each round 64 MiB
+    /// further on (pages nothing has touched), with what the dispatch itself saw: the target's
+    /// word before its store and after it, in a buffer of the card's own (`DS_DUMP`, host visible,
+    /// no guest page). A round whose stores are missing thus says whether the dispatch ran at all,
+    /// whether it met the target's own contents, and whether its store was there right after.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_missing_store_says_what_its_dispatch_saw() {
+        use rdna::asm::{Asm, Src};
+        const LANES: usize = 64;
+        let mut a = Asm::new();
+        a.vop2("v_lshlrev_b32", 1, Src::I(2), 0); // v1 = lane * 4
+        a.mubuf("buffer_load_dword", 2, 1, 0, Src::I(0), 0, true, false); // v2: before
+        a.sopp("s_waitcnt", 0);
+        a.mubuf("buffer_store_dword", 0, 1, 0, Src::I(0), 0, true, false);
+        a.sopp("s_waitcnt", 0);
+        a.sopp("s_barrier", 0);
+        a.mubuf("buffer_load_dword", 3, 1, 0, Src::I(0), 0, true, false); // v3: after
+        a.glc();
+        a.sopp("s_waitcnt", 0);
+        let last = a.words().len() as u32 * 4 - 4;
+        a.end();
+        // (`DS_DUMP` knows a program by its first 256 bytes: `emucheck::starts_with_code`.)
+        let mut code = a.words();
+        code.resize(64, 0);
+        let hash = code.iter().flat_map(|w| w.to_le_bytes()).fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3));
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_BLOCK_GIB", "42"), ("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+            std::env::set_var("DS_DUMP", format!("={hash:x}:{last:x}:0,0,0"));
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        const AT: u64 = 0x1_0000;
+        let want: Vec<u32> = (0..80).map(|i| if i < LANES as u32 { i } else { 0xDEAD }).collect();
+        let (mut missing, mut rounds, t0) = (0, 0, std::time::Instant::now());
+        for k in 0..100u64 {
+            for from in [rdna::translate::PT_BASE + (1 << 30), 0x10_0000_0000] {
+                if t0.elapsed().as_secs() > 60 {
+                    break;
+                }
+                let d = super::Dispatch {
+                    wave64: false,
+                    rsrc1: super::RSRC1_TITLE,
+                    rsrc2: 4 << 1,
+                    threads: [LANES as u32, 1, 1],
+                    groups: [1, 1, 1],
+                    sized: None,
+                    lds: 0,
+                    code_orig: 0,
+                    code: code.clone(),
+                    user: rdna::conformance::raw_buffer(AT, 256).to_vec(),
+                    buffers: vec![(AT, [0xDEADu32; 80].iter().flat_map(|w| w.to_le_bytes()).collect())],
+                    computes_addresses: false,
+                    from: Some(from + (k << 26)),
+                };
+                let (bytes, placed) = d.run_placed().unwrap();
+                let got = super::words(&bytes[0]);
+                rounds += 1;
+                let dump = crate::gpu::exec::debug_dump(true);
+                let lane = |l: usize, w: usize| dump[l * rdna::translate::DUMP_STRIDE as usize + w];
+                let saw = |w: usize| (0..LANES).map(|l| lane(l, w)).collect::<Vec<u32>>();
+                let (ran, before, after) = (saw(385), saw(2), saw(3));
+                if k == 0 {
+                    println!("round 0 from {from:#x}: ran {:?}, before {:x?}, after {:x?}", &ran[..2], &before[..2], &after[..4]);
+                    assert!(got != want || (ran.iter().all(|&n| n == 1) && before.iter().all(|&w| w == 0xDEAD)), "the dispatch's own record is not kept: {ran:?} {before:x?}");
+                }
+                if got != want {
+                    missing += 1;
+                    let verdict = if ran.iter().all(|&n| n == 0) {
+                        "the dispatch did not run"
+                    } else if before.iter().all(|&w| w == 0xDEAD) {
+                        "it ran on the target's own contents: the store or its write-back was lost"
+                    } else {
+                        "it ran and met something else than the target's contents"
+                    };
+                    println!("MISSING round {k} at {:#x}: {verdict}; ran {ran:?}; before {before:x?}; after {after:x?}; guest {:x?}", placed[0], &got[..8]);
+                    println!("{}", failure_evidence(placed[0], 80 * 4));
+                }
+            }
+        }
+        println!("{missing} of {rounds} rounds missing their stores");
+        assert_eq!(missing, 0);
+    }
+
     /// A run-time image (`rtimages`): its T# lies in a table at an index the program reads from
     /// memory. The first dispatch to meet a T# reads zeros and notes it, the next one reads the
     /// image's texels, for each T# and also once it goes back to the first; whole T#s and 128-bit
