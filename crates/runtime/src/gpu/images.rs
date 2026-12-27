@@ -8809,7 +8809,7 @@ pub struct Images {
     depth_feeds: super::fx::Set<u64>,
     /// The layers stored through a colour view of a depth array since the array last took them
     /// (`DepthCopy::only`), a bit each.
-    fed_layers: std::collections::BTreeMap<ImageKey, u64>,
+    fed_layers: HashMap<ImageKey, u64>,
     /// Depth images whose stencil plane a colour view wrote since its stencil was last fed or
     /// cleared, with that view (`note_stencil_view_write`, `take_stencil_feed`).
     stencil_due: HashMap<ImageKey, (ImageKey, u64)>,
