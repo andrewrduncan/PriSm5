@@ -50,7 +50,7 @@ fn record_class(op: &Op) -> usize {
         Op::PushDescriptors(..) | Op::BindSets(..) | Op::PushConstants(..) => 2,
         Op::Draw(..) | Op::DrawIndexed(..) | Op::DrawIndirect(..) | Op::DrawIndexedIndirect(..) | Op::DrawIndirectCount(..) | Op::DrawIndexedIndirectCount(..) | Op::DrawMeshTasks(..) | Op::DrawMeshTasksIndirect(..) => 3,
         Op::Dispatch(..) | Op::DispatchBase(..) | Op::DispatchIndirect(..) => 4,
-        Op::CopyBuffer(..) | Op::CopyImage(..) | Op::BlitImage(..) | Op::CopyBufferToImage(..) | Op::CopyImageToBuffer(..) | Op::UpdateBuffer(..) | Op::Marker(..) | Op::FillBuffer(..) | Op::ClearColorImage(..) | Op::ClearDepthStencilImage(..) | Op::ClearAttachments(..) => 5,
+        Op::CopyBuffer(..) | Op::CopyImage(..) | Op::BlitImage(..) | Op::CopyBufferToImage(..) | Op::CopyImageToBuffer(..) | Op::ResolveImage(..) | Op::UpdateBuffer(..) | Op::Marker(..) | Op::FillBuffer(..) | Op::ClearColorImage(..) | Op::ClearDepthStencilImage(..) | Op::ClearAttachments(..) => 5,
         Op::Barrier(..) => 6,
         Op::BeginRendering(..) | Op::EndRendering => 7,
         Op::Viewports(..) | Op::Scissors(..) | Op::LineWidth(..) | Op::DepthBias(..) | Op::DepthBounds(..) | Op::BlendConstants(..) | Op::StencilCompareMask(..) | Op::StencilWriteMask(..) | Op::StencilReference(..) | Op::CullMode(..) | Op::FrontFace(..) | Op::Topology(..) | Op::DepthTestEnable(..) | Op::DepthWriteEnable(..) | Op::DepthCompareOp(..) | Op::DepthBoundsTestEnable(..) | Op::StencilTestEnable(..) | Op::StencilOp(..) | Op::RasterizerDiscardEnable(..) | Op::DepthBiasEnable(..) | Op::PrimitiveRestartEnable(..) => 8,
@@ -112,6 +112,7 @@ enum Op {
     BlitImage(vk::Image, vk::ImageLayout, vk::Image, vk::ImageLayout, Span, vk::Filter),
     CopyBufferToImage(vk::Buffer, vk::Image, vk::ImageLayout, Span),
     CopyImageToBuffer(vk::Image, vk::ImageLayout, vk::Buffer, Span),
+    ResolveImage(vk::Image, vk::ImageLayout, vk::Image, vk::ImageLayout, Span),
     UpdateBuffer(vk::Buffer, vk::DeviceSize, Span),
     /// `write_marker`.
     Marker(vk::Buffer, vk::DeviceSize, u32),
@@ -1104,6 +1105,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 Op::BlitImage(s, sl, d, dl, r, f) => (f0.cmd_blit_image)(cb, s, sl, d, dl, r.n, at(r).cast(), f),
                 Op::CopyBufferToImage(s, d, dl, r) => (f0.cmd_copy_buffer_to_image)(cb, s, d, dl, r.n, at(r).cast()),
                 Op::CopyImageToBuffer(s, sl, d, r) => (f0.cmd_copy_image_to_buffer)(cb, s, sl, d, r.n, at(r).cast()),
+                Op::ResolveImage(s, sl, d, dl, r) => (f0.cmd_resolve_image)(cb, s, sl, d, dl, r.n, at(r).cast()),
                 Op::UpdateBuffer(b, o, s) => (f0.cmd_update_buffer)(cb, b, o, s.n as vk::DeviceSize, at(s).cast()),
                 Op::FillBuffer(b, o, n, v) => (f0.cmd_fill_buffer)(cb, b, o, n, v),
                 Op::ClearColorImage(i, lay, v, r) => (f0.cmd_clear_color_image)(cb, i, lay, &v, r.n, at(r).cast()),
@@ -1533,6 +1535,10 @@ unsafe extern "system" fn copy_buffer(cb: vk::CommandBuffer, src: vk::Buffer, ds
 }
 
 unsafe extern "system" fn copy_image(cb: vk::CommandBuffer, src: vk::Image, sl: vk::ImageLayout, dst: vk::Image, dl: vk::ImageLayout, n: u32, p: *const vk::ImageCopy) {
+    // (Multisampled images: copies only between equal sample counts, `ms_copy_refused`.)
+    if crate::gpu::hal::vulkan::ms_copy_refused(Some(src), Some(dst), false) {
+        return;
+    }
     if !record(cb, |l| {
         let r = l.put(p, n);
         l.ops.push(Op::CopyImage(src, sl, dst, dl, r));
@@ -1544,6 +1550,9 @@ unsafe extern "system" fn copy_image(cb: vk::CommandBuffer, src: vk::Image, sl: 
 
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn blit_image(cb: vk::CommandBuffer, src: vk::Image, sl: vk::ImageLayout, dst: vk::Image, dl: vk::ImageLayout, n: u32, p: *const vk::ImageBlit, f: vk::Filter) {
+    if crate::gpu::hal::vulkan::ms_copy_refused(Some(src), Some(dst), true) {
+        return;
+    }
     if !record(cb, |l| {
         let r = l.put(p, n);
         l.ops.push(Op::BlitImage(src, sl, dst, dl, r, f));
@@ -1554,6 +1563,9 @@ unsafe extern "system" fn blit_image(cb: vk::CommandBuffer, src: vk::Image, sl: 
 }
 
 unsafe extern "system" fn copy_buffer_to_image(cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Image, dl: vk::ImageLayout, n: u32, p: *const vk::BufferImageCopy) {
+    if crate::gpu::hal::vulkan::ms_copy_refused(None, Some(dst), false) {
+        return;
+    }
     if !record(cb, |l| {
         let r = l.put(p, n);
         l.ops.push(Op::CopyBufferToImage(src, dst, dl, r));
@@ -1564,12 +1576,28 @@ unsafe extern "system" fn copy_buffer_to_image(cb: vk::CommandBuffer, src: vk::B
 }
 
 unsafe extern "system" fn copy_image_to_buffer(cb: vk::CommandBuffer, src: vk::Image, sl: vk::ImageLayout, dst: vk::Buffer, n: u32, p: *const vk::BufferImageCopy) {
+    if crate::gpu::hal::vulkan::ms_copy_refused(Some(src), None, false) {
+        return;
+    }
     if !record(cb, |l| {
         let r = l.put(p, n);
         l.ops.push(Op::CopyImageToBuffer(src, sl, dst, r));
     }) {
         direct(cb);
         unsafe { (real().fp_v1_0().cmd_copy_image_to_buffer)(cb, src, sl, dst, n, p) }
+    }
+}
+
+/// A multisampled image resolved into a single-sampled one (`vkCmdResolveImage`), recorded in
+/// order with the deferred commands like a copy (the device's function is not interposed).
+pub fn resolve_image(cb: vk::CommandBuffer, src: vk::Image, sl: vk::ImageLayout, dst: vk::Image, dl: vk::ImageLayout, regions: &[vk::ImageResolve]) {
+    let (n, p) = (regions.len() as u32, regions.as_ptr());
+    if !record(cb, |l| {
+        let r = l.put(p, n);
+        l.ops.push(Op::ResolveImage(src, sl, dst, dl, r));
+    }) {
+        direct(cb);
+        unsafe { (real().fp_v1_0().cmd_resolve_image)(cb, src, sl, dst, dl, n, p) }
     }
 }
 

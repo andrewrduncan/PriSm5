@@ -12996,7 +12996,7 @@ mod open_fixes_tests {
 
     #[test]
     fn only_the_owner_of_a_used_image_is_asked() {
-        let key = |base| ImageKey { base, format: hal::Format::R8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+        let key = |base| ImageKey { base, format: hal::Format::R8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
         let [a, b, c] = [(); 3].map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let fixes = vec![(key(0x1000), a.clone()), (key(0x2000), b.clone())];
         let asked = || [&a, &b, &c].map(|x| x.swap(false, Ordering::SeqCst));
@@ -13013,7 +13013,7 @@ mod open_fixes_tests {
 
     #[test]
     fn an_image_is_reloaded_by_one_executor_at_a_time() {
-        let key = |base| ImageKey { base, format: hal::Format::R8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+        let key = |base| ImageKey { base, format: hal::Format::R8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
         let [a, b] = [(); 2].map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let (x, y, z) = (key(0x7771_0000), key(0x7772_0000), key(0x7773_0000));
         let held = |k: ImageKey| RELOADING.lock().iter().filter(|(q, _)| *q == k).count();
