@@ -29,8 +29,15 @@ pub fn save_name(folder: &str) -> Option<&str> {
     name.starts_with("SAVEDATA").then_some(name)
 }
 
-fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>, title: Option<&str>) {
+    if !real_dir(dir) { return; }
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    if title.is_some_and(|t| title_id(&name) && !name.eq_ignore_ascii_case(t)) { return; }
     if dir.file_name().is_some_and(|n| n.to_string_lossy().ends_with(RECOVERING_SUFFIX)) { return; }
+    if save_name(&name).is_some() && real_file(&dir.join("USR-DATA")) {
+        out.push(dir.to_path_buf());
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
@@ -41,7 +48,7 @@ fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
         if save_name(&name).is_some() && real_file(&p.join("USR-DATA")) {
             out.push(p);
         } else if depth > 0 && !name.starts_with('.') && !name.starts_with("sdimg_sce_bu_") && !name.starts_with("sce_") && !name.ends_with(RECOVERING_SUFFIX) {
-            walk(&p, depth - 1, out);
+            walk(&p, depth - 1, out, title);
         }
     }
 }
@@ -49,7 +56,16 @@ fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 /// The save folders under `dir`, in name order.
 pub fn find(dir: &Path) -> Vec<PathBuf> {
     let mut v = Vec::new();
-    walk(dir, DEPTH, &mut v);
+    walk(dir, DEPTH, &mut v, None);
+    v.sort();
+    v
+}
+
+/// Saves eligible for an automatic import of this title. A title folder at any level owns
+/// everything below it; manual imports use `find` instead so a player can choose another region.
+pub fn find_for_title(dir: &Path, title: &str) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    walk(dir, DEPTH, &mut v, Some(title));
     v.sort();
     v
 }
@@ -86,6 +102,10 @@ fn real_file(p: &Path) -> bool {
 }
 
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
+    copy_tree_for_title(from, to, None)
+}
+
+fn copy_tree_for_title(from: &Path, to: &Path, title: Option<&str>) -> std::io::Result<u64> {
     std::fs::create_dir_all(to)?;
     let mut n = 0;
     for e in std::fs::read_dir(from)? {
@@ -95,9 +115,10 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
             continue;
         }
         let target = to.join(&name);
-        let ty = e.file_type()?;
+        let Some(ty) = plain_metadata(&e.path()).map(|m| m.file_type()) else { continue; };
+        if ty.is_dir() && title.is_some_and(|t| title_id(&name.to_string_lossy()) && !name.to_string_lossy().eq_ignore_ascii_case(t)) { continue; }
         if ty.is_dir() {
-            n += copy_tree(&e.path(), &target)?;
+            n += copy_tree_for_title(&e.path(), &target, title)?;
         } else if ty.is_file() {
             std::fs::copy(e.path(), &target)?;
             n += 1;
@@ -145,8 +166,16 @@ fn copy_meta(src: &Path, dst: &Path) -> std::io::Result<u64> {
 /// there already is kept first in `save-backups` beside the save folder (`<stamp>-before-import`)
 /// and keeps its own metadata; its game files are replaced. `from` is left as it is.
 pub fn import(from: &Path, saves: &Path, title: &str, stamp: &str) -> Report {
+    import_found(from, saves, title, stamp, find(from), false)
+}
+
+/// Startup imports honour title folders, unlike a folder the player explicitly picked.
+pub fn import_automatic(from: &Path, saves: &Path, title: &str, stamp: &str) -> Report {
+    import_found(from, saves, title, stamp, find_for_title(from, title), true)
+}
+
+fn import_found(from: &Path, saves: &Path, title: &str, stamp: &str, found: Vec<PathBuf>, automatic: bool) -> Report {
     let mut r = Report::default();
-    let found = find(from);
     if found.is_empty() {
         r.notes.push(format!("no save folder (SAVEDATA... or sdimg_SAVEDATA... with USR-DATA, at most {DEPTH} folders down) in {}", from.display()));
         return r;
@@ -200,13 +229,14 @@ pub fn import(from: &Path, saves: &Path, title: &str, stamp: &str) -> Report {
             if fname.to_string_lossy().ends_with(".tmp") {
                 continue;
             }
+            if automatic && real_dir(&p) && title_id(&fname.to_string_lossy()) && !fname.to_string_lossy().eq_ignore_ascii_case(title) { continue; }
             let res = if !real_dir(&p) && !real_file(&p) {
                 continue;
             } else if real_dir(&p) {
                 if fname == "sce_sys" {
                     if had { Ok(0) } else { copy_meta(src, &dst) }
                 } else {
-                    copy_tree(&p, &dst.join(&fname))
+                    copy_tree_for_title(&p, &dst.join(&fname), automatic.then_some(title))
                 }
             } else {
                 std::fs::copy(&p, dst.join(&fname)).map(|_| 1)
@@ -247,10 +277,9 @@ pub fn misplaced(saves: &Path, title: &str) -> Vec<PathBuf> {
     let is_user = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
     let skip = |n: &str| n.starts_with('.') || n.contains(" (imported ");
     // (Marked when it could not be renamed after its import: not again at every start.)
-    let marked = |p: &Path| p.join(IMPORTED_MARK).is_file() || p.join(LEGACY_IMPORTED_MARK).is_file();
+    let marked = |p: &Path| p.join(IMPORTED_MARK).is_file() || p.join(LEGACY_IMPORTED_MARK).is_file() || title_import_mark(title).is_some_and(|m| p.join(m).is_file());
     let holds = |p: &Path| {
-        let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-        (save_name(&name).is_some() && p.join("USR-DATA").is_file()) || !find(p).is_empty()
+        !find_for_title(p, title).is_empty()
     };
     let Ok(rd) = std::fs::read_dir(saves) else { return out };
     for e in rd.flatten() {
@@ -272,6 +301,48 @@ pub fn misplaced(saves: &Path, title: &str) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+fn title_import_mark(title: &str) -> Option<String> {
+    title_id(title).then(|| format!("imported-by-prism5-{}.txt", title.to_ascii_uppercase()))
+}
+
+// Be conservative about renaming: a foreign title, a link, or an unreadable subtree keeps
+// the container available. This walks beyond the save discovery limit as well.
+fn contains_other_titles(from: &Path, title: &str) -> bool {
+    let mut pending = vec![from.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        if title_id(&name) && !name.eq_ignore_ascii_case(title) { return true; }
+        let Ok(rd) = std::fs::read_dir(&dir) else { return true; };
+        for e in rd {
+            let Ok(e) = e else { return true; };
+            let Some(m) = plain_metadata(&e.path()) else { return true; };
+            if m.is_dir() { pending.push(e.path()); }
+        }
+    }
+    false
+}
+
+/// Finishes an automatic import. Mixed containers stay in place with a per-title mark;
+/// a container with no other title can be renamed as before. No source save is deleted.
+/// Returns the new name, or None when the source was marked in place instead.
+pub fn finish_automatic_import(from: &Path, title: &str, stamp: &str) -> std::io::Result<Option<PathBuf>> {
+    use std::io::Write;
+    let mark = title_import_mark(title).ok_or_else(|| std::io::Error::other("invalid title ID"))?;
+    if !contains_other_titles(from, title) {
+        let to = from.with_file_name(format!("{} (imported {stamp})", from.file_name().unwrap_or_default().to_string_lossy()));
+        if std::fs::rename(from, &to).is_ok() { return Ok(Some(to)); }
+    }
+    // Never mark the whole container: another title still needs to find its own saves.
+    let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(from.join(&mark)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && real_file(&from.join(&mark)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    writeln!(f, "{title} imported {stamp}; source container kept")?;
+    f.sync_all()?;
+    Ok(None)
 }
 
 /// Whether any game data already exists, including save layouts with another data filename.
@@ -329,7 +400,7 @@ fn remove_recovery_stages(own: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn copy_missing_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
+fn copy_missing_tree(from: &Path, to: &Path, title: &str) -> std::io::Result<u64> {
     use std::io::ErrorKind;
     if !real_dir(from) {
         return Err(std::io::Error::other(
@@ -346,7 +417,8 @@ fn copy_missing_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
         let src = e.path();
         let dst = to.join(name);
         if real_dir(&src) {
-            n += copy_missing_tree(&src, &dst)?;
+            if title_id(&src.file_name().unwrap_or_default().to_string_lossy()) && !src.file_name().unwrap_or_default().to_string_lossy().eq_ignore_ascii_case(title) { continue; }
+            n += copy_missing_tree(&src, &dst, title)?;
         } else if real_file(&src) {
             if real_file(&dst) {
                 continue;
@@ -448,7 +520,7 @@ pub fn recover_title(saves: &Path, title: &str) -> Report {
     if std::fs::symlink_metadata(&mark).is_ok() {
         return r;
     }
-    let found = find(&archive);
+    let found = find_for_title(&archive, title);
     if found.is_empty() {
         r.notes.push(format!(
             "recovery found no complete saves in {}",
@@ -480,7 +552,7 @@ pub fn recover_title(saves: &Path, title: &str) -> Report {
             return r;
         }
         let stage = own.join(format!("{name}{RECOVERING_SUFFIX}"));
-        match copy_missing_tree(&src, &stage) {
+        match copy_missing_tree(&src, &stage, title) {
             Ok(n) => staged.push((name, src, dst, stage, n)),
             Err(e) => {
                 r.notes.push(format!("recovering {} failed: {e}; original archive kept", src.display()));
@@ -545,6 +617,93 @@ mod tests {
     fn save(dir: &Path, data: &str) {
         std::fs::create_dir_all(dir.join("sce_sys")).unwrap();
         std::fs::write(dir.join("USR-DATA"), data).unwrap();
+    }
+
+    #[test]
+    fn automatic_recovery_also_leaves_foreign_title_subtrees_alone() {
+        let base = tmp("recover-foreign-subtree"); let saves = base.join("saves");
+        let source = saves.join(USER).join("ABCD12345 (imported 20261222-100000)");
+        save(&source.join("WXYZ67890/SAVEDATA0Foreign"), "foreign");
+        save(&source.join("SAVEDATA0Slot"), "own");
+        save(&source.join("SAVEDATA0Slot/nested/WXYZ67890/SAVEDATA0Foreign"), "foreign");
+        let r = recover_title(&saves, "ABCD12345"); assert_eq!(r.imported.len(), 1, "{:?}", r.notes);
+        let own = saves.join(USER).join("ABCD12345");
+        assert_eq!(std::fs::read_to_string(own.join("SAVEDATA0Slot/USR-DATA")).unwrap(), "own");
+        assert!(!own.join("SAVEDATA0Foreign").exists());
+        assert!(!own.join("SAVEDATA0Slot/nested/WXYZ67890").exists());
+        assert_eq!(std::fs::read_to_string(source.join("WXYZ67890/SAVEDATA0Foreign/USR-DATA")).unwrap(), "foreign");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn automatic_discovery_skips_a_container_with_only_another_title() {
+        let base = tmp("container-foreign"); let saves = base.join("saves");
+        save(&saves.join("_SaveData/ABCD12345/SAVEDATA0Slot"), "foreign");
+        assert!(misplaced(&saves, "WXYZ67890").is_empty());
+        assert_eq!(misplaced(&saves, "ABCD12345"), vec![saves.join("_SaveData")]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn mixed_containers_import_each_title_once_without_renaming_the_others() {
+        let base = tmp("container-mixed"); let saves = base.join("saves");
+        let source = saves.join("_SaveData");
+        save(&source.join("ABCD12345/SAVEDATA0Slot"), "first original");
+        save(&source.join("[users]/2/WXYZ67890/SAVEDATA0Slot"), "second original");
+        for (title, original) in [("ABCD12345", "first original"), ("WXYZ67890", "second original")] {
+            assert_eq!(misplaced(&saves, title), vec![source.clone()]);
+            let r = import_automatic(&source, &saves, title, "s");
+            assert_eq!(r.imported.len(), 1, "{:?}", r.notes);
+            let own = saves.join(USER).join(title).join("SAVEDATA0Slot/USR-DATA");
+            assert_eq!(std::fs::read_to_string(&own).unwrap(), original);
+            assert_eq!(finish_automatic_import(&source, title, "s").unwrap(), None);
+            assert!(source.is_dir());
+            assert!(!source.join(IMPORTED_MARK).exists());
+            std::fs::write(&own, "new progress").unwrap();
+            assert!(misplaced(&saves, title).is_empty());
+        }
+        for title in ["ABCD12345", "WXYZ67890"] {
+            assert!(misplaced(&saves, title).is_empty());
+            assert_eq!(std::fs::read_to_string(saves.join(USER).join(title).join("SAVEDATA0Slot/USR-DATA")).unwrap(), "new progress");
+        }
+        assert_eq!(std::fs::read_to_string(source.join("ABCD12345/SAVEDATA0Slot/USR-DATA")).unwrap(), "first original");
+        assert_eq!(std::fs::read_to_string(source.join("[users]/2/WXYZ67890/SAVEDATA0Slot/USR-DATA")).unwrap(), "second original");
+        // Marks use the same spelling for differently cased title IDs.
+        assert!(misplaced(&saves, "abcd12345").is_empty());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn automatic_import_filters_foreign_subtrees_but_manual_import_can_use_them() {
+        let base = tmp("container-nested"); let saves = base.join("saves"); let from = base.join("export");
+        save(&from.join("WXYZ67890/ABCD12345/SAVEDATA0Foreign"), "foreign ancestor");
+        let own = from.join("ABCD12345/SAVEDATA0Slot"); save(&own, "own");
+        save(&own.join("nested/WXYZ67890/SAVEDATA0Foreign"), "nested foreign");
+        std::fs::write(own.join("WXYZ67890"), "a game file, not a title directory").unwrap();
+        let r = import_automatic(&from, &saves, "ABCD12345", "s");
+        assert_eq!(r.imported.len(), 1, "{:?}", r.notes);
+        assert_eq!(find_for_title(&from, "ABCD12345"), vec![own]);
+        assert!(!saves.join(USER).join("ABCD12345/SAVEDATA0Foreign").exists());
+        assert!(!saves.join(USER).join("ABCD12345/SAVEDATA0Slot/nested/WXYZ67890").exists());
+        assert_eq!(std::fs::read_to_string(saves.join(USER).join("ABCD12345/SAVEDATA0Slot/WXYZ67890")).unwrap(), "a game file, not a title directory");
+        assert!(contains_other_titles(&from, "ABCD12345"));
+        let r = import(&from.join("WXYZ67890"), &saves, "ABCD12345", "manual");
+        assert_eq!(r.imported.len(), 1, "{:?}", r.notes);
+        assert_eq!(std::fs::read_to_string(saves.join(USER).join("ABCD12345/SAVEDATA0Foreign/USR-DATA")).unwrap(), "foreign ancestor");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_direct_stray_save_is_imported_and_a_single_title_container_can_be_renamed() {
+        let base = tmp("container-single"); let saves = base.join("saves"); let source = saves.join("SAVEDATA0Slot");
+        save(&source, "stray");
+        assert_eq!(misplaced(&saves, "ABCD12345"), vec![source.clone()]);
+        let r = import_automatic(&source, &saves, "ABCD12345", "s");
+        assert_eq!(r.imported.len(), 1, "{:?}", r.notes);
+        let renamed = finish_automatic_import(&source, "ABCD12345", "s").unwrap().unwrap();
+        assert!(!source.exists()); assert!(renamed.join("USR-DATA").is_file());
+        assert!(misplaced(&saves, "ABCD12345").is_empty());
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

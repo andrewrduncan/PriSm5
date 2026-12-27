@@ -132,35 +132,28 @@ pub fn start(paths: &dsconfig::paths::Paths, title: &str) -> PathBuf {
     // `<saves>\<user>\<title>\<save>`).
     for m in dsconfig::saves::misplaced(&dir, title) {
         if import(&m, &dir, title, "saves copied into the save folder") > 0 {
-            let stamp = crate::utc_stamp();
-            let to = m.with_file_name(format!("{} (imported {stamp})", m.file_name().unwrap_or_default().to_string_lossy()));
-            match std::fs::rename(&m, &to) {
-                Ok(()) => crate::info!("saves: {} renamed to {}", m.display(), to.display()),
-                Err(e) => {
-                    // (Else it is imported again at every start, over the progress made since:
-                    // the review of 2026-11-27.)
-                    let marked = std::fs::write(m.join(dsconfig::saves::IMPORTED_MARK), format!("imported {stamp}\n")).is_ok();
-                    crate::warn!("saves: renaming {} failed: {e}; {}", m.display(), if marked { "marked as imported instead" } else { "it could not be marked either: it is imported again at the next start" });
-                }
-            }
+            finish_import(&m, title);
         }
     }
     if super::store::value("Setting_PC_ImportSaves") == Some(1) {
         let from = import_dir(paths);
         if import(&from, &dir, title, "Import PS5 Saves") > 0 {
-            let stamp = crate::utc_stamp();
-            let to = from.with_file_name(format!("{} (imported {stamp})", from.file_name().unwrap_or_default().to_string_lossy()));
-            match std::fs::rename(&from, &to) {
-                Ok(()) => crate::info!("saves: {} renamed to {}", from.display(), to.display()),
-                Err(e) => crate::warn!("saves: renaming {} failed: {e}", from.display()),
-            }
+            finish_import(&from, title);
         }
         super::store::set_value("Setting_PC_ImportSaves", 0);
     }
     dir
 }
 
-/// Imports the saves found in `from` into `saves` (`dsconfig::saves::import`: the current ones
+fn finish_import(from: &Path, title: &str) {
+    match dsconfig::saves::finish_automatic_import(from, title, &crate::utc_stamp()) {
+        Ok(Some(to)) => crate::info!("saves: {} renamed to {}", from.display(), to.display()),
+        Ok(None) => crate::info!("saves: {} kept and marked as imported for {title}; other titles remain available", from.display()),
+        Err(e) => crate::warn!("saves: finishing import of {} failed: {e}; it may be imported again at the next start", from.display()),
+    }
+}
+
+/// Automatically imports this title's saves in `from` (`dsconfig::saves::import_automatic`: current ones
 /// kept in save-backups first) and logs what it did (`why`: what asked for it). Returns how many.
 pub fn import(from: &Path, saves: &Path, title: &str, why: &str) -> usize {
     // Nothing is written into a protected tree (`DS_READONLY_ROOTS`): the saves, their backups
@@ -171,7 +164,7 @@ pub fn import(from: &Path, saves: &Path, title: &str, why: &str) -> usize {
             return 0;
         }
     }
-    let r = dsconfig::saves::import(from, saves, title, &crate::utc_stamp());
+    let r = dsconfig::saves::import_automatic(from, saves, title, &crate::utc_stamp());
     for k in &r.kept {
         crate::info!("saves: import ({why}): the current save kept in {}", k.display());
     }
