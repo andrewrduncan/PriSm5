@@ -29,7 +29,7 @@ A frame rate belongs to its machine and scene. Don't compare it with another row
 
 The screenshots are captures of PriSm5's own game window.
 
-**Which build.** Unmarked games were tested with what is in the current release, 0.2.7, or older builds.
+**Which build.** Unmarked games were tested with what is in the current release, 0.2.8, or older builds.
 
 - **†** was tested on development builds that are ahead of `main`. Until their fixes reach `main`, these games may not get as far for you.
 
@@ -37,7 +37,7 @@ The screenshots are captures of PriSm5's own game window.
 
 | Game | Title ID | Version | Status | Last check | Machine | Best fps |
 |---|---|---|---|---|---|---|
-| [Demon's Souls](#demons-souls) | PPSA01341, PPSA01342 | 01.007.000 | **Playable** | 2026-12-26 | Radeon 8060S, RX 9070 XT, M4 Max | 88 with the limit off, 60 with it on (RX 9070 XT) |
+| [Demon's Souls](#demons-souls) | PPSA01341, PPSA01342 | 01.007.000 | **Playable** | 2026-12-27 | Radeon 8060S, RX 9070 XT, M4 Max | 88 with the limit off, 60 with it on (RX 9070 XT) |
 | [God of War Sons of Sparta](#god-of-war-sons-of-sparta) | PPSA28997 | 01.008.001 | **Playable** | 2026-12-17 | RX 9070 XT, Radeon 8060S | 60, the game's limit (RX 9070 XT, Radeon 8060S) |
 | [STAR WARS: Galactic Racer](#star-wars-galactic-racer) | PPSA28416 | 01.003.001 | **Playable** | 2026-12-26 | RX 9070 XT, Radeon 8060S | About 48 to 55 in a race; 60, the game's limit, in quiet places (RX 9070 XT) |
 | [Astro Bot](#astro-bot) | PPSA21567 | 01.019.000 | **Playable** | 2026-12-26 | RX 9070 XT, M4 Max | 60, opening scenes; about 36 in Sky Garden (RX 9070 XT) |
@@ -63,10 +63,11 @@ Any other PS5 game can be chosen, but it is untested.
 <img src="images/games/demons-souls-1.jpg" alt="Demon's Souls: the start of the Outpost Passage" width="400"> <img src="images/games/demons-souls-2.jpg" alt="Demon's Souls: a fighter by a wooden door in the passage" width="400">
 
 - **How far it gets:** gameplay, with saves resumed. It is the only game with a profile of its own.
-- **Frame rate:** in the Outpost Passage, 60 fps on the RX 9070 XT (2026-12-16, and again on 2026-12-26; 57 to 60 read from a .zar archive, 2026-12-17) and about 39 fps on the Radeon 8060S (2026-12-17). With the limit off it reached 88 fps on the RX 9070 XT (2026-12-13). 27.4 fps at 1080p, and 31.5 fps at 720p with MetalFX, on the M4 Max (2026-12-13).
-- **Known problems:** a faint flicker in the first level's opening tunnel, now rare (RX 9070 XT, 2026-12-17). In some launches the plants in the passage are missing. The light in the first tunnel spreads wider than on a PS5. The graphics card was lost at the game's start in rare runs; the cause is not known. More are in [known issues](known-issues.md).
+- **Frame rate:** in the Outpost Passage, 60 fps on the RX 9070 XT (2026-12-16, and again on 2026-12-27; 57 to 60 read from a .zar archive, 2026-12-17) and about 39 fps on the Radeon 8060S (2026-12-17). With the limit off it reached 88 fps on the RX 9070 XT (2026-12-13). 27.4 fps at 1080p, and 31.5 fps at 720p with MetalFX, on the M4 Max (2026-12-13).
+- **Known problems:** a faint flicker in the first level's opening tunnel, now rare (RX 9070 XT, 2026-12-17). In some launches the plants in the passage are missing. The graphics card was lost at the game's start in rare runs; the cause is not known. More are in [known issues](known-issues.md).
 - **Memory:** the 0.1.0 release includes a fix for picture corruption under a simulated 8 GB graphics memory limit (`1f162087`). Two short gameplay runs passed at that limit; a third lost the graphics device. One 26-minute run passed with 11,800 MiB graphics memory and 15,900 MiB host graphics memory caps (2026-12-19). A real card at those limits has yet to be tested.
-- **Builds:** `de726066` (Radeon 8060S), `8f8de606` (RX 9070 XT), `bb4ae772` (M4 Max).
+- **What has improved:** the light in the first tunnel is as narrow as on a PS5 (2026-12-27).
+- **Builds:** `de726066` (Radeon 8060S), `4426a3b8` (RX 9070 XT), `bb4ae772` (M4 Max).
 - **Windows:** tested on the RX 9070 XT since 2026-12-23. A player also [reports](https://github.com/andrewrduncan/PriSm5/issues/64) finishing the game on Linux with an RX 6700 XT.
 
 ### God of War Sons of Sparta
@@ -185,10 +186,10 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the opening's city street, in play, on Linux and on the Mac.
 - **Frame rate:** in that street about 14 fps in third person and 16 to 17 in first person on the RX 9070 XT, about 9 on the Radeon 8060S (Linux, 2026-12-27), and about 11 on the M4 Max (2026-12-26).
-- **Known problems:** the first close-up in the office starts with one white picture, single pictures right after a camera cut can lack a few parts or show a dark rectangle at the top left, and leaves on the street blur ([#83](https://github.com/andrewrduncan/PriSm5/issues/83)). On Linux a person's clothing is torn into long spikes for a single picture now and then ([#81](https://github.com/andrewrduncan/PriSm5/issues/81)). The hair and the wet ground do not match a PS5 yet; on the Mac a few coloured specks remain.
+- **Known problems:** the first close-up in the office starts with one white picture, the first picture after a camera cut can lack a few parts, and leaves on the street blur ([#83](https://github.com/andrewrduncan/PriSm5/issues/83)). On Linux a person's clothing is torn into long spikes for a single picture now and then ([#81](https://github.com/andrewrduncan/PriSm5/issues/81)). The hair and the wet ground do not match a PS5 yet; on the Mac a few coloured specks remain.
 - **Windows:** not tried yet.
-- **What has improved:** the shadows on the title screen no longer flicker, the opening office scene keeps its floor, its objects and its rooms at camera cuts, faces show in close-ups, and parts of the street no longer go missing for single pictures.
-- **Builds:** `19c884b2` on Linux, `c609a9f4` on the Mac.
+- **What has improved:** the shadows on the title screen no longer flicker, the opening office scene keeps its floor and its rooms at camera cuts and shows no dark rectangle there, faces show in close-ups, and parts of the street no longer go missing for single pictures.
+- **Builds:** `4426a3b8` on Linux, `c609a9f4` on the Mac.
 
 ### Call of Duty: Modern Warfare 4
 
