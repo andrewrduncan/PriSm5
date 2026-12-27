@@ -6100,8 +6100,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     };
     let masked_waves_why = if pair { None } else { masked_waves_why };
     // So does any other program that would run in lockstep: no workgroup barriers for its lanes.
+    // (Waves of 32 also where the device has no subgroups of 64 but gives exactly 32 lanes,
+    // `Spec::pair_waves`: each is a subgroup there. Until 2026-12-27 these ran in lockstep on
+    // Metal, GTA VI's ray packet tracers among them.)
+    let waves_are_subgroups = spec.wave_sg64 || !spec.wave64 && spec.pair_waves;
     let real_waves = (masked_waves && masked_waves_why.is_none())
-        || (spec.stage == Stage::Compute && !spec.ngg_mesh && lockstep && spec.wave_sg64 && real_waves_on() && real_waves_refusal(spec, code, structured, one_wave).is_none());
+        || (spec.stage == Stage::Compute && !spec.ngg_mesh && lockstep && waves_are_subgroups && real_waves_on() && real_waves_refusal(spec, code, structured, one_wave).is_none());
     let lockstep = lockstep || real_waves;
     let wave_masks = real_waves || lockstep && one_wave && wave_masks_wanted(spec.code_base) && needs_masks();
     // (In wave-mask mode the appends are exact.)
@@ -10928,6 +10932,16 @@ pub(crate) mod tests {
         let real = translate(&code, &plan, &spec).unwrap();
         assert!(real.sg_waves, "{:?}", real.warnings);
         assert_eq!(barrier_scopes(&real.spirv), []);
+        // Where subgroups are exactly 32 lanes and none has 64 (Metal), the same.
+        spec.wave_sg64 = false;
+        spec.pair_waves = true;
+        let exact = translate(&code, &plan, &spec).unwrap();
+        assert!(exact.sg_waves && !exact.pair_waves && !asks_wave_subgroups(&exact.spirv), "{:?}", exact.warnings);
+        assert_eq!(barrier_scopes(&exact.spirv), []);
+        // (Not a wave of 64: its masks span two subgroups.)
+        spec.wave64 = true;
+        spec.cs_local_size = [64, 1, 1];
+        assert!(!translate(&code, &plan, &spec).unwrap().sg_waves);
     }
 
     /// A translation made for a device with subgroups of 64 is not another device's: the key of
