@@ -77,8 +77,11 @@ pub fn until_new_targets() {
 pub fn note_new_target(width: u32) {
     if width >= 1920 && capturing() && UNTIL_NEW.load(Ordering::Acquire) && NEW_TARGETS.fetch_add(1, Ordering::SeqCst) >= 2 {
         UNTIL_NEW.store(false, Ordering::SeqCst);
-        MORE.store(0, Ordering::SeqCst);
-        crate::info!("capture: this frame makes new targets: the last");
+        // (`DS_CAPTURE_NEW_MORE=<n>`: n frames beyond it, for a change the title spreads over
+        // several frames.)
+        let more = std::env::var("DS_CAPTURE_NEW_MORE").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        MORE.store(more, Ordering::SeqCst);
+        crate::info!("capture: this frame makes new targets: the last{}", if more > 0 { format!(" but {more}") } else { String::new() });
     }
 }
 
