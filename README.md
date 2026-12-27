@@ -86,7 +86,7 @@ Captured from PriSm5's own game window. Click a game to see how far it gets, its
 </tr>
 </table>
 
-The speeds are the latest we measured, on a Ryzen 7 9800X3D with a Radeon RX 9070 XT unless a Mac is named, and only for the scenes we tested. The pictures are single moments, not a promise of how a whole game looks or runs: several of these games are still slow or have picture faults. Gran Turismo 7, Ghost of Yōtei, Resident Evil Requiem and Call of Duty: Modern Warfare 4 need a build newer than 0.2.2 (the app's Developer channel). Marvel's Spider-Man 2, SILENT HILL: The Short Message and SAROS are shown on development builds that are ahead of `main`.
+The speeds are the latest we measured, on a Ryzen 7 9800X3D with a Radeon RX 9070 XT unless a Mac is named, and only for the scenes we tested. The pictures are single moments, not a promise of how a whole game looks or runs: several of these games are still slow or have picture faults. Marvel's Spider-Man 2, SILENT HILL: The Short Message and SAROS are shown on development builds that are ahead of `main`.
 
 The [GPU coverage page](docs/gpu-coverage.md) shows which of the PS5's GPU instructions and features PriSm5 handles.
 
