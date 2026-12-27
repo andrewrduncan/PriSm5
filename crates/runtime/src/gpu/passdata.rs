@@ -135,7 +135,7 @@ fn choose(uses: &HashMap<u64, (u64, u32)>, equal: u32) -> Vec<(u64, u64, u32)> {
 impl State {
     fn begin(&mut self, flip: u64) {
         if let Some(f) = self.cur.take() {
-            self.depth = self.depths.iter().max_by_key(|(_, &n)| n).map_or(0, |(&d, _)| d);
+            self.depth = self.depths.iter().max_by_key(|&(_, &n)| n).map_or(0, |(&d, _)| d);
             self.tables = choose(&self.uses, f.equal);
             if f.samples.is_empty() || self.tx.as_ref().is_none_or(|tx| tx.send(f).is_err()) {
                 self.skipped += 1;
