@@ -242,6 +242,35 @@ pub fn culls_primitives(addr: u64) -> bool {
     })
 }
 
+thread_local! {
+    /// `base_vertex_added`'s answers: program address -> (its code's hash, slot, answer).
+    static BASE_ADDED: std::cell::RefCell<prism_util::fx::Map<u64, (u64, u32, bool)>> = std::cell::RefCell::new(Default::default());
+}
+
+/// Whether the vertex program at `addr` only adds its base-vertex word (user-data word `slot`) to
+/// its vertex index (`rdna::basevertex::added_only`). One that can't be read counts as doing so.
+pub fn base_vertex_added(addr: u64, slot: u32) -> bool {
+    let Ok((insts, hash)) = program_local(addr) else { return true };
+    BASE_ADDED.with(|c| {
+        let mut c = c.borrow_mut();
+        match c.get(&addr) {
+            Some(&(h, s, v)) if (h, s) == (hash, slot) => v,
+            _ => {
+                // (A primitive shader's user data starts at s8.)
+                let v = rdna::basevertex::added_only(&insts, 8 + slot as u16);
+                c.insert(addr, (hash, slot, v));
+                if !v {
+                    static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+                    if SEEN.lock().get_or_insert_with(Default::default).insert(addr) {
+                        crate::info!("gpu: vertex program {addr:#x} does more with its base-vertex word (user-data slot {slot}) than add it to its index: its draws get it in the register");
+                    }
+                }
+                v
+            }
+        }
+    })
+}
+
 /// Runs `f` with the vertex stages it prepares taking user-data word `slot`
 /// from the draw's start instance on the GPU (`Spec::base_instance_sgpr`:
 /// indexed indirect draws whose arguments the GPU reads).
