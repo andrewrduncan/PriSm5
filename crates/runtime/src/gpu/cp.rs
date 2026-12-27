@@ -8061,6 +8061,9 @@ impl Cp {
                     }
                     // (Stage preparations made ahead for it are not used.)
                     let _ = self.take_ahead();
+                    if super::drawlog::on() {
+                        self.log_draw(1, [w[0], w[1], w[2], w[3], w[4], 0], "drawn (repeating the draw before)");
+                    }
                     self.repeat_ok = true;
                     self.split_if_due();
                     idraw_part(2, laps);
