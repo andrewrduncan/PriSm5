@@ -817,9 +817,9 @@ fn own_changed() {
 
 /// Of `own` the pages the mirror holds once the batch about to be queued runs: those a batch queued
 /// before it brings there (`fe2::queued_word`; this one's own work counts as queued only after it,
-/// `work_queued`), and those it uploads (`up`) or writes itself. A page placed for work of a batch
+/// `work_queued`), and those it uploads (`up`) or writes itself (`ours`). A page placed for work of a batch
 /// behind it is neither: it stays with guest memory.
-pub(super) fn own_queued(own: OwnFlags, up: &[(u64, u64)], writes: &super::ranges::Ranges) -> OwnFlags {
+pub(super) fn own_queued(own: OwnFlags, up: &[(u64, u64)], ours: &[(u64, u64)]) -> OwnFlags {
     own.into_iter()
         .filter_map(|(first, bits)| {
             let base = PT_BASE + (first << PT_PAGE_SHIFT);
@@ -828,22 +828,21 @@ pub(super) fn own_queued(own: OwnFlags, up: &[(u64, u64)], writes: &super::range
                 keep |= bits & word_of(first, up);
             }
             if keep != bits {
-                let w: Vec<_> = writes.intersect(base, 64 << PT_PAGE_SHIFT).into_iter().map(|(a, n)| (a, a + n)).collect();
-                keep |= bits & word_of(first, &w);
+                keep |= bits & word_of(first, ours);
             }
             (keep != 0).then_some((first, keep))
         })
         .collect()
 }
 
-/// A batch that uploads `up` and writes `writes` was queued (`fe2::work_queued`).
-pub(super) fn work_queued(up: &[(u64, u64)], writes: &super::ranges::Ranges) {
+/// A batch with work that writes pages `ours` was queued (`fe2::work_queued`).
+pub(super) fn work_queued(ours: &[(u64, u64)]) {
     // (Also with `pt_own` 0: switched on later, it needs what was queued before.)
     if !super::fe2::on() || !made() {
         return;
     }
-    for (a, b) in up.iter().copied().chain(writes.iter().map(|(a, n)| (a, a + n))) {
-        super::fe2::work_queued(a & !(PAGE - 1), b.next_multiple_of(PAGE));
+    for &(a, b) in ours {
+        super::fe2::work_queued(a, b);
     }
 }
 
