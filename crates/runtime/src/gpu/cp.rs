@@ -8254,11 +8254,12 @@ impl Cp {
         if let Some(ca) = count_address {
             MDI_COUNT_FROM_MEMORY.fetch_add(1, Ordering::Relaxed);
             // The count may have been written by earlier GPU work.
+            let writer = self.multi_writer(ca, 4);
             self.sync_reads(&[(ca, 4)]);
             let mem = if guest_readable(ca, 4) { Some(unsafe { rd32(ca) }) } else { None };
             // (`DS_ARGS_CHECK`: the count as read, compared once the draw's batch completed.)
             if let (true, Some(m)) = (super::verify::args_check_on(), mem) {
-                self.check_multi_words(ca, &[m], m == 0, 0);
+                self.check_multi_words(ca, &[m], m == 0, 0, writer);
             }
             count_src = format!("max {count}, memory {ca:#x} = {mem:?}");
             count = mem.map_or(0, |m| count.min(m));
@@ -8276,9 +8277,12 @@ impl Cp {
             }
         }
         // So may the arguments.
+        let mut writer = super::verify::Writer::Done;
         if count > 0 {
             let first = self.draw_indirect_base + offset as u64;
-            self.sync_reads(&[(first, (count.min(1 << 16) as u64 - 1) * stride + rec)]);
+            let n = (count.min(1 << 16) as u64 - 1) * stride + rec;
+            writer = self.multi_writer(first, n);
+            self.sync_reads(&[(first, n)]);
         }
         let size = if indexed { self.index_size() } else { Some(0) };
         let Some(sz) = size else {
@@ -8293,7 +8297,7 @@ impl Cp {
             }
             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), if indexed { rd32(a + 16) } else { 0 }] };
             if super::verify::args_check_on() {
-                self.check_multi_words(a, &w[..rec as usize / 4], w[1] == 0, 1);
+                self.check_multi_words(a, &w[..rec as usize / 4], w[1] == 0, 1, writer);
             }
             if capturing && subs.len() < 8 {
                 subs.push(format!("{:?}", &w[..rec as usize / 4]));
@@ -8342,10 +8346,22 @@ impl Cp {
         format!("{drawn} of {count} draws ({}){detail}", if drawn > 0 { outcome } else { "none".into() })
     }
 
+    /// `DS_ARGS_CHECK=1`: which unfinished work writes [a, a + n), asked before the read waits for it.
+    fn multi_writer(&mut self, a: u64, n: u64) -> super::verify::Writer {
+        match self.exec.as_mut() {
+            Some(e) if super::verify::args_check_on() => e.args_writer(a, n),
+            _ => super::verify::Writer::Done,
+        }
+    }
+
     /// `DS_ARGS_CHECK=1`: words a multi-draw packet was decided by, for the check after its batch and
     /// the flip's tally (`kind` 0: a count in memory, 1: a record; `zero`: it draws nothing).
-    fn check_multi_words(&mut self, addr: u64, words: &[u32], zero: bool, kind: usize) {
-        super::verify::note_multi(addr, zero, kind);
+    /// (A worker that stopped at the read decides nothing: the packet is executed again.)
+    fn check_multi_words(&mut self, addr: u64, words: &[u32], zero: bool, kind: usize, writer: super::verify::Writer) {
+        if self.exec.as_ref().is_some_and(|e| e.stopped) {
+            return;
+        }
+        super::verify::note_multi(addr, zero, kind, writer);
         let vs = super::shaders::ngg_addr(self);
         if let Some(e) = self.exec.as_mut() {
             e.add_args_check(addr, words, vs);

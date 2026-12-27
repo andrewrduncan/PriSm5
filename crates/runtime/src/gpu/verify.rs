@@ -85,25 +85,59 @@ fn args(name: &str, c: &Check) {
     }
 }
 
+/// Which work was still to write a word when a multi-draw came to read it (`Exec::args_writer`):
+/// none (finished, or no write seen), this queue's batch not yet submitted, one of its batches in
+/// flight, another queue's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Writer {
+    Done,
+    Open,
+    Own(u64),
+    Other(u64),
+}
+
 /// The multi-draws of the flip being recorded: [counts read, of them zero, records read, of them
-/// without instances], and the addresses of the zero ones.
-static MULTI: parking_lot::Mutex<(u64, [u32; 4], Vec<u64>)> = parking_lot::Mutex::new((0, [0; 4], Vec::new()));
+/// without instances], and the words that changed between drawing and not drawing.
+#[derive(Default)]
+struct Multi {
+    flip: u64,
+    n: [u32; 4],
+    changed: Vec<String>,
+    more: u32,
+    /// By address: the flip it was read in last, whether it drew nothing then, and the last flip
+    /// in which unfinished work was still to write it (0: never seen).
+    seen: std::collections::HashMap<u64, (u64, bool, u64)>,
+}
+
+static MULTI: parking_lot::Mutex<Option<Multi>> = parking_lot::Mutex::new(None);
 
 /// `DS_ARGS_CHECK=1`: a multi-draw's count (`kind` 0) or record (1) was read; one line a flip.
-pub fn note_multi(addr: u64, zero: bool, kind: usize) {
-    let flip = super::FRAMES.load(Ordering::Relaxed);
+/// A word that changed names the flip it was read in before, the work the read waited for and the
+/// last flip in which any was seen: a word nothing was to write shows that flip's result.
+pub fn note_multi(addr: u64, zero: bool, kind: usize, writer: Writer) {
+    let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
     let mut g = MULTI.lock();
-    if g.0 != flip {
-        let (f, n, z) = std::mem::replace(&mut *g, (flip, [0; 4], Vec::new()));
-        if n != [0; 4] {
-            crate::info!("multi-draws of flip {f}: counts {} zero {}, records {} empty {}; zero at {:x?}", n[0], n[1], n[2], n[3], z);
+    let m = g.get_or_insert_with(Multi::default);
+    if m.flip != flip {
+        if m.n != [0; 4] {
+            crate::info!("multi-draws of flip {}: counts {} zero {}, records {} empty {}; changed {} more {}: {}", m.flip, m.n[0], m.n[1], m.n[2], m.n[3], m.changed.len(), m.more, m.changed.join("; "));
+        }
+        (m.flip, m.n, m.more) = (flip, [0; 4], 0);
+        m.changed.clear();
+        if m.seen.len() > 1 << 16 {
+            m.seen.clear();
         }
     }
-    g.1[2 * kind] += 1;
-    if zero {
-        g.1[2 * kind + 1] += 1;
-        if g.2.len() < 48 {
-            g.2.push(addr);
+    m.n[2 * kind] += 1;
+    m.n[2 * kind + 1] += zero as u32;
+    let old = m.seen.get(&addr).copied();
+    let wrote = if writer != Writer::Done { flip } else { old.map_or(0, |o| o.2) };
+    m.seen.insert(addr, (flip, zero, wrote));
+    if let Some((before, was, _)) = old.filter(|o| o.1 != zero) {
+        if m.changed.len() < 96 {
+            m.changed.push(format!("{addr:#x} {}->{} (read before in {before}, writer {writer:?}, last seen {wrote})", !was as u8, !zero as u8));
+        } else {
+            m.more += 1;
         }
     }
 }

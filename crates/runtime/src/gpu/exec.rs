@@ -26960,6 +26960,18 @@ impl Exec {
         }
     }
 
+    /// `DS_ARGS_CHECK=1`: the unfinished work writing [a, a + n), as `sync_for_reads` would find it.
+    pub fn args_writer(&mut self, a: u64, n: u64) -> verify::Writer {
+        let reads = [(a, n)];
+        if self.pending.overlaps_any(&reads) || self.closed_overlap(&reads) {
+            return verify::Writer::Open;
+        }
+        match self.inflight.latest(&reads, done_seq()) {
+            Some(s) => verify::Writer::Own(s),
+            None => INFLIGHT.latest(&reads).map_or(verify::Writer::Done, verify::Writer::Other),
+        }
+    }
+
     /// Whether GPU work is recorded or not yet completed.
     pub fn busy(&self) -> bool {
         self.recording || self.last_seq > done_seq()
