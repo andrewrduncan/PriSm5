@@ -847,6 +847,7 @@ sysv! {
     fn sceVideoOutSubmitFlip(h: i32, index: i32, mode: u32, arg: i64) -> i32 {
         crate::gpu::pace::boundary(crate::gpu::pace::Boundary::Flip);
         let r = submit_flip(h, index, arg);
+        crate::gpu::age::pacing("SubmitFlip", || format!("index {index} arg {arg} -> {r:#x}"));
         // A title that flips from the CPU gives the frame capture no flip packet: its frame
         // boundaries are these calls (the GPU work submitted before each one).
         if r == 0 {
@@ -857,7 +858,9 @@ sysv! {
     }
     fn sceVideoOutIsFlipPending(h: i32) -> i32 {
         let _c = crate::hle::waitcensus::scope(|| "flip pending poll".into(), 0);
-        port(h, |p| p.pending.len() as i32).unwrap_or_else(|e| e)
+        let r = port(h, |p| p.pending.len() as i32).unwrap_or_else(|e| e);
+        crate::gpu::age::pacing("IsFlipPending", || format!("-> {r}"));
+        r
     }
     fn sceVideoOutWaitVblank(h: i32) -> i32 {
         if h != 1 { return ERR_INVALID_HANDLE; }
@@ -867,6 +870,7 @@ sysv! {
         while g.as_ref().is_some_and(|p| p.vblanks == start) {
             VBLANK_CV.wait_for(&mut g, Duration::from_millis(50));
         }
+        crate::gpu::age::pacing("WaitVblank", || format!("from count {start}"));
         0
     }
     fn sceVideoOutGetFlipStatus(h: i32, st: *mut u8) -> i32 {
@@ -884,6 +888,7 @@ sysv! {
             *(st.add(0x34) as *mut i32) = p.pending.len() as i32;
             *(st.add(0x38) as *mut i32) = p.current;
             *(st.add(0x40) as *mut u64) = p.submit_tsc;
+            crate::gpu::age::pacing("GetFlipStatus", || format!("count {} flipArg {} flipPendingNum {} currentBuffer {}", p.count, p.flip_arg, p.pending.len(), p.current));
             0
         }).unwrap_or_else(|e| e)
     }
@@ -898,6 +903,7 @@ sysv! {
             *(::platform::guestspace::host(st as u64) as *mut u64) = p.vblanks;
             *(st.add(0x08) as *mut u64) = p.vblank_time;
             *(st.add(0x18) as *mut u64) = p.vblank_tsc;
+            crate::gpu::age::pacing("GetVblankStatus", || format!("count {}", p.vblanks));
             0
         }).unwrap_or_else(|e| e)
     }
