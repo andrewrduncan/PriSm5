@@ -8,6 +8,10 @@
 //!
 //! `DS_AGE_PROGS=<hex>[,<hex>...]` programs; `DS_AGE_BONES=<hex>[,<hex>...]` bone matrix
 //! addresses (at most 8); `DS_AGE_MAX=<n>` lines at most (default 3000).
+//! `DS_AGE_RECS=<r>:<list>[;<r>:<list>...]`: records of resource `r` (48-byte matrices) whose
+//! translations each line shows, read from that command's binding at the moment of the line
+//! (`<list>`: indices, or `a-b/s` for every s-th from a to b): a buffer whose address moves
+//! every flip (a simulation's output) is followed where a fixed bone address is not.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -73,6 +77,74 @@ pub fn listed(prog: u64) -> bool {
     progs().contains(&prog)
 }
 
+/// `DS_AGE_RECS`: per resource, the record indices to show.
+fn recs() -> &'static [(usize, Vec<u64>)] {
+    static R: OnceLock<Vec<(usize, Vec<u64>)>> = OnceLock::new();
+    R.get_or_init(|| parse_recs(&std::env::var("DS_AGE_RECS").unwrap_or_default()))
+}
+
+fn parse_recs(v: &str) -> Vec<(usize, Vec<u64>)> {
+    let mut out = Vec::new();
+    for part in v.split(';').filter(|x| !x.trim().is_empty()) {
+        let Some((r, list)) = part.split_once(':') else { continue };
+        let Ok(r) = r.trim().parse::<usize>() else { continue };
+        let mut idx = Vec::new();
+        for item in list.split(',') {
+            let item = item.trim();
+            if let Some((range, step)) = item.split_once('/') {
+                let (Some((a, b)), Ok(s)) = (range.split_once('-'), step.parse::<u64>()) else { continue };
+                let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) else { continue };
+                idx.extend((a..=b).step_by(s.max(1) as usize));
+            } else if let Ok(i) = item.parse() {
+                idx.push(i);
+            }
+        }
+        out.push((r, idx));
+    }
+    out
+}
+
+/// The `DS_AGE_RECS` resources' bases as tokens of a command's note (`rec<r>=<base>`).
+fn rec_tokens(p: &super::shaders::Prepared) -> String {
+    let mut out = String::new();
+    for (r, _) in recs() {
+        if let Some(super::shaders::Resolved::Buffer(v)) = p.resources.get(*r) {
+            out.push_str(&format!(" rec{r}={:#x}", v.base));
+        }
+    }
+    out
+}
+
+/// The translations of the listed records of the bases named in `notes` (`rec_tokens`), as
+/// guest memory holds them now.
+fn rec_values(notes: &[String]) -> String {
+    let mut out = Vec::new();
+    for n in notes {
+        for tok in n.split_whitespace().filter_map(|t| t.strip_prefix("rec")) {
+            let Some((r, base)) = tok.split_once('=') else { continue };
+            let (Ok(r), Ok(base)) = (r.parse::<usize>(), u64::from_str_radix(base.trim_start_matches("0x"), 16)) else { continue };
+            let Some((_, idx)) = recs().iter().find(|e| e.0 == r) else { continue };
+            let vals: Vec<String> = idx
+                .iter()
+                .map(|&i| {
+                    let a = base + 48 * i;
+                    if !super::cp::guest_readable(a, 48) {
+                        return format!("{i}:-");
+                    }
+                    let mut m = [0f32; 12];
+                    for (k, v) in m.iter_mut().enumerate() {
+                        *v = f32::from_bits(unsafe { std::ptr::read_volatile(::platform::guestspace::host(a + 4 * k as u64) as *const u32) });
+                    }
+                    let t = translation(&m);
+                    format!("{i}:({:.4},{:.4},{:.4})", t[0], t[1], t[2])
+                })
+                .collect();
+            out.push(format!("r{r}@{base:#x} {}", vals.join(" ")));
+        }
+    }
+    if out.is_empty() { String::new() } else { format!(" records: {}", out.join(" | ")) }
+}
+
 /// The bone palettes among a command's resources: buffers of 48-byte records (3x4 floats),
 /// as `base` and r/w.
 pub fn palettes(p: &super::shaders::Prepared) -> String {
@@ -110,7 +182,7 @@ pub fn palettes(p: &super::shaders::Prepared) -> String {
             _ => {}
         }
     }
-    out.join(",")
+    out.join(",") + &rec_tokens(p)
 }
 
 /// A command of program `prog` (`kind`: "cs" or "es") recorded on `queue`, reading the
@@ -121,7 +193,7 @@ pub fn recorded(queue: &str, kind: &str, prog: u64, pal: &str) -> Option<String>
         return None;
     }
     let note = format!("{kind} {prog:#x} [{pal}] on {queue} (recorded {})", stamp());
-    crate::info!("age: recorded {kind} {prog:#x} [{pal}] on {queue} at {} {}", stamp(), values());
+    crate::info!("age: recorded {kind} {prog:#x} [{pal}] on {queue} at {} {}{}", stamp(), values(), rec_values(std::slice::from_ref(&note)));
     Some(note)
 }
 
@@ -157,14 +229,14 @@ pub fn pacing(name: &'static str, values: impl FnOnce() -> String) {
 /// The batch holding `notes` submitted now.
 pub fn submitted(queue: &str, notes: &[String]) {
     if room() {
-        crate::info!("age: submitted on {queue} at {} {}: {}", stamp(), values(), notes.join("; "));
+        crate::info!("age: submitted on {queue} at {} {}: {}{}", stamp(), values(), notes.join("; "), rec_values(notes));
     }
 }
 
 /// The batch holding `notes` completed (run as its action, after the GPU finished it).
 pub fn completed(queue: &str, notes: &[String]) {
     if room() {
-        crate::info!("age: completed on {queue} at {} {}: {}", stamp(), values(), notes.join("; "));
+        crate::info!("age: completed on {queue} at {} {}: {}{}", stamp(), values(), notes.join("; "), rec_values(notes));
     }
 }
 
@@ -176,5 +248,12 @@ mod tests {
     fn a_bones_translation_is_each_rows_fourth_float() {
         let m = [1.0, 0.0, 0.0, 5.5, 0.0, 1.0, 0.0, -2.25, 0.0, 0.0, 1.0, 130.0];
         assert_eq!(translation(&m), [5.5, -2.25, 130.0]);
+    }
+
+    #[test]
+    fn record_lists_take_indices_and_strided_ranges() {
+        assert_eq!(parse_recs("6:12;10:0-1000/347,5"), vec![(6, vec![12]), (10, vec![0, 347, 694, 5])]);
+        assert_eq!(parse_recs(""), vec![]);
+        assert_eq!(parse_recs("x:1;3:"), vec![(3, vec![])]);
     }
 }
