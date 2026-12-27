@@ -22883,6 +22883,10 @@ impl Exec {
                         });
                     }
                     hal::Cmd::raw(cmd).clear_depth_stencil_image(c.image, hal::Layout::General, c.depth, c.stencil, &[c.range]);
+                    if c.range.aspects.contains(hal::Aspects::DEPTH) {
+                        let n = if c.range.layers == hal::Subresources::REMAINING { u32::MAX } else { c.range.layers };
+                        super::images::with(|im| im.depth_written_by_image(c.image, c.range.base_layer, n));
+                    }
                 } else {
                     hal::Cmd::raw(cmd).clear_color_image(c.image, hal::Layout::General, c.color, &[c.range]);
                 }
@@ -25993,6 +25997,9 @@ impl Exec {
                 }
                 hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[hal::Subresources { aspects, ..full }]);
                 super::images::with(|im| {
+                    if aspects.contains(hal::Aspects::DEPTH) {
+                        im.depth_written(&k, first, if run.is_some() { count } else { k.layers });
+                    }
                     im.htile_applied(k, c.meta, run.map(|r| r.1));
                     if aspects.contains(hal::Aspects::STENCIL) {
                         im.stencil_cleared(&k, true);
@@ -27398,6 +27405,16 @@ impl Exec {
             // Textures are taken from guest memory as it is now.
             self.held_reads.extend(textures.iter().map(|x| x.0));
             self.note_kinds(1, textures.len());
+        }
+        // (Depth images with layers still their memory's: those not taken yet, and once a frame
+        // a write there since, are taken: `Images::check_depth_waiting`. A recorder in parallel
+        // gives the command up to the one in order, which looks: once, the look then done.)
+        if super::images::maybe_depth_waiting(textures.iter().map(|x| &x.1)) {
+            if self.held || self.deferred {
+                self.stop("depth layers to take from memory");
+                return false;
+            }
+            super::images::with(|im| im.check_depth_waiting());
         }
         if textures.is_empty() || super::tune::skip_steps() & 1 != 0 {
             return false;
@@ -34509,6 +34526,7 @@ pub fn status() -> String {
         + &super::images::helpers_status()
         + &super::firsttex::status_line()
         + &super::images::first_contents_line()
+        + &super::images::depth_from_memory_line()
         + &super::images::lockfree_due_line()
         + &super::images::fill_index_line()
         + &bind_census_line()

@@ -1884,6 +1884,100 @@ fn first_contents_on() -> bool {
     super::tune::rt_first_contents()
 }
 
+/// A depth image's base whose layers no draw of ours wrote may hold what its guest memory holds
+/// (`tune depth_first_contents`, `Images::depth_from_memory`): the plane's layout, the layers of
+/// it a draw, a clear or a copy of ours wrote since (never taken from memory after that), the
+/// layers not taken yet since the image was made or grown (taken at the next look or at their
+/// first bind as a target, not on the image's making: `check_depth_waiting`), and while any
+/// layer is not ours, the write-tracking region over its memory and the frame the CPU's write
+/// marks were last taken for it. Kept by base: a later image there (grown, or of another
+/// format) has the same layers drawn.
+#[derive(Clone, Copy, Debug)]
+struct DepthMem {
+    tiling: PlaneTiling,
+    /// The width and height of its image (another surface there: its layers are memory's again).
+    size: (u32, u32),
+    ours: u128,
+    pending: u128,
+    /// Layers whose contents are depth 0 as made (a new image's clear to 0, a grown one's new
+    /// layers) or as last taken (memory all zeros): a zero layer there needs no clear.
+    zero_start: u128,
+    /// Some layer is not ours: counted in `DEPTH_WAIT_BUCKETS` (with a region or not yet one).
+    waiting: bool,
+    region: Option<(u32, u64)>,
+    checked: u64,
+}
+
+/// Layers of depth images taken from memory (`Images::depth_from_memory`), by what was done:
+/// uploaded, cleared (memory all zeros), passed over (drawn or cleared by us), passed over (not
+/// mapped: taken when a mapping or write comes), passed over (a whole-plane fill in the last
+/// frame: the fill is the first contents), taken again after a write (of the first two), the
+/// bytes uploaded; then the looks (`check_depth_waiting`): their time in all and the longest
+/// (ns), their number; and layers passed over at their first bind as a target, a fast clear
+/// pending on them (the clear is their first contents); layers of ours a mapping change made
+/// memory's again; zero layers left as they were (0 already in the image).
+static DEPTH_FROM_MEMORY: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+/// A depth image was made or grown since the last look: its layers are taken at the next one,
+/// in this frame too.
+static DEPTH_FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Bases with a `DepthMem` region, by `borrow_bucket`'s bucket of the base, and their number: a
+/// command none of whose textures falls in a counted bucket waits on none (no lock taken).
+static DEPTH_WAIT_BUCKETS: [std::sync::atomic::AtomicU32; 4096] = [const { std::sync::atomic::AtomicU32::new(0) }; 4096];
+static DEPTH_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The frame `Images::check_depth_waiting` last looked (once a frame, as for uploaded textures,
+/// at every waiting base at once).
+static DEPTH_WAIT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn depth_wait_bucket(base: u64) -> &'static std::sync::atomic::AtomicU32 {
+    &DEPTH_WAIT_BUCKETS[((base >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize]
+}
+
+/// Whether one of the textures `ts` may read a depth image with layers still memory's, and the
+/// waiting bases were not looked at this frame or a depth image was made or grown since (false:
+/// none; true: look under the lock, `Images::check_depth_waiting`).
+pub fn maybe_depth_waiting<'a>(mut ts: impl Iterator<Item = &'a Tsharp>) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    DEPTH_WAITING.load(Relaxed) != 0
+        && (DEPTH_FRESH.load(Acquire) || DEPTH_WAIT_FRAME.load(Relaxed) != super::FRAMES.load(Relaxed))
+        && ts.any(|t| depth_wait_bucket(t.base).load(Acquire) != 0)
+}
+
+/// The layers of `[first, first + n)` of an image of `layers`, a bit each (128 at most).
+fn layer_mask(first: u32, n: u32, layers: u32) -> u128 {
+    let (a, b) = (first.min(128), first.saturating_add(n).min(layers).min(128));
+    if b <= a { 0 } else { (u128::MAX >> (128 - (b - a))) << a }
+}
+
+/// The layers of an image at `base` with `slice` bytes a layer and `layers` layers that the guest
+/// ranges `parts` touch (None: all).
+fn layers_written(base: u64, slice: u64, layers: u32, parts: Option<&[(u64, u64)]>) -> u128 {
+    let all = layer_mask(0, layers, layers);
+    let Some(parts) = parts else { return all };
+    let mut m = 0;
+    for &(b, n) in parts {
+        let end = b.saturating_add(n);
+        if n == 0 || end <= base || slice == 0 {
+            continue;
+        }
+        let first = (b.max(base) - base) / slice;
+        let last = (end - 1 - base) / slice;
+        if first < layers as u64 {
+            m |= layer_mask(first as u32, (last.min(layers as u64 - 1) - first + 1) as u32, layers);
+        }
+    }
+    m & all
+}
+
+/// The status report's line of `depth_from_memory` ("" while none came).
+pub fn depth_from_memory_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c: Vec<u64> = DEPTH_FROM_MEMORY.iter().map(|x| x.load(Relaxed)).collect();
+    if c[..6].iter().sum::<u64>() + c[9] + c[10] == 0 {
+        return String::new();
+    }
+    format!("    depth layers' first contents from memory: uploaded {} ({:.1} MiB), cleared {} (zeros; {} were 0 already), {} again after a write; passed over {} (drawn by us), {} (not mapped yet), {} (a fill in the last frame), {} (a fast clear pending at the first bind); {} of ours memory's again after a mapping change; {} looks, {:.1} ms in all, longest {:.2} ms\n", c[0], c[6] as f64 / (1 << 20) as f64, c[1], c[12], c[5], c[2], c[3], c[4], c[10], c[11], c[9], c[7] as f64 / 1e6, c[8] as f64 / 1e6)
+}
+
 /// After a draw's lookup of colour target `k` (`target`): a target that lookup made takes its
 /// first contents from its memory (`Images::first_contents`; not with DCC, `dcc`: compressed
 /// bytes); `sw_mode` is its CB_COLORn_ATTRIB3.COLOR_SW_MODE.
@@ -8939,6 +9033,8 @@ pub struct Images {
     /// Block copies refused (`Images::pack_refusal`), by (texture, view, the view's write
     /// generation): reported once, and not looked at again until the view is written anew.
     pack_refused: std::collections::HashSet<(ImageKey, ImageKey, u64)>,
+    /// Depth images' layers still memory's, by base (`DepthMem`, `tune depth_first_contents`).
+    depth_mem: HashMap<u64, DepthMem>,
 }
 
 /// A possible block view's state (`Images::packs`). Block views are matched to the texture at
@@ -14774,7 +14870,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, clear_stamps: HashMap::default(), layer_stores: Default::default(), first_clears: Default::default(), plain_made: Default::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default() }
+        Images { qp, clear_stamps: HashMap::default(), layer_stores: Default::default(), first_clears: Default::default(), plain_made: Default::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default(), depth_mem: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -17030,6 +17126,15 @@ impl Images {
         }
         self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
         self.replaced(old, new_key);
+        // (Layers the old image had not: their memory's, where no draw of ours wrote them.)
+        if is_depth(new_key.format) && layers > old.layers {
+            if let Some(d) = self.depth_mem.get_mut(&new_key.base) {
+                // (The new layers are cleared to 0 with the image: `to_general`.)
+                d.pending |= layer_mask(old.layers, layers - old.layers, layers);
+                d.zero_start |= layer_mask(old.layers, layers - old.layers, layers);
+            }
+            self.depth_grown(new_key);
+        }
         // Destroyed once the batches that may name it are done.
         let gone = Evicted { image: prev.image, mem: prev.mem, views: prev.views.values().copied().collect(), bytes: prev.bytes };
         if rides {
@@ -17986,6 +18091,12 @@ impl Images {
             }
             self.note_filled(&c.key);
             depth_side_changed(c.key.base);
+            // (The layers it copies into are ours: memory's no longer.)
+            if c.stencil.is_none() && self.depth_mem.contains_key(&c.key.base) {
+                for l in (0..c.layers.min(128)).filter(|&l| c.only.has(l)) {
+                    self.depth_written(&c.key, l, 1);
+                }
+            }
         }
         out
     }
@@ -21900,6 +22011,9 @@ impl Images {
                 FRESH_TARGETS.store(self.fresh_targets.len(), std::sync::atomic::Ordering::Release);
             }
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+            if is_depth(key.format) {
+                self.depth_made(key, s, first.0 == 0.0);
+            }
             super::capture::note_new_target(key.width);
             // DS_CAPTURE_NEW_RT=<hex base>: capture the frame after a render
             // target at or above that address is created.
@@ -22112,6 +22226,362 @@ impl Images {
         }
     }
 
+    /// A depth image `key` made for surface `s` (`tune depth_first_contents`): its base's
+    /// `DepthMem` notes the plane's layout, and its layers no draw of ours wrote are to take what
+    /// their memory holds (`depth_from_memory`): at the next look or at their first bind as a
+    /// target, not now (memory is not read on the image's making: the draw that makes it may
+    /// clear it).
+    fn depth_made(&mut self, key: ImageKey, s: &Surface, zero: bool) {
+        if !super::tune::depth_first_contents() || !is_depth(key.format) || key.ty3d || key.levels != 1 {
+            return;
+        }
+        let Some(tiling) = s.planes[0] else { return };
+        let size = (key.width, key.height);
+        let d = self.depth_mem.entry(key.base).or_insert(DepthMem { tiling, size, ours: 0, pending: 0, zero_start: 0, waiting: false, region: None, checked: u64::MAX });
+        // (Another surface over the memory: what we drew there was another's layers, never
+        // written back. The last writer is memory's.)
+        if (d.tiling, d.size) != (tiling, size) {
+            d.ours = 0;
+        }
+        (d.tiling, d.size) = (tiling, size);
+        let all = layer_mask(0, key.layers, key.layers);
+        d.pending |= all;
+        // (`zero`: the image was made with depth 0, `first_depth`.)
+        d.zero_start = if zero { d.zero_start | all } else { d.zero_start & !all };
+        self.depth_grown(key);
+    }
+
+    /// Depth image `key` made, or grown by layers its `DepthMem` notes as pending: watched over its
+    /// whole span, looked at again in this frame.
+    fn depth_grown(&mut self, key: ImageKey) {
+        let Some(d) = self.depth_mem.get(&key.base).copied() else { return };
+        let Some((_, slice, _)) = Self::depth_layer_bytes(&key, d.tiling) else { return };
+        self.depth_watch(key, slice);
+        DEPTH_FRESH.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Layers `[first, first + n)` of depth image `k` bound as a target: those not taken yet are
+    /// taken now (the draw may test against them), unless a fast clear is pending on them (their
+    /// first contents); then all are ours, never taken from memory again.
+    fn depth_drawn(&mut self, k: &ImageKey, first: u32, n: u32) {
+        let Some(d) = self.depth_mem.get(&k.base).copied() else { return };
+        let m = layer_mask(first, n, k.layers);
+        let take = m & d.pending & !d.ours;
+        if take != 0 {
+            let cleared = self.pending_clears.get(k).map_or(0, |c| if c.3 == 0 { u128::MAX } else { c.3 }) & take;
+            DEPTH_FROM_MEMORY[10].fetch_add(cleared.count_ones() as u64, std::sync::atomic::Ordering::Relaxed);
+            if take & !cleared != 0 {
+                self.depth_from_memory(*k, take & !cleared, false);
+            }
+        }
+        self.depth_written(k, first, n);
+    }
+
+    /// Layers `[first, first + n)` of depth image `k` written by us (a draw, a clear, a copy):
+    /// ours from now on, never taken from memory again.
+    pub fn depth_written(&mut self, k: &ImageKey, first: u32, n: u32) {
+        let Some(d) = self.depth_mem.get_mut(&k.base) else { return };
+        let m = layer_mask(first, n, k.layers);
+        if d.ours & m == m && d.pending & m == 0 {
+            return;
+        }
+        d.ours |= m;
+        d.pending &= !m;
+        d.zero_start &= !m;
+        let t = d.tiling;
+        if let Some((_, slice, _)) = Self::depth_layer_bytes(k, t) {
+            self.depth_watch(*k, slice);
+        }
+    }
+
+    /// `depth_written` for the depth images with Vulkan image `image` (a clear of `range`).
+    pub fn depth_written_by_image(&mut self, image: hal::Image, first: u32, n: u32) {
+        if self.depth_mem.is_empty() {
+            return;
+        }
+        let keys: Vec<ImageKey> = self.map.values().filter(|i| i.image == image && is_depth(i.key.format)).map(|i| i.key).collect();
+        for k in keys {
+            self.depth_written(&k, first, n);
+        }
+    }
+
+    /// The guest layout of one layer of depth image `key` with plane layout `t`, its bytes in
+    /// guest memory, and its bytes packed (None: a format or element size the copy does not take).
+    fn depth_layer_bytes(key: &ImageKey, t: PlaneTiling) -> Option<(tiling::Layout, u64, u64)> {
+        use hal::Format as F;
+        let elem = match key.format {
+            F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => 2,
+            F::D16_UNORM | F::D16_UNORM_S8_UINT => 1,
+            _ => return None,
+        };
+        if t.elem_log2 != elem || key.width == 0 || key.height == 0 {
+            return None;
+        }
+        let lay = tiling::layout(t.sw, t.elem_log2, key.width, key.height, 1, false)?;
+        let size = lay.size(1);
+        Some((lay, size, (key.width as u64 * key.height as u64) << elem))
+    }
+
+    /// The layers `want` of depth image `key` that no draw of ours bound as a target take what
+    /// their guest memory holds, as the console's surface does (`tune depth_first_contents`):
+    /// detiled into its depth plane (its stencil stays), cleared where memory is all zeros; one
+    /// not mapped is left as it is and taken when a mapping or a write comes there
+    /// (`check_depth_waiting`; `again`: such a take). Not while a fill of the whole plane in the
+    /// last frame is the plane's first contents (`first_depth`). A fast clear pending on a layer
+    /// still decides it by its own metadata after this (`moved_clear`, `clear_mask`): the clear
+    /// comes later and wins. Nothing is kept beside the image: the staging goes back at once.
+    fn depth_from_memory(&mut self, key: ImageKey, want: u128, again: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        #[cfg(target_os = "linux")]
+        if lease::key_reserved(&key) {
+            return;
+        }
+        let Some(d) = self.depth_mem.get(&key.base).copied() else { return };
+        let Some(image) = self.map.get(&key).map(|i| i.image) else { return };
+        let Some((lay, slice, packed)) = Self::depth_layer_bytes(&key, d.tiling) else { return };
+        let count = |i: usize, n: u32| {
+            DEPTH_FROM_MEMORY[i].fetch_add(n as u64, Relaxed);
+        };
+        let want = want & layer_mask(0, key.layers, key.layers);
+        count(2, (want & d.ours).count_ones());
+        let todo = want & !d.ours;
+        if let Some(e) = self.depth_mem.get_mut(&key.base) {
+            e.pending &= !want;
+        }
+        // (Watched before memory is read: a write after the read is news.)
+        self.depth_watch(key, slice);
+        if todo == 0 {
+            return;
+        }
+        if self.loose_fills.get(&key.base).is_some_and(|f| f.recent(super::FRAMES.load(Relaxed))) {
+            count(4, todo.count_ones());
+            return;
+        }
+        let (mut zero, mut data, mut unmapped) = (0u128, Vec::new(), 0u32);
+        for l in (0..key.layers.min(128)).filter(|l| todo >> l & 1 == 1) {
+            let at = key.base + l as u64 * slice;
+            if !crate::mem::host_readable(at, slice) {
+                unmapped += 1;
+                continue;
+            }
+            // SAFETY: readable (above).
+            let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(at) as *const u8, slice as usize) };
+            if bytes.chunks(4096).all(|c| c.iter().fold(0u8, |a, &x| a | x) == 0) {
+                zero |= 1 << l;
+            } else {
+                data.push(l);
+            }
+        }
+        // (Zero layers already 0 in the image: nothing to clear.)
+        let already = zero & d.zero_start;
+        count(12, already.count_ones());
+        if let Some(e) = self.depth_mem.get_mut(&key.base) {
+            e.zero_start |= zero;
+            for &l in &data {
+                e.zero_start &= !(1u128 << l);
+            }
+        }
+        let zero = zero & !already;
+        let (zeros, uploads) = (zero.count_ones(), data.len() as u32);
+        count(3, unmapped);
+        count(1, zeros);
+        count(0, uploads);
+        if again {
+            count(5, zeros + uploads);
+        }
+        if zero != 0 {
+            let ranges: Vec<hal::Subresources> = layer_runs(zero, key.layers)
+                .into_iter()
+                .map(|(first, n)| hal::Subresources { aspects: hal::Aspects::DEPTH, base_level: 0, levels: 1, base_layer: first, layers: n })
+                .collect();
+            self.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                cmd.clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &ranges);
+                let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                cmd.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
+            });
+        }
+        // (At most 64 MiB of staging at a time.)
+        let per = ((64u64 << 20) / packed).max(1) as usize;
+        for chunk in data.chunks(per) {
+            let st = match staging_take(packed * chunk.len() as u64, true) {
+                Ok(st) => st,
+                Err(e) => {
+                    self.report(format!("depth {:#x}: layers from memory: no staging: {e}", key.base));
+                    break;
+                }
+            };
+            let mut regions = Vec::with_capacity(chunk.len());
+            for (i, &l) in chunk.iter().enumerate() {
+                // SAFETY: readable (above); the staging holds `chunk.len()` packed layers.
+                let src = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(key.base + l as u64 * slice) as *const u8, slice as usize) };
+                let out = unsafe { std::slice::from_raw_parts_mut(st.ptr.add(i * packed as usize), packed as usize) };
+                lay.detile_into(src, 0, 0, out);
+                regions.push(hal::BufferImageCopy {
+                    buffer_offset: i as u64 * packed,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::DEPTH, mip_level: 0, base_array_layer: l, layer_count: 1 },
+                    image_offset: hal::Offset3D::default(),
+                    image_extent: hal::Extent3D { width: key.width, height: key.height, depth: 1 },
+                });
+            }
+            st.of.place(&mut regions);
+            let (buf, base) = (st.of.buf, key.base);
+            self.one_shot(|cmd| {
+                hal::checkpoint(cmd, hal::mark::UPLOAD, base);
+                let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                hal::Cmd::raw(cmd).copy_buffer_to_image(buf, image, hal::Layout::General, &regions);
+                let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
+            });
+            staging_free(st.of);
+            DEPTH_FROM_MEMORY[6].fetch_add(packed * chunk.len() as u64, Relaxed);
+        }
+        if zeros + uploads + unmapped != 0 {
+            static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if NOTED.fetch_add(1, Relaxed) < 32 || traced_key(key.base, key.width) {
+                crate::info!(
+                    "images: depth {:#x} {}x{}x{} {:?}: layers from its memory{}: {uploads} uploaded, {zeros} cleared (zeros), {unmapped} not mapped yet, {} drawn by us (at flip {})",
+                    key.base, key.width, key.height, key.layers, key.format, if again { " after a write" } else { "" }, (want & d.ours).count_ones(), super::FRAMES.load(Relaxed)
+                );
+            }
+        }
+    }
+
+    /// Watches the memory of depth image `key` (`slice` bytes a layer) while a layer of it is not
+    /// ours (`check_depth_waiting` takes a write there), and no longer once all are. A region
+    /// already watching the span stays as it is: its news are the look's, which re-arms it before
+    /// it reads (a take of other layers here must not swallow them). One that cannot be made now
+    /// (with page protection, `DS_TRACK=1`, not over unmapped pages) is tried again at each
+    /// look, the base waiting meanwhile. Whether a region was made now.
+    fn depth_watch(&mut self, key: ImageKey, slice: u64) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        let Some(d) = self.depth_mem.get_mut(&key.base) else { return false };
+        let all = layer_mask(0, key.layers, key.layers);
+        let span = slice * key.layers as u64;
+        let want = d.ours & all != all;
+        if want != d.waiting {
+            d.waiting = want;
+            if want {
+                depth_wait_bucket(key.base).fetch_add(1, AcqRel);
+                DEPTH_WAITING.fetch_add(1, Relaxed);
+            } else {
+                depth_wait_bucket(key.base).fetch_sub(1, AcqRel);
+                DEPTH_WAITING.fetch_sub(1, Relaxed);
+            }
+        }
+        if let Some((r, n)) = d.region {
+            if want && n == span {
+                return false;
+            }
+            super::track::unwatch(r);
+            d.region = None;
+        }
+        if want {
+            if let Some(r) = super::track::watch(key.base, span) {
+                d.region = Some((r, span));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The base of a depth image gone: its `DepthMem` and region go too.
+    fn depth_forget(&mut self, base: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        let Some(d) = self.depth_mem.remove(&base) else { return };
+        if let Some((r, _)) = d.region {
+            super::track::unwatch(r);
+        }
+        if d.waiting {
+            depth_wait_bucket(base).fetch_sub(1, AcqRel);
+            DEPTH_WAITING.fetch_sub(1, Relaxed);
+        }
+    }
+
+    /// Before textures are read that may be depth images with layers still memory's
+    /// (`maybe_depth_waiting`): every waiting base at once takes its layers not taken yet since
+    /// its image was made or grown, and, once a frame, those of them a CPU write, a host write
+    /// or a mapping change reached since (as for uploaded textures; `depth_from_memory`).
+    pub(super) fn check_depth_waiting(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let t0 = std::time::Instant::now();
+        let frame = super::FRAMES.load(Relaxed);
+        DEPTH_FRESH.store(false, std::sync::atomic::Ordering::Release);
+        let bases: Vec<u64> = self.depth_mem.iter().filter(|(_, d)| d.waiting || d.pending != 0).map(|(&b, _)| b).collect();
+        let mut took: Vec<String> = Vec::new();
+        for &base in &bases {
+            let key = self.by_base.get(&base).into_iter().flatten().filter(|k| is_depth(k.format) && !k.ty3d && self.map.contains_key(k)).copied().max_by_key(|k| k.layers);
+            let Some(key) = key else {
+                self.depth_forget(base);
+                continue;
+            };
+            let Some(d) = self.depth_mem.get_mut(&base) else { continue };
+            let (pending, ours, tiling) = (d.pending, d.ours, d.tiling);
+            let look = std::mem::replace(&mut d.checked, frame) != frame;
+            let region = d.region;
+            let Some((_, slice, _)) = Self::depth_layer_bytes(&key, tiling) else { continue };
+            let mut written = 0;
+            // (A region made only now: what came before it is not known, all not ours is taken.)
+            if region.is_none() && self.depth_watch(key, slice) {
+                written = !ours & !pending & layer_mask(0, key.layers, key.layers);
+            }
+            if let (true, Some((region, _))) = (look, region) {
+                // (The CPU's write marks of the layers not ours only.)
+                for (first, n) in layer_runs(!ours & layer_mask(0, key.layers, key.layers), key.layers) {
+                    let _ = super::precache::take_written_for(base + first as u64 * slice, n as u64 * slice, &mut Vec::new(), None, 3);
+                }
+                if super::track::is_dirty(region) {
+                    let (why, parts) = super::track::take_dirty(region).unwrap_or((super::track::Why::None, None));
+                    super::track::rearm(region);
+                    // A mapping change over layers drawn by us: the memory there is new (a level's
+                    // atlas put in its place), the last writer's; they are memory's again. (Only
+                    // the region's last cause is told: a mapping change followed by a write before
+                    // the look counts as a write.)
+                    let remapped = match why {
+                        super::track::Why::Remap(b, n, _) => layers_written(base, slice, key.layers, Some(&[(b, n)])),
+                        super::track::Why::Unmapped => layer_mask(0, key.layers, key.layers),
+                        _ => 0,
+                    };
+                    if remapped & ours != 0 {
+                        DEPTH_FROM_MEMORY[11].fetch_add((remapped & ours).count_ones() as u64, Relaxed);
+                        if let Some(e) = self.depth_mem.get_mut(&base) {
+                            e.ours &= !remapped;
+                        }
+                    }
+                    written = layers_written(base, slice, key.layers, parts.as_deref()) & !pending;
+                }
+            }
+            if pending & !ours != 0 || written != 0 {
+                took.push(format!("{base:#x} {}x{}x{} {} new, {} written", key.width, key.height, key.layers, (pending & !ours).count_ones(), written.count_ones()));
+            }
+            if pending & !ours != 0 {
+                self.depth_from_memory(key, pending, false);
+            } else if let Some(e) = self.depth_mem.get_mut(&base) {
+                e.pending = 0;
+            }
+            if written != 0 {
+                self.depth_from_memory(key, written, true);
+            }
+        }
+        DEPTH_WAIT_FRAME.store(frame, Relaxed);
+        let ns = t0.elapsed().as_nanos() as u64;
+        DEPTH_FROM_MEMORY[7].fetch_add(ns, Relaxed);
+        DEPTH_FROM_MEMORY[8].fetch_max(ns, Relaxed);
+        DEPTH_FROM_MEMORY[9].fetch_add(1, Relaxed);
+        // (A look of 1 ms or more: which bases, what it took, when; 32 at most.)
+        if ns >= 1_000_000 {
+            static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if NOTED.fetch_add(1, Relaxed) < 32 {
+                crate::info!("images: depth look took {:.2} ms at flip {frame} over {} waiting bases: {}", ns as f64 / 1e6, bases.len(), if took.is_empty() { "nothing taken (write marks only)".to_string() } else { took.join("; ") });
+            }
+        }
+    }
+
     fn dry_target_hit(&self, key: ImageKey) -> Result<Target, String> { self.dry_target_hit_meta(key, 0) }
 
     fn dry_target_hit_meta(&self, key: ImageKey, metadata: u64) -> Result<Target, String> {
@@ -22164,6 +22634,9 @@ impl Images {
         let layer = if img.key.ty3d { 0 } else { s.slice.min(img.key.layers - 1) };
         // (A depth image's views have its own format: it may have a stencil plane `s` names none of.)
         let format = if is_depth(k.format) { k.format } else { s.format };
+        if is_depth(k.format) {
+            self.depth_drawn(&k, layer, 1);
+        }
         let view = self.attachment_view(k, format, mip, layer)?;
         let img = &self.map[&k];
         Ok(Target { key: k, image: img.image, view, used: img.used, format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1), layers: 1 })
@@ -22177,6 +22650,9 @@ impl Images {
         let all = if t.key.ty3d { (t.key.layers >> mip).max(1) } else { t.key.layers };
         let first = s.slice.min(all - 1);
         let layers = layers.clamp(1, all - first);
+        if is_depth(t.key.format) {
+            self.depth_drawn(&t.key, first, layers);
+        }
         let view = self.attachment_layers(t.key, t.format, mip, first, layers, true)?;
         Ok(Target { view, layers, ..t })
     }
@@ -24472,6 +24948,144 @@ mod promote_tests {
             assert_eq!(read(&mut exec), [0.2, 0.1, 0.6, 0.75, 0.5, 0.5]);
         }
         assert!(super::super::tune::set("depth_layers", 1));
+    }
+
+    #[test]
+    fn the_layers_a_write_reaches_are_told_by_their_slices() {
+        assert_eq!(layer_mask(0, 1, 80), 1);
+        assert_eq!(layer_mask(16, 9, 80), 0x1ff << 16);
+        assert_eq!(layer_mask(78, 5, 80), 0b11 << 78, "only the layers it has");
+        assert_eq!(layer_mask(0, 128, 128), u128::MAX);
+        assert_eq!(layer_mask(5, 0, 80), 0);
+        let (base, slice) = (0x10_0000_0000u64, 0x40_0000u64);
+        assert_eq!(layers_written(base, slice, 80, None), layer_mask(0, 80, 80), "unknown: all");
+        assert_eq!(layers_written(base, slice, 80, Some(&[(base + 17 * slice + 8, 4)])), 1 << 17);
+        assert_eq!(layers_written(base, slice, 80, Some(&[(base + 17 * slice - 4, 8)])), 0b11 << 16, "across a layer's end");
+        assert_eq!(layers_written(base, slice, 80, Some(&[(base - 0x1000, 0x2000), (base + 90 * slice, 4)])), 1, "before the image, after it");
+    }
+
+    /// A depth array none of whose layers but those drawn by us came from the card: a layer the
+    /// title put in memory (17) starts with it, detiled from its swizzle, at the look after the
+    /// growth (not on it); one drawn by us (0) and a later one drawn by us (3) are never taken
+    /// again; a zero layer is cleared to zero; one not mapped at the growth (22) is taken once
+    /// mapped and written there, at the next frame's look; a second waiting base is taken in the
+    /// same look. (`tune depth_first_contents` 0: layer 17 stays the plane's fill.)
+    #[test]
+    #[cfg(gpu_vulkan)]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_depth_arrays_layers_none_of_ours_drew_start_with_their_memory() {
+        const W: u32 = 64;
+        const LAYERS: u32 = 24;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let n = (W * W) as usize;
+        let (buf, _mem, ptr) = hal::host_buffer((n * 4) as u64, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
+        let host = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, n) };
+        let region = |layer| hal::BufferImageCopy {
+            buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::DEPTH, mip_level: 0, base_array_layer: layer, layer_count: 1 },
+            image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: W, height: W, depth: 1 },
+        };
+        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        let tiling = PlaneTiling { sw: 24, elem_log2: 2 };
+        let lay = tiling::layout(24, 2, W, W, 1, false).unwrap();
+        let slice = lay.size(1);
+        assert_eq!(slice % crate::mem::PAGE, 0);
+        let v = |l: u32, x: u32, y: u32| (l * 4096 + y * W + x) as f32 / (1u32 << 20) as f32;
+        let write = |base: u64, l: u32| {
+            for y in 0..W {
+                for x in 0..W {
+                    unsafe { std::ptr::write_unaligned(::platform::guestspace::host(base + l as u64 * slice + lay.offset(0, 0, x, y)) as *mut f32, v(l, x, y)) };
+                }
+            }
+        };
+        for (on, base) in [(1, crate::mem::GUEST_BASE + 0x1400_0000), (0, crate::mem::GUEST_BASE + 0x1600_0000)] {
+            assert!(super::super::tune::set("depth_first_contents", on));
+            // Layers 0 to 19 mapped at first, 20 on later.
+            crate::mem::MEM.lock().map(base, 20 * slice, crate::mem::VmaKind::Internal, prot, 0, 0, "depth from memory test").unwrap();
+            write(base, 0);
+            write(base, 3);
+            write(base, 17);
+            let one = Surface {
+                base, format: hal::Format::D32_SFLOAT, width: W, height: W, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
+                planes: [Some(tiling), None], meta: 0, meta_extent: None, cmask: false, clear: [0, 1 << 31],
+            };
+            let first = target(&one).unwrap();
+            let mut put = |image: hal::Image, layer: u32, x: f32| {
+                host.fill(x);
+                with(|im| im.one_shot(|cmd| {
+                    let cmd = hal::Cmd::raw(cmd);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                    cmd.copy_buffer_to_image(buf, image, hal::Layout::General, &[region(layer)]);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                }));
+            };
+            // (Our draw into layer 0.)
+            put(first.image, 0, 0.5);
+            let grown = with(|im| im.grow_layers(first.key, LAYERS)).unwrap();
+            let image = with(|im| im.map[&grown].image);
+            let read = |layer: u32| -> Vec<f32> {
+                with(|im| im.one_shot(|cmd| {
+                    let cmd = hal::Cmd::raw(cmd);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                    cmd.copy_image_to_buffer(image, hal::Layout::General, buf, &[region(layer)]);
+                    cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+                }));
+                unsafe { std::slice::from_raw_parts(ptr as *const f32, n) }.to_vec()
+            };
+            let pattern = |l: u32| -> Vec<f32> { (0..W).flat_map(|y| (0..W).map(move |x| v(l, x, y))).collect() };
+            // (A second base waiting beside it, made in the same frame: one look takes both.)
+            let base2 = base + 0x0100_0000;
+            let mut read2 = None;
+            if on == 1 {
+                crate::mem::MEM.lock().map(base2, 2 * slice, crate::mem::VmaKind::Internal, prot, 0, 0, "depth from memory test").unwrap();
+                write(base2, 1);
+                let other = target(&Surface { base: base2, layers: 2, ..one }).unwrap();
+                read2 = Some(other.image);
+            }
+            with(|im| im.check_depth_waiting());
+            assert!(read(0).iter().all(|&x| x == 0.5), "layer 0 is ours: as drawn");
+            if on == 0 {
+                assert!(read(17).iter().all(|&x| x == 0.0), "switch off: layer 17 is not its memory's");
+                continue;
+            }
+            assert_eq!(read(17), pattern(17), "layer 17 from its memory, detiled");
+            {
+                let image2 = read2.unwrap();
+                with(|im| im.one_shot(|cmd| {
+                    let cmd = hal::Cmd::raw(cmd);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                    cmd.copy_image_to_buffer(image2, hal::Layout::General, buf, &[region(1)]);
+                    cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+                }));
+                assert_eq!(unsafe { std::slice::from_raw_parts(ptr as *const f32, n) }.to_vec(), pattern(1), "the second base's layer 1, in the same look");
+            }
+            assert_eq!(read(3), pattern(3), "layer 3 from its memory");
+            assert!(read(5).iter().all(|&x| x == 0.0), "a zero layer: zeros");
+            // Layer 3 drawn by us since.
+            let three = Surface { layers: LAYERS, slice: 3, ..one };
+            let t3 = target(&three).unwrap();
+            assert_eq!(t3.key, grown);
+            put(image, 3, 0.25);
+            // Layers 20 on mapped, 22 written there; layer 3's memory written again.
+            crate::mem::MEM.lock().map(base + 20 * slice, (LAYERS as u64 - 20) * slice, crate::mem::VmaKind::Internal, prot, 0, 0, "depth from memory test").unwrap();
+            write(base, 22);
+            drop(super::super::track::host_write(base, LAYERS as u64 * slice));
+            super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            with(|im| im.check_depth_waiting());
+            assert_eq!(read(22), pattern(22), "layer 22 taken once mapped and written");
+            assert!(read(3).iter().all(|&x| x == 0.25), "layer 3 is ours: not taken again after a write");
+            // A mapping change over layer 3: its memory is the last writer's, taken again.
+            super::super::track::remapped(base + 3 * slice, slice, super::super::track::REMAP_COMMIT);
+            super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            with(|im| im.check_depth_waiting());
+            assert_eq!(read(3), pattern(3), "layer 3 memory's again after a mapping change over it");
+            assert!(read(0).iter().all(|&x| x == 0.5), "layer 0 is ours");
+            assert_eq!(read(17), pattern(17));
+        }
+        assert!(super::super::tune::set("depth_first_contents", 0));
     }
 
     /// A write that reached the metadata of a depth array's four layers, of which only the first
