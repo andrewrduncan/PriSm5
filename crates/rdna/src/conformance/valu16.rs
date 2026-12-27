@@ -111,6 +111,8 @@ type Model = fn(u32, u32, u32) -> u32;
 /// How the instruction is encoded.
 #[derive(Clone, Copy, PartialEq)]
 enum Form {
+    /// VOP1, source and result in the low halves.
+    Vop1,
     /// VOP3 with `n` sources and op_sel (bits 0-2: source halves, bit 3: the result's).
     Vop3(usize, u32),
     /// VOPC (e32, low halves): the lane's bit (0 / 1).
@@ -170,6 +172,27 @@ fn scalar_ops() -> Vec<(Op, usize)> {
     ]
 }
 
+/// RDNA2 VOP1 half math and short conversions. Keep these in their own case:
+/// an unrelated unsupported ternary instruction must not skip their emulation.
+fn unary_ops() -> Vec<Op> {
+    vec![
+        f("v_cvt_f16_u16", |a, _, _| f2h(a as f64)),
+        f("v_cvt_f16_i16", |a, _, _| f2h(sx(a) as f64)),
+        i("v_cvt_u16_f16", |a, _, _| h2f(a) as u16 as u32),
+        i("v_cvt_i16_f16", |a, _, _| h2f(a) as i16 as u16 as u32),
+        approx("v_rcp_f16", |a, _, _| f2h(h2f(a).recip())),
+        approx("v_sqrt_f16", |a, _, _| f2h(h2f(a).sqrt())),
+        approx("v_rsq_f16", |a, _, _| f2h(h2f(a).sqrt().recip())),
+        approx("v_log_f16", |a, _, _| f2h(h2f(a).log2())),
+        approx("v_exp_f16", |a, _, _| f2h(h2f(a).exp2())),
+        f("v_floor_f16", |a, _, _| f2h(h2f(a).floor())),
+        f("v_ceil_f16", |a, _, _| f2h(h2f(a).ceil())),
+        f("v_trunc_f16", |a, _, _| f2h(h2f(a).trunc())),
+        f("v_rndne_f16", |a, _, _| f2h(h2f(a).round_ties_even())),
+        approx("v_fract_f16", |a, _, _| f2h(h2f(a) - h2f(a).floor())),
+    ]
+}
+
 fn cmp_ops() -> Vec<Op> {
     vec![
         i("v_cmp_lt_f16", |a, b, _| (!nan(a) && !nan(b) && h2f(a) < h2f(b)) as u32),
@@ -202,6 +225,7 @@ fn grid16() -> Vec<u32> {
     vec![
         0x0000, 0x8000, 0x3C00, 0xBC00, 0x3800, 0x3E00, 0xC100, 0x4248, 0x7BFF, 0xFBFF, 0x7C00, 0xFC00, 0x7E00, 0x0001, 0x03FF,
         0x8200, 0x0400, 0x5640, 0x1419, 0x6400, 0xFFFF, 0x7FFF, 0x000F, 0x0011,
+        0x07ff, 0x0800, 0x0801, 0x0803, 0x77ff, 0x7800, 0xf7ff, 0xf800,
     ]
 }
 
@@ -225,6 +249,7 @@ fn neg(x: u32, on: bool) -> u32 {
 fn result(form: Form, o: &Op, x: [u32; 3]) -> u32 {
     let m = o.model;
     match form {
+        Form::Vop1 => m(x[0] & 0xffff, 0, 0),
         Form::Vop3(_, s) => m(half(x[0], s & 1 != 0), half(x[1], s & 2 != 0), half(x[2], s & 4 != 0)),
         Form::Cmp => m(x[0] & 0xFFFF, x[1] & 0xFFFF, 0),
         Form::Pack(s) => half(x[0], s & 1 != 0) | half(x[1], s & 2 != 0) << 16,
@@ -242,6 +267,10 @@ fn result(form: Form, o: &Op, x: [u32; 3]) -> u32 {
 
 fn emit(a: &mut Asm, form: Form, o: &Op, v: [u16; 3]) {
     match form {
+        Form::Vop1 => {
+            a.vop1(o.name, 5, V(v[0]));
+            a.vop2("v_and_b32", 5, L(0xffff), 5);
+        }
         Form::Vop3(n, s) => {
             a.vop3(o.name, 5, &[V(v[0]), V(v[1]), V(v[2])][..n], Mods { opsel: s, ..Mods::default() });
             if s & 8 != 0 {
@@ -261,6 +290,7 @@ fn emit(a: &mut Asm, form: Form, o: &Op, v: [u16; 3]) {
 
 fn label(form: Form, name: &str) -> String {
     match form {
+        Form::Vop1 => format!("{name} VOP1"),
         Form::Vop3(_, s) => format!("{name} op_sel:{s:#x}"),
         Form::Cmp => name.to_string(),
         Form::Pack(s) => format!("{name} op_sel:{s:#x}"),
@@ -336,7 +366,12 @@ pub fn cases() -> Vec<Case> {
             p_items.push((Form::Packed(*n, s, sh, nl, nh), o));
         }
     }
-    vec![family("16-bit", &items), family("16-bit compares", &cmp_items), family("packed 16-bit", &p_items)]
+    let mut unary = unary_ops();
+    unary.retain(|o| super::BEYOND_MSL || matches!(o.name, "v_cvt_f16_u16" | "v_cvt_u16_f16" | "v_rcp_f16" | "v_sqrt_f16"));
+    let unary_items: Vec<_> = unary.iter().flat_map(|o| [
+        (Form::Vop1, o), (Form::Vop3(1, 0), o), (Form::Vop3(1, 1), o), (Form::Vop3(1, 9), o),
+    ]).collect();
+    vec![family("16-bit", &items), family("16-bit compares", &cmp_items), family("packed 16-bit", &p_items), family("16-bit unary and conversions", &unary_items)]
 }
 
 #[cfg(test)]

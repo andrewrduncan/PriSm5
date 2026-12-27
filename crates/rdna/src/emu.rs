@@ -1852,11 +1852,30 @@ impl<'a, E: Env> Group<'a, E> {
                     }
                 }
                 "v_cvt_f32_f16" => Self::fres(&v, half_to_f32(us(0)? as u16)),
+                "v_cvt_f16_u16" | "v_cvt_f16_i16" | "v_cvt_u16_f16" | "v_cvt_i16_f16" => {
+                    let float_result = name.starts_with("v_cvt_f16_");
+                    let mut r = match name {
+                        "v_cvt_f16_u16" => f64_to_half(self.src16(w, ins, &v, 0, l)? as f64),
+                        "v_cvt_f16_i16" => f64_to_half(self.src16(w, ins, &v, 0, l)? as i16 as f64),
+                        "v_cvt_u16_f16" => self.fsrc16(w, ins, &v, 0, l)? as u16,
+                        _ => self.fsrc16(w, ins, &v, 0, l)? as i16 as u16,
+                    };
+                    // For integer results CLAMP controls INEXACT, not a [0,1] clamp.
+                    if float_result && v.clamp {
+                        r = f64_to_half(half_to_f32(r).clamp(0.0, 1.0) as f64);
+                    }
+                    let old = self.waves[w].v[(v.dst & 255) as usize][l];
+                    if v.sdwa.is_some() { r as u32 }
+                    else if v.opsel & 8 != 0 { (old & 0xffff) | (r as u32) << 16 }
+                    else { (old & 0xffff_0000) | r as u32 }
+                }
                 // f16 arithmetic: exact in f64 (11-bit significands, exponents within 2^-24..2^16), one
                 // rounding to f16; the destination's other half is kept (the high half with op_sel[3]).
-                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_min_f16" | "v_max_f16" | "v_exp_f16" | "v_rcp_f16" | "v_ldexp_f16" => {
+                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_min_f16" | "v_max_f16" | "v_exp_f16" | "v_rcp_f16" | "v_ldexp_f16"
+                | "v_sqrt_f16" | "v_rsq_f16" | "v_log_f16" | "v_floor_f16" | "v_ceil_f16" | "v_trunc_f16" | "v_rndne_f16" | "v_fract_f16" => {
                     let a = self.fsrc16(w, ins, &v, 0, l)? as f64;
-                    let b = if matches!(name, "v_exp_f16" | "v_rcp_f16" | "v_ldexp_f16") { 0.0 } else { self.fsrc16(w, ins, &v, 1, l)? as f64 };
+                    let unary = matches!(name, "v_exp_f16" | "v_rcp_f16" | "v_ldexp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_log_f16" | "v_floor_f16" | "v_ceil_f16" | "v_trunc_f16" | "v_rndne_f16" | "v_fract_f16");
+                    let b = if unary { 0.0 } else { self.fsrc16(w, ins, &v, 1, l)? as f64 };
                     let x = match name {
                         // D.f16 = S0.f16 * 2^S1.i16 (the exponent's low half, signed); past +-80
                         // every finite non-zero half is already infinite or zero.
@@ -1866,6 +1885,14 @@ impl<'a, E: Env> Group<'a, E> {
                         }
                         "v_exp_f16" => a.exp2(),
                         "v_rcp_f16" => a.recip(),
+                        "v_sqrt_f16" => a.sqrt(),
+                        "v_rsq_f16" => a.sqrt().recip(),
+                        "v_log_f16" => a.log2(),
+                        "v_floor_f16" => a.floor(),
+                        "v_ceil_f16" => a.ceil(),
+                        "v_trunc_f16" => a.trunc(),
+                        "v_rndne_f16" => a.round_ties_even(),
+                        "v_fract_f16" => a - a.floor(),
                         "v_add_f16" => a + b,
                         "v_sub_f16" => a - b,
                         "v_subrev_f16" => b - a,
@@ -3423,6 +3450,36 @@ mod volume_tests {
         assert_eq!([v(6), v(7), v(8)], [0x1234_9234, 0x9234_56AB, 0x1234_FFF0]);
         drop(g);
         assert_eq!(env.m[8..16], [8, 0xAB, 10, 11, 12, 0xAB, 0x56, 15]);
+    }
+
+    #[test]
+    fn half_unary_operations_and_conversions_keep_the_other_half() {
+        use crate::asm::Src::*;
+        for (name, input, expected) in [
+            ("v_sqrt_f16", 0x4400u32, 0x4000),
+            ("v_rsq_f16", 0x4400, 0x3800),
+            ("v_rcp_f16", 0xfc00, 0x8000),
+            ("v_cvt_f16_u16", 0x0801, 0x6800), // 2049: tie rounds to 2048
+            ("v_cvt_f16_i16", 0xffff, 0xbc00),
+            ("v_cvt_u16_f16", 0x7c00, 0xffff),
+            ("v_cvt_i16_f16", 0xfc00, 0x8000),
+            ("v_floor_f16", 0x8001, 0xbc00),
+            ("v_ceil_f16", 0x8001, 0x8000),
+            ("v_trunc_f16", 0x8001, 0x8000),
+            ("v_rndne_f16", 0x3800, 0),
+            ("v_log_f16", 0x4000, 0x3c00),
+        ] {
+            let mut a = crate::asm::Asm::new();
+            a.vop1("v_mov_b32", 3, L(0xaaaa_0000 | input));
+            a.vop1("v_mov_b32", 5, L(0x1234_5678));
+            a.vop1(name, 5, V(3));
+            a.end();
+            let prog = crate::decode_program(&a.words()).unwrap();
+            let mut env = Volume { nan: false };
+            let mut g = Group::new(&prog, &mut env, launch());
+            g.run(100).unwrap();
+            assert_eq!(g.waves[0].v[5][0], 0x1234_0000 | expected, "{name}");
+        }
     }
 
     #[test]
