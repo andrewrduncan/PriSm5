@@ -3177,6 +3177,25 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         code_fingerprint,
         describe: &describe,
     })?;
+    if let Some(p) = ps.filter(|p| pipe_log_ps() == Some(p.1)) {
+        let h = super::super::shaders::hash_words;
+        let dumped = ps_spirv.as_deref().map_or(0, h);
+        let handed = h(&super::module_code(own_bary.as_deref().or(ps_spirv.as_deref()).unwrap_or(&[])));
+        #[cfg(unix)]
+        let hits = crate::gpu::pcache::play_counters()[0];
+        #[cfg(not(unix))]
+        let hits = 0;
+        crate::info!(
+            "pipe log: made g{hkey:016x} pipeline {:#x}: ps {:#x} translation {:016x}, spirv {dumped:016x}, after own_barycentrics {}, handed to the driver {handed:016x}; vs {:#x} translation {:016x}; stored binaries for the key {}, binary hits so far {hits}",
+            hal::AsRaw::as_raw(b.pipeline),
+            p.1,
+            p.0.key,
+            own_bary.as_deref().map_or("(not used)".to_string(), |w| format!("{:016x}", h(w))),
+            vs.1,
+            vs.0.key,
+            crate::gpu::pcache::stored_cheap('g', hkey),
+        );
+    }
     if c.validation && missing != 0 {
         crate::info!("vertex link: supplied mask {missing:#x} vs {:#x} ps {:#x}", vs.1, ps.map_or(0, |p| p.1));
     }
@@ -3187,6 +3206,25 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         MESH_PIPELINES.lock().insert(hal::AsRaw::as_raw(b.pipeline));
     }
     Ok(Pipe { pipeline: b.pipeline, layout: b.layout, set_layout: b.set_layout, push: b.push })
+}
+
+/// `DS_PIPE_LOG=<hex pixel program address>` (diagnosis, off by default): each graphics pipeline
+/// made with that pixel program logs its key, its handle and the hashes of the pixel stage's
+/// SPIR-V as translated (the run's shaders/ file has the translation's key in its name), after
+/// `own_barycentrics` and as handed to the driver; each draw with it logs the pipeline it binds,
+/// the first 64 and every one while a frame is captured.
+fn pipe_log_ps() -> Option<u64> {
+    static V: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_PIPE_LOG").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()))
+}
+
+/// A draw's line of `pipe_log_ps`: the pipeline it binds and whether it was in the map already.
+fn pipe_log_bound(hkey: u64, pipeline: u64, ps: u64, ps_key: u64, vs: u64, cached: bool) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 64 || super::super::capture::capturing() {
+        let from = if cached { "from the map" } else { "made for this draw" };
+        crate::info!("pipe log: draw binds g{hkey:016x} pipeline {pipeline:#x} ({from}): ps {ps:#x} translation {ps_key:016x}, vs {vs:#x}");
+    }
 }
 
 /// Pixel shaders whose draws are limited to one pixel (control `tiny`), and
@@ -4832,6 +4870,9 @@ impl Exec {
                         p
                     }
                 };
+                if let Some(p) = ps.as_ref().filter(|p| pipe_log_ps() == Some(p.addr)) {
+                    pipe_log_bound(hkey, hal::AsRaw::as_raw(pipeline), p.addr, p.tr.key, vs.addr, cached.is_some());
+                }
                 super::super::pipeuse::note(hkey);
                 // The frames each target was drawn into (`async_gfx`).
                 for t in colors.iter().flatten() {
