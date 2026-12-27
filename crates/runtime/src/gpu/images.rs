@@ -12584,21 +12584,21 @@ pub static CLEARED_READS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync
 /// recorder left to the command processor for one.
 pub static APPLIED_FILLS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// The metadata blocks with a fill kept so and the address of the image it was applied to, by
-/// `filled_slot`'s hash: a target's bind looks for one without the cache's lock. A block another
+/// The metadata blocks with a fill kept so, the address of the image it was applied to and the
+/// frame of that, by `filled_slot`'s hash: a target's bind looks for one without the cache's lock. A block another
 /// displaced is not found by a target (a read asks the cache itself).
-static APPLIED_AT: [[std::sync::atomic::AtomicU64; 2]; 256] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 256];
+static APPLIED_AT: [[std::sync::atomic::AtomicU64; 3]; 256] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 256];
 
-fn applied_slot(meta: u64) -> &'static [std::sync::atomic::AtomicU64; 2] {
+fn applied_slot(meta: u64) -> &'static [std::sync::atomic::AtomicU64; 3] {
     &APPLIED_AT[((meta >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize]
 }
 
 /// Whether metadata `meta` may have a fill kept that was applied to an image at another address
-/// than `base` (`Images::applied_fills`).
+/// than `base` (`Images::applied_fills`), in this frame or the last.
 pub(super) fn applied_elsewhere(meta: u64, base: u64) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let s = applied_slot(meta);
-    meta != 0 && s[0].load(Acquire) == meta && s[1].load(Relaxed) != base
+    meta != 0 && s[0].load(Acquire) == meta && s[1].load(Relaxed) != base && super::FRAMES.load(Relaxed).saturating_sub(s[2].load(Relaxed)) <= 1
 }
 
 /// Guest ranges mapped anew, each with `WRITE_ORDER` then, and that number of the newest one left
@@ -17451,21 +17451,22 @@ impl Images {
         }
         let now = super::FRAMES.load(Relaxed);
         if self.applied_fills.len() >= 256 {
-            self.applied_fills.retain(|_, f| f.fill.recent(now));
+            let old: Vec<u64> = self.applied_fills.iter().filter(|(_, f)| !f.fill.recent(now)).map(|(&m, _)| m).collect();
+            old.into_iter().for_each(|m| self.drop_applied(m));
         }
         let fill = LooseFill { word, len: 4, frame: now, doubted: false };
         self.applied_fills.insert(meta, AppliedFill { fill, by, order: WRITE_ORDER.load(Relaxed) });
         let s = applied_slot(meta);
         s[1].store(by.base, Relaxed);
+        s[2].store(now, Relaxed);
         s[0].store(meta, Release);
     }
 
     /// The kept fill of `meta` holds no longer: taken, or its block written.
     fn drop_applied(&mut self, meta: u64) {
         use std::sync::atomic::Ordering::{AcqRel, Relaxed};
-        if self.applied_fills.remove(&meta).is_some() {
-            let _ = applied_slot(meta)[0].compare_exchange(meta, 0, AcqRel, Relaxed);
-        }
+        self.applied_fills.remove(&meta);
+        let _ = applied_slot(meta)[0].compare_exchange(meta, 0, AcqRel, Relaxed);
     }
 
     /// `drop_applied` for every block in [b, e).
@@ -26327,6 +26328,9 @@ mod promote_tests {
             exec.resolve_fast_clears(&pending);
             exec.submit_for("moved target test");
             exec.wait_own();
+            // (The clear itself is a write of the old image, and not one after its fill.)
+            let now = super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(with(|im| im.applied_fill(meta, now).is_some()), on == 1, "case {n}: kept past its own clear");
             if drawn {
                 with(|im| im.map[&before].used.stamp_drawn(super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)));
             }
@@ -26361,6 +26365,34 @@ mod promote_tests {
             });
         }
         assert!(super::super::tune::set("applied_fills", 1));
+    }
+
+    /// A fill kept past its clear stops no recorder once it is older than the last frame, and its
+    /// place in the table looked at without the lock is given back however it goes.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run alone under the GPU lock"]
+    fn a_kept_fill_grown_old_stops_no_recorder() {
+        use std::sync::atomic::Ordering::SeqCst;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let by = ImageKey { format: hal::Format::R16G16B16A16_SFLOAT, ..key(0x7a00_0000, 1, 1, false) };
+        let metas: Vec<u64> = (0..300u64).map(|i| 0x7c00_0000 + i * 0x1000).collect();
+        let found = || metas.iter().filter(|&&m| applied_elsewhere(m, by.base + 0x10000)).count();
+        let slots = || metas.iter().filter(|&&m| applied_slot(m)[0].load(SeqCst) == m).count();
+        with(|im| {
+            metas.iter().for_each(|&m| im.keep_applied(m, 0, by));
+            assert!(found() > 0 && found() == slots());
+            assert!(!metas.iter().any(|&m| applied_elsewhere(m, by.base)), "its own image looks for none");
+            super::super::FRAMES.fetch_add(2, SeqCst);
+            assert_eq!(found(), 0, "too old to count, still kept");
+            assert!(im.applied_fills.len() >= 256 && slots() > 0);
+            im.keep_applied(0x7f00_0000, 0, by);
+            assert_eq!((im.applied_fills.len(), slots()), (1, 0), "the old ones and their places are gone");
+            assert!(applied_elsewhere(0x7f00_0000, by.base + 0x10000));
+            im.drop_applied(0x7f00_0000);
+            assert!(!applied_elsewhere(0x7f00_0000, by.base + 0x10000));
+        });
     }
 
     /// A block view whose stores go into its texture (`placed`) is moved out of video memory and
