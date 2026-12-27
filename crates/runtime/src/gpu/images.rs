@@ -23186,10 +23186,14 @@ impl Images {
             layer_gen: info.layer_gens.as_ref().and_then(|m| m.first()).and_then(|l| l.get(layer as usize).copied()),
         };
         let aspect = if is_depth(key.format) { hal::Aspects::DEPTH } else { hal::Aspects::COLOR };
-        if key.ty3d || layer >= key.layers || is_compressed(key.format) || (aspect == hal::Aspects::COLOR && texel_bytes(key.format) == 0) {
+        if key.ty3d || layer >= key.layers || (aspect == hal::Aspects::COLOR && texel_bytes(key.format) == 0) {
             return Err(format!("layer {layer} of {:?} ({} layers, 3D {}) not read", key.format, key.layers, key.ty3d));
         }
-        let raw = self.read_back_slice(image, key.format, aspect, key.width, key.height, 0, layer, 1, 1)?;
+        let mut raw = self.read_back_slice(image, key.format, aspect, key.width, key.height, 0, layer, 1, 1)?;
+        // (Block-compressed: the blocks as stored, 4x4 texels each; the read-back is sized by texels.)
+        if is_compressed(key.format) {
+            raw.truncate((key.width.div_ceil(4) * key.height.div_ceil(4) * texel_bytes(key.format)) as usize);
+        }
         Ok((key, writes, raw))
     }
 

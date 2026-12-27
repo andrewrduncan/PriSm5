@@ -510,11 +510,36 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
             }
         }
         let name = format!("{flip}_{event:04}_{i:02}_{:010x}_f{}", t.base, t.format);
-        // (An array's layers, as the view names them: a temporal upscaler's history is one of a
-        // few, another each frame.)
+        // (The view the binding takes, as the bind asks for it.)
+        let want = p.found.tr.out.bindings.iter().find(|b| b.kind_resource() == Some(i)).and_then(|b| super::exec::keyed_view(&p.found.tr.spec, b, t));
+        // (A block-compressed array or cube array, a light's cookies: every layer of the image the
+        // binding is bound to, its blocks as stored, in one file.)
+        if matches!(t.ty, 11 | 13) && super::images::vk_format(t.format).is_some_and(|f| f.is_compressed()) {
+            let mut all = Vec::new();
+            let mut last = None;
+            for l in 0..256u32 {
+                match super::images::with(|im| im.bound_layer(t, want, flip, l)) {
+                    Ok((k, w, raw)) => {
+                        all.extend_from_slice(&raw);
+                        last = Some((k, w, l + 1));
+                    }
+                    Err(e) => {
+                        if last.is_none() {
+                            let _ = writeln!(s, "      input: {name} blocks failed: {e}");
+                        }
+                        break;
+                    }
+                }
+            }
+            if let Some((k, w, n)) = last {
+                let _ = std::fs::write(dir.join(format!("{name}_blocks_{}x{}x{n}.raw", k.width, k.height)), &all);
+                let _ = writeln!(s, "      input: {name}_blocks {n} layers of the bound image {} at {:#x} {}x{}x{} {:?}{} (gpu written {}), T# layers {}..{}",
+                    w.image, k.base, k.width, k.height, k.layers, k.format, if k.cube { " cube" } else { "" }, w.gpu_written, t.base_array, t.depth);
+            }
+            continue;
+        }
         // (A depth array, the shadow cascades a light reads: the image the binding is really
         // bound to, its first eight layers through the depth aspect, with its key and writes.)
-        let want = p.found.tr.out.bindings.iter().find(|b| b.kind_resource() == Some(i)).and_then(|b| super::exec::keyed_view(&p.found.tr.spec, b, t));
         if matches!(t.ty, 13) && super::images::with(|im| im.bound_layer(t, want, flip, t.base_array as u32)).is_ok_and(|(k, _, _)| super::images::is_depth(k.format)) {
             for l in t.base_array as u32..(t.depth as u32).min(t.base_array as u32 + 8) {
                 match super::images::with(|im| im.bound_layer(t, want, flip, l)) {
@@ -530,6 +555,8 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
             }
             continue;
         }
+        // (An array's layers, as the view names them: a temporal upscaler's history is one of a
+        // few, another each frame.)
         if matches!(t.ty, 13) && t.depth <= 8 {
             for l in t.base_array as u32..t.depth as u32 {
                 match super::images::with(|im| im.snapshot_layer(t, l)) {
