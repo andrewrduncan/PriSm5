@@ -25431,7 +25431,7 @@ mod promote_tests {
             write(base, 17);
             let one = Surface {
                 base, format: hal::Format::D32_SFLOAT, width: W, height: W, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
-                planes: [Some(tiling), None], meta: 0, meta_extent: None, cmask: false, clear: [0, 1 << 31],
+                planes: [Some(tiling), None], meta: 0, meta_extent: None, cmask: false, clear: [0, 1 << 31], samples: 1,
             };
             let first = target(&one).unwrap();
             let mut put = |image: hal::Image, layer: u32, x: f32| {
@@ -26689,7 +26689,7 @@ mod promote_tests {
             crate::mem::MEM.lock().map(old, 0x0090_0000, crate::mem::VmaKind::Internal, prot, 0, 0, "moved target test").unwrap();
             // (What lay at the new address before: no zero anywhere.)
             unsafe { std::ptr::write_bytes(::platform::guestspace::host(new) as *mut u8, 0x3c, guest_size(&t).unwrap() as usize) };
-            let surface = Surface { base: old, format: key.format, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None; 2], meta, meta_extent: None, cmask: false, clear: [0, 0] };
+            let surface = Surface { base: old, format: key.format, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None; 2], meta, meta_extent: None, cmask: false, clear: [0, 0], samples: 1 };
             let moved = Surface { base: new, ..surface };
             let before = with(|im| {
                 let k = im.surface_image(&surface).unwrap();
