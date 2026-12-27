@@ -725,13 +725,13 @@ impl Store {
 
     /// The core built pipeline `key` of `kind` (`gpu::pcache`'s kinds: 'c' compute, 'g' graphics).
     pub fn note(&self, kind: char, key: u64) {
-        if self.keys.lock().unwrap().insert((kind as u8, key)) {
+        if self.keys.lock().unwrap().insert((kind as u8, made_by(key, rdna::SOURCE_HASH))) {
             self.keys_dirty.store(true, Ordering::Release);
         }
     }
 
     pub fn has(&self, kind: char, key: u64) -> bool {
-        self.keys.lock().unwrap().contains(&(kind as u8, key))
+        self.keys.lock().unwrap().contains(&(kind as u8, made_by(key, rdna::SOURCE_HASH)))
     }
 
     /// Writes what changed: new MSL files, the keys, the pipelines compiled.
@@ -886,6 +886,14 @@ pub fn global() -> &'static Store {
         }
         s
     })
+}
+
+/// The record of pipeline `key` built from this translator's output (`rdna::SOURCE_HASH`). The
+/// core's keys name what is translated, not by which translator: after a change of it the store
+/// said it held pipelines it had to build anew, and the frame waited for each, 15-30 s for GTA VI's
+/// large programs, which are otherwise built beside the game (`tune async_big`; 2026-12-27).
+fn made_by(key: u64, translator: &str) -> u64 {
+    hash_bytes(&[&key.to_le_bytes(), translator.as_bytes()])
 }
 
 /// Whether the store holds pipeline `key` of `kind` (before the store opens: no).

@@ -183,3 +183,15 @@ fn refused_programs_are_kept_by_session() {
     assert_eq!(read_only.refusals(), [(0xAB, (2, "Internal compiler error".to_string()))].into());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A pipeline built from an older translator's output is not one the store holds: its record is of
+/// the translator too, and stable for the same one.
+#[test]
+fn built_pipelines_are_recorded_by_translator() {
+    assert_eq!(super::made_by(7, "a"), super::made_by(7, "a"));
+    assert_ne!(super::made_by(7, "a"), super::made_by(7, "b"));
+    assert_ne!(super::made_by(7, "a"), super::made_by(8, "a"));
+    let s = Store::open(None, false);
+    s.note('c', 7);
+    assert!(s.has('c', 7) && !s.has('g', 7) && !s.has('c', 8));
+}
