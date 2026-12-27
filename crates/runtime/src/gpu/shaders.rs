@@ -5900,6 +5900,9 @@ static DUMP_STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// (its translation differs: the pc is part of the program's spec).
 pub(crate) fn dump_step() {
     DUMP_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // (The compute templates hold each program's spec, dump included: made again, or the
+    // translation keeps dumping at the first pc (m203).)
+    BATCH_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 #[cfg(test)]
