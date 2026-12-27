@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.2.5
+
+Call of Duty: Modern Warfare 4 gets into its first mission without any test options, Resident Evil Requiem no
+longer loses parts of its street, and Ghost of Yōtei flickers less.
+
+### Updating
+
+Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. Settings and
+saves stay where they are.
+
+**The first two starts of a game after this update are slower**, as after 0.2.4: PriSm5 has to prepare the game's shaders
+again. A small box in the corner shows that it is at work. Big games take longest; let it finish, what is prepared is kept.
+
+### Resident Evil Requiem
+
+- Parts of the street no longer go missing for single pictures ([#80](https://github.com/andrewrduncan/PriSm5/issues/80)).
+- Still wrong: small things such as leaves on the ground flicker, and it flickers in the opening office scene; we are
+  working on that now. Now and then a person's clothing is torn into long spikes for a single picture ([#81](https://github.com/andrewrduncan/PriSm5/issues/81)).
+
+### Call of Duty: Modern Warfare 4
+
+- **The first mission now starts with the standard settings.** Up to 0.2.4 the game stopped before it unless test options
+  were on; the 0.2.4 notes should have said so. PriSm5 now turns on what this game needs by itself.
+- The products on the shelves of the first mission's shop have their colours; most were black ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)).
+- Still wrong: black patches on the ceiling and a dark block at the lower right of the picture. It is slow, and it can
+  still lose the graphics card.
+
+### Ghost of Yōtei
+
+- One cause of the flicker is repaired: people and haze could vanish for a single picture when the game changed the
+  size of its fire and smoke layer.
+- Bark and other surfaces no longer show coloured patches for a moment while their textures load.
+- Still wrong: hair trails behind the head in motion ([#73](https://github.com/andrewrduncan/PriSm5/issues/73)), and dark blotches can show in smoke
+  ([#74](https://github.com/andrewrduncan/PriSm5/issues/74)). Free play is still not reached.
+
+### Other games
+
+- When the graphics card's memory had been full for a moment, a game could stay slow until it was restarted. It now
+  moves its data back once there is room.
+
 ## 0.2.4
 
 Ghost of Yōtei has its faces and its ground back, and Call of Duty: Modern Warfare 4 loses the giant pieces that covered
