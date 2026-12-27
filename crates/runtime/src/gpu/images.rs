@@ -22295,6 +22295,22 @@ impl Images {
     /// One texel of the cached image a T# resolves to (mip 0, layer 0; depth
     /// images: the aspect the T# reads), with the image's size and format
     /// (pixel watches of captures).
+    /// `DS_PIPE_LOG`: logs every image object held over `base..base + bytes` (a format twin, another
+    /// size or layout of the same memory) and returns their handles.
+    pub fn log_objects_at(&self, base: u64, bytes: u64) -> Vec<u64> {
+        let mut held = Vec::new();
+        for (k, im) in &self.map {
+            let own = k.width as u64 * k.height as u64 * k.layers.max(1) as u64 * texel_bytes(k.format).max(1) as u64;
+            if k.base < base + bytes && base < k.base + own.max(1) {
+                let h = hal::AsRaw::as_raw(im.image);
+                crate::info!("pipe log: image object {h:#x} at {:#x}: {:?} {}x{} layers {} levels {}, GPU-written {}", k.base, k.format, k.width, k.height, k.layers, k.levels, im.gpu_written);
+                held.push(h);
+            }
+        }
+        crate::info!("pipe log: {} image objects held over {base:#x}..{:#x}", held.len(), base + bytes);
+        held
+    }
+
     pub fn texel_of(&mut self, t: &Tsharp, x: u32, y: u32) -> Result<(Vec<u8>, u32, u32, hal::Format), String> {
         let want = Self::key_of(t).ok_or("unsupported format")?;
         let key = match self.lookup(&want, false) {
@@ -22302,6 +22318,9 @@ impl Images {
             None => self.alias(&want, false).ok_or("not cached")?,
         };
         let image = self.map[&key].image;
+        if super::exec::draw::watched_image(hal::AsRaw::as_raw(image)) {
+            crate::info!("pipe log: texel ({x}, {y}) read back from image {:#x} ({:?} {}x{} at {:#x}) on {}", hal::AsRaw::as_raw(image), key.format, key.width, key.height, key.base, std::thread::current().name().unwrap_or("?"));
+        }
         let (x, y) = (x.min(key.width.saturating_sub(1)), y.min(key.height.saturating_sub(1)));
         let aspect = if !is_depth(key.format) {
             hal::Aspects::COLOR
@@ -22409,6 +22428,17 @@ impl Images {
     /// `view_as` whose view takes `format` (a storage view of the same texel size: the R64
     /// view 64-bit image atomics use on an R32G32 image) instead of the T#'s.
     pub fn view_as_format(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>, format: Option<hal::Format>) -> Result<(hal::ImageView, hal::Image), String> {
+        let r = self.view_as_format_inner(t, storage, frame, want, format);
+        // (`DS_PIPE_LOG`: a shader's view of an image object it follows.)
+        if let Ok((v, i)) = &r {
+            if super::exec::draw::watched_image(hal::AsRaw::as_raw(*i)) {
+                crate::info!("pipe log: view {:#x} of image {:#x} handed out for a T# at {:#x} fmt {} {}x{} type {} ({}) on {}", hal::AsRaw::as_raw(*v), hal::AsRaw::as_raw(*i), t.base, t.format, t.width, t.height, t.ty, if storage { "storage" } else { "sampled" }, std::thread::current().name().unwrap_or("?"));
+            }
+        }
+        r
+    }
+
+    fn view_as_format_inner(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>, format: Option<hal::Format>) -> Result<(hal::ImageView, hal::Image), String> {
         if format.is_some() {
             return self.view_full(t, storage, frame, want, format).map(|r| (r.0, r.1));
         }

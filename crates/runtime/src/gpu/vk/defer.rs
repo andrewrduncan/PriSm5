@@ -982,6 +982,36 @@ impl Rebase {
     }
 }
 
+/// `DS_PIPE_LOG` (`exec::draw::watched_pipeline`): replayed commands that bind a followed pipeline
+/// (with the rendering instance it draws in: its first colour attachment's view) and that copy,
+/// blit or clear a followed image; the first 64, and all while a frame is captured.
+fn note_watched(cb: vk::CommandBuffer, op: &Op, k: usize, at: &dyn Fn(Span) -> *const u64) {
+    use crate::gpu::exec::draw::{watched_image, watched_pipeline};
+    thread_local! { static RENDERING: Cell<(u64, u32, u32, u32)> = const { Cell::new((0, 0, 0, 0)) }; }
+    static N: AtomicU64 = AtomicU64::new(0);
+    let say = || N.fetch_add(1, Ordering::Relaxed) < 64 || crate::gpu::capture::capturing();
+    let t = std::thread::current();
+    let who = t.name().unwrap_or("?");
+    let cbr = cb.as_raw();
+    match *op {
+        Op::BeginRendering(_, area, layers, _, colors, _, _) => {
+            let view = if colors.n > 0 { unsafe { (*(at(colors) as *const vk::RenderingAttachmentInfo)).image_view.as_raw() } } else { 0 };
+            RENDERING.with(|r| r.set((view, area.extent.width, area.extent.height, layers)));
+        }
+        Op::BindPipeline(_, p) if watched_pipeline(p.as_raw()) && say() => {
+            let (view, w, h, layers) = RENDERING.with(|r| r.get());
+            crate::info!("pipe log: replay binds pipeline {:#x} into cb {cbr:#x} (op {k}) on {who}, rendering into view {view:#x} ({w}x{h}, layers {layers})", p.as_raw());
+        }
+        Op::CopyImage(s, _, d, _, _) | Op::BlitImage(s, _, d, _, _, _) if (watched_image(s.as_raw()) || watched_image(d.as_raw())) && say() => {
+            crate::info!("pipe log: replay {} image {:#x} -> {:#x} in cb {cbr:#x} (op {k}) on {who}", op_name(op), s.as_raw(), d.as_raw());
+        }
+        Op::CopyBufferToImage(_, d, _, _) | Op::ClearColorImage(d, _, _, _) if watched_image(d.as_raw()) && say() => {
+            crate::info!("pipe log: replay {} into image {:#x} in cb {cbr:#x} (op {k}) on {who}", op_name(op), d.as_raw());
+        }
+        _ => {}
+    }
+}
+
 unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(u32, u32, bool)]) {
     // (macOS: device memory is not freed while commands are encoded, `super::EncodeGuard`.)
     let _encoding = super::EncodeGuard::enter();
@@ -1043,6 +1073,9 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 order.broken();
                 continue;
             }
+        }
+        if crate::gpu::exec::draw::pipe_watch_live() {
+            note_watched(cb, op, k, &at);
         }
         digest::emitted(cb, op, l, skip);
         let class = if profile { record_class(op) } else { 0 };

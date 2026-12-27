@@ -3178,6 +3178,8 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         describe: &describe,
     })?;
     if let Some(p) = ps.filter(|p| pipe_log_ps() == Some(p.1)) {
+        PIPE_WATCH.lock().0.insert(hal::AsRaw::as_raw(b.pipeline));
+        PIPE_WATCH_ON.store(true, Ordering::Relaxed);
         let h = super::super::shaders::hash_words;
         let dumped = ps_spirv.as_deref().map_or(0, h);
         let handed = h(&super::module_code(own_bary.as_deref().or(ps_spirv.as_deref()).unwrap_or(&[])));
@@ -3218,12 +3220,57 @@ fn pipe_log_ps() -> Option<u64> {
     *V.get_or_init(|| std::env::var("DS_PIPE_LOG").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()))
 }
 
+/// Handles `pipe_log_ps` follows where the deferred lists are replayed (`vk::defer`): the
+/// pipelines made with that pixel program, and the image objects held at its draws' first
+/// target's address. Empty while it is off.
+static PIPE_WATCH: parking_lot::Mutex<(std::collections::HashSet<u64>, std::collections::HashSet<u64>)> =
+    parking_lot::Mutex::new((std::collections::HashSet::new(), std::collections::HashSet::new()));
+static PIPE_WATCH_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether anything is followed (`PIPE_WATCH`), without the lock.
+pub(crate) fn pipe_watch_live() -> bool {
+    PIPE_WATCH_ON.load(Ordering::Relaxed)
+}
+
+/// Whether `pipeline` is one `PIPE_WATCH` follows.
+pub(crate) fn watched_pipeline(pipeline: u64) -> bool {
+    PIPE_WATCH_ON.load(Ordering::Relaxed) && PIPE_WATCH.lock().0.contains(&pipeline)
+}
+
+/// Whether `image` is one `PIPE_WATCH` follows.
+pub(crate) fn watched_image(image: u64) -> bool {
+    PIPE_WATCH_ON.load(Ordering::Relaxed) && PIPE_WATCH.lock().1.contains(&image)
+}
+
+/// Follows image objects at the watched draws' target (`Images::log_objects_at`).
+pub(crate) fn watch_images(images: impl IntoIterator<Item = u64>) {
+    PIPE_WATCH.lock().1.extend(images);
+    PIPE_WATCH_ON.store(true, Ordering::Relaxed);
+}
+
 /// A draw's line of `pipe_log_ps`: the pipeline it binds and whether it was in the map already.
-fn pipe_log_bound(hkey: u64, pipeline: u64, ps: u64, ps_key: u64, vs: u64, cached: bool) {
+fn pipe_log_bound(hkey: u64, pipeline: u64, ps: u64, ps_key: u64, vs: u64, cached: bool, target: Option<&Target>) {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if N.fetch_add(1, Ordering::Relaxed) < 64 || super::super::capture::capturing() {
+    static LISTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let capturing = super::super::capture::capturing();
+    if N.fetch_add(1, Ordering::Relaxed) < 64 || capturing {
         let from = if cached { "from the map" } else { "made for this draw" };
-        crate::info!("pipe log: draw binds g{hkey:016x} pipeline {pipeline:#x} ({from}): ps {ps:#x} translation {ps_key:016x}, vs {vs:#x}");
+        let att = target.map_or("no target 0".to_string(), |t| {
+            format!(
+                "target 0 image {:#x} view {:#x} at {:#x} {:?} {}x{} layers {} levels {} (view {:?} {}x{} layers {})",
+                hal::AsRaw::as_raw(t.image), hal::AsRaw::as_raw(t.view), t.key.base, t.key.format, t.key.width, t.key.height, t.key.layers, t.key.levels, t.format, t.width, t.height, t.layers
+            )
+        });
+        crate::info!("pipe log: draw binds g{hkey:016x} pipeline {pipeline:#x} ({from}) on {}: ps {ps:#x} translation {ps_key:016x}, vs {vs:#x}; {att}", std::thread::current().name().unwrap_or("?"));
+    }
+    // Once a captured frame: every image object held at target 0's address, followed from then on.
+    if let Some(t) = target.filter(|_| capturing) {
+        let flip = super::super::capture::flips();
+        if LISTED.swap(flip, Ordering::Relaxed) != flip {
+            let bytes = t.key.width as u64 * t.key.height as u64 * t.key.layers.max(1) as u64 * 16;
+            let held = images::with(|im| im.log_objects_at(t.key.base, bytes));
+            watch_images(held);
+        }
     }
 }
 
@@ -4871,7 +4918,7 @@ impl Exec {
                     }
                 };
                 if let Some(p) = ps.as_ref().filter(|p| pipe_log_ps() == Some(p.addr)) {
-                    pipe_log_bound(hkey, hal::AsRaw::as_raw(pipeline), p.addr, p.tr.key, vs.addr, cached.is_some());
+                    pipe_log_bound(hkey, hal::AsRaw::as_raw(pipeline), p.addr, p.tr.key, vs.addr, cached.is_some(), colors[0].as_ref());
                 }
                 super::super::pipeuse::note(hkey);
                 // The frames each target was drawn into (`async_gfx`).
