@@ -24194,6 +24194,71 @@ mod promote_tests {
         assert_eq!(IMAGES_REPLACED.load(std::sync::atomic::Ordering::Acquire), replaced + 1);
     }
 
+    /// A write that reached the metadata of a depth array's four layers, of which only the first
+    /// was cleared: the other three keep their depth. (`tune clear_each` 0: the first layer's code
+    /// clears them all.)
+    #[test]
+    #[cfg(gpu_vulkan)]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_clear_of_one_layer_leaves_the_others_when_all_may_be_cleared() {
+        use hal::Format as F;
+        const W: u32 = 1024;
+        const LAYERS: usize = 4;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let meta = crate::mem::GUEST_BASE + 0x0500_0000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let n = (W * W) as usize;
+        let (buf, _mem, ptr) = hal::host_buffer((n * LAYERS * 4) as u64, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
+        let host = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, n * LAYERS) };
+        let region = hal::BufferImageCopy {
+            buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::DEPTH, mip_level: 0, base_array_layer: 0, layer_count: LAYERS as u32 },
+            image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: W, height: W, depth: 1 },
+        };
+        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        let surface = Surface {
+            base: 0x7750_0000, format: F::D32_SFLOAT, width: W, height: W, layers: LAYERS as u32, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
+            planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0, 1 << 31],
+        };
+        let image = target(&surface).unwrap();
+        let per = meta_layer_bytes(&image.key).expect("metadata laid out layer by layer");
+        let bytes = per * LAYERS as u64;
+        crate::mem::MEM.lock().map(meta, bytes.next_multiple_of(crate::mem::PAGE), crate::mem::VmaKind::Internal, prot, 0, 0, "layer clear test").unwrap();
+        for i in 0..bytes / 4 {
+            let word = if i < per / 4 { 0 } else { HTILE_EXPANDED };
+            unsafe { std::ptr::write_volatile(::platform::guestspace::host(meta + 4 * i) as *mut u32, word) };
+        }
+        let mut exec = super::super::exec::Exec::new("layer-clear-test").unwrap();
+        for (each, want) in [(1, [0.0, 0.5, 0.5, 0.5]), (0, [0.0; LAYERS])] {
+            assert!(super::super::tune::set("clear_each", each));
+            host.fill(0.5);
+            with(|im| im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.copy_buffer_to_image(buf, image.image, hal::Layout::General, &[region]);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+            }));
+            with(|im| im.note_meta_writes(&[(meta, bytes)]));
+            assert_eq!(with(|im| im.pending_clears.get(&image.key).copied()), Some((meta, None, None, 0b1111)), "each layer noted, no value known");
+            exec.resolve_fast_clears(&[image.key]);
+            exec.flush_for("layer clear test");
+            assert!(!exec.stopped && !with(|im| im.clears_pending(&[image.key])));
+            host.fill(-1.0);
+            with(|im| im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                cmd.copy_image_to_buffer(image.image, hal::Layout::General, buf, &[region]);
+                cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+            }));
+            for (layer, w) in want.iter().enumerate() {
+                let odd = host[layer * n..(layer + 1) * n].iter().filter(|v| *v != w).count();
+                assert_eq!(odd, 0, "clear_each {each}, layer {layer}: texels that are not {w}");
+            }
+        }
+        assert!(super::super::tune::set("clear_each", 1));
+    }
+
     fn key(base: u64, layers: u32, levels: u32, ty3d: bool) -> ImageKey {
         ImageKey { base, format: hal::Format::R32_UINT, width: 64, height: 32, layers, levels, ty3d, cube: false }
     }
