@@ -2,8 +2,29 @@
 
 use super::*;
 
+/// Whether a program of `stage` cannot have an export to target `tgt`: colours and depth (0 to 8)
+/// are a pixel program's, positions, primitives and parameters (12 and up) a vertex program's.
+fn wrong_stage(stage: Stage, tgt: u32) -> bool {
+    match stage {
+        Stage::Fragment => tgt >= 12,
+        Stage::Vertex => tgt <= 8,
+        Stage::Compute => false,
+    }
+}
+
+/// Whether the program's exports are those of `stage`.
+pub fn exports_fit(code: &[Inst], stage: Stage) -> bool {
+    !code.iter().any(|i| i.name() == Some("exp") && wrong_stage(stage, i.exp_target()))
+}
+
 pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
     let tgt = ins.exp_target();
+    // Another stage's program (a title loads new code over a program's address, and registers name
+    // it for the wrong stage): no module is made of it. A position written by a fragment stage ended
+    // the process inside a driver's compiler.
+    if wrong_stage(tr.spec.stage, tgt) {
+        return Err(format!("{:#x}: export to target {tgt} in a {:?} stage: another stage's program", ins.pc, tr.spec.stage));
+    }
     let en = ins.exp_en();
     let f = tr.t.f32;
     let mut vals = Vec::new();
