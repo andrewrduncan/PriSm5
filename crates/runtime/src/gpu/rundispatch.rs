@@ -852,6 +852,77 @@ mod tests {
         }
     }
 
+    /// GPU timestamp pairs for physical group cost. The unpadded output is a fault control.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires an idle Vulkan GPU, DS_PROFILE_GPU=1 and DS_SECTIONS=1; hold the turn lock"]
+    fn partial_wave_shape_race() {
+        unsafe { for (k,v) in [("DS_GPU","1"),("DS_FE2","1")] { std::env::set_var(k,v); } }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        use rdna::{conformance as c, translate::tr_set as bit};
+        let shape_text = std::env::var("DS_PARTIAL_SHAPES").expect("wave:x,y,z;...");
+        let native = std::env::var("DS_WAVE_SG64").ok().as_deref() != Some("0");
+        let set_base = bit::GIVEN | if native {bit::NATIVE_WAVES} else {0};
+        println!("SHAPE_RACE,mode,wave,shape,pair,padded,dispatch_ns,output_valid");
+        for item in shape_text.split(';').filter(|s| !s.is_empty()) {
+            let (w, xyz) = item.split_once(':').unwrap();
+            let dims: Vec<u32> = xyz.split(',').map(|v|v.parse().unwrap()).collect();
+            let shape: [u32;3] = dims.try_into().unwrap();
+            let case = c::partial_wave_race_case(w=="64", shape);
+            let d = super::Dispatch {
+                wave64: case.wave64, rsrc1: super::RSRC1_TITLE, rsrc2: case.rsrc2() | 2<<11,
+                threads: shape, groups:[1;3], sized:None, lds:0, code_orig:0,
+                code:case.code.clone(), user:case.user_data(c::INPUT_BASE,c::OUTPUT_BASE),
+                buffers:vec![(c::INPUT_BASE,case.input.iter().flat_map(|w|w.to_le_bytes()).collect()),
+                    (c::OUTPUT_BASE,vec![c::UNWRITTEN;case.expect.len()].iter().flat_map(|w|w.to_le_bytes()).collect())],
+                computes_addresses:false,from:None,
+            };
+            let placed=d.place().unwrap();
+            let code_va=placed.last().unwrap().at;
+            let stamps=|| crate::gpu::exec::shader_times().iter().filter(|(k,_)|k & 0x0000_ffff_ffff_ffff == code_va).fold([0u64;4],|mut a,(_,v)|{for k in 0..4 {a[k]+=v[k];}a});
+            for pair in 0..8 {
+                for padded in [false,true] {
+                    assert!(crate::gpu::tune::set("tr_set",(set_base | if padded {0}else{bit::NO_WHOLE_WAVES}) as u64));
+                    // Every pair gets a fresh input, shared by A/B. Unwritten LDS or output
+                    // from a preceding padded dispatch must not validate the broken control.
+                    let seed = 0x1234_abcdu32 ^ (pair as u32 + 1).wrapping_mul(0x9e37_79b9);
+                    let wave = case.lanes();
+                    let physical = case.expect.len() / 2;
+                    let mut lane_values = Vec::new();
+                    for lane in 0..wave {
+                        let mut x = seed;
+                        for _ in 0..64 { x = (x ^ (x >> 13)).wrapping_mul(0x45d9_f3b).wrapping_add(lane); }
+                        lane_values.push(x);
+                    }
+                    let mut expected = vec![c::UNWRITTEN; case.expect.len()];
+                    for t in 0..shape.iter().product::<u32>() as usize {
+                        expected[t] = lane_values[(wave - 1) as usize];
+                        expected[physical + t] = lane_values[t % wave as usize];
+                    }
+                    unsafe {
+                        (::platform::guestspace::host(placed[0].at) as *mut u32).write_volatile(seed);
+                        let out = ::platform::guestspace::host(placed[1].at) as *mut u32;
+                        for i in 0..expected.len() { out.add(i).write_volatile(c::UNWRITTEN); }
+                    }
+                    let before=stamps();
+                    let got=super::words(&d.send(&placed).unwrap().0[1]);
+                    let valid=got==expected;
+                    if padded { assert!(valid,"{}",case.name); }
+                    let wait=std::time::Instant::now();
+                    let after=loop {
+                        let now=stamps();
+                        if now[0]>before[0] {break now;}
+                        assert!(wait.elapsed()<std::time::Duration::from_secs(2),"missing GPU timestamps");
+                        std::thread::yield_now();
+                    };
+                    assert_eq!(after[0]-before[0],1);
+                    if pair>=2 {println!("SHAPE_RACE,{},{w},{xyz},{},{padded},{},{valid}",if native{"native"}else{"portable"},pair-2,after[1]-before[1]);}
+                }
+            }
+        }
+    }
+
     /// A run-time image (`rtimages`): its T# lies in a table at an index the program reads from
     /// memory. The first dispatch to meet a T# reads zeros and notes it, the next one reads the
     /// image's texels, for each T# and also once it goes back to the first; whole T#s and 128-bit

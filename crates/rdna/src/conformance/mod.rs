@@ -121,6 +121,11 @@ pub fn partial_wave_cases() -> Vec<(Case, [u32; 3])> {
     if BEYOND_MSL { partial_wave::cases() } else { Vec::new() }
 }
 
+/// Input-dependent shape race; expected values still come from integer reference operations.
+pub fn partial_wave_race_case(wave64: bool, shape: [u32; 3]) -> Case {
+    partial_wave::race_case(wave64, shape)
+}
+
 /// Whether the cases have the instructions the direct MSL translator (`shader-msl`) does not know
 /// yet (v_dot2c_f32_f16, v_ldexp_f16): on a Mac its own test runs every case and allows none it
 /// can't translate.

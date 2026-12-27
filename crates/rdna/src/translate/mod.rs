@@ -1201,6 +1201,9 @@ pub mod tr_set {
     pub const INFO_ONCE: u32 = 2048;
     /// Diagnosis: retain the unrounded host group for partial-wave programs.
     pub const NO_WHOLE_WAVES: u32 = 4096;
+    /// Device contract: compute invocations can be required to use exactly 32-lane subgroups.
+    /// Independent of GIVEN; applied by the runtime, serialized with the specialization.
+    pub const EXACT_WAVE32: u32 = 8192;
 }
 
 thread_local! {
@@ -1277,18 +1280,13 @@ fn whole_waves() -> bool {
 /// A partial last wave needs real invocations when lanes can be read or EXEC widened.
 /// EXEC restores are conservatively included: their saved mask may have been computed.
 fn whole_wave_workgroup(spec: &Spec, code: &[Inst]) -> bool {
-    let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
-    let wave = if spec.wave64 { 64 } else { 32 };
-    spec.stage == Stage::Compute && !spec.ngg_mesh && threads % wave != 0
+    spec.stage == Stage::Compute && !spec.ngg_mesh
         && with_tr_set(spec.set_in_force(), whole_waves)
-        && code.iter().any(|i| {
-            let n = i.base_name().unwrap_or("");
-            matches!(i.ext, crate::Ext::Dpp16(_) | crate::Ext::Dpp8(..))
-                || matches!(n, "v_readlane_b32" | "v_readfirstlane_b32" | "v_permlane16_b32" | "v_permlanex16_b32" | "ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")
-                || n.contains("saveexec") || n.contains("wrexec")
-                || matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk) && (crate::OP_EXEC_LO..=crate::OP_EXEC_HI).contains(&i.sdst())
-        })
+        && partial_wave::needs_lanes(code, spec.wave64, spec.cs_local_size)
 }
+
+/// Partial-wave selection proof and read-only census API.
+pub mod partial_wave;
 
 /// Translation variable ([`tr_set::MARK_RUNS`] of a given set; off otherwise): a store's write
 /// marks use what the invocation knows from its earlier stores (`mem::marks::mark_runs`): no load
@@ -1452,6 +1450,9 @@ impl Spec {
             if self.pos_xform > 0xFF {
                 (self.pos_xform >> 8).hash(state);
             }
+        }
+        if self.stage == Stage::Compute && !self.wave64 && self.tr_set & tr_set::EXACT_WAVE32 != 0 {
+            0x5733_3245u32.hash(state);
         }
         if self.stage == Stage::Compute && !whole_waves() {
             0x5756_4f46u32.hash(state);
@@ -6016,7 +6017,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let sg = ranked.unwrap_or(sg);
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
     // A single wave in subgroups of 64 whose cross-lane operations they cover: no lockstep.
-    let wave_plan = if lockstep && (one_wave || native_waves()) && spec.wave_sg64 && !spec.partial && !whole_wave_workgroup(spec, code) && !(spec.ngg_mesh && spec.fused_back != 0) { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
+    let native_partial = spec.stage == Stage::Compute && native_waves() && partial_wave::needs_lanes(code, spec.wave64, spec.cs_local_size);
+    let subgroup_exact = spec.wave_sg64 || native_partial && !spec.wave64 && spec.tr_set & tr_set::EXACT_WAVE32 != 0;
+    let wave_plan = if (lockstep || native_partial) && (one_wave || native_waves()) && subgroup_exact && !spec.partial && !(spec.ngg_mesh && spec.fused_back != 0) { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
     let lockstep = lockstep && wave_plan.is_none();
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
@@ -6043,7 +6046,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let masked_waves_why = if pair { None } else { masked_waves_why };
     // So does any other program that would run in lockstep: no workgroup barriers for its lanes.
     let real_waves = (masked_waves && masked_waves_why.is_none())
-        || (spec.stage == Stage::Compute && !spec.ngg_mesh && lockstep && spec.wave_sg64 && real_waves_on() && real_waves_refusal(spec, code, structured, one_wave).is_none());
+        || (spec.stage == Stage::Compute && !spec.ngg_mesh && lockstep && subgroup_exact && real_waves_on() && real_waves_refusal(spec, code, structured, one_wave).is_none());
     let lockstep = lockstep || real_waves;
     let wave_masks = real_waves || lockstep && one_wave && wave_masks_wanted(spec.code_base) && needs_masks();
     // (In wave-mask mode the appends are exact.)
@@ -6652,13 +6655,19 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     }
     // Lockstep mode (see the module documentation).
     tr.lockstep = lockstep;
-    if spec.known_active && !spec.partial && !tr.whole_wave && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
-        tr.known_active = active::known_active(code, spec.wave64, !tr.sg_waves, &tr.sg);
+    if spec.known_active && !spec.partial && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
+        tr.known_active = if tr.whole_wave {
+            active::known_active_partial(code, spec.wave64, !tr.sg_waves, &tr.sg)
+        } else { active::known_active(code, spec.wave64, !tr.sg_waves, &tr.sg) };
     }
     // Subgroup waves the workgroup fills: where every lane is on.
     let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
-    if spec.known_active && tr.sg_waves && starts_full(spec, code) && threads % if spec.wave64 { 64 } else { 32 } == 0 {
-        tr.known_active = active::wave_active(code, spec.wave64);
+    if spec.known_active && tr.sg_waves && !spec.partial {
+        if tr.whole_wave {
+            tr.known_active = active::wave_active_partial(code, spec.wave64);
+        } else if starts_full(spec, code) && threads % if spec.wave64 { 64 } else { 32 } == 0 {
+            tr.known_active = active::wave_active(code, spec.wave64);
+        }
     }
     if spec.wave64 && spec.stage == Stage::Compute && !tr.sg_waves {
         let z = tr.u(0);
@@ -7453,8 +7462,9 @@ pub(crate) struct WavePlan {
 /// ([`lockstep_mode`]), when subgroups of 64 cover each of them ([`sg64_cover`]); or why not.
 pub(crate) fn wave_subgroup_plan(spec: &Spec, code: &[Inst], structured: bool, ballots: &crate::HashSet<u32>) -> Result<WavePlan, &'static str> {
     let native = native_waves();
-    if !spec.wave_sg64 || spec.stage != Stage::Compute || !spec.wave64 && !native {
-        return Err("no subgroups of 64");
+    let exact32 = !spec.wave64 && spec.tr_set & tr_set::EXACT_WAVE32 != 0 && partial_wave::needs_lanes(code, false, spec.cs_local_size);
+    if !(spec.wave_sg64 || exact32) || spec.stage != Stage::Compute || !spec.wave64 && !native {
+        return Err("no exact subgroup width");
     }
     if spec.ngg_mesh {
         return Err("a mesh stage");
@@ -7464,10 +7474,12 @@ pub(crate) fn wave_subgroup_plan(spec: &Spec, code: &[Inst], structured: bool, b
     }
     let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
     let wave: u32 = if spec.wave64 { 64 } else { 32 };
-    if threads > wave {
+    let padded = whole_wave_workgroup(spec, code);
+    let physical = if padded { threads.next_multiple_of(wave) } else { threads };
+    if physical > wave {
         // (Each wave one subgroup: its lanes' order is its own, `T::lds_order`, and only the
         // program's s_barrier orders waves, where every invocation must come by.)
-        if !native || threads % wave != 0 || spec.cs_rsrc2 & (1 << 10) != 0 {
+        if !native || physical % wave != 0 || spec.cs_rsrc2 & (1 << 10) != 0 {
             return Err("several waves");
         }
         let u = crate::uniform::analyze(code);
@@ -7504,6 +7516,11 @@ pub(crate) fn wave_subgroup_plan(spec: &Spec, code: &[Inst], structured: bool, b
     let cover = sg64_cover(spec, code, &ops);
     if !cover.left.is_empty() {
         return Err("cross-lane operations subgroups do not cover");
+    }
+    if padded && !cover.sections.is_empty() {
+        // Folded reductions still assume all input lanes started active. Keep subgroup-wave
+        // execution as the fallback instead of silently folding a partial input mask.
+        return Err("partial initial mask in a folded reduction");
     }
     Ok(WavePlan { sections: cover.sections, firsts: cover.firsts })
 }
