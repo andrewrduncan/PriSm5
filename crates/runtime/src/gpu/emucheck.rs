@@ -435,7 +435,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
                         let exec = s[126] as u64 | (s[127] as u64) << 32;
                         if let Some(l) = (0..lanes).find(|&l| exec >> l & 1 != 0 && { let f = f32::from_bits(v[d][l]); !f.is_finite() || f.abs() > 65504.0 }) {
                             if !odd.iter().any(|(pc, ..)| *pc == ins.pc) {
-                                odd.push((ins.pc, w, l, v[d][l], ins.name().unwrap_or("?")));
+                                odd.push((ins.pc, w as usize, l, v[d][l], ins.name().unwrap_or("?")));
                             }
                         }
                     }
