@@ -2273,6 +2273,10 @@ mod tests {
     }
 
 
+    /// `tune lean_chains` is the process's: held by each test that sets it, or one turned it off
+    /// under another (2026-12-27).
+    static CHAINS_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Guest memory for the chains: at `a` 70 pointers (to 16-byte records at `a + 0x1000`, whose
     /// first two words are the record's number times 3, plus 1 and 2), at `a + 0x2000` the two
     /// words of `a + 0x1000`. Mapped and written once: the tests that share it run on any thread.
@@ -2331,6 +2335,7 @@ mod tests {
     #[test]
     fn wide_plans_and_pointers_of_words_read_what_the_full_path_reads() {
         let a = memory();
+        let _switch = CHAINS_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
         assert!(crate::gpu::tune::set("lean_chains", 1));
         let (want, got, full_reads, lean_reads, n) = both(a);
         assert_eq!(want, got);
@@ -2366,6 +2371,7 @@ mod tests {
     #[test]
     fn a_pointer_of_an_expression_word_reads_what_the_full_path_reads() {
         let a = memory();
+        let _switch = CHAINS_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
         assert!(crate::gpu::tune::set("lean_chains", 1));
         let user = [a as u32, (a >> 32) as u32];
         let lo = Prov::Expr(Shared::new(Expr::Bin(BinOp::Add, Shared::new(Expr::Leaf(Prov::User(0))), Shared::new(Expr::Leaf(Prov::Const(0x1000))))));

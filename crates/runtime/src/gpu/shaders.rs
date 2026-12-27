@@ -11034,7 +11034,10 @@ mod code_copy_tests {
         let words: &'static [u32] = unsafe { std::slice::from_raw_parts_mut(p.cast::<u32>(), 16) };
         unsafe { std::ptr::copy_nonoverlapping([0xBF81_0000u32; 16].as_ptr(), p.cast::<u32>(), 16) };
         assert_eq!(super::copy_words(p as u64, words).as_deref(), Some(&[0xBF81_0000u32; 16][..]));
-        assert_eq!(unsafe { libc::munmap(p, page) }, 0);
+        // (Not unmapped yet: another test's thread was given the free page before the copy, and its
+        // zeros were read. The copy fails alike on a page nothing may read.)
+        assert_eq!(unsafe { libc::mprotect(p, page, libc::PROT_NONE) }, 0);
         assert_eq!(super::copy_words(p as u64, words), None);
+        assert_eq!(unsafe { libc::munmap(p, page) }, 0);
     }
 }
