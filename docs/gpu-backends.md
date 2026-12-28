@@ -182,6 +182,15 @@ meaningful to Vulkan and a no-op on Metal.
   `[[barycentric_coord]]`. Measured on an M4 Max: equal to the hardware's own interpolation within
   1.1e-5 over every covered pixel (the vertex order and the barycentric weights agree).
   SPIRV-Cross already converts `MeshEXT` and `PerPrimitiveEXT` to MSL.
+  The mesh stage costs far more than a vertex stage. Where the pixel stage only interpolates what it
+  makes of the three vertices' values, triangle lists are drawn by a vertex pipeline whose vertex
+  stage gives those results instead (`rdna::translate::corners`; NBA 2K27's crowd). It is made in the
+  background once a pipeline has drawn many vertices (`tune metal_quiet`, off by default;
+  `DS_METAL_CORNERS=0` keeps the mesh stage). Pixel stages that can't be shown to do only that, strips
+  and fans keep the mesh stage.
+- **Vertex stages that write memory** run far slower on Apple GPUs, even when the write is never
+  reached. The emulator's own page reports are such writes, so the same second pipeline leaves them
+  out, and one draw in `tune metal_quiet` still reports.
 - **Rect lists:** the generated geometry shader is replaced by expansion in the vertex stage (6
   vertices per rect, the corner derived from `vertex_id`).
 - **Triangle fans:** index rewriting at draw time.
