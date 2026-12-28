@@ -3589,6 +3589,18 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_waterfall_cmpx_preserves_its_saved_vcc_mask() {
+        let op = op_of(crate::tables::VOPC, "v_cmpx_eq_u32");
+        let code = crate::decode_program(&[0x7c00_0000 | op << 17 | 17 << 9 | 4]).unwrap();
+        let ins = &code[0];
+        assert_eq!(ins.base_name(), Some("v_cmpx_eq_u32"));
+        assert!(!crate::translate::may_write_sgpr_word(ins, crate::OP_VCC_LO));
+        assert!(!crate::translate::may_write_sgpr_word(ins, crate::OP_VCC_HI));
+        assert!(crate::translate::may_write_sgpr_word(ins, crate::OP_EXEC_LO));
+        assert!(crate::translate::may_write_sgpr_word(ins, crate::OP_EXEC_HI));
+    }
+
+    #[test]
     fn complete_descriptor_assignment_covers_an_initially_unknown_mask() {
         let vop = |name, d: u32, a: u32| 0x7e00_0000 | d << 17 | op_of(crate::tables::VOP1, name) << 9 | a;
         for escape in [false, true] {

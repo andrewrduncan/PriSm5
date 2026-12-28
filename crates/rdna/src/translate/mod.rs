@@ -8437,6 +8437,10 @@ pub(crate) fn may_write_sgpr(i: &Inst, r: u16) -> bool {
 /// A write to this word, without the neighbouring word that pointer-pair checks
 /// also invalidate. Relative destinations remain conservative.
 pub(crate) fn may_write_sgpr_word(i: &Inst, r: u16) -> bool {
+    // RDNA CMPX writes EXEC, preserving VCC (often the waterfall's saved lanes).
+    if matches!(i.enc, Enc::Vopc | Enc::Vop3) && i.base_name().is_some_and(|n| n.starts_with("v_cmpx")) {
+        return (crate::OP_EXEC_LO..crate::OP_EXEC_LO + 2).contains(&r);
+    }
     scalar_write(i, r, false)
 }
 
