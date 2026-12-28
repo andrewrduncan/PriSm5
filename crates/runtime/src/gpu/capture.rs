@@ -470,10 +470,43 @@ pub fn wants_inputs(addr: u64) -> bool {
     CAPTURE_ON.load(Ordering::Relaxed) && inputs_listed(addr)
 }
 
+/// Diagnosis only: selected `inputs=` programs' distinct buffers, across all their
+/// meshes, at the completed draw/dispatch. Bounds prevent a broad selector filling disk.
+fn model_input_buffers(flip: u64, p: &super::shaders::Prepared, out: &mut String) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_CAPTURE_MODEL_BUFFERS").ok().as_deref() == Some("1")) { return; }
+    static SAVED: Mutex<(u64, u64, std::collections::BTreeSet<(u64, u64)>)> = Mutex::new((0, 0, std::collections::BTreeSet::new()));
+    let Some(dir) = crate::run_dir().map(|d| d.join("model-inputs")) else { return };
+    if std::fs::create_dir_all(&dir).is_err() { return; }
+    let mut saved = SAVED.lock();
+    if saved.0 != flip { *saved = (flip, 0, Default::default()); }
+    for (slot, r) in p.resources.iter().enumerate() {
+        let super::shaders::Resolved::Buffer(v) = r else { continue };
+        let Some(n) = v.byte_size().filter(|&n| n > 0) else { continue };
+        let filename = format!("{flip}_{:012x}_{n}.bin", v.base);
+        if saved.2.contains(&(v.base, n)) {
+            let _ = writeln!(out, "      model input {slot}: {filename} (shared snapshot at an earlier event)");
+            continue;
+        }
+        if n > 64 << 20 || n > (256u64 << 20).saturating_sub(saved.1) || !super::cp::guest_readable(v.base, n) {
+            let _ = writeln!(out, "      model input {slot}: {:#x}+{n:#x} NOT saved (budget or unreadable)", v.base);
+            continue;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(v.base) as *const u8, n as usize) };
+        match std::fs::write(dir.join(&filename), bytes) {
+            Ok(()) => { saved.1 += n; saved.2.insert((v.base, n)); let _ = writeln!(out, "      model input {slot}: {filename}"); }
+            Err(e) => { let _ = writeln!(out, "      model input {slot}: NOT saved: {e}"); }
+        }
+    }
+}
+
 fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s: &mut String) {
     if !super::exec::enabled() || !inputs_listed(addr) {
         return;
     }
+    // A selected model uses many meshes with the same stage program. Keep every
+    // distinct bound buffer, rather than only that program's first mesh.
+    model_input_buffers(flip, p, s);
     let mut done = INPUTS_DONE.lock();
     if done.contains(&(flip, addr)) {
         return;
@@ -562,7 +595,7 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
 /// report reads its targets (and vertex dumps) after it, so it completes
 /// first.
 pub fn listed_draw(cp: &Cp) -> bool {
-    CAPTURE_ON.load(Ordering::Relaxed) && (ps_listed(cp) || vs_listed(cp) || inputs_listed(super::shaders::ps_addr(cp)))
+    CAPTURE_ON.load(Ordering::Relaxed) && (ps_listed(cp) || vs_listed(cp) || inputs_listed(super::shaders::ps_addr(cp)) || inputs_listed(super::shaders::ngg_addr(cp)))
 }
 
 /// `vs_dump` for the vertex program at `addr`: also while a frame is

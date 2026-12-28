@@ -12,6 +12,8 @@
 //! with little to do are checked where they do their work. With `<min groups>`, dispatches
 //! of fewer workgroups are passed over the same way (one mesh's dispatch among smaller ones).
 
+mod replay;
+
 use super::cp::{Cp, Space};
 use super::desc::Tsharp;
 use std::collections::{BTreeMap, HashMap};
@@ -116,6 +118,7 @@ fn checks_per_shader() -> u32 {
 /// Whether this dispatch is to be checked.
 pub fn wanted(cp: &Cp) -> bool {
     let Some(c) = cfg() else { return false };
+    if replay::enabled() && !super::capture::capturing() { return false; }
     let a = cs_addr(cp);
     (c.addrs.contains(&a) || (c.ordered && super::shaders::uses_ordered_count(a)) || starts_with_code(a, &c.codes)) && DONE.lock().unwrap().get_or_insert_with(HashMap::new).get(&a).copied().unwrap_or(0) < checks_per_shader()
 }
@@ -139,10 +142,12 @@ struct Env {
     written_images: HashMap<u64, [u32; 8]>,
     unmapped: u32,
     missing_images: u32,
+    replay: Option<replay::Record>,
 }
 
 impl Env {
     fn image(&mut self, t: &[u32; 8], level: u32) -> Option<&Img> {
+        if let Some(r) = self.replay.as_mut() { r.image(t); }
         let ts = Tsharp::decode(t);
         self.images
             .entry((ts.base, level))
@@ -158,9 +163,11 @@ impl rdna::emu::Env for Env {
             // table say, whose zero skips the hook.)
             self.unmapped += 1;
             out.fill(0);
+            if let Some(r) = self.replay.as_mut() { r.unmapped(addr, out.len()); }
             return true;
         }
         unsafe { std::ptr::copy_nonoverlapping(::platform::guestspace::host(addr as u64) as *const u8, out.as_mut_ptr(), out.len()) };
+        if let Some(r) = self.replay.as_mut() { r.observe(addr, out); }
         for (k, b) in out.iter_mut().enumerate() {
             if let Some(&x) = self.writes.get(&(addr + k as u64)) {
                 *b = x;
@@ -170,6 +177,12 @@ impl rdna::emu::Env for Env {
     }
 
     fn write(&mut self, addr: u64, data: &[u8]) {
+        if let Some(r) = self.replay.as_mut() {
+            if super::cp::guest_readable(addr, data.len() as u64) {
+                let before = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr) as *const u8, data.len()) };
+                r.observe(addr, before);
+            } else { r.unmapped(addr, data.len()); }
+        }
         for (k, &b) in data.iter().enumerate() {
             self.writes.insert(addr + k as u64, b);
         }
@@ -368,7 +381,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         probe: super::shaders::probe_for(addr),
     };
     let n = (c.groups as u64).min(total).max(1);
-    let mut env = Env { writes: BTreeMap::new(), images: HashMap::new(), texels: HashMap::new(), written_images: HashMap::new(), unmapped: 0, missing_images: 0 };
+    let mut env = Env { writes: BTreeMap::new(), images: HashMap::new(), texels: HashMap::new(), written_images: HashMap::new(), unmapped: 0, missing_images: 0, replay: replay::Record::new(addr) };
     let mut errors = Vec::new();
     let mut steps = 0;
     let mut per_group: Vec<(u64, [u32; 3])> = Vec::new();
@@ -458,6 +471,9 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
             }
         }
     }
+    if let Some(r) = env.replay.as_ref() {
+        r.before(&env, &launch, groups, &errors, n, total);
+    }
     if env.writes.len() < c.min_bytes && env.texels.is_empty() {
         // (Too little written: not compared, not counted.)
         if let Some(d) = DONE.lock().unwrap().as_mut().and_then(|d| d.get_mut(&addr)) {
@@ -477,6 +493,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
 
 /// Compares the interpreter's writes with the GPU's (after the dispatch completed).
 pub fn compare(p: Pending) {
+    if let Some(r) = p.env.replay.as_ref() { r.after(&p.env); }
     let addr = p.addr;
     for e in p.errors.iter().take(5) {
         crate::warn!("emu check: cs {addr:#x}: {e}");
