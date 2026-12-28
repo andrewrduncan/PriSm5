@@ -31265,3 +31265,7 @@ mod array_views_tests;
 #[cfg(all(test, gpu_vulkan))]
 #[path = "images_depth_feed_tests.rs"]
 mod depth_feed_tests;
+
+#[cfg(all(test, gpu_vulkan))]
+#[path = "images_fragment_reduction_tests.rs"]
+mod fragment_reduction_tests;
