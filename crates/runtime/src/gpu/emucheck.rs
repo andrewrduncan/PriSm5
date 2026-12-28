@@ -359,6 +359,8 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         }
         return None;
     }
+    let mut replay = replay::Record::new(addr);
+    if let (Some(r), Ok(p)) = (replay.as_mut(), prepared.as_ref()) { r.bound_buffers(p); }
     let resources = prepared.map(|p| super::shaders::describe_resources(&p)).unwrap_or_default();
     let sh = |i: u32| cp.reg(Space::Sh, i);
     let rsrc2 = sh(0x213);
@@ -381,7 +383,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         probe: super::shaders::probe_for(addr),
     };
     let n = (c.groups as u64).min(total).max(1);
-    let mut env = Env { writes: BTreeMap::new(), images: HashMap::new(), texels: HashMap::new(), written_images: HashMap::new(), unmapped: 0, missing_images: 0, replay: replay::Record::new(addr) };
+    let mut env = Env { writes: BTreeMap::new(), images: HashMap::new(), texels: HashMap::new(), written_images: HashMap::new(), unmapped: 0, missing_images: 0, replay };
     let mut errors = Vec::new();
     let mut steps = 0;
     let mut per_group: Vec<(u64, [u32; 3])> = Vec::new();

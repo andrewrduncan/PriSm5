@@ -59,6 +59,21 @@ impl Record {
         }
     }
 
+    /// Retain complete direct bindings as well as the pointer targets the interpreter
+    /// reaches. This keeps header/view/argument records even when a branch skips them.
+    pub(super) fn bound_buffers(&mut self, p: &super::super::shaders::Prepared) {
+        for r in &p.resources {
+            let super::super::shaders::Resolved::Buffer(v) = r else { continue };
+            let Some(n) = v.byte_size().filter(|&n| n > 0) else { continue };
+            if n > MAX_BYTES as u64 || !super::super::cp::guest_readable(v.base, n) {
+                self.reads.omitted += 1;
+                continue;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(v.base) as *const u8, n as usize) };
+            self.observe(v.base, bytes);
+        }
+    }
+
     pub(super) fn observe(&mut self, addr: u64, bytes: &[u8]) { self.reads.observe(addr, bytes); }
 
     pub(super) fn image(&mut self, raw: &[u32; 8]) {
