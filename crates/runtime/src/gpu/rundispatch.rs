@@ -1903,3 +1903,7 @@ mod tests {
         assert!(crate::gpu::images::MS_READ_RESOLVED.load(std::sync::atomic::Ordering::Relaxed) > 0, "read through the resolve");
     }
 }
+
+#[cfg(all(test, gpu_vulkan, target_os = "linux"))]
+#[path = "open_buffer_extent_test.rs"]
+mod open_buffer_extent_test;
