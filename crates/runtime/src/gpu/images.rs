@@ -17432,7 +17432,7 @@ impl Images {
         if !rides {
             self.one_shot(copy);
         }
-        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: prev.used });
         // Growth changes the layer extent, not the guest tiling. Keep the known
         // color layout so later compatible views can identify this same memory.
         if !new_key.ty3d && !new_key.cube && !is_depth(new_key.format) {
@@ -26280,6 +26280,73 @@ mod promote_tests {
         }
         super::super::exec::STENCIL_FEED_BY_BITS.store(false, Relaxed);
         assert!(export, "the device has VK_EXT_shader_stencil_export (the export way ran)");
+    }
+
+    #[cfg(gpu_vulkan)]
+    fn copied_contents_history_case(grow: bool) {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let key = ImageKey { base: 0x8100_0000, format: hal::Format::R32_SFLOAT,
+            width: 4096, height: 4096, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
+        let size = key.width as u64 * key.height as u64 * 4;
+        let (buf, _keep, at) = hal::host_buffer(size, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
+        let host = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, size as usize / 4) };
+        host.fill(0.375f32.to_bits());
+        let region = hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: key.width, height: key.height, depth: 1 } };
+        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        let (written, order) = with(|im| {
+            let (image, mem, bytes) = im.create_in(key, true).unwrap();
+            assert!(<hal::B as hal::Backend>::in_system(&mem));
+            im.to_general(image, key.format);
+            im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.copy_buffer_to_image(buf, image, hal::Layout::General, &[region]);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+            });
+            im.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true,
+                source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]),
+                checked_frame: 0, write_gen: 0, unsequenced_write: true, block_gen: 0,
+                gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(),
+                span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0,
+                mem, bytes, used: UseStamp::new(0) });
+            im.note_filled(&key);
+            (im.map[&key].used.last_written(), im.map[&key].used.order())
+        });
+        let into = with(|im| {
+            if grow { im.grow_layers(key, 2).unwrap() }
+            else { assert!(im.promote_image(key).unwrap(), "an actual backing move"); key }
+        });
+        host.fill(0);
+        let (after_written, after_order) = with(|im| {
+            let image = im.map[&into].image;
+            im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                cmd.copy_image_to_buffer(image, hal::Layout::General, buf, &[region]);
+                cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST,
+                    &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+            });
+            (im.map[&into].used.last_written(), im.map[&into].used.order())
+        });
+        assert!(host.iter().all(|&v| v == 0.375f32.to_bits()), "every copied texel survived");
+        assert_eq!(after_written, written, "copied contents retain the fill's frame");
+        assert_eq!(after_order, order, "a backing replacement retains the contents writer's order");
+    }
+
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_grown_image_keeps_its_copied_contents_history() {
+        copied_contents_history_case(true);
+    }
+
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_promoted_image_keeps_its_copied_contents_history() {
+        copied_contents_history_case(false);
     }
 
     /// Targets cleared as a pass begins (the driver's fast clear, its compression kept) and drawn on
