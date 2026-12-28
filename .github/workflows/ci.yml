@@ -48,6 +48,33 @@ jobs:
         run: python3 tools/check-crate-deps.py
       - name: Build the reorganization's crates
         run: cargo check --locked -p prism-util -p guest-gpu -p gpu-backend -p platform -p gpu-hal -p backend-vulkan
+  game-macos:
+    # The game and its tests compile for macOS (Metal). Only the packages' job did that, after a
+    # merge, so shared code naming something only the Vulkan backend has reached main three times
+    # (runs 52216573033, 52223268387 and 52250402930, 2026-12-28). No tests run here: they need an
+    # M-series GPU of their own (scripts/test-mac.sh, in release.yml). Not when release.yml calls
+    # this workflow: its own Mac builds and tests the same commit.
+    name: Game compiles (macOS)
+    if: github.workflow == 'CI'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Rust (stable)
+        run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: game-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: game-${{ runner.os }}-
+      - name: cargo check -p prism5 (with its tests)
+        run: cargo check --locked -p prism5 --all-targets
   os:
     name: PriSm5 OS (${{ matrix.os }})
     strategy:
