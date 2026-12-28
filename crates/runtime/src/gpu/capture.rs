@@ -509,7 +509,32 @@ pub fn wants_inputs(addr: u64) -> bool {
     CAPTURE_ON.load(Ordering::Relaxed) && inputs_listed(addr)
 }
 
-fn input_buffer_bytes(base: u64, n: u64, _mirrored: bool) -> Result<Vec<u8>, String> {
+fn input_buffer_bytes(base: u64, n: u64, mirrored: bool) -> Result<Vec<u8>, String> {
+    if mirrored {
+        // Live slots and the main span use the same placement lookup. Never
+        // back or upload a range while measuring it, or substitute guest bytes
+        // when its card readback fails.
+        let aligned = base & !3;
+        let bias = base - aligned;
+        let size = (bias + n).next_multiple_of(4);
+        if !super::resident::backed_now(aligned, size) {
+            return Err("mirror range is not backed".into());
+        }
+        let (src, _) = super::resident::mirror_buffer().ok_or("no mirror")?;
+        let offset = super::resident::mirror_at(aligned);
+        let (dst, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST)?;
+        let read = super::resident::one_off_now(|raw| {
+            let cmd = hal::Cmd::raw(raw);
+            cmd.barrier(hal::Stages::ALL, hal::Stages::TRANSFER,
+                &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ)], &[]);
+            cmd.copy_buffer(src, dst, &[hal::BufferCopy { src_offset: offset, dst_offset: 0, size }]);
+            cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST,
+                &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+        });
+        let bytes = read.map(|_| unsafe { std::slice::from_raw_parts(ptr.add(bias as usize), n as usize) }.to_vec());
+        hal::free_buffer(dst, mem);
+        return bytes;
+    }
     if !super::cp::guest_readable(base, n) {
         return Err("guest range is not readable".into());
     }
@@ -539,9 +564,24 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
             if let Some(n) = v.byte_size().filter(|&n| n > 0 && n <= 128 << 20 && super::cp::guest_readable(v.base, n)) {
                 let name = format!("{flip}_{event:04}_{i:02}_{:010x}_s{}.bin", v.base, v.stride);
                 let mirrored = super::fe2::on() && super::fe2::placed(v.base, n);
-                if let Ok(bytes) = input_buffer_bytes(v.base, n, mirrored) {
-                    let _ = std::fs::write(dir.join(&name), bytes);
-                    let _ = writeln!(s, "      input: {name}");
+                let source = if mirrored { "fe2 mirror" } else { "guest memory" };
+                let result = (|| -> Result<String, String> {
+                    let guest = input_buffer_bytes(v.base, n, false)?;
+                    if mirrored {
+                        let guest_name = name.replace(".bin", "_guest.bin");
+                        std::fs::write(dir.join(&guest_name), &guest).map_err(|e| e.to_string())?;
+                        let bytes = input_buffer_bytes(v.base, n, true)?;
+                        let different = bytes.iter().zip(&guest).filter(|(a, b)| a != b).count();
+                        std::fs::write(dir.join(&name), bytes).map_err(|e| e.to_string())?;
+                        Ok(format!("; guest beside it: {guest_name}; {different}/{n} bytes differ"))
+                    } else {
+                        std::fs::write(dir.join(&name), guest).map_err(|e| e.to_string())?;
+                        Ok(String::new())
+                    }
+                })();
+                match result {
+                    Ok(note) => { let _ = writeln!(s, "      input: {name} from {source}{note}; V# {:08x?}", v.raw); }
+                    Err(e) => { let _ = writeln!(s, "      input: {name} from {source} failed: {e}; V# {:08x?}", v.raw); }
                 }
             }
             continue;
