@@ -272,7 +272,7 @@ fn live_done() {
 /// 498 graphics pipelines at their draw in its first cutscenes (fb1, 2026-12-20: 8.8 s and
 /// 5.1 s on the command processors, nearly all made from stored binaries). From the session's
 /// start the precompile workers, at the lowest priority, now make and keep the pipelines the
-/// last sessions used (`pipeuse::ahead_rank`: `DS_PIPE_AHEAD_SESSIONS`, 1) whose binaries the
+/// last sessions used (`pipeuse::ahead_rank`: `DS_PIPE_AHEAD_SESSIONS`, 2) whose binaries the
 /// pipeline store holds, in the order of their first use then: from the exact key specs
 /// (compute) and the learned recipes (graphics) with the programs' kept code. Never a compile:
 /// one not stored stays with its first use. Needs no shader objects (a title may create none).

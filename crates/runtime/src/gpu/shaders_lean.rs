@@ -670,8 +670,6 @@ fn compile_loads_last(plan: &Plan, nodes: &mut Build) -> Option<Vec<Load>> {
 /// This thread's compiled plan for `key` (compiled from the full path's per-plan facts on
 /// first use; None while the full path has not made the plan).
 fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>> {
-    #[cfg(test)]
-    let _plan_total = super::prep_profile::Scope::new(1);
     let wide_mode = lane_mode();
     let hit = PLANS.with(|t| t.borrow_mut().get(key, ways(), |p| p.wide_mode == wide_mode));
     if hit.is_some() {
@@ -683,8 +681,6 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     if repeated {
         MEMO[1].fetch_add(1, Ordering::Relaxed);
     }
-    #[cfg(test)]
-    let plan_resources = super::prep_profile::Scope::new(2);
     let mut nodes = Build::default();
     let mut res = Vec::with_capacity(plan.resources.len());
     let mut ok = plan.errors.is_empty();
@@ -737,10 +733,6 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         let expr = matches!(r.dwords.first(), Some(Prov::Expr(_)));
         res.push(Res { parts, expr, kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords), table, image_dim: super::image_dim_key(key, insts, &plan, i, stage) });
     }
-    #[cfg(test)]
-    drop(plan_resources);
-    #[cfg(test)]
-    let plan_loads = super::prep_profile::Scope::new(3);
     ROOT_FAIL.with(|c| c.set(0));
     if compile_loads(&plan, &mut nodes).is_none() {
         let w = if ROOT_FAIL.with(|c| c.get()) == 0 { 6 } else { chain_why() };
@@ -750,10 +742,6 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         whys |= 1 << w;
         ok = false;
     }
-    #[cfg(test)]
-    drop(plan_loads);
-    #[cfg(test)]
-    let plan_facts = super::prep_profile::Scope::new(4);
     let has_buffers = plan.resources.iter().any(|r| r.kind == ResKind::Buffer);
     let fmt_mask = if has_buffers { super::LOCAL_FORMATS.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::shared_scan(1, key, || super::format_resources(insts, &plan)))) } else { 0 };
     let compute = stage == Stage::Compute;
@@ -764,10 +752,6 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     let cmp = if any_image { super::compare_images(key, insts, &plan) } else { 0 };
     let n = plan.resources.len();
     let wide = nodes.len() > MAX_NODES || nodes.iter().any(|(_, n)| n.words.is_some());
-    #[cfg(test)]
-    drop(plan_facts);
-    #[cfg(test)]
-    let _plan_alloc = super::prep_profile::Scope::new(5);
     let lp = Rc::new(LeanPlan {
         key,
         wide_mode,
@@ -1386,8 +1370,11 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
             ResKind::Image => {
                 let t = Tsharp::decode(&w);
-                super::keep_image_dim_check(&mut dim_checks, i, t, r.image_dim);
-                let dim_key = r.image_dim.filter(|_| super::image_dim_keys());
+                if super::image_dim_check() {
+                    let facts = super::image_facts_of(lp.key, &insts, &lp.plan, i);
+                    super::keep_image_dim_check(&mut dim_checks, i, t, r.image_dim, super::legacy_image_bound(&t, facts, r.expr));
+                }
+                let dim_key = super::image_binding_key(r.image_dim, t.dim());
                 // (A picked T# naming no usable texture is a null image with its instructions'
                 // dimension on the full path: left to it.)
                 if r.delegate && !r.written && matches!(lp.plan.resources[i].dwords[0], Prov::Expr(_)) && (!t.has_address() || super::super::images::vk_format(t.format).is_none() || t.dim().is_none()) {
@@ -1398,7 +1385,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 // (None bound, as the full path has it: `ResKind::Image` in `prepare`. The
                 // dimension is known once that path met such a slot of this program.)
                 let dim = t.dim().filter(|_| t.has_address());
-                let none = dim_key.is_some_and(|k| dim.is_some_and(|d| !super::dim_fits_strict(k.inst, d))) || dim.is_none() || !r.written && (t.is_fmask() || super::odd_null() && super::super::images::vk_format(t.format).is_none());
+                let none = dim.is_none() || !r.written && (t.is_fmask() || super::odd_null() && super::super::images::vk_format(t.format).is_none());
                 if none {
                     let known = if let Some(k) = dim_key { Some(k.dim) } else if !r.written || super::super::hal::caps().null_images { super::table_dim_known(lp.key, i) } else { None };
                     let Some(dim) = known else {
@@ -2181,87 +2168,14 @@ mod bench {
         }
     }
 
-    #[inline(never)]
-    fn timed_loads(
-        plan: &Plan,
-        initial: &Build,
-        compiler: fn(&Plan, &mut Build) -> Option<Vec<Load>>,
-    ) -> (u128, Option<Vec<Load>>, Build, u64, u8) {
-        let mut nodes = initial.clone();
-        ROOT_FAIL.with(|v| v.set(0));
-        let hashes = super::super::PTR_HASHES_DONE.with(|v| v.get());
-        let start = std::time::Instant::now();
-        let result = std::hint::black_box(compiler)(
-            std::hint::black_box(plan),
-            std::hint::black_box(&mut nodes),
-        );
-        let ns = start.elapsed().as_nanos();
-        let hashes = super::super::PTR_HASHES_DONE.with(|v| v.get()) - hashes;
-        let why = ROOT_FAIL.with(|v| v.get());
-        (ns, result, nodes, hashes, why)
-    }
-
-    fn race_scalar_loads(key: u64, plan: &Plan, existing: &Build) {
-        for (context, initial) in [("empty", Build::default()), ("existing", existing.clone())] {
-            for pair in 0..20 {
-                let mut ns = [0u128; 2];
-                let mut hashes = [0u64; 2];
-                for iteration in 0..20 {
-                    let mut answers = Vec::new();
-                    for variant in if (pair + iteration) % 2 == 0 {
-                        [0, 1]
-                    } else {
-                        [1, 0]
-                    } {
-                        let f: fn(&Plan, &mut Build) -> Option<Vec<Load>> = if variant == 0 {
-                            compile_loads_original
-                        } else {
-                            compile_loads_last
-                        };
-                        let (time, result, nodes, hash_count, why) = timed_loads(plan, &initial, f);
-                        ns[variant] += time;
-                        hashes[variant] += hash_count;
-                        answers.push((result, nodes, why));
-                    }
-                    let (a, b) = (&answers[0], &answers[1]);
-                    assert_eq!(a.0, b.0, "scalar load words and root IDs");
-                    assert_eq!(a.1.v, b.1.v, "identical node construction order");
-                    assert_eq!(a.1.parts, b.1.parts, "identical expression part numbering");
-                    assert_eq!(a.1.at, b.1.at);
-                    assert_eq!(a.1.part_at, b.1.part_at);
-                    assert_eq!(a.2, b.2, "identical refusal");
-                }
-                println!(
-                    "scalar_last,{key:016x},{context},{pair},{},{},{:.1},{:.1},{},{}",
-                    plan.loads.len(),
-                    plan.chain_count,
-                    ns[0] as f64 / 20.0,
-                    ns[1] as f64 / 20.0,
-                    hashes[0] / 20,
-                    hashes[1] / 20
-                );
-            }
-        }
-    }
-
     #[test]
     #[ignore]
     fn bench_recorded_draws() {
-        SCALAR_LAST.with(|v| v.set(false));
         crate::mem::reserve_guest_range().unwrap();
-        for path in std::env::var("DS_BENCH_DRAWS")
-            .expect("DS_BENCH_DRAWS")
-            .split(',')
-        {
+        for path in std::env::var("DS_BENCH_DRAWS").expect("DS_BENCH_DRAWS").split(',') {
             let b = std::fs::read(path).unwrap();
-            let f: Vec<u32> = b
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            let (ps, vs) = (
-                f[2] as u64 | (f[3] as u64) << 32,
-                f[4] as u64 | (f[5] as u64) << 32,
-            );
+            let f: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let (ps, vs) = (f[2] as u64 | (f[3] as u64) << 32, f[4] as u64 | (f[5] as u64) << 32);
             let (na, nb) = (f[6] as usize, f[7] as usize);
             let mut i = 8;
             for (a, n) in [(ps, na), (vs, nb)] {
@@ -2277,48 +2191,15 @@ mod bench {
             let mut draws = Vec::new();
             while i < f.len() {
                 let sh = f[i + 2..i + 258].to_vec();
-                let (nu, nr, nw) = (
-                    f[i + 258] as usize,
-                    f[i + 259] as usize,
-                    f[i + 260] as usize,
-                );
+                let (nu, nr, nw) = (f[i + 258] as usize, f[i + 259] as usize, f[i + 260] as usize);
                 i += 261 + nu;
-                let ranges = (0..nr)
-                    .map(|k| {
-                        (
-                            f[i + 3 * k] as u64 | (f[i + 3 * k + 1] as u64) << 32,
-                            f[i + 3 * k + 2],
-                        )
-                    })
-                    .collect();
+                let ranges = (0..nr).map(|k| (f[i + 3 * k] as u64 | (f[i + 3 * k + 1] as u64) << 32, f[i + 3 * k + 2])).collect();
                 i += 3 * nr;
-                draws.push(Draw {
-                    sh,
-                    ranges,
-                    words: f[i..i + nw].to_vec(),
-                });
+                draws.push(Draw { sh, ranges, words: f[i..i + nw].to_vec() });
                 i += nw;
             }
-            let prep = |d: &Draw| {
-                super::super::prepare_ps(&Regs {
-                    sh: &d.sh,
-                    ctx: &ctx,
-                })
-            };
-            super::super::prep_profile::take();
-            super::super::prep_profile::enable(true);
-            let first = draws.first().map(|d| {
-                set(d);
-                prep(d).map(|_| ())
-            });
-            super::super::prep_profile::enable(false);
-            for (name, ns) in super::super::prep_profile::NAMES
-                .iter()
-                .zip(super::super::prep_profile::take())
-            {
-                println!("prep_first,{ps:016x},{name},{ns}");
-            }
-            if let Some(Err(why)) = first {
+            let prep = |d: &Draw| super::super::prepare_ps(&Regs { sh: &d.sh, ctx: &ctx });
+            if let Some(Err(why)) = draws.first().map(|d| { set(d); prep(d).map(|_| ()) }) {
                 println!("{ps:#x}: left out: {why}");
                 continue;
             }
@@ -2341,11 +2222,7 @@ mod bench {
                     assert!(tune::set("shared_parts", on));
                     // (A setting's change drops the templates the lane starts from: made again first.)
                     prep(d).unwrap();
-                    let before = (
-                        STATS[0].load(Ordering::Relaxed),
-                        PARTS_MADE.with(|c| c.get()),
-                        super::super::LEAVES_MADE.with(|c| c.get()),
-                    );
+                    let before = (STATS[0].load(Ordering::Relaxed), PARTS_MADE.with(|c| c.get()), super::super::LEAVES_MADE.with(|c| c.get()));
                     let p = prep(d).unwrap();
                     lean += STATS[0].load(Ordering::Relaxed) - before.0;
                     let s = &mut sums[on as usize];
@@ -2356,44 +2233,18 @@ mod bench {
                     got.push(p);
                 }
                 let recorded: Vec<(u64, u64)> = d.ranges.iter().map(|r| (r.0, r.1 as u64)).collect();
-                let c = got
-                    .iter()
-                    .map(|p| covered(&p.found.reads))
-                    .collect::<Vec<_>>();
+                let c = got.iter().map(|p| covered(&p.found.reads)).collect::<Vec<_>>();
                 let d = differences(&got[0], &got[1]);
-                assert!(
-                    d.is_empty() && got[0].sgpr_data == got[1].sgpr_data,
-                    "{d:?}"
-                );
+                assert!(d.is_empty() && got[0].sgpr_data == got[1].sgpr_data, "{d:?}");
                 assert_eq!(c[0], c[1]);
                 same += (c[1] == covered(&recorded)) as u32;
             }
             let n = draws.len() as u64;
-            println!(
-                "{ps:#x}: {n} draws, {lean} of {} by the lane, both ways equal; bytes read as recorded in {same}",
-                2 * n
-            );
-            let why: Vec<String> = (1..WHY_NAMES.len())
-                .map(|k| (WHY_NAMES[k], WHY[k].swap(0, Ordering::Relaxed)))
-                .filter(|w| w.1 != 0)
-                .map(|(k, n)| format!("{k} {n}"))
-                .collect();
-            println!(
-                "  left to the full path as unsupported: {}",
-                if why.is_empty() {
-                    "none".into()
-                } else {
-                    why.join(", ")
-                }
-            );
+            println!("{ps:#x}: {n} draws, {lean} of {} by the lane, both ways equal; bytes read as recorded in {same}", 2 * n);
+            let why: Vec<String> = (1..WHY_NAMES.len()).map(|k| (WHY_NAMES[k], WHY[k].swap(0, Ordering::Relaxed))).filter(|w| w.1 != 0).map(|(k, n)| format!("{k} {n}")).collect();
+            println!("  left to the full path as unsupported: {}", if why.is_empty() { "none".into() } else { why.join(", ") });
             for (on, s) in sums.iter().enumerate() {
-                println!(
-                    "  shared_parts {on}: a draw reads {} ranges, {} words; parts worked out {}, tree leaves and loads {}",
-                    s[0] / n,
-                    s[1] / n,
-                    s[2] / n,
-                    s[3] / n
-                );
+                println!("  shared_parts {on}: a draw reads {} ranges, {} words; parts worked out {}, tree leaves and loads {}", s[0] / n, s[1] / n, s[2] / n, s[3] / n);
             }
             let d = &draws[draws.len() / 2];
             set(d);
@@ -2410,10 +2261,7 @@ mod bench {
             for v in &mut us {
                 v.sort_by(f64::total_cmp);
             }
-            println!(
-                "  one draw over and over, us a preparation (median of 20 x 250): 0: {:.2}, 1: {:.2}",
-                us[0][10], us[1][10]
-            );
+            println!("  one draw over and over, us a preparation (median of 20 x 250): 0: {:.2}, 1: {:.2}", us[0][10], us[1][10]);
             // Evict only the compiled lean plan (and its translations). Analysis,
             // code, descriptor memory and the full-path translation remain warm.
             assert!(tune::set("lean", 1));
@@ -2421,92 +2269,21 @@ mod bench {
             println!("memo_replay,program,pair,cold_ns,warm_ns");
             for pair in 0..20 {
                 let mut ns = [0u128; 2];
-                let mut phase_ns = [[0u64; super::super::prep_profile::N]; 2];
                 for j in 0..100 {
-                    for cold in if (pair + j) % 2 == 0 {
-                        [true, false]
-                    } else {
-                        [false, true]
-                    } {
+                    for cold in if (pair + j) % 2 == 0 { [true,false] } else { [false,true] } {
                         if cold {
                             PLANS.with(|t| {
-                                for e in &mut t.borrow_mut().v {
-                                    *e = None;
-                                }
+                                for e in &mut t.borrow_mut().v { *e = None; }
                             });
                         }
-                        super::super::prep_profile::take();
-                        super::super::prep_profile::enable(true);
                         let t0 = std::time::Instant::now();
                         let p = prep(d).unwrap();
                         ns[(!cold) as usize] += t0.elapsed().as_nanos();
-                        super::super::prep_profile::enable(false);
-                        for (dst, src) in phase_ns[(!cold) as usize]
-                            .iter_mut()
-                            .zip(super::super::prep_profile::take())
-                        {
-                            *dst += src;
-                        }
                         std::hint::black_box(p);
                     }
                 }
-                println!(
-                    "memo_replay,{ps:016x},{pair},{:.2},{:.2}",
-                    ns[0] as f64 / 100.0,
-                    ns[1] as f64 / 100.0
-                );
-                for (i, name) in super::super::prep_profile::NAMES.iter().enumerate() {
-                    println!(
-                        "prep_phase,{ps:016x},{pair},{name},{:.2},{:.2}",
-                        phase_ns[0][i] as f64 / 100.0,
-                        phase_ns[1][i] as f64 / 100.0
-                    );
-                }
+                println!("memo_replay,{ps:016x},{pair},{:.2},{:.2}",ns[0] as f64 / 100.0,ns[1] as f64 / 100.0);
             }
-            let p = prep(d).unwrap();
-            let plan_key = p.code_hash
-                ^ (p.tr.spec.user_sgprs as u64) << 48
-                ^ (p.tr.spec.user_base as u64) << 56
-                ^ super::super::plan_mode(p.code_hash);
-            let lp = PLANS
-                .with(|t| t.borrow_mut().get(plan_key, ways(), |_| true))
-                .unwrap();
-            race_scalar_loads(ps, &lp.plan, &lp.nodes.borrow());
-            for shared_parts in [0, 1] {
-                assert!(tune::set("shared_parts", shared_parts));
-                prep(d).unwrap();
-                for pair in 0..20 {
-                    let mut ns = [0u128; 2];
-                    for iteration in 0..50 {
-                        let mut answers = Vec::new();
-                        for variant in if (pair + iteration) % 2 == 0 {
-                            [0, 1]
-                        } else {
-                            [1, 0]
-                        } {
-                            SCALAR_LAST.with(|v| v.set(variant == 1));
-                            PLANS.with(|t| {
-                                for e in &mut t.borrow_mut().v {
-                                    *e = None;
-                                }
-                            });
-                            let start = std::time::Instant::now();
-                            let answer = prep(d).unwrap();
-                            ns[variant] += start.elapsed().as_nanos();
-                            answers.push(answer);
-                        }
-                        assert!(differences(&answers[0], &answers[1]).is_empty());
-                        assert_eq!(answers[0].sgpr_data, answers[1].sgpr_data);
-                        assert_eq!(covered(&answers[0].reads), covered(&answers[1].reads));
-                    }
-                    println!(
-                        "scalar_last_caller,{ps:016x},{shared_parts},{pair},{:.1},{:.1}",
-                        ns[0] as f64 / 50.0,
-                        ns[1] as f64 / 50.0
-                    );
-                }
-            }
-            SCALAR_LAST.with(|v| v.set(true));
         }
     }
 }
