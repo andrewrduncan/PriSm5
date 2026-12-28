@@ -1491,7 +1491,7 @@ mod tests {
     #[test]
     fn views_follow_section_pages() {
         // (Its alias slots end below the 47-bit limit, and clear of the program at 0x55...)
-        let base = if cfg!(target_os = "linux") { 0x3000_0000_0000u64 } else { 0x6000_0000_0000u64 };
+        let base = if cfg!(any(target_os = "linux", target_os = "macos")) { 0x3000_0000_0000u64 } else { 0x6000_0000_0000u64 };
         #[cfg(unix)]
         assert!(section_view(Sec::Anon).is_err(), "not set up yet");
         reserve(base, 1 << 30, 64 << 20, 64 << 20, || false).expect("reserving the test range");

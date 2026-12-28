@@ -77,7 +77,7 @@ mod tests {
             assert!(stdout.contains("1 passed"), "section facade child did not run: {stdout}");
             return;
         }
-        let base = if cfg!(target_os = "linux") { 0x3000_0000_0000u64 } else { 0x6000_0000_0000u64 };
+        let base = if cfg!(any(target_os = "linux", target_os = "macos")) { 0x3000_0000_0000u64 } else { 0x6000_0000_0000u64 };
         let k = 0x10000u64;
         reserve(base, 1 << 30, 64 << 20, 64 << 20).unwrap();
         map_view(base, 2 * k, Sec::Dmem, 0, PAGE_READWRITE).unwrap();
