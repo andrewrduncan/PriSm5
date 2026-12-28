@@ -5084,6 +5084,7 @@ pub(crate) fn bvh_hw() -> bool {
 /// the specs earlier sessions kept (`precompile::exact_work`): a preparation on a device whose modes
 /// changed then makes the variants its dispatches look up (the review of 2026-11-23 night).
 pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
+    spec.tr_set = table_policy_set(spec.tr_set, table_dim_keys());
     spec.per_lane = false;
     spec.lane_votes = false;
     if super::tune::per_lane() != 0 && per_lane_program(code_hash) && !plain_modes() {
@@ -5451,7 +5452,7 @@ fn marks_held_wanted() -> bool {
 fn tr_set_in_force() -> u32 {
     use rdna::translate::tr_set as bit;
     let asked = super::tune::tr_set();
-    let set = set_in_force(asked);
+    let set = table_policy_set(set_in_force(asked), table_dim_keys());
     if set == 0 {
         return 0;
     }
@@ -5468,6 +5469,11 @@ fn tr_set_in_force() -> u32 {
         crate::info!("translation set: tr_set {asked} asked for, {set} in force ({floats}{})", if set != asked { "; bit 128 (once the fixed addresses) means nothing now" } else { "" });
     }
     set
+}
+
+fn table_policy_set(set: u32, on: bool) -> u32 {
+    let bit = rdna::translate::tr_set::TABLE_DIM_KEYS;
+    (set & !bit) | if on { bit } else { 0 }
 }
 
 /// [`tr_set_in_force`]'s rule: a set without its `GIVEN` bit is none, a given one loses the retired
@@ -7564,7 +7570,18 @@ pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resource
 }
 
 pub(crate) fn key_learned_spec(code: u64, insts: &[rdna::Inst], plan: &Plan, spec: &mut Spec) {
+    spec.tr_set = table_policy_set(spec.tr_set, table_dim_keys());
     key_learned(code, insts, plan, &mut spec.resources);
+    // Table bindings and stored recipes must select the same instruction-shaped view.
+    if dim_by_instructions() && table_dim_keys() {
+        for (r, resource) in spec.resources.iter_mut().enumerate() {
+            if plan.resources.get(r).is_some_and(|x| x.kind == ResKind::ImageTable && !x.written)
+                && table_keyed(code, insts, plan, r).0 == Some(ImageDim::D1)
+                && let ResSpec::Image { dim, .. } = resource {
+                *dim = ImageDim::D1;
+            }
+        }
+    }
     if !image_dim_keys() { return; }
     let key = code ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ plan_mode(code);
     for (r, resource) in spec.resources.iter_mut().enumerate() {
@@ -8259,7 +8276,7 @@ fn a_runtime_written_buffer_refuses_its_program_unless_told() {
 }
 
 /// An image table's key by its instructions (`dim_by_instructions`): the dimension when they
-/// address it only as 2D or only as a 2D array, and whether they only sample it (then it is
+/// address it only as 1D, 2D or a 2D array, and whether they only sample it (then it is
 /// declared float, and textures of integer formats read 0). GTA 6's bindless tables hold 2D
 /// textures, 2D arrays, cubes and integer textures side by side; keyed by their first usable
 /// entry, its 13-18K-instruction compute programs (600K+ SPIR-V words, 1-2 s each to compile)
@@ -8275,28 +8292,43 @@ fn table_keyed(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> (O
     if let Some(k) = KEYED.with(|m| m.borrow().get(&(plan_key, r)).copied()) {
         return k;
     }
-    let (mut d2, mut d2a, mut other, mut sampled, mut any) = (false, false, false, true, false);
+    let (mut mask, mut sampled, mut any) = (0u8, true, false);
     for i in insts.iter().filter(|i| i.enc == rdna::Enc::Mimg) {
-        if plan.inst_res.get(&i.pc).is_none_or(|&(x, _)| x != r) {
-            continue;
-        }
+        if plan.inst_res.get(&i.pc).is_none_or(|&(x, _)| x != r) { continue; }
         any = true;
-        match i.mimg_dim() {
-            1 => d2 = true,
-            5 => d2a = true,
-            _ => other = true,
-        }
+        mask |= 1 << i.mimg_dim();
         let n = i.name().unwrap_or("");
         sampled &= n.starts_with("image_sample") || n.starts_with("image_gather");
     }
-    let dim = match (d2, d2a, other) {
-        (true, false, false) => Some(ImageDim::D2),
-        (false, true, false) => Some(ImageDim::D2Array),
-        _ => None,
-    };
-    let k = (dim, any && sampled);
+    let resource = &plan.resources[r];
+    let d1 = table_dim_keys() && resource.kind == ResKind::ImageTable && !resource.written;
+    let k = (table_keyed_dim(mask, d1), any && sampled);
     KEYED.with(|m| m.borrow_mut().insert((plan_key, r), k));
     k
+}
+
+/// The additional 1D table rule has its own store policy switch. Other dimensions retain
+/// their existing rule until their descriptor/view combinations have output proofs too.
+fn table_dim_keys() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TABLE_DIM_KEYS").ok().as_deref() != Some("0"))
+}
+
+fn table_keyed_dim(mask: u8, d1: bool) -> Option<ImageDim> {
+    match mask {
+        1 if d1 => Some(ImageDim::D1),
+        2 => Some(ImageDim::D2),
+        32 => Some(ImageDim::D2Array),
+        _ => None,
+    }
+}
+
+fn keyed_table_fits(key: ImageDim, bound: Option<ImageDim>) -> bool {
+    match key {
+        ImageDim::D1 => matches!(bound, Some(ImageDim::D1 | ImageDim::D1Array)),
+        ImageDim::D2 | ImageDim::D2Array => matches!(bound, Some(ImageDim::D2 | ImageDim::D2Array)),
+        _ => false,
+    }
 }
 
 thread_local! {
@@ -10338,7 +10370,7 @@ fn table_picks_of(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, sto
     let fits = |t: &Tsharp| {
         let dim = t.dim();
         match keyed {
-            Some(_) => matches!(dim, Some(ImageDim::D2 | ImageDim::D2Array)),
+            Some(key) => keyed_table_fits(key, dim),
             None => (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d))),
         }
     };
@@ -11758,4 +11790,61 @@ mod code_copy_tests {
         assert_eq!(super::copy_words(p as u64, words), None);
         assert_eq!(unsafe { libc::munmap(p, page) }, 0);
     }
+}
+
+#[cfg(test)]
+mod table_shape_tests {
+    use super::*;
+
+    fn program() -> (Vec<rdna::Inst>, Plan) {
+        let insts = rdna::decode_program(&[
+            0x7e100300, 0x7e4c0280, 0x7e4e0280, 0x7e500280, 0x7e180508,
+            0x8f0c850c, 0xf42c0502, 0x18000000,
+            (0x3c << 26) | (0xf << 8), 0x00051e26, 0xbf810000,
+        ]).unwrap();
+        let plan = rdna::analysis::analyze(&insts, 12, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        (insts, plan)
+    }
+
+    #[test]
+    fn one_dim_tables_keep_one_key_whatever_the_first_entry() {
+        let (insts, plan) = program();
+        let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
+        assert_eq!(table_keyed(0x10000000000001, &insts, &plan, r).0, Some(ImageDim::D1));
+        let mut keys = Vec::new();
+        for dim in [ImageDim::D1, ImageDim::D2, ImageDim::Cube] {
+            let mut spec = Spec::from_words("s1 c 12 0 0 0 614c01e1 1,1,1 0 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - -").unwrap();
+            spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+            spec.resources[r] = ResSpec::Image { dim, class: translate::NumClass::Float, depth: false, order: 0 };
+            key_learned_spec(0x10000000000001, &insts, &plan, &mut spec);
+            assert!(matches!(spec.resources[r], ResSpec::Image { dim: ImageDim::D1, .. }));
+            keys.push(spec.to_words());
+        }
+        assert!(keys.windows(2).all(|w| w[0] == w[1]));
+        assert_eq!(table_keyed_dim(1, false), None, "reference policy");
+        assert_eq!(table_keyed_dim(3, true), None, "mixed instructions");
+        assert_eq!(table_keyed_dim(0, true), None, "no instruction");
+        assert_eq!(table_keyed_dim(8, true), None, "cube policy needs its own proof");
+        assert_ne!(table_policy_set(0, true), table_policy_set(0, false), "A/B policies have separate serialized keys");
+    }
+
+    #[test]
+    fn one_dim_tables_keep_matching_entries_and_null_stale_shapes() {
+        let texture = |ty| Tsharp::decode(&[0x2214_c000, 0x0380_0000, 0, (ty << 28) | 0x0090_0fac, 0, 0x0070_0000, 0, 0]);
+        let (one, flat, cube, array) = (texture(8), texture(9), texture(11), texture(12));
+        assert_eq!((one.dim(), flat.dim(), cube.dim()), (Some(ImageDim::D1), Some(ImageDim::D2), Some(ImageDim::Cube)));
+        let facts = ImageFacts { keyed: Some(ImageDim::D1), sampled: false, dim: ImageDim::D1, mixed: false };
+        let (entries, first) = table_picks_of(vec![Some(flat), Some(one), Some(cube), None, Some(array)], 0, facts, false);
+        assert_eq!(entries.iter().map(|t| t.map(|t| t.base)).collect::<Vec<_>>(), [None, Some(one.base), None, None, Some(array.base)]);
+        assert_eq!(first.map(|f| f.0), Some(ImageDim::D1));
+        let (entries, first) = table_picks_of(vec![Some(flat), Some(cube)], 0, facts, false);
+        assert!(entries.iter().all(Option::is_none));
+        assert_eq!(first, None);
+    }
+}
+
+#[cfg(all(test, gpu_vulkan))]
+pub(crate) fn one_dim_table_test_entries(read: Vec<Option<Tsharp>>) -> Vec<Option<Tsharp>> {
+    table_picks_of(read, 0, ImageFacts { keyed: Some(ImageDim::D1), sampled: false, dim: ImageDim::D1, mixed: false }, false).0
 }

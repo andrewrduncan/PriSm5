@@ -522,7 +522,7 @@ mod tests {
     #[test]
     fn key_switches_survive_in_the_child_but_unknown_switches_do_not() {
         use std::ffi::{OsStr, OsString};
-        let keys = ["DS_IMAGE_DIM_KEYS", "DS_ODD_NULL", "DS_NULL_SHAPE", "DS_LOD_STATS", "DS_RT_HW",
+        let keys = ["DS_TABLE_DIM_KEYS", "DS_IMAGE_DIM_KEYS", "DS_ODD_NULL", "DS_NULL_SHAPE", "DS_LOD_STATS", "DS_RT_HW",
             "DS_GPU_LENGTHS", "DS_PAIR_WAVES", "VK_DRIVER_FILES", "RADV_PERFTEST", "DS_UNKNOWN_PREPARATION_SWITCH"];
         let mut cmd = Command::new("runtime");
         for key in keys { cmd.env(key, "0"); }

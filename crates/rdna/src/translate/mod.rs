@@ -1225,6 +1225,9 @@ pub mod tr_set {
     pub const WATCHDOG_REGS: u32 = 1 << 18;
     /// Split-word page-table span checks and entry offsets ([`super::pt_index32`]); default off.
     pub const PT_INDEX32: u32 = 1 << 19;
+    /// Runtime binding policy: read-only 1D tables use the instruction-shaped view.
+    /// Kept in the specialization so reference and keyed bindings never share a store key.
+    pub const TABLE_DIM_KEYS: u32 = 1 << 20;
 }
 
 thread_local! {
