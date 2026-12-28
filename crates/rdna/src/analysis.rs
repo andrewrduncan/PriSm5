@@ -2528,7 +2528,7 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
     }
     // Every possible scalar writer kills the old fact, even when step_values
     // does not model its result. Only this instruction's proven result survives.
-    st.ranges.retain(|x| !crate::translate::may_write_sgpr(ins, x.0));
+    st.ranges.retain(|x| !crate::translate::may_write_sgpr_word(ins, x.0));
     if let Some(range) = range.filter(|_| ins.sdst() < crate::OP_VCC_LO) { st.ranges.push((ins.sdst(), range)); }
     if let Some((from, m)) = sum.filter(|_| st.get(ins.sdst()) == Prov::Unknown) {
         st.sums.push((ins.sdst(), from, m));
@@ -3593,18 +3593,21 @@ mod tests {
                 // M0 can name s27 even though SDST itself is not s27.
                 5 => w.push(sop1("s_movreld_b32", 20, 107)),
                 6 => w.push(sop1("s_bitreplicate_b64_b32", 26, 107)),
+                // A write to the next word does not write the offset itself.
+                7 => w.push(sop1("s_mov_b32", 28, 107)),
                 _ => {}
             }
             w.extend(smem("s_load_dwordx8", 20, 0, Some(27), 0));
             w.extend([0xf020_0708, 0x0005_000c, 0xbf81_0000]);
             analyze(&crate::decode_program(&w).unwrap(), 2, 0)
         };
-        let p = program(5, 0);
-        let (r, t) = p.resources.iter().enumerate().find(|(_, r)| r.kind == ResKind::ImageTable).unwrap();
-        assert!(t.written);
-        assert_eq!(p.finite_tables[&t.table.unwrap()], (0..32).map(|k| 0x830 + 32 * k).collect::<Vec<_>>());
-        assert_eq!((t.layout.start, t.layout.stride, t.layout.count), (0x830, 32, Some(32)));
-        assert!(crate::translate::pick_info_offset(&p, r).is_some());
+        for p in [program(5, 0), program(5, 7)] {
+            let (r, t) = p.resources.iter().enumerate().find(|(_, r)| r.kind == ResKind::ImageTable).unwrap();
+            assert!(t.written);
+            assert_eq!(p.finite_tables[&t.table.unwrap()], (0..32).map(|k| 0x830 + 32 * k).collect::<Vec<_>>());
+            assert_eq!((t.layout.start, t.layout.stride, t.layout.count), (0x830, 32, Some(32)));
+            assert!(crate::translate::pick_info_offset(&p, r).is_some());
+        }
         // Overflow and an unsupported replacement must never invent a finite list.
         for p in [program(31, 0), program(5, 1), program(5, 2), program(5, 3), program(5, 4), program(5, 5), program(5, 6)] {
             assert!(p.resources.iter().filter(|r| r.kind == ResKind::ImageTable).all(|r| r.layout.count.is_none()));

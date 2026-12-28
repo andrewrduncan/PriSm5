@@ -8431,7 +8431,17 @@ fn eq_compare(i: &Inst) -> Option<(u16, u16, u16)> {
 /// Whether `i` may write SGPR `r` (or the pair it begins or ends): scalar destinations,
 /// compare masks, carry-outs, lane reads; unknown writers count.
 pub(crate) fn may_write_sgpr(i: &Inst, r: u16) -> bool {
-    let hits = |d: u16, n: u16| d <= r && r < d + n || d == r + 1;
+    scalar_write(i, r, true)
+}
+
+/// A write to this word, without the neighbouring word that pointer-pair checks
+/// also invalidate. Relative destinations remain conservative.
+pub(crate) fn may_write_sgpr_word(i: &Inst, r: u16) -> bool {
+    scalar_write(i, r, false)
+}
+
+fn scalar_write(i: &Inst, r: u16, neighbour: bool) -> bool {
+    let hits = |d: u16, n: u16| d <= r && r < d + n || neighbour && d == r + 1;
     let name = i.base_name().unwrap_or("");
     let wide = |n: &str| if n.ends_with("_b64") || n.ends_with("_u64") || n.ends_with("_i64") || n == "s_bitreplicate_b64_b32" { 2 } else { 1 };
     match i.enc {
