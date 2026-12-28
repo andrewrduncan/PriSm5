@@ -5223,6 +5223,18 @@ pub struct Image {
 }
 
 impl Image {
+    /// Contents copied from a depth plane into its form with stencil. This is a whole
+    /// depth copy; the new stencil was initialized separately.
+    fn copied_depth(&self, key: ImageKey, image: hal::Image, mem: hal::ImageMemory, bytes: u64) -> Self {
+        Self { image, key, views: HashMap::default(), gpu_written: true, source: None,
+            source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0,
+            write_gen: self.write_gen, unsequenced_write: true, block_gen: 0,
+            gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(),
+            span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes,
+            // A format replacement keeps the writer of the copied depth contents.
+            used: self.used }
+    }
+
     /// Noted at every write that is no store through a storage view: as a target, a copy or a fill
     /// into it, guest bytes written over its memory. Storage generations don't order it, and which
     /// layers it reached isn't known: a block copy that took only the layers stored since would
@@ -17135,8 +17147,8 @@ impl Images {
                     return Err(e);
                 }
             };
-            let from = self.map.get(&old).map(|i| (i.image, i.write_gen));
-            if let Some((from, write_gen)) = from {
+            let from = self.map.get(&old).map(|i| i.image);
+            if let Some(from) = from {
                 let mut at = 0;
                 let regions: Vec<hal::BufferImageCopy> = (0..old.levels)
                     .map(|m| {
@@ -17164,7 +17176,8 @@ impl Images {
                     let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                     cmd.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
                 });
-                self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+                let copied = self.map[&old].copied_depth(new_key, image, mem, bytes);
+                self.map_insert(new_key, copied);
             }
             self.release_detile(vec![buf]);
         }
@@ -25119,6 +25132,46 @@ fn left_to_fill(mode: u8, key: &ImageKey) -> bool {
 mod dry_lookup_tests {
     use super::*;
 
+    /// A camera cut reuses a color target's address for depth. The only depth write
+    /// is a fast clear; joining its format must not make the old color current again.
+    #[test]
+    fn a_cleared_depth_copy_keeps_its_contents_at_a_format_join() {
+        for color_format in [hal::Format::R16G16_SFLOAT, hal::Format::R32_SFLOAT] {
+            let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+            let color = ImageKey { base: 0x7656_0000, format: color_format, width: 1920, height: 1080,
+                layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
+            let depth = ImageKey { format: hal::Format::D32_SFLOAT, ..color };
+            let joined = ImageKey { format: hal::Format::D32_SFLOAT_S8_UINT, ..depth };
+            let read = ImageKey { format: hal::Format::R32_SFLOAT, ..color };
+            for key in [color, depth] {
+                im.map.insert(key, Image { image: hal::Image::default(), key, views: HashMap::default(),
+                    gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None,
+                    checked_frame: 0, write_gen: 0, unsequenced_write: true, block_gen: 0,
+                    gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(),
+                    span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0,
+                    mem: super::super::slab::Mem::test_empty(), bytes: 0, used: UseStamp::new(12) });
+                im.by_base.entry(key.base).or_default().push(key);
+            }
+            im.gpu_bases.insert(depth.base);
+            im.map[&color].used.stamp_drawn(10);
+            // This is the contents stamp used by take_clears, with no depth draw.
+            im.map[&depth].used.stamp_filled(12);
+            assert_eq!(im.map[&depth].used.last_drawn(), None);
+            assert_eq!(im.lookup(&read, false), Some((depth, "depth of")));
+            let before = im.map[&depth].used;
+            let copied = im.map[&depth].copied_depth(joined, hal::Image::default(), super::super::slab::Mem::test_empty(), 0);
+            im.map.remove(&depth);
+            im.by_base.get_mut(&depth.base).unwrap().retain(|k| *k != depth);
+            im.map.insert(joined, copied);
+            im.by_base.get_mut(&depth.base).unwrap().push(joined);
+            assert_eq!(im.lookup(&read, false), Some((joined, "depth of")), "the old color must not replace the cleared depth");
+            assert_eq!(im.map[&joined].used.last_written(), before.last_written(), "the clear is contents after the copy");
+            assert_eq!(im.map[&joined].used.order(), before.order(), "format replacement preserves the writer's order");
+            im.map[&color].used.stamp_drawn(13);
+            assert_eq!(im.lookup(&read, false), Some((color, if color_format == read.format { "exact" } else { "alias" })));
+        }
+    }
+
     /// A depth surface placed where a color target was: reads of the plane take the one written last.
     #[test]
     fn reads_of_a_shared_address_take_the_image_written_last() {
@@ -25468,6 +25521,53 @@ mod promote_tests {
         assert_eq!((b.key, b.image), (first.key, first.image));
         assert!(with(|im| im.plain_made.is_empty()));
         assert_eq!(IMAGES_REPLACED.load(std::sync::atomic::Ordering::Acquire), replaced + 1);
+
+        // A clear with no depth draw is contents too. The join must preserve both
+        // its exact value and the stamp used to choose it over an older color alias.
+        for (case, clear) in [0.0f32, 0.375].into_iter().enumerate() {
+            let plain = Surface { base: 0x7750_0000 + case as u64 * 0x10_0000,
+                width: W + case as u32 + 1, layers: 1, slice: 0, meta: 0,
+                format: F::D32_SFLOAT, stencil_base: 0, ..plain };
+            let both = Surface { format: F::D32_SFLOAT_S8_UINT,
+                stencil_base: plain.base + 0x4_0000, ..plain };
+            let first = target(&plain).unwrap();
+            assert_eq!(first.key.format, F::D32_SFLOAT);
+            assert_eq!(with(|im| im.map[&first.key].used.last_drawn()), None);
+            with(|im| {
+                im.one_shot(|cmd| {
+                    let cmd = hal::Cmd::raw(cmd);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                    cmd.clear_depth_stencil_image(first.image, hal::Layout::General, clear, 0,
+                        &[hal::Subresources { aspects: hal::Aspects::DEPTH, base_level: 0,
+                            levels: 1, base_layer: 0, layers: 1 }]);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                });
+                im.note_filled(&first.key);
+                im.depth_written(&first.key, 0, 1);
+            });
+            let before = with(|im| im.map[&first.key].used);
+            let joined = with(|im| im.join_depth(first.key, &both)).unwrap();
+            let copied = with(|im| im.map[&joined].used);
+            assert_eq!(copied.last_written(), before.last_written());
+            assert_eq!(copied.order(), before.order());
+            assert_eq!(copied.last_drawn(), None, "the only write was a clear");
+            host.fill(-1.0);
+            let count = (plain.width * plain.height) as usize;
+            let region = hal::BufferImageCopy {
+                image_subresource: hal::ImageLayers { layer_count: 1, ..region.image_subresource },
+                image_extent: hal::Extent3D { width: plain.width, height: plain.height, depth: 1 },
+                ..region
+            };
+            let image = with(|im| im.map[&joined].image);
+            with(|im| im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.copy_image_to_buffer(image, hal::Layout::General, buf, &[region]);
+                cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST,
+                    &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+            }));
+            assert!(host[..count].iter().all(|v| v.to_bits() == clear.to_bits()),
+                "the exact clear value survives the depth format join");
+        }
     }
 
     /// Three compute views of one depth array, each ending at the layers it stores: the array takes
