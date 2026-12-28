@@ -37,9 +37,9 @@ struct State {
 }
 
 /// Sessions whose pipelines a session's start makes ahead (`precompile::pipelines_ahead`):
-/// `DS_PIPE_AHEAD_SESSIONS`, default 1 (the last session).
+/// `DS_PIPE_AHEAD_SESSIONS`, default 2 (the last session, then the preceding one).
 fn ahead_sessions() -> u64 {
-    std::env::var("DS_PIPE_AHEAD_SESSIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+    std::env::var("DS_PIPE_AHEAD_SESSIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
 }
 
 // Order whole sessions newest first, and each session by first use. Repeated
@@ -309,6 +309,9 @@ fn ahead_uses_only_the_last_session_in_first_use_order() {
     let last = ahead_order(&placed, 5, 1);
     assert_eq!(last, HashMap::from([(30, 0), (20, 1)]));
     assert_eq!(ahead_order(&placed, 5, 2), HashMap::from([(30, 0), (20, 1), (10, 2)]));
+    // A short title-screen-only session must not discard the previous film's work.
+    let short = HashMap::from([(10, (4, 0)), (20, (4, 7)), (30, (5, 0))]);
+    assert_eq!(ahead_order(&short, 5, 2), HashMap::from([(30, 0), (10, 1), (20, 2)]));
     assert!(ahead_order(&placed, 5, 0).is_empty());
     assert!(ahead_order(&HashMap::new(), 0, 1).is_empty());
 }

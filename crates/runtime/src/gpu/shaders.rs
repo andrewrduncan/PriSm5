@@ -3680,9 +3680,6 @@ thread_local! {
 
 #[path = "shaders_lean.rs"]
 mod lean;
-#[cfg(test)]
-#[path = "shaders_prep_profile.rs"]
-mod prep_profile;
 pub use lean::{memo_line as lean_memo_line, memo_window as lean_memo_window};
 
 /// `DS_LEAN_POS=1`: the positional lean census is on (`lean::pos_on`).
@@ -7421,13 +7418,8 @@ pub(crate) fn key_learned_spec(code: u64, insts: &[rdna::Inst], plan: &Plan, spe
     if !image_dim_keys() { return; }
     let key = code ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ plan_mode(code);
     for (r, resource) in spec.resources.iter_mut().enumerate() {
-        let Some(k) = image_dim_key(key, insts, plan, r, spec.stage) else { continue; };
-        if let ResSpec::Image { dim, class, depth, order } = resource {
-            if !dim_fits_strict(k.inst, *dim) {
-                *class = image_null_shape(key, r, k.dim, Some(k)).1;
-                *depth = !super::tune::cmp_emulate();
-                *order = 0;
-            }
+        if let ResSpec::Image { dim, .. } = resource {
+            let Some(k) = image_binding_key(image_dim_key(key, insts, plan, r, spec.stage), Some(*dim)) else { continue; };
             *dim = image_key_dim(k, *dim);
         }
     }
@@ -7596,9 +7588,11 @@ fn image_dim_masks(insts: &[rdna::Inst], plan: &Plan) -> Vec<u8> {
                 reads[r] |= name.starts_with("image_sample") || name.starts_with("image_gather") || name.starts_with("image_load");
             }
         }
-}
-for (mask, reads) in masks.iter_mut().zip(reads) { if !reads { *mask = 0; } }
-masks
+    }
+    for (mask, reads) in masks.iter_mut().zip(reads) {
+        if !reads { *mask = 0; }
+    }
+    masks
 }
 
 pub(super) fn image_dim_key(key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize, stage: Stage) -> Option<ImageDimKey> {
@@ -7654,11 +7648,29 @@ pub(super) struct ImageDimCheck {
     resource: usize,
     raw: Tsharp,
     inst: u32,
+    was_bound: bool,
 }
 
-pub(super) fn keep_image_dim_check(checks: &mut Vec<ImageDimCheck>, resource: usize, raw: Tsharp, key: Option<ImageDimKey>) {
+/// A descriptor previously admitted by the preparation, independently of the new DIM rule.
+pub(super) fn legacy_image_bound(t: &Tsharp, facts: ImageFacts, picked: bool) -> bool {
+    let Some(dim) = t.dim().filter(|_| t.has_address() && !t.is_fmask()) else { return false; };
+    let format = super::images::vk_format(t.format).is_some();
+    let shape = match facts.keyed {
+        Some(_) => matches!(dim, ImageDim::D2 | ImageDim::D2Array),
+        None => !no_texture_of(facts.dim, dim),
+    };
+    !(picked && !format || odd_null() && (!shape || !format))
+}
+
+// Unproved descriptor/instruction pairs retain their former binding and key.
+// A DIM mismatch alone is no evidence that the program never samples the slot.
+pub(super) fn image_binding_key(key: Option<ImageDimKey>, dim: Option<ImageDim>) -> Option<ImageDimKey> {
+    key.filter(|k| image_dim_keys() && dim.is_none_or(|d| dim_fits_strict(k.inst, d)))
+}
+
+pub(super) fn keep_image_dim_check(checks: &mut Vec<ImageDimCheck>, resource: usize, raw: Tsharp, key: Option<ImageDimKey>, was_bound: bool) {
     if image_dim_check() {
-        if let Some(key) = key { checks.push(ImageDimCheck { resource, raw, inst: key.inst }); }
+        if let Some(key) = key { checks.push(ImageDimCheck { resource, raw, inst: key.inst, was_bound }); }
     }
 }
 
@@ -7668,12 +7680,17 @@ pub(crate) fn check_image_dims(p: &Prepared) {
     if !image_dim_check() { return; }
     let mut bad = 0;
     for c in &p.dim_checks {
-        let fitting = c.raw.has_address() && !c.raw.is_fmask() && super::images::vk_format(c.raw.format).is_some()
-            && c.raw.dim().is_some_and(|d| dim_fits_strict(c.inst, d));
         let none = matches!(p.resources.get(c.resource), Some(Resolved::Image(t)) if !t.has_address());
-        if fitting && none {
+        let mismatch = c.raw.dim().is_some_and(|d| !dim_fits_strict(c.inst, d));
+        if c.was_bound && mismatch {
+            static SEEN: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashSet<(u64, usize, u32, u32)>>> = std::sync::OnceLock::new();
+            if SEEN.get_or_init(Default::default).lock().insert((p.code_hash, c.resource, c.inst, c.raw.ty)) {
+                crate::warn!("image-dim check: program {:016x}, slot {}, DIM {}, T# type {}: had an address, was bound before, is none now = {}; proposed mismatch retained = {}", p.code_hash, c.resource, c.inst, c.raw.ty, none, !none);
+            }
+        }
+        if c.was_bound && none {
             bad += 1;
-            crate::warn!("image-dim check: cs {:#x}, slot {}, DIM {}, descriptor {:?}: bound as none although the DIM fits", p.addr, c.resource, c.inst, c.raw.dim());
+            crate::warn!("image-dim check: cs {:#x}, slot {}, DIM {}, descriptor {:?}: bound before, now none (including descriptors rejected by DIM)", p.addr, c.resource, c.inst, c.raw.dim());
         }
     }
     crate::info!("image-dim check: cs {:#x}, code {:016x}, keyed {}, checked {}, bound as none although the DIM fits = {bad}", p.addr, p.code_hash, image_dim_keys(), p.dim_checks.len());
@@ -7713,6 +7730,27 @@ fn declared_image_keys_cover_only_fitting_read_views() {
     assert_eq!(image_key_dim(declared_image_dim(5, Stage::Compute).unwrap(), Cube), Cube);
     assert!(dim_fits_strict(5, Cube) && dim_fits_strict(5, CubeArray), "cube faces remain usable as an array");
     assert!(dim_fits_strict(0, D1Array) && dim_fits_strict(4, D1));
+}
+
+#[test]
+fn unproved_dimension_pairs_retain_the_original_binding_key() {
+    use ImageDim::*;
+    for (inst, bound) in [(1, D3), (1, Cube), (0, D2), (3, D2Array)] {
+        let key = declared_image_dim(inst, Stage::Compute).unwrap();
+        assert!(!dim_fits_strict(inst, bound));
+        assert!(image_binding_key(Some(key), Some(bound)).is_none(), "DIM {inst} with {bound:?} keeps its former path");
+    }
+    // Independently of DIM acceptance, the previous preparation admitted an addressed
+    // 2D texture to a cube read. The audit must see it even though strict DIM rejects it.
+    let mut t = Tsharp::decode(&[0; 8]);
+    t.base = 0x10000;
+    t.ty = 9;
+    t.format = 77;
+    let facts = ImageFacts { keyed: None, sampled: true, dim: Cube, mixed: false };
+    assert!(legacy_image_bound(&t, facts, false));
+    assert!(!dim_fits_strict(3, t.dim().unwrap()));
+    t.base = 0;
+    assert!(!legacy_image_bound(&t, facts, false));
 }
 
 #[test]
@@ -10318,10 +10356,6 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
 }
 
 fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
-    #[cfg(test)]
-    let _prep_total = prep_profile::Scope::new(0);
-    #[cfg(test)]
-    let prep_plan = prep_profile::Scope::new(7);
     let (insts, code_hash) = link_calls(addr, insts, code_hash, user, spec);
     // (Only the programs that trace: every other key stays as it was.)
     let tracing = traces(code_hash, &insts);
@@ -10366,8 +10400,6 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         None => {
             let p = plan_once(plan_key, || {
                 let t0 = std::time::Instant::now();
-                #[cfg(test)]
-                let _analysis = prep_profile::Scope::new(6);
                 let p = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), gpu_lengths());
                 let ms = t0.elapsed().as_millis();
                 if ms >= 100 {
@@ -10428,10 +10460,6 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     if rec.get().is_some() {
         rd.load_spans();
     }
-    #[cfg(test)]
-    drop(prep_plan);
-    #[cfg(test)]
-    let prep_descriptors = prep_profile::Scope::new(8);
     let mut resources = pool::resolved(plan.resources.len());
     let mut res_addrs = pool::addrs(plan.resources.len());
     let mut dim_checks = Vec::new();
@@ -10570,9 +10598,11 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             ResKind::Image => {
                 let mut t = Tsharp::decode(&w);
                 let dim_info = image_dim_key(plan_key, &insts, &plan, i, spec.stage);
-                keep_image_dim_check(&mut dim_checks, i, t, dim_info);
-                let dim_key = dim_info.filter(|_| image_dim_keys());
-                let unfitting = dim_key.is_some_and(|k| t.dim().is_some_and(|d| !dim_fits_strict(k.inst, d)));
+                if image_dim_check() {
+                    let facts = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
+                    keep_image_dim_check(&mut dim_checks, i, t, dim_info, legacy_image_bound(&t, facts, picked));
+                }
+                let dim_key = image_binding_key(dim_info, t.dim());
                 if res.dwords.len() == 4 {
                     R128_IMAGES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if t.has_address() && t.dim().is_some() {
@@ -10584,7 +10614,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // dimension. So is any entry picked from a table that the program does not reach
                 // (a material without this texture), whatever its words. Written images still
                 // need a real one.
-                let null = unfitting || !t.has_address() || t.dim().is_none();
+                let null = !t.has_address() || t.dim().is_none();
                 // A multisampled target's sample map also reads 0 (`Tsharp::is_fmask`).
                 if !res.written && (null || t.is_fmask() || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
@@ -10857,10 +10887,6 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     if let (Some(Some((key, hash))), Some(walked), false) = (group_key, rd.walked.take(), group_new.is_empty()) {
         group_put(key, hash, walked, group_new);
     }
-    #[cfg(test)]
-    drop(prep_descriptors);
-    #[cfg(test)]
-    let prep_depth = prep_profile::Scope::new(9);
     prep_lap(5);
     let res_reads = rd.reads.len();
     // Depth views keep the hardware comparison, color views emulate it: the
@@ -10891,10 +10917,6 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
         }
     }
-    #[cfg(test)]
-    drop(prep_depth);
-    #[cfg(test)]
-    let prep_translation = prep_profile::Scope::new(10);
     prep_lap(6);
     // Translations do not depend on the program's address (see
     // translate::code_base_offset): copies of a program share one, and its
@@ -11025,10 +11047,6 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
         }
     }
-    #[cfg(test)]
-    drop(prep_translation);
-    #[cfg(test)]
-    let _prep_result = prep_profile::Scope::new(11);
     prep_lap(7);
     // Scalar-load data, resolved now.
     let mut sgpr_data = pool::words((translate::sgpr_data_dwords(&tr.plan) as usize).max(translate::SGPR_DATA_USER as usize));
