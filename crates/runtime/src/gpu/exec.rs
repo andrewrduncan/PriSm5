@@ -15367,6 +15367,7 @@ fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, ac
     });
     let mut q = BATCHES.lock();
     let seq = NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
+    note_wait_trace_batch(name, seq, &shaders);
     #[cfg(target_os = "linux")]
     if _native_tracked_effect || !actions.is_empty() || !checks.is_empty() || !gpu_labels.is_empty() {
         note_native_handoff_effect(seq);
@@ -35467,3 +35468,21 @@ mod open_gen_tests {
 
 #[cfg(test)]
 pub(super) fn test_command_counts() -> (u64, u64) { (EXECUTED.load(Ordering::Relaxed), SKIPPED.load(Ordering::Relaxed)) }
+
+// A bounded, opt-in record of submissions containing a selected writer program.
+static WAIT_TRACE_BATCHES: Mutex<std::collections::VecDeque<(String, u64)>> = Mutex::new(std::collections::VecDeque::new());
+fn wait_trace_program() -> Option<u64> {
+    static CFG: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CFG.get_or_init(|| std::env::var("DS_WAIT_TRACE_PROGRAM").ok().and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()))
+}
+fn note_wait_trace_batch(queue: &str, seq: u64, shaders: &[u64]) {
+    let Some(program) = wait_trace_program() else { return; };
+    if !shaders.contains(&program) { return; }
+    let mut q = WAIT_TRACE_BATCHES.lock();
+    if q.len() == 16 { q.pop_front(); }
+    q.push_back((queue.to_owned(), seq));
+    crate::info!("wait-edge writer program={program:#x} queue={queue} batch={seq} accepted=true completed_through={}", completed_seq());
+}
+pub(super) fn wait_trace_batches() -> String {
+    format!("{:?}", *WAIT_TRACE_BATCHES.lock())
+}
