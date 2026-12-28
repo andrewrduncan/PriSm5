@@ -4497,6 +4497,7 @@ pub fn prep_parts_line() -> String {
     let hz = super::threadcpu::tsc_hz();
     let mut s = lean::status() + &tmpl_census_line();
     s.push_str(&table_laps_line());
+    s.push_str(&dim0_table_line());
     for (k, name) in ["vertex", "pixel", "compute", "compute, indirect dispatches", "pixel with image tables (from the plan on)"].iter().enumerate() {
         let v: Vec<u64> = PREP_PARTS[k].iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
         let n = v[PREP_PARTS_N];
@@ -7593,9 +7594,10 @@ fn key_table_spec(key: u64, insts: &[rdna::Inst], plan: &Plan, spec: &mut Spec) 
     if dim_by_instructions() && table_dim_keys() {
         for (r, resource) in spec.resources.iter_mut().enumerate() {
             if plan.resources.get(r).is_some_and(|x| x.kind == ResKind::ImageTable && !x.written)
-                && table_keyed(key, insts, plan, r).0 == Some(ImageDim::D1)
+                && table_keyed(key, insts, plan, r).0 == Some(ImageDim::D2)
+                && table_dim_kept(key, insts, plan, r) == ImageDim::D1
                 && let ResSpec::Image { dim, .. } = resource {
-                *dim = ImageDim::D1;
+                *dim = ImageDim::D2;
             }
         }
     }
@@ -8325,14 +8327,50 @@ fn table_dim_keys() -> bool {
 
 fn table_keyed_dim(mask: u8, d1: bool) -> Option<ImageDim> {
     match mask {
-        1 if d1 => Some(ImageDim::D1),
+        1 if d1 => Some(ImageDim::D2),
         2 => Some(ImageDim::D2),
         32 => Some(ImageDim::D2Array),
         _ => None,
     }
 }
 
-fn keyed_table_fits(key: ImageDim, bound: Option<ImageDim>) -> bool {
+static DIM0_TABLE_PREPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIM0_TABLE_OTHER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIM0_TABLE_EXAMPLES: Mutex<Vec<(u64, usize, u64, u32)>> = Mutex::new(Vec::new());
+static DIM0_TABLE_EXAMPLES_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn dim0_table_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!("    DIM0 tables keyed D2: {} preparations, {} entries of another shape seen (information only)\n",
+        DIM0_TABLE_PREPS.load(Relaxed), DIM0_TABLE_OTHER.load(Relaxed))
+}
+
+fn note_dim0_table(read: &[Option<Tsharp>], resource: usize, program: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    DIM0_TABLE_PREPS.fetch_add(1, Relaxed);
+    for (entry, t) in read.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|t| (i, t))) {
+        if t.dim() == Some(ImageDim::D2) { continue; }
+        DIM0_TABLE_OTHER.fetch_add(1, Relaxed);
+        if DIM0_TABLE_EXAMPLES_FULL.load(Relaxed) { continue; }
+        let record = {
+            let mut examples = DIM0_TABLE_EXAMPLES.lock();
+            let id = (program, resource, t.base, t.ty);
+            let record = examples.len() < 8 && !examples.contains(&id);
+            if record { examples.push(id); }
+            if examples.len() >= 8 { DIM0_TABLE_EXAMPLES_FULL.store(true, Relaxed); }
+            record
+        };
+        if record {
+            crate::info!("DIM0 table shape: program {program:#x}, resource {resource}, entry {entry}, address {:#x}, {}x{}x{}, format {}, type {}, mapped at base {} (information only)",
+                t.base, t.width, t.height, t.depth, t.format, t.ty, crate::mem::mapped(t.base, 1));
+        }
+    }
+}
+
+fn keyed_table_fits(key: ImageDim, bound: Option<ImageDim>, inst: ImageDim) -> bool {
+    if inst == ImageDim::D1 && key == ImageDim::D2 {
+        return matches!(bound, Some(ImageDim::D1 | ImageDim::D2));
+    }
     match key {
         ImageDim::D1 => matches!(bound, Some(ImageDim::D1 | ImageDim::D1Array)),
         ImageDim::D2 | ImageDim::D2Array => matches!(bound, Some(ImageDim::D2 | ImageDim::D2Array)),
@@ -10383,7 +10421,7 @@ fn table_picks_of(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, sto
     let fits = |t: &Tsharp| {
         let dim = t.dim();
         match keyed {
-            Some(key) => keyed_table_fits(key, dim),
+            Some(key) => keyed_table_fits(key, dim, inst),
             None => (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d))),
         }
     };
@@ -10441,6 +10479,9 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
             break;
         }
         read.push(image.then_some(t));
+    }
+    if keyed == Some(ImageDim::D2) && inst == ImageDim::D1 {
+        note_dim0_table(&read, i, addr);
     }
     let (mut entries, first) = table_picks_of(read, res.dim, facts, stop);
     // An index past the bound entries reads 0 and not the last one's texture. (GTA VI's
@@ -11829,14 +11870,14 @@ mod table_shape_tests {
     fn one_dim_tables_keep_one_key_whatever_the_first_entry() {
         let (insts, plan) = program();
         let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
-        assert_eq!(table_keyed(0x10000000000001, &insts, &plan, r).0, Some(ImageDim::D1));
+        assert_eq!(table_keyed(0x10000000000001, &insts, &plan, r).0, Some(ImageDim::D2));
         let mut keys = Vec::new();
         for dim in [ImageDim::D1, ImageDim::D2, ImageDim::Cube] {
             let mut spec = Spec::from_words("s1 c 12 0 0 0 614c01e1 1,1,1 0 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - -").unwrap();
             spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
             spec.resources[r] = ResSpec::Image { dim, class: translate::NumClass::Float, depth: false, order: 0 };
             key_learned_spec(0x10000000000001, &insts, &plan, &mut spec);
-            assert!(matches!(spec.resources[r], ResSpec::Image { dim: ImageDim::D1, .. }));
+            assert!(matches!(spec.resources[r], ResSpec::Image { dim: ImageDim::D2, .. }));
             keys.push(spec.to_words());
         }
         assert!(keys.windows(2).all(|w| w[0] == w[1]));
@@ -11897,28 +11938,28 @@ mod table_shape_tests {
                 key_learned_spec(hash, &insts, &plan, &mut before);
                 key_learned_spec(hash, &insts, &plan, &mut after);
                 assert_eq!(before.to_words(), after.to_words(), "same program{hash:016x}, gpu_loads{gpu_loads}");
-                assert!(matches!(after.resources[r], ResSpec::Image { dim: ImageDim::D1, .. }));
+                assert!(matches!(after.resources[r], ResSpec::Image { dim: ImageDim::D2, .. }));
                 eprintln!("captured table key: {hash:016x} slot{r} gpu_loads{gpu_loads}, D1/D2 variants identical");
             }
         }
     }
 
     #[test]
-    fn one_dim_tables_keep_matching_entries_and_null_stale_shapes() {
+    fn one_dim_tables_keep_both_one_and_two_dimensional_entries() {
         let texture = |ty: u32| Tsharp::decode(&[0x2214_c000, 0x0380_0000, 0, (ty << 28) | 0x0090_0fac, 0, 0x0070_0000, 0, 0]);
         let (one, flat, cube, array) = (texture(8), texture(9), texture(11), texture(12));
         assert_eq!((one.dim(), flat.dim(), cube.dim()), (Some(ImageDim::D1), Some(ImageDim::D2), Some(ImageDim::Cube)));
-        let facts = ImageFacts { keyed: Some(ImageDim::D1), sampled: false, dim: ImageDim::D1, mixed: false };
+        let facts = ImageFacts { keyed: Some(ImageDim::D2), sampled: false, dim: ImageDim::D1, mixed: false };
         let (entries, first) = table_picks_of(vec![Some(flat), Some(one), Some(cube), None, Some(array)], 0, facts, false);
-        assert_eq!(entries.iter().map(|t| t.map(|t| t.base)).collect::<Vec<_>>(), [None, Some(one.base), None, None, Some(array.base)]);
-        assert_eq!(first.map(|f| f.0), Some(ImageDim::D1));
+        assert_eq!(entries.iter().map(|t| t.map(|t| t.base)).collect::<Vec<_>>(), [Some(flat.base), Some(one.base), None, None, None]);
+        assert_eq!(first.map(|f| f.0), Some(ImageDim::D2));
         let (entries, first) = table_picks_of(vec![Some(flat), Some(cube)], 0, facts, false);
-        assert!(entries.iter().all(Option::is_none));
-        assert_eq!(first, None);
+        assert_eq!(entries.iter().map(|t| t.map(|t| t.base)).collect::<Vec<_>>(), [Some(flat.base), None]);
+        assert_eq!(first.map(|f| f.0), Some(ImageDim::D2));
     }
 }
 
 #[cfg(all(test, gpu_vulkan))]
 pub(crate) fn one_dim_table_test_entries(read: Vec<Option<Tsharp>>) -> Vec<Option<Tsharp>> {
-    table_picks_of(read, 0, ImageFacts { keyed: Some(ImageDim::D1), sampled: false, dim: ImageDim::D1, mixed: false }, false).0
+    table_picks_of(read, 0, ImageFacts { keyed: Some(ImageDim::D2), sampled: false, dim: ImageDim::D1, mixed: false }, false).0
 }

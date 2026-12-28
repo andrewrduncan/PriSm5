@@ -156,13 +156,19 @@ fn translated_fetch_path(texture: &[u32; 8], publication: Publication, reference
 }
 
 fn translated_fetch_dimension(texture: &[u32; 8], publication: Publication, reference: Option<hal::ImageView>, sampled: bool, dim: ImageDim) -> [f32; 4] {
+    translated_fetch_config(texture, publication, reference, sampled, dim, dim, None, false).0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translated_fetch_config(texture: &[u32; 8], publication: Publication, reference: Option<hal::ImageView>, sampled: bool, dim: ImageDim, instruction_dim: ImageDim, query_mip: Option<u32>, keyed: bool) -> ([f32; 4], Vec<u32>) {
     use ash::vk;
     use rdna::{analysis::{Prov, ResKind}, translate::{self as tr, BindingKind, ResSpec}};
     let store = rdna::tables::MUBUF.iter().find(|(_, n)| n.split('/').next() == Some("buffer_store_dwordx4")).unwrap().0 as u32;
-    let image_op = if sampled { rdna::tables::MIMG.iter().find(|(_, n)| n.split('/').next() == Some("image_sample_lz")).unwrap().0 as u32 } else { 0 };
+    let image_op = if query_mip.is_some() { 0xe } else if sampled { rdna::tables::MIMG.iter().find(|(_, n)| n.split('/').next() == Some("image_sample_lz")).unwrap().0 as u32 } else { 0 };
     let code = rdna::decode_program(&[
-        0x7e100300, 0x7e4c0280, 0x7e4e0280, 0x7e500280, 0x7e180508, 0x8f0c850c, 0xf42c0502, 0x18000000,
-        (0x3c<<26) | (image_op<<18) | (0xf<<8) | ((match dim { ImageDim::D1 => 0, ImageDim::D2Array => 5, _ => 1 })<<3), 0x00051e26 | if sampled { 2<<21 } else { 0 },
+        0x7e100300, 0x7e4c0280 | query_mip.unwrap_or(0), 0x7e4e0280, 0x7e500280, 0x7e180508, 0x8f0c850c, 0xf42c0502, 0x18000000,
+        0x7e3c0280, 0x7e3e0280, 0x7e400280, 0x7e420280,
+        (0x3c<<26) | (image_op<<18) | (0xf<<8) | ((match instruction_dim { ImageDim::D1 => 0, ImageDim::D2Array => 5, _ => 1 })<<3), 0x00051e26 | if sampled { 2<<21 } else { 0 },
         (0x38<<26) | (store<<18) | (1<<13), (30<<8) | (0x80<<24), 0xbf810000,
     ]).unwrap();
     let plan = rdna::analysis::analyze(&code, 12, 0);
@@ -171,11 +177,12 @@ fn translated_fetch_dimension(texture: &[u32; 8], publication: Publication, refe
     spec.user_sgprs=12; spec.wave64=false; spec.cs_local_size=[1,1,1]; spec.addresses=false; spec.gpu_res=0; spec.gpu_loads=0; spec.sgpr_ubo=0; spec.write_marks=false;
     spec.resources=plan.resources.iter().map(|r|match r.kind {
         ResKind::ImageTable if reference.is_none() => ResSpec::ResidentImage { dim, class: NumClass::Float },
-        ResKind::ImageTable => ResSpec::Image { dim, class: if dim == ImageDim::D1 { NumClass::Float } else { class_shape(native_key(*texture).unwrap().1).1 }, depth: false, order: 0 },
+        ResKind::ImageTable => ResSpec::Image { dim, class: if instruction_dim == ImageDim::D1 { NumClass::Float } else { class_shape(native_key(*texture).unwrap().1).1 }, depth: false, order: 0 },
         ResKind::Buffer => ResSpec::Buffer { format: 0, dst_sel: 0 },
         ResKind::Sampler => ResSpec::Sampler,
         _ => panic!("unexpected fetch resource {:?}",r.kind),
     }).collect();
+    if keyed { spec.tr_set |= tr::tr_set::TABLE_DIM_KEYS; }
     let shader=tr::translate(&code,&plan,&spec).unwrap();
     let mut data=vec![0u32; tr::sgpr_data_dwords(&plan) as usize];
     data[..12].copy_from_slice(&[0,16<<16,1,0xfac,0,0,32,0xfac,0,0,0,0]);
@@ -237,7 +244,7 @@ fn translated_fetch_dimension(texture: &[u32; 8], publication: Publication, refe
         let result=std::array::from_fn(|i|std::ptr::read_volatile((op as *const f32).add(i)));
         dev.destroy_pipeline(pipeline,None); dev.destroy_shader_module(module,None); super::super::forget_layout(layout); dev.destroy_pipeline_layout(layout,None); dev.destroy_descriptor_pool(pool,None); dev.destroy_descriptor_set_layout(own,None);
         hal::free_buffer(out,om); hal::free_buffer(table,tm); hal::free_buffer(sgpr,sm);
-        result
+        (result, shader.spirv)
     }
 }
 
@@ -471,7 +478,7 @@ fn check_budget_fallback(base: u64) {
 
 #[test]
 #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
-fn one_dim_table_reads_match_and_stale_shapes_read_zero() {
+fn dim0_tables_keep_texels_and_resource_queries_in_one_d2_key() {
     use crate::gpu::{desc::Tsharp, images, shaders};
     crate::hle::kernel::time::init();
     crate::gpu::vk::init().unwrap();
@@ -481,21 +488,29 @@ fn one_dim_table_reads_match_and_stale_shapes_read_zero() {
     crate::mem::MEM.lock().map(base, 0x10000, crate::mem::VmaKind::Flexible,
         crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE,
         0, 0, "one dimensional table test").unwrap();
-    let raw = |ty: u32| [(base >> 8) as u32, ((base >> 40) as u32) | (56 << 20), 0, (ty << 28) | 0xfac, 0, 0, 0, 0];
+    let raw = |ty: u32, height: u32| [(base >> 8) as u32, ((base >> 40) as u32) | (56 << 20) | (3 << 30),
+        1 | ((height - 1) << 14), (ty << 28) | (2 << 16) | 0xfac, 0, 2 << 4, 0, 0];
     unsafe { std::ptr::write_volatile(::platform::guestspace::host(base) as *mut u32, 0xff204080); }
-    let raws = [raw(8), raw(9), raw(11), raw(12)];
+    let raws = [raw(8, 1), raw(9, 3), raw(8, 3), raw(11, 3), raw(13, 3)];
     let textures: Vec<_> = raws.iter().map(|w| Tsharp::decode(w)).map(Some).collect();
     let keyed = shaders::one_dim_table_test_entries(textures.clone());
-    assert!(keyed[0].is_some() && keyed[1].is_none() && keyed[2].is_none() && keyed[3].is_some());
+    assert!(keyed[..3].iter().all(Option::is_some), "1D and 2D entries stay bound together");
+    assert!(keyed[3..].iter().all(Option::is_none), "cube and array entries keep the old D2-table rule");
     let view = |t: &Tsharp| images::with(|im| im.view_as(t, false, 0, Some(hal::ViewDim::D2))).unwrap().0;
-    let reference = view(textures[0].as_ref().unwrap());
     let publication = Publication { generation: 0, directory_offset: 0 };
-    let old = translated_fetch_dimension(&raws[0], publication, Some(reference), false, ImageDim::D1).map(f32::to_bits);
-    assert!(old.iter().any(|&v| v != 0), "nonzero matching-entry oracle");
-    for (i, entry) in keyed.iter().enumerate() {
-        let v = match entry { Some(t) => view(t), None => images::with(|im| im.dummy_view((ImageDim::D1, NumClass::Float))).unwrap() };
-        let got = translated_fetch_dimension(&raws[i], publication, Some(v), false, ImageDim::D1).map(f32::to_bits);
-        assert_eq!(got, if i == 0 || i == 3 { old } else { [0; 4] }, "same DIM0 table shader, descriptor {i}");
+    for query in [None, Some(0), Some(1), Some(2)] {
+        let mut first_spirv = None;
+        for (i, t) in textures[..3].iter().enumerate() {
+            let t = t.as_ref().unwrap();
+            let v = view(t);
+            let before_dim = if t.ty == 8 { ImageDim::D1 } else { ImageDim::D2 };
+            let before = translated_fetch_config(&raws[i], publication, Some(v), false, before_dim, ImageDim::D1, query, false).0.map(f32::to_bits);
+            let (after, spirv) = translated_fetch_config(&raws[i], publication, Some(v), false, ImageDim::D2, ImageDim::D1, query, true);
+            assert_eq!(after.map(f32::to_bits), before, "same DIM0 shader, descriptor{i}, query{query:?}");
+            assert!(before.iter().any(|&v| v != 0), "nonzero oracle");
+            if let Some(first) = &first_spirv { assert_eq!(&spirv, first, "mixed 1D/2D entries use identical SPIR-V"); }
+            else { first_spirv = Some(spirv); }
+        }
     }
-    eprintln!("one-dimensional table oracle: same-shader matching entry byte-identical; stale D2/Cube entries read zero");
+    eprintln!("DIM0 D2 table oracle: unchanged 1D/2D texels and full resinfo at mips0/1/2 byte-identical; one SPIR-V for mixed entries; ignored 1D HEIGHT preserved");
 }
