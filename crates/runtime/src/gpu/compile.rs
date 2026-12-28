@@ -38,7 +38,8 @@ use std::sync::Arc;
 /// program's batched form to prepare and make (`submit_batched`).
 enum Job {
     Regs(Arc<Slot>),
-    Prepared(Box<Prepared>),
+    /// (With whether its pipeline was in no store when it was queued, `builds`.)
+    Prepared(Box<Prepared>, bool),
     Batched(Arc<Slot>),
     /// A scanned draw: its stages and baked-state registers (`submit_draws`).
     Draw(Box<(Arc<Slot>, Option<Arc<Slot>>, super::exec::GfxRegs)>),
@@ -163,6 +164,23 @@ pub fn work() -> (usize, usize, u64) {
     (POOL.jobs.lock().len(), RUNNING.load(Ordering::Relaxed), FINISHED.load(Ordering::Relaxed))
 }
 
+/// Queued stages whose pipeline must be built from source, as far as that is known before their
+/// turn (`crate::shaderprog`): a scanned stage's key is known only once a worker has prepared it.
+pub fn queued_builds() -> u64 {
+    POOL.jobs.lock().iter().filter(|j| matches!(j, Job::Prepared(_, true))).count() as u64
+}
+
+/// Whether no store holds the pipeline of `p`, asked as it is queued.
+fn builds(p: &Prepared) -> bool {
+    #[cfg(gpu_vulkan)]
+    return !super::exec::compute_key_stored(p.tr.key);
+    #[cfg(not(gpu_vulkan))]
+    {
+        let _ = p;
+        false
+    }
+}
+
 fn worker() {
     loop {
         let job = {
@@ -178,7 +196,7 @@ fn worker() {
         // A panic must not end the worker (its jobs would wait forever).
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
             Job::Regs(slot) => run(&slot),
-            Job::Prepared(p) => {
+            Job::Prepared(p, _) => {
                 compile(&p);
                 QUEUED.lock().retain(|&k| k != p.tr.key);
             }
@@ -662,7 +680,8 @@ pub fn submit_prepared(p: Prepared) {
     }
     ensure_workers();
     STATS[AT_WAITS].fetch_add(1, Ordering::Relaxed);
-    POOL.jobs.lock().push_front(Job::Prepared(Box::new(p)));
+    let build = builds(&p);
+    POOL.jobs.lock().push_front(Job::Prepared(Box::new(p), build));
     POOL.cv.notify_one();
 }
 
@@ -683,7 +702,8 @@ pub fn submit_optional(p: Prepared) -> bool {
     }
     ensure_workers();
     STATS[OPTIONAL].fetch_add(1, Ordering::Relaxed);
-    POOL.jobs.lock().push_back(Job::Prepared(Box::new(p)));
+    let build = builds(&p);
+    POOL.jobs.lock().push_back(Job::Prepared(Box::new(p), build));
     POOL.cv.notify_one();
     true
 }

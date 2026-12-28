@@ -16,12 +16,11 @@
 //!   one. Jobs that only load what an earlier start made don't show it, unless the player
 //!   chose "Loading and building": then they do, titled "Loading shaders" while nothing was
 //!   compiled for `BUILDING_FOR`, and the count is all the jobs finished and waiting;
-//! - the count is the shaders built in the spell (`pcache::source_builds`; where that isn't
-//!   counted, the jobs finished and waiting);
-//! - the bar is the shaders built and the jobs still waiting: one that turns out to load only
-//!   leaves the total (which must be built is known only when they run; new work arriving can
-//!   move it back);
-//! - the time left is the jobs waiting over the rate they finish at (averaged over the last
+//! - the count and the bar are the shaders built in the spell (`pcache::source_builds`) and those
+//!   found in no store and not built yet: known as they are queued, but for a compute stage only
+//!   scanned so far, whose turn tells; so the total can grow. Where builds aren't counted, the
+//!   jobs finished and waiting;
+//! - the time left is those waiting over the rate they finish at (averaged over the last
 //!   seconds), shown once the spell has run `ESTIMATE_AFTER`;
 //! - "Some graphics may be missing" while draws or dispatches were left out in the last
 //!   `MISSING_FOR`.
@@ -117,6 +116,8 @@ pub struct Sample {
     pub building: u64,
     /// Compiles from source finished, ever (None: not counted on this backend).
     pub built: Option<u64>,
+    /// Shaders found in no store and not built yet: being compiled, or queued.
+    pub to_build: u64,
 }
 
 /// The queues now.
@@ -128,7 +129,7 @@ fn sample() -> Sample {
     // (A compile worker's job compiles from source as a rule: the larger of the two.)
     let building = crate::gpu::pcache::compiling_source();
     let busy = (crun as u64).max(crate::gpu::pcache::compiling());
-    Sample { waiting: (cq + pq + gq + aq) as u64 + busy, done: cd + pd + gd + ad, left_out: gl + al, building, built: built() }
+    Sample { waiting: (cq + pq + gq + aq) as u64 + busy, done: cd + pd + gd + ad, left_out: gl + al, building, built: built(), to_build: building + crate::gpu::compile::queued_builds() + crate::gpu::exec::draw::async_gfx_builds() }
 }
 
 #[cfg(gpu_vulkan)]
@@ -199,7 +200,10 @@ impl Tracker {
             built0 = before.built;
             let dt = (now - t).as_secs_f64();
             if dt > 0.0 {
-                let r = s.done.saturating_sub(before.done) as f64 / dt;
+                let r = match (loads, s.built, before.built) {
+                    (false, Some(n), Some(n0)) => n.saturating_sub(n0),
+                    _ => s.done.saturating_sub(before.done),
+                } as f64 / dt;
                 // (About the last 3 seconds.)
                 let k = (dt / 3.0).min(1.0);
                 self.rate += (r - self.rate) * k;
@@ -230,8 +234,9 @@ impl Tracker {
         }
         let built = s.built.zip(sp.built0).filter(|_| !loads).map(|(n, n0)| n.saturating_sub(n0));
         let done = built.unwrap_or(s.done.saturating_sub(sp.done0));
-        let left = (now - sp.start >= ESTIMATE_AFTER && s.waiting > 0 && self.rate > 0.05).then(|| (s.waiting as f64 / self.rate).ceil() as u64);
-        Some(Shown { done, total: done + s.waiting, left, missing, built, loading, still: None, paused: false })
+        let waiting = if built.is_some() { s.to_build } else { s.waiting };
+        let left = (now - sp.start >= ESTIMATE_AFTER && waiting > 0 && self.rate > 0.05).then(|| (waiting as f64 / self.rate).ceil() as u64);
+        Some(Shown { done, total: done + waiting, left, missing, built, loading, still: None, paused: false })
     }
 }
 
@@ -275,7 +280,7 @@ pub fn lines(s: &Shown) -> (String, String, String, Option<String>) {
         Some(n) => format!("About {} min left", n.div_ceil(60)),
     };
     let missing = s.missing.then(|| "Some graphics may be missing until then".to_string());
-    let count = s.built.map_or_else(|| format!("{} / {}", s.done, s.total), |n| format!("{n} built"));
+    let count = format!("{} / {}", s.done, s.total);
     (if s.paused { "Game paused" } else if s.loading { "Loading shaders" } else { "Building shaders" }.into(), count, left, missing)
 }
 
@@ -445,7 +450,7 @@ mod tests {
     fn a_spell_shows_counts_estimates_and_hides() {
         let t0 = Instant::now();
         let mut t = Tracker::default();
-        let s = |waiting, done, building| Sample { waiting, done, left_out: 0, building, built: Some(done) };
+        let s = |waiting, done, building| Sample { waiting, done, left_out: 0, building, built: Some(done), to_build: waiting };
         assert_eq!(t.step(t0, s(0, 100, 0), false), None, "idle");
         assert_eq!(t.step(at(t0, 250), s(40, 100, 1), false), None, "too soon");
         let shown = t.step(at(t0, 1000), s(36, 104, 1), false).expect("shown after SHOW_AFTER");
@@ -476,7 +481,7 @@ mod tests {
         let t0 = Instant::now();
         let mut t = Tracker::default();
         for i in 0..40 {
-            assert_eq!(t.step(at(t0, i * 250), Sample { waiting: 1543 - i, done: i, left_out: i, building: 0, built: Some(7) }, false), None);
+            assert_eq!(t.step(at(t0, i * 250), Sample { waiting: 1543 - i, done: i, left_out: i, building: 0, built: Some(7), to_build: 0 }, false), None);
         }
     }
 
@@ -487,7 +492,7 @@ mod tests {
         let t0 = Instant::now();
         let mut t = Tracker::default();
         let mut said = |ms, building| {
-            let s = Sample { waiting: 9, done: ms / 250, left_out: 0, building, built: Some(0) };
+            let s = Sample { waiting: 9, done: ms / 250, left_out: 0, building, built: Some(0), to_build: building };
             t.step(at(t0, ms), s, true).map(|s| (lines(&s).0, lines(&s).1))
         };
         assert_eq!(said(0, 0), None);
@@ -511,7 +516,7 @@ mod tests {
     #[test]
     fn short_work_hides_and_missing_shows() {
         let t0 = Instant::now();
-        let s = |waiting, done, left_out, building| Sample { waiting, done, left_out, building, built: Some(done) };
+        let s = |waiting, done, left_out, building| Sample { waiting, done, left_out, building, built: Some(done), to_build: waiting };
         let mut t = Tracker::default();
         assert_eq!(t.step(t0, s(1, 0, 0, 1), false), None);
         for i in 1..20 {
@@ -522,20 +527,23 @@ mod tests {
         let x = t.step(at(t0, 1000), s(4, 1, 3, 1), false).unwrap();
         assert!(x.missing);
         let (title, count, left, missing) = lines(&x);
-        assert_eq!((title.as_str(), count.as_str(), left.as_str()), ("Building shaders", "1 built", "Calculating…"));
+        assert_eq!((title.as_str(), count.as_str(), left.as_str()), ("Building shaders", "1 / 5", "Calculating…"));
         assert_eq!(missing.as_deref(), Some("Some graphics may be missing until then"));
         let x = t.step(at(t0, 3500), s(3, 2, 3, 1), false).unwrap();
         assert!(!x.missing, "no draw left out for MISSING_FOR");
     }
 
-    /// Jobs that only load leave the total: neither the count nor the bar holds them.
+    /// Jobs that only load are in neither the count nor the total, and the time left is that of
+    /// the builds alone.
     #[test]
     fn loads_beside_builds_are_not_counted() {
         let t0 = Instant::now();
         let mut t = Tracker::default();
-        t.step(t0, Sample { waiting: 100, done: 0, left_out: 0, building: 1, built: Some(0) }, false);
-        let x = t.step(at(t0, 1000), Sample { waiting: 8, done: 92, left_out: 0, building: 1, built: Some(2) }, false).unwrap();
-        assert_eq!((x.done, x.total, lines(&x).1), (2, 10, "2 built".to_string()));
+        t.step(t0, Sample { waiting: 100, done: 0, left_out: 0, building: 1, built: Some(0), to_build: 5 }, false);
+        let x = t.step(at(t0, 1000), Sample { waiting: 8, done: 92, left_out: 0, building: 1, built: Some(2), to_build: 3 }, false).unwrap();
+        assert_eq!((x.done, x.total, lines(&x).1), (2, 5, "2 / 5".to_string()));
+        let x = t.step(at(t0, 4000), Sample { waiting: 900, done: 5000, left_out: 0, building: 1, built: Some(3), to_build: 2 }, false).unwrap();
+        assert!(x.left.is_some_and(|n| n >= 4), "loads finishing don't shorten it: {:?}", x.left);
     }
 
     /// Compiles shorter than a sample are seen by their count, the first one included; where
@@ -546,13 +554,13 @@ mod tests {
         let mut t = Tracker::default();
         let mut x = None;
         for i in 0..5 {
-            x = t.step(at(t0, i * 250), Sample { waiting: 3, done: i, left_out: 0, building: 0, built: Some(i) }, false);
+            x = t.step(at(t0, i * 250), Sample { waiting: 3, done: i, left_out: 0, building: 0, built: Some(i), to_build: 0 }, false);
         }
         assert_eq!(x.unwrap().built, Some(4));
         let mut t = Tracker::default();
         let mut x = None;
         for i in 0..5 {
-            x = t.step(at(t0, i * 250), Sample { waiting: 3, done: i, left_out: 0, building: 1, built: None }, false);
+            x = t.step(at(t0, i * 250), Sample { waiting: 3, done: i, left_out: 0, building: 1, built: None, to_build: 1 }, false);
         }
         assert_eq!(lines(&x.unwrap()).1, "4 / 7");
     }
