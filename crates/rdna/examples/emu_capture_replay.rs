@@ -79,13 +79,17 @@ fn main(){
         if let Some(a)=watch{if mem.touched{let mut b=[0;4];mem.read(a,&mut b);println!("watch group={g:?} value={}",u32::from_le_bytes(b));}}
     }
     assert_eq!(mem.missing,0,"offline replay read missing data");
-    let mut expected=BTreeMap::new();for(a,b)in ranges(&dir.join("writes-cpu.bin")){for(i,b)in b.into_iter().enumerate(){expected.insert(a+i as u64,b);}}
-    if subset.is_some(){for(a,b)in &mem.writes{assert_eq!(Some(b),expected.get(a),"selected-group write differs from retained CPU output at {a:#x}");}}
+    let mut replay_bytes=Vec::with_capacity(mem.writes.len()*9);for(a,b)in &mem.writes{replay_bytes.extend_from_slice(&a.to_le_bytes());replay_bytes.push(*b); }
+    std::fs::write(dir.join(format!("offline-writes-{first}-{end}.a8b")),replay_bytes).unwrap();
+    let compare_gpu=std::env::var("PRISM_REPLAY_COMPARE").ok().as_deref()==Some("gpu");
+    let mut expected=BTreeMap::new();for(a,b)in ranges(&dir.join(if compare_gpu {"writes-gpu.bin"} else {"writes-cpu.bin"})){for(i,b)in b.into_iter().enumerate(){expected.insert(a+i as u64,b);}}
+    if subset.is_some() || compare_gpu {for(a,b)in &mem.writes{assert_eq!(Some(b),expected.get(a),"replay write differs from retained comparison output at {a:#x}");}}
     else {assert_eq!(mem.writes,expected,"replay differs from retained live CPU writes");}
+    if compare_gpu { println!("GPU comparison: {} replay-written bytes checked; {} retained span bytes not written by corrected replay",mem.writes.len(),expected.len().saturating_sub(mem.writes.len())); }
     if mem.trace_texels {
         let mut csv=String::from("group,base,x,y,z,mip,rgba_words\n");
         for((g,b,x,y,z,m),v)in &mem.texels{csv.push_str(&format!("{g},{b:x},{x},{y},{z},{m},{v:08x?}\n"));}
         std::fs::write(dir.join(format!("offline-texels-{first}-{end}.csv")),csv).unwrap();
     }
-    std::fs::write(dir.join(format!("offline-trace-{first}-{end}.txt")),trace.lock().unwrap().join("\n")).unwrap();println!("replayed groups {first}..{end} of {total}, {steps} instructions, {} output bytes: {}",mem.writes.len(),if subset.is_some(){"each selected-group write equals retained CPU output; other groups were not executed"}else{"identical to retained CPU output"});
+    std::fs::write(dir.join(format!("offline-trace-{first}-{end}.txt")),trace.lock().unwrap().join("\n")).unwrap();println!("replayed groups {first}..{end} of {total}, {steps} instructions, {} output bytes: {}",mem.writes.len(),if compare_gpu {"each replay-written byte equals retained GPU output"} else if subset.is_some(){"each selected-group write equals retained CPU output; other groups were not executed"}else{"identical to retained CPU output"});
 }
