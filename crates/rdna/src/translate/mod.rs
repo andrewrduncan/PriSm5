@@ -1738,6 +1738,59 @@ pub fn runtime_heap_class(dim: ImageDim, class: NumClass) -> u32 {
     }
 }
 
+/// Numeric classes of all nine-bit gfx10 image formats, in two 512-bit masks.
+/// The first mask names unsigned formats, the second signed; all others are float.
+pub fn resident_format_masks() -> [[u32; 16]; 2] {
+    let mut masks = [[0; 16]; 2];
+    for fmt in 0..512u16 {
+        let class = match crate::format::gfx10(fmt).map(|f| f.num) {
+            Some(crate::format::Num::Uint) => 0,
+            Some(crate::format::Num::Sint) => 1,
+            _ => continue,
+        };
+        masks[class][fmt as usize >> 5] |= 1 << (fmt & 31);
+    }
+    masks
+}
+
+/// Declare immutable numeric masks once per module. Public for the card oracle, which
+/// checks this exact lookup emitter against the previous comparison chain for all formats.
+pub fn resident_format_mask_vars(b: &mut Builder) -> [Word; 2] {
+    let u = b.type_int(32, 0);
+    let n = b.constant_bit32(u, 16);
+    let arr = b.type_array(u, n);
+    let ptr = b.type_pointer(None, StorageClass::Private, arr);
+    resident_format_masks().map(|words| {
+        let words: Vec<_> = words.into_iter().map(|w| b.constant_bit32(u, w)).collect();
+        let init = b.constant_composite(arr, words);
+        let var = b.id();
+        b.module_mut().types_global_values.push(rspirv::dr::Instruction::new(spirv::Op::Variable, Some(ptr), Some(var), vec![Operand::StorageClass(StorageClass::Private), Operand::IdRef(init)]));
+        var
+    })
+}
+
+/// `fmt` is a nine-bit FORMAT value. Each class takes one constant-word lookup and bit test.
+pub fn resident_format_conditions(b: &mut Builder, masks: [Word; 2], fmt: Word) -> R<[Word; 2]> {
+    let u = b.type_int(32, 0);
+    let bt = b.type_bool();
+    let ptr = b.type_pointer(None, StorageClass::Private, u);
+    let five = b.constant_bit32(u, 5);
+    let low = b.constant_bit32(u, 31);
+    let one = b.constant_bit32(u, 1);
+    let zero = b.constant_bit32(u, 0);
+    let word = e(b.shift_right_logical(u, None, fmt, five))?;
+    let bit = e(b.bitwise_and(u, None, fmt, low))?;
+    let mut conditions = [0; 2];
+    for (i, mask) in masks.into_iter().enumerate() {
+        let p = e(b.access_chain(ptr, None, mask, [word]))?;
+        let mask = e(b.load(u, None, p, None, []))?;
+        let shifted = e(b.shift_right_logical(u, None, mask, bit))?;
+        let set = e(b.bitwise_and(u, None, shifted, one))?;
+        conditions[i] = e(b.i_not_equal(bt, None, set, zero))?;
+    }
+    Ok(conditions)
+}
+
 /// Views bound for a storage image whose program selects mip levels
 /// (`BindingKind::StorageImageMips`).
 pub const MIP_VIEWS: u32 = 16;
@@ -2668,6 +2721,7 @@ pub(crate) struct T<'a> {
     pub runtime_images: HashMap<usize, u32>,
     pub resident_images: BTreeSet<usize>,
     pub resident_variants: HashMap<(usize, NumClass), ImageRes>,
+    pub resident_format_masks: Option<[Word; 2]>,
     pub runtime_dir: Option<Word>,
     /// The batch's generation (`RUNTIME_GEN_BINDING`).
     pub runtime_gen: Option<Word>,
@@ -6332,6 +6386,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         runtime_images: HashMap::default(),
         resident_images: resident.clone(),
         resident_variants: HashMap::default(),
+        resident_format_masks: None,
         runtime_dir: None,
         runtime_gen: None,
         runtime_heaps: 0,

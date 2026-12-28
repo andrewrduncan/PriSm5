@@ -233,18 +233,15 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
             let fmt = e(tr.b.shift_right_logical(tr.t.u32, None, w1, shift))?;
             let mask = tr.u(511);
             let fmt = e(tr.b.bitwise_and(tr.t.u32, None, fmt, mask))?;
-            let mut conditions = Vec::new();
-            for num in [crate::format::Num::Uint, crate::format::Num::Sint] {
-                let mut cond = tr.b.constant_false(tr.t.bool_);
-                for k in 0..512 {
-                    if crate::format::gfx10(k).is_some_and(|f| f.num == num) {
-                        let k = tr.u(k as u32);
-                        let eq = e(tr.b.i_equal(tr.t.bool_, None, fmt, k))?;
-                        cond = e(tr.b.logical_or(tr.t.bool_, None, cond, eq))?;
-                    }
+            let masks = match tr.resident_format_masks {
+                Some(masks) => masks,
+                None => {
+                    let masks = crate::translate::resident_format_mask_vars(&mut tr.b);
+                    tr.resident_format_masks = Some(masks);
+                    masks
                 }
-                conditions.push(cond);
-            }
+            };
+            let conditions = crate::translate::resident_format_conditions(&mut tr.b, masks, fmt)?;
             let integer = e(tr.b.logical_or(tr.t.bool_, None, conditions[0], conditions[1]))?;
             let float = e(tr.b.logical_not(tr.t.bool_, None, integer))?;
             for (class, cond) in [(NumClass::Float, float), (NumClass::Uint, conditions[0]), (NumClass::Sint, conditions[1])] {

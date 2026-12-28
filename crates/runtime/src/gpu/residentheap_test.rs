@@ -59,6 +59,80 @@ fn sample_program() -> Vec<u32> {
     b.module().assemble()
 }
 
+// Both algorithms execute on the card for every possible FORMAT, including reserved
+// numbers. The mask side calls exactly the emitter used by production MIMG translation.
+fn numeric_program() -> Vec<u32> {
+    use rspirv::binary::Assemble;
+    let mut b=Builder::new(); b.set_version(1,5); b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical,MemoryModel::GLSL450);
+    let void=b.type_void(); let u=b.type_int(32,0); let bt=b.type_bool(); let u3=b.type_vector(u,3);
+    let input=b.type_pointer(None,StorageClass::Input,u3); let gid=b.variable(input,None,StorageClass::Input,None);
+    b.decorate(gid,Decoration::BuiltIn,[Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let arr=b.type_runtime_array(u); b.decorate(arr,Decoration::ArrayStride,[Operand::LiteralBit32(4)]);
+    let os=b.type_struct([arr]); b.decorate(os,Decoration::Block,[]); b.member_decorate(os,0,Decoration::Offset,[Operand::LiteralBit32(0)]);
+    let op=b.type_pointer(None,StorageClass::StorageBuffer,os); let out=b.variable(op,None,StorageClass::StorageBuffer,None);
+    b.decorate(out,Decoration::DescriptorSet,[Operand::LiteralBit32(0)]); b.decorate(out,Decoration::Binding,[Operand::LiteralBit32(0)]);
+    let masks=rdna::translate::resident_format_mask_vars(&mut b);
+    let ft=b.type_function(void,[]); let main=b.begin_function(void,None,FunctionControl::NONE,ft).unwrap(); b.begin_block(None).unwrap();
+    let ids=b.load(u3,None,gid,None,[]).unwrap(); let fmt=b.composite_extract(u,None,ids,[0]).unwrap();
+    let fast=rdna::translate::resident_format_conditions(&mut b,masks,fmt).unwrap();
+    let mut reference=Vec::new();
+    for num in [rdna::format::Num::Uint,rdna::format::Num::Sint] {
+        let mut cond=b.constant_false(bt);
+        for k in 0..512u16 {
+            if rdna::format::gfx10(k).is_some_and(|f| f.num==num) {
+                let k=b.constant_bit32(u,k as u32); let eq=b.i_equal(bt,None,fmt,k).unwrap(); cond=b.logical_or(bt,None,cond,eq).unwrap();
+            }
+        }
+        reference.push(cond);
+    }
+    let zero=b.constant_bit32(u,0); let one=b.constant_bit32(u,1); let two=b.constant_bit32(u,2);
+    let at=b.i_mul(u,None,fmt,two).unwrap(); let ptr=b.type_pointer(None,StorageClass::StorageBuffer,u);
+    for (i,conditions) in [fast,[reference[0],reference[1]]].into_iter().enumerate() {
+        let signed=b.select(u,None,conditions[1],two,zero).unwrap(); let class=b.select(u,None,conditions[0],one,signed).unwrap();
+        let i=b.constant_bit32(u,i as u32); let index=b.i_add(u,None,at,i).unwrap(); let p=b.access_chain(ptr,None,out,[zero,index]).unwrap(); b.store(p,class,None,[]).unwrap();
+    }
+    b.ret().unwrap(); b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute,main,"main",[gid,out,masks[0],masks[1]]); b.execution_mode(main,ExecutionMode::LocalSize,[64,1,1]); b.module().assemble()
+}
+
+fn check_numeric_masks() {
+    use ash::vk;
+    let spirv=numeric_program();
+    let (buffer,mem,ptr)=hal::host_buffer(512*8,hal::BufUsage::STORAGE).unwrap();
+    unsafe {
+        std::ptr::write_bytes(ptr,0xff,512*8);
+        let dev=&super::super::super::vk::ctx().device;
+        let binding=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let own=dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),None).unwrap();
+        let layout=dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[own]),None).unwrap();
+        let module=dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spirv),None).unwrap();
+        let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let pipeline=dev.create_compute_pipelines(vk::PipelineCache::null(),&[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],None).unwrap()[0];
+        let sizes=[vk::DescriptorPoolSize{ty:vk::DescriptorType::STORAGE_BUFFER,descriptor_count:1}];
+        let pool=dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),None).unwrap();
+        let set=dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[own])).unwrap()[0];
+        let info=[vk::DescriptorBufferInfo{buffer,offset:0,range:512*8}];
+        dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)],&[]);
+        super::super::super::images::with(|im|im.one_shot(|cmd| {
+            dev.cmd_bind_pipeline(cmd,vk::PipelineBindPoint::COMPUTE,pipeline); dev.cmd_bind_descriptor_sets(cmd,vk::PipelineBindPoint::COMPUTE,layout,0,&[set],&[]); dev.cmd_dispatch(cmd,8,1,1);
+            let mb=hal::MemoryBarrier::new(hal::Access::SHADER_WRITE,hal::Access::HOST_READ); hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE,hal::Stages::HOST,&[mb],&[]);
+        }));
+        let mut fast=Vec::new(); let mut reference=Vec::new(); let mut expected=Vec::new();
+        for fmt in 0..512u16 {
+            fast.extend_from_slice(&std::ptr::read_volatile((ptr as *const u32).add(2*fmt as usize)).to_le_bytes());
+            reference.extend_from_slice(&std::ptr::read_volatile((ptr as *const u32).add(2*fmt as usize+1)).to_le_bytes());
+            let class:u32=match rdna::format::gfx10(fmt).map(|f|f.num) { Some(rdna::format::Num::Uint)=>1, Some(rdna::format::Num::Sint)=>2, _=>0 };
+            expected.extend_from_slice(&class.to_le_bytes());
+        }
+        assert_eq!(fast,reference,"all 512 GPU mask results must match the unchanged comparison chain byte for byte");
+        assert_eq!(fast,expected,"all 512 GPU classes must match the format catalogue");
+        eprintln!("format mask oracle: 512/512 classes byte-identical (2048 output bytes per path)");
+        dev.destroy_pipeline(pipeline,None); dev.destroy_shader_module(module,None); dev.destroy_pipeline_layout(layout,None); dev.destroy_descriptor_pool(pool,None); dev.destroy_descriptor_set_layout(own,None);
+        hal::free_buffer(buffer,mem);
+    }
+}
+
 // Exercise the production translator as well as the independent directory probe above.
 // Set 2 deliberately binds generation zero: this must use the stage's resource-info word.
 fn translated_fetch(texture: &[u32; 8], publication: Publication) -> [f32; 4] { translated_read(texture, publication, false) }
@@ -170,6 +244,7 @@ fn resident_images_are_present_on_first_use_and_keep_older_recordings_alive() {
     crate::hle::kernel::time::init();
     super::super::super::vk::init().unwrap();
     assert!(resident_on(), "run with DS_RESIDENT_TABLES=1");
+    check_numeric_masks();
     let layouts = super::super::layout().unwrap();
     crate::mem::reserve_guest_range().unwrap();
     #[cfg(unix)] crate::platform::signals::ensure_installed().unwrap();
