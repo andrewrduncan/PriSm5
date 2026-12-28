@@ -448,26 +448,97 @@ fn vs_listed(cp: &Cp) -> bool {
 /// layer 0; every mip of an integer texture: a virtual texture's page table; a wide atlas as
 /// each of its cached images holds it), at the first draw or dispatch of each program in the
 /// frame. Targets a frame uses again for something else are gone by its end. A selector is a
-/// hex address or `=<hex>`, the hash of the program's start (`emucheck`'s).
-static INPUTS: Mutex<(Vec<u64>, Vec<u64>)> = Mutex::new((Vec::new(), Vec::new()));
+/// hex address, `=<hex>` for the hash of its first 256 bytes (`emucheck`'s), or
+/// `#<hex>` for its whole code hash (the shader store's).
+#[derive(Default)]
+struct InputSelectors {
+    addresses: Vec<u64>,
+    heads: Vec<u64>,
+    codes: Vec<u64>,
+}
+
+impl InputSelectors {
+    fn parse(list: &str) -> Self {
+        let mut selectors = Self::default();
+        for token in list.split([',', ';']).map(str::trim) {
+            let (out, hex) = if let Some(hex) = token.strip_prefix('#') {
+                (&mut selectors.codes, hex)
+            } else if let Some(hex) = token.strip_prefix('=') {
+                (&mut selectors.heads, hex)
+            } else {
+                (&mut selectors.addresses, token)
+            };
+            if let Ok(n) = u64::from_str_radix(hex.trim_start_matches("0x"), 16) {
+                out.push(n);
+            }
+        }
+        selectors
+    }
+
+    fn matches(&self, addr: u64, code: Option<u64>, head_matches: bool) -> bool {
+        self.addresses.contains(&addr) || head_matches || code.is_some_and(|h| self.codes.contains(&h))
+    }
+
+}
+
+static INPUTS: Mutex<InputSelectors> = Mutex::new(InputSelectors { addresses: Vec::new(), heads: Vec::new(), codes: Vec::new() });
 /// Programs whose inputs the frame being captured has written.
 static INPUTS_DONE: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 pub fn set_input_dumps(list: &str) {
-    let hex = |a: &str| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok();
-    let (codes, addrs): (Vec<&str>, Vec<&str>) = list.split([',', ';']).map(str::trim).partition(|a| a.starts_with('='));
-    *INPUTS.lock() = (addrs.into_iter().filter_map(hex).collect(), codes.into_iter().filter_map(|a| hex(&a[1..])).collect());
+    *INPUTS.lock() = InputSelectors::parse(list);
 }
 
 fn inputs_listed(addr: u64) -> bool {
     let g = INPUTS.lock();
-    g.0.contains(&addr) || super::emucheck::starts_with_code(addr, &g.1)
+    let address_matches = g.addresses.contains(&addr);
+    let head_matches = !address_matches && super::emucheck::starts_with_code(addr, &g.heads);
+    // Whole-code hashes are needed only for this requested capture. A short
+    // shared prologue can otherwise select several different material programs.
+    let code = if !g.codes.is_empty() && !address_matches && !head_matches {
+        super::shaders::program_code(addr).ok().map(|(_, hash)| hash)
+    } else {
+        None
+    };
+    g.matches(addr, code, head_matches)
 }
 
 /// The program of a dispatch or draw about to be captured is on the `capture inputs=` list (the
 /// GPU's work up to it completes first).
 pub fn wants_inputs(addr: u64) -> bool {
     CAPTURE_ON.load(Ordering::Relaxed) && inputs_listed(addr)
+}
+
+fn input_buffer_bytes(base: u64, n: u64, mirrored: bool) -> Result<Vec<u8>, String> {
+    if mirrored {
+        // Live slots and the main span use the same placement lookup. Never
+        // back or upload a range while measuring it, or substitute guest bytes
+        // when its card readback fails.
+        let aligned = base & !3;
+        let bias = base - aligned;
+        let size = (bias + n).next_multiple_of(4);
+        if !super::resident::backed_now(aligned, size) {
+            return Err("mirror range is not backed".into());
+        }
+        let (src, _) = super::resident::mirror_buffer().ok_or("no mirror")?;
+        let offset = super::resident::mirror_at(aligned);
+        let (dst, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST)?;
+        let read = super::resident::one_off_now(|raw| {
+            let cmd = hal::Cmd::raw(raw);
+            cmd.barrier(hal::Stages::ALL, hal::Stages::TRANSFER,
+                &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ)], &[]);
+            cmd.copy_buffer(src, dst, &[hal::BufferCopy { src_offset: offset, dst_offset: 0, size }]);
+            cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST,
+                &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+        });
+        let bytes = read.map(|_| unsafe { std::slice::from_raw_parts(ptr.add(bias as usize), n as usize) }.to_vec());
+        hal::free_buffer(dst, mem);
+        return bytes;
+    }
+    if !super::cp::guest_readable(base, n) {
+        return Err("guest range is not readable".into());
+    }
+    Ok(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(base) as *const u8, n as usize) }.to_vec())
 }
 
 fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s: &mut String) {
@@ -492,9 +563,26 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
         if let super::shaders::Resolved::Buffer(v) = r {
             if let Some(n) = v.byte_size().filter(|&n| n > 0 && n <= 128 << 20 && super::cp::guest_readable(v.base, n)) {
                 let name = format!("{flip}_{event:04}_{i:02}_{:010x}_s{}.bin", v.base, v.stride);
-                let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(v.base as u64) as *const u8, n as usize) };
-                let _ = std::fs::write(dir.join(&name), bytes);
-                let _ = writeln!(s, "      input: {name}");
+                let mirrored = super::fe2::on() && super::fe2::placed(v.base, n);
+                let source = if mirrored { "fe2 mirror" } else { "guest memory" };
+                let result = (|| -> Result<String, String> {
+                    let guest = input_buffer_bytes(v.base, n, false)?;
+                    if mirrored {
+                        let guest_name = name.replace(".bin", "_guest.bin");
+                        std::fs::write(dir.join(&guest_name), &guest).map_err(|e| e.to_string())?;
+                        let bytes = input_buffer_bytes(v.base, n, true)?;
+                        let different = bytes.iter().zip(&guest).filter(|(a, b)| a != b).count();
+                        std::fs::write(dir.join(&name), bytes).map_err(|e| e.to_string())?;
+                        Ok(format!("; guest beside it: {guest_name}; {different}/{n} bytes differ"))
+                    } else {
+                        std::fs::write(dir.join(&name), guest).map_err(|e| e.to_string())?;
+                        Ok(String::new())
+                    }
+                })();
+                match result {
+                    Ok(note) => { let _ = writeln!(s, "      input: {name} from {source}{note}; V# {:08x?}", v.raw); }
+                    Err(e) => { let _ = writeln!(s, "      input: {name} from {source} failed: {e}; V# {:08x?}", v.raw); }
+                }
             }
             continue;
         }
@@ -1524,3 +1612,36 @@ mod saved_tests {
         assert_eq!((suffix.as_str(), raw.len()), (format!("_{W}x{H}x16.raw").as_str(), (W * H * 16) as usize));
     }
 }
+
+#[cfg(test)]
+mod input_selector_tests {
+    use super::InputSelectors;
+
+    #[test]
+    fn a_full_code_selector_distinguishes_programs_with_the_same_start() {
+        let common = vec![0xBF80_0000u32; 64];
+        let programs: Vec<Vec<u32>> = [0u32, 1, 2].into_iter().map(|word| {
+            let mut p = common.clone();
+            p.extend([word, 0xBF81_0000]);
+            p
+        }).collect();
+        assert!(programs.iter().all(|p| p[..64] == common));
+        let hashes: Vec<u64> = programs.iter().map(|p| crate::gpu::shaders::hash_words(p)).collect();
+        assert!(hashes.iter().enumerate().all(|(i, h)| hashes[..i].iter().all(|k| h != k)));
+        let selectors = InputSelectors::parse(&format!("#{:016x}", hashes[1]));
+        let selected: Vec<bool> = hashes.into_iter().enumerate().map(|(i, h)| selectors.matches(0x1000 + i as u64, Some(h), false)).collect();
+        assert_eq!(selected, [false, true, false], "a shared 256-byte start must not select sibling programs");
+    }
+
+    #[test]
+    fn addresses_and_code_starts_keep_their_existing_meaning() {
+        let selectors = InputSelectors::parse("0x1234; =abcdef, ignored");
+        assert!(selectors.matches(0x1234, None, false));
+        assert!(selectors.matches(0x5678, None, true));
+        assert!(!selectors.matches(0x5678, Some(0xabcdef), false));
+        assert!(!InputSelectors::parse("").matches(0x5678, Some(7), false));
+    }
+}
+
+#[cfg(all(test, gpu_vulkan))]
+mod buffer_input_tests;
