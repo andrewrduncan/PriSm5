@@ -936,6 +936,12 @@ fn note_begin(same: Option<(bool, bool)>, loads: bool) {
     // between and clearing, compute between and loading, compute between and clearing]
     static S: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     S[0].fetch_add(1, Relaxed);
+    // (Where the instance before ended, for those begun again with nothing between.)
+    static ENDS: Mutex<Option<HashMap<(&'static str, u32), u64>>> = Mutex::new(None);
+    if let Some((true, false)) = same {
+        let end = crate::gpu::exec::draw::PASS_END_AT.get().map_or(("-", 0), |l| (l.file().rsplit('/').next().unwrap_or("?"), l.line()));
+        *ENDS.lock().unwrap().get_or_insert_with(HashMap::new).entry(end).or_insert(0) += 1;
+    }
     if let Some((true, between)) = same {
         S[1 + 2 * between as usize + !loads as usize].fetch_add(1, Relaxed);
     }
@@ -946,6 +952,9 @@ fn note_begin(same: Option<(bool, bool)>, loads: bool) {
     if now >= last + 5 && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
         let v: Vec<u64> = S.iter().map(|a| a.swap(0, Relaxed)).collect();
         crate::warn!("metal pass begins (5 s): {}; after a pass with the same attachments: {} with nothing between (loading), {} (clearing), {} with compute between (loading), {} (clearing)", v[0], v[1], v[2], v[3], v[4]);
+        let mut e: Vec<_> = ENDS.lock().unwrap().take().into_iter().flatten().collect();
+        e.sort_by(|a, b| b.1.cmp(&a.1));
+        crate::warn!("metal passes begun again with nothing between (5 s), by where the one before ended: {}", e.iter().take(12).map(|((f, l), n)| format!("{n} {f}:{l}")).collect::<Vec<_>>().join(", "));
     }
 }
 
