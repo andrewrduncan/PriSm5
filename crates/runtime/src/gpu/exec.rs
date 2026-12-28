@@ -19183,7 +19183,8 @@ fn batch_by_lines() -> String {
 }
 
 /// A batch's commands for the timeline: its most frequent shaders (draws
-/// by pixel shader, "d"), with counts.
+/// by pixel shader, "d"), with counts; all of them with `DS_TIMELINE_ALL=1` (each program's cost
+/// follows from many batches, without the cost of a batch for each command).
 fn batch_contents(shaders: &[u64]) -> String {
     let mut counts: Vec<(u64, u32)> = Vec::new();
     for &a in shaders {
@@ -19193,11 +19194,13 @@ fn batch_contents(shaders: &[u64]) -> String {
         }
     }
     counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let parts: Vec<String> = counts.iter().take(4).map(|&(a, n)| if a & DRAW_KEY != 0 { format!("d{:x}x{n}", a & !DRAW_KEY) } else { format!("{a:x}x{n}") }).collect();
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let most = if *ALL.get_or_init(|| std::env::var("DS_TIMELINE_ALL").is_ok_and(|v| v == "1")) { usize::MAX } else { 4 };
+    let parts: Vec<String> = counts.iter().take(most).map(|&(a, n)| if a & DRAW_KEY != 0 { format!("d{:x}x{n}", a & !DRAW_KEY) } else { format!("{a:x}x{n}") }).collect();
     if parts.is_empty() {
         String::new()
     } else {
-        format!(": {}{}", parts.join(" "), if counts.len() > 4 { " .." } else { "" })
+        format!(": {}{}", parts.join(" "), if counts.len() > most { " .." } else { "" })
     }
 }
 
@@ -34213,7 +34216,7 @@ impl Exec {
         let t_bind = since(t0);
         let set = if push { None } else { Some(self.alloc_set(set_layout)?) };
         lap.mark(8);
-        disasm_once(&p);
+        disasm_once(&p, groups);
         let writes_here = std::mem::take(&mut bound.writes);
         let sized_here = std::mem::take(&mut bound.sized_writes);
         let marked_here = std::mem::take(&mut bound.marked_writes);
@@ -35447,8 +35450,10 @@ pub fn status() -> String {
 }
 
 /// `DS_DISASM_CS=<hex>[,...]` (diagnosis): the first dispatch of each of those compute programs
-/// logs its instructions and user SGPRs (what a kernel does, as `verify` recognises kernels).
-fn disasm_once(p: &super::shaders::Prepared) {
+/// logs its instructions and user SGPRs (what a kernel does, as `verify` recognises kernels). A
+/// number may also be the hash of a program's code, the same in every run; the first 200 dispatches
+/// from flip 1500 on of one named so log their group counts and user SGPRs.
+fn disasm_once(p: &super::shaders::Prepared, groups: [u32; 3]) {
     static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| {
         std::env::var("DS_DISASM_CS").unwrap_or_default().split([',', ';']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect()
@@ -35456,7 +35461,28 @@ fn disasm_once(p: &super::shaders::Prepared) {
     // (`ordered` in the list: every program using ds_ordered_count.)
     static ORDERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let ordered = *ORDERED.get_or_init(|| std::env::var("DS_DISASM_CS").unwrap_or_default().contains("ordered"));
-    if !list.contains(&p.addr) && !(ordered && p.insts.iter().any(|i| i.name() == Some("ds_ordered_count"))) {
+    // (`all`: the group counts and user SGPRs of each program's first 6 dispatches from flip 1500
+    // on, and its code saved.)
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var("DS_DISASM_CS").is_ok_and(|v| v == "all")) {
+        static N: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
+        if super::FRAMES.load(Ordering::Relaxed) >= 1500 {
+            let n = { let mut g = N.lock(); let n = g.get_or_insert_with(HashMap::new).entry(p.addr).or_default(); *n += 1; *n };
+            if n <= 6 {
+                let saved = (n == 1).then(|| super::capture::save_program(p.addr)).flatten().map(|f| f.display().to_string()).unwrap_or_default();
+                crate::info!("program {:#x} hash {:#x}: {} instructions, groups {groups:?}, user {:x?} {saved}", p.addr, p.code_hash, p.insts.len(), p.user);
+            }
+        }
+        return;
+    }
+    let by_hash = !list.is_empty() && list.contains(&p.code_hash);
+    if by_hash && super::FRAMES.load(Ordering::Relaxed) >= 1500 {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+            crate::info!("dispatch of {:#x} at flip {}: groups {groups:?}, user {:x?}", p.code_hash, super::FRAMES.load(Ordering::Relaxed), p.user);
+        }
+    }
+    if !by_hash && !list.contains(&p.addr) && !(ordered && p.insts.iter().any(|i| i.name() == Some("ds_ordered_count"))) {
         return;
     }
     static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
