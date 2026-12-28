@@ -28,6 +28,10 @@ use std::time::{Duration, Instant};
 #[path = "temporal_half_audit.rs"]
 mod temporal_half_audit;
 
+#[cfg(all(test, gpu_vulkan))]
+#[path = "snapshot_replay_audit.rs"]
+mod snapshot_replay_audit;
+
 const REQ: u32 = u32::from_le_bytes(*b"RUN1");
 const RSP: u32 = u32::from_le_bytes(*b"RSP1");
 
