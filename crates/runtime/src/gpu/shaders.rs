@@ -8310,7 +8310,7 @@ fn table_keyed(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> (O
         sampled &= n.starts_with("image_sample") || n.starts_with("image_gather");
     }
     let resource = &plan.resources[r];
-    let d1 = table_dim_keys() && resource.kind == ResKind::ImageTable && !resource.written;
+    let d1 = table_dim_keys() && resource.kind == ResKind::ImageTable && !resource.written && !mixed_image_table(plan, r);
     let k = (table_keyed_dim(mask, d1), any && sampled);
     KEYED.with(|m| m.borrow_mut().insert((plan_key, r), k));
     k
@@ -10467,14 +10467,19 @@ pub(super) fn image_facts_of(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r
     image_facts(None, plan_key, insts, plan, r)
 }
 
+fn mixed_image_table(plan: &Plan, r: usize) -> bool {
+    let res = &plan.resources[r];
+    res.kind == ResKind::ImageTable && plan.resources.iter().any(|x|
+        x.kind == ResKind::ImageTable && x.table == res.table && x.dwords == res.dwords
+        && x.layout == res.layout && x.dim != res.dim)
+}
+
 fn image_facts(rec: Option<&mut PlanRec>, plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageFacts {
     if let Some(f) = rec.as_ref().and_then(|x| x.images.get(r).copied().flatten()) {
         return f;
     }
     let (keyed, sampled) = table_keyed(plan_key, insts, plan, r);
-    let res = &plan.resources[r];
-    let mixed = res.kind == ResKind::ImageTable
-        && plan.resources.iter().any(|x| x.kind == ResKind::ImageTable && x.table == res.table && x.dwords == res.dwords && x.layout == res.layout && x.dim != res.dim);
+    let mixed = mixed_image_table(plan, r);
     let f = ImageFacts { keyed, sampled, dim: table_dim_kept(plan_key, insts, plan, r), mixed };
     if let Some(x) = rec {
         x.images.resize(plan.resources.len(), None);
@@ -11839,6 +11844,17 @@ mod table_shape_tests {
         assert_eq!(table_keyed_dim(0, true), None, "no instruction");
         assert_eq!(table_keyed_dim(8, true), None, "cube policy needs its own proof");
         assert_ne!(table_policy_set(0, true), table_policy_set(0, false), "A/B policies have separate serialized keys");
+    }
+
+    #[test]
+    fn one_dim_tables_with_other_dimensions_keep_their_original_rule() {
+        let (insts, mut plan) = program();
+        let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
+        let mut other = plan.resources[r].clone();
+        other.dim = 1;
+        plan.resources.push(other);
+        assert!(mixed_image_table(&plan, r));
+        assert_eq!(table_keyed(0x10000000000003, &insts, &plan, r).0, None);
     }
 
     /// Optional captured plaintext inputs, kept outside the repository: prove normalization
