@@ -9029,6 +9029,12 @@ pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec
 }
 
 fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: &Spec) -> Result<(Vec<rdna::Inst>, Plan, Output), String> {
+    let (insts, plan) = stored_plan(code, code_hash, plan_key, key_spec)?;
+    let out = translate::translate(&insts, &plan, key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?;
+    Ok((insts, plan, out))
+}
+
+fn stored_plan(code: &[u32], code_hash: u64, plan_key: u64, key_spec: &Spec) -> Result<(Vec<rdna::Inst>, Plan), String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
@@ -9037,8 +9043,88 @@ fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: 
     if let Some(why) = refused(&plan) {
         return Err(why);
     }
-    let out = translate::translate(&insts, &plan, key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?;
-    Ok((insts, plan, out))
+    Ok((insts, plan))
+}
+
+/// Pipeline presence alone does not mean the next frame can load its translation.
+pub(crate) fn prepared_translation_present(code_hash: u64, spec: &Spec) -> bool {
+    let (plan, hash) = stored_spec_keys(code_hash, spec);
+    super::trcache::load(plan, hash).is_some()
+}
+
+static PREPARATION_TRANSLATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Keep the disk result, without retaining thousands of translations in memory.
+pub(crate) fn translate_code_prepared(code: &[u32], code_hash: u64, spec: Spec) -> Result<Translated, String> {
+    let (plan_key, spec_hash) = stored_spec_keys(code_hash, &spec);
+    let (insts, plan) = stored_plan(code, code_hash, plan_key, &spec)?;
+    let out = match super::trcache::load(plan_key, spec_hash) {
+        Some(out) => out,
+        None => {
+            let out = translate::translate(&insts, &plan, &spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", spec.stage))?;
+            PREPARATION_TRANSLATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if super::trcache::written(plan_key, spec_hash).is_some() {
+                super::trcache::store_prebuilt(plan_key, spec_hash, &out)?;
+            }
+            out
+        }
+    };
+    Ok(translated(&insts, out, &Arc::new(plan), plan_key, spec_hash, spec))
+}
+
+/// A graphics recipe must leave its stages on disk even when its pipeline was held.
+pub(crate) fn keep_prepared_translation(tr: &Translated) -> Result<(), String> {
+    let (plan, hash) = kept_key(tr);
+    if super::trcache::written(plan, hash).is_some() && super::trcache::load(plan, hash).is_none() {
+        let mut out = tr.out.clone();
+        out.spirv = tr.spirv().into_owned();
+        super::trcache::store_prebuilt(plan, hash, &out)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn preparation_keeps_each_variant_and_reuses_it_without_translation() {
+    const NAME: &str = "gpu::shaders::preparation_keeps_each_variant_and_reuses_it_without_translation";
+    const CHILD: &str = "PRISM_PREPARATION_DISK_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"]).env(CHILD, "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("prism-preparation-disk-{}", std::process::id()));
+    super::trcache::set_dir(root.clone());
+    let code = [0xbf81_0000]; // s_endpgm
+    let hash = hash_words(&code);
+    let mut specs: Vec<_> = [1, 2, 4, 8].map(|n| Spec::compute([n, 1, 1])).into();
+    specs.extend([Stage::Vertex, Stage::Fragment].map(|stage| Spec { stage, ..Spec::compute([1, 1, 1]) }));
+    let references: Vec<_> = specs.iter().map(|s| translate_code_unkept(&code, hash, s.clone()).unwrap()).collect();
+    for (i, (spec, reference)) in specs.iter().zip(&references).enumerate() {
+        assert!(!prepared_translation_present(hash, spec));
+        if i < 4 {
+            let prepared = translate_code_prepared(&code, hash, spec.clone()).unwrap();
+            assert_eq!(prepared.spirv(), reference.spirv());
+        } else {
+            keep_prepared_translation(reference).unwrap();
+        }
+        assert!(prepared_translation_present(hash, spec));
+    }
+    let count_files = || std::fs::read_dir(&root).unwrap().filter_map(Result::ok)
+        .filter(|e| e.path().is_dir()).flat_map(|e| std::fs::read_dir(e.path()).unwrap().filter_map(Result::ok))
+        .filter(|e| e.path().extension().is_some_and(|s| s == "tr")).count();
+    assert_eq!(count_files(), specs.len());
+    assert_eq!(super::trcache::stored_count(), specs.len() as u64);
+    let before = PREPARATION_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(before, 4);
+    for (spec, reference) in specs.iter().zip(&references) {
+        let loaded = translate_code_prepared(&code, hash, spec.clone()).unwrap();
+        assert_eq!(loaded.spirv(), reference.spirv());
+    }
+    assert_eq!(PREPARATION_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed), before);
+    assert_eq!(count_files(), specs.len());
+    assert_eq!(super::trcache::stored_count(), specs.len() as u64);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]

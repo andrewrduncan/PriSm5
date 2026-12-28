@@ -791,7 +791,8 @@ fn writer() {
 
 fn write_entry(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let z = miniz_oxide::deflate::compress_to_vec(bytes, 1);
-    let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = p.with_extension(format!("{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let result = std::fs::write(&tmp, &z).and_then(|_| std::fs::rename(&tmp, p));
     if result.is_ok() {
         STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -803,8 +804,10 @@ fn write_entry(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// On return the result is in the same store the live translator reads.
-#[cfg(unix)]
 pub(super) fn store_prebuilt(plan: u64, spec: u64, out: &Output) -> Result<(), String> {
+    if out.spirv.first() != Some(&0x0723_0203) || out.spirv.len() < 5 {
+        return Err("prepared translation has no SPIR-V module".into());
+    }
     if out.runtime_heaps != 0 {
         return Err("run-time image heaps are not kept in the store".into());
     }
@@ -1020,7 +1023,9 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
         return None;
     }
     let n = r.u32()? as usize;
+    if n < 5 { return None; }
     let words = r.take(4 * n)?;
+    if words[..4] != 0x0723_0203u32.to_le_bytes() { return None; }
     let spirv: Vec<u32> = words.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     let nb = r.u32()? as usize;
     let mut bindings = Vec::with_capacity(nb.min(4096));

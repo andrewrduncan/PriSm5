@@ -870,6 +870,10 @@ pub(super) fn preparing_only() {
     PREPARING_ONLY.store(true, Ordering::Relaxed);
 }
 
+pub(super) fn is_preparing_only() -> bool {
+    PREPARING_ONLY.load(Ordering::Relaxed)
+}
+
 fn big_cpu_limit(cpus: usize, preparing: bool) -> usize {
     if cfg!(gpu_vulkan) && preparing { cpus.max(2) } else { (cpus / 2).max(2) }
 }
