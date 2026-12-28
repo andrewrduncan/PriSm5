@@ -2399,6 +2399,21 @@ fn fminmax(tr: &mut T, a: Word, b: Word, max: bool) -> R<Word> {
     e(tr.b.select(f, None, eq, z, m))
 }
 
+/// [`fminmax`] for values of `ty` ([`f16_ty`]'s): -0 is below +0 there too (Apple's GPUs give
+/// either). The f32 steps on the exact widenings where the device has no such order of its own.
+fn fminmax16(tr: &mut T, ty: Word, a: Word, b: Word, max: bool) -> R<Word> {
+    let f = tr.t.f32;
+    if native(Native::MinMax) {
+        return tr.glsl2(ty, if max { GLOp::NMax } else { GLOp::NMin }, a, b);
+    }
+    if ty == f {
+        return fminmax(tr, a, b, max);
+    }
+    let (a, b) = (e(tr.b.f_convert(f, None, a))?, e(tr.b.f_convert(f, None, b))?);
+    let m = fminmax(tr, a, b, max)?;
+    e(tr.b.f_convert(ty, None, m))
+}
+
 fn fmed3(tr: &mut T, a: Word, b: Word, c: Word) -> R<Word> {
     let f = tr.t.f32;
     if native(Native::MinMax) {
@@ -2972,8 +2987,8 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 let r = match name {
                     "v_pk_add_f16" => e(tr.b.f_add(h, None, x[0], x[1]))?,
                     "v_pk_mul_f16" => e(tr.b.f_mul(h, None, x[0], x[1]))?,
-                    "v_pk_min_f16" => tr.glsl2(h, GLOp::NMin, x[0], x[1])?,
-                    "v_pk_max_f16" => tr.glsl2(h, GLOp::NMax, x[0], x[1])?,
+                    "v_pk_min_f16" => fminmax16(tr, h, x[0], x[1], false)?,
+                    "v_pk_max_f16" => fminmax16(tr, h, x[0], x[1], true)?,
                     "v_pk_fma_f16" => fma(tr, h, x[0], x[1], x[2])?,
                     _ => {
                         let c = half_as(tr, h, old.unwrap(), hi)?;
@@ -3084,20 +3099,20 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let a = fsrc16_as(tr, ins, &v, 0, h)?;
             let b = fsrc16_as(tr, ins, &v, 1, h)?;
             let r = match name {
-                "v_min_f16" => tr.glsl2(h, GLOp::NMin, a, b)?,
-                "v_max_f16" => tr.glsl2(h, GLOp::NMax, a, b)?,
+                "v_min_f16" => fminmax16(tr, h, a, b, false)?,
+                "v_max_f16" => fminmax16(tr, h, a, b, true)?,
                 _ => {
                     let c = fsrc16_as(tr, ins, &v, 2, h)?;
                     match name {
                         "v_med3_f16" if native(Native::Trinary16) => native_med3(tr, h, a, b, c)?,
                         _ if native(Native::Trinary16) => trinary(tr, h, if name == "v_min3_f16" { Trinary::Min } else { Trinary::Max }, a, b, c)?,
                         "v_min3_f16" => {
-                            let m = tr.glsl2(h, GLOp::NMin, a, b)?;
-                            tr.glsl2(h, GLOp::NMin, m, c)?
+                            let m = fminmax16(tr, h, a, b, false)?;
+                            fminmax16(tr, h, m, c, false)?
                         }
                         "v_max3_f16" => {
-                            let m = tr.glsl2(h, GLOp::NMax, a, b)?;
-                            tr.glsl2(h, GLOp::NMax, m, c)?
+                            let m = fminmax16(tr, h, a, b, true)?;
+                            fminmax16(tr, h, m, c, true)?
                         }
                         _ if h != f => {
                             // (The f32 steps on the exact widenings.)
