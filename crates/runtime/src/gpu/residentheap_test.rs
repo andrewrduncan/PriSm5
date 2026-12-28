@@ -160,18 +160,48 @@ fn translated_fetch_dimension(texture: &[u32; 8], publication: Publication, refe
 }
 
 #[allow(clippy::too_many_arguments)]
+struct DescriptorChoices<'a> {
+    raw: &'a [[u32; 8]; 2],
+    views: &'a [hal::ImageView; 3],
+    selected: bool,
+    mismatch: Option<usize>,
+}
+
 fn translated_fetch_config(texture: &[u32; 8], publication: Publication, reference: Option<hal::ImageView>, sampled: bool, dim: ImageDim, instruction_dim: ImageDim, query_mip: Option<u32>, keyed: bool) -> ([f32; 4], Vec<u32>) {
+    translated_fetch_config_choices(texture, publication, reference, sampled, dim, instruction_dim, query_mip, keyed, None)
+}
+
+fn translated_fetch_config_choices(texture: &[u32; 8], publication: Publication, reference: Option<hal::ImageView>, sampled: bool, dim: ImageDim, instruction_dim: ImageDim, query_mip: Option<u32>, keyed: bool, choices: Option<DescriptorChoices<'_>>) -> ([f32; 4], Vec<u32>) {
     use ash::vk;
     use rdna::{analysis::{Prov, ResKind}, translate::{self as tr, BindingKind, ResSpec}};
     let store = rdna::tables::MUBUF.iter().find(|(_, n)| n.split('/').next() == Some("buffer_store_dwordx4")).unwrap().0 as u32;
     let image_op = if query_mip.is_some() { 0xe } else if sampled { rdna::tables::MIMG.iter().find(|(_, n)| n.split('/').next() == Some("image_sample_lz")).unwrap().0 as u32 } else { 0 };
-    let code = rdna::decode_program(&[
+    let original = vec![
         0x7e100300, 0x7e4c0280 | query_mip.unwrap_or(0), 0x7e4e0280, 0x7e500280, 0x7e180508, 0x8f0c850c, 0xf42c0502, 0x18000000,
         0x7e3c0280, 0x7e3e0280, 0x7e400280, 0x7e420280,
         (0x3c<<26) | (image_op<<18) | (0xf<<8) | ((match instruction_dim { ImageDim::D1 => 0, ImageDim::D2Array => 5, _ => 1 })<<3), 0x00051e26 | if sampled { 2<<21 } else { 0 },
         (0x38<<26) | (store<<18) | (1<<13), (30<<8) | (0x80<<24), 0xbf810000,
-    ]).unwrap();
+    ];
+    let words = if choices.is_some() {
+        let op = |table: &[(u16, &str)], name| table.iter().find(|(_, n)| n.split('/').next() == Some(name)).unwrap().0 as u32;
+        let scalar = |name, d: u32, a: u32| 0xbe80_0000 | d << 16 | op(rdna::tables::SOP1, name) << 8 | a;
+        let vector = |name, d: u32, a: u32| 0x7e00_0000 | d << 17 | op(rdna::tables::VOP1, name) << 9 | a;
+        let mut w = vec![scalar("s_mov_b64", 106, 8), scalar("s_and_saveexec_b64", 12, 106)];
+        w.extend([0xf42c_0502, 0xfa00_0000]);
+        for k in 0..8 { w.push(vector("v_mov_b32", 17 + k, 20 + k)); }
+        w.push(scalar("s_and_saveexec_b64", 14, 10));
+        w.extend([0xf42c_0502, 0xfa00_0040]);
+        for k in 0..8 { w.push(vector("v_mov_b32", 17 + k, 20 + k)); }
+        w.push(scalar("s_mov_b64", 126, 14));
+        for k in 0..8 { w.push(vector("v_readfirstlane_b32", 20 + k, 256 + 17 + k)); }
+        w.extend([0x7e100300, 0x7e4c0280, 0x7e4e0280, 0x7e500280]);
+        w.extend([0xf000_0f08, 0x0005_1e26]); // image_load v30..33, v38..39, s20..27
+        w.extend([(0x38<<26) | (store<<18) | (1<<13), (30<<8) | (0x80<<24), 0xbf810000]);
+        w
+    } else { original };
+    let code = rdna::decode_program(&words).unwrap();
     let plan = rdna::analysis::analyze(&code, 12, 0);
+    if choices.is_some() { assert_eq!(plan.table_choices.values().collect::<Vec<_>>(), [&vec![0, 64]]); }
     assert!(plan.errors.is_empty(), "{:?}", plan.errors);
     let mut spec = tr::Spec::from_words("s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4").unwrap();
     spec.user_sgprs=12; spec.wave64=false; spec.cs_local_size=[1,1,1]; spec.addresses=false; spec.gpu_res=0; spec.gpu_loads=0; spec.sgpr_ubo=0; spec.write_marks=false;
@@ -186,19 +216,38 @@ fn translated_fetch_config(texture: &[u32; 8], publication: Publication, referen
     let shader=tr::translate(&code,&plan,&spec).unwrap();
     let mut data=vec![0u32; tr::sgpr_data_dwords(&plan) as usize];
     data[..12].copy_from_slice(&[0,16<<16,1,0xfac,0,0,32,0xfac,0,0,0,0]);
+    if let Some(c) = &choices {
+        data[6] = 96; // both constant descriptor loads fit the byte-addressed V#
+        data[8..12].copy_from_slice(&[1, 0, u32::from(c.selected), 0]);
+        for (load, at) in plan.loads.iter().zip(tr::load_offsets(&plan)) {
+            assert_eq!(load.dwords, 8);
+            let candidate = match load.offset { 0 => 0, 64 => 1, other => panic!("unexpected descriptor load {other}") };
+            data[at as usize..at as usize + 8].copy_from_slice(&c.raw[candidate]);
+        }
+        let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
+        let at = tr::pick_info_offset(&plan, r).unwrap() as usize;
+        for k in 0..2 { data[at + 8*k..at + 8*k + 8].copy_from_slice(&c.raw[k]); }
+        if let Some(word) = c.mismatch { data[at + 8 + word] ^= 1; }
+    }
+    let table_size = if choices.is_some() { 96 } else { 32 };
     let ri=tr::res_info_offset(&plan) as usize;
     let is_output=|i:usize| matches!(plan.resources[i].dwords.first(),Some(Prov::User(0)));
     for (i,r) in plan.resources.iter().enumerate() {
         let at=ri+i*tr::RES_INFO_DWORDS as usize;
         if r.kind==ResKind::ImageTable { data[at+1]=publication.generation; data[at+2]=publication.directory_offset; }
-        else { data[at+1]=if is_output(i){16}else{0}; data[at+2]=if is_output(i){16}else{32}; data[at+3]=u32::MAX; }
+        else { data[at+1]=if is_output(i){16}else{0}; data[at+2]=if is_output(i){16}else{table_size}; data[at+3]=u32::MAX; }
     }
     let (out,om,op)=hal::host_buffer(16,hal::BufUsage::STORAGE).unwrap();
-    let (table,tm,tp)=hal::host_buffer(32,hal::BufUsage::STORAGE).unwrap();
+    let (table,tm,tp)=hal::host_buffer(table_size as u64,hal::BufUsage::STORAGE).unwrap();
     let (sgpr,sm,sp)=hal::host_buffer(4*data.len() as u64,hal::BufUsage::STORAGE).unwrap();
     let sampler=super::super::super::images::with(|im|im.sampler([0;4],false)).unwrap();
     unsafe {
         std::ptr::write_bytes(op,0,16); std::ptr::copy_nonoverlapping(texture.as_ptr(),tp as *mut u32,8); std::ptr::copy_nonoverlapping(data.as_ptr(),sp as *mut u32,data.len());
+        if let Some(c) = &choices {
+            std::ptr::write_bytes(tp, 0, table_size as usize);
+            std::ptr::copy_nonoverlapping(c.raw[0].as_ptr(), tp as *mut u32, 8);
+            std::ptr::copy_nonoverlapping(c.raw[1].as_ptr(), (tp as *mut u32).add(16), 8);
+        }
         let dev=&super::super::super::vk::ctx().device;
         let bindings:Vec<_>=shader.bindings.iter().map(|b| {
             assert!(matches!(b.kind,BindingKind::SgprData|BindingKind::Buffer(_)|BindingKind::ImageArray(_)|BindingKind::Sampler(_)),"{:?}",b.kind);
@@ -221,14 +270,19 @@ fn translated_fetch_config(texture: &[u32; 8], publication: Publication, referen
                 continue;
             }
             if matches!(b.kind,BindingKind::ImageArray(_)) {
-                let info=vec![hal::image_binding(reference.unwrap());b.count as usize];
+                let mut info=vec![hal::image_binding(reference.unwrap());b.count as usize];
+                if let Some(c) = &choices {
+                    info.fill(hal::image_binding(c.views[2]));
+                    info[0] = hal::image_binding(c.views[0]);
+                    info[1] = hal::image_binding(c.views[1]);
+                }
                 dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b.binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)],&[]);
                 continue;
             }
             let (buffer,range)=match b.kind {
                 BindingKind::SgprData=>(sgpr,4*data.len() as u64),
                 BindingKind::Buffer(i) if is_output(i)=>(out,16),
-                BindingKind::Buffer(_)=>(table,32),
+                BindingKind::Buffer(_)=>(table,table_size as u64),
                 _=>unreachable!(),
             };
             let info=[vk::DescriptorBufferInfo{buffer,offset:0,range}];
@@ -533,4 +587,44 @@ fn dim0_tables_keep_texels_and_resource_queries_in_one_d2_key() {
         }
     }
     eprintln!("DIM0 D2 table oracle: unchanged 1D/2D texels and full resinfo at mips0/1/2 byte-identical; one SPIR-V for mixed entries; ignored 1D HEIGHT preserved");
+}
+
+
+#[test]
+#[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+fn masked_descriptor_choices_select_complete_words_on_first_use() {
+    crate::hle::kernel::time::init();
+    super::super::super::vk::init().unwrap();
+    crate::mem::reserve_guest_range().unwrap();
+    #[cfg(unix)] crate::platform::signals::ensure_installed().unwrap();
+    let base = crate::mem::MMAP_BASE + 0x9f00_0000;
+    crate::mem::MEM.lock().map(base, 0x10000, crate::mem::VmaKind::Flexible,
+        crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE,
+        0, 0, "descriptor choices test").unwrap();
+    let texture = |a: u64| [(a >> 8) as u32, ((a >> 40) as u32) | 56 << 20, 0, 9 << 28 | 0xfac, 0, 0, 0, 0];
+    let raw = [texture(base + 0x4000), texture(base + 0x8000)];
+    unsafe {
+        std::ptr::write_volatile(::platform::guestspace::host(base + 0x4000) as *mut u32, 0xff00_00ff);
+        std::ptr::write_volatile(::platform::guestspace::host(base + 0x8000) as *mut u32, 0xff00_ff00);
+    }
+    let views = super::super::super::images::with(|im| {
+        let red = im.view(&super::super::super::desc::Tsharp::decode(&raw[0]), false, 1)?.0;
+        let green = im.view(&super::super::super::desc::Tsharp::decode(&raw[1]), false, 1)?.0;
+        let empty = im.dummy_view((ImageDim::D2, NumClass::Float))?;
+        Ok::<_, String>([red, green, empty])
+    }).unwrap();
+    let mut shader = None;
+    let mut run = |selected, mismatch| {
+        let result = translated_fetch_config_choices(&raw[0], Publication { generation: 0, directory_offset: 0 }, Some(views[0]), false,
+            ImageDim::D2, ImageDim::D2, None, false, Some(DescriptorChoices { raw: &raw, views: &views, selected, mismatch }));
+        if let Some(old) = &shader { assert_eq!(&result.1, old, "same shader for every input and negative control"); }
+        else { shader = Some(result.1.clone()); }
+        result.0.map(f32::to_bits)
+    };
+    assert_eq!(run(false, None), [1., 0., 0., 1.].map(f32::to_bits));
+    assert_eq!(run(true, None), [0., 1., 0., 1.].map(f32::to_bits));
+    for word in 0..8 {
+        assert_eq!(run(true, Some(word)), [0.; 4].map(f32::to_bits), "word {word} mismatch must miss the entire descriptor");
+    }
+    eprintln!("one shader: first-use red/green and every descriptor-word mismatch match exact RGBA bytes");
 }

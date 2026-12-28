@@ -1490,6 +1490,7 @@ impl State {
     }
     fn set(&mut self, r: u16, p: Prov) {
         if (r as usize) < self.s.len() && r != crate::OP_NULL {
+            self.image_choices.modeled(r);
             self.s[r as usize] = p;
             if !self.saved.is_empty() {
                 self.saved.retain(|&x| x != r && x + 1 != r);
@@ -1744,7 +1745,7 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_loads: i
     // Again for a program that picks T#s from a table at run time, following the values it reads
     // from buffers: an offset made from the draw's constants names one texture, whichever entry of
     // a table of any length, and the plan has that image in place of the table.
-    let tables = |p: &Plan| p.resources.iter().filter(|r| r.kind == ResKind::ImageTable && r.dwords.len() == 4 && r.layout.count.is_none() && !r.table.is_some_and(|pc| p.table_picks.contains_key(&pc))).count();
+    let tables = |p: &Plan| p.resources.iter().filter(|r| r.kind == ResKind::ImageTable && r.dwords.len() == 4 && r.layout.count.is_none() && !r.table.is_some_and(|pc| p.table_picks.contains_key(&pc) || p.table_choices.contains_key(&pc))).count();
     // (And for one that writes a buffer whose V# it picks from a table: `Resource::picked`.)
     let written = |p: &Plan| p.resources.iter().filter(|r| r.runtime && r.written).count();
     let mut follow = false;
@@ -2099,7 +2100,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     let writes: Vec<std::ops::Range<u16>> = code.iter().map(written_vgprs).collect();
     let input = |v: u16| code.iter().zip(&writes).find_map(|(i, w)| if crate::wavered::reads_vgpr(i, v) { Some(true) } else { w.contains(&v).then_some(false) }) == Some(true);
     let written = defaulted.iter().copied().filter(|&v| v < 32 && input(v)).collect();
-    let mut init = State { image_choices: choices::Track::new(code), s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, scc_e: None, facts: Vec::new(), tags: Vec::new(), carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new(), words: words.then(|| std::sync::Arc::new(WordsRun { reads: crate::flat::flat_reads(code), user_sgprs: user_sgprs.min(32) })) };
+    let mut init = State { image_choices: if thorough { choices::Track::new(code) } else { choices::Track::default() }, s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, scc_e: None, facts: Vec::new(), tags: Vec::new(), carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new(), words: words.then(|| std::sync::Arc::new(WordsRun { reads: crate::flat::flat_reads(code), user_sgprs: user_sgprs.min(32) })) };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -2205,7 +2206,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     while let Some(b) = work.pop_front() {
         queued[b] = false;
         let mut st = entry[b].clone().unwrap();
-        let noted = |p: &Plan| -> Vec<_> { code[starts[b]..end(b)].iter().filter_map(|i| Some((p.table_loads.get(&i.pc)?.clone(), p.table_offsets.get(&i.pc).cloned(), p.table_sums.get(&i.pc).cloned()))).collect() };
+        let noted = |p: &Plan| -> Vec<_> { code[starts[b]..end(b)].iter().filter_map(|i| Some((p.table_loads.get(&i.pc)?.clone(), p.table_offsets.get(&i.pc).cloned(), p.table_sums.get(&i.pc).cloned(), p.table_choices.get(&i.pc).cloned()))).collect() };
         // (Only a run that follows reads the notes, `list_word`.)
         let before = if follow { noted(&scratch) } else { Vec::new() };
         for (ins, w) in code[starts[b]..end(b)].iter().zip(&writes[starts[b]..end(b)]) {
@@ -2304,6 +2305,13 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
             }
             step(&mut st, ins, w, &mut plan, force);
         }
+    }
+    // A partial/corrupt read group may have left notes for its first words.
+    // Keep synthetic tables only when a complete image descriptor uses them.
+    let unused: Vec<_> = plan.table_choices.keys().copied().filter(|pc| !plan.resources.iter().any(|r| r.kind == ResKind::ImageTable && r.table == Some(*pc))).collect();
+    for pc in unused {
+        plan.table_choices.remove(&pc);
+        plan.table_loads.remove(&pc);
     }
     plan.blocks = plan
         .resources
@@ -2451,6 +2459,9 @@ fn wave32_by_code(code: &[Inst]) -> bool {
 
 /// Transfer function of one instruction (records resources/loads in `plan`).
 fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Plan, force: &HashSet<u32>) {
+    // A join may know only which masks EXEC is within. Give that exact active
+    // set a name before a complete descriptor assignment initializes it.
+    if st.thorough && st.image_choices.active() { st.lanes(ins); }
     let multiple = result_multiple(st, ins);
     let tag = scaled_tag(st, ins);
     let sum = if st.follow { result_sum(st, ins) } else { None };
@@ -2470,7 +2481,7 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
         value
     } else { None };
     let copied = if st.loaded.is_empty() { None } else { copied_load(st, ins) };
-    let (exec, mask) = if st.follow {
+    let (exec, mask) = if st.follow || st.thorough && st.image_choices.active() {
         // (EXEC about to be saved has a name by then: words noted under it later outlast its
         // return.)
         if matches!(ins.enc, Enc::Sop1 | Enc::Sop2) {
@@ -2480,7 +2491,13 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
     } else {
         (None, None)
     };
+    st.image_choices.scalar_write(ins);
+    st.image_choices.begin();
     step_values(st, ins, plan, force);
+    // Unsupported scalar writers must not leave old descriptor words behind.
+    // State::set records every word the transfer function actually modeled.
+    for r in st.image_choices.missing(ins) { st.set(r, Prov::Unknown); }
+    st.image_choices.begin();
     if st.thorough { st.image_choices.load(ins, plan); }
     if exec.is_some() || mask.is_some() {
         let name = mask_name(ins);
@@ -2532,6 +2549,7 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
     if let Some((from, m)) = sum.filter(|_| st.get(ins.sdst()) == Prov::Unknown) {
         st.sums.push((ins.sdst(), from, m));
     }
+    st.image_choices.begin();
 }
 
 /// The dwords of a loaded T# (`State::loaded`) that a move copies: the first SGPR of the copy, the
@@ -3302,6 +3320,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             // words from the load, the rest 0 above.)
             let r128 = ins.mimg_r128();
             let table = match dwords.first() {
+                Some(Prov::Table(pc, _)) if store && plan.table_choices.contains_key(pc) => None,
                 Some(&Prov::Table(pc, first)) if dwords.iter().enumerate().all(|(k, p)| *p == Prov::Table(pc, first + k as u8) || r128 && k >= 4 && *p == Prov::Const(0)) => plan.table_loads.get(&pc).cloned().map(|v| {
                     let (at, constant, multiple) = plan.table_offsets.get(&pc).copied().unwrap_or((0, None, 1));
                     (pc, TableLayout { r128, ..TableLayout::of(v.len() == 2, at, constant, first as u32, multiple) }, v)
@@ -3521,19 +3540,28 @@ mod tests {
 
     #[test]
     fn masked_descriptor_copies_form_one_readonly_table() {
-        let program = |escape: bool, corrupt: bool| {
+        let program = |escape: bool, corrupt: bool, damage: &[u32], interior: bool| {
             let vop = |name, d: u32, a: u32| 0x7e00_0000 | d << 17 | op_of(crate::tables::VOP1, name) << 9 | a;
             let mut w = vec![sop1("s_mov_b64", 106, 8), sop1("s_and_saveexec_b64", 12, 106)];
             w.extend(smem("s_buffer_load_dwordx8", 20, 0, None, 0));
+            w.extend_from_slice(damage);
             for k in 0..8 { w.push(vop("v_mov_b32", 17 + k, 20 + k)); }
             w.push(sop1("s_and_saveexec_b64", 14, 16));
             w.extend(smem("s_buffer_load_dwordx8", 20, 0, None, 64));
+            w.extend_from_slice(damage);
             for k in 0..8 {
-                if k == 3 { w.push(sop2("s_xor_b32", 10, 8, 9)); }
+                if k == 3 {
+                    w.push(sop2("s_xor_b32", 10, 8, 9));
+                    // The already-copied first words can be reused by scalar
+                    // compares while the remaining descriptor words stay live.
+                    w.push(sop1("s_mov_b32", 20, 128));
+                    w.push(sop1("s_mov_b32", 21, 128));
+                }
                 w.push(vop("v_mov_b32", 17 + k, 20 + k));
             }
             w.push(sop1("s_mov_b64", 126, if escape { 12 } else { 14 }));
             if corrupt { w.push(vop("v_mov_b32", 18, crate::OP_VGPR0 as u32)); }
+            if interior { w.push(0xbf82_0001); } // branch over the first word
             for k in 0..8 { w.push(vop("v_readfirstlane_b32", 4 + k, crate::OP_VGPR0 as u32 + 17 + k)); }
             w.extend([0xf09c_0108, 0x00e1_0000, 0xbf81_0000]);
             let code = crate::decode_program(&w).unwrap();
@@ -3542,12 +3570,38 @@ mod tests {
             let r = plan.inst_res[&pc].0;
             (plan.resources[r].kind, plan.resources[r].dwords.clone())
         };
-        let (kind, _) = program(false, false);
+        let (kind, _) = program(false, false, &[], false);
         assert_eq!(kind, ResKind::ImageTable, "eight complete descriptor words, replaced only in subsets of their initialized lanes");
         // Lanes outside the first initialization and a partially replaced word
         // must not be admitted as one of the complete descriptor choices.
-        assert_ne!(program(true, false).0, ResKind::ImageTable);
-        assert_ne!(program(false, true).0, ResKind::ImageTable);
+        assert_ne!(program(true, false, &[], false).0, ResKind::ImageTable);
+        assert_ne!(program(false, true, &[], false).0, ResKind::ImageTable);
+        assert_ne!(program(false, false, &[], true).0, ResKind::ImageTable);
+        // Relative destinations, and the high word of otherwise unsupported
+        // wide writers, must erase their old scalar load provenance.
+        for damage in [
+            vec![sop1("s_movreld_b32", 20, 0)],
+            vec![sop1("s_bitreplicate_b64_b32", 19, 0)],
+        ] {
+            assert_ne!(program(false, false, &damage, false).0, ResKind::ImageTable);
+        }
+
+    }
+
+    #[test]
+    fn complete_descriptor_assignment_covers_an_initially_unknown_mask() {
+        let vop = |name, d: u32, a: u32| 0x7e00_0000 | d << 17 | op_of(crate::tables::VOP1, name) << 9 | a;
+        for escape in [false, true] {
+            let mut w = vec![sop1("s_mov_b64", 12, 126), sop2("s_cselect_b64", 126, 8, 10)];
+            w.extend(smem("s_buffer_load_dwordx8", 20, 0, None, 0));
+            for k in 0..8 { w.push(vop("v_mov_b32", 17 + k, 20 + k)); }
+            if escape { w.push(sop1("s_mov_b64", 126, 12)); }
+            for k in 0..8 { w.push(vop("v_readfirstlane_b32", 4 + k, crate::OP_VGPR0 as u32 + 17 + k)); }
+            w.extend([0xf09c_0108, 0x00e1_0000, 0xbf81_0000]);
+            let code = crate::decode_program(&w).unwrap();
+            let plan = analyze(&code, 32, 0);
+            assert_eq!(plan.resources.iter().any(|r| r.kind == ResKind::ImageTable), !escape);
+        }
     }
 
     /// An array of structures with the T#s a workgroup writes, by its number: each is an entry.

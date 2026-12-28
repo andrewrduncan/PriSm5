@@ -35,17 +35,20 @@ struct Pending {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Track {
+    modeled: u128,
     watched: Arc<Vec<u16>>,
     // Instruction -> first read, descriptor VGPR base, dword.
     reads: Arc<HashMap<u32, (u32, u16, u8)>>,
-    // None is an executed load whose source is not proved CPU-resolvable.
-    loads: HashMap<u32, Option<HashSet<Source>>>,
+    // Individual scalar words survive writes to other words of their load.
+    scalar: HashMap<u16, (u8, HashSet<Source>)>,
     known: HashMap<u16, Known>,
     pending: HashMap<u16, Pending>,
 }
 
 impl Track {
     pub fn new(code: &[Inst]) -> Self {
+        if code.iter().any(crate::pcflow::is_pc_op) { return Self::default(); }
+        let targets: HashSet<u32> = code.iter().filter_map(Inst::branch_target).collect();
         let mut reads = HashMap::default();
         let mut watched = Vec::new();
         let mut i = 0;
@@ -53,8 +56,8 @@ impl Track {
             let first = &code[i];
             let base = first.src(0).checked_sub(crate::OP_VGPR0);
             let plain = |x: &Inst| x.enc == Enc::Vop1 && matches!(x.ext, crate::Ext::None) && x.base_name() == Some("v_readfirstlane_b32");
-            if let Some(base) = base.filter(|_| plain(first)) {
-                if code[i..i + 8].iter().enumerate().all(|(k, x)| plain(x) && x.src(0) == crate::OP_VGPR0 + base + k as u16 && x.vdst() == first.vdst() + k as u16) {
+            if let Some(base) = base.filter(|&b| plain(first) && b <= 248 && first.vdst() + 7 < crate::OP_VCC_LO) {
+                if code[i..i + 8].iter().enumerate().all(|(k, x)| (k == 0 || !targets.contains(&x.pc)) && plain(x) && x.src(0) == crate::OP_VGPR0 + base + k as u16 && x.vdst() == first.vdst() + k as u16) {
                     for (k, x) in code[i..i + 8].iter().enumerate() {
                         reads.insert(x.pc, (first.pc, base, k as u8));
                     }
@@ -70,27 +73,50 @@ impl Track {
         Self { reads: Arc::new(reads), watched: Arc::new(watched), ..Self::default() }
     }
 
+    pub fn begin(&mut self) { self.modeled = 0; }
+
+    pub fn modeled(&mut self, r: u16) {
+        if self.active() && r < 128 { self.modeled |= 1u128 << r; }
+    }
+
+    pub fn missing(&mut self, ins: &Inst) -> Vec<u16> {
+        let bits = std::mem::take(&mut self.modeled);
+        if !self.active() { return Vec::new(); }
+        (0..128).filter(|&r| bits & (1u128 << r) == 0 && crate::translate::may_write_sgpr_word(ins, r)).collect()
+    }
+
+    pub fn active(&self) -> bool { !self.watched.is_empty() }
+
+    pub fn scalar_write(&mut self, ins: &Inst) {
+        if !self.active() { return; }
+        let mut copied = Vec::new();
+        if ins.enc == Enc::Sop1 && matches!(ins.base_name(), Some("s_mov_b32" | "s_mov_b64")) {
+            let n = if ins.base_name() == Some("s_mov_b64") { 2 } else { 1 };
+            for k in 0..n {
+                if let Some(v) = self.scalar.get(&(ins.ssrc0() + k)) { copied.push((ins.sdst() + k, v.clone())); }
+            }
+        }
+        self.scalar.retain(|&r, _| !crate::translate::may_write_sgpr_word(ins, r));
+        self.scalar.extend(copied);
+    }
+
     pub fn load(&mut self, ins: &Inst, plan: &Plan) {
         if self.watched.is_empty() || ins.base_name() != Some("s_buffer_load_dwordx8") { return; }
         let source = plan.table_loads.get(&ins.pc).filter(|v| v.len() == 4 && v.iter().all(|p| as_expr(p).is_some() && !of_record(p)))
-            .zip(plan.table_offsets.get(&ins.pc).and_then(|x| x.1))
+            .zip(plan.table_offsets.get(&ins.pc).and_then(|x| x.1).filter(|offset| offset & 3 == 0))
             .map(|(root, offset)| HashSet::from([Source { root: root.clone(), offset }]));
-        self.loads.insert(ins.pc, source);
+        if let Some(source) = source {
+            for k in 0..8 { self.scalar.insert(ins.sdst() + k, (k as u8, source.clone())); }
+        }
     }
 
     fn input(&self, st: &State, ins: &Inst, word: u16) -> Option<Input> {
         if ins.enc != Enc::Vop1 || !matches!(ins.ext, crate::Ext::None) || ins.base_name() != Some("v_mov_b32") { return None; }
         let reg = ins.src(0);
-        match src_operand(st, ins, reg) {
-            Prov::Const(0) => return Some(Input::Zero),
-            Prov::Table(pc, k) if k as u16 == word => return self.loads.get(&pc)?.clone().map(Input::Words),
-            _ => {}
-        }
-        let (base, pcs) = st.loaded.iter().find(|x| x.0 <= reg && reg < x.0 + 8)?;
-        if reg - base != word { return None; }
-        let mut sources = HashSet::new();
-        for pc in pcs { sources.extend(self.loads.get(pc)?.as_ref()?.iter().cloned()); }
-        (!sources.is_empty() && sources.len() <= MAX).then_some(Input::Words(sources))
+        if (crate::OP_VCC_LO..128).contains(&reg) { return None; }
+        if src_operand(st, ins, reg) == Prov::Const(0) { return Some(Input::Zero); }
+        let (k, sources) = self.scalar.get(&reg)?;
+        (*k as u16 == word && !sources.is_empty() && sources.len() <= MAX).then(|| Input::Words(sources.clone()))
     }
 
     pub fn before(&mut self, st: &State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Plan, read: bool) -> Option<Prov> {
@@ -152,15 +178,12 @@ impl Track {
     pub fn merge(&mut self, other: &Self) -> bool {
         if self.watched.is_empty() { return false; }
         let before = self.clone();
-        for (&pc, value) in &other.loads {
-            match self.loads.entry(pc) {
-                std::collections::hash_map::Entry::Vacant(e) => { e.insert(value.clone()); }
-                std::collections::hash_map::Entry::Occupied(mut e) => match (e.get_mut(), value) {
-                    (Some(a), Some(b)) => { a.extend(b.iter().cloned()); if a.len() > MAX { *e.get_mut() = None; } }
-                    (a, _) => *a = None,
-                },
-            }
-        }
+        self.scalar.retain(|r, (word, sources)| {
+            let Some((other_word, other_sources)) = other.scalar.get(r) else { return false };
+            if word != other_word { return false; }
+            sources.extend(other_sources.iter().cloned());
+            sources.len() <= MAX
+        });
         for base in self.watched.iter().copied().collect::<Vec<_>>() {
             if self.pending.get(&base) != other.pending.get(&base) {
                 self.pending.remove(&base); self.known.remove(&base); continue;
