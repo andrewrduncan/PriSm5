@@ -542,7 +542,24 @@ fn input_buffer_bytes(base: u64, n: u64, mirrored: bool) -> Result<Vec<u8>, Stri
 }
 
 fn input_buffer_len(base: u64, declared: u64) -> Option<u64> {
-    (declared > 0 && declared <= 128 << 20 && super::cp::guest_readable(base, declared)).then_some(declared)
+    if declared == 0 || declared > 128 << 20 || !super::cp::guest_readable(base, 1) {
+        return None;
+    }
+    if super::cp::guest_readable(base, declared) {
+        return Some(declared);
+    }
+    // Whole-prefix readability is monotone: stop at the first hole rather
+    // than touching the declared tail or skipping over an unreadable range.
+    let (mut readable, mut unreadable) = (1, declared);
+    while unreadable - readable > 1 {
+        let mid = readable + (unreadable - readable) / 2;
+        if super::cp::guest_readable(base, mid) {
+            readable = mid;
+        } else {
+            unreadable = mid;
+        }
+    }
+    Some(readable)
 }
 
 fn write_input_buffer(dir: &std::path::Path, name: &str, base: u64, declared: u64, saved: u64, mirrored: bool) -> Result<String, String> {

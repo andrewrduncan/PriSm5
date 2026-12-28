@@ -51,6 +51,8 @@ fn an_unmapped_tail_does_not_hide_the_verified_input_prefix() {
     eprintln!("declared {declared}, mapped prefix {page}, selected {saved:?}");
     assert_eq!(saved, Some(page), "an unmapped tail must not suppress a readable prefix");
     assert_eq!(super::input_buffer_len(base, page), Some(page), "whole readable view control");
+    assert_eq!(super::input_buffer_len(base + 3, declared), Some(page - 3), "byte-exact prefix from an unaligned start");
+    assert_eq!(super::input_buffer_len(base + page, page), None, "unreadable first byte");
     assert_eq!(super::input_buffer_len(base, 0), None);
     assert_eq!(super::input_buffer_len(base, (128 << 20) + 1), None, "the size cap stays");
     let dir = std::env::temp_dir().join(format!("capture-prefix-{}", std::process::id()));
