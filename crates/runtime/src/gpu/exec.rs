@@ -21422,6 +21422,69 @@ fn atprobe_ranges() -> &'static [(u64, u64)] {
         Err(_) => Vec::new(),
     })
 }
+/// Native inputs at an explicitly requested stage boundary, without entering
+/// frame capture or changing shader translation. Every transfer waits.
+fn atprobe_stage(p: &Prepared, queue: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_ATPROBE_STAGE").ok().as_deref() == Some("1")) { return; }
+    let Some(dir) = crate::run_dir().map(|d| d.join("stage-probes")) else { return };
+    if std::fs::create_dir_all(&dir).is_err() { return; }
+    use std::fmt::Write;
+    use crate::gpu::hal::AsRaw;
+    let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+    let tag = format!("f{flip}-cs{:x}-{queue}", p.addr);
+    let mut report = format!("before dispatch; queued flip {flip}; queue {queue}; program {:#x}; queue flushed; transfer waits; current import lookup is not binding identity proof\nuser {:?}\nsgpr data {:?}\nresolved reads {:?}\nresolved words {:?}\ndata loads {:?}\n", p.addr, p.user.words(), p.sgpr_data, p.reads, p.words, p.data_loads);
+    for line in shaders::describe_resources(p) { let _ = writeln!(report, "{line}"); }
+    let mut budget = 256u64 << 20;
+    for (i, res) in p.resources.iter().enumerate() {
+        if !p.tr.plan.resources.get(i).is_some_and(|r| r.read) { continue; }
+        match res {
+            Resolved::Image(t) => {
+                let depth = if t.ty == 10 { u64::from(t.depth).max(1) } else { 1 };
+                let bound = u64::from(t.width).checked_mul(u64::from(t.height)).and_then(|n| n.checked_mul(depth)).and_then(|n| n.checked_mul(16));
+                if !bound.is_some_and(|n| n <= 64 << 20 && n <= budget) {
+                    let _ = writeln!(report, "resource {i}: image skipped by byte bound");
+                    continue;
+                }
+                match super::capture::raw_dump(t) {
+                    Ok((suffix, raw)) if raw.len() as u64 <= budget => {
+                        let file = format!("{tag}-r{i}-{:x}-fmt{}{}", t.base, t.format, suffix);
+                        let result = std::fs::write(dir.join(&file), &raw);
+                        budget -= raw.len() as u64;
+                        let _ = writeln!(report, "resource {i}: image {file}, {} bytes, written {}", raw.len(), result.is_ok());
+                    }
+                    Ok(_) => { let _ = writeln!(report, "resource {i}: image exceeded remaining byte budget"); }
+                    Err(e) => { let _ = writeln!(report, "resource {i}: image not read: {e}"); }
+                }
+            }
+            Resolved::Buffer(v) => {
+                let Some(len) = v.byte_size().filter(|&n| n > 0 && n <= 64 << 20 && n <= budget) else {
+                    let _ = writeln!(report, "resource {i}: buffer skipped by byte bound");
+                    continue;
+                };
+                match span(v.base, len) {
+                    Some((buf, start, end)) => match super::images::with(|im| im.read_buffer(buf, v.base - start, len)) {
+                        Some(raw) if raw.len() as u64 == len => {
+                            let file = format!("{tag}-r{i}-{:x}.bin", v.base);
+                            let result = std::fs::write(dir.join(&file), &raw);
+                            budget -= len;
+                            let _ = writeln!(report, "resource {i}: buffer {file}, {len} bytes, current import {:x} {start:#x}..{end:#x}, written {}", buf.as_raw(), result.is_ok());
+                        }
+                        _ => { let _ = writeln!(report, "resource {i}: buffer readback failed"); }
+                    },
+                    None => { let _ = writeln!(report, "resource {i}: no covering current import"); }
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = std::fs::write(dir.join(format!("{tag}.txt")), report);
+    crate::info!("atprobe stage before cs {:#x} flip {flip} queue {queue}: {tag}, {} bytes; queue flushed, transfers waited", p.addr, (256u64 << 20) - budget);
+}
+fn atprobe_distinct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_ATPROBE_DISTINCT").ok().as_deref() == Some("1"))
+}
 #[cfg(test)]
 mod atprobe_ranges_tests {
     use super::atprobe_ranges_parse as parse;
@@ -33234,7 +33297,8 @@ impl Exec {
                     Some(q) if q.1.contains(&p.addr) => {
                         let r = (q.2, q.3, q.4);
                         q.0 = q.0.saturating_sub(1);
-                        if q.0 == 0 {
+                        if atprobe_distinct() { q.1.retain(|&addr| addr != p.addr); }
+                        if q.0 == 0 || q.1.is_empty() {
                             *g = None;
                             AT_PROBE_ON.store(false, Ordering::Relaxed);
                         }
@@ -33245,6 +33309,7 @@ impl Exec {
             };
             if let Some((base, u, v)) = take {
                 self.flush_for("program probe");
+                atprobe_stage(&p, &self.name);
                 let lines = super::images::with(|im| im.probe_used(u, v));
                 let want = format!("{base:#x} ");
                 let mine: Vec<&String> = lines.iter().filter(|l| base == 0 || l.starts_with(&want)).collect();
