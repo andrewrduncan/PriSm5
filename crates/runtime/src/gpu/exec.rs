@@ -31486,7 +31486,7 @@ impl Exec {
         }
         let frame = super::FRAMES.load(Ordering::Relaxed);
         // A buffer-delta draw's: the last draw's (`draw::DrawDelta`).
-        if let Some(k) = reuse.filter(|_| found.tr.out.runtime_heaps == 0) {
+        if let Some(k) = reuse.filter(|_| !found.has_resident_tables()) {
             self.delta.bind_into(k, &mut bound);
             self.bind_note = self.delta.bind_gens().map(|g| (g, true));
             return Ok(bound);
@@ -32348,7 +32348,7 @@ impl Exec {
     fn join_fast(&mut self, r: &mut CsRun, cp: &Cp, groups: [u32; 3], initiator: u32) -> Result<Option<Bound>, String> {
         let (batch, uses, run_groups) = (r.batch, r.uses, r.groups);
         let Some(j) = r.join.as_mut() else { return Ok(None) };
-        if j.proto.tr.out.runtime_heaps != 0 { return Ok(None); }
+        if j.proto.has_resident_tables() { return Ok(None); }
         if gpu_run_regs(cp) != j.regs || (initiator & (1 << 15) == 0) != j.wave64 {
             return Ok(None);
         }
@@ -32497,7 +32497,7 @@ impl Exec {
     /// data is left in `join_block`: the run's first block with this command's user words
     /// and loads and those resources' entries. None: the full path records it.
     fn join_try(&mut self, r: &CsRun, p: &mut Prepared, groups: [u32; 3], initiator: u32, start_zero: bool) -> Result<Option<Bound>, String> {
-        if p.tr.out.runtime_heaps != 0 { return Ok(None); }
+        if p.has_resident_tables() { return Ok(None); }
         let Some(j) = r.join.as_ref() else { return Ok(None) };
         if !std::sync::Arc::ptr_eq(&p.found.tr, &j.found.tr) {
             return Ok(None);

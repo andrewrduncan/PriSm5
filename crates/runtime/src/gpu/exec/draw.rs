@@ -5041,7 +5041,7 @@ impl Exec {
             if delta.is_some() || expect.is_some() {
                 self.delta.count(if gens_hold { 9 } else { 10 });
             }
-            if delta.is_some() && gens_hold && p.tr.out.runtime_heaps == 0 {
+            if delta.is_some() && gens_hold && !p.has_resident_tables() {
                 self.bind_reuse = Some(k);
                 reused += 1;
             }

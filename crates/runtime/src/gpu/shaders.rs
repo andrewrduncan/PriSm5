@@ -2613,6 +2613,15 @@ mod pool {
     kind!(loads, put_loads, loads, DataLoad);
 }
 
+impl Found {
+    pub fn has_resident_tables(&self) -> bool {
+        #[cfg(gpu_vulkan)]
+        { super::rtimages::resident_on() && self.resources.iter().any(|r| matches!(r, Resolved::ResidentTable { .. })) }
+        #[cfg(not(gpu_vulkan))]
+        { false }
+    }
+}
+
 /// Everything needed to bind one shader stage for a draw/dispatch: what was
 /// found (`Found`, shared by copies; fields reached through `Deref`), and
 /// the SGPR data and user data, a copy's own.
