@@ -126,6 +126,7 @@ fn hook_named(name: &str) -> Option<(Hook, &'static str)> {
         "devices::rad_speaker_hook" => return Some((crate::hle::libs::devices::rad_speaker_hook, "devices")),
         "titlefix::cmesh_unload_hook" => return Some((crate::titlefix::cmesh_unload_hook, "titlefix")),
         "gtaslots::missing_item" => return Some((crate::gtaslots::missing_item, "gtaslots")),
+        "nbasize::settings_made" => return Some((crate::nbasize::settings_made, "nbasize")),
         "gtasize::scales_set" => return Some((crate::gtasize::scales_set, "gtasize")),
         _ => return None,
     };

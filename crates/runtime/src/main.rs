@@ -80,6 +80,8 @@ mod cullread;
 mod cpudraw;
 mod titlemem;
 mod gtasize;
+#[cfg(not(target_arch = "x86_64"))]
+mod nbasize;
 mod gtaslots;
 mod gtawatch;
 mod textbox;
