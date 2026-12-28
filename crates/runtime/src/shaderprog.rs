@@ -16,8 +16,9 @@
 //!   one. Jobs that only load what an earlier start made never show it;
 //! - the count is the shaders built in the spell (`pcache::source_builds`; where that isn't
 //!   counted, the jobs finished and waiting);
-//! - the bar is the spell's finished jobs and the ones still waiting, loads included (which of
-//!   them must be built is known only when they run; new work arriving can move it back);
+//! - the bar is the shaders built and the jobs still waiting: one that turns out to load only
+//!   leaves the total (which must be built is known only when they run; new work arriving can
+//!   move it back);
 //! - the time left is the jobs waiting over the rate they finish at (averaged over the last
 //!   seconds), shown once the spell has run `ESTIMATE_AFTER`;
 //! - "Some graphics may be missing" while draws or dispatches were left out in the last
@@ -134,7 +135,8 @@ pub fn waiting() -> u64 {
 /// What the box says.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
-    /// The spell's jobs finished, and finished and waiting.
+    /// The spell's shaders built (jobs finished where that isn't counted), and those and the
+    /// jobs waiting.
     pub done: u64,
     pub total: u64,
     /// Seconds left, once estimated.
@@ -203,9 +205,10 @@ impl Tracker {
         if sp.last_busy - sp.start < SHOW_AFTER {
             return None;
         }
-        let done = s.done.saturating_sub(sp.done0);
+        let built = s.built.zip(sp.built0).map(|(n, n0)| n.saturating_sub(n0));
+        let done = built.unwrap_or(s.done.saturating_sub(sp.done0));
         let left = (now - sp.start >= ESTIMATE_AFTER && s.waiting > 0 && self.rate > 0.05).then(|| (s.waiting as f64 / self.rate).ceil() as u64);
-        Some(Shown { done, total: done + s.waiting, left, missing, built: s.built.zip(sp.built0).map(|(n, n0)| n.saturating_sub(n0)), still: None, paused: false })
+        Some(Shown { done, total: done + s.waiting, left, missing, built, still: None, paused: false })
     }
 }
 
@@ -474,6 +477,16 @@ mod tests {
         assert_eq!(missing.as_deref(), Some("Some graphics may be missing until then"));
         let x = t.step(at(t0, 3500), s(3, 2, 3, 1)).unwrap();
         assert!(!x.missing, "no draw left out for MISSING_FOR");
+    }
+
+    /// Jobs that only load leave the total: neither the count nor the bar holds them.
+    #[test]
+    fn loads_beside_builds_are_not_counted() {
+        let t0 = Instant::now();
+        let mut t = Tracker::default();
+        t.step(t0, Sample { waiting: 100, done: 0, left_out: 0, building: 1, built: Some(0) });
+        let x = t.step(at(t0, 1000), Sample { waiting: 8, done: 92, left_out: 0, building: 1, built: Some(2) }).unwrap();
+        assert_eq!((x.done, x.total, lines(&x).1), (2, 10, "2 built".to_string()));
     }
 
     /// Compiles shorter than a sample are seen by their count, the first one included; where
