@@ -9212,13 +9212,42 @@ fn has_runtime_heaps(plan: &Plan, spec: &Spec) -> bool {
         || spec.resources.iter().any(|r| matches!(r, ResSpec::ResidentImage { .. }))
 }
 
-/// Called in preparation workers, never in the serial work-list construction. A disabled
-/// store needs no disk result; runtime heaps have an explicit not-serializable marker.
-pub(crate) fn prepared_translation_present(code_hash: u64, spec: &Spec) -> bool {
-    let (plan, hash) = stored_spec_keys(code_hash, spec);
-    super::trcache::written(plan, hash).is_none()
-        || super::trcache::runtime_heap_translation(plan, hash)
-        || super::trcache::load(plan, hash).is_some()
+/// One preparation item's specialization and keys, shared by its pipeline lookup,
+/// translation lookup and eventual translation. Keep this snapshot if observations grow.
+pub(crate) struct PreparedCode<'a> {
+    code: &'a [u32],
+    code_hash: u64,
+    decoded: Option<(Vec<rdna::Inst>, Plan)>,
+    plan_key: u64,
+    spec_hash: u64,
+    spec: Spec,
+}
+
+impl PreparedCode<'_> {
+    pub(crate) fn key(&self) -> u64 {
+        self.plan_key ^ self.spec_hash.rotate_left(1)
+    }
+}
+
+pub(crate) fn prepared_code(code: &[u32], code_hash: u64, mut spec: Spec) -> Result<PreparedCode<'_>, String> {
+    let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ plan_mode(code_hash);
+    // Held items need no plan unless observations can change their key. In particular,
+    // a plan now refused must not invalidate a translation and pipeline already held.
+    let decoded = if super::holes::stored(plan_key) & !spec.gpu_res != 0 {
+        let (insts, plan) = stored_plan(code, code_hash, plan_key, &spec)?;
+        stored_holes(&mut spec, plan_key, &plan);
+        Some((insts, plan))
+    } else { None };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    spec.hash(&mut h);
+    Ok(PreparedCode { code, code_hash, decoded, plan_key, spec_hash: h.finish(), spec })
+}
+
+/// A disabled store needs no disk result; runtime heaps have a not-serializable marker.
+pub(crate) fn prepared_translation_present(input: &PreparedCode<'_>) -> bool {
+    super::trcache::written(input.plan_key, input.spec_hash).is_none()
+        || super::trcache::runtime_heap_translation(input.plan_key, input.spec_hash)
+        || super::trcache::load(input.plan_key, input.spec_hash).is_some()
 }
 
 static PREPARATION_TRANSLATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -9249,19 +9278,35 @@ fn keep_prepared_output(plan: u64, hash: u64, out: &Output) {
 
 /// Keep the disk result, without retaining thousands of translations in memory. Failure to
 /// serialize or write this optional result must not prevent preparing its pipeline.
-pub(crate) fn translate_code_prepared(code: &[u32], code_hash: u64, spec: Spec) -> Result<Translated, String> {
-    let (plan_key, spec_hash) = stored_spec_keys(code_hash, &spec);
-    let (insts, plan) = stored_plan(code, code_hash, plan_key, &spec)?;
+pub(crate) fn translate_code_prepared(input: PreparedCode<'_>) -> Result<Translated, String> {
+    let PreparedCode { code, code_hash, decoded, plan_key, spec_hash, spec } = input;
+    let (insts, plan) = match decoded {
+        Some(decoded) => decoded,
+        None => stored_plan(code, code_hash, plan_key, &spec)?,
+    };
     let out = match (!has_runtime_heaps(&plan, &spec)).then(|| super::trcache::load(plan_key, spec_hash)).flatten() {
         Some(out) => out,
         None => {
-            let out = translate::translate(&insts, &plan, &spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", spec.stage))?;
+            let out = translate::translate(&insts, &plan, &spec).map_err(|e| format!("{:?} shader program {plan_key:#x}: {e}", spec.stage))?;
             PREPARATION_TRANSLATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             keep_prepared_output(plan_key, spec_hash, &out);
             out
         }
     };
     Ok(translated(&insts, out, &Arc::new(plan), plan_key, spec_hash, spec))
+}
+
+#[test]
+fn a_held_preparation_key_needs_no_analysis_without_new_hole_bits() {
+    // A store hit can still use its kept translation even if today's decoder refuses
+    // the code. A miss must check the code when it actually asks for a translation.
+    let code = [0xffff_ffff];
+    let hash = hash_words(&code);
+    let spec = Spec::compute([1, 1, 1]);
+    let input = prepared_code(&code, hash, spec.clone()).unwrap();
+    assert!(input.decoded.is_none());
+    assert_eq!(input.key(), key_for_spec(hash, &spec));
+    assert!(translate_code_prepared(input).is_err());
 }
 
 /// A graphics recipe must leave its stages on disk even when its pipeline was held.
@@ -9272,6 +9317,112 @@ pub(crate) fn keep_prepared_translation(tr: &Translated) {
         out.spirv = tr.spirv().into_owned();
         keep_prepared_output(plan, hash, &out);
     }
+}
+
+#[cfg(all(gpu_vulkan, unix))]
+#[test]
+#[ignore = "requires a Vulkan device; run alone under the GPU lock with DS_SECTIONS=1"]
+fn preparation_and_play_share_recorded_holes() {
+    const NAME: &str = "gpu::shaders::preparation_and_play_share_recorded_holes";
+    const CASE: &str = "PRISM_PREPARED_HOLES_CASE";
+    let Ok(case) = std::env::var(CASE) else {
+        for case in ["absent", "recorded", "growing"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CASE, case).status().unwrap();
+            assert!(status.success(), "prepared holes case {case}");
+        }
+        return;
+    };
+    // SAFETY: isolated child, before any renderer threads.
+    unsafe {
+        std::env::set_var("DS_GPU", "1");
+        std::env::set_var("DS_FE2", "1");
+        std::env::set_var("DS_TRCACHE_PRELOAD", "0");
+    }
+    crate::hle::kernel::time::init();
+    crate::mem::reserve_guest_range().unwrap();
+    assert!(crate::sections::on());
+    assert!(super::exec::enabled());
+    assert_ne!(super::pagetable::address(), 0, "the play path's page-table capability");
+    // Two raw buffer reads, then a store of their results to a third buffer.
+    let code = [0xe030_2000, 0x8000_0000, 0xe030_2000, 0x8001_0100,
+        0xe070_1000, 0x8002_0002, 0xe070_1004, 0x8002_0102, 0xbf81_0000];
+    let hash = hash_words(&code);
+    let mut spec = Spec { user_sgprs: 12, pt_linear: true,
+        resources: vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; 3], ..Spec::compute([32, 1, 1]) };
+    // The preparation's work list settles these device modes before creating an item.
+    apply_modes(&mut spec, hash);
+    let plan_key = hash ^ (spec.user_sgprs as u64) << 48 ^ plan_mode(hash);
+    let (_, plan) = stored_plan(&code, hash, plan_key, &spec).unwrap();
+    assert_eq!(plan.resources.len(), 3);
+    assert!(plan.resources[..2].iter().all(|r| r.kind == ResKind::Buffer && !r.written));
+    assert!(plan.resources[2].written);
+    let root = std::env::temp_dir().join(format!("prism-prepared-holes-{}", std::process::id()));
+    let dir = root.join(rdna::SOURCE_HASH);
+    std::fs::create_dir_all(&dir).unwrap();
+    if case != "absent" {
+        let row = format!("{plan_key:016x} 0000000000000001\n");
+        let checksum = row.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        std::fs::write(dir.join("holes.txt"), format!("DSHOLES2\n{row}end 1 {checksum:016x}\n")).unwrap();
+    }
+    super::trcache::set_dir(root.clone());
+    assert_eq!(super::holes::from_file(plan_key), if case == "absent" { 0 } else { 1 });
+    // Seed only the old unmasked translation: it must not satisfy a masked lookup.
+    let unmasked = translate_code_unkept(&code, hash, spec.clone()).unwrap();
+    keep_prepared_translation(&unmasked);
+    let input = prepared_code(&code, hash, spec.clone()).unwrap();
+    assert_eq!(prepared_translation_present(&input), case == "absent", "lookup must use the normalized translation key");
+    let reference = translate_code_for_spec_mode(&code, hash, spec.clone(), Some(0)).unwrap();
+    assert_eq!(input.key(), reference.key, "preparation and play must use the same recorded hole mask");
+    // Each path must translate independently; neither may pass by loading the other's IR.
+    let clear_translations = || {
+        super::trcache::flush();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            if entry.path().extension().is_some_and(|e| e == "tr") { std::fs::remove_file(entry.path()).unwrap(); }
+        }
+    };
+    clear_translations();
+    let first_key = input.key();
+    let before = PREPARATION_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed);
+    let prepared = translate_code_prepared(input).unwrap();
+    assert_eq!(PREPARATION_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed), before + 1);
+    assert_eq!(prepared.key, first_key, "kept key is the lookup snapshot");
+    assert_eq!(prepared.spec, reference.spec);
+    assert_eq!(prepared.spirv(), reference.spirv(), "same shader, byte-identical play-path output");
+    let again = prepared_code(&code, hash, spec.clone()).unwrap();
+    assert_eq!(again.key(), first_key);
+    assert!(prepared_translation_present(&again));
+    if case == "growing" {
+        // A new hole is learned after this item was queued. Its old key stays valid;
+        // a rebuild with the accumulated observations must have the new play key.
+        let snapshot = prepared_code(&code, hash, spec.clone()).unwrap();
+        super::holes::keep(plan_key, hash, 1);
+        let later_spec = Spec { gpu_res: 2, ..spec.clone() };
+        let later = super::holes::with_kept(|| prepared_code(&code, hash, spec.clone())).unwrap();
+        assert_eq!(later.spec.gpu_res, 3);
+        assert_ne!(later.key(), snapshot.key(), "a growing mask must not alias the earlier key");
+        assert!(!prepared_translation_present(&later));
+        let later_play = translate_code_for_spec_mode(&code, hash, later_spec, Some(0)).unwrap();
+        assert_eq!(later.key(), later_play.key);
+        clear_translations();
+        let old = translate_code_prepared(snapshot).unwrap();
+        assert_eq!(old.key, first_key);
+        assert_eq!(old.spirv(), reference.spirv());
+        let new = translate_code_prepared(later).unwrap();
+        assert_eq!(new.spec, later_play.spec);
+        assert_eq!(new.spirv(), later_play.spirv());
+        assert!(super::holes::with_kept(|| prepared_translation_present(&prepared_code(&code, hash, spec).unwrap())));
+        let persisted = format!("{plan_key:016x} 0000000000000003");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !std::fs::read_to_string(dir.join("holes.txt")).is_ok_and(|text| text.lines().any(|line| line == persisted)) {
+            assert!(std::time::Instant::now() < deadline, "the grown mask was not persisted");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(super::holes::from_file(plan_key), 1, "a live session keeps its original file snapshot");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    eprintln!("prepared holes {case}: matching key and byte-identical play-path SPIR-V");
 }
 
 #[test]
@@ -9292,11 +9443,11 @@ fn preparation_keeps_pipelines_when_translation_storage_is_unavailable() {
     let hash = hash_words(&code);
     let spec = Spec::compute([1, 1, 1]);
     if mode == "disabled" {
-        assert!(prepared_translation_present(hash, &spec), "disabled store must not cause repeated preparation");
-        assert!(!translate_code_prepared(&code, hash, spec).unwrap().spirv().is_empty());
+        assert!(prepared_translation_present(&prepared_code(&code, hash, spec.clone()).unwrap()), "disabled store must not cause repeated preparation");
+        assert!(!translate_code_prepared(prepared_code(&code, hash, spec).unwrap()).unwrap().spirv().is_empty());
         return;
     }
-    assert!(!prepared_translation_present(hash, &spec));
+    assert!(!prepared_translation_present(&prepared_code(&code, hash, spec.clone()).unwrap()));
     let reference = translate_code_unkept(&code, hash, spec.clone()).unwrap();
     if mode == "heaps" {
         let op = |table: &[(u16, &str)], name: &str| table.iter().find(|(_, n)| n.split('/').next() == Some(name)).unwrap().0 as u32;
@@ -9315,11 +9466,11 @@ fn preparation_keeps_pipelines_when_translation_storage_is_unavailable() {
             ResKind::Sampler => ResSpec::Sampler,
             _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
         }).collect(), ..Spec::compute([64, 1, 1]) };
-        let heap = translate_code_prepared(&code, hash, spec.clone()).expect("runtime heaps must still produce pipeline input");
+        let heap = translate_code_prepared(prepared_code(&code, hash, spec.clone()).unwrap()).expect("runtime heaps must still produce pipeline input");
         assert_ne!(heap.out.runtime_heaps, 0);
         assert!(!heap.spirv().is_empty());
         let (plan, sh) = stored_spec_keys(hash, &spec);
-        assert!(prepared_translation_present(hash, &spec));
+        assert!(prepared_translation_present(&prepared_code(&code, hash, spec.clone()).unwrap()));
         assert!(super::trcache::runtime_heap_translation(plan, sh));
         assert!(super::trcache::load(plan, sh).is_none());
         assert_eq!(PREPARATION_NOT_KEPT[0].load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -9333,7 +9484,7 @@ fn preparation_keeps_pipelines_when_translation_storage_is_unavailable() {
         let file = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).find(|e| e.path().extension().is_some_and(|x| x == "tr")).unwrap().path();
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
-        let made = translate_code_prepared(&code, hash, spec).expect("write failure must not fail pipeline preparation");
+        let made = translate_code_prepared(prepared_code(&code, hash, spec).unwrap()).expect("write failure must not fail pipeline preparation");
         assert_eq!(made.spirv(), reference.spirv());
         assert_eq!(PREPARATION_NOT_KEPT[1].load(std::sync::atomic::Ordering::Relaxed), 1);
     }
@@ -9358,14 +9509,14 @@ fn preparation_keeps_each_variant_and_reuses_it_without_translation() {
     specs.extend([Stage::Vertex, Stage::Fragment].map(|stage| Spec { stage, ..Spec::compute([1, 1, 1]) }));
     let references: Vec<_> = specs.iter().map(|s| translate_code_unkept(&code, hash, s.clone()).unwrap()).collect();
     for (i, (spec, reference)) in specs.iter().zip(&references).enumerate() {
-        assert!(!prepared_translation_present(hash, spec));
+        assert!(!prepared_translation_present(&prepared_code(&code, hash, spec.clone()).unwrap()));
         if i < 4 {
-            let prepared = translate_code_prepared(&code, hash, spec.clone()).unwrap();
+            let prepared = translate_code_prepared(prepared_code(&code, hash, spec.clone()).unwrap()).unwrap();
             assert_eq!(prepared.spirv(), reference.spirv());
         } else {
             keep_prepared_translation(reference);
         }
-        assert!(prepared_translation_present(hash, spec));
+        assert!(prepared_translation_present(&prepared_code(&code, hash, spec.clone()).unwrap()));
     }
     let count_files = || std::fs::read_dir(&root).unwrap().filter_map(Result::ok)
         .filter(|e| e.path().is_dir()).flat_map(|e| std::fs::read_dir(e.path()).unwrap().filter_map(Result::ok))
@@ -9375,7 +9526,7 @@ fn preparation_keeps_each_variant_and_reuses_it_without_translation() {
     let before = PREPARATION_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(before, 4);
     for (spec, reference) in specs.iter().zip(&references) {
-        let loaded = translate_code_prepared(&code, hash, spec.clone()).unwrap();
+        let loaded = translate_code_prepared(prepared_code(&code, hash, spec.clone()).unwrap()).unwrap();
         assert_eq!(loaded.spirv(), reference.spirv());
     }
     assert_eq!(PREPARATION_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed), before);

@@ -1061,20 +1061,20 @@ fn work_item(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64,
 fn work_item_inner(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64, PreparationOutcome) {
     use PreparationOutcome as Outcome;
     if let Some((h, code, spec, n)) = progs.get(i) {
-        // (One the store holds, as an earlier stage of the shader preparation left it: its key
-        // looked up before translating, `shaders::translate_code_unkept`'s.)
-        let plan_key = h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56;
-        let pipeline_held = store_trusted() && super::exec::compute_key_prepared(plan_key ^ spec_hash(spec).rotate_left(1));
-        if pipeline_held && super::shaders::prepared_translation_present(*h, spec) {
-            STORED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return (0, *n as u64, Outcome::Hit);
-        }
         let t = Instant::now();
-        let r = super::shaders::translate_code_prepared(code, *h, spec.clone()).and_then(|tr| {
-            if pipeline_held { Ok(std::time::Duration::ZERO) } else { super::exec::store_compute_pipeline(&tr) }
-        });
+        let r: Result<(std::time::Duration, Outcome), String> = (|| {
+            let input = super::shaders::prepared_code(code, *h, spec.clone())?;
+            let pipeline_held = store_trusted() && super::exec::compute_key_prepared(input.key());
+            if pipeline_held && super::shaders::prepared_translation_present(&input) {
+                STORED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok((std::time::Duration::ZERO, Outcome::Hit));
+            }
+            let tr = super::shaders::translate_code_prepared(input)?;
+            let d = if pipeline_held { std::time::Duration::ZERO } else { super::exec::store_compute_pipeline(&tr)? };
+            Ok((d, if pipeline_held { Outcome::Hit } else { Outcome::Built }))
+        })();
         match r {
-            Ok(d) => (d.as_nanos() as u64, *n as u64, if pipeline_held { Outcome::Hit } else { Outcome::Built }),
+            Ok((d, outcome)) => (d.as_nanos() as u64, *n as u64, outcome),
             Err(e) => {
                 static WARNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
