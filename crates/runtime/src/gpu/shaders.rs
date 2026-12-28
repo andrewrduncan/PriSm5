@@ -166,7 +166,7 @@ pub(super) fn holes_hold(kept: &(u64, std::cell::Cell<u64>), addr: u64, code_has
 
 /// Whether a stage prepared ahead lacks bits noted for its program since (`ahead::take`).
 pub(super) fn holes_lacking(p: &Prepared) -> bool {
-    let fits = super::holes::fitting(p.found.tr.plan.resources.iter().map(|r| r.kind == ResKind::Buffer && !r.written));
+    let fits = super::holes::fitting(p.found.tr.plan.resources.iter().map(super::holes::fits));
     holes_now(p.addr, p.code_hash) & fits & !p.found.tr.spec.gpu_res != 0
 }
 
@@ -9812,7 +9812,7 @@ fn holes_ahead(spec: &mut Spec, plan_key: u64, code_hash: u64, addr: u64, plan: 
     if super::pagetable::address() == 0 {
         return false;
     }
-    let fits = super::holes::fitting(plan.resources.iter().map(|r| r.kind == ResKind::Buffer && !r.written && !r.runtime)) & !spec.gpu_res;
+    let fits = super::holes::fitting(plan.resources.iter().map(|r| super::holes::fits(r) && !r.runtime)) & !spec.gpu_res;
     let mut add = 0;
     for (i, r) in resources.iter().enumerate().take(64).filter(|(i, _)| fits >> i & 1 != 0) {
         if let Resolved::Buffer(v) = r {
@@ -9853,7 +9853,7 @@ fn stored_holes_bits(gpu_res: u64, stored: u64, plan: &Plan, table: bool) -> u64
     if !table {
         return 0;
     }
-    stored & super::holes::fitting(plan.resources.iter().map(|r| r.kind == ResKind::Buffer && !r.written && !r.runtime)) & !gpu_res
+    stored & super::holes::fitting(plan.resources.iter().map(|r| super::holes::fits(r) && !r.runtime)) & !gpu_res
 }
 
 #[test]
@@ -11130,7 +11130,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     }
     // Bits past a hole the plan doesn't read as buffers it doesn't write (`holes`: the same code
     // under another user-data layout numbers its resources otherwise): read as bound.
-    let misfit = holes_now(addr, code_hash) & spec.gpu_res & !super::holes::fitting(plan.resources.iter().map(|r| r.kind == ResKind::Buffer && !r.written));
+    let misfit = holes_now(addr, code_hash) & spec.gpu_res & !super::holes::fitting(plan.resources.iter().map(super::holes::fits));
     if misfit != 0 {
         spec.gpu_res &= !misfit;
         super::holes::misfit(addr, misfit);

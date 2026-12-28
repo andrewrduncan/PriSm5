@@ -104,6 +104,16 @@ pub fn known(addr: u64, hash: u64, r: usize) -> bool {
     r >= 64 || bits(addr, hash) & (1 << r) != 0
 }
 
+/// Whether a plan's resource may be read through the page table for a hole in its range: a buffer
+/// the program doesn't write, whose range the title gave. (One whose length the program reads
+/// itself, `Resource::open`, is bound with a length of ours, `shaders::open_records`: a hole in
+/// that says nothing of the buffer, and memory read through the table lacks what work before it
+/// in the batch wrote into front end 2's mirror. GTA VI's unpacking of its streamed ray tracing
+/// trees read its nodes so, and an office lost its walls to the light.)
+pub fn fits(r: &rdna::analysis::Resource) -> bool {
+    r.kind == rdna::analysis::ResKind::Buffer && !r.written && !r.open
+}
+
 /// Of the resources of a plan (true: a buffer it doesn't write), those the page-table read fits
 /// (what `rdna::translate` takes as GPU-resolved).
 pub fn fitting(buffers_read_only: impl IntoIterator<Item = bool>) -> u64 {
@@ -553,6 +563,21 @@ mod tests {
     /// Other code at a program's address, which writes resource 2: none of the old code's bits.
     /// And the same code whose plan (another user-data layout) has resource 2 written: the bit
     /// doesn't fit, its preparation reads it as bound (`shaders::prepare`).
+    /// A read-only buffer whose length the program reads itself is bound with a length of ours: no
+    /// hole in that counts. With the length read by the CPU it is a buffer like any other.
+    #[test]
+    fn a_length_of_ours_has_no_holes() {
+        // s_load_dword s10, s[0:1], 0x10; s_mov_b32 s8, s2; s_mov_b32 s9, s3;
+        // s_mov_b32 s11, 0x16204; buffer_load_dword v0, v1, s[8:11], 0 idxen; s_endpgm
+        let words = [0xf400_0280, 0xfa00_0010, 0xbe88_0302, 0xbe89_0303, 0xbe8b_03ff, 0x16204, 0xe030_2000, 0x8002_0001, 0xbf81_0000];
+        let code = rdna::decode_program(&words).unwrap();
+        for (lengths, want) in [(false, true), (true, false)] {
+            let plan = rdna::analysis::analyze_opts(&code, 4, 0, true, lengths);
+            let r = plan.resources.iter().find(|r| r.kind == rdna::analysis::ResKind::Buffer).unwrap();
+            assert_eq!((r.open, fits(r)), (!want, want), "{r:?}");
+        }
+    }
+
     #[test]
     fn other_code_at_the_address_has_none_of_its_bits() {
         let (addr, old, new) = (0x7e57_0000_3000u64, 0xa1d, 0xbe7);

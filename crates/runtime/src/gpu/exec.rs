@@ -31452,7 +31452,7 @@ impl Exec {
                                 if read_only && end > base && i < 64 && !super::holes::known(p.addr, p.code_hash, i)
                                     && found.tr.spec.gpu_res & (1 << i) == 0
                                     && matches!(res_i, Resolved::Buffer(_))
-                                    && found.tr.plan.resources.get(i).is_some_and(|r| r.kind == rdna::analysis::ResKind::Buffer && !r.written && !r.runtime)
+                                    && found.tr.plan.resources.get(i).is_some_and(|r| super::holes::fits(r) && !r.runtime)
                                     && super::pagetable::address() != 0
                                     && super::holes::guest_mapped_behind(end, base + size, maps_generation())
                                 {
