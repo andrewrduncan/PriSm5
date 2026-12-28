@@ -3137,7 +3137,9 @@ mod tests {
             append_line(&format_gfx(&recipe));
             // A whole recorded row whose stage cannot serve a vertex pipeline.
             let mut unpreparable = recipe.clone();
-            unpreparable.vs_seen.exact = Some(Spec::compute([1, 1, 1]).to_words());
+            let mut invalid_stage = spec.clone();
+            invalid_stage.stage = rdna::translate::Stage::Compute;
+            unpreparable.vs_seen.exact = Some(invalid_stage.to_words());
             append_line(&format_gfx(&unpreparable));
             std::fs::write(root.join("shader-specs.code"), [code_record(&front), code_record(&back)].concat()).unwrap();
             std::fs::write(root.join("expected-key"), tr.key.to_string()).unwrap();
