@@ -7570,24 +7570,33 @@ pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resource
 }
 
 pub(crate) fn key_learned_spec(code: u64, insts: &[rdna::Inst], plan: &Plan, spec: &mut Spec) {
-    spec.tr_set = table_policy_set(spec.tr_set, table_dim_keys());
     key_learned(code, insts, plan, &mut spec.resources);
-    // Table bindings and stored recipes must select the same instruction-shaped view.
-    if dim_by_instructions() && table_dim_keys() {
-        for (r, resource) in spec.resources.iter_mut().enumerate() {
-            if plan.resources.get(r).is_some_and(|x| x.kind == ResKind::ImageTable && !x.written)
-                && table_keyed(code, insts, plan, r).0 == Some(ImageDim::D1)
-                && let ResSpec::Image { dim, .. } = resource {
-                *dim = ImageDim::D1;
-            }
-        }
-    }
-    if !image_dim_keys() { return; }
     let key = code ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ plan_mode(code);
+    key_table_spec(key, insts, plan, spec);
+    if !image_dim_keys() { return; }
     for (r, resource) in spec.resources.iter_mut().enumerate() {
         if let ResSpec::Image { dim, .. } = resource {
             let Some(k) = image_binding_key(image_dim_key(key, insts, plan, r, spec.stage), Some(*dim)) else { continue; };
             *dim = image_key_dim(k, *dim);
+        }
+    }
+}
+
+pub(crate) fn table_policy_spec(spec: &mut Spec) {
+    spec.tr_set = table_policy_set(spec.tr_set, table_dim_keys());
+}
+
+// The same normalization for exact graphics recipes; no compute-mode defaults or buffer
+// format changes are applied to them.
+fn key_table_spec(key: u64, insts: &[rdna::Inst], plan: &Plan, spec: &mut Spec) {
+    table_policy_spec(spec);
+    if dim_by_instructions() && table_dim_keys() {
+        for (r, resource) in spec.resources.iter_mut().enumerate() {
+            if plan.resources.get(r).is_some_and(|x| x.kind == ResKind::ImageTable && !x.written)
+                && table_keyed(key, insts, plan, r).0 == Some(ImageDim::D1)
+                && let ResSpec::Image { dim, .. } = resource {
+                *dim = ImageDim::D1;
+            }
         }
     }
 }
@@ -9490,6 +9499,11 @@ pub(crate) fn translate_code_for_spec_mode(code: &[u32], code_hash: u64, mut key
     // specs come here with their kept code, and without them the precompiler made the masks of
     // the start that learned them, which the next start's draws no longer ask for.)
     stored_holes(&mut key_spec, plan_key, &plan);
+    let insts = match insts {
+        Some(i) => i,
+        None => rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?,
+    };
+    key_table_spec(plan_key, &insts, &plan, &mut key_spec);
     let spec_hash = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         key_spec.hash(&mut h);
@@ -9498,10 +9512,7 @@ pub(crate) fn translate_code_for_spec_mode(code: &[u32], code_hash: u64, mut key
     if let Some(t) = TRANSLATIONS.lock().as_ref().and_then(|m| m.get(&(plan_key, spec_hash)).cloned()) {
         return Ok(t);
     }
-    let insts = match insts {
-        Some(i) => i,
-        None => rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?,
-    };
+
     if let Some(why) = refused(&plan) {
         return Err(why);
     }
@@ -9521,6 +9532,7 @@ pub(crate) fn translate_fused_for_spec(front: &[u32], back: &[u32], source: Fuse
     let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ salt_of(how);
     let plan = plan_once(plan_key, || rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, how, gpu_lengths()));
     stored_holes(&mut spec, plan_key, &plan);
+    key_table_spec(plan_key, &insts, &plan, &mut spec);
     if let Some(why) = refused(&plan) { return Err(why); }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     spec.hash(&mut h);
