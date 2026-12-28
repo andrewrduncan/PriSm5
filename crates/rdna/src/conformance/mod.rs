@@ -16,6 +16,7 @@
 //! - `valu16`: the same for f16 and 16-bit integer instructions (op_sel, packed math).
 
 mod cases;
+pub mod doubles;
 pub mod masks;
 mod partial_wave;
 pub mod rays;

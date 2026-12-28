@@ -93,6 +93,8 @@ enum Fix {
     B14,
     /// `adr`: 21 bits, split.
     Adr,
+    /// `adrp` and the `add` after it, in code that starts on a page.
+    Page,
 }
 
 #[derive(Default)]
@@ -177,15 +179,16 @@ impl Asm {
         self.emit(w);
     }
 
-    /// The bound labels some `b`/`bl` cannot reach (±128 MiB).
-    pub fn out_of_reach(&self) -> Vec<Label> {
+    /// The bound labels some `b`/`bl` cannot reach (±128 MiB) or reaches with fewer than `spare`
+    /// words left.
+    pub fn out_of_reach(&self, spare: i64) -> Vec<Label> {
         self.fixups
             .iter()
             .filter(|&&(at, l, f)| {
                 matches!(f, Fix::B26)
                     && self.labels[l.0 as usize].is_some_and(|to| {
                         let d = to as i64 - at as i64;
-                        d < -(1 << 25) || d >= 1 << 25
+                        d < spare - (1 << 25) || d >= (1 << 25) - spare
                     })
             })
             .map(|x| x.1)
@@ -202,6 +205,13 @@ impl Asm {
                 Fix::B19 => (19, 5, 0x7_ffff << 5),
                 Fix::B14 => (14, 5, 0x3fff << 5),
                 Fix::Adr => (21, 0, 0),
+                // (±4 GiB: further than any code.)
+                Fix::Page => {
+                    let (to, pages) = (4 * to, (to as i64 >> 10) - (at as i64 >> 10));
+                    self.code[at] |= ((pages as u32 & 3) << 29) | (((pages >> 2) as u32 & 0x7_ffff) << 5);
+                    self.code[at + 1] |= (to & 0xfff) << 10;
+                    continue;
+                }
             };
             if d < -(1 << (bits - 1)) || d >= 1 << (bits - 1) {
                 return Err(format!("branch to label {} out of range ({d} words)", l.0));
@@ -1110,6 +1120,10 @@ impl Asm {
     pub fn smov(&mut self, size: u32, d: u32, n: u32, i: u32) {
         self.emit(0x4e00_2c00 | Self::imm5(size, i) << 16 | n << 5 | d);
     }
+    /// `pmull d.1q, n.1d, m.1d`: carry-less multiply of the low halves.
+    pub fn pmull_1q(&mut self, d: u32, n: u32, m: u32) {
+        self.emit(0x0ee0_e000 | m << 16 | n << 5 | d);
+    }
     /// `movi d.2d, #0`.
     pub fn zero_v(&mut self, d: u32) {
         self.emit(0x6f00_e400 | d);
@@ -1354,6 +1368,12 @@ impl Asm {
     /// `adr d, label`.
     pub fn adr(&mut self, d: u32, l: Label) {
         self.fix(l, Fix::Adr, 0x1000_0000 | d);
+    }
+
+    /// `d` = the address of `l`, however far (`adrp`, `add`): the code starts on a page.
+    pub fn adr_far(&mut self, d: u32, l: Label) {
+        self.fix(l, Fix::Page, 0x9000_0000 | d);
+        self.emit(0x9100_0000 | d << 5 | d);
     }
 
     // --- Flags and system ---------------------------------------------------------------
@@ -1798,7 +1818,7 @@ mod tests {
             a.b(to);
             a.code.resize(gap, 0);
             a.bind(to);
-            assert_eq!(a.out_of_reach().len(), far as usize, "gap {gap}");
+            assert_eq!(a.out_of_reach(0).len(), far as usize, "gap {gap}");
             assert_eq!(a.finish().is_err(), far);
         }
     }
@@ -1814,6 +1834,42 @@ mod tests {
             assert_eq!(interp_mov(&a.code), v, "{v:#x}");
             assert_eq!(interp_mov(&b.code), v & 0xffff_ffff, "{v:#x} (w)");
         }
+    }
+
+    /// An address taken page by page, of code before and after, run where it lies.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn far_addresses() {
+        let mut a = Asm::new();
+        let (back, ahead) = (a.label(), a.label());
+        a.emit(0xd503_201f);
+        a.bind(back);
+        a.ret();
+        // (Off a page's start, and pages from both.)
+        a.code.resize(5003, 0xd503_201f);
+        let at = [a.len(), a.len() + 4];
+        for l in [back, ahead] {
+            a.adr_far(0, l);
+            a.ret();
+            a.emit(0xd503_201f);
+        }
+        a.code.resize(9777, 0xd503_201f);
+        a.bind(ahead);
+        a.finish().unwrap();
+        let code = crate::exec::Code::new(&a.code);
+        let got = at.map(|w| unsafe { std::mem::transmute::<u64, extern "C" fn() -> u64>(code.addr() + 4 * w as u64)() });
+        assert_eq!(got, [code.addr() + 4, code.addr() + 4 * 9777]);
+    }
+
+    /// A branch near the end of its reach is found before it is past it.
+    #[test]
+    fn branches_with_little_to_spare() {
+        let mut a = Asm::new();
+        let l = a.label();
+        a.b(l);
+        a.code.resize((1 << 25) - 10, 0);
+        a.bind(l);
+        assert_eq!((a.out_of_reach(0).len(), a.out_of_reach(9).len(), a.out_of_reach(10).len()), (0, 0, 1));
     }
 
     /// The value a sequence of movz/movn/movk/orr-immediate leaves in its register.

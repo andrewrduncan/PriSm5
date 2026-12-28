@@ -4,7 +4,7 @@
 //! windows the host held and the title mapped anyway: there the title's memory lives at the
 //! guest address plus the guest base. Their own host addresses stay inaccessible, so the first
 //! access an instruction makes there faults. [`relocate_fault`] then patches that one instruction
-//! into a branch to a *thunk*, made in the nearest island's room (`translate::THUNK_WORDS`). The
+//! into a branch to a *thunk*, made in the nearest island's room (`translate::thunk_words`). The
 //! thunk:
 //! 1. computes the access's address,
 //! 2. adds the base when the address's window is relocated (a table load: the same instruction
