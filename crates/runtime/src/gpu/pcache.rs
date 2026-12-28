@@ -80,6 +80,22 @@ pub fn source_builds() -> u64 {
     SOURCE_BUILT.load(Ordering::Relaxed)
 }
 
+static SOURCE_FINISHED_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+static SOURCE_FINISHED_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The last visible source compile's completion, independent of overlay sampling or file loads.
+pub fn last_source_build() -> Option<std::time::Instant> {
+    let ns = SOURCE_FINISHED_NS.load(Ordering::Acquire).checked_sub(1)?;
+    Some(*SOURCE_FINISHED_EPOCH.get()? + std::time::Duration::from_nanos(ns))
+}
+
+fn source_finished() {
+    let epoch = SOURCE_FINISHED_EPOCH.get_or_init(std::time::Instant::now);
+    let ns = epoch.elapsed().as_nanos().min((u64::MAX - 1) as u128) as u64;
+    SOURCE_FINISHED_NS.fetch_max(ns + 1, Ordering::Release);
+}
+
+
 static SOURCE_BUILT: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines being compiled from source now on quiet threads (`quiet_thread`), which
@@ -1591,6 +1607,7 @@ fn create_pipeline_now(
                 source_time.set(elapsed);
             }
             if !QUIET.with(|q| q.get()) {
+                source_finished();
                 SOURCE_BUILT.fetch_add(1, Ordering::Relaxed);
             }
             SOURCE_CALLS.fetch_add(1, Ordering::Relaxed);
