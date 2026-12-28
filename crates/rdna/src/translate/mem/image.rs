@@ -856,6 +856,17 @@ pub(super) fn runtime_slot(tr: &mut T, ins: &Inst, base: u32, four: bool, hc: u3
     let mut slot = zero;
     let mut found = tr.bool_c(false);
     let resident = tr.plan.inst_res.get(&ins.pc).map(|p| p.0).filter(|r| tr.resident_images.contains(r));
+    // Native 2D descriptors publish a single-layer array view at the same slot.
+    // Keep the requested heap and miss record class; only its directory key uses
+    // the native class. The legacy runtime-image lookup remains unchanged.
+    let directory_class = if resident.is_some() && hc / 3 == 1 {
+        let shift = tr.u(28);
+        let ty = e(tr.b.shift_right_logical(u, None, w[3], shift))?;
+        let nine = tr.u(9);
+        let native_2d = e(tr.b.i_equal(bt, None, ty, nine))?;
+        let native_class = tr.u(hc - 3);
+        e(tr.b.select(u, None, native_2d, native_class, class))?
+    } else { class };
     let directory_base = match resident { Some(r) => tr.res_info(r, 2)?, None => zero };
     let word = |tr: &mut T, at: Word| -> R<Word> {
         let at = e(tr.b.i_add(u, None, at, directory_base))?;
@@ -887,7 +898,7 @@ pub(super) fn runtime_slot(tr: &mut T, ins: &Inst, base: u32, four: bool, hc: u3
         let m0 = e(tr.b.i_equal(bt, None, k0, lo))?;
         let m1 = e(tr.b.i_equal(bt, None, k1, h))?;
         let cl = e(tr.b.bitwise_and(u, None, c, low8))?;
-        let mc = e(tr.b.i_equal(bt, None, cl, class))?;
+        let mc = e(tr.b.i_equal(bt, None, cl, directory_class))?;
         let cg = e(tr.b.shift_right_logical(u, None, c, eight))?;
         let mg = e(tr.b.u_less_than_equal(bt, None, cg, batch_gen))?;
         let hit = e(tr.b.logical_and(bt, None, m0, m1))?;
