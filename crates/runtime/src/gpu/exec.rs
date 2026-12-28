@@ -16012,15 +16012,27 @@ fn log_watchdog(queue: &str, seq: u64, shaders: &[u64], p: *mut u32, n: u32) {
     // Report every affected batch. n counts all stopped invocations of
     // this batch; addr/PC/regs are the FIRST eligible invocation's sample.
     let flip = super::FRAMES.load(Ordering::Relaxed);
-    // The label log up to here (`cp::label_dump`): how the queues' waits before the
-    // runaway work passed (a live value, a past write, a counter that moved on).
-    if let Some(dir) = crate::run_dir() {
-        let f = dir.join(format!("watchdog-{addr:x}-batch{seq}-labels.txt"));
-        if std::fs::write(&f, super::cp::label_dump(4000)).is_ok() {
-            crate::info!("gpu[{queue}]: loop watchdog: label log written to {}", f.display());
+    // Counts and payloads are reported for EVERY affected batch. Bound the
+    // expensive full label dump/program save separately; this must never
+    // suppress another batch's trip count or first-invocation sample.
+    static LAST_DUMP: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+    let dump = {
+        let mut g = LAST_DUMP.lock();
+        let map = g.get_or_insert_with(HashMap::new);
+        match map.get(&addr) {
+            Some(last) if flip < last.saturating_add(100) => false,
+            _ => { map.insert(addr, flip); true }
+        }
+    };
+    if dump {
+        if let Some(dir) = crate::run_dir() {
+            let f = dir.join(format!("watchdog-{addr:x}-batch{seq}-labels.txt"));
+            if std::fs::write(&f, super::cp::label_dump(4000)).is_ok() {
+                crate::info!("gpu[{queue}]: loop watchdog: label log written to {}", f.display());
+            }
         }
     }
-    let saved = super::capture::save_program(addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default();
+    let saved = dump.then(|| super::capture::save_program(addr)).flatten().map(|f| format!("; program saved to {}", f.display())).unwrap_or_default();
     // Where it comes from, and the background compiles pending then (a
     // particle program's dispatches run while others of its effect are
     // left out).
