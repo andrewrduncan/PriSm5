@@ -1371,8 +1371,11 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             ResKind::Image => {
                 let t = Tsharp::decode(&w);
                 if super::image_dim_check() {
-                    let facts = super::image_facts_of(lp.key, &insts, &lp.plan, i);
-                    super::keep_image_dim_check(&mut dim_checks, i, t, r.image_dim, super::legacy_image_bound(&t, facts, r.expr));
+                    // The lean path's former admission differs from the full path's
+                    // odd-shape check. Audit the path this preparation actually took.
+                    let was_bound = t.has_address() && t.dim().is_some() && !t.is_fmask()
+                        && (!super::odd_null() || super::super::images::vk_format(t.format).is_some());
+                    super::keep_image_dim_check(&mut dim_checks, i, t, r.image_dim, was_bound);
                 }
                 let dim_key = super::image_binding_key(r.image_dim, t.dim());
                 // (A picked T# naming no usable texture is a null image with its instructions'
