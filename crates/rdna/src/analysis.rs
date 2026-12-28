@@ -3399,6 +3399,10 @@ mod tests {
         r128[6] |= 1 << 15;
         let wide = |l: TableLayout| TableLayout { r128: true, ..l };
         assert_eq!(tables(&r128), [wide(at(0, 0x1b8, 0, None)), wide(at(32, 0x1b8, 0, None))]);
+        // Four-word descriptors in records of 0x3f8 bytes, not packed eight-word T#s.
+        // One load of four words at 0x80 in each record; adjacent fields are not image words.
+        let record = [0x9356ff53, 0x3f8, 0xf4280012, 0xac000080, 0xf09c8108, 0x0100070c, 0xbf810000];
+        assert_eq!(tables(&record), [wide(at(0x80, 0x3f8, -0x80, None))]);
     }
 
     /// An S# read from a buffer of descriptors (an engine's sampler block): its words lie behind
@@ -4594,4 +4598,12 @@ mod tests {
         assert_eq!(words, (0..8).map(|k| Some(0xa0 + k)).collect::<Vec<_>>());
     }
 
+}
+
+#[test]
+fn r128_record_table_uses_the_record_stride() {
+    let words = [0x9356ff53, 0x3f8, 0xf4280012, 0xac000080, 0xf09c8108, 0x0100070c, 0xbf810000];
+    let plan = analyze(&crate::decode_program(&words).unwrap(), 32, 8);
+    assert!(plan.errors.is_empty(), "four-word record descriptors must resolve: {:?}", plan.errors);
+    assert!(plan.resources.iter().any(|r| r.kind == ResKind::ImageTable && r.layout.stride == 0x3f8 && r.layout.start == 0x80));
 }

@@ -9754,12 +9754,26 @@ pub(super) fn table_shape(res: &rdna::analysis::Resource, w: &[u32; 8]) -> Table
         let v = Vsharp::decode(w);
         let l = &res.layout;
         // Entries whose whole T# lies in the V#'s range.
-        let n = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
+        let n = v.extent().checked_sub(l.start as u64 + if l.r128 { 16 } else { 32 }).map_or(0, |room| room / l.stride as u64 + 1);
         let n = n.min(l.count.map_or(u64::MAX, |c| c as u64));
         cut = n > len;
         (v.base, n.min(len), false)
     };
     TableShape { tbase, n, stop, cut }
+}
+
+#[test]
+fn r128_table_keeps_the_final_sixteen_byte_descriptor() {
+    use rdna::analysis::{Prov, ResKind, Resource, TableLayout};
+    let mut r = Resource { kind: ResKind::ImageTable, dwords: vec![Prov::Const(0); 4], written: false, read: true,
+        formatted: false, atomic: false, table: None, extent: None,
+        layout: TableLayout { start: 0x80, stride: 0x3f8, add: -0x80, count: None, r128: true },
+        dim: 1, runtime: false, open: false, picked: false };
+    // A byte-addressed V# ending at the second 16-byte descriptor: the following words are absent.
+    let words = [0x1000, 1 << 16, 0x80 + 0x3f8 + 16, 0, 0, 0, 0, 0];
+    assert_eq!(table_shape(&r, &words).n, 2);
+    r.layout.r128 = false;
+    assert_eq!(table_shape(&r, &words).n, 1, "an eight-word descriptor does not fit there");
 }
 
 /// The entries of a table's T#s `read` (None: no texture) that its view can hold, the others as
@@ -9820,7 +9834,8 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
             None => tbase + tstride * k,
         };
         let mut d = [0u32; 8];
-        let ok = rd.read_into(a, &mut d);
+        let words = if res.layout.r128 { 4 } else { 8 };
+        let ok = rd.read_into(a, &mut d[..words]);
         // (A 128-bit T#'s last four words are 0: `TableLayout::r128`.)
         if res.layout.r128 {
             d[4..].fill(0);
@@ -10669,7 +10684,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let picked = match picked {
                     None if pool || cut && learn && super::tune::learn_tables() > 0 => {
                         let v = Vsharp::decode(&w);
-                        let entries = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
+                        let entries = v.extent().checked_sub(l.start as u64 + if l.r128 { 16 } else { 32 }).map_or(0, |room| room / l.stride as u64 + 1);
                         let (k, p, g) = super::tablelearn::list((plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), (entries, offset), super::tablelearn::most_growth(&plan));
                         number = k;
                         growth = growth.max(g);

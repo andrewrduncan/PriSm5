@@ -1,0 +1,80 @@
+//! Audit local code archives without embedding their contents in the repository.
+//! table_archive archive.code specs.txt output-directory [runtime-images]
+use rdna::{analysis::{self, GpuLoads, Prov, ResKind}, translate::{self, ImageDim, NumClass, ResSpec, Spec, Stage}, Enc};
+use std::{collections::{BTreeMap, HashMap}, path::PathBuf};
+
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    assert!(args.len() >= 3, "archive.code specs.txt output-directory [runtime-images]");
+    analysis::runtime_images_here(args.get(3).is_some_and(|s| s == "runtime-images"));
+    let out = PathBuf::from(&args[2]);
+    std::fs::create_dir_all(&out).unwrap();
+    let mut specs: HashMap<u64, Vec<Spec>> = HashMap::new();
+    for line in std::fs::read_to_string(&args[1]).unwrap().lines() {
+        let w: Vec<_> = line.split_whitespace().collect();
+        if w.first() != Some(&"K") || w.len() < 7 { continue; }
+        let (Ok(h), Some(s)) = (u64::from_str_radix(w[1], 16), Spec::from_words(&w[4..w.len()-1].join(" "))) else { continue };
+        let list = specs.entry(h).or_default();
+        if !list.contains(&s) { list.push(s); }
+    }
+    let bytes = std::fs::read(&args[0]).unwrap();
+    let (mut at, mut all, mut r128, mut tables) = (0, 0, 0, 0);
+    let mut statuses = BTreeMap::<String, usize>::new();
+    while at + 12 <= bytes.len() {
+        let h = u64::from_le_bytes(bytes[at..at+8].try_into().unwrap());
+        let n = u32::from_le_bytes(bytes[at+8..at+12].try_into().unwrap()) as usize;
+        assert!(n > 0 && n <= 1<<18 && at + 12 + 4*n <= bytes.len(), "invalid archive record at {at}");
+        let code: Vec<_> = bytes[at+12..at+12+4*n].chunks_exact(4).map(|b|u32::from_le_bytes(b.try_into().unwrap())).collect();
+        at += 12 + 4*n;
+        all += 1;
+        let Ok(insts) = rdna::decode_program(&code) else { continue };
+        if !insts.iter().any(|i| i.enc == Enc::Mimg && i.mimg_r128()) { continue; }
+        r128 += 1;
+        let recorded = specs.get(&h);
+        let mut fallback = Spec::compute([64,1,1]);
+        fallback.user_sgprs = 32;
+        if insts.iter().any(|i| i.enc == Enc::Exp) {
+            fallback.stage = if insts.iter().any(|i| i.enc == Enc::Exp && i.exp_target() >= 12) { Stage::Vertex } else { Stage::Fragment };
+            fallback.user_base = if fallback.stage == Stage::Vertex { 8 } else { 0 };
+        }
+        let variants = recorded.cloned().unwrap_or_else(|| vec![fallback]);
+        for (variant, mut spec) in variants.into_iter().enumerate() {
+            let plan = analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, GpuLoads::Cpu, false);
+            let table = insts.iter().filter(|i| i.enc == Enc::Mimg && i.mimg_r128()).any(|i| {
+                plan.inst_res.get(&i.pc).is_some_and(|&(r, _)| {
+                    let r = &plan.resources[r];
+                    r.kind == ResKind::ImageTable || r.dwords.iter().any(|p|matches!(p,Prov::Table(..)))
+                })
+            });
+            if !table { continue; }
+            tables += 1;
+            let layout: Vec<_> = plan.resources.iter().enumerate().filter(|(_,r)| r.kind == ResKind::ImageTable).map(|(i,r)|format!("{i}:{:?}",r.layout)).collect();
+            let status = if !plan.errors.is_empty() {
+                format!("REFUSED {}", plan.errors.join("; "))
+            } else {
+                if recorded.is_none() {
+                    spec.resources = plan.resources.iter().enumerate().map(|(r,res)| match res.kind {
+                        ResKind::Buffer => ResSpec::Buffer { format: 5, dst_sel: 0x204 },
+                        ResKind::Sampler => ResSpec::Sampler,
+                        ResKind::Global => ResSpec::Global,
+                        _ => {
+                            let dim = insts.iter().find(|i| i.enc == Enc::Mimg && plan.inst_res.get(&i.pc).is_some_and(|x| x.0 == r)).map_or(1,|i|i.mimg_dim());
+                            ResSpec::Image { dim: match dim {0=>ImageDim::D1,2=>ImageDim::D3,3=>ImageDim::Cube,4=>ImageDim::D1Array,5=>ImageDim::D2Array,6=>ImageDim::D2Msaa,7=>ImageDim::D2MsaaArray,_=>ImageDim::D2}, class: NumClass::Float, depth: false, order: 0 }
+                        }
+                    }).collect();
+                }
+                match translate::translate(&insts, &plan, &spec) {
+                    Ok(t) => {
+                        let p = out.join(format!("{h:016x}-{variant}.spv"));
+                        std::fs::write(&p, t.spirv.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+                        format!("TRANSLATED {}",p.display())
+                    },
+                    Err(e) => format!("TRANSLATION_ERROR {e}"),
+                }
+            };
+            *statuses.entry(status.split_whitespace().next().unwrap().to_owned()).or_default() += 1;
+            println!("{h:016x}\t{variant}\t{}\t{}\t{status}",if recorded.is_some(){"recorded-spec"}else{"synthetic-spec"},layout.join(","));
+        }
+    }
+    eprintln!("archive: {all} records, {r128} programs with R128, {tables} table variants: {statuses:?}");
+}
