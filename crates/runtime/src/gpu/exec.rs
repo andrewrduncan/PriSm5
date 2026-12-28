@@ -35041,6 +35041,7 @@ pub fn status() -> String {
         + &cpw_lazy_line()
         + &rtimages_line()
         + &xq_line()
+        + &super::emucheck::dispatch_sync_line()
         + &super::cp::past_wait_status()
         + &held_own_line()
         + &super::forward::status_line()

@@ -844,3 +844,25 @@ pub fn race_check(cp: &Cp, initiator: u32) {
         }
     }
 }
+
+// Diagnostic counters count only immediate executions, never discarded worker recordings.
+static DISPATCH_SYNC_HITS: parking_lot::Mutex<Vec<((u64, bool, bool, bool), u64)>> = parking_lot::Mutex::new(Vec::new());
+pub fn note_dispatch_sync(cs: u64, before: bool, indirect: bool, all: bool, seq: u64, queue: &str) {
+    let n = {
+        let mut hits = DISPATCH_SYNC_HITS.lock();
+        let key = (cs, before, indirect, all);
+        if let Some((_, n)) = hits.iter_mut().find(|(k, _)| *k == key) { *n += 1; *n }
+        else { hits.push((key, 1)); 1 }
+    };
+    if n.is_power_of_two() {
+        crate::info!("gpu[{queue}]: dispatch-sync cs={cs:#x} before={before} indirect={indirect} all_submitted={all} hits={n} waited_through={seq}");
+    }
+}
+pub fn dispatch_sync_line() -> String {
+    let hits = DISPATCH_SYNC_HITS.lock();
+    let mut s = String::new();
+    for ((cs, before, indirect, all), n) in hits.iter() {
+        s += &format!("    dispatch-sync cs={cs:#x} before={before} indirect={indirect} all_submitted={all} hits={n}\n");
+    }
+    s
+}
