@@ -12,6 +12,9 @@ struct Memory {
     missing: usize,
     watch: Option<u64>,
     touched: bool,
+    group: u64,
+    trace_texels: bool,
+    texels: BTreeMap<(u64,u64,u32,u32,u32,u32),[u32;4]>,
 }
 impl Memory {
     fn load(&mut self, at:u64, data:&[u8]) {
@@ -41,7 +44,9 @@ impl Env for Memory {
         if z!=0||x>=*w||y>=*h{return None}
         let at=(y as usize* *w as usize+x as usize)* *n;
         let mut raw=[0u8;16];assert!(*n<=16);raw[..*n].copy_from_slice(&b[at..at+n]);
-        Some(std::array::from_fn(|i|u32::from_le_bytes(raw[i*4..i*4+4].try_into().unwrap())))
+        let value=std::array::from_fn(|i|u32::from_le_bytes(raw[i*4..i*4+4].try_into().unwrap()));
+        if self.trace_texels {self.texels.insert((self.group,base,x,y,z,m),value);}
+        Some(value)
     }
     fn store_texel(&mut self,_:&[u32;8],_:u32,_:u32,_:u32,_:u32,_:[u32;4]){panic!("this diagnostic reader requires a buffer-output dispatch")}
 }
@@ -64,14 +69,23 @@ fn main(){
     let watch=args.get(2).map(|s|u64::from_str_radix(s.trim_start_matches("0x"),16).unwrap());
     let pcs:Vec<u32>=args.iter().skip(3).map(|s|u32::from_str_radix(s.trim_start_matches("0x"),16).unwrap()).collect();
     mem.watch=watch;
+    let subset=std::env::var("PRISM_REPLAY_GROUPS").ok().map(|s|{let(a,b)=s.split_once(':').expect("PRISM_REPLAY_GROUPS=begin:end (exclusive)");let a:u64=a.parse().unwrap();let b:u64=b.parse().unwrap();assert!(a<b&&b<=total);(a,b)});
+    let(first,end)=subset.unwrap_or((0,total));mem.trace_texels=subset.is_some();
+    let vector_regs:Vec<usize>=std::env::var("PRISM_REPLAY_VGPRS").unwrap_or_default().split(',').filter(|s|!s.is_empty()).map(|s|s.parse().unwrap()).collect();
     let trace=std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));let mut steps=0;
-    for i in 0..total {let g=[(i%grid[0]as u64)as u32,((i/grid[0]as u64)%grid[1]as u64)as u32,(i/(grid[0]as u64*grid[1]as u64))as u32];let mut l=launch.clone();l.group=g;mem.touched=false;
-        let mut group=Group::new(&insts,&mut mem,l);if !pcs.is_empty(){let out=trace.clone();let pcs=pcs.clone();group.trace=Some(Box::new(move|wave,inst,sgpr,_|{if pcs.contains(&inst.pc){out.lock().unwrap().push(format!("group={g:?} wave={wave} pc={:x} sgpr={sgpr:08x?}",inst.pc));}}));}
+    for i in first..end {mem.group=i;let g=[(i%grid[0]as u64)as u32,((i/grid[0]as u64)%grid[1]as u64)as u32,(i/(grid[0]as u64*grid[1]as u64))as u32];let mut l=launch.clone();l.group=g;mem.touched=false;
+        let mut group=Group::new(&insts,&mut mem,l);if !pcs.is_empty(){let out=trace.clone();let pcs=pcs.clone();let vr=vector_regs.clone();group.trace=Some(Box::new(move|wave,inst,sgpr,vgpr|{if pcs.contains(&inst.pc){let vectors:Vec<_>=vr.iter().map(|&r|{let values=vgpr.get(r).expect("VGPR index");format!("v{r}={:08x?}",&values[..8])}).collect();out.lock().unwrap().push(format!("group={g:?} wave={wave} pc={:x} sgpr={sgpr:08x?} {}",inst.pc,vectors.join(" ")));}}));}
         group.run(50_000_000).unwrap_or_else(|e|panic!("group {g:?}: {e}"));steps+=group.steps;drop(group);
         if let Some(a)=watch{if mem.touched{let mut b=[0;4];mem.read(a,&mut b);println!("watch group={g:?} value={}",u32::from_le_bytes(b));}}
     }
     assert_eq!(mem.missing,0,"offline replay read missing data");
     let mut expected=BTreeMap::new();for(a,b)in ranges(&dir.join("writes-cpu.bin")){for(i,b)in b.into_iter().enumerate(){expected.insert(a+i as u64,b);}}
-    assert_eq!(mem.writes,expected,"replay differs from retained live CPU writes");
-    std::fs::write(dir.join("offline-trace.txt"),trace.lock().unwrap().join("\n")).unwrap();println!("replayed {total} groups, {steps} instructions, {} output bytes: identical to retained CPU output",mem.writes.len());
+    if subset.is_some(){for(a,b)in &mem.writes{assert_eq!(Some(b),expected.get(a),"selected-group write differs from retained CPU output at {a:#x}");}}
+    else {assert_eq!(mem.writes,expected,"replay differs from retained live CPU writes");}
+    if mem.trace_texels {
+        let mut csv=String::from("group,base,x,y,z,mip,rgba_words\n");
+        for((g,b,x,y,z,m),v)in &mem.texels{csv.push_str(&format!("{g},{b:x},{x},{y},{z},{m},{v:08x?}\n"));}
+        std::fs::write(dir.join(format!("offline-texels-{first}-{end}.csv")),csv).unwrap();
+    }
+    std::fs::write(dir.join(format!("offline-trace-{first}-{end}.txt")),trace.lock().unwrap().join("\n")).unwrap();println!("replayed groups {first}..{end} of {total}, {steps} instructions, {} output bytes: {}",mem.writes.len(),if subset.is_some(){"each selected-group write equals retained CPU output; other groups were not executed"}else{"identical to retained CPU output"});
 }
