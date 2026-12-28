@@ -1,7 +1,7 @@
 //! Audit local code archives without embedding their contents in the repository.
 //! table_archive archive.code specs.txt output-directory [runtime-images|unknown-images]
 use rdna::{analysis::{self, GpuLoads, Prov, ResKind}, translate::{self, ImageDim, NumClass, ResSpec, Spec, Stage}, Enc};
-use std::{collections::{BTreeMap, HashMap}, path::PathBuf};
+use std::{collections::{BTreeMap, HashMap}, path::PathBuf, hash::{Hash, Hasher}};
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -18,7 +18,16 @@ fn main() {
         let list = specs.entry(h).or_default();
         if !list.contains(&s) { list.push(s); }
     }
-    let bytes = std::fs::read(&args[0]).unwrap();
+    let mut bytes = std::fs::read(&args[0]).unwrap();
+    let raw_base = PathBuf::from(&args[0]).file_stem().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("mem-")).and_then(|s|u64::from_str_radix(s,16).ok());
+    if args[0].ends_with(".bin") {
+        let mut words: Vec<u32> = bytes.chunks_exact(4).map(|b|u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let code = rdna::decode_words(&words).expect("decode raw program");
+        let end = code.iter().map(|i|i.pc as usize / 4 + i.len as usize).max().unwrap();
+        words.truncate(end);
+        let mut h = std::collections::hash_map::DefaultHasher::new(); words.hash(&mut h);
+        bytes = h.finish().to_le_bytes().into_iter().chain((words.len() as u32).to_le_bytes()).chain(words.iter().flat_map(|w|w.to_le_bytes())).collect();
+    }
     let (mut at, mut all, mut r128, mut tables) = (0, 0, 0, 0);
     let mut statuses = BTreeMap::<String, usize>::new();
     while at + 12 <= bytes.len() {
@@ -34,7 +43,8 @@ fn main() {
         r128 += has_r128 as usize;
         let recorded = specs.get(&h);
         let mut fallback = Spec::compute([64,1,1]);
-        fallback.user_sgprs = 32;
+        fallback.user_sgprs = std::env::var("TABLE_USERS").ok().and_then(|s|s.parse().ok()).unwrap_or(32);
+        fallback.code_base = raw_base.unwrap_or(0x1000);
         if insts.iter().any(|i| i.enc == Enc::Exp) {
             fallback.stage = if insts.iter().any(|i| i.enc == Enc::Exp && i.exp_target() >= 12) { Stage::Vertex } else { Stage::Fragment };
             fallback.user_base = if fallback.stage == Stage::Vertex { 8 } else { 0 };
