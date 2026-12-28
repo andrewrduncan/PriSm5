@@ -77,7 +77,11 @@ pub(in crate::translate) fn guest_ptr(tr: &mut T, a: Word, ty: Word) -> R<(Word,
 pub fn guest_global(tr: &mut T, ins: &Inst) -> R<()> {
     // (glc loads: coherent across workgroups, `T::volatile_loads`.)
     tr.volatile_loads = ins.glc();
+    let saved_write = tr.memory_write;
+    let name = ins.name().unwrap_or("");
+    tr.memory_write = name.contains("_store_") || name.contains("_atomic_");
     let r = guest_global_inner(tr, ins);
+    tr.memory_write = saved_write;
     tr.volatile_loads = false;
     r
 }

@@ -194,12 +194,13 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
         };
         tr.rt_format = Some(f);
     }
+    let writing = name.contains("_store_") || name.contains("_atomic_");
     let in_run = tr.page_runs.contains_key(&ins.pc);
     // (A formatted load's dwords share one lookup of the pages they lie on.)
     let element = tr.rt_format.clone().filter(|_| !in_run && !tr.spec.pt_linear && name.starts_with("buffer_load_format_"));
     // (The address read, not the buffer's first byte: a page missing further in, or behind a hole in
     // the title's mappings, was never named, so never imported. A run's lookup reports its own.)
-    if let Some(v) = tr.rt_vsharp.filter(|_| !in_run) {
+    if let Some(v) = tr.rt_vsharp.filter(|_| !in_run && !writing) {
         match &element {
             Some(f) => element_span(tr, v, addr, f)?,
             None => {
@@ -208,10 +209,13 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
             }
         }
     }
-    if let Some(v) = tr.rt_vsharp {
+    if let Some(v) = tr.rt_vsharp.filter(|_| !writing) {
         buf_span(tr, ins, v, addr)?;
     }
+    let saved_write = tr.memory_write;
+    tr.memory_write = writing;
     let res = mem_access(tr, ins, name.trim_start_matches('t'), r, var, addr, fmt, dst_sel);
+    tr.memory_write = saved_write;
     tr.rt_vsharp = None;
     tr.rt_span = None;
     tr.rt_format = None;

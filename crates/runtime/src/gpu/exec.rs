@@ -29173,6 +29173,7 @@ impl Exec {
                 _ => hal::Cmd::raw(cmd).update_buffer(to, at, raw),
             },
         };
+        super::pagetable::declare_written(a, bytes);
         self.effect_writes.insert(a, bytes);
         let to_mirror = |cmd: hal::CmdBuffer| {
             if let Some((m, off)) = fe2_mirror {
@@ -31210,6 +31211,18 @@ impl Exec {
         &mut self, p: &mut Prepared, allow_shadow: bool,
         #[cfg(gpu_metal)] mut draw_images: Option<&mut draw::DrawImageCache>,
     ) -> Result<Bound, String> {
+        if super::pagetable::write_guard_on() {
+            for (i, resource) in p.resources.iter().enumerate() {
+                if !p.tr.plan.resources.get(i).is_some_and(|r| r.written) { continue; }
+                let range = match resource {
+                    Resolved::Buffer(v) => v.byte_size().map(|n| (v.base, n)),
+                    Resolved::Global(a, Some(n)) => Some((*a, *n)),
+                    _ => None, // An unbounded computed store must not authorize itself.
+                };
+                if let Some((a, n)) = range { super::pagetable::declare_written(a, n); }
+            }
+        }
+
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::BindStage);
         if replay_census_on() {
             replay_census(p, self.deferred);
@@ -31262,6 +31275,10 @@ impl Exec {
             if spec.addresses || spec.gpu_loads != 0 || spec.gpu_res != 0 || found.tr.out.guest_reads || facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Address(_))), |f| f.address) {
                 p.sgpr_data[addr_at] = fx.zero_va as u32;
                 p.sgpr_data[addr_at + 1] = (fx.zero_va >> 32) as u32;
+                let real_pt = super::pagetable::address();
+                p.sgpr_data[addr_at + 4] = real_pt as u32;
+                p.sgpr_data[addr_at + 5] = (real_pt >> 32) as u32;
+                p.sgpr_data[addr_at + 6] = super::pagetable::write_guard_on() as u32;
             }
             let gpu_res = found.tr.spec.gpu_res;
             // (And programs that reach guest memory at addresses they compute,

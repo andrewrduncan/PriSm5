@@ -24,7 +24,7 @@ use crate::gpu::hal;
 use parking_lot::Mutex;
 #[cfg(gpu_vulkan)]
 use rdna::translate::{block_table, block_zero};
-use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
+use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_READ_ONLY, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
@@ -203,11 +203,13 @@ struct Run {
     n: u64,
     /// Device address of the first page, or 0 to clear.
     dev: u64,
+    /// Actual guest start for leaf updates; zero for directory/clearing metadata.
+    guest: u64,
 }
 
 impl Run {
     fn table(first: u64, n: u64, dev: u64) -> Run {
-        Run { buf: 0, first, n, dev }
+        Run { buf: 0, first, n, dev, guest: if first < PAGES { PT_BASE + first * PAGE } else { 0 } }
     }
 }
 
@@ -408,7 +410,7 @@ fn takes_history_is_bounded_without_reaper_queries() {
 #[cfg(test)]
 #[test]
 fn runs_of_a_failed_recording_go_back_in_front() {
-    let run = |first, dev| Run { buf: 1, first, n: 1, dev };
+    let run = |first, dev| Run { buf: 1, first, n: 1, dev, guest: 0 };
     let mut queue = vec![run(7, 0x2000)];
     put_back(&mut queue, vec![run(7, 0), run(9, 0)]);
     let got: Vec<(u64, u64)> = queue.iter().map(|r| (r.first, r.dev)).collect();
@@ -489,13 +491,13 @@ fn outside_runs(l: &mut Leaves, runs: &mut Vec<Run>, guest: u64, len: u64, dev: 
                 l.of.insert(block, x);
                 // Its entries cleared, then the directory's entry.
                 let (pool, k) = (x / POOL_LEAVES, x % POOL_LEAVES);
-                runs.push(Run { buf: pool as u32 + 1, first: k * LEAF, n: LEAF, dev: 0 });
+                runs.push(Run { buf: pool as u32 + 1, first: k * LEAF, n: LEAF, dev: 0, guest: 0 });
                 runs.push(Run::table(PT_DIR / 8 + block, 1, l.pools[pool as usize].1 + k * LEAF * 8));
                 x
             }
         };
         let d = if dev == 0 { 0 } else { dev.wrapping_add(at.wrapping_sub(guest)) };
-        runs.push(Run { buf: (leaf / POOL_LEAVES) as u32 + 1, first: leaf % POOL_LEAVES * LEAF + first, n, dev: d });
+        runs.push(Run { buf: (leaf / POOL_LEAVES) as u32 + 1, first: leaf % POOL_LEAVES * LEAF + first, n, dev: d, guest: at });
         pages += n;
     }
     pages
@@ -719,6 +721,7 @@ fn unmap_in(leads: &mut Leads, guest: u64, len: u64) {
 /// address) over it as one update: a batch submitted between a clear and
 /// its maps would read nothing there. (`dmempool::repoint`.)
 pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
+    forget_written(guest, len);
     if !made() {
         return;
     }
@@ -965,6 +968,8 @@ const FLAG_ON: u64 = 1;
 const FLAG_OFF: u64 = 2;
 /// The same for [`PT_KNOWN`], which entries only gain.
 const KNOWN_ON: u64 = 3;
+/// Clears read-only while preserving mapping, mirror and known bits.
+const WRITE_ON: u64 = 4;
 
 /// The entries as of the last update submitted, for the flags' updates (its lock held by the
 /// submitter alone; address space for the whole table, memory for the pages mapped).
@@ -1115,14 +1120,21 @@ pub fn check_at_free(guest: u64, end: u64, va: u64, len: u64) {
 
 /// Applies one queued update to `entries`, those of the pages from `first` on.
 fn apply(entries: &mut [u64], first: u64, dev: u64) {
+    let writes = write_guard_on().then(|| WRITABLE.lock());
     for (k, x) in entries.iter_mut().enumerate() {
         *x = match dev {
             0 => 0,
-            FLAG_ON | KNOWN_ON if *x == 0 => 0,
+            FLAG_ON | KNOWN_ON | WRITE_ON if *x == 0 => 0,
             FLAG_ON => *x | PT_IN_MIRROR,
             FLAG_OFF => *x & !PT_IN_MIRROR,
             KNOWN_ON => *x | PT_KNOWN,
-            _ => (dev + k as u64 * PAGE) & !PT_FLAGS | if known(first + k as u64) { PT_KNOWN } else { 0 },
+            WRITE_ON => *x & !PT_READ_ONLY,
+            _ => {
+                let address = (dev + k as u64 * PAGE) & !PT_FLAGS;
+                let guest = PT_BASE + (first + k as u64) * PAGE;
+                let ro = writes.as_ref().is_some_and(|w| !w.contains(guest, PAGE));
+                permission_entry(address, ro) | if known(first + k as u64) { PT_KNOWN } else { 0 }
+            },
         };
     }
 }
@@ -1407,7 +1419,7 @@ fn record_runs(u: &mut Option<Updater>, runs: &[Run]) -> Result<Option<(hal::Cmd
     }
     if free_check_on() {
         // (Clears and new addresses; the flags' runs keep the address.)
-        *RECORDED_RUNS.lock() = runs.iter().filter(|r| r.dev == 0 || r.dev > KNOWN_ON).map(|r| (r.buf, r.first, r.n)).collect();
+        *RECORDED_RUNS.lock() = runs.iter().filter(|r| r.dev == 0 || r.dev > WRITE_ON).map(|r| (r.buf, r.first, r.n)).collect();
     }
     spans.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
@@ -1441,7 +1453,7 @@ fn record_runs(u: &mut Option<Updater>, runs: &[Run]) -> Result<Option<(hal::Cmd
             at += b - a;
         }
         let mut copy = LEAF_COPY.lock();
-        for &Run { buf, first, n, dev } in &others {
+        for &Run { buf, first, n, dev, guest } in &others {
             // (The directory, or a leaf: no flags. With `free_check_on` the leaves' entries are kept
             // on the CPU too, `LEAF_COPY`.)
             let mut kept = (buf > 0 && free_check_on()).then(|| {
@@ -1451,8 +1463,11 @@ fn record_runs(u: &mut Option<Updater>, runs: &[Run]) -> Result<Option<(hal::Cmd
                 }
                 v
             });
+            let writes = write_guard_on().then(|| WRITABLE.lock());
             for k in 0..n {
-                let e = if dev == 0 { 0 } else { (dev + k * PAGE) & !PT_FLAGS };
+                let address = if dev == 0 { 0 } else { (dev + k * PAGE) & !PT_FLAGS };
+                let ro = guest != 0 && writes.as_ref().is_some_and(|w| !w.contains(guest + k * PAGE, PAGE));
+                let e = permission_entry(address, ro);
                 words.add((at + k) as usize).write(e);
                 if let Some(v) = kept.as_mut() {
                     v[(first + k) as usize] = e;
@@ -1790,13 +1805,13 @@ fn entry_of(entries: &[u64], guest: u64) -> Option<u64> {
 
 /// Whether one of `runs` gives entry `at` of buffer `buf` (`Run::buf`) an address.
 fn is_queued(runs: &[Run], buf: u32, at: u64) -> bool {
-    runs.iter().any(|r| r.buf == buf && r.dev > KNOWN_ON && (r.first..r.first + r.n).contains(&at))
+    runs.iter().any(|r| r.buf == buf && r.dev > WRITE_ON && (r.first..r.first + r.n).contains(&at))
 }
 
 #[cfg(test)]
 #[test]
 fn a_queued_update_is_found() {
-    let runs = [Run { buf: 1, first: 10, n: 4, dev: 0 }, Run { buf: 2, first: 10, n: 4, dev: 0x1_0000 }];
+    let runs = [Run { buf: 1, first: 10, n: 4, dev: 0, guest: 0 }, Run { buf: 2, first: 10, n: 4, dev: 0x1_0000, guest: 0 }];
     assert!(is_queued(&runs, 2, 10) && is_queued(&runs, 2, 13));
     assert!(!is_queued(&runs, 2, 14) && !is_queued(&runs, 1, 10), "past its end; a clear");
 }
@@ -2076,5 +2091,71 @@ mod miss_audit_tests {
     #[test]
     fn guest_host_disagreement_is_uncertain() {
         assert_eq!(miss_sample_class(Some((VmaKind::Direct, 0x33)), false), 2);
+    }
+}
+
+/// Read-only page-table diagnosis, CPU selected: both modes use identical shaders.
+pub fn write_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PT_WRITE_GUARD").ok().as_deref() == Some("1"))
+}
+static WRITABLE: Mutex<super::ranges::Ranges> = Mutex::new(super::ranges::Ranges::new());
+
+fn permission_entry(address: u64, read_only: bool) -> u64 {
+    if address == 0 { 0 } else { address | if read_only { PT_READ_ONLY } else { 0 } }
+}
+
+fn forget_written(a: u64, n: u64) {
+    if write_guard_on() && n != 0 {
+        let lo = a & !(PAGE - 1);
+        let hi = a.saturating_add(n).min(PT_SPACE).next_multiple_of(PAGE);
+        if hi > lo { WRITABLE.lock().remove(lo, hi - lo); }
+    }
+}
+
+/// A range explicitly declared written by a recorded command, never a computed
+/// store's observed address. Authorization lasts until its mapping/import ends.
+pub fn declare_written(a: u64, n: u64) {
+    if !write_guard_on() || n == 0 || a >= PT_SPACE { return; }
+    let lo = a & !(PAGE - 1);
+    let hi = a.saturating_add(n).min(PT_SPACE).next_multiple_of(PAGE);
+    if hi <= lo { return; }
+    {
+        let mut writes = WRITABLE.lock();
+        if writes.contains(lo, hi - lo) { return; }
+        writes.insert(lo, hi - lo);
+    }
+    if !made() { return; }
+    // The main table keeps its mirror bits; leaves have no mirror bits.
+    // Same lock order as map: LEADS -> leaves -> PENDING. WRITABLE is not held.
+    let leads = LEADS.lock();
+    for (a, b) in [(lo, hi.min(PT_BASE)), (lo.max(PT_END), hi)] {
+        if a >= b { continue; }
+        for (&start, &(end, dev)) in leads.by_guest.range(..b).rev().take_while(|(_, (end, _))| *end > a) {
+            let (s, e) = (start.max(a), end.min(b));
+            if s < e { push_outside(s, e - s, dev + s - start); }
+        }
+    }
+    if let Some((first, pages, _)) = pages(lo, hi - lo) {
+        PENDING.lock().push(Run::table(first, pages, WRITE_ON));
+        PUSHES.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod write_permission_tests {
+    use super::*;
+    #[test]
+    fn read_only_keeps_the_device_address_and_zero_never_becomes_mapped() {
+        assert_eq!(permission_entry(0x1234_5000, true), 0x1234_5000 | PT_READ_ONLY);
+        assert_eq!(permission_entry(0x1234_5000, false), 0x1234_5000);
+        assert_eq!(permission_entry(0, true), 0);
+        assert_eq!((0x1234_5000 | PT_READ_ONLY) & !PT_FLAGS, 0x1234_5000);
+    }
+    #[test]
+    fn authorizing_a_mapped_page_preserves_other_flags_and_does_not_map_zero() {
+        let mut cells = [0x1234_5000 | PT_READ_ONLY | PT_KNOWN | PT_IN_MIRROR, 0];
+        apply(&mut cells, 0, WRITE_ON);
+        assert_eq!(cells, [0x1234_5000 | PT_KNOWN | PT_IN_MIRROR, 0]);
     }
 }

@@ -196,6 +196,36 @@ fn in_page_span(tr: &mut T, a: Word) -> R<Word> {
 /// load itself). All else is behind the branch ([`rare_entry`]).
 #[allow(clippy::type_complexity)]
 pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Option<(Word, Word)>, Word)> {
+    let write_check = tr.memory_write && !tr.spec.pt_linear;
+    let (home, mirrored, mut mapped) = pt_lookup_inner(tr, a, linear, write_check)?;
+    if tr.memory_write {
+        // Linear mirror access keeps its original placement. Permission comes
+        // from the REAL table, supplied separately in both runtime modes.
+        if tr.spec.pt_linear {
+            let mode = tr.addr_header(6)?;
+            let zero = tr.u(0);
+            let guard = e(tr.b.i_not_equal(tr.t.bool_, None, mode, zero))?;
+            let yes = tr.b.constant_true(tr.t.bool_);
+            let boolean = tr.t.bool_;
+            let next = tr.next_page.take();
+            let permitted = either(tr, guard, &[boolean], &mut |tr| {
+                Ok(vec![pt_lookup_inner(tr, a, linear, true)?.2])
+            }, &mut |_| Ok(vec![yes]))?[0];
+            tr.next_page = next;
+            mapped = e(tr.b.logical_and(tr.t.bool_, None, mapped, permitted))?;
+        }
+        let mut act = tr.active()?;
+        if let Some(in_range) = tr.store_in_range {
+            act = e(tr.b.logical_and(tr.t.bool_, None, act, in_range))?;
+        }
+        let absent = e(tr.b.logical_not(tr.t.bool_, None, mapped))?;
+        let miss = e(tr.b.logical_and(tr.t.bool_, None, act, absent))?;
+        crate::translate::report_store_miss(tr, miss, a)?;
+    }
+    Ok((home, mirrored, mapped))
+}
+
+fn pt_lookup_inner(tr: &mut T, a: Word, linear: Option<usize>, write_check: bool) -> R<(Word, Option<(Word, Word)>, Word)> {
     use crate::translate::{PT_BASE, PT_DIR, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_PAGE_SHIFT};
     const { assert!(PT_DIR <= u32::MAX as u64) };
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
@@ -203,11 +233,15 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
         let (dev, yes) = (e(tr.b.i_add(u64t, None, a, d))?, tr.bool_c(true));
         return Ok((dev, None, yes));
     }
-    let pt = page_table(tr)?;
+    let pt = if write_check && tr.spec.pt_linear {
+        let lo = tr.addr_header(4)?;
+        let hi = tr.addr_header(5)?;
+        u64_of(tr, lo, hi)?
+    } else { page_table(tr)? };
     let first = tr.u64c(PT_BASE);
     let rel = e(tr.b.i_sub(u64t, None, a, first))?;
     let z64 = tr.u64c(0);
-    if tr.spec.pt_linear {
+    if tr.spec.pt_linear && !write_check {
         let inside = in_page_span(tr, a)?;
         let inside = mirror_holds(tr, rel, inside)?;
         let rel = e(tr.b.select(u64t, None, inside, rel, z64))?;
@@ -245,12 +279,19 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     if let Some(&next) = entries.get(1) {
         tr.next_page = Some(follows(tr, entry, next)?);
     }
-    let mapped = e(tr.b.i_not_equal(b, None, entry, z64))?;
+    let mut mapped = e(tr.b.i_not_equal(b, None, entry, z64))?;
+    if write_check {
+        let mask = tr.u64c(crate::translate::PT_READ_ONLY);
+        let ro = e(tr.b.bitwise_and(u64t, None, entry, mask))?;
+        let writable = e(tr.b.i_equal(b, None, ro, z64))?;
+        mapped = e(tr.b.logical_and(b, None, mapped, writable))?;
+    }
     let m = tr.u64c((1u64 << PT_PAGE_SHIFT) - 1);
     let low = e(tr.b.bitwise_and(u64t, None, a, m))?;
     let address = tr.u64c(!PT_FLAGS);
     let page_at = e(tr.b.bitwise_and(u64t, None, entry, address))?;
     let home = e(tr.b.i_add(u64t, None, page_at, low))?;
+    if write_check && tr.spec.pt_linear { return Ok((home, None, mapped)); }
     // (No page is ever in the mirror: its own address alone.)
     if !crate::translate::mirror_pages() {
         return Ok((home, None, mapped));
@@ -618,14 +659,24 @@ pub(super) fn rt_ref(tr: &mut T, v: crate::translate::RtVsharp, off: Word, ty: W
     // (A V# only in the program's registers has no binding, so no address entry either: the
     // header's address, as for scalar loads.)
     let entry = (!tr.plan.resources[v.r].runtime).then_some(v.r);
+    let saved_range = tr.store_in_range;
+    if tr.memory_write { tr.store_in_range = Some(inr); }
     let (dev, mapped) = match tr.rt_copy {
         None => pt_translate(tr, ga, entry)?,
         Some(Side::Home) => {
             let (home, _, mapped) = pt_lookup(tr, ga, entry)?;
             (home, mapped)
         }
-        Some(Side::Mirror) => mirror_copy(tr, ga)?,
+        Some(Side::Mirror) => {
+            let (dev, mut go) = mirror_copy(tr, ga)?;
+            if tr.memory_write {
+                let allowed = pt_lookup(tr, ga, entry)?.2;
+                go = e(tr.b.logical_and(b, None, go, allowed))?;
+            }
+            (dev, go)
+        },
     };
+    tr.store_in_range = saved_range;
     let inr = e(tr.b.logical_and(b, None, inr, mapped))?;
     let z = zero_page(tr)?;
     let a = e(tr.b.select(u64t, None, inr, dev, z))?;

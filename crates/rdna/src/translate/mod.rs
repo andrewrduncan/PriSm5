@@ -903,7 +903,8 @@ pub const PT_IN_MIRROR: u64 = 1;
 /// the runtime has looked.
 pub const PT_KNOWN: u64 = 2;
 /// The entry's bits that are no address.
-pub const PT_FLAGS: u64 = PT_IN_MIRROR | PT_KNOWN;
+pub const PT_READ_ONLY: u64 = 4;
+pub const PT_FLAGS: u64 = PT_IN_MIRROR | PT_KNOWN | PT_READ_ONLY;
 /// The regions reads are reported by: 256 KiB each, a u32 per region from [`PT_REGIONS`] bytes into
 /// the feedback words. (64 pages, what front end 2 checks for CPU writes at a time: every page of a
 /// region read once is checked before each such command from then on.)
@@ -2551,7 +2552,7 @@ pub const ADDR_INFO_DWORDS: u32 = 4;
 /// Dwords before the resources' entries in the address block: the zero
 /// page's address (low, high; out-of-range reads load from it), the page
 /// table's.
-pub const ADDR_HEADER_DWORDS: u32 = 4;
+pub const ADDR_HEADER_DWORDS: u32 = 8; // 4/5: real page table, 6: runtime write-guard mode.
 
 /// Dword offset of the address block in the SGPR data buffer, after the
 /// image tables' LOD information (the earlier layout ended there).
@@ -3079,6 +3080,9 @@ pub(crate) struct T<'a> {
     /// While a store through `rt_vsharp` is made in both places that hold its page
     /// (`mem::access::both_copies`): the one its pointers lead to. Else the one reads take.
     pub rt_copy: Option<mem::Side>,
+    /// The current instruction writes through resolved guest addresses.
+    pub memory_write: bool,
+    pub store_in_range: Option<Word>,
     /// While a buffer load of a run is translated (`mem::buf_span`): the run's pages, the offset in
     /// the V#'s range it begins at (u32), and its length in bytes.
     pub rt_span: Option<(mem::Span, Word, u32)>,
@@ -6512,6 +6516,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         next_page: None,
         rt_vsharp: None,
         rt_copy: None,
+        memory_write: false,
+        store_in_range: None,
         rt_span: None,
         counts: HashMap::default(),
         consts64: HashMap::default(),
