@@ -15949,6 +15949,10 @@ fn check_watchdog(queue: &str, seq: u64, shaders: &[u64], record: Option<&Watchd
         return;
     }
     WATCHDOG_STOPS.fetch_add(n as u64, Ordering::Relaxed);
+    if unsafe { std::ptr::read_volatile(p.add(rdna::translate::WATCHDOG_CLAIM_AT as usize)) } == 0 {
+        crate::warn!("gpu[{queue}]: loop watchdog batch #{seq}: {n} stopped invocation(s); no eligible active invocation supplied a sample");
+        return;
+    }
     let stopped = unsafe { std::ptr::read_volatile(p.add(1)) as u64 | (std::ptr::read_volatile(p.add(2)) as u64) << 32 };
     if tap_all_list().contains(&stopped) {
         tap_all_write();
@@ -31055,6 +31059,12 @@ impl Exec {
         #[cfg(gpu_metal)] draw_images: Option<&mut draw::DrawImageCache>,
     ) -> Result<Bound, String> {
         let mut bound = self.bind_stage_cached_in(p, allow_shadow, #[cfg(gpu_metal)] draw_images)?;
+        self.bind_watchdog(p, &mut bound)?;
+        Ok(bound)
+    }
+
+    /// Bind only after placements and SGPR staging have selected the final slot.
+    fn bind_watchdog(&mut self, p: &Prepared, bound: &mut Bound) -> Result<(), String> {
         for b in &p.found.tr.out.bindings {
             if b.kind != BindingKind::Watchdog { continue; }
             if let Some((_, range)) = bound.bufs.iter_mut().find(|(binding, _)| *binding == b.binding) {
@@ -31062,7 +31072,7 @@ impl Exec {
                 range.buffer = self.slots[self.cur].watchdog.as_ref().unwrap().buffer;
             }
         }
-        Ok(bound)
+        Ok(())
     }
 
     fn bind_stage_cached_in(
@@ -34020,6 +34030,7 @@ impl Exec {
         }
         lap.mark(6);
         let (ring, at) = self.bind_sgpr(&p, &mut bound)?;
+        self.bind_watchdog(&p, &mut bound)?;
         if profiling() {
             note_placements(p.addr, groups, indirect.is_some(), &bound.placements);
         }
