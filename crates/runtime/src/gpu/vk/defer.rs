@@ -1927,6 +1927,80 @@ mod tests {
         assert_eq!(wide(&mut l), [(true, true), (true, true), (true, true)]);
     }
 
+    fn assert_non_compute_writer_keeps_both_edges(op: Op) {
+        let mut l = List::default();
+        full(&mut l);
+        l.ops.push(Op::Dispatch(1, 1, 1));
+        full(&mut l);
+        l.ops.push(op);
+        full(&mut l);
+        l.ops.push(Op::Dispatch(1, 1, 1));
+        full(&mut l);
+        narrow_barriers(&mut l, &[]);
+        assert_eq!(wide(&mut l), [(true, false), (false, true), (true, false), (false, true)]);
+    }
+
+    #[test]
+    fn timestamp_memory_writes_keep_their_barrier_edges() {
+        // RADV emits COPY_DATA for TOP, EOP timestamp writes for other stages.
+        for stage in [vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::PipelineStageFlags::COMPUTE_SHADER] {
+            assert_non_compute_writer_keeps_both_edges(Op::WriteTimestamp(stage, vk::QueryPool::null(), 0));
+        }
+    }
+
+    #[test]
+    fn diagnostic_checkpoint_memory_writes_keep_their_barrier_edges() {
+        // The AMD path expands this op into TOP/BOTTOM buffer-marker writes.
+        assert_non_compute_writer_keeps_both_edges(Op::Checkpoint(1));
+    }
+
+    #[test]
+    fn all_command_stages_do_not_make_a_partial_access_barrier_full() {
+        let mut l = List::default();
+        barrier(&mut l, ALL, ALL, vk::AccessFlags::TRANSFER_READ);
+        l.ops.push(Op::Dispatch(1, 1, 1));
+        barrier(&mut l, ALL, ALL, vk::AccessFlags::SHADER_READ);
+        narrow_barriers(&mut l, &[]);
+        let Op::Barrier(_, _, _, m, _, _) = l.ops[0] else { panic!("not a barrier") };
+        // A later transfer read was made visible by the first barrier. The second
+        // barrier's SHADER_READ destination cannot replace that visibility scope.
+        assert!(l.items::<vk::MemoryBarrier<'static>>(m)[0].dst_access_mask.contains(vk::AccessFlags::TRANSFER_READ));
+    }
+
+    #[test]
+    fn a_cut_keeps_the_facing_edges_of_already_narrowed_neighbours() {
+        let mut l = List::default();
+        for _ in 0..4 { full(&mut l); l.ops.push(Op::Dispatch(1, 1, 1)); }
+        full(&mut l);
+        narrow_barriers(&mut l, &[(4, 5, false)]);
+        let scopes = wide(&mut l);
+        assert!(scopes[1].1, "barrier before the cut retains its destination");
+        assert!(scopes[3].0, "barrier after the cut retains its source");
+    }
+
+    #[test]
+    fn coalescing_cannot_move_an_outside_barrier_into_a_cut_seam() {
+        let cb = vk::CommandBuffer::from_raw(0x1001);
+        claim([cb, vk::CommandBuffer::null()]);
+        let broad = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        seam_mark(cb, SEAM_LEAD, true);
+        unsafe { pipeline_barrier(cb, ALL, ALL, vk::DependencyFlags::empty(), 1, &broad, 0, null(), 0, null()); }
+        seam_mark(cb, SEAM_LEAD, false);
+        let host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::HOST_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ);
+        unsafe { pipeline_barrier(cb, ALL | vk::PipelineStageFlags::HOST, ALL, vk::DependencyFlags::empty(), 1, &host, 0, null(), 0, null()); }
+        let mut lists = release();
+        let l = lists.0[0].1.as_mut().unwrap();
+        let (begin, end) = l.seams[SEAM_LEAD];
+        narrow_barriers(l, &[(begin, end, false)]);
+        let survives = l.ops.iter().enumerate().any(|(i, op)| {
+            if (begin..end).contains(&(i as u32)) { return false; }
+            matches!(op, Op::Barrier(src, _, _, _, _, _) if src.contains(vk::PipelineStageFlags::HOST))
+        });
+        assert!(survives, "cutting the marked leading barrier must not delete the separately recorded host dependency");
+    }
+
     #[test]
     fn a_barrier_for_the_cpu_keeps_its_host_part() {
         let mut l = List::default();
