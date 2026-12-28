@@ -53,6 +53,24 @@ fn overlaps(a:u64,b:u64,c:u64,d:u64)->bool { a < b && c < d && a < d && c < b }
 static RINGS: [OnceLock<Ring>; KINDS] = [const { OnceLock::new() }; KINDS];
 static ON:OnceLock<bool>=OnceLock::new();
 pub fn on()->bool { *ON.get_or_init(|| std::env::var("DS_GUEST_WRITE_HISTORY").ok().as_deref()==Some("1")) }
+fn parse_range(value:&str)->Option<(u64,u64)> {
+    let (a,b)=value.split_once("..")?;
+    let hex=|s:&str|u64::from_str_radix(s.trim().strip_prefix("0x").unwrap_or(s.trim()),16).ok();
+    let (a,b)=(hex(a)?,hex(b)?);
+    (a<b).then_some((a,b))
+}
+fn selected_range()->Option<(u64,u64)> {
+    static RANGE:OnceLock<Option<(u64,u64)>>=OnceLock::new();
+    *RANGE.get_or_init(||std::env::var("DS_GUEST_WRITE_HISTORY_RANGE").ok().map(|s| {
+        parse_range(&s).unwrap_or_else(|| {
+            crate::warn!("write history: invalid DS_GUEST_WRITE_HISTORY_RANGE (expected hex_start..hex_end); records disabled");
+            (0,0)
+        })
+    }))
+}
+fn selected(base:u64,len:u64,range:Option<(u64,u64)>)->bool {
+    len!=0 && range.is_none_or(|(a,b)|overlaps(base,base.saturating_add(len),a,b))
+}
 /// Signal context: no environment access, allocation, initialization or waiting.
 pub fn active()->bool { ON.get().copied().unwrap_or(false) }
 pub type Cutoff=[u64;KINDS];
@@ -62,7 +80,7 @@ fn now_us()->u64 { static START:OnceLock<std::time::Instant>=OnceLock::new(); ST
 /// No allocation or blocking after this kind's ring is first initialized. Contention drops
 /// a record rather than delaying the game; reports include the count of such drops.
 pub fn note(kind:Kind, phase:Phase, base:u64, len:u64, queue:&str, packet:u64, source:u64, value:u64) {
-    if !on() || len==0 { return; }
+    if !on() || !selected(base,len,selected_range()) { return; }
     let mut q=[0u8;24]; let n=queue.len().min(q.len());q[..n].copy_from_slice(&queue.as_bytes()[..n]);
     let r=Record {base,end:base.saturating_add(len),us:now_us(),packet,source,value,phase,queue:std::array::from_fn(|i|u64::from_le_bytes(q[i*8..i*8+8].try_into().unwrap()))};
     let cap=match kind {Kind::Shader=>262144,Kind::WriteData=>131072,Kind::File|Kind::ImportMap|Kind::ImportFree=>65536,_=>CAP};
@@ -100,6 +118,13 @@ pub fn near_before(a:u64,n:u64,before:Cutoff)->Vec<String> {
 }
 #[cfg(test)] mod tests {
     use super::*;
+    #[test] fn selected_ranges_keep_intersecting_writes_and_reject_bad_bounds() {
+        let range=parse_range("0x1000..2000");assert_eq!(range,Some((0x1000,0x2000)));
+        assert!(selected(0xffc,8,range));assert!(selected(0x1fff,1,range));
+        assert!(!selected(0xffc,4,range));assert!(!selected(0x2000,4,range));assert!(!selected(0x1000,0,range));
+        assert!(selected(0x3000,4,None));assert!(!selected(0x1000,4,Some((0,0))));
+        for bad in ["1000..1000","2000..1000","xyz..2000","1000",""] { assert_eq!(parse_range(bad),None); }
+    }
     fn record(a:u64,n:u64,value:u64)->Record { Record {base:a,end:a+n,us:7,packet:0xc001,source:3,value,phase:Phase::Completed,queue:[0;3]} }
     #[test] fn planted_write_is_found_and_old_generations_expire() {
         let r=Ring::new(4);r.push(&record(0x1000,8,0xdeadbeef));
