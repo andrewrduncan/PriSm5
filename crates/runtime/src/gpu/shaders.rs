@@ -2657,7 +2657,7 @@ mod pool {
 impl Found {
     pub fn has_resident_tables(&self) -> bool {
         #[cfg(gpu_vulkan)]
-        { super::rtimages::resident_on() && self.resources.iter().any(|r| matches!(r, Resolved::ResidentTable { .. })) }
+        { super::rtimages::resident_wanted() && self.resources.iter().any(|r| matches!(r, Resolved::ResidentTable { .. })) }
         #[cfg(not(gpu_vulkan))]
         { false }
     }
@@ -2687,6 +2687,20 @@ pub struct Prepared {
     /// Where it was made, for `DS_FE2_CALLERS` (`fe2::StageSource`): 1 by
     /// the thread binding it, 2 ahead by a worker (`gpu::ahead`).
     pub ahead: u8,
+}
+
+/// Cached preparations made before an admission refusal cannot keep their resident
+/// specialization: rebuild resource reads and translation using the original unlinked code.
+/// This is called before the normal read/hazard synchronization of the replacement command.
+pub fn ordinary_after_refusal(p: Prepared) -> Result<Prepared, String> {
+    #[cfg(gpu_vulkan)]
+    if super::rtimages::resident_admission_closed() && p.has_resident_tables() {
+        let mut spec = p.tr.spec.clone();
+        spec.resources.clear();
+        let (insts, hash) = program_local(p.addr)?;
+        return prepare(p.addr, insts, hash, &p.user, &mut spec, 0);
+    }
+    Ok(p)
 }
 
 impl Clone for Prepared {
@@ -4507,6 +4521,10 @@ pub fn prep_parts_line() -> String {
 }
 
 pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
+    ordinary_after_refusal(prepare_compute_budget_inner(cp, wave64)?)
+}
+
+fn prepare_compute_budget_inner<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
     if super::tune::r2() && matches!(super::tune::gpu_chains(), 0 | 3) && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && FORCE_BATCHED.with(|f| f.get()) == 0 && tess_pass() == 0 {
         return prepare_compute_r2(cp, wave64);
     }
@@ -5578,6 +5596,10 @@ fn vertex_words<R: RegRead + ?Sized>(cp: &R, code_hash: u64, user_sgprs: u16, us
 
 /// Resolves and translates the pixel shader bound on `cp`.
 pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    ordinary_after_refusal(prepare_ps_budget_inner(cp)?)
+}
+
+fn prepare_ps_budget_inner<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     VERTEX_WORDS_OF.with(|c| c.set(0));
     match prepare_ps_once(cp) {
         // (Its plan was made just now: `vertex_words` knows it from here on.)
@@ -6247,6 +6269,10 @@ fn tess_spec(spec: &mut Spec) {
 
 /// Resolves and translates the NGG (vertex) shader bound on `cp`.
 pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    ordinary_after_refusal(prepare_ngg_budget_inner(cp)?)
+}
+
+fn prepare_ngg_budget_inner<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     // (A fused pair takes the full path: its program is two halves.)
     if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() && tess_pass() == 0 {
         let addr = ngg_addr_of(cp);
@@ -10858,7 +10884,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let (mut tbase, tstride) = (tbase + res.layout.start as u64, res.layout.stride as u64);
                 #[cfg(gpu_vulkan)]
                 // The resident heap currently reads eight words; four-word entries use the CPU table reader.
-                if super::rtimages::resident_on() && cut && !res.written && !res.layout.r128 && res.dwords.len() == 4 && res.layout.stride >= 32
+                if super::rtimages::resident_accepting() && cut && !res.written && !res.layout.r128 && res.dwords.len() == 4 && res.layout.stride >= 32
                     && plan.runtime_samplers.is_empty()
                     && !insts.iter().any(|x| x.enc == rdna::Enc::Mimg && x.w0 & (1 << 15) != 0)
                     && !insts.iter().any(|x| x.enc == rdna::Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|&(r, _)| plan.resources[r].kind == ResKind::ImageTable) && (x.mimg_dim() == 3 || x.mimg_dim() >= 6))
