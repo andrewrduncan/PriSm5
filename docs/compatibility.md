@@ -38,7 +38,7 @@ The screenshots are captures of PriSm5's own game window.
 | Game | Title ID | Version | Status | Last check | Machine | Best fps |
 |---|---|---|---|---|---|---|
 | [Demon's Souls](#demons-souls) | PPSA01341, PPSA01342 | 01.007.000 | **Playable** | 2026-12-27 | Radeon 8060S, RX 9070 XT, M4 Max | 88 with the limit off, 60 with it on (RX 9070 XT) |
-| [God of War Sons of Sparta](#god-of-war-sons-of-sparta) | PPSA28997 | 01.008.001 | **Playable** | 2026-12-17 | RX 9070 XT, Radeon 8060S | 60, the game's limit (RX 9070 XT, Radeon 8060S) |
+| [God of War Sons of Sparta](#god-of-war-sons-of-sparta) | PPSA28997 | 01.008.001 | **Playable** | 2026-12-28 | RX 9070 XT, Radeon 8060S, M4 Max | 60, the game's limit (all three) |
 | [STAR WARS: Galactic Racer](#star-wars-galactic-racer) | PPSA28416 | 01.003.001 | **Playable** | 2026-12-26 | RX 9070 XT, Radeon 8060S | About 48 to 55 in a race; 60, the game's limit, in quiet places (RX 9070 XT) |
 | [Astro Bot](#astro-bot) | PPSA21567 | 01.019.000 | **Playable** | 2026-12-26 | RX 9070 XT, M4 Max | 60, opening scenes; about 36 in Sky Garden (RX 9070 XT) |
 | [Madden NFL 27](#madden-nfl-27) | PPSA32904 | 01.007.000 | **Playable** | 2026-12-26 | RX 9070 XT, Radeon 8060S | 40 to 50 in a match (RX 9070 XT, Windows) |
@@ -75,7 +75,7 @@ Any other PS5 game can be chosen, but it is untested.
 <img src="images/games/god-of-war-sons-of-sparta-1.jpg" alt="God of War Sons of Sparta: the fight with the Cyclops" width="400"> <img src="images/games/god-of-war-sons-of-sparta-2.jpg" alt="God of War Sons of Sparta: the title screen" width="400">
 
 - **How far it gets:** from boot through the logos, title, save and difficulty menus and the opening scene to the fight with the Cyclops. Scripted button presses drove the runs. Nothing after that fight has been tested.
-- **Frame rate:** a steady 60 fps from boot to the fight on the RX 9070 XT (2026-12-16), and 60 fps in the fight on the Radeon 8060S (2026-12-17).
+- **Frame rate:** a steady 60 fps from boot to the fight on the RX 9070 XT (2026-12-16), and 60 fps in the fight on the Radeon 8060S (2026-12-17). 60 from the title to the fight on the M4 Max; about 104 in the fight with the limit off (2026-12-28).
 - **Known problems:** the log reports graphics command buffers running out of space. No damage was seen in the screenshots, and the cause has not been looked into.
 - **Builds:** `5e5bdd99` (RX 9070 XT), `de726066` (Radeon 8060S).
 
