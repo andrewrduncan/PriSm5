@@ -211,7 +211,7 @@ fn policy_switch(key: &str) -> bool {
     crate::gpu::compbench::preparation_switch(key)
 }
 fn child_switch(key: &str) -> bool {
-    policy_switch(key) || ["DS_PREPARE_EXPECT_IDENTITY", "DS_PREPARE_LEVELS", "DS_PREPARE_TOUR", "DS_PREPARE_SHOTS", "DS_READONLY_ROOTS", "DS_COMPILE_WORKERS", "DS_COMPILE_AHEAD", "DS_PRECOMPILE_WORKERS", "DS_ASYNC_GFX_WORKERS", "DS_RELAY_FPS_LIMIT", "DS_RELAY_STOP_FILE", "DS_LINUX_WRITE_WATCH", "DS_LINUX_IO_HISTORY", "DS_LINUX_ARMING", "DS_FE2_ARM_GPU", "DS_REMAP_RANGE_GATE", "DS_RANGED_TAKES"].contains(&key)
+    policy_switch(key) || ["DS_PREPARE_EXPECT_IDENTITY", "DS_PREPARE_STRICT", "DS_PREPARE_LEVELS", "DS_PREPARE_TOUR", "DS_PREPARE_SHOTS", "DS_READONLY_ROOTS", "DS_COMPILE_WORKERS", "DS_COMPILE_AHEAD", "DS_PRECOMPILE_WORKERS", "DS_ASYNC_GFX_WORKERS", "DS_RELAY_FPS_LIMIT", "DS_RELAY_STOP_FILE", "DS_LINUX_WRITE_WATCH", "DS_LINUX_IO_HISTORY", "DS_LINUX_ARMING", "DS_FE2_ARM_GPU", "DS_REMAP_RANGE_GATE", "DS_RANGED_TAKES"].contains(&key)
 }
 fn filter_child_environment(cmd: &mut Command, switches: impl IntoIterator<Item = std::ffi::OsString>) {
     for k in switches {
@@ -221,7 +221,7 @@ fn filter_child_environment(cmd: &mut Command, switches: impl IntoIterator<Item 
 fn policy_identity(mut switches: Vec<(String, String)>, settings: &str, display: &[u8]) -> Result<String, String> {
     switches.retain(|(k, _)| policy_switch(k));
     switches.sort();
-    let bytes = serde_json::to_vec(&(rdna::SOURCE_HASH, "pipeline-contract-2-nan-preserve", switches, settings, display)).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec(&(rdna::SOURCE_HASH, "pipeline-contract-2-nan-preserve", dsconfig::paths::SHADER_PREPARATION_REVISION, switches, settings, display)).map_err(|e| e.to_string())?;
     let mut hash = dsconfig::sha::Sha256::new().map_err(|e| e.to_string())?;
     hash.update(&bytes).map_err(|e| e.to_string())?;
     Ok(dsconfig::sha::hex(&hash.finish().map_err(|e| e.to_string())?))
@@ -250,7 +250,7 @@ pub fn run(app: &Path, threads: u32, seconds: u64, root: Option<&Path>, tour: bo
     let r = run_in(app, threads, seconds, root, tour, &mut status_root);
     if let Some(root) = status_root {
         match &r {
-            Ok(0) => write_status(&root, &[("stage", "done".into())]),
+            Ok(0) => write_status(&root, &[("stage", "done".into()), ("warning", std::fs::read_to_string(root.join("warning.txt")).unwrap_or_default())]),
             Ok(_) => write_status(&root, &[("stage", "paused".into())]),
             Err(e) => write_status(&root, &[("stage", "failed".into()), ("error", e.clone())]),
         }
@@ -395,6 +395,12 @@ fn run_in(app: &Path, threads: u32, seconds: u64, root: Option<&Path>, tour: boo
                 break;
             }
             if code != 0 { return Err(format!("{stage} exited {code}; resume state retained; inspect {}", log_path.display())); }
+            if stage == "compile" {
+                let marker = std::fs::read_to_string(shaders.join("prepared.txt")).unwrap_or_default();
+                let warning = marker.lines().find_map(|line| line.strip_prefix("warning = ")).unwrap_or("");
+                atomic_write(&root.join("warning.txt"), warning.as_bytes())?;
+                if !warning.is_empty() { eprintln!("Preparation warning: {warning}"); }
+            }
             if stage == "check-read" {
                 let text = std::fs::read_to_string(&log_path).map_err(|e| e.to_string())?;
                 let identity = check_identity(&text)?;
@@ -409,7 +415,7 @@ fn run_in(app: &Path, threads: u32, seconds: u64, root: Option<&Path>, tour: boo
             break;
         }
     }
-    let message = if !tour { "Every shader the translation store knows was prepared. Unseen variants can still compile during play.\n" } else if limited { "Selected-level preparation completed; this is NOT whole-game coverage.\n" } else { "New game, compute list and all three shared level-tour parts completed. Unseen gameplay variants can still compile later.\n" };
+    let message = if !tour { "Shader preparation completed. The log and marker list built, stored, skipped and failed items. Unseen variants can still compile during play.\n" } else if limited { "Selected-level preparation completed; this is NOT whole-game coverage.\n" } else { "New game, compute list and all three shared level-tour parts completed. Unseen gameplay variants can still compile later.\n" };
     atomic_write(&root.join("summary.txt"), message.as_bytes())?;
     println!("{message}");
     Ok(0)

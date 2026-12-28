@@ -706,7 +706,7 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
                 *outcomes[i].lock() = ok;
                 compile_ns.fetch_add(ns, Relaxed);
                 code_done.fetch_add(words, Relaxed);
-                if !ok.ready() {
+                if ok == PreparationOutcome::Failed {
                     failed.fetch_add(1, Relaxed);
                     failed_items.lock().push(i);
                 }
@@ -908,24 +908,32 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
         crate::info!("precompile all: {kind}: {built} built, {hits} hits, {skipped} skipped, {failed} failed");
     }
     let empty_class = (!progs.is_empty() && !compute.has_ready()) || (!recipes.is_empty() && !graphics.has_ready());
-    if empty_class {
-        crate::error!("precompile all: a nonempty class prepared no pipelines");
-        return 2;
-    }
+    if empty_class { crate::error!("precompile all: a nonempty class prepared no pipelines"); }
     if let Some(m) = marker {
         // (The marker counts what the store holds now: those the list left out as held are
         // programs prepared before, as `work_item`'s own skips. Without them a resumed
         // preparation said "0 skipped" after an earlier run had made half the list.)
         let held = LISTED_HELD.load(Relaxed);
         STORED_SKIPS.fetch_add(held as u64, Relaxed);
-        write_marker(src, m, all + held, all + held, failed.load(Relaxed), t_all.elapsed().as_secs_f64());
+        let [cb, ch, cs, cf] = compute.snapshot();
+        let [gb, gh, gs, gf] = graphics.snapshot();
+        let summary = format!("compute_built = {cb}\ncompute_hits = {ch}\ncompute_skipped = {cs}\ncompute_failed = {cf}\ngraphics_built = {gb}\ngraphics_hits = {gh}\ngraphics_skipped = {gs}\ngraphics_failed = {gf}\nwarning = {}\n", if empty_class { "A listed shader class prepared no pipelines; see the preparation log" } else { "" });
+        write_marker_summary(src, m, cb + ch + gb + gh + held, all + held, cf + gf, t_all.elapsed().as_secs_f64(), &summary);
     }
-    if failed.load(Relaxed) == 0 { 0 } else { 2 }
+    preparation_status(empty_class, std::env::var("DS_PREPARE_STRICT").ok().as_deref() == Some("1"))
+}
+
+fn preparation_status(empty_class: bool, strict: bool) -> i32 {
+    if empty_class && strict { 2 } else { 0 }
 }
 
 /// The prepared shaders' marker (`prepared.txt`, the launcher's "prepared": the date, the
 /// counts, the device and its driver, the translation, for which the pipelines hold).
 pub fn write_marker(src: &dsconfig::zar::Source, m: &std::path::Path, done: usize, all: usize, failed: usize, seconds: f64) {
+    write_marker_summary(src, m, done, all, failed, seconds, "");
+}
+
+fn write_marker_summary(src: &dsconfig::zar::Source, m: &std::path::Path, done: usize, all: usize, failed: usize, seconds: f64, summary: &str) {
     let id = crate::gpu::hal::identity();
     let uuid: String = id.cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
     // (What the pipelines were translated as: another build that translates differently
@@ -937,12 +945,14 @@ pub fn write_marker(src: &dsconfig::zar::Source, m: &std::path::Path, done: usiz
     let programs = if done == all { all.to_string() } else { format!("{done} of {all}") };
     // (Of them, those the store held already: made by an earlier preparation or session.)
     let skipped = STORED_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
-    let t = format!(
-        "# The game's shaders prepared ahead (prism5 --precompile-all, or the self-play's sessions); written when they were done\ndate = {}\nprograms = {programs}\nskipped = {skipped}\nfailed = {failed}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ncache_uuid = {uuid}\ntranslation = {translation}\n",
+    let mut t = format!(
+        "# The game's shaders prepared ahead (prism5 --precompile-all, or the self-play's sessions); written when they were done\ncoverage_revision = {}\ndate = {}\nprograms = {programs}\nskipped = {skipped}\nfailed = {failed}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ncache_uuid = {uuid}\ntranslation = {translation}\n",
+        dsconfig::paths::SHADER_PREPARATION_REVISION,
         crate::utc_stamp(),
         id.name,
         id.driver,
     );
+    t.push_str(summary);
     // (Written beside, flushed to the drive, then put in place: a power loss while it was
     // written would leave an empty marker, read as nothing prepared.)
     let tmp = m.with_extension("txt.new");
@@ -1015,6 +1025,18 @@ fn preparation_requires_real_pipelines_and_keeps_worker_outcomes_separate() {
     });
     assert_eq!(counts.snapshot(), [1, 1, 1, 1]);
     assert!(counts.has_ready());
+}
+
+#[cfg(test)]
+#[test]
+fn partial_preparation_is_nonfatal_and_empty_class_is_strict_only() {
+    let graphics = PreparationCounts::default();
+    graphics.record(PreparationOutcome::Built);
+    graphics.record(PreparationOutcome::Skipped);
+    assert_eq!(graphics.snapshot(), [1, 0, 1, 0]);
+    assert_eq!(preparation_status(!graphics.has_ready(), false), 0);
+    assert_eq!(preparation_status(!PreparationCounts::default().has_ready(), false), 0);
+    assert_eq!(preparation_status(!PreparationCounts::default().has_ready(), true), 2);
 }
 
 /// Item `i` of a work list (`work_list`) made: its pipeline translated and made through the

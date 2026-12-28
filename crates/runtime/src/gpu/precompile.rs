@@ -1438,9 +1438,10 @@ fn run_gfx_result(i: usize, keep_ok: bool, full: bool) -> super::compbench::Prep
     let skipped = std::cell::Cell::new(false);
     let made = (|| -> Result<Option<bool>, String> {
         if mesh {
+            skipped.set(true);
             return Err("a point list's vertex program that makes primitives (maybe a mesh stage)".into());
         }
-        let Some((vs_spec, ps_spec)) = gfx_specs(&r, vs_addr, ps_addr) else { return Err(format!("no stage spec (object of vs {vs_addr:#x}, ps {ps_addr:#x})")) };
+        let Some((vs_spec, ps_spec)) = gfx_specs(&r, vs_addr, ps_addr) else { skipped.set(true); return Err(format!("no stage spec (object of vs {vs_addr:#x}, ps {ps_addr:#x})")) };
         // (With a new translation store each is a translation and a write: paced by the writer.)
         if translations_only || live {
             super::trcache::wait_backlog(32);
@@ -1505,8 +1506,10 @@ fn run_gfx_result(i: usize, keep_ok: bool, full: bool) -> super::compbench::Prep
         Ok(Some(true)) => Outcome::Built,
         Ok(Some(false)) if !translations_only && !skipped.get() => Outcome::Hit,
         Ok(_) => Outcome::Skipped,
+        Err(_) if skipped.get() => Outcome::Skipped,
         Err(_) => Outcome::Failed,
     };
+    if outcome == Outcome::Skipped { return outcome; }
     match made {
         Ok(Some(true)) => {
             GFX_DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -3132,15 +3135,19 @@ mod tests {
                 state: super::super::exec::GfxState { rect: false, colors: [0; 8], blend: [0; 8], masks: [0; 8], depth: 0, topology_class: 0, depth_clamp: 0, fill: 0 },
             };
             append_line(&format_gfx(&recipe));
+            // A whole recorded row whose stage cannot serve a vertex pipeline.
+            let mut unpreparable = recipe.clone();
+            unpreparable.vs_seen.exact = Some(Spec::compute([1, 1, 1]).to_words());
+            append_line(&format_gfx(&unpreparable));
             std::fs::write(root.join("shader-specs.code"), [code_record(&front), code_record(&back)].concat()).unwrap();
             std::fs::write(root.join("expected-key"), tr.key.to_string()).unwrap();
             assert_eq!(super::super::pcache::reuse_report()["source_create_calls"], 0);
         } else {
             load();
-            assert_eq!(gfx_learned(|g| g.recipes.len()), 1);
+            assert_eq!(gfx_learned(|g| g.recipes.len()), 2);
             let (compute, graphics) = learned_work();
             assert!(compute.is_empty());
-            assert_eq!(graphics.len(), 1, "fused code parts must be eligible for --precompile-all");
+            assert_eq!(graphics.len(), 2, "fused code parts must be eligible for --precompile-all");
             if phase == "prepare" {
                 LIVE_ONLY.store(true, Ordering::Relaxed);
                 super::super::compile::preparing_only();
@@ -3159,6 +3166,21 @@ mod tests {
                 println!("mesh recipe prepare: {report}");
                 assert_eq!(report["source_create_calls"], 1);
                 assert_eq!(report["captured"], 1);
+                let marker = root.join("prepared.txt");
+                let source = dsconfig::zar::Source::Dir(root.clone());
+                assert_eq!(super::super::compbench::precompile_all(&source, 1, None, Some(&marker)), 0);
+                let text = std::fs::read_to_string(&marker).unwrap();
+                assert!(text.contains("programs = 1 of 2\n"), "{text}");
+                assert!(text.contains("graphics_skipped = 1\n"), "{text}");
+                assert!(text.contains("graphics_failed = 0\n"), "{text}");
+                // Retain only the unpreparable row: strict test mode reports an empty class,
+                // yet still publishes an honest marker. Normal players keep a zero status.
+                gfx_learned(|g| { g.recipes.retain(|(_, r)| gfx_specs(r, 0, 0).is_none()); });
+                unsafe { std::env::set_var("DS_PREPARE_STRICT", "1"); }
+                assert_eq!(super::super::compbench::precompile_all(&source, 1, None, Some(&marker)), 2);
+                let text = std::fs::read_to_string(&marker).unwrap();
+                assert!(text.contains("programs = 0 of 1\n"), "{text}");
+                assert!(text.contains("warning = A listed shader class"), "{text}");
             } else {
                 assert_eq!(phase, "lookup");
                 let r = gfx_learned(|g| g.recipes[0].1.clone());
