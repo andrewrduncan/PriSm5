@@ -100,7 +100,11 @@ pub fn report_and_reset() -> String {
     let hitches = super::hitch::window_report_and_reset();
     let gpu = super::hitch::gpu_window_clause();
     let host = crate::hostload::window_report_and_reset() + &crate::displayclock::window_clause() + &super::shaders::lean_memo_window() + &super::images::tex_census_window() + &super::firsttex::window_clause();
-    let cpu = super::threadcpu::frames_window_clause(iv.len() as u64) + &super::threadcpu::frames_detail_clause(iv.len() as u64) + &super::exec::title_barriers_clause(iv.len() as u64) + &super::cp::past_wait_window_clause(iv.len() as u64);
+    #[cfg(gpu_metal)]
+    let passes = super::hal::metal::backend::gpu::passes_clause(iv.len() as u64);
+    #[cfg(not(gpu_metal))]
+    let passes = String::new();
+    let cpu = passes + &super::threadcpu::frames_window_clause(iv.len() as u64) + &super::threadcpu::frames_detail_clause(iv.len() as u64) + &super::exec::title_barriers_clause(iv.len() as u64) + &super::cp::past_wait_window_clause(iv.len() as u64);
     if iv.is_empty() {
         return "no flips".into();
     }

@@ -3457,6 +3457,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         }
     };
     let describe = || format!("graphics pipeline g{hkey:016x}: vs {:#x} (translation {:016x}), ps {}, rect-list gs {:?}, barycentric gs {}", vs.1, vs.0.key, ps.map_or("none".to_string(), |p| format!("{:#x} (translation {:016x})", p.1, p.0.key)), key.rect_gs, bary_gs_of(key, vs, ps).is_some());
+    let writes = |t: &crate::gpu::shaders::Translated| t.writes_unbound || t.plan.resources.iter().any(|r| r.written);
     let b = hal::build_graphics(&hal::GfxBuild {
         stages: &stages,
         bindings: &bindings,
@@ -3472,6 +3473,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         depth: hal::Format::from_raw(key.depth),
         cache_key: hkey,
         code_fingerprint,
+        writes: Some([writes(&vs.0), ps.is_some_and(|p| writes(&p.0))]),
         describe: &describe,
     })?;
     if c.validation && missing != 0 {

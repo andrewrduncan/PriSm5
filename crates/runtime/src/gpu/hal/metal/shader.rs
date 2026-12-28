@@ -621,6 +621,23 @@ fn instructions(words: &[u32]) -> impl Iterator<Item = (usize, u32, &[u32])> {
     })
 }
 
+/// Whether a module writes memory other work can read: a storage buffer, memory by address, or an
+/// image.
+pub fn writes_memory(words: &[u32]) -> bool {
+    use rspirv::spirv::StorageClass;
+    let shared = |c: u32| [StorageClass::StorageBuffer, StorageClass::PhysicalStorageBuffer, StorageClass::Uniform].iter().any(|&s| s as u32 == c);
+    let types: std::collections::HashSet<u32> = instructions(words).filter(|(_, op, i)| *op == Op::TypePointer as u32 && shared(i[2])).map(|(_, _, i)| i[1]).collect();
+    // (Any instruction whose first operand is such a type makes a pointer of it: chains, casts,
+    // variables, parameters.)
+    let pointers: std::collections::HashSet<u32> = instructions(words).filter(|(_, _, i)| i.len() > 2 && types.contains(&i[1])).map(|(_, _, i)| i[2]).collect();
+    instructions(words).any(|(_, op, i)| match op {
+        o if o == Op::ImageWrite as u32 || o == Op::ImageTexelPointer as u32 => true,
+        o if o == Op::Store as u32 || o == Op::CopyMemory as u32 || o == Op::AtomicStore as u32 => pointers.contains(&i[1]),
+        o if (Op::AtomicExchange as u32..=Op::AtomicXor as u32).contains(&o) || o == Op::AtomicFAddEXT as u32 || o == Op::AtomicFMinEXT as u32 || o == Op::AtomicFMaxEXT as u32 => pointers.contains(&i[3]),
+        _ => false,
+    })
+}
+
 /// Whether a module loads memory with the Volatile operand: the translator's reads that must see
 /// what other workgroups write meanwhile (`rdna`'s glc loads).
 fn has_volatile_loads(words: &[u32]) -> bool {

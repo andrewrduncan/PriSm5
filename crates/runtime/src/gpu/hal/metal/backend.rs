@@ -1095,7 +1095,7 @@ pub(crate) fn insert_buffer_pub(buf: Mtl<dyn MTLBuffer>, size: u64) -> Result<Bu
     insert_buffer(buf, true, std::ptr::null_mut(), size).map(|o| o.buffer)
 }
 
-mod gpu;
+pub(in crate::gpu) mod gpu;
 pub use gpu::{commit, encode_external, flush_new_images, sparse_block, sparse_buffer, sparse_free_block, sparse_update, SparseOp, SPARSE_PAGE};
 
 #[cfg(test)]

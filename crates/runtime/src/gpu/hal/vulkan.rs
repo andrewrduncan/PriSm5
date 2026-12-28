@@ -76,6 +76,11 @@ impl Cmd {
     }
 
     #[inline]
+    pub fn update_label(self, buffer: vk::Buffer, offset: vk::DeviceSize, _address: u64, data: &[u8]) {
+        self.update_buffer(buffer, offset, data)
+    }
+
+    #[inline]
     pub fn copy_image_to_buffer(self, src_image: vk::Image, src_image_layout: Layout, dst_buffer: vk::Buffer, regions: &[super::BufferImageCopy]) {
         <Vulkan as super::GpuBackend>::copy_image_to_buffer(self.0, src_image, src_image_layout, dst_buffer, regions)
     }

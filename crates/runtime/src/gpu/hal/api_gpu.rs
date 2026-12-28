@@ -376,6 +376,9 @@ pub struct GfxBuild<'a> {
     /// The pipeline store's key and the fingerprint of the code the stages were made from.
     pub cache_key: u64,
     pub code_fingerprint: u64,
+    /// Whether the title's own programs write memory: the geometry stages', the pixel stage's
+    /// (None: not known; the stages' SPIR-V also has the emulator's own records).
+    pub writes: Option<[bool; 2]>,
     /// A description for crash reports, and the stages as the driver gets them.
     pub describe: &'a dyn Fn() -> String,
 }
@@ -523,6 +526,14 @@ pub trait GpuBackend: super::Backend {
     fn fill_buffer(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, size: u64, value: u32);
     /// At most 65536 bytes, a multiple of 4.
     fn update_buffer(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, data: &[u8]);
+    /// Writes a label (4 or 8 bytes at guest address `address`): after the work before it, as
+    /// `update_buffer`, but as late as the backend likes, the command buffer's end at the latest.
+    /// Only for values no later work of the command buffer reads. A value written again before
+    /// then may never be seen.
+    fn update_label(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, address: u64, data: &[u8]) {
+        let _ = address;
+        Self::update_buffer(cmd, buf, offset, data);
+    }
     fn copy_buffer_to_image(cmd: Self::Cmd, src: Self::Buffer, dst: Self::Image, layout: super::Layout, regions: &[BufferImageCopy]);
     fn copy_image_to_buffer(cmd: Self::Cmd, src: Self::Image, layout: super::Layout, dst: Self::Buffer, regions: &[BufferImageCopy]);
     fn copy_image(cmd: Self::Cmd, src: Self::Image, src_layout: super::Layout, dst: Self::Image, dst_layout: super::Layout, regions: &[ImageCopy]);

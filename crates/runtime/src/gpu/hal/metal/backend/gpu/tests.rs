@@ -157,7 +157,7 @@ fn captured_stages_build() {
                 let pc: &[PushRange] = if push { &pc } else { &[] };
                 let gfx = |stages: &[GfxStage], colors: &[Format]| {
                     let blend: Vec<crate::gpu::hal::BlendState> = colors.iter().map(|_| crate::gpu::hal::BlendState { enable: false, src_color: crate::gpu::hal::BlendFactor::One, dst_color: crate::gpu::hal::BlendFactor::Zero, color_op: crate::gpu::hal::BlendOp::Add, src_alpha: crate::gpu::hal::BlendFactor::One, dst_alpha: crate::gpu::hal::BlendFactor::Zero, alpha_op: crate::gpu::hal::BlendOp::Add, write_mask: 0xf }).collect();
-                    M::build_graphics(&GfxBuild { stages, bindings: &bindings, push_mode: true, push_constants: pc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors, blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() }).map(|_| ())
+                    M::build_graphics(&GfxBuild { stages, bindings: &bindings, push_mode: true, push_constants: pc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors, blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, writes: None, describe: &|| String::new() }).map(|_| ())
                 };
                 match stage {
                     shader::Stage::Compute => {
@@ -501,6 +501,36 @@ fn dispatch_base_offsets_workgroup_ids() {
         };
         assert_eq!(o[i], want, "invocation {i}");
     }
+}
+
+/// Labels: the last value of each place is there once the command buffer completed, whether kept
+/// (`tune metal_stages` 2) or written at once, with places that overlap in part in order.
+#[test]
+fn labels_hold_their_last_values() {
+    let a = host(64);
+    u32s(&a).iter_mut().for_each(|v| *v = 0xAAAA_AAAA);
+    one_shot(|c| {
+        let put = |at: u64, v: &[u8]| {
+            barrier(c);
+            M::update_label(c, a.buffer, at, 0x1000 + at, v);
+            barrier(c);
+        };
+        put(0, &0u32.to_le_bytes());
+        put(0, &1u32.to_le_bytes());
+        put(8, &7u64.to_le_bytes());
+        put(12, &9u32.to_le_bytes());
+        put(16, &3u32.to_le_bytes());
+        M::fill_buffer(c, a.buffer, 32, 8, 5);
+        barrier(c);
+        put(16, &4u32.to_le_bytes());
+    });
+    assert_eq!(u32s(&a)[..10], [1, 0xAAAA_AAAA, 7, 9, 4, 0xAAAA_AAAA, 0xAAAA_AAAA, 0xAAAA_AAAA, 5, 5]);
+}
+
+#[test]
+fn shaders_that_write_memory_are_known() {
+    assert!(crate::gpu::hal::metal::shader::writes_memory(&words(CHAIN)));
+    assert!(!crate::gpu::hal::metal::shader::writes_memory(&words(include_bytes!("render/draw_fs.spv"))));
 }
 
 /// dispatch -> copy -> dispatch over 4 MiB, ordered only by barriers (resources untracked).
@@ -908,7 +938,7 @@ fn refusals_and_draws_outside_passes() {
         blend: &[],
         depth: Format::UNDEFINED,
         cache_key: 0,
-        code_fingerprint: 0,
+        code_fingerprint: 0, writes: None,
         describe: &|| String::new(),
     };
     assert!(M::build_graphics(&gb).unwrap_err().contains("without a vertex stage"));
@@ -1075,7 +1105,7 @@ fn submissions_are_ordered() {
     let st = [GfxStage { kind: StageKind::Vertex, spirv: &vs, name: "vs".into() }, GfxStage { kind: StageKind::Fragment, spirv: &fs, name: "fs".into() }];
     let f32x4 = Format::R32G32B32A32_SFLOAT;
     let blend = [crate::gpu::hal::BlendState { enable: false, src_color: crate::gpu::hal::BlendFactor::One, dst_color: crate::gpu::hal::BlendFactor::Zero, color_op: crate::gpu::hal::BlendOp::Add, src_alpha: crate::gpu::hal::BlendFactor::One, dst_alpha: crate::gpu::hal::BlendFactor::Zero, alpha_op: crate::gpu::hal::BlendOp::Add, write_mask: 0xf }];
-    let draw = M::build_graphics(&GfxBuild { stages: &st, bindings: &vb, push_mode: true, push_constants: &vpc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[f32x4], blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() }).unwrap();
+    let draw = M::build_graphics(&GfxBuild { stages: &st, bindings: &vb, push_mode: true, push_constants: &vpc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[f32x4], blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, writes: None, describe: &|| String::new() }).unwrap();
     let target = M::create_image(&ImageDesc { format: f32x4, dim: ImageDim::D2, width: 8, height: 8, depth_or_layers: 1, levels: 1, usage: ImageUsage::COLOR_TARGET | ImageUsage::TRANSFER_SRC, cube: false, mutable_format: false, block_views: false, samples: 1 }, false).unwrap().0;
     let tview = M::create_view(target, &ViewDesc { format: f32x4, dim: ViewDim::D2, swizzle: [Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A], range: Subresources::COLOR, usage: ViewUsage::ColorTarget, min_lod: 0.0 }).unwrap();
     let dev = |n| M::create_buffer(n, BufUsage::STORAGE | BufUsage::TRANSFER_SRC | BufUsage::TRANSFER_DST, Placement::Device).unwrap();

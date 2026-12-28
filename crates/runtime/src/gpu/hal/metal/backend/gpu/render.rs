@@ -82,6 +82,10 @@ pub(super) struct Gfx {
     depth_clamp: bool,
     /// Triangle fill (`GfxBuild::fill`), applied with the pipeline (`setTriangleFillMode`).
     fill: u8,
+    /// The stages whose shaders write memory (`shader::writes_memory`).
+    wrote: MTLStages,
+    /// The vertex (or mesh) stage reads images.
+    vimages: bool,
 }
 unsafe impl Send for Gfx {}
 unsafe impl Sync for Gfx {}
@@ -460,7 +464,16 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
         }
     };
     let (flayout, fpush) = fmsl.map_or((shader::Layout::default(), false), |m| (m.layout, m.push_constants));
-    let g = Arc::new(Gfx { state, route, vlayout: vmsl.layout, vpush: vmsl.push_constants, flayout, fpush, class: b.topology_class, depth_clamp: b.depth_clamp, fill: b.fill });
+    let [geometry, pixels] = b.writes.unwrap_or_else(|| [shader::writes_memory(ngg_spirv) || shader::writes_memory(vs_alone), fs_spirv.is_some_and(shader::writes_memory)]);
+    let mut wrote = MTLStages::empty();
+    if geometry {
+        wrote |= super::GEOMETRY_STAGES;
+    }
+    if pixels {
+        wrote |= MTLStages::Fragment;
+    }
+    let vimages = vmsl.layout.slots.iter().any(|s| s.image.is_some());
+    let g = Arc::new(Gfx { state, route, vlayout: vmsl.layout, vpush: vmsl.push_constants, flayout, fpush, class: b.topology_class, depth_clamp: b.depth_clamp, fill: b.fill, wrote, vimages });
     CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Cached(g.clone()));
     store.note('G', key);
     Ok(g)
@@ -918,7 +931,7 @@ fn open(r: &mut Rec) -> Option<Mtl<dyn MTL4RenderCommandEncoder>> {
         e.setLabel(Some(l));
     }
     if !r.scoped_in(&*e, RENDER_STAGES) && !r.barred.is_empty() {
-        e.barrierAfterQueueStages_beforeStages_visibilityOptions(r.barred, RENDER_STAGES, super::visibility());
+        super::render_barrier(&e, r.barred, RENDER_STAGES, true);
         if !super::sticky_barrier() {
             r.barred = MTLStages::empty();
         }
@@ -1537,7 +1550,21 @@ pub(super) fn draw(r: &mut Rec, call: Call) {
 }
 
 /// The argument buffers (vertex or mesh stage, pixel stage) and push constants of a draw.
+/// What a draw means for the order of geometry work (`geometry_fence`): later passes' geometry waits
+/// for what its shaders write, and its own for the images earlier passes drew when it reads any.
+fn order_geometry(r: &mut Rec, g: &Gfx) {
+    r.wrote |= g.wrote;
+    if g.vimages && !r.geometry_waits && super::geometry_fence().is_some() {
+        r.geometry_waits = true;
+        if let Enc::Render(e) = &r.enc {
+            e.barrierAfterQueueStages_beforeStages_visibilityOptions(super::ALL_STAGES, super::GEOMETRY_STAGES, super::visibility());
+            super::GEOMETRY_WAITS[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn bind_args(r: &mut Rec, g: &Gfx, extra: &[(u32, u64)]) {
+    order_geometry(r, g);
     if let Some(a) = write_args(&mut r.ring, &g.vlayout, &r.gfx.binds, extra) {
         unsafe { r.vtable.setAddress_atIndex(a, shader::ARGUMENT_BUFFER_INDEX as usize) };
     }

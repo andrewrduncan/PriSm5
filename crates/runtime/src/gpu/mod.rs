@@ -45,7 +45,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 311] = [
+    static ALL: [Tunable; 312] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -365,6 +365,7 @@ pub mod tune {
         Tunable { name: "depth_first_contents", env: "DS_DEPTH_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "applied_fills", env: "DS_APPLIED_FILLS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "msaa_real", env: "DS_MSAA_REAL", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "metal_stages", env: "DS_METAL_STAGES", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1305,6 +1306,18 @@ pub mod tune {
     }
 
     const MSAA_REAL: usize = 310;
+
+    /// Metal: less waiting between passes (bits): 1 a pass's geometry stages wait for compute work
+    /// and shader writes by a fence, not for the pixels of the passes before it; 2 labels are
+    /// written together at the next compute encoder or the command buffer's end, not each in an
+    /// encoder of its own; 4 a render pass's barriers leave out memory reached at two GPU
+    /// addresses. 8 (measurement only, wrong pictures): nothing waits. Live.
+    #[inline]
+    pub fn metal_stages() -> u64 {
+        get(METAL_STAGES)
+    }
+
+    const METAL_STAGES: usize = 311;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion

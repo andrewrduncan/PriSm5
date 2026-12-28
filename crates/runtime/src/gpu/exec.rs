@@ -28809,6 +28809,8 @@ impl Exec {
             None => match what {
                 CpData::Fill(v) => hal::Cmd::raw(cmd).fill_buffer(to, at, bytes, v),
                 CpData::Counters(v) => (0..bytes.div_ceil(16)).for_each(|k| hal::Cmd::raw(cmd).update_buffer(to, at + 16 * k, &v.to_le_bytes())),
+                // (A label its waiters take from the promise: `pending_promises`.)
+                _ if label.is_some() && raw.len() <= 8 && fe2_mirror.is_none() && !super::zk::clears(a, bytes) => hal::Cmd::raw(cmd).update_label(to, at, a, raw),
                 _ => hal::Cmd::raw(cmd).update_buffer(to, at, raw),
             },
         };

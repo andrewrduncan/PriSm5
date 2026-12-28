@@ -110,7 +110,7 @@ fn gfx(stages: &[(StageKind, &[u32])], colors: &[Format], blend: &[BlendState], 
         blend,
         depth,
         cache_key: 0,
-        code_fingerprint: 0,
+        code_fingerprint: 0, writes: None,
         describe: &|| "test pipeline".into(),
     })
     .unwrap_or_else(|e| panic!("{e}"))
@@ -832,7 +832,7 @@ fn title_graphics_stages() {
         let r = match stage {
             shader::Stage::Vertex => (|| {
                 let st = [GfxStage { kind: StageKind::Vertex, spirv: &w, name: name.clone() }];
-                let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() };
+                let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, writes: None, describe: &|| String::new() };
                 compile(&b)?;
                 vs_ok += 1;
                 let spec = rdna::translate::mesh::MeshSpec { io: &io, ps_in_mask: 1 | (1 << 20) | (1 << 21) | (1 << 24) | (1 << 25), batch: false, draw_binding: 60 };
@@ -946,7 +946,7 @@ fn ngg_triangle(distance: bool) {
         blend: &[no_blend()],
         depth: Format::UNDEFINED,
         cache_key: 0,
-        code_fingerprint: 0,
+        code_fingerprint: 0, writes: None,
         describe: &|| "ngg mesh test".into(),
     })
     .unwrap_or_else(|e| panic!("{e}"));
@@ -1059,7 +1059,7 @@ fn ngg_indexed_triangles() {
         blend: &[no_blend()],
         depth: Format::UNDEFINED,
         cache_key: 0,
-        code_fingerprint: 0,
+        code_fingerprint: 0, writes: None,
         describe: &|| "ngg triangles test".into(),
     })
     .unwrap_or_else(|e| panic!("{e}"));
@@ -1171,7 +1171,7 @@ fn refusals() {
     // (A mesh stage with a vertex stage: the per-vertex route sends the geometry stage instead.)
     for kind in [StageKind::TessControl, StageKind::Mesh] {
         let st = [GfxStage { kind: StageKind::Vertex, spirv: &vs, name: "vs".into() }, GfxStage { kind, spirv: &vs, name: "x".into() }];
-        let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| "refused".into() };
+        let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, writes: None, describe: &|| "refused".into() };
         assert!(M::build_graphics(&b).is_err(), "{kind:?}");
     }
     assert!(lost().is_ok());
@@ -1196,7 +1196,7 @@ fn captured_failures_build() {
             _ => StageKind::Fragment,
         };
         let st: Vec<GfxStage> = stages.iter().map(|(n, w)| GfxStage { kind: kind(w), spirv: w, name: n.to_string() }).collect();
-        let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() };
+        let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, writes: None, describe: &|| String::new() };
         match compile(&b) {
             Ok(_) => made += 1,
             Err(e) => failed.push(format!("{set}: {}", e.lines().take(3).collect::<Vec<_>>().join(" | "))),

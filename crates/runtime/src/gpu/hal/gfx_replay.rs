@@ -128,6 +128,7 @@ impl Record {
             depth: Format::from_raw(self.depth),
             cache_key: self.cache_key,
             code_fingerprint: self.code_fingerprint,
+            writes: None,
             describe: &|| format!("recorded graphics pipeline g{:016x}", self.cache_key),
         })
     }
@@ -380,7 +381,7 @@ fn recorded_build_preserves_the_live_identity_and_bound_state() {
         stages: &stages, bindings: &bindings, push_mode: true, push_constants: &ranges,
         topology_class: Topology::TriangleList, patches: false, depth_clamp: true, viewport_clamp: false,
         fill: 1, colors: &[Format::R8_UNORM], blend: &blend, depth: Format::UNDEFINED,
-        cache_key: 0x278c_7bf0_cd31_0b10, code_fingerprint: 21, describe: &|| "witness".into(),
+        cache_key: 0x278c_7bf0_cd31_0b10, code_fingerprint: 21, writes: None, describe: &|| "witness".into(),
     };
     let contract = Contract {
         fingerprint: 0x01cc_21c8_543e_afd1, module_hashes: vec![97, 97], stage_subgroups: vec![0, 32],
