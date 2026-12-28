@@ -1784,16 +1784,24 @@ fn bury_again(span: Span, rounds: u32, leads: &[(u64, u64)], stamp: u64) {
     let generation = SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let n = LEADING_AT_FREE[0].fetch_add(1, Ordering::Relaxed);
     LEADING_AT_FREE[1].fetch_add(pages, Ordering::Relaxed);
-    if n < 200 {
-        let list: Vec<String> = leads.iter().take(4).map(|&(a, b)| format!("{a:#x}..{b:#x}")).collect();
+    let history = crate::write_history::on();
+    if history {
+        let device=hal::buffer_address(span.buffer);
+        for &(a,b) in leads {
+            crate::write_history::note(crate::write_history::Kind::ImportFree, crate::write_history::Phase::Observed, a,b-a,"pt-retire-clear",stamp,device,pages);
+        }
+    }
+    if n < 200 || history {
+        let list: Vec<String> = leads.iter().take(if history {usize::MAX} else {4}).map(|&(a, b)| format!("{a:#x}..{b:#x}")).collect();
         crate::warn!(
-            "gpu: import {:#x}..{:#x} at its free: {} pages' entries still lead into it ({}{}): cleared (queue stamp {stamp}), freed once a batch that took them is done (round {})",
+            "gpu: import {:#x}..{:#x} at its free: {} pages' entries still lead into it ({}{}): cleared (queue stamp {stamp}), freed once a batch that took them is done (round {}); observed_at_ms={:.3}",
             span.start,
             span.end,
             pages,
             list.join(", "),
-            if leads.len() > 4 { ", ..." } else { "" },
-            rounds.saturating_add(1)
+            if !history && leads.len() > 4 { ", ..." } else { "" },
+            rounds.saturating_add(1),
+            crate::log::elapsed_ms()
         );
     }
     {

@@ -1096,18 +1096,19 @@ pub fn check_at_free(guest: u64, end: u64, va: u64, len: u64) {
     // (The first 20 frees with anything, and every one with entries still leading into it, up to
     // 500 of those: they are the ones a card can fault on.)
     let nth = STALE_AT_FREE[3].fetch_add(1, Ordering::Relaxed);
-    let leading = if r.stale > 0 { STALE_FREES_SAID.fetch_add(1, Ordering::Relaxed) < 500 } else { false };
+    let leading = if r.stale > 0 { let n=STALE_FREES_SAID.fetch_add(1, Ordering::Relaxed); n < 500 || crate::write_history::on() } else { false };
     if nth < 20 || leading {
         let list: Vec<String> = r.first.iter().map(|(a, e)| format!("{a:#x} -> {e:#x}")).collect();
         // Where the first such page's memory is imported now, if anywhere.
         let now = r.first.first().and_then(|&(a, _)| super::exec::window_of(a)).map_or("none".to_string(), |(s, e, w)| format!("{s:#x}..{e:#x} at {w:#x}"));
         crate::warn!(
-            "gpu: guest page table: at the free of import {guest:#x}..{end:#x} (device {va:#x}+{len:#x}): {} entries still lead into it ({}; the first page's window now {now}), {} with their update still queued, {} changed by an update not yet run; recordings that failed and kept their runs so far {}",
+            "gpu: guest page table: at the free of import {guest:#x}..{end:#x} (device {va:#x}+{len:#x}): {} entries still lead into it ({}; the first page's window now {now}), {} with their update still queued, {} changed by an update not yet run; recordings that failed and kept their runs so far {}; observed_at_ms={:.3}",
             r.stale,
             list.join(", "),
             r.queued,
             r.unfinished,
-            RUNS_KEPT_AT_ERROR.load(Ordering::Relaxed)
+            RUNS_KEPT_AT_ERROR.load(Ordering::Relaxed),
+            crate::log::elapsed_ms()
         );
     }
 }
