@@ -103,7 +103,8 @@ pub(super) fn report(rip: u64, pointers: [u64; 4], others: [u64; 12], cutoff: cr
     if std::env::var("DS_FAULT_POINTEES").ok().as_deref() != Some("1") { return; }
     let values = [others[0], pointers[0], others[1], others[2], pointers[2], pointers[1], others[3], pointers[3], others[4], others[5], others[6], others[7], others[8], others[9], others[10], others[11]];
     let mut all = extra_roots();
-    all.extend(recipe_roots(&values, rip));
+    let recipe_centers = recipe_roots(&values, rip);
+    all.extend(recipe_centers.clone());
     all.extend(roots(&values));
     let (windows, truncated) = snapshot(all, MAX_WINDOWS, &guest, &read);
     crate::error!("fault memory BEGIN: {} windows; depth<=2 radius={RADIUS} bytes; truncated={truncated}; CPU observations after signal, other threads may still write; valid_mask marks readable words, other zeros are NOT data", windows.len());
@@ -121,6 +122,8 @@ pub(super) fn report(rip: u64, pointers: [u64; 4], others: [u64; 12], cutoff: cr
             crate::error!("fault memory register value {value:#x} ({names:?}) held at {at:#x}; observation match, NOT proven source; {}; writes before signal={:?}; file reads={:?}", crate::gpu::pagetable::fault_permission(at), crate::write_history::near_before(at, 8, cutoff), crate::platform::file_hooks::read_history(at));
         }
     }
+    let centers: Vec<_> = matched.into_iter().chain(recipe_centers.into_iter().map(|(_, a)| a)).chain(values).collect();
+    page_context(&centers);
     crate::error!("fault memory END: {truncated} truncation; CPU-recorded table flags are not a GPU readback or proof of object lifetime");
 }
 
@@ -129,7 +132,7 @@ mod tests {
     use super::*;
     #[test]
     fn two_levels_retain_a_bad_value_and_do_not_invent_unreadable_zeros() {
-        let memory: std::collections::HashMap<u64, u64> = [(0x1100, 0x2200), (0x229c & !7, 0x1234), (0x2210, 0x3300), (0x3330, 0x3ff0000000000001)].into();
+        let memory: std::collections::HashMap<u64, u64> = [(0x1100, 0x2200), (0x229c & !7, 0x1234), (0x2210, 0x3300), (0x3300, 0), (0x3330, 0x3ff0000000000001)].into();
         let read = |a| memory.get(&a).copied();
         let (got, cut) = snapshot(vec![("root".into(), 0x1100)], 10, &|a| (0x1000..0x4000).contains(&a), &read);
         assert!(!cut);
@@ -138,7 +141,7 @@ mod tests {
         let k = ((0x3330 - leaf.from) / 8) as usize;
         assert_ne!(leaf.valid & (1 << k), 0);
         assert_eq!(leaf.words[k], 0x3ff0000000000001);
-        assert_eq!(leaf.valid.count_ones(), 1, "holes are explicitly unreadable, not zero data");
+        assert_eq!(leaf.valid.count_ones(), 2, "holes are explicitly unreadable, not zero data");
         let object = got.iter().find(|w| w.center == 0x2200).unwrap();
         assert_eq!(object.words[((0x2298 - object.from) / 8) as usize], 0x1234, "register+9c neighbourhood is retained");
     }
@@ -239,4 +242,52 @@ fn indexed_recipes_propagate_missing_values_and_reject_the_absent_index() {
     let guarded: Expr = serde_json::from_str(r#"{"guard":{"condition":{"ne":[{"constant":65535},{"constant":65535}]},"value":{"constant":123}}}"#).unwrap();
     assert_eq!(evaluate(&guarded, &regs, &vars, &mut |_,_| panic!("absent index must not dereference anything"), &mut 32, 0), None);
     assert_eq!(evaluate(&expr, &regs, &vars, &mut |_,_| Some(7), &mut 0, 0), None);
+}
+
+/// Retain raw page surroundings for offline file/stride/boundary comparisons.
+/// No guest copy, synchronization, or permission change is introduced.
+fn page_starts(centers: &[u64], bytes: u64, limit: usize, valid: &dyn Fn(u64) -> bool) -> (Vec<u64>, bool) {
+    let bytes = bytes.clamp(4096, 65536);
+    let mut pages = Vec::new();
+    let mut seen = HashSet::new();
+    for &center in centers {
+        if !valid(center) { continue; }
+        let start = center.saturating_sub(bytes / 2) & !4095;
+        let Some(end) = center.checked_add(bytes / 2) else { continue };
+        for at in (start..end).step_by(4096) {
+            if !valid(at) || !seen.insert(at) { continue; }
+            if pages.len() == limit { return (pages, true); }
+            pages.push(at);
+        }
+    }
+    (pages, false)
+}
+
+fn page_context(centers: &[u64]) {
+    let bytes = std::env::var("DS_FAULT_PAGE_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+    let (pages, truncated) = page_starts(centers, bytes, 512, &guest);
+    crate::error!("fault pages BEGIN: {} pages, requested centered bytes={bytes}, cap=2MiB, truncated={truncated}; recovery-thread CPU observations, not allocation lifetime proof", pages.len());
+    for at in pages {
+        let mapping = crate::mem::MEM.try_lock().map(|m| format!("{:?}", m.find(at))).unwrap_or_else(|| "map lock busy".into());
+        crate::error!("fault page {at:#x}: mapping={mapping}; {}; file reads={:?}; recent mapping notes={:?}", crate::gpu::pagetable::fault_permission(at), crate::platform::file_hooks::read_history(at), crate::mem::unmaps_covering(at));
+        for offset in (0..4096).step_by(256) {
+            let from = at + offset;
+            let mut words = [0u64; 32];
+            let mut valid = 0u32;
+            for (i, word) in words.iter_mut().enumerate() {
+                if let Some(v) = read(from + i as u64 * 8) { *word = v; valid |= 1 << i; }
+            }
+            crate::error!("fault page words from={from:#x} valid_mask={valid:#010x} words={words:x?}");
+        }
+    }
+    crate::error!("fault pages END: unreadable words are holes, not zero bytes; truncated={truncated}");
+}
+
+#[cfg(test)]
+#[test]
+fn page_surroundings_cross_boundaries_and_respect_the_global_budget() {
+    let (pages, cut) = page_starts(&[0x3010, 0x3018], 4096, 8, &|a| a >= 0x1000 && a < 0x10000);
+    assert_eq!(pages, [0x2000, 0x3000]); assert!(!cut);
+    let (pages, cut) = page_starts(&[0x8000, 0x9000], 65536, 3, &|a| a < 0x20000);
+    assert_eq!(pages.len(), 3); assert!(cut);
 }
