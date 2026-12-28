@@ -25322,7 +25322,7 @@ mod promote_tests {
                     .image_subresource(hal::ImageLayers{aspect_mask:hal::Aspects::COLOR,mip_level:mip,base_array_layer:0,layer_count:10})
                     .image_extent(hal::Extent3D{width:(width>>mip).max(1),height:(width>>mip).max(1),depth:1})).collect();
                 im.one_shot(|cmd|hal::Cmd::raw(cmd).copy_buffer_to_image(buf,image,hal::Layout::General,&regions));
-                im.map_insert(k,Image{image,key:k,views:HashMap::new(),gpu_written:true,source:None,source_gen:None,native_source_gen:None,hashes:None,checked_frame:0,write_gen:1,unsequenced_write:false,block_gen:0,gpu_parts:Vec::new(),part_gens:Vec::new(),layer_gens:None,mip_gens:Vec::new(),span:800,volume_guest_span:0,layout:None,overwritten:false,writer:0,mem,bytes,used:UseStamp::new(0)});
+                im.map_insert(k,Image{image,key:k,views:HashMap::default(),gpu_written:true,source:None,source_gen:None,native_source_gen:None,hashes:None,checked_frame:0,write_gen:1,unsequenced_write:false,block_gen:0,gpu_parts:Vec::new(),part_gens:Vec::new(),layer_gens:None,mip_gens:Vec::new(),span:800,volume_guest_span:0,layout:None,overwritten:false,writer:0,mem,bytes,used:UseStamp::new(0)});
             }
             let legacy=im.raw_incarnations(BASE);
             assert_eq!(legacy.len(),2);assert!(legacy.iter().all(|(_,v)|v.len()==64),"old snapshots contain layer zero only");
