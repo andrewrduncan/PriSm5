@@ -2,7 +2,7 @@ use super::*;
 use ash::vk;
 use rspirv::{binary::Assemble, dr::{Builder, Operand}, spirv::*};
 
-fn shader(stage: ExecutionModel, z: f32) -> Vec<u32> {
+fn shader(stage: ExecutionModel, z: f32, store: bool) -> Vec<u32> {
     let mut b = Builder::new();
     b.set_version(1, 3);
     b.capability(Capability::Shader);
@@ -33,11 +33,11 @@ fn shader(stage: ExecutionModel, z: f32) -> Vec<u32> {
         interface.extend([index, position]);
         vertex = Some((index, position));
     } else {
-        let image = b.type_image(f, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+        let image = b.type_image(f, Dim::Dim2D, 0, 0, 0, if store { 2 } else { 1 }, if store { ImageFormat::R32f } else { ImageFormat::Unknown }, None);
         let ptr = b.type_pointer(None, StorageClass::UniformConstant, image);
         let tex = b.variable(ptr, None, StorageClass::UniformConstant, None);
         b.decorate(tex, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
-        b.decorate(tex, Decoration::Binding, [Operand::LiteralBit32(0)]);
+        b.decorate(tex, Decoration::Binding, [Operand::LiteralBit32(if store { 2 } else { 0 })]);
         let arr = b.type_runtime_array(u);
         b.decorate(arr, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
         let block = b.type_struct([arr]);
@@ -69,13 +69,18 @@ fn shader(stage: ExecutionModel, z: f32) -> Vec<u32> {
         let at = b.constant_bit32(i, 16);
         let coord = b.constant_composite(i2, [at, at]);
         let tex = b.load(image, None, tex, None, []).unwrap();
-        let value = b.image_fetch(v4, None, tex, coord, Some(ImageOperands::LOD), [Operand::IdRef(zero)]).unwrap();
-        let value = b.composite_extract(f, None, value, [0]).unwrap();
-        let value = b.bitcast(u, None, value).unwrap();
-        let slot = b.constant_bit32(u, if stage == ExecutionModel::Fragment { 1 } else { 0 });
-        let ptr = b.type_pointer(None, StorageClass::StorageBuffer, u);
-        let dst = b.access_chain(ptr, None, out, [zero, slot]).unwrap();
-        b.store(dst, value, None, []).unwrap();
+        if store {
+            let value = b.composite_construct(v4, None, [depth, depth, depth, fone]).unwrap();
+            b.image_write(tex, coord, value, None, []).unwrap();
+        } else {
+            let value = b.image_fetch(v4, None, tex, coord, Some(ImageOperands::LOD), [Operand::IdRef(zero)]).unwrap();
+            let value = b.composite_extract(f, None, value, [0]).unwrap();
+            let value = b.bitcast(u, None, value).unwrap();
+            let slot = b.constant_bit32(u, if stage == ExecutionModel::Fragment { 1 } else { 0 });
+            let ptr = b.type_pointer(None, StorageClass::StorageBuffer, u);
+            let dst = b.access_chain(ptr, None, out, [zero, slot]).unwrap();
+            b.store(dst, value, None, []).unwrap();
+        }
     }
     b.ret().unwrap();
     b.end_function().unwrap();
@@ -97,20 +102,24 @@ fn exact_color_depth_reads_in_compute_and_fragment() {
     let color = Images::key_of(&tex).unwrap();
     let depth = ImageKey { format: hal::Format::D32_SFLOAT, ..color };
     let bindings = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT),
-        vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT)];
+        vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default().binding(2).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
     let set_layout = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).unwrap() };
     let set_layouts = [set_layout];
     let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts), None).unwrap() };
-    let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 1 }, vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 }];
+    let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 1 }, vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 }, vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 1 }];
     let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).unwrap() };
     let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&set_layouts)).unwrap()[0] };
     let (out, out_mem, at) = hal::host_buffer(8, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST).unwrap();
     let values = unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(at as u64) as *mut u32, 2) };
-    let module = |stage| unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&shader(stage, 0.625)), None).unwrap() };
-    let vs = module(ExecutionModel::Vertex);
-    let fs = module(ExecutionModel::Fragment);
-    let cs = module(ExecutionModel::GLCompute);
-    let cp = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().layout(layout).stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(cs).name(c"main"))], None).unwrap()[0] };
+    let module = |stage, store| unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&shader(stage, if store { 0.25 } else { 0.625 }, store)), None).unwrap() };
+    let vs = module(ExecutionModel::Vertex, false);
+    let fs = module(ExecutionModel::Fragment, false);
+    let cs = module(ExecutionModel::GLCompute, false);
+    let store_cs = module(ExecutionModel::GLCompute, true);
+    let cp = |code| unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().layout(layout).stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(code).name(c"main"))], None).unwrap()[0] };
+    let store_cp = cp(store_cs);
+    let cp = cp(cs);
     let graphics = |sample: bool| {
         let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main")];
         if sample { stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main")); }
@@ -154,8 +163,27 @@ fn exact_color_depth_reads_in_compute_and_fragment() {
         im.one_shot(|cmd| render(cmd, draw, true));
         im.map[&depth].used.stamp_drawn(12);
         im.note_drawn_again(&depth);
-        for color_newer in [false, true] {
-            if color_newer { im.map[&color].used.stamp_filled(12); }
+        for phase in 0..4 {
+            if phase == 1 {
+                // Production storage binding stamps the color write before recording it.
+                let (view, image, _) = im.view_full(&tex, true, 12, None, None).unwrap();
+                assert_eq!(image, color_image);
+                let storage = [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
+                unsafe { d.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&storage)], &[]); }
+                im.one_shot(|cmd| unsafe {
+                    let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::SHADER_WRITE);
+                    d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, store_cp);
+                    d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+                    d.cmd_dispatch(cmd, 1, 1, 1);
+                });
+            } else if phase == 2 {
+                im.one_shot(|cmd| render(cmd, draw, false));
+                im.map[&depth].used.stamp_drawn(12);
+            } else if phase == 3 {
+                im.one_shot(|cmd| unsafe { d.cmd_clear_color_image(cmd, color_image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.; 4] }, &[whole]); });
+                im.map[&color].used.stamp_filled(12);
+            }
             values.fill(u32::MAX);
             let (view, _, _) = im.view_full(&tex, false, 14, None, None).unwrap();
             let image = [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
@@ -171,10 +199,10 @@ fn exact_color_depth_reads_in_compute_and_fragment() {
                 let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
                 d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
             });
-            let expected = if color_newer { 0f32 } else { 0.625f32 }.to_bits();
-            assert_eq!(values, &[expected; 2], "compute and fragment reads, color newer: {color_newer}");
+            let expected = [0.625f32, 0.25, 0.625, 0.0][phase].to_bits();
+            assert_eq!(values, &[expected; 2], "compute and fragment reads, clear/depth/storage phase {phase}");
         }
     });
-    unsafe { for p in [draw, read, cp] { d.destroy_pipeline(p, None); } for m in [vs, fs, cs] { d.destroy_shader_module(m, None); } d.destroy_descriptor_pool(pool, None); d.destroy_pipeline_layout(layout, None); d.destroy_descriptor_set_layout(set_layout, None); }
+    unsafe { for p in [draw, read, cp, store_cp] { d.destroy_pipeline(p, None); } for m in [vs, fs, cs, store_cs] { d.destroy_shader_module(m, None); } d.destroy_descriptor_pool(pool, None); d.destroy_pipeline_layout(layout, None); d.destroy_descriptor_set_layout(set_layout, None); }
     hal::free_buffer(out, out_mem);
 }

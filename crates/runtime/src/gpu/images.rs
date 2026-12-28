@@ -5284,8 +5284,24 @@ pub struct Stamps {
     /// (`stamp_stencil`: a draw that writes or clears the stencil, a clear or copy with the
     /// stencil aspect). Depth-only draws, clears and copies leave it (`stencil_written_last`).
     stencil_order: std::sync::atomic::AtomicU64,
-    /// A color/depth address whose selection follows these writes, including within a frame.
-    depth_alias_base: std::sync::atomic::AtomicU64,
+    /// Present only where a color and depth image share an address.
+    depth_side: std::sync::OnceLock<DepthSide>,
+}
+
+/// One shared last-writer atomic per watched address. Repeated writes by the same side do
+/// not expire every lookup memo; only a change between color and depth does.
+struct DepthSide {
+    base: u64,
+    writer: u8,
+    last: &'static std::sync::atomic::AtomicU8,
+}
+
+impl DepthSide {
+    fn wrote(&self) {
+        if self.last.swap(self.writer, std::sync::atomic::Ordering::AcqRel) != self.writer {
+            depth_side_changed(self.base);
+        }
+    }
 }
 
 /// The order of the writes `UseStamp` notes, across all images: one more at each.
@@ -5293,7 +5309,7 @@ static WRITE_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 impl UseStamp {
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0), stencil_order: std::sync::atomic::AtomicU64::new(0), depth_alias_base: std::sync::atomic::AtomicU64::new(0) })))
+        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0), stencil_order: std::sync::atomic::AtomicU64::new(0), depth_side: std::sync::OnceLock::new() })))
     }
 
     /// Notes a use in `frame` (one store per image and frame).
@@ -5346,9 +5362,8 @@ impl UseStamp {
     #[inline]
     fn note_order(&self) {
         self.0.order.store(WRITE_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Relaxed);
-        let base = self.0.depth_alias_base.load(std::sync::atomic::Ordering::Acquire);
-        if base != 0 {
-            depth_side_changed(base);
+        if let Some(side) = self.0.depth_side.get() {
+            side.wrote();
         }
     }
 
@@ -17856,17 +17871,28 @@ impl Images {
 
     /// Writes to either side must expire sampled-view and key memos even when another draw
     /// already used the image in this frame. Ordinary images keep the existing pause check.
-    fn watch_depth_sides(&self, base: u64) {
+    fn watch_depth_sides(&self, base: u64) -> bool {
         let keys = self.by_base.get(&base).map_or(&[][..], |v| &v[..]);
         let color = |k: &ImageKey| matches!(k.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM);
         if !keys.iter().any(color) {
-            return;
+            return false;
         }
+        let last = keys.iter().find_map(|k| self.map.get(k)?.used.0.depth_side.get().map(|s| s.last))
+            .unwrap_or_else(|| Box::leak(Box::new(std::sync::atomic::AtomicU8::new(0))));
+        let mut newest = (0, 0);
         for k in keys.iter().filter(|k| color(k) || is_depth(k.format)) {
             if let Some(i) = self.map.get(k) {
-                i.used.0.depth_alias_base.store(base, std::sync::atomic::Ordering::Release);
+                let writer = if is_depth(k.format) { 2 } else { 1 };
+                i.used.0.depth_side.get_or_init(|| DepthSide { base, writer, last });
+                if i.used.order() > newest.0 {
+                    newest = (i.used.order(), writer);
+                }
             }
         }
+        if newest.1 != 0 {
+            DepthSide { base, writer: newest.1, last }.wrote();
+        }
+        true
     }
 
     /// `drawn_again`: lookups at the address of `k` (a depth image: of its stencil plane too) are
@@ -17876,14 +17902,16 @@ impl Images {
         let color = |base: u64| at(base).iter().any(|k| !is_depth(k.format));
         if !is_depth(k.format) {
             if at(k.base).iter().any(|k| is_depth(k.format)) || self.stencil_of.contains_key(&k.base) {
-                self.watch_depth_sides(k.base);
-                depth_side_changed(k.base);
+                if !self.watch_depth_sides(k.base) {
+                    depth_side_changed(k.base);
+                }
             }
             return;
         }
         if color(k.base) {
-            self.watch_depth_sides(k.base);
-            depth_side_changed(k.base);
+            if !self.watch_depth_sides(k.base) {
+                depth_side_changed(k.base);
+            }
         }
         if has_stencil(k.format) {
             for (&base, _) in self.stencil_of.iter().filter(|&(&base, d)| d == k && base != k.base) {
@@ -25182,6 +25210,14 @@ mod dry_lookup_tests {
             // still expire the memo that just chose the color target.
             assert!(!d.stamp_drawn(12));
             assert_eq!(im.resolved_key(&tex, false), Some(depth));
+            c.stamp_filled(12);
+            let before = base_gen(color.base).load(std::sync::atomic::Ordering::Acquire);
+            for _ in 0..1000 {
+                assert!(!d.stamp_drawn(12));
+            }
+            assert_eq!(base_gen(color.base).load(std::sync::atomic::Ordering::Acquire).wrapping_sub(before), 1, "1000 depth draws change the winner once");
+            c.stamp_filled(12);
+            assert_eq!(base_gen(color.base).load(std::sync::atomic::Ordering::Acquire).wrapping_sub(before), 2, "one color clear changes it once more");
         }
     }
 
