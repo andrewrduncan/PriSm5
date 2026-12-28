@@ -1039,12 +1039,19 @@ fn partial_preparation_is_nonfatal_and_empty_class_is_strict_only() {
     assert_eq!(preparation_status(!PreparationCounts::default().has_ready(), true), 2);
 }
 
+/// This thread's (builds, finds) in the pipeline store, which tell a made item from a found one.
+#[cfg(gpu_vulkan)]
+fn store_activity() -> (u64, u64) { super::pcache::preparation_activity() }
+/// (Only Vulkan's store counts them: elsewhere an item that was found counts as made.)
+#[cfg(not(gpu_vulkan))]
+fn store_activity() -> (u64, u64) { (0, 0) }
+
 /// Item `i` of a work list (`work_list`) made: its pipeline translated and made through the
 /// store (compute), or the learned graphics recipe prepared; (ns, code words, made).
 fn work_item(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64, PreparationOutcome) {
-    let before = super::pcache::preparation_activity();
+    let before = store_activity();
     let (ns, words, mut outcome) = work_item_inner(progs, recipes, i);
-    let after = super::pcache::preparation_activity();
+    let after = store_activity();
     if outcome == PreparationOutcome::Built && after.0 == before.0 && after.1 > before.1 {
         outcome = PreparationOutcome::Hit;
     }
