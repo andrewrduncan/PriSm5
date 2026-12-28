@@ -70,6 +70,7 @@ unsafe fn submit(req: *const RwRequest, n: i32, prio: i32, ids: *mut i32, write:
     if n <= 0 || n > MAX_REQUESTS || !(PRIORITY_LOW..=PRIORITY_HIGH).contains(&prio) { return sce(EINVAL); }
     let reqs = unsafe { std::slice::from_raw_parts(req, n as usize) };
     if reqs.iter().any(|r| r.result.is_null()) { return sce(EFAULT); }
+    let _arrival_requested = crate::arrival::enabled().then(|| crate::arrival::Requested::new(std::time::Instant::now()));
     for r in reqs {
         unsafe { run(r, write) };
     }

@@ -73,12 +73,15 @@ struct Job {
     request: ReadRequest,
     file: Arc<AprFile>,
     reservation: Reservation,
+    requested: std::time::Instant,
     done: mpsc::Sender<Option<Staged>>,
 }
 
 fn read(job: Job) {
     let _active = Active::new();
-    let Job { request, file, reservation, done } = job;
+    let Job { request, file, reservation, requested, done } = job;
+    let _arrival_requested = crate::arrival::enabled().then(|| crate::arrival::Requested::new(requested));
+    let trace = crate::arrival::Read::begin("apr-prefetch", || file.path.clone(), request.dest, request.size, request.offset);
     let result = (|| {
         let size = usize::try_from(request.size).ok()?;
         let mut bytes = {
@@ -119,6 +122,7 @@ fn read(job: Job) {
     })();
     // If a submission failed earlier, its receiver was dropped. The
     // reservation and staged allocation are then released here.
+    trace.finish(result.as_ref().map(|s| s.bytes.len()).ok_or("prefetch unavailable"));
     let _ = done.send(result);
 }
 
@@ -160,7 +164,7 @@ fn schedule(request: ReadRequest) -> Option<mpsc::Receiver<Option<Staged>>> {
     }
     let reservation = Reservation::take(size)?;
     let (done, result) = mpsc::channel();
-    let job = Job { request, file, reservation, done };
+    let job = Job { request, file, reservation, requested: std::time::Instant::now(), done };
     sender()?.try_send(job).ok()?;
     Some(result)
 }
@@ -343,7 +347,7 @@ mod tests {
         let ptr = first.bytes.as_ptr();
         drop(first);
         let (done, result) = mpsc::channel();
-        read(Job { request, file, reservation: Reservation::take(size).unwrap(), done });
+        read(Job { request, file, reservation: Reservation::take(size).unwrap(), requested: std::time::Instant::now(), done });
         let next = result.recv().unwrap().unwrap();
         assert_eq!(next.bytes.as_ptr(), ptr);
         assert!(next.bytes.iter().all(|&b| b == 2));

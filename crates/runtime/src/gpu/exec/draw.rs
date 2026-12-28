@@ -6057,6 +6057,10 @@ impl Exec {
             }
             self.delta.bind_gens = g;
         }
+        let arrival_copies = match (ps.as_ref(), bounds.get(1)) {
+            (Some(p),Some(b)) => self.arrival_buffers(p,b),
+            _ => Vec::new(),
+        };
         for b in bounds.drain(..) {
             if !b.sized_writes.is_empty() {
                 // A held executor notes them for itself.
@@ -6150,6 +6154,7 @@ impl Exec {
             }
             lap.slow(&self.name, || format!("vs {vs_addr:#x} ps {ps_addr:#x}{}", if first { ", first of its batch" } else { "" }));
         }
+        self.arrival_finish(arrival_copies);
         Ok(true)
     }
 }
