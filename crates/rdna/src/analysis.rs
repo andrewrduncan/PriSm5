@@ -8,6 +8,8 @@
 //! merged at joins (values that differ between paths become unknown), so a
 //! register clobbered on one branch does not affect the others.
 
+mod choices;
+
 use crate::{Enc, Inst};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use crate::HashMap;
@@ -829,6 +831,9 @@ pub struct Plan {
     /// Per such load: its immediate offset, its whole offset when constant, and a number its
     /// offset register is known to be a multiple of (`TableLayout::of`).
     pub table_offsets: HashMap<u32, (u32, Option<u32>, u32)>,
+    /// Complete CPU-resolvable descriptors selected in subsets of initialized lanes.
+    /// Offsets into the V# of table_loads; the sampler matches all eight words.
+    pub table_choices: HashMap<u32, Vec<u32>>,
     /// By image instruction: the table load its T# came from, where the table is listed under
     /// another load of the same list of textures (`Resource::table`). Each has its own index.
     pub inst_tables: HashMap<u32, u32>,
@@ -959,6 +964,7 @@ impl Plan {
 #[derive(Clone, PartialEq)]
 struct State {
     s: Vec<Prov>,
+    image_choices: choices::Track,
     /// SGPR values spilled into VGPR lanes (v_writelane with constant lanes).
     lanes: Vec<((u16, u32), Prov)>,
     /// SCC as the comparison of an expression with a constant (`s_cmp_*`), for
@@ -1304,7 +1310,7 @@ impl State {
     }
     /// Merges another path's state into this one; returns whether it changed.
     fn merge(&mut self, o: &State) -> bool {
-        let mut changed = false;
+        let mut changed = self.image_choices.merge(&o.image_choices);
         let mut mult = Vec::new();
         if !self.mult.is_empty() || !o.mult.is_empty() {
             for r in 0..self.s.len() as u16 {
@@ -1450,6 +1456,7 @@ impl State {
     }
     /// Gives the name of a mask made before to the one `name`d now.
     fn rename(&mut self, name: u32) {
+        self.image_choices.forget(name);
         self.exec.forget(name);
         self.masks.iter_mut().for_each(|m| m.1.forget(name));
         self.defaults.retain(|d| d.lanes & !Lanes::QUADS != name);
@@ -2092,7 +2099,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     let writes: Vec<std::ops::Range<u16>> = code.iter().map(written_vgprs).collect();
     let input = |v: u16| code.iter().zip(&writes).find_map(|(i, w)| if crate::wavered::reads_vgpr(i, v) { Some(true) } else { w.contains(&v).then_some(false) }) == Some(true);
     let written = defaulted.iter().copied().filter(|&v| v < 32 && input(v)).collect();
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, scc_e: None, facts: Vec::new(), tags: Vec::new(), carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new(), words: words.then(|| std::sync::Arc::new(WordsRun { reads: crate::flat::flat_reads(code), user_sgprs: user_sgprs.min(32) })) };
+    let mut init = State { image_choices: choices::Track::new(code), s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, scc_e: None, facts: Vec::new(), tags: Vec::new(), carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new(), words: words.then(|| std::sync::Arc::new(WordsRun { reads: crate::flat::flat_reads(code), user_sgprs: user_sgprs.min(32) })) };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -2206,7 +2213,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         }
         // (Where the s_buffer_loads read stays noted for the blocks after this one, which may
         // calculate with a loaded word, `list_word`. They are done again if it changes.)
-        scratch = Plan { joined, table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_sums: std::mem::take(&mut scratch.table_sums), flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
+        scratch = Plan { joined, table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_sums: std::mem::take(&mut scratch.table_sums), table_choices: std::mem::take(&mut scratch.table_choices), flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
         if follow && visits[b] > 0 && noted(&scratch) != before {
             for x in 0..starts.len() {
                 if entry[x].is_some() && x != b && !queued[x] {
@@ -2286,7 +2293,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     if follow {
         // What the loads read, as it was found: a loop's body may come before the load whose word
         // it calculates with.
-        (plan.table_loads, plan.table_offsets, plan.table_sums) = (scratch.table_loads, scratch.table_offsets, scratch.table_sums);
+        (plan.table_loads, plan.table_offsets, plan.table_sums, plan.table_choices) = (scratch.table_loads, scratch.table_offsets, scratch.table_sums, scratch.table_choices);
     }
     for b in 0..starts.len() {
         let Some(mut st) = entry[b].clone() else { continue };
@@ -2456,6 +2463,12 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
     } else {
         None
     };
+    let choice = if st.thorough {
+        let mut tracker = std::mem::take(&mut st.image_choices);
+        let value = tracker.before(st, ins, writes, plan, shared.is_none() && record.is_none());
+        st.image_choices = tracker;
+        value
+    } else { None };
     let copied = if st.loaded.is_empty() { None } else { copied_load(st, ins) };
     let (exec, mask) = if st.follow {
         // (EXEC about to be saved has a name by then: words noted under it later outlast its
@@ -2468,6 +2481,7 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
         (None, None)
     };
     step_values(st, ins, plan, force);
+    if st.thorough { st.image_choices.load(ins, plan); }
     if exec.is_some() || mask.is_some() {
         let name = mask_name(ins);
         // (What the new masks lie in was said before this instruction ran again.)
@@ -2504,7 +2518,7 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
     if st.thorough && st.full && ins.enc == Enc::Sop1 && ins.base_name() == Some("s_mov_b64") && ins.ssrc0() == crate::OP_EXEC_LO {
         st.saved.push(ins.sdst());
     }
-    if let Some(v) = shared {
+    if let Some(v) = shared.or(choice) {
         st.set(ins.vdst(), v);
     }
     if let Some(t) = tag {
@@ -3503,6 +3517,37 @@ mod tests {
         lane.extend(&words[2..]);
         let plan = analyze(&crate::decode_program(&lane).unwrap(), 16, 0);
         assert_eq!(plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).count(), 1);
+    }
+
+    #[test]
+    fn masked_descriptor_copies_form_one_readonly_table() {
+        let program = |escape: bool, corrupt: bool| {
+            let vop = |name, d: u32, a: u32| 0x7e00_0000 | d << 17 | op_of(crate::tables::VOP1, name) << 9 | a;
+            let mut w = vec![sop1("s_mov_b64", 106, 8), sop1("s_and_saveexec_b64", 12, 106)];
+            w.extend(smem("s_buffer_load_dwordx8", 20, 0, None, 0));
+            for k in 0..8 { w.push(vop("v_mov_b32", 17 + k, 20 + k)); }
+            w.push(sop1("s_and_saveexec_b64", 14, 16));
+            w.extend(smem("s_buffer_load_dwordx8", 20, 0, None, 64));
+            for k in 0..8 {
+                if k == 3 { w.push(sop2("s_xor_b32", 10, 8, 9)); }
+                w.push(vop("v_mov_b32", 17 + k, 20 + k));
+            }
+            w.push(sop1("s_mov_b64", 126, if escape { 12 } else { 14 }));
+            if corrupt { w.push(vop("v_mov_b32", 18, crate::OP_VGPR0 as u32)); }
+            for k in 0..8 { w.push(vop("v_readfirstlane_b32", 4 + k, crate::OP_VGPR0 as u32 + 17 + k)); }
+            w.extend([0xf09c_0108, 0x00e1_0000, 0xbf81_0000]);
+            let code = crate::decode_program(&w).unwrap();
+            let pc = code.iter().find(|i| i.enc == Enc::Mimg).unwrap().pc;
+            let plan = analyze_opts(&code, 32, 0, false, false);
+            let r = plan.inst_res[&pc].0;
+            (plan.resources[r].kind, plan.resources[r].dwords.clone())
+        };
+        let (kind, _) = program(false, false);
+        assert_eq!(kind, ResKind::ImageTable, "eight complete descriptor words, replaced only in subsets of their initialized lanes");
+        // Lanes outside the first initialization and a partially replaced word
+        // must not be admitted as one of the complete descriptor choices.
+        assert_ne!(program(true, false).0, ResKind::ImageTable);
+        assert_ne!(program(false, true).0, ResKind::ImageTable);
     }
 
     /// An array of structures with the T#s a workgroup writes, by its number: each is an entry.
