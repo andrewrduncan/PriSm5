@@ -69,6 +69,7 @@ mod bvh;
 pub use alu::{native_f16, native_float, native_float_session, set_native_f16, set_native_float};
 pub mod gs;
 pub mod link;
+pub mod corners;
 pub mod mesh;
 mod mem;
 pub use mem::exports_fit;
@@ -1207,8 +1208,7 @@ pub mod tr_set {
     /// The seven the rig measured together (2026-12-19: the card busy 50.6 ms a flip against
     /// 59.9), given.
     pub const SEVEN: u32 = 254;
-    /// The eight above on. `BUF_RUNS` is an experiment still: a run whose offsets wrap around
-    /// 4 GiB reads its later loads as out of range (`mem::runs`).
+    /// The eight above on.
     pub const ALL: u32 = 1023;
     /// [`super::mark_runs`].
     pub const MARK_RUNS: u32 = 1024;
@@ -1225,6 +1225,10 @@ pub mod tr_set {
     pub const WATCHDOG_REGS: u32 = 1 << 18;
     /// Split-word page-table span checks and entry offsets ([`super::pt_index32`]); default off.
     pub const PT_INDEX32: u32 = 1 << 19;
+    /// Diagnosis only: vertex, pixel and compute programs (this bit and the next two) don't report
+    /// the pages they miss or first read ([`super::page_reports`]), to measure what the reports'
+    /// stores and atomics cost.
+    pub const NO_PAGE_REPORTS: u32 = 1 << 20;
 }
 
 thread_local! {
@@ -1334,6 +1338,13 @@ pub(crate) fn pt_index32() -> bool {
     tr_set_says(tr_set::PT_INDEX32).unwrap_or(false)
 }
 
+/// Whether programs tell the runtime of pages they read that aren't mapped or known. Not with a
+/// given set's [`tr_set::NO_PAGE_REPORTS`], which is for measuring a scene whose pages are all
+/// there: a page first read under it stays unmapped. Part of every spec's hash.
+pub(crate) fn page_reports(stage: Stage) -> bool {
+    !tr_set_says(tr_set::NO_PAGE_REPORTS << stage as u32).unwrap_or(false)
+}
+
 /// What the set in force says of one of its switches, if a set is given.
 fn tr_set_says(bit: u32) -> Option<bool> {
     let s = tr_set_now();
@@ -1441,6 +1452,9 @@ impl Spec {
         }
         if info_once() {
             0x494e_464f_u32.hash(state);
+        }
+        if !page_reports(self.stage) {
+            "no-page-reports".hash(state);
         }
         if pt_index32() {
             0x5054_4932_u32.hash(state);
@@ -12824,7 +12838,7 @@ pub(crate) mod tests {
         // (Scalar reads only where the bases are handed in, which this thread's test setting
         // doesn't say: the given bit alone changes nothing.)
         assert!(base_push().is_some() || h(tr_set::GIVEN | tr_set::SCALAR_READS) == seen[0]);
-        for bit in [tr_set::NATIVE_WAVES, tr_set::NATIVE_MASKS, tr_set::UNDEF_REGS, tr_set::NO_WATCHDOG_SGPRS, tr_set::NATIVE_FLOAT, tr_set::BUF_RUNS, tr_set::BUF_RUNS * 2, tr_set::BUF_RUNS * 3, tr_set::MARK_RUNS, tr_set::INFO_ONCE] {
+        for bit in [tr_set::NATIVE_WAVES, tr_set::NATIVE_MASKS, tr_set::UNDEF_REGS, tr_set::NO_WATCHDOG_SGPRS, tr_set::NATIVE_FLOAT, tr_set::BUF_RUNS, tr_set::BUF_RUNS * 2, tr_set::BUF_RUNS * 3, tr_set::MARK_RUNS, tr_set::INFO_ONCE, tr_set::NO_PAGE_REPORTS << Stage::Compute as u32] {
             let x = h(tr_set::GIVEN | bit);
             assert!(!seen.contains(&x), "bit {bit}");
             seen.push(x);

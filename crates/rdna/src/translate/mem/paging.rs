@@ -562,6 +562,9 @@ pub(in crate::translate) fn checked_address(tr: &mut T, a: Word) -> R<Word> {
 /// Tells the runtime that programs read the region of the byte `rel` into the table's span, where
 /// `news` (its entry is mapped and does not say so: [`crate::translate::PT_KNOWN`]).
 fn report_region(tr: &mut T, pt: Word, rel: Word, news: Word) -> R<()> {
+    if !crate::translate::page_reports(tr.spec.stage) {
+        return Ok(());
+    }
     let (u, u64t) = (tr.t.u32, tr.t.u64);
     tr.guarded(news, &mut |tr| {
         let off = tr.u64c(crate::translate::PT_FEEDBACK);
@@ -600,9 +603,8 @@ pub(super) fn rt_ref(tr: &mut T, v: crate::translate::RtVsharp, off: Word, ty: W
         let rel = e(tr.b.i_sub(u, None, off, off0))?;
         let last = tr.u(len - bytes);
         let held = e(tr.b.u_less_than_equal(b, None, rel, last))?;
-        // (Not a load whose offset wrapped around 4 GiB past the run's first: the run's pages
-        // lie 4 GiB above what it means. It reads as out of range, which is not what a load by
-        // itself gives: `DS_BUF_RUNS` stays an experiment until such a load looks its own page up.)
+        // (Nor one below the run's first byte: where the run's offsets wrap around 4 GiB, its
+        // loads before that point, `runs::unwrapped`.)
         let after = e(tr.b.u_greater_than_equal(b, None, off, off0))?;
         let held = e(tr.b.logical_and(b, None, held, after))?;
         let inr = e(tr.b.logical_and(b, None, inr, held))?;
@@ -700,7 +702,7 @@ pub(super) fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<crate::translate::Rt
 /// chunk's first words, used as an atomic's address, lost the device on
 /// 2026-11-18); reads outside the span read zeros, uncounted.
 pub(in crate::translate) fn report_miss(tr: &mut T, miss: Word, guest: Word) -> R<()> {
-    if tr.spec.pt_linear {
+    if tr.spec.pt_linear || !crate::translate::page_reports(tr.spec.stage) {
         return Ok(());
     }
     let (u, u64t) = (tr.t.u32, tr.t.u64);
@@ -848,7 +850,7 @@ pub(super) fn gpu_sbuf(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
     let a = e(tr.b.i_add(u64t, None, base, o64))?;
     let am = tr.u64c(!3);
     let a = e(tr.b.bitwise_and(u64t, None, a, am))?;
-    let vals = match sbuf_run(tr, ins, n, a)? {
+    let vals = match sbuf_run(tr, ins, n, base, off)? {
         Some(vals) => vals,
         None => guest_dwords(tr, a, n, None)?.0,
     };

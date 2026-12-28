@@ -282,18 +282,40 @@ pub(in crate::translate) fn run_load(tr: &T, ins: &Inst) -> bool {
     }
 }
 
-/// The `n` dwords of a scalar buffer load in a run ([`Base::Sbuf`]; None: it is in none). `a`: the
-/// guest address of its first dword.
-pub(super) fn sbuf_run(tr: &mut T, ins: &Inst, n: u32, a: Word) -> R<Option<Vec<Word>>> {
-    if !tr.page_runs.contains_key(&ins.pc) {
-        return Ok(None);
-    }
+/// Where a run of `bytes` from offset `off0` in a V#'s range begins, and whether its offsets wrap
+/// around 4 GiB (offsets are 32 bits: a structure read from a negative one on). Such a run is of
+/// the V#'s first bytes, which its loads past the wrap mean. Those before it mean bytes just under
+/// 4 GiB from the V#'s base; they read 0, as any unmapped memory.
+fn unwrapped(tr: &mut T, off0: Word, bytes: u32) -> R<(Word, Word)> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let (last, z) = (tr.u(0u32.wrapping_sub(bytes)), tr.u(0));
+    let wraps = e(tr.b.u_greater_than(b, None, off0, last))?;
+    Ok((e(tr.b.select(u, None, wraps, z, off0))?, wraps))
+}
+
+/// The `n` dwords of a scalar buffer load in a run ([`Base::Sbuf`]; None: it is in none). `base`:
+/// its V#'s guest address, `off` the load's offset from it (whole dwords).
+pub(super) fn sbuf_run(tr: &mut T, ins: &Inst, n: u32, base: Word, off: Word) -> R<Option<Vec<Word>>> {
+    let Some(&m) = tr.page_runs.get(&ins.pc) else { return Ok(None) };
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    // (Whole dwords apart, and the registers the same for every load of the run: so is this.)
+    let d = tr.u((m.min - ins.smem_offset()) as u32);
+    let off0 = e(tr.b.i_add(u, None, off, d))?;
+    let (_, wraps) = unwrapped(tr, off0, m.bytes)?;
     let act = tr.bool_c(true);
-    run_dwords(tr, ins.pc, n, act, &mut |tr, min| {
-        // (Whole dwords apart, and the registers the same for every load of the run.)
-        let k = tr.u64c((min - ins.smem_offset()) as i64 as u64);
-        e(tr.b.i_add(tr.t.u64, None, a, k))
-    })
+    let vals = run_dwords(tr, ins.pc, n, act, &mut |tr, _| {
+        // (A load's place in the run is a constant: one that wraps begins below the V#'s base.)
+        let o = e(tr.b.u_convert(u64t, None, off0))?;
+        let a = e(tr.b.i_add(u64t, None, base, o))?;
+        let below = tr.u64c((1u64 << 32).wrapping_neg());
+        let below = e(tr.b.i_add(u64t, None, a, below))?;
+        e(tr.b.select(u64t, None, wraps, below, a))
+    })?;
+    let Some(vals) = vals else { return Ok(None) };
+    let before = e(tr.b.u_greater_than_equal(b, None, off, off0))?;
+    let before = e(tr.b.logical_and(b, None, wraps, before))?;
+    let z = tr.u(0);
+    vals.into_iter().map(|v| e(tr.b.select(u, None, before, z, v))).collect::<R<Vec<_>>>().map(Some)
 }
 
 /// A buffer load in a run ([`Base::Buf`]): the pages of its run, looked up at the run's first
@@ -307,6 +329,7 @@ pub(super) fn buf_span(tr: &mut T, ins: &Inst, v: crate::translate::RtVsharp, ad
     let off0 = e(tr.b.i_add(u, None, addr, d))?;
     let dw = tr.u(!3);
     let off0 = e(tr.b.bitwise_and(u, None, off0, dw))?;
+    let (off0, _) = unwrapped(tr, off0, m.bytes)?;
     let s = match tr.page_spans.get(&m.run) {
         Some(&s) => s,
         None => {

@@ -130,7 +130,7 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst, within: Option<Word>) -> R<()> 
             let a = e(tr.b.bitwise_and(u64t, None, a, am))?;
             // (As `rt_ref`: a V# only in the program's registers has no address entry.)
             let entry = (!tr.plan.resources[v.r].runtime).then_some(v.r);
-            let vals = match sbuf_run(tr, ins, n, a)? {
+            let vals = match sbuf_run(tr, ins, n, v.base, first)? {
                 Some(vals) => vals,
                 None => guest_dwords(tr, a, n, entry)?.0,
             };
