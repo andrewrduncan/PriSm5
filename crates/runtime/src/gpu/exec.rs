@@ -33133,6 +33133,10 @@ impl Exec {
                         self.recycle(bound);
                         if join_mode != 3 {
                             if self.join_commit(&mut run, cs_addr(cp), groups) {
+                                if let Some(j)=run.join.as_ref() {
+                                    let user:[u32;32]=std::array::from_fn(|i|cp.reg(Space::Sh,0x240+i as u32));
+                                    super::inputtrace::joined(&self.name,&j.proto,groups,&self.bind_items,&user);
+                                }
                                 self.join_cnt[1] += 1;
                                 self.join_fast_done = true;
                                 self.cs_run = Some(run);
