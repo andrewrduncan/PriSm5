@@ -509,6 +509,13 @@ pub fn wants_inputs(addr: u64) -> bool {
     CAPTURE_ON.load(Ordering::Relaxed) && inputs_listed(addr)
 }
 
+fn input_buffer_bytes(base: u64, n: u64, _mirrored: bool) -> Result<Vec<u8>, String> {
+    if !super::cp::guest_readable(base, n) {
+        return Err("guest range is not readable".into());
+    }
+    Ok(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(base) as *const u8, n as usize) }.to_vec())
+}
+
 fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s: &mut String) {
     if !super::exec::enabled() || !inputs_listed(addr) {
         return;
@@ -531,9 +538,11 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
         if let super::shaders::Resolved::Buffer(v) = r {
             if let Some(n) = v.byte_size().filter(|&n| n > 0 && n <= 128 << 20 && super::cp::guest_readable(v.base, n)) {
                 let name = format!("{flip}_{event:04}_{i:02}_{:010x}_s{}.bin", v.base, v.stride);
-                let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(v.base as u64) as *const u8, n as usize) };
-                let _ = std::fs::write(dir.join(&name), bytes);
-                let _ = writeln!(s, "      input: {name}");
+                let mirrored = super::fe2::on() && super::fe2::placed(v.base, n);
+                if let Ok(bytes) = input_buffer_bytes(v.base, n, mirrored) {
+                    let _ = std::fs::write(dir.join(&name), bytes);
+                    let _ = writeln!(s, "      input: {name}");
+                }
             }
             continue;
         }
@@ -1593,3 +1602,6 @@ mod input_selector_tests {
         assert!(!InputSelectors::parse("").matches(0x5678, Some(7), false));
     }
 }
+
+#[cfg(all(test, gpu_vulkan))]
+mod buffer_input_tests;
