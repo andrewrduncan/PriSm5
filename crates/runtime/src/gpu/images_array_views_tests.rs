@@ -1,7 +1,7 @@
 use super::*;
 
 fn array_key(format: hal::Format, layers: u32) -> ImageKey {
-    ImageKey { base: 0x7300_0000, format, width: 32, height: 32, layers, levels: 1, ty3d: false, cube: false }
+    ImageKey { base: 0x7300_0000, format, width: 32, height: 32, layers, levels: 1, ty3d: false, cube: false, samples: 1 }
 }
 
 #[test]
