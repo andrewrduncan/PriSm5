@@ -426,7 +426,7 @@ mod tests {
             }
             assert_eq!(marker, 0);
             for (i, submission) in submissions.iter_mut().enumerate() {
-                assert_eq!(execute(submission, true), (0, 0));
+                assert_eq!(execute(submission, true, 0), (0, 0));
                 assert_eq!(marker, (i + 1) as u64);
                 assert_eq!(std::slice::from_raw_parts(::platform::guestspace::host(p as u64) as *const u8, 4), [(i * 2 + 2) as u8; 4]);
             }
