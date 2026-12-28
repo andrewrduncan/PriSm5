@@ -35440,7 +35440,8 @@ mod htile_join_history_tests {
         let mut results = Vec::new();
         for (case, join, fresh_clear) in [(0u64, false, false), (1, true, false), (2, true, true)] {
             let (w, h) = (32 + case as u32, 8u32);
-            let len = images::htile_bytes(w, h).next_multiple_of(PAGE);
+            // These small surfaces use one 32 KiB HTILE block.
+            let len = 0x8000u64.next_multiple_of(PAGE);
             let meta = crate::mem::MMAP_BASE + 0x7800_0000 + case * 0x10_0000;
             assert!(!crate::gpu::fe2::in_span(meta, len), "the uncounted/import path");
             let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len, PAGE, 3).unwrap();
@@ -35487,7 +35488,7 @@ mod htile_join_history_tests {
                 let c = hal::Cmd::raw(raw);
                 c.barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ)], &[]);
                 c.copy_image_to_buffer(target.image, hal::Layout::General, read, &[whole]);
-                c.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+                c.barrier(hal::Stages::ALL, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::HOST_READ)], &[]);
             }));
             assert_eq!(unsafe { std::slice::from_raw_parts(read_ptr as *const u32, n) }, want.as_slice(), "copied depth before the gate");
             let mut exec = Exec::new("htile-copy-history").unwrap();
@@ -35525,7 +35526,7 @@ mod htile_join_history_tests {
                 c.end_conditional();
                 c.barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ)], &[]);
                 c.copy_image_to_buffer(target.image, hal::Layout::General, read, &[whole]);
-                c.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+                c.barrier(hal::Stages::ALL, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::HOST_READ)], &[]);
             }));
             let actual = unsafe { std::slice::from_raw_parts(read_ptr as *const u32, n) }.to_vec();
             let open = unsafe { (gate_ptr as *const u32).add(rdna::kernels::CLEAR_OPEN_AT as usize).read() };
