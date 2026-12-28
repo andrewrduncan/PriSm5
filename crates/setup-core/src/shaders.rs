@@ -382,8 +382,11 @@ pub struct Prepared {
 impl Prepared {
     /// Made in this run: the programs less those the store held and those that failed.
     pub fn made(&self) -> Option<u64> {
-        let all: u64 = self.programs.split_whitespace().last()?.parse().ok()?;
-        Some(all.saturating_sub(self.skipped.unwrap_or(0)).saturating_sub(self.failed.unwrap_or(0)))
+        let mut words = self.programs.split_whitespace();
+        let ready: u64 = words.next()?.parse().ok()?;
+        // Revised partial markers already exclude failed and unpreparable rows.
+        let failed = if words.next() == Some("of") { 0 } else { self.failed.unwrap_or(0) };
+        Some(ready.saturating_sub(self.skipped.unwrap_or(0)).saturating_sub(failed))
     }
 }
 
@@ -489,6 +492,7 @@ impl LastRun {
         ];
         if self.result == Result_::Prepared {
             set.push(("prepared_build", build.to_string()));
+            set.push(("prepared_coverage_revision", dsconfig::paths::SHADER_PREPARATION_REVISION.to_string()));
         }
         write_kv(&setup_file(paths), &set)
     }
@@ -515,7 +519,8 @@ pub fn update_wants_preparing(paths: &Paths, options: &Options, program: &Path) 
     }
     let kv = read_kv(&setup_file(paths));
     let stamp = build_stamp(program);
-    matches!(get(&kv, "prepared_build"), Some(b) if !b.is_empty() && !stamp.is_empty() && b != stamp)
+    matches!(get(&kv, "prepared_build"), Some(b) if !b.is_empty() && !stamp.is_empty() && (b != stamp
+        || get(&kv, "prepared_coverage_revision").and_then(|v| v.parse::<u32>().ok()) != Some(dsconfig::paths::SHADER_PREPARATION_REVISION)))
 }
 
 /// The end of a run from its exit code: prepared, stopped (asked to, or out of time: Prepare
@@ -716,6 +721,10 @@ mod tests {
         assert!(!update_wants_preparing(&p, &on, &prog), "never prepared: nothing to redo");
         LastRun { ended: 1, seconds: 1, result: Result_::Prepared, made: None, skipped: None, failed: None }.save(&p, &build_stamp(&prog)).unwrap();
         assert!(!update_wants_preparing(&p, &on, &prog));
+        write_kv(&setup_file(&p), &[("prepared_coverage_revision", "1".into())]).unwrap();
+        assert!(update_wants_preparing(&p, &on, &prog), "old graphics coverage must be prepared once more");
+        write_kv(&setup_file(&p), &[("prepared_coverage_revision", dsconfig::paths::SHADER_PREPARATION_REVISION.to_string())]).unwrap();
+        assert!(!update_wants_preparing(&p, &on, &prog));
         let alternate = p.exe_dir.join("alternate-runtime");
         std::fs::copy(&prog, &alternate).unwrap();
         assert!(update_wants_preparing(&p, &on, &alternate));
@@ -759,7 +768,7 @@ mod tests {
     fn prepared_counts() {
         let p = parse_prepared("# x\ndate = 20261212\nprograms = 1000\nskipped = 900\nfailed = 2\nseconds = 61\n");
         assert_eq!((p.made(), p.skipped, p.failed, p.seconds), (Some(98), Some(900), Some(2), Some(61)));
-        assert_eq!(parse_prepared("programs = 5 of 10\n").made(), Some(10));
+        assert_eq!(parse_prepared("programs = 5 of 10\n").made(), Some(5));
     }
 
     #[test]

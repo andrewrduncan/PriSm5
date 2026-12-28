@@ -182,7 +182,20 @@ fn own_path(p: PathBuf, global: &[u8]) -> PathBuf {
     if read.is_ok() && other_contract(&head, global) { contract_path(&p, global) } else { p }
 }
 
+thread_local! {
+    // Preparation workers classify their own result, independently of other workers.
+    static PREPARATION_ACTIVITY: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+pub(super) fn preparation_activity() -> (u64, u64) {
+    PREPARATION_ACTIVITY.with(|activity| activity.get())
+}
+
 fn reuse_record(kind: char, key: u64, fp: u64, outcome: &str, ms: f64) {
+    PREPARATION_ACTIVITY.with(|activity| {
+        let (built, hits) = activity.get();
+        activity.set((built + u64::from(outcome == "source"), hits + u64::from(outcome == "hit")));
+    });
     let mut rows = PB_LEDGER.lock();
     if rows.len() < 32768 {
         rows.push(serde_json::json!({"key":format!("{kind}{key:016x}"), "fingerprint":format!("{fp:016x}"), "outcome":outcome, "ms":ms}));

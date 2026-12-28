@@ -15,6 +15,9 @@
 //!   The launcher hands the folder it resolved to the processes it starts (`DSPORT_CACHE`); a
 //!   named folder that is not there is reported (`cache_problem`), never replaced in silence.
 
+/// Preparation revision 2 actually builds missing graphics pipelines before marking them ready.
+pub const SHADER_PREPARATION_REVISION: u32 = 2;
+
 use std::path::{Path, PathBuf};
 
 /// The folder name under `%APPDATA%` and `%LOCALAPPDATA%` (and the XDG folders).
