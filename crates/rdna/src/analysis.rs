@@ -3589,6 +3589,10 @@ mod tests {
                 2 => w.extend([0xd4c2001b, 0x00020300]),
                 // The high word of a wide result overwrites s27 too.
                 3 => w.push(sop1("s_mov_b64", 26, 106)),
+                4 => w.extend(smem("s_memtime", 26, 0, None, 0)),
+                // M0 can name s27 even though SDST itself is not s27.
+                5 => w.push(sop1("s_movreld_b32", 20, 107)),
+                6 => w.push(sop1("s_bitreplicate_b64_b32", 26, 107)),
                 _ => {}
             }
             w.extend(smem("s_load_dwordx8", 20, 0, Some(27), 0));
@@ -3602,7 +3606,7 @@ mod tests {
         assert_eq!((t.layout.start, t.layout.stride, t.layout.count), (0x830, 32, Some(32)));
         assert!(crate::translate::pick_info_offset(&p, r).is_some());
         // Overflow and an unsupported replacement must never invent a finite list.
-        for p in [program(31, 0), program(5, 1), program(5, 2), program(5, 3)] {
+        for p in [program(31, 0), program(5, 1), program(5, 2), program(5, 3), program(5, 4), program(5, 5), program(5, 6)] {
             assert!(p.resources.iter().filter(|r| r.kind == ResKind::ImageTable).all(|r| r.layout.count.is_none()));
         }
     }
