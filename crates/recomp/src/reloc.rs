@@ -147,6 +147,16 @@ fn add_const(a: &mut Asm, d: u32, n: u32, c: i64) {
     }
 }
 
+/// Whether `w` is an ordered load (true) or store (false) as `lift` makes them: those that
+/// `rt::fix_unaligned` turns into plain accesses with a barrier.
+fn ordered(w: u32) -> Option<bool> {
+    match (w & 0x3fff_fc00, w & 0x3fe0_0c00) {
+        (0x38bf_c000 | 0x08df_fc00, _) | (_, 0x1940_0000) => Some(true),
+        (0x089f_fc00, _) | (_, 0x1900_0000) => Some(false),
+        _ => None,
+    }
+}
+
 /// The thunk for `acc`, made to sit at host address `at` and return to `back`: its words.
 /// `table` and `shift`: the relocation table and log2 of the base (`platform::guestspace`).
 pub fn thunk(acc: &Access, at: u64, back: u64, table: u64, shift: u32) -> Vec<u32> {
@@ -166,7 +176,7 @@ pub fn thunk(acc: &Access, at: u64, back: u64, table: u64, shift: u32) -> Vec<u3
     // (Room for the barrier, as beside the access itself in `lift`: without it one that is not
     // aligned faulted every time instead of once. Gran Turismo 7, nearly all of whose memory is
     // relocated, spent some 80% of its job threads' time in those faults, 2026-12-28.)
-    let ordered = crate::rt::ordered(acc.word);
+    let ordered = ordered(acc.word);
     if ordered == Some(false) {
         a.nop();
     }

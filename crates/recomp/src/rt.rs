@@ -60,16 +60,6 @@ pub unsafe fn write_code(at: u64, words: &[u32]) {
     }
 }
 
-/// Whether `w` is an ordered load (true) or store (false) as `lift` makes them: those that
-/// [`fix_unaligned`] turns into plain accesses with a barrier.
-pub(crate) fn ordered(w: u32) -> Option<bool> {
-    match (w & 0x3fff_fc00, w & 0x3fe0_0c00) {
-        (0x38bf_c000 | 0x08df_fc00, _) | (_, 0x1940_0000) => Some(true),
-        (0x089f_fc00, _) | (_, 0x1900_0000) => Some(false),
-        _ => None,
-    }
-}
-
 /// The ordered load or store at `pc` (`ldapr`/`ldapur`, `stlr`/`stlur`; `w` its word) made
 /// one that is right at any alignment, in place: a plain access with a barrier in the `nop`
 /// the translation left beside it. A load gets `dmb ishld` after it, which keeps later
