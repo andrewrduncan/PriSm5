@@ -8748,6 +8748,11 @@ fn reload_check_due() -> bool {
 /// [10] there with a CPU write of ours still to run that reaches the metadata
 /// (`Exec::cpu_write_to_come_at`), [11] asked there while any CPU write was to come (not a refusal).
 pub static CLEAR_GPU_NO: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// Reads of the guest memory's import without front end 2 (`Exec::guest_import_place`): [asked,
+/// given while a CPU write elsewhere was to come, refused: the recording batch's own writes, an
+/// earlier batch's reaching the range, a home, not imported whole], [6] batches handed over first
+/// for their own writes (`Exec::own_writes_first`).
+pub static IMPORT_READS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// `tune clear_outside` 2: one gate decided by its words, against the CPU's decision from the words
 /// read back after a drain (`images::read_clear_code`, the conditions the gate opened by): counted,
 /// the first differences named with their target, metadata and words.
@@ -10823,7 +10828,7 @@ fn own_waits_line(flips: u64) -> String {
 
 /// The status line for indirect draws' arguments (`ARGS_ON_GPU`, `ARGS_REFUSED`).
 pub fn draw_args_line() -> String {
-    format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
+    format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}; for a CPU write to come, of an earlier batch / the recording one {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), ARGS_CPU_WRITE.each_ref().map(|c| c.load(Ordering::Relaxed)), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
 }
 
 fn flush_for_line(flips: u64) -> String {
@@ -12321,6 +12326,9 @@ pub(super) static ARGS_REFUSED: [[AtomicU64; 2]; 6] = [const { [const { AtomicU6
 /// Of those the executor refused: held, past a label wait, a batch_c batch, the path off or outside
 /// the mirror, a deferred run's batch (open, or closed and not submitted).
 pub(super) static ARGS_REFUSED_BY: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+/// Of the refusals outside the mirror, those for a CPU write to come: an earlier batch's that
+/// reaches the arguments, the recording batch's own.
+pub(super) static ARGS_CPU_WRITE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 thread_local! {
     /// Why `Exec::args_pending` last refused (an index of `ARGS_REFUSED_BY`).
     pub(super) static ARGS_WHY: std::cell::Cell<usize> = const { std::cell::Cell::new(4) };
@@ -26122,6 +26130,7 @@ impl Exec {
             CLEAR_GPU_NO[k].fetch_add(1, Ordering::Relaxed);
             false
         };
+        self.own_writes_first();
         let Some(list) = super::images::with(|im| im.gated_clears(keys)) else { return no(0) };
         // A clear comes over what buffer writes left in the image's memory.
         let over: Vec<super::images::ImageKey> = list.iter().map(|g| g.key).collect();
@@ -26325,18 +26334,47 @@ impl Exec {
     /// land. None, and the caller drains and reads on the CPU, when:
     /// - no one import holds all of it;
     /// - a video-memory home overlaps it (its copy there may be newer);
-    /// - CPU writes of ours to guest memory are still to run: the recording batch's own actions
-    ///   (those that only raise an interrupt aside), or an earlier batch's not yet performed.
-    ///   They land after this batch reads, and it would read the old bytes.
+    /// - CPU writes of ours that reach it are still to run: the recording batch's own actions
+    ///   (those that only raise an interrupt aside; `own_writes_first` hands them over before), or
+    ///   an earlier batch's not yet performed. They land after this batch reads, and it would read
+    ///   the old bytes. (`tune import_exact` 0: any such write, wherever it goes.)
     /// Used by `clear_on_gpu`, `reload_on_gpu` and `gds_load`. (`gpu_cp_store`'s copies order
     /// themselves after those writes instead.) (With front end 2 the first two ask
     /// `cpu_write_to_come_at` for what lies outside its span.)
     fn guest_import_place(&self, base: u64, size: u64) -> Option<(hal::Buffer, u64)> {
-        if !cfg!(gpu_metal) || size == 0 || self.cpu_writes_to_come() || super::homes::overlaps(base, size) {
+        if !cfg!(gpu_metal) || size == 0 {
             return None;
         }
-        let (buf, start, end) = span(base, size)?;
-        (start <= base && end >= base.checked_add(size)?).then_some((buf, base - start))
+        let count = |k: usize| IMPORT_READS[k].fetch_add(1, Ordering::Relaxed);
+        count(0);
+        let (hit, any) = self.cpu_write_to_come_at(base, size);
+        if hit || any && !super::tune::import_exact() {
+            count(if self.actions.len() > self.raises { 2 } else { 3 });
+            return None;
+        }
+        if super::homes::overlaps(base, size) {
+            count(4);
+            return None;
+        }
+        let place = span(base, size).filter(|&(_, start, end)| start <= base && base.checked_add(size).is_some_and(|e| end >= e));
+        let Some((buf, start, _)) = place else {
+            count(5);
+            return None;
+        };
+        if any {
+            count(1);
+        }
+        Some((buf, base - start))
+    }
+
+    /// Before work that reads the guest memory's import (`guest_import_place`): a recording batch
+    /// with CPU writes of its own is handed over, not waited for, so that they are known by their
+    /// ranges.
+    fn own_writes_first(&mut self) {
+        if cfg!(gpu_metal) && !super::fe2::on() && super::tune::import_exact() && self.recording && self.actions.len() > self.raises {
+            IMPORT_READS[6].fetch_add(1, Ordering::Relaxed);
+            self.submit_for("CPU writes before a read of the import");
+        }
     }
 
     /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions, as `reload_buffers`'s.
@@ -26731,6 +26769,7 @@ impl Exec {
         if super::homes::any() {
             return no(2);
         }
+        self.own_writes_first();
         let Some(list) = super::images::with(|im| im.gpu_reloads(keys)) else { return no(3) };
         // (On the main queue: a batch of the compute family's queue follows all of the main queue's
         // work before it, but a main-queue batch that samples the image once its mark is gone would
@@ -27661,8 +27700,14 @@ impl Exec {
             }
             self.submit_for("draw arguments");
         }
+        // (The recording batch's own CPU writes count as reaching any address: handed over, not
+        // waited for, they are known by their ranges.)
+        if !self.deferred && args_in_place() {
+            self.own_writes_first();
+        }
         if self.args_from_cpu(a, n) {
             ARGS_WHY.with(|c| c.set(3));
+            ARGS_CPU_WRITE[usize::from(self.actions.len() > self.raises)].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         true

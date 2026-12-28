@@ -329,8 +329,8 @@ pub mod tune {
         Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "empty_views", env: "DS_EMPTY_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_275", env: "DS_RESERVED_275", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_276", env: "DS_RESERVED_276", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "import_exact", env: "DS_IMPORT_EXACT", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "flip_raise", env: "DS_FLIP_RAISE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_user_fx", env: "DS_NGS2_USER_FX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_ramp", env: "DS_NGS2_RAMP", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_279", env: "DS_RESERVED_279", default: 0, value: AtomicU64::new(UNSET) },
@@ -639,6 +639,21 @@ pub mod tune {
     #[inline]
     pub fn clear_outside() -> u64 {
         get(CLEAR_OUTSIDE)
+    }
+
+    /// Without front end 2 (Metal), clears and reloads the GPU decides read the guest memory's import
+    /// unless a CPU write of ours still to run reaches what they read (`Exec::guest_import_place`;
+    /// 0: unless any is to come at all, and the CPU waits for the GPU then: 22 ms of a 53 ms frame
+    /// in STAR WARS: Galactic Racer, 2026-12-28).
+    pub fn import_exact() -> bool {
+        get(IMPORT_EXACT) != 0
+    }
+
+    /// A flip queued behind GPU work counts as an interrupt does (`Exec::raise_after_gpu`): it marks
+    /// the frame ready to show and writes no guest memory. 0: as a CPU write of unknown reach, so
+    /// that the next frame's first read of the guest memory's import waits for all of this frame.
+    pub fn flip_raise() -> bool {
+        get(FLIP_RAISE) != 0
     }
 
     /// The lean lane's compiled plans per thread: entries a key may take in the table
@@ -1038,6 +1053,8 @@ pub mod tune {
     const SHARED_PARTS: usize = 264;
     const TEX_LARGE: usize = 265;
     const CLEAR_OUTSIDE: usize = 266;
+    const IMPORT_EXACT: usize = 275;
+    const FLIP_RAISE: usize = 276;
     const LEAN_WAYS: usize = 267;
     const TEX_CENSUS: usize = 268;
     const FIRST_TEX: usize = 269;
@@ -1967,6 +1984,8 @@ pub mod tune {
         assert_eq!(ALL[SHARED_PARTS].name, "shared_parts");
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
+        assert_eq!(ALL[IMPORT_EXACT].name, "import_exact");
+        assert_eq!(ALL[FLIP_RAISE].name, "flip_raise");
         assert_eq!(ALL[LEAN_WAYS].name, "lean_ways");
         assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
         assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");

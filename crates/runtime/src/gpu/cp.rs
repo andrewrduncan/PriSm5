@@ -3499,6 +3499,8 @@ pub fn classes_line() -> String {
         use super::exec::{RELOAD_CPU, RELOAD_GPU_NO};
         let g: Vec<String> = ["held or parallel recorder", "tune off / no front end 2", "homes", "refused by the image cache", "no mirror place", "no buffers", "recording failed", "done", "outside the mirror: tune 3", "outside: gated on the mirror's watch", "outside: shadow merge failed", "outside: not imported whole", "done from the import", "outside: a CPU write of ours to come there", "(asked outside with any CPU write to come)"].iter().zip(RELOAD_GPU_NO.iter()).map(|(n, c)| format!("{n} {:.2}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
         let c: Vec<String> = ["none gated", "stopped", "recording", "no mirror place", "outside: tune 3", "outside: shadow merge failed", "outside: not imported whole", "done", "metadata from the import", "outside: under a home", "outside: a CPU write of ours to come there", "(asked outside with any CPU write to come)"].iter().zip(super::exec::CLEAR_GPU_NO.iter()).map(|(n, c)| format!("{n} {:.2}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
+        #[cfg(gpu_metal)]
+        s.push_str(&format!("    reads of the import without front end 2 (asked; given with a CPU write elsewhere to come; refused: the batch's own writes, an earlier batch's, a home, not imported whole; batches handed over first), per flip: {:?}\n", super::exec::IMPORT_READS.each_ref().map(|c| (c.load(Ordering::Relaxed) as f64 / flips * 100.0).round() / 100.0)));
         let left: Vec<String> = super::images::CLEARS_LEFT.iter().map(|c| format!("{:.2}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
         let k: Vec<u64> = super::exec::RELOAD_CHECK.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         if k[0] + k[4] > 0 {
@@ -7386,6 +7388,11 @@ impl Cp {
     }
 
     fn effect(&mut self, end_of_pipe: bool, write: Option<(u64, u64)>, f: Box<dyn FnOnce() + Send>) -> Option<u64> {
+        self.effect_of(end_of_pipe, write, f, false)
+    }
+
+    /// `effect`; `flip`: `f` only marks a flip's frame ready to show.
+    fn effect_of(&mut self, end_of_pipe: bool, write: Option<(u64, u64)>, f: Box<dyn FnOnce() + Send>, flip: bool) -> Option<u64> {
         if self.held.is_some() {
             // Held batches: nothing they do may happen before the work they
             // follow (CPU-side effects are not held).
@@ -7440,7 +7447,10 @@ impl Cp {
                     }
                     _ => f,
                 };
-                let seq = if write.is_none() && end_of_pipe && self.cur_opcode as u32 == op::RELEASE_MEM as u32 {
+                // (A flip marks its frame ready to show, `videoout::commit_flip`: nothing in guest
+                // memory either.)
+                let writes_nothing = write.is_none() && end_of_pipe && (self.cur_opcode as u32 == op::RELEASE_MEM as u32 || flip && super::tune::flip_raise());
+                let seq = if writes_nothing {
                     e.raise_after_gpu(f)
                 } else {
                     e.after_gpu(f, write, !end_of_pipe)
@@ -11201,7 +11211,7 @@ impl Cp {
             match r {
                 Ok(ticket) => {
                     let shown = super::retire::sink().item(gpu_backend::QueueId(self.eop_source), super::retire::Effect::Flip { ticket });
-                    self.effect(true, None, Box::new(move || shown.reached()));
+                    self.effect_of(true, None, Box::new(move || shown.reached()), true);
                 }
                 Err(e) => crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})", self.name),
             }
