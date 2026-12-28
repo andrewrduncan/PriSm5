@@ -77,3 +77,11 @@ machine. So:
   request then runs `ci.yml` only after a maintainer approves it. Approve only after reading
   what it changes, workflows included.
 - The runner's own setup: [Registering the Mac mini runner](setup-app-runner.md).
+
+## What a long frame waits for
+
+`DS_OVERDUE=<ms>` writes to the log, every 30 ms once a frame has been due for that long, what the
+command processors and the game's threads are doing (`overdue:` lines). On Apple silicon it also
+writes the stacks of the graphics threads (`overdue stacks:`), as addresses for
+`atos -o target/release/prism5`. It pauses those threads for a moment, so only in frames that are
+already late.

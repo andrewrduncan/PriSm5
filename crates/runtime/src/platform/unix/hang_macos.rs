@@ -138,6 +138,58 @@ fn registers(out: &mut impl Write, port: Port, tid: i32) -> std::io::Result<()> 
     writeln!(out)
 }
 
+/// The threads whose name begins with one of `names`: state and return addresses, as addresses in
+/// the program's file (`atos -o <program>`), for a line of the log (`overdue`).
+#[cfg(target_arch = "aarch64")]
+pub fn stacks_of(names: &[&str]) -> String {
+    use std::fmt::Write;
+    unsafe extern "C" {
+        fn _dyld_get_image_vmaddr_slide(image: u32) -> isize;
+    }
+    let slide = unsafe { _dyld_get_image_vmaddr_slide(0) } as u64;
+    let mut out = String::new();
+    let mut list: libc::thread_act_array_t = std::ptr::null_mut();
+    let mut n = 0;
+    if unsafe { libc::task_threads(task(), &mut list, &mut n) } != 0 {
+        return out;
+    }
+    let ports: Vec<Port> = unsafe { std::slice::from_raw_parts(list, n as usize) }.to_vec();
+    for &p in &ports {
+        let Some(t) = info::<libc::thread_extended_info>(p, libc::THREAD_EXTENDED_INFO) else { continue };
+        let name: Vec<u8> = t.pth_name.iter().map(|&c| c as u8).take_while(|&c| c != 0).collect();
+        let name = String::from_utf8_lossy(&name);
+        if !names.iter().any(|n| name.starts_with(n)) {
+            continue;
+        }
+        let mut s = ThreadState::default();
+        let mut count = (std::mem::size_of::<ThreadState>() / 4) as u32;
+        if unsafe { thread_get_state(p, ARM_THREAD_STATE64, (&raw mut s).cast(), &mut count) } != 0 {
+            continue;
+        }
+        let _ = write!(out, " [{name} state {} {:x} {:x}", t.pth_run_state, s.pc.wrapping_sub(slide), s.lr.wrapping_sub(slide));
+        let mut fp = s.fp;
+        for _ in 0..24 {
+            let mut pair = [0u64; 2];
+            if unsafe { super::read(fp, &mut pair) } != 2 {
+                break;
+            }
+            let _ = write!(out, " {:x}", pair[1].wrapping_sub(slide));
+            if pair[0] <= fp || pair[0] - fp > 16 << 20 {
+                break;
+            }
+            fp = pair[0];
+        }
+        out.push(']');
+    }
+    unsafe {
+        for &p in &ports {
+            mach_port_deallocate(task(), p);
+        }
+        libc::vm_deallocate(task(), list as usize, n as usize * std::mem::size_of::<Port>());
+    }
+    out
+}
+
 #[cfg(not(target_arch = "aarch64"))]
 fn registers(out: &mut impl Write, _: Port, tid: i32) -> std::io::Result<()> {
     writeln!(out, "tid {tid}: registers unavailable (not Apple silicon)")

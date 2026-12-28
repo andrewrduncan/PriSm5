@@ -114,7 +114,7 @@ fn hle_waits(f: &mut dyn Write, guests: &[&'static crate::thread::GuestThread], 
 
 #[cfg(target_os = "macos")]
 #[path = "hang_macos.rs"]
-mod macos;
+pub mod macos;
 
 #[cfg(target_os = "macos")]
 fn threads(f: &mut std::fs::File) -> std::io::Result<()> {
