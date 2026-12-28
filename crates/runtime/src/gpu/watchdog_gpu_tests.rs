@@ -172,7 +172,7 @@ fn rejected_stores_keep_their_first_owner_and_read_only_pages_still_load() {
                         data[ri..ri+4].copy_from_slice(&[0,0,4,u32::MAX]);
                         let at=ai+tr::ADDR_HEADER_DWORDS as usize+tr::ADDR_INFO_DWORDS as usize*i;
                         let resource_va=if resolved {target_va} else {hal::buffer_address(output)};
-                        data[at..at+2].copy_from_slice(&[resource_va as u32,(resource_va>>32) as u32]);
+                        data[at..at+4].copy_from_slice(&[resource_va as u32,(resource_va>>32) as u32,4096,u32::MAX]);
                     }
                     let ci=tr::code_base_offset(&plan) as usize; data[ci]=program;
                     std::ptr::copy_nonoverlapping(data.as_ptr(),sp as *mut u32,len);
