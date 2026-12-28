@@ -6145,8 +6145,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // for a wave64, of the 32 every compute program has for a wave32).
     // (A mesh stage's program opens by turning on its lanes: no mask read. One that reads masks
     // as values, a geometry half counting its output with ballots (a text program), runs in real
-    // waves where its subgroups are its waves of 64, `Spec::wave_sg64`.)
-    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || spec.wave_sg64 && spec.fused_back != 0) && !one_wave && !exact_waves && needs_masks();
+    // waves where its subgroups are its waves of 64, `Spec::wave_sg64`, or pair waves without
+    // those: Gran Turismo 7's text on Metal.)
+    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || (spec.wave_sg64 || spec.pair_waves) && spec.fused_back != 0) && !one_wave && !exact_waves && needs_masks();
     let masked_waves_why = if masked_waves { real_waves_refusal(spec, code, structured, one_wave) } else { None };
     // Without subgroups of 64: each wave a pair of subgroups of 32, where it can be.
     let (pair, pair_why) = match masked_waves_why {
@@ -13241,7 +13242,15 @@ pub(crate) mod tests {
         let Ok(bin) = std::env::var("MESH_BIN") else { return };
         let bytes = std::fs::read(bin).unwrap();
         let words: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
-        let code = crate::decode_program(&words).unwrap();
+        let mut code = crate::decode_program(&words).unwrap();
+        // (`MESH_BACK=<back half's .bin>`: joined 0x400 past the front half's start, as the runtime does.)
+        let back = std::env::var("MESH_BACK").ok().map(|b| std::fs::read(b).unwrap());
+        if let Some(b) = &back {
+            let words: Vec<u32> = b.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let b = crate::decode_program(&words).unwrap();
+            code = crate::pcflow::link_decoded(crate::pcflow::front_half(&code), &[(0x400, &b[..])]).unwrap();
+            crate::pcflow::branch_to_back_half(&mut code, 0x400);
+        }
         let users: u16 = std::env::var("MESH_USERS").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
         let rsrc2 = std::env::var("MESH_RSRC2").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
         let plan = crate::analysis::analyze(&code, users, 8);
@@ -13252,6 +13261,10 @@ pub(crate) mod tests {
         spec.ngg_mesh = true;
         spec.wave64 = true;
         spec.cs_rsrc2 = mesh::ngg_rsrc2(rsrc2);
+        if back.is_some() {
+            spec.fused_back = 0x400;
+            spec.cs_rsrc2 = mesh::ngg_lds_rsrc2(rsrc2, &code);
+        }
         // (`MESH_RES`: the stored group's resource tokens, `b<format>/<dst_sel>`, `i<dim>/<class>/<depth>`, `s`.)
         if let Ok(r) = std::env::var("MESH_RES") {
             let dims = [ImageDim::D1, ImageDim::D2, ImageDim::D3, ImageDim::Cube, ImageDim::D1Array, ImageDim::D2Array, ImageDim::D2Msaa, ImageDim::D2MsaaArray, ImageDim::CubeArray, ImageDim::D3OrD2];
@@ -13276,8 +13289,10 @@ pub(crate) mod tests {
                 })
                 .collect();
         }
-        for sg64 in [false, true] {
+        for (sg64, pair) in [(false, false), (true, false), (false, true)] {
             spec.wave_sg64 = sg64;
+            spec.pair_waves = pair;
+            eprintln!("subgroups of 64 {sg64}, pairs {pair}:");
             let out = translate(&code, &plan, &spec).unwrap();
             println!("wave_sg64 {sg64}: lockstep {} wave masks {} sg_waves {} asks 64 {} warnings {:?}", out.lockstep, out.wave_masks, out.sg_waves, asks_wave_subgroups(&out.spirv), out.warnings);
             if sg64 {
@@ -13694,7 +13709,13 @@ pub(crate) mod tests {
         // Without subgroups of 64: as before.
         spec.wave_sg64 = false;
         let out = translate(&code, &plan, &spec).unwrap();
-        assert!(!asks_wave_subgroups(&out.spirv));
+        assert!(!out.pair_waves && !asks_wave_subgroups(&out.spirv));
+        // As pairs of subgroups of 32 where the device has those (Metal).
+        spec.pair_waves = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(out.pair_waves && !asks_wave_subgroups(&out.spirv));
+        spec.pair_waves = false;
         // A mesh stage that is no joined pair keeps its mode where subgroups of 64 are given.
         spec.wave_sg64 = true;
         spec.fused_back = 0;

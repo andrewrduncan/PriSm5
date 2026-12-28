@@ -6681,6 +6681,9 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         // (A joined pair alone: other programs keep what their RSRC2 asks for.)
         if rdna::pcflow::joined(insts) {
             spec.cs_rsrc2 = rdna::translate::mesh::ngg_lds_rsrc2(rsrc2, insts);
+            // (One that counts its output with ballots, where there are no subgroups of 64.)
+            let t = crate::gpu::hal::translation();
+            spec.pair_waves = pair_waves_here(t.compute_subgroups32, t.wave64_compute);
         }
         spec.batched = false;
         spec.addresses = false;
