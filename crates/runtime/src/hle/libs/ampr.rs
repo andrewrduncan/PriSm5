@@ -480,6 +480,7 @@ fn worker(n: usize, q: &'static Queue) {
             }
         };
         let begun = std::time::Instant::now();
+        let _arrival_requested = crate::arrival::enabled().then(|| crate::arrival::Requested::new(s.at));
         let (res, err_off) = execute(&mut s, pipeline::enabled());
         if s.file {
             crate::hle::iostat::apr_worker(n, begun.duration_since(s.at), begun.elapsed());
@@ -545,6 +546,13 @@ fn decode_read(records: &[u8], gs: &mut GsState) -> Result<(ReadRequest, u64), i
 /// Commit staged bytes at the original read's command position, through
 /// the same guest-write tracking and memory-coherence hooks as direct reads.
 fn commit_staged(staged: pipeline::Staged) -> Result<(), i32> {
+    let r = staged.request;
+    let trace = crate::arrival::Read::begin("apr-commit", || staged.file.path.clone(), r.dest, r.size, r.offset);
+    let result = commit_staged_inner(staged);
+    trace.finish(&result);
+    result
+}
+fn commit_staged_inner(staged: pipeline::Staged) -> Result<(), i32> {
     let pipeline::Staged { request, file, bytes, .. } = &staged;
     let ReadRequest { dest, size, offset, .. } = *request;
     let _w = crate::platform::file_hooks::host_write(dest, size);
@@ -588,6 +596,12 @@ fn commit_staged(staged: pipeline::Staged) -> Result<(), i32> {
 }
 
 fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32> {
+    let trace = crate::arrival::Read::begin("apr-read", || file(file_id).map_or_else(|| format!("file id {file_id}"), |f| f.path.clone()), dest, size, offset);
+    let result = read_into_inner(file_id, dest, size, offset);
+    trace.finish(&result);
+    result
+}
+fn read_into_inner(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32> {
     let f = file(file_id).ok_or(EBADF)?;
     if offset.checked_add(size).is_none_or(|e| e > f.size) {
         crate::warn!("apr: read of {} [{offset:#x}+{size:#x}] past end of file ({:#x})", f.path, f.size);

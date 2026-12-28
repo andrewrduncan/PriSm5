@@ -826,6 +826,7 @@ impl super::Backend for Vulkan {
     }
 
     fn destroy_image(image: vk::Image, memory: crate::gpu::slab::Mem) {
+        { use ash::vk::Handle; crate::arrival::forget_image(image.as_raw()); }
         unsafe { crate::gpu::vk::ctx().device.destroy_image(image, None) };
         crate::gpu::slab::free(memory);
     }

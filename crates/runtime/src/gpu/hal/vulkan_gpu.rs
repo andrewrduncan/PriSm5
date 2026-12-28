@@ -380,12 +380,22 @@ impl GpuBackend for Vulkan {
         unsafe { ctx().device.cmd_update_buffer(cmd, buf, offset, data) };
     }
     fn copy_buffer_to_image(cmd: vk::CommandBuffer, src: vk::Buffer, dst: vk::Image, l: Layout, regions: &[BufferImageCopy]) {
+        use ash::vk::Handle;
+        if crate::arrival::image_handle_watched(dst.as_raw()) {
+            let parts:Vec<_>=regions.iter().map(|r|serde_json::json!({"mip":r.image_subresource.mip_level,"first_layer":r.image_subresource.base_array_layer,"layers":r.image_subresource.layer_count,"buffer_offset":r.buffer_offset,"extent":[r.image_extent.width,r.image_extent.height,r.image_extent.depth]})).collect();
+            crate::arrival::image_copy(dst.as_raw(),"copy-buffer-to-image",serde_json::json!(parts));
+        }
         small(regions, buffer_image_copy, |v| unsafe { ctx().device.cmd_copy_buffer_to_image(cmd, src, dst, layout(l), v) });
     }
     fn copy_image_to_buffer(cmd: vk::CommandBuffer, src: vk::Image, l: Layout, dst: vk::Buffer, regions: &[BufferImageCopy]) {
         small(regions, buffer_image_copy, |v| unsafe { ctx().device.cmd_copy_image_to_buffer(cmd, src, layout(l), dst, v) });
     }
     fn copy_image(cmd: vk::CommandBuffer, src: vk::Image, sl: Layout, dst: vk::Image, dl: Layout, regions: &[ImageCopy]) {
+        use ash::vk::Handle;
+        if crate::arrival::image_handle_watched(dst.as_raw()) {
+            let parts:Vec<_>=regions.iter().map(|r|serde_json::json!({"mip":r.dst_subresource.mip_level,"first_layer":r.dst_subresource.base_array_layer,"layers":r.dst_subresource.layer_count,"source_mip":r.src_subresource.mip_level,"source_layer":r.src_subresource.base_array_layer,"source_handle":src.as_raw()})).collect();
+            crate::arrival::image_copy(dst.as_raw(),"copy-image",serde_json::json!(parts));
+        }
         let f = |r: &ImageCopy| vk::ImageCopy { src_subresource: layers(r.src_subresource), src_offset: offset3(r.src_offset), dst_subresource: layers(r.dst_subresource), dst_offset: offset3(r.dst_offset), extent: extent3(r.extent) };
         small(regions, f, |v| unsafe { ctx().device.cmd_copy_image(cmd, src, layout(sl), dst, layout(dl), v) });
     }

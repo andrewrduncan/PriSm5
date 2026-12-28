@@ -93,7 +93,7 @@ pub const COMMANDS: &[&str] = &[
     "watchwrites", "emucheck", "probe", "treecheck", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "findsize", "setsize", "frametimes", "gputimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
-    "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
+    "arrival", "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "memscan", "panel", "fds", "peek", "quit",
 ];
 
@@ -1232,6 +1232,16 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 let name: String = parts.next().unwrap_or("taa").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == ':').collect();
                 *gpu::exec::TAA_DUMP.lock() = Some(name);
                 Ok(())
+            }
+            "arrival" => {
+                let label=parts.next().unwrap_or("snapshot");
+                if label=="finish" { crate::arrival::record(serde_json::json!({"kind":"finish"}));crate::arrival::flush();Ok(()) }
+                else {
+                    let mark=crate::arrival::mark(label)?;
+                    let n=gpu::images::with(|im|im.arrival_layers(&mark.label))?;
+                    info!("arrival {}: {n} array incarnations/mips saved; next consuming frame records GPU-bound buffers",mark.label);
+                    Ok(())
+                }
             }
             "imgpng" => {
                 // Diagnosis: `imgpng <hex address> <name>`: the GPU image at that guest address as
