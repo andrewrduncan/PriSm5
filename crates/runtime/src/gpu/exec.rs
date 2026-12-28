@@ -9083,6 +9083,37 @@ struct ArrivalBufferCopy {
     mark:crate::arrival::Mark, base:u64, shader:u64, resource:usize, size:u64,
     buf:hal::Buffer, mem:hal::Memory, ptr:*mut u8, recorded_ms:f64,
 }
+
+#[cfg(all(test, gpu_vulkan))]
+mod arrival_retirement_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run alone under the EVO turn lock"]
+    fn deferred_arrival_finish_keeps_readback_until_batch_completion() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let expected: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let (src, src_mem, src_ptr) = hal::host_buffer(4096, hal::BufUsage::TRANSFER_SRC).unwrap();
+        unsafe { std::slice::from_raw_parts_mut(src_ptr, 4096).copy_from_slice(&expected); }
+        let (buf, mem, ptr) = hal::host_buffer(4096, hal::BufUsage::TRANSFER_DST).unwrap();
+        let mut exec = Exec::new("gpu-gfx-par-arrival-fixture").unwrap();
+        exec.set_deferred();
+        exec.set_par_worker();
+        let cmd = exec.cmd();
+        hal::Cmd::raw(cmd).copy_buffer(src, buf, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: 4096 }]);
+        let barrier = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[barrier], &[]);
+        exec.arrival_finish(vec![ArrivalBufferCopy {
+            mark: crate::arrival::fixture_mark(), base: 0, shader: 0, resource: 0,
+            size: 4096, buf, mem, ptr, recorded_ms: crate::arrival::stamp(),
+        }]);
+        // On the broken path this fails BEFORE submitting the command that now names
+        // freed memory. A regression failure must never deliberately fault the GPU.
+        assert!(!exec.stopped, "finishing a readback must not flush/stop a deferred worker");
+        hal::free_buffer(src, src_mem);
+    }
+}
 struct Tap {
     buf: hal::Buffer,
     ptr: *mut u8,
