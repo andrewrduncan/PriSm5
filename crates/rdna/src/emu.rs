@@ -1840,6 +1840,28 @@ impl<'a, E: Env> Group<'a, E> {
                     }
                 }
                 "v_cvt_f32_f16" => Self::fres(&v, half_to_f32(us(0)? as u16)),
+                // Exact f32 widenings retain every f16 value, including denormals. The
+                // non-IEEE min/max NaN and signed-zero rules are shared with f32;
+                // med3 with any NaN is min3, rather than the finite median.
+                "v_min3_f16" | "v_max3_f16" | "v_med3_f16" => {
+                    let a = self.fsrc16(w, ins, &v, 0, l)?;
+                    let b = self.fsrc16(w, ins, &v, 1, l)?;
+                    let c = self.fsrc16(w, ins, &v, 2, l)?;
+                    let x = match name {
+                        "v_min3_f16" => fmin(fmin(a, b), c),
+                        "v_max3_f16" => fmax(fmax(a, b), c),
+                        _ => med3_f32(a, b, c),
+                    };
+                    let h = f32_to_half(f32::from_bits(Self::fres(&v, x))) as u32;
+                    let old = self.waves[w].v[(v.dst & 255) as usize][l];
+                    if v.sdwa.is_some() {
+                        h
+                    } else if v.opsel & 8 != 0 {
+                        (old & 0xFFFF) | (h << 16)
+                    } else {
+                        (old & 0xFFFF_0000) | h
+                    }
+                }
                 // f16 arithmetic: exact in f64 (11-bit significands, exponents within 2^-24..2^16), one
                 // rounding to f16; the destination's other half is kept (the high half with op_sel[3]).
                 "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_min_f16" | "v_max_f16" | "v_exp_f16" | "v_rcp_f16" | "v_ldexp_f16" => {
@@ -3469,6 +3491,76 @@ mod volume_tests {
             nsa: [0; 12],
         }
     }
+    fn run_half_trinary(name: &str, values: [u32; 3], mods: crate::asm::Mods) -> u32 {
+        use crate::asm::{Asm, Src::V};
+        let mut a = Asm::new();
+        a.vop3(name, 3, &[V(0), V(1), V(2)], mods);
+        a.end();
+        let code = crate::decode_program(&a.words()).unwrap();
+        let mut env = Volume { nan: false };
+        let mut l = launch();
+        l.local_size = [1, 1, 1];
+        let mut g = Group::new(&code, &mut env, l);
+        for (i, value) in values.into_iter().enumerate() {
+            g.waves[0].v[i][0] = value;
+        }
+        g.waves[0].v[3][0] = 0xCAFE_BABE;
+        g.run(100).unwrap();
+        g.waves[0].v[3][0]
+    }
+
+    #[test]
+    fn half_trinary_selects_halves_modifies_sources_and_preserves_other_half() {
+        use crate::asm::Mods;
+        let words = [0xC400_3C00, 0xC500_4000, 0xC600_4200]; // low: 1,2,3; high: -4,-5,-6
+        for opsel in 0..16 {
+            for abs in 0..8 {
+                for neg in 0..8 {
+                    let mut selected: Vec<f32> = words.iter().enumerate().map(|(k, word)| {
+                        let mut x = half_to_f32((word >> (16 * (opsel >> k & 1))) as u16);
+                        if abs >> k & 1 != 0 { x = x.abs(); }
+                        if neg >> k & 1 != 0 { x = -x; }
+                        x
+                    }).collect();
+                    selected.sort_by(f32::total_cmp);
+                    for (name, index) in [("v_min3_f16", 0), ("v_med3_f16", 1), ("v_max3_f16", 2)] {
+                        let got = run_half_trinary(name, words, Mods { opsel, abs, neg, ..Mods::default() });
+                        let h = f32_to_half(selected[index]) as u32;
+                        let expected = if opsel & 8 == 0 { 0xCAFE_0000 | h } else { (h << 16) | 0xBABE };
+                        assert_eq!(got, expected, "{name} op_sel {opsel:#x} abs {abs} neg {neg}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn half_trinary_nan_zero_denormal_and_output_modifiers() {
+        use crate::asm::Mods;
+        // With any NaN, med3 selects the smallest non-NaN input, not the median.
+        for values in [[0x7D01, 0x4000, 0x3C00], [0x4000, 0x7E00, 0x3C00], [0x4000, 0x3C00, 0xFE01]] {
+            for (name, expected) in [("v_min3_f16", 0x3C00), ("v_med3_f16", 0x3C00), ("v_max3_f16", 0x4000)] {
+                assert_eq!(run_half_trinary(name, values, Mods::default()) & 0xFFFF, expected);
+            }
+        }
+        for name in ["v_min3_f16", "v_med3_f16", "v_max3_f16"] {
+            let got = run_half_trinary(name, [0x7E00, 0x7D01, 0xFE01], Mods::default()) as u16;
+            assert!(half_to_f32(got).is_nan());
+            for values in [[0x7E00, 0x7D01, 0x3C00], [0x7E00, 0x3C00, 0x7D01], [0x3C00, 0x7E00, 0x7D01]] {
+                let high = values.map(|h| (h << 16) | 0x4400);
+                assert_eq!(run_half_trinary(name, high, Mods { opsel: 15, ..Mods::default() }), 0x3C00_BABE);
+            }
+        }
+        assert_eq!(run_half_trinary("v_min3_f16", [0, 0x8000, 0], Mods::default()) & 0xFFFF, 0x8000);
+        assert_eq!(run_half_trinary("v_max3_f16", [0x8000, 0, 0x8000], Mods::default()) & 0xFFFF, 0);
+        assert_eq!(run_half_trinary("v_min3_f16", [1, 2, 3], Mods::default()) & 0xFFFF, 1);
+        for (omod, expected) in [(0, 0x3800), (1, 0x3C00), (2, 0x4000), (3, 0x3400)] {
+            assert_eq!(run_half_trinary("v_min3_f16", [0x3800, 0x4000, 0x4200], Mods { omod, ..Mods::default() }) & 0xFFFF, expected);
+        }
+        assert_eq!(run_half_trinary("v_max3_f16", [0x4000, 0x4200, 0x4400], Mods { clamp: true, ..Mods::default() }) & 0xFFFF, 0x3C00);
+        assert_eq!(run_half_trinary("v_min3_f16", [0xBC00, 0x4200, 0x4400], Mods { clamp: true, ..Mods::default() }) & 0xFFFF, 0);
+    }
+
     #[test]
     fn packed_half_arithmetic_selects_and_negates_independent_sources() {
         let mut env = Volume { nan: false };
