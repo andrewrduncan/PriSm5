@@ -6152,7 +6152,21 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // as values, a geometry half counting its output with ballots (a text program), runs in real
     // waves where its subgroups are its waves of 64, `Spec::wave_sg64`, or pair waves without
     // those: Gran Turismo 7's text on Metal.)
-    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || (spec.wave_sg64 || spec.pair_waves) && spec.fused_back != 0) && !one_wave && !exact_waves && needs_masks();
+    // (Pair waves also for lane reads where the waves have parted: only blocks the whole workgroup
+    // runs exchange between barriers, `T::wave_read`, and elsewhere a read stayed in its own half.)
+    let parted_reads = || {
+        spec.wave64
+            && !spec.wave_sg64
+            && pair_waves_refusal(spec, code, structured, one_wave).is_none()
+            && {
+                let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec), starts_full(spec, code));
+                code.iter().any(|i| matches!(i.base_name(), Some("v_readlane_b32" | "v_readfirstlane_b32")) && !u.is_uniform(i.pc))
+            }
+    };
+    // (And a single wave of 64 started with lanes off that would run in lockstep, as real waves do
+    // below: counts of its EXEC took in one lane alone.)
+    let parted_pair = one_wave && lockstep && spec.partial && spec.wave64 && !spec.wave_sg64 && pair_waves_refusal(spec, code, structured, one_wave).is_none();
+    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || (spec.wave_sg64 || spec.pair_waves) && spec.fused_back != 0) && !exact_waves && (parted_pair || !one_wave && (needs_masks() || parted_reads()));
     let masked_waves_why = if masked_waves { real_waves_refusal(spec, code, structured, one_wave) } else { None };
     // Without subgroups of 64: each wave a pair of subgroups of 32, where it can be.
     let (pair, pair_why) = match masked_waves_why {
