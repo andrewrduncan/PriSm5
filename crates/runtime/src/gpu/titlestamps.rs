@@ -107,13 +107,17 @@ fn replace(s: Stamp, t: u64) -> bool {
         return false;
     }
     // SAFETY: aligned and mapped guest memory; the title's own accesses are atomic at this size.
-    unsafe {
+    let (changed, observed) = unsafe {
         if s.wide {
-            AtomicU64::from_ptr(::platform::guestspace::host(s.addr as u64) as *mut u64).compare_exchange(s.first, t, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            let r=AtomicU64::from_ptr(::platform::guestspace::host(s.addr as u64) as *mut u64).compare_exchange(s.first, t, Ordering::AcqRel, Ordering::Relaxed);
+            (r.is_ok(),r.unwrap_or_else(|v|v))
         } else {
-            AtomicU32::from_ptr(::platform::guestspace::host(s.addr as u64) as *mut u32).compare_exchange(s.first as u32, t as u32, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            let r=AtomicU32::from_ptr(::platform::guestspace::host(s.addr as u64) as *mut u32).compare_exchange(s.first as u32, t as u32, Ordering::AcqRel, Ordering::Relaxed);
+            (r.is_ok(),r.unwrap_or_else(|v|v) as u64)
         }
-    }
+    };
+    super::inputtrace::result("timestamp_gpu_correction",s.addr,n,t,Some(observed),Some(changed));
+    changed
 }
 
 /// The profile's line.

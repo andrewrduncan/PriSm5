@@ -1022,6 +1022,15 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 info!("trace clears {} at flip {flip}", if on { "on" } else { "off" });
                 Ok(())
             }
+            "inputtrace" => {
+                let first=parts.next();
+                if first==Some("finish") { gpu::inputtrace::finish() } else {
+                match (first.and_then(|v| v.parse().ok()), parts.next().and_then(|v| v.parse().ok())) {
+                    (Some(first),Some(last)) => gpu::inputtrace::arm(first,last),
+                    _ => Err("usage: inputtrace <first flip> <last flip>".into()),
+                }
+                }
+            }
             "capture" => {
                 // `capture [<from>-<to>] [dispatches] [images=<base>[,..]]
                 // [buffers=<shader>[,..]] [inputs=<shader>[,..]] [pixel=<x>,<y>]`:

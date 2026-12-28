@@ -4432,10 +4432,14 @@ fn watch() {
         seen = n;
         got.clear();
         if !crate::hosted::drain_faults(&mut got) {
+            super::inputtrace::result("native_fault_ring_overflow",0,0,1,None,None);
             FAULTS[F_LOST].fetch_add(1, Ordering::Relaxed);
         }
         let frame = super::FRAMES.load(Ordering::Relaxed);
         hit.clear();
+        for &(page, write, rip) in &got {
+            super::inputtrace::fault(page, write, rip);
+        }
         if let Some(f) = flog.as_mut() {
             use std::io::Write;
             for &(page, _, rip) in &got {

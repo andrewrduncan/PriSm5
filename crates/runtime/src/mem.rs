@@ -2694,6 +2694,13 @@ pub fn file_read_at(what: &dyn Fn(u64) -> String, buf: &mut [u8], offset: u64,
 /// What guest [base, base+len) looks like now (diagnostics): its mappings,
 /// the operating system's regions, the write tracking's page states and the
 /// last view split.
+pub(crate) fn input_trace_mapping(base: u64, len: u64) -> String {
+    let Some(st) = MEM.try_lock() else { return "mapping table busy".into() };
+    st.overlapping(base,base.saturating_add(len.max(1))).iter().take(4).map(|v|
+        format!("{:#x}+{:#x} {:?} prot {:#x} phys {:#x} offset {:#x} born {} '{}'",v.start,v.size,v.kind,v.prot,v.phys,v.off,v.born,v.name)
+    ).collect::<Vec<_>>().join("; ")
+}
+
 pub fn describe_host(base: u64, len: u64) -> String {
     let end = base.saturating_add(len.max(1));
     let mut out = format!("{base:#x}+{len:#x}:");

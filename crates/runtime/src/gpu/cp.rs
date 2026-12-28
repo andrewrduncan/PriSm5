@@ -1943,6 +1943,7 @@ fn cpu_timestamp(a: u64) -> Option<u64> {
     super::fe2::c4_cp_target(a, 8);
     let t = gpu_clock();
     unsafe { wr64(a, t) };
+    super::inputtrace::result("timestamp_cpu_value",a,8,t,None,None);
     TS_CPU.fetch_add(1, Ordering::Relaxed);
     Some(t)
 }
@@ -2690,6 +2691,7 @@ fn latch_waits(addr: u64, bytes: u64) {
 /// for 1 at 0x11d37ff7e0, which acb0x20's GPU-side write had set ("recorded
 /// writes none").
 pub(super) fn gpu_label_written(queue: &str, addr: u64, value: u64, bytes: u8) {
+    super::inputtrace::result("gpu_label_complete",addr,bytes as u64,value,None,None);
     record_label_write(addr, value);
     super::labelhold::landed(queue, addr, value);
     let mut woke: Vec<u64> = Vec::new();
@@ -7371,6 +7373,7 @@ impl Cp {
         }
         ZPASS_DUMPS.fetch_add(1, Ordering::Relaxed);
         let v = next_zpass();
+        super::inputtrace::result("occlusion_dump_issued",a,ZPASS_BYTES,v,None,None);
         if self.gpu_cp_store(a, ZPASS_BYTES, v, None, false, |e| e.gpu_cp_counters(a, v)) {
             return;
         }
@@ -7503,6 +7506,7 @@ impl Cp {
                 e.write_late_labels();
             }
             self.sync();
+            super::inputtrace::cp_read(&self.name, self.cur_opcode as u32, self.cur_packet, reads);
             return true;
         }
         let mut waited = false;
@@ -7518,6 +7522,7 @@ impl Cp {
                 SYNC_BY_OPCODE[k].fetch_add(1, Ordering::Relaxed);
             }
         }
+        super::inputtrace::cp_read(&self.name, self.cur_opcode as u32, self.cur_packet, reads);
         waited
     }
 

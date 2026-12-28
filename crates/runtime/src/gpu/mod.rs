@@ -30,6 +30,7 @@ pub mod firsttex;
 pub mod hitch;
 pub mod runprobe;
 pub mod smalltrack;
+pub(crate) mod inputtrace;
 /// Run-time switches for A/B measurements within one run (`tune <name>
 /// <value>`; slowly varying load from other GPU users cancels out), each
 /// seeded from its environment variable.

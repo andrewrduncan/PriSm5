@@ -12742,7 +12742,7 @@ static DONE: Mutex<u64> = Mutex::new(0);
 static TRACK_DONE: Mutex<Vec<(u64, Vec<(u64, u64)>)>> = Mutex::new(Vec::new());
 
 fn note_track_writes(seq: u64, writes: impl Iterator<Item = (u64, u64)>) {
-    let v: Vec<(u64, u64)> = writes.filter(|&(a, n)| super::track::may_have_region(a, n)).collect();
+    let v: Vec<(u64, u64)> = writes.inspect(|&(a,n)| super::inputtrace::submitted(seq,a,n)).filter(|&(a, n)| super::track::may_have_region(a, n)).collect();
     if !v.is_empty() {
         #[cfg(target_os = "linux")]
         note_native_handoff_effect(seq);
@@ -12752,6 +12752,7 @@ fn note_track_writes(seq: u64, writes: impl Iterator<Item = (u64, u64)>) {
 
 /// `TRACK_DONE`: the announcements of batches up to `seq` (all completed).
 fn track_completed(seq: u64) {
+    super::inputtrace::completed(seq);
     let due: Vec<(u64, u64)> = {
         let mut g = TRACK_DONE.lock();
         if g.is_empty() {
@@ -33173,6 +33174,7 @@ impl Exec {
             p = shaders::prepare_compute(cp, wave64)?;
         }
         p = shaders::ordinary_after_refusal(p)?;
+        super::inputtrace::bindings(&self.name, &p, groups);
         taa_probe(&p);
         if super::passmap::armed() {
             super::passmap::dispatch(&self.name, &p, groups);
