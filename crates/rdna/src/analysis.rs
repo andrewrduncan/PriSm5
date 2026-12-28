@@ -743,7 +743,7 @@ pub struct TableLayout {
     pub start: u32,
     pub stride: u32,
     pub add: i32,
-    /// The only entries loads pick (a constant offset: one).
+    /// The only entries loads pick, when constant or proven finite.
     pub count: Option<u32>,
     /// 128-bit T#s (MIMG R128): an entry is its first 16 bytes, words 4-7 read as 0 whatever
     /// follows them (records whose next fields are not a T#'s: a decal list's).
@@ -829,6 +829,10 @@ pub struct Plan {
     /// Per such load: its immediate offset, its whole offset when constant, and a number its
     /// offset register is known to be a multiple of (`TableLayout::of`).
     pub table_offsets: HashMap<u32, (u32, Option<u32>, u32)>,
+    /// Proven inclusive byte-offset bounds of scalar table loads.
+    pub table_ranges: HashMap<u32, (u32, u32, u32)>,
+    /// Proven finite scalar load offsets, used as an exact checked storage-table list.
+    pub finite_tables: HashMap<u32, Vec<u32>>,
     /// By image instruction: the table load its T# came from, where the table is listed under
     /// another load of the same list of textures (`Resource::table`). Each has its own index.
     pub inst_tables: HashMap<u32, u32>,
@@ -986,6 +990,8 @@ struct State {
     /// Numbers (above 1) that SGPRs not otherwise known are multiples of: an index times the
     /// size of what it indexes.
     mult: Vec<(u16, u32)>,
+    /// Nonwrapping unsigned bounds; conflicting incoming ranges are forgotten.
+    ranges: Vec<(u16, (u32, u32, u32))>,
     /// SGPRs not otherwise known that hold a known value plus a multiple of a number: a list's
     /// start in a pool plus an index times its entries' size.
     sums: Vec<(u16, Prov, u32)>,
@@ -1304,7 +1310,9 @@ impl State {
     }
     /// Merges another path's state into this one; returns whether it changed.
     fn merge(&mut self, o: &State) -> bool {
-        let mut changed = false;
+        let n = self.ranges.len();
+        self.ranges.retain(|r| o.ranges.contains(r));
+        let mut changed = n != self.ranges.len();
         let mut mult = Vec::new();
         if !self.mult.is_empty() || !o.mult.is_empty() {
             for r in 0..self.s.len() as u16 {
@@ -1484,6 +1492,7 @@ impl State {
     fn set(&mut self, r: u16, p: Prov) {
         if (r as usize) < self.s.len() && r != crate::OP_NULL {
             self.s[r as usize] = p;
+            self.ranges.retain(|x| x.0 != r);
             if !self.saved.is_empty() {
                 self.saved.retain(|&x| x != r && x + 1 != r);
             }
@@ -2092,7 +2101,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     let writes: Vec<std::ops::Range<u16>> = code.iter().map(written_vgprs).collect();
     let input = |v: u16| code.iter().zip(&writes).find_map(|(i, w)| if crate::wavered::reads_vgpr(i, v) { Some(true) } else { w.contains(&v).then_some(false) }) == Some(true);
     let written = defaulted.iter().copied().filter(|&v| v < 32 && input(v)).collect();
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, scc_e: None, facts: Vec::new(), tags: Vec::new(), carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new(), words: words.then(|| std::sync::Arc::new(WordsRun { reads: crate::flat::flat_reads(code), user_sgprs: user_sgprs.min(32) })) };
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, scc_e: None, facts: Vec::new(), tags: Vec::new(), carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), ranges: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new(), words: words.then(|| std::sync::Arc::new(WordsRun { reads: crate::flat::flat_reads(code), user_sgprs: user_sgprs.min(32) })) };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -2206,7 +2215,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         }
         // (Where the s_buffer_loads read stays noted for the blocks after this one, which may
         // calculate with a loaded word, `list_word`. They are done again if it changes.)
-        scratch = Plan { joined, table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_sums: std::mem::take(&mut scratch.table_sums), flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
+        scratch = Plan { joined, table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_ranges: std::mem::take(&mut scratch.table_ranges), table_sums: std::mem::take(&mut scratch.table_sums), flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
         if follow && visits[b] > 0 && noted(&scratch) != before {
             for x in 0..starts.len() {
                 if entry[x].is_some() && x != b && !queued[x] {
@@ -2286,13 +2295,14 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     if follow {
         // What the loads read, as it was found: a loop's body may come before the load whose word
         // it calculates with.
-        (plan.table_loads, plan.table_offsets, plan.table_sums) = (scratch.table_loads, scratch.table_offsets, scratch.table_sums);
+        (plan.table_loads, plan.table_offsets, plan.table_sums, plan.table_ranges) = (scratch.table_loads, scratch.table_offsets, scratch.table_sums, scratch.table_ranges);
     }
     for b in 0..starts.len() {
         let Some(mut st) = entry[b].clone() else { continue };
         for (ins, w) in code[starts[b]..end(b)].iter().zip(&writes[starts[b]..end(b)]) {
             if follow && plan.table_loads.remove(&ins.pc).is_some() {
                 plan.table_offsets.remove(&ins.pc);
+                plan.table_ranges.remove(&ins.pc);
                 plan.table_sums.remove(&ins.pc);
             }
             step(&mut st, ins, w, &mut plan, force);
@@ -2444,6 +2454,7 @@ fn wave32_by_code(code: &[Inst]) -> bool {
 
 /// Transfer function of one instruction (records resources/loads in `plan`).
 fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Plan, force: &HashSet<u32>) {
+    let range = result_range(st, ins);
     let multiple = result_multiple(st, ins);
     let tag = scaled_tag(st, ins);
     let sum = if st.follow { result_sum(st, ins) } else { None };
@@ -2515,6 +2526,15 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
         st.mult.push((ins.sdst(), multiple));
         st.mult.sort_unstable();
     }
+    // These scalar results are not otherwise modelled by step_values.
+    let name = ins.base_name().unwrap_or("");
+    if ins.enc == Enc::Smem && matches!(name, "s_memtime" | "s_memrealtime") {
+        st.ranges.retain(|x| x.0 != ins.sdst() && x.0 != ins.sdst() + 1);
+    }
+    if ins.enc == Enc::Vop2 && (name.contains("_co_") || name.contains("_ci_")) {
+        st.ranges.retain(|x| x.0 != crate::OP_VCC_LO && x.0 != crate::OP_VCC_HI);
+    }
+    if let Some(range) = range.filter(|_| ins.sdst() < crate::OP_VCC_LO) { st.ranges.push((ins.sdst(), range)); }
     if let Some((from, m)) = sum.filter(|_| st.get(ins.sdst()) == Prov::Unknown) {
         st.sums.push((ins.sdst(), from, m));
     }
@@ -2728,6 +2748,44 @@ fn result_sum(st: &State, ins: &Inst) -> Option<(Prov, u32)> {
     let (from, r, p) = if known(&y) { (y, a, x) } else if by == 0 && known(&x) { (x, b, y) } else { return None };
     let m = st.multiple(&p, r).checked_shl(by).filter(|&m| m >= 4 && m % 4 == 0 && m <= 1 << 16)?;
     matches!(p, Prov::Unknown | Prov::Table(..)).then_some((from, m))
+}
+
+/// Bounds are independent of descriptor provenance: even a GPU-produced word has a
+/// finite unsigned bitfield. Reject wrapping arithmetic and forget unsupported writes.
+fn result_range(st: &State, ins: &Inst) -> Option<(u32, u32, u32)> {
+    let get = |r| {
+        // EXEC, VCC and other special SGPRs have implicit writers. Their bits
+        // may be the unknown input of BFE, but never a bound or its constant spec.
+        if (crate::OP_VCC_LO..128).contains(&r) { return None; }
+        match src_operand(st, ins, r) {
+            Prov::Const(k) => Some((k, k, 0)),
+            _ => st.ranges.iter().find(|x| x.0 == r).map(|x| x.1),
+        }
+    };
+    let add = |a: (u32, u32, u32), b: (u32, u32, u32)| Some((a.0.checked_add(b.0)?, a.1.checked_add(b.1)?, gcd(a.2, b.2)));
+    match (ins.enc, ins.base_name()?) {
+        (Enc::Sop1, "s_mov_b32") => get(ins.ssrc0()),
+        (Enc::Sop2, "s_bfe_u32") => {
+            let (k, hi, _) = get(ins.ssrc1())?;
+            if k != hi { return None; }
+            let width = (k >> 16 & 127).min(32 - (k & 31));
+            Some((0, if width == 32 { u32::MAX } else { (1u32 << width) - 1 }, 1))
+        }
+        (Enc::Sop2, "s_lshl_b32") => {
+            let (k, hi, _) = get(ins.ssrc1())?;
+            if k != hi { return None; }
+            let (lo, hi, step) = get(ins.ssrc0())?;
+            let factor = 1u32 << (k & 31);
+            Some((lo.checked_mul(factor)?, hi.checked_mul(factor)?, step.checked_mul(factor)?))
+        }
+        (Enc::Sop2, "s_add_u32" | "s_add_i32") => add(get(ins.ssrc0())?, get(ins.ssrc1())?),
+        (Enc::Sopk, "s_addk_i32") => {
+            let (lo, hi, step) = get(ins.sdst())?;
+            let k = ins.simm16() as i16 as i32;
+            Some((u32::try_from(lo as i64 + k as i64).ok()?, u32::try_from(hi as i64 + k as i64).ok()?, step))
+        }
+        _ => None,
+    }
 }
 
 /// What the result of a scalar instruction that scales or sums offsets is a multiple of (1:
@@ -3168,6 +3226,10 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                             let at = bias.wrapping_add(ins.smem_offset() as u32);
                             plan.table_loads.insert(ins.pc, vec![Prov::PtrLo(p.clone(), at), Prov::PtrHi(p, at)]);
                             plan.table_offsets.insert(ins.pc, (0, None, st.multiple(&st.get(soff), soff)));
+                            match st.ranges.iter().find(|x| x.0 == soff) {
+                                Some((_, range)) => { plan.table_ranges.insert(ins.pc, *range); }
+                                None => { plan.table_ranges.remove(&ins.pc); }
+                            }
                             for k in 0..n {
                                 st.set(d + k as u16, Prov::Table(ins.pc, k as u8));
                             }
@@ -3290,7 +3352,20 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let table = match dwords.first() {
                 Some(&Prov::Table(pc, first)) if dwords.iter().enumerate().all(|(k, p)| *p == Prov::Table(pc, first + k as u8) || r128 && k >= 4 && *p == Prov::Const(0)) => plan.table_loads.get(&pc).cloned().map(|v| {
                     let (at, constant, multiple) = plan.table_offsets.get(&pc).copied().unwrap_or((0, None, 1));
-                    (pc, TableLayout { r128, ..TableLayout::of(v.len() == 2, at, constant, first as u32, multiple) }, v)
+                    let mut layout = TableLayout { r128, ..TableLayout::of(v.len() == 2, at, constant, first as u32, multiple) };
+                    if let Some(&(lo, hi, step)) = plan.table_ranges.get(&pc).filter(|_| store) {
+                        if step >= 32 && lo <= hi && (hi - lo) % step == 0 {
+                            let count = (hi - lo) / step + 1;
+                            if count <= crate::translate::IMAGE_TABLE_LEN {
+                                layout.start = lo + 4 * first as u32;
+                                layout.stride = step;
+                                layout.add = if step > 32 { (lo as i32).wrapping_neg() } else { 4 * first as i32 };
+                                layout.count = Some(count);
+                                plan.finite_tables.insert(pc, (0..count).map(|k| lo + k * step).collect());
+                            }
+                        }
+                    }
+                    (pc, layout, v)
                 }),
                 _ => None,
             };
@@ -3503,6 +3578,45 @@ mod tests {
         lane.extend(&words[2..]);
         let plan = analyze(&crate::decode_program(&lane).unwrap(), 16, 0);
         assert_eq!(plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).count(), 1);
+    }
+
+    #[test]
+    fn finite_bitfield_offsets_name_written_table_entries() {
+        let program = |shift: u32, overwrite: bool| {
+            let mut w = vec![sop2("s_bfe_u32", 64, 107, LIT), 0x50010,
+                sop2("s_lshl_b32", 27, 64, 128 + shift)];
+            // SOPK s_addk_i32 s27, 0x830.
+            let op = op_of(crate::tables::SOPK, "s_addk_i32");
+            w.push(0xb0000000 | op << 23 | 27 << 16 | 0x830);
+            if overwrite { w.push(sop1("s_mov_b32", 27, 107)); }
+            w.extend(smem("s_load_dwordx8", 20, 0, Some(27), 0));
+            w.extend([0xf020_0708, 0x0005_000c, 0xbf81_0000]);
+            analyze(&crate::decode_program(&w).unwrap(), 2, 0)
+        };
+        let p = program(5, false);
+        let (r, t) = p.resources.iter().enumerate().find(|(_, r)| r.kind == ResKind::ImageTable).unwrap();
+        assert!(t.written);
+        assert_eq!(p.finite_tables[&t.table.unwrap()], (0..32).map(|k| 0x830 + 32 * k).collect::<Vec<_>>());
+        assert_eq!((t.layout.start, t.layout.stride, t.layout.count), (0x830, 32, Some(32)));
+        assert!(crate::translate::pick_info_offset(&p, r).is_some());
+        // Overflow and an unsupported replacement must never invent a finite list.
+        for p in [program(31, false), program(5, true)] {
+            assert!(p.resources.iter().filter(|r| r.kind == ResKind::ImageTable).all(|r| r.layout.count.is_none()));
+        }
+    }
+
+    #[test]
+    fn finite_offset_ranges_do_not_survive_conflicting_paths() {
+        // Each path writes a different finite bitfield range to s64. At their
+        // join an unknown value must remain unknown, rather than taking one path.
+        let mut w = vec![sopc("s_cmp_eq_u32", 107, 128), 0xbf850003,
+            sop2("s_bfe_u32", 64, 107, LIT), 0x50010, 0xbf820002,
+            sop2("s_bfe_u32", 64, 107, LIT), 0x60010,
+            sop2("s_lshl_b32", 27, 64, 133)];
+        w.extend(smem("s_load_dwordx8", 20, 0, Some(27), 0));
+        w.extend([0xf020_0708, 0x0005_000c, 0xbf81_0000]);
+        let p = analyze(&crate::decode_program(&w).unwrap(), 2, 0);
+        assert!(p.finite_tables.is_empty());
     }
 
     /// An array of structures with the T#s a workgroup writes, by its number: each is an entry.

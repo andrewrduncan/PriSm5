@@ -11222,6 +11222,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                             _ => return Err(unnamed()),
                         }
                     }
+                    None if plan.finite_tables.contains_key(&pc) => {
+                        let at = plan.finite_tables[&pc].clone();
+                        if at.is_empty() || at.len() > rdna::translate::IMAGE_TABLE_LEN as usize { return Err(unlisted()); }
+                        let first = at[0];
+                        (at, first)
+                    }
                     None if by_group => {
                         let (from, step) = (res.layout.start - res.layout.first(), res.layout.stride);
                         let last = v.extent().checked_sub(res.layout.start as u64 + size as u64).ok_or_else(unnamed)? / step as u64;
