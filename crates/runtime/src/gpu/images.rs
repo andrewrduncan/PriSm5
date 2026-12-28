@@ -716,6 +716,23 @@ impl ClearedHtile {
         }
     }
 
+    /// The contents were copied into a replacement image: its next draw owes the same
+    /// HTILE expansion. Publish once, so a same-slot move never exposes a false zero to
+    /// the lock-free check while the image cache is locked.
+    fn moved(&mut self, old: ImageKey, new: ImageKey) {
+        if old == new { return; }
+        let Some(blocks) = self.0.remove(&old) else { return };
+        let dst = self.0.entry(new).or_default();
+        for (meta, len) in blocks {
+            if let Some(block) = dst.iter_mut().find(|b| b.0 == meta) {
+                block.1 = block.1.max(len);
+            } else {
+                dst.push((meta, len));
+            }
+        }
+        self.publish();
+    }
+
     fn take(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
         let blocks = self.0.remove(key).unwrap_or_default();
         if !blocks.is_empty() {
@@ -17178,6 +17195,7 @@ impl Images {
                 });
                 let copied = self.map[&old].copied_depth(new_key, image, mem, bytes);
                 self.map_insert(new_key, copied);
+                self.htile_cleared.moved(old, new_key);
             }
             self.release_detile(vec![buf]);
         }
