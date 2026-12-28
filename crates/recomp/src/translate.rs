@@ -577,6 +577,8 @@ struct Emitter<'a> {
     far: HashSet<u64>,
     /// Where the stubs `dispatch` and `ret_miss` name were placed.
     island: usize,
+    /// The thunk room of each island ([`thunk_words`]).
+    thunk_words: usize,
 }
 
 /// A blob's code between copies of the dispatch stubs: `b` and `bl` reach ±32 Mi words (128
@@ -587,15 +589,19 @@ const ISLAND_WORDS: usize = 1 << 24;
 /// Room in each island (and after the stubs) for code made while the translation runs: an
 /// access patched to reach relocated guest memory (`rt::relocate_fault`) branches to code
 /// placed here, within a branch's reach (islands are 64 MiB apart, a branch reaches 128 MiB).
-/// Filled with [`THUNK_MARK`] until used. 512 KiB: some 6000 thunks a room, and each access
+/// Filled with [`THUNK_MARK`] until used. 512 KiB is some 6000 thunks a room, and each access
 /// has two or three rooms in reach (128 KiB ran out in Madden with all its memory relocated,
-/// `DS_RELOCATE_ALL`).
-pub const THUNK_WORDS: usize = 1 << 17;
+/// `DS_RELOCATE_ALL`); 512 KiB ran out in Gran Turismo 7, whose pools nearly all lie where macOS
+/// lets nothing be mapped: 64 MiB of code, over 32,000 accesses patched before its first race. So
+/// a room is a sixteenth of the code, from 512 KiB up to 4 MiB.
+pub fn thunk_words(code_bytes: u64) -> usize {
+    (code_bytes as usize / 16 / 4).clamp(1 << 17, 1 << 20) & !3
+}
 /// `udf #0x5054`: a word of unused thunk room (no translation emits it otherwise).
 pub const THUNK_MARK: u32 = 0x0000_5054;
 
-fn thunk_area(a: &mut Asm) {
-    for _ in 0..THUNK_WORDS {
+fn thunk_area(a: &mut Asm, words: usize) {
+    for _ in 0..words {
         a.emit(THUNK_MARK);
     }
 }
@@ -879,7 +885,7 @@ fn stubs(e: &mut Emitter) -> Stubs {
 
     let fail = a.len() as u32;
     a.brk(0x5e);
-    thunk_area(a);
+    thunk_area(a, e.thunk_words);
     Stubs { dispatch, enter, exit, fail, ret_miss }
 }
 
@@ -966,7 +972,7 @@ impl More {
             }
             a.emit(0x1400_0000 | (d as u32 & 0x03ff_ffff));
         }
-        let mut em = Emitter { a, blob: at, labels: HashMap::new(), dispatch: dispatch_l, ret_miss: ret_miss_l, stats: &mut stats, pcmap: Vec::new(), patches: &self.patches, far: HashSet::new(), island: 0 };
+        let mut em = Emitter { a, blob: at, labels: HashMap::new(), dispatch: dispatch_l, ret_miss: ret_miss_l, stats: &mut stats, pcmap: Vec::new(), patches: &self.patches, far: HashSet::new(), island: 0, thunk_words: 0 };
         for &t in targets.iter().chain(entries.iter()) {
             em.label(t);
         }
@@ -1131,7 +1137,7 @@ pub fn translate_patched(img: &Image, patches: &crate::patches::Applied) -> Resu
         let mut a = Asm::new();
         let dispatch = a.label();
         let ret_miss = a.label();
-        let mut em = Emitter { a, blob, labels: HashMap::new(), dispatch, ret_miss, stats: &mut stats, pcmap: Vec::new(), patches, far: std::mem::take(&mut far), island: 0 };
+        let mut em = Emitter { a, blob, labels: HashMap::new(), dispatch, ret_miss, stats: &mut stats, pcmap: Vec::new(), patches, far: std::mem::take(&mut far), island: 0, thunk_words: thunk_words(img.code.1 - img.code.0) };
         for &t in targets.iter().chain(entries.iter()) {
             em.label(t);
         }
@@ -1145,7 +1151,7 @@ pub fn translate_patched(img: &Image, patches: &crate::patches::Applied) -> Resu
                 (em.dispatch, em.ret_miss) = (em.a.label(), em.a.label());
                 em.island = em.a.len();
                 dispatch_stubs(&mut em.a, em.dispatch, em.ret_miss);
-                thunk_area(&mut em.a);
+                thunk_area(&mut em.a, em.thunk_words);
                 em.stats.islands += 1;
             }
             let insns = match u {
