@@ -2287,7 +2287,16 @@ pub const WATCHDOG_CLAIM_AT: u32 = WATCHDOG_VGPRS_AT + WATCHDOG_VGPRS;
 /// Packed count/base of the immutable user-data block for the sampled dispatch.
 pub const WATCHDOG_USER_META_AT: u32 = WATCHDOG_CLAIM_AT + 1;
 pub const WATCHDOG_USER_AT: u32 = WATCHDOG_USER_META_AT + 1;
-pub const WATCHDOG_DWORDS: u32 = WATCHDOG_USER_AT + SGPR_DATA_USER;
+/// Separate first-owner record for dropped guest stores. The batch owns and
+/// retires it with the watchdog allocation; its claim never aliases that sample.
+pub const STORE_MISS_COUNT_AT: u32 = WATCHDOG_USER_AT + SGPR_DATA_USER;
+pub const STORE_MISS_CLAIM_AT: u32 = STORE_MISS_COUNT_AT + 1;
+pub const STORE_MISS_ADDRESS_AT: u32 = STORE_MISS_COUNT_AT + 2;
+pub const STORE_MISS_PROGRAM_AT: u32 = STORE_MISS_COUNT_AT + 4;
+pub const STORE_MISS_KIND_AT: u32 = STORE_MISS_COUNT_AT + 6;
+pub const STORE_MISS_USER_META_AT: u32 = STORE_MISS_COUNT_AT + 7;
+pub const STORE_MISS_USER_AT: u32 = STORE_MISS_COUNT_AT + 8;
+pub const WATCHDOG_DWORDS: u32 = STORE_MISS_USER_AT + SGPR_DATA_USER;
 /// The first of the record's VGPR dwords (`watchdog_vgprs`).
 pub const WATCHDOG_VGPRS_AT: u32 = WATCHDOG_SGPRS_AT + WATCHDOG_SGPRS;
 /// VGPRs the record keeps with `DS_WATCHDOG_VGPRS=1`: v0-v127 of the stopped invocation.
@@ -6580,7 +6589,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.decorate_binding(v, bnd);
         tr.marks = Some(v);
     }
-    if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
+    if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)
+        || i.name().is_some_and(|n| n.contains("store") || n.contains("atomic"))) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Watchdog);
         tr.decorate_binding(v, bnd);
@@ -9643,6 +9653,55 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
     }
     Ok(())
 }
+
+/// Counts dropped store attempts independently of read feedback. The first
+/// active invocation owns address, program, kind and immutable dispatch users.
+/// Counts are per call (a vector store's independently checked dwords count
+/// separately), across all programs in the owning batch, not per-program totals.
+pub(in crate::translate) fn report_store_miss(tr: &mut T, miss: Word, guest: Word) -> R<()> {
+    use crate::translate::{STORE_MISS_COUNT_AT, STORE_MISS_CLAIM_AT, STORE_MISS_ADDRESS_AT,
+        STORE_MISS_PROGRAM_AT, STORE_MISS_KIND_AT, STORE_MISS_USER_META_AT, STORE_MISS_USER_AT, SGPR_DATA_USER};
+    let Some(record) = tr.watchdog else { return Ok(()) };
+    let active = tr.active()?;
+    let miss = e(tr.b.logical_and(tr.t.bool_, None, miss, active))?;
+    tr.guarded(miss, &mut |tr| {
+        let (u, u64t) = (tr.t.u32, tr.t.u64);
+        let (zero, one) = (tr.u(0), tr.u(1));
+        let scope = tr.u(spirv::Scope::Device as u32);
+        let count_at = tr.u(STORE_MISS_COUNT_AT);
+        let count = e(tr.b.access_chain(tr.t.sb_u32, None, record, [zero, count_at]))?;
+        e(tr.b.atomic_i_add(u, None, count, scope, zero, one))?;
+        let claim_at = tr.u(STORE_MISS_CLAIM_AT);
+        let claim = e(tr.b.access_chain(tr.t.sb_u32, None, record, [zero, claim_at]))?;
+        let old = e(tr.b.atomic_compare_exchange(u, None, claim, scope, zero, zero, one, zero))?;
+        let first = e(tr.b.i_equal(tr.t.bool_, None, old, zero))?;
+        tr.guarded(first, &mut |tr| {
+            let address_lo = e(tr.b.u_convert(u, None, guest))?;
+            let shift = tr.u64c(32);
+            let address_hi = e(tr.b.shift_right_logical(u64t, None, guest, shift))?;
+            let address_hi = e(tr.b.u_convert(u, None, address_hi))?;
+            let (program_lo, program_hi) = tr.code_base()?;
+            let users = tr.spec.user_sgprs.min(SGPR_DATA_USER as u16) as u32;
+            let meta = tr.u(users | (tr.spec.user_base as u32) << 16);
+            let kind = zero;
+            for (at, value) in [(STORE_MISS_ADDRESS_AT, address_lo), (STORE_MISS_ADDRESS_AT+1, address_hi),
+                (STORE_MISS_PROGRAM_AT, program_lo), (STORE_MISS_PROGRAM_AT+1, program_hi),
+                (STORE_MISS_KIND_AT, kind), (STORE_MISS_USER_META_AT, meta)] {
+                let at = tr.u(at);
+                let dst = e(tr.b.access_chain(tr.t.sb_u32, None, record, [zero, at]))?;
+                ok(tr.b.store(dst, value, None, []))?;
+            }
+            for k in 0..users {
+                let value = tr.sgpr_data(k)?;
+                let at = tr.u(STORE_MISS_USER_AT+k);
+                let dst = e(tr.b.access_chain(tr.t.sb_u32, None, record, [zero, at]))?;
+                ok(tr.b.store(dst, value, None, []))?;
+            }
+            Ok(())
+        })
+    })
+}
+
 
 /// After the program: an invocation left with a block still to run was
 /// stopped by the loop watchdog; it records that and the program address.
