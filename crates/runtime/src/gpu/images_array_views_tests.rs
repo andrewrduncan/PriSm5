@@ -96,12 +96,14 @@ fn drawn_unorm_layers_survive_a_larger_srgb_view() {
     crate::hle::kernel::time::init();
     super::super::vk::init().unwrap();
     crate::mem::reserve_guest_range().unwrap();
-    array_view_card(1, 128, 0x0200_0000);
-    array_view_card(128, 1, 0x0300_0000);
+    array_view_card(1, 128, 0x0200_0000, false);
+    array_view_card(128, 1, 0x0300_0000, false);
+    array_view_card(1, 128, 0x0400_0000, true);
+    array_view_card(128, 1, 0x0500_0000, true);
 }
 
 #[cfg(gpu_vulkan)]
-fn array_view_card(from: u16, to: u16, offset: u64) {
+fn array_view_card(from: u16, to: u16, offset: u64, grow: bool) {
     use ash::vk;
     let mut small = Tsharp::decode(&[0; 8]);
     (small.base, small.format, small.ty, small.width, small.height, small.depth, small.sw_mode, small.dst_sel) =
@@ -119,7 +121,14 @@ fn array_view_card(from: u16, to: u16, offset: u64) {
     let vs = module(&draw_shader(true, 0.0));
     let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None).unwrap() };
     with(|im| {
-        let (_, image) = im.view_as(&small, true, 1, Some(hal::ViewDim::D2Array)).unwrap();
+        let image = if grow {
+            let first = Tsharp { depth: 1, ..small };
+            im.view_as(&first, true, 1, Some(hal::ViewDim::D2Array)).unwrap();
+            im.remake(Images::key_of(&first).unwrap(), small.depth, false, false).unwrap();
+            im.map[&key].image
+        } else {
+            im.view_as(&small, true, 1, Some(hal::ViewDim::D2Array)).unwrap().1
+        };
         for (layer, value) in [(0, 0.25), (1, 0.75)] {
             let fs = module(&draw_shader(false, value));
             let stages = [vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
@@ -159,6 +168,7 @@ fn array_view_card(from: u16, to: u16, offset: u64) {
         let originals: Vec<_> = (0..2).map(|layer| im.snapshot_layer(&small, layer).unwrap().1).collect();
         assert!(originals.iter().all(|v| v.iter().all(|&x| x != 0)));
         assert_ne!(originals[0], originals[1], "the two draws write different values");
+        if grow { assert!(im.map[&key].layout.is_some(), "array growth must retain known tiling"); }
         let (_, larger_image) = im.view_as(&large, false, 1, Some(hal::ViewDim::D2Array)).unwrap();
         let old = im.color_to_merge(&bigger).expect("the drawn compatible array must join the sampled array");
         assert_eq!(old, key);

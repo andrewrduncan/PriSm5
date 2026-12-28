@@ -17197,6 +17197,18 @@ impl Images {
             self.one_shot(copy);
         }
         self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+        // Growth changes the layer extent, not the guest tiling. Keep the known
+        // color layout so later compatible views can identify this same memory.
+        if !new_key.ty3d && !new_key.cube && !is_depth(new_key.format) {
+            if let Some(mut t) = prev.layout.filter(|t| matches!(t.ty, 8 | 9 | 12 | 13)) {
+                t.depth = layers;
+                t.base_array = 0;
+                t.ty = if matches!(t.ty, 8 | 12) { 12 } else { 13 };
+                t.raw[3] = (t.raw[3] & 0x0fff_ffff) | (t.ty << 28);
+                t.raw[4] = (t.raw[4] & !0x1fff_1fff) | ((layers - 1) & 0x1fff);
+                self.note_layout(new_key, &t);
+            }
+        }
         self.replaced(old, new_key);
         // (Layers the old image had not: their memory's, where no draw of ours wrote them.)
         if is_depth(new_key.format) && layers > old.layers {
