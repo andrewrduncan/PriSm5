@@ -116,7 +116,7 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
             let mut actual = spec.clone();
             actual.code_base = guess.code_base;
             // (Keyed as a preparation keys it now.)
-            super::shaders::key_learned(h, &insts, &plan, &mut actual.resources);
+            super::shaders::key_learned_spec(h, &insts, &plan, &mut actual);
             {
                 let mut g = guess.clone();
                 if g.lod_stats && !g.batched && super::shaders::cs_lod_rotation() && !actual.lod_stats {
@@ -1510,7 +1510,7 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
             let learned = spec.resources.clone();
             // (Their single formats noted first, as the title's load does.)
             super::shaders::seed_formats(*h, &specs.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
-            super::shaders::key_learned(*h, &insts, &plan, &mut spec.resources);
+            super::shaders::key_learned_spec(*h, &insts, &plan, &mut spec);
             if std::env::var("DS_CB_FORMATS").ok().as_deref() == Some("1") {
                 for (r, l) in spec.resources.iter_mut().zip(learned.iter()) {
                     if matches!(r, rdna::translate::ResSpec::Buffer { format, .. } if *format == rdna::translate::FORMAT_RT) {

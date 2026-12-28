@@ -32918,7 +32918,7 @@ impl Exec {
         // `tune join` 1: a later command of the open batched run without its full
         // preparation (3: only predicted here, and compared with the join after the full
         // preparation below).
-        let join_mode = super::tune::join();
+        let join_mode = if shaders::image_dim_check() { 0 } else { super::tune::join() };
         let mut fast_pred: Option<Vec<u32>> = None;
         if matches!(join_mode, 1 | 3 | 5 | 6) && indirect.is_none() && pre.is_none() && !tess {
             if let Some(mut run) = self.cs_run.take() {
@@ -33201,6 +33201,7 @@ impl Exec {
             self.stop("stores where only the GPU knows");
             return Err(STOPPED.into());
         }
+        shaders::check_image_dims(&p);
         cull_census(&p);
         pcopy_census(&p, groups, indirect.is_some());
         lap.mark(1);
