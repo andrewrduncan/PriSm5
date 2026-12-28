@@ -9081,7 +9081,39 @@ pub(super) fn explain_wait(queue: &str, c: (u64, u64), stages: &[&Prepared]) {
 /// to (`tap cs` lines). `DS_TAP_FROM=<flip>`: only dispatches from that flip on.
 struct ArrivalBufferCopy {
     mark:crate::arrival::Mark, base:u64, shader:u64, resource:usize, size:u64,
-    buf:hal::Buffer, mem:hal::Memory, ptr:*mut u8, recorded_ms:f64,
+    buf:hal::Buffer, mem:hal::Memory, ptr:usize, recorded_ms:f64,
+    #[cfg(test)]
+    completed: Option<std::sync::mpsc::Sender<(Vec<u8>, u64)>>,
+}
+
+/// Owned by the recording slot, then its reset record. Read and free only on
+/// the renderer's release thread after the batch completed. On device loss
+/// these raw handles stay allocated until process cleanup, as do slot buffers.
+fn retire_arrival_readbacks(copies: Vec<ArrivalBufferCopy>, batch: u64) {
+    if copies.is_empty() { return; }
+    for c in copies {
+        let bytes = unsafe { std::slice::from_raw_parts(c.ptr as *const u8, c.size as usize) };
+        let file = crate::run_dir().map(|d| d.join(format!("arrival-{}", c.mark.label)).join(format!("buffer_{:010x}_ps{:010x}_r{}.bin", c.base, c.shader, c.resource)));
+        let mut saved = false;
+        if let Some(p) = &file {
+            if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+            saved = std::fs::write(p, bytes).is_ok();
+        }
+        let stats = crate::arrival::layer_stats(bytes, bytes.len()).unwrap_or_default();
+        crate::arrival::record(serde_json::json!({"kind":"buffer-snapshot","label":c.mark.label,"base":c.base,"size":c.size,"shader":c.shader,"resource":c.resource,"recorded_ms":c.recorded_ms,"recorded_flip":c.mark.frame,"batch":batch,"file":file.map(|p|p.display().to_string()),"saved":saved,"stats":stats,"timeline":"copy recorded after the consuming draw; host read at fenced batch retirement"}));
+        #[cfg(test)]
+        let result = c.completed.map(|sender| (sender, bytes.to_vec()));
+        hal::free_buffer(c.buf, c.mem);
+        #[cfg(test)]
+        if let Some((sender, bytes)) = result { let _ = sender.send((bytes, batch)); }
+    }
+    crate::arrival::flush();
+}
+
+/// Cancellation is the only early-free path: these command buffers were
+/// never submitted, so no GPU operation can reference their destinations.
+fn discard_arrival_readbacks(copies: &mut Vec<ArrivalBufferCopy>) {
+    for c in copies.drain(..) { hal::free_buffer(c.buf, c.mem); }
 }
 
 #[cfg(all(test, gpu_vulkan))]
@@ -9104,13 +9136,41 @@ mod arrival_retirement_tests {
         hal::Cmd::raw(cmd).copy_buffer(src, buf, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: 4096 }]);
         let barrier = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[barrier], &[]);
+        let (completed, result) = std::sync::mpsc::channel();
         exec.arrival_finish(vec![ArrivalBufferCopy {
             mark: crate::arrival::fixture_mark(), base: 0, shader: 0, resource: 0,
-            size: 4096, buf, mem, ptr, recorded_ms: crate::arrival::stamp(),
+            size: 4096, buf, mem, ptr: ptr as usize, recorded_ms: crate::arrival::stamp(),
+            completed: Some(completed),
         }]);
         // On the broken path this fails BEFORE submitting the command that now names
         // freed memory. A regression failure must never deliberately fault the GPU.
         assert!(!exec.stopped, "finishing a readback must not flush/stop a deferred worker");
+        assert_eq!(exec.slots[exec.cur].arrival_readbacks.len(), 1);
+        assert!(result.try_recv().is_err(), "unsubmitted destination must remain owned and unread");
+        exec.submit_for("arrival fixture deferred close");
+        assert!(!exec.stopped);
+        assert_eq!(exec.closed.len(), 1);
+        assert!(result.try_recv().is_err(), "closing a deferred batch must not retire it");
+        let batch = exec.submit_closed().expect("deferred batch submitted");
+        let (bytes, retired_batch) = result.recv_timeout(std::time::Duration::from_secs(10)).expect("readback retired");
+        assert_eq!(retired_batch, batch);
+        assert!(hal::timeline_value(hal::timelines().batches) >= batch, "GPU completion must precede reading/freeing");
+        assert_eq!(bytes, expected);
+        assert!(wait_done_for(batch, std::time::Duration::from_secs(10)));
+        // A cancelled deferred batch frees its destinations without reading them.
+        let (buf, mem, ptr) = hal::host_buffer(4096, hal::BufUsage::TRANSFER_DST).unwrap();
+        let cmd = exec.cmd();
+        hal::Cmd::raw(cmd).copy_buffer(src, buf, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: 4096 }]);
+        let (completed, result) = std::sync::mpsc::channel();
+        exec.arrival_finish(vec![ArrivalBufferCopy {
+            mark: crate::arrival::fixture_mark(), base: 0, shader: 0, resource: 0,
+            size: 4096, buf, mem, ptr: ptr as usize, recorded_ms: crate::arrival::stamp(),
+            completed: Some(completed),
+        }]);
+        exec.submit_for("arrival fixture cancelled close");
+        exec.discard_closed();
+        assert!(exec.slots.iter().all(|s| s.arrival_readbacks.is_empty()));
+        assert!(matches!(result.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
         hal::free_buffer(src, src_mem);
     }
 }
@@ -9352,8 +9412,8 @@ impl Exec {
         self.barrier();
     }
 
-    fn arrival_buffers(&mut self,p:&Prepared,bound:&Bound)->Vec<ArrivalBufferCopy>{
-        if !crate::arrival::buffers_active(){return Vec::new();}
+    fn arrival_buffers(&mut self,p:&Prepared,bound:&Bound){
+        if !crate::arrival::buffers_active(){return;}
         if p.resources.iter().any(|r|matches!(r,Resolved::Image(t) if t.base==crate::arrival::image())) {
             #[cfg(gpu_vulkan)]
             {
@@ -9365,7 +9425,6 @@ impl Exec {
                 }
             }
         }
-        let mut out=Vec::new();
         for (res,r) in p.resources.iter().enumerate(){
             let Resolved::Buffer(v)=r else{continue};
             let Some(n)=v.byte_size().filter(|&n|n>0&&n<=4<<20) else{continue};
@@ -9385,23 +9444,17 @@ impl Exec {
             let b=hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE,hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER,hal::Stages::HOST,&[b],&[]);
             crate::arrival::record(serde_json::json!({"kind":"buffer-copy-recorded","label":mark.label,"base":v.base,"bytes":n,"source_buffer":format!("{:?}",info.buffer),"source_offset":info.offset+skip,"binding_prefix":skip,"shader":p.addr,"resource":res}));
-            out.push(ArrivalBufferCopy{mark,base:v.base,shader:p.addr,resource:res,size:n,buf,mem,ptr,recorded_ms:crate::arrival::stamp()});
+            // Attach immediately to the slot whose command buffer records this copy;
+            // later write annotations may close or rotate that batch.
+            self.arrival_finish(vec![ArrivalBufferCopy{mark,base:v.base,shader:p.addr,resource:res,size:n,buf,mem,ptr:ptr as usize,recorded_ms:crate::arrival::stamp(),
+                #[cfg(test)] completed:None,
+            }]);
         }
-        out
     }
     fn arrival_finish(&mut self,copies:Vec<ArrivalBufferCopy>){
-        if copies.is_empty(){return;}
-        self.flush();
-        for c in copies{
-            let bytes=unsafe{std::slice::from_raw_parts(c.ptr,c.size as usize)};
-            let file=crate::run_dir().map(|d|d.join(format!("arrival-{}",c.mark.label)).join(format!("buffer_{:010x}_ps{:010x}_r{}.bin",c.base,c.shader,c.resource)));
-            let mut saved=false;
-            if let Some(p)=&file{if let Some(d)=p.parent(){let _=std::fs::create_dir_all(d);}saved=std::fs::write(p,bytes).is_ok();}
-            let stats=crate::arrival::layer_stats(bytes,bytes.len()).unwrap_or_default();
-            crate::arrival::record(serde_json::json!({"kind":"buffer-snapshot","label":c.mark.label,"base":c.base,"size":c.size,"shader":c.shader,"resource":c.resource,"recorded_ms":c.recorded_ms,"recorded_flip":c.mark.frame,"file":file.map(|p|p.display().to_string()),"saved":saved,"stats":stats,"timeline":"copy submitted after the consuming draw, host read after batch completion"}));
-            hal::free_buffer(c.buf,c.mem);
-        }
-        crate::arrival::flush();
+        // A parallel/held executor only records work. It must never flush, stop,
+        // read, or free a destination here: the owning batch has not run yet.
+        self.slots[self.cur].arrival_readbacks.extend(copies);
     }
     fn arrival_image_write(&self,p:&Prepared){
         if !crate::arrival::enabled(){return;}
@@ -12699,7 +12752,10 @@ fn releaser_thread(q: usize) {
         // Its slot for the next batch there, unless the recording thread took
         // the reset back (`Exec::begin_batch`).
         let tl = super::timeline::mark();
-        if let Some(x) = r.reset.take() {
+        if let Some(mut x) = r.reset.take() {
+            if !DEVICE_LOST.load(Ordering::Relaxed) {
+                retire_arrival_readbacks(std::mem::take(&mut x.arrival_readbacks), r.seq);
+            }
             if !DEVICE_LOST.load(Ordering::Relaxed) && x.state.compare_exchange(r.seq, u64::MAX, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                 {
                     hal::reset_fence(x.fence).ok();
@@ -15951,6 +16007,9 @@ struct Slot {
     /// Mirror mode: more staging when the batch uploads more than STAGE_SEG
     /// (level loads; freed when the slot is reused).
     stage_extra: Vec<(hal::Buffer, hal::Memory, *mut u8)>,
+    /// Diagnostic copies recorded in this slot's batch; transferred to its
+    /// reset record at submission and released only after GPU completion.
+    arrival_readbacks: Vec<ArrivalBufferCopy>,
     /// Mirror mode's write-backs: the gather kernel's outputs (host memory;
     /// records with the dwords, records of masks) and their sizes (grown
     /// when a batch needs more).
@@ -15983,6 +16042,7 @@ struct SlotReset {
     state: std::sync::Arc<AtomicU64>,
     /// The batch's shadow and batch-start copy segments, for the pool (`seg_give`).
     segs: [Option<Seg>; 2],
+    arrival_readbacks: Vec<ArrivalBufferCopy>,
 }
 
 /// Batch slots made and the buffers they hold (status line `batch slots`):
@@ -16404,6 +16464,7 @@ impl Slot {
                 pre_cap: 0,
                 stage: None,
                 stage_extra: Vec::new(),
+                arrival_readbacks: Vec::new(),
                 mm_out: [(hal::Buffer::default(), hal::Memory::default(), std::ptr::null_mut(), 0); 2],
                 xpre,
                 homes: Vec::new(),
@@ -22318,7 +22379,7 @@ impl Exec {
         // (Recorded whole: nothing names the slot's segments after this but its command buffers.)
         let segs = if seg_pool_on() { [s.take_seg(0), s.take_seg(1)] } else { [None; 2] };
         let more = s.more_pools[..s.pool_at].to_vec();
-        Some(SlotReset { pools: [s.cpool, s.xcpool, s.ccpool], desc_pool: s.desc_pool, more, fence: s.fence, bq: s.bq, state: s.reset_state.clone(), segs })
+        Some(SlotReset { pools: [s.cpool, s.xcpool, s.ccpool], desc_pool: s.desc_pool, more, fence: s.fence, bq: s.bq, state: s.reset_state.clone(), segs, arrival_readbacks: std::mem::take(&mut s.arrival_readbacks) })
     }
 
     /// Creates the current slot when the rotation reached one not made yet
@@ -22800,6 +22861,7 @@ impl Exec {
         }
         self.end_rendering();
         hal::end(self.cmd()).ok();
+        discard_arrival_readbacks(&mut self.slots[self.cur].arrival_readbacks);
         self.actions.clear();
         self.raises = 0;
         // (Never handed over: its labels follow no batch, and nobody waits for them.)
@@ -30702,6 +30764,7 @@ impl Exec {
                 // Never submitted: free for reuse (begin resets a command
                 // buffer it records again).
                 self.slots[b.slot].seq = 0;
+                discard_arrival_readbacks(&mut self.slots[b.slot].arrival_readbacks);
                 continue;
             }
             let (cmd, fence, queries, bq) = (self.slots[b.slot].cmd, self.slots[b.slot].fence, self.slots[b.slot].queries, self.slots[b.slot].bq);
@@ -30866,6 +30929,7 @@ impl Exec {
             s.keep.clear();
             s.give_blocks();
             s.kept.clear();
+            discard_arrival_readbacks(&mut s.arrival_readbacks);
             s.seq = 0;
         }
         self.open_writes_now();
@@ -30897,6 +30961,7 @@ impl Exec {
             s.keep.clear();
             s.give_blocks();
             s.kept.clear();
+            discard_arrival_readbacks(&mut s.arrival_readbacks);
             s.seq = 0;
         }
         self.open_writes_now();
