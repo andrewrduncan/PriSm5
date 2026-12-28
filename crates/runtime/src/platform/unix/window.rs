@@ -180,6 +180,7 @@ impl State {
                     ..
                 } => {
                     self.focused = false;
+                    crate::userpause::focus(false);
                     self.swallowed.clear();
                     self.input.keys.clear();
                 }
@@ -188,6 +189,7 @@ impl State {
                     ..
                 } => {
                     self.focused = true;
+                    crate::userpause::focus(true);
                     crate::hle::libs::savedata::note_activation();
                 }
                 Event::Window { win_event: WindowEvent::DisplayChanged(_), .. } => {

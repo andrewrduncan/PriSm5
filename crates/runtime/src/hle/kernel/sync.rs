@@ -1023,8 +1023,9 @@ unsafe fn umtx_deadline(size: u64, ts: *const i64) -> Result<Option<Instant>, i3
     if size > 16 {
         let (flags, clock) = unsafe { (*(ts.add(2) as *const u32), *(ts.add(2) as *const u32).add(1)) };
         if flags & 1 != 0 {
+            // (The clock is the title's: the time left on it as real time, `time::clock_div`.)
             let now = super::time::clock_value(clock as i32).ok_or(EINVAL)?;
-            return Ok(Some(Instant::now() + d.saturating_sub(now)));
+            return Ok(Some(Instant::now() + super::time::real_span(d.saturating_sub(now))));
         }
     }
     Ok(Some(Instant::now() + d))

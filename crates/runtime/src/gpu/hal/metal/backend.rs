@@ -335,6 +335,31 @@ pub fn commit_residency() {
     }
 }
 
+/// `DS_METAL_ADDR_LOG=1` (diagnosis, off by default): every buffer made (`+`) and destroyed (`-`)
+/// with its GPU address and size, in the run directory's `gpu-buffers.txt`: macOS's report of a GPU
+/// restart (`gpuEvent-*.ips`) gives a page fault's address and nothing else. Milliseconds of the
+/// wall clock, as the report's time.
+fn addr_log(made: bool, gpu: u64, size: u64) {
+    use std::io::Write;
+    type Log = (std::io::BufWriter<std::fs::File>, std::time::Instant);
+    static LOG: OnceLock<Option<Mutex<Log>>> = OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        if std::env::var("DS_METAL_ADDR_LOG").ok().as_deref() != Some("1") {
+            return None;
+        }
+        let f = std::fs::File::create(crate::run_dir()?.join("gpu-buffers.txt")).ok()?;
+        Some(Mutex::new((std::io::BufWriter::new(f), std::time::Instant::now())))
+    });
+    let Some(log) = log else { return };
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let mut g = log.lock().unwrap();
+    let _ = writeln!(g.0, "{ms} {} {gpu:#x} {size:#x}", if made { '+' } else { '-' });
+    if g.1.elapsed().as_millis() >= 200 {
+        let _ = g.0.flush();
+        g.1 = std::time::Instant::now();
+    }
+}
+
 // ---- accessors for the rest of the backend ---------------------------------------------------
 
 /// The `gpuResourceID` of a texture (0: null or destroyed).
@@ -574,6 +599,8 @@ impl Backend for Metal {
             draw_parameters: std::env::var("DS_DRAW_PARAMETERS").is_ok_and(|v| v == "1"),
             max_uniform_range: 1 << 27,
             robust_null: false,
+            // (A 1x1 stand-in per shape, `gpu::null_texture`: Metal drops stores outside it.)
+            null_images: true,
             barycentric: false,
             bary_gs: per_vertex_mesh(),
             bary_tess: false,
@@ -651,6 +678,7 @@ impl Backend for Metal {
             IMPORTED_BYTES.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(buf) = BUFFERS.remove(b.buffer.0) {
+            addr_log(false, buf.gpuAddress(), buf.length() as u64);
             resident_remove(ProtocolObject::from_retained(buf));
         }
     }
@@ -661,6 +689,10 @@ impl Backend for Metal {
 
     fn create_image(d: &ImageDesc, _system_first: bool) -> Result<(Image, NoMemory, u64), String> {
         let (pf, _) = pixel_format(d.format).ok_or_else(|| format!("image format {:?} has no Metal format", d.format))?;
+        // (A float image programs write may take 64-bit atomics, which only a texture made RG32Uint
+        // has: made that, its views as asked. GTA VI's hair keeps motion vectors by one.)
+        let as_uint = pf == MTLPixelFormat::RG32Float && d.usage.contains(ImageUsage::STORAGE) && texel_atomics64();
+        let pf = if as_uint { MTLPixelFormat::RG32Uint } else { pf };
         let n = d.depth_or_layers.max(1);
         let (ty, array_len, depth, layers) = match d.dim {
             ImageDim::D3 => (MTLTextureType::Type3D, 1, n, 1),
@@ -704,7 +736,7 @@ impl Backend for Metal {
         // Views in other formats: reinterpretation, the depth-stencil format's stencil view
         // (X32_Stencil8), and the UNORM storage view of an sRGB image.
         let srgb = d.format.name().is_some_and(|n| n.contains("SRGB"));
-        if d.mutable_format || pf == MTLPixelFormat::Depth32Float_Stencil8 || (srgb && d.usage.contains(ImageUsage::STORAGE)) {
+        if d.mutable_format || as_uint || pf == MTLPixelFormat::Depth32Float_Stencil8 || (srgb && d.usage.contains(ImageUsage::STORAGE)) {
             usage |= MTLTextureUsage::PixelFormatView;
         }
         if d.usage.contains(ImageUsage::STORAGE) && matches!(pf, MTLPixelFormat::R32Uint | MTLPixelFormat::R32Sint) {
@@ -814,7 +846,7 @@ impl Backend for Metal {
         } else {
             // (An image's 64-bit atomics: Metal's 64-bit texels are RG32Uint's.)
             let wide = matches!(d.format, Format::R64_UINT | Format::R64_SINT);
-            if wide && ipf != MTLPixelFormat::RG32Uint {
+            if wide && tex.pixelFormat() != MTLPixelFormat::RG32Uint {
                 // (The memory's image was made for another format of 8-byte texels.)
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| crate::warn!("metal: 64-bit atomics on a {:?} image, which Metal does not define", info.format));
@@ -1047,6 +1079,7 @@ fn insert_buffer(buf: Mtl<dyn MTLBuffer>, addressed: bool, ptr: *mut u8, size: u
     let gpu = buf.gpuAddress();
     let address = if addressed { gpu } else { 0 };
     resident_add(buf.as_ref());
+    addr_log(true, gpu, size);
     match BUFFERS.insert(buf, [gpu, ptr as u64 | addressed as u64]) {
         Ok(id) => Ok(OwnedBuffer { buffer: Buffer(id), memory: NoMemory, ptr, address, size }),
         Err(buf) => {

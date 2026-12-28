@@ -725,6 +725,23 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
             return;
         }
     }
+    // (An assertion of the title's, `int 41h` in GTA VI: who wrote what it found wrong.)
+    if signal == libc::SIGTRAP && !context.is_null() && crate::gpu::writehist::on() {
+        let uc = unsafe { &*(context as *const libc::ucontext_t) };
+        let g = unsafe { crate::platform::sys::gregs(uc) };
+        let rip = g[crate::platform::sys::REG_RIP as usize] as u64;
+        if MODULES.get().is_some_and(|m| m.iter().any(|(base, end, _)| (*base..*end).contains(&rip))) {
+            unsafe { ask(g[crate::platform::sys::REG_RDI as usize] as u64, false, true, uc) };
+        }
+    }
+    unsafe { fatal(signal, info, context) }
+}
+
+/// The report of a signal nothing recovers from; ends the process. (Apart from `handler`, whose
+/// frame every recovered fault pays for: a host thread's signal stack may have 8 KiB, of which the
+/// kernel's own frame takes up to 3.5, and one [`Line`] is 2.)
+#[inline(never)]
+unsafe fn fatal(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) -> ! {
     let mut line = Line {
         bytes: [0; 2048],
         used: 0,
@@ -1308,8 +1325,12 @@ pub static RECOVERED: AtomicU64 = AtomicU64::new(0);
 struct Request {
     address: u64,
     write: bool,
+    /// Stopped by a trap of its own (an assertion of the title's): nothing to recover, `address`
+    /// is what its first argument points to.
+    trap: bool,
     rip: u64,
     pointers: [u64; 4], // rbx (stream object), rsi, rdi, rsp
+    others: [u64; 12],  // `fault_report::OTHERS`
     done: AtomicI32,
 }
 
@@ -1323,6 +1344,37 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
     // (A fault in the base view is one at the guest address it serves: the services' records
     // are by guest address.)
     let address = ::platform::guestspace::guest_of(address).unwrap_or(address);
+    unsafe { ask(address, write, false, context) }
+}
+
+/// The fault service gave no answer: says so and ends the process. (Apart for its [`Line`], as `fatal`.)
+#[inline(never)]
+unsafe fn timed_out(address: u64, rip: u64, write: bool) -> ! {
+    let mut line = Line {
+        bytes: [0; 2048],
+        used: 0,
+    };
+    line.text(b"FATAL Linux fault recovery timed out (30s) address=");
+    line.hex(address);
+    line.text(b" rip=");
+    line.hex(rip);
+    line.text(b" write=");
+    line.hex(write as u64);
+    line.text(b" tid=");
+    line.hex(unsafe { (crate::platform::sys::gettid() as i64) } as u64);
+    line.text(b"\n");
+    unsafe {
+        line.write(libc::STDERR_FILENO);
+        let fd = REPORT_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            line.write(fd);
+        }
+        libc::_exit(126)
+    }
+}
+
+/// Has the fault service answer for a thread stopped at `address`, and waits for it.
+unsafe fn ask(address: u64, write: bool, trap: bool, context: &libc::ucontext_t) -> bool {
     let registers = unsafe { crate::platform::sys::gregs(context) };
     let rip = registers[crate::platform::sys::REG_RIP as usize] as u64;
     let fd = REQUEST_FD.load(Ordering::Acquire);
@@ -1334,9 +1386,14 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
     let request = Request {
         address,
         write,
+        trap,
         rip,
         pointers: [crate::platform::sys::REG_RBX, crate::platform::sys::REG_RSI, crate::platform::sys::REG_RDI, crate::platform::sys::REG_RSP]
             .map(|r| registers[r as usize] as u64),
+        others: {
+            use crate::platform::sys as r;
+            [r::REG_RAX, r::REG_RCX, r::REG_RDX, r::REG_RBP, r::REG_R8, r::REG_R9, r::REG_R10, r::REG_R11, r::REG_R12, r::REG_R13, r::REG_R14, r::REG_R15].map(|x| registers[x as usize] as u64)
+        },
         done: AtomicI32::new(0),
     };
     let pointer = &request as *const Request as usize;
@@ -1362,33 +1419,23 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
         {
             // Never abandon a live request: its address is on this signal stack. Terminate
             // while it remains valid if recovery deadlocks or the GPU stops responding.
-            let mut line = Line {
-                bytes: [0; 2048],
-                used: 0,
-            };
-            line.text(b"FATAL Linux fault recovery timed out (30s) address=");
-            line.hex(address);
-            line.text(b" rip=");
-            line.hex(rip);
-            line.text(b" write=");
-            line.hex(write as u64);
-            line.text(b" tid=");
-            line.hex(unsafe { (crate::platform::sys::gettid() as i64) } as u64);
-            line.text(b"\n");
-            unsafe {
-                line.write(libc::STDERR_FILENO);
-                let fd = REPORT_FD.load(Ordering::Relaxed);
-                if fd >= 0 {
-                    line.write(fd);
-                }
-                libc::_exit(126);
-            }
+            unsafe { timed_out(address, rip, write) }
         }
     }
     request.done.load(Ordering::Acquire) == 1
 }
 fn answer(pointer: usize) {
     let r = unsafe { &*(pointer as *const Request) };
+    if r.trap {
+        crate::error!("the title stopped itself at {}: its first argument is {:#x}", crate::loader::describe_addr(r.rip), r.address);
+        fault_report::unrecovered(r.address, r.rip, r.pointers);
+        fault_report::written(r.address, r.pointers, r.others);
+        crate::log::flush();
+        let done = r.done.as_ptr();
+        r.done.store(2, Ordering::Release);
+        unsafe { crate::platform::sys::futex_wake(done.cast(), false) }
+        return;
+    }
     crate::gpu::resident::FAULT_RIP.with(|v| v.set(r.rip));
     let generation = crate::sections::split_generation();
     let split = crate::sections::wait_split(r.address);
@@ -1426,6 +1473,7 @@ fn answer(pointer: usize) {
             crate::mem::describe_host(r.address, 1)
         );
         fault_report::unrecovered(r.address, r.rip, r.pointers);
+        fault_report::written(r.address, r.pointers, r.others);
         if let Some(dir) = crate::run_dir() {
             if let Ok(maps) = std::fs::read("/proc/self/maps") {
                 let _ = std::fs::write(dir.join("fault-maps.txt"), maps);

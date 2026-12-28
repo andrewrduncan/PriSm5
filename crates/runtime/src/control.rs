@@ -90,7 +90,7 @@ pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "aliases", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
-    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
+    "watchwrites", "emucheck", "probe", "treecheck", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "findsize", "setsize", "frametimes", "gputimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
@@ -610,6 +610,10 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // Diagnosis: `probe <shader>:<pc>:<v<k>|s<k>>[u|i][:<frames>]` / `probe off`.
                 let rest = line.trim_start().strip_prefix("probe").unwrap_or("").trim();
                 gpu::shaders::set_probe(rest)
+            }
+            "treecheck" => {
+                // Diagnosis: the ray tracing trees a program's next dispatch traces (`gpu::treecheck`).
+                gpu::treecheck::ask(parts.next().unwrap_or(""))
             }
             "csdump" => {
                 // Diagnosis: `csdump <hex compute shader address>`: its next dispatch writes
@@ -1343,6 +1347,12 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // Measurements: `tune <switch> <value>` (`gpu::tune`)
                 // changes a GPU switch for the rest of the run.
                 match (parts.next(), parts.next().and_then(|v| v.parse::<u64>().ok())) {
+                    // (The title's clock, not a GPU switch: `time::set_clock_div`, 1 to 16.)
+                    (Some("guest_clock_div"), Some(v)) if (1..=16).contains(&v) => {
+                        let n = crate::hle::kernel::time::set_clock_div(v as u32);
+                        info!("control: tune guest_clock_div = {n} at flip {}", gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+                        Ok(())
+                    }
                     (Some(name), Some(v)) if gpu::tune::set(name, v) => {
                         info!("control: tune {name} = {v} at flip {}", gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
                         if name == "guest_cpus" {

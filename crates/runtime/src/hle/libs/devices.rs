@@ -300,7 +300,7 @@ fn read_pad() -> PadData {
     d.l2 = st.l2;
     d.r2 = st.r2;
     d.orientation = [0.0, 0.0, 0.0, 1.0];
-    d.timestamp = crate::hle::kernel::time::process_time_us();
+    d.timestamp = crate::hle::kernel::time::guest_time_us();
     (d.acceleration, d.angular_velocity) = motion_of(st.buttons & crate::input::SHAKE != 0, d.timestamp);
     d.connected = 1;
     d.connected_count = 1;
@@ -348,6 +348,8 @@ sysv! {
         if !ptr.is_null() {
             raw_add(h, &port, ptr);
         }
+        // (`DS_GUEST_CLOCK_DIV`: the buffer takes n times its length; nothing otherwise.)
+        crate::hle::kernel::time::pace_audio(0x100 + h as u64, Duration::from_secs_f64(port.len as f64 / port.freq as f64));
         if routed(port.kind) {
             if !ptr.is_null() {
                 crate::audio::push_stream(port.stream, to_stereo(&port, ptr), crate::audio::legacy_queue_depth(port.len as usize));

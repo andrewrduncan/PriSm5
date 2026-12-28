@@ -51,7 +51,7 @@ const HDR_KEY: &str = "hdr:";
 /// The keys of the rows of other advanced settings the game reads as it runs (`ADVANCED`).
 const ADV_KEY: &str = "adv:";
 /// Advanced settings (advanced.txt, as PriSm5 OS lists them) shown as panel rows.
-const ADVANCED: [&dsconfig::advanced::Setting; 1] = [&dsconfig::advanced::SHADER_PROGRESS];
+const ADVANCED: [&dsconfig::advanced::Setting; 3] = [&dsconfig::advanced::SHADER_PROGRESS, &dsconfig::advanced::PAUSE_PANEL, &dsconfig::advanced::PAUSE_FOCUS];
 /// The row that opens the HDR calibration (`crate::hdr`).
 const CALIBRATE_KEY: &str = "action:hdr-calibrate";
 
@@ -1392,10 +1392,14 @@ mod tests {
     /// The HDR rows are the HDR settings at their defaults (no file: HDR Automatic, 1000, 600,
     /// 0 nits), then Calibrate HDR, whose Cross is its action when nothing waits to be applied.
     #[test]
-    fn shader_progress_row() {
+    fn the_advanced_rows() {
         // (No advanced settings file in tests: the automatic choice.)
         let rows = advanced_rows();
-        assert_eq!(rows.iter().map(|r| (r.key.as_str(), r.label.as_str(), r.text(r.value))).collect::<Vec<_>>(), [("adv:shader_progress", "Shader progress", "Automatic".to_string())]);
+        assert_eq!(rows.iter().map(|r| (r.key.as_str(), r.label.as_str(), r.text(r.value))).collect::<Vec<_>>(), [
+            ("adv:shader_progress", "Shader progress", "Automatic".to_string()),
+            ("adv:pause_panel", "Pause while this panel is open", "On".to_string()),
+            ("adv:pause_focus", "Pause when another app is in front", "Off".to_string()),
+        ]);
         assert_eq!(value_now("adv:shader_progress"), Some(0));
         assert_eq!(rows[0].text(1), "Off");
     }

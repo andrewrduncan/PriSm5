@@ -609,9 +609,59 @@ pub fn pin_cross_lane(words: &[u32]) -> Option<Vec<u32>> {
     Some(out)
 }
 
+/// Each instruction of a module: (offset, opcode, words).
+fn instructions(words: &[u32]) -> impl Iterator<Item = (usize, u32, &[u32])> {
+    let mut at = 5;
+    std::iter::from_fn(move || {
+        let w = *words.get(at)?;
+        let n = ((w >> 16) as usize).max(1);
+        let i = (at, w & 0xFFFF, words.get(at..at + n)?);
+        at += n;
+        Some(i)
+    })
+}
+
+/// Whether a module loads memory with the Volatile operand: the translator's reads that must see
+/// what other workgroups write meanwhile (`rdna`'s glc loads).
+fn has_volatile_loads(words: &[u32]) -> bool {
+    instructions(words).any(|(_, op, i)| op == Op::Load as u32 && i.get(4).is_some_and(|m| m & 1 != 0))
+}
+
+/// `METAL_COHERENT=0` leaves buffers as they are; needs MSL 3.2 (as `memory_fences`).
+fn coherent_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("METAL_COHERENT").ok().as_deref() != Some("0") && memory_fences())
+}
+
+/// A module with volatile loads, its writable storage buffers decorated Coherent (None: it has
+/// none). SPIRV-Cross drops the Volatile operand of a load, and a plain `device` load may be
+/// answered by the GPU core's own cache: workgroups building a tree together (GTA VI's ray tracing
+/// library, up from the leaves) read what a neighbour had already replaced. `coherent device` is
+/// what MSL 3.2 has for it. All of them, as two bindings may be the same memory.
+fn coherent_buffers(words: &[u32]) -> Option<Vec<u32>> {
+    if !coherent_on() || !has_volatile_loads(words) {
+        return None;
+    }
+    let decorated = |id: u32, d: Decoration| instructions(words).any(|(_, op, i)| op == Op::Decorate as u32 && i[1] == id && i[2] == d as u32);
+    let vars: Vec<u32> = instructions(words)
+        .filter(|(_, op, i)| *op == Op::Variable as u32 && i[3] == rspirv::spirv::StorageClass::StorageBuffer as u32)
+        .map(|(_, _, i)| i[2])
+        .filter(|&v| !decorated(v, Decoration::NonWritable) && !decorated(v, Decoration::Coherent))
+        .collect();
+    let at = instructions(words).find(|(_, op, _)| *op == Op::Decorate as u32)?.0;
+    if vars.is_empty() {
+        return None;
+    }
+    let mut out = words[..at].to_vec();
+    out.extend(vars.iter().flat_map(|&v| [3 << 16 | Op::Decorate as u32, v, Decoration::Coherent as u32]));
+    out.extend_from_slice(&words[at..]);
+    Some(out)
+}
+
 /// What besides the SPIR-V shapes a module's MSL (the MSL store's key): 2 with the inlined helpers
 /// and the contraction pragma, 8 with cross-lane results pinned (`pin_cross_lane`), 16 for the
-/// signed-zero multiply helper (always), 32 for a mesh stage (`own_outputs`).
+/// signed-zero multiply helper (always), 32 for a mesh stage (`own_outputs`), 64 with coherent
+/// buffers (`coherent_buffers`).
 pub fn msl_variant(words: &[u32]) -> u32 {
     let mesh = words.get(5..).is_some_and(|w| {
         let mut i = 0;
@@ -620,7 +670,7 @@ pub fn msl_variant(words: &[u32]) -> u32 {
         }
         w.get(i + 1) == Some(&(ExecutionModel::MeshEXT as u32))
     });
-    (if mesh { 32 } else { 0 }) | (if inline_precise() { 2 } else { 0 }) | (if pin_cross_lane_on() && has_cross_lane_ops(words) { 8 } else { 0 }) | 16
+    (if mesh { 32 } else { 0 }) | (if inline_precise() { 2 } else { 0 }) | (if pin_cross_lane_on() && has_cross_lane_ops(words) { 8 } else { 0 }) | (if coherent_on() && has_volatile_loads(words) { 64 } else { 0 }) | 16
 }
 
 /// The 64-bit texel writes that stand for an atomic minimum or maximum
@@ -755,7 +805,7 @@ pub fn memory_fences() -> bool {
 
 /// The MSL version a source needs: 3.2 where it uses memory-only fences, else `MSL_VERSION`.
 pub fn language_version(source: &str) -> (u32, u32) {
-    if source.contains("atomic_thread_fence") { (3, 2) } else { MSL_VERSION }
+    if source.contains("atomic_thread_fence") || source.contains("coherent device") { (3, 2) } else { MSL_VERSION }
 }
 
 /// A mesh stage's `source` with the threadgroup arrays of an element a thread (`threads`), each
@@ -813,6 +863,8 @@ pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
     let words = fixed.as_deref().unwrap_or(words);
     let pinned = if pin_cross_lane_on() { pin_cross_lane(words) } else { None };
     let words = pinned.as_deref().unwrap_or(words);
+    let coherent = coherent_buffers(words);
+    let words = coherent.as_deref().unwrap_or(words);
     let local_size = if stage == Stage::Compute { local_size(words)? } else { [1, 1, 1] };
     let model = match stage {
         Stage::Vertex => spirv_cross2::spirv::ExecutionModel::Vertex,
@@ -834,7 +886,7 @@ pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
     let pc = BindTarget { buffer: PUSH_CONSTANT_INDEX, texture: 0, sampler: 0, count: None };
     c.add_resource_binding(model, ResourceBinding::PushConstantBuffer, &pc).map_err(err)?;
     let mut o = MslTarget::options();
-    let version = if fenced { (3, 2) } else { MSL_VERSION };
+    let version = if fenced || coherent.is_some() { (3, 2) } else { MSL_VERSION };
     o.version = MslVersion { major: version.0, minor: version.1, patch: 0 };
     o.argument_buffers = true;
     o.argument_buffers_tier = ArgumentBuffersTier::Tier2;
@@ -921,6 +973,41 @@ mod tests {
         let opts = MTLCompileOptions::new();
         opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
         dev.newLibraryWithSource_options_error(&NSString::from_str(&m.source), Some(&opts)).unwrap_or_else(|e| panic!("{e:?}\n{}", m.source));
+    }
+
+    /// Loads that must see other workgroups' writes (glc: Volatile in the SPIR-V, which
+    /// SPIRV-Cross drops) read `coherent device` buffers, and Metal's compiler takes the source,
+    /// atomics on them included; the same program without glc is left as it was.
+    #[test]
+    fn volatile_loads_read_coherent_buffers() {
+        use rdna::translate::{self as tr, ResSpec, Spec};
+        let msl = |glc: u32| {
+            let w = [
+                0xE030_2000 | glc << 14, 0x8000_0100, // buffer_load_dword v1, v0, s[0:3], 0 idxen
+                0xE0CC_6000, 0x8000_0100,             // buffer_atomic_sub v1, v0, s[0:3], 0 idxen glc
+                0xE070_6000, 0x8000_0100,             // buffer_store_dword v1, v0, s[0:3], 0 idxen glc
+                0xBF81_0000,
+            ];
+            let code = rdna::decode_program(&w).unwrap();
+            assert_eq!((code[0].name(), code[1].name()), (Some("buffer_load_dword"), Some("buffer_atomic_sub")));
+            let plan = rdna::analysis::analyze(&code, 4, 0);
+            let mut spec = Spec::compute([64, 1, 1]);
+            spec.user_sgprs = 4;
+            spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 20, dst_sel: 0x204 }).collect();
+            let words = tr::translate(&code, &plan, &spec).unwrap().spirv;
+            (super::msl_variant(&words) & 64 != 0, super::to_msl(&words).unwrap().source)
+        };
+        let (plain, source) = msl(0);
+        assert!(!plain && !source.contains("coherent"), "{source}");
+        if super::memory_fences() {
+            let (on, source) = msl(1);
+            assert!(on && source.contains("coherent device"), "{source}");
+            assert_eq!(super::language_version(&source), (3, 2));
+            let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
+            let opts = MTLCompileOptions::new();
+            opts.setLanguageVersion(MTLLanguageVersion::Version3_2);
+            dev.newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&opts)).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+        }
     }
 
     /// A memory-only barrier becomes MSL 3.2's fence (never an execution barrier), and the

@@ -9681,6 +9681,7 @@ impl Cp {
                     }
                     super::emucheck::race_check(self, initiator);
                     super::emucheck::res_hash(self, initiator);
+                    super::emucheck::table_words(self);
                     // `DS_SYNC_BEFORE=<shader>[,...]` (diagnosis): this queue's earlier GPU work and
                     // deferred effects complete before each dispatch of those shaders.
                     if super::emucheck::sync_before(self) {
@@ -9843,6 +9844,10 @@ impl Cp {
                                 }
                             }
                         };
+                        if n == 1 {
+                            // (Its code too: `<run folder>/shaders/<address>.bin`.)
+                            super::capture::save_program(cs);
+                        }
                         if n <= 8 {
                             let mut lines = Vec::new();
                             if let Ok(p) = super::shaders::prepare_compute(self, true) {

@@ -865,7 +865,7 @@ impl<'a, E: Env> Group<'a, E> {
             "s_swappc_b64" | "s_setpc_b64" => {
                 let to = self.sop64(w, ins, s)?;
                 let next = self.code.get(self.waves[w].pc).map(|i| i.pc).unwrap_or(ins.pc + 4);
-                let pc = to.wrapping_sub(self.launch.code_base) as u32;
+                let pc = crate::pcflow::bound_call(ins).unwrap_or(to.wrapping_sub(self.launch.code_base) as u32);
                 let i = *self.index.get(&pc).ok_or_else(|| format!("{:#x}: {name} to {to:#x}, no instruction of the program", ins.pc))?;
                 if name == "s_swappc_b64" {
                     let back = self.launch.code_base.wrapping_add(next as u64);

@@ -102,8 +102,29 @@ pub static SHADER_PROGRESS: Setting = Setting {
     systems: &["windows", "linux", "macos"],
 };
 
+/// Whether the game is paused while PriSm5's own panel is open (the runtime's `userpause`, which
+/// reads the choice by this id).
+pub static PAUSE_PANEL: Setting = Setting {
+    id: "pause_panel",
+    name: "Pause while this panel is open",
+    about: "Stops the game and its sound while PriSm5's settings are open over it. Turn it off for online play, where a paused game can be disconnected.",
+    choices: &[Choice { key: "on", label: "On" }, Choice { key: "off", label: "Off" }],
+    automatic: "on",
+    systems: &["windows", "linux", "macos"],
+};
+
+/// Whether the game is paused while another app's window is in front (the runtime's `userpause`).
+pub static PAUSE_FOCUS: Setting = Setting {
+    id: "pause_focus",
+    name: "Pause when another app is in front",
+    about: "Stops the game and its sound while its window is not the one in use. Leave it off to keep a game running on a second screen or while playing online.",
+    choices: &[Choice { key: "on", label: "On" }, Choice { key: "off", label: "Off" }],
+    automatic: "off",
+    systems: &["windows", "linux", "macos"],
+};
+
 /// Every advanced setting, in the app's order.
-pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX, &SHADER_PROGRESS, &crate::hdr::HDR, &crate::hdr::RANGE, &crate::hdr::PEAK, &crate::hdr::FULL_SCREEN, &crate::hdr::BLACK];
+pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX, &SHADER_PROGRESS, &PAUSE_PANEL, &PAUSE_FOCUS, &crate::hdr::HDR, &crate::hdr::RANGE, &crate::hdr::PEAK, &crate::hdr::FULL_SCREEN, &crate::hdr::BLACK];
 
 /// The settings this system's runtime reads: the app's list.
 pub fn here() -> impl Iterator<Item = &'static Setting> {

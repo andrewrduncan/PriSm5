@@ -95,7 +95,7 @@ fn msl(words: &[u32]) -> Result<shader::Msl, String> {
 /// stage combination and state (`compile`), and every new combination compiled its stages again
 /// (newLibraryWithSource on the recording thread: ~10% of the graphics command processor's time in
 /// steady play at the Outpost, 2026-12-09).
-fn lib(source: &str, what: &str) -> Result<Mtl<dyn MTLLibrary>, String> {
+fn lib(source: &str, entry: &str, what: &str) -> Result<Mtl<dyn MTLLibrary>, String> {
     static LIBS: Mutex<Option<HashMap<u64, Shared<Mtl<dyn MTLLibrary>>>>> = Mutex::new(None);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut h);
@@ -104,7 +104,7 @@ fn lib(source: &str, what: &str) -> Result<Mtl<dyn MTLLibrary>, String> {
         LIB_HITS.fetch_add(1, Ordering::Relaxed);
         return Ok(l.0.clone());
     }
-    let l = device().dev.newLibraryWithSource_options_error(&NSString::from_str(source), Some(&compile_options_for(source))).map_err(|e| format!("Metal compile of the {what}: {}", e.localizedDescription()))?;
+    let l = super::super::super::store::global().library(source, entry, &compile_options_for(source)).map_err(|e| format!("Metal compile of the {what}: {e}"))?;
     LIB_MISSES.fetch_add(1, Ordering::Relaxed);
     LIBS.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Shared(l.clone()));
     Ok(l)
@@ -337,7 +337,9 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
         return Ok(c.0.clone());
     }
     // (Big programs a few at a time, and `DS_COMPILE_WORKERS`, as on Vulkan: `compile::big_permit`.)
-    let _big = crate::gpu::compile::big_permit(b.stages.iter().map(|s| s.spirv.len()).sum());
+    // (One made before is only read from the store: it takes no turn, as in `compile_compute_new`.)
+    let store = super::super::super::store::global();
+    let _big = (!store.has('G', key)).then(|| crate::gpu::compile::big_permit(b.stages.iter().map(|s| s.spirv.len()).sum()));
     let _permit = crate::gpu::compile::driver_permit();
     let find = |k: StageKind| b.stages.iter().find(|s| s.kind == k);
     if b.patches || find(StageKind::TessControl).is_some() || find(StageKind::TessEval).is_some() {
@@ -389,10 +391,10 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
         }
     };
     let fmsl = fs_spirv.map(msl).transpose()?;
-    let vlib = lib(&vmsl.source, &vs.name)?;
+    let vlib = lib(&vmsl.source, &vmsl.entry, &vs.name)?;
     let vf = function(&vlib, &vmsl.entry)?;
     let ff = match (&fmsl, fs) {
-        (Some(m), Some(f)) => Some(function(&*lib(&m.source, &f.name)?, &m.entry)?),
+        (Some(m), Some(f)) => Some(function(&*lib(&m.source, &m.entry, &f.name)?, &m.entry)?),
         _ => None,
     };
     let (dpf, spf) = ds_formats(b.depth);
@@ -411,7 +413,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
                 write_mask: 0xf,
             });
             a.setWriteMask(color_write(bl.write_mask));
-            if bl.enable {
+            if bl.enable && blendable(a.pixelFormat()) {
                 a.setBlendingEnabled(true);
                 a.setSourceRGBBlendFactor(state::blend_factor(bl.src_color));
                 a.setDestinationRGBBlendFactor(state::blend_factor(bl.dst_color));
@@ -460,6 +462,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
     let (flayout, fpush) = fmsl.map_or((shader::Layout::default(), false), |m| (m.layout, m.push_constants));
     let g = Arc::new(Gfx { state, route, vlayout: vmsl.layout, vpush: vmsl.push_constants, flayout, fpush, class: b.topology_class, depth_clamp: b.depth_clamp, fill: b.fill });
     CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Cached(g.clone()));
+    store.note('G', key);
     Ok(g)
 }
 
@@ -915,7 +918,7 @@ fn open(r: &mut Rec) -> Option<Mtl<dyn MTL4RenderCommandEncoder>> {
         e.setLabel(Some(l));
     }
     if !r.scoped_in(&*e, RENDER_STAGES) && !r.barred.is_empty() {
-        e.barrierAfterQueueStages_beforeStages_visibilityOptions(r.barred, RENDER_STAGES, MTL4VisibilityOptions::Device);
+        e.barrierAfterQueueStages_beforeStages_visibilityOptions(r.barred, RENDER_STAGES, super::visibility());
         if !super::sticky_barrier() {
             r.barred = MTLStages::empty();
         }
@@ -941,6 +944,12 @@ fn kind_of(pf: MTLPixelFormat) -> &'static str {
         P::R8Sint | P::RG8Sint | P::R16Sint | P::R32Sint | P::RG16Sint | P::RGBA8Sint | P::RG32Sint | P::RGBA16Sint | P::RGBA32Sint => "int4",
         _ => "float4",
     }
+}
+
+/// Whether a target of this format blends: integer ones never do, whatever the state asks for (as
+/// on the console), and Metal ends the process over it (GTA VI's R8_UINT target, 2026-12-26).
+fn blendable(pf: MTLPixelFormat) -> bool {
+    kind_of(pf) == "float4"
 }
 
 /// The quad pipeline clearing `mask`'s colours (and depth with the depth-stencil state) of a pass
@@ -976,7 +985,7 @@ fn clear_pipeline(colors: &[MTLPixelFormat], mask: u32, depth: MTLPixelFormat, s
          \x20   VOut o; o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, v.depth, 1.0); return o;\n}}\n{fragment}"
     );
     let dev = &device().dev;
-    let l = lib(&src, "clear quad")?;
+    let l = lib(&src, "clear_vs", "clear quad")?;
     let vf = function(&l, "clear_vs")?;
     let ff = function(&l, "clear_fs")?;
     let d = MTLRenderPipelineDescriptor::new();
@@ -1246,7 +1255,7 @@ fn draw_kernels() -> Result<&'static [Compiled; 6], String> {
                 dst[g * 3u + 1u] = fan_index(idx, p[1].z, at + t + 2u);\n\
                 dst[g * 3u + 2u] = fan_index(idx, p[1].z, at);\n\
             }\n";
-        let l = lib(src, "draw kernels")?;
+        let l = lib(src, "count_args", "draw kernels")?;
         let k = |name: &str| -> Result<Compiled, String> {
             let state = device().dev.newComputePipelineStateWithFunction_error(&*function(&l, name)?).map_err(|e| format!("{name}: {}", e.localizedDescription()))?;
             Ok(Compiled { simd: 32, state, layout: Default::default(), local: MTLSize { width: 64, height: 1, depth: 1 }, push_constants: false, dispatch_base: false })

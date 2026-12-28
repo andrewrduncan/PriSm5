@@ -170,6 +170,9 @@ pub struct Caps {
     /// Out-of-bounds buffer loads read zero and null descriptors are allowed (robustness2):
     /// translations may leave their own bounds checks out.
     pub robust_null: bool,
+    /// An image slot a shader writes may be bound with no image: its stores are dropped and its
+    /// loads read zero (no promise about buffers, unlike `robust_null`).
+    pub null_images: bool,
     /// Fragment shaders read per-vertex values (barycentrics) natively.
     pub barycentric: bool,
     /// Without native barycentrics, a generated stage passes the three vertices' values (a

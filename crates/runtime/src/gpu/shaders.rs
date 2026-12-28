@@ -5,7 +5,7 @@
 use super::cp::{Cp, Space};
 use super::desc::{Tsharp, Vsharp};
 use parking_lot::Mutex;
-use rdna::analysis::{Plan, Prov, Ptr, ResKind};
+use rdna::analysis::{GpuLoads, Plan, Prov, Ptr, ResKind};
 use rdna::translate::{self, ImageDim, MrtSpec, NumClass, Output, PsInput, ResSpec, Spec, Stage};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -562,6 +562,44 @@ fn data_loads_mode() -> Option<bool> {
 /// their data loads are read on the GPU from then on.
 static DATA_WAITERS: parking_lot::RwLock<std::collections::BTreeMap<u64, u64>> = parking_lot::RwLock::new(std::collections::BTreeMap::new());
 static DATA_WAITERS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Those of [`DATA_WAITERS`] that waited for words of buffers' V#s: the GPU takes these too
+/// (`rdna::analysis::GpuLoads::Vsharps`). `DS_GPU_VSHARPS=1` (off without): their dispatches write
+/// where the executor cannot know, so its queue's CPU reads wait for them (`Exec::blind`).
+static VSHARP_WAITERS: parking_lot::RwLock<std::collections::BTreeSet<u64>> = parking_lot::RwLock::new(std::collections::BTreeSet::new());
+
+fn gpu_vsharps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GPU_VSHARPS").is_ok_and(|v| v == "1"))
+}
+
+/// Which loads of the program with code hash `code` the GPU reads.
+pub(crate) fn gpu_loads(code: u64) -> GpuLoads {
+    if !gpu_data_loads(code) {
+        GpuLoads::Cpu
+    } else if gpu_vsharps() && VSHARP_WAITERS.read().contains(&code) {
+        GpuLoads::Vsharps
+    } else {
+        GpuLoads::Data
+    }
+}
+
+/// Whether the translation of `p` was made so ([`GpuLoads::Vsharps`]) and stores through such a V#.
+pub(crate) fn stores_blind(p: &Prepared) -> bool {
+    gpu_vsharps() && gpu_loads(p.code_hash) == GpuLoads::Vsharps && p.tr.plan.resources.iter().any(|r| r.runtime && r.written)
+}
+
+/// Whether the program of `p` may take its buffers' V#s on the GPU: a compute program of buffers
+/// alone, none used with atomics (`refused`: a loop that waits on what other lanes count could
+/// then run without end), with a buffer the CPU resolves from loaded words.
+fn vsharps_fit(p: &Prepared) -> bool {
+    let plan = &p.tr.plan;
+    gpu_vsharps()
+        && p.stage == Stage::Compute
+        && super::pagetable::address() != 0
+        && plan.resources.iter().all(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global) && !r.atomic && !r.picked)
+        && plan.loads.len() > plan.load_data.iter().filter(|&&d| d).count()
+}
+
 /// Waits for a program's data before it counts as one: a wait now and then costs less than the
 /// second translation. (Compute programs only: a draw's pipelines are kept for the next session by
 /// specs its plan then would not have.)
@@ -570,7 +608,8 @@ const DATA_WAITS: u32 = 8;
 /// The recording of `p` waited for GPU work writing [c.0, c.0+c.1), which it read. Counted when
 /// only its data loads read it (a descriptor or pointer there is needed on the CPU as before).
 pub(crate) fn note_data_wait(p: &Prepared, c: (u64, u64)) {
-    if data_loads_mode().is_some() || gpu_data_loads(p.code_hash) {
+    let now = gpu_loads(p.code_hash);
+    if data_loads_mode().is_some() || now == GpuLoads::Vsharps || now == GpuLoads::Data && !vsharps_fit(p) {
         return;
     }
     let hit = |a: u64, n: u64| a < c.0 + c.1 && c.0 < a + n;
@@ -586,6 +625,21 @@ pub(crate) fn note_data_wait(p: &Prepared, c: (u64, u64)) {
     if data == 0 || loads > data {
         if !std::mem::replace(&mut w.1, true) {
             crate::info!("gpu: {:?} shader {:#x} waits for GPU-written descriptors or pointers at {:#x}+{:#x} ({data} data loads of {loads} reads)", p.stage, p.addr, c.0, c.1);
+        }
+        if !vsharps_fit(p) {
+            return;
+        }
+        w.0 += 1;
+        if w.0 < DATA_WAITS {
+            return;
+        }
+        drop(g);
+        // (The set first: whoever finds the program in the map finds it here too.)
+        if VSHARP_WAITERS.write().insert(p.code_hash) {
+            DATA_WAITERS.write().insert(p.code_hash, p.addr);
+            DATA_WAITERS_ANY.store(true, std::sync::atomic::Ordering::Release);
+            BATCH_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            crate::info!("gpu: {:?} shader {:#x} waited {DATA_WAITS} times for V#s GPU work writes ({:#x}+{:#x}): the GPU takes them from now on", p.stage, p.addr, c.0, c.1);
         }
         return;
     }
@@ -605,7 +659,15 @@ pub(crate) fn note_data_wait(p: &Prepared, c: (u64, u64)) {
 /// Salt of the plan keys (and so of the translation cache) of the program with code hash `code` for
 /// `gpu_data_loads`: the two kinds of plan translate to different programs.
 pub(crate) fn plan_mode(code: u64) -> u64 {
-    if gpu_data_loads(code) { loads_salt() } else { 0 }
+    salt_of(gpu_loads(code))
+}
+
+fn salt_of(how: GpuLoads) -> u64 {
+    match how {
+        GpuLoads::Cpu => 0,
+        GpuLoads::Data => loads_salt(),
+        GpuLoads::Vsharps => loads_salt().rotate_left(17),
+    }
 }
 
 /// (Another with `gpu_lengths`: other plans.)
@@ -620,15 +682,19 @@ pub(crate) fn gpu_lengths() -> bool {
     *ON.get_or_init(|| std::env::var("DS_GPU_LENGTHS").ok().as_deref() != Some("0"))
 }
 
-/// Whether `plan_key` was made with `plan_mode`'s salt: the plan made for it goes by its key (a
-/// program can be found waiting between the two).
-fn salted(plan_key: u64, code: u64, user_sgprs: u16, user_base: u16) -> bool {
-    plan_key != code ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56
+/// The mode whose salt (`plan_mode`) `plan_key` was made with: the plan made for it goes by its key
+/// (a program can be found waiting between the two).
+fn salted(plan_key: u64, code: u64, user_sgprs: u16, user_base: u16) -> GpuLoads {
+    match plan_key ^ code ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 {
+        0 => GpuLoads::Cpu,
+        s if s == salt_of(GpuLoads::Vsharps) => GpuLoads::Vsharps,
+        _ => GpuLoads::Data,
+    }
 }
 
 /// The code hash in `k`, a plan key without its user-data bits: with or without the salt.
 pub(crate) fn unsalted(k: u64) -> u64 {
-    if gpu_data_loads(k ^ loads_salt()) { k ^ loads_salt() } else { k }
+    [GpuLoads::Vsharps, GpuLoads::Data].into_iter().map(|how| (how, k ^ salt_of(how))).find(|&(how, code)| gpu_loads(code) == how).map_or(k, |x| x.1)
 }
 
 /// Whether the program found waiting (`note_data_wait`) is `code`: its specs then are not those of
@@ -2656,6 +2722,9 @@ pub struct DataLoad {
 /// instruction names). Keyed by (plan key, scan).
 static SCANS: [parking_lot::Mutex<Option<super::fx::Map<(u64, u8), u64>>>; 16] = [const { parking_lot::Mutex::new(None) }; 16];
 
+/// `shared_scan`'s kind of `wide_formats`.
+const WIDE_SCAN: u8 = 2;
+
 fn shared_scan(kind: u8, key: u64, f: impl FnOnce() -> u64) -> u64 {
     let shard = &SCANS[((key ^ (key >> 29)) % 16) as usize];
     if let Some(v) = shard.lock().as_ref().and_then(|m| m.get(&(key, kind)).copied()) {
@@ -3868,6 +3937,57 @@ fn single_format(code: u64, res: usize, format: u8, dst_sel: u16) -> bool {
     false
 }
 
+/// The format and swizzle a null V# (no records, no format) of a compute program's formatted buffer
+/// is keyed by: its resource's one format where that is known, so that a slot bound later, or not
+/// always, keys one translation and not two. Every read of it is out of range and gives 0 whatever
+/// the format, but for a component the swizzle makes 1: then (and with no format known) None, and
+/// the null V# keys its own. GTA VI's deferred programs: 106 of 569 versions, 15 s each on Metal
+/// (2026-12-27). `DS_NULL_FMT=0`: off.
+fn null_format(code: u64, res: usize, v: &Vsharp, loads: u64) -> Option<(u8, u16)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if v.format != 0 || v.byte_size() != Some(0) || !*ON.get_or_init(|| std::env::var("DS_NULL_FMT").ok().as_deref() != Some("0")) {
+        return None;
+    }
+    if FMT_FORCE_RT.with(|c| c.get()) {
+        return Some((translate::FORMAT_RT, 0));
+    }
+    let key = (code, res);
+    let seen = FMT_LOCAL.with(|l| l.borrow().get(&key).copied()).or_else(|| FMT_SEEN.read().as_ref().and_then(|m| m.get(&key).copied()))?;
+    if seen == FMT_MULTI {
+        return Some((translate::FORMAT_RT, 0));
+    }
+    let (format, dst_sel) = ((seen >> 16) as u8, seen as u16);
+    // (No component read is the constant 1; the fourth often is one, and seldom read.)
+    let one = |c: u32| dst_sel >> (3 * c) & 7 == 1;
+    (!(0..3).any(one) && !(one(3) && loads & (1 << res.min(63)) != 0)).then_some((format, dst_sel))
+}
+
+/// The resources with a formatted load of all four components (a bit each, all past 63 one).
+fn wide_formats(insts: &[rdna::Inst], plan: &Plan) -> u64 {
+    insts.iter().fold(0, |m, i| {
+        let wide = i.name().is_some_and(|n| n.strip_prefix('t').unwrap_or(n).strip_prefix("buffer_load_format_").is_some_and(|c| c.ends_with("xyzw")));
+        match plan.inst_res.get(&i.pc) {
+            Some(&(r, _)) if wide => m | 1 << r.min(63),
+            _ => m,
+        }
+    })
+}
+
+#[test]
+fn a_null_buffer_takes_its_slots_format() {
+    let code = 0x5CA4_0002;
+    let null = Vsharp::decode(&[0; 4]);
+    assert_eq!(null_format(code, 3, &null, 0), None, "no format known");
+    assert!(single_format(code, 3, 20, 516));
+    assert_eq!(null_format(code, 3, &null, 0), Some((20, 516)));
+    assert_eq!(null_format(code, 3, &null, 1 << 3), None, "its fourth component, the constant 1, is read");
+    let mut bound = null;
+    bound.num_records = 1;
+    assert_eq!(null_format(code, 3, &bound, 0), None, "not null");
+    assert!(!single_format(code, 3, 13, 516));
+    assert_eq!(null_format(code, 3, &null, 0), Some((translate::FORMAT_RT, 0)), "several formats: read at run time");
+}
+
 /// Specialized compute keys whose translation and pipeline are being made
 /// in the background (`fmt_later`), by (plan key, spec hash); their count.
 /// Until then their preparations take the run-time variant (`fmt_run_time`).
@@ -4625,6 +4745,17 @@ fn a_spec_difference_is_named_by_its_field() {
     assert!(d.contains("gpu_loads") && d.contains("code_base 4096 -> 8192"), "{d}");
 }
 
+/// `DS_WATCHDOG_REGS=<cs hex>[,...]` (diagnosis): the loop watchdog's record of these compute
+/// programs keeps the stopped invocation's registers (`tr_set::WATCHDOG_REGS`).
+fn watchdog_regs(addr: u64) -> u32 {
+    static L: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let list = L.get_or_init(|| {
+        let v = std::env::var("DS_WATCHDOG_REGS").unwrap_or_default();
+        v.split([',', ';']).filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()
+    });
+    if list.contains(&addr) { rdna::translate::tr_set::WATCHDOG_REGS } else { 0 }
+}
+
 /// The specialization of compute program `addr` (code hash `code_hash`)
 /// for its registers, before its resources (`prepare` adds them).
 fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64, holes: u64) -> Spec {
@@ -4663,7 +4794,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64,
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
-        tr_set: tr_set_in_force(),
+        tr_set: tr_set_in_force() | watchdog_regs(addr),
         sg_waves: false,
         sg_appends: false,
         known_active: true,
@@ -7240,6 +7371,8 @@ pub fn reset_repeats() {
 thread_local! {
     /// `format_resources` per plan.
     static LOCAL_FORMATS: std::cell::RefCell<super::fx::Map<u64, u64>> = std::cell::RefCell::new(super::fx::Map::default());
+    /// `wide_formats` by plan key.
+    static LOCAL_WIDE: std::cell::RefCell<super::fx::Map<u64, u64>> = std::cell::RefCell::new(super::fx::Map::default());
     /// `d3_resources` per plan.
     static LOCAL_DIM3: std::cell::RefCell<super::fx::Map<u64, u64>> = std::cell::RefCell::new(super::fx::Map::default());
     /// `d2_resources` per plan.
@@ -7276,6 +7409,13 @@ fn format_resources(insts: &[rdna::Inst], plan: &Plan) -> u64 {
 /// 3D-addressed sampled images bound 2D or 3D `ImageDim::D3OrD2`. The
 /// precompile, the compile bench and the guess report key them so.
 pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resources: &mut [ResSpec]) {
+    key_learned_as(code, insts, plan, resources, formats_at_run_time(plan.resources.len(), odd_null()));
+}
+
+/// `key_learned`; `many`: `formats_at_run_time`. Specs learned without it held whatever lay in the
+/// slots: 1,320 of 1,898 of GTA VI's large programs (2026-12-27), whose pipelines were made again
+/// in every run while its dispatches waited for a compile slot.
+fn key_learned_as(code: u64, insts: &[rdna::Inst], plan: &Plan, resources: &mut [ResSpec], many: bool) {
     let d3 = d3_resources(insts, plan);
     let (only2d, only2da) = if dim_by_instructions() { d2_resources(insts, plan) } else { (0, 0) };
     let formats = format_resources(insts, plan);
@@ -7283,6 +7423,7 @@ pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resource
         match *r {
             // (A raw buffer's format is not read: specs learned when it was kept.)
             ResSpec::Buffer { .. } if formats & (1 << i.min(63)) == 0 => *r = ResSpec::Buffer { format: 0, dst_sel: 0 },
+            ResSpec::Buffer { format, .. } if many && decodes_at_run_time(format) => *r = ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 },
             // (A program's one format kept, as preparations keep it:
             // `seed_formats` from its learned specs.)
             ResSpec::Buffer { format, dst_sel } if format != 0 && format != translate::FORMAT_RT && translate::rt_format_entry(format as u16) != 0 => {
@@ -7310,7 +7451,13 @@ pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resource
 ///
 /// Nor can a buffer whose format is read have one that does not exist: GTA VI's dispatches scanned
 /// ahead of execution (`compile::run`) find their tables not written yet.
+///
+/// With `odd_null`, nor a sampled texture of a shape its instructions cannot address: preparations
+/// bind none there.
 pub(crate) fn learned_fits(insts: &[rdna::Inst], plan: &Plan, resources: &[ResSpec]) -> bool {
+    if odd_null() && odd_image(insts, plan, resources).is_some_and(|(r, ..)| plan.resources.get(r).is_some_and(|x| !x.written)) {
+        return false;
+    }
     let formats = format_resources(insts, plan);
     let known = |f: u8| f == 0 || f == translate::FORMAT_RT || rdna::format::gfx10(f as u16).is_some();
     resources.iter().enumerate().all(|(i, r)| !matches!(r, ResSpec::Buffer { format, .. } if formats & (1 << i.min(63)) != 0 && !known(*format))) && insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).all(|i| {
@@ -7379,6 +7526,12 @@ fn raw_buffers_keep_no_format_past_64_resources() {
     let mut keyed = vec![buffer(109, 568), buffer(0, 0)];
     key_learned(1, &insts, &plan, &mut keyed);
     assert_eq!(keyed, [buffer(0, 0), buffer(0, 0)]);
+    // (Decoded at run time, whatever format it was learned with; the raw one still has none.)
+    for (format, dst_sel) in [(20, 516), (0, 112), (112, 38), (translate::FORMAT_RT, 0)] {
+        let mut keyed = vec![buffer(109, 568), buffer(format, dst_sel)];
+        key_learned_as(1, &insts, &plan, &mut keyed, true);
+        assert_eq!(keyed, [buffer(0, 0), buffer(translate::FORMAT_RT, 0)], "{format}");
+    }
     assert!(learned_fits(&insts, &plan, &[buffer(109, 568), buffer(20, 516)]), "the raw one's is not read");
     assert!(!learned_fits(&insts, &plan, &[buffer(0, 0), buffer(109, 568)]), "no such format");
     assert_eq!((low_bit(63), low_bit(64), low_bit(120)), (1 << 63, 0, 0));
@@ -7784,6 +7937,29 @@ fn odd_null() -> bool {
     *ON.get_or_init(|| std::env::var("DS_ODD_NULL").is_ok_and(|v| v == "1"))
 }
 const MANY_RESOURCES: usize = 32;
+
+/// Whether a compute program of `resources` resources decodes its buffers' formats as it runs
+/// (`odd`: `odd_null`), whatever its V#s hold. Asked by the full preparation and the lean one: with
+/// different answers the lean one would never find the translation.
+fn formats_at_run_time(resources: usize, odd: bool) -> bool {
+    odd && resources >= MANY_RESOURCES
+}
+
+/// Whether the run-time decoder takes `format`. Format 0 and those past 77, images' alone, have no
+/// entry in its table: they read 0.
+fn decodes_at_run_time(format: u8) -> bool {
+    format == 0 || format > 77 || translate::rt_format_entry(format as u16) != 0
+}
+
+#[cfg(test)]
+#[test]
+fn junk_formats_of_large_programs_make_no_variants() {
+    assert!(formats_at_run_time(32, true) && !formats_at_run_time(31, true) && !formats_at_run_time(140, false));
+    // (Those GTA VI's slots held, the real ones and what lay there before them.)
+    for f in [5, 11, 13, 20, 0, 80, 112, 116, 127] {
+        assert!(decodes_at_run_time(f), "{f}");
+    }
+}
 /// Textures bound as none by `odd_null`.
 pub static ODD_NULLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -8368,7 +8544,7 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     let atomic_float_res = rdna::translate::image_atomic_float_res(insts, plan, &key_spec);
     let atomic64_fallbacks = rdna::translate::atomic64_fallbacks(insts, plan, &key_spec);
     if atomic64_fallbacks != [0; 3] {
-        note_atomic64_program(program_hash, atomic64_fallbacks);
+        note_atomic64_program(program_hash, atomic64_fallbacks, insts, plan, &key_spec);
     }
     #[cfg(gpu_metal)]
     let vsharp_candidates = if gpu_vsharp() && key_spec.stage != Stage::Compute && plan.calls.is_empty() {
@@ -8405,7 +8581,7 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
 static ATOMIC64_PROGRAMS: Mutex<Option<(std::collections::HashSet<u64>, [u64; 3])>> = Mutex::new(None);
 static ATOMIC64_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn note_atomic64_program(program: u64, n: [u32; 3]) {
+fn note_atomic64_program(program: u64, n: [u32; 3], insts: &[rdna::Inst], plan: &Plan, spec: &rdna::translate::Spec) {
     let mut g = ATOMIC64_PROGRAMS.lock();
     let (seen, sum) = g.get_or_insert_with(Default::default);
     if !seen.insert(program) {
@@ -8414,6 +8590,16 @@ fn note_atomic64_program(program: u64, n: [u32; 3]) {
     for k in 0..3 {
         sum[k] += n[k] as u64;
     }
+    // (Which: the instruction, its place, whether it returns the old value, its resource.)
+    let list: Vec<String> = insts
+        .iter()
+        .filter(|i| i.name().is_some_and(|n| n.contains("_atomic_") && (n.ends_with("_x2") || rdna::translate::is_image_atomic64(i))))
+        .map(|i| {
+            let r = plan.inst_res.get(&i.pc).map(|&(ri, _)| ri);
+            format!("{} at {:#x} glc {} {:?}", i.name().unwrap_or("?"), i.pc, i.glc(), r.and_then(|r| spec.resources.get(r)))
+        })
+        .collect();
+    crate::info!("gpu: program {program:016x} ({} instructions): {}", insts.len(), list.join("; "));
     crate::info!(
         "gpu: program {program:016x} has 64-bit atomics this device lacks: {} on buffers (a read and a write other waves can come between), {} through flat or global memory (left out), {} on images (on the low 32 bits)",
         n[0], n[1], n[2]
@@ -8513,7 +8699,7 @@ fn a_translations_kept_key_follows_from_its_own() {
     let spec = Spec { user_sgprs: 13, user_base: 8, ..Spec::compute([8, 8, 1]) };
     let code = [0xBF81_0000u32]; // s_endpgm
     let insts = rdna::decode_program(&code).expect("decodes");
-    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, Default::default(), gpu_lengths()));
+    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, GpuLoads::Cpu, gpu_lengths()));
     let out = translate::translate(&insts, &plan, &spec).expect("translates");
     let (plan_key, spec_hash) = (0x1234_5678_9ABC_DEF0, 0x8FED_CBA9_8765_4321);
     let t = translated(&insts, out, &plan, plan_key, spec_hash, spec);
@@ -9705,7 +9891,7 @@ const CALL_WHY: [&str; 11] = [
     "address from a table at a run-time offset",
     "address computed",
     "address from a buffer record",
-    "callee out of reach (2 GiB)",
+    "callee out of reach (past 2 GiB, and it asks for its own address)",
     "no code at the callee",
     "link failed",
 ];
@@ -9781,10 +9967,43 @@ mod call_site_tests {
     }
 }
 
+/// The program with its callees linked, for the reference interpreter (`emucheck`).
+pub(super) fn with_callees(addr: u64, insts: Arc<Vec<rdna::Inst>>, code_hash: u64, user: &[u32], spec: &Spec) -> Arc<Vec<rdna::Inst>> {
+    let linked = link_calls(addr, Arc::new(Local(insts)), code_hash, user, spec).0.0.clone();
+    // (The functions' code beside the program's, for offline work: `<address>-<place>.bin`.)
+    if let Some(dir) = crate::run_dir().filter(|_| linked.iter().any(|i| i.pc >= rdna::pcflow::FAR_BASE)) {
+        for i in linked.iter() {
+            let Some(at) = rdna::pcflow::bound_call(i) else { continue };
+            let text: String = linked.iter().filter(|x| x.pc >= at && x.pc < at + rdna::pcflow::FAR_STEP).map(|x| format!("{:06x}: {} | {:08x} {:08x} {:x?}\n", x.pc - at, rdna::disasm(x), x.w0, x.w1, x.lit)).collect();
+            let _ = std::fs::write(dir.join("shaders").join(format!("{addr:012x}-{at:x}.txt")), text);
+        }
+    }
+    linked
+}
+
+/// A called function's own code, for linking away from its address: up to its return (what follows
+/// in memory is other functions), decoded once per code (`hash`). None when it asks for its own
+/// address or does not fit its place.
+fn far_callee(words: &[u32], hash: u64) -> Option<Arc<Vec<rdna::Inst>>> {
+    static KNOWN: Mutex<Option<HashMap<u64, Option<Arc<Vec<rdna::Inst>>>>>> = Mutex::new(None);
+    if let Some(k) = KNOWN.lock().as_ref().and_then(|m| m.get(&hash).cloned()) {
+        return k;
+    }
+    let callee = rdna::decode_program(words).ok().and_then(|all| {
+        let own = rdna::pcflow::ends_at_jump(&all, |i| i.name() == Some("s_setpc_b64"));
+        let fits = own.last().is_some_and(|i| i.pc + 16 <= rdna::pcflow::FAR_STEP);
+        (fits && !own.iter().any(|i| i.name() == Some("s_getpc_b64"))).then(|| Arc::new(own.to_vec()))
+    });
+    KNOWN.lock().get_or_insert_with(HashMap::new).insert(hash, callee.clone());
+    callee
+}
+
 /// The program with the callees of its `s_swappc_b64` calls linked in (`rdna::pcflow::link`),
-/// where a call's target address comes from the user data (or constants) and is code within
-/// 2 GiB of the program; its hash then also covers the callees' addresses and code, so plans and
-/// translations are kept per linked program. Programs without calls come back unchanged (the
+/// where a call's target address comes from the user data (or constants) and is code; its hash then
+/// also covers the callees' code and, within 2 GiB of the program, their addresses, so plans and
+/// translations are kept per linked program. Callees further away are linked at places of their
+/// own, each call tied to its callee (`rdna::pcflow::bind_call`): where the title keeps them is no
+/// part of the hash. Programs without calls come back unchanged (the
 /// check cached per program hash). (An R2 template keeps the callee linked when it was made.)
 fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &Spec) -> (Arc<Local<Vec<rdna::Inst>>>, u64) {
     use std::cell::RefCell;
@@ -9817,7 +10036,11 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         return (insts, code_hash);
     }
     let mut parts: Vec<(i64, &'static [u32])> = Vec::new();
+    let mut far_parts: Vec<(i64, Arc<Vec<rdna::Inst>>)> = Vec::new();
     let mut linked_pcs: Vec<u32> = Vec::new();
+    // Callees out of a pc's reach with their places, and the calls tied to them.
+    let mut far: Vec<(u64, u32)> = Vec::new();
+    let mut ties: Vec<(u32, u32)> = Vec::new();
     let mut key = code_hash;
     for (pc, lo, hi) in calls.iter() {
         let target = match call_target(lo, hi, user) {
@@ -9829,7 +10052,32 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         };
         let off = target.wrapping_sub(addr) as i64;
         if !(i32::MIN as i64..=i32::MAX as i64).contains(&off) {
-            note_call(addr, *pc, CallWhy::OutOfReach);
+            use rdna::pcflow::{FAR_BASE, FAR_STEP};
+            let at = match far.iter().find(|f| f.0 == target) {
+                Some(f) => f.1,
+                None => {
+                    let Some(words) = code_slice(target) else {
+                        note_call(addr, *pc, CallWhy::NoCode);
+                        continue;
+                    };
+                    let hash = hash_words(words);
+                    let Some(callee) = far_callee(words, hash).filter(|_| far.len() < 64) else {
+                        note_call(addr, *pc, CallWhy::OutOfReach);
+                        continue;
+                    };
+                    let at = FAR_BASE + far.len() as u32 * FAR_STEP;
+                    far.push((target, at));
+                    if NOTED.lock().get_or_insert_with(Default::default).insert((addr, target)) {
+                        crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} instructions): linked from afar", spec.stage, callee.len());
+                    }
+                    far_parts.push((at as i64, callee));
+                    key = key.rotate_left(7) ^ hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    at
+                }
+            };
+            ties.push((*pc, at));
+            key = key.rotate_left(7) ^ ((*pc as u64) << 32 | at as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            linked_pcs.push(*pc);
             continue;
         }
         if parts.iter().any(|p| p.0 == off) {
@@ -9847,15 +10095,22 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
             crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} words): linked", spec.stage, words.len());
         }
     }
-    if parts.is_empty() {
+    if parts.is_empty() && far_parts.is_empty() {
         return (insts, code_hash);
     }
     if let Some(p) = LINKED.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
         linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));
         return (Arc::new(Local(p)), key);
     }
-    match rdna::pcflow::link(&insts, &parts) {
-        Ok(v) => {
+    let linked = rdna::pcflow::link(&insts, &parts).and_then(|v| {
+        let refs: Vec<(i64, &[rdna::Inst])> = far_parts.iter().map(|(at, c)| (*at, &c[..])).collect();
+        rdna::pcflow::link_decoded(&v, &refs)
+    });
+    match linked {
+        Ok(mut v) => {
+            for &(pc, at) in &ties {
+                rdna::pcflow::bind_call(&mut v, pc, at);
+            }
             let v = Arc::new(v);
             LINKED.lock().get_or_insert_with(HashMap::new).insert(key, v.clone());
             linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));
@@ -9986,6 +10241,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     } else {
         0
     };
+    let fmt_wide = if fmt_mask != 0 && spec.stage == Stage::Compute { LOCAL_WIDE.with(|c| *c.borrow_mut().entry(plan_key).or_insert_with(|| shared_scan(WIDE_SCAN, plan_key, || wide_formats(&insts, &plan)))) } else { 0 };
     // Buffers specialized to their one format (a bit per resource):
     // `fmt_run_time` while their translation is missing.
     let mut specialized = 0u64;
@@ -9998,7 +10254,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let mut growth = 0;
     let mut bound_whole: Vec<usize> = Vec::new();
     spec.learn = translate::Learn::No;
-    let many = plan.resources.len() >= MANY_RESOURCES && odd_null();
+    let many = formats_at_run_time(plan.resources.len(), odd_null());
     for (i, res) in plan.resources.iter().enumerate() {
         let mut w = [0u32; 8];
         let src = match res.dwords.first() {
@@ -10075,9 +10331,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     if res.formatted { (translate::FORMAT_RT, 0) } else { (0, 0) }
                 } else if fmt_mask & (1 << i.min(63)) == 0 {
                     (0, 0)
-                } else if many && spec.stage == Stage::Compute && (v.format == 0 || v.format > 77 || translate::rt_format_entry(v.format as u16) != 0) {
-                    // (Format 0 and those past 77, images' alone, have no entry in the decoder's
-                    // table: they read 0.)
+                } else if many && spec.stage == Stage::Compute && decodes_at_run_time(v.format) {
                     (translate::FORMAT_RT, 0)
                 } else if spec.stage == Stage::Compute && translate::rt_format_entry(v.format as u16) != 0 {
                     if fmt_census_on() {
@@ -10094,6 +10348,11 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     } else {
                         (translate::FORMAT_RT, 0)
                     }
+                } else if let Some((format, dst_sel)) = (spec.stage == Stage::Compute).then(|| null_format(code_hash, i, &v, fmt_wide)).flatten() {
+                    if format != translate::FORMAT_RT && i < 64 {
+                        specialized |= 1 << i;
+                    }
+                    (format, dst_sel)
                 } else {
                     (v.format, v.dst_sel)
                 };
@@ -10132,7 +10391,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // view where null descriptors are allowed (robustness2), with its instructions'
                 // dimension. Refused before, the whole dispatch was skipped and the frame after
                 // it went black.
-                if res.written && null && super::hal::caps().robust_null {
+                if res.written && null && super::hal::caps().null_images {
                     if NULL_STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
                         crate::info!("shaders: {:?} shader {addr:#x} writes image resource {i} through a null T# (type {}): bound as a null storage view, its stores dropped", spec.stage, t.ty);
                     }
@@ -10711,8 +10970,9 @@ fn pc_census(addr: u64, stage: impl std::fmt::Debug, insts: &[rdna::Inst]) {
 fn a_plan_goes_by_its_key() {
     let (code, users, base) = (0x1234_5678_9abc_def0u64, 16u16, 8u16);
     let key = code ^ (users as u64) << 48 ^ (base as u64) << 56;
-    assert!(!salted(key, code, users, base));
-    assert!(salted(key ^ loads_salt(), code, users, base));
+    assert_eq!(salted(key, code, users, base), GpuLoads::Cpu);
+    assert_eq!(salted(key ^ salt_of(GpuLoads::Vsharps), code, users, base), GpuLoads::Vsharps);
+    assert_eq!(salted(key ^ loads_salt(), code, users, base), GpuLoads::Data);
     // (No program waits here: a hash comes back as it is.)
     assert_eq!(unsalted(code), code);
 }
@@ -10774,7 +11034,10 @@ mod code_copy_tests {
         let words: &'static [u32] = unsafe { std::slice::from_raw_parts_mut(p.cast::<u32>(), 16) };
         unsafe { std::ptr::copy_nonoverlapping([0xBF81_0000u32; 16].as_ptr(), p.cast::<u32>(), 16) };
         assert_eq!(super::copy_words(p as u64, words).as_deref(), Some(&[0xBF81_0000u32; 16][..]));
-        assert_eq!(unsafe { libc::munmap(p, page) }, 0);
+        // (Not unmapped yet: another test's thread was given the free page before the copy, and its
+        // zeros were read. The copy fails alike on a page nothing may read.)
+        assert_eq!(unsafe { libc::mprotect(p, page, libc::PROT_NONE) }, 0);
         assert_eq!(super::copy_words(p as u64, words), None);
+        assert_eq!(unsafe { libc::munmap(p, page) }, 0);
     }
 }

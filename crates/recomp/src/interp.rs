@@ -310,7 +310,7 @@ pub fn exec(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
         M::Insertq | M::Extrq => return sse4a(cpu, i),
         M::Rdtsc | M::Rdtscp => {
             READ_HOST.set(true);
-            let t = tsc();
+            let t = guest_tsc();
             cpu.gpr[0] = t & 0xffff_ffff;
             cpu.gpr[2] = t >> 32;
             if i.mnemonic() == M::Rdtscp {
@@ -879,7 +879,33 @@ mod tests {
     }
 }
 
-/// The guest's time-stamp counter: a 1 GHz count (what the native runtime reports as the TSC
+/// Where the guest's counter stands still (0: it runs), and the counts it stood still for.
+static TSC_STOPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TSC_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `rdtsc`'s value: `tsc` less what it stood still for.
+pub fn guest_tsc() -> u64 {
+    use std::sync::atomic::Ordering::Acquire;
+    match TSC_STOPPED.load(Acquire) {
+        0 => tsc().wrapping_sub(TSC_LOST.load(Acquire)),
+        t => t,
+    }
+}
+
+/// `rdtsc` stands still from now on, or goes on from there (the runtime's `time::stop_clock`,
+/// which is the only caller, under its lock).
+pub fn stop_tsc(stop: bool) {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let at = TSC_STOPPED.load(Acquire);
+    if stop && at == 0 {
+        TSC_STOPPED.store(guest_tsc().max(1), Release);
+    } else if !stop && at != 0 {
+        TSC_LOST.store(tsc().wrapping_sub(at), Release);
+        TSC_STOPPED.store(0, Release);
+    }
+}
+
+/// The host's side of the guest's time-stamp counter: a 1 GHz count (what the native runtime reports as the TSC
 /// frequency), from the host's system counter.
 pub fn tsc() -> u64 {
     #[cfg(target_arch = "aarch64")]
@@ -936,5 +962,21 @@ pub fn cpuid(l: u32, s: u32) -> [u32; 4] {
         }
         0x8000_0008 => [0x3030, 0, 7, 0],
         _ => [0; 4],
+    }
+}
+
+#[cfg(test)]
+mod tsc_tests {
+    /// `stop_tsc`: `rdtsc` stands still, and goes on from there without the time in between.
+    #[test]
+    fn a_stopped_counter_goes_on_from_where_it_stood() {
+        super::stop_tsc(true);
+        let at = super::guest_tsc();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(super::guest_tsc(), at);
+        let host = super::tsc();
+        super::stop_tsc(false);
+        let on = super::guest_tsc();
+        assert!(on >= at && host - on >= 29_000_000, "{at} {on} {host}");
     }
 }

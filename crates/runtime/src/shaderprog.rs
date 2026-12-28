@@ -18,6 +18,8 @@
 //!   arriving can move it back: it is what is known);
 //! - the time left is the jobs waiting over the rate they finish at (averaged over the last
 //!   seconds), shown once the spell has run `ESTIMATE_AFTER`;
+//! - "Building shaders" while something is compiled from source (or was in the last
+//!   `BUILDING_FOR`), "Loading shaders" while the jobs only load what an earlier start made;
 //! - "Some graphics may be missing" while draws or dispatches were left out in the last
 //!   `MISSING_FOR`.
 //!
@@ -39,6 +41,8 @@ const HIDE_AFTER: Duration = Duration::from_secs(3);
 const ESTIMATE_AFTER: Duration = Duration::from_secs(3);
 /// "Some graphics may be missing" this long after a draw was last left out.
 const MISSING_FOR: Duration = Duration::from_secs(2);
+/// "Building shaders" this long after a compile from source last ran, else "Loading shaders".
+const BUILDING_FOR: Duration = Duration::from_secs(2);
 /// The queues are read this often.
 const EVERY: Duration = Duration::from_millis(250);
 
@@ -84,7 +88,8 @@ pub fn reload() -> bool {
     if changed {
         crate::info!("shaderprog: {}", if off { "off" } else { "on" });
     }
-    changed
+    // (The pause settings are kept and shown with this one.)
+    crate::userpause::reload() || changed
 }
 
 /// The queues' work at one moment.
@@ -96,6 +101,8 @@ pub struct Sample {
     pub done: u64,
     /// Draws and dispatches left out while their pipeline is made, ever.
     pub left_out: u64,
+    /// Compiles from source running (the other jobs load what an earlier start made).
+    pub building: u64,
 }
 
 /// The queues now.
@@ -105,8 +112,14 @@ fn sample() -> Sample {
     let (gq, gd, gl) = crate::gpu::exec::draw::async_gfx_work();
     let (aq, ad, al) = crate::gpu::exec::async_particles_work();
     // (A compile worker's job compiles from source as a rule: the larger of the two.)
+    let building = crate::gpu::pcache::compiling_source();
     let busy = (crun as u64).max(crate::gpu::pcache::compiling());
-    Sample { waiting: (cq + pq + gq + aq) as u64 + busy, done: cd + pd + gd + ad, left_out: gl + al }
+    Sample { waiting: (cq + pq + gq + aq) as u64 + busy, done: cd + pd + gd + ad, left_out: gl + al, building }
+}
+
+/// Shader jobs queued or being done now.
+pub fn waiting() -> u64 {
+    sample().waiting
 }
 
 /// What the box says.
@@ -118,8 +131,12 @@ pub struct Shown {
     /// Seconds left, once estimated.
     pub left: Option<u64>,
     pub missing: bool,
+    /// Shaders are compiled from source, not only loaded.
+    pub building: bool,
     /// Seconds the picture has stood still waiting for a compile (`standstill`), from `STILL_FROM`.
     pub still: Option<u64>,
+    /// The title's time stands still meanwhile (`gpu::shaderpause`).
+    pub paused: bool,
 }
 
 /// A spell of work: when it began and the jobs finished before it.
@@ -139,6 +156,7 @@ pub struct Tracker {
     /// Jobs finished a second, averaged.
     rate: f64,
     last_missing: Option<Instant>,
+    last_building: Option<Instant>,
 }
 
 impl Tracker {
@@ -156,8 +174,12 @@ impl Tracker {
                 self.last_missing = Some(now);
             }
         }
+        if s.building > 0 {
+            self.last_building = Some(now);
+        }
         self.last = Some((now, s));
         let missing = self.last_missing.is_some_and(|t| now - t < MISSING_FOR);
+        let building = self.last_building.is_some_and(|t| now - t < BUILDING_FOR);
         let busy = s.waiting > 0 || missing;
         match &mut self.spell {
             None if busy => {
@@ -174,7 +196,7 @@ impl Tracker {
         }
         let done = s.done.saturating_sub(sp.done0);
         let left = (now - sp.start >= ESTIMATE_AFTER && s.waiting > 0 && self.rate > 0.05).then(|| (s.waiting as f64 / self.rate).ceil() as u64);
-        Some(Shown { done, total: done + s.waiting, left, missing, still: None })
+        Some(Shown { done, total: done + s.waiting, left, missing, building, still: None, paused: false })
     }
 }
 
@@ -192,7 +214,10 @@ fn shown() -> Option<Shown> {
     }
     let mut s = STATE.lock().get_or_insert_with(Tracker::default).step(now, sample());
     if let Some(x) = &mut s {
-        x.still = Some(STILL.load(Relaxed)).filter(|&n| n >= STILL_FROM);
+        let still = STILL.load(Relaxed);
+        // (From a second on: shorter ones come and go too fast to read.)
+        x.paused = still >= 1 && crate::gpu::shaderpause::paused();
+        x.still = Some(still).filter(|&n| n >= STILL_FROM || x.paused);
     }
     let before = g.as_ref().and_then(|(_, s)| s.clone());
     match (&before, &s) {
@@ -207,6 +232,7 @@ fn shown() -> Option<Shown> {
 /// The box's lines: the title and the count, the time left, the missing graphics.
 pub fn lines(s: &Shown) -> (String, String, String, Option<String>) {
     let left = match s.left {
+        _ if s.paused => format!("Waiting for shaders: {} s", s.still.unwrap_or(0)),
         _ if s.still.is_some() => format!("The picture waits for a shader: {} s", s.still.unwrap_or(0)),
         None => "Calculating…".to_string(),
         Some(0..=1) => "Almost done".to_string(),
@@ -214,7 +240,7 @@ pub fn lines(s: &Shown) -> (String, String, String, Option<String>) {
         Some(n) => format!("About {} min left", n.div_ceil(60)),
     };
     let missing = s.missing.then(|| "Some graphics may be missing until then".to_string());
-    ("Preparing shaders".into(), format!("{} / {}", s.done, s.total), left, missing)
+    (if s.paused { "Game paused" } else if s.building { "Building shaders" } else { "Loading shaders" }.into(), format!("{} / {}", s.done, s.total), left, missing)
 }
 
 /// The box's picture.
@@ -383,7 +409,7 @@ mod tests {
     fn a_spell_shows_counts_estimates_and_hides() {
         let t0 = Instant::now();
         let mut t = Tracker::default();
-        let s = |waiting, done| Sample { waiting, done, left_out: 0 };
+        let s = |waiting, done| Sample { waiting, done, left_out: 0, building: 0 };
         assert_eq!(t.step(t0, s(0, 100)), None, "idle");
         assert_eq!(t.step(at(t0, 250), s(40, 100)), None, "too soon");
         let shown = t.step(at(t0, 1000), s(36, 104)).expect("shown after SHOW_AFTER");
@@ -412,22 +438,41 @@ mod tests {
     fn short_work_hides_and_missing_shows() {
         let t0 = Instant::now();
         let mut t = Tracker::default();
-        assert_eq!(t.step(t0, Sample { waiting: 2, done: 0, left_out: 0 }), None);
-        assert_eq!(t.step(at(t0, 250), Sample { waiting: 0, done: 2, left_out: 0 }), None);
+        assert_eq!(t.step(t0, Sample { waiting: 2, done: 0, left_out: 0, building: 0 }), None);
+        assert_eq!(t.step(at(t0, 250), Sample { waiting: 0, done: 2, left_out: 0, building: 0 }), None);
         let mut t = Tracker::default();
-        t.step(t0, Sample { waiting: 5, done: 0, left_out: 0 });
-        let s = t.step(at(t0, 1000), Sample { waiting: 4, done: 1, left_out: 3 }).unwrap();
+        t.step(t0, Sample { waiting: 5, done: 0, left_out: 0, building: 0 });
+        let s = t.step(at(t0, 1000), Sample { waiting: 4, done: 1, left_out: 3, building: 0 }).unwrap();
         assert!(s.missing);
         let (_, count, left, missing) = lines(&s);
         assert_eq!((count.as_str(), left.as_str()), ("1 / 5", "Calculating…"));
         assert_eq!(missing.as_deref(), Some("Some graphics may be missing until then"));
-        let s = t.step(at(t0, 3500), Sample { waiting: 3, done: 2, left_out: 3 }).unwrap();
+        let s = t.step(at(t0, 3500), Sample { waiting: 3, done: 2, left_out: 3, building: 0 }).unwrap();
         assert!(!s.missing, "no draw left out for MISSING_FOR");
+    }
+
+    /// Work that only loads says so; a compile from source is named, and a little after it.
+    #[test]
+    fn loading_and_building_are_told_apart() {
+        let t0 = Instant::now();
+        let mut t = Tracker::default();
+        let mut title = |ms, building| t.step(at(t0, ms), Sample { waiting: 9, done: 0, left_out: 0, building }).map(|s| lines(&s).0);
+        assert_eq!(title(0, 0), None);
+        assert_eq!(title(1000, 0).as_deref(), Some("Loading shaders"));
+        assert_eq!(title(1250, 1).as_deref(), Some("Building shaders"));
+        assert_eq!(title(2500, 0).as_deref(), Some("Building shaders"));
+        assert_eq!(title(3500, 0).as_deref(), Some("Loading shaders"));
+    }
+
+    #[test]
+    fn a_paused_title_is_named_with_its_seconds() {
+        let (title, _, left, _) = lines(&Shown { done: 1, total: 2, left: Some(5), missing: false, building: true, still: Some(4), paused: true });
+        assert_eq!((title.as_str(), left.as_str()), ("Game paused", "Waiting for shaders: 4 s"));
     }
 
     #[test]
     fn time_left_reads_as_people_say_it() {
-        let s = |left| lines(&Shown { done: 1, total: 2, left: Some(left), missing: false, still: None }).2;
+        let s = |left| lines(&Shown { done: 1, total: 2, left: Some(left), missing: false, building: false, still: None, paused: false }).2;
         assert_eq!((s(1), s(40), s(89), s(90), s(150)), ("Almost done".into(), "About 40 s left".into(), "About 89 s left".into(), "About 2 min left".into(), "About 3 min left".into()));
     }
 }

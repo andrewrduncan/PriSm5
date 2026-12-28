@@ -698,7 +698,7 @@ impl super::Backend for Vulkan {
         // (A bench over recorded draws runs without a device: its translations then ask for nothing special.)
         #[cfg(test)]
         if vk::try_ctx().is_none() {
-            return super::Caps { robust_null: true, barycentric: true, max_uniform_range: 65536, max_workgroup_bytes: 32768, min_storage_align: 4, min_uniform_align: 4, ..Default::default() };
+            return super::Caps { robust_null: true, null_images: true, barycentric: true, max_uniform_range: 65536, max_workgroup_bytes: 32768, min_storage_align: 4, min_uniform_align: 4, ..Default::default() };
         }
         let c = vk::ctx();
         super::Caps {
@@ -710,6 +710,7 @@ impl super::Backend for Vulkan {
             draw_parameters: c.draw_parameters,
             max_uniform_range: c.limits.max_uniform_buffer_range as u64,
             robust_null: c.robust2_null,
+            null_images: c.robust2_null,
             barycentric: c.barycentric,
             bary_gs: c.bary_gs,
             bary_tess: c.bary_tess,

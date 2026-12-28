@@ -852,19 +852,32 @@ pub const BIG_COMPILE_WORDS: usize = 300_000;
 /// at most 1.0 GiB more of private memory from before the first to their height, whatever else
 /// the process took meanwhile included: ~350 a word (2026-12-24, read about every 1.5 s).
 /// Taken as about one and a half times the larger: a compile is let in once, and nothing looks again.
-const BIG_BYTES_PER_WORD: u64 = 512;
+/// Metal (its compiler is a process of its own): eight of GTA VI's largest at once, 4.5-5.6 MB of
+/// MSL each, about 900k words, took it to 5.0 GiB, ~750 a word, and 27 s against 75 s two at a
+/// time (M4 Max, 2026-12-26).
+const BIG_BYTES_PER_WORD: u64 = if cfg!(gpu_metal) { 1024 } else { 512 };
 /// The largest programs that was measured on. A compiler's memory for one very large function need
 /// not grow in step, so larger ones go two at a time, as on other drivers.
-const BIG_MEASURED_WORDS: usize = 862_000;
-/// Memory left alone by them.
-const BIG_SPARE: u64 = 4 << 30;
-/// Whether the driver in use is one of those that were measured on (RADV, AMD's on Windows). On
+const BIG_MEASURED_WORDS: usize = if cfg!(gpu_metal) { 1_000_000 } else { 862_000 };
+/// Memory left alone by them. Less on macOS, where the free memory read leaves out what the system
+/// would give up, and its own word on pressure is asked too (`big_room`): beside GTA VI's 20 GiB of
+/// 36, 4 GiB let in one at a time, 15 s each, with half the CPU idle (2026-12-27).
+const BIG_SPARE: u64 = if cfg!(target_os = "macos") { 2 << 30 } else { 4 << 30 };
+/// Whether the driver in use is one of those that were measured on (RADV, AMD's on Windows, Metal). On
 /// others two run at a time.
-pub static BIG_MEASURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static BIG_MEASURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(gpu_metal));
 
-/// The large compiles under way: how many, and the memory they are taken to need.
+/// Whether one a recording thread waits for goes beside those under way, whatever the memory, while
+/// no other such does. On Metal: with memory short one runs at a time, and GTA VI's frame stood
+/// still for 37 s behind one made in the background (2026-12-27). One more is under 1 GiB.
+const NOW_BESIDE: bool = cfg!(gpu_metal);
+
+/// The large compiles under way: how many, the memory they are taken to need, and how many of
+/// them a recording thread waits for.
 struct BigGate {
-    active: Mutex<(usize, u64)>,
+    active: Mutex<(usize, u64, usize)>,
+    /// Those waiting for their turn, by `Rank` (changed under `active`'s lock).
+    waiting: [AtomicUsize; 3],
     wake: Condvar,
     /// [most at once, waits, ns waited].
     stats: [AtomicU64; 3],
@@ -881,33 +894,61 @@ fn big_admits(count: usize, held: u64, need: u64, room: Option<u64>, most: usize
         }
 }
 
-impl BigGate {
-    const fn new() -> Self {
-        BigGate { active: Mutex::new((0, 0)), wake: Condvar::new(), stats: [const { AtomicU64::new(0) }; 3] }
-    }
-    fn enter(&self, need: u64, most: usize, room: impl Fn() -> Option<u64>) -> BigPermit<'_> {
-        let mut a = self.active.lock();
-        if !big_admits(a.0, a.1, need, room(), most) {
-            let t = std::time::Instant::now();
-            // (One is under way, and its end wakes this.)
-            while !big_admits(a.0, a.1, need, room(), most) {
-                self.wake.wait(&mut a);
-            }
-            self.stats[1].fetch_add(1, Ordering::Relaxed);
-            self.stats[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+/// Who waits for a large compile: made ahead for later, for this frame's scan, or by a thread that
+/// records and cannot go on without it. A higher one goes first: with GTA VI's 60 programs of
+/// 15 s each the frame stood behind those made ahead for later (2026-12-27).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+enum Rank {
+    Ahead,
+    Scan,
+    Now,
+}
+
+impl Rank {
+    fn of(thread: &str) -> Rank {
+        match thread {
+            t if t.starts_with("gpu-prep") || t.starts_with("gpu-precompile") => Rank::Ahead,
+            t if t.starts_with("gpu-compile") || t.starts_with("gpu-async") || t.starts_with("gpu-gfxasync") => Rank::Scan,
+            _ => Rank::Now,
         }
-        *a = (a.0 + 1, a.1 + need);
-        self.stats[0].fetch_max(a.0 as u64, Ordering::Relaxed);
-        BigPermit(Some((self, need)))
     }
 }
 
-pub struct BigPermit<'a>(Option<(&'a BigGate, u64)>);
+impl BigGate {
+    const fn new() -> Self {
+        BigGate { active: Mutex::new((0, 0, 0)), waiting: [const { AtomicUsize::new(0) }; 3], wake: Condvar::new(), stats: [const { AtomicU64::new(0) }; 3] }
+    }
+    fn enter(&self, need: u64, most: usize, rank: Rank, room: impl Fn() -> Option<u64>) -> BigPermit<'_> {
+        let mut a = self.active.lock();
+        let first = || self.waiting[rank as usize + 1..].iter().all(|w| w.load(Ordering::Relaxed) == 0);
+        let now = rank == Rank::Now;
+        let admits = |a: &(usize, u64, usize)| NOW_BESIDE && now && a.2 == 0 || big_admits(a.0, a.1, need, room(), most);
+        if !first() || !admits(&a) {
+            let t = std::time::Instant::now();
+            self.waiting[rank as usize].fetch_add(1, Ordering::Relaxed);
+            // (One is under way, or a higher one waits for one that is: an end wakes this, and so
+            // does a higher one that got its turn.)
+            while !first() || !admits(&a) {
+                self.wake.wait(&mut a);
+            }
+            self.waiting[rank as usize].fetch_sub(1, Ordering::Relaxed);
+            self.wake.notify_all();
+            self.stats[1].fetch_add(1, Ordering::Relaxed);
+            self.stats[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        *a = (a.0 + 1, a.1 + need, a.2 + now as usize);
+        self.stats[0].fetch_max(a.0 as u64, Ordering::Relaxed);
+        BigPermit(Some((self, need, now)))
+    }
+}
+
+pub struct BigPermit<'a>(Option<(&'a BigGate, u64, bool)>);
 impl Drop for BigPermit<'_> {
     fn drop(&mut self) {
-        if let Some((gate, need)) = self.0 {
+        if let Some((gate, need, now)) = self.0 {
             let mut a = gate.active.lock();
-            *a = (a.0 - 1, a.1 - need);
+            *a = (a.0 - 1, a.1 - need, a.2 - now as usize);
             // (All: another's need may fit where the first one's doesn't.)
             gate.wake.notify_all();
         }
@@ -922,11 +963,24 @@ fn by_memory(words: usize, measured: bool) -> bool {
     measured && words <= BIG_MEASURED_WORDS
 }
 
+/// Whether macOS says memory is short (`kern.memorystatus_vm_pressure_level`: 1 is normal).
+#[cfg(target_os = "macos")]
+fn memory_pressure() -> bool {
+    let (mut level, mut len) = (1i32, std::mem::size_of::<i32>());
+    let r = unsafe { libc::sysctlbyname(c"kern.memorystatus_vm_pressure_level".as_ptr(), (&mut level as *mut i32).cast(), &mut len, std::ptr::null_mut(), 0) };
+    r == 0 && level > 1
+}
+
 /// The memory free now, for a compile that goes by it (`by_memory`).
 fn big_room(words: usize) -> Option<u64> {
     #[cfg(target_os = "linux")]
     if by_memory(words, BIG_MEASURED.load(Ordering::Relaxed)) {
         return Some(crate::sections::memory_room().1);
+    }
+    #[cfg(target_os = "macos")]
+    if by_memory(words, BIG_MEASURED.load(Ordering::Relaxed)) {
+        // (Under pressure: one at a time.)
+        return if memory_pressure() { Some(0) } else { ::platform::sys::physical_memory().map(|m| m.1) };
     }
     // (Private memory counts against the commit limit too, which can be the nearer end.)
     #[cfg(windows)]
@@ -948,9 +1002,10 @@ pub fn big_permit(words: usize) -> BigPermit<'static> {
     }
     static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let need = words as u64 * BIG_BYTES_PER_WORD;
+    let rank = Rank::of(&crate::log::thread_name());
     match big_fixed() {
-        Some(n) => BIG_GATE.enter(need, n, || Some(u64::MAX)),
-        None => BIG_GATE.enter(need, *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2))), || big_room(words)),
+        Some(n) => BIG_GATE.enter(need, n, rank, || Some(u64::MAX)),
+        None => BIG_GATE.enter(need, *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2))), rank, || big_room(words)),
     }
 }
 
@@ -1018,13 +1073,60 @@ mod compile_limit_tests {
         std::thread::scope(|scope| {
             for _ in 0..12 {
                 scope.spawn(|| {
-                    let _permit = gate.enter(need, 16, room);
+                    let _permit = gate.enter(need, 16, Rank::Now, room);
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 });
             }
         });
         assert!((1..=3).contains(&gate.stats[0].load(Ordering::Relaxed)));
-        assert_eq!(*gate.active.lock(), (0, 0));
+        assert_eq!(*gate.active.lock(), (0, 0, 0));
+    }
+    /// One a recording thread waits for goes before those made ahead, whoever came first.
+    #[test]
+    fn the_frame_goes_before_what_is_made_ahead() {
+        assert_eq!(["gpu-precompile0", "gpu-prep3", "gpu-compile2", "gpu-gfx-par3", "gpu-acb0x48"].map(Rank::of), [Rank::Ahead, Rank::Ahead, Rank::Scan, Rank::Now, Rank::Now]);
+        let (gate, order) = (BigGate::new(), Mutex::new(Vec::new()));
+        let one = || Some(0);
+        std::thread::scope(|scope| {
+            // (Held for the frame itself: the next one of its rank waits for it too, `NOW_BESIDE`.)
+            let held = gate.enter(1, 16, Rank::Now, one);
+            for (k, rank) in [Rank::Ahead, Rank::Ahead, Rank::Scan, Rank::Now].into_iter().enumerate() {
+                let (gate, order) = (&gate, &order);
+                scope.spawn(move || {
+                    let _permit = gate.enter(1, 16, rank, one);
+                    order.lock().push(rank);
+                });
+                while gate.waiting.iter().map(|w| w.load(Ordering::Relaxed)).sum::<usize>() != k + 1 {
+                    std::thread::yield_now();
+                }
+            }
+            drop(held);
+        });
+        assert_eq!(*order.lock(), [Rank::Now, Rank::Scan, Rank::Ahead, Rank::Ahead]);
+        assert_eq!(*gate.active.lock(), (0, 0, 0));
+    }
+    /// With no memory for a second one, the frame's still goes beside one made in the background,
+    /// and one such at a time.
+    #[test]
+    fn the_frame_does_not_wait_for_the_background() {
+        if !NOW_BESIDE {
+            return;
+        }
+        let gate = BigGate::new();
+        let none = || Some(0);
+        let _back = gate.enter(1, 16, Rank::Scan, none);
+        let now = gate.enter(1, 16, Rank::Now, none);
+        assert_eq!(*gate.active.lock(), (2, 2, 1));
+        assert_eq!(gate.stats[1].load(Ordering::Relaxed), 0);
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| drop(gate.enter(1, 16, Rank::Now, none)));
+            while gate.waiting[Rank::Now as usize].load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            assert!(!second.is_finished());
+            drop(now);
+        });
+        assert_eq!(*gate.active.lock(), (1, 1, 0));
     }
     #[test]
     fn aggregate_limit_and_release() {

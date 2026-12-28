@@ -592,6 +592,12 @@ pub fn decode(code: &[u32], i: usize) -> Result<Inst, DecodeError> {
             Enc::Sopc => bits(w0, 16, 7),
             _ => bits(w0, 16, 7),
         } as u16;
+        // `s_swappc_b64 null, s[x:y]` keeps no return address: the jump `s_setpc_b64 s[x:y]`.
+        // (How GTA VI's functions return. Read as a call of an unknown function, it never came
+        // back, and nothing after any call of them was known.)
+        if inst.enc == Enc::Sop1 && inst.op == 0x21 && inst.sdst() == OP_NULL {
+            inst.op = 0x20;
+        }
         let srcs: Vec<u16> = match inst.enc {
             Enc::Sop1 => vec![inst.ssrc0()],
             Enc::Sopc => vec![inst.ssrc0(), inst.ssrc1()],

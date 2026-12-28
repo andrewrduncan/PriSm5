@@ -293,6 +293,63 @@ mod tests {
         assert_eq!(c.rflags & 0x8c1, 0x81);
     }
 
+    fn lifted(bytes: &[u8]) -> Code {
+        let ins = iced_x86::Decoder::with_ip(64, bytes, crate::state::TEST_RIP, iced_x86::DecoderOptions::NONE).decode();
+        assert_eq!(ins.len(), bytes.len());
+        let mut a = Asm::new();
+        crate::lift::Lifter::new(&mut a, crate::state::flag::ARITH).lift(&ins).unwrap();
+        a.ret();
+        a.finish().unwrap();
+        Code::new(&a.code)
+    }
+
+    #[test]
+    fn clzero_clears_the_line_alone() {
+        #[repr(align(64))]
+        struct Lines([u8; 192]);
+        let body = lifted(&[0x0f, 0x01, 0xfc]);
+        for at in [64, 65, 100, 127] {
+            let mut m = Lines([0xaa; 192]);
+            let mut c = Cpu { rflags: 0x202, ..Default::default() };
+            c.gpr[0] = m.0.as_mut_ptr() as u64 + at;
+            let rax = c.gpr[0];
+            run(&mut c, &body).unwrap();
+            assert_eq!(c.gpr[0], rax);
+            let m = std::hint::black_box(&m);
+            assert!(m.0[..64].iter().chain(&m.0[128..]).all(|&b| b == 0xaa) && m.0[64..128].iter().all(|&b| b == 0), "rax + {at}");
+        }
+    }
+
+    #[test]
+    fn double_shifts_of_16_bits() {
+        use crate::state::flag;
+        // shld si, cx, n and shrd dx, cx, n, against the definition by hand.
+        for n in 1..16u32 {
+            for (op, modrm, d, left) in [(0xa4u8, 0xceu8, 6, true), (0xac, 0xca, 2, false)] {
+                let body = lifted(&[0x66, 0x0f, op, modrm, n as u8]);
+                for (x, y) in [(0x1234u32, 0xabcdu32), (0, 0), (0xffff, 0), (0, 0xffff), (0x8000, 1), (1, 0x8000), (0x7fff, 0xffff)] {
+                    let mut c = Cpu { rflags: 0x202 | flag::ARITH, ..Default::default() };
+                    let high = 0x5555_6666_7777_0000u64;
+                    (c.gpr[d], c.gpr[1]) = (high | x as u64, high | y as u64);
+                    run(&mut c, &body).unwrap();
+                    let (want, cf) = if left { ((x << n | y >> (16 - n)) & 0xffff, x >> (16 - n) & 1) } else { ((x >> n | y << (16 - n)) & 0xffff, x >> (n - 1) & 1) };
+                    assert_eq!(c.gpr[d], high | want as u64, "{x:#x} {y:#x} by {n}, left {left}");
+                    let mut f = 0;
+                    for (on, bit) in [(cf != 0, flag::CF), (want == 0, flag::ZF), (want & 0x8000 != 0, flag::SF), ((want as u8).count_ones() % 2 == 0, flag::PF)] {
+                        f |= if on { bit } else { 0 };
+                    }
+                    // (OF is defined for a shift by 1 only, AF never.)
+                    let mut mask = flag::ARITH & !flag::AF & !flag::OF;
+                    if n == 1 {
+                        mask |= flag::OF;
+                        f |= if (want ^ x) & 0x8000 != 0 { flag::OF } else { 0 };
+                    }
+                    assert_eq!(c.rflags & mask, f, "flags: {x:#x} {y:#x} by {n}, left {left}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn adcx_changes_the_carry_alone() {
         use crate::state::flag;

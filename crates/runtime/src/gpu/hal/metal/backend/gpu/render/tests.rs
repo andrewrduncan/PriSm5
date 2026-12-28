@@ -838,7 +838,7 @@ fn title_graphics_stages() {
                 let spec = rdna::translate::mesh::MeshSpec { io: &io, ps_in_mask: 1 | (1 << 20) | (1 << 21) | (1 << 24) | (1 << 25), batch: false, draw_binding: 60 };
                 let mesh = rdna::translate::mesh::vertex_to_mesh(&w, &spec)?;
                 let m = shader::to_msl(&mesh)?;
-                function(&*lib(&m.source, "mesh stage")?, &m.entry)?;
+                function(&*lib(&m.source, &m.entry, "mesh stage")?, &m.entry)?;
                 mesh_ok += 1;
                 Ok::<(), String>(())
             })(),
@@ -850,7 +850,7 @@ fn title_graphics_stages() {
             }
             shader::Stage::Fragment => (|| {
                 let m = shader::to_msl(&w)?;
-                function(&*lib(&m.source, "pixel stage")?, &m.entry)?;
+                function(&*lib(&m.source, &m.entry, "pixel stage")?, &m.entry)?;
                 fs_ok += 1;
                 Ok(())
             })(),
@@ -1204,4 +1204,38 @@ fn captured_failures_build() {
     }
     eprintln!("captured failures: {made} made, {} failed", failed.len());
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The same for compute programs; `METAL_MSL_OUT=<folder>` keeps their MSL.
+#[test]
+fn captured_compute_failures_build() {
+    let Ok(dir) = std::env::var("METAL_SPV_IN") else { return };
+    let Ok(list) = std::fs::read_to_string(format!("{dir}/failures.txt")) else { return };
+    let names: std::collections::BTreeSet<&str> = list.lines().filter_map(|l| l.strip_prefix("c ")?.split_once(':').map(|x| x.0)).collect();
+    let mut failed = Vec::new();
+    for n in names {
+        let Ok(b) = std::fs::read(format!("{dir}/{n}.spv")) else { continue };
+        let w = words(&b);
+        if let (Ok(out), Ok(m)) = (std::env::var("METAL_MSL_OUT"), super::super::super::super::store::global().to_msl(&w, true)) {
+            std::fs::write(format!("{out}/{n}.metal"), &m.source).unwrap();
+        }
+        let t = std::time::Instant::now();
+        let r = super::super::compile_compute(&w, true).map(|_| ());
+        eprintln!("{n}: {r:?} after {} ms", t.elapsed().as_millis());
+        if let Err(e) = r {
+            failed.push(format!("{n}: {}", e.lines().next().unwrap_or("")));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[test]
+fn integer_targets_do_not_blend() {
+    use objc2_metal::MTLPixelFormat as P;
+    for pf in [P::R8Uint, P::RG16Uint, P::R32Sint, P::RGBA32Uint, P::RGB10A2Uint] {
+        assert!(!super::blendable(pf), "{pf:?}");
+    }
+    for pf in [P::RGBA8Unorm, P::R8Unorm, P::RG11B10Float, P::RGBA16Float, P::RGB10A2Unorm] {
+        assert!(super::blendable(pf), "{pf:?}");
+    }
 }

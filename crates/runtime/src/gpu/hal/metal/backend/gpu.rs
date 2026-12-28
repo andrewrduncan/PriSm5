@@ -577,6 +577,19 @@ fn sticky_barrier() -> bool {
     *ON.get_or_init(|| std::env::var("METAL_STICKY_BARRIER").ok().as_deref() != Some("0"))
 }
 
+/// What the barriers make visible: also between GPU addresses of the same memory (guest memory
+/// imported by more than one buffer), which `Device` alone does not promise. Without it GTA VI's
+/// ray tree passes read old data left by an earlier pass of the same command buffer, and walked in
+/// circles (2026-12-26: the loop watchdog stopped ~51,000 threads of cs 0xf40a4f5600 in most runs,
+/// none in five with it). `METAL_ALIAS_BARRIER=0` turns it off.
+fn visibility() -> MTL4VisibilityOptions {
+    static V: OnceLock<MTL4VisibilityOptions> = OnceLock::new();
+    *V.get_or_init(|| match std::env::var("METAL_ALIAS_BARRIER").ok().as_deref() {
+        Some("0") => MTL4VisibilityOptions::Device,
+        _ => MTL4VisibilityOptions::Device | MTL4VisibilityOptions::ResourceAlias,
+    })
+}
+
 const COMPUTE_STAGES: MTLStages = MTLStages::Dispatch.union(MTLStages::Blit);
 const RENDER_STAGES: MTLStages = MTLStages::Vertex.union(MTLStages::Fragment).union(MTLStages::Object).union(MTLStages::Mesh);
 const ALL_STAGES: MTLStages = COMPUTE_STAGES.union(RENDER_STAGES);
@@ -702,7 +715,7 @@ impl Rec {
         self.close();
         let e = encoder(|| self.cb.computeCommandEncoder()).expect("Metal: compute encoder");
         if !self.scoped_in(&*e, COMPUTE_STAGES) && !self.barred.is_empty() {
-            e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, COMPUTE_STAGES, MTL4VisibilityOptions::Device);
+            e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, COMPUTE_STAGES, visibility());
             if !sticky_barrier() {
                 self.barred = MTLStages::empty();
             }
@@ -724,7 +737,7 @@ impl Rec {
             e.setLabel(Some(l));
         }
         if !self.scoped_in(&*e, RENDER_STAGES) && !self.barred.is_empty() {
-            e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, RENDER_STAGES, MTL4VisibilityOptions::Device);
+            e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, RENDER_STAGES, visibility());
             if !sticky_barrier() {
                 self.barred = MTLStages::empty();
             }
@@ -786,13 +799,19 @@ fn compile_options_for(source: &str) -> Retained<MTLCompileOptions> {
     let o = MTLCompileOptions::new();
     o.setLanguageVersion(if shader::language_version(source) == (3, 2) { MTLLanguageVersion::Version3_2 } else { MTLLanguageVersion::Version3_1 });
     // SPIR-V's float semantics (NaN, infinities, signed zeros): no fast math.
-    o.setMathMode(MTLMathMode::Safe);
+    o.setMathMode(if source.starts_with(RELAXED_MATH) { MTLMathMode::Relaxed } else { MTLMathMode::Safe });
     // (`[[position, invariant]]` does nothing without it: a pass that tests depth EQUAL against
     // a prepass drawn by another pipeline lost whole surfaces at some of the title's 16 jitter
     // offsets, a frame each: Resident Evil Requiem's street, 2026-12-26.)
     o.setPreserveInvariance(source.contains(POSITION_INVARIANT));
     o
 }
+
+/// The first line of a source to build with relaxed math: NaN and infinities as in safe math, but
+/// operations may be reordered (rounding differs) and a zero's sign is not kept. For programs
+/// Apple's compiler has no pipeline for otherwise (`compile_compute_new`); in the source, so that
+/// the store keeps its library and pipeline apart from the safe ones.
+const RELAXED_MATH: &str = "// relaxed math\n";
 
 /// What SPIRV-Cross writes for a position decorated `Invariant` (every one the translator makes).
 pub(super) const POSITION_INVARIANT: &str = "[[position, invariant]]";
@@ -806,11 +825,96 @@ fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, 
     if let Some(c) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return Ok(c.clone());
     }
+    let known = {
+        static EARLIER: OnceLock<std::collections::BTreeMap<u64, (u32, String)>> = OnceLock::new();
+        let earlier = EARLIER.get_or_init(|| super::super::store::global().refusals());
+        let mut r = REFUSED.lock().unwrap();
+        r.known(key).or_else(|| r.from_earlier(key, earlier))
+    };
+    if let Some(e) = known {
+        return Err(e);
+    }
+    let r = compile_compute_new(spirv, dispatch_base);
+    match &r {
+        Ok(c) => {
+            CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, c.clone());
+        }
+        Err(e) => {
+            let last = REFUSED.lock().unwrap().note(key, e);
+            if last && e.contains(COMPILER_GAVE_UP) {
+                super::super::store::global().refuse(key, e);
+            }
+        }
+    }
+    r
+}
+
+/// What Apple's compiler says of a program it has no code for.
+const COMPILER_GAVE_UP: &str = "Internal compiler error";
+
+/// Programs Metal made no pipeline from.
+static REFUSED: Mutex<Refused> = Mutex::new(Refused(std::collections::BTreeMap::new()));
+
+/// Failed builds by program: how many, and the last one's error. After `TRIES` the error is given
+/// without another build: GTA VI dispatches a program every frame that Apple's compiler gives up on
+/// after 6 s ("Internal compiler error"), and each frame took 12 s, one build for the dispatch and
+/// one more for the thread that had waited for it (2026-12-27). Not after the first: the compiler
+/// is a process of its own, which can also fail for want of memory.
+struct Refused(std::collections::BTreeMap<u64, (u32, String)>);
+
+impl Refused {
+    const TRIES: u32 = 2;
+
+    fn known(&self, key: u64) -> Option<String> {
+        self.0.get(&key).filter(|(n, _)| *n >= Self::TRIES).map(|(_, e)| e.clone())
+    }
+
+    /// One that the compiler gave up on in at least `SESSIONS` earlier sessions (`Store::refusals`):
+    /// known from the start, without the 17 s its builds took each time. (Not after one: the
+    /// machine may have been short of memory all through it.)
+    fn from_earlier(&mut self, key: u64, earlier: &std::collections::BTreeMap<u64, (u32, String)>) -> Option<String> {
+        const SESSIONS: u32 = 2;
+        let (_, error) = earlier.get(&key).filter(|(n, _)| *n >= SESSIONS)?;
+        self.0.insert(key, (Self::TRIES, error.clone()));
+        crate::warn!("metal: a compute program is left out: Apple's compiler gave up on it in earlier sessions ({error})");
+        Some(error.clone())
+    }
+
+    /// Whether this was the last try.
+    fn note(&mut self, key: u64, error: &str) -> bool {
+        let e = self.0.entry(key).or_default();
+        *e = (e.0 + 1, error.to_string());
+        if e.0 == Self::TRIES {
+            crate::warn!("metal: a compute program failed to build {} times, its dispatches are left out from now on: {error}", Self::TRIES);
+        }
+        e.0 == Self::TRIES
+    }
+}
+
+#[test]
+fn a_program_that_fails_to_build_is_not_built_for_ever() {
+    let mut r = Refused(Default::default());
+    assert_eq!(r.known(7), None);
+    r.note(7, "first");
+    assert_eq!(r.known(7), None, "one failure can be the compiler's process");
+    r.note(7, "second");
+    assert_eq!((r.known(7).as_deref(), r.known(8)), (Some("second"), None));
+    // Given up on in one earlier session: tried again; in two: not.
+    let earlier = [(1, (1, "once".to_string())), (2, (2, "twice".to_string()))].into();
+    assert_eq!((r.from_earlier(1, &earlier), r.from_earlier(2, &earlier).as_deref(), r.known(2).as_deref()), (None, Some("twice"), Some("twice")));
+}
+
+fn compile_compute_new(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, String> {
     // (Big programs a few at a time, and `DS_COMPILE_WORKERS`, as on Vulkan: `compile::big_permit`.)
-    let _big = crate::gpu::compile::big_permit(spirv.len());
-    let _permit = crate::gpu::compile::driver_permit();
+    // One the store holds whole is only read: it takes no turn.
     let store = super::super::store::global();
+    let mut big = (!store.has_msl(spirv, dispatch_base)).then(|| crate::gpu::compile::big_permit(spirv.len()));
     let msl = store.to_msl(spirv, dispatch_base)?;
+    if big.is_none() && !store.holds(&msl.source, &msl.entry) && !store.holds(&format!("{RELAXED_MATH}{}", msl.source), &msl.entry) {
+        big = Some(crate::gpu::compile::big_permit(spirv.len()));
+    }
+    let _permit = crate::gpu::compile::driver_permit();
+    let _making = crate::gpu::pcache::making();
     if msl.stage != shader::Stage::Compute {
         return Err(format!("compute pipeline from a {:?} stage", msl.stage));
     }
@@ -828,24 +932,39 @@ fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, 
         }
         return Err(format!("threadgroup memory {wg} bytes over the device's {max}"));
     }
-    let lib = dev.newLibraryWithSource_options_error(&NSString::from_str(&msl.source), Some(&compile_options_for(&msl.source))).map_err(|e| format!("Metal compile: {}", e.localizedDescription()))?;
-    let f = lib.newFunctionWithName(&NSString::from_str(&msl.entry)).ok_or("Metal: no entry point")?;
-    let state = store.compute_pipeline(super::super::store::hash_bytes(&[msl.source.as_bytes(), msl.entry.as_bytes()]), &f)?;
+    let build = |source: &str| -> Result<_, String> {
+        let lib = store.library(source, &msl.entry, &compile_options_for(source)).map_err(|e| format!("Metal compile: {e}"))?;
+        let f = lib.newFunctionWithName(&NSString::from_str(&msl.entry)).ok_or("Metal: no entry point")?;
+        store.compute_pipeline(super::super::store::hash_bytes(&[source.as_bytes(), msl.entry.as_bytes()]), &f)
+    };
+    // (A large material program of GTA VI's, 2026-12-27: "Internal compiler error" in safe math
+    // alone; another fails in every mode. An earlier session's relaxed pipeline is taken without trying the safe one again.)
+    let relaxed = format!("{RELAXED_MATH}{}", msl.source);
+    let state = if store.holds(&relaxed, &msl.entry) {
+        build(&relaxed)?
+    } else {
+        match build(&msl.source) {
+            Err(e) if e.contains(COMPILER_GAVE_UP) => {
+                let state = build(&relaxed)?;
+                crate::info!("metal: a compute program Apple's compiler gives up on in safe math was built with relaxed math ({e})");
+                state
+            }
+            r => r?,
+        }
+    };
     let [x, y, z] = msl.local_size;
     let threads = (x * y * z) as usize;
     if threads > state.maxTotalThreadsPerThreadgroup() {
         return Err(format!("workgroup of {threads} threads: the pipeline takes at most {}", state.maxTotalThreadsPerThreadgroup()));
     }
-    let c = Arc::new(Compiled {
+    Ok(Arc::new(Compiled {
         simd: state.threadExecutionWidth(),
         state,
         layout: msl.layout.clone(),
         local: MTLSize { width: x as usize, height: y as usize, depth: z as usize },
         push_constants: msl.push_constants,
         dispatch_base,
-    });
-    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, c.clone());
-    Ok(c)
+    }))
 }
 
 /// The internal kernels (non-byte buffer fills).
@@ -921,6 +1040,17 @@ fn image(i: Image) -> Option<(ImageInfo, &'static ProtocolObject<dyn MTLTexture>
     let info = ImageInfo::unpack(IMAGES.meta(i.0)?[1]);
     // SAFETY: the core keeps images alive while commands using them are recorded.
     Some((info, unsafe { IMAGES.object(i.0) }?))
+}
+
+/// A view in its own format of an image whose texture was made in another (a float image made
+/// RG32Uint for its 64-bit atomics, `create_image`): what a render pass clears or draws into.
+fn as_asked(info: &ImageInfo, tex: &ProtocolObject<dyn MTLTexture>) -> Option<Mtl<dyn MTLTexture>> {
+    let (pf, _) = pixel_format(info.format)?;
+    if pf != MTLPixelFormat::RG32Float || tex.pixelFormat() == pf {
+        return None;
+    }
+    let slices = if info.ty == MTLTextureType::Type3D { 1 } else { info.layers as usize };
+    unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices(pf, info.ty, NSRange::new(0, info.levels as usize), NSRange::new(0, slices)) }
 }
 
 fn count(base: u32, n: u32, total: u32) -> u32 {
@@ -1078,11 +1208,13 @@ impl GpuBackend for Metal {
     }
     fn build_graphics(b: &GfxBuild) -> Result<Built<Pipeline, PipelineLayout, BindLayout>, String> {
         dump_stages(b.stages.iter().map(|s| s.spirv));
+        let making = crate::gpu::pcache::making();
         let gfx = render::compile(b).map_err(|e| {
             let e = format!("{e} ({})", (b.describe)());
             dump_failure('g', b.stages.iter().map(|s| s.spirv), &e);
             e
         })?;
+        drop(making);
         let set_layout = Self::create_bind_layout(b.bindings, b.push_mode)?;
         let layout = match Self::create_pipeline_layout(Some(set_layout), b.push_constants) {
             Ok(l) => l,
@@ -1471,10 +1603,10 @@ impl GpuBackend for Metal {
                 let inner = after & COMPUTE_STAGES;
                 let b = if (before & COMPUTE_STAGES).is_empty() { COMPUTE_STAGES } else { before & COMPUTE_STAGES };
                 if !inner.is_empty() {
-                    e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, MTL4VisibilityOptions::Device);
+                    e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, visibility());
                 }
                 if !scoped {
-                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, MTL4VisibilityOptions::Device);
+                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, visibility());
                 }
             }
             Enc::Render(e) => {
@@ -1482,10 +1614,10 @@ impl GpuBackend for Metal {
                 let inner = after & RENDER_STAGES;
                 let b = if (before & RENDER_STAGES).is_empty() { RENDER_STAGES } else { before & RENDER_STAGES };
                 if !inner.is_empty() {
-                    e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, MTL4VisibilityOptions::Device);
+                    e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, visibility());
                 }
                 if !scoped {
-                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, MTL4VisibilityOptions::Device);
+                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, visibility());
                 }
             }
             Enc::None => {}
@@ -1556,7 +1688,7 @@ impl GpuBackend for Metal {
         let _internal = Internal::begin(cmd, "copy image");
         let (Some((si, st)), Some((di, dt))) = (image(src), image(dst)) else { return };
         let mut r = rec(cmd);
-        let same = pixel_format(si.format).map(|p| p.0) == pixel_format(di.format).map(|p| p.0);
+        let same = st.pixelFormat() == dt.pixelFormat();
         for c in regions {
             let s3 = si.ty == MTLTextureType::Type3D;
             let d3 = di.ty == MTLTextureType::Type3D;
@@ -1601,7 +1733,7 @@ impl GpuBackend for Metal {
             sub.layer_count = layers;
             let from = BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub, image_offset: c.src_offset, image_extent: c.extent };
             buffer_image(&e, tb, st, &si, &from, false);
-            e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Blit, MTLStages::Blit, MTL4VisibilityOptions::Device);
+            e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Blit, MTLStages::Blit, visibility());
             let conv = |v: u32| v.div_ceil(sb) * db;
             let mut dsub = c.dst_subresource;
             dsub.layer_count = layers;
@@ -1630,6 +1762,7 @@ impl GpuBackend for Metal {
             }
         };
         let mut r = rec(cmd);
+        let asked = as_asked(&di, dt);
         for b in regions {
             let (s, d) = (b.src_subresource, b.dst_subresource);
             let view = unsafe { st.newTextureViewWithPixelFormat_textureType_levels_slices(spf, MTLTextureType::Type2DArray, NSRange::new(s.mip_level as usize, 1), NSRange::new(0, si.layers as usize)) };
@@ -1659,7 +1792,7 @@ impl GpuBackend for Metal {
                 let a = r.ring.write(&args);
                 let rp = MTL4RenderPassDescriptor::new();
                 let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
-                att.setTexture(Some(dt));
+                att.setTexture(Some(asked.as_deref().unwrap_or(dt)));
                 att.setLevel(d.mip_level as usize);
                 att.setSlice((d.base_array_layer + l) as usize);
                 att.setLoadAction(MTLLoadAction::Load);
@@ -1678,6 +1811,7 @@ impl GpuBackend for Metal {
             }
             r.views.push(view);
         }
+        r.views.extend(asked);
     }
     fn clear_color_image(cmd: Cmd, image_: Image, _layout: Layout, value: ClearColor, ranges: &[Subresources]) {
         let _internal = Internal::begin(cmd, "clear color");
@@ -1686,6 +1820,8 @@ impl GpuBackend for Metal {
             once!("metal: clears of {:?} images (not renderable) are not implemented; skipped", info.format);
             return;
         }
+        let asked = as_asked(&info, tex);
+        let tex = asked.as_deref().unwrap_or(tex);
         let mut r = rec(cmd);
         each_target(tex, &info, ranges, |level, slice, plane| {
             let rp = MTL4RenderPassDescriptor::new();
@@ -1701,6 +1837,7 @@ impl GpuBackend for Metal {
                 r.end_render(&e);
             }
         });
+        r.views.extend(asked);
     }
     fn clear_depth_stencil_image(cmd: Cmd, image_: Image, _layout: Layout, depth: f32, stencil: u32, ranges: &[Subresources]) {
         let _internal = Internal::begin(cmd, "clear depth");
@@ -2555,7 +2692,7 @@ pub fn encode_external(cmd: Cmd, f: impl FnOnce(&ProtocolObject<dyn MTL4CommandB
     let mut r = rec(cmd);
     r.close();
     let e = encoder(|| r.cb.computeCommandEncoder()).expect("Metal: compute encoder");
-    e.barrierAfterQueueStages_beforeStages_visibilityOptions(ALL_STAGES, COMPUTE_STAGES, MTL4VisibilityOptions::Device);
+    e.barrierAfterQueueStages_beforeStages_visibilityOptions(ALL_STAGES, COMPUTE_STAGES, visibility());
     e.setComputePipelineState(&one.1);
     e.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
     e.updateFence_afterEncoderStages(&one.0, MTLStages::Dispatch);
@@ -2786,7 +2923,7 @@ fn dispatch_at(cmd: Cmd, base: [u32; 3], count: [u32; 3], indirect: Option<u64>)
         once!("metal: dispatch_base on a pipeline made without dispatch_base; base ignored");
     }
     if dispatch_barrier() {
-        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(COMPUTE_STAGES, COMPUTE_STAGES, MTL4VisibilityOptions::Device);
+        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(COMPUTE_STAGES, COMPUTE_STAGES, visibility());
     }
     e.setComputePipelineState(&p.state);
     match indirect {

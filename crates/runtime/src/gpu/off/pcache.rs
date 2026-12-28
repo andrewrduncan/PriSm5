@@ -3,7 +3,7 @@
 //! `MTLBinaryArchive` of GPU binaries and the keys built) answers the directory, what is stored
 //! and the status line; the crash bookkeeping around driver compiles has nothing to track.
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub static CRASH_SKIPS: AtomicU64 = AtomicU64::new(0);
 pub static WRITE_FAILS: AtomicU64 = AtomicU64::new(0);
@@ -66,16 +66,78 @@ pub fn reuse_report() -> serde_json::Value {
 pub fn made_mix() -> (u64, u64) {
     (0, 0)
 }
-/// (Metal's pipelines are not made here: none.)
+/// Pipelines being made now on any thread, from the shader's conversion to the GPU's code
+/// ([`making`]; `crate::shaderprog`: one the command processor waits for counts too, and is what
+/// holds the box up while the picture stands still).
 pub fn compiling() -> u64 {
-    0
+    ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Those made on quiet threads ([`quiet_thread`]), which [`compiling`] leaves out.
 pub fn compiling_quiet() -> u64 {
-    0
+    QUIET_ACTIVE.load(Ordering::Relaxed)
 }
 
-pub fn quiet_thread() {}
+/// Of [`compiling`], those Apple's compiler works on now ([`from_source`]): the others are loaded
+/// from what an earlier start saved.
+pub fn compiling_source() -> u64 {
+    SOURCE_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Work of Apple's compiler, until dropped (a library's source, a pipeline no archive holds).
+pub fn from_source() -> Making {
+    let c = if QUIET.with(|q| q.get()) { &SOURCE_QUIET } else { &SOURCE_ACTIVE };
+    c.fetch_add(1, Ordering::Relaxed);
+    Making(c)
+}
+
+static SOURCE_ACTIVE: AtomicU64 = AtomicU64::new(0);
+static SOURCE_QUIET: AtomicU64 = AtomicU64::new(0);
+static ACTIVE: AtomicU64 = AtomicU64::new(0);
+static QUIET_ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The calling thread's pipelines count apart: background work for later starts.
+pub fn quiet_thread() {
+    QUIET.with(|q| q.set(true));
+}
+
+/// A pipeline being made, until dropped (the Metal backend holds one around each).
+pub struct Making(&'static AtomicU64);
+
+pub fn making() -> Making {
+    let c = if QUIET.with(|q| q.get()) { &QUIET_ACTIVE } else { &ACTIVE };
+    c.fetch_add(1, Ordering::Relaxed);
+    Making(c)
+}
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pipelines_being_made_are_counted() {
+    // (Threads of their own: other tests make pipelines too, so only the quiet count is exact.)
+    std::thread::spawn(|| {
+        let m = making();
+        assert!(compiling() >= 1);
+        drop(m);
+        quiet_thread();
+        let before = compiling_quiet();
+        let m = making();
+        assert_eq!(compiling_quiet(), before + 1);
+        drop(m);
+        assert_eq!(compiling_quiet(), before);
+    })
+    .join()
+    .unwrap();
+}
 
 pub fn status() -> String {
     crate::gpu::hal::metal::store::status()

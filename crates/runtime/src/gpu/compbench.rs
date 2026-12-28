@@ -1150,6 +1150,16 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         progs.retain(|(h, _, spec, _)| !super::exec::compute_key_prepared(h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ spec_hash(spec).rotate_left(1)));
     }
     let held = listed - progs.len();
+    // (`DS_PREPARE_RECENT=1`: only the compute pipelines recent sessions used (`pipeuse::recent`,
+    // `DS_PIPE_RECENT` sessions) and no graphics: after an update that translates differently, what
+    // the player needs next in minutes. The whole list took 25 minutes for 512 of 21,291 items on
+    // an M4 Max (GTA VI, 2026-12-27), most of them of no recent session.)
+    if std::env::var("DS_PREPARE_RECENT").ok().as_deref() == Some("1") {
+        let left = progs.len();
+        keep_recent(&mut progs, super::exec::compute_key_recent);
+        crate::info!("precompile all: DS_PREPARE_RECENT=1: {} of the {left} compute pipelines left were used by a recent session; the others and {} graphics pairs are left out", progs.len(), recipes.len());
+        recipes.clear();
+    }
     LISTED_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
     let gfx_words: usize = recipes.iter().map(|r| r.1).sum();
     let total_words: usize = progs.iter().map(|p| p.3).sum::<usize>() + gfx_words;
@@ -1173,6 +1183,11 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         crate::info!("precompile all: {known} of {} items have a time from earlier sessions: made first, the longest first ({} s in all, the longest {} ms)", times.len(), times.iter().map(|&t| t as u64).sum::<u64>() / 1000, times.iter().max().unwrap_or(&0));
     }
     (progs, recipes, total_words, order)
+}
+
+/// Leaves the programs whose translation key `recent` knows (`DS_PREPARE_RECENT`).
+fn keep_recent(progs: &mut Vec<Prog>, mut recent: impl FnMut(u64) -> bool) {
+    progs.retain(|(h, _, spec, _)| recent(h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ spec_hash(spec).rotate_left(1)));
 }
 
 /// Whether `spec` fixes a buffer's format the run-time variant reads at run time
@@ -1581,4 +1596,23 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod recent_tests {
+    /// `DS_PREPARE_RECENT`: a program stays when its translation key is a recent one; another spec
+    /// of the same program has another key and goes.
+    #[test]
+    fn only_programs_of_recent_sessions_stay() {
+        let spec = |user_sgprs| rdna::translate::Spec { user_sgprs, ..rdna::translate::Spec::compute([8, 8, 1]) };
+        let mut progs: Vec<super::Prog> = [4, 5, 6].map(|n| (7, std::sync::Arc::new(vec![0]), spec(n), 1)).into();
+        let mut keys = Vec::new();
+        super::keep_recent(&mut progs, |k| {
+            keys.push(k);
+            keys.len() != 2
+        });
+        assert_eq!(progs.iter().map(|p| p.2.user_sgprs).collect::<Vec<_>>(), [4, 6]);
+        keys.dedup();
+        assert_eq!(keys.len(), 3);
+    }
 }

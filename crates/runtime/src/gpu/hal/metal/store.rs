@@ -15,9 +15,12 @@
 //! - **The keys built** (`keys`): the core's pipeline keys (`cache_key`s of `build_compute` and
 //!   `build_graphics`, by kind as `gpu::pcache` names them), so `pcache::stored_cheap` can answer.
 //!
-//! Libraries are still made from MSL each run: kernels cannot be serialized as libraries at run
-//! time (dynamic libraries hold no kernels), and Metal's compiler cache makes a library from the
-//! same source in about 2 ms.
+//! - **Libraries** (`library`): the compiled form of an MSL source that took long to compile
+//!   (`LIB_SLOW_MS`), a file per source (`lib/<key>`). A pipeline is looked up by its function, so
+//!   its library is needed even when the archive holds it. Metal's compiler cache makes one again
+//!   in about 2 ms while it holds the source; without it the 5 MB sources of GTA VI's ray programs
+//!   took 11-12 s each, every run (2026-12-26). Metal writes them with a method it does not
+//!   document (`serializeToURL:error:`): asked for first, and without it nothing is saved.
 //!
 //! **Validity.** The store lives in `<dir>/metal-<schema>-<identity>`: `hal::Identity`'s cache id
 //! (the GPU and the OS build) and `SCHEMA` (this format and the MSL conversion). A store of another
@@ -34,7 +37,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSCopying, NSString, NSURL};
 use objc2_metal::{
-    MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDevice, MTLFunction, MTLMeshRenderPipelineDescriptor, MTLPipelineOption,
+    MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLCompileOptions, MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDevice, MTLFunction, MTLLibrary, MTLMeshRenderPipelineDescriptor, MTLPipelineOption,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState,
 };
 use std::collections::{HashMap, HashSet};
@@ -353,6 +356,28 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Libraries whose source took this long to compile are saved: Metal's own cache makes the small
+/// ones again in about 2 ms.
+const LIB_SLOW_MS: u64 = if cfg!(test) { 0 } else { 100 };
+
+/// Libraries taken from their files, compiled, and the milliseconds compiling took.
+static LIBS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Writes `l`'s compiled form to `to`; false where this Metal has no such method, or it failed.
+fn write_library(l: &ProtocolObject<dyn MTLLibrary>, to: &Path) -> bool {
+    use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
+    let sel = objc2::sel!(serializeToURL:error:);
+    if !l.respondsToSelector(sel) {
+        return false;
+    }
+    let to = url(to);
+    let mut err: *mut AnyObject = std::ptr::null_mut();
+    // SAFETY: the library has the method; it takes the URL and where to leave an autoreleased
+    // error, and returns whether it wrote the file.
+    let ok: Bool = unsafe { objc2::msg_send![l, serializeToURL: &*to, error: &mut err] };
+    ok.as_bool()
+}
+
 fn url(p: &Path) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()))
 }
@@ -375,6 +400,7 @@ impl Store {
                     }
                 }
                 let _ = std::fs::create_dir_all(r.join(&name).join("msl"));
+                let _ = std::fs::create_dir_all(r.join(&name).join("lib"));
             }
             r.join(name)
         });
@@ -455,13 +481,54 @@ impl Store {
         self
     }
 
+    /// The programs `refuse` was told of: in how many sessions, and the last error. (The store is
+    /// one OS build's and GPU's: another compiler tries them again.)
+    pub fn refusals(&self) -> std::collections::BTreeMap<u64, (u32, String)> {
+        let mut out = std::collections::BTreeMap::new();
+        let text = self.dir.as_ref().and_then(|d| std::fs::read_to_string(d.join("refused")).ok()).unwrap_or_default();
+        for (key, error) in text.lines().filter_map(|l| l.split_once(' ')).filter_map(|(k, e)| Some((u64::from_str_radix(k, 16).ok()?, e))) {
+            let r: &mut (u32, String) = out.entry(key).or_default();
+            *r = (r.0 + 1, error.to_string());
+        }
+        out
+    }
+
+    /// Notes that the compiler gave up on program `key` in this session (once a session).
+    pub fn refuse(&self, key: u64, error: &str) {
+        use std::io::Write;
+        let Some(d) = self.dir.as_ref().filter(|_| !self.read_only) else { return };
+        let line = format!("{key:016x} {}\n", error.split_whitespace().collect::<Vec<_>>().join(" "));
+        let r = std::fs::OpenOptions::new().create(true).append(true).open(d.join("refused")).and_then(|mut f| f.write_all(line.as_bytes()));
+        if let Err(e) = r {
+            crate::warn!("metal pipeline store: refused programs not noted: {e}");
+        }
+    }
+
     pub fn dir(&self) -> Option<&Path> {
         self.dir.as_deref()
     }
 
+    fn msl_key(words: &[u32], dispatch_base: bool) -> u64 {
+        hash(&[words, &[dispatch_base as u32, shader::MSL_VERSION.0, shader::MSL_VERSION.1, shader::msl_variant(words)]])
+    }
+
+    /// Whether `to_msl` has these words' MSL already, in memory or as a file.
+    pub fn has_msl(&self, words: &[u32], dispatch_base: bool) -> bool {
+        let key = Self::msl_key(words, dispatch_base);
+        self.msl.lock().unwrap().get(key).is_some() || self.dir.as_ref().is_some_and(|d| d.join("msl").join(format!("{key:016x}")).exists())
+    }
+
+    /// Whether the compute program of `source` needs no compiler: its library is a file and its
+    /// pipeline in the archive.
+    pub fn holds(&self, source: &str, entry: &str) -> bool {
+        !archive_off()
+            && self.archive.lock().unwrap().index.contains_key(&hash_bytes(&[source.as_bytes(), entry.as_bytes()]))
+            && self.dir.as_ref().is_some_and(|d| d.join("lib").join(format!("{:016x}", hash_bytes(&[source.as_bytes()]))).exists())
+    }
+
     /// The MSL of a SPIR-V stage (`shader::to_msl_with`), from memory, its file, or converted.
     pub fn to_msl(&self, words: &[u32], dispatch_base: bool) -> Result<Arc<Msl>, String> {
-        let key = hash(&[words, &[dispatch_base as u32, shader::MSL_VERSION.0, shader::MSL_VERSION.1, shader::msl_variant(words)]]);
+        let key = Self::msl_key(words, dispatch_base);
         if let Some(m) = self.msl.lock().unwrap().get(key) {
             self.count(MSL_MEM, 1);
             return Ok(m);
@@ -488,6 +555,42 @@ impl Store {
         }
         self.msl.lock().unwrap().insert(key, m.clone());
         Ok(m)
+    }
+
+    /// The library of `source` (`entry` one of its functions): from its file, else compiled with
+    /// `options` (which follow from the source) and saved if that took `LIB_SLOW_MS`.
+    pub fn library(&self, source: &str, entry: &str, options: &MTLCompileOptions) -> Result<Mtl<dyn MTLLibrary>, String> {
+        let dev = &device().dev;
+        let file = self.dir.as_ref().map(|d| d.join("lib").join(format!("{:016x}", hash_bytes(&[source.as_bytes()]))));
+        if let Some(f) = file.as_ref().filter(|f| f.exists()) {
+            match dev.newLibraryWithURL_error(&url(f)) {
+                Ok(l) if l.newFunctionWithName(&NSString::from_str(entry)).is_some() => {
+                    LIBS[0].fetch_add(1, Ordering::Relaxed);
+                    return Ok(l);
+                }
+                _ => {
+                    self.count(BAD_FILES, 1);
+                }
+            }
+        }
+        let t = std::time::Instant::now();
+        let _building = crate::gpu::pcache::from_source();
+        let l = dev.newLibraryWithSource_options_error(&NSString::from_str(source), Some(options)).map_err(|e| e.localizedDescription().to_string())?;
+        let ms = t.elapsed().as_millis() as u64;
+        LIBS[1].fetch_add(1, Ordering::Relaxed);
+        LIBS[2].fetch_add(ms, Ordering::Relaxed);
+        if let Some(f) = file.filter(|_| !self.read_only && ms >= LIB_SLOW_MS) {
+            // (A name of its own: two threads may compile the same source.)
+            static N: AtomicU64 = AtomicU64::new(0);
+            let tmp = f.with_extension(format!("{}.tmp", N.fetch_add(1, Ordering::Relaxed)));
+            if write_library(&l, &tmp) && std::fs::rename(&tmp, &f).is_ok() {
+                self.count(WRITTEN, 1);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                self.count(WRITE_FAILS, 1);
+            }
+        }
+        Ok(l)
     }
 
     /// Segment `n`, opened if it is not (closing the least recently used past `OPEN_BUDGET`).
@@ -517,6 +620,12 @@ impl Store {
                     }
                 }
                 Some(a)
+            }
+            // (Not the file's fault: no descriptor left to open it with, as GTA VI ran out of
+            // them on 2026-12-26 and good segments were removed for it. It stays.)
+            Err(e) if std::fs::File::open(&path).is_err_and(|o| o.kind() != std::io::ErrorKind::NotFound) => {
+                crate::warn!("metal pipeline store: {} not opened ({e}); kept", path.display());
+                None
             }
             Err(e) => {
                 crate::warn!("metal pipeline store: {} unreadable ({e}); ignored", path.display());
@@ -572,7 +681,9 @@ impl Store {
             }
         }
         attach(&none);
+        let building = crate::gpu::pcache::from_source();
         let p = lookup(MTLPipelineOption::None)?;
+        drop(building);
         self.count(ARCHIVE_MISS, 1);
         if !self.read_only && self.dir.is_some() {
             self.added.lock().unwrap().push((key, added()));
@@ -612,15 +723,16 @@ impl Store {
         )
     }
 
-    /// The core built pipeline `key` of `kind` (`gpu::pcache`'s kinds: 'c' compute, 'g' graphics).
+    /// The core built pipeline `key` of `kind` (`gpu::pcache`'s kinds: 'c' compute, 'g' graphics; 'G':
+    /// this backend's own key of a graphics pipeline, `render::compile`).
     pub fn note(&self, kind: char, key: u64) {
-        if self.keys.lock().unwrap().insert((kind as u8, key)) {
+        if self.keys.lock().unwrap().insert((kind as u8, made_by(key, rdna::SOURCE_HASH))) {
             self.keys_dirty.store(true, Ordering::Release);
         }
     }
 
     pub fn has(&self, kind: char, key: u64) -> bool {
-        self.keys.lock().unwrap().contains(&(kind as u8, key))
+        self.keys.lock().unwrap().contains(&(kind as u8, made_by(key, rdna::SOURCE_HASH)))
     }
 
     /// Writes what changed: new MSL files, the keys, the pipelines compiled.
@@ -777,6 +889,14 @@ pub fn global() -> &'static Store {
     })
 }
 
+/// The record of pipeline `key` built from this translator's output (`rdna::SOURCE_HASH`). The
+/// core's keys name what is translated, not by which translator: after a change of it the store
+/// said it held pipelines it had to build anew, and the frame waited for each, 15-30 s for GTA VI's
+/// large programs, which are otherwise built beside the game (`tune async_big`; 2026-12-27).
+fn made_by(key: u64, translator: &str) -> u64 {
+    hash_bytes(&[&key.to_le_bytes(), translator.as_bytes()])
+}
+
 /// Whether the store holds pipeline `key` of `kind` (before the store opens: no).
 pub fn stored(kind: char, key: u64) -> bool {
     GLOBAL.get().is_some_and(|s| s.has(kind, key))
@@ -786,8 +906,9 @@ pub fn stored(kind: char, key: u64) -> bool {
 pub fn status() -> String {
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!(
-        "    metal pipeline store: MSL {} from memory, {} from files, {} converted; pipelines {} from the archive ({} segments opened), {} compiled; {} files written, {} write failures, {} unusable files ignored\n",
-        s[MSL_MEM], s[MSL_FILE], s[MSL_MADE], s[ARCHIVE_HIT], SEGMENTS_OPENED.load(Ordering::Relaxed), s[ARCHIVE_MISS], s[WRITTEN], s[WRITE_FAILS], s[BAD_FILES]
+        "    metal pipeline store: MSL {} from memory, {} from files, {} converted; pipelines {} from the archive ({} segments opened), {} compiled; {} files written, {} write failures, {} unusable files ignored; libraries {} from files, {} compiled in {} ms\n",
+        s[MSL_MEM], s[MSL_FILE], s[MSL_MADE], s[ARCHIVE_HIT], SEGMENTS_OPENED.load(Ordering::Relaxed), s[ARCHIVE_MISS], s[WRITTEN], s[WRITE_FAILS], s[BAD_FILES],
+        LIBS[0].load(Ordering::Relaxed), LIBS[1].load(Ordering::Relaxed), LIBS[2].load(Ordering::Relaxed)
     )
 }
 

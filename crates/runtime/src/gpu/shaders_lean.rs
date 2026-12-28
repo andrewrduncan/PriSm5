@@ -263,6 +263,9 @@ pub(super) struct LeanPlan {
     nodes: RefCell<Build>,
     res: Vec<Res>,
     fmt_mask: u64,
+    /// `super::formats_at_run_time`.
+    many: bool,
+    fmt_wide: u64,
     dim3: u64,
     dim2: (u64, u64),
     cmp: u64,
@@ -698,6 +701,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     let has_buffers = plan.resources.iter().any(|r| r.kind == ResKind::Buffer);
     let fmt_mask = if has_buffers { super::LOCAL_FORMATS.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::shared_scan(1, key, || super::format_resources(insts, &plan)))) } else { 0 };
     let compute = stage == Stage::Compute;
+    let fmt_wide = if fmt_mask != 0 && compute { super::LOCAL_WIDE.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::shared_scan(super::WIDE_SCAN, key, || super::wide_formats(insts, &plan)))) } else { 0 };
     let any_image = plan.resources.iter().any(|r| r.kind == ResKind::Image);
     let dim3 = if compute && any_image { super::LOCAL_DIM3.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::d3_resources(insts, &plan))) } else { 0 };
     let dim2 = if any_image { super::LOCAL_DIM2.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::d2_resources(insts, &plan))) } else { (0, 0) };
@@ -711,6 +715,8 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         nodes: RefCell::new(nodes),
         res,
         fmt_mask,
+        many: compute && super::formats_at_run_time(plan.resources.len(), super::odd_null()),
+        fmt_wide,
         dim3,
         dim2,
         cmp,
@@ -1279,6 +1285,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                     if formatted { (translate::FORMAT_RT, 0) } else { (0, 0) }
                 } else if lp.fmt_mask & (1 << i.min(63)) == 0 {
                     (0, 0)
+                } else if lp.many && super::decodes_at_run_time(v.format) {
+                    (translate::FORMAT_RT, 0)
                 } else if compute && translate::rt_format_entry(v.format as u16) != 0 {
                     let want = (v.format as u32) << 16 | v.dst_sel as u32;
                     let fgen = super::FMT_GEN.with(|g| g.get());
@@ -1300,6 +1308,11 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                     } else {
                         (translate::FORMAT_RT, 0)
                     }
+                } else if let Some((format, dst_sel)) = compute.then(|| super::null_format(code_hash, i, &v, lp.fmt_wide)).flatten() {
+                    if format != translate::FORMAT_RT && i < 64 {
+                        specialized |= 1 << i;
+                    }
+                    (format, dst_sel)
                 } else {
                     (v.format, v.dst_sel)
                 };
@@ -1324,7 +1337,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 let dim = t.dim().filter(|_| t.has_address());
                 let none = dim.is_none() || !r.written && (t.is_fmask() || super::odd_null() && super::super::images::vk_format(t.format).is_none());
                 if none {
-                    let known = if !r.written || super::super::hal::caps().robust_null { super::table_dim_known(lp.key, i) } else { None };
+                    let known = if !r.written || super::super::hal::caps().null_images { super::table_dim_known(lp.key, i) } else { None };
                     let Some(dim) = known else {
                         FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
                         fail(resources, res_addrs);
@@ -2260,6 +2273,10 @@ mod tests {
     }
 
 
+    /// `tune lean_chains` is the process's: held by each test that sets it, or one turned it off
+    /// under another (2026-12-27).
+    static CHAINS_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Guest memory for the chains: at `a` 70 pointers (to 16-byte records at `a + 0x1000`, whose
     /// first two words are the record's number times 3, plus 1 and 2), at `a + 0x2000` the two
     /// words of `a + 0x1000`. Mapped and written once: the tests that share it run on any thread.
@@ -2318,6 +2335,7 @@ mod tests {
     #[test]
     fn wide_plans_and_pointers_of_words_read_what_the_full_path_reads() {
         let a = memory();
+        let _switch = CHAINS_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
         assert!(crate::gpu::tune::set("lean_chains", 1));
         let (want, got, full_reads, lean_reads, n) = both(a);
         assert_eq!(want, got);
@@ -2353,6 +2371,7 @@ mod tests {
     #[test]
     fn a_pointer_of_an_expression_word_reads_what_the_full_path_reads() {
         let a = memory();
+        let _switch = CHAINS_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
         assert!(crate::gpu::tune::set("lean_chains", 1));
         let user = [a as u32, (a >> 32) as u32];
         let lo = Prov::Expr(Shared::new(Expr::Bin(BinOp::Add, Shared::new(Expr::Leaf(Prov::User(0))), Shared::new(Expr::Leaf(Prov::Const(0x1000))))));

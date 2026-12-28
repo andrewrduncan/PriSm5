@@ -30,6 +30,21 @@ pub const ERR_FLIP_QUEUE_FULL: i32 = 0x8029_0012u32 as i32;
 /// 2 = 2160p; dynamic range 1 = SDR). A lower output keeps GPU emulation cost
 /// down during bring-up; it is a choice of this port, not a console default.
 const OUTPUT_RESOLUTION: u32 = 1;
+
+/// The output's resolution as the title is told it: `OUTPUT_RESOLUTION`, or 2160p with
+/// `DS_OUTPUT_LINES=2160` (GTA VI lays its screen out for 3840x2160 whatever it is told, and
+/// makes 1920x1080 display buffers for a 1080p SDR output: its picture then fills a quarter).
+fn output_resolution() -> u32 {
+    static R: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *R.get_or_init(|| match std::env::var("DS_OUTPUT_LINES").as_deref().map(str::trim) {
+        Ok("2160") => 2,
+        Err(_) | Ok("" | "1080") => OUTPUT_RESOLUTION,
+        Ok(v) => {
+            crate::warn!("DS_OUTPUT_LINES={v}: not 1080 or 2160; 1080 is reported");
+            OUTPUT_RESOLUTION
+        }
+    })
+}
 /// The vblank rate while the frame rate is uncapped (`tune uncapped`, the PC tab's Frame Rate
 /// Limit): well above what the title renders at, so a frame is shown as soon as it is done.
 pub const UNCAPPED_HZ: f64 = 240.0;
@@ -229,20 +244,27 @@ fn vblank_thread() {
     // flips are not quantized to 16.7 ms steps and A/Bs see frame cost below
     // a vblank (the title flips at every vblank, `sceVideoOutSetFlipRate(0)`;
     // it may pace or time its frames by them: not for behavior checks).
-    let hz = std::env::var("DS_VBLANK_HZ").ok().and_then(|v| v.parse::<f64>().ok()).filter(|h| (30.0..=1000.0).contains(h));
-    let base = match hz {
-        Some(h) => {
-            crate::info!("vblank at {h} Hz (DS_VBLANK_HZ, diagnosis)");
-            Duration::from_nanos((1e9 / h) as u64)
-        }
-        None => Duration::from_nanos(16_683_333), // 59.94 Hz
+    let explicit = std::env::var("DS_VBLANK_HZ").ok().and_then(|v| v.parse::<f64>().ok()).filter(|h| (30.0..=1000.0).contains(h));
+    // (The title's clock slowed, `time::clock_div`, at boot or live with `tune guest_clock_div`:
+    // its 59.94 vblanks a second of its own time, on the thread's own timer, the period following
+    // the divisor as it changes.)
+    let div_now = || crate::hle::kernel::time::clock_div();
+    let base_of = |div: u32| match explicit {
+        Some(h) => Duration::from_nanos((1e9 / h) as u64),
+        None => Duration::from_nanos(16_683_333) * div.max(1), // 59.94 Hz of the title's time
     };
+    // A rate of our own (explicit, or the title's clock slowed): the thread's own timer, no grid.
+    let own_rate = || explicit.is_some() || div_now() > 1;
+    let mut base = base_of(div_now());
+    if own_rate() {
+        crate::info!("vblank at {:.3} Hz ({})", 1.0 / base.as_secs_f64(), if explicit.is_none() { "the title's clock slowed, DS_GUEST_CLOCK_DIV" } else { "DS_VBLANK_HZ, diagnosis" });
+    }
     // The uncapped frame rate (`tune uncapped`): on the thread's own timer the vblanks come at
     // UNCAPPED_HZ while it is on (an explicit DS_VBLANK_HZ stays the rate).
     let uncapped_period = Duration::from_nanos((1e9 / UNCAPPED_HZ) as u64);
     // (While a movie plays, the display's refresh whatever the limit: `movie_cap`.)
-    let period_now = || if hz.is_none() && crate::gpu::tune::uncapped() && !crate::thread::movie_playing() { uncapped_period } else { base };
-    let mut period = period_now();
+    let period_now = |base: Duration| if !own_rate() && crate::gpu::tune::uncapped() && !crate::thread::movie_playing() { uncapped_period } else { base };
+    let mut period = period_now(base);
     if period != base {
         crate::info!("vblank at {:.2} Hz (the frame rate uncapped)", 1.0 / period.as_secs_f64());
     }
@@ -289,16 +311,18 @@ fn vblank_thread() {
             crate::pcsettings::convar::tick();
             crate::dispmode::tick();
         }
-        // The rate changed (`tune uncapped`): the next vblank one new period from now.
-        let p_now = period_now();
+        // The rate changed (`tune uncapped`, or the title's clock's divisor): the next vblank one
+        // new period from now.
+        base = base_of(div_now());
+        let p_now = period_now(base);
         if p_now != period {
             period = p_now;
             next = Instant::now() + period;
             crate::info!("vblank timer at {:.2} Hz ({})", 1.0 / period.as_secs_f64(), if period == uncapped_period { "the frame rate uncapped" } else { "the frame rate limited" });
         }
         let uncapped = period == uncapped_period;
-        let vrr = hz.is_none() && crate::vrr::active();
-        let lock = if hz.is_none() && !vrr { crate::displayclock::lock() } else { None };
+        let vrr = !own_rate() && crate::vrr::active();
+        let lock = if !own_rate() && !vrr { crate::displayclock::lock() } else { None };
         match lock {
             Some(s) => {
                 if locked.is_none() {
@@ -399,8 +423,8 @@ fn vblank_thread() {
             let Some(p) = g.as_mut() else { continue };
             if tick {
                 p.vblanks += 1;
-                p.vblank_time = crate::hle::kernel::time::process_time_us();
-                p.vblank_tsc = crate::hostarch::cycles();
+                p.vblank_time = crate::hle::kernel::time::guest_time_us();
+                p.vblank_tsc = crate::hle::kernel::time::guest_tsc();
                 super::missing::vblank_events(p.vblanks);
             }
             let cap = movie_cap();
@@ -425,7 +449,7 @@ fn vblank_thread() {
                     if cap > 0 {
                         interval = interval.max((min_gap.as_secs_f64() / period.as_secs_f64() - 0.01).ceil().max(1.0) as u64);
                     }
-                    (interval, if uncapped || hz.is_some() { Duration::ZERO } else { period * interval as u32 })
+                    (interval, if uncapped || own_rate() { Duration::ZERO } else { period * interval as u32 })
                 }
             };
             // (The limit's time to the tenth of a millisecond: a display's measured period wanders.)
@@ -457,8 +481,8 @@ fn vblank_thread() {
                     p.process_time = p.vblank_time;
                     p.tsc = p.vblank_tsc;
                 } else {
-                    p.process_time = crate::hle::kernel::time::process_time_us();
-                    p.tsc = crate::hostarch::cycles();
+                    p.process_time = crate::hle::kernel::time::guest_time_us();
+                    p.tsc = crate::hle::kernel::time::guest_tsc();
                 }
                 p.last_flip_vblank = p.vblanks;
                 // The flip's own time: the tick's on a grid; off it the next place on the
@@ -507,6 +531,10 @@ fn vblank_thread() {
             // outside the display's lock, which the completion thread needs.)
             crate::gpu::upscale::free_retired();
         }
+        // (And while the panel is open, or another app in front, as the settings say.)
+        crate::userpause::tick();
+        // (The title's time stands still while a frame waits for shaders, `DS_SHADER_PAUSE`.)
+        crate::gpu::shaderpause::tick(if flipped.is_some() || show.is_some() { Duration::ZERO } else { now.saturating_duration_since(last_flip) });
         // No new frame, because one waits for a shader: the last one again, a few times a second,
         // for the shader progress over it (`shaderprog::standstill`). (Not while another thread has
         // the images: this one must not wait for a compile. Not with frame generation, which would
@@ -515,11 +543,13 @@ fn vblank_thread() {
         let generating = crate::gpu::framegen::enabled();
         #[cfg(windows)]
         let generating = crate::gpu::upscale::framegen::active();
+        // (Paused, the panel over the last picture moves as the player does.)
+        let paused = crate::userpause::held();
         if tick
             && show.is_none()
-            && crate::shaderprog::standstill(now.saturating_duration_since(last_flip))
-            && now.saturating_duration_since(last_again) >= Duration::from_millis(250)
-            && !generating
+            && (crate::shaderprog::standstill(now.saturating_duration_since(last_flip)) || paused)
+            && now.saturating_duration_since(last_again) >= Duration::from_millis(if paused { 30 } else { 250 })
+            && (!generating || paused)
             && let Some(b) = current
             && crate::gpu::images::IMAGES.try_lock().is_some()
         {
@@ -586,7 +616,7 @@ pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
         if p.pending.len() >= 16 {
             return ERR_FLIP_QUEUE_FULL;
         }
-        p.pending.push_back(Flip { index, arg, submit_tsc: crate::hostarch::cycles(), ready: true, ticket: 0 });
+        p.pending.push_back(Flip { index, arg, submit_tsc: crate::hle::kernel::time::guest_tsc(), ready: true, ticket: 0 });
         QUEUED_FLIP.store(p.flips() + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         FLIP_READY.wake();
         0
@@ -608,7 +638,7 @@ pub fn reserve_flip(handle: i32, index: i32, arg: i64) -> Result<u64, i32> {
             return Err(ERR_FLIP_QUEUE_FULL);
         }
         let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        p.pending.push_back(Flip { index, arg, submit_tsc: crate::hostarch::cycles(), ready: false, ticket });
+        p.pending.push_back(Flip { index, arg, submit_tsc: crate::hle::kernel::time::guest_tsc(), ready: false, ticket });
         QUEUED_FLIP.store(p.flips() + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(ticket)
     })
@@ -783,7 +813,7 @@ sysv! {
         if st.is_null() { return ERR_INVALID_ADDRESS; }
         port(h, |_| {
             std::ptr::write_bytes(st, 0, 0x30);
-            *(::platform::guestspace::host(st as u64) as *mut u32) = OUTPUT_RESOLUTION;
+            *(::platform::guestspace::host(st as u64) as *mut u32) = output_resolution();
             *(st.add(4) as *mut u32) = dynamic_range();
             *(st.add(8) as *mut u64) = REFRESH_59_94HZ;
             0

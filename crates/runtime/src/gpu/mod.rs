@@ -20,6 +20,7 @@ pub mod front;
 pub mod ircheck;
 pub mod labelhold;
 pub mod pace;
+pub mod shaderpause;
 pub mod desc;
 pub mod emucheck;
 pub mod drawring;
@@ -3965,6 +3966,8 @@ pub mod pcache;
 #[cfg_attr(gpu_metal, path = "off/reconv.rs")]
 pub mod reconv;
 pub mod trcache;
+pub mod writehist;
+pub mod treecheck;
 pub mod aside;
 pub mod pool;
 pub mod lodstats;

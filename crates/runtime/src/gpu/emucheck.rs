@@ -277,7 +277,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
     if stop == "sync" {
         return None;
     }
-    let (insts, _) = match super::shaders::program(addr) {
+    let (insts, code_hash) = match super::shaders::program(addr) {
         Ok(p) => p,
         Err(e) => {
             crate::warn!("emu check: {e}");
@@ -351,6 +351,10 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
     let rsrc2 = sh(0x213);
     let local = [sh(0x207) & 0xFFFF, sh(0x208) & 0xFFFF, sh(0x209) & 0xFFFF];
     let user: Vec<u32> = (0..16).map(|i| sh(0x240 + i)).collect();
+    // (With the functions it calls, as the GPU runs it.)
+    let mut spec = rdna::translate::Spec::compute(local);
+    spec.user_sgprs = ((rsrc2 >> 1) & 0x1F) as u16;
+    let insts = super::shaders::with_callees(addr, insts, code_hash, &user, &spec);
     let launch = rdna::emu::Launch {
         wave64: initiator & (1 << 15) == 0,
         local_size: local,
@@ -704,6 +708,51 @@ pub fn sync_after(cp: &Cp) -> bool {
 /// `DS_RES_HASH=<shader>[,<shader>...]`: every dispatch of those compute shaders logs a hash of
 /// each buffer it reads, as recorded (no wait, no sync: timing is kept). Runs compared frame by
 /// frame show where their inputs first differ. Diagnostic only.
+/// `DS_TABLE_WORDS=<shader>:<off>[,<off>...]` (diagnosis; hex shader address, decimal byte
+/// offsets): at that compute shader's first dispatch of each flip, the dwords at those offsets of
+/// the table its user SGPRs 0 and 1 point at (as written by then), as hex and as float, with the
+/// flip and the process time: a value the title steps once a frame (a scene clock) made visible.
+pub fn table_words(cp: &Cp) {
+    static CFG: std::sync::OnceLock<Option<(u64, Vec<u64>)>> = std::sync::OnceLock::new();
+    let Some((want, offs)) = CFG.get_or_init(|| table_words_of(&std::env::var("DS_TABLE_WORDS").ok()?)) else { return };
+    if cs_addr(cp) != *want {
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let flip = super::capture::flips();
+    if LAST.swap(flip, std::sync::atomic::Ordering::Relaxed) == flip {
+        return;
+    }
+    let t = (cp.reg(Space::Sh, 0x240) as u64) | ((cp.reg(Space::Sh, 0x241) as u64 & 0xFFFF) << 32);
+    let words: Vec<String> = offs
+        .iter()
+        .map(|&o| {
+            if t == 0 || !crate::mem::readable(t + o, 4) {
+                return format!("+{o} ?");
+            }
+            // SAFETY: the dword's page is readable (checked just above).
+            let v = unsafe { std::ptr::read_unaligned(::platform::guestspace::host(t + o) as *const u32) };
+            format!("+{o} {v:#010x} ({})", f32::from_bits(v))
+        })
+        .collect();
+    crate::info!("table words: cs {want:#x} flip {flip} t {} ms table {t:#x}: {}", crate::hle::kernel::time::process_time_us() / 1000, words.join(" "));
+}
+
+#[cfg(test)]
+#[test]
+fn table_words_take_a_shader_and_offsets() {
+    assert_eq!(table_words_of("8000161500:136,204"), Some((0x80_0016_1500, vec![136, 204])));
+    assert_eq!(table_words_of("0x8000161500:136"), Some((0x80_0016_1500, vec![136])));
+    assert_eq!((table_words_of("8000161500:"), table_words_of("zz:1"), table_words_of("8000161500")), (None, None, None));
+}
+
+fn table_words_of(v: &str) -> Option<(u64, Vec<u64>)> {
+    let (a, o) = v.split_once(':')?;
+    let a = u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()?;
+    let offs: Vec<u64> = o.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    (!offs.is_empty()).then_some((a, offs))
+}
+
 pub fn res_hash(cp: &Cp, initiator: u32) {
     static CFG: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let want = CFG.get_or_init(|| {

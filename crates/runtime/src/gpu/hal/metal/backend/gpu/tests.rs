@@ -1523,12 +1523,12 @@ fn image_atomics_of_64_bits_are_whole() {
     copy.push(0x7E04_0303); // v_mov_b32 v2, v3
     copy.extend(mimg("image_store", 1, 8));
     copy.push(0xBF81_0000);
-    let build = |w: &[u32]| {
+    let build = |w: &[u32], class: tr::NumClass| {
         let code = rdna::decode_program(w).unwrap();
         let plan = rdna::analysis::analyze(&code, 8, 0);
         let mut spec = lds_spec(0);
         (spec.user_sgprs, spec.cs_rsrc2, spec.dump) = (8, 1 << 7, None);
-        spec.resources = plan.resources.iter().map(|_| tr::ResSpec::Image { dim: tr::ImageDim::D2, class: tr::NumClass::Uint, depth: false, order: 0 }).collect();
+        spec.resources = plan.resources.iter().map(|_| tr::ResSpec::Image { dim: tr::ImageDim::D2, class, depth: false, order: 0 }).collect();
         assert_eq!((tr::image_atomic64_res(&code, &plan, &spec), tr::atomic64_fallbacks(&code, &plan, &spec)), (1, [0; 3]));
         let o = tr::translate(&code, &plan, &spec).unwrap();
         assert!(o.warnings.is_empty(), "{:?}", o.warnings);
@@ -1540,15 +1540,15 @@ fn image_atomics_of_64_bits_are_whole() {
         (p, o)
     };
     let other = host(1 << 16);
-    {
-        let format = Format::R32G32_UINT;
+    // (A float image too: hair's motion vectors, the nearest strand's kept by a depth.)
+    for (format, class) in [(Format::R32G32_UINT, tr::NumClass::Uint), (Format::R32G32_SFLOAT, tr::NumClass::Float)] {
         for (name, start) in [("image_atomic_umax", 0u8), ("image_atomic_umin", 0xFF)] {
             let img = image2d(format, 4, 2, 1, 1, ImageUsage::STORAGE);
             let v = [crate::gpu::hal::image_binding(view(img, Format::R64_UINT, ViewUsage::Storage))];
             let up = host(64);
             bytes(&up).fill(start);
             let rb = host(64);
-            let programs = [(build(&race(name)), 1024), (build(&copy), 1)];
+            let programs = [(build(&race(name), class), 1024), (build(&copy, class), 1)];
             one_shot(|c| {
                 M::copy_buffer_to_image(c, up.buffer, img, Layout::General, &[region(Aspects::COLOR, 4, 2, 1, 1)]);
                 for ((p, o), groups) in &programs {
@@ -1573,5 +1573,435 @@ fn image_atomics_of_64_bits_are_whole() {
                 assert_eq!(got[4 + x as usize], want, "{format:?} {name}: texel {x} loaded and stored");
             }
         }
+    }
+    // Such a float image is cleared and copied by its values all the same.
+    let usage = ImageUsage::STORAGE | ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST | ImageUsage::COLOR_TARGET;
+    let (a, plain) = (image2d(Format::R32G32_SFLOAT, 4, 2, 1, 1, usage), image2d(Format::R32G32_SFLOAT, 4, 2, 1, 1, ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST));
+    let rb = host(64);
+    one_shot(|c| {
+        let all = Subresources { aspects: Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+        M::clear_color_image(c, a, Layout::General, ClearColor::Float([1.5, -0.25, 0.0, 0.0]), &[all]);
+        barrier(c);
+        let sub = ImageLayers { aspect_mask: Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+        let whole = ImageCopy { src_subresource: sub, src_offset: Default::default(), dst_subresource: sub, dst_offset: Default::default(), extent: Extent3D { width: 4, height: 2, depth: 1 } };
+        M::copy_image(c, a, Layout::General, plain, Layout::General, &[whole]);
+        barrier(c);
+        M::copy_image_to_buffer(c, plain, Layout::General, rb.buffer, &[region(Aspects::COLOR, 4, 2, 1, 1)]);
+    });
+    assert!(u32s(&rb)[..16].chunks(2).all(|t| t == [1.5f32.to_bits(), (-0.25f32).to_bits()]), "{:x?}", &u32s(&rb)[..16]);
+}
+
+/// 64-bit buffer atomics on a device without them: a pair one lane swaps in is read whole by the
+/// others that poll it with an or of 0 (a chained prefix sum's value and state: GTA VI's tree
+/// building), and sums and bits of many lanes are all kept. Synthetic code, no title data.
+#[test]
+fn buffer_atomics_of_64_bits_are_whole() {
+    use rdna::translate::{self as tr, BindingKind as B};
+    let op = |n: &str| rdna::tables::MUBUF.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+    let mubuf = |n: &str, glc: u32, addr: u32, data: u32| [0x38 << 26 | op(n) << 18 | 1 << 13 | glc << 14, 0x80 << 24 | data << 8 | addr];
+    let vop2 = |op: u32, d: u32, a: u32, b: u32| op << 25 | d << 17 | b << 9 | a;
+    let mov = |d: u32, a: u32| 0x7E00_0200 | d << 17 | a;
+    let (and, or, xor, add, shl) = (0x1B, 0x1C, 0x1D, 0x25, 0x1A);
+    let v = |n: u32| 256 + n;
+    let k = |n: u32| 128 + n;
+    // v4 = the lane's number in the dispatch, v5 = the same; v19 = one of four slots.
+    let mut w = vec![mov(4, 8), vop2(shl, 4, k(6), 4), vop2(add, 4, v(4), 0), mov(5, v(4)), vop2(and, 19, k(3), 0), mov(12, k(0)), mov(20, k(0))];
+    for _ in 0..8 {
+        w.extend(mubuf("buffer_atomic_swap_x2", 0, 19, 4));
+        w.extend([mov(9, k(0)), mov(10, k(0))]);
+        w.extend(mubuf("buffer_atomic_or_x2", 1, 19, 9));
+        w.push(0xBF8C_0000); // s_waitcnt 0
+        w.extend([vop2(xor, 11, v(9), 10), vop2(or, 12, v(11), 12)]);
+        // (And whether it is another lane's: a read the compiler answers with the value just written tests nothing.)
+        w.extend([vop2(xor, 11, v(9), 4), vop2(or, 20, v(11), 20)]);
+        // (Other values the next time.)
+        w.extend([vop2(xor, 4, k(64), 4), vop2(add, 4, v(4), 4), mov(5, v(4))]);
+    }
+    // Slot 8: any difference seen. Slot 7: values of other lanes seen. Slot 5: a sum with carries. Slot 6: a bit in each half.
+    w.push(mov(13, k(8)));
+    w.extend(mubuf("buffer_atomic_or", 0, 13, 12));
+    w.push(mov(13, k(7)));
+    w.extend(mubuf("buffer_atomic_or", 0, 13, 20));
+    w.extend([mov(13, k(5)), mov(14, 193), mov(15, k(0))]); // (193: -1)
+    w.extend(mubuf("buffer_atomic_add_x2", 0, 13, 14));
+    w.extend([mov(16, 8), vop2(and, 16, k(31), 16)]);
+    w.extend([vop2(and, 17, k(31), 0), mov(18, k(1)), vop2(shl, 14, v(17), 18), vop2(shl, 15, v(16), 18), mov(13, k(6))]);
+    w.extend(mubuf("buffer_atomic_or_x2", 0, 13, 14));
+    w.push(0xBF81_0000);
+    let code = rdna::decode_program(&w).unwrap();
+    let plan = rdna::analysis::analyze(&code, 8, 0);
+    let mut spec = lds_spec(0);
+    (spec.user_sgprs, spec.cs_rsrc2, spec.dump) = (8, 1 << 7, None);
+    spec.resources = plan.resources.iter().map(|_| tr::ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+    let o = tr::translate(&code, &plan, &spec).unwrap();
+    assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+    let bindings: Vec<BindingDesc> = o.bindings.iter().map(|b| BindingDesc { binding: b.binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE }).collect();
+    let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 }];
+    let push_constants: &[PushRange] = if o.sgpr_pc.is_some() { &pc } else { &[] };
+    let p = M::build_compute(&ComputeBuild { spirv: &o.spirv, bindings: &bindings, push_mode: true, push_constants, cache_key: None, program_hash: None, temporary: None }).unwrap();
+    let (sgpr, data, other) = (host(1 << 16), host(1 << 16), host(1 << 16));
+    // (The V#: 8 bytes a record.)
+    u32s(&sgpr)[..4].copy_from_slice(&[0, 8 << 16, 1024, 0x16204]);
+    // (Its bound range: bias, stride, bytes, records.)
+    let info = tr::res_info_offset(&plan) as usize;
+    u32s(&sgpr)[info..info + 4].copy_from_slice(&[0, 8, 1 << 16, 1024]);
+    let binds: Vec<(u32, DescKind, BufferRange)> = o
+        .bindings
+        .iter()
+        .map(|b| {
+            let buf = match b.kind {
+                B::SgprData => &sgpr,
+                B::Buffer(_) => &data,
+                _ => &other,
+            };
+            (b.binding, DescKind::StorageBuffer, M::buffer_range(buf.buffer, 0, buf.size))
+        })
+        .collect();
+    let groups = 1024u64;
+    for round in 0..20 {
+        u32s(&data).fill(0);
+        one_shot(|c| {
+            M::bind_pipeline(c, BindPoint::Compute, p.pipeline);
+            M::push_bindings(c, BindPoint::Compute, p.layout, &binds, &[]);
+            if o.sgpr_pc.is_some() {
+                M::push_constants(c, p.layout, ShaderStages::COMPUTE, 0, &[0; 4]);
+            }
+            M::dispatch(c, groups as u32, 1, 1);
+        });
+        let d = u32s(&data);
+        let slot = |i: usize| d[2 * i] as u64 | (d[2 * i + 1] as u64) << 32;
+        assert!(slot(0) != 0 && d[14] != 0, "round {round}: nothing swapped in, or no lane read another's");
+        assert_eq!(
+            (d[16], slot(5), slot(6)),
+            (0, groups * 64 * 0xFFFF_FFFF, u64::MAX),
+            "round {round}: halves of different swaps read together (bits that differed), the sum, the bits"
+        );
+    }
+}
+
+/// Passes that each take from memory where to write, as the pass before left it (GTA VI's tree
+/// building), recorded one after another without the CPU between them: with
+/// `GpuLoads::Vsharps` the program makes that V# itself and stores through the guest page table.
+/// Each pass writes its number at the address the last one named and names the next. Synthetic
+/// code, no title data.
+#[test]
+fn passes_write_where_the_pass_before_them_said() {
+    use rdna::analysis::GpuLoads;
+    use rdna::translate::{self as tr, BindingKind as B};
+    let sop2 = |op: u32, d: u32, a: u32, b: u32| 0x8000_0000 | op << 23 | d << 16 | b << 8 | a;
+    let smov = |d: u32, a: u32| 0xBE80_0300 | d << 16 | a;
+    let vmov = |d: u32, a: u32| 0x7E00_0200 | d << 17 | a;
+    let w = [
+        0xF400_0200, 0xFA00_008C, // s_load_dword s8, s[0:1], 0x8c
+        0xBF8C_0000, // s_waitcnt 0
+        sop2(30, 9, 8, 131), // s_lshl_b32 s9, s8, 3
+        sop2(0, 4, 0, 9), // s_add_u32 s4, s0, s9
+        sop2(4, 5, 1, 128), // s_addc_u32 s5, s1, 0
+        smov(6, 192), smov(7, 255), 0x16204, // 64 bytes
+        smov(12, 0), smov(13, 1), smov(14, 255), 0x100, smov(15, 255), 0x16204, // the header's V#
+        vmov(1, 128), vmov(2, 8), // v1 = 0, v2 = s8
+        0xE070_1000, 0x8001_0201, // buffer_store_dword v2, v1, s[4:7], 0 offen
+        0x7E06_0208, 0x4A06_0682, // v_mov_b32 v3, s8; v_add_nc_u32 v3, 2, v3
+        0xE070_108C, 0x8003_0301, // buffer_store_dword v3, v1, s[12:15], 0 offen offset:0x8c
+        0xBF81_0000,
+    ];
+    let code = rdna::decode_program(&w).unwrap();
+    let plan = rdna::analysis::analyze_opts(&code, 2, 0, GpuLoads::Vsharps, false);
+    assert!(plan.errors.is_empty() && plan.loads.is_empty(), "{:?} {:?}", plan.errors, plan.loads);
+    assert_eq!(plan.resources.iter().filter(|r| r.runtime && r.written).count(), 1, "{:?}", plan.resources);
+    let mut spec = lds_spec(0);
+    (spec.cs_rsrc2, spec.dump, spec.wave64, spec.cs_local_size) = (0, None, false, [1, 1, 1]);
+    spec.resources = plan.resources.iter().map(|r| tr::ResSpec::Buffer { format: if r.runtime { tr::FORMAT_RT } else { 0 }, dst_sel: 0 }).collect();
+    let o = tr::translate(&code, &plan, &spec).unwrap();
+    assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+    let bindings: Vec<BindingDesc> = o.bindings.iter().map(|b| BindingDesc { binding: b.binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE }).collect();
+    let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 }];
+    let push_constants: &[PushRange] = if o.sgpr_pc.is_some() { &pc } else { &[] };
+    let p = M::build_compute(&ComputeBuild { spirv: &o.spirv, bindings: &bindings, push_mode: true, push_constants, cache_key: None, program_hash: None, temporary: None }).unwrap();
+    const PASSES: u32 = 128;
+    const FIRST: u32 = 32;
+    let (sgpr, data, other) = (host(1 << 16), host(1 << 16), host(1 << 16));
+    // (One guest page, the table's second, held by `data`'s first; the rest of the table is 0.)
+    let table = host(tr::PT_DIR + (tr::PT_SPACE >> tr::PT_DIR_SHIFT) * 8);
+    let (at, dev) = (tr::PT_BASE + 4096, M::buffer_address(data.buffer));
+    assert_eq!(dev % 4096, 0);
+    u32s(&table)[2..4].copy_from_slice(&[(dev | tr::PT_KNOWN) as u32, (dev >> 32) as u32]);
+    u32s(&sgpr)[..2].copy_from_slice(&[at as u32, (at >> 32) as u32]);
+    let header = tr::addr_info_offset(&plan) as usize;
+    let (zero, pt) = (M::buffer_address(other.buffer), M::buffer_address(table.buffer));
+    u32s(&sgpr)[header..header + 4].copy_from_slice(&[zero as u32, (zero >> 32) as u32, pt as u32, (pt >> 32) as u32]);
+    let info = tr::res_info_offset(&plan) as usize;
+    for (r, _) in plan.resources.iter().enumerate().filter(|(_, r)| !r.runtime) {
+        u32s(&sgpr)[info + 4 * r..info + 4 * r + 4].copy_from_slice(&[0, 0, 4096, 4096]);
+    }
+    u32s(&data)[0x8C / 4] = FIRST;
+    let binds: Vec<(u32, DescKind, BufferRange)> = o
+        .bindings
+        .iter()
+        .map(|b| {
+            let buf = match b.kind {
+                B::SgprData => &sgpr,
+                B::Buffer(_) => &data,
+                _ => &other,
+            };
+            (b.binding, DescKind::StorageBuffer, M::buffer_range(buf.buffer, 0, buf.size))
+        })
+        .collect();
+    one_shot(|c| {
+        M::bind_pipeline(c, BindPoint::Compute, p.pipeline);
+        M::push_bindings(c, BindPoint::Compute, p.layout, &binds, &[]);
+        if o.sgpr_pc.is_some() {
+            M::push_constants(c, p.layout, ShaderStages::COMPUTE, 0, &[0; 4]);
+        }
+        for _ in 0..PASSES {
+            M::dispatch(c, 1, 1, 1);
+            barrier(c);
+        }
+    });
+    let d = u32s(&data);
+    assert_eq!(d[0x8C / 4], FIRST + 2 * PASSES, "the last pass's word");
+    let got: Vec<u32> = (0..PASSES).map(|k| d[2 * (FIRST + 2 * k) as usize]).collect();
+    assert_eq!(got, (0..PASSES).map(|k| FIRST + 2 * k).collect::<Vec<_>>());
+}
+
+/// Waves of 64 as pairs of simdgroups (`rdna`'s `pair_waves_refusal`) in a workgroup of two
+/// waves: a mask counted whole, a ds_bpermute (within each half, as on the console), lanes of
+/// either half read by both, and the lower half's value added in the upper half alone, as a
+/// running sum over a wave does (GTA VI's tree building). Then the same with the dispatch ending
+/// inside the first wave: the lanes past its end are off, count for nothing and are read as 0.
+/// Synthetic code, no title data.
+#[test]
+fn waves_of_64_as_pairs_exchange_between_their_halves() {
+    use rdna::translate::{self as tr, BindingKind as B};
+    let w: [u32; 24] = [
+        0x7D82_0082, // v_cmp_lt_u32 vcc, 2, v0
+        0xBE84_106A, // s_bcnt1_i32_b64 s4, vcc
+        0x7E02_0204, // v_mov_b32 v1, s4
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0x3A08_08B4, // v_xor_b32 v4, 52, v4
+        0xDACC_0000, 0x0200_0004, // ds_bpermute_b32 v2, v4, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xD760_0005, 0x0001_3F00, // v_readlane_b32 s5, v0, 31
+        0x7E06_0205, // v_mov_b32 v3, s5
+        0xD760_0006, 0x0001_5100, // v_readlane_b32 s6, v0, 40
+        0x7E0A_0206, // v_mov_b32 v5, s6
+        0x7E0C_0300, // v_mov_b32 v6, v0
+        0xBE88_047E, // s_mov_b64 s[8:9], exec
+        0x92FE_A0A0, // s_bfm_b64 exec, 32, 32
+        0x87FE_087E, // s_and_b64 exec, exec, s[8:9]
+        0xBF88_0001, // s_cbranch_execz +1
+        0x4A0C_0C05, // v_add_u32 v6, s5, v6
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        0x7E0E_0280, // v_mov_b32 v7, 0
+        0xBF80_0000, // s_nop
+        0xBF81_0000, // s_endpgm
+    ];
+    let code = rdna::decode_program(&w).unwrap();
+    let text: Vec<String> = code.iter().map(rdna::disasm).collect();
+    assert!(text[5].contains("ds_bpermute_b32") && text[7].contains("v_readlane_b32") && text[1].contains("s_bcnt1_i32_b64"), "{text:#?}");
+    let plan = rdna::analysis::analyze(&code, 2, 0);
+    // (Threads the dispatch asks for, of the group's 128: all, or ending in the first wave's
+    // upper half or its lower one.)
+    for threads in [128u32, 50, 45, 20] {
+        let mut spec = lds_spec(4 * (w.len() as u32 - 2));
+        spec.cs_local_size = [128, 1, 1];
+        spec.pair_waves = true;
+        spec.partial = threads < 128;
+        let o = tr::translate(&code, &plan, &spec).unwrap();
+        assert!(o.pair_waves && o.warnings.is_empty(), "{threads} threads: pairs {}, {:?}", o.pair_waves, o.warnings);
+        let bindings: Vec<BindingDesc> = o.bindings.iter().map(|b| BindingDesc { binding: b.binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE }).collect();
+        let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 }];
+        let push_constants: &[PushRange] = if o.sgpr_pc.is_some() { &pc } else { &[] };
+        let p = M::build_compute(&ComputeBuild { spirv: &o.spirv, bindings: &bindings, push_mode: true, push_constants, cache_key: None, program_hash: None, temporary: None }).unwrap();
+        let (sgpr, debug, other) = (host(1 << 16), host(tr::DUMP_DWORDS as u64 * 4), host(1 << 16));
+        if spec.partial {
+            u32s(&sgpr)[tr::thread_limit_offset(&plan) as usize] = threads;
+        }
+        let binds: Vec<(u32, DescKind, BufferRange)> = o
+            .bindings
+            .iter()
+            .map(|b| {
+                let buf = match b.kind {
+                    B::SgprData => &sgpr,
+                    B::Debug => &debug,
+                    _ => &other,
+                };
+                (b.binding, DescKind::StorageBuffer, M::buffer_range(buf.buffer, 0, buf.size))
+            })
+            .collect();
+        let stride = tr::DUMP_STRIDE as usize;
+        for round in 0..50 {
+            u32s(&debug).fill(0);
+            one_shot(|c| {
+                M::bind_pipeline(c, BindPoint::Compute, p.pipeline);
+                M::push_bindings(c, BindPoint::Compute, p.layout, &binds, &[]);
+                if o.sgpr_pc.is_some() {
+                    M::push_constants(c, p.layout, ShaderStages::COMPUTE, 0, &[0; 4]);
+                }
+                M::dispatch(c, 1, 1, 1);
+            });
+            let on = |l: u32| l < threads;
+            for l in (0..threads.min(64)).filter(|&l| on(l)) {
+                let v = &u32s(&debug)[l as usize * stride..][..8];
+                let from = (l & 31 ^ 13) | l & 32;
+                let want = [
+                    l,
+                    threads.min(64) - 3,
+                    if on(from) { from } else { 0 },
+                    v[3],
+                    v[4],
+                    v[5],
+                    if l < 32 { l } else { l + 31 },
+                ];
+                assert_eq!(v[..7], want, "{threads} threads, round {round}, lane {l}");
+                // (v_readlane ignores EXEC: a lane that is off gives its register all the same.)
+                assert_eq!((v[3], v[5]), (31, 40), "{threads} threads, round {round}, lane {l}: lanes read");
+            }
+        }
+    }
+}
+
+/// Pair waves of one workgroup go their own ways between barriers: each of four takes a ballot in a
+/// loop it leaves after 1, 5, 9 or 13 turns, writes its count to LDS, and past an s_barrier reads the
+/// next wave's. With many workgroups at once, as halves that polled for each other then kept each
+/// other off the GPU until they gave up (2026-12-27, GTA VI's tile sort: 416 ms). Synthetic code, no
+/// title data.
+#[test]
+fn pair_waves_that_part_meet_at_barriers() {
+    use rdna::translate::{self as tr, BindingKind as B};
+    let w: [u32; 29] = [
+        0x2C02_0086, // v_lshrrev_b32 v1, 6, v0
+        0x7E08_0501, // v_readfirstlane_b32 s4, v1
+        0x8F05_8204, // s_lshl_b32 s5, s4, 2
+        0x8005_8105, // s_add_u32 s5, s5, 1
+        0xBE86_0380, // s_mov_b32 s6, 0
+        0x7D86_0080, // v_cmp_le_u32 vcc, 0, v0
+        0xBE87_106A, // s_bcnt1_i32_b64 s7, vcc
+        0x8006_0706, // s_add_u32 s6, s6, s7
+        0x8085_8105, // s_sub_u32 s5, s5, 1
+        0xBF07_8005, // s_cmp_lg_u32 s5, 0
+        0xBF85_FFFA, // s_cbranch_scc1 -6
+        0x7E06_0206, // v_mov_b32 v3, s6
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0xD834_0000, 0x0000_0302, // ds_write_b32 v2, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x4A08_04FF, 0x0000_0100, // v_add_u32 v4, 256, v2
+        0x3608_08FF, 0x0000_03FC, // v_and_b32 v4, 1020, v4
+        0xD8D8_0000, 0x0500_0004, // ds_read_b32 v5, v4
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x7E0C_0305, // v_mov_b32 v6, v5
+        0x7E0E_0280, // v_mov_b32 v7, 0
+        0xBF80_0000, // s_nop
+        0xBF81_0000, // s_endpgm
+    ];
+    let code = rdna::decode_program(&w).unwrap();
+    let text: Vec<String> = code.iter().map(rdna::disasm).collect();
+    assert!(text[1].contains("v_readfirstlane_b32") && text[10].contains("s_cbranch_scc1") && text[13].contains("ds_write_b32") && text[18].contains("ds_read_b32"), "{text:#?}");
+    let plan = rdna::analysis::analyze(&code, 2, 0);
+    let mut spec = lds_spec(4 * (w.len() as u32 - 2));
+    spec.cs_local_size = [256, 1, 1];
+    spec.cs_rsrc2 = 2 << 15;
+    spec.pair_waves = true;
+    let o = tr::translate(&code, &plan, &spec).unwrap();
+    assert!(o.pair_waves && o.warnings.is_empty(), "pairs {}, {:?}", o.pair_waves, o.warnings);
+    let bindings: Vec<BindingDesc> = o.bindings.iter().map(|b| BindingDesc { binding: b.binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE }).collect();
+    let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 }];
+    let push_constants: &[PushRange] = if o.sgpr_pc.is_some() { &pc } else { &[] };
+    let p = M::build_compute(&ComputeBuild { spirv: &o.spirv, bindings: &bindings, push_mode: true, push_constants, cache_key: None, program_hash: None, temporary: None }).unwrap();
+    let (sgpr, debug, other) = (host(1 << 16), host(tr::DUMP_DWORDS as u64 * 4), host(1 << 16));
+    let binds: Vec<(u32, DescKind, BufferRange)> = o
+        .bindings
+        .iter()
+        .map(|b| {
+            let buf = match b.kind {
+                B::SgprData => &sgpr,
+                B::Debug => &debug,
+                _ => &other,
+            };
+            (b.binding, DescKind::StorageBuffer, M::buffer_range(buf.buffer, 0, buf.size))
+        })
+        .collect();
+    let mut times = Vec::new();
+    for round in 0..20 {
+        u32s(&debug).fill(0);
+        let t = std::time::Instant::now();
+        one_shot(|c| {
+            M::bind_pipeline(c, BindPoint::Compute, p.pipeline);
+            M::push_bindings(c, BindPoint::Compute, p.layout, &binds, &[]);
+            if o.sgpr_pc.is_some() {
+                M::push_constants(c, p.layout, ShaderStages::COMPUTE, 0, &[0; 4]);
+            }
+            M::dispatch(c, 1024, 1, 1);
+        });
+        times.push(t.elapsed());
+        for l in 0..64u32 {
+            let v = &u32s(&debug)[l as usize * tr::DUMP_STRIDE as usize..][..7];
+            assert_eq!((v[0], v[3], v[5], v[6]), (l, 64, 5 * 64, 5 * 64), "round {round}, lane {l}: its count and the next wave's");
+        }
+    }
+    // (About a millisecond; halves that gave up on each other took hundreds.)
+    times.sort();
+    assert!(times[10].as_millis() < 100, "{times:?}");
+}
+
+/// A branch on VCC in a wave of 32 looks at VCC_LO alone: VCC_HI is a scalar register like any
+/// other there. Counted in, a value left in it kept GTA VI's sky lookup (2026-12-27) in a loop of 20
+/// turns until the watchdog stopped it. Synthetic code, no title data.
+#[test]
+fn a_wave_of_32_branches_on_vcc_lo_alone() {
+    use rdna::translate::{self as tr, BindingKind as B};
+    let w: [u32; 14] = [
+        0xBEEB_03C1, // s_mov_b32 vcc_hi, -1
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x3604_0083, // v_and_b32 v2, 3, v0
+        0x7D88_0302, // v_cmp_gt_u32 vcc, v2, v1
+        0xBF86_0002, // s_cbranch_vccz +2
+        0x4A02_0281, // v_add_u32 v1, 1, v1
+        0xBF82_FFFC, // s_branch -4
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xD834_0000, 0x0000_0104, // ds_write_b32 v4, v1 (LDS: the wave decides its branches as one)
+        0xBF8A_0000, // s_barrier
+        0x7E06_0301, // v_mov_b32 v3, v1
+        0xBF80_0000, // s_nop
+        0xBF81_0000, // s_endpgm
+    ];
+    let code = rdna::decode_program(&w).unwrap();
+    let text: Vec<String> = code.iter().map(rdna::disasm).collect();
+    assert!(text[0].contains("vcc_hi") && text[3].contains("v_cmp_gt_u32") && text[4].contains("s_cbranch_vccz") && text[6].contains("s_branch") && text[8].contains("ds_write_b32"), "{text:#?}");
+    let plan = rdna::analysis::analyze(&code, 2, 0);
+    let mut spec = lds_spec(4 * (w.len() as u32 - 2));
+    spec.wave64 = false;
+    spec.cs_local_size = [64, 1, 1];
+    let o = tr::translate(&code, &plan, &spec).unwrap();
+    let bindings: Vec<BindingDesc> = o.bindings.iter().map(|b| BindingDesc { binding: b.binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE }).collect();
+    let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 }];
+    let push_constants: &[PushRange] = if o.sgpr_pc.is_some() { &pc } else { &[] };
+    let p = M::build_compute(&ComputeBuild { spirv: &o.spirv, bindings: &bindings, push_mode: true, push_constants, cache_key: None, program_hash: None, temporary: None }).unwrap();
+    let (sgpr, debug, other) = (host(1 << 16), host(tr::DUMP_DWORDS as u64 * 4), host(1 << 16));
+    let binds: Vec<(u32, DescKind, BufferRange)> = o
+        .bindings
+        .iter()
+        .map(|b| {
+            let buf = match b.kind {
+                B::SgprData => &sgpr,
+                B::Debug => &debug,
+                _ => &other,
+            };
+            (b.binding, DescKind::StorageBuffer, M::buffer_range(buf.buffer, 0, buf.size))
+        })
+        .collect();
+    one_shot(|c| {
+        M::bind_pipeline(c, BindPoint::Compute, p.pipeline);
+        M::push_bindings(c, BindPoint::Compute, p.layout, &binds, &[]);
+        if o.sgpr_pc.is_some() {
+            M::push_constants(c, p.layout, ShaderStages::COMPUTE, 0, &[0; 4]);
+        }
+        M::dispatch(c, 1, 1, 1);
+    });
+    for l in 0..64u32 {
+        let v = &u32s(&debug)[l as usize * tr::DUMP_STRIDE as usize..][..4];
+        assert_eq!((v[0], v[1], v[3]), (l, 3, 3), "lane {l}: its wave's turns");
     }
 }

@@ -1,0 +1,21 @@
+# Grand Theft Auto VI, version 01.002.001: patches for its translated code (`recomp::patches`).
+# The x86 build edits the same code in place (runtime `gtaslots`, `gtasize`).
+
+title Grand Theft Auto VI
+ids PPSA38500
+
+[streamed item lookup: a missing item]
+module eboot.bin
+kind hook
+at 0x25c57e7   # `mov al,[r11+2Ch]`: r11 is 0 on each "not there" path
+expect 4 0x2242708a42dc5ebd
+handler gtaslots::missing_item
+why a missing streamed item is taken as one without data, which the title returns from (DS_GTA_SLOT_FIX)
+
+[render size]
+module eboot.bin
+kind hook
+at 0x62eadd1   # the `ret` of the function that stores the two render scales (2/3 each)
+expect 2 0x0ac1ba07b7177ffa
+handler gtasize::scales_set
+why the scene's size follows DS_GTA_RENDER_SIZE; without it the title's own

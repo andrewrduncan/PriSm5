@@ -146,8 +146,9 @@ pub(super) fn atomic_u64(tr: &mut T, op: &str, p: Word, v: [Word; 2], cmp: Optio
 pub(super) fn atomic_x2(tr: &mut T, op: &str, lo: Word, hi: Word, v: [Word; 2], cmp: Option<[Word; 2]>) -> R<Option<(Word, Word)>> {
     let (u, bt) = (tr.t.u32, tr.t.bool_);
     let (ma, ops) = aligned(4);
-    let ol = e(tr.b.load(u, None, lo, ma, ops.clone()))?;
-    let oh = e(tr.b.load(u, None, hi, ma, ops.clone()))?;
+    let read = vol(tr, ma);
+    let ol = e(tr.b.load(u, None, lo, read, ops.clone()))?;
+    let oh = e(tr.b.load(u, None, hi, read, ops.clone()))?;
     let Some((old, new)) = x2_new(tr, op, [ol, oh], v, cmp)? else { return Ok(None) };
     let nv = e(tr.b.bitcast(tr.t.v2u, None, new))?;
     let nl = e(tr.b.composite_extract(u, None, nv, [0]))?;
@@ -158,6 +159,79 @@ pub(super) fn atomic_x2(tr: &mut T, op: &str, lo: Word, hi: Word, v: [Word; 2], 
         ok(tr.b.store(hi, nh, ma, ops.clone()))
     })?;
     Ok(Some((ol, oh)))
+}
+
+/// `atomic_x2` on a buffer: sums and bits by an atomic on each half (a sum's carry goes into the
+/// high one's), so that none is lost; an operand that changes nothing (a poll: `or_x2` of 0) only
+/// reads, past the GPU core's cache. The others read and write as `atomic_x2`. Both halves in one
+/// access of the u64 at `pair` wherever the buffer has such a view: Metal promises no more for it
+/// than for two, but on Apple's GPUs it is whole, while in two a reader met the halves of
+/// different writes (a chained prefix sum's state with the value before it).
+pub(super) fn buffer_atomic_x2(tr: &mut T, op: &str, lo: Word, hi: Word, pair: Option<Word>, v: [Word; 2], cmp: Option<[Word; 2]>) -> R<Option<(Word, Word)>> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let was = std::mem::replace(&mut tr.volatile_loads, true);
+    let r = (|| {
+        if !matches!(op, "add" | "sub" | "and" | "or" | "xor") {
+            let Some(p) = pair else { return atomic_x2(tr, op, lo, hi, v, cmp) };
+            let old = load_pair(tr, p)?;
+            let Some((was, new)) = x2_new(tr, op, old, v, cmp)? else { return Ok(None) };
+            let changed = e(tr.b.i_not_equal(bt, None, new, was))?;
+            tr.guarded(changed, &mut |tr| {
+                let (ma, ops) = aligned(8);
+                ok(tr.b.store(p, new, ma, ops))
+            })?;
+            return Ok(Some((old[0], old[1])));
+        }
+        let none = tr.u(if op == "and" { u32::MAX } else { 0 });
+        let l = e(tr.b.i_equal(bt, None, v[0], none))?;
+        let h = e(tr.b.i_equal(bt, None, v[1], none))?;
+        let idle = e(tr.b.logical_and(bt, None, l, h))?;
+        let old = super::paging::either(
+            tr,
+            idle,
+            &[u, u],
+            &mut |tr| {
+                if let Some(p) = pair {
+                    return Ok(load_pair(tr, p)?.to_vec());
+                }
+                let (ma, ops) = aligned(4);
+                let ma = vol(tr, ma);
+                Ok(vec![e(tr.b.load(u, None, lo, ma, ops.clone()))?, e(tr.b.load(u, None, hi, ma, ops))?])
+            },
+            &mut |tr| {
+                let dev = spirv::Scope::Device;
+                let ol = atomic_op(tr, op, lo, dev, v[0], None)?.ok_or("64-bit atomic's low half")?;
+                let mut x = v[1];
+                if matches!(op, "add" | "sub") {
+                    // (Past the low half's end: a sum smaller than what was added, or less there
+                    // than is taken.)
+                    let over = if op == "add" {
+                        let sum = e(tr.b.i_add(u, None, ol, v[0]))?;
+                        e(tr.b.u_less_than(bt, None, sum, v[0]))?
+                    } else {
+                        e(tr.b.u_less_than(bt, None, ol, v[0]))?
+                    };
+                    let (z, one) = (tr.u(0), tr.u(1));
+                    let c = e(tr.b.select(u, None, over, one, z))?;
+                    x = e(tr.b.i_add(u, None, x, c))?;
+                }
+                let oh = atomic_op(tr, op, hi, dev, x, None)?.ok_or("64-bit atomic's high half")?;
+                Ok(vec![ol, oh])
+            },
+        )?;
+        Ok(Some((old[0], old[1])))
+    })();
+    tr.volatile_loads = was;
+    r
+}
+
+/// The u64 at `p` in one load: (low, high).
+fn load_pair(tr: &mut T, p: Word) -> R<[Word; 2]> {
+    let (ma, ops) = aligned(8);
+    let ma = vol(tr, ma);
+    let x = e(tr.b.load(tr.t.u64, None, p, ma, ops))?;
+    let w = e(tr.b.bitcast(tr.t.v2u, None, x))?;
+    Ok([e(tr.b.composite_extract(tr.t.u32, None, w, [0]))?, e(tr.b.composite_extract(tr.t.u32, None, w, [1]))?])
 }
 
 /// What a 64-bit atomic makes of the value `old` (low, high): (that value, the new one) as u64.

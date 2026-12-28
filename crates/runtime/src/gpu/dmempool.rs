@@ -287,8 +287,10 @@ fn merged(list: &[(u64, u64)]) -> Vec<(u64, u64)> {
     out
 }
 
-/// The table was made: the direct memory mapped outside its span until now (on a thread of its
-/// own: whoever made the table may hold `MEM`).
+/// The table was made: the direct memory mapped until now, whose `mapped` came before there was a
+/// table (on a thread of its own: whoever made the table may hold `MEM`). Inside its span too: left
+/// to its first use there, GTA VI's programs read 21 million times through pages at 0x701b...
+/// that had no entry yet, while its opening loaded (Metal, 2026-12-27).
 pub(super) fn sync() {
     if !wanted() || !crate::sections::on() {
         return;
@@ -296,8 +298,7 @@ pub(super) fn sync() {
     let _ = std::thread::Builder::new().name("dmem-sync".into()).spawn(|| {
         let list: Vec<(u64, u64)> = {
             let st = crate::mem::mapping_read();
-            let all = direct(&st, 0, PT_BASE).into_iter().chain(direct(&st, PT_END, PT_SPACE));
-            all.map(|(g, n, _)| (g, g + n)).collect()
+            direct(&st, 0, PT_SPACE).into_iter().map(|(g, n, _)| (g, g + n)).collect()
         };
         if !list.is_empty() {
             late(&merged(&list));

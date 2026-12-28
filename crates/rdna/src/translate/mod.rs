@@ -1204,6 +1204,12 @@ pub mod tr_set {
     /// Device contract: compute invocations can be required to use exactly 32-lane subgroups.
     /// Independent of GIVEN; applied by the runtime, serialized with the specialization.
     pub const EXACT_WAVE32: u32 = 8192;
+    /// This program's watchdog record keeps the stopped invocation's SGPRs and VGPRs
+    /// (`DS_WATCHDOG_REGS`, the runtime's), with a given set or without: diagnosis of one program,
+    /// which leaves every other one's translation as it is.
+    pub const WATCHDOG_REGS: u32 = 1 << 18;
+    /// Split-word page-table span checks and entry offsets ([`super::pt_index32`]); default off.
+    pub const PT_INDEX32: u32 = 1 << 19;
 }
 
 thread_local! {
@@ -1304,6 +1310,13 @@ pub fn info_once() -> bool {
     // (Without a given set: `DS_INFO_ONCE=1`.)
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     tr_set_says(tr_set::INFO_ONCE).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_INFO_ONCE").ok().as_deref() == Some("1")))
+}
+
+/// Translation variable: with a given set's [`tr_set::PT_INDEX32`], the page-table span check
+/// and byte offset use 32-bit address halves. Default off, including without a given set.
+/// Part of every spec's hash; measured on Metal, switchable for Vulkan.
+pub(crate) fn pt_index32() -> bool {
+    tr_set_says(tr_set::PT_INDEX32).unwrap_or(false)
 }
 
 /// What the set in force says of one of its switches, if a set is given.
@@ -1413,6 +1426,12 @@ impl Spec {
         }
         if info_once() {
             0x494e_464f_u32.hash(state);
+        }
+        if pt_index32() {
+            0x5054_4932_u32.hash(state);
+        }
+        if self.tr_set & tr_set::WATCHDOG_REGS != 0 {
+            0x5744_5247_u32.hash(state);
         }
         if native_waves() {
             0x0a71_4e3a_u32.hash(state);
@@ -2082,7 +2101,8 @@ pub fn atomic64_fallbacks(code: &[Inst], plan: &Plan, spec: &Spec) -> [u32; 3] {
     for i in code {
         let Some(name) = i.name() else { continue };
         if name.starts_with("buffer_atomic_") && name.ends_with("_x2") && !buffers {
-            n[0] += 1;
+            // (Sums and bits are kept by an atomic on each half.)
+            n[0] += !["add", "sub", "and", "or", "xor"].iter().any(|op| name.strip_prefix("buffer_atomic_").and_then(|x| x.strip_suffix("_x2")) == Some(op)) as u32;
         } else if (name.starts_with("global_atomic_") || name.starts_with("flat_atomic_")) && name.ends_with("_x2") && !buffers {
             n[1] += 1;
         } else if name.starts_with("image_atomic_") && is_image_atomic64(i) && !plan.inst_res.get(&i.pc).is_some_and(|&(ri, _)| ri < 64 && wide & (1 << ri) != 0) {
@@ -2103,8 +2123,8 @@ pub fn is_image_atomic64(i: &Inst) -> bool {
 
 /// Image resources (bit n: resource n) that `code`'s 64-bit image atomics use,
 /// declared R64 when [`image_int64_atomics`] (bound through an R64 view). Not one that also takes
-/// an atomic the device lacks ([`image_int64_minmax`]), and there only an unsigned one: Metal has
-/// them on textures made RG32Uint, none on RG32Float or RG32Sint.
+/// an atomic the device lacks ([`image_int64_minmax`]), and there no signed one: Metal has them on
+/// textures made RG32Uint, as its backend makes the float ones too, none on RG32Sint.
 pub fn image_atomic64_res(code: &[Inst], plan: &Plan, spec: &Spec) -> u64 {
     if !image_int64_atomics() {
         return 0;
@@ -2113,7 +2133,7 @@ pub fn image_atomic64_res(code: &[Inst], plan: &Plan, spec: &Spec) -> u64 {
         code.iter()
             .filter(|i| i.name().is_some_and(|n| n.starts_with("image_atomic_")) && (is_image_atomic64(i) && has_image_atomic64(i)) == has)
             .filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri))
-            .filter(|&ri| ri < 64 && (!image_int64_minmax() || matches!(spec.resources.get(ri), Some(ResSpec::Image { class: NumClass::Uint, .. }))))
+            .filter(|&ri| ri < 64 && (!image_int64_minmax() || matches!(spec.resources.get(ri), Some(ResSpec::Image { class: NumClass::Uint | NumClass::Float, .. }))))
             .fold(0u64, |m, ri| m | 1 << ri)
     };
     if image_int64_minmax() { of(true) & !of(false) } else { of(true) }
@@ -2198,6 +2218,9 @@ pub const WATCHDOG_VGPRS: u32 = 128;
 /// VGPRs (a loop bound or step held per lane). Off by default: reading every VGPR after the
 /// program keeps them all live through it.
 pub fn watchdog_vgprs() -> bool {
+    if tr_set_now() & tr_set::WATCHDOG_REGS != 0 {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_WATCHDOG_VGPRS").ok().as_deref() == Some("1"))
 }
@@ -2207,6 +2230,9 @@ pub fn watchdog_vgprs() -> bool {
 /// program is done with fill the card's, and where lanes branch on their own each takes a VGPR and
 /// moves around the branches. Part of every spec's hash.
 pub fn watchdog_sgprs() -> bool {
+    if tr_set_now() & tr_set::WATCHDOG_REGS != 0 {
+        return true;
+    }
     if let Some(v) = tr_set_says(tr_set::NO_WATCHDOG_SGPRS) {
         return !v;
     }
@@ -2833,9 +2859,11 @@ pub(crate) struct T<'a> {
     /// Pair waves: the exchange slots in workgroup memory, [`PAIR_SLOT`] words per half of
     /// each wave ([`T::pair_xchg`]).
     pub pair_buf: Option<Word>,
-    /// Pair waves: this invocation's count of exchanges so far (both halves of a wave make the
-    /// same exchanges in the same order, so their counts agree).
+    /// Pair waves: this invocation's count of rounds so far (every subgroup joins every round, so
+    /// all counts agree).
     pub pair_ctr: Option<Word>,
+    /// Pair waves: this invocation's count of s_barriers so far ([`T::pair_gather`]).
+    pub pair_bar: Option<Word>,
     /// The module asks for subgroups that hold its whole wave ([`wants_wave_subgroups`],
     /// [`WavePlan`]).
     pub wave_sg: bool,
@@ -2878,7 +2906,7 @@ pub(crate) struct T<'a> {
     /// with backward branches; see [`LOOP_LIMIT`]).
     pub watchdog: Option<Word>,
     pub loop_ctr: Option<Word>,
-    /// Passes of the outermost loops that wait for other waves (`waits_on_others`); `loop_ctr`
+    /// Passes of the loops that wait for other waves (`waits_on_others`, `polls`); `loop_ctr`
     /// then counts from the last of them on, and no wave stops because another did.
     pub wait_ctr: Option<Word>,
     /// Their consecutive idle passes (with `wait_idle`).
@@ -3249,77 +3277,157 @@ impl<'a> T<'a> {
     /// Pair waves ([`T::pair`]): the other half of this wave's value of `x`, which must be the
     /// same in every invocation of this subgroup (a ballot word, a lane read). Both halves of a
     /// wave call this at the same points in the same order (their masks, and so their scalars and
-    /// branches, are the wave's), the n-th exchange of each meeting the other's n-th:
+    /// branches, are the wave's).
     ///
-    /// - one invocation of the subgroup writes `x` to its half's data slot n mod 2, then (release)
-    ///   n to its half's sequence word;
-    /// - the subgroup waits until the other half's sequence word reaches n (acquire) and reads the
-    ///   other half's data slot n mod 2.
+    /// Metal promises a subgroup its turn only at barriers. Halves that polled for each other
+    /// (until 2026-12-27) held the GPU's cores against the very halves they waited for, until they
+    /// gave up a million polls later with a stale value: GTA VI's tile sort took 416 ms. So every
+    /// wait here is a workgroup barrier, a *round*, which all the subgroups of the workgroup join
+    /// whatever each is waiting for: an exchange takes one round; the program's s_barrier, and its
+    /// end, take rounds until the others are there too ([`T::pair_gather`]). The waves then need
+    /// not take the same branches, and the halves of one wave, making the same waits, are always
+    /// in the same round.
     ///
-    /// Two data slots suffice: a half writes slot n mod 2 again only at exchange n + 2, after the
-    /// other half published n + 1, which it does after reading slot n mod 2. The wait gives up
-    /// after `PAIR_SPIN` polls (the value read then stale) rather than spin forever where the
-    /// halves ever disagree. Memory order comes from memory-only barriers (Metal: MSL 3.2 fences),
-    /// never an execution barrier: the waves of the workgroup are elsewhere.
+    /// One invocation writes `x` to its half's data word n mod 2 for round n. Two words suffice: a
+    /// half writes that word again only after round n + 1, which the other joins once it has read.
     pub fn pair_xchg(&mut self, x: Word) -> R<Word> {
-        const PAIR_SPIN: u32 = 1 << 20;
         let (u, bt) = (self.t.u32, self.t.bool_);
-        let (Some(buf), Some(ctr), Some(li)) = (self.pair_buf, self.pair_ctr, self.local_index) else {
-            return Err("pair exchange outside pair waves".into());
-        };
-        self.b.capability(Capability::GroupNonUniform);
-        let p_wg = self.b.type_pointer(None, StorageClass::Workgroup, u);
-        let (one, k5, slot) = (self.u(1), self.u(5), self.u(PAIR_SLOT));
-        let n0 = e(self.b.load(u, None, ctr, None, []))?;
-        let n = e(self.b.i_add(u, None, n0, one))?;
-        ok(self.b.store(ctr, n, None, []))?;
-        // (Subgroup s = local index / 32 holds slot words s * PAIR_SLOT..; its pair is s ^ 1.)
-        let sgi = e(self.b.shift_right_logical(u, None, li, k5))?;
-        let mine = e(self.b.i_mul(u, None, sgi, slot))?;
-        let osg = e(self.b.bitwise_xor(u, None, sgi, one))?;
-        let theirs = e(self.b.i_mul(u, None, osg, slot))?;
+        let (n, mine) = self.pair_next()?;
+        let one = self.u(1);
         let par = e(self.b.bitwise_and(u, None, n, one))?;
-        let d = e(self.b.i_add(u, None, par, one))?;
-        let wg = self.u(spirv::Scope::Workgroup as u32);
+        self.b.capability(Capability::GroupNonUniform);
         let sg = self.u(spirv::Scope::Subgroup as u32);
-        let relaxed = self.u(0);
-        let wgmem = spirv::MemorySemantics::WORKGROUP_MEMORY;
-        let fence = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | wgmem).bits());
-        let release = self.u((spirv::MemorySemantics::RELEASE | wgmem).bits());
-        let acquire = self.u((spirv::MemorySemantics::ACQUIRE | wgmem).bits());
         let elected = e(self.b.group_non_uniform_elect(bt, None, sg))?;
         self.guarded(elected, &mut |tr| {
-            let at = e(tr.b.i_add(u, None, mine, d))?;
-            let p = e(tr.b.access_chain(p_wg, None, buf, [at]))?;
-            ok(tr.b.atomic_store(p, wg, relaxed, x))?;
-            ok(tr.b.memory_barrier(wg, fence))?;
-            let p = e(tr.b.access_chain(p_wg, None, buf, [mine]))?;
-            ok(tr.b.atomic_store(p, wg, release, n))?;
+            let p = tr.pair_word(mine, par)?;
+            ok(tr.b.store(p, x, None, []))
+        })?;
+        self.pair_round(n)?;
+        let slot = self.u(PAIR_SLOT);
+        let theirs = e(self.b.bitwise_xor(u, None, mine, slot))?;
+        let p = self.pair_word(theirs, par)?;
+        e(self.b.load(u, None, p, None, []))
+    }
+
+    /// Pair waves: the number of the next round, and the first word of this half's slot.
+    fn pair_next(&mut self) -> R<(Word, Word)> {
+        let u = self.t.u32;
+        let (Some(ctr), Some(li)) = (self.pair_ctr, self.local_index) else {
+            return Err("pair exchange outside pair waves".into());
+        };
+        let (one, k5, slot) = (self.u(1), self.u(5), self.u(PAIR_SLOT));
+        let n = e(self.b.load(u, None, ctr, None, []))?;
+        let n = e(self.b.i_add(u, None, n, one))?;
+        let sgi = e(self.b.shift_right_logical(u, None, li, k5))?;
+        Ok((n, e(self.b.i_mul(u, None, sgi, slot))?))
+    }
+
+    /// Pair waves: a pointer to word `at + k` of the slots.
+    fn pair_word(&mut self, at: Word, k: Word) -> R<Word> {
+        let buf = self.pair_buf.ok_or("pair waves without their slots")?;
+        let p_wg = self.b.type_pointer(None, StorageClass::Workgroup, self.t.u32);
+        let i = e(self.b.i_add(self.t.u32, None, at, k))?;
+        e(self.b.access_chain(p_wg, None, buf, [i]))
+    }
+
+    /// Pair waves: round `n`, the barrier of the whole workgroup.
+    fn pair_round(&mut self, n: Word) -> R<()> {
+        let ctr = self.pair_ctr.ok_or("pair round outside pair waves")?;
+        let wg = self.u(spirv::Scope::Workgroup as u32);
+        let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY | self.lds_semantics()).bits());
+        ok(self.b.control_barrier(wg, wg, sem))?;
+        ok(self.b.store(ctr, n, None, []))
+    }
+
+    /// Pair waves: rounds until every wave of the workgroup is at this s_barrier (or has ended), or
+    /// with `end` until every one has ended (the last thing a wave does: a subgroup that returned
+    /// would be missing from the others' rounds).
+    ///
+    /// Each half notes which s_barrier it is at and the round it joins there. A wave may arrive
+    /// while others still look at the round before, so only arrivals of a round that is over
+    /// count: every half sees the same ones, and all leave in the same round. (The note of
+    /// s_barrier m is in one of two places by m mod 2, as those looking for m may still be reading
+    /// when a faster wave arrives at m + 1.)
+    pub fn pair_gather(&mut self, end: bool) -> R<()> {
+        let (u, bt) = (self.t.u32, self.t.bool_);
+        let (n0, mine) = self.pair_next()?;
+        let (z, one) = (self.u(0), self.u(1));
+        // (The words of the slot: s_barrier number and round by m mod 2, then the round ended in.)
+        let k_done = self.u(6);
+        let (m, k_m, k_r) = if end {
+            (z, k_done, k_done)
+        } else {
+            let var = self.pair_bar.ok_or("pair waves without their barrier count")?;
+            let m = e(self.b.load(u, None, var, None, []))?;
+            let m = e(self.b.i_add(u, None, m, one))?;
+            ok(self.b.store(var, m, None, []))?;
+            let par = e(self.b.bitwise_and(u, None, m, one))?;
+            let twice = e(self.b.shift_left_logical(u, None, par, one))?;
+            let (k2, k3) = (self.u(2), self.u(3));
+            (m, e(self.b.i_add(u, None, twice, k2))?, e(self.b.i_add(u, None, twice, k3))?)
+        };
+        self.b.capability(Capability::GroupNonUniform);
+        self.b.capability(Capability::GroupNonUniformVote);
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let wg = self.u(spirv::Scope::Workgroup as u32);
+        let relaxed = self.u(0);
+        let fence = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
+        let elected = e(self.b.group_non_uniform_elect(bt, None, sg))?;
+        self.guarded(elected, &mut |tr| {
+            let p = tr.pair_word(mine, k_r)?;
+            ok(tr.b.atomic_store(p, wg, relaxed, n0))?;
+            if !end {
+                // (The round before the number: who sees the number sees its round.)
+                ok(tr.b.memory_barrier(wg, fence))?;
+                let p = tr.pair_word(mine, k_m)?;
+                ok(tr.b.atomic_store(p, wg, relaxed, m))?;
+            }
             Ok(())
         })?;
-        let pseq = e(self.b.access_chain(p_wg, None, buf, [theirs]))?;
-        let (z, limit) = (self.u(0), self.u(PAIR_SPIN));
+        // (Lane k of each subgroup looks at subgroup k: at most 32 of them, `pair_waves_refusal`.)
+        let li = self.local_index.ok_or("pair waves without the local index")?;
+        let k31 = self.u(31);
+        let look = e(self.b.bitwise_and(u, None, li, k31))?;
+        let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+        let (halves, slot) = (self.u(threads / 32), self.u(PAIR_SLOT));
+        let none = e(self.b.u_greater_than_equal(bt, None, look, halves))?;
+        // (Those without one look at the first: no access past the slots.)
+        let look = e(self.b.select(u, None, none, z, look))?;
+        let at = e(self.b.i_mul(u, None, look, slot))?;
         let pre = self.current_label()?;
         let (hdr, body, cont, merge) = (self.b.id(), self.b.id(), self.b.id(), self.b.id());
         ok(self.b.branch(hdr))?;
         e(self.b.begin_block(Some(hdr)))?;
-        let k_next = self.b.id();
-        let k = e(self.b.phi(u, None, [(z, pre), (k_next, cont)]))?;
+        let next = self.b.id();
+        let n = e(self.b.phi(u, None, [(n0, pre), (next, cont)]))?;
         ok(self.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []))?;
         ok(self.b.branch(body))?;
         e(self.b.begin_block(Some(body)))?;
-        let seen = e(self.b.atomic_load(u, None, pseq, wg, acquire))?;
-        let ready = e(self.b.u_greater_than_equal(bt, None, seen, n))?;
-        ok(self.b.branch_conditional(ready, merge, cont, []))?;
+        self.pair_round(n)?;
+        let p = self.pair_word(at, k_done)?;
+        let done = e(self.b.atomic_load(u, None, p, wg, relaxed))?;
+        let ended = e(self.b.i_not_equal(bt, None, done, z))?;
+        let over = e(self.b.u_less_than_equal(bt, None, done, n))?;
+        let mut here = e(self.b.logical_and(bt, None, ended, over))?;
+        if !end {
+            let p = self.pair_word(at, k_m)?;
+            let theirs = e(self.b.atomic_load(u, None, p, wg, relaxed))?;
+            ok(self.b.memory_barrier(wg, fence))?;
+            let p = self.pair_word(at, k_r)?;
+            let round = e(self.b.atomic_load(u, None, p, wg, relaxed))?;
+            let same = e(self.b.i_equal(bt, None, theirs, m))?;
+            let over = e(self.b.u_less_than_equal(bt, None, round, n))?;
+            let arrived = e(self.b.logical_and(bt, None, same, over))?;
+            here = e(self.b.logical_or(bt, None, here, arrived))?;
+        }
+        let here = e(self.b.logical_or(bt, None, here, none))?;
+        let all = e(self.b.group_non_uniform_all(bt, None, sg, here))?;
+        ok(self.b.branch(cont))?;
         e(self.b.begin_block(Some(cont)))?;
-        let kn = e(self.b.i_add(u, Some(k_next), k, one))?;
-        let more = e(self.b.u_less_than(bt, None, kn, limit))?;
-        ok(self.b.branch_conditional(more, hdr, merge, []))?;
+        e(self.b.i_add(u, Some(next), n, one))?;
+        ok(self.b.branch_conditional(all, merge, hdr, []))?;
         e(self.b.begin_block(Some(merge)))?;
-        ok(self.b.memory_barrier(wg, fence))?;
-        let at = e(self.b.i_add(u, None, theirs, d))?;
-        let p = e(self.b.access_chain(p_wg, None, buf, [at]))?;
-        e(self.b.atomic_load(u, None, p, wg, relaxed))
+        Ok(())
     }
 
     /// Pair waves: a point both halves of the wave pass together, each seeing the other's
@@ -4392,6 +4500,10 @@ impl<'a> T<'a> {
     /// (`wave_any`, `wave_ballot`, `wave_read`, `wave_read_first`).
     pub fn barrier(&mut self, why: Why, sem: Word) -> R<()> {
         self.barriers[why as usize] += 1;
+        if self.pair && why != Why::Init {
+            // (Its waves take their own branches: a barrier of theirs alone would meet the others' rounds.)
+            return if why == Why::SBarrier { self.pair_gather(false) } else { Err("a lockstep barrier in pair waves".into()) };
+        }
         // (`crate::subvote` keeps barriers out of the regions subgroups decide for themselves:
         // one there would be reached by some subgroups only.)
         if !self.subvotes.is_empty() {
@@ -4456,13 +4568,14 @@ impl<'a> T<'a> {
             // Each wave one subgroup, its branches its own: the order its lanes keep is the
             // subgroup's. Between waves only the program's s_barrier orders, as on the hardware.
             if if write { self.lds_state != 0 } else { self.lds_state & 2 != 0 } {
-                let sc = self.u(spirv::Scope::Subgroup as u32);
-                let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | self.lds_semantics()).bits());
                 self.lds_fences += 1;
-                ok(self.b.control_barrier(sc, sc, sem))?;
                 if self.pair {
-                    // (Pair waves: and the wave's other half, as its lanes keep the order too.)
+                    // (Pair waves: the wave's other half too, as its lanes keep the order.)
                     self.pair_sync()?;
+                } else {
+                    let sc = self.u(spirv::Scope::Subgroup as u32);
+                    let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | self.lds_semantics()).bits());
+                    ok(self.b.control_barrier(sc, sc, sem))?;
                 }
                 self.lds_state = 0;
             }
@@ -6045,8 +6158,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     };
     let masked_waves_why = if pair { None } else { masked_waves_why };
     // So does any other program that would run in lockstep: no workgroup barriers for its lanes.
+    // (Waves of 32 also where the device has no subgroups of 64 but gives exactly 32 lanes,
+    // `Spec::pair_waves`: each is a subgroup there. Until 2026-12-27 these ran in lockstep on
+    // Metal, GTA VI's ray packet tracers among them.)
+    let waves_are_subgroups = subgroup_exact || !spec.wave64 && spec.pair_waves;
     let real_waves = (masked_waves && masked_waves_why.is_none())
-        || (spec.stage == Stage::Compute && !spec.ngg_mesh && lockstep && subgroup_exact && real_waves_on() && real_waves_refusal(spec, code, structured, one_wave).is_none());
+        || (spec.stage == Stage::Compute && !spec.ngg_mesh && lockstep && waves_are_subgroups && real_waves_on() && real_waves_refusal(spec, code, structured, one_wave).is_none());
     let lockstep = lockstep || real_waves;
     let wave_masks = real_waves || lockstep && one_wave && wave_masks_wanted(spec.code_base) && needs_masks();
     // (In wave-mask mode the appends are exact.)
@@ -6206,6 +6323,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         pair,
         pair_buf: None,
         pair_ctr: None,
+        pair_bar: None,
         // (Pair waves ask for no subgroups of 64: their subgroups are the device's 32.)
         wave_sg: wants_wave_subgroups(code, spec) || (wave_plan.is_some() || real_waves && !pair) && spec.wave64 || FORCE_WAVE_SG.with(|c| c.get()) == 2,
         native_wave: wave_plan.is_some() && native_waves(),
@@ -6631,12 +6749,16 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.loop_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
         tr.stop_at = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
         // (Structured loops only: the dispatcher knows no headers.)
-        // (Only with `wait_idle`, which bounds such a loop's idle waves: the longer limit without
-        // `watchdog_join` could hold the queue past the driver's timeout in a title not looked at.)
-        if wait_idle() > 0 && matches!(spec.stage, Stage::Compute) && !has_pc_ops(code) && !spec.force_dispatcher && !spec.dispatcher_for_loops {
+        // (Those that share out work only with `wait_idle`, which bounds such a loop's idle waves: the
+        // longer limit without `watchdog_join` could hold the queue past the driver's timeout in a
+        // title not looked at. A poll keeps a join of its own, `poll_join`.)
+        if matches!(spec.stage, Stage::Compute) && !has_pc_ops(code) && !spec.force_dispatcher && !spec.dispatcher_for_loops {
             let loops = loop_ranges(code, &block_starts(code)).unwrap_or_default();
-            if loops.iter().any(|&l| waits_on_others(code, &loops, l)) {
+            let shares = wait_idle() > 0 && loops.iter().any(|&l| waits_on_others(code, &loops, l));
+            if shares || loops.iter().any(|&l| polls(code, &loops, l)) {
                 tr.wait_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+            }
+            if shares {
                 tr.idle_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
             }
         }
@@ -6674,9 +6796,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.xchg_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
     }
     if tr.pair {
-        // (Pair waves' exchange count, `T::pair_xchg`: a function variable, so declared here.)
+        // (Pair waves' counts of rounds and barriers, `T::pair_xchg`: function variables, so declared here.)
         let z = tr.u(0);
         tr.pair_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+        tr.pair_bar = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
     }
     if tr.lockstep {
         // (Subgroup waves vote nowhere: no workgroup memory.)
@@ -6812,7 +6935,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // EXEC holds this lane's bit (bit 0) only; in wave-mask mode the lanes
     // of the wave (subgroup waves: of the subgroup).
     let (exec_lo, exec_hi) = if tr.pair {
-        // (Pair waves: whole waves of a whole workgroup, every lane on, `pair_waves_refusal`.)
+        // (Pair waves: whole waves, every lane on; `start_partial` turns off those past the end.)
         (tr.u(u32::MAX), tr.u(u32::MAX))
     } else if tr.sg_waves {
         let t = tr.bool_c(true);
@@ -7258,11 +7381,15 @@ fn waves_refusal(spec: &Spec, code: &[Inst], structured: bool, one_wave: bool) -
 /// Why a wave64 workgroup of several waves that needs whole lane masks cannot run each wave as a
 /// pair of 32-lane subgroups ([`T::pair`]) where the device has no subgroups of 64, if it cannot:
 /// as [`real_waves_refusal`], with these besides. The device must give exactly 32 consecutive
-/// invocations a subgroup (`Spec::pair_waves`); every wave must be whole (two subgroups), so the
-/// workgroup a multiple of 64 and never cut short; and no lane may read a lane of the other half
-/// by an address of its own (ds_bpermute / ds_permute: each half only reaches its own lanes).
-/// GFX10's DPP and permlane16/x16 stay within 32 lanes; v_readlane, v_readfirstlane, ballots and
-/// appends go through the pair ([`T::pair_xchg`]).
+/// invocations a subgroup (`Spec::pair_waves`), and every wave must be whole (two subgroups), so
+/// the workgroup a multiple of 64. (A dispatch that ends inside a workgroup, [`Spec::partial`],
+/// still runs whole ones, the lanes past its end off in EXEC from the start.)
+/// GFX10's DPP, permlane16/x16 and ds_bpermute stay within 32 lanes; v_readlane, v_readfirstlane,
+/// ballots and appends go through the pair ([`T::pair_xchg`]).
+///
+/// (GTA VI's ray tracing library builds its trees with both, a ds_bpermute and workgroups cut
+/// short: refused until 2026-12-26, its waves' upper halves missed the lower ones' sums, the
+/// trees' links ran in circles, and the walks up them hung the GPU.)
 fn pair_waves_refusal(spec: &Spec, code: &[Inst], structured: bool, one_wave: bool) -> Option<&'static str> {
     if !spec.wave64 || spec.wave_sg64 {
         return Some("not a wave64 program without subgroups of 64");
@@ -7274,19 +7401,20 @@ fn pair_waves_refusal(spec: &Spec, code: &[Inst], structured: bool, one_wave: bo
         return Some("DS_PAIR_WAVES=0");
     }
     let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
-    if threads % 64 != 0 || spec.partial {
+    if threads % 64 != 0 {
         return Some("a wave that is not whole");
     }
-    if code.iter().any(|i| i.enc == Enc::Ds && i.name().is_some_and(|n| n.starts_with("ds_bpermute") || n.starts_with("ds_permute"))) {
-        return Some("a lane read by address across the halves");
+    if threads > 1024 {
+        return Some("over 32 subgroups");
     }
     // (Appends are whole-wave operations the pair does: `wave_append` over whole masks.)
     let code: Vec<Inst> = code.iter().filter(|i| !(i.enc == Enc::Ds && !i.ds_gds() && i.name().is_some_and(|n| n == "ds_append" || n == "ds_consume"))).cloned().collect();
     waves_refusal(spec, &code, structured, one_wave)
 }
 
-/// Words of a pair-wave half's exchange slot ([`T::pair_xchg`]): its sequence word, then two data words.
-pub const PAIR_SLOT: u32 = 3;
+/// Words of a pair-wave half's slot: two data words ([`T::pair_xchg`]), then where it waits
+/// ([`T::pair_gather`]). A power of two: the other half's slot is the exclusive or.
+pub const PAIR_SLOT: u32 = 8;
 
 /// `DS_PAIR_WAVES=0` (diagnosis): no pair waves ([`pair_waves_refusal`]); such programs keep masks
 /// each lane sees only its own bit of, as before.
@@ -8329,7 +8457,8 @@ fn branch_cond(tr: &mut T, ins: &Inst, before: &[Inst]) -> R<Option<Word>> {
             "s_cbranch_vccz" | "s_cbranch_vccnz" | "s_cbranch_execz" | "s_cbranch_execnz" => {
                 let src = if name.contains("vcc") { crate::OP_VCC_LO } else { crate::OP_EXEC_LO } as u32;
                 let lo = tr.sreg(src)?;
-                let hi = tr.sreg(src + 1)?;
+                // (A wave of 32 has VCC_HI for a scalar register of its own.)
+                let hi = if tr.spec.wave64 { tr.sreg(src + 1)? } else { tr.u(0) };
                 let o = e(tr.b.bitwise_or(tr.t.u32, None, lo, hi))?;
                 let z = tr.u(0);
                 (e(tr.b.i_not_equal(bt, None, o, z))?, false)
@@ -8910,6 +9039,24 @@ fn waits_on_others(code: &[Inst], loops: &[(u32, u32)], l: (u32, u32)) -> bool {
     !loops.iter().any(|&(h, e)| h < l.0 && l.0 < e) && code.iter().any(|i| i.pc >= l.0 && i.pc < l.1 && i.glc() && i.name().is_some_and(|n| n.contains("_atomic_")))
 }
 
+/// Whether loop `l`, however deep, only waits for what another wave or workgroup writes: it holds
+/// no other loop, reads memory past the caches (glc) and writes none. A chained prefix sum polls
+/// the partition before its own so (GTA VI's ray tracing library: its radix sorts with a plain
+/// load, two loops deep). Counted with the program's other rounds, a wait of more than ~35 ms was
+/// taken for an endless loop, the sort stopped half done, and the tree built from it had cycles:
+/// every program that walked it then ran to its own limit (Metal, 2026-12-27).
+fn polls(code: &[Inst], loops: &[(u32, u32)], l: (u32, u32)) -> bool {
+    let mut reads = false;
+    for i in code.iter().filter(|i| i.pc >= l.0 && i.pc < l.1) {
+        let Some(n) = i.name() else { continue };
+        if n.contains("_store_") || n.starts_with("ds_") && !n.starts_with("ds_read") {
+            return false;
+        }
+        reads |= i.glc() && ["buffer_load_", "tbuffer_load_", "global_load_", "flat_load_", "buffer_atomic_", "global_atomic_", "flat_atomic_"].iter().any(|p| n.starts_with(p));
+    }
+    reads && !loops.iter().any(|&(h, _)| h > l.0 && h < l.1)
+}
+
 /// Structured control flow (see the module documentation): the blocks of
 /// [lo, hi) in address order, loops as structured loops.
 fn emit_structured(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(u32, u32)]) -> R<()> {
@@ -9194,7 +9341,7 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
 /// limit itself once another invocation was stopped).
 fn watchdog_join(tr: &mut T, n: Word) -> R<Word> {
     let (Some(wd), Some(ctr)) = (tr.watchdog, tr.loop_ctr) else { return Ok(n) };
-    if loop_limit() <= WATCHDOG_JOIN || tr.wait_ctr.is_some() {
+    if loop_limit() <= WATCHDOG_JOIN || tr.idle_ctr.is_some() {
         return Ok(n);
     }
     let bt = tr.t.bool_;
@@ -9217,6 +9364,30 @@ fn watchdog_join(tr: &mut T, n: Word) -> R<Word> {
         ok(tr.b.store(ctr, m, None, []))
     })?;
     e(tr.b.load(u, None, ctr, None, []))
+}
+
+/// `watchdog_join` for a loop that polls (`polls`), whose passes `count` holds: from `loop_limit`
+/// passes on it goes on (to `WAIT_LIMIT` times as many) only while no invocation of the batch was
+/// stopped. What it waits for may never come then, and waits one after another would hold the
+/// queue past the driver's timeout.
+fn poll_join(tr: &mut T, count: Word, n: Word) -> R<Word> {
+    let Some(wd) = tr.watchdog else { return Ok(n) };
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let (first, mask, z) = (tr.u(loop_limit()), tr.u(WATCHDOG_JOIN_EVERY - 1), tr.u(0));
+    let past = e(tr.b.u_greater_than_equal(bt, None, n, first))?;
+    let low = e(tr.b.bitwise_and(u, None, n, mask))?;
+    let tick = e(tr.b.i_equal(bt, None, low, z))?;
+    let check = e(tr.b.logical_and(bt, None, past, tick))?;
+    tr.guarded(check, &mut |tr| {
+        let p = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, z]))?;
+        let scope = tr.u(spirv::Scope::Device as u32);
+        let v = e(tr.b.atomic_load(u, None, p, scope, z))?;
+        let stopped = e(tr.b.i_not_equal(bt, None, v, z))?;
+        let lim = tr.u(loop_limit().saturating_mul(WAIT_LIMIT));
+        let m = e(tr.b.select(u, None, stopped, lim, n))?;
+        ok(tr.b.store(count, m, None, []))
+    })?;
+    e(tr.b.load(u, None, count, None, []))
 }
 
 /// The loop with header `h` over blocks `lo..hi`: repeats while the next
@@ -9254,7 +9425,9 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
     let mut again = e(tr.b.i_equal(bt, None, pc, kh))?;
     if let Some(ctr) = tr.loop_ctr {
         // (A loop with a time limit keeps it, whatever else it waits for.)
-        let waits = tr.wait_ctr.filter(|_| timed.is_none() && loops.iter().find(|l| l.0 == h).is_some_and(|&l| waits_on_others(code, loops, l)));
+        let waits = tr.wait_ctr.filter(|_| timed.is_none() && loops.iter().find(|l| l.0 == h).is_some_and(|&l| tr.idle_ctr.is_some() && waits_on_others(code, loops, l) || polls(code, loops, l)));
+        // (Leaving for want of work is for the loops that share it out: a poll needs its answer.)
+        let shares = loops.iter().find(|l| l.0 == h).is_some_and(|&l| waits_on_others(code, loops, l));
         let count = waits.unwrap_or(ctr);
         let n = e(tr.b.load(tr.t.u32, None, count, None, []))?;
         let (z0, one) = (tr.u(0), tr.u(1));
@@ -9273,7 +9446,7 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
                 let n = if waits.is_some() {
                     let z = tr.u(0);
                     ok(tr.b.store(ctr, z, None, []))?;
-                    n
+                    if shares { n } else { poll_join(tr, count, n)? }
                 } else {
                     watchdog_join(tr, n)?
                 };
@@ -9295,7 +9468,7 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
         again = e(tr.b.logical_and(bt, None, again, go))?;
         if let Some(idle) = tr.idle_ctr {
             let i = e(tr.b.load(tr.t.u32, None, idle, None, []))?;
-            if waits.is_some() {
+            if waits.is_some() && shares {
                 let i = e(tr.b.i_add(tr.t.u32, None, i, one))?;
                 ok(tr.b.store(idle, i, None, []))?;
                 // The program ends there, not stopped (no record).
@@ -9500,6 +9673,9 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
 /// waits for the others (a workgroup barrier; the body's control flow has reconverged here), then
 /// the first frees the workgroup's slot.
 fn emit_return(tr: &mut T) -> R<()> {
+    if tr.pair {
+        tr.pair_gather(true)?;
+    }
     if let (Some(d), Some(lds), Some(idx)) = (tr.lds_dev, tr.lds, tr.local_index) {
         tr.workgroup_barrier(Why::Init)?;
         let (u, bt) = (tr.t.u32, tr.t.bool_);
@@ -9615,7 +9791,7 @@ fn emit_pc_jump(tr: &mut T, ins: &Inst) -> R<()> {
     tr.cur_pc = ins.pc;
     let u = tr.t.u32;
     let name = ins.name().unwrap_or("");
-    let next = match crate::pcflow::call_target(ins) {
+    let next = match crate::pcflow::call_target(ins).or_else(|| crate::pcflow::bound_call(ins)) {
         Some(t) => tr.u(t),
         None => {
             let s = ins.ssrc0() as u32;
@@ -10916,13 +11092,14 @@ pub(crate) mod tests {
         assert!(!waves.warnings.iter().any(|w| w.contains("several waves")), "{:?}", waves.warnings);
         assert_eq!(barrier_scopes(&waves.spirv), []);
         // Subgroups of exactly 32 without 64: each wave a pair of them, the masks whole through the
-        // pair, no subgroups of 64 asked for, one workgroup barrier (clearing the pair slots).
+        // pair, no subgroups of 64 asked for, and every wait a barrier of the workgroup (`T::pair_xchg`).
         spec.wave_sg64 = false;
         spec.pair_waves = true;
         let pairs = translate(&code, &plan, &spec).unwrap();
         assert!(pairs.pair_waves && pairs.sg_waves && pairs.wave_masks && !asks_wave_subgroups(&pairs.spirv), "{:?}", pairs.warnings);
         assert!(!pairs.warnings.iter().any(|w| w.contains("several waves") || w.contains("within the 32-lane")), "{:?}", pairs.warnings);
-        assert_eq!(barrier_scopes(&pairs.spirv).len(), 1, "{:?}", barrier_scopes(&pairs.spirv));
+        let scopes = barrier_scopes(&pairs.spirv);
+        assert!(scopes.len() > 2 && scopes.iter().all(|&s| s == spirv::Scope::Workgroup as u32), "{scopes:?}");
         spirv_val(&pairs.spirv).unwrap();
         // Not where a wave would be cut: a workgroup of 96 keeps the masks of one bit, reported.
         let mut odd = spec.clone();
@@ -10946,6 +11123,16 @@ pub(crate) mod tests {
         let real = translate(&code, &plan, &spec).unwrap();
         assert!(real.sg_waves, "{:?}", real.warnings);
         assert_eq!(barrier_scopes(&real.spirv), []);
+        // Where subgroups are exactly 32 lanes and none has 64 (Metal), the same.
+        spec.wave_sg64 = false;
+        spec.pair_waves = true;
+        let exact = translate(&code, &plan, &spec).unwrap();
+        assert!(exact.sg_waves && !exact.pair_waves && !asks_wave_subgroups(&exact.spirv), "{:?}", exact.warnings);
+        assert_eq!(barrier_scopes(&exact.spirv), []);
+        // (Not a wave of 64: its masks span two subgroups.)
+        spec.wave64 = true;
+        spec.cs_local_size = [64, 1, 1];
+        assert!(!translate(&code, &plan, &spec).unwrap().sg_waves);
     }
 
     /// A translation made for a device with subgroups of 64 is not another device's: the key of
@@ -13550,6 +13737,70 @@ pub(crate) mod tests {
         assert!(!guest_access(&plain, &crate::analysis::analyze(&plain, 0, 0)));
     }
 
+    /// The opt-in split index changes the shader/key, validates, and removes the known path's
+    /// cross-word shift. Given empty sets and bits without GIVEN keep the old path.
+    #[test]
+    fn pt_index32_is_opt_in_and_changes_the_translation_key() {
+        use std::hash::{Hash, Hasher};
+        let code = crate::decode_program(&[0xdc308010, 0x027d0000, 0xbf810000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let make = |set| {
+            let spec = Spec { tr_set: set, ..cs_spec([64, 1, 1]) };
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            spec.hash(&mut h);
+            (h.finish(), out.spirv)
+        };
+        assert!(!pt_index32());
+        with_tr_set(tr_set::PT_INDEX32, || assert!(!pt_index32()));
+        with_tr_set(tr_set::GIVEN, || assert!(!pt_index32()));
+        with_tr_set(tr_set::GIVEN | tr_set::PT_INDEX32, || assert!(pt_index32()));
+        assert!(!pt_index32());
+        let old = make(tr_set::GIVEN);
+        let fast = make(tr_set::GIVEN | tr_set::PT_INDEX32);
+        assert_ne!(old.0, fast.0);
+        assert_ne!(old.1, fast.1);
+        assert_eq!(fast, make(tr_set::GIVEN | tr_set::PT_INDEX32));
+        let wide_page_shifts = |words: &[u32]| {
+            let m = rspirv::dr::load_words(words).unwrap();
+            let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).unwrap().result_id;
+            let twelve: Vec<_> = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Constant && i.operands.first() == Some(&Operand::LiteralBit64(12))).filter_map(|i| i.result_id).collect();
+            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ShiftRightLogical && i.result_type == u64t && i.operands.get(1).is_some_and(|o| twelve.contains(&o.unwrap_id_ref()))).count()
+        };
+        assert!(wide_page_shifts(&fast.1) < wide_page_shifts(&old.1));
+    }
+
+    /// Subtracting high words has no borrow for either supported 4-GiB-aligned span. Check
+    /// wrapped addresses, every page transition in selected words, and pseudorandom addresses.
+    #[test]
+    fn pt_index32_matches_both_platform_spans() {
+        for (base, end) in [(0x70_0000_0000u64, 0x78_0000_0000u64), (0x3_0000_0000, 0x18_0000_0000)] {
+            let check = |a: u64| {
+                let rel = a.wrapping_sub(base);
+                let hi = ((a >> 32) as u32).wrapping_sub((base >> 32) as u32);
+                let inside = hi < ((end - base) >> 32) as u32;
+                assert_eq!(inside, rel < end - base, "span {base:x}..{end:x}, {a:x}");
+                if inside {
+                    let at = (hi << 23) | ((a as u32 >> 12) << 3);
+                    assert_eq!(at, ((rel >> 12) as u32) << 3, "{a:x}");
+                }
+            };
+            for a in [0, 1, u64::MAX, base - 1, base, base + 4095, base + 4096, end - 4097, end - 4096, end - 1, end] { check(a); }
+            for hi in [(base >> 32) - 1, base >> 32, (end >> 32) - 1, end >> 32] {
+                for lo in (0..=u32::MAX as u64).step_by(4096) {
+                    check((hi << 32) | lo);
+                    check((hi << 32) | lo | 4095);
+                }
+            }
+            let mut a = 0x9e37_79b9_7f4a_7c15u64;
+            for _ in 0..10000 {
+                a = a.wrapping_mul(6364136223846793005).wrapping_add(1);
+                check(a);
+            }
+        }
+    }
+
     /// A load of several dwords looks its address up once, and again only (in a branch of its own)
     /// where it runs onto the next page: the entries read do not grow with the dwords.
     #[test]
@@ -13963,6 +14214,27 @@ pub(crate) mod tests {
         };
         assert_eq!(of(1), (true, false));
         assert_eq!(of(0), (false, false));
+        // A plain load past the caches polls, as deep as it may be; one through them, or beside a
+        // store, does not. (buffer_load_dword v0, s[0:3]; buffer_store_dword v0, s[0:3])
+        let polled = |glc: u32, store: bool| {
+            let second = if store { [0xe070_0000, 0x8000_0000] } else { [0xbf80_0000; 2] };
+            let w = [0xe030_0000 | glc << 14, 0x8000_0000, second[0], second[1], 0xbf07_8004, 0xbf85_fffa, 0xbf81_0000];
+            let code = crate::decode_program(&w).unwrap();
+            let loops = loop_ranges(&code, &block_starts(&code)).unwrap();
+            assert_eq!(loops, [(0, 24)]);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 5;
+            let plan = crate::analysis::analyze(&code, 5, 0);
+            spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; plan.resources.len()];
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            // (The longer limit is among its constants.)
+            let long = wellformed::ops(&out.spirv).any(|(op, i)| op == 43 && i.last() == Some(&(LOOP_LIMIT * WAIT_LIMIT)));
+            (polls(&code, &loops, loops[0]), polls(&code, &[(0, 32), (0, 24)], loops[0]), long)
+        };
+        assert_eq!(polled(1, false), (true, true, true));
+        assert_eq!(polled(0, false), (false, false, false));
+        assert_eq!(polled(1, true), (false, false, false));
     }
 
     /// Dual-source blending (`MrtSpec::SOURCE1`): the MRT1 export is the output at location 0,
@@ -14393,6 +14665,30 @@ pub(crate) mod tests {
         let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
         assert!(!out.warnings.iter().any(|w| w.contains("not followed") || w.contains("unsupported")), "{:?}", out.warnings);
         gaps_dump("calls.spv", &out);
+    }
+
+    /// A callee too far away for an offset (`pcflow::bind_call`): the call goes to where it was
+    /// linked, not to the address in its register, and the two calls each to their own.
+    #[test]
+    fn calls_to_far_callees_translate() {
+        // 0: s_swappc_b64 s[14:15], s[0:1] ; 4: s_swappc_b64 s[14:15], s[2:3] ; 8: s_endpgm
+        let main = crate::decode_program(&[0xBE8E_2100, 0xBE8E_2102, 0xBF81_0000]).unwrap();
+        // v_mov_b32 v1, 5 ; s_setpc_b64 s[14:15], and v_mov_b32 v2, 7 with the return
+        // `s_swappc_b64 null, s[14:15]`, the same jump.
+        let (a, b) = ([0x7E02_0285, 0xBE80_200E], [0x7E04_0287, 0xBEFD_210E]);
+        assert_eq!(crate::decode_program(&b).unwrap()[1].name(), Some("s_setpc_b64"));
+        let (at, bt) = (crate::pcflow::FAR_BASE, crate::pcflow::FAR_BASE + crate::pcflow::FAR_STEP);
+        let mut code = crate::pcflow::link(&main, &[(at as i64, &a), (bt as i64, &b)]).unwrap();
+        crate::pcflow::bind_call(&mut code, 0, at);
+        crate::pcflow::bind_call(&mut code, 4, bt);
+        let flow = crate::pcflow::PcFlow::of(&code).unwrap();
+        assert_eq!(flow.successors(&code[0], Some(4)), Some(vec![at]));
+        assert_eq!(flow.successors(&code[1], Some(8)), Some(vec![bt]));
+        let back = code.iter().find(|i| i.pc == bt + 4).unwrap();
+        assert_eq!(flow.successors(back, None), Some(vec![4, 8]), "back behind either call");
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        assert!(!out.warnings.iter().any(|w| w.contains("not followed") || w.contains("unsupported")), "{:?}", out.warnings);
     }
 
     /// The f16 unary math, f16 <-> 16-bit integer and norm conversions, the f16 literal
@@ -14961,7 +15257,7 @@ pub(crate) mod tests {
 
     /// Metal's 64-bit image atomics (`image_int64_minmax`): a maximum that returns nothing is one
     /// marked 64-bit write; one that returns the old value, or shares its image with an exchange,
-    /// or is on a float image, stays on the low 32 bits and is counted.
+    /// stays on the low 32 bits and is counted.
     #[test]
     fn image_atomic64_minmax_only() {
         use crate::tables::*;
@@ -14997,7 +15293,7 @@ pub(crate) mod tests {
         set_image_int64_atomics(false);
         set_image_int64_minmax(false);
         assert_eq!(max, (1, 0, 1, 0));
-        assert_eq!(float, (0, 1, 0, 1));
+        assert_eq!(float, (1, 0, 1, 0));
         assert_eq!(returned, (0, 1, 0, 1));
         assert_eq!(shared, (0, 2, 0, 2));
     }

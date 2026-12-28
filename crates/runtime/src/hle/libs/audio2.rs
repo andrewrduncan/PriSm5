@@ -940,6 +940,9 @@ sysv! {
         if blocking == 0 && crate::audio::queued_grains(stream) >= depth as usize {
             return ERR_NOT_READY;
         }
+        // (`DS_GUEST_CLOCK_DIV`: a grain takes n times its length, so a scene that follows its
+        // sound runs at the title's slowed clock; nothing otherwise.)
+        crate::hle::kernel::time::pace_audio(ctx as u64, std::time::Duration::from_secs_f64(n as f64 / crate::audio::RATE as f64));
         // The output's layout: the renderer's (the output thread opens its client to match).
         let och = render_layout().channels();
         crate::audio::OUT_CHANNELS.store(och as u32, Ordering::Relaxed);

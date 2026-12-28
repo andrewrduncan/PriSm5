@@ -1697,7 +1697,14 @@ pub fn analyze(code: &[Inst], user_sgprs: u16, user_base: u16) -> Plan {
 ///
 /// A load that gives the NUM_RECORDS of buffers otherwise known counts as data with `gpu_lengths`:
 /// those become `Resource::open`.
-pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loads: bool, gpu_lengths: bool) -> Plan {
+///
+/// [`GpuLoads::Vsharps`]: loads that give the words of a buffer's V# are read so too, and the V# is
+/// taken from the program's registers (`Resource::runtime`). A tree builder's passes each read
+/// where to write from a header the pass before wrote: resolved on the CPU, each waited for the one
+/// before it (GTA VI: 3,359 batches of one dispatch in 44 s). Loads that feed pointers, images or
+/// samplers stay the CPU's.
+pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_loads: impl Into<GpuLoads>, gpu_lengths: bool) -> Plan {
+    let gpu_loads = gpu_loads.into();
     let with_data = |mut p: Plan| {
         heap_images(&mut p);
         p.load_data = data_only_loads(&p);
@@ -1754,12 +1761,13 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
             (plan, thorough, follow, words) = (p, true, true, true);
         }
     }
-    if !gpu_data_loads || plan.loads.is_empty() {
+    if gpu_loads == GpuLoads::Cpu || plan.loads.is_empty() {
         return with_data(plan);
     }
     let mut opened = plan.clone();
     let lengths = gpu_lengths && open_lengths(&mut opened);
-    let data = data_only_loads(if lengths { &opened } else { &plan });
+    let vsharps = gpu_loads == GpuLoads::Vsharps && open_vsharps(&mut opened) > 0;
+    let data = data_only_loads(if lengths || vsharps { &opened } else { &plan });
     let force: HashSet<u32> = plan.inst_load.iter().filter(|&(_, &k)| data[k]).map(|(&pc, _)| pc).collect();
     if force.is_empty() {
         return with_data(plan);
@@ -1767,8 +1775,10 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     // (A length loaded by the program is unknown to the analysis: thorough ones leave it open.)
     let thorough = thorough || lengths;
     let p2 = run(code, user_sgprs, user_base, &force, thorough, follow, words);
-    if p2.errors.len() > plan.errors.len() || thorough && unresolved(&p2) > unresolved(&plan) {
-        return with_data(plan);
+    // (With V#s left to the program: as many not known here as were left, no more.)
+    let most = if vsharps { unresolved(&opened) } else { unresolved(&plan) };
+    if p2.errors.len() > plan.errors.len() || (thorough || vsharps) && unresolved(&p2) > most {
+        return if vsharps { analyze_opts(code, user_sgprs, user_base, GpuLoads::Data, gpu_lengths) } else { with_data(plan) };
     }
     let mut p2 = with_data(p2);
     if lengths {
@@ -1919,6 +1929,46 @@ fn open_lengths(plan: &mut Plan) -> bool {
         }
     }
     any
+}
+
+/// Which scalar loads the shader reads itself instead of the CPU when the command is recorded
+/// ([`analyze_opts`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum GpuLoads {
+    #[default]
+    Cpu,
+    /// Those that feed no descriptor and no pointer.
+    Data,
+    /// Those, and those that feed only buffers' V#s.
+    Vsharps,
+}
+
+impl From<bool> for GpuLoads {
+    fn from(data: bool) -> Self {
+        if data { GpuLoads::Data } else { GpuLoads::Cpu }
+    }
+}
+
+/// Leaves the V#s made of loaded words to the program ([`GpuLoads::Vsharps`]); returns how many.
+fn open_vsharps(plan: &mut Plan) -> usize {
+    let loaded = |p: &Prov| match p {
+        Prov::Mem(..) => true,
+        Prov::Expr(e) => {
+            let mut any = false;
+            e.visit(&mut |leaf, ptr| any |= matches!(leaf, Some(Prov::Mem(..))) || matches!(ptr, Some(Ptr::Mem(..) | Ptr::Base(..) | Ptr::Words(_))));
+            any
+        }
+        Prov::PtrLo(p, _) | Prov::PtrHi(p, _) => matches!(p, Ptr::Mem(..) | Ptr::Base(..) | Ptr::Words(_)),
+        _ => false,
+    };
+    let mut n = 0;
+    for r in plan.resources.iter_mut().filter(|r| r.kind == ResKind::Buffer && !r.runtime && !r.picked) {
+        if r.dwords.iter().any(loaded) {
+            (r.dwords, r.runtime, r.open) = (vec![Prov::Const(0); 4], true, false);
+            n += 1;
+        }
+    }
+    n
 }
 
 /// Which scalar loads only produce data: no dword they read is a descriptor
@@ -4021,6 +4071,41 @@ mod tests {
         mem.insert(0x1000u64 + 0x9c, 0x200u32);
         assert_eq!(e.eval(&mut Mem { user: &user, mem: &mem }), Some(0x12));
         assert!(analyze(&program(true), 6, 0).resources.iter().any(|r| r.runtime));
+    }
+
+    /// A pass that reads from a header where to write: s8 = [s0:1]+0x8c; s[4:5] = s[0:1] + 8 * s8;
+    /// a store through the V# s[4:7]. Its load feeds that V# alone.
+    fn header_pass() -> Vec<Inst> {
+        let sop2 = |op: u32, dst: u32, a: u32, b: u32| 0x8000_0000 | op << 23 | dst << 16 | b << 8 | a;
+        let mov = |dst: u32, src: u32| 0xBE80_0300 | dst << 16 | src;
+        let words = [
+            0xf400_0200, 0xfa00_008c, // s_load_dword s8, s[0:1], 0x8c
+            sop2(30, 8, 8, 131), // s_lshl_b32 s8, s8, 3
+            sop2(0, 4, 0, 8), // s_add_u32 s4, s0, s8
+            sop2(4, 5, 1, 128), // s_addc_u32 s5, s1, 0
+            mov(6, 192), mov(7, 255), 0x16204,
+            0xe070_2000, 0x8001_0001, // buffer_store_dword v0, v1, s[4:7], 0 idxen
+            0xbf81_0000,
+        ];
+        crate::decode_program(&words).unwrap()
+    }
+
+    #[test]
+    fn a_vsharp_made_of_a_loaded_word_is_left_to_the_program() {
+        let code = header_pass();
+        assert_eq!((code[0].name(), code[2].name(), code[6].name()), (Some("s_load_dword"), Some("s_add_u32"), Some("buffer_store_dword")));
+        // Its address is the CPU's to make, with the load it takes for that; `Data` leaves it so.
+        for how in [GpuLoads::Cpu, GpuLoads::Data] {
+            let p = analyze_opts(&code, 2, 0, how, false);
+            let r = p.resources.iter().find(|r| r.written).unwrap();
+            assert!(p.errors.is_empty() && !r.runtime && p.loads.len() == 1 && !p.load_data[0], "{how:?}: {:?} {:?}", p.resources, p.loads);
+        }
+        // `Vsharps`: from the registers, and nothing of the header is read when it is recorded.
+        let p = analyze_opts(&code, 2, 0, GpuLoads::Vsharps, false);
+        let r = p.resources.iter().find(|r| r.written).unwrap();
+        assert!(p.errors.is_empty() && r.runtime && p.loads.is_empty(), "{:?} {:?}", p.resources, p.loads);
+        // The header is bound for the shader to read.
+        assert!(p.resources.iter().any(|r| r.kind == ResKind::Global && r.dwords[0] == Prov::PtrLo(Ptr::User(0), 0)), "{:?}", p.resources);
     }
 
     #[test]

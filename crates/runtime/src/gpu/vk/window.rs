@@ -377,6 +377,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ACTIVATE => {
             // Active and not minimized.
             FOCUSED.store((wp & 0xFFFF) as u32 != WA_INACTIVE && (wp >> 16) & 0xFFFF == 0, Ordering::Relaxed);
+            crate::userpause::focus(FOCUSED.load(Ordering::Relaxed));
             // (The click that brings the window back is no choice in the save list.)
             if (wp & 0xFFFF) as u32 != WA_INACTIVE {
                 crate::hle::libs::savedata::note_activation();
