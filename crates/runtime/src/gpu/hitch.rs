@@ -124,6 +124,7 @@ struct State {
     /// of the window's frames.
     gpu_recent: VecDeque<u32>,
     gpu_window: Vec<u32>,
+    capture: Option<Vec<(u64, u32, bool)>>,
     /// The window's GPU time per queue and per (queue, batch kind), summed
     /// over its frames (us; spans clipped to their frame).
     window_queues: Option<std::collections::HashMap<u8, u64>>,
@@ -147,6 +148,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     pending: VecDeque::new(),
     gpu_recent: VecDeque::new(),
     gpu_window: Vec::new(),
+    capture: None,
     window_queues: None,
     window_kinds: None,
     kind_mean: None,
@@ -348,6 +350,7 @@ fn take_pending(s: &mut State) {
             );
         }
         let v = busy.min(u32::MAX as u64) as u32;
+        if let Some(capture) = s.capture.as_mut() { if capture.len() < 65536 { capture.push((p.n, v, complete)); } }
         if s.gpu_recent.len() >= 60 {
             s.gpu_recent.pop_front();
         }
@@ -357,6 +360,16 @@ fn take_pending(s: &mut State) {
         }
     }
 }
+
+/// An explicitly armed, bounded frame window; no extra GPU queries or waits.
+pub fn capture_begin() -> Result<(), String> {
+    let mut s = STATE.lock();
+    if s.capture.is_some() { return Err("a GPU frame window is already pending".into()); }
+    s.capture = Some(Vec::new());
+    Ok(())
+}
+pub fn capture_ready(last: u64) -> bool { STATE.lock().capture.as_ref().is_some_and(|v| v.last().is_some_and(|r| r.0 >= last)) }
+pub fn capture_take() -> Vec<(u64, u32, bool)> { STATE.lock().capture.take().unwrap_or_default() }
 
 /// The window's GPU busy time per frame (a clause of the frame windows'
 /// line, "" without GPU spans), and a new window.
