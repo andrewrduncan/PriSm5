@@ -373,6 +373,12 @@ pub unsafe fn fix_fault(sig: i32, ctx: *mut libc::c_void) -> bool {
         let what = crate::loader::STUBS.try_lock().and_then(|st| st.describe(m)).map(|d| format!(" ({d})")).unwrap_or_default();
         let s = format!("translated code reached {m:#x}{what}, which has no translation\n");
         unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
+        // (What is there: a table's address says its entry was read as zero, or its memory was.)
+        let mut words = [0u32; 24];
+        let len = std::mem::size_of_val(&words);
+        let read = unsafe { crate::platform::sys::read_memory(::platform::guestspace::host(m), words.as_mut_ptr().cast(), len) };
+        let s = format!("the memory there ({read} bytes read): {words:x?}\n");
+        unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
     }
     // (An access to relocated guest memory (`platform::guestspace`): patched to reach it.)
     if (sig == libc::SIGSEGV || sig == libc::SIGBUS) && ::platform::guestspace::table() != 0 {

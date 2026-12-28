@@ -47,6 +47,7 @@ mod vm_observer;
 #[cfg(target_os = "linux")]
 mod native_vm;
 mod memlock;
+mod moduleplace;
 mod sections;
 mod spatial;
 mod patch;
