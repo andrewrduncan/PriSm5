@@ -3589,6 +3589,34 @@ mod tests {
     }
 
     #[test]
+    fn independently_selected_scalar_descriptor_words_are_not_whole_choices() {
+        let vop = |name, d: u32, a: u32| 0x7e00_0000 | d << 17 | op_of(crate::tables::VOP1, name) << 9 | a;
+        let mut w = vec![sop1("s_mov_b64", 106, 8), sop1("s_and_saveexec_b64", 12, 106)];
+        w.extend(smem("s_buffer_load_dwordx8", 20, 0, None, 0));
+        w.extend(smem("s_buffer_load_dwordx8", 32, 0, None, 64));
+        // Word0 and words1..7 select independently. Every word has the same
+        // possible {A,B} sources, yet a mixed eight-word descriptor is possible.
+        for (first, count, condition) in [(0, 1, 8), (1, 7, 9)] {
+            w.push(sopc("s_cmp_eq_u32", condition, 128));
+            let choose = w.len(); w.push(0xbf85_0000);
+            for k in first..first + count { w.push(sop1("s_mov_b32", 48 + k, 20 + k)); }
+            let join = w.len(); w.push(0xbf82_0000);
+            let other = w.len();
+            for k in first..first + count { w.push(sop1("s_mov_b32", 48 + k, 32 + k)); }
+            let end = w.len();
+            w[choose] |= (other - choose - 1) as u32;
+            w[join] |= (end - join - 1) as u32;
+        }
+        for k in 0..8 { w.push(vop("v_mov_b32", 17 + k, 48 + k)); }
+        for k in 0..8 { w.push(vop("v_readfirstlane_b32", 4 + k, crate::OP_VGPR0 as u32 + 17 + k)); }
+        w.extend([0xf09c_0108, 0x00e1_0000, 0xbf81_0000]);
+        let code = crate::decode_program(&w).unwrap();
+        let plan = analyze(&code, 32, 0);
+        assert!(plan.table_choices.is_empty(), "independently selected words are not one complete descriptor");
+        assert!(!plan.resources.iter().any(|r| r.kind == ResKind::ImageTable));
+    }
+
+    #[test]
     fn descriptor_waterfall_cmpx_preserves_its_saved_vcc_mask() {
         let op = op_of(crate::tables::VOPC, "v_cmpx_eq_u32");
         let code = crate::decode_program(&[0x7c00_0000 | op << 17 | 17 << 9 | 4]).unwrap();

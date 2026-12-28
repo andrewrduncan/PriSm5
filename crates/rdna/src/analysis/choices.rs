@@ -116,7 +116,7 @@ impl Track {
         if (crate::OP_VCC_LO..128).contains(&reg) { return None; }
         if src_operand(st, ins, reg) == Prov::Const(0) { return Some(Input::Zero); }
         let (k, sources) = self.scalar.get(&reg)?;
-        (*k as u16 == word && !sources.is_empty() && sources.len() <= MAX).then(|| Input::Words(sources.clone()))
+        (*k as u16 == word && sources.len() == 1).then(|| Input::Words(sources.clone()))
     }
 
     pub fn before(&mut self, st: &State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Plan, read: bool) -> Option<Prov> {
@@ -181,9 +181,9 @@ impl Track {
         let before = self.clone();
         self.scalar.retain(|r, (word, sources)| {
             let Some((other_word, other_sources)) = other.scalar.get(r) else { return false };
-            if word != other_word { return false; }
-            sources.extend(other_sources.iter().cloned());
-            sources.len() <= MAX
+            // Equal sets of possible words do not prove that independently
+            // selected words belong to the same complete descriptor.
+            word == other_word && sources == other_sources
         });
         for base in self.watched.iter().copied().collect::<Vec<_>>() {
             if self.pending.get(&base) != other.pending.get(&base) {
