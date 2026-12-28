@@ -1640,7 +1640,7 @@ pub fn page_in_misses() {
     static ONE: Alone = Alone::new();
     let Some(pass) = ONE.enter() else { return };
     let addresses = take_misses();
-    if addresses.is_empty() && !miss_audit_on() {
+    if addresses.is_empty() && (!miss_audit_on() || MISS_AUDIT_LAST_TOTAL.load(Ordering::Relaxed) == misses().0 as u64) {
         return;
     }
     let run = move || {
@@ -2008,6 +2008,7 @@ struct MissAudit {
     read_count_start: u32,
 }
 static MISS_AUDIT: Mutex<Option<MissAudit>> = Mutex::new(None);
+static MISS_AUDIT_LAST_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 // A: usable guest mapping and readable host backing NOW; B: guest has no
 // committed accessible mapping NOW; C: guest and host evidence disagree.
@@ -2034,10 +2035,11 @@ fn miss_audit_tick() {
 fn audit_page_misses(addresses: &[u64]) {
     if !miss_audit_on() { return; }
     miss_audit_tick();
-    let (_, last) = misses();
+    let (total, last) = misses();
+    let fresh_total = MISS_AUDIT_LAST_TOTAL.swap(total as u64, Ordering::Relaxed) != total as u64;
     // Last includes addresses below PT_MISS_FLOOR which hashed slots omit.
     // Do NOT feed it into import_missed or otherwise change the import policy.
-    let extra = (last != 0 && !addresses.contains(&last)).then_some(last);
+    let extra = (fresh_total && last != 0 && !addresses.contains(&last)).then_some(last);
     for at in addresses.iter().copied().chain(extra) {
         let mapping = crate::mem::mapping_read().find(at).map(|v| (v.kind, v.prot, v.start, v.size));
         let host = crate::mem::os_readable(at, 1);
@@ -2051,7 +2053,7 @@ fn audit_page_misses(addresses: &[u64]) {
             first
         };
         if first {
-            crate::info!("pt-miss-sample address={at:#x} class={} program=unknown guest_now={mapping:x?} host_readable_now={host} table_entry_last_written={:?} completed_through={} OS={} history={}", ["A", "B", "C"][class], written_entry(at), super::exec::completed_seq(), crate::mem::os_regions(at, 1, 1), crate::hle::libs::ampr::history::of(at));
+            crate::info!("pt-miss-sample address={at:#x} class={} feedback_source={} program=unknown guest_now={mapping:x?} host_readable_now={host} table_entry_last_written={:?} completed_through={} OS={} history={}", ["A", "B", "C"][class], if addresses.contains(&at) { "hashed_slot" } else { "last_address" }, written_entry(at), super::exec::completed_seq(), crate::mem::os_regions(at, 1, 1), crate::hle::libs::ampr::history::of(at));
         }
     }
 }
