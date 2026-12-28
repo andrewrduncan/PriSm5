@@ -43,6 +43,7 @@ struct Region {
     whole: bool,
     /// Since when a use left its writes for the end of a file read over it (`take_dirty_read`).
     waits: Option<std::time::Instant>,
+    notifications: Vec<(std::sync::Weak<Mutex<std::collections::BTreeSet<u64>>>, u64)>,
 }
 
 /// Written ranges kept per region before it counts as written all over.
@@ -60,7 +61,15 @@ impl Region {
     }
 
     /// Marks the region dirty: `part` written (None: unknown parts).
+    fn notify(&mut self) {
+        self.notifications.retain(|(q, key)| match q.upgrade() {
+            Some(q) => { q.lock().insert(*key); true }
+            None => false,
+        });
+    }
+
     fn mark(&mut self, part: Option<(u64, u64)>, why: Why) {
+        self.notify();
         self.generation.fetch_add(1, Ordering::Release);
         self.dirty = true;
         self.why = why;
@@ -245,7 +254,7 @@ impl Tracker {
         let id = self.regions.len() as u32;
         // (Its generation's counter is leaked: 4 bytes per region ever made, read without the lock.)
         let generation = Box::leak(Box::new(std::sync::atomic::AtomicU32::new(0)));
-        self.regions.push(Some(Region { base, size, generation, dirty: false, gpu: false, why: Why::None, parts: Vec::new(), whole: false, waits: None }));
+        self.regions.push(Some(Region { base, size, generation, dirty: false, gpu: false, why: Why::None, parts: Vec::new(), whole: false, waits: None, notifications: Vec::new() }));
         self.by_base.entry(base).or_default().push(id);
         self.max_size = self.max_size.max(size);
         for b in bucket_span(base, size) {
@@ -396,6 +405,29 @@ pub fn unwatch(id: u32) {
         }
     }
     RESET_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Dirty keys pushed at write announcement, without polling every watched region.
+#[derive(Clone, Default)]
+pub struct Notifications(std::sync::Arc<Mutex<std::collections::BTreeSet<u64>>>);
+
+impl Notifications {
+    pub fn take(&self) -> std::collections::BTreeSet<u64> { std::mem::take(&mut *self.0.lock()) }
+}
+
+pub fn watch_notified(base: u64, size: u64, queue: &Notifications, key: u64) -> Option<u32> {
+    let id = watch(base, size)?;
+    let mut g = TRACK.lock();
+    g.as_mut()?.regions.get_mut(id as usize)?.as_mut()?.notifications.push((std::sync::Arc::downgrade(&queue.0), key));
+    Some(id)
+}
+
+pub fn watch_announced(base: u64, size: u64, queue: &Notifications, key: u64) -> Option<u32> {
+    let mut g = TRACK.lock();
+    let t = g.get_or_insert_with(Tracker::default);
+    let id = t.add(base, size);
+    t.regions.get_mut(id as usize)?.as_mut()?.notifications.push((std::sync::Arc::downgrade(&queue.0), key));
+    Some(id)
 }
 
 pub fn watch(base: u64, size: u64) -> Option<u32> {
@@ -932,6 +964,7 @@ pub fn gpu_written(base: u64, len: u64) {
             r.generation.fetch_add(1, Ordering::Release);
         }
         hit += 1;
+        r.notify();
         r.gpu = true;
         r.why = Why::GpuWrite(base, len);
     });
@@ -991,6 +1024,8 @@ pub const REMAP_PROTECT: u8 = 2;
 /// base+len) (`op`: `REMAP_*`): its page states are forgotten (re-registered
 /// on re-arming) and overlapping regions are dirty.
 pub fn remapped(base: u64, len: u64, op: u8) {
+    #[cfg(gpu_vulkan)]
+    super::residenttables::changed(base, len);
     note_event(["commit", "decommit", "protection"][(op as usize).min(2)], base, len);
     super::exec::note_remap_over_imports(base, len, op);
     super::precache::invalidate(base, len);

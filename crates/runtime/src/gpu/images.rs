@@ -17847,6 +17847,8 @@ impl Images {
 
     /// Lookups of `k` remembered before name another image.
     fn place_changed(&mut self, k: &ImageKey) {
+        #[cfg(gpu_vulkan)]
+        super::residenttables::changed(k.base, self.map.get(k).map_or(1, |i| i.span.max(i.bytes).max(1)));
         base_gen(k.base).fetch_add(1, std::sync::atomic::Ordering::Release);
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         gpu_images_changed(2);
@@ -22039,6 +22041,8 @@ impl Images {
 
     /// Adds an image (keeps the by-address index).
     fn map_insert(&mut self, key: ImageKey, img: Image) {
+        #[cfg(gpu_vulkan)]
+        super::residenttables::changed(key.base, img.span.max(img.bytes).max(1));
         #[cfg(target_os = "linux")]
         if lease::key_reserved(&key) {
             crate::error!("Vulkan attempted to replace an externally owned image");
@@ -22105,6 +22109,8 @@ impl Images {
             return None;
         }
         let img = self.map.remove(key)?;
+        #[cfg(gpu_vulkan)]
+        super::residenttables::removed(img.image);
         #[cfg(target_os = "linux")]
         if let Some(index) = self.native_buffer_spans.as_mut() {
             index.remove(key.base, key);
@@ -24240,6 +24246,8 @@ impl Images {
         }
         let img = self.map.get_mut(&key).unwrap();
         let mut again = false;
+        #[cfg(gpu_vulkan)]
+        if mark_storage { super::residenttables::changed(key.base, img.span.max(img.bytes).max(1)); }
         if mark_storage {
             // (Not a view of one layer, as most targets here are: its image's `write_gen` says it.)
             if matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && key.layers > 1 && !key.ty3d {

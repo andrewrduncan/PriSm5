@@ -129,6 +129,11 @@ impl Drop for GuestTables {
 }
 
 impl GuestTables {
+    pub fn forget(&mut self, table: Table) {
+        self.snapshots.tables.remove(&table);
+        if let Some(id) = self.watches.remove(&table) { super::track::unwatch(id); }
+    }
+
     /// The caller must order preparation after writers of the table. Tracker GPU-write
     /// notes describe completed writes, so they invalidate the full CPU snapshot below.
     pub fn prepare(&mut self, table: Table, sink: impl FnMut(&[Change]) -> Result<(), String>) -> Result<usize, String> {
@@ -165,6 +170,48 @@ impl GuestTables {
         }, sink)
     }
 }
+
+// A resident descriptor may outlive its image-cache entry. Keep its image and views in
+// the existing graveyard until every descriptor generation naming them has retired.
+static OBSERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CHANGED: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+static CHANGE_OVERFLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn observe_sources() { OBSERVING.store(true, std::sync::atomic::Ordering::Release); }
+pub fn changed(base: u64, len: u64) {
+    if len == 0 || !OBSERVING.load(std::sync::atomic::Ordering::Acquire) { return; }
+    let mut q = CHANGED.lock();
+    if q.len() < 4096 { q.push((base, len)); }
+    else { CHANGE_OVERFLOW.store(true, std::sync::atomic::Ordering::Release); }
+}
+pub fn take_changes() -> (Vec<(u64, u64)>, bool) {
+    (std::mem::take(&mut *CHANGED.lock()), CHANGE_OVERFLOW.swap(false, std::sync::atomic::Ordering::AcqRel))
+}
+
+static PINS: parking_lot::Mutex<Option<HashMap<super::hal::Image, usize>>> = parking_lot::Mutex::new(None);
+static EVER_PINNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REMOVED: parking_lot::Mutex<Vec<super::hal::Image>> = parking_lot::Mutex::new(Vec::new());
+
+pub struct Pin(super::hal::Image);
+impl Pin {
+    pub fn new(image: super::hal::Image) -> Self {
+        EVER_PINNED.store(true, std::sync::atomic::Ordering::Release);
+        *PINS.lock().get_or_insert_with(HashMap::new).entry(image).or_default() += 1;
+        Self(image)
+    }
+}
+impl Drop for Pin {
+    fn drop(&mut self) {
+        if let Some(p) = PINS.lock().as_mut() {
+            if let Some(n) = p.get_mut(&self.0) {
+                *n -= 1;
+                if *n == 0 { p.remove(&self.0); }
+            }
+        }
+    }
+}
+pub fn held(image: super::hal::Image) -> bool { EVER_PINNED.load(std::sync::atomic::Ordering::Acquire) && PINS.lock().as_ref().is_some_and(|p| p.contains_key(&image)) }
+pub fn removed(image: super::hal::Image) { if held(image) { REMOVED.lock().push(image); } }
+pub fn take_removed() -> Vec<super::hal::Image> { std::mem::take(&mut *REMOVED.lock()) }
 
 #[cfg(test)]
 mod tests {
