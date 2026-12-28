@@ -449,19 +449,41 @@ fn vs_listed(cp: &Cp) -> bool {
 /// each of its cached images holds it), at the first draw or dispatch of each program in the
 /// frame. Targets a frame uses again for something else are gone by its end. A selector is a
 /// hex address or `=<hex>`, the hash of the program's start (`emucheck`'s).
-static INPUTS: Mutex<(Vec<u64>, Vec<u64>)> = Mutex::new((Vec::new(), Vec::new()));
+#[derive(Default)]
+struct InputSelectors {
+    addresses: Vec<u64>,
+    heads: Vec<u64>,
+    codes: Vec<u64>,
+}
+
+impl InputSelectors {
+    fn parse(list: &str) -> Self {
+        let hex = |a: &str| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok();
+        let (heads, addresses): (Vec<&str>, Vec<&str>) = list.split([',', ';']).map(str::trim).partition(|a| a.starts_with('='));
+        Self {
+            addresses: addresses.into_iter().filter_map(hex).collect(),
+            heads: heads.into_iter().filter_map(|a| hex(&a[1..])).collect(),
+            codes: Vec::new(),
+        }
+    }
+
+    fn matches(&self, addr: u64, _code: Option<u64>, head_matches: bool) -> bool {
+        self.addresses.contains(&addr) || head_matches
+    }
+}
+
+static INPUTS: Mutex<InputSelectors> = Mutex::new(InputSelectors { addresses: Vec::new(), heads: Vec::new(), codes: Vec::new() });
 /// Programs whose inputs the frame being captured has written.
 static INPUTS_DONE: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 pub fn set_input_dumps(list: &str) {
-    let hex = |a: &str| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok();
-    let (codes, addrs): (Vec<&str>, Vec<&str>) = list.split([',', ';']).map(str::trim).partition(|a| a.starts_with('='));
-    *INPUTS.lock() = (addrs.into_iter().filter_map(hex).collect(), codes.into_iter().filter_map(|a| hex(&a[1..])).collect());
+    *INPUTS.lock() = InputSelectors::parse(list);
 }
 
 fn inputs_listed(addr: u64) -> bool {
     let g = INPUTS.lock();
-    g.0.contains(&addr) || super::emucheck::starts_with_code(addr, &g.1)
+    let head_matches = !g.addresses.contains(&addr) && super::emucheck::starts_with_code(addr, &g.heads);
+    g.matches(addr, None, head_matches)
 }
 
 /// The program of a dispatch or draw about to be captured is on the `capture inputs=` list (the
@@ -1522,5 +1544,35 @@ mod saved_tests {
         images::with(|im| im.view_as(&flat, true, 1, None).unwrap());
         let (suffix, raw) = super::raw_dump(&flat).unwrap();
         assert_eq!((suffix.as_str(), raw.len()), (format!("_{W}x{H}x16.raw").as_str(), (W * H * 16) as usize));
+    }
+}
+
+#[cfg(test)]
+mod input_selector_tests {
+    use super::InputSelectors;
+
+    #[test]
+    fn a_full_code_selector_distinguishes_programs_with_the_same_start() {
+        let common = vec![0xBF80_0000u32; 64];
+        let programs: Vec<Vec<u32>> = [0u32, 1, 2].into_iter().map(|word| {
+            let mut p = common.clone();
+            p.extend([word, 0xBF81_0000]);
+            p
+        }).collect();
+        assert!(programs.iter().all(|p| p[..64] == common));
+        let hashes: Vec<u64> = programs.iter().map(|p| crate::gpu::shaders::hash_words(p)).collect();
+        assert!(hashes.iter().enumerate().all(|(i, h)| hashes[..i].iter().all(|k| h != k)));
+        let selectors = InputSelectors::parse(&format!("#{:016x}", hashes[1]));
+        let selected: Vec<bool> = hashes.into_iter().enumerate().map(|(i, h)| selectors.matches(0x1000 + i as u64, Some(h), false)).collect();
+        assert_eq!(selected, [false, true, false], "a shared 256-byte start must not select sibling programs");
+    }
+
+    #[test]
+    fn addresses_and_code_starts_keep_their_existing_meaning() {
+        let selectors = InputSelectors::parse("0x1234; =abcdef, ignored");
+        assert!(selectors.matches(0x1234, None, false));
+        assert!(selectors.matches(0x5678, None, true));
+        assert!(!selectors.matches(0x5678, Some(0xabcdef), false));
+        assert!(!InputSelectors::parse("").matches(0x5678, Some(7), false));
     }
 }
