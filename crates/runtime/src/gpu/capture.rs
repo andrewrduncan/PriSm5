@@ -870,7 +870,7 @@ fn watch_texels(cp: &Cp, x: u32, y: u32) -> Option<String> {
 }
 
 fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
-    let listed = ps_listed(cp);
+    let listed = ps_listed(cp) || vs_listed(cp);
     if dumps_env().is_none() && !listed {
         if let Some((x, y)) = *WATCH_PIXEL.lock() {
             return watch_texels(cp, x, y);
