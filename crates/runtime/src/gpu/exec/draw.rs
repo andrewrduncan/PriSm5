@@ -5458,6 +5458,11 @@ impl Exec {
             bounds.push(b);
             lap.mark(10 + k.min(1));
         }
+        // A later stage's placements can close a batch. All stages must use
+        // the final slot's record, not the slot current at their first bind.
+        for (k, bound) in bounds.iter_mut().enumerate() {
+            self.bind_watchdog(if k == 0 { &vs } else { ps.as_ref().unwrap() }, bound)?;
+        }
         if profiling() {
             // Buffer placements of the draw's stages (vertex stage first), under
             // the draw's profile key.

@@ -2283,7 +2283,8 @@ pub const WATCHDOG_JOIN: u32 = 1 << 14;
 /// How often (in blocks) a long-looping invocation reads the record.
 pub const WATCHDOG_JOIN_EVERY: u32 = 1 << 12;
 /// Size of the watchdog binding in dwords (`LOOP_LIMIT`'s record).
-pub const WATCHDOG_DWORDS: u32 = WATCHDOG_VGPRS_AT + WATCHDOG_VGPRS;
+pub const WATCHDOG_CLAIM_AT: u32 = WATCHDOG_VGPRS_AT + WATCHDOG_VGPRS;
+pub const WATCHDOG_DWORDS: u32 = WATCHDOG_CLAIM_AT + 1;
 /// The first of the record's VGPR dwords (`watchdog_vgprs`).
 pub const WATCHDOG_VGPRS_AT: u32 = WATCHDOG_SGPRS_AT + WATCHDOG_SGPRS;
 /// VGPRs the record keeps with `DS_WATCHDOG_VGPRS=1`: v0-v127 of the stopped invocation.
@@ -9657,6 +9658,23 @@ fn emit_watchdog_record(tr: &mut T) -> R<()> {
     let scope = tr.u(spirv::Scope::Device as u32);
     let one = tr.u(1);
     e(tr.b.atomic_i_add(tr.t.u32, None, p, scope, z, one))?;
+    // Every stopped invocation counts. Only the first eligible invocation owns
+    // the payload; otherwise program/PC/register words race with other lanes.
+    let candidate = if watchdog_vgprs() { tr.active()? } else { tr.b.constant_true(tr.t.bool_) };
+    let claim_block = tr.b.id();
+    let payload_end = tr.b.id();
+    ok(tr.b.selection_merge(payload_end, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(candidate, claim_block, payload_end, []))?;
+    e(tr.b.begin_block(Some(claim_block)))?;
+    let ki = tr.u(WATCHDOG_CLAIM_AT);
+    let claim = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, ki]))?;
+    let old = e(tr.b.atomic_compare_exchange(tr.t.u32, None, claim, scope, z, z, one, z))?;
+    let first = e(tr.b.i_equal(tr.t.bool_, None, old, z))?;
+    let payload = tr.b.id();
+    let claim_end = tr.b.id();
+    ok(tr.b.selection_merge(claim_end, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(first, payload, claim_end, []))?;
+    e(tr.b.begin_block(Some(payload)))?;
     let (bl, bh) = tr.code_base()?;
     for (k, c) in [(1, bl), (2, bh)] {
         let i = tr.u(k);
@@ -9697,6 +9715,10 @@ fn emit_watchdog_record(tr: &mut T) -> R<()> {
     } else {
         regs(tr)?;
     }
+    ok(tr.b.branch(claim_end))?;
+    e(tr.b.begin_block(Some(claim_end)))?;
+    ok(tr.b.branch(payload_end))?;
+    e(tr.b.begin_block(Some(payload_end)))?;
     ok(tr.b.branch(end))?;
     e(tr.b.begin_block(Some(end)))?;
     Ok(())

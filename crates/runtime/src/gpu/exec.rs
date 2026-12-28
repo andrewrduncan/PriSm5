@@ -355,8 +355,25 @@ fn sync_why_status() -> String {
 /// Time the completion thread spent waiting for fences / running actions (ns).
 pub static FENCE_NS: AtomicU64 = AtomicU64::new(0);
 pub static ACTION_NS: AtomicU64 = AtomicU64::new(0);
-/// Watchdog record of `Fixed` (host visible; null before GPU execution starts).
-static WATCHDOG_PTR: std::sync::atomic::AtomicPtr<u32> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+/// A slot owns its watchdog until its batch has completed and diagnostics have
+/// been collected. Other queues and later batches cannot replace its evidence.
+struct WatchdogRecord { buffer: hal::Buffer, memory: hal::Memory, ptr: usize }
+unsafe impl Send for WatchdogRecord {}
+unsafe impl Sync for WatchdogRecord {}
+impl WatchdogRecord {
+    fn new() -> Result<std::sync::Arc<Self>, String> {
+        let (buffer, memory, ptr) = hal::host_buffer(rdna::translate::WATCHDOG_DWORDS as u64 * 4, hal::BufUsage::STORAGE)?;
+        let r = std::sync::Arc::new(Self { buffer, memory, ptr: ptr as usize });
+        r.clear();
+        Ok(r)
+    }
+    fn ptr(&self) -> *mut u32 { ::platform::guestspace::host(self.ptr as u64) as *mut u32 }
+    // Only before recording, after the previous batch was released.
+    fn clear(&self) { unsafe { std::ptr::write_bytes(self.ptr(), 0, rdna::translate::WATCHDOG_DWORDS as usize) }; }
+}
+impl Drop for WatchdogRecord {
+    fn drop(&mut self) { hal::free_buffer(self.buffer, self.memory); }
+}
 
 /// Diagnosis (`DS_CRUMBS=1`): after each dispatch a batch records serially, the GPU writes its
 /// position in the batch (from 1) into a host-visible slot of its queue, so a batch still running
@@ -1863,9 +1880,6 @@ struct Fixed {
     /// Register dumps (`DS_DUMP`), host visible.
     debug: hal::Buffer,
     debug_ptr: *mut u8,
-    /// Loop watchdog record (`rdna::translate::LOOP_LIMIT`), host visible
-    /// (mapped at WATCHDOG_PTR).
-    watchdog: hal::Buffer,
     /// Zero-filled buffer bound for empty or unmapped resources.
     dummy: hal::Buffer,
     /// Zero-filled and never written (`Spec::addresses`: reads outside a
@@ -2978,9 +2992,6 @@ fn fixed() -> &'static Fixed {
         }
         let (lodstats, _) = hal::device_buffer(super::lodstats::SLOT_BYTES, usage).expect("LOD statistics buffer");
         let (lod_readback, _, lod_readback_ptr) = hal::host_buffer(super::lodstats::SLOT_BYTES * super::lodstats::RING as u64, usage).expect("LOD statistics readback");
-        let (watchdog, _, watchdog_ptr) = hal::host_buffer(rdna::translate::WATCHDOG_DWORDS as u64 * 4, usage).expect("watchdog buffer");
-        unsafe { std::ptr::write_bytes(watchdog_ptr, 0, rdna::translate::WATCHDOG_DWORDS as usize * 4) };
-        WATCHDOG_PTR.store(::platform::guestspace::host(watchdog_ptr as u64) as *mut u32, Ordering::SeqCst);
         let (missed, _, missed_ptr) = hal::host_buffer(super::tablelearn::BYTES, usage).expect("missed entries buffer");
         unsafe { std::ptr::write_bytes(missed_ptr, 0, super::tablelearn::BYTES as usize) };
         super::tablelearn::set_notes(::platform::guestspace::host(missed_ptr as u64) as *mut u32);
@@ -3004,7 +3015,7 @@ fn fixed() -> &'static Fixed {
         }
         // (Two starts' logs say whether the driver gave the same address, issue #7.)
         crate::info!("gpu: zero page made ({} KiB; device address {zero_va:#x})", ZERO_PAGE_BYTES >> 10);
-        Fixed { gds, gds_ptr, debug, debug_ptr, watchdog, dummy, zero_va, lodstats, lod_readback, lod_readback_ptr, missed, import_align: hal::caps().import_align }
+        Fixed { gds, gds_ptr, debug, debug_ptr, dummy, zero_va, lodstats, lod_readback, lod_readback_ptr, missed, import_align: hal::caps().import_align }
     })
 }
 
@@ -12579,6 +12590,7 @@ struct Batch {
 /// done with the slot's batch, FINDINGS.md 2026-11-01 late night).
 struct Release {
     seq: u64,
+    watchdog: Option<std::sync::Arc<WatchdogRecord>>,
     queries: hal::QueryPool,
     /// Its batch and prologue timestamps (`Slot::bq`).
     bq: hal::QueryPool,
@@ -12836,7 +12848,7 @@ fn releaser_thread(q: usize) {
             FLUSHES.fetch_add(1, Ordering::Relaxed);
             let tl = super::timeline::mark();
             collect_timestamps(r.bq, r.queries, &r.shaders, &r.name, r.seq, &r.segs, &r.ops);
-            check_watchdog(&r.name, &r.shaders);
+            check_watchdog(&r.name, r.seq, &r.shaders, r.watchdog.as_deref());
             super::tablelearn::collect();
             super::timeline::end(release_track, tl, || format!("release diagnostics #{}", r.seq));
             let ms = r.submitted.elapsed().as_millis();
@@ -15369,7 +15381,7 @@ pub fn wait_done(seq: u64) {
 /// Queues a batch: `submit` runs (the vkQueueSubmit) under the queue lock so
 /// sequence order is submission order.
 #[allow(clippy::too_many_arguments)]
-fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, actions: Vec<Action>, checks: Vec<verify::Check>, shaders: Vec<u64>, name: &str, gpu_labels: Vec<(u64, u64, u8)>, ops: [u64; OPS], segs: Vec<SegMark>, reset: Option<SlotReset>, on_c: bool, xq: Option<XqBatch>, _native_tracked_effect: bool, submit: impl FnOnce(u64) -> Option<SubmitSpec> + Send + 'static) -> u64 {
+fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, actions: Vec<Action>, checks: Vec<verify::Check>, shaders: Vec<u64>, name: &str, gpu_labels: Vec<(u64, u64, u8)>, ops: [u64; OPS], segs: Vec<SegMark>, reset: Option<SlotReset>, on_c: bool, xq: Option<XqBatch>, _native_tracked_effect: bool, watchdog: Option<std::sync::Arc<WatchdogRecord>>, submit: impl FnOnce(u64) -> Option<SubmitSpec> + Send + 'static) -> u64 {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         crate::thread::spawn_host("gpu-complete", 1 << 20, Box::new(completion_thread)).expect("gpu completion thread");
@@ -15409,7 +15421,7 @@ fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, ac
     }
     if fence != hal::Fence::default() {
         let k = on_c as usize;
-        RELEASES[k].lock().push_back(Release { seq, queries, bq, shaders, submitted: std::time::Instant::now(), name: name.to_string(), ops, segs, reset });
+        RELEASES[k].lock().push_back(Release { seq, watchdog, queries, bq, shaders, submitted: std::time::Instant::now(), name: name.to_string(), ops, segs, reset });
         RELEASE_CV[k].notify_one();
     }
     q.push_back(Batch { seq, fence, on_c, actions, checks, name: name.to_string(), gpu_labels });
@@ -15937,24 +15949,27 @@ fn report_release_fault(_queue: &str, report: impl FnOnce()) {
 }
 
 /// Reports invocations the loop watchdog stopped (after each completed
-/// batch): once per program, which is saved for analysis.
-fn check_watchdog(queue: &str, shaders: &[u64]) {
+/// batch): every affected batch, with a first-invocation sample.
+fn check_watchdog(queue: &str, seq: u64, shaders: &[u64], record: Option<&WatchdogRecord>) {
     gds_watch(queue, shaders);
-    let p = WATCHDOG_PTR.load(Ordering::Acquire);
-    if p.is_null() {
-        return;
-    }
-    // Shaders add to dword 0 with atomics while other batches may run.
-    let n = unsafe { &*(::platform::guestspace::host(p as u64) as *const std::sync::atomic::AtomicU32) }.swap(0, Ordering::AcqRel);
+    let Some(record) = record else { return };
+    let p = record.ptr();
+    // The owning batch fence has completed. No GPU writes this slot until
+    // its owner reuses it, after this diagnostic and release bookkeeping.
+    let n = unsafe { std::ptr::read_volatile(p) };
     if n == 0 {
         return;
     }
     WATCHDOG_STOPS.fetch_add(n as u64, Ordering::Relaxed);
+    if unsafe { std::ptr::read_volatile(p.add(rdna::translate::WATCHDOG_CLAIM_AT as usize)) } == 0 {
+        crate::warn!("gpu[{queue}]: loop watchdog batch #{seq}: {n} stopped invocation(s); no eligible active invocation supplied a sample");
+        return;
+    }
     let stopped = unsafe { std::ptr::read_volatile(p.add(1)) as u64 | (std::ptr::read_volatile(p.add(2)) as u64) << 32 };
     if tap_all_list().contains(&stopped) {
         tap_all_write();
     }
-    report_release_fault(queue, || log_watchdog(queue, shaders, p, n));
+    report_release_fault(queue, || log_watchdog(queue, seq, shaders, p, n));
 }
 
 /// Diagnosis (`DS_GDS_WATCH=1`): after each completed batch, GDS dwords 0 and 1 (a count a
@@ -15975,9 +15990,9 @@ fn gds_watch(queue: &str, shaders: &[u64]) {
 }
 
 #[cold]
-fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
+fn log_watchdog(queue: &str, seq: u64, shaders: &[u64], p: *mut u32, n: u32) {
     let addr = unsafe { std::ptr::read_volatile(p.add(1)) as u64 | (std::ptr::read_volatile(p.add(2)) as u64) << 32 };
-    // The SGPRs of the last invocation stopped (`rdna::translate::LOOP_LIMIT`).
+    // The first eligible stopped invocation owns every payload word.
     let at = unsafe { std::ptr::read_volatile(p.add(rdna::translate::WATCHDOG_PC_AT as usize)) };
     let sgprs: Vec<u32> = (0..rdna::translate::WATCHDOG_SGPRS).map(|k| unsafe { std::ptr::read_volatile(p.add((rdna::translate::WATCHDOG_SGPRS_AT + k) as usize)) }).collect();
     // Its VGPRs too with `DS_WATCHDOG_VGPRS=1` (`rdna::translate::watchdog_vgprs`).
@@ -15994,27 +16009,13 @@ fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
         .map(|(k, v)| format!("s{k}={v:#x}"))
         .chain(vgprs.iter().enumerate().filter(|(_, v)| **v != 0).map(|(k, v)| format!("v{k}={v:#x}")))
         .collect();
-    // (Per program the flip of its last line; with its VGPRs kept, for diagnosis, one again every
-    // 100 flips: the first one may be of data still arriving.)
-    static SEEN: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+    // Report every affected batch. n counts all stopped invocations of
+    // this batch; addr/PC/regs are the FIRST eligible invocation's sample.
     let flip = super::FRAMES.load(Ordering::Relaxed);
-    {
-        let mut g = SEEN.lock();
-        let seen = g.get_or_insert_with(HashMap::new);
-        match seen.get(&addr) {
-            Some(&at) if vgprs.is_empty() || flip < at + 100 => return,
-            Some(_) => {
-                seen.insert(addr, flip);
-                crate::warn!("gpu[{queue}]: loop watchdog again at flip {flip}: {n} invocation(s) of {addr:#x} (batch shaders {}), in the loop at {at:#x}: {}", list.join(" "), regs.join(" "));
-                return;
-            }
-            None => seen.insert(addr, flip),
-        };
-    }
     // The label log up to here (`cp::label_dump`): how the queues' waits before the
     // runaway work passed (a live value, a past write, a counter that moved on).
     if let Some(dir) = crate::run_dir() {
-        let f = dir.join(format!("watchdog-{addr:x}-labels.txt"));
+        let f = dir.join(format!("watchdog-{addr:x}-batch{seq}-labels.txt"));
         if std::fs::write(&f, super::cp::label_dump(4000)).is_ok() {
             crate::info!("gpu[{queue}]: loop watchdog: label log written to {}", f.display());
         }
@@ -16026,7 +16027,7 @@ fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
     let from = super::shaders::program_hash(addr).ok().and_then(super::particles::origin).map(|d| format!(" from {d}")).unwrap_or_default();
     let pending = ASYNC_QUEUED.lock().as_ref().map_or(0, |s| s.len());
     crate::warn!(
-        "gpu[{queue}]: loop watchdog stopped {n} invocation(s) of shader {addr:#x}{from} after {} blocks; its results are wrong (batch shaders {}; {pending} background compiles pending){saved}; a stopped invocation stopped in the loop at {at:#x}; its SGPRs: {}",
+        "gpu[{queue}]: loop watchdog batch #{seq} flip {flip}: {n} stopped invocation(s) in this batch; first sample shader {addr:#x}{from}, loop {at:#x}, limit {} blocks; its results are wrong (batch shaders {}; {pending} background compiles pending){saved}; sample SGPRs/VGPRs: {}",
         rdna::translate::loop_limit(),
         list.join(" "),
         regs.join(" ")
@@ -16034,6 +16035,7 @@ fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
 }
 
 struct Slot {
+    watchdog: Option<std::sync::Arc<WatchdogRecord>>,
     /// The command buffer the slot's batch records into: `gcmd` (the main
     /// family's) or `ccmd` (the compute family's: ordered async compute;
     /// null without it), and on which the last batch ran.
@@ -16514,6 +16516,7 @@ impl Slot {
                 }
             }
             Ok(Slot {
+                watchdog: None,
                 cmd,
                 gcmd: cmd,
                 ccmd,
@@ -22321,6 +22324,7 @@ impl Exec {
                 hal::free_buffer(b, m);
             }
         }
+        if let Some(w) = &self.slots[self.cur].watchdog { w.clear(); }
         self.extra_used = 0;
         // Ordered async compute: a compute queue's batch goes to the compute
         // family's queue while the switch is at 2, unless it records
@@ -22789,7 +22793,7 @@ impl Exec {
         super::images::handed_wait();
         // (Pushed and its writes noted under the note gate: `NOTE_GATE`.)
         let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
-        let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, native_handoff_tracks(&self.pending), move |seq| {
+        let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, native_handoff_tracks(&self.pending), self.slots[i].watchdog.clone(), move |seq| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 return None;
             }
@@ -27784,7 +27788,7 @@ impl Exec {
                 open_cpu_write(write);
             }
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
-            let seq = push_batch(hal::Fence::default(), hal::QueryPool::default(), hal::QueryPool::default(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, false, |_| None);
+            let seq = push_batch(hal::Fence::default(), hal::QueryPool::default(), hal::QueryPool::default(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, false, None, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
             if writes_from_cpu(1, raise as usize, false) {
@@ -30926,7 +30930,7 @@ impl Exec {
                 let (up, gens) = (b.fe2_up.clone(), self.fe2_gens.clone());
                 acts.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
             }
-            let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, native_handoff_tracks(&b.writes), move |_| {
+            let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, native_handoff_tracks(&b.writes), self.slots[b.slot].watchdog.clone(), move |_| {
                 if DEVICE_LOST.load(Ordering::Relaxed) {
                     return None;
                 }
@@ -31078,6 +31082,27 @@ impl Exec {
     }
 
     fn bind_stage_cached(
+        &mut self, p: &mut Prepared, allow_shadow: bool,
+        #[cfg(gpu_metal)] draw_images: Option<&mut draw::DrawImageCache>,
+    ) -> Result<Bound, String> {
+        let mut bound = self.bind_stage_cached_in(p, allow_shadow, #[cfg(gpu_metal)] draw_images)?;
+        self.bind_watchdog(p, &mut bound)?;
+        Ok(bound)
+    }
+
+    /// Bind only after placements and SGPR staging have selected the final slot.
+    fn bind_watchdog(&mut self, p: &Prepared, bound: &mut Bound) -> Result<(), String> {
+        for b in &p.found.tr.out.bindings {
+            if b.kind != BindingKind::Watchdog { continue; }
+            if let Some((_, range)) = bound.bufs.iter_mut().find(|(binding, _)| *binding == b.binding) {
+                if self.slots[self.cur].watchdog.is_none() { self.slots[self.cur].watchdog = Some(WatchdogRecord::new()?); }
+                range.buffer = self.slots[self.cur].watchdog.as_ref().unwrap().buffer;
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_stage_cached_in(
         &mut self, p: &mut Prepared, allow_shadow: bool,
         #[cfg(gpu_metal)] mut draw_images: Option<&mut draw::DrawImageCache>,
     ) -> Result<Bound, String> {
@@ -31873,7 +31898,8 @@ impl Exec {
                     }
                     BindingKind::LdsSlices => bound.bufs.push((b.binding, hal::BufferRange { buffer: lds_slices(), offset: 0, range: rdna::translate::LDS_SLICES_BYTES })),
                     BindingKind::Debug => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.debug, offset: 0, range: rdna::translate::DUMP_DWORDS as u64 * 4 })),
-                    BindingKind::Watchdog => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.watchdog, offset: 0, range: rdna::translate::WATCHDOG_DWORDS as u64 * 4 })),
+                    // Patched to the final slot after every resource placement, which may close a batch.
+                    BindingKind::Watchdog => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.dummy, offset: 0, range: rdna::translate::WATCHDOG_DWORDS as u64 * 4 })),
                     BindingKind::LodStats => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.lodstats, offset: 0, range: super::lodstats::SLOT_BYTES })),
                     BindingKind::Missed => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.missed, offset: 0, range: super::tablelearn::BYTES })),
                     BindingKind::Marks => bound.bufs.push((
@@ -34031,6 +34057,7 @@ impl Exec {
         }
         lap.mark(6);
         let (ring, at) = self.bind_sgpr(&p, &mut bound)?;
+        self.bind_watchdog(&p, &mut bound)?;
         if profiling() {
             note_placements(p.addr, groups, indirect.is_some(), &bound.placements);
         }
@@ -35451,3 +35478,7 @@ mod open_gen_tests {
 
 #[cfg(test)]
 pub(super) fn test_command_counts() -> (u64, u64) { (EXECUTED.load(Ordering::Relaxed), SKIPPED.load(Ordering::Relaxed)) }
+
+#[cfg(all(test, gpu_vulkan))]
+#[path = "watchdog_gpu_tests.rs"]
+mod watchdog_gpu_tests;
