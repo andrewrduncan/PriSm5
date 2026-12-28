@@ -1272,10 +1272,55 @@ pub fn batch_reads_own(seq: u64, writes: &[(u64, u64)]) {
     }
 }
 
-/// Whether batch `seq` has pages of its own to read (it is submitted by itself: the entries it
-/// needs are not those of the batches behind it).
+/// Whether batch `seq` has pages of its own the table leads to guest memory for (it is submitted by
+/// itself: the entries it needs are not those of the batches behind it). An entry turned after this
+/// look was turned for a batch recorded later than any that waits for its submission now.
 pub fn has_own(seq: u64) -> bool {
-    OWN.lock().contains_key(&seq)
+    let o = OWN.lock();
+    o.get(&seq).is_some_and(|own| {
+        let m = MIRRORED.lock();
+        own.iter().any(|&(a, n)| !led_out(&m, (a - PT_BASE) >> PT_PAGE_SHIFT, n >> PT_PAGE_SHIFT).is_empty())
+    })
+}
+
+/// The pages of [first, first+n) whose entries do not lead into the mirror (`Mirrored::bits`), as
+/// runs of (first page, pages).
+fn led_out(m: &std::collections::BTreeMap<u64, Mirrored>, first: u64, n: u64) -> Vec<(u64, u64)> {
+    let end = first + n;
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut at = first;
+    while at < end {
+        // (The 64 pages `at` lies in, by the chunk that has them; no chunk looked at: none led.)
+        let base = at & !63;
+        let had = m.range(..=at).next_back().and_then(|(&c, m)| m.bits.get(((base - c) / 64) as usize).copied()).unwrap_or(0);
+        let e = end.min(base + 64);
+        let mut out = !had & (u64::MAX >> (64 - (e - at))) << (at - base);
+        while out != 0 {
+            let k = out.trailing_zeros() as u64;
+            let len = (!(out >> k)).trailing_zeros().min(64 - k as u32) as u64;
+            out &= !((u64::MAX >> (64 - len)) << k);
+            match runs.last_mut() {
+                Some(r) if r.0 + r.1 == base + k => r.1 += len,
+                _ => runs.push((base + k, len)),
+            }
+        }
+        at = e;
+    }
+    runs
+}
+
+#[cfg(test)]
+#[test]
+fn pages_led_out_of_the_mirror_are_found_as_runs() {
+    let mut bits = vec![0u64; 4];
+    bits[0] = !(1 << 5);
+    bits[1] = u64::MAX << 2;
+    let m = std::collections::BTreeMap::from([(640, Mirrored { seen: None, bits })]);
+    assert_eq!(led_out(&m, 640, 128), vec![(645, 1), (704, 2)]);
+    assert_eq!(led_out(&m, 646, 58), vec![], "all led");
+    assert_eq!(led_out(&m, 700, 5), vec![(704, 1)], "cut at both ends");
+    assert_eq!(led_out(&m, 760, 16), vec![(768, 8)], "across words");
+    assert_eq!(led_out(&m, 100, 200), vec![(100, 200)], "no chunk there: none led");
 }
 
 /// For the batches up to `seq`: the entries of their own pages led into the mirror for them, and
@@ -1289,21 +1334,19 @@ fn own_runs(seq: u64) -> (Vec<Run>, Vec<Run>) {
         let later = o.split_off(&(seq + 1));
         std::mem::replace(&mut *o, later)
     };
-    let mut pages: Vec<u64> = own.values().flatten().flat_map(|&(a, n)| (a - PT_BASE) >> PT_PAGE_SHIFT..(a + n - PT_BASE) >> PT_PAGE_SHIFT).collect();
+    // (Ranges of several batches may overlap: sorted, each page once.)
+    let mut pages: Vec<(u64, u64)> = own.values().flatten().map(|&(a, n)| ((a - PT_BASE) >> PT_PAGE_SHIFT, n >> PT_PAGE_SHIFT)).collect();
     pages.sort_unstable();
-    pages.dedup();
     OWN_STATS[0].fetch_add(own.len() as u64, Ordering::Relaxed);
-    OWN_STATS[1].fetch_add(pages.len() as u64, Ordering::Relaxed);
     let m = MIRRORED.lock();
     let mut runs: Vec<(u64, u64)> = Vec::new();
-    for p in pages {
-        let led = m.range(..=p).next_back().is_some_and(|(&at, m)| m.bits.get(((p - at) / 64) as usize).is_some_and(|w| w >> ((p - at) % 64) & 1 != 0));
-        if led {
-            continue;
-        }
-        match runs.last_mut() {
-            Some(r) if r.0 + r.1 == p => r.1 += 1,
-            _ => runs.push((p, 1)),
+    let mut upto = 0;
+    for (p, n) in pages {
+        let (a, e) = (p.max(upto), p + n);
+        if a < e {
+            OWN_STATS[1].fetch_add(e - a, Ordering::Relaxed);
+            runs.extend(led_out(&m, a, e - a));
+            upto = e;
         }
     }
     drop(m);
