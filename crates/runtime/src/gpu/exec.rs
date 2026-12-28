@@ -21393,6 +21393,49 @@ fn atprobe_dump() -> Option<(u32, u32, u32)> {
         Some((it.next()??, it.next()??, it.next()??))
     })
 }
+/// Bounded GPU import snapshots beside an explicit probe. Addresses are hexadecimal,
+/// lengths decimal; this records the current import, not a consumer-binding proof.
+fn atprobe_ranges_parse(spec: &str) -> Option<Vec<(u64, u64)>> {
+    let mut ranges = Vec::new();
+    let mut total = 0u64;
+    for item in spec.split(',') {
+        let (addr, len) = item.trim().split_once(':')?;
+        let addr = u64::from_str_radix(addr.trim().trim_start_matches("0x"), 16).ok()?;
+        let len = len.trim().parse::<u64>().ok()?;
+        if addr < 65536 || addr % 4 != 0 || len == 0 || len % 4 != 0 || len > 64 << 20 || ranges.len() == 8 {
+            return None;
+        }
+        addr.checked_add(len)?;
+        total = total.checked_add(len)?;
+        if total > 128 << 20 { return None; }
+        ranges.push((addr, len));
+    }
+    Some(ranges)
+}
+fn atprobe_ranges() -> &'static [(u64, u64)] {
+    static R: std::sync::OnceLock<Vec<(u64, u64)>> = std::sync::OnceLock::new();
+    R.get_or_init(|| match std::env::var("DS_ATPROBE_RANGES") {
+        Ok(spec) => atprobe_ranges_parse(&spec).unwrap_or_else(|| {
+            crate::warn!("DS_ATPROBE_RANGES rejected: expected at most 8 aligned address:decimal-bytes ranges, 64 MiB each and 128 MiB total");
+            Vec::new()
+        }),
+        Err(_) => Vec::new(),
+    })
+}
+#[cfg(test)]
+mod atprobe_ranges_tests {
+    use super::atprobe_ranges_parse as parse;
+    #[test]
+    fn accepts_large_payload_and_separate_worklist() {
+        assert_eq!(parse("125f6d0000:22118400, 0x125c2c0000:7864320"), Some(vec![(0x125f6d0000, 22118400), (0x125c2c0000, 7864320)]));
+    }
+    #[test]
+    fn rejects_unbounded_or_unaligned_snapshots() {
+        for spec in ["", "10000:0", "10001:4", "10000:3", "fffffffffffffffc:8", "ffffffffff000000:18446744073709551612", "10000:67108868", "10000:67108864,20000:67108864,30000:4", "10000:4,10000:4,10000:4,10000:4,10000:4,10000:4,10000:4,10000:4,10000:4"] {
+            assert!(parse(spec).is_none(), "{spec}");
+        }
+    }
+}
 /// `atlasprobe <flips> <hex base>` (diagnosis): flips left and the image's base (`Images::probe_layers`).
 pub static TAA_ATLAS_PROBE: parking_lot::Mutex<Option<(u32, u64)>> = parking_lot::Mutex::new(None);
 
@@ -33206,6 +33249,27 @@ impl Exec {
                 let want = format!("{base:#x} ");
                 let mine: Vec<&String> = lines.iter().filter(|l| base == 0 || l.starts_with(&want)).collect();
                 crate::info!("probe before cs {:#x} for flip {}: {}", p.addr, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, mine.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | "));
+                // Only an explicitly armed probe reads these ranges. Queue flush above
+                // and read_buffer's transfer/wait perturb timing; retain that provenance.
+                for &(addr, len) in atprobe_ranges() {
+                    let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+                    use crate::gpu::hal::AsRaw;
+                    match (span(addr, len), crate::run_dir()) {
+                        (Some((buf, start, end)), Some(dir)) => {
+                            match super::images::with(|im| im.read_buffer(buf, addr - start, len)) {
+                                Some(raw) if raw.len() as u64 == len => {
+                                    let file = format!("atprobe-buffer-{addr:x}-f{flip}.bin");
+                                    match std::fs::write(dir.join(&file), &raw) {
+                                        Ok(()) => crate::info!("atprobe range before cs {:#x} flip {flip}: {addr:#x}+{len:#x}, current import {:x} {start:#x}..{end:#x}, {file}; queue flushed, transfer waited", p.addr, buf.as_raw()),
+                                        Err(e) => crate::warn!("atprobe range {addr:#x}: write failed: {e}"),
+                                    }
+                                }
+                                _ => crate::warn!("atprobe range {addr:#x}+{len:#x}: readback failed"),
+                            }
+                        }
+                        _ => crate::warn!("atprobe range {addr:#x}+{len:#x}: no covering current import or run directory"),
+                    }
+                }
                 // (`DS_ATPROBE_MEM=<hex address>:<bytes>`: that guest range as the GPU reads it
                 // through the import covering it now, against the CPU's view: `atprobe mem`.)
                 if let Some((addr, len)) = atprobe_mem() {
