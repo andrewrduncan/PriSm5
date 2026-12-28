@@ -9079,6 +9079,10 @@ pub(super) fn explain_wait(queue: &str, c: (u64, u64), stages: &[&Prepared]) {
 /// (what the GPU holds there after the dispatch) are copied to a host buffer, and logged 32 taps
 /// later beside the guest memory's bytes when the dispatch was recorded and the flip it belongs
 /// to (`tap cs` lines). `DS_TAP_FROM=<flip>`: only dispatches from that flip on.
+struct ArrivalBufferCopy {
+    mark:crate::arrival::Mark, base:u64, shader:u64, resource:usize, size:u64,
+    buf:hal::Buffer, mem:hal::Memory, ptr:*mut u8, recorded_ms:f64,
+}
 struct Tap {
     buf: hal::Buffer,
     ptr: *mut u8,
@@ -9315,6 +9319,54 @@ impl Exec {
             hal::Cmd::raw(cmd).copy_buffer(src, dst, &[c]);
         }
         self.barrier();
+    }
+
+    fn arrival_buffers(&mut self,p:&Prepared,bound:&Bound)->Vec<ArrivalBufferCopy>{
+        if !crate::arrival::buffers_active(){return Vec::new();}
+        let mut out=Vec::new();
+        for (res,r) in p.resources.iter().enumerate(){
+            let Resolved::Buffer(v)=r else{continue};
+            let Some(n)=v.byte_size().filter(|&n|n>0&&n<=4<<20) else{continue};
+            let Some(mark)=crate::arrival::take_buffer(v.base,n) else{continue};
+            let Some(bn)=p.tr.out.bindings.iter().find(|b|matches!(b.kind,BindingKind::Buffer(i) if i==res)).map(|b|b.binding) else{continue};
+            let Some(info)=bound.bufs.iter().find(|(x,_)|*x==bn).map(|(_,i)|*i) else{continue};
+            if info.buffer==hal::Buffer::default() || info.range<n {
+                crate::arrival::record(serde_json::json!({"kind":"buffer-missing","label":mark.label,"base":v.base,"size":n,"shader":p.addr,"resource":res}));continue;
+            }
+            let Ok((buf,mem,ptr))=hal::host_buffer(n,hal::BufUsage::TRANSFER_DST) else{continue};
+            self.end_rendering();
+            let cmd=self.cmd();
+            let b=hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE,hal::Access::TRANSFER_READ);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL,hal::Stages::TRANSFER,&[b],&[]);
+            hal::Cmd::raw(cmd).copy_buffer(info.buffer,buf,&[hal::BufferCopy{src_offset:info.offset,dst_offset:0,size:n}]);
+            let b=hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE,hal::Access::HOST_READ);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER,hal::Stages::HOST,&[b],&[]);
+            out.push(ArrivalBufferCopy{mark,base:v.base,shader:p.addr,resource:res,size:n,buf,mem,ptr,recorded_ms:crate::arrival::stamp()});
+        }
+        out
+    }
+    fn arrival_finish(&mut self,copies:Vec<ArrivalBufferCopy>){
+        if copies.is_empty(){return;}
+        self.flush();
+        for c in copies{
+            let bytes=unsafe{std::slice::from_raw_parts(c.ptr,c.size as usize)};
+            let file=crate::run_dir().map(|d|d.join(format!("arrival-{}",c.mark.label)).join(format!("buffer_{:010x}_ps{:010x}_r{}.bin",c.base,c.shader,c.resource)));
+            let mut saved=false;
+            if let Some(p)=&file{if let Some(d)=p.parent(){let _=std::fs::create_dir_all(d);}saved=std::fs::write(p,bytes).is_ok();}
+            let stats=crate::arrival::layer_stats(bytes,bytes.len()).unwrap_or_default();
+            crate::arrival::record(serde_json::json!({"kind":"buffer-snapshot","label":c.mark.label,"base":c.base,"size":c.size,"shader":c.shader,"resource":c.resource,"recorded_ms":c.recorded_ms,"recorded_flip":c.mark.frame,"file":file.map(|p|p.display().to_string()),"saved":saved,"stats":stats,"timeline":"copy submitted after the consuming draw, host read after batch completion"}));
+            hal::free_buffer(c.buf,c.mem);
+        }
+        crate::arrival::flush();
+    }
+    fn arrival_image_write(&self,p:&Prepared){
+        if !crate::arrival::enabled(){return;}
+        for (i,r) in p.resources.iter().enumerate(){
+            let Resolved::Image(t)=r else{continue};
+            if t.base!=crate::arrival::image() || !p.tr.plan.resources[i].written{continue;}
+            let inputs:Vec<_>=p.resources.iter().enumerate().filter_map(|(j,r)|match r{Resolved::Buffer(v)=>Some(serde_json::json!({"resource":j,"base":v.base,"bytes":v.byte_size()})),_=>None}).collect();
+            crate::arrival::record(serde_json::json!({"kind":"gpu-image-store-recorded","shader":p.addr,"base":t.base,"first_layer":t.base_array,"layer_end":t.depth,"first_mip":t.base_level,"last_mip":t.last_level,"inputs":inputs,"submitted_batch":submitted_seq()}));
+        }
     }
 
     fn tap_cs(&mut self, p: &Prepared, bound: &Bound) {
@@ -34351,6 +34403,7 @@ impl Exec {
             BLIND_DISPATCHES.fetch_add(1, Ordering::Relaxed);
         }
         trace_cs_images(&self.name, &p, &bound);
+        self.arrival_image_write(&p);
         self.tap_cs(&p, &bound);
         self.tap_all(&p, &bound);
         self.tap_recs(&p, &bound);

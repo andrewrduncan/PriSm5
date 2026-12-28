@@ -313,6 +313,9 @@ fn trace_image_watch() -> u64 {
 static TRACE_FIRST_OVERWRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn trace_image_event(k: &ImageKey, what: std::fmt::Arguments) {
+    if crate::arrival::enabled() && k.base==crate::arrival::image() {
+        crate::arrival::record(serde_json::json!({"kind":"image-event","base":k.base,"width":k.width,"height":k.height,"layers":k.layers,"format":format!("{:?}",k.format),"detail":what.to_string()}));
+    }
     crate::info!("images: trace {:#x} ({}x{}x{} {:?}): {what} at frame {} [{}]", k.base, k.width, k.height, k.layers, k.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), std::thread::current().name().unwrap_or("?"));
 }
 
@@ -13881,6 +13884,9 @@ fn record_upload(cmd: hal::CmdBuffer, image: hal::Image, first: bool, buf: hal::
     {
         hal::checkpoint(cmd, hal::mark::UPLOAD, base);
         upload_barrier(cmd, image, first);
+        if crate::arrival::enabled() && base==crate::arrival::image() {
+            for region in regions {crate::arrival::record(serde_json::json!({"kind":"upload","base":base,"region":format!("{region:?}"),"first":first}));}
+        }
         hal::Cmd::raw(cmd).copy_buffer_to_image(buf, image, hal::Layout::General, regions);
         let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
@@ -15074,6 +15080,8 @@ impl Images {
     /// 2026-11-22 morning).
     fn create_texture(&mut self, key: ImageKey, storage: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         let r = self.create_texture_new(key, storage);
+        #[cfg(gpu_vulkan)]
+        if let Ok((image,_,_))=&r {use ash::vk::Handle;crate::arrival::register_image(image.as_raw(),key.base,0,format!("{key:?}"));}
         if let (Ok((_, _, bytes)), Some(_)) = (&r, self.aged.remove(&key)) {
             AGED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             AGED[5].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
@@ -15336,6 +15344,7 @@ impl Images {
             #[cfg(gpu_vulkan)]
             if let Ok((image, _, _)) = &r {
                 super::vk::defer::digest::register_guest_image(*image, key);
+                { use ash::vk::Handle; crate::arrival::register_image(image.as_raw(),key.base,0,format!("{key:?}")); }
             }
             note_made(&key);
         }
@@ -17931,6 +17940,9 @@ impl Images {
         }
         // (A copy took the source's sequence number: the next store there is no repeat.)
         for c in &out {
+            if crate::arrival::enabled() && c.key.base==crate::arrival::image(){
+                crate::arrival::record(serde_json::json!({"kind":"block-copy","base":c.key.base,"parts":c.parts,"mips":c.mips,"layers":c.layers,"placed":c.placed,"sequence":c.seq}));
+            }
             self.last_store.remove(&c.key.base);
         }
         #[cfg(target_os = "linux")]
@@ -22237,6 +22249,9 @@ impl Images {
     fn map_insert(&mut self, key: ImageKey, img: Image) {
         #[cfg(gpu_vulkan)]
         super::residenttables::changed(key.base, img.span.max(img.bytes).max(1));
+        if crate::arrival::enabled() && key.base==crate::arrival::image() {crate::arrival::image_span(img.span);}
+        #[cfg(gpu_vulkan)]
+        if crate::arrival::enabled(){use ash::vk::Handle;crate::arrival::register_image(img.image.as_raw(),key.base,img.span,format!("{key:?}"));}
         #[cfg(target_os = "linux")]
         if lease::key_reserved(&key) {
             crate::error!("Vulkan attempted to replace an externally owned image");
@@ -23568,6 +23583,53 @@ impl Images {
             out.push((format!("{w}x{h}x{bytes}_{:?}", k.format), data));
         }
         out
+    }
+
+    /// Arrival diagnosis only: every mip and layer of every existing incarnation at the
+    /// watched base. Read the actual compressed texture too, not only its block-write view.
+    pub fn arrival_layers(&mut self, label: &str) -> Result<usize, String> {
+        let base=crate::arrival::image();
+        let Some(dir)=crate::run_dir().map(|d|d.join(format!("arrival-{label}"))) else{return Err("no run directory".into())};
+        self.arrival_layers_into(base,label,&dir)
+    }
+    fn arrival_layers_into(&mut self, base:u64, label:&str, dir:&std::path::Path) -> Result<usize,String> {
+        std::fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
+        let found:Vec<_>=self.map.values().filter(|i|i.key.base==base && !pinned_image(&i.key) && !i.key.ty3d && !is_depth(i.key.format)).map(|i|(i.key,i.image,i.span)).collect();
+        if found.is_empty(){return Err("watched image not cached yet".into());}
+        let mut count=0;
+        for (k,image,span) in found {
+            if k.samples!=1{return Err("arrival array readback requires a single-sampled view".into());}
+            #[cfg(target_os="linux")]
+            if key_range_reserved(&k,span){return Err("watched image reserved by native work".into());}
+            crate::arrival::image_span(span);
+            crate::arrival::record(serde_json::json!({"kind":"image-range","base":base,"span":span,"label":label}));
+            for level in 0..k.levels {
+                let (w,h)=((k.width>>level).max(1),(k.height>>level).max(1));
+                let (bw,bh)=if is_compressed(k.format){(w.div_ceil(4),h.div_ceil(4))}else{(w,h)};
+                let stride=(bw as u64).checked_mul(bh as u64).and_then(|n|n.checked_mul(texel_bytes(k.format) as u64)).ok_or("layer size overflow")?;
+                let size=stride.checked_mul(k.layers as u64).ok_or("array size overflow")?;
+                if size==0 || size>64<<20{return Err("arrival array outside 64 MiB readback limit".into());}
+                let (buf,mem,ptr)=hal::host_buffer(size,hal::BufUsage::TRANSFER_DST)?;
+                self.one_shot(|cmd|{
+                    let mb=hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE,hal::Access::TRANSFER_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL,hal::Stages::TRANSFER,&[mb],&[]);
+                    let region=hal::BufferImageCopy::default()
+                        .image_subresource(hal::ImageLayers{aspect_mask:hal::Aspects::COLOR,mip_level:level,base_array_layer:0,layer_count:k.layers})
+                        .image_extent(hal::Extent3D{width:w,height:h,depth:1});
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(image,hal::Layout::General,buf,&[region]);
+                    let hb=hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE,hal::Access::HOST_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER,hal::Stages::HOST,&[hb],&[]);
+                });
+                let bytes=unsafe{std::slice::from_raw_parts(ptr,size as usize).to_vec()};
+                hal::free_buffer(buf,mem);
+                let stats=crate::arrival::layer_stats(&bytes,stride as usize)?;
+                let name=format!("{base:010x}_{}x{}_{:?}_m{level}_l{}.raw",k.width,k.height,k.format,k.layers);
+                std::fs::write(dir.join(&name),&bytes).map_err(|e|e.to_string())?;
+                crate::arrival::record(serde_json::json!({"kind":"array-snapshot","label":label,"base":base,"width":w,"height":h,"format":format!("{:?}",k.format),"mip":level,"layers":k.layers,"stride":stride,"file":dir.join(name).display().to_string(),"layer_stats":stats}));
+                count+=1;
+            }
+        }
+        crate::arrival::flush();Ok(count)
     }
 
     /// Read an existing cache incarnation only: observing a draw must not create a new
@@ -25207,6 +25269,46 @@ mod dry_lookup_tests {
 #[cfg(test)]
 mod promote_tests {
     use super::*;
+
+    #[test]
+    #[cfg(gpu_vulkan)]
+    #[ignore = "requires a Vulkan GPU; run alone under the EVO turn lock"]
+    fn arrival_reads_all_layers_and_mips_of_compressed_and_block_views() {
+        crate::hle::kernel::time::init();super::super::vk::init().unwrap();
+        const BASE:u64=0x7750_0000;
+        let dir=std::path::PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").expect("use the container build wrapper")).join("arrival-fixture");
+        let _=std::fs::remove_dir_all(&dir);
+        let mut expected=Vec::new();
+        for (mip,stride) in [(0,64usize),(1,16usize)] {
+            for layer in 0..10 { for j in 0..stride {expected.push(((layer*31+mip*13+j)%251) as u8);} }
+        }
+        let (buf,mem,ptr)=hal::host_buffer(expected.len() as u64,hal::BufUsage::TRANSFER_SRC).unwrap();
+        unsafe{std::slice::from_raw_parts_mut(ptr,expected.len()).copy_from_slice(&expected);}
+        with(|im| {
+            for (format,width) in [(hal::Format::BC6H_UFLOAT_BLOCK,8u32),(hal::Format::R32G32B32A32_UINT,2u32)] {
+                let k=ImageKey{base:BASE,format,width,height:width,layers:10,levels:2,ty3d:false,cube:false,samples:1};
+                let (image,mem,bytes)=im.create_in(k,false).unwrap();im.to_general(image,format);
+                let regions:Vec<_>=(0..2).map(|mip|hal::BufferImageCopy::default()
+                    .buffer_offset(if mip==0{0}else{640})
+                    .image_subresource(hal::ImageLayers{aspect_mask:hal::Aspects::COLOR,mip_level:mip,base_array_layer:0,layer_count:10})
+                    .image_extent(hal::Extent3D{width:(width>>mip).max(1),height:(width>>mip).max(1),depth:1})).collect();
+                im.one_shot(|cmd|hal::Cmd::raw(cmd).copy_buffer_to_image(buf,image,hal::Layout::General,&regions));
+                im.map_insert(k,Image{image,key:k,views:HashMap::new(),gpu_written:true,source:None,source_gen:None,native_source_gen:None,hashes:None,checked_frame:0,write_gen:1,unsequenced_write:false,block_gen:0,gpu_parts:Vec::new(),part_gens:Vec::new(),layer_gens:None,mip_gens:Vec::new(),span:800,volume_guest_span:0,layout:None,overwritten:false,writer:0,mem,bytes,used:UseStamp::new(0)});
+            }
+            let legacy=im.raw_incarnations(BASE);
+            assert_eq!(legacy.len(),2);assert!(legacy.iter().all(|(_,v)|v.len()==64),"old snapshots contain layer zero only");
+            assert_eq!(im.arrival_layers_into(BASE,"fixture",&dir).unwrap(),4);
+        });
+        hal::free_buffer(buf,mem);
+        let mut checked=0;
+        for entry in std::fs::read_dir(&dir).unwrap(){
+            let p=entry.unwrap().path();let n=p.file_name().unwrap().to_string_lossy();
+            let want=if n.contains("_m0_"){&expected[..640]}else{&expected[640..]};
+            assert_eq!(std::fs::read(&p).unwrap(),want,"{}",p.display());checked+=1;
+        }
+        assert_eq!(checked,4);std::fs::remove_dir_all(&dir).unwrap();
+    }
+
 
     /// Memory the slabs hold and no image uses is room: with the sizes of 2026-12-22 (12,907 MiB of
     /// 14,326 in use, 1,314 of it idle) nothing moved back while it counted as used.

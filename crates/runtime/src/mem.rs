@@ -2680,7 +2680,10 @@ pub fn kernel_read_at(what: &dyn Fn(u64) -> String, buf: &mut [u8], offset: u64,
     read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
     let _watch = crate::platform::write_watch::HostWrite::new(buf.as_ptr() as u64, buf.len() as u64);
-    ::platform::guestmem::kernel_read_at(&VM_OBSERVER, what, buf, offset, read)
+    let trace = crate::arrival::Read::begin("guest-copy", || what(0), buf.as_ptr() as u64, buf.len() as u64, offset);
+    let result = ::platform::guestmem::kernel_read_at(&VM_OBSERVER, what, buf, offset, read);
+    trace.finish(&result);
+    result
 }
 
 /// `kernel_read_at` for a `read` that may wait for a disk (`guestmem::file_read_at`).
@@ -2688,7 +2691,10 @@ pub fn file_read_at(what: &dyn Fn(u64) -> String, buf: &mut [u8], offset: u64,
     read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
     let _watch = crate::platform::write_watch::HostWrite::new(buf.as_ptr() as u64, buf.len() as u64);
-    ::platform::guestmem::file_read_at(&VM_OBSERVER, what, buf, offset, read)
+    let trace = crate::arrival::Read::begin("file", || what(0), buf.as_ptr() as u64, buf.len() as u64, offset);
+    let result = ::platform::guestmem::file_read_at(&VM_OBSERVER, what, buf, offset, read);
+    trace.finish(&result);
+    result
 }
 
 /// What guest [base, base+len) looks like now (diagnostics): its mappings,
