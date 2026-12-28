@@ -741,6 +741,54 @@ fn started_in_part(wave64: bool) -> (Case, u32) {
     (Case { name, wave64, waves: 1, lds: 512, code: a.words(), input, expect, slots: vec![] }, size)
 }
 
+/// Loads through a V# made in the program's registers, unbounded and 64 bytes into the input, from
+/// offsets that begin below 0 and wrap around 4 GiB within a structure: the load past the wrap
+/// reads the V#'s first bytes, the one before it nothing (`mem::runs`: the loads share a lookup).
+/// On the GPU alone: the interpreter knows no memory 4 GiB past the buffer.
+fn wrapped_offsets(wave64: bool) -> Case {
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let mut a = Asm::new();
+    a.vop2("v_lshlrev_b32", 1, I(2), 0);
+    a.vop1("v_mov_b32", 10, S(0));
+    a.vop2("v_add_u32", 10, I(64), 10);
+    a.vop1("v_readfirstlane_b32", 8, V(10));
+    a.vop1("v_mov_b32", 11, S(1));
+    a.vop1("v_readfirstlane_b32", 9, V(11));
+    a.sop1("s_mov_b32", 10, I(-1));
+    a.sop1("s_mov_b32", 11, S(3));
+    a.sop1("s_mov_b32", 20, I(-16));
+    a.vop2("v_add_u32", 3, I(-16), 1);
+    a.mubuf("buffer_load_dword", 4, 3, 8, I(0), 0, true, false);
+    a.mubuf("buffer_load_dword", 5, 3, 8, I(0), 16, true, false);
+    // s_buffer_load_dword s[12 + k], s[8:11], s20 + at
+    for (k, at) in [0u32, 16, 20].into_iter().enumerate() {
+        a.raw(&[0xf420_0000 | (12 + k as u32) << 6 | 4, 20 << 25 | at]);
+    }
+    a.sopp("s_waitcnt", 0);
+    store(&mut a, 4, 0, lanes);
+    store(&mut a, 5, 1, lanes);
+    for k in 0..3 {
+        a.vop1("v_mov_b32", 6, S(12 + k));
+        store(&mut a, 6, 2 + k as u32, lanes);
+    }
+    a.end();
+    let input: Vec<u32> = (0..lanes + 32).map(|i| 0x100 + i).collect();
+    let mut expect = unwritten(5, lanes);
+    for l in 0..lanes as usize {
+        let slots = [if l < 4 { 0 } else { input[12 + l] }, input[16 + l], 0, input[16], input[17]];
+        for (slot, x) in slots.into_iter().enumerate() {
+            expect[slot * lanes as usize + l] = x;
+        }
+    }
+    let name = format!("offsets that wrap around 4 GiB within a structure, wave{lanes}");
+    Case { name, wave64, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
+}
+
+/// The cases for the GPU alone.
+pub(super) fn gpu() -> Vec<Case> {
+    vec![wrapped_offsets(false), wrapped_offsets(true)]
+}
+
 /// The cases dispatched with a size in threads, and that size.
 pub(super) fn sized() -> Vec<(Case, u32)> {
     vec![started_in_part(false), started_in_part(true)]
