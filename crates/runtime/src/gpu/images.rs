@@ -23659,7 +23659,7 @@ impl Images {
                 let stats=crate::arrival::layer_stats(&bytes,stride as usize)?;
                 let name=format!("{base:010x}_{}x{}_{:?}_m{level}_l{}.raw",k.width,k.height,k.format,k.layers);
                 std::fs::write(dir.join(&name),&bytes).map_err(|e|e.to_string())?;
-                crate::arrival::record(serde_json::json!({"kind":"array-snapshot","label":label,"base":base,"width":w,"height":h,"format":format!("{:?}",k.format),"mip":level,"layers":k.layers,"stride":stride,"file":dir.join(name).display().to_string(),"layer_stats":stats}));
+                crate::arrival::record(serde_json::json!({"kind":"array-snapshot","label":label,"base":base,"image_handle":format!("{image:?}"),"width":w,"height":h,"format":format!("{:?}",k.format),"mip":level,"layers":k.layers,"stride":stride,"file":dir.join(name).display().to_string(),"layer_stats":stats}));
                 count+=1;
             }
         }
