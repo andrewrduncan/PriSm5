@@ -11,15 +11,28 @@ use parking_lot::Mutex;
 /// GPU front end consults this table.
 pub static PRT_APERTURES: Mutex<[(u64, u64); 3]> = Mutex::new([(0, 0); 3]);
 
+/// `DS_LOW_ENERGY=1`: the title is told the console saves power, and takes its own lighter settings.
+fn low_energy(switch: Option<&str>) -> bool {
+    switch.map(str::trim) == Some("1")
+}
+
+#[cfg(test)]
+#[test]
+fn power_is_saved_only_when_asked_for() {
+    assert!(low_energy(Some("1")) && !low_energy(Some("0")) && !low_energy(Some("")) && !low_energy(None));
+}
+
 sysv! {
     /// Devkit "GPI" switches; a retail console reports none.
     fn sceKernelGetGPI() -> u64 { 0 }
-    /// The title checks `a == 2 && b == 1` on the result. Retail meaning is
-    /// unconfirmed; (2, 0) is reported, which makes that check false.
+    /// The console's model (`a`: 2 here, titles compare it with 3 too) and whether it saves power
+    /// (`b` == 1): titles ask a library named `libkernel_low_energy_mode` for it, and NBA 2K27
+    /// then renders at 2560x1440 instead of 3840x2160. Off unless `DS_LOW_ENERGY=1`.
     fn sceKernelGetOperationMode(a: *mut i32, b: *mut i32) -> i32 {
         if !a.is_null() { *a = 2; }
-        if !b.is_null() { *b = 0; }
-        crate::hle::stub_log("sceKernelGetOperationMode (2, 0)", 0);
+        let saving = low_energy(std::env::var("DS_LOW_ENERGY").ok().as_deref());
+        if !b.is_null() { *b = saving as i32; }
+        crate::hle::stub_log(if saving { "sceKernelGetOperationMode (2, 1: saving power)" } else { "sceKernelGetOperationMode (2, 0)" }, 0);
         0
     }
     fn sceKernelSetPrtAperture(index: i32, base: u64, size: u64) -> i32 {
