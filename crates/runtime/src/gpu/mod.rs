@@ -248,7 +248,7 @@ pub mod tune {
         Tunable { name: "submit_hold", env: "DS_SUBMIT_HOLD", default: 3000, value: AtomicU64::new(UNSET) },
         Tunable { name: "image_reload_gpu", env: "DS_IMAGE_RELOAD_GPU", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_gpu", env: "DS_CLEAR_GPU", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "draw_args_gpu", env: "DS_DRAW_ARGS_GPU", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "draw_args_gpu", env: "DS_DRAW_ARGS_GPU", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "adopt_written", env: "DS_ADOPT_WRITTEN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_cp", env: "DS_FORWARD_CP", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "cleared_reads", env: "DS_CLEARED_READS", default: 3, value: AtomicU64::new(UNSET) },
@@ -324,7 +324,7 @@ pub mod tune {
         Tunable { name: "lean_ways", env: "DS_LEAN_WAYS", default: 4, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_census", env: "DS_TEX_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_tex", env: "DS_FIRST_TEX", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "tex_helpers", env: "DS_TEX_HELPERS", default: 4, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tex_helpers", env: "DS_TEX_HELPERS", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "lockfree_due", env: "DS_LOCKFREE_DUE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
@@ -424,8 +424,8 @@ pub mod tune {
     }
 
     /// Indirect draws whose arguments GPU work is still to write take them on the GPU
-    /// (`Exec::args_pending`; 0: the CPU waits for that work and reads them). Off by default: the
-    /// waits it saves have not made frames shorter where it was measured (the GPU was the limit).
+    /// (`Exec::args_pending`; 0: the CPU waits for that work and reads them: one 7 ms wait a frame
+    /// in Gran Turismo 7 on Metal, 2026-12-28).
     #[inline]
     pub fn draw_args_gpu() -> bool {
         get(DRAW_ARGS_GPU) != 0
@@ -656,6 +656,8 @@ pub mod tune {
     /// (`images::handed_wait`), a re-upload after a mapping change too (without them its draws
     /// sample the image's old contents until it is done). 0: none, the binding thread runs them
     /// itself. The count is taken at the first hand-over; 0 again later stops handing over.
+    /// 0 on macOS: NBA 2K27 in play ran 22.4 fps with 4 and 23.1 without (three runs each,
+    /// 2026-12-28), more threads waiting for the image cache's lock.
     #[inline]
     pub fn tex_helpers() -> u64 {
         get(TEX_HELPERS)

@@ -12019,6 +12019,14 @@ fn pair(c: &[AtomicU64; 2]) -> [u64; 2] {
     c.each_ref().map(|v| v.load(Ordering::Relaxed))
 }
 
+/// Whether `Exec::reload_on_gpu` can load an image's guest bytes in the command stream here: from
+/// front end 2's mirror, or on Metal from guest memory itself, which the GPU shares. (Textures
+/// were borrowed and adopted with the mirror only until 2026-12-28: Gran Turismo 7 stopped its
+/// graphics thread 29 ms a frame for one 1920x1080 texture its shaders write through a buffer.)
+fn reloads_in_stream() -> bool {
+    super::tune::image_reload_gpu() != 0 && (super::fe2::on() || cfg!(gpu_metal)) && !super::homes::any()
+}
+
 fn args_on_gpu() -> bool {
     super::tune::draw_args_gpu() && (args_in_place() || super::fe2::on() && super::resident::mirror_address() != 0) && !verify::enabled() && !sync_mode() && !DEVICE_LOST.load(Ordering::Relaxed)
 }
@@ -27780,7 +27788,7 @@ impl Exec {
             && !self.deferred;
         // (As for a texture stored into, `adopt_stored_textures`: its bytes are loaded in the
         // command stream with the command's pending reloads, `resolve_overwrites`.)
-        let borrow = !self.held && !self.deferred && super::images::borrow_written_on() && super::tune::image_reload_gpu() != 0 && super::fe2::on() && !super::homes::any();
+        let borrow = !self.held && !self.deferred && super::images::borrow_written_on() && reloads_in_stream();
         let fine: Vec<(u64, u64)> = super::images::with(|im| hit.into_iter().filter(|t| im.reads_guest(t) && !(claim && im.claim_cleared(t)) && !(borrow && im.borrow_written(t))).map(|t| (t.base, super::images::guest_size(t).unwrap_or((t.width as u64 * t.height as u64 * t.depth.max(1) as u64 * 16).min(1 << 30)))).collect());
         self.sync_for(&fine, why)
     }
@@ -27790,7 +27798,7 @@ impl Exec {
     /// `resolve_overwrites` loads their bytes in the command stream.
     fn adopt_stored_textures(&mut self, p: &Prepared) {
         // (The conditions of `reload_on_gpu`: a parallel recorder's reload is a stop.)
-        if !super::tune::adopt_written() || super::tune::image_reload_gpu() == 0 || !super::fe2::on() || super::homes::any() {
+        if !super::tune::adopt_written() || !reloads_in_stream() {
             return;
         }
         for (r, plan) in p.resources.iter().zip(&p.tr.plan.resources) {
