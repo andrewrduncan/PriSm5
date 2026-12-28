@@ -1219,6 +1219,17 @@ pub fn draw(cp: &Cp, what: &str) {
     );
     let inputs: Vec<String> = (0..(ctx(0x286D8) & 0x3F).min(8)).map(|n| format!("{:#x}", ctx(0x28644 + 4 * n))).collect();
     let _ = writeln!(s, "    ps_in_control {:#x} input_cntl [{}] z_format {:#x}", ctx(0x286D8), inputs.join(" "), ctx(0x28710));
+    // Keep the iteration switch and count beside the attachment counts: AA_CONFIG
+    // alone cannot say whether the pixel program runs once a pixel or a sample.
+    let mode1 = ctx(0x28A4C);
+    let eqaa = ctx(0x28804);
+    let _ = writeln!(
+        s,
+        "    sample state mode1 {mode1:#x} eqaa {eqaa:#x} iterates {} sample_interpolation {} ancillary {}",
+        super::shaders::iterates_samples(mode1, eqaa),
+        ctx(0x286CC) & 0x11 != 0,
+        ctx(0x286D0) & (1 << 13) != 0,
+    );
     // Raster, depth/stencil and blend state.
     let blends: Vec<String> = (0..8u32).filter(|i| (mask >> (4 * i)) & 0xF != 0).map(|i| format!("{i}:{:#x}", ctx(0x28780 + 4 * i))).collect();
     let _ = writeln!(
