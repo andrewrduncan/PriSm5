@@ -10445,6 +10445,12 @@ fn table_picks_of(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, sto
     (entries, first)
 }
 
+fn descriptor_choice_address(v: &Vsharp, offset: u32, first: u32, words: usize) -> Option<u64> {
+    let at = (offset as u64).checked_add(first as u64)?;
+    if at.checked_add((4 * words) as u64)? > v.extent() { return None; }
+    v.base.checked_add(at)
+}
+
 /// Complete, finite descriptor choices: unlike a learned table, every nonnull
 /// candidate must be representable. Silently dropping one would change a valid
 /// first-frame texture read into zero.
@@ -11296,9 +11302,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let words = if res.layout.r128 { 4 } else { 8 };
                 let mut raw = Vec::with_capacity(at.len());
                 for &offset in at {
-                    let end = (offset as u64).checked_add((words * 4) as u64).ok_or("descriptor choice extent overflow")?;
-                    if end > v.extent() { return Err(format!("shader {addr:#x}: descriptor choice is outside its buffer")); }
-                    let a = v.base.checked_add(offset as u64).ok_or("descriptor choice address overflow")?;
+                    let a = descriptor_choice_address(&v, offset, res.layout.first(), words)
+                        .ok_or_else(|| format!("shader {addr:#x}: descriptor choice is outside its buffer"))?;
                     let mut d = [0u32; 8];
                     if !rd.read_into(a, &mut d[..words]) { return Err(format!("shader {addr:#x}: descriptor choice is unreadable")); }
                     raw.push(d);
@@ -11928,6 +11933,13 @@ mod table_shape_tests {
     fn complete_descriptor_choices_keep_every_candidate_or_refuse() {
         let texture = |a: u32, format: u32, ty: u32| [a, format << 20, 0, (ty << 28) | 0xfac, 0, 0, 0, 0];
         let facts = ImageFacts { keyed: Some(ImageDim::D2), sampled: true, dim: ImageDim::D2, mixed: false };
+        let short = Vsharp::decode(&[0x1000, 0, 16, 0, 0, 0, 0, 0]);
+        let full = Vsharp::decode(&[0x1000, 0, 32, 0, 0, 0, 0, 0]);
+        assert_eq!(descriptor_choice_address(&short, 0, 0, 4), Some(0x1000));
+        assert_eq!(descriptor_choice_address(&short, 0, 0, 8), None);
+        assert_eq!(descriptor_choice_address(&short, 0, 16, 4), None);
+        assert_eq!(descriptor_choice_address(&full, 0, 16, 4), Some(0x1010), "second R128 entry of an eight-word load");
+        assert_eq!(descriptor_choice_address(&full, 4, 0, 8), None);
         let a = texture(0x100000, 56, 9);
         let b = texture(0x200000, 56, 9);
         let (entries, dim, class, _) = descriptor_choices(vec![a, b, [0; 8]], 1, facts).unwrap();
