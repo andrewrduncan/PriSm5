@@ -84,6 +84,10 @@ impl Read {
 impl Drop for Read {fn drop(&mut self){if let Some((id,at))=self.0.take(){record(serde_json::json!({"kind":"read-finish","id":id,"duration_ms":at.elapsed().as_secs_f64()*1000.,"result":"scope returned (see API result)"}));}}}
 #[derive(Clone)]
 pub struct Mark {pub id:u64,pub label:String,pub frame:Option<u64>,seen:HashSet<(u64,u64)>}
+#[cfg(test)]
+pub(crate) fn fixture_mark() -> Mark {
+    Mark { id: 0, label: "fixture".into(), frame: Some(0), seen: HashSet::new() }
+}
 static MARK:Mutex<Option<Mark>>=Mutex::new(None);
 static EPOCH:AtomicU64=AtomicU64::new(0);
 pub fn mark(label:&str)->Result<Mark,String>{
