@@ -139,7 +139,7 @@ fn rejected_stores_keep_their_first_owner_and_read_only_pages_still_load() {
             let zero_va=hal::buffer_address(zero); let guest=tr::PT_BASE;
             unsafe {
                 std::ptr::write_bytes(zp,0,4096); std::ptr::write_bytes(pp,0,4096);
-                let bindings:Vec<_>=shader.bindings.iter().map(|b| {
+                let bindings:Vec<_>=shader.bindings.iter().filter(|b| !matches!(b.kind,BindingKind::Address(_))).map(|b| {
                     assert!(matches!(b.kind,BindingKind::SgprData|BindingKind::Buffer(_)|BindingKind::Address(_)|BindingKind::Watchdog),"{name}: {:?}",b.kind);
                     vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)
                 }).collect();
@@ -151,7 +151,7 @@ fn rejected_stores_keep_their_first_owner_and_read_only_pages_still_load() {
                 let sizes=[vk::DescriptorPoolSize{ty:vk::DescriptorType::STORAGE_BUFFER,descriptor_count:bindings.len() as u32}];
                 let pool=dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),None).unwrap();
                 let set=dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[own])).unwrap()[0];
-                for b in &shader.bindings {
+                for b in shader.bindings.iter().filter(|b| !matches!(b.kind,BindingKind::Address(_))) {
                     let (buffer,range)=match b.kind {
                         BindingKind::SgprData=>(sgpr,4*len as u64),
                         BindingKind::Buffer(_)|BindingKind::Address(_)=>(output,4096),
@@ -171,7 +171,8 @@ fn rejected_stores_keep_their_first_owner_and_read_only_pages_still_load() {
                         let ri=tr::res_info_offset(&plan) as usize+4*i;
                         data[ri..ri+4].copy_from_slice(&[0,0,4,u32::MAX]);
                         let at=ai+tr::ADDR_HEADER_DWORDS as usize+tr::ADDR_INFO_DWORDS as usize*i;
-                        data[at..at+2].copy_from_slice(&[target_va as u32,(target_va>>32) as u32]);
+                        let resource_va=if resolved {target_va} else {hal::buffer_address(output)};
+                        data[at..at+2].copy_from_slice(&[resource_va as u32,(resource_va>>32) as u32]);
                     }
                     let ci=tr::code_base_offset(&plan) as usize; data[ci]=program;
                     std::ptr::copy_nonoverlapping(data.as_ptr(),sp as *mut u32,len);
