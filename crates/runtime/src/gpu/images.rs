@@ -23595,7 +23595,7 @@ impl Images {
     fn arrival_layers_into(&mut self, base:u64, label:&str, dir:&std::path::Path) -> Result<usize,String> {
         std::fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
         let found:Vec<_>=self.map.values().filter(|i|i.key.base==base && !pinned_image(&i.key) && !i.key.ty3d && !is_depth(i.key.format)).map(|i|(i.key,i.image,i.span)).collect();
-        if found.is_empty(){return Err("watched image not cached yet".into());}
+        if found.is_empty(){crate::arrival::record(serde_json::json!({"kind":"array-missing","base":base,"label":label}));crate::arrival::flush();return Ok(0);}
         let mut count=0;
         for (k,image,span) in found {
             if k.samples!=1{return Err("arrival array readback requires a single-sampled view".into());}
@@ -23610,7 +23610,8 @@ impl Images {
                 let size=stride.checked_mul(k.layers as u64).ok_or("array size overflow")?;
                 if size==0 || size>64<<20{return Err("arrival array outside 64 MiB readback limit".into());}
                 let (buf,mem,ptr)=hal::host_buffer(size,hal::BufUsage::TRANSFER_DST)?;
-                self.one_shot(|cmd|{
+                // Observe submitted contents; do not submit pending uploads as a side effect.
+                self.one_shot_after_flush(None,|cmd|{
                     let mb=hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE,hal::Access::TRANSFER_READ);
                     hal::Cmd::raw(cmd).barrier(hal::Stages::ALL,hal::Stages::TRANSFER,&[mb],&[]);
                     let region=hal::BufferImageCopy::default()
