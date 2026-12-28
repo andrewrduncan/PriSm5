@@ -68,7 +68,7 @@ page table 90 to 280, a formatted load 100.
 | `DS_TR_NATIVE_FLOAT=1023` | adds bit 512 (conversions) to the default parts |
 | `DS_UNDEF_REGS=1` | VGPRs of compute programs start without a value instead of zero |
 | `DS_SCALAR_READS=1` | table entries and what scalar loads read are said to be read only |
-| `DS_BUF_RUNS=3` | loads through one run-time V# at constant offsets from the same registers look their pages up once (bit 1 vector loads, bit 2 scalar ones) |
+| `DS_BUF_RUNS=3` (default) | loads through one run-time V# at constant offsets from the same registers look their pages up once (bit 1 vector loads, bit 2 scalar ones) |
 
 They are also one live switch, `tune tr_set` (`DS_TR_SET`), so one game load compares them: 1
 turns every one off, 255 the seven on that the rig measured together (the card busy 50.6 ms a flip
@@ -85,7 +85,12 @@ off; with the tune alone they stay on.
 `DS_BUF_RUNS` had a fault until 2026-12-28: a run whose offsets wrap around 4 GiB (an unbounded V#
 indexed just under it) read the loads past the wrap as out of range, where each load by itself reads
 from the V#'s start. Such a run now starts at the V#'s start, and its loads before the wrap give 0
-(two conformance cases). It is still off by default; NBA 2K27's pack turns it on for the Mac.
+(two conformance cases).
+
+On by default for every game and system since 2026-12-28: `DS_BUF_RUNS` (3), `DS_MARK_RUNS`,
+`DS_INFO_ONCE` and `DS_PT_INDEX32`; 0 turns one off. Together they took 130 to 111 ms of GPU work a
+frame in a wide view of NBA 2K27 on an M4 Max, with the same picture. They have not been measured on
+Vulkan.
 
 The float conversions left to the card (bit 64, `DS_TR_NATIVE_FLOAT`'s 512) had no
 `NoContraction` until 2026-12-19: Mesa then takes `float(int(x))` for a truncation

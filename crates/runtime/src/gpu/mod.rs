@@ -300,7 +300,7 @@ pub mod tune {
         Tunable { name: "reload_log", env: "DS_RELOAD_LOG", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reload_rows", env: "DS_RELOAD_ROWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
-        Tunable { name: "multi_share", env: "DS_MULTI_SHARE", default: if cfg!(target_os = "macos") { 0 } else { 8 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "multi_share", env: "DS_MULTI_SHARE", default: if cfg!(target_os = "macos") { 1 } else { 8 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "textures_back", env: "DS_TEXTURES_BACK", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "empty_slabs", env: "DS_EMPTY_SLABS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "image_ages", env: "DS_IMAGE_AGES", default: 0, value: AtomicU64::new(UNSET) },
@@ -324,8 +324,8 @@ pub mod tune {
         Tunable { name: "lean_ways", env: "DS_LEAN_WAYS", default: 4, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_census", env: "DS_TEX_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_tex", env: "DS_FIRST_TEX", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "tex_helpers", env: "DS_TEX_HELPERS", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
-        Tunable { name: "lockfree_due", env: "DS_LOCKFREE_DUE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tex_helpers", env: "DS_TEX_HELPERS", default: 4, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lockfree_due", env: "DS_LOCKFREE_DUE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "empty_views", env: "DS_EMPTY_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
@@ -365,8 +365,8 @@ pub mod tune {
         Tunable { name: "depth_first_contents", env: "DS_DEPTH_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "applied_fills", env: "DS_APPLIED_FILLS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "msaa_real", env: "DS_MSAA_REAL", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "metal_stages", env: "DS_METAL_STAGES", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "metal_quiet", env: "DS_METAL_QUIET", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "metal_stages", env: "DS_METAL_STAGES", default: 7, value: AtomicU64::new(UNSET) },
+        Tunable { name: "metal_quiet", env: "DS_METAL_QUIET", default: 31, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1428,7 +1428,8 @@ pub mod tune {
     /// fewest draws of such a part (`cp::share_places`; needs `run_multi_start` 2). 0: a packet is
     /// one worker's, however many draws it makes (one of 130 took 15 ms, the others waiting).
     /// In play of a title limited by this thread a frame took 69 and 69 ms with 0, 58 and 54 with 8
-    /// (two starts on an 8-core desktop, 2026-12-25). Not measured on macOS: 0 there.
+    /// (two starts on an 8-core desktop, 2026-12-25). 1 on macOS: 122 to 106 ms a frame in a wide view
+    /// of NBA 2K27 (five pairs of runs, 2026-12-28), no difference close up.
     #[inline]
     pub fn multi_share() -> u64 {
         get(MULTI_SHARE)
@@ -5362,6 +5363,18 @@ fn profile_summary() -> String {
         }
     }
     s
+}
+
+/// The command processors' states in a few words (`overdue`).
+pub fn queues_line() -> String {
+    let qs: Vec<&'static Queue> = QUEUES.try_lock().map(|g| g.clone()).unwrap_or_default();
+    let said = cp::STATE.try_lock().map(|g| g.iter().cloned().collect::<Vec<_>>()).unwrap_or_default();
+    let of = |q: &&'static Queue| {
+        let name = if q.id == GFX { "gpu-gfx".to_string() } else { format!("gpu-acb{:#x}", q.id) };
+        let state = said.iter().find(|(n, _)| *n == name).map_or("idle", |(_, s)| s.as_str());
+        format!("{name} {} pending, {state}", q.pending.try_lock().map_or(-1, |g| g.len() as i64))
+    };
+    qs.iter().map(of).collect::<Vec<_>>().join("; ")
 }
 
 /// One line per queue for hang reports.

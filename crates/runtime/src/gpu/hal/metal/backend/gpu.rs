@@ -2307,7 +2307,7 @@ impl GpuBackend for Metal {
         let mib = |b: u64| b >> 20;
         let [b, i, v, s] = live_counts();
         [
-            format!("metal: unified memory, working set {} MiB, allocated {} MiB", mib(d.recommendedMaxWorkingSetSize()), mib(d.currentAllocatedSize() as u64)),
+            format!("metal: unified memory, working set {} MiB, allocated {} MiB; {}", mib(d.recommendedMaxWorkingSetSize()), mib(d.currentAllocatedSize() as u64), super::residency_status()),
             "metal: no allocation gate".to_string(),
             "metal: no host fallback (unified memory)".to_string(),
             format!("metal: {b} buffers, {i} images, {v} views, {s} samplers"),

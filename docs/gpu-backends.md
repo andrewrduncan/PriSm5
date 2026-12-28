@@ -185,7 +185,7 @@ meaningful to Vulkan and a no-op on Metal.
   The mesh stage costs far more than a vertex stage. Where the pixel stage only interpolates what it
   makes of the three vertices' values, triangle lists are drawn by a vertex pipeline whose vertex
   stage gives those results instead (`rdna::translate::corners`; NBA 2K27's crowd). It is made in the
-  background once a pipeline has drawn many vertices (`tune metal_quiet`, off by default;
+  background once a pipeline has drawn many vertices (`tune metal_quiet`, 31 by default;
   `DS_METAL_CORNERS=0` keeps the mesh stage). Pixel stages that can't be shown to do only that, strips
   and fans keep the mesh stage.
 - **Vertex stages that write memory** run far slower on Apple GPUs, even when the write is never

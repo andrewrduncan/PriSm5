@@ -8242,6 +8242,14 @@ static OWN_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 static OWN_SUBMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static OWN_NUMBERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+thread_local! {
+    /// Some while this thread commits a re-upload (`run_refresh`): whether the open command buffer
+    /// got full, to be submitted after the image cache's lock. A camera cut's re-uploads fill
+    /// several, and a submission waits for the memory made for them: every recording thread stood
+    /// at the lock behind it (NBA 2K27 on Metal, 2026-12-28).
+    static AFTER_LOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Records an upload (`f`) into the shared open command buffer; its staging
 /// (buffer, memory), if it has one, is freed once that completes.
 fn record_batched(staging: Option<StageMem>, bytes: u64, f: &dyn Fn(hal::CmdBuffer)) -> Result<(), String> {
@@ -8271,7 +8279,12 @@ fn record_batched(staging: Option<StageMem>, bytes: u64, f: &dyn Fn(hal::CmdBuff
     o.3 += bytes;
     BATCHED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if o.3 >= BATCHED_OPEN_BYTES {
-        b.submit_open();
+        // (A re-upload's thread submits it once it has given back the image cache's lock.)
+        if AFTER_LOCK.get().is_some() && o.3 < 2 * BATCHED_OPEN_BYTES {
+            AFTER_LOCK.set(Some(true));
+        } else {
+            b.submit_open();
+        }
     }
     Ok(())
 }
@@ -14674,6 +14687,7 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     }
     stream_census(job.first, job.range.0, job.range.1, t0.elapsed().as_nanos() as u64);
     let t_lock = std::time::Instant::now();
+    AFTER_LOCK.set(Some(false));
     let r = with(|im| {
         if super::tune::tex_census() {
             tex_own(5, 1);
@@ -14687,6 +14701,9 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     });
     *job.wait.done.lock() = true;
     job.wait.cv.notify_all();
+    if AFTER_LOCK.take() == Some(true) {
+        flush_uploads();
+    }
     r
 }
 

@@ -19,29 +19,29 @@ fn on() -> bool {
     *V.get_or_init(|| std::env::var("DS_PAGE_RUNS").ok().as_deref() != Some("0"))
 }
 
-/// `DS_BUF_RUNS`, bits. 1: the vector loads through one V# that is only known when the program
-/// runs, at constant offsets from the same index and offset registers, look their pages up once
+/// `DS_BUF_RUNS`, bits (both since 2026-12-28; 0: neither). 1: the vector loads through one V# that
+/// is only known when the program runs, at constant offsets from the same index and offset registers, look their pages up once
 /// ([`Base::Buf`]). Without it each dword of each load looks its own address up, and each
 /// instruction the V#'s base as well: a record of four fields was seventeen lookups in GTA VI's
 /// shading programs, which run to 80,000 instructions for the title's 16,000. 2: the same for
 /// scalar loads through such a V# ([`Base::Sbuf`]), each of which looked up twice.
 pub(in crate::translate) fn buf_runs() -> u32 {
     #[cfg(test)]
-    if BUF_RUNS_TEST.with(|c| c.get()) != 0 {
-        return BUF_RUNS_TEST.with(|c| c.get());
+    if let Some(v) = BUF_RUNS_TEST.with(|c| c.get()) {
+        return v;
     }
     let set = crate::translate::tr_set_now();
     if set & crate::translate::tr_set::GIVEN != 0 {
         return set / crate::translate::tr_set::BUF_RUNS & 3;
     }
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("DS_BUF_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    *V.get_or_init(|| std::env::var("DS_BUF_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
 }
 
 #[cfg(test)]
 thread_local! {
     /// [`buf_runs`] for the tests of this thread.
-    pub(in crate::translate) static BUF_RUNS_TEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(in crate::translate) static BUF_RUNS_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// A load's place in its run: the run's id, its lowest offset from the base registers and its

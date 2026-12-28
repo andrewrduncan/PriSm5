@@ -16,7 +16,7 @@
 //! **Residency.** Every buffer and texture joins the device's residency set when made and leaves
 //! it when destroyed (views share their parent's allocation and do not join). Changes are batched:
 //! the set is committed by `commit_residency`, which the submission path calls before it commits
-//! command buffers (cheap when nothing changed), or after `COMMIT_EVERY` changes. A destroyed
+//! command buffers (cheap when nothing changed), and by a thread of its own ahead of that. A destroyed
 //! allocation is kept alive until the commit that drops it from the set.
 //!
 //! **Storage.** Apple silicon has one memory pool. `Device`/`DeviceAddressed` buffers are private
@@ -286,53 +286,88 @@ impl ImageInfo {
 
 // ---- residency -------------------------------------------------------------------------------
 
-/// Residency changes before the set is committed without waiting for a submission.
-const COMMIT_EVERY: usize = 256;
+/// An allocation, held until the set lets go of it. (Metal resources may be released on any thread.)
+struct Resident(Retained<ProtocolObject<dyn MTLAllocation>>);
+unsafe impl Send for Resident {}
 
-struct Residency {
-    changes: usize,
-    /// Allocations taken out of the set, alive until the commit that drops them.
-    dropped: Vec<Dropped>,
+/// What joins (true) and leaves the residency set with the next commit, in order. A list of its own:
+/// a commit makes the new memory resident, which takes milliseconds with a camera cut's textures,
+/// and whoever made an image meanwhile waited for it with the image cache locked (NBA 2K27,
+/// 2026-12-28).
+static CHANGES: Mutex<Vec<(bool, Resident)>> = Mutex::new(Vec::new());
+/// Held while changes are taken and committed.
+static COMMIT: Mutex<()> = Mutex::new(());
+/// Changes at which the committing thread is woken: the submission that needs them finds less to do.
+const AHEAD: usize = 4;
+/// [commits, ns, the longest ns] by the submissions, and by the committing thread.
+static COMMITS: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+fn change(join: bool, a: Resident) {
+    let n = {
+        let mut c = CHANGES.lock().unwrap();
+        c.push((join, a));
+        c.len()
+    };
+    if n % AHEAD == 0 {
+        static AHEAD_THREAD: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+        let run = || loop {
+            std::thread::park();
+            commit_changes(1);
+        };
+        let t = AHEAD_THREAD.get_or_init(|| match std::thread::Builder::new().name("metal-residency".into()).spawn(run) {
+            Ok(t) => Some(t.thread().clone()),
+            Err(e) => {
+                crate::warn!("metal: no thread for residency ({e}); submissions commit it all");
+                None
+            }
+        });
+        if let Some(t) = t {
+            t.unpark();
+        }
+    }
 }
 
-struct Dropped(#[allow(dead_code)] Retained<ProtocolObject<dyn MTLAllocation>>);
-// Metal resources may be released on any thread.
-unsafe impl Send for Dropped {}
+fn commit_changes(by: usize) {
+    let _one = COMMIT.lock().unwrap();
+    let changes = std::mem::take(&mut *CHANGES.lock().unwrap());
+    if changes.is_empty() {
+        return;
+    }
+    let t = std::time::Instant::now();
+    let set = &device().residency;
+    for (join, a) in &changes {
+        if *join {
+            set.addAllocation(&a.0);
+        } else {
+            set.removeAllocation(&a.0);
+        }
+    }
+    set.commit();
+    let (ns, c) = (t.elapsed().as_nanos() as u64, &COMMITS[by]);
+    c[0].fetch_add(1, Ordering::Relaxed);
+    c[1].fetch_add(ns, Ordering::Relaxed);
+    c[2].fetch_max(ns, Ordering::Relaxed);
+}
 
-static RESIDENCY: Mutex<Residency> = Mutex::new(Residency { changes: 0, dropped: Vec::new() });
-
-fn commit_locked(r: &mut Residency) {
-    device().residency.commit();
-    r.changes = 0;
-    r.dropped.clear();
+/// The status line's part.
+pub fn residency_status() -> String {
+    let [s, a] = COMMITS.each_ref().map(|c| c.each_ref().map(|v| v.load(Ordering::Relaxed)));
+    let part = |c: [u64; 3]| format!("{} ({:.0} ms, the longest {:.1})", c[0], c[1] as f64 / 1e6, c[2] as f64 / 1e6);
+    format!("residency commits by submissions {}, ahead of them {}", part(s), part(a))
 }
 
 pub(crate) fn resident_add(a: &ProtocolObject<dyn MTLAllocation>) {
-    let mut r = RESIDENCY.lock().unwrap();
-    device().residency.addAllocation(a);
-    r.changes += 1;
-    if r.changes >= COMMIT_EVERY {
-        commit_locked(&mut r);
-    }
+    change(true, Resident(objc2::Message::retain(a)));
 }
 
 pub(crate) fn resident_remove(a: Retained<ProtocolObject<dyn MTLAllocation>>) {
-    let mut r = RESIDENCY.lock().unwrap();
-    device().residency.removeAllocation(&a);
-    r.dropped.push(Dropped(a));
-    r.changes += 1;
-    if r.changes >= COMMIT_EVERY {
-        commit_locked(&mut r);
-    }
+    change(false, Resident(a));
 }
 
-/// Commits the residency set if anything joined or left it since the last commit. The
-/// submission path calls it before committing command buffers.
+/// Commits what joined or left the residency set before this call. The submission path calls it
+/// before committing command buffers.
 pub fn commit_residency() {
-    let mut r = RESIDENCY.lock().unwrap();
-    if r.changes > 0 {
-        commit_locked(&mut r);
-    }
+    commit_changes(0);
 }
 
 /// `DS_METAL_ADDR_LOG=1` (diagnosis, off by default): every buffer made (`+`) and destroyed (`-`)

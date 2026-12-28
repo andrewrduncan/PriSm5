@@ -186,8 +186,12 @@ fn pages_came() -> bool {
 /// this draw's mesh from another's: how many indices it has. (Not where they are: they may be a copy
 /// made for the frame. Nor its instances, which come and go with the view.)
 pub(super) fn pick(g: &Arc<Gfx>, vertices: u64, geometry: u64) -> Option<Arc<Gfx>> {
+    // (Tests say which state they draw with: one that compares the two must not get the second as
+    // its reference.)
     #[cfg(test)]
-    if ALWAYS.get() {
+    if !ALWAYS.get() {
+        return None;
+    } else {
         let q = g.quiet.as_ref().expect("a pipeline with a second state");
         PICKED.set(PICKED.get() + 1);
         return Some(q.made.get_or_init(|| q.make(g).unwrap()).clone());
