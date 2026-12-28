@@ -327,6 +327,8 @@ pub struct Cp {
     /// `DRAW_STATE`), and the last draw's vertex and pixel programs and
     /// primitive type.
     ctx_dirty: bool,
+    /// The indices the hull pass being dispatched reads (`draw_tess`).
+    hull_index: (u64, u64),
     /// A register of the pixel program (its address, RSRC1/2 or user data: shader registers
     /// 0x08-0x2B) changed value since the last draw.
     ps_dirty: bool,
@@ -3861,6 +3863,7 @@ impl Cp {
             args_checked: None,
             repeat_ok: false,
             ctx_dirty: true,
+            hull_index: (0, 0),
             ps_dirty: true,
             ps_epoch: 0,
             last_draw_progs: (0, 0, 0),
@@ -7863,7 +7866,12 @@ impl Cp {
         let hs = Tess { appended: hs_user + hs.params() > 16, ..hs };
         // (The ring the hull stage writes its factors to, as the title gave it: with it the patches
         // it discards are left out. `DS_TESS_CULL=0`: drawn all the same.)
-        let ring = crate::hle::libs::agcdriver::TESSELLATION.lock().tf_ring.0;
+        let (tf_ring, offchip_slots) = {
+            let t = crate::hle::libs::agcdriver::TESSELLATION.lock();
+            // (VGT_HS_OFFCHIP_PARAM: the off-chip buffers, less one.)
+            (t.tf_ring, (t.hs_offchip[1] as u32).saturating_add(1))
+        };
+        let ring = tf_ring.0;
         let cull = tess::ds_ring(ring).is_some() && tess_cull();
         // (The title's own bound on the factors, VGT_HOS_MAX_TESS_LEVEL, a float; NaN as 1.)
         let level = if cull { f32::from_bits(self.reg(Space::Ctx, 0x286)).ceil().max(1.0).min(tess_level() as f32) as u32 } else { 1 };
@@ -7921,6 +7929,16 @@ impl Cp {
             let tgs = per_pass.min(tgs_all - tg);
             let first = tg * ppt;
             let n = (tgs * ppt).min(patches - first);
+            // The rings' slots it takes, from `base`: its threadgroups, and its draw's vertices,
+            // are numbered from there and the first patch from as many before.
+            let base = self.exec.as_mut().map_or(0, |e| e.hull_base(tgs, ppt * tf_bytes, offchip_slots, tf_ring.1));
+            let skipped = base * ppt;
+            let hs_first = first.wrapping_sub(skipped);
+            let ds_first = if instanced { (first as i64 - skipped as i64).rem_euclid(per_instance as i64) as u32 } else { hs_first };
+            for (r, v) in [(0x204, base), (0x205, 0), (0x206, 0)] {
+                self.set_reg(Space::Sh, r, v);
+            }
+            self.hull_index = args.index.map_or((0, 0), |(a, s)| (a, per_instance as u64 * in_cp as u64 * s as u64));
             self.set_reg(Space::Sh, 0x20C, self.reg(Space::Sh, 0x148));
             self.set_reg(Space::Sh, 0x20D, self.reg(Space::Sh, 0x149));
             self.set_reg(Space::Sh, 0x212, self.reg(Space::Sh, 0x10A));
@@ -7935,7 +7953,7 @@ impl Cp {
             for i in 0..hs_user.min(16) {
                 self.set_reg(Space::Sh, 0x240 + i, self.reg(Space::Sh, 0x10C + i));
             }
-            let hs_params = [first, n, index_lo, index_hi, base_vertex as u32, per_instance, 0, 0];
+            let hs_params = [hs_first, n + skipped, index_lo, index_hi, base_vertex as u32, per_instance, 0, 0];
             if !hs.appended {
                 for (k, &v) in hs_params.iter().take(hs.params() as usize).enumerate() {
                     self.set_reg(Space::Sh, 0x240 + hs_user + k as u32, v);
@@ -7944,19 +7962,19 @@ impl Cp {
             let initiator = 1 | if wave == 32 { 1 << 15 } else { 0 };
             let mut hull_refused = false;
             if tess_passes() & 1 != 0 {
-                super::shaders::with_tess_pass(hs.pack(), hs_params, || self.dispatch([tgs, 1, 1], initiator));
+                super::shaders::with_tess_pass(hs.pack(), hs_params, || self.dispatch([base + tgs, 1, 1], initiator));
                 hull_refused = self.exec.as_ref().is_some_and(|e| e.dispatch_refused);
             }
             for (r, v) in cs_regs.iter().zip(&saved_cs) {
                 self.set_reg(Space::Sh, *r, *v);
             }
             // The DS over the pass's patches.
-            let ds_params = [tess::ds_first(first, instanced.then_some(per_instance)), tess::ds_ring(ring).unwrap_or(0), 0, 0, 0, 0, 0, 0];
+            let ds_params = [tess::ds_first(ds_first, instanced.then_some(per_instance)), tess::ds_ring(ring).unwrap_or(0), 0, 0, 0, 0, 0, 0];
             for (k, &v) in ds_params.iter().take(saved_ds.len()).enumerate() {
                 self.set_reg(Space::Sh, ds_param_reg + k as u32, v);
             }
             self.set_reg(Space::Uc, 0x242, (saved_prim & !0x3F) | 4);
-            let dargs = super::exec::DrawArgs { count: n * ds.verts_per_patch(), instances: 1, index: None, base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: None };
+            let dargs = super::exec::DrawArgs { count: n * ds.verts_per_patch(), instances: 1, index: None, base_vertex: Some((skipped * ds.verts_per_patch()) as i32), first_instance: 0, base_inst: None, gpu: None };
             // (Not over a ring its hull pass did not fill: it holds another draw's patches, drawn
             // as surfaces of their own.)
             if hull_refused {
@@ -7970,6 +7988,11 @@ impl Cp {
             self.set_reg(Space::Uc, 0x242, saved_prim);
             tg += tgs;
         }
+    }
+
+    /// The indices the hull pass being dispatched reads (address, bytes).
+    pub(super) fn hull_index(&self) -> (u64, u64) {
+        self.hull_index
     }
 
     fn draw_plain(&mut self, args: super::exec::DrawArgs) {

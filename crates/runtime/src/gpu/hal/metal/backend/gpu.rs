@@ -483,7 +483,12 @@ struct Rec {
     /// stages wait for the earlier passes' pixels (`geometry_fence`).
     wrote: MTLStages,
     geometry_waits: bool,
+    /// What runs before `cb` (`split`): the command buffer it went on from, and the one between.
+    parts: Vec<(Mtl<dyn MTL4CommandBuffer>, Cmd)>,
 }
+
+/// Command buffers of `split` whose GPU work is done.
+static SPARE_SIDES: StdMutex<Vec<Cmd>> = StdMutex::new(Vec::new());
 
 /// A label write kept for the command buffer's next compute encoder.
 struct Label {
@@ -717,6 +722,7 @@ impl Rec {
             labels: Vec::new(),
             wrote: MTLStages::empty(),
             geometry_waits: false,
+            parts: Vec::new(),
         })
     }
 
@@ -736,6 +742,8 @@ impl Rec {
     /// Gives back what the last recording used (the GPU is done with it).
     fn recycle(&mut self) {
         self.close();
+        self.end_sides();
+        SPARE_SIDES.lock().unwrap().extend(self.parts.drain(..).map(|p| p.1));
         self.ring.recycle();
         for b in self.temps.drain(..) {
             Metal::destroy_buffer(b);
@@ -809,6 +817,9 @@ impl Rec {
     /// The compute encoder, opened if needed.
     #[track_caller]
     fn compute(&mut self) -> Mtl<dyn MTL4ComputeCommandEncoder> {
+        if render::route_stats_on() {
+            render::note_compute(std::panic::Location::caller(), !matches!(self.enc, Enc::Compute(_)));
+        }
         if let Enc::Compute(e) = &self.enc {
             return e.clone();
         }
@@ -842,6 +853,18 @@ impl Rec {
             unsafe { e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(src, a.offset as usize, d, l.offset as usize, l.len) };
         }
         e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Blit, COMPUTE_STAGES, visibility());
+    }
+
+    /// Ends the command buffers of `split` still being recorded.
+    fn end_sides(&self) {
+        for (_, side) in &self.parts {
+            let mut s = rec(*side);
+            if s.recording {
+                s.finish();
+                s.cb.endCommandBuffer();
+                s.recording = false;
+            }
+        }
     }
 
     /// The command buffer's end: the labels still kept, and the open encoder.
@@ -1494,8 +1517,32 @@ impl GpuBackend for Metal {
         }
         r.finish();
         r.cb.endCommandBuffer();
+        r.end_sides();
         r.recording = false;
         Ok(())
+    }
+    fn split(cmd: Cmd) -> Option<Cmd> {
+        let mut r = rec(cmd);
+        // (Debug groups and a scoped fence belong to one command buffer.)
+        if !r.recording || r.pass.is_some() || r.cond != 0 || r.scoped.is_some() || r.label.is_some() || !start_barrier() || crate::gpu::hal::labels_on() {
+            return None;
+        }
+        let next = device().dev.newCommandBuffer()?;
+        let spare = SPARE_SIDES.lock().unwrap().pop();
+        let side = match spare {
+            Some(c) => c,
+            None => Cmd(insert(&CMDS, CmdState { pool: 0, rec: Mutex::new(Rec::new().ok()?) }, "command buffers").ok()?),
+        };
+        if Self::begin(side, true).is_err() {
+            return None;
+        }
+        r.finish();
+        r.cb.endCommandBuffer();
+        next.beginCommandBufferWithAllocator(&r.alloc);
+        let before = std::mem::replace(&mut r.cb, next);
+        r.parts.push((before, side));
+        r.barred = ALL_STAGES;
+        Some(side)
     }
     fn reset(cmd: Cmd) -> Result<(), String> {
         let mut r = rec(cmd);
@@ -2686,12 +2733,19 @@ fn zero_texture(e: &ProtocolObject<dyn MTL4ComputeCommandEncoder>, zeros: &Proto
 static SUBMIT: Mutex<()> = Mutex::new(());
 
 fn command_buffers(cmds: &[Cmd]) -> Result<Vec<Mtl<dyn MTL4CommandBuffer>>, String> {
-    cmds.iter()
-        .map(|c| {
-            let r = rec(*c);
-            if r.recording { Err("submit of a command buffer still recording".to_string()) } else { Ok(r.cb.clone()) }
-        })
-        .collect()
+    let mut all = Vec::with_capacity(cmds.len());
+    for c in cmds {
+        let r = rec(*c);
+        if r.recording {
+            return Err("submit of a command buffer still recording".to_string());
+        }
+        for (before, side) in &r.parts {
+            all.push(before.clone());
+            all.push(rec(*side).cb.clone());
+        }
+        all.push(r.cb.clone());
+    }
+    Ok(all)
 }
 
 /// Whether each command buffer starts after the one committed before it has completed on the GPU

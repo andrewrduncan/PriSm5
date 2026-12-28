@@ -903,6 +903,31 @@ pub(super) fn note_reopen(at: &'static std::panic::Location<'static>) {
     }
 }
 
+/// `DS_METAL_ROUTE_STATS=1`: work for a compute encoder, asked at `at` (`opens`: it opens one).
+/// Every 5 s, the encoders by where the pass before them ended, what opened them and how much
+/// they held.
+pub(super) fn note_compute(at: &'static std::panic::Location<'static>, opens: bool) {
+    type Key = ((&'static str, u32), u32, usize);
+    static M: Mutex<Option<(std::time::Instant, HashMap<Key, u64>)>> = Mutex::new(None);
+    thread_local!(static CUR: std::cell::Cell<Option<((&'static str, u32), u32, usize)>> = const { std::cell::Cell::new(None) });
+    if !opens {
+        CUR.set(CUR.get().map(|(e, l, n)| (e, l, n + 1)));
+        return;
+    }
+    let end = crate::gpu::exec::draw::PASS_END_AT.take().map_or(("-", 0), |l| (l.file().rsplit('/').next().unwrap_or("?"), l.line()));
+    let Some((e, l, n)) = CUR.replace(Some((end, at.line(), 1))) else { return };
+    let mut m = M.lock().unwrap();
+    let (since, map) = m.get_or_insert_with(|| (std::time::Instant::now(), HashMap::new()));
+    *map.entry((e, l, n.next_power_of_two())).or_insert(0) += 1;
+    if since.elapsed().as_secs() >= 5 {
+        let mut v: Vec<_> = std::mem::take(map).into_iter().collect();
+        *since = std::time::Instant::now();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        let s: Vec<String> = v.iter().take(24).map(|(((f, a), l, n), c)| format!("{c} after {f}:{a} opened at {l} with up to {n}")).collect();
+        crate::warn!("metal compute encoders (5 s): {}", s.join("; "));
+    }
+}
+
 /// `DS_METAL_ROUTE_STATS=1`: a pass begun right after one with the same attachments (`same`:
 /// Some((same attachments, other work in between))), and whether it only loads them.
 fn note_begin(same: Option<(bool, bool)>, loads: bool) {

@@ -571,6 +571,97 @@ fn barriers_order_dispatch_copy_dispatch() {
     eprintln!("barriers: {N} elements through dispatch -> copy -> dispatch");
 }
 
+/// A chain of dispatches, each in a command buffer of its own that starts with a full barrier (as a
+/// batch's prologue does), reads what the one before wrote: submitted together, by twos (a prologue
+/// and its batch) and one by one.
+#[test]
+fn a_barrier_at_a_command_buffers_start_orders_it_after_the_queues_earlier_ones() {
+    const N: u64 = 1 << 20;
+    const LINKS: usize = 32;
+    let spirv = words(CHAIN);
+    let bd = |binding| BindingDesc { binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE };
+    let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 8 }];
+    let built = M::build_compute(&ComputeBuild { spirv: &spirv, bindings: &[bd(0), bd(1)], push_mode: true, push_constants: &pc, cache_key: None, program_hash: None, temporary: None }).unwrap();
+    let (a, b) = (host(N * 4), host(N * 4));
+    let pool = M::create_cmd_pool(Queue::Main, true).unwrap();
+    for together in [LINKS, 2, 1] {
+        for (i, v) in u32s(&a).iter_mut().enumerate() {
+            *v = i as u32;
+        }
+        u32s(&b).fill(0);
+        let cmds = M::allocate_cmds(pool, LINKS as u32).unwrap();
+        for (k, &c) in cmds.iter().enumerate() {
+            let (src, dst) = if k % 2 == 0 { (a.buffer, b.buffer) } else { (b.buffer, a.buffer) };
+            let r = |b| M::buffer_range(b, 0, N * 4);
+            M::begin(c, true).unwrap();
+            barrier(c);
+            M::bind_pipeline(c, BindPoint::Compute, built.pipeline);
+            M::push_bindings(c, BindPoint::Compute, built.layout, &[(0, DescKind::StorageBuffer, r(src)), (1, DescKind::StorageBuffer, r(dst))], &[]);
+            let mut p = [0u8; 8];
+            p[..4].copy_from_slice(&1u32.to_le_bytes());
+            p[4..].copy_from_slice(&(k as u32 + 1).to_le_bytes());
+            M::push_constants(c, built.layout, ShaderStages::COMPUTE, 0, &p);
+            M::dispatch(c, (N / 256) as u32, 1, 1);
+            M::end(c).unwrap();
+        }
+        let fence = M::create_fence(false).unwrap();
+        let groups: Vec<&[Cmd]> = cmds.chunks(together).collect();
+        for (k, g) in groups.iter().enumerate() {
+            M::submit(Queue::Main, g, &[], &[], (k + 1 == groups.len()).then_some(fence)).unwrap();
+        }
+        assert!(M::wait_fence(fence, 10 * SECOND).unwrap(), "GPU work did not finish");
+        M::destroy_fence(fence);
+        let sum = (1..=LINKS as u32).sum::<u32>();
+        let wrong = u32s(&a).iter().enumerate().filter(|&(i, v)| *v != i as u32 + sum).count();
+        assert_eq!(wrong, 0, "{together} command buffers a submission");
+    }
+    M::destroy_cmd_pool(pool);
+}
+
+/// `split`: the command buffer between runs after what was recorded before it and before what was
+/// recorded after, whenever its own dispatches are recorded; again with the recycled ones.
+#[test]
+fn a_split_command_buffer_runs_between() {
+    const N: u64 = 1 << 20;
+    const SPLITS: u32 = 8;
+    let spirv = words(CHAIN);
+    let bd = |binding| BindingDesc { binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE };
+    let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 8 }];
+    let built = M::build_compute(&ComputeBuild { spirv: &spirv, bindings: &[bd(0), bd(1)], push_mode: true, push_constants: &pc, cache_key: None, program_hash: None, temporary: None }).unwrap();
+    let (a, b) = (host(N * 4), host(N * 4));
+    let pass = |c: Cmd, src: Buffer, dst: Buffer, mul: u32, add: u32| {
+        let r = |b| M::buffer_range(b, 0, N * 4);
+        M::bind_pipeline(c, BindPoint::Compute, built.pipeline);
+        M::push_bindings(c, BindPoint::Compute, built.layout, &[(0, DescKind::StorageBuffer, r(src)), (1, DescKind::StorageBuffer, r(dst))], &[]);
+        let mut p = [0u8; 8];
+        p[..4].copy_from_slice(&mul.to_le_bytes());
+        p[4..].copy_from_slice(&add.to_le_bytes());
+        M::push_constants(c, built.layout, ShaderStages::COMPUTE, 0, &p);
+        M::dispatch(c, (N / 256) as u32, 1, 1);
+    };
+    for _ in 0..3 {
+        for (i, v) in u32s(&a).iter_mut().enumerate() {
+            *v = i as u32;
+        }
+        u32s(&b).fill(0);
+        // a -> b (x1 + 1) in the command buffer, b -> a (x3 + k) in the one split off after it.
+        one_shot(|c| {
+            let mut sides = Vec::new();
+            for _ in 0..SPLITS {
+                pass(c, a.buffer, b.buffer, 1, 1);
+                sides.push(M::split(c).expect("a split"));
+            }
+            pass(c, a.buffer, b.buffer, 1, 0);
+            for (k, side) in sides.into_iter().enumerate().rev() {
+                pass(side, b.buffer, a.buffer, 3, k as u32);
+            }
+        });
+        let want = |i: u32| (0..SPLITS).fold(i, |v, k| v.wrapping_add(1).wrapping_mul(3).wrapping_add(k));
+        let wrong = u32s(&b).iter().enumerate().filter(|&(i, v)| *v != want(i as u32)).count();
+        assert_eq!(wrong, 0);
+    }
+}
+
 #[test]
 fn buffer_transfers() {
     let a = host(4096);

@@ -554,6 +554,13 @@ pub trait GpuBackend: super::Backend {
     fn begin_rendering(cmd: Self::Cmd, d: &RenderingDesc<Self::ImageView>);
     fn end_rendering(cmd: Self::Cmd);
     fn clear_attachments(cmd: Self::Cmd, clears: &[ClearAttachment], rects: &[Rect]);
+    /// Splits a command buffer being recorded, outside any render pass: a second one, open for
+    /// dispatches until `cmd` ends, that runs after all recorded in `cmd` so far and before all
+    /// recorded later (full barriers on both sides). None: not here.
+    fn split(cmd: Self::Cmd) -> Option<Self::Cmd> {
+        let _ = cmd;
+        None
+    }
     /// Whether `begin_conditional` works on this device.
     fn conditional() -> bool {
         false

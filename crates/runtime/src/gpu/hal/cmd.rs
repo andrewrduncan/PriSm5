@@ -107,6 +107,11 @@ impl Cmd {
         G::clear_attachments(self.0, clears, rects)
     }
 
+    /// `GpuBackend::split`.
+    #[inline]
+    pub fn split(self) -> Option<<G as GpuBackend>::Cmd> {
+        G::split(self.0)
+    }
     /// Whether `begin_conditional` works on this device.
     #[inline]
     pub fn conditional() -> bool {
