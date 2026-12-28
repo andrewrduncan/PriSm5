@@ -66,7 +66,7 @@ fn main(){
     mem.watch=watch;
     let trace=std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));let mut steps=0;
     for i in 0..total {let g=[(i%grid[0]as u64)as u32,((i/grid[0]as u64)%grid[1]as u64)as u32,(i/(grid[0]as u64*grid[1]as u64))as u32];let mut l=launch.clone();l.group=g;mem.touched=false;
-        let mut group=Group::new(&insts,l,&mut mem);if !pcs.is_empty(){let out=trace.clone();let pcs=pcs.clone();group.trace=Some(Box::new(move|wave,inst,sgpr,_|{if pcs.contains(&inst.pc){out.lock().unwrap().push(format!("group={g:?} wave={wave} pc={:x} sgpr={sgpr:08x?}",inst.pc));}}));}
+        let mut group=Group::new(&insts,&mut mem,l);if !pcs.is_empty(){let out=trace.clone();let pcs=pcs.clone();group.trace=Some(Box::new(move|wave,inst,sgpr,_|{if pcs.contains(&inst.pc){out.lock().unwrap().push(format!("group={g:?} wave={wave} pc={:x} sgpr={sgpr:08x?}",inst.pc));}}));}
         group.run(50_000_000).unwrap_or_else(|e|panic!("group {g:?}: {e}"));steps+=group.steps;drop(group);
         if let Some(a)=watch{if mem.touched{let mut b=[0;4];mem.read(a,&mut b);println!("watch group={g:?} value={}",u32::from_le_bytes(b));}}
     }
