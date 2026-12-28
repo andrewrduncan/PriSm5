@@ -1,4 +1,4 @@
-use crate::gpu::{hal, resident};
+use crate::gpu::resident;
 
 #[test]
 #[ignore = "requires a Vulkan GPU with sparse buffers; run alone under the GPU lock"]
@@ -24,6 +24,4 @@ fn a_mirrored_input_is_read_from_the_card_beside_its_guest_bytes() {
     eprintln!("guest {:02x?}; card {:02x?}; selected {:02x?}", &guest[..8], &card[..8], &read[..8]);
     assert_eq!(read, card, "a mirrored input must not substitute guest memory");
     assert_eq!(super::input_buffer_bytes(base, n, false).unwrap(), guest, "readback must not overwrite guest memory");
-    // The buffers and mirror are private to this one test process.
-    let _ = hal::ctx();
 }
