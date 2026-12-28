@@ -1543,6 +1543,71 @@ pub(crate) fn reap_images_now() -> usize {
 /// The most image memory one reaper pass frees (`reap_dead_images`), bytes.
 const REAP_IMAGE_BYTES: u64 = 256 << 20;
 
+/// The current import-destruction decision, apart from GPU handles and locks.
+fn import_retirement_ready(held: bool, seq: Option<u64>, done: u64, device_lost: bool) -> bool {
+    !held && seq.is_some_and(|s| done >= s) && !device_lost
+}
+
+#[cfg(test)]
+mod import_retirement_order_tests {
+    use super::{GraveView, import_retirement_ready};
+
+    /// CPU-only replay: the old readers ended, but the queued clear has not
+    /// changed the GPU table. The actual destruction predicate must not leave
+    /// a device-visible entry pointing into the import it destroys.
+    #[test]
+    fn import_retirement_keeps_memory_until_the_table_clear_is_visible() {
+        const VA: u64 = 0xffff_8019_9320_0000;
+        let mut gpu_entry = VA + 0xff000;
+        let mut import_alive = true;
+        let old_readers = GraveView {
+            uploads: Default::default(),
+            opened: Default::default(),
+            oldest_open: 6,
+            next: 8,
+            done: 7,
+        };
+        let last_reader = old_readers.last_use_after(6, Default::default());
+        assert_eq!(last_reader, Some(7));
+
+        // revalidate_spans has queued a zero entry. No GPU executes here:
+        // the CPU fixture explicitly keeps the device's older entry until
+        // its simulated transfer completes, as a pending update does.
+        let queued_clear = 0;
+        if import_retirement_ready(false, last_reader, old_readers.done, false) {
+            import_alive = false;
+        }
+        let dangling_before_clear = !import_alive && (VA..VA + 0x20_0000).contains(&gpu_entry);
+        gpu_entry = queued_clear;
+        assert_eq!(gpu_entry, 0, "the later update does clear the table");
+        assert!(
+            !dangling_before_clear,
+            "the production reaper destroyed the import while the GPU table still named it; completion of old numbered readers alone did not acknowledge the pending clear"
+        );
+    }
+
+    /// A separate acb batch is not represented by a later main-queue value:
+    /// DONE is the ordered prefix after both release queues. Exercise that
+    /// existing part of the retirement condition without a device.
+    #[test]
+    fn import_retirement_waits_for_the_acb_reader_in_the_completion_prefix() {
+        let mut at = GraveView {
+            uploads: Default::default(),
+            opened: Default::default(),
+            oldest_open: 6,
+            next: 9,
+            done: 7,
+        };
+        let last_reader = at.last_use_after(6, Default::default());
+        assert_eq!(last_reader, Some(8), "batch 8 may be an acb20 reader");
+        assert!(!import_retirement_ready(false, last_reader, at.done, false));
+        at.done = 8;
+        assert!(import_retirement_ready(false, last_reader, at.done, false));
+        assert!(!import_retirement_ready(true, last_reader, at.done, false));
+        assert!(!import_retirement_ready(false, last_reader, at.done, true));
+    }
+}
+
 fn reap_dead_spans() {
     if GRAVEYARD_LEN.load(Ordering::Acquire) == 0 {
         return;
@@ -1567,7 +1632,7 @@ fn reap_dead_spans() {
                 }
                 d.seq = d.uploads.and_then(|u| at.last_use_after(d.generation, super::images::Uploads { batched: 0, ..u }));
             }
-            if !d.held && d.seq.is_some_and(|s| at.done >= s) && !DEVICE_LOST.load(Ordering::Relaxed) {
+            if import_retirement_ready(d.held, d.seq, at.done, DEVICE_LOST.load(Ordering::Relaxed)) {
                 out.push(g.swap_remove(i).span);
             } else {
                 i += 1;
