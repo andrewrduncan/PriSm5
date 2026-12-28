@@ -11841,6 +11841,37 @@ mod table_shape_tests {
         assert_ne!(table_policy_set(0, true), table_policy_set(0, false), "A/B policies have separate serialized keys");
     }
 
+    /// Optional captured plaintext inputs, kept outside the repository: prove normalization
+    /// on the very programs whose field-by-field variants were observed.
+    #[test]
+    #[ignore = "requires an external captured table-shape fixture"]
+    fn captured_one_dim_table_variants_have_identical_keys() {
+        let root = std::path::PathBuf::from(std::env::var_os("PRISM_TABLE_SHAPE_FIXTURE").expect("fixture directory"));
+        let cases: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("key-pairs.json")).unwrap()).unwrap();
+        for case in cases.as_array().unwrap() {
+            let hash = u64::from_str_radix(case["code"].as_str().unwrap(), 16).unwrap();
+            let bytes = std::fs::read(root.join(format!("{hash:016x}.bin"))).unwrap();
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            assert_eq!(hash_words(&words), hash);
+            let insts = rdna::decode_program(&words).unwrap();
+            let r = case["resource"].as_u64().unwrap() as usize;
+            for gpu_loads in [false, true] {
+                let mut before = Spec::from_words(case["before"].as_str().unwrap()).unwrap();
+                let mut after = Spec::from_words(case["after"].as_str().unwrap()).unwrap();
+                let plan = rdna::analysis::analyze_opts(&insts, before.user_sgprs, before.user_base, gpu_loads, false);
+                assert_eq!(plan.resources[r].kind, ResKind::ImageTable);
+                assert!(!plan.resources[r].written);
+                let dims = image_dim_masks(&insts, &plan);
+                assert_eq!(dims[r], 1, "{hash:016x} slot{r}: every instruction uses DIM0");
+                key_learned_spec(hash, &insts, &plan, &mut before);
+                key_learned_spec(hash, &insts, &plan, &mut after);
+                assert_eq!(before.to_words(), after.to_words(), "same program{hash:016x}, gpu_loads{gpu_loads}");
+                assert!(matches!(after.resources[r], ResSpec::Image { dim: ImageDim::D1, .. }));
+                eprintln!("captured table key: {hash:016x} slot{r} gpu_loads{gpu_loads}, D1/D2 variants identical");
+            }
+        }
+    }
+
     #[test]
     fn one_dim_tables_keep_matching_entries_and_null_stale_shapes() {
         let texture = |ty| Tsharp::decode(&[0x2214_c000, 0x0380_0000, 0, (ty << 28) | 0x0090_0fac, 0, 0x0070_0000, 0, 0]);
