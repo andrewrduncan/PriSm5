@@ -110,6 +110,7 @@ fn header_census(m: &mut dyn Memory, top: u64) -> HeaderCensus {
     s.links_hash = 0xcbf29ce484222325;
     for k in 0..count.min(LIMIT) {
         let Some(at) = top.checked_add(offset).and_then(|a| a.checked_add(128 * k as u64)) else { s.unread_instances += 1; continue; };
+        if at >= (1u64 << 48) - 128 { s.unread_instances += 1; continue; }
         let (Some(p), Some(root)) = (m.u64(at + 48), m.u32(at + 56)) else { s.unread_instances += 1; continue; };
         s.inspected += 1;
         let base = (p & ((1 << 54) - 1)) << 3;
