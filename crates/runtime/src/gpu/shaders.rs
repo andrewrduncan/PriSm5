@@ -10378,7 +10378,7 @@ fn written_table_compatible(t: &Tsharp, lead: &Tsharp, finite: bool) -> bool {
 
 #[test]
 fn finite_storage_table_keeps_distinct_compatible_images() {
-    let image = |base, format, ty, sel| Tsharp::decode(&[base, format << 20, 0, ty << 28 | sel, 0, 0, 0, 0]);
+    let image = |base: u32, format: u32, ty: u32, sel: u32| Tsharp::decode(&[base, format << 20, 0, ty << 28 | sel, 0, 0, 0, 0]);
     let lead = image(0x1000, 13, 9, 0x204);
     let other = image(0x2000, 13, 9, 0x204);
     assert!(written_table_compatible(&other, &lead, true));
