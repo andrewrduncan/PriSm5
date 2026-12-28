@@ -9327,8 +9327,11 @@ impl Exec {
             #[cfg(gpu_vulkan)]
             {
                 use ash::vk::Handle;
-                let images:Vec<_>=bound.images.iter().filter(|i|crate::arrival::image_handle_watched(i.as_raw())).map(|i|format!("{i:?}")).collect();
-                crate::arrival::record(serde_json::json!({"kind":"sampled-image-bindings","shader":p.addr,"images":images}));
+                if let Some(mark)=crate::arrival::take_shader(p.addr) {
+                    let images:Vec<_>=bound.images.iter().filter(|i|crate::arrival::image_handle_watched(i.as_raw())).map(|i|format!("{i:?}")).collect();
+                    let code=super::capture::save_program(p.addr).map(|p|p.display().to_string());
+                    crate::arrival::record(serde_json::json!({"kind":"sampled-image-bindings","label":mark.label,"shader":p.addr,"code_hash":format!("{:016x}",shaders::unsalted(p.tr.program_hash)),"translation_key":format!("{:016x}",p.tr.key),"code_file":code,"images":images,"resources":shaders::describe_resources(p)}));
+                }
             }
         }
         let mut out=Vec::new();

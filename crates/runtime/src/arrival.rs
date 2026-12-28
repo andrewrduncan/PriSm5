@@ -99,6 +99,11 @@ pub fn mark(label:&str)->Result<Mark,String>{
 pub fn buffers_active()->bool {
     enabled() && MARK.lock().as_ref().is_some_and(|m|m.frame.is_none_or(|f|flip()<=f))
 }
+pub fn take_shader(addr:u64)->Option<Mark>{
+    if !buffers_active(){return None;}
+    let mut g=MARK.lock();let m=g.as_mut()?;
+    if !m.seen.insert((addr,0)){return None;}m.frame=Some(flip());Some(m.clone())
+}
 pub fn take_buffer(base:u64,n:u64)->Option<Mark>{
     if !enabled()||!buffer_watched(base,n){return None;}
     let mut g=MARK.lock();let m=g.as_mut()?;let f=flip();
