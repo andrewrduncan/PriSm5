@@ -114,12 +114,29 @@ struct StageSeen {
     pos_xform: u32,
     /// `Spec::learn` (token `L<n>`, written only when set).
     learn: Learn,
+    /// Full draw specialization for newly recorded stages (including mesh GS state).
+    exact: Option<String>,
+    /// Recorded scalar-load plan: CPU, data, or V#s. None for legacy rows.
+    mode: Option<u8>,
+    /// A fused stage's two independently hashed code halves and relative link offset.
+    fused: Option<super::shaders::FusedCode>,
 }
 
 impl StageSeen {
     fn of(s: &Spec) -> StageSeen {
         let lod_measure = s.stage == rdna::translate::Stage::Fragment && s.lod_stats && !s.batched && !s.early_tests && !s.early_ok && super::shaders::lod_per_draw();
-        StageSeen { user_sgprs: s.user_sgprs, wave64: s.wave64, base_instance: s.base_instance_sgpr, ps_input_addr: s.ps_input_addr, ps_inputs: s.ps_inputs.clone(), mrt: s.mrt, early_tests: s.early_tests, early_ok: s.early_ok, depth_side: s.depth_side, lod_measure, resources: s.resources.clone(), pos_xform: s.pos_xform, learn: s.learn }
+        StageSeen { user_sgprs: s.user_sgprs, wave64: s.wave64, base_instance: s.base_instance_sgpr, ps_input_addr: s.ps_input_addr, ps_inputs: s.ps_inputs.clone(), mrt: s.mrt, early_tests: s.early_tests, early_ok: s.early_ok, depth_side: s.depth_side, lod_measure, resources: s.resources.clone(), pos_xform: s.pos_xform, learn: s.learn, exact: None, mode: None, fused: None }
+    }
+
+    fn recorded(tr: &super::shaders::Translated, code: u64, fused: Option<super::shaders::FusedCode>) -> Option<Self> {
+        let words = tr.spec.to_words();
+        // A future unsupported field must not silently become another pipeline's recipe.
+        if Spec::from_words(&words).as_ref() != Some(&tr.spec) { return None; }
+        let mut seen = Self::of(&tr.spec);
+        seen.exact = Some(words);
+        seen.mode = Some(super::shaders::captured_plan_mode(tr, code)?);
+        seen.fused = fused;
+        Some(seen)
     }
 }
 
@@ -335,15 +352,46 @@ fn live_jobs() -> Vec<(u32, Job)> {
 /// 0 unknown), as `run_gfx` translates them; None when the vertex stage is being dumped.
 fn gfx_specs(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) -> Option<(Spec, Option<Spec>)> {
     let v = &r.vs_seen;
-    let vs = Spec { learn: v.learn, ..super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone(), v.pos_xform)? };
+    // Exact records already carry graphics mode bits. Compute defaults would change their keys.
+    let vs = match &v.exact {
+        Some(words) => Spec::from_words(words)?,
+        None => Spec { learn: v.learn, ..super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone(), v.pos_xform)? },
+    };
+    if vs.stage != rdna::translate::Stage::Vertex { return None; }
     let ps = match &r.ps_seen {
-        Some(p) if r.ps != 0 => Some(Spec {
-            learn: p.learn,
-            ..super::shaders::pixel_spec(ps_addr, p.user_sgprs, p.wave64, p.ps_input_addr, p.ps_inputs.clone(), p.mrt, p.early_tests, p.early_ok, p.depth_side, p.resources.clone(), p.lod_measure)
-        }),
+        Some(p) if r.ps != 0 => {
+            let spec = match &p.exact {
+                Some(words) => Spec::from_words(words)?,
+                None => Spec { learn: p.learn, ..super::shaders::pixel_spec(ps_addr, p.user_sgprs, p.wave64, p.ps_input_addr, p.ps_inputs.clone(), p.mrt, p.early_tests, p.early_ok, p.depth_side, p.resources.clone(), p.lod_measure) },
+            };
+            if spec.stage != rdna::translate::Stage::Fragment { return None; }
+            Some(spec)
+        }
         _ => None,
     };
     Some((vs, ps))
+}
+
+fn stored_stage(h: u64, seen: &StageSeen, addr: u64, spec: Spec) -> Result<std::sync::Arc<super::shaders::Translated>, String> {
+    if let Some(source) = seen.fused {
+        if source.hash() != h { return Err("fused stage hash does not match its parts".into()); }
+        let front = code_of(source.front).ok_or("no code for fused stage's front half")?;
+        let back = code_of(source.back).ok_or("no code for fused stage's back half")?;
+        return super::shaders::translate_fused_for_spec(&front, &back, source, spec, seen.mode);
+    }
+    match code_of(h) {
+        Some(code) => super::shaders::translate_code_for_spec_mode(&code, h, spec, seen.mode),
+        None if addr != 0 && seen.exact.is_none() => super::shaders::translate_for_spec(addr, spec),
+        None => Err("no code for recorded stage".into()),
+    }
+}
+
+fn stage_code_words(h: u64, seen: &StageSeen, codes: &HashMap<u64, std::sync::Arc<Vec<u32>>>) -> Option<usize> {
+    match seen.fused {
+        Some(source) if source.hash() == h => Some(codes.get(&source.front)?.len() + codes.get(&source.back)?.len()),
+        Some(_) => None,
+        None => Some(codes.get(&h)?.len()),
+    }
 }
 
 /// A program's compute pipelines of the last sessions made and kept, from its kept code and
@@ -984,10 +1032,12 @@ static URGENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn add_recipe(g: &mut GfxLearned, rank: u32, r: GfxRecipe) {
     let i = g.recipes.len();
-    g.by_hash.entry(r.vs).or_default().push(i);
-    if r.ps != 0 && r.ps != r.vs {
-        g.by_hash.entry(r.ps).or_default().push(i);
+    let mut hashes = vec![r.vs, r.ps];
+    for stage in [&r.vs_seen, r.ps_seen.as_ref().unwrap_or(&r.vs_seen)] {
+        if let Some(source) = stage.fused { hashes.extend([source.front, source.back]); }
     }
+    hashes.sort_unstable(); hashes.dedup();
+    for h in hashes.into_iter().filter(|h| *h != 0) { g.by_hash.entry(h).or_default().push(i); }
     g.recipes.push((rank, r));
 }
 
@@ -1312,7 +1362,7 @@ fn classify(addr: u64) {
         let has = |h: u64| present.as_ref().is_some_and(|m| m.contains_key(&h));
         for &i in ids {
             let (rank, r) = &g.recipes[i];
-            if has(r.vs) && (r.ps == 0 || has(r.ps)) {
+            if (has(r.vs) || r.vs_seen.exact.is_some()) && (r.ps == 0 || has(r.ps) || r.ps_seen.as_ref().is_some_and(|s| s.exact.is_some())) {
                 if !g.queued.contains(&i) {
                     v.push((*rank, i));
                 } else if URGENT_GFX.lock().get_or_insert_with(Default::default).insert(i) {
@@ -1360,13 +1410,6 @@ fn run_gfx(i: usize, keep_ok: bool) {
         (m.and_then(|m| m.get(&r.vs).copied()).unwrap_or(0), m.and_then(|m| m.get(&r.ps).copied()).unwrap_or(0))
     };
     // A stage's translation: from the kept code, else the object's program.
-    let stage = |h: u64, addr: u64, spec: Spec| -> Result<std::sync::Arc<super::shaders::Translated>, String> {
-        match code_of(h) {
-            Some(code) => super::shaders::translate_code_for_spec(&code, h, spec),
-            None if addr != 0 => super::shaders::translate_for_spec(addr, spec),
-            None => Err("no code".into()),
-        }
-    };
     let t = std::time::Instant::now();
     let live = LIVE_ONLY.load(Ordering::Relaxed);
     // (A primitive shader making its own primitives is a mesh stage, `Spec::ngg_mesh`, where it
@@ -1377,7 +1420,7 @@ fn run_gfx(i: usize, keep_ok: bool) {
     // was used, not where the record of uses names the pipeline (`pipelines_ahead`) nor where
     // only its translations are made (`translate_ahead`). Recipes learned from a mesh stage's
     // pipeline, before `learn_gfx` left them out, give a key no draw used.)
-    let mesh = !live
+    let mesh = r.vs_seen.exact.is_none() && !live
         && !TR_ONLY.load(Ordering::Relaxed)
         && crate::gpu::hal::caps().mesh_shader
         && ambiguous_mesh_recipe(r.state.topology_class, || code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i))));
@@ -1390,9 +1433,9 @@ fn run_gfx(i: usize, keep_ok: bool) {
         if TR_ONLY.load(Ordering::Relaxed) || live {
             super::trcache::wait_backlog(32);
         }
-        let vs_tr = stage(r.vs, vs_addr, vs_spec)?;
+        let vs_tr = stored_stage(r.vs, &r.vs_seen, vs_addr, vs_spec)?;
         let ps_tr = match ps_spec {
-            Some(s) => Some((stage(r.ps, ps_addr, s)?, ps_addr)),
+            Some(s) => Some((stored_stage(r.ps, r.ps_seen.as_ref().ok_or("pixel spec without recorded stage")?, ps_addr, s)?, ps_addr)),
             None => None,
         };
         if super::compile::is_preparing_only() {
@@ -1494,8 +1537,8 @@ pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>)>
             .iter()
             .enumerate()
             .filter_map(|(i, (_, r))| {
-                let vs = codes.get(&r.vs)?.len();
-                let ps = if r.ps == 0 { 0 } else { codes.get(&r.ps)?.len() };
+                let vs = stage_code_words(r.vs, &r.vs_seen, &codes)?;
+                let ps = if r.ps == 0 { 0 } else { stage_code_words(r.ps, r.ps_seen.as_ref()?, &codes)? };
                 Some((i, vs + ps))
             })
             .collect()
@@ -1524,17 +1567,19 @@ static GFX_DONE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// A graphics pipeline was created on a draw's path (`exec::draw`): its
 /// stages' specs and state are learned (once).
 pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&super::shaders::Translated, u64)>, state: &super::exec::GfxState) {
-    // (A mesh stage's pipeline, `Spec::ngg_mesh`, is no recipe: its key needs its draw's GS
-    // registers, which a stage does not record; made ahead it would be the vertex stage's.)
-    if vs.0.spec.ngg_mesh {
-        return;
-    }
     // (The hash of the code the stage was translated from, not of what its address holds by now: a
     // title may load another program there while the pipeline is made. The list then named a
     // vertex program as a pixel stage, which every later start made ahead.)
     let code = |t: &super::shaders::Translated| super::shaders::unsalted(t.program_hash);
     let (vs_hash, ps_hash) = (code(vs.0), ps.map_or(0, |p| code(p.0)));
-    let r = GfxRecipe { vs: vs_hash, vs_seen: StageSeen::of(&vs.0.spec), ps: ps_hash, ps_seen: ps.map(|p| StageSeen::of(&p.0.spec)), state: *state };
+    let source = super::shaders::fused_code(vs.1, vs_hash);
+    if vs.0.spec.fused_back != 0 && source.is_none() { return; }
+    let Some(vs_seen) = StageSeen::recorded(vs.0, vs_hash, source.map(|s| s.0)) else { return; };
+    let ps_seen = match ps {
+        Some(p) => match StageSeen::recorded(p.0, ps_hash, None) { Some(s) => Some(s), None => return },
+        None => None,
+    };
+    let r = GfxRecipe { vs: vs_hash, vs_seen, ps: ps_hash, ps_seen, state: *state };
     let new = gfx_learned(|g| {
         if g.set.contains(&r) {
             return false;
@@ -1553,7 +1598,12 @@ pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&sup
     }
     // (A recipe learned before its programs' code was kept, GTA VI's 2,396 of them, keeps it
     // now: `translate_ahead` and `early` make only recipes whose code is there.)
-    keep_code(vs.1, vs_hash);
+    if let Some((source, back)) = source {
+        keep_code(vs.1, source.front);
+        keep_code(back, source.back);
+    } else {
+        keep_code(vs.1, vs_hash);
+    }
     if let Some(p) = ps {
         keep_code(p.1, ps_hash);
     }
@@ -2130,21 +2180,14 @@ fn rebuild_gfx(i: usize) -> Option<bool> {
         let m = m.as_ref();
         (m.and_then(|m| m.get(&r.vs).copied()).unwrap_or(0), m.and_then(|m| m.get(&r.ps).copied()).unwrap_or(0))
     };
-    let stage = |h: u64, addr: u64, spec: Spec| -> Option<std::sync::Arc<super::shaders::Translated>> {
-        match code_of(h) {
-            Some(code) => super::shaders::translate_code_for_spec(&code, h, spec).ok(),
-            None if addr != 0 => super::shaders::translate_for_spec(addr, spec).ok(),
-            None => None,
-        }
-    };
-    if crate::gpu::hal::caps().mesh_shader && ambiguous_mesh_recipe(r.state.topology_class, || code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i)))) {
+    if r.vs_seen.exact.is_none() && crate::gpu::hal::caps().mesh_shader && ambiguous_mesh_recipe(r.state.topology_class, || code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i)))) {
         return None;
     }
     let (vs_spec, ps_spec) = gfx_specs(&r, vs_addr, ps_addr)?;
     super::trcache::wait_backlog(32);
-    let vs_tr = stage(r.vs, vs_addr, vs_spec)?;
+    let vs_tr = stored_stage(r.vs, &r.vs_seen, vs_addr, vs_spec).ok()?;
     let ps_tr = match ps_spec {
-        Some(s) => Some((stage(r.ps, ps_addr, s)?, ps_addr)),
+        Some(s) => Some((stored_stage(r.ps, r.ps_seen.as_ref()?, ps_addr, s).ok()?, ps_addr)),
         None => None,
     };
     let alive = std::cell::Cell::new(false);
@@ -2333,6 +2376,12 @@ fn format_stage(s: &StageSeen) -> String {
         t.push(format!("x{}", s.pos_xform));
     }
     t.extend(learn_token(s.learn).map(String::from));
+    if let Some(words) = &s.exact {
+        let hex: String = words.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        t.push(format!("q{:016x}:{hex}", fnv64(words.as_bytes())));
+    }
+    if let Some(mode) = s.mode { t.push(format!("z{mode}")); }
+    if let Some(source) = s.fused { t.push(format!("j{:016x}/{:016x}/{:x}", source.front, source.back, source.offset)); }
     t.join(" ")
 }
 
@@ -2355,6 +2404,7 @@ fn parse_stage(text: &str) -> Option<StageSeen> {
     let mrt: [MrtSpec; 8] = std::array::from_fn(|k| MrtSpec { export_format: m[2 * k], class: m[2 * k + 1], swizzle: m.get(16 + k).copied().unwrap_or(0) });
     let (mut ps_inputs, mut resources) = (Vec::new(), Vec::new());
     let (mut pos_xform, mut learn) = (0, Learn::No);
+    let (mut exact, mut mode, mut fused) = (None, None, None);
     for t in it {
         if let Some(p) = t.strip_prefix('p') {
             let v: Vec<u8> = p.split('/').map(|x| x.parse().ok()).collect::<Option<Vec<u8>>>()?;
@@ -2368,11 +2418,34 @@ fn parse_stage(text: &str) -> Option<StageSeen> {
             pos_xform = x.parse().ok()?;
         } else if let Some(l) = t.strip_prefix('L') {
             learn = learn_of(l)?;
+        } else if let Some(q) = t.strip_prefix('q') {
+            if exact.is_some() { return None; }
+            let (sum, hex) = q.split_once(':')?;
+            if hex.len() % 2 != 0 || hex.len() > 2 << 20 { return None; }
+            let bytes = hex.as_bytes().chunks_exact(2).map(|p| std::str::from_utf8(p).ok().and_then(|s| u8::from_str_radix(s, 16).ok())).collect::<Option<Vec<_>>>()?;
+            if fnv64(&bytes) != u64::from_str_radix(sum, 16).ok()? { return None; }
+            let words = String::from_utf8(bytes).ok()?;
+            Spec::from_words(&words)?;
+            exact = Some(words);
+        } else if let Some(z) = t.strip_prefix('z') {
+            if mode.is_some() { return None; }
+            let n: u8 = z.parse().ok()?;
+            if n > 2 { return None; }
+            mode = Some(n);
+        } else if let Some(j) = t.strip_prefix('j') {
+            if fused.is_some() { return None; }
+            let parts: Vec<_> = j.split('/').map(|x| u64::from_str_radix(x, 16).ok()).collect::<Option<Vec<_>>>()?;
+            let [front, back, offset] = parts.as_slice() else { return None; };
+            fused = Some(super::shaders::FusedCode { front: *front, back: *back, offset: *offset });
         } else {
             resources.push(res_token(t)?);
         }
     }
-    Some(StageSeen { user_sgprs, wave64, base_instance, ps_input_addr, ps_inputs, mrt, early_tests, early_ok, depth_side, lod_measure, resources, pos_xform, learn })
+    if exact.is_some() != mode.is_some() || fused.is_some() && exact.is_none() { return None; }
+    if let (Some(source), Some(words)) = (fused, &exact) {
+        if Spec::from_words(words)?.fused_back != source.offset as u32 { return None; }
+    }
+    Some(StageSeen { user_sgprs, wave64, base_instance, ps_input_addr, ps_inputs, mrt, early_tests, early_ok, depth_side, lod_measure, resources, pos_xform, learn, exact, mode, fused })
 }
 
 /// A recipe's name for its dead mark: its line as this version writes it without the rules number,
@@ -2514,6 +2587,9 @@ fn parse_gfx(text: &str) -> Option<GfxRecipe> {
     let ps_hash = u64::from_str_radix(h.next()?, 16).ok()?;
     let vs_seen = parse_stage(vs)?;
     let ps_seen = if ps.trim() == "-" { None } else { Some(parse_stage(ps)?) };
+    for (hash, seen) in [(vs_hash, Some(&vs_seen)), (ps_hash, ps_seen.as_ref())] {
+        if seen.and_then(|s| s.fused).is_some_and(|source| source.hash() != hash) { return None; }
+    }
     let mut it = state.split_ascii_whitespace();
     let rect = it.next()? == "1";
     let colors: Vec<i32> = it.next()?.split('/').map(|x| x.parse().ok()).collect::<Option<Vec<i32>>>()?;
@@ -2862,6 +2938,9 @@ mod tests {
                 resources: vec![ResSpec::Sampler],
                 pos_xform: 0,
                 learn: Learn::No,
+                exact: None,
+                mode: None,
+                fused: None,
             },
             ps: 0,
             ps_seen: None,
@@ -2893,6 +2972,136 @@ mod tests {
     }
 
     #[test]
+    fn exact_mesh_recipe_keeps_specs_state_and_link_parts() {
+        let mut spec = Spec::compute([128, 1, 1]);
+        spec.stage = rdna::translate::Stage::Vertex;
+        spec.ngg_mesh = true;
+        spec.user_sgprs = 8;
+        spec.user_base = 8;
+        spec.fused_back = 0x100;
+        spec.pos_xform = 5;
+        spec.tess = 7;
+        let source = super::super::shaders::FusedCode { front: 0x1234, back: 0x5678, offset: 0x100 };
+        let mut seen = StageSeen::of(&spec);
+        seen.exact = Some(spec.to_words());
+        seen.mode = Some(1);
+        seen.fused = Some(source);
+        let r = GfxRecipe {
+            vs: source.hash(), vs_seen: seen, ps: 0, ps_seen: None,
+            state: super::super::exec::GfxState { rect: false, colors: [44, 37, 0, 0, 0, 0, 0, 0], blend: [0x4000_0123; 8], masks: [7; 8], depth: 130, topology_class: 0, depth_clamp: 1, fill: 1 },
+        };
+        let line = format_gfx(&r);
+        let parse = |line: &str| parse_gfx(line.trim_end().strip_prefix("G ").unwrap());
+        assert!(parse(&line).as_ref() == Some(&r));
+        assert_eq!(gfx_specs(&parse(&line).unwrap(), 0, 0).unwrap().0, spec);
+        let pixel = Spec { stage: rdna::translate::Stage::Fragment, user_sgprs: 12,
+            user_base: 8, barycentric: true, bary_gs: true, pops_interlock: true,
+            ..Spec::compute([1, 1, 1]) };
+        let mut pixel_seen = StageSeen::of(&pixel);
+        pixel_seen.exact = Some(pixel.to_words());
+        pixel_seen.mode = Some(0);
+        let with_pixel = GfxRecipe { ps: 0x123456, ps_seen: Some(pixel_seen), ..r.clone() };
+        let back = parse(&format_gfx(&with_pixel)).unwrap();
+        assert!(back == with_pixel);
+        assert_eq!(gfx_specs(&back, 0, 0).unwrap().1, Some(pixel));
+        assert!(parse(&line.replace("z1", "z3")).is_none());
+        assert!(parse(&line.replace("/100", "/104")).is_none());
+        assert!(parse(&line.replace(&format!("{:016x}", r.vs), "0000000000000001")).is_none());
+        let token = format_stage(&r.vs_seen).split_whitespace().find(|t| t.starts_with('q')).unwrap().to_owned();
+        let mut damaged = token.clone().into_bytes();
+        *damaged.last_mut().unwrap() = if *damaged.last().unwrap() == b'0' { b'1' } else { b'0' };
+        assert!(parse(&line.replace(&token, std::str::from_utf8(&damaged).unwrap())).is_none());
+        assert!(parse(&line.replace(&token, &token[..token.len() - 1])).is_none());
+    }
+
+    /// Each phase is a new process: no decoded programs, translations, or pipeline objects
+    /// survive from recording to preparation to the game's first lookup.
+    #[cfg(all(gpu_vulkan, unix))]
+    #[test]
+    #[ignore = "requires Vulkan mesh shaders and pipeline binaries; run under the GPU lock"]
+    fn mesh_recipe_prepares_and_hits_after_process_restart() {
+        const NAME: &str = "gpu::precompile::tests::mesh_recipe_prepares_and_hits_after_process_restart";
+        const PHASE: &str = "PRISM_MESH_RECIPE_PHASE";
+        let Ok(phase) = std::env::var(PHASE) else {
+            let root = std::env::temp_dir().join(format!("prism-mesh-recipe-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            for phase in ["record", "prepare", "lookup"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored", "--exact", NAME, "--nocapture", "--test-threads=1"])
+                    .env(PHASE, phase).env("PRISM_MESH_RECIPE_ROOT", &root)
+                    .env("DS_PIPELINE_BINARIES", "1").env("DS_PB_WARM_MIB", "0")
+                    .status().unwrap();
+                assert!(status.success(), "mesh recipe phase {phase} failed; store {}", root.display());
+            }
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        };
+        let root = std::path::PathBuf::from(std::env::var_os("PRISM_MESH_RECIPE_ROOT").unwrap());
+        crate::hle::kernel::time::init();
+        set_store(root.join("shader-specs.txt"));
+        super::super::pcache::set_dir(root.join("pipelines"));
+        super::super::trcache::set_dir(root.join("translations"));
+        super::super::vk::init().unwrap();
+        assert!(super::super::hal::caps().mesh_shader, "mesh shader support is required");
+        if phase == "record" {
+            let front = [0xBE80_2006, 0xBF81_0000];
+            let back = [0xBEFC03FF, 0x00001003, 0xBF900009, 0xF8000941, 0, 0xF80008CF, 0x03020100, 0xBF810000];
+            let source = super::super::shaders::FusedCode { front: super::super::shaders::hash_words(&front), back: super::super::shaders::hash_words(&back), offset: 0x100 };
+            let mut spec = Spec::compute([rdna::translate::mesh::NGG_THREADS, 1, 1]);
+            spec.stage = rdna::translate::Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.user_base = 8;
+            spec.ngg_mesh = true;
+            spec.fused_back = 0x100;
+            spec.wave_sg64 = super::super::hal::translation().wave64_compute;
+            let tr = super::super::shaders::translate_fused_for_spec(&front, &back, source, spec.clone(), Some(0)).unwrap();
+            // Compare with the unchanged link/analyze/translate path on this very shader.
+            let f = rdna::decode_program(&front).unwrap();
+            let b = rdna::decode_program(&back).unwrap();
+            let mut linked = rdna::pcflow::link_decoded(rdna::pcflow::front_half(&f), &[(0x100, &b[..])]).unwrap();
+            rdna::pcflow::branch_to_back_half(&mut linked, 0x100);
+            let plan = rdna::analysis::analyze_opts(&linked, 8, 8, rdna::analysis::GpuLoads::Cpu, super::super::shaders::gpu_lengths());
+            let reference = rdna::translate::translate(&linked, &plan, &tr.spec).unwrap();
+            assert_eq!(&*tr.spirv(), &reference.spirv);
+            let recipe = GfxRecipe {
+                vs: source.hash(), vs_seen: StageSeen::recorded(&tr, source.hash(), Some(source)).unwrap(), ps: 0, ps_seen: None,
+                state: super::super::exec::GfxState { rect: false, colors: [0; 8], blend: [0; 8], masks: [0; 8], depth: 0, topology_class: 0, depth_clamp: 0, fill: 0 },
+            };
+            append_line(&format_gfx(&recipe));
+            std::fs::write(root.join("shader-specs.code"), [code_record(&front), code_record(&back)].concat()).unwrap();
+            std::fs::write(root.join("expected-key"), tr.key.to_string()).unwrap();
+            assert_eq!(super::super::pcache::reuse_report()["source_create_calls"], 0);
+        } else {
+            load();
+            assert_eq!(gfx_learned(|g| g.recipes.len()), 1);
+            let (compute, graphics) = learned_work();
+            assert!(compute.is_empty());
+            assert_eq!(graphics.len(), 1, "fused code parts must be eligible for --precompile-all");
+            if phase == "prepare" {
+                super::super::compile::preparing_only();
+                assert!(prepare_gfx(graphics[0].0));
+                assert_eq!(GFX_DONE[3].load(Ordering::Relaxed), 0);
+                let report = super::super::pcache::reuse_report();
+                println!("mesh recipe prepare: {report}");
+                assert_eq!(report["source_create_calls"], 1);
+                assert_eq!(report["captured"], 1);
+            } else {
+                assert_eq!(phase, "lookup");
+                let r = gfx_learned(|g| g.recipes[0].1.clone());
+                let (spec, _) = gfx_specs(&r, 0, 0).unwrap();
+                let tr = stored_stage(r.vs, &r.vs_seen, 0, spec).unwrap();
+                assert_eq!(tr.key.to_string(), std::fs::read_to_string(root.join("expected-key")).unwrap());
+                super::super::exec::draw::replay_gfx_for_test((&tr, 0), None, &r.state).unwrap();
+                let report = super::super::pcache::reuse_report();
+                println!("mesh recipe lookup: {report}");
+                assert_eq!(report["binary_hits"], 1);
+                assert_eq!(report["source_create_calls"], 0);
+            }
+        }
+        super::super::trcache::flush();
+    }
+
+    #[test]
     fn graphics_lines_round_trip() {
         let stage = |ps: bool| StageSeen {
             user_sgprs: 12,
@@ -2908,6 +3117,9 @@ mod tests {
             resources: vec![ResSpec::Buffer { format: 0, dst_sel: 0 }, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: if ps { 0x2E4 } else { 0 } }, ResSpec::Sampler],
             pos_xform: if ps { 0 } else { 5 },
             learn: if ps { Learn::Pools(0) } else { Learn::No },
+            exact: None,
+            mode: None,
+            fused: None,
         };
         let r = GfxRecipe {
             vs: 0x1111,

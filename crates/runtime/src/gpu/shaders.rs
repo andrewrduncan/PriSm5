@@ -6328,6 +6328,27 @@ fn fused_pair<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
 /// program, its hash (covering both halves and the offset) and `Spec::fused_back`. Otherwise
 /// unchanged, offset 0. (Translated alone, the front half of a fused export and geometry pair
 /// draws nothing.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FusedCode {
+    pub front: u64,
+    pub back: u64,
+    pub offset: u64,
+}
+
+impl FusedCode {
+    pub(crate) fn hash(self) -> u64 {
+        self.front.rotate_left(11) ^ self.back.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.offset.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0004
+    }
+}
+
+// Addresses are used only to take verified copies when a pipeline records its recipe.
+static FUSED_CODE: Mutex<Option<HashMap<(u64, u64), (FusedCode, u64)>>> = Mutex::new(None);
+
+pub(crate) fn fused_code(addr: u64, hash: u64) -> Option<(FusedCode, u64)> {
+    FUSED_CODE.lock().as_ref().and_then(|m| m.get(&(addr, hash)).copied())
+}
+
 fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64) -> (Arc<Local<Vec<rdna::Inst>>>, u64, u32) {
     use std::cell::RefCell;
     thread_local! {
@@ -6353,7 +6374,9 @@ fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, 
     let key = (code_hash, back_hash, off);
     // (Salted: the jump is a branch, `branch_to_back_half`, and the back half's user SGPRs come from memory,
     // `USER_ADDR`; translations stored before stay unused.)
-    let hash = code_hash.rotate_left(11) ^ back_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ off.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0004;
+    let source = FusedCode { front: code_hash, back: back_hash, offset: off };
+    let hash = source.hash();
+    FUSED_CODE.lock().get_or_insert_with(HashMap::new).insert((addr, hash), (source, back));
     if let Some(v) = LINKED.with(|m| m.borrow().get(&key).cloned()) {
         return (Arc::new(Local(v)), hash, off as u32);
     }
@@ -9336,11 +9359,30 @@ fn a_shifted_recipe_fits_no_plan_and_a_good_one_gives_the_sessions_key() {
     assert!(translate_code_for_spec(&code, h, shifted).is_err());
 }
 
-pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, mut key_spec: Spec) -> Result<Arc<Translated>, String> {
+pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Arc<Translated>, String> {
+    translate_code_for_spec_mode(code, code_hash, key_spec, None)
+}
+
+pub(crate) fn captured_plan_mode(tr: &Translated, code_hash: u64) -> Option<u8> {
+    let salt = tr.program_hash ^ code_hash;
+    [GpuLoads::Cpu, GpuLoads::Data, GpuLoads::Vsharps].into_iter().position(|m| salt_of(m) == salt).map(|n| n as u8)
+}
+
+fn recipe_mode(code_hash: u64, mode: Option<u8>) -> Result<GpuLoads, String> {
+    match mode {
+        None => Ok(gpu_loads(code_hash)),
+        Some(0) => Ok(GpuLoads::Cpu),
+        Some(1) => Ok(GpuLoads::Data),
+        Some(2) => Ok(GpuLoads::Vsharps),
+        Some(n) => Err(format!("unknown stored scalar-load mode {n}")),
+    }
+}
+
+pub(crate) fn translate_code_for_spec_mode(code: &[u32], code_hash: u64, mut key_spec: Spec, mode: Option<u8>) -> Result<Arc<Translated>, String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
-    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
+    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ salt_of(recipe_mode(code_hash, mode)?);
     let cached = PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned());
     // (Decoded only when needed: the plan is cached, the program here.)
     let mut insts = None;
@@ -9373,6 +9415,25 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, mut key_spec
         return Err(why);
     }
     translate_kept(0, &insts, &plan, plan_key, spec_hash, &key_spec.clone(), key_spec)
+}
+
+pub(crate) fn translate_fused_for_spec(front: &[u32], back: &[u32], source: FusedCode, mut spec: Spec, mode: Option<u8>) -> Result<Arc<Translated>, String> {
+    if hash_words(front) != source.front || hash_words(back) != source.back || spec.fused_back != source.offset as u32 {
+        return Err("fused recipe code or link offset does not match its hashes/spec".into());
+    }
+    let front = rdna::decode_program(front).map_err(|e| e.0.to_string())?;
+    let back = rdna::decode_program(back).map_err(|e| e.0.to_string())?;
+    let mut insts = rdna::pcflow::link_decoded(rdna::pcflow::front_half(&front), &[(source.offset as i64, &back[..])]).map_err(|e| e.0.to_string())?;
+    rdna::pcflow::branch_to_back_half(&mut insts, source.offset as u32);
+    let code_hash = source.hash();
+    let how = recipe_mode(code_hash, mode)?;
+    let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ salt_of(how);
+    let plan = plan_once(plan_key, || rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, how, gpu_lengths()));
+    stored_holes(&mut spec, plan_key, &plan);
+    if let Some(why) = refused(&plan) { return Err(why); }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    spec.hash(&mut h);
+    translate_kept(0, &insts, &plan, plan_key, h.finish(), &spec.clone(), spec)
 }
 
 /// `program_hash` without keeping the decoded program (`gpu::precompile`

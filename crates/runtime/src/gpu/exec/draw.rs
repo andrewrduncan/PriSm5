@@ -2200,6 +2200,20 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
     gfx_pipe_with(&key, hkey, vs, ps, push_mode, &created).ok().map(|_| created.get())
 }
 
+/// Exercise the same lookup as a draw, including binary instantiation rather than the
+/// precompiler's cheaper "already stored" check.
+#[cfg(all(test, gpu_vulkan, unix))]
+pub(crate) fn replay_gfx_for_test(vs: StageTr, ps: Option<StageTr>, state: &GfxState) -> Result<(), String> {
+    let key = GfxKey { vs: vs.0.key, ps: ps.map_or(0, |p| p.0.key),
+        rect_gs: state.rect.then(|| rect_gs_mask(vs.0.out.param_mask, ps.map_or(0, |p| p.0.out.in_mask))),
+        colors: state.colors, blend: state.blend, masks: state.masks, depth: state.depth,
+        topology_class: state.topology_class, depth_clamp: state.depth_clamp, fill: state.fill };
+    let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| b.count).sum();
+    let push_mode = super::super::tune::push_desc() && bindings <= hal::caps().max_push_bindings;
+    let hkey = super::push_key(hash_gfx_key(&key), push_mode);
+    gfx_pipe_with(&key, hkey, vs, ps, push_mode, &std::cell::Cell::new(false)).map(|_| ())
+}
+
 /// The place among the pipelines the last sessions used (`pipeuse::ahead_rank`) of the graphics
 /// pipeline of stages with the translation keys `vs` and `ps` (0: none) and `state`, in a push
 /// mode whose pipeline the store holds; not for a rectangle list's (its key needs the
