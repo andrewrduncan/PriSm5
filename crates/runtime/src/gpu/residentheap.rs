@@ -8,7 +8,7 @@ type Key = ([u32; 8], u32);
 
 struct Watch(u32);
 impl Drop for Watch { fn drop(&mut self) { track::unwatch(self.0); } }
-struct Entry { image: hal::Image, view: hal::ImageView, slot: u32, directory: u32, watch: Option<Watch>, id: u64, _pin: Pin }
+struct Entry { image: hal::Image, view: hal::ImageView, array_view: Option<hal::ImageView>, slot: u32, directory: u32, watch: Option<Watch>, id: u64, _pin: Pin }
 struct Retired { entry: Entry, class: u32, ticket: crate::gpu::exec::QuietTicket }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Publication { pub generation: u32, pub directory_offset: u32 }
@@ -43,6 +43,42 @@ pub fn resident_wanted() -> bool {
     *ON.get_or_init(|| std::env::var("DS_RESIDENT_TABLES").ok().as_deref() == Some("1"))
 }
 pub fn resident_on() -> bool { on() && resident_wanted() }
+// A refusal closes eager admission for this process. Existing recordings retain their
+// immutable publications; subsequent command preparation uses the ordinary bindings.
+static ADMISSION_CLOSED: AtomicBool = AtomicBool::new(false);
+pub const PREPARE_LEGACY: &str = "resident publication refused before command issue";
+pub fn accepting() -> bool { resident_on() && !ADMISSION_CLOSED.load(Ordering::Acquire) }
+pub fn admission_closed() -> bool { ADMISSION_CLOSED.load(Ordering::Acquire) }
+pub fn close_admission(reason: &str) {
+    if ADMISSION_CLOSED.swap(true, Ordering::AcqRel) { return; }
+    crate::warn!("resident texture tables: {reason}; preparing this and subsequent commands with ordinary texture bindings");
+    let mut state = STATE.lock();
+    if let Some(s) = state.as_mut() {
+        for key in s.entries.keys().copied().collect::<Vec<_>>() { retire(s, key); }
+        s.snapshots.clear(); s.tables.clear(); s.refs.clear(); s.dirty.clear();
+        s.sources.clear(); s.ranges.clear(); s.ids.clear();
+    }
+}
+pub(super) fn completed() {
+    if !admission_closed() { return; }
+    if let Some(s) = STATE.lock().as_mut() { reclaim(s); }
+}
+
+/// Named bytes are a conservative sum over all descriptor views, including aliases.
+/// Keep half the effective device budget for ordinary targets/buffers and an additional
+/// eighth (at least 512 MiB) free while preparing new resident views. No budget report
+/// means ordinary bindings, rather than assuming an unlimited heap.
+fn memory_admission(named: u64, pending: u64, budget: Option<(u64, u64)>) -> Result<(), String> {
+    #[cfg(test)]
+    if REFUSE_NEXT.swap(false, Ordering::Relaxed) { return Err("forced resident budget refusal".into()); }
+    let Some((used, limit)) = budget else { return Err("no device-memory budget is available".into()); };
+    let reserve = (limit / 8).max(512 << 20);
+    if named > (limit / 2).min(12 << 30) || pending.saturating_add(reserve) > limit.saturating_sub(used) {
+        return Err(format!("resident memory admission refused: {} MiB named, {} MiB pending, {} MiB used / {} MiB budget, {} MiB reserve", named >> 20, pending >> 20, used >> 20, limit >> 20, reserve >> 20));
+    }
+    Ok(())
+}
+
 
 fn valid(words: &[u32; 8]) -> Option<(super::super::desc::Tsharp, u64)> {
     if words[3] >> 28 < 8 { return None; }
@@ -72,12 +108,16 @@ fn retire(s: &mut State, key: Key) {
     }
 }
 
+// A 2D entry also names its array view at the same slot. Sharing the free pool
+// with native array entries prevents either view from overwriting the other.
+fn slot_family(class: u32) -> u32 { if (3..6).contains(&class) { class - 3 } else { class } }
+
 fn reclaim(s: &mut State) {
     let mut i = 0;
     while i < s.retired.len() {
         if !super::super::exec::quiet_done(&mut s.retired[i].ticket) { i += 1; continue; }
         let r = s.retired.swap_remove(i);
-        s.free.entry(r.class).or_default().push(r.entry.slot);
+        s.free.entry(slot_family(r.class)).or_default().push(r.entry.slot);
     }
     let mut i = 0;
     while i < s.retired_blocks.len() {
@@ -120,7 +160,7 @@ fn source_changes(s: &mut State) {
 /// Failure retains pending work and returns an error; it never substitutes a zero image for
 /// a valid descriptor. Null/malformed descriptors deliberately have no heap entry.
 pub fn prepare_resident(im: &mut super::super::images::Images, frame: u64, tables: &[(Table, u32)], images: &mut Vec<hal::Image>) -> Result<Publication, String> {
-    if !resident_on() { return Err("resident texture tables are unavailable".into()); }
+    if !accepting() { return Err("resident texture tables are unavailable or admission is closed".into()); }
     super::super::residenttables::observe_sources();
     let mut state = STATE.lock();
     let s = state.get_or_insert_with(State::default);
@@ -192,8 +232,9 @@ pub fn prepare_resident(im: &mut super::super::images::Images, frame: u64, table
                 return Err("resident texture directory key collision".into());
             }
         }
-        let limit = hal::budget_share(1, 12u64 << 30);
-        if bytes > limit { return Err(format!("resident texture publication waits for memory: {} MiB named, limit {} MiB", bytes >> 20, limit >> 20)); }
+        // A changed view can need a replacement while its old publication is in flight.
+        let pending = s.dirty.iter().filter(|k| s.refs.contains_key(k)).filter_map(|(w, _)| valid(w).filter(|(t, n)| super::super::cp::guest_readable(t.base, *n) || !im.reads_guest(t)).map(|(_, n)| n)).fold(0u64, u64::saturating_add);
+        memory_admission(bytes, pending, hal::device_budget())?;
         ranges(s);
         s.admitted = true;
     }
@@ -243,8 +284,13 @@ pub fn prepare_resident(im: &mut super::super::images::Images, frame: u64, table
         };
         let (dim, _) = class_shape(key.1);
         let (view, image) = im.view_as(&t, false, frame, Some(view_dim(dim)))?;
-        if s.entries.get(&key).is_some_and(|e| e.view == view && e.image == image) { s.dirty.remove(&key); continue; }
-        prepared.push((key, view, image, Pin::new(image), watch, id));
+        let array_view = if t.ty == 9 {
+            let (array, owner) = im.view_as(&t, false, frame, Some(hal::ViewDim::D2Array))?;
+            if owner != image { return Err("compatible resident views require the same image owner".into()); }
+            Some(array)
+        } else { None };
+        if s.entries.get(&key).is_some_and(|e| e.view == view && e.array_view == array_view && e.image == image) { s.dirty.remove(&key); continue; }
+        prepared.push((key, view, array_view, image, Pin::new(image), watch, id));
     }
     if !h.zeros {
         let dev = &super::super::vk::ctx().device;
@@ -262,7 +308,7 @@ pub fn prepare_resident(im: &mut super::super::images::Images, frame: u64, table
         let mut next = h.next;
         let mut free = s.free.clone();
         let mut allocations = Vec::new();
-        for (key, _, _, _, _, _) in &prepared {
+        for (key, _, _, _, _, _, _) in &prepared {
             let start = runtime_image_start(runtime_image_key(&key.0));
             let e = match s.entries.get(key) {
                 Some(old) => old.directory,
@@ -272,24 +318,35 @@ pub fn prepare_resident(im: &mut super::super::images::Images, frame: u64, table
                 }).ok_or("resident directory full")?,
             };
             reserved.insert(e);
-            let slot = match free.entry(key.1).or_default().pop() {
+            let family = slot_family(key.1) as usize;
+            let slot = match free.entry(family as u32).or_default().pop() {
                 Some(slot) => slot,
-                None => { let n = next[key.1 as usize]; if n >= RUNTIME_HEAP_LEN { return Err("resident descriptor class full; waiting for older generations".into()); } next[key.1 as usize] += 1; n }
+                None => {
+                    let n = if key.1 < 6 { next[family].max(next[family + 3]) } else { next[family] };
+                    if n >= RUNTIME_HEAP_LEN { return Err("resident descriptor class full; waiting for older generations".into()); }
+                    next[family] = n + 1;
+                    if key.1 < 6 { next[family + 3] = n + 1; }
+                    n
+                }
             };
             allocations.push((slot, e));
         }
         h.next = next;
         s.free = free;
-        for ((key, view, image, pin, watch, id), (slot, directory)) in prepared.into_iter().zip(allocations) {
+        for ((key, view, array_view, image, pin, watch, id), (slot, directory)) in prepared.into_iter().zip(allocations) {
             let info = [hal::image_binding(view)];
             unsafe { super::super::vk::ctx().device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.sets[0]).dst_binding(1+key.1).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)], &[]) };
+            if let Some(array) = array_view {
+                let info = [hal::image_binding(array)];
+                unsafe { super::super::vk::ctx().device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.sets[0]).dst_binding(1+key.1+3).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)], &[]) };
+            }
             let watch = watch.or_else(|| s.entries.get_mut(&key).and_then(|old| old.watch.take())).unwrap();
             retire(s, key);
             let at = 4 * directory as usize;
             let hash = runtime_image_key(&key.0);
             s.directory[at..at+4].copy_from_slice(&[hash.0, hash.1, slot, key.1 | generation << 8]);
             s.ids.insert(id, key);
-            s.entries.insert(key, Entry { image, view, slot, directory, watch: Some(watch), id, _pin: pin });
+            s.entries.insert(key, Entry { image, view, array_view, slot, directory, watch: Some(watch), id, _pin: pin });
             s.dirty.remove(&key);
         }
         let directory_offset = RESIDENT_DIRECTORY_BASE + block * RESIDENT_DIRECTORY_WORDS;
@@ -318,9 +375,28 @@ pub fn resident_line() -> String {
     let Some(h) = heap.as_ref() else { return String::new() };
     let misses = unsafe { std::ptr::read_volatile(h.dir.add((RUNTIME_DIR_HEADER + 1) as usize)) };
     let bytes = s.refs.keys().filter_map(|(w, _)| valid(w).map(|(_, n)| n)).fold(0u64, u64::saturating_add);
-    format!("    resident texture tables: {} tables, {} images, {} retired versions, {} pending updates, generation {}, {} MiB named, GPU lookup misses {}\n", s.tables.len(), s.entries.len(), s.retired.len(), s.dirty.len(), h.generation, bytes >> 20, misses)
+    let closed = if admission_closed() { " (admission closed; ordinary bindings)" } else { "" };
+    format!("    resident texture tables{closed}: {} tables, {} images, {} retired versions, {} pending updates, generation {}, {} MiB named, GPU lookup misses {}\n", s.tables.len(), s.entries.len(), s.retired.len(), s.dirty.len(), h.generation, bytes >> 20, misses)
 }
 
 #[cfg(test)]
 #[path = "residentheap_test.rs"]
 mod tests;
+
+#[cfg(test)]
+static REFUSE_NEXT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    #[test]
+    fn effective_budget_reserves_room_on_small_cards() {
+        let gib = 1u64 << 30;
+        assert!(memory_admission(1318 << 20, 1318 << 20, Some((4*gib, 8*gib))).is_ok());
+        assert!(memory_admission(1318 << 20, 1318 << 20, Some((7*gib, 8*gib))).is_err());
+        assert!(memory_admission(5*gib, 0, Some((gib, 8*gib))).is_err());
+        assert!(memory_admission(gib, 0, Some((7*gib+1, 8*gib))).is_err());
+        assert!(memory_admission(gib, 0, None).is_err());
+        assert!(memory_admission(1318 << 20, 1318 << 20, Some((8*gib, 16*gib))).is_ok());
+    }
+}

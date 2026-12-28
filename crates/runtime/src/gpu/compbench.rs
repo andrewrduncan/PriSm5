@@ -641,7 +641,7 @@ fn spec_hash(s: &rdna::translate::Spec) -> u64 {
 }
 
 /// `--precompile-all [threads]`: every compute program of the game's shader
-/// files with a shader object (`bundle_compute`) is translated (not kept)
+/// files with a shader object (`bundle_compute`) has its translation kept on disk
 /// and its pipeline made through the pipeline store under the key its
 /// dispatches look up, the largest first, on `threads` threads (default 8):
 /// later sessions then find it instead of compiling it at the program's
@@ -890,6 +890,7 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
         compile_ns.load(Relaxed) as f64 / 1e9,
         failed.load(Relaxed)
     );
+    crate::info!("precompile all: {}", super::shaders::preparation_retention_line());
     if let Some(p) = progress {
         let _ = std::fs::write(p, format!("{} {}\n{} {}\n", all, all, total_words, total_words));
     }
@@ -968,12 +969,15 @@ fn work_item(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64,
         // (One the store holds, as an earlier stage of the shader preparation left it: its key
         // looked up before translating, `shaders::translate_code_unkept`'s.)
         let plan_key = h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56;
-        if store_trusted() && super::exec::compute_key_prepared(plan_key ^ spec_hash(spec).rotate_left(1)) {
+        let pipeline_held = store_trusted() && super::exec::compute_key_prepared(plan_key ^ spec_hash(spec).rotate_left(1));
+        if pipeline_held && super::shaders::prepared_translation_present(*h, spec) {
             STORED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return (0, *n as u64, true);
         }
         let t = Instant::now();
-        let r = super::shaders::translate_code_unkept(code, *h, spec.clone()).and_then(|tr| super::exec::store_compute_pipeline(&tr));
+        let r = super::shaders::translate_code_prepared(code, *h, spec.clone()).and_then(|tr| {
+            if pipeline_held { Ok(std::time::Duration::ZERO) } else { super::exec::store_compute_pipeline(&tr) }
+        });
         match r {
             Ok(d) => (d.as_nanos() as u64, *n as u64, true),
             Err(e) => {
@@ -1231,12 +1235,9 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         recipes.truncate(n);
         crate::warn!("precompile all: DS_PRECOMPILE_LIMIT={n}: the list cut to its first {n} compute and graphics items (a test)");
     }
-    // (Those the store holds, as an earlier step of the shader preparation left them, out: the
-    // list and its progress are the work left. `work_item` looks again for those made since.)
+    // Translation validation inflates and decodes a module: do it in work_item's workers,
+    // after progress starts, instead of serially scanning thousands of files here.
     let listed = progs.len();
-    if store_trusted() {
-        progs.retain(|(h, _, spec, _)| !super::exec::compute_key_prepared(h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ spec_hash(spec).rotate_left(1)));
-    }
     let held = listed - progs.len();
     // (`DS_PREPARE_RECENT=1`: only the compute pipelines recent sessions used (`pipeuse::recent`,
     // `DS_PIPE_RECENT` sessions) and no graphics: after an update that translates differently, what

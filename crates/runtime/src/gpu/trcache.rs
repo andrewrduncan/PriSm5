@@ -754,6 +754,43 @@ pub fn written(plan_key: u64, spec_hash: u64) -> Option<bool> {
     path(plan_key, spec_hash).map(|p| p.exists())
 }
 
+/// A runtime-heap output cannot be serialized. Remember that decision under its full
+/// translation key so a held pipeline does not cause another preparation every time.
+pub(super) fn runtime_heap_translation(plan: u64, spec: u64) -> bool {
+    path(plan, spec).is_some_and(|p| std::fs::read(p.with_extension("heaps")).is_ok_and(|b| b == b"DSTRHEAP1"))
+}
+
+pub(super) fn note_runtime_heap_translation(plan: u64, spec: u64) -> Result<(), String> {
+    let Some(p) = path(plan, spec) else { return Ok(()) };
+    let p = p.with_extension("heaps");
+    std::fs::write(&p, b"DSTRHEAP1").map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// Diagnostic for the serial scan removed from standalone preparation. The manifest is
+/// supplied outside the repository; no saved shader material is part of the test.
+#[cfg(unix)]
+#[test]
+#[ignore = "timing diagnostic over 5,022 saved translation files"]
+fn preparation_presence_scan_time() {
+    let manifest = std::env::var_os("PRISM_PREPARATION_SCAN_FILES").expect("file manifest");
+    let files = std::fs::read_to_string(manifest).unwrap();
+    let files: Vec<_> = files.lines().collect();
+    assert_eq!(files.len(), 5022);
+    let t = std::time::Instant::now();
+    let (mut valid, mut bytes) = (0, 0usize);
+    for file in &files {
+        let name = std::path::Path::new(file).file_name().unwrap().to_str().unwrap();
+        let mut fields = name.split(['-', '.']);
+        let plan = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let spec = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let z = std::fs::read(file).unwrap();
+        bytes += z.len();
+        let out = miniz_oxide::inflate::decompress_to_vec(&z).ok().and_then(|b| decode(&b, plan, spec));
+        valid += out.is_some() as usize;
+    }
+    println!("preparation serial scan: {} files, {valid} decoded, {bytes} compressed bytes, {:.3} ms; new work_list does zero translation file reads/decodes (worker checks only)", files.len(), t.elapsed().as_secs_f64() * 1000.0);
+}
+
 /// Keeps `out` as the translation of (`plan_key`, `spec_hash`): deflated and
 /// written by the `trcache-write` thread.
 pub fn store(plan_key: u64, spec_hash: u64, out: &Output) {
@@ -791,7 +828,8 @@ fn writer() {
 
 fn write_entry(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let z = miniz_oxide::deflate::compress_to_vec(bytes, 1);
-    let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = p.with_extension(format!("{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let result = std::fs::write(&tmp, &z).and_then(|_| std::fs::rename(&tmp, p));
     if result.is_ok() {
         STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -803,8 +841,10 @@ fn write_entry(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// On return the result is in the same store the live translator reads.
-#[cfg(unix)]
 pub(super) fn store_prebuilt(plan: u64, spec: u64, out: &Output) -> Result<(), String> {
+    if out.spirv.first() != Some(&0x0723_0203) || out.spirv.len() < 5 {
+        return Err("prepared translation has no SPIR-V module".into());
+    }
     if out.runtime_heaps != 0 {
         return Err("run-time image heaps are not kept in the store".into());
     }
@@ -1020,7 +1060,9 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
         return None;
     }
     let n = r.u32()? as usize;
+    if n < 5 { return None; }
     let words = r.take(4 * n)?;
+    if words[..4] != 0x0723_0203u32.to_le_bytes() { return None; }
     let spirv: Vec<u32> = words.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     let nb = r.u32()? as usize;
     let mut bindings = Vec::with_capacity(nb.min(4096));

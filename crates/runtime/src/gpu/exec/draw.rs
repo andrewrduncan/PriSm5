@@ -2200,6 +2200,20 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
     gfx_pipe_with(&key, hkey, vs, ps, push_mode, &created).ok().map(|_| created.get())
 }
 
+/// Exercise the same lookup as a draw, including binary instantiation rather than the
+/// precompiler's cheaper "already stored" check.
+#[cfg(all(test, gpu_vulkan, unix))]
+pub(crate) fn replay_gfx_for_test(vs: StageTr, ps: Option<StageTr>, state: &GfxState) -> Result<(), String> {
+    let key = GfxKey { vs: vs.0.key, ps: ps.map_or(0, |p| p.0.key),
+        rect_gs: state.rect.then(|| rect_gs_mask(vs.0.out.param_mask, ps.map_or(0, |p| p.0.out.in_mask))),
+        colors: state.colors, blend: state.blend, masks: state.masks, depth: state.depth,
+        topology_class: state.topology_class, depth_clamp: state.depth_clamp, fill: state.fill };
+    let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| b.count).sum();
+    let push_mode = super::super::tune::push_desc() && bindings <= hal::caps().max_push_bindings;
+    let hkey = super::push_key(hash_gfx_key(&key), push_mode);
+    gfx_pipe_with(&key, hkey, vs, ps, push_mode, &std::cell::Cell::new(false)).map(|_| ())
+}
+
 /// The place among the pipelines the last sessions used (`pipeuse::ahead_rank`) of the graphics
 /// pipeline of stages with the translation keys `vs` and `ps` (0: none) and `state`, in a push
 /// mode whose pipeline the store holds; not for a rectangle list's (its key needs the
@@ -2648,6 +2662,11 @@ pub fn async_gfx_work() -> (usize, u64, u64) {
     let pending = ASYNC_GFX.lock().as_ref().map_or(0, |s| s.pending.len().max(s.jobs.len() + s.ahead.len()));
     let s = |i: usize| ASYNC_GFX_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
     (pending, s(3) + s(7), s(0))
+}
+
+/// The background workers' queued pipelines that no store holds (`crate::shaderprog`).
+pub fn async_gfx_builds() -> u64 {
+    ASYNC_GFX.lock().as_ref().map_or(0, |s| s.jobs.iter().chain(&s.ahead).filter(|j| !j.stored).count() as u64)
 }
 
 /// Whether a key's stored pipeline passed the inline budget and is still being made (its draws
@@ -4187,6 +4206,21 @@ impl Exec {
     }
 
     fn draw_inner(&mut self, cp: &Cp, a: &DrawArgs, fg_hudless: bool) -> Result<bool, String> {
+        let mut fg_done = false;
+        let r = self.draw_prepare(cp, a, fg_hudless, &mut fg_done);
+        #[cfg(gpu_vulkan)]
+        if r.as_ref().is_err_and(|e| e == super::super::rtimages::PREPARE_LEGACY) {
+            // The refusal is returned by image binding, before this command's draw,
+            // depth/stencil/blending, or write notes. Rebuild its preparation once.
+            // A separately issued HUDless composite is preserved across this retry.
+            self.delta.at = None; self.draw_same = false; self.bind_reuse = None; self.bind_only = None;
+            for b in std::mem::take(&mut self.draw_bounds) { self.recycle(b); }
+            return self.draw_prepare(cp, a, fg_hudless, &mut fg_done);
+        }
+        r
+    }
+
+    fn draw_prepare(&mut self, cp: &Cp, a: &DrawArgs, fg_hudless: bool, fg_done: &mut bool) -> Result<bool, String> {
         self.fe2_min_want = u32::MAX;
         let mut read_from = super::done_seq();
         let delta_at = self.delta.at.take();
@@ -4277,7 +4311,7 @@ impl Exec {
         let fg_composite = { let _ = fg_hudless; false };
         if fg_composite && self.held { self.stop("frame generation pre-UI snapshot"); return Err(super::STOPPED.into()); }
         #[cfg(unix)]
-        if fg_composite && !fg_hudless {
+        if fg_composite && !fg_hudless && !*fg_done {
             // The final SDR shader reads the scene AND the UI and applies gamma. With
             // a transparent UI input it writes the exact HUDless display colour. The
             // real draw below overwrites the temporary output in the same command order.
@@ -4289,6 +4323,8 @@ impl Exec {
                 Err(e) => crate::gpu::framegen::note("HUDless draw failed", e),
             }
         }
+
+        *fg_done = true;
 
         // Stages prepared ahead by the workers (`gpu::ahead`) when they still
         // hold, else here. A draw whose arguments the GPU reads takes the
@@ -4545,6 +4581,8 @@ impl Exec {
             super::super::lodstats::bound(&p.resources);
             ps = Some(p);
         }
+        vs = shaders::ordinary_after_refusal(vs)?;
+        ps = ps.map(shaders::ordinary_after_refusal).transpose()?;
         self.sync_readers = [vs.addr, ps.as_ref().map_or(0, |p| p.addr)];
         // (Again after a new preparation: pointers it found changed lead to other reads.)
         for _ in 0..super::SYNC_ROUNDS {
@@ -6517,6 +6555,7 @@ impl Exec {
         };
         let at = (self.batch_count, self.cmd_uses.get());
         let Some(g) = r.gpu.as_ref() else { return Ok(None) };
+        if g.stages.iter().any(|p| p.has_resident_tables()) { return Ok(None); }
         if g.pair != (vs_addr, ps_addr) || !r.appendable || r.fresh || (r.batch, r.uses) != at || r.n >= r.max || r.index.is_some() != a.index.is_some() || a.base_inst != g.base_inst || self.rendering.is_none() || self.stopped || [cp.reg(Space::Sh, 0x8B), cp.reg(Space::Sh, 0x0B)] != g.rsrc2 {
             stats[3].fetch_add(1, Ordering::Relaxed);
             return Ok(None);

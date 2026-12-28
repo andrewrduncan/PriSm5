@@ -26,7 +26,7 @@
 use super::hal;
 #[path = "residentheap.rs"]
 mod resident;
-pub use resident::{resident_wanted, resident_on, prepare_resident, resident_line};
+pub use resident::{accepting as resident_accepting, admission_closed as resident_admission_closed, close_admission as resident_close_admission, PREPARE_LEGACY, resident_wanted, resident_on, prepare_resident, resident_line};
 use ash::vk;
 use parking_lot::Mutex;
 use rdna::translate::{
@@ -158,7 +158,11 @@ pub fn layout() -> Option<[vk::DescriptorSetLayout; 2]> {
         match make() {
             Ok(h) => *g = Some(h),
             Err(e) => {
-                crate::error!("run-time images: the heap could not be made ({e}); programs with them are refused");
+                if resident_wanted() {
+                    drop(g);
+                    resident::close_admission(&format!("shared heap allocation failed: {e}"));
+                }
+                else { crate::error!("run-time images: the heap could not be made ({e}); programs with them are refused"); }
                 ON.store(false, Ordering::Relaxed);
                 rdna::analysis::set_runtime_images(false);
                 return None;
@@ -260,6 +264,7 @@ pub fn bind(cmd: hal::CmdBuffer, at: hal::BindPoint, layout: hal::PipelineLayout
 /// one noted for them: a record of a batch still running may be half written), the ring and
 /// the noted keys cleared (a miss lost to the clearing is noted again).
 pub fn completed() {
+    resident::completed();
     if !on() || resident_on() {
         return;
     }

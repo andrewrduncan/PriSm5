@@ -2657,7 +2657,7 @@ mod pool {
 impl Found {
     pub fn has_resident_tables(&self) -> bool {
         #[cfg(gpu_vulkan)]
-        { super::rtimages::resident_on() && self.resources.iter().any(|r| matches!(r, Resolved::ResidentTable { .. })) }
+        { super::rtimages::resident_wanted() && self.resources.iter().any(|r| matches!(r, Resolved::ResidentTable { .. })) }
         #[cfg(not(gpu_vulkan))]
         { false }
     }
@@ -2687,6 +2687,20 @@ pub struct Prepared {
     /// Where it was made, for `DS_FE2_CALLERS` (`fe2::StageSource`): 1 by
     /// the thread binding it, 2 ahead by a worker (`gpu::ahead`).
     pub ahead: u8,
+}
+
+/// Cached preparations made before an admission refusal cannot keep their resident
+/// specialization: rebuild resource reads and translation using the original unlinked code.
+/// This is called before the normal read/hazard synchronization of the replacement command.
+pub fn ordinary_after_refusal(p: Prepared) -> Result<Prepared, String> {
+    #[cfg(gpu_vulkan)]
+    if super::rtimages::resident_admission_closed() && p.has_resident_tables() {
+        let mut spec = p.tr.spec.clone();
+        spec.resources.clear();
+        let (insts, hash) = program_local(p.addr)?;
+        return prepare(p.addr, insts, hash, &p.user, &mut spec, 0);
+    }
+    Ok(p)
 }
 
 impl Clone for Prepared {
@@ -4507,6 +4521,10 @@ pub fn prep_parts_line() -> String {
 }
 
 pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
+    ordinary_after_refusal(prepare_compute_budget_inner(cp, wave64)?)
+}
+
+fn prepare_compute_budget_inner<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
     if super::tune::r2() && matches!(super::tune::gpu_chains(), 0 | 3) && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && FORCE_BATCHED.with(|f| f.get()) == 0 && tess_pass() == 0 {
         return prepare_compute_r2(cp, wave64);
     }
@@ -5578,6 +5596,10 @@ fn vertex_words<R: RegRead + ?Sized>(cp: &R, code_hash: u64, user_sgprs: u16, us
 
 /// Resolves and translates the pixel shader bound on `cp`.
 pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    ordinary_after_refusal(prepare_ps_budget_inner(cp)?)
+}
+
+fn prepare_ps_budget_inner<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     VERTEX_WORDS_OF.with(|c| c.set(0));
     match prepare_ps_once(cp) {
         // (Its plan was made just now: `vertex_words` knows it from here on.)
@@ -6247,6 +6269,10 @@ fn tess_spec(spec: &mut Spec) {
 
 /// Resolves and translates the NGG (vertex) shader bound on `cp`.
 pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    ordinary_after_refusal(prepare_ngg_budget_inner(cp)?)
+}
+
+fn prepare_ngg_budget_inner<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     // (A fused pair takes the full path: its program is two halves.)
     if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() && tess_pass() == 0 {
         let addr = ngg_addr_of(cp);
@@ -6328,6 +6354,56 @@ fn fused_pair<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
 /// program, its hash (covering both halves and the offset) and `Spec::fused_back`. Otherwise
 /// unchanged, offset 0. (Translated alone, the front half of a fused export and geometry pair
 /// draws nothing.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FusedCode {
+    pub front: u64,
+    pub back: u64,
+    pub offset: u64,
+}
+
+impl FusedCode {
+    pub(crate) fn hash(self) -> u64 {
+        self.front.rotate_left(11) ^ self.back.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.offset.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0004
+    }
+}
+
+// Addresses are used only to take verified copies when a pipeline records its recipe.
+static FUSED_CODE: Mutex<Option<HashMap<(u64, u64), (FusedCode, u64)>>> = Mutex::new(None);
+
+pub(crate) fn fused_code(addr: u64, hash: u64) -> Option<(FusedCode, u64)> {
+    FUSED_CODE.lock().as_ref().and_then(|m| m.get(&(addr, hash)).copied())
+}
+
+/// A cached link may run at another address. Record that identity once per thread,
+/// without taking the global metadata lock for every draw of the same pair.
+pub(super) fn remember_fused(addr: u64, hash: u64, back: u64, source: FusedCode) -> bool {
+    use std::cell::RefCell;
+    thread_local! {
+        static SEEN: RefCell<std::collections::HashSet<(u64, u64, u64)>> = RefCell::new(Default::default());
+    }
+    let first = SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        let key = (addr, hash, back);
+        if s.contains(&key) { return false; }
+        if s.len() >= 4096 { s.clear(); }
+        s.insert(key)
+    });
+    if first { FUSED_CODE.lock().get_or_insert_with(HashMap::new).insert((addr, hash), (source, back)); }
+    first
+}
+
+#[test]
+fn a_fused_link_records_new_addresses_without_relocking_each_draw() {
+    let source = FusedCode { front: 0x1234, back: 0x5678, offset: 0x100 };
+    let hash = source.hash();
+    assert!(remember_fused(0x5000, hash, 0x5100, source));
+    for _ in 0..1000 { assert!(!remember_fused(0x5000, hash, 0x5100, source)); }
+    assert!(remember_fused(0x6000, hash, 0x6100, source));
+    assert_eq!(fused_code(0x5000, hash), Some((source, 0x5100)));
+    assert_eq!(fused_code(0x6000, hash), Some((source, 0x6100)));
+}
+
 fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64) -> (Arc<Local<Vec<rdna::Inst>>>, u64, u32) {
     use std::cell::RefCell;
     thread_local! {
@@ -6353,7 +6429,9 @@ fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, 
     let key = (code_hash, back_hash, off);
     // (Salted: the jump is a branch, `branch_to_back_half`, and the back half's user SGPRs come from memory,
     // `USER_ADDR`; translations stored before stay unused.)
-    let hash = code_hash.rotate_left(11) ^ back_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ off.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0004;
+    let source = FusedCode { front: code_hash, back: back_hash, offset: off };
+    let hash = source.hash();
+    remember_fused(addr, hash, back, source);
     if let Some(v) = LINKED.with(|m| m.borrow().get(&key).cloned()) {
         return (Arc::new(Local(v)), hash, off as u32);
     }
@@ -8617,7 +8695,7 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
     // (Kept across runs: `gpu::trcache`.)
     // (Not for a plan with run-time images or samplers: the store never holds one with them, and one
     // kept while they were off, a default sampler in their place, has the same key.)
-    let heap = !plan.runtime_samplers.is_empty() || plan.resources.iter().any(|r| r.kind == ResKind::RuntimeImage) || spec.resources.iter().any(|r| matches!(r, ResSpec::ResidentImage { .. }));
+    let heap = has_runtime_heaps(plan, spec);
     let out = match (!heap).then(|| super::trcache::load(plan_key, spec_hash)).flatten() {
         Some(o) => {
             if super::trcache::verify() {
@@ -9029,6 +9107,12 @@ pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec
 }
 
 fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: &Spec) -> Result<(Vec<rdna::Inst>, Plan, Output), String> {
+    let (insts, plan) = stored_plan(code, code_hash, plan_key, key_spec)?;
+    let out = translate::translate(&insts, &plan, key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?;
+    Ok((insts, plan, out))
+}
+
+fn stored_plan(code: &[u32], code_hash: u64, plan_key: u64, key_spec: &Spec) -> Result<(Vec<rdna::Inst>, Plan), String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
@@ -9037,8 +9121,184 @@ fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: 
     if let Some(why) = refused(&plan) {
         return Err(why);
     }
-    let out = translate::translate(&insts, &plan, key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?;
-    Ok((insts, plan, out))
+    Ok((insts, plan))
+}
+
+fn has_runtime_heaps(plan: &Plan, spec: &Spec) -> bool {
+    !plan.runtime_samplers.is_empty() || plan.resources.iter().any(|r| r.kind == ResKind::RuntimeImage)
+        || spec.resources.iter().any(|r| matches!(r, ResSpec::ResidentImage { .. }))
+}
+
+/// Called in preparation workers, never in the serial work-list construction. A disabled
+/// store needs no disk result; runtime heaps have an explicit not-serializable marker.
+pub(crate) fn prepared_translation_present(code_hash: u64, spec: &Spec) -> bool {
+    let (plan, hash) = stored_spec_keys(code_hash, spec);
+    super::trcache::written(plan, hash).is_none()
+        || super::trcache::runtime_heap_translation(plan, hash)
+        || super::trcache::load(plan, hash).is_some()
+}
+
+static PREPARATION_TRANSLATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREPARATION_NOT_KEPT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(crate) fn preparation_retention_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!("{} translations not kept: run-time heaps; {} translation writes failed (pipelines still prepared)",
+        PREPARATION_NOT_KEPT[0].load(Relaxed), PREPARATION_NOT_KEPT[1].load(Relaxed))
+}
+
+fn preparation_write_warning(error: String) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if PREPARATION_NOT_KEPT[1].fetch_add(1, Relaxed) == 0 {
+        crate::warn!("precompile all: translation not kept ({error}); pipeline preparation continues");
+    }
+}
+
+fn keep_prepared_output(plan: u64, hash: u64, out: &Output) {
+    if super::trcache::written(plan, hash).is_none() { return; }
+    if out.runtime_heaps != 0 {
+        PREPARATION_NOT_KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = super::trcache::note_runtime_heap_translation(plan, hash) { preparation_write_warning(e); }
+    } else if let Err(e) = super::trcache::store_prebuilt(plan, hash, out) {
+        preparation_write_warning(e);
+    }
+}
+
+/// Keep the disk result, without retaining thousands of translations in memory. Failure to
+/// serialize or write this optional result must not prevent preparing its pipeline.
+pub(crate) fn translate_code_prepared(code: &[u32], code_hash: u64, spec: Spec) -> Result<Translated, String> {
+    let (plan_key, spec_hash) = stored_spec_keys(code_hash, &spec);
+    let (insts, plan) = stored_plan(code, code_hash, plan_key, &spec)?;
+    let out = match (!has_runtime_heaps(&plan, &spec)).then(|| super::trcache::load(plan_key, spec_hash)).flatten() {
+        Some(out) => out,
+        None => {
+            let out = translate::translate(&insts, &plan, &spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", spec.stage))?;
+            PREPARATION_TRANSLATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            keep_prepared_output(plan_key, spec_hash, &out);
+            out
+        }
+    };
+    Ok(translated(&insts, out, &Arc::new(plan), plan_key, spec_hash, spec))
+}
+
+/// A graphics recipe must leave its stages on disk even when its pipeline was held.
+pub(crate) fn keep_prepared_translation(tr: &Translated) {
+    let (plan, hash) = kept_key(tr);
+    if super::trcache::written(plan, hash).is_some() && (tr.out.runtime_heaps != 0 || super::trcache::load(plan, hash).is_none()) {
+        let mut out = tr.out.clone();
+        out.spirv = tr.spirv().into_owned();
+        keep_prepared_output(plan, hash, &out);
+    }
+}
+
+#[test]
+fn preparation_keeps_pipelines_when_translation_storage_is_unavailable() {
+    const NAME: &str = "gpu::shaders::preparation_keeps_pipelines_when_translation_storage_is_unavailable";
+    const CHILD: &str = "PRISM_PREPARATION_RETENTION_TEST";
+    let Ok(mode) = std::env::var(CHILD) else {
+        for mode in ["disabled", "heaps", "write-failure"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"]).env(CHILD, mode).status().unwrap();
+            assert!(status.success(), "retention case {mode}");
+        }
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("prism-preparation-retention-{}", std::process::id()));
+    if mode != "disabled" { super::trcache::set_dir(root.clone()); }
+    let code = [0xbf81_0000];
+    let hash = hash_words(&code);
+    let spec = Spec::compute([1, 1, 1]);
+    if mode == "disabled" {
+        assert!(prepared_translation_present(hash, &spec), "disabled store must not cause repeated preparation");
+        assert!(!translate_code_prepared(&code, hash, spec).unwrap().spirv().is_empty());
+        return;
+    }
+    assert!(!prepared_translation_present(hash, &spec));
+    let reference = translate_code_unkept(&code, hash, spec.clone()).unwrap();
+    if mode == "heaps" {
+        let op = |table: &[(u16, &str)], name: &str| table.iter().find(|(_, n)| n.split('/').next() == Some(name)).unwrap().0 as u32;
+        let code = [0x7E04_0500, 0xF40C_0401, 0xFA00_0000, 0xBF8C_C07F,
+            (0x3C << 26) | (op(rdna::tables::MIMG, "image_sample_lz") << 18) | (0xF << 8) | (1 << 3),
+            4 << 8 | 4 << 16 | 2 << 21,
+            (0x38 << 26) | (op(rdna::tables::MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+            4 << 8 | 3 << 16 | 0x80 << 24, 0xBF81_0000];
+        rdna::analysis::runtime_images_here(true);
+        let hash = hash_words(&code);
+        let insts = rdna::decode_program(&code).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 16, 0, GpuLoads::Cpu, gpu_lengths());
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let spec = Spec { user_sgprs: 16, resources: plan.resources.iter().map(|r| match r.kind {
+            ResKind::RuntimeImage => ResSpec::Image { dim: ImageDim::D2, class: rdna::translate::NumClass::Float, depth: false, order: 0 },
+            ResKind::Sampler => ResSpec::Sampler,
+            _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+        }).collect(), ..Spec::compute([64, 1, 1]) };
+        let heap = translate_code_prepared(&code, hash, spec.clone()).expect("runtime heaps must still produce pipeline input");
+        assert_ne!(heap.out.runtime_heaps, 0);
+        assert!(!heap.spirv().is_empty());
+        let (plan, sh) = stored_spec_keys(hash, &spec);
+        assert!(prepared_translation_present(hash, &spec));
+        assert!(super::trcache::runtime_heap_translation(plan, sh));
+        assert!(super::trcache::load(plan, sh).is_none());
+        assert_eq!(PREPARATION_NOT_KEPT[0].load(std::sync::atomic::Ordering::Relaxed), 1);
+        rdna::analysis::runtime_images_here(false);
+    } else {
+        assert_eq!(mode, "write-failure");
+        // A directory in place of the final file makes rename fail, even for root.
+        let dir = std::fs::read_dir(&root).unwrap().filter_map(Result::ok).find(|e| e.path().is_dir()).unwrap().path();
+        // Get the exact device-selector suffix by first writing a valid result.
+        keep_prepared_translation(&reference);
+        let file = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).find(|e| e.path().extension().is_some_and(|x| x == "tr")).unwrap().path();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let made = translate_code_prepared(&code, hash, spec).expect("write failure must not fail pipeline preparation");
+        assert_eq!(made.spirv(), reference.spirv());
+        assert_eq!(PREPARATION_NOT_KEPT[1].load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn preparation_keeps_each_variant_and_reuses_it_without_translation() {
+    const NAME: &str = "gpu::shaders::preparation_keeps_each_variant_and_reuses_it_without_translation";
+    const CHILD: &str = "PRISM_PREPARATION_DISK_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"]).env(CHILD, "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("prism-preparation-disk-{}", std::process::id()));
+    super::trcache::set_dir(root.clone());
+    let code = [0xbf81_0000]; // s_endpgm
+    let hash = hash_words(&code);
+    let mut specs: Vec<_> = [1, 2, 4, 8].map(|n| Spec::compute([n, 1, 1])).into();
+    specs.extend([Stage::Vertex, Stage::Fragment].map(|stage| Spec { stage, ..Spec::compute([1, 1, 1]) }));
+    let references: Vec<_> = specs.iter().map(|s| translate_code_unkept(&code, hash, s.clone()).unwrap()).collect();
+    for (i, (spec, reference)) in specs.iter().zip(&references).enumerate() {
+        assert!(!prepared_translation_present(hash, spec));
+        if i < 4 {
+            let prepared = translate_code_prepared(&code, hash, spec.clone()).unwrap();
+            assert_eq!(prepared.spirv(), reference.spirv());
+        } else {
+            keep_prepared_translation(reference);
+        }
+        assert!(prepared_translation_present(hash, spec));
+    }
+    let count_files = || std::fs::read_dir(&root).unwrap().filter_map(Result::ok)
+        .filter(|e| e.path().is_dir()).flat_map(|e| std::fs::read_dir(e.path()).unwrap().filter_map(Result::ok))
+        .filter(|e| e.path().extension().is_some_and(|s| s == "tr")).count();
+    assert_eq!(count_files(), specs.len());
+    assert_eq!(super::trcache::stored_count(), specs.len() as u64);
+    let before = PREPARATION_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(before, 4);
+    for (spec, reference) in specs.iter().zip(&references) {
+        let loaded = translate_code_prepared(&code, hash, spec.clone()).unwrap();
+        assert_eq!(loaded.spirv(), reference.spirv());
+    }
+    assert_eq!(PREPARATION_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed), before);
+    assert_eq!(count_files(), specs.len());
+    assert_eq!(super::trcache::stored_count(), specs.len() as u64);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -9154,11 +9414,30 @@ fn a_shifted_recipe_fits_no_plan_and_a_good_one_gives_the_sessions_key() {
     assert!(translate_code_for_spec(&code, h, shifted).is_err());
 }
 
-pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, mut key_spec: Spec) -> Result<Arc<Translated>, String> {
+pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Arc<Translated>, String> {
+    translate_code_for_spec_mode(code, code_hash, key_spec, None)
+}
+
+pub(crate) fn captured_plan_mode(tr: &Translated, code_hash: u64) -> Option<u8> {
+    let salt = tr.program_hash ^ code_hash;
+    [GpuLoads::Cpu, GpuLoads::Data, GpuLoads::Vsharps].into_iter().position(|m| salt_of(m) == salt).map(|n| n as u8)
+}
+
+fn recipe_mode(code_hash: u64, mode: Option<u8>) -> Result<GpuLoads, String> {
+    match mode {
+        None => Ok(gpu_loads(code_hash)),
+        Some(0) => Ok(GpuLoads::Cpu),
+        Some(1) => Ok(GpuLoads::Data),
+        Some(2) => Ok(GpuLoads::Vsharps),
+        Some(n) => Err(format!("unknown stored scalar-load mode {n}")),
+    }
+}
+
+pub(crate) fn translate_code_for_spec_mode(code: &[u32], code_hash: u64, mut key_spec: Spec, mode: Option<u8>) -> Result<Arc<Translated>, String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
-    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
+    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ salt_of(recipe_mode(code_hash, mode)?);
     let cached = PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned());
     // (Decoded only when needed: the plan is cached, the program here.)
     let mut insts = None;
@@ -9191,6 +9470,25 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, mut key_spec
         return Err(why);
     }
     translate_kept(0, &insts, &plan, plan_key, spec_hash, &key_spec.clone(), key_spec)
+}
+
+pub(crate) fn translate_fused_for_spec(front: &[u32], back: &[u32], source: FusedCode, mut spec: Spec, mode: Option<u8>) -> Result<Arc<Translated>, String> {
+    if hash_words(front) != source.front || hash_words(back) != source.back || spec.fused_back != source.offset as u32 {
+        return Err("fused recipe code or link offset does not match its hashes/spec".into());
+    }
+    let front = rdna::decode_program(front).map_err(|e| e.0.to_string())?;
+    let back = rdna::decode_program(back).map_err(|e| e.0.to_string())?;
+    let mut insts = rdna::pcflow::link_decoded(rdna::pcflow::front_half(&front), &[(source.offset as i64, &back[..])]).map_err(|e| e.0.to_string())?;
+    rdna::pcflow::branch_to_back_half(&mut insts, source.offset as u32);
+    let code_hash = source.hash();
+    let how = recipe_mode(code_hash, mode)?;
+    let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ salt_of(how);
+    let plan = plan_once(plan_key, || rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, how, gpu_lengths()));
+    stored_holes(&mut spec, plan_key, &plan);
+    if let Some(why) = refused(&plan) { return Err(why); }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    spec.hash(&mut h);
+    translate_kept(0, &insts, &plan, plan_key, h.finish(), &spec.clone(), spec)
 }
 
 /// `program_hash` without keeping the decoded program (`gpu::precompile`
@@ -10858,7 +11156,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let (mut tbase, tstride) = (tbase + res.layout.start as u64, res.layout.stride as u64);
                 #[cfg(gpu_vulkan)]
                 // The resident heap currently reads eight words; four-word entries use the CPU table reader.
-                if super::rtimages::resident_on() && cut && !res.written && !res.layout.r128 && res.dwords.len() == 4 && res.layout.stride >= 32
+                if super::rtimages::resident_accepting() && cut && !res.written && !res.layout.r128 && res.dwords.len() == 4 && res.layout.stride >= 32
                     && plan.runtime_samplers.is_empty()
                     && !insts.iter().any(|x| x.enc == rdna::Enc::Mimg && x.w0 & (1 << 15) != 0)
                     && !insts.iter().any(|x| x.enc == rdna::Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|&(r, _)| plan.resources[r].kind == ResKind::ImageTable) && (x.mimg_dim() == 3 || x.mimg_dim() >= 6))

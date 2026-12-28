@@ -14,9 +14,61 @@ struct State {
     last: Option<(u64, u64)>,
     /// Intervals since the window began: (us, number of the flip ending it).
     intervals: Vec<(u32, u64)>,
+    capture: Option<FrameWindow>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { last: None, intervals: Vec::new() });
+static STATE: Mutex<State> = Mutex::new(State { last: None, intervals: Vec::new(), capture: None });
+
+fn epoch_ns() -> u128 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() }
+
+struct FrameWindow {
+    count: usize,
+    first: Option<(u64, u64)>,
+    previous: u64,
+    begin_epoch_ns: u128,
+    end_epoch_ns: u128,
+    rows: Vec<(u64, u64)>,
+}
+impl FrameWindow {
+    fn new(count: usize) -> Self { Self { count, first: None, previous: 0, begin_epoch_ns: 0, end_epoch_ns: 0, rows: Vec::with_capacity(count) } }
+    fn flip(&mut self, n: u64, us: u64) -> bool {
+        if self.first.is_none() { self.first = Some((n, us)); self.begin_epoch_ns = epoch_ns(); }
+        else { self.rows.push((n, us.saturating_sub(self.previous))); }
+        self.previous = us;
+        let done = self.rows.len() == self.count;
+        if done { self.end_epoch_ns = epoch_ns(); }
+        done
+    }
+    fn save(self) {
+        std::thread::spawn(move || {
+            let (first, begin) = self.first.unwrap();
+            let last = self.rows.last().unwrap().0;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !super::hitch::capture_ready(last) && std::time::Instant::now() < deadline { std::thread::sleep(std::time::Duration::from_millis(20)); }
+            let gpu: Vec<_> = super::hitch::capture_take().into_iter().filter(|r| self.rows.binary_search_by_key(&r.0, |r| r.0).is_ok()).collect();
+            let complete = gpu.len() == self.count && gpu.iter().all(|r| r.2);
+            let data = serde_json::json!({"first_boundary_flip":first,"last_flip":last,"begin_process_us":begin,"end_process_us":self.previous,
+                "count":self.count,"begin_epoch_ns":self.begin_epoch_ns,"end_epoch_ns":self.end_epoch_ns,"frame_flip_us":self.rows,"gpu_flip_busy_us_complete":gpu,"gpu_complete":complete,
+                "note":"GPU busy is the union of timestamp spans clipped to each presented interval. Missing or incomplete GPU rows invalidate a GPU speed verdict."});
+            if let Some(dir) = crate::run_dir() {
+                let path = dir.join(format!("frame-window-{first}.json"));
+                if let Err(e) = std::fs::write(&path, data.to_string()) { crate::warn!("frame window: {e}"); }
+                else { crate::info!("frame window: {} intervals, GPU complete {complete}, -> {}", self.count, path.display()); }
+            }
+        });
+    }
+}
+
+/// Arm an exact presented-frame interval independently of ordinary `frametimes` resets.
+/// Serialization happens after the measured interval, once the existing GPU timestamps arrive.
+pub fn capture(count: usize) -> Result<(), String> {
+    if !(1..=60000).contains(&count) { return Err("frame window count must be 1..60000".into()); }
+    let mut s = STATE.lock();
+    if s.capture.is_some() { return Err("a frame window is already armed".into()); }
+    super::hitch::capture_begin()?;
+    s.capture = Some(FrameWindow::new(count));
+    Ok(())
+}
 
 /// Flip `n` was presented at `us` (process time).
 pub fn note_flip(n: u64, us: u64) {
@@ -28,6 +80,8 @@ pub fn note_flip(n: u64, us: u64) {
         }
     }
     s.last = Some((us, n));
+    let complete = s.capture.as_mut().is_some_and(|w| w.flip(n, us));
+    let window = if complete { s.capture.take() } else { None };
     drop(s);
     crate::perfhud::note_flip(us);
     super::hitch::flip(n, us);
@@ -37,6 +91,7 @@ pub fn note_flip(n: u64, us: u64) {
     super::pagetable::note_regions();
     super::pagetable::count_lookups();
     crate::hle::libs::missing::flip_events(n);
+    if let Some(window) = window { window.save(); }
 }
 
 /// The window's statistics (one line), and a new window.
@@ -88,4 +143,19 @@ pub fn take_intervals() -> Vec<(u32, u64)> {
     let mut s = STATE.lock();
     s.last = None;
     std::mem::take(&mut s.intervals)
+}
+
+#[cfg(test)]
+mod frame_window_tests {
+    use super::FrameWindow;
+    #[test]
+    fn exact_window_excludes_the_gap_before_arming_and_keeps_each_presented_interval() {
+        let mut w = FrameWindow::new(3);
+        assert!(!w.flip(40, 9000));
+        assert!(!w.flip(41, 9100));
+        assert!(!w.flip(43, 9400));
+        assert!(w.flip(44, 9450));
+        assert_eq!(w.first, Some((40, 9000)));
+        assert_eq!(w.rows, [(41, 100), (43, 300), (44, 50)]);
+    }
 }

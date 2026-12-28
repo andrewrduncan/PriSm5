@@ -138,27 +138,31 @@ fn check_numeric_masks() {
 fn translated_fetch(texture: &[u32; 8], publication: Publication) -> [f32; 4] { translated_read(texture, publication, false) }
 fn translated_sample(texture: &[u32; 8], publication: Publication) -> [f32; 4] { translated_read(texture, publication, true) }
 fn translated_read(texture: &[u32; 8], publication: Publication, sampled: bool) -> [f32; 4] {
-    let resident = translated_fetch_path(texture, publication, None, sampled);
     let reference = {
         let state = STATE.lock();
         let s = state.as_ref().unwrap();
         (s.publication == Some(publication)).then(|| s.entries[&native_key(*texture).unwrap()].view)
     };
-    if let Some(view) = reference {
-        let unchanged = translated_fetch_path(texture, publication, Some(view), sampled);
+    let unchanged = reference.map(|view| translated_fetch_path(texture, publication, Some(view), sampled));
+    let resident = translated_fetch_path(texture, publication, None, sampled);
+    if let Some(unchanged) = unchanged {
         assert_eq!(resident.map(f32::to_bits), unchanged.map(f32::to_bits), "same shader: resident and unchanged image-table paths must produce identical output bytes");
     }
     resident
 }
 
 fn translated_fetch_path(texture: &[u32; 8], publication: Publication, reference: Option<hal::ImageView>, sampled: bool) -> [f32; 4] {
+    translated_fetch_dimension(texture, publication, reference, sampled, ImageDim::D2)
+}
+
+fn translated_fetch_dimension(texture: &[u32; 8], publication: Publication, reference: Option<hal::ImageView>, sampled: bool, dim: ImageDim) -> [f32; 4] {
     use ash::vk;
     use rdna::{analysis::{Prov, ResKind}, translate::{self as tr, BindingKind, ResSpec}};
     let store = rdna::tables::MUBUF.iter().find(|(_, n)| n.split('/').next() == Some("buffer_store_dwordx4")).unwrap().0 as u32;
     let image_op = if sampled { rdna::tables::MIMG.iter().find(|(_, n)| n.split('/').next() == Some("image_sample_lz")).unwrap().0 as u32 } else { 0 };
     let code = rdna::decode_program(&[
-        0x7e100300, 0x7e4c0280, 0x7e4e0280, 0x7e180508, 0x8f0c850c, 0xf42c0502, 0x18000000,
-        (0x3c<<26) | (image_op<<18) | (0xf<<8) | (1<<3), 0x00051e26 | if sampled { 2<<21 } else { 0 },
+        0x7e100300, 0x7e4c0280, 0x7e4e0280, 0x7e500280, 0x7e180508, 0x8f0c850c, 0xf42c0502, 0x18000000,
+        (0x3c<<26) | (image_op<<18) | (0xf<<8) | ((if dim == ImageDim::D2Array { 5 } else { 1 })<<3), 0x00051e26 | if sampled { 2<<21 } else { 0 },
         (0x38<<26) | (store<<18) | (1<<13), (30<<8) | (0x80<<24), 0xbf810000,
     ]).unwrap();
     let plan = rdna::analysis::analyze(&code, 12, 0);
@@ -166,8 +170,8 @@ fn translated_fetch_path(texture: &[u32; 8], publication: Publication, reference
     let mut spec = tr::Spec::from_words("s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4").unwrap();
     spec.user_sgprs=12; spec.wave64=false; spec.cs_local_size=[1,1,1]; spec.addresses=false; spec.gpu_res=0; spec.gpu_loads=0; spec.sgpr_ubo=0; spec.write_marks=false;
     spec.resources=plan.resources.iter().map(|r|match r.kind {
-        ResKind::ImageTable if reference.is_none() => ResSpec::ResidentImage { dim: ImageDim::D2, class: NumClass::Float },
-        ResKind::ImageTable => ResSpec::Image { dim: ImageDim::D2, class: class_shape(native_key(*texture).unwrap().1).1, depth: false, order: 0 },
+        ResKind::ImageTable if reference.is_none() => ResSpec::ResidentImage { dim, class: NumClass::Float },
+        ResKind::ImageTable => ResSpec::Image { dim, class: class_shape(native_key(*texture).unwrap().1).1, depth: false, order: 0 },
         ResKind::Buffer => ResSpec::Buffer { format: 0, dst_sel: 0 },
         ResKind::Sampler => ResSpec::Sampler,
         _ => panic!("unexpected fetch resource {:?}",r.kind),
@@ -249,18 +253,49 @@ fn resident_images_are_present_on_first_use_and_keep_older_recordings_alive() {
     crate::mem::reserve_guest_range().unwrap();
     #[cfg(unix)] crate::platform::signals::ensure_installed().unwrap();
     let base=crate::mem::MMAP_BASE+0x9e00_0000;
-    crate::mem::MEM.lock().map(base,0x10000,crate::mem::VmaKind::Flexible,crate::mem::PROT_CPU_READ|crate::mem::PROT_CPU_WRITE,0,0,"resident image test").unwrap();
+    crate::mem::MEM.lock().map(base,0x10000,crate::mem::VmaKind::Flexible,crate::mem::PROT_CPU_READ|crate::mem::PROT_CPU_WRITE|crate::mem::PROT_GPU_READ|crate::mem::PROT_GPU_WRITE,0,0,"resident image test").unwrap();
     let t = |a:u64| [(a>>8) as u32, ((a>>40) as u32) | 56<<20, 0, 9<<28 | 0xfac, 0, 0, 0, 0];
     let (red,green)=(t(base+0x4000),t(base+0x8000));
     let late=t(base+0x20000);
+    let mut native_array=t(base+0xf000); native_array[3]=(native_array[3]&0x0fff_ffff)|(13<<28);
+    let mut compressed=t(base+0xf800); compressed[1]=(compressed[1]&!(0x1ff<<20))|(181<<20);
     let mut integers=t(base+0xc000); integers[1]=(integers[1] & !(0x1ff<<20)) | 60<<20;
     let mut signed=t(base+0xe000); signed[1]=(signed[1] & !(0x1ff<<20)) | 61<<20;
     let write = |a:u64,w:&[u32]| { for (i,v) in w.iter().enumerate() { unsafe { std::ptr::write_volatile(::platform::guestspace::host(a+4*i as u64) as *mut u32,*v); } } };
     write(base+0x4000,&[0xff0000ff]); write(base+0x8000,&[0xff00ff00]); write(base,&red); write(base+48,&green); write(base+96,&integers); write(base+0xc000,&[0x04030201]); write(base+144,&late); write(base+192,&signed); write(base+0xe000,&[0xfcfdfeff]);
-    let table=Table::new(base,5,48).unwrap(); let tables=[(table,0)];
+    write(base+240,&native_array); write(base+0xf000,&[0xff0000ff]);
+    // BC7 mode 6: both endpoints are opaque white, all indices choose that colour.
+    write(base+288,&compressed); write(base+0xf800,&[0xffffffc0,0xffffffff,0xffffffff,0xffffffff]);
+    // Four tiled BC7 descriptor shapes, with independent generated solid blocks.
+    // Preserve dimensions, level range, swizzle and resource flags; addresses are local.
+    let mut bc7_cases=Vec::new();
+    for (i,(side,last,color)) in [
+        (256u32,4u32,[255u8,255,255,255]),
+        (512,4,[1,255,255,255]),
+        (256,4,[255,1,1,255]),
+        (1024,5,[1,1,255,255]),
+    ].into_iter().enumerate() {
+        let addr=base+0x100_0000+(i as u64)*0x100_0000;
+        let words=[(addr>>8) as u32,((addr>>40) as u32)|(181<<20)|(((side-1)&3)<<30),
+            ((side-1)>>2)|((side-1)<<14),(9<<28)|(5<<20)|(last<<16)|0xfac,0,(7<<20)|(last<<4),0,0];
+        let t=super::super::super::desc::Tsharp::decode(&words);
+        assert_eq!((t.width,t.height,t.format,t.ty,t.depth,t.base_level,t.last_level,t.max_mip,t.sw_mode),(side,side,181,9,1,0,last,last,5));
+        let size=super::super::super::images::guest_size(&t).unwrap();
+        assert!(size>0 && size<=0x100_0000 && size%16==0);
+        crate::mem::MEM.lock().map(addr,size.next_multiple_of(0x10000),crate::mem::VmaKind::Flexible,
+            crate::mem::PROT_CPU_READ|crate::mem::PROT_CPU_WRITE|crate::mem::PROT_GPU_READ|crate::mem::PROT_GPU_WRITE,0,0,"array view compressed test").unwrap();
+        let mut bits=1u128<<6; let mut shift=7;
+        for c in color { for _ in 0..2 { bits|=((c>>1)as u128)<<shift; shift+=7; } }
+        bits|=3u128<<63;
+        let block=bits.to_le_bytes();
+        for offset in (0..size).step_by(16) { unsafe { std::ptr::copy_nonoverlapping(block.as_ptr(),::platform::guestspace::host(addr+offset) as *mut u8,16); } }
+        write(base+336+48*i as u64,&words);
+        bc7_cases.push(words);
+    }
+    let table=Table::new(base,11,48).unwrap(); let tables=[(table,0)];
     let mut images=Vec::new();
     let g1=super::super::super::images::with(|im|prepare_resident(im,1,&tables,&mut images)).unwrap();
-    assert_eq!(STATE.lock().as_ref().unwrap().entries.len(),4,"all places, before any shader use");
+    assert_eq!(STATE.lock().as_ref().unwrap().entries.len(),10,"all places, before any shader use");
     let ctx=super::super::super::vk::ctx(); let dev=&ctx.device;
     let (buffer,mem,ptr)=hal::host_buffer(16,hal::BufUsage::STORAGE).unwrap();
     let spirv=sample_program();
@@ -302,7 +337,10 @@ fn resident_images_are_present_on_first_use_and_keep_older_recordings_alive() {
         assert_eq!(translated_sample(&signed,g1).map(f32::to_bits),[u32::MAX,u32::MAX-1,u32::MAX-2,u32::MAX-3]);
         assert_eq!(sample(b,&green,g1),[0.,1.,0.,1.]);
         let recording=super::super::super::exec::test_recorder(); recording.store(1,Ordering::SeqCst);
-        let old=STATE.lock().as_ref().unwrap().entries[&(red,0)].image;
+        let (old, old_array) = {
+            let state=STATE.lock(); let entry=&state.as_ref().unwrap().entries[&(red,0)];
+            (entry.image, entry.array_view.unwrap())
+        };
         super::super::super::images::with(|im| { let (d,_,_)=im.evict(1_000_000,u64::MAX); assert!(d.iter().any(|e|e.image==old)); super::super::super::exec::bury_images(d); });
         write(base+0x4000,&[0xffff0000]);
         images.clear(); let g2=super::super::super::images::with(|im|prepare_resident(im,2,&tables,&mut images)).unwrap();
@@ -314,6 +352,11 @@ fn resident_images_are_present_on_first_use_and_keep_older_recordings_alive() {
         assert_eq!(translated_fetch(&red,g2),[0.,0.,1.,1.]);
         assert_eq!(translated_sample(&red,g1),[1.,0.,0.,1.]);
         assert_eq!(translated_sample(&red,g2),[0.,0.,1.,1.]);
+        for sampled in [false, true] {
+            let accurate=translated_fetch_dimension(&red,g1,Some(old_array),sampled,ImageDim::D2Array);
+            assert_eq!(accurate,[1.,0.,0.,1.]);
+            assert_eq!(translated_fetch_dimension(&red,g1,None,sampled,ImageDim::D2Array).map(f32::to_bits),accurate.map(f32::to_bits),"old array view remains alive across the remake");
+        }
         write(base,&[0;8]);
         let g3=super::super::super::images::with(|im|prepare_resident(im,3,&tables,&mut images)).unwrap();
         assert_eq!(sample(a,&[0;8],g3),[0.,0.,0.,0.]);
@@ -333,7 +376,95 @@ fn resident_images_are_present_on_first_use_and_keep_older_recordings_alive() {
         let ready=super::super::super::images::with(|im|prepare_resident(im,7,&tables,&mut images)).unwrap();
         assert_eq!(translated_fetch(&late,ready),[1.,1.,0.,1.],"mapping a source publishes its unchanged table place before first use");
         super::super::super::exec::reap_images_now();
+        // A native 2D descriptor used by an array instruction must agree with the
+        // ordinary binding's single-layer array view. Run the ordinary path first.
+        let t = super::super::super::desc::Tsharp::decode(&red);
+        let (array_view, array_image) = super::super::super::images::with(|im|im.view_as(&t, false, 7, Some(hal::ViewDim::D2Array))).unwrap();
+        assert_eq!(array_image, STATE.lock().as_ref().unwrap().entries[&native_key(red).unwrap()].image);
+        for sampled in [false, true] {
+            let accurate = translated_fetch_dimension(&red, ready, Some(array_view), sampled, ImageDim::D2Array);
+            assert_eq!(accurate, [0.,0.,1.,1.]);
+            let resident = translated_fetch_dimension(&red, ready, None, sampled, ImageDim::D2Array);
+            assert_eq!(resident.map(f32::to_bits), accurate.map(f32::to_bits), "single-layer array: resident and ordinary output must match byte for byte");
+        }
+        let (native_view, compressed_view, unsigned_view, signed_view) = {
+            let state=STATE.lock(); let entries=&state.as_ref().unwrap().entries;
+            assert_ne!(entries[&native_key(red).unwrap()].slot,entries[&native_key(native_array).unwrap()].slot,"native array must not overwrite the compatible array view");
+            (entries[&native_key(native_array).unwrap()].view,
+             entries[&native_key(compressed).unwrap()].array_view.unwrap(),
+             entries[&native_key(integers).unwrap()].array_view.unwrap(),
+             entries[&native_key(signed).unwrap()].array_view.unwrap())
+        };
+        for (texture, view, expected) in [
+            (&native_array,native_view,[1f32.to_bits(),0,0,1f32.to_bits()]),
+            (&compressed,compressed_view,[1f32.to_bits();4]),
+            (&integers,unsigned_view,[1,2,3,4]),
+            (&signed,signed_view,[u32::MAX,u32::MAX-1,u32::MAX-2,u32::MAX-3]),
+        ] {
+            for sampled in [false,true] {
+                let accurate=translated_fetch_dimension(texture,ready,Some(view),sampled,ImageDim::D2Array);
+                assert_eq!(accurate.map(f32::to_bits),expected);
+                assert_eq!(translated_fetch_dimension(texture,ready,None,sampled,ImageDim::D2Array).map(f32::to_bits),expected,"array load/sample must match ordinary output bytes");
+            }
+        }
+        let mut outputs=std::collections::HashSet::new();
+        for (i,texture) in bc7_cases.iter().enumerate() {
+            let view=STATE.lock().as_ref().unwrap().entries[&native_key(*texture).unwrap()].array_view.unwrap();
+            for sampled in [false,true] {
+                let accurate=translated_fetch_dimension(texture,ready,Some(view),sampled,ImageDim::D2Array);
+                assert_eq!(accurate[3],1.); assert!(accurate[..3].iter().any(|v|*v>0.));
+                let resident=translated_fetch_dimension(texture,ready,None,sampled,ImageDim::D2Array);
+                assert_eq!(resident.map(f32::to_bits),accurate.map(f32::to_bits),"tiled BC7 case {i}, sampled={sampled}: all 16 bytes must agree");
+                if !sampled { assert!(outputs.insert(accurate.map(f32::to_bits)),"independent BC7 places must retain distinct contents"); }
+                eprintln!("array BC7 case {i}, sampled={sampled}: ordinary={:08x?}, resident={:08x?}",accurate.map(f32::to_bits),resident.map(f32::to_bits));
+            }
+        }
+        eprintln!("array oracle: four tiled BC7 cases, native and compatible views, float/uint/sint load+sample, old-generation lifetime byte-identical");
+        check_budget_fallback(base);
         dev.destroy_pipeline(a,None); dev.destroy_pipeline(b,None); dev.destroy_shader_module(module,None); super::super::forget_layout(layout); dev.destroy_pipeline_layout(layout,None); dev.destroy_descriptor_pool(pool,None); dev.destroy_descriptor_set_layout(own,None);
     }
     hal::free_buffer(buffer,mem);
+}
+
+// Exercise the real command-preparation/binding/pipeline path. A forced budget refusal
+// must issue exactly one dispatch using ordinary image-table bindings, with the same bytes
+// as its resident control. The first attempt has not issued a dispatch or write notes.
+fn check_budget_fallback(base: u64) {
+    use crate::gpu::{cp::{Cp, Space}, exec, shaders};
+    let write = |a:u64,w:&[u32]| { for (i,v) in w.iter().enumerate() { unsafe { std::ptr::write_volatile(::platform::guestspace::host(a+4*i as u64) as *mut u32,*v); } } };
+    let store = rdna::tables::MUBUF.iter().find(|(_, n)| n.split('/').next() == Some("buffer_store_dwordx4")).unwrap().0 as u32;
+    let code = [0x7e100300,0x7e4c0280,0x7e4e0280,0x7e180508,0x8f0c850c,0xf42c0502,0x18000000,
+        (0x3c<<26)|(0xf<<8)|(1<<3),0x00051e26,(0x38<<26)|(store<<18)|(1<<13),(30<<8)|(0x80<<24),0xbf810000];
+    let addr=base+0x2000;let output=base+0x3000;
+    write(addr,&code);write(output,&[0;4]);
+    let mut cp=Cp::new("gpu-resident-budget-test",true);
+    for (reg,value) in [(0x20c,(addr>>8)as u32),(0x20d,(addr>>40)as u32),(0x213,12<<1),(0x207,1),(0x208,1),(0x209,1)] {cp.write_reg(Space::Sh,reg,value);}
+    let users=[output as u32,((output>>32)as u32)|16<<16,1,0xfac,base as u32,(base>>32)as u32,32*256,0xfac,0,0,0,0];
+    for (i,w) in users.into_iter().enumerate(){cp.write_reg(Space::Sh,0x240+i as u32,w);}
+    let p=shaders::prepare_compute(&cp,false).unwrap();assert!(p.has_resident_tables(),"control must actually use resident specialization");
+    let mut e=exec::Exec::new("gpu-resident-budget-test").unwrap();
+    e.dispatch(&cp,[1,1,1],1<<15);e.flush();
+    let read=|| std::array::from_fn::<_,4,_>(|i|unsafe {std::ptr::read_volatile(::platform::guestspace::host(output+4*i as u64)as *const u32)});
+    let expected=read();assert_eq!(expected,[0f32.to_bits(),0f32.to_bits(),1f32.to_bits(),1f32.to_bits()],"control must write the blue sampled texel");
+    let texture=std::array::from_fn(|i|unsafe{std::ptr::read_volatile(::platform::guestspace::host(base+4*i as u64)as *const u32)});
+    let (publication,old_image)={let state=STATE.lock();let s=state.as_ref().unwrap();(s.publication.unwrap(),s.entries[&native_key(texture).unwrap()].image)};
+    let old_recording=exec::test_recorder();old_recording.store(1,Ordering::SeqCst);
+    write(output,&[0;4]);
+    STATE.lock().as_mut().unwrap().admitted=false;
+    REFUSE_NEXT.store(true,Ordering::Relaxed);
+    let before=exec::test_command_counts();
+    e.dispatch(&cp,[1,1,1],1<<15);e.flush();
+    let after=exec::test_command_counts();
+    assert!(admission_closed());assert_eq!(after.0-before.0,1,"only the ordinary dispatch is issued");assert_eq!(after.1,before.1,"budget refusal must not skip a command");
+    assert_eq!(read(),expected,"budget refusal must keep the picture through ordinary bindings");
+    let fallback=shaders::ordinary_after_refusal(p).unwrap();assert!(!fallback.has_resident_tables(),"cached resident preparations must also become ordinary");
+    completed();
+    assert!(STATE.lock().as_ref().unwrap().entries.is_empty(),"resident entries retire after fallback");
+    assert!(super::super::super::residenttables::held(old_image),"an older recording still holds the refused resident views");
+    assert_eq!(translated_fetch_path(&texture,publication,None,false).map(f32::to_bits),expected,"the older immutable publication still works after fallback");
+    old_recording.store(u64::MAX,Ordering::SeqCst);
+    completed();
+    assert!(STATE.lock().as_ref().unwrap().retired.is_empty(),"retired resident pins release once the old recording and GPU are quiet");
+    assert!(!super::super::super::residenttables::held(old_image));
+    crate::info!("resident budget fallback: actual ordinary dispatch, one issued / zero skipped, output 16 bytes identical to resident control");
 }
