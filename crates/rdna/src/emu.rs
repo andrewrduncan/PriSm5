@@ -2804,7 +2804,9 @@ impl<'a, E: Env> Group<'a, E> {
         let fm = format::gfx10(t.format);
         let float = fm.is_some_and(|f| f.num.is_float());
         let d16 = ins.mimg_d16() && matches!(name, "image_store" | "image_store_mip" | "image_load" | "image_load_mip");
-        if (ins.mimg_d16() && !d16) || ins.mimg_a16() {
+        let a16 = ins.mimg_a16();
+        let integer_image = matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_store_mip");
+        if (ins.mimg_d16() && !d16) || (a16 && !integer_image) {
             return Err(format!("{:#x}: 16-bit image data/addresses not emulated", ins.pc));
         }
         // Address VGPRs (NSA or consecutive).
@@ -2835,7 +2837,13 @@ impl<'a, E: Env> Group<'a, E> {
             if exec >> l & 1 == 0 {
                 continue;
             }
-            let ar = |k: usize| self.waves[w].v[addr_reg(k)][l];
+            // Integer A16 coordinates are unsigned halfwords, packed low then high in
+            // each address VGPR (including an explicit mip). NSA names packed VGPRs.
+            // Sample coordinates have different floating semantics and stay refused.
+            let ar = |k: usize| {
+                if a16 { (self.waves[w].v[addr_reg(k / 2)][l] >> (16 * (k % 2))) & 0xffff }
+                else { self.waves[w].v[addr_reg(k)][l] }
+            };
             match name {
                 "image_load" | "image_load_mip" => {
                     let x = ar(0);
@@ -3683,6 +3691,23 @@ mod volume_tests {
     /// A 4x4 2D image whose texel (x, y) holds x + 10y: as an R32_FLOAT value, or as R32_UINT bits.
     struct Flat {
         int: bool,
+    }
+
+    #[test]
+    fn integer_a16_image_coordinates_are_packed_unsigned_halves() {
+        let mut env = Flat { int: true };
+        let mut g = Group::new(&[], &mut env, launch());
+        g.waves[0].s[..8].copy_from_slice(&[0, (20 << 20) | (3 << 30), 4095 | (16383 << 14), (9 << 28) | 0x924, 0, 0, 0, 0]);
+        g.waves[0].v[0] = [(8195 << 16) | 4097; 64];
+        g.waves[0].v[1] = [0xdeadbeef; 64];
+        let i = ins(Enc::Mimg, (1 << 3) | (1 << 8), (4 << 8) | (1 << 30));
+        g.image(0, &i, "image_load").unwrap();
+        assert_eq!(g.waves[0].v[4][0], 4097 + 8195 * 10);
+        // Upper coordinate is unsigned, rather than sign-extended.
+        g.waves[0].v[0] = [0xfffe0001; 64];
+        g.image(0, &i, "image_load").unwrap();
+        assert_eq!(g.waves[0].v[4][0], 1 + 65534 * 10);
+        assert!(g.image(0, &i, "image_sample_lz").is_err());
     }
     impl Env for Flat {
         fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
