@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod draw;
 pub(crate) mod fastpipe;
+#[cfg(gpu_vulkan)]
+mod skinwatch;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, request_ps_dump, request_vs_dump, set_equal_bias, start_vs_list, toggle_skip_vs};
 
 /// Dispatches of compute shaders on this list are skipped (`skipcs` control
@@ -10354,6 +10356,8 @@ fn floor_samplers(out: &rdna::translate::Output, resources: &[super::shaders::Re
 #[derive(Default)]
 struct Bound {
     bufs: Vec<(u32, hal::BufferRange)>,
+    #[cfg(gpu_vulkan)]
+    skin_buffers: Vec<(u64, u64, hal::BufferRange, u64)>,
     imgs: Vec<(u32, hal::DescKind, hal::ImageBinding)>,
     /// Image arrays: image tables (sampled), storage images bound per mip
     /// level.
@@ -25449,6 +25453,8 @@ impl Exec {
             return;
         }
         b.bufs.clear();
+        #[cfg(gpu_vulkan)]
+        b.skin_buffers.clear();
         b.imgs.clear();
         b.img_arrays.clear();
         b.writes.clear();
@@ -31825,6 +31831,10 @@ impl Exec {
                             let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
                             p.sgpr_data[ai + 3] = if placement == Placement::Mirrored && found.tr.plan.resources[i].written { super::resident::mark_word(info.offset) } else { u32::MAX };
                         }
+                        #[cfg(gpu_vulkan)]
+                        if skinwatch::wanted(p.addr) {
+                            bound.skin_buffers.push((base, bound_size, info, bias));
+                        }
                         if matches!(b.kind, BindingKind::Address(_)) {
                             // The descriptor's range as an address and size (a null
                             // one: the zero page, nothing in range).
@@ -33357,7 +33367,7 @@ impl Exec {
         // `tune join` 1: a later command of the open batched run without its full
         // preparation (3: only predicted here, and compared with the join after the full
         // preparation below).
-        let join_mode = if shaders::image_dim_check() { 0 } else { super::tune::join() };
+        let join_mode = if shaders::image_dim_check() || { #[cfg(gpu_vulkan)] { skinwatch::wanted(cs_addr(cp)) } #[cfg(not(gpu_vulkan))] { false } } { 0 } else { super::tune::join() };
         let mut fast_pred: Option<Vec<u32>> = None;
         if matches!(join_mode, 1 | 3 | 5 | 6) && indirect.is_none() && pre.is_none() && !tess {
             if let Some(mut run) = self.cs_run.take() {
@@ -34331,11 +34341,23 @@ impl Exec {
             }
             (x, _) => x,
         };
+        #[cfg(gpu_vulkan)]
+        let skin_probe = if skinwatch::wanted(p.addr) {
+            self.cs_run = None;
+            match skinwatch::prepare(self, cp, &p, &bound, initiator, ring, at) {
+                Ok(probe) => { skinwatch::before(self, &probe); Some(probe) }
+                Err(e) => { skinwatch::missed(&e); None }
+            }
+        } else { None };
+        #[cfg(gpu_vulkan)]
+        let watching_skin = skinwatch::wanted(p.addr);
+        #[cfg(not(gpu_vulkan))]
+        let watching_skin = false;
         // A batched program (`Spec::batched`): appended to the open batched
         // dispatch when nothing was recorded since it and its descriptors
         // match, else recorded as a new one (a direct 1-D dispatch) or on
         // its own.
-        let simple = batched && indirect.is_none() && start == [0, 0, 0] && set.is_none() && groups[1] == 1 && groups[2] == 1 && groups[0] <= BATCH_MAX_GROUPS;
+        let simple = !watching_skin && batched && indirect.is_none() && start == [0, 0, 0] && set.is_none() && groups[1] == 1 && groups[2] == 1 && groups[0] <= BATCH_MAX_GROUPS;
         // SGPR data offsets are relative to the uniform window, if any.
         let mut item = ((at - bound.window.unwrap_or(0)) / 4) as u32;
         let appended = simple
@@ -34589,6 +34611,8 @@ impl Exec {
             }
         }
         }
+        #[cfg(gpu_vulkan)]
+        if let Some(probe) = skin_probe { skinwatch::after(self, probe); }
         // Frame generation's inputs and the chosen upscaler after the title's TAA (`gpu::upscale`,
         // `gpu::upmerge`).
         if !batched && p.addr == TAA_CS && indirect.is_none() {

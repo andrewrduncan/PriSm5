@@ -3671,6 +3671,9 @@ impl Ctx {
 
     /// Usage flags for a buffer that shaders may address (`Spec::addresses`).
     pub fn addressable(&self, usage: vk::BufferUsageFlags) -> vk::BufferUsageFlags {
+        // The opt-in skin writer diagnostic samples existing bindings, including upload rings.
+        static COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let usage = if *COPY.get_or_init(|| std::env::var("DS_SKIN_WATCH").is_ok_and(|v| !v.is_empty() && v != "0")) { usage | vk::BufferUsageFlags::TRANSFER_SRC } else { usage };
         if self.device_addresses { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage }
     }
 
