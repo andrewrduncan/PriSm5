@@ -9657,9 +9657,14 @@ impl Cp {
                     };
                     super::capture::draw(self, &what);
                     // DS_CAPTURE_INDICES=1: an indexed draw's indices go to buffers/<addr>.bin.
-                    if let Draw::IndexOffset { count, first } = draw {
-                        if let Some(sz) = self.index_size() {
-                            super::capture::save_indices(self.index_base + first as u64 * sz as u64, count as u64 * sz as u64);
+                    if let Some(sz) = self.index_size() {
+                        let range = match draw {
+                            Draw::Indexed { count, address } => Some((address, count)),
+                            Draw::IndexOffset { count, first } => Some((self.index_base + first as u64 * sz as u64, count)),
+                            _ => None,
+                        };
+                        if let Some((address, count)) = range {
+                            super::capture::save_indices(address, count as u64 * sz as u64);
                         }
                     }
                 }
