@@ -132,7 +132,7 @@ mod tests {
     use super::*;
     #[test]
     fn two_levels_retain_a_bad_value_and_do_not_invent_unreadable_zeros() {
-        let memory: std::collections::HashMap<u64, u64> = [(0x1100, 0x2200), (0x229c & !7, 0x1234), (0x2210, 0x3300), (0x3300, 0), (0x3330, 0x3ff0000000000001)].into();
+        let memory: std::collections::HashMap<u64, u64> = [(0x1100, 0x2200), (0x2200, 0), (0x229c & !7, 0x1234), (0x2210, 0x3300), (0x3300, 0), (0x3330, 0x3ff0000000000001)].into();
         let read = |a| memory.get(&a).copied();
         let (got, cut) = snapshot(vec![("root".into(), 0x1100)], 10, &|a| (0x1000..0x4000).contains(&a), &read);
         assert!(!cut);
