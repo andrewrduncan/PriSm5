@@ -288,7 +288,7 @@ const INLINE_MOST: usize = 8192;
 /// program: a computed jump or a call to code not tied to it, an address the program asks for,
 /// a function that calls, ends the program, leaves its own code or does anything to its return
 /// address but return to it, or a return address the program may read afterwards.
-pub fn inline_calls(code: &[Inst]) -> Result<Vec<Inst>, &'static str> {
+pub fn inline_calls(code: &[Inst], wave64: bool) -> Result<Vec<Inst>, &'static str> {
     let main_len = code.iter().position(|i| i.pc >= FAR_BASE).unwrap_or(code.len());
     let (main, far) = code.split_at(main_len);
     if main.is_empty() || main.windows(2).any(|w| end_pc(&w[0]) != w[1].pc) {
@@ -324,7 +324,7 @@ pub fn inline_calls(code: &[Inst]) -> Result<Vec<Inst>, &'static str> {
         let body = &far[first..];
         let body = &body[..body.iter().position(|i| i.pc >= at + FAR_STEP).unwrap_or(body.len())];
         returns_only(body, ret)?;
-        if !dead_after(main, &index, k + 1, ret) {
+        if !dead_after(main, &index, k + 1, ret, wave64) {
             return Err("the return address may be read");
         }
         // (Without the return at its end: the next instruction follows.)
@@ -384,7 +384,7 @@ fn returns_only(body: &[Inst], ret: u16) -> Result<(), &'static str> {
         if is_pc_op(i) || i.is_endpgm() {
             return Err("a function that calls, jumps or ends the program");
         }
-        if (ret..ret + 2).any(|r| crate::translate::may_write_sgpr(i, r) || crate::wavered::reads_sgpr(i, r)) {
+        if (ret..ret + 2).any(|r| crate::translate::may_write_sgpr_word(i, r) || crate::wavered::reads_sgpr(i, r)) {
             return Err("a function that uses its return address");
         }
         if i.branch_target().is_some_and(|t| !body.iter().any(|x| x.pc == t)) {
@@ -396,7 +396,7 @@ fn returns_only(body: &[Inst], ret: u16) -> Result<(), &'static str> {
 
 /// Whether nothing the program `main` may run from its instruction `from` on reads SGPR `r` or
 /// `r` + 1 before writing it (a call to a tied function reads no address).
-fn dead_after(main: &[Inst], index: &HashMap<u32, usize>, from: usize, r: u16) -> bool {
+fn dead_after(main: &[Inst], index: &HashMap<u32, usize>, from: usize, r: u16, wave64: bool) -> bool {
     // (Per instruction: the halves still holding the address there, as bits already looked at.)
     let mut seen = vec![0u8; main.len()];
     let mut open = vec![(from, 3u8)];
@@ -411,7 +411,7 @@ fn dead_after(main: &[Inst], index: &HashMap<u32, usize>, from: usize, r: u16) -
         if bound_call(i).is_none() && (0..2).any(|h| holds(h) && crate::wavered::reads_sgpr(i, r + h)) {
             return false;
         }
-        let left = (0..2).filter(|&h| holds(h) && !surely_writes(i, r + h)).fold(0u8, |m, h| m | 1 << h);
+        let left = (0..2).filter(|&h| holds(h) && !surely_writes(i, r + h, wave64)).fold(0u8, |m, h| m | 1 << h);
         if left == 0 || i.is_endpgm() {
             continue;
         }
@@ -427,9 +427,18 @@ fn dead_after(main: &[Inst], index: &HashMap<u32, usize>, from: usize, r: u16) -
     true
 }
 
-/// Whether scalar instruction `i` writes SGPR `r` whatever the state (false where not sure).
-fn surely_writes(i: &Inst, r: u16) -> bool {
-    let Some(n) = i.name() else { return false };
+/// Whether instruction `i` writes SGPR `r` whatever the state (false where not sure).
+fn surely_writes(i: &Inst, r: u16, wave64: bool) -> bool {
+    let Some(n) = i.base_name() else { return false };
+    // (A compare writes the whole lane mask, 0 for lanes switched off; v_cmpx writes EXEC.)
+    let mask = match i.enc {
+        Enc::Vopc => i.sdwa_sdst(),
+        Enc::Vop3 if crate::vop3_kind(i.op) == crate::Vop3Kind::FromVopc => Some(i.vdst()),
+        _ => None,
+    };
+    if let Some(d) = mask {
+        return !n.starts_with("v_cmpx") && (d..d + if wave64 { 2 } else { 1 }).contains(&r);
+    }
     let words = match i.enc {
         Enc::Sop1 | Enc::Sop2 if n.contains("cmov") || n.contains("movrel") => 0,
         Enc::Sop1 | Enc::Sop2 if ["_b64", "_u64", "_i64"].iter().any(|e| n.ends_with(e)) => 2,
@@ -531,7 +540,7 @@ mod tests {
 
     #[test]
     fn called_functions_go_in_place() {
-        let code = inline_calls(&two_calls()).unwrap();
+        let code = inline_calls(&two_calls(), true).unwrap();
         assert!(PcFlow::of(&code).is_none());
         let text: Vec<(u32, &str, Option<u32>)> = code.iter().map(|i| (i.pc, i.name().unwrap(), i.branch_target())).collect();
         assert_eq!(
@@ -559,7 +568,7 @@ mod tests {
         let far = |main: &[u32], callee: &[u32]| {
             let mut c = link(&decode_program(main).unwrap(), &[(FAR_BASE as i64, callee)]).unwrap();
             bind_call(&mut c, 0, FAR_BASE);
-            inline_calls(&c).err()
+            inline_calls(&c, true).err()
         };
         let ret = [0xBE80_200E];
         assert_eq!(far(&[0xBE8E_2100, 0xBF81_0000], &ret), None);
@@ -570,9 +579,18 @@ mod tests {
         assert_eq!(far(&[0xBE8E_2100, 0xBF81_0000], &[0xBE8E_0380, 0xBE80_200E]), Some("a function that uses its return address"));
         assert_eq!(far(&[0xBE8E_2100, 0xBF81_0000], &[0xBE90_2100, 0xBE80_200E]), Some("a function that calls, jumps or ends the program"));
         assert_eq!(far(&[0xBE8E_2100, 0xBF81_0000], &[0xBF81_0000]), Some("a function that does not end in its return"));
+        // A compare writes both halves in a program of 64 lanes, one in one of 32:
+        // v_cmp_eq_u32 s[14:15], v34, v36 (SDWA) ; s_and_b64 s[14:15], s[14:15], vcc.
+        let over = [0xBE8E_2100, 0x7D84_48F9, 0x0606_8E22, 0x878E_6A0E, 0xBF81_0000];
+        assert_eq!(far(&over, &ret), None);
+        let mut c = link(&decode_program(&over).unwrap(), &[(FAR_BASE as i64, &ret)]).unwrap();
+        bind_call(&mut c, 0, FAR_BASE);
+        assert_eq!(inline_calls(&c, false).err(), Some("the return address may be read"));
+        // A function that writes the register after the return address.
+        assert_eq!(far(&[0xBE8E_2100, 0xBF81_0000], &[0xBE90_0380, 0xBE80_200E]), None);
         // The program asks for its address, or a call is not tied.
         assert_eq!(far(&[0xBE8E_2100, 0xBE84_1F00, 0xBF81_0000], &ret), Some("it asks for its own address"));
         let near = link(&decode_program(&[0xBE8E_2100, 0xBF81_0000]).unwrap(), &[(0x100, &ret)]).unwrap();
-        assert!(inline_calls(&near).is_err());
+        assert!(inline_calls(&near, true).is_err());
     }
 }

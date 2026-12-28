@@ -10953,7 +10953,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     thread_local! {
         static CALLS: RefCell<HashMap<(u64, u16, u16), Calls>> = RefCell::new(HashMap::new());
     }
-    static LINKED: Mutex<Option<HashMap<u64, (Arc<Vec<rdna::Inst>>, u64)>>> = Mutex::new(None);
+    static LINKED: Mutex<Option<HashMap<(u64, bool), (Arc<Vec<rdna::Inst>>, u64)>>> = Mutex::new(None);
     static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
     let ckey = (code_hash, spec.user_sgprs, spec.user_base);
     let calls = CALLS.with(|c| {
@@ -11040,7 +11040,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     if parts.is_empty() && far_parts.is_empty() {
         return (insts, code_hash);
     }
-    if let Some((p, own)) = LINKED.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
+    if let Some((p, own)) = LINKED.lock().as_ref().and_then(|m| m.get(&(key, spec.wave64)).cloned()) {
         linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));
         return (Arc::new(Local(p)), own);
     }
@@ -11056,7 +11056,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
             // (Another program with another hash: its pcs are its own.)
             let mut own = key;
             if !ties.is_empty() && calls_in_place() {
-                match rdna::pcflow::inline_calls(&v) {
+                match rdna::pcflow::inline_calls(&v, spec.wave64) {
                     Ok(whole) => {
                         crate::info!("{:?} shader {addr:#x}: {} calls replaced by their functions ({} instructions, {} with them)", spec.stage, ties.len(), insts.len(), whole.len());
                         v = whole;
@@ -11066,7 +11066,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                 }
             }
             let v = Arc::new(v);
-            LINKED.lock().get_or_insert_with(HashMap::new).insert(key, (v.clone(), own));
+            LINKED.lock().get_or_insert_with(HashMap::new).insert((key, spec.wave64), (v.clone(), own));
             linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));
             (Arc::new(Local(v)), own)
         }
