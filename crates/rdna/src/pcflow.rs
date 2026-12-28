@@ -12,6 +12,7 @@
 //! unconditional transfer (where a jump table's cases start).
 
 use crate::{decode_program, DecodeError, Enc, Inst};
+use crate::HashMap;
 use std::collections::BTreeSet;
 
 /// Whether `ins` moves the program counter other than by a relative branch.
@@ -274,6 +275,175 @@ pub fn branch_to_back_half(code: &mut [Inst], target: u32) -> usize {
     n
 }
 
+/// Instructions the called functions may add to a program ([`inline_calls`]).
+const INLINE_MOST: usize = 8192;
+
+/// `code` (a program with its far callees linked, every call tied to its own: [`bind_call`]) with
+/// each call replaced by the function it calls: no program-counter instruction is left, so the
+/// program is translated structured. In the dispatcher every register lives across every block,
+/// and a driver spills what a large program does not fit into the card's registers: GTA VI's
+/// triangle grouping (4900 instructions around six calls of a function of 53) ran so.
+///
+/// Every pc is a new one, branches lead where they led. Err (why) where that would not be the same
+/// program: a computed jump or a call to code not tied to it, an address the program asks for,
+/// a function that calls, ends the program, leaves its own code or does anything to its return
+/// address but return to it, or a return address the program may read afterwards.
+pub fn inline_calls(code: &[Inst]) -> Result<Vec<Inst>, &'static str> {
+    let main_len = code.iter().position(|i| i.pc >= FAR_BASE).unwrap_or(code.len());
+    let (main, far) = code.split_at(main_len);
+    if main.is_empty() || main.windows(2).any(|w| end_pc(&w[0]) != w[1].pc) {
+        return Err("the program is not in one piece");
+    }
+    if code.iter().any(|i| i.name() == Some("s_getpc_b64")) {
+        return Err("it asks for its own address");
+    }
+    let index: HashMap<u32, usize> = main.iter().enumerate().map(|(k, i)| (i.pc, k)).collect();
+    // What the new list holds, and where its branches go: places in the new list, known once the
+    // program's own instructions have theirs.
+    enum To {
+        /// Instruction of the program.
+        Main(usize),
+        /// Place in the new list.
+        New(usize),
+    }
+    let mut out: Vec<(Inst, Option<To>)> = Vec::with_capacity(code.len());
+    let mut place = vec![0usize; main.len()];
+    for (k, ins) in main.iter().enumerate() {
+        place[k] = out.len();
+        if !is_pc_op(ins) {
+            let to = match ins.branch_target() {
+                Some(t) => Some(To::Main(*index.get(&t).ok_or("a branch out of the program")?)),
+                None => None,
+            };
+            out.push((ins.clone(), to));
+            continue;
+        }
+        let at = bound_call(ins).ok_or("a computed jump, or a call to unknown code")?;
+        let ret = ins.sdst();
+        let first = far.iter().position(|i| i.pc == at).ok_or("a call to code that is not there")?;
+        let body = &far[first..];
+        let body = &body[..body.iter().position(|i| i.pc >= at + FAR_STEP).unwrap_or(body.len())];
+        returns_only(body, ret)?;
+        if !dead_after(main, &index, k + 1, ret) {
+            return Err("the return address may be read");
+        }
+        // (Without the return at its end: the next instruction follows.)
+        let (start, end) = (out.len(), out.len() + body.len() - 1);
+        if end + (main.len() - k) > main.len() + INLINE_MOST {
+            return Err("too large with its functions in place");
+        }
+        for i in &body[..body.len() - 1] {
+            if is_pc_op(i) {
+                out.push((branch(), Some(To::New(end))));
+                continue;
+            }
+            let to = i.branch_target().map(|t| To::New(start + body.iter().position(|x| x.pc == t).unwrap()));
+            out.push((i.clone(), to));
+        }
+    }
+    // (Something of the program's follows every call: `dead_after` found it.)
+    let mut pc = main[0].pc;
+    for (i, _) in out.iter_mut() {
+        i.pc = pc;
+        pc = end_pc(i);
+    }
+    let pcs: Vec<u32> = out.iter().map(|(i, _)| i.pc).collect();
+    out.into_iter()
+        .map(|(mut i, to)| {
+            let Some(to) = to else { return Ok(i) };
+            let t = pcs[match to {
+                To::Main(k) => place[k],
+                To::New(n) => n,
+            }];
+            let words = (t as i64 - end_pc(&i) as i64) / 4;
+            if !(i16::MIN as i64..=i16::MAX as i64).contains(&words) {
+                return Err("a branch too long");
+            }
+            i.w0 = i.w0 & 0xFFFF_0000 | words as i16 as u16 as u32;
+            Ok(i)
+        })
+        .collect()
+}
+
+/// An `s_branch`, its target still to be set.
+fn branch() -> Inst {
+    decode_program(&[0xBF82_0000]).ok().and_then(|v| v.into_iter().next()).expect("s_branch decodes")
+}
+
+/// Whether the function `body` ends in a return to the address in SGPRs `ret` and `ret` + 1,
+/// touches these no other way and stays within its own code.
+fn returns_only(body: &[Inst], ret: u16) -> Result<(), &'static str> {
+    let returns = |i: &Inst| i.name() == Some("s_setpc_b64") && i.ssrc0() == ret;
+    if !body.last().is_some_and(returns) {
+        return Err("a function that does not end in its return");
+    }
+    for i in body {
+        if returns(i) {
+            continue;
+        }
+        if is_pc_op(i) || i.is_endpgm() {
+            return Err("a function that calls, jumps or ends the program");
+        }
+        if (ret..ret + 2).any(|r| crate::translate::may_write_sgpr(i, r) || crate::wavered::reads_sgpr(i, r)) {
+            return Err("a function that uses its return address");
+        }
+        if i.branch_target().is_some_and(|t| !body.iter().any(|x| x.pc == t)) {
+            return Err("a function that leaves its code");
+        }
+    }
+    Ok(())
+}
+
+/// Whether nothing the program `main` may run from its instruction `from` on reads SGPR `r` or
+/// `r` + 1 before writing it (a call to a tied function reads no address).
+fn dead_after(main: &[Inst], index: &HashMap<u32, usize>, from: usize, r: u16) -> bool {
+    // (Per instruction: the halves still holding the address there, as bits already looked at.)
+    let mut seen = vec![0u8; main.len()];
+    let mut open = vec![(from, 3u8)];
+    while let Some((k, held)) = open.pop() {
+        let Some(i) = main.get(k) else { return false };
+        // (The one half without the other is another state.)
+        if seen[k] & 1 << held != 0 {
+            continue;
+        }
+        seen[k] |= 1 << held;
+        let holds = |h: u16| held & 1 << h != 0;
+        if bound_call(i).is_none() && (0..2).any(|h| holds(h) && crate::wavered::reads_sgpr(i, r + h)) {
+            return false;
+        }
+        let left = (0..2).filter(|&h| holds(h) && !surely_writes(i, r + h)).fold(0u8, |m, h| m | 1 << h);
+        if left == 0 || i.is_endpgm() {
+            continue;
+        }
+        if let Some(t) = i.branch_target() {
+            let Some(&t) = index.get(&t) else { return false };
+            open.push((t, left));
+            if i.name() == Some("s_branch") {
+                continue;
+            }
+        }
+        open.push((k + 1, left));
+    }
+    true
+}
+
+/// Whether scalar instruction `i` writes SGPR `r` whatever the state (false where not sure).
+fn surely_writes(i: &Inst, r: u16) -> bool {
+    let Some(n) = i.name() else { return false };
+    let words = match i.enc {
+        Enc::Sop1 | Enc::Sop2 if n.contains("cmov") || n.contains("movrel") => 0,
+        Enc::Sop1 | Enc::Sop2 if ["_b64", "_u64", "_i64"].iter().any(|e| n.ends_with(e)) => 2,
+        Enc::Sop1 | Enc::Sop2 => 1,
+        Enc::Smem if n.starts_with("s_load_dword") || n.starts_with("s_buffer_load_dword") => match n.rsplit("dword").next() {
+            Some("") => 1,
+            Some(x) => x.trim_start_matches('x').parse().unwrap_or(0),
+            None => 0,
+        },
+        _ => 0,
+    };
+    (i.sdst()..i.sdst() + words).contains(&r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +505,74 @@ mod tests {
         let code = link(&main, &[(-0x40, &callee)]).unwrap();
         assert_eq!(code[2].pc, 0u32.wrapping_sub(0x40));
         assert_eq!(code.last().unwrap().pc, 0u32.wrapping_sub(0x30));
+    }
+
+    /// A program with two calls to far functions, one of them with an early return.
+    fn two_calls() -> Vec<Inst> {
+        let main = decode_program(&[
+            0xBE8E_2100, // 0: s_swappc_b64 s[14:15], s[0:1]
+            0xBE8E_0302, // 4: s_mov_b32 s14, s2
+            0xBE8F_0303, // 8: s_mov_b32 s15, s3
+            0xBF88_0002, // c: s_cbranch_execz 0x18
+            0xBE8E_210E, // 10: s_swappc_b64 s[14:15], s[14:15]
+            0x7E06_0283, // 14: v_mov_b32 v3, 3
+            0xBF81_0000, // 18: s_endpgm
+        ])
+        .unwrap();
+        // v_mov_b32 v1, 5 ; s_setpc_b64 s[14:15]
+        let a = [0x7E02_0285, 0xBE80_200E];
+        // s_cbranch_execz +1 ; s_setpc_b64 s[14:15] ; v_mov_b32 v2, 7 ; s_setpc_b64 s[14:15]
+        let b = [0xBF88_0001, 0xBE80_200E, 0x7E04_0287, 0xBE80_200E];
+        let mut code = link(&main, &[(FAR_BASE as i64, &a), ((FAR_BASE + FAR_STEP) as i64, &b)]).unwrap();
+        bind_call(&mut code, 0, FAR_BASE);
+        bind_call(&mut code, 0x10, FAR_BASE + FAR_STEP);
+        code
+    }
+
+    #[test]
+    fn called_functions_go_in_place() {
+        let code = inline_calls(&two_calls()).unwrap();
+        assert!(PcFlow::of(&code).is_none());
+        let text: Vec<(u32, &str, Option<u32>)> = code.iter().map(|i| (i.pc, i.name().unwrap(), i.branch_target())).collect();
+        assert_eq!(
+            text,
+            [
+                (0, "v_mov_b32", None),
+                (4, "s_mov_b32", None),
+                (8, "s_mov_b32", None),
+                // (Over the function and what follows it.)
+                (0xc, "s_cbranch_execz", Some(0x20)),
+                (0x10, "s_cbranch_execz", Some(0x18)),
+                // The early return: to what follows the call.
+                (0x14, "s_branch", Some(0x1c)),
+                (0x18, "v_mov_b32", None),
+                (0x1c, "v_mov_b32", None),
+                (0x20, "s_endpgm", None),
+            ]
+        );
+    }
+
+    /// What would not be the same program stays with its calls.
+    #[test]
+    fn calls_that_cannot_go_in_place_stay() {
+        // The return address read after the call: s_mov_b32 s4, s14.
+        let far = |main: &[u32], callee: &[u32]| {
+            let mut c = link(&decode_program(main).unwrap(), &[(FAR_BASE as i64, callee)]).unwrap();
+            bind_call(&mut c, 0, FAR_BASE);
+            inline_calls(&c).err()
+        };
+        let ret = [0xBE80_200E];
+        assert_eq!(far(&[0xBE8E_2100, 0xBF81_0000], &ret), None);
+        assert_eq!(far(&[0xBE8E_2100, 0xBE84_030E, 0xBF81_0000], &ret), Some("the return address may be read"));
+        // Read around a loop: 4: s_cbranch_scc0 back to 0xffff.. (itself), then the read of the high half.
+        assert_eq!(far(&[0xBE8E_2100, 0xBF84_FFFF, 0xBE84_030F, 0xBF81_0000], &ret), Some("the return address may be read"));
+        // The function writes the return address, calls on, or never returns.
+        assert_eq!(far(&[0xBE8E_2100, 0xBF81_0000], &[0xBE8E_0380, 0xBE80_200E]), Some("a function that uses its return address"));
+        assert_eq!(far(&[0xBE8E_2100, 0xBF81_0000], &[0xBE90_2100, 0xBE80_200E]), Some("a function that calls, jumps or ends the program"));
+        assert_eq!(far(&[0xBE8E_2100, 0xBF81_0000], &[0xBF81_0000]), Some("a function that does not end in its return"));
+        // The program asks for its address, or a call is not tied.
+        assert_eq!(far(&[0xBE8E_2100, 0xBE84_1F00, 0xBF81_0000], &ret), Some("it asks for its own address"));
+        let near = link(&decode_program(&[0xBE8E_2100, 0xBF81_0000]).unwrap(), &[(0x100, &ret)]).unwrap();
+        assert!(inline_calls(&near).is_err());
     }
 }

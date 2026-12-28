@@ -10933,6 +10933,13 @@ fn far_callee(words: &[u32], hash: u64) -> Option<Arc<Vec<rdna::Inst>>> {
     callee
 }
 
+/// Whether calls to far functions are replaced by the functions (`rdna::pcflow::inline_calls`);
+/// `DS_CALLS_IN_PLACE=0`: never.
+fn calls_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("DS_CALLS_IN_PLACE").is_ok_and(|v| v == "0"))
+}
+
 /// The program with the callees of its `s_swappc_b64` calls linked in (`rdna::pcflow::link`),
 /// where a call's target address comes from the user data (or constants) and is code; its hash then
 /// also covers the callees' code and, within 2 GiB of the program, their addresses, so plans and
@@ -10946,7 +10953,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     thread_local! {
         static CALLS: RefCell<HashMap<(u64, u16, u16), Calls>> = RefCell::new(HashMap::new());
     }
-    static LINKED: Mutex<Option<HashMap<u64, Arc<Vec<rdna::Inst>>>>> = Mutex::new(None);
+    static LINKED: Mutex<Option<HashMap<u64, (Arc<Vec<rdna::Inst>>, u64)>>> = Mutex::new(None);
     static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
     let ckey = (code_hash, spec.user_sgprs, spec.user_base);
     let calls = CALLS.with(|c| {
@@ -11033,9 +11040,9 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     if parts.is_empty() && far_parts.is_empty() {
         return (insts, code_hash);
     }
-    if let Some(p) = LINKED.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
+    if let Some((p, own)) = LINKED.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
         linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));
-        return (Arc::new(Local(p)), key);
+        return (Arc::new(Local(p)), own);
     }
     let linked = rdna::pcflow::link(&insts, &parts).and_then(|v| {
         let refs: Vec<(i64, &[rdna::Inst])> = far_parts.iter().map(|(at, c)| (*at, &c[..])).collect();
@@ -11046,10 +11053,22 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
             for &(pc, at) in &ties {
                 rdna::pcflow::bind_call(&mut v, pc, at);
             }
+            // (Another program with another hash: its pcs are its own.)
+            let mut own = key;
+            if !ties.is_empty() && calls_in_place() {
+                match rdna::pcflow::inline_calls(&v) {
+                    Ok(whole) => {
+                        crate::info!("{:?} shader {addr:#x}: {} calls replaced by their functions ({} instructions, {} with them)", spec.stage, ties.len(), insts.len(), whole.len());
+                        v = whole;
+                        own = key ^ 0x1A11_ED0C_A115_0001;
+                    }
+                    Err(why) => crate::info!("{:?} shader {addr:#x}: its calls stay calls: {why}", spec.stage),
+                }
+            }
             let v = Arc::new(v);
-            LINKED.lock().get_or_insert_with(HashMap::new).insert(key, v.clone());
+            LINKED.lock().get_or_insert_with(HashMap::new).insert(key, (v.clone(), own));
             linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));
-            (Arc::new(Local(v)), key)
+            (Arc::new(Local(v)), own)
         }
         Err(e) => {
             linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::LinkFailed));
