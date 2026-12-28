@@ -1910,3 +1910,36 @@ mod open_buffer_extent_test;
 #[cfg(all(test, gpu_vulkan))]
 #[path = "hole_pieces_test.rs"]
 mod hole_pieces_test;
+
+/// Raster-to-translated-fetch witness: the writer does not share the translator's sample index
+/// handling, so a store/fetch permutation cannot cancel itself in this test.
+#[cfg(all(test, gpu_vulkan))]
+pub(crate) fn sample_location_test_fetch(image: [u32;8]) -> Vec<f32> {
+    const N:u32=4;
+    let (table,out)=(0x10_0000u64,0x20_0000u64);
+    let code=vec![
+        0xF40C_0400,0xFA00_0000, // s_load_dwordx8 s[16:23],s[0:1],0
+        0x3608_0080,             // v_and_b32 v4,0,v0
+        0x360A_0080,             // v_and_b32 v5,0,v0
+        0x2C0C_0080,             // v_lshrrev_b32 v6,0,v0 (sample index)
+        0xBF8C_0000,
+        0xF000_0130,0x0004_0804, // image_load v8,v[4:6],s[16:23],dim:2D_MSAA
+        0xBF8C_0000,
+        0x3406_0082,             // v_lshlrev_b32 v3,2,v0
+        0xE070_1000,0x8001_0803, // buffer_store_dword v8,v3,s[4:7] offen
+        0xBF81_0000,
+    ];
+    let mut words=vec![0u8;64];
+    for (i,w) in image.into_iter().enumerate() { words[i*4..i*4+4].copy_from_slice(&w.to_le_bytes()); }
+    let d=Dispatch { wave64:false,rsrc1:RSRC1_TITLE,rsrc2:8<<1,threads:[N,1,1],groups:[1,1,1],sized:None,lds:0,code_orig:0,code,
+        user:[table as u32,0,0,0].into_iter().chain(rdna::conformance::raw_buffer(out,N*4)).collect(),
+        buffers:vec![(table,words),(out,vec![0xff;N as usize*4])],computes_addresses:true,from:Some(rdna::translate::PT_BASE+(1<<30)) };
+    let placed=d.place().unwrap();
+    let start=Instant::now();
+    loop {
+        let result=d.send(&placed).unwrap();
+        let got:Vec<f32>=self::words(&result.0[1]).into_iter().map(f32::from_bits).collect();
+        if got.iter().all(|f|f.is_finite()) { return got; }
+        assert!(start.elapsed()<Duration::from_secs(30),"sample fetch translation did not become ready");
+    }
+}

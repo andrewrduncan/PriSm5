@@ -117,6 +117,7 @@ fn program(stage: ExecutionModel) -> Vec<u32> {
 #[test]
 #[ignore = "requires a Vulkan GPU; diagnostic expected red without programmed sample locations; run under GPU lock"]
 fn quarter_sample_raster_locations_and_indexed_fetch() {
+    crate::mem::reserve_guest_range().unwrap();
     crate::hle::kernel::time::init();
     super::super::vk::init().unwrap();
     let c = super::super::vk::ctx();
@@ -142,14 +143,27 @@ fn quarter_sample_raster_locations_and_indexed_fetch() {
     let scissors = [vk::Rect2D { offset: Default::default(), extent: vk::Extent2D { width: 1, height: 1 } }];
     let blends = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::R)];
     // Exactly the production path today: 4x, no sample-locations extension or pNext.
-    let gp = unsafe { d.create_graphics_pipelines(vk::PipelineCache::null(), &[vk::GraphicsPipelineCreateInfo::default().stages(&stages).layout(layout).push_next(&mut rendering)
+    let mut make_pipeline = |pattern: Option<crate::gpu::sample_locs::Locations>| {
+        let positions = pattern.map(|p| p.vk_positions()).unwrap_or_default();
+        let mut locations = vk::PipelineSampleLocationsStateCreateInfoEXT::default();
+        let mut ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_4);
+        if let Some(p) = pattern {
+            assert!(c.sample_locations.is_some_and(|l| l.accepts(p)));
+            locations = locations.sample_locations_enable(true).sample_locations_info(p.info(&positions));
+            ms = ms.push_next(&mut locations);
+        }
+    unsafe { d.create_graphics_pipelines(vk::PipelineCache::null(), &[vk::GraphicsPipelineCreateInfo::default().stages(&stages).layout(layout).push_next(&mut rendering)
         .vertex_input_state(&vk::PipelineVertexInputStateCreateInfo::default())
         .input_assembly_state(&vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST))
         .viewport_state(&vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissors(&scissors))
         .rasterization_state(&vk::PipelineRasterizationStateCreateInfo::default().line_width(1.))
-        .multisample_state(&vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_4))
+        .multisample_state(&ms)
         .color_blend_state(&vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends))
-        .dynamic_state(&vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic))], None).unwrap()[0] };
+        .dynamic_state(&vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic))], None).unwrap()[0] }
+    };
+    let mut words = [0;16]; for pixel in 0..4 { words[pixel*4] = 0x444cc4cc; }
+    let quarter = crate::gpu::sample_locs::for_words(4, words);
+    let pipelines = [make_pipeline(None), make_pipeline(quarter)];
     let observed = with(|im| {
         let key = ImageKey { base: 0x7600_0000, format: hal::Format::R32_SFLOAT, width: 1, height: 1, layers: 1, levels: 1, ty3d: false, cube: false, samples: 4 };
         let (image, mem, bytes) = im.create_in(key, false).unwrap();
@@ -162,14 +176,14 @@ fn quarter_sample_raster_locations_and_indexed_fetch() {
         unsafe { d.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&sampled), vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffer)], &[]); }
         let patterns = [[(0.375f32, 0.125f32), (0.875, 0.375), (0.125, 0.625), (0.625, 0.875)], [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)]];
         let mut observed = Vec::new();
-        for pattern in patterns {
+        for (phase, pattern) in patterns.into_iter().enumerate() {
             values.fill(f32::NAN);
             im.one_shot(|cmd| unsafe {
                 let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
                 d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
                 let colors = [vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::CLEAR).store_op(vk::AttachmentStoreOp::STORE).clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.; 4] } })];
                 d.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(scissors[0]).layer_count(1).color_attachments(&colors));
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, gp);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipelines[phase]);
                 for (k, (x, y)) in pattern.into_iter().enumerate() {
                     let vp = [vk::Viewport { x: x - 0.03125, y: y - 0.03125, width: 0.0625, height: 0.0625, min_depth: 0., max_depth: 1. }];
                     d.cmd_set_viewport(cmd, 0, &vp);
@@ -189,8 +203,11 @@ fn quarter_sample_raster_locations_and_indexed_fetch() {
         unsafe { d.destroy_image_view(sampled_view, None); }
         observed
     });
-    unsafe { for p in [gp, cp] { d.destroy_pipeline(p, None); } for m in [vs, fs, cs] { d.destroy_shader_module(m, None); } d.destroy_descriptor_pool(pool, None); d.destroy_pipeline_layout(layout, None); d.destroy_descriptor_set_layout(set_layout, None); }
+    unsafe { for p in [pipelines[0], pipelines[1], cp] { d.destroy_pipeline(p, None); } for m in [vs, fs, cs] { d.destroy_shader_module(m, None); } d.destroy_descriptor_pool(pool, None); d.destroy_pipeline_layout(layout, None); d.destroy_descriptor_set_layout(set_layout, None); }
     hal::free_buffer(out, out_mem);
+    let guest = super::super::rundispatch::sample_location_test_fetch([0x760000,22<<20,0,0xfac | 2<<16 | 14<<28,0,0,0,0]);
+    eprintln!("raster to translated indexed fetch: {guest:?}");
+    assert_eq!(guest, observed[1], "translated fetch preserves independent raster sample order");
     eprintln!("sample placement standard={:?}, programmed quarters={:?}", observed[0], observed[1]);
     assert_eq!(observed[0], [11., 22., 33., 44.], "standard placement control and indexed sample order");
     assert_eq!(observed[1], [11., 22., 33., 44.], "programmed quarter sample locations must be honored");

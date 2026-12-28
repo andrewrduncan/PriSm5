@@ -353,6 +353,8 @@ pub struct GfxStage<'a> {
 /// A translated draw's graphics pipeline, built through the backend's pipeline store. Everything
 /// else (viewport, scissor, cull, depth/stencil state, topology within the class ...) is dynamic.
 pub struct GfxBuild<'a> {
+    #[cfg(gpu_vulkan)]
+    pub sample_locs: Option<crate::gpu::sample_locs::Locations>,
     pub stages: &'a [GfxStage<'a>],
     pub bindings: &'a [BindingDesc],
     pub push_mode: bool,

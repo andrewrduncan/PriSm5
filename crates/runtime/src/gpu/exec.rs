@@ -11546,14 +11546,15 @@ fn stencil_pick_pipe() -> Result<&'static super::images::DetilePipe, String> {
 /// format, samples and way: stencil test always, replace (with the exported value, or the
 /// reference where the eight draws' bit is 1); no depth test or write.
 #[cfg(gpu_vulkan)]
-fn stencil_feed_pipe(format: hal::Format, samples: u32, export: bool) -> Result<(hal::Pipeline, hal::PipelineLayout), String> {
-    static PIPES: Mutex<Option<HashMap<(i32, u32, bool), Result<(hal::Pipeline, hal::PipelineLayout), String>>>> = Mutex::new(None);
+fn stencil_feed_pipe(format: hal::Format, samples: u32, export: bool, locations: Option<super::sample_locs::Locations>) -> Result<(hal::Pipeline, hal::PipelineLayout), String> {
+    static PIPES: Mutex<Option<HashMap<(i32, u32, bool, Option<super::sample_locs::Locations>), Result<(hal::Pipeline, hal::PipelineLayout), String>>>> = Mutex::new(None);
     let mut g = PIPES.lock();
     g.get_or_insert_with(HashMap::new)
-        .entry((format.as_raw(), samples, export))
+        .entry((format.as_raw(), samples, export, locations))
         .or_insert_with(|| {
             let (vs, fs) = (rdna::kernels::fullscreen_vs(), rdna::kernels::stencil_feed_fs(export));
             hal::vulkan_gpu::own_graphics_pipeline(&hal::vulkan_gpu::OwnGfx {
+                sample_locs: locations,
                 vs: &vs,
                 fs: &fs,
                 colors: &[],
@@ -29597,7 +29598,7 @@ impl Exec {
     /// bands of rows (1-byte texels copied straight). Before the draw that tests or writes it:
     /// a draw with the stencil test off leaves the feed due (`draw`). False: stopped (the copy must come
     /// in program order: the immediate executor records it).
-    pub(crate) fn feed_stencil(&mut self, depth: &super::images::Target, samples: u32) -> bool {
+    pub(crate) fn feed_stencil(&mut self, depth: &super::images::Target, samples: u32, #[cfg(gpu_vulkan)] locations: Option<super::sample_locs::Locations>) -> bool {
         // (Nothing due anywhere: no look under the image cache's lock.)
         if !super::tune::stencil_feed() || super::images::STENCIL_DUE_N.load(Ordering::Relaxed) == 0 || !super::images::with(|im| im.stencil_feed_due(&depth.key)) {
             return true;
@@ -29622,7 +29623,7 @@ impl Exec {
         // A multisampled stencil takes no buffer copy: each sample's byte drawn in.
         #[cfg(gpu_vulkan)]
         if hal::vulkan::image_samples(depth.image) > 1 {
-            self.feed_stencil_samples(depth, src, tb, buf, va);
+            self.feed_stencil_samples(depth, src, tb, buf, va, locations);
             return true;
         }
         let cmd = self.cmd();
@@ -29694,7 +29695,7 @@ impl Exec {
     /// mask 1 << b and reference 0xFF, set bit b where it is 1 (the others discard). The depth
     /// plane is attached unchanged (loaded, no depth test or write). Layer 0, as the copy does.
     #[cfg(gpu_vulkan)]
-    fn feed_stencil_samples(&mut self, depth: &super::images::Target, src: hal::Image, tb: u32, buf: hal::Buffer, va: u64) {
+    fn feed_stencil_samples(&mut self, depth: &super::images::Target, src: hal::Image, tb: u32, buf: hal::Buffer, va: u64, locations: Option<super::sample_locs::Locations>) {
         let n = hal::vulkan::image_samples(depth.image) as u32;
         let export = crate::gpu::vk::STENCIL_EXPORT.load(Ordering::Relaxed) && !STENCIL_FEED_BY_BITS.load(Ordering::Relaxed);
         if n > tb {
@@ -29706,7 +29707,7 @@ impl Exec {
             STENCIL_FEEDS[4].fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let (pipeline, layout) = match stencil_feed_pipe(depth.format, n, export) {
+        let (pipeline, layout) = match stencil_feed_pipe(depth.format, n, export, locations) {
             Ok(p) => p,
             Err(e) => {
                 STENCIL_FEEDS[4].fetch_add(1, Ordering::Relaxed);

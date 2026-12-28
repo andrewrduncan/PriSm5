@@ -29187,7 +29187,7 @@ mod promote_tests {
         };
         let mut exec = super::super::exec::Exec::new("gpu-gfx").unwrap();
         let mut feed = |samples: u32| {
-            assert!(exec.feed_stencil(&target, samples));
+            assert!(exec.feed_stencil(&target, samples, None));
             exec.submit_for("stencil feed test");
             exec.wait_own();
         };
@@ -29302,6 +29302,7 @@ mod promote_tests {
         let catt = [Some(hal::ColorAttachment { view: cview, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })];
         let (vs, fs) = (rdna::kernels::fullscreen_vs(), rdna::kernels::sample_weighted_fs());
         let (pipeline, layout) = hal::vulkan_gpu::own_graphics_pipeline(&hal::vulkan_gpu::OwnGfx {
+            sample_locs: None,
             vs: &vs,
             fs: &fs,
             colors: &[ck.format],
@@ -29348,7 +29349,7 @@ mod promote_tests {
             super::super::exec::STENCIL_FEED_BY_BITS.store(by_bits, Relaxed);
             let way = if export && !by_bits { 5 } else { 6 };
             let (f0, w0) = (fed(0), fed(way));
-            assert!(exec.feed_stencil(&target, 4));
+            assert!(exec.feed_stencil(&target, 4, None));
             exec.submit_for("multisampled stencil feed test");
             exec.wait_own();
             assert_eq!((fed(0), fed(way)), (f0 + 1, w0 + 1), "fed, the {} way", if way == 5 { "export" } else { "eight-draw" });

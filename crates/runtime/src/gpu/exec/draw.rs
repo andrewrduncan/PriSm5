@@ -789,6 +789,8 @@ fn emit_state(cmd: hal::CmdBuffer, dc: &mut DynCache, st: &hal::DrawState, clear
 }
 
 pub(super) struct Rendering {
+    #[cfg(gpu_vulkan)]
+    pub sample_locs: Option<crate::gpu::sample_locs::Locations>,
     pub colors: [Option<Target>; MAX_RT],
     pub depth: Option<Target>,
     pub area: (u32, u32),
@@ -2166,6 +2168,8 @@ fn first_sample_at(ctx: &dyn Fn(u32) -> u32, tested: bool) -> (f32, f32) {
 /// Pipeline state that is baked into a graphics pipeline.
 #[derive(Hash, Clone, Copy, PartialEq, Eq)]
 struct GfxKey {
+    #[cfg(gpu_vulkan)]
+    sample_locs: Option<crate::gpu::sample_locs::Locations>,
     vs: u64,
     ps: u64,
     rect_gs: Option<u32>,
@@ -2188,6 +2192,8 @@ thread_local! {
 /// translation keys; `gpu::precompile` keeps it with the stages' specs).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct GfxState {
+    #[cfg(gpu_vulkan)]
+    pub sample_locs: Option<crate::gpu::sample_locs::Locations>,
     pub rect: bool,
     pub colors: [i32; MAX_RT],
     pub blend: [u32; MAX_RT],
@@ -2225,6 +2231,8 @@ pub(crate) fn gfx_key_prepared(hkey: u64) -> bool {
 /// (else made into the store only).
 pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, state: &GfxState, keep_ok: bool, alive: &std::cell::Cell<bool>) -> Option<bool> {
     let key = GfxKey {
+                    #[cfg(gpu_vulkan)]
+                    sample_locs: state.sample_locs,
         vs: vs.0.key,
         ps: ps.map_or(0, |p| p.0.key),
         rect_gs: state.rect.then(|| rect_gs_mask(vs.0.out.param_mask, ps.map_or(0, |p| p.0.out.in_mask))),
@@ -2279,7 +2287,9 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
 /// precompiler's cheaper "already stored" check.
 #[cfg(all(test, gpu_vulkan, unix))]
 pub(crate) fn replay_gfx_for_test(vs: StageTr, ps: Option<StageTr>, state: &GfxState) -> Result<(), String> {
-    let key = GfxKey { vs: vs.0.key, ps: ps.map_or(0, |p| p.0.key),
+    let key = GfxKey {
+                    #[cfg(gpu_vulkan)]
+                    sample_locs: state.sample_locs, vs: vs.0.key, ps: ps.map_or(0, |p| p.0.key),
         rect_gs: state.rect.then(|| rect_gs_mask(vs.0.out.param_mask, ps.map_or(0, |p| p.0.out.in_mask))),
         colors: state.colors, blend: state.blend, masks: state.masks, depth: state.depth,
         topology_class: state.topology_class, depth_clamp: state.depth_clamp, fill: state.fill };
@@ -2294,7 +2304,9 @@ pub(crate) fn replay_gfx_for_test(vs: StageTr, ps: Option<StageTr>, state: &GfxS
 /// mode whose pipeline the store holds; not for a rectangle list's (its key needs the
 /// translations' masks). None: not used then, or not stored.
 pub(crate) fn gfx_ahead_rank(vs: u64, ps: u64, state: &GfxState) -> Option<u32> {
-    let key = GfxKey { vs, ps, rect_gs: None, colors: state.colors, blend: state.blend, masks: state.masks, depth: state.depth, topology_class: state.topology_class, depth_clamp: state.depth_clamp, fill: state.fill };
+    let key = GfxKey {
+                    #[cfg(gpu_vulkan)]
+                    sample_locs: state.sample_locs, vs, ps, rect_gs: None, colors: state.colors, blend: state.blend, masks: state.masks, depth: state.depth, topology_class: state.topology_class, depth_clamp: state.depth_clamp, fill: state.fill };
     let h = hash_gfx_key(&key);
     [true, false].into_iter().map(|m| super::push_key(h, m)).filter_map(|k| super::super::pipeuse::ahead_rank(k).filter(|_| crate::gpu::pcache::stored_cheap('g', k))).min()
 }
@@ -2305,6 +2317,8 @@ pub(crate) fn gfx_ahead_rank(vs: u64, ps: u64, state: &GfxState) -> Option<u32> 
 /// unset), or failed.
 pub(crate) fn gfx_live_ahead(vs: StageTr, ps: Option<StageTr>, state: &GfxState, alive: &std::cell::Cell<bool>) -> Option<bool> {
     let key = GfxKey {
+                    #[cfg(gpu_vulkan)]
+                    sample_locs: state.sample_locs,
         vs: vs.0.key,
         ps: ps.map_or(0, |p| p.0.key),
         rect_gs: state.rect.then(|| rect_gs_mask(vs.0.out.param_mask, ps.map_or(0, |p| p.0.out.in_mask))),
@@ -2334,7 +2348,12 @@ pub(crate) fn gfx_live_ahead(vs: StageTr, ps: Option<StageTr>, state: &GfxState,
 /// A key's hash (the persistent cache file's name, so its hasher stays).
 fn hash_gfx_key(key: &GfxKey) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    key.hash(&mut h);
+    // Preserve persistent hashes of standard-location pipelines byte for byte.
+    key.vs.hash(&mut h); key.ps.hash(&mut h); key.rect_gs.hash(&mut h);
+    key.colors.hash(&mut h); key.blend.hash(&mut h); key.masks.hash(&mut h);
+    key.depth.hash(&mut h); key.topology_class.hash(&mut h); key.depth_clamp.hash(&mut h); key.fill.hash(&mut h);
+    #[cfg(gpu_vulkan)]
+    if let Some(locations) = key.sample_locs { locations.hash(&mut h); }
     h.finish()
 }
 
@@ -2389,12 +2408,16 @@ pub(crate) struct GfxRegs {
     base_inst: Option<u16>,
     /// Sample count and per-sample shading at this point in the scan.
     sample_fill: u8,
+    #[cfg(gpu_vulkan)]
+    sample_words: [u32;16],
 }
 
 impl GfxRegs {
     /// From a context register reader (`ctx(0x28xxx)`) and VGT_PRIMITIVE_TYPE.
     pub(crate) fn capture(ctx: &dyn Fn(u32) -> u32, prim: u32) -> GfxRegs {
         GfxRegs {
+            #[cfg(gpu_vulkan)]
+            sample_words: std::array::from_fn(|i| ctx(0x28BF8 + i as u32 * 4)),
             cb_color_control: ctx(0x28808),
             clip: ctx(0x28810),
             db_override: ctx(0x2800C),
@@ -2463,7 +2486,9 @@ fn ahead_fill(g: &GfxRegs, class: u8, pixel: bool) -> u8 {
 #[test]
 fn ahead_and_draw_keys_agree_for_one_two_and_four_samples() {
     let mut g = GfxRegs::capture(&|_| 0, 4);
-    let base = GfxKey { vs: 1, ps: 2, rect_gs: None, colors: [0; MAX_RT], blend: [0; MAX_RT], masks: [0; MAX_RT], depth: 0, topology_class: 2, depth_clamp: 0, fill: 0 };
+    let base = GfxKey {
+                    #[cfg(gpu_vulkan)]
+                    sample_locs: None, vs: 1, ps: 2, rect_gs: None, colors: [0; MAX_RT], blend: [0; MAX_RT], masks: [0; MAX_RT], depth: 0, topology_class: 2, depth_clamp: 0, fill: 0 };
     for (samples, pixel_fill, sample_fill) in [(1, 0, 0), (2, 0x10, 0x90), (4, 0x20, 0xa0)] {
         for (per_sample, expected) in [(false, pixel_fill), (true, sample_fill)] {
             g.sample_fill = ms_fill_bits(samples, per_sample);
@@ -2544,6 +2569,8 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
         return None;
     }
     let key = GfxKey {
+                    #[cfg(gpu_vulkan)]
+                    sample_locs: crate::gpu::sample_locs::for_words(1 << ((ahead_fill(g, class, ps.is_some()) >> 4) & 3), g.sample_words),
         vs: vs.tr.key,
         ps: ps.map(|p| p.tr.key).unwrap_or(0),
         rect_gs: rect.then(|| rect_gs_mask(vs.tr.out.param_mask, ps.map_or(0, |p| p.tr.out.in_mask))),
@@ -3566,6 +3593,8 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     let describe = || format!("graphics pipeline g{hkey:016x}: vs {:#x} (translation {:016x}), ps {}, rect-list gs {:?}, barycentric gs {}", vs.1, vs.0.key, ps.map_or("none".to_string(), |p| format!("{:#x} (translation {:016x})", p.1, p.0.key)), key.rect_gs, bary_gs_of(key, vs, ps).is_some());
     let writes = |t: &crate::gpu::shaders::Translated| t.writes_unbound || t.plan.resources.iter().any(|r| r.written);
     let b = hal::build_graphics(&hal::GfxBuild {
+        #[cfg(gpu_vulkan)]
+        sample_locs: key.sample_locs,
         stages: &stages,
         bindings: &bindings,
         push_mode,
@@ -4015,7 +4044,7 @@ impl Exec {
         super::note_vk(super::VK_RENDER_PASSES);
         hal::Cmd::raw(self.cmd()).begin_rendering(&rd);
         self.hull_side = self.hull_side.take().filter(|_| first).map(|s| super::HullSide { instance: true, ..s });
-        self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2] });
+        self.rendering = Some(Rendering { #[cfg(gpu_vulkan)] sample_locs: None, colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2] });
     }
 
     /// The last full draw's results when this draw can take them over (a
@@ -5149,6 +5178,8 @@ impl Exec {
                 // Pipeline.
                 let depth_clamp = depth_mode_of(clip, reg(0x2800C), hal::caps().viewport_clamp);
                 let key = GfxKey {
+                    #[cfg(gpu_vulkan)]
+                    sample_locs: crate::gpu::sample_locs::for_words(1 << ((ms_fill(cp, ps.is_some()) >> 4) & 3), std::array::from_fn(|i| ctx_reg(cp, 0x28BF8 + i as u32 * 4))),
                     vs: vs.tr.key,
                     ps: ps.as_ref().map(|p| p.tr.key).unwrap_or(0),
                     rect_gs: rect.then(|| rect_gs_mask(vs.tr.out.param_mask, ps.as_ref().map_or(0, |p| p.tr.out.in_mask))),
@@ -5379,6 +5410,9 @@ impl Exec {
                         } else {
                             // DB_Z_INFO.NUM_SAMPLES [3:2]: log2 of the surface's samples.
                             let samples = 1u32 << ((reg(0x28040) >> 2) & 3);
+                            #[cfg(gpu_vulkan)]
+                            self.feed_stencil(d, samples, crate::gpu::sample_locs::for_words(samples as u8, std::array::from_fn(|i| ctx_reg(cp, 0x28BF8 + i as u32 * 4))));
+                            #[cfg(not(gpu_vulkan))]
                             self.feed_stencil(d, samples);
                         }
                     }
@@ -5646,7 +5680,11 @@ impl Exec {
                 });
                 color || ds
             });
+            #[cfg(gpu_vulkan)]
+            let sample_locs = crate::gpu::sample_locs::for_words(1 << ((ms_fill(cp, ps.is_some()) >> 4) & 3), std::array::from_fn(|i| ctx_reg(cp, 0x28BF8 + i as u32 * 4)));
             let same = self.rendering.as_ref().is_some_and(|r| r.colors == colors && r.depth == depth);
+            #[cfg(gpu_vulkan)]
+            let same = same && self.rendering.as_ref().is_some_and(|r| r.sample_locs == sample_locs);
             if draw_traces() {
                 trace_ps_targets(ps_addr, &colors, &depth);
             }
@@ -5697,6 +5735,8 @@ impl Exec {
                     super::super::uiscale::record(self.cmd(), job);
                 }
                 self.begin_rendering(colors, depth, area);
+                #[cfg(gpu_vulkan)]
+                if let Some(r) = self.rendering.as_mut() { r.sample_locs = sample_locs; }
             } else if super::super::tune::race_checks() && self.barrier_wanted {
                 super::UNORDERED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -7687,4 +7727,18 @@ mod metadata_pass_tests {
         held.held = false;
         held.held_fills.clear();
     }
+}
+
+#[cfg(all(test, gpu_vulkan))]
+#[test]
+fn standard_sample_pipeline_hash_preserves_legacy_identity() {
+    #[derive(Hash)]
+    struct Legacy { vs:u64, ps:u64, rect_gs:Option<u32>, colors:[i32;MAX_RT], blend:[u32;MAX_RT], masks:[u8;MAX_RT], depth:i32, topology_class:u8, depth_clamp:u8, fill:u8 }
+    let old = Legacy { vs:17, ps:29, rect_gs:None, colors:[44;MAX_RT], blend:[0x40000123;MAX_RT], masks:[15;MAX_RT], depth:130, topology_class:2, depth_clamp:1, fill:0xa0 };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new(); old.hash(&mut hasher);
+    let mut key=GfxKey { sample_locs:None, vs:old.vs, ps:old.ps, rect_gs:old.rect_gs, colors:old.colors, blend:old.blend, masks:old.masks, depth:old.depth, topology_class:old.topology_class, depth_clamp:old.depth_clamp, fill:old.fill };
+    assert_eq!(hash_gfx_key(&key),hasher.finish(),"unchanged standard-position pipeline store key");
+    let mut words=[0;16]; for i in 0..4 { words[i*4]=0x444cc4cc; }
+    key.sample_locs=crate::gpu::sample_locs::Locations::from_words(4,words);
+    assert_ne!(hash_gfx_key(&key),hasher.finish(),"custom raster positions have their own pipeline identity");
 }

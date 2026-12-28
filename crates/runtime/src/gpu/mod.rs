@@ -6470,3 +6470,6 @@ mod relative_corpus_tests;
 
 #[cfg(all(test, gpu_vulkan, target_os = "linux"))]
 mod admission_tests;
+
+#[cfg(gpu_vulkan)]
+pub(crate) mod sample_locs;

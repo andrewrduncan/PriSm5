@@ -24,6 +24,8 @@ const MAX_WORDS: usize = 2 << 20;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Contract {
+    #[serde(default)]
+    pub sample_locs: Option<crate::gpu::sample_locs::Locations>,
     pub fingerprint: u64,
     pub module_hashes: Vec<u64>,
     pub stage_subgroups: Vec<u32>,
@@ -60,6 +62,8 @@ struct Stage {
 
 #[derive(Serialize, Deserialize)]
 struct Record {
+    #[serde(default)]
+    sample_locs: Option<crate::gpu::sample_locs::Locations>,
     schema: u32,
     translator: String,
     engine: String,
@@ -86,6 +90,7 @@ struct Record {
 impl Record {
     fn new(b: &GfxBuild<'_>, contract: Contract, id: super::Identity, elapsed: Duration) -> Self {
         Self {
+            sample_locs: b.sample_locs,
             schema: SCHEMA,
             translator: rdna::SOURCE_HASH.into(),
             engine: ENGINE.into(),
@@ -114,6 +119,7 @@ impl Record {
         let stages: Vec<_> = self.stages.iter().map(|s| GfxStage { kind: s.kind, spirv: &s.spirv, name: s.name.clone() }).collect();
         let colors: Vec<_> = self.colors.iter().copied().map(Format::from_raw).collect();
         f(&GfxBuild {
+            sample_locs: self.sample_locs,
             stages: &stages,
             bindings: &self.bindings,
             push_mode: self.push_mode,
@@ -377,13 +383,17 @@ fn recorded_build_preserves_the_live_identity_and_bound_state() {
     let blend = [BlendState { enable: true, src_color: BlendFactor::SrcAlpha, dst_color: BlendFactor::OneMinusSrcAlpha,
         color_op: BlendOp::Add, src_alpha: BlendFactor::One, dst_alpha: BlendFactor::Zero,
         alpha_op: BlendOp::Add, write_mask: 1 }];
+    let mut words = [0;16]; for p in 0..4 { words[p*4] = 0x444cc4cc; }
+    let pattern = crate::gpu::sample_locs::Locations::from_words(4,words);
     let b = GfxBuild {
+        sample_locs: pattern,
         stages: &stages, bindings: &bindings, push_mode: true, push_constants: &ranges,
         topology_class: Topology::TriangleList, patches: false, depth_clamp: true, viewport_clamp: false,
         fill: 1, colors: &[Format::R8_UNORM], blend: &blend, depth: Format::UNDEFINED,
         cache_key: 0x278c_7bf0_cd31_0b10, code_fingerprint: 21, writes: None, describe: &|| "witness".into(),
     };
     let contract = Contract {
+        sample_locs: pattern,
         fingerprint: 0x01cc_21c8_543e_afd1, module_hashes: vec![97, 97], stage_subgroups: vec![0, 32],
         layout_flags: 1, create_flags: 0, color_formats: vec![Format::R8_UNORM.as_raw()],
         depth_stencil_formats: [0, 0], topology: 3, polygon_mode: 1, depth_clamp: true,
@@ -393,6 +403,7 @@ fn recorded_build_preserves_the_live_identity_and_bound_state() {
     let bytes = encode(&recorded).unwrap();
     let mut read = decode(&bytes).unwrap();
     read.with_build(|replay| {
+        assert_eq!(replay.sample_locs, pattern);
         assert_eq!(replay.cache_key, b.cache_key);
         assert_eq!(replay.code_fingerprint, b.code_fingerprint);
         assert_eq!(replay.colors, b.colors);

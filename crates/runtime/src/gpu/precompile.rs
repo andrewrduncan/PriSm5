@@ -3235,7 +3235,7 @@ fn format_gfx(r: &GfxRecipe) -> String {
 fn gfx_body(r: &GfxRecipe) -> String {
     let st = &r.state;
     let join = |v: Vec<String>| v.join("/");
-    format!(
+    let mut body = format!(
         "G {:016x} {:016x} ; {} ; {} ; {} {} {} {} {} {} {} {}",
         r.vs,
         r.ps,
@@ -3249,7 +3249,10 @@ fn gfx_body(r: &GfxRecipe) -> String {
         st.topology_class,
         st.depth_clamp,
         st.fill
-    )
+    );
+    #[cfg(gpu_vulkan)]
+    if let Some(locations) = st.sample_locs { body.push(' '); body.push_str(&locations.token()); }
+    body
 }
 
 fn parse_gfx(text: &str) -> Option<GfxRecipe> {
@@ -3274,7 +3277,9 @@ fn parse_gfx(text: &str) -> Option<GfxRecipe> {
     let depth_clamp = it.next()?.parse().ok()?;
     // (Recipes written before the fill mode was kept: filled.)
     let fill = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
-    let state = super::exec::GfxState { rect, colors: colors.try_into().ok()?, blend: blend.try_into().ok()?, masks: masks.try_into().ok()?, depth, topology_class, depth_clamp, fill };
+    #[cfg(gpu_vulkan)]
+    let sample_locs = match it.find(|p| p.starts_with("loc=")) { Some(p) => Some(crate::gpu::sample_locs::Locations::parse(p)?), None => None };
+    let state = super::exec::GfxState { #[cfg(gpu_vulkan)] sample_locs, rect, colors: colors.try_into().ok()?, blend: blend.try_into().ok()?, masks: masks.try_into().ok()?, depth, topology_class, depth_clamp, fill };
     // (A recipe recorded before dual-source blending was translated, `MrtSpec::apply_dual_source`:
     // its pixel stage writes source 1 to location 1 and its state binds a second target, a
     // pipeline the host refuses. Left out; the draw records the recipe anew.)
@@ -3767,7 +3772,7 @@ mod tests {
             },
             ps: 0,
             ps_seen: None,
-            state: super::super::exec::GfxState { rect: false, colors: [0; 8], blend: [0; 8], masks: [0; 8], depth: 0, topology_class: 0, depth_clamp: 0, fill: 0 },
+            state: super::super::exec::GfxState { #[cfg(gpu_vulkan)] sample_locs: None, rect: false, colors: [0; 8], blend: [0; 8], masks: [0; 8], depth: 0, topology_class: 0, depth_clamp: 0, fill: 0 },
         };
         let (good, old) = (r(0x1111), r(0x2222));
         // (An older version's line: no rules number.)
@@ -3806,7 +3811,7 @@ mod tests {
         let h = super::super::shaders::hash_words(&code);
         let mut tr = super::super::shaders::translate_code_unkept(&code, h, Spec { stage: rdna::translate::Stage::Vertex, ..Spec::compute([1, 1, 1]) }).unwrap();
         tr.spec.fused_back = 0x100;
-        let state = super::super::exec::GfxState { rect: false, colors: [0; 8], blend: [0; 8], masks: [0; 8], depth: 0, topology_class: 0, depth_clamp: 0, fill: 0 };
+        let state = super::super::exec::GfxState { #[cfg(gpu_vulkan)] sample_locs: None, rect: false, colors: [0; 8], blend: [0; 8], masks: [0; 8], depth: 0, topology_class: 0, depth_clamp: 0, fill: 0 };
         learn_gfx((&tr, 0), None, &state);
         tr.spec.fused_back = 0;
         tr.spec.learn = Learn::Tables(Learn::MOST + 1);
@@ -3836,11 +3841,20 @@ mod tests {
         seen.fused = Some(source);
         let r = GfxRecipe {
             vs: source.hash(), vs_seen: seen, ps: 0, ps_seen: None,
-            state: super::super::exec::GfxState { rect: false, colors: [44, 37, 0, 0, 0, 0, 0, 0], blend: [0x4000_0123; 8], masks: [7; 8], depth: 130, topology_class: 0, depth_clamp: 1, fill: 1 },
+            state: super::super::exec::GfxState { #[cfg(gpu_vulkan)] sample_locs: None, rect: false, colors: [44, 37, 0, 0, 0, 0, 0, 0], blend: [0x4000_0123; 8], masks: [7; 8], depth: 130, topology_class: 0, depth_clamp: 1, fill: 1 },
         };
         let line = format_gfx(&r);
         let parse = |line: &str| parse_gfx(line.trim_end().strip_prefix("G ").unwrap());
         assert!(parse(&line).as_ref() == Some(&r));
+        #[cfg(gpu_vulkan)]
+        {
+            let mut custom = r.clone();
+            let mut words = [0;16]; for p in 0..4 { words[p*4] = 0x444cc4cc; }
+            custom.state.sample_locs = crate::gpu::sample_locs::Locations::from_words(4,words);
+            assert!(parse(&format_gfx(&custom)).as_ref() == Some(&custom), "helper preparation retains the raster pattern");
+            assert!(!line.contains("loc="), "legacy standard recipes stay unchanged");
+        }
+
         let mut current = spec.clone();
         super::super::shaders::table_policy_spec(&mut current);
         assert_eq!(gfx_specs(&parse(&line).unwrap(), 0, 0).unwrap().0, current);
@@ -3917,7 +3931,7 @@ mod tests {
             assert_eq!(&*tr.spirv(), &reference.spirv);
             let recipe = GfxRecipe {
                 vs: source.hash(), vs_seen: StageSeen::recorded(&tr, source.hash(), Some(source)).unwrap(), ps: 0, ps_seen: None,
-                state: super::super::exec::GfxState { rect: false, colors: [0; 8], blend: [0; 8], masks: [0; 8], depth: 0, topology_class: 0, depth_clamp: 0, fill: 0 },
+                state: super::super::exec::GfxState { #[cfg(gpu_vulkan)] sample_locs: None, rect: false, colors: [0; 8], blend: [0; 8], masks: [0; 8], depth: 0, topology_class: 0, depth_clamp: 0, fill: 0 },
             };
             append_line(&format_gfx(&recipe));
             // A whole recorded row whose stage cannot serve a vertex pipeline.
@@ -4018,7 +4032,7 @@ mod tests {
             vs_seen: stage(false),
             ps: 0x2222,
             ps_seen: Some(stage(true)),
-            state: super::super::exec::GfxState { rect: true, colors: [44, 37, 0, 0, 0, 0, 0, 0], blend: [0x4000_0123, 0, 0, 0, 0, 0, 0, 0], masks: [15, 7, 0, 0, 0, 0, 0, 0], depth: 130, topology_class: 2, depth_clamp: 1, fill: 1 },
+            state: super::super::exec::GfxState { #[cfg(gpu_vulkan)] sample_locs: None, rect: true, colors: [44, 37, 0, 0, 0, 0, 0, 0], blend: [0x4000_0123, 0, 0, 0, 0, 0, 0, 0], masks: [15, 7, 0, 0, 0, 0, 0, 0], depth: 130, topology_class: 2, depth_clamp: 1, fill: 1 },
         };
         let line = format_gfx(&r);
         let back = parse_gfx(line.trim_end().strip_prefix("G ").unwrap()).unwrap();

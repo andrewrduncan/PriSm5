@@ -17,6 +17,7 @@ fn ctx() -> &'static crate::gpu::vk::Ctx {
 /// One of the runtime's own graphics pipelines: a full-screen draw (no vertex input; viewport,
 /// scissor, stencil write mask and reference dynamic), fragment push constants of `pc_bytes`.
 pub struct OwnGfx<'a> {
+    pub sample_locs: Option<crate::gpu::sample_locs::Locations>,
     pub vs: &'a [u32],
     pub fs: &'a [u32],
     pub colors: &'a [Format],
@@ -48,7 +49,14 @@ pub fn own_graphics_pipeline(d: &OwnGfx) -> Result<(vk::Pipeline, vk::PipelineLa
         let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
         let rs = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).cull_mode(vk::CullModeFlags::NONE).line_width(1.0);
         let samples = super::vulkan::sample_count(d.samples as u8);
-        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples).sample_shading_enable(d.per_sample).min_sample_shading(if d.per_sample { 1.0 } else { 0.0 });
+        let mut ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples).sample_shading_enable(d.per_sample).min_sample_shading(if d.per_sample { 1.0 } else { 0.0 });
+        let positions = d.sample_locs.map(|p| p.vk_positions()).unwrap_or_default();
+        let mut location_state = vk::PipelineSampleLocationsStateCreateInfoEXT::default();
+        if let Some(p) = d.sample_locs {
+            if p.samples as u32 != samples.as_raw() || !c.sample_locations.is_some_and(|l| l.accepts(p)) { return Err("internal sample locations exceed device limits".into()); }
+            location_state = location_state.sample_locations_enable(true).sample_locations_info(p.info(&positions));
+            ms = ms.push_next(&mut location_state);
+        }
         let face = |(cmp, pass): (CompareOp, StencilOp)| vk::StencilOpState::default().fail_op(vk::StencilOp::KEEP).pass_op(stencil_op(pass)).depth_fail_op(stencil_op(pass)).compare_op(compare_op(cmp)).compare_mask(0xFF);
         let mut ds = vk::PipelineDepthStencilStateCreateInfo::default();
         if let Some(st) = d.stencil {
@@ -1059,7 +1067,15 @@ fn build_graphics_checked(
         // (`fill` bits 4-5: log2 of the samples, bit 7: shaded once a sample; `draw::ms_fill`.)
         let samples = super::vulkan::sample_count(1 << (b.fill >> 4 & 3));
         let per_sample = b.fill & 0x80 != 0 && samples != vk::SampleCountFlags::TYPE_1;
-        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples).sample_shading_enable(per_sample).min_sample_shading(if per_sample { 1.0 } else { 0.0 });
+        let mut ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples).sample_shading_enable(per_sample).min_sample_shading(if per_sample { 1.0 } else { 0.0 });
+        let positions = b.sample_locs.map(|p| p.vk_positions()).unwrap_or_default();
+        let mut location_state = vk::PipelineSampleLocationsStateCreateInfoEXT::default();
+        if let Some(p) = b.sample_locs {
+            let limits = crate::gpu::vk::ctx().sample_locations.ok_or("programmed sample locations unsupported")?;
+            if p.samples as u32 != samples.as_raw() || !limits.accepts(p) { return Err("programmed sample locations exceed device limits".into()); }
+            location_state = location_state.sample_locations_enable(true).sample_locations_info(p.info(&positions));
+            ms = ms.push_next(&mut location_state);
+        }
         let ds = vk::PipelineDepthStencilStateCreateInfo::default();
         let atts: Vec<vk::PipelineColorBlendAttachmentState> = b
             .blend
@@ -1140,6 +1156,7 @@ fn build_graphics_checked(
         let fp = crate::gpu::pcache::creation_fingerprint(b.code_fingerprint, &bindings, &ranges, flags, gpci.flags, c.subgroup32 & (vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::GEOMETRY | vk::ShaderStageFlags::FRAGMENT));
         #[cfg(unix)]
         let contract = || super::gfx_replay::Contract {
+            sample_locs: b.sample_locs,
             fingerprint: fp,
             module_hashes: b.stages.iter().map(|s| crate::gpu::shaders::hash_words(&crate::gpu::exec::module_code(s.spirv))).collect(),
             stage_subgroups: b.stages.iter().zip(&wave64).map(|(s, &wide)| {

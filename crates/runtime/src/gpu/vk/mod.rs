@@ -79,6 +79,8 @@ pub struct Ctx {
     pub push_desc: ash::khr::push_descriptor::Device,
     /// VkPhysicalDevicePushDescriptorPropertiesKHR::maxPushDescriptors.
     pub max_push: u32,
+    /// Programmable raster samples, queried before enabling VK_EXT_sample_locations.
+    pub sample_locations: Option<crate::gpu::sample_locs::Limits>,
     /// VK_EXT_external_memory_host (zero-copy access to guest memory).
     pub ext_host: Option<ash::ext::external_memory_host::Device>,
     /// The platform's guest-memory import backend is on (`hostmem`: udmabuf dma-bufs on
@@ -733,6 +735,15 @@ fn init_inner() -> Result<(), String> {
         // driver may not turn into exclusive mode (`present`); HDR metadata for HDR10 output.
         let dev_exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
         let dev_has = |n: &CStr| dev_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
+        let sample_locations = if crate::gpu::sample_locs::enabled() && dev_has(ash::ext::sample_locations::NAME) {
+            let mut p = vk::PhysicalDeviceSampleLocationsPropertiesEXT::default();
+            instance.get_physical_device_properties2(pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut p));
+            dexts.push(ash::ext::sample_locations::NAME.as_ptr());
+            let limits = crate::gpu::sample_locs::Limits { counts: p.sample_location_sample_counts.as_raw(), grid: [p.max_sample_location_grid_size.width, p.max_sample_location_grid_size.height], range: p.sample_location_coordinate_range, subpixel_bits: p.sample_location_sub_pixel_bits, variable: p.variable_sample_locations != 0 };
+            crate::info!("Vulkan programmed sample locations: {limits:?}");
+            Some(limits)
+        } else { None };
+
         #[cfg(target_os = "linux")]
         let image_export = image_export::device_extensions(&instance, pdev, props.vendor_id, &dev_has, &mut dexts);
         // (`sysstock::apart`: amdgpu only, the one driver whose lock was measured.)
@@ -1698,6 +1709,7 @@ fn init_inner() -> Result<(), String> {
             }
         }
         let ctx = Ctx {
+            sample_locations,
             pbin,
             batches,
             cpu_done,

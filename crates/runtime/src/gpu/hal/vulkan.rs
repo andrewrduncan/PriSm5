@@ -931,6 +931,14 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
     if d.block_views {
         flags |= vk::ImageCreateFlags::BLOCK_TEXEL_VIEW_COMPATIBLE;
     }
+    // A depth allocation can later serve a programmed-location producer and its EQUAL reader.
+    // The images path keeps it in GENERAL after the initial discard transition; no preserved
+    // depth layout transition is performed without its last sample locations.
+    if d.samples > 1 && d.usage.contains(super::ImageUsage::DEPTH_TARGET)
+        && c.sample_locations.is_some_and(|p| p.counts & d.samples as u32 != 0) {
+        flags |= vk::ImageCreateFlags::SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_EXT;
+    }
+
     // A 3D image drawn into through a view of its slices (`Images::target_layers`).
     if matches!(d.dim, super::ImageDim::D3) && d.usage.contains(super::ImageUsage::COLOR_TARGET) && crate::gpu::shaders::gs_mesh_on() {
         flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
