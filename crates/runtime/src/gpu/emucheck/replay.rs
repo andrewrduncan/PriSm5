@@ -9,7 +9,7 @@ pub(super) fn enabled() -> bool {
 }
 
 const MAX_BYTES: usize = 64 << 20;
-const MAX_RANGES: usize = 131072;
+const MAX_RANGES: usize = 1 << 20;
 
 #[derive(Default)]
 struct Reads {

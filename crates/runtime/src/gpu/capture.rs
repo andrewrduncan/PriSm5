@@ -472,9 +472,17 @@ pub fn wants_inputs(addr: u64) -> bool {
 
 /// Diagnosis only: selected `inputs=` programs' distinct buffers, across all their
 /// meshes, at the completed draw/dispatch. Bounds prevent a broad selector filling disk.
-fn model_input_buffers(flip: u64, p: &super::shaders::Prepared, out: &mut String) {
+fn model_buffers_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("DS_CAPTURE_MODEL_BUFFERS").ok().as_deref() == Some("1")) { return; }
+    *ON.get_or_init(|| std::env::var("DS_CAPTURE_MODEL_BUFFERS").ok().as_deref() == Some("1"))
+}
+
+fn model_stage_listed(cp: &Cp) -> bool {
+    model_buffers_enabled() && inputs_listed(super::shaders::ngg_addr(cp))
+}
+
+fn model_input_buffers(flip: u64, p: &super::shaders::Prepared, out: &mut String) {
+    if !model_buffers_enabled() { return; }
     static SAVED: Mutex<(u64, u64, std::collections::BTreeSet<(u64, u64)>)> = Mutex::new((0, 0, std::collections::BTreeSet::new()));
     let Some(dir) = crate::run_dir().map(|d| d.join("model-inputs")) else { return };
     if std::fs::create_dir_all(&dir).is_err() { return; }
@@ -870,7 +878,7 @@ fn watch_texels(cp: &Cp, x: u32, y: u32) -> Option<String> {
 }
 
 fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
-    let listed = ps_listed(cp) || vs_listed(cp);
+    let listed = ps_listed(cp) || vs_listed(cp) || model_stage_listed(cp);
     if dumps_env().is_none() && !listed {
         if let Some((x, y)) = *WATCH_PIXEL.lock() {
             return watch_texels(cp, x, y);
@@ -1054,7 +1062,7 @@ pub fn draw(cp: &Cp, what: &str) {
         let id = regset(c, cp);
         let _ = writeln!(s, "  regset {id}");
     }
-    if dumps_env().is_some() || ps_listed(cp) || vs_listed(cp) || WATCH_PIXEL.lock().is_some() {
+    if dumps_env().is_some() || ps_listed(cp) || vs_listed(cp) || model_stage_listed(cp) || WATCH_PIXEL.lock().is_some() {
         if let Some(n) = dump_draw_target(cp, c.events) {
             let _ = writeln!(s, "    target after draw: {n}");
         }
