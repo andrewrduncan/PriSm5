@@ -1,0 +1,264 @@
+use super::*;
+use rspirv::{dr::{Builder, Operand}, spirv::{self, *}};
+
+// A small actual image-fetch program using the renderer's shared directory and image set.
+// Its push constants are [hash start, key low, key high, stage generation]. Two independent
+// pipelines use the same set. The shader deliberately retains old-generation lookup support.
+fn sample_program() -> Vec<u32> {
+    use rspirv::binary::Assemble;
+    let mut b = Builder::new();
+    b.set_version(1, 5);
+    b.capability(Capability::Shader);
+    b.capability(Capability::ShaderNonUniform);
+    b.capability(Capability::SampledImageArrayNonUniformIndexing);
+    b.extension("SPV_EXT_descriptor_indexing");
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void(); let u = b.type_int(32, 0); let si = b.type_int(32, 1); let f = b.type_float(32, None); let bt = b.type_bool();
+    let f4 = b.type_vector(f, 4); let i2 = b.type_vector(si, 2);
+    let z = b.constant_bit32(u, 0); let iz = b.constant_bit32(si, 0); let eight = b.constant_bit32(u, 8);
+    let c = |b: &mut Builder, x| b.constant_bit32(u, x);
+    let storage_u = b.type_pointer(None, StorageClass::StorageBuffer, u);
+    let arr = b.type_runtime_array(u); b.decorate(arr, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+    let ds = b.type_struct([arr]); b.decorate(ds, Decoration::Block, []); b.member_decorate(ds, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let dp = b.type_pointer(None, StorageClass::StorageBuffer, ds);
+    let dir = b.variable(dp, None, StorageClass::StorageBuffer, None); b.decorate(dir, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]); b.decorate(dir, Decoration::Binding, [Operand::LiteralBit32(0)]);
+    let image = b.type_image(f, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+    let len = c(&mut b, RUNTIME_HEAP_LEN); let ia = b.type_array(image, len); let ip = b.type_pointer(None, StorageClass::UniformConstant, ia);
+    let heap = b.variable(ip, None, StorageClass::UniformConstant, None); b.decorate(heap, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]); b.decorate(heap, Decoration::Binding, [Operand::LiteralBit32(1)]);
+    let os = b.type_struct([f4]); b.decorate(os, Decoration::Block, []); b.member_decorate(os, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let op = b.type_pointer(None, StorageClass::StorageBuffer, os); let out = b.variable(op, None, StorageClass::StorageBuffer, None);
+    b.decorate(out, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]); b.decorate(out, Decoration::Binding, [Operand::LiteralBit32(0)]);
+    let ps = b.type_struct([u,u,u,u]); b.decorate(ps, Decoration::Block, []);
+    for i in 0..4 { b.member_decorate(ps, i, Decoration::Offset, [Operand::LiteralBit32(4*i)]); }
+    let pp = b.type_pointer(None, StorageClass::PushConstant, ps); let push = b.variable(pp, None, StorageClass::PushConstant, None);
+    let pu = b.type_pointer(None, StorageClass::PushConstant, u);
+    let ft = b.type_function(void, []); let main = b.begin_function(void, None, FunctionControl::NONE, ft).unwrap(); b.begin_block(None).unwrap();
+    let mut words = Vec::new();
+    for i in 0..4 { let k=c(&mut b,i); let p=b.access_chain(pu,None,push,[k]).unwrap(); words.push(b.load(u,None,p,None,[]).unwrap()); }
+    let load = |b: &mut Builder, at| { let p=b.access_chain(storage_u,None,dir,[z,at]).unwrap(); b.load(u,None,p,None,[]).unwrap() };
+    let (mut slot, mut latest) = (z,z);
+    for i in 0..RUNTIME_DIR_PROBES {
+        let ki=c(&mut b,i); let at=b.i_add(u,None,words[0],ki).unwrap(); let mask=c(&mut b,RUNTIME_DIR_ENTRIES-1); let at=b.bitwise_and(u,None,at,mask).unwrap();
+        let prefix_mask=c(&mut b,!(RUNTIME_DIR_ENTRIES-1)); let prefix=b.bitwise_and(u,None,words[0],prefix_mask).unwrap(); let at=b.i_add(u,None,at,prefix).unwrap();
+        let four=c(&mut b,4); let at=b.i_mul(u,None,at,four).unwrap();
+        let mut v=Vec::new();
+        for j in 0..4 { let k=c(&mut b,j); let p=b.i_add(u,None,at,k).unwrap(); v.push(load(&mut b,p)); }
+        let a=b.i_equal(bt,None,v[0],words[1]).unwrap(); let d=b.i_equal(bt,None,v[1],words[2]).unwrap(); let hit=b.logical_and(bt,None,a,d).unwrap();
+        let mask=c(&mut b,255); let cl=b.bitwise_and(u,None,v[3],mask).unwrap(); let same=b.i_equal(bt,None,cl,z).unwrap(); let hit=b.logical_and(bt,None,hit,same).unwrap();
+        let generation=b.shift_right_logical(u,None,v[3],eight).unwrap(); let before=b.u_less_than_equal(bt,None,generation,words[3]).unwrap(); let hit=b.logical_and(bt,None,hit,before).unwrap();
+        let newer=b.u_greater_than_equal(bt,None,generation,latest).unwrap(); let hit=b.logical_and(bt,None,hit,newer).unwrap();
+        slot=b.select(u,None,hit,v[2],slot).unwrap(); latest=b.select(u,None,hit,generation,latest).unwrap();
+    }
+    b.decorate(slot, Decoration::NonUniform, []);
+    let pi=b.type_pointer(None,StorageClass::UniformConstant,image); let p=b.access_chain(pi,None,heap,[slot]).unwrap(); b.decorate(p, Decoration::NonUniform, []);
+    let sampled=b.load(image,None,p,None,[]).unwrap(); b.decorate(sampled, Decoration::NonUniform, []);
+    let coord=b.constant_composite(i2,[iz,iz]); let rgba=b.image_fetch(f4,None,sampled,coord,Some(ImageOperands::LOD),[Operand::IdRef(z)]).unwrap();
+    let po=b.type_pointer(None,StorageClass::StorageBuffer,f4); let p=b.access_chain(po,None,out,[z]).unwrap(); b.store(p,rgba,None,[]).unwrap();
+    b.ret().unwrap(); b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute,main,"main",[dir,heap,out,push]); b.execution_mode(main,ExecutionMode::LocalSize,[1,1,1]);
+    b.module().assemble()
+}
+
+// Exercise the production translator as well as the independent directory probe above.
+// Set 2 deliberately binds generation zero: this must use the stage's resource-info word.
+fn translated_fetch(texture: &[u32; 8], publication: Publication) -> [f32; 4] { translated_read(texture, publication, false) }
+fn translated_sample(texture: &[u32; 8], publication: Publication) -> [f32; 4] { translated_read(texture, publication, true) }
+fn translated_read(texture: &[u32; 8], publication: Publication, sampled: bool) -> [f32; 4] {
+    let resident = translated_fetch_path(texture, publication, None, sampled);
+    let reference = {
+        let state = STATE.lock();
+        let s = state.as_ref().unwrap();
+        (s.publication == Some(publication)).then(|| s.entries[&native_key(*texture).unwrap()].view)
+    };
+    if let Some(view) = reference {
+        let unchanged = translated_fetch_path(texture, publication, Some(view), sampled);
+        assert_eq!(resident.map(f32::to_bits), unchanged.map(f32::to_bits), "same shader: resident and unchanged image-table paths must produce identical output bytes");
+    }
+    resident
+}
+
+fn translated_fetch_path(texture: &[u32; 8], publication: Publication, reference: Option<hal::ImageView>, sampled: bool) -> [f32; 4] {
+    use ash::vk;
+    use rdna::{analysis::{Prov, ResKind}, translate::{self as tr, BindingKind, ResSpec}};
+    let store = rdna::tables::MUBUF.iter().find(|(_, n)| n.split('/').next() == Some("buffer_store_dwordx4")).unwrap().0 as u32;
+    let image_op = if sampled { rdna::tables::MIMG.iter().find(|(_, n)| n.split('/').next() == Some("image_sample_lz")).unwrap().0 as u32 } else { 0 };
+    let code = rdna::decode_program(&[
+        0x7e100300, 0x7e4c0280, 0x7e4e0280, 0x7e180508, 0x8f0c850c, 0xf42c0502, 0x18000000,
+        (0x3c<<26) | (image_op<<18) | (0xf<<8) | (1<<3), 0x00051e26 | if sampled { 2<<21 } else { 0 },
+        (0x38<<26) | (store<<18) | (1<<13), (30<<8) | (0x80<<24), 0xbf810000,
+    ]).unwrap();
+    let plan = rdna::analysis::analyze(&code, 12, 0);
+    assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+    let mut spec = tr::Spec::from_words("s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4").unwrap();
+    spec.user_sgprs=12; spec.wave64=false; spec.cs_local_size=[1,1,1]; spec.addresses=false; spec.gpu_res=0; spec.gpu_loads=0; spec.sgpr_ubo=0; spec.write_marks=false;
+    spec.resources=plan.resources.iter().map(|r|match r.kind {
+        ResKind::ImageTable if reference.is_none() => ResSpec::ResidentImage { dim: ImageDim::D2, class: NumClass::Float },
+        ResKind::ImageTable => ResSpec::Image { dim: ImageDim::D2, class: class_shape(native_key(*texture).unwrap().1).1, depth: false, order: 0 },
+        ResKind::Buffer => ResSpec::Buffer { format: 0, dst_sel: 0 },
+        ResKind::Sampler => ResSpec::Sampler,
+        _ => panic!("unexpected fetch resource {:?}",r.kind),
+    }).collect();
+    let shader=tr::translate(&code,&plan,&spec).unwrap();
+    let mut data=vec![0u32; tr::sgpr_data_dwords(&plan) as usize];
+    data[..12].copy_from_slice(&[0,16<<16,1,0xfac,0,0,32,0xfac,0,0,0,0]);
+    let ri=tr::res_info_offset(&plan) as usize;
+    let is_output=|i:usize| matches!(plan.resources[i].dwords.first(),Some(Prov::User(0)));
+    for (i,r) in plan.resources.iter().enumerate() {
+        let at=ri+i*tr::RES_INFO_DWORDS as usize;
+        if r.kind==ResKind::ImageTable { data[at+1]=publication.generation; data[at+2]=publication.directory_offset; }
+        else { data[at+1]=if is_output(i){16}else{0}; data[at+2]=if is_output(i){16}else{32}; data[at+3]=u32::MAX; }
+    }
+    let (out,om,op)=hal::host_buffer(16,hal::BufUsage::STORAGE).unwrap();
+    let (table,tm,tp)=hal::host_buffer(32,hal::BufUsage::STORAGE).unwrap();
+    let (sgpr,sm,sp)=hal::host_buffer(4*data.len() as u64,hal::BufUsage::STORAGE).unwrap();
+    let sampler=super::super::super::images::with(|im|im.sampler([0;4],false)).unwrap();
+    unsafe {
+        std::ptr::write_bytes(op,0,16); std::ptr::copy_nonoverlapping(texture.as_ptr(),tp as *mut u32,8); std::ptr::copy_nonoverlapping(data.as_ptr(),sp as *mut u32,data.len());
+        let dev=&super::super::super::vk::ctx().device;
+        let bindings:Vec<_>=shader.bindings.iter().map(|b| {
+            assert!(matches!(b.kind,BindingKind::SgprData|BindingKind::Buffer(_)|BindingKind::ImageArray(_)|BindingKind::Sampler(_)),"{:?}",b.kind);
+            let ty=match b.kind { BindingKind::ImageArray(_)=>vk::DescriptorType::SAMPLED_IMAGE, BindingKind::Sampler(_)=>vk::DescriptorType::SAMPLER, _=>vk::DescriptorType::STORAGE_BUFFER };
+            vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(ty).descriptor_count(b.count).stage_flags(vk::ShaderStageFlags::COMPUTE)
+        }).collect();
+        let own=dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None).unwrap();
+        let heap=super::super::layout().unwrap(); let layouts=[own,heap[0],heap[1]];
+        let layout=dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),None).unwrap(); super::super::note_layout(layout);
+        let module=dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&shader.spirv),None).unwrap();
+        let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let pipeline=dev.create_compute_pipelines(vk::PipelineCache::null(),&[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],None).unwrap()[0];
+        let sizes=[vk::DescriptorPoolSize{ty:vk::DescriptorType::STORAGE_BUFFER,descriptor_count:shader.bindings.len() as u32}, vk::DescriptorPoolSize{ty:vk::DescriptorType::SAMPLED_IMAGE,descriptor_count:tr::IMAGE_TABLE_LEN}, vk::DescriptorPoolSize{ty:vk::DescriptorType::SAMPLER,descriptor_count:1}];
+        let pool=dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),None).unwrap();
+        let set=dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[own])).unwrap()[0];
+        for b in &shader.bindings {
+            if matches!(b.kind,BindingKind::Sampler(_)) {
+                let info=[vk::DescriptorImageInfo::default().sampler(sampler)];
+                dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b.binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&info)],&[]);
+                continue;
+            }
+            if matches!(b.kind,BindingKind::ImageArray(_)) {
+                let info=vec![hal::image_binding(reference.unwrap());b.count as usize];
+                dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b.binding).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)],&[]);
+                continue;
+            }
+            let (buffer,range)=match b.kind {
+                BindingKind::SgprData=>(sgpr,4*data.len() as u64),
+                BindingKind::Buffer(i) if is_output(i)=>(out,16),
+                BindingKind::Buffer(_)=>(table,32),
+                _=>unreachable!(),
+            };
+            let info=[vk::DescriptorBufferInfo{buffer,offset:0,range}];
+            dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b.binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)],&[]);
+        }
+        super::super::super::images::with(|im|im.one_shot(|cmd| {
+            dev.cmd_bind_pipeline(cmd,vk::PipelineBindPoint::COMPUTE,pipeline);
+            dev.cmd_bind_descriptor_sets(cmd,vk::PipelineBindPoint::COMPUTE,layout,0,&[set],&[]);
+            super::super::bind(cmd,hal::BindPoint::Compute,layout,0);
+            dev.cmd_dispatch(cmd,1,1,1);
+            let mb=hal::MemoryBarrier::new(hal::Access::SHADER_WRITE,hal::Access::HOST_READ); hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE,hal::Stages::HOST,&[mb],&[]);
+        }));
+        let result=std::array::from_fn(|i|std::ptr::read_volatile((op as *const f32).add(i)));
+        dev.destroy_pipeline(pipeline,None); dev.destroy_shader_module(module,None); super::super::forget_layout(layout); dev.destroy_pipeline_layout(layout,None); dev.destroy_descriptor_pool(pool,None); dev.destroy_descriptor_set_layout(own,None);
+        hal::free_buffer(out,om); hal::free_buffer(table,tm); hal::free_buffer(sgpr,sm);
+        result
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+fn resident_images_are_present_on_first_use_and_keep_older_recordings_alive() {
+    use ash::vk;
+    crate::hle::kernel::time::init();
+    super::super::super::vk::init().unwrap();
+    assert!(resident_on(), "run with DS_RESIDENT_TABLES=1");
+    let layouts = super::super::layout().unwrap();
+    crate::mem::reserve_guest_range().unwrap();
+    #[cfg(unix)] crate::platform::signals::ensure_installed().unwrap();
+    let base=crate::mem::MMAP_BASE+0x9e00_0000;
+    crate::mem::MEM.lock().map(base,0x10000,crate::mem::VmaKind::Flexible,crate::mem::PROT_CPU_READ|crate::mem::PROT_CPU_WRITE,0,0,"resident image test").unwrap();
+    let t = |a:u64| [(a>>8) as u32, ((a>>40) as u32) | 56<<20, 0, 9<<28 | 0xfac, 0, 0, 0, 0];
+    let (red,green)=(t(base+0x4000),t(base+0x8000));
+    let late=t(base+0x20000);
+    let mut integers=t(base+0xc000); integers[1]=(integers[1] & !(0x1ff<<20)) | 60<<20;
+    let mut signed=t(base+0xe000); signed[1]=(signed[1] & !(0x1ff<<20)) | 61<<20;
+    let write = |a:u64,w:&[u32]| { for (i,v) in w.iter().enumerate() { unsafe { std::ptr::write_volatile(::platform::guestspace::host(a+4*i as u64) as *mut u32,*v); } } };
+    write(base+0x4000,&[0xff0000ff]); write(base+0x8000,&[0xff00ff00]); write(base,&red); write(base+48,&green); write(base+96,&integers); write(base+0xc000,&[0x04030201]); write(base+144,&late); write(base+192,&signed); write(base+0xe000,&[0xfcfdfeff]);
+    let table=Table::new(base,5,48).unwrap(); let tables=[(table,0)];
+    let mut images=Vec::new();
+    let g1=super::super::super::images::with(|im|prepare_resident(im,1,&tables,&mut images)).unwrap();
+    assert_eq!(STATE.lock().as_ref().unwrap().entries.len(),4,"all places, before any shader use");
+    let ctx=super::super::super::vk::ctx(); let dev=&ctx.device;
+    let (buffer,mem,ptr)=hal::host_buffer(16,hal::BufUsage::STORAGE).unwrap();
+    let spirv=sample_program();
+    unsafe {
+        let binding=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let own=dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),None).unwrap();
+        let all=[own,layouts[0],layouts[1]]; let pushes=[vk::PushConstantRange{stage_flags:vk::ShaderStageFlags::COMPUTE,offset:0,size:16}];
+        let layout=dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&all).push_constant_ranges(&pushes),None).unwrap();
+        super::super::note_layout(layout);
+        let module=dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spirv),None).unwrap();
+        let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let desc=[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+        let a=dev.create_compute_pipelines(vk::PipelineCache::null(),&desc,None).unwrap()[0];
+        let b=dev.create_compute_pipelines(vk::PipelineCache::null(),&desc,None).unwrap()[0];
+        let sizes=[vk::DescriptorPoolSize{ty:vk::DescriptorType::STORAGE_BUFFER,descriptor_count:1}];
+        let pool=dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),None).unwrap();
+        let set=dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[own])).unwrap()[0];
+        let info=[vk::DescriptorBufferInfo{buffer,offset:0,range:16}];
+        dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)],&[]);
+        let sample=|pipeline,w:&[u32;8],publication: Publication| {
+            let key=runtime_image_key(w); let push=[runtime_image_start(key)+publication.directory_offset/4,key.0,key.1,publication.generation];
+            super::super::super::images::with(|im|im.one_shot(|cmd| {
+                dev.cmd_bind_pipeline(cmd,vk::PipelineBindPoint::COMPUTE,pipeline);
+                dev.cmd_bind_descriptor_sets(cmd,vk::PipelineBindPoint::COMPUTE,layout,0,&[set],&[]);
+                super::super::bind(cmd,hal::BindPoint::Compute,layout,0);
+                dev.cmd_push_constants(cmd,layout,vk::ShaderStageFlags::COMPUTE,0,std::slice::from_raw_parts(push.as_ptr() as *const u8,16));
+                dev.cmd_dispatch(cmd,1,1,1);
+                let mb=hal::MemoryBarrier::new(hal::Access::SHADER_WRITE,hal::Access::HOST_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE,hal::Stages::HOST,&[mb],&[]);
+            }));
+            std::array::from_fn::<_,4,_>(|i|std::ptr::read_volatile((ptr as *const f32).add(i)))
+        };
+        assert_eq!(sample(a,&red,g1),[1.,0.,0.,1.]);
+        assert_eq!(translated_fetch(&red,g1),[1.,0.,0.,1.]);
+        assert_eq!(translated_fetch(&integers,g1).map(f32::to_bits),[1,2,3,4],"native integer class is present even though the discovering program requests float");
+        assert_eq!(translated_fetch(&signed,g1).map(f32::to_bits),[u32::MAX,u32::MAX-1,u32::MAX-2,u32::MAX-3]);
+        assert_eq!(translated_sample(&red,g1),[1.,0.,0.,1.]);
+        assert_eq!(translated_sample(&integers,g1).map(f32::to_bits),[1,2,3,4]);
+        assert_eq!(translated_sample(&signed,g1).map(f32::to_bits),[u32::MAX,u32::MAX-1,u32::MAX-2,u32::MAX-3]);
+        assert_eq!(sample(b,&green,g1),[0.,1.,0.,1.]);
+        let recording=super::super::super::exec::test_recorder(); recording.store(1,Ordering::SeqCst);
+        let old=STATE.lock().as_ref().unwrap().entries[&(red,0)].image;
+        super::super::super::images::with(|im| { let (d,_,_)=im.evict(1_000_000,u64::MAX); assert!(d.iter().any(|e|e.image==old)); super::super::super::exec::bury_images(d); });
+        write(base+0x4000,&[0xffff0000]);
+        images.clear(); let g2=super::super::super::images::with(|im|prepare_resident(im,2,&tables,&mut images)).unwrap();
+        assert!(g2.generation>g1.generation); assert!(super::super::super::residenttables::held(old));
+        super::super::super::exec::reap_images_now();
+        assert_eq!(sample(a,&red,g1),[1.,0.,0.,1.],"old recorded generation still samples old image");
+        assert_eq!(sample(b,&red,g2),[0.,0.,1.,1.],"new generation samples remade image");
+        assert_eq!(translated_fetch(&red,g1),[1.,0.,0.,1.]);
+        assert_eq!(translated_fetch(&red,g2),[0.,0.,1.,1.]);
+        assert_eq!(translated_sample(&red,g1),[1.,0.,0.,1.]);
+        assert_eq!(translated_sample(&red,g2),[0.,0.,1.,1.]);
+        write(base,&[0;8]);
+        let g3=super::super::super::images::with(|im|prepare_resident(im,3,&tables,&mut images)).unwrap();
+        assert_eq!(sample(a,&[0;8],g3),[0.,0.,0.,0.]);
+        assert_eq!(sample(b,&green,g3),[0.,1.,0.,1.]);
+        write(base,&red);
+        let next = { let mut h = HEAP.lock(); let h = h.as_mut().unwrap(); let n = h.next[0]; h.next[0] = RUNTIME_HEAP_LEN; n };
+        assert!(super::super::super::images::with(|im|prepare_resident(im,4,&tables,&mut images)).is_err(), "a full class must refuse publication");
+        assert_eq!(HEAP.lock().as_ref().unwrap().generation,g3.generation,"failed publication must not expose a new generation");
+        HEAP.lock().as_mut().unwrap().next[0] = next;
+        let retry = super::super::super::images::with(|im|prepare_resident(im,5,&tables,&mut images)).unwrap();
+        assert_eq!(sample(a,&red,retry),[0.,0.,1.,1.],"retry without another table write publishes the pending descriptor");
+        recording.store(u64::MAX,Ordering::SeqCst);
+        super::super::super::images::with(|im|prepare_resident(im,6,&tables,&mut images)).unwrap();
+        assert!(!super::super::super::residenttables::held(old));
+        crate::mem::MEM.lock().map(base+0x20000,4096,crate::mem::VmaKind::Flexible,crate::mem::PROT_CPU_READ|crate::mem::PROT_CPU_WRITE,0,0,"late resident image").unwrap();
+        write(base+0x20000,&[0xff00ffff]);
+        let ready=super::super::super::images::with(|im|prepare_resident(im,7,&tables,&mut images)).unwrap();
+        assert_eq!(translated_fetch(&late,ready),[1.,1.,0.,1.],"mapping a source publishes its unchanged table place before first use");
+        super::super::super::exec::reap_images_now();
+        dev.destroy_pipeline(a,None); dev.destroy_pipeline(b,None); dev.destroy_shader_module(module,None); super::super::forget_layout(layout); dev.destroy_pipeline_layout(layout,None); dev.destroy_descriptor_pool(pool,None); dev.destroy_descriptor_set_layout(own,None);
+    }
+    hal::free_buffer(buffer,mem);
+}

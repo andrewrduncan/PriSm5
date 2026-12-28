@@ -164,6 +164,7 @@ impl GpuBackend for Vulkan {
         Ok(layout)
     }
     fn destroy_pipeline_layout(l: vk::PipelineLayout) {
+        crate::gpu::rtimages::forget_layout(l);
         unsafe { ctx().device.destroy_pipeline_layout(l, None) };
     }
     fn create_compute_pipeline(d: &ComputeDesc<vk::PipelineLayout>) -> Result<vk::Pipeline, String> {
@@ -837,6 +838,7 @@ fn build_compute(b: &ComputeBuild) -> Result<Built<vk::Pipeline, vk::PipelineLay
         match pipeline {
             Ok(pipeline) => Ok(Built { pipeline, layout, set_layout, push }),
             Err(e) => {
+                crate::gpu::rtimages::forget_layout(layout);
                 c.device.destroy_pipeline_layout(layout, None);
                 c.device.destroy_descriptor_set_layout(set_layout, None);
                 Err(e)
@@ -869,6 +871,7 @@ pub(super) fn replay_graphics(b: &GfxBuild, expected: &super::gfx_replay::Contra
     let device = &ctx().device;
     unsafe {
         device.destroy_pipeline(built.pipeline, None);
+        crate::gpu::rtimages::forget_layout(built.layout);
         device.destroy_pipeline_layout(built.layout, None);
         device.destroy_descriptor_set_layout(built.set_layout, None);
     }
@@ -915,6 +918,7 @@ fn build_graphics_checked(
                     for (_, m) in modules {
                         c.device.destroy_shader_module(m, None);
                     }
+                    crate::gpu::rtimages::forget_layout(layout);
                     c.device.destroy_pipeline_layout(layout, None);
                     c.device.destroy_descriptor_set_layout(set_layout, None);
                     return Err(e);
@@ -1111,6 +1115,7 @@ fn build_graphics_checked(
         let pipeline = match r {
             Ok(p) => p,
             Err(e) => {
+                crate::gpu::rtimages::forget_layout(layout);
                 c.device.destroy_pipeline_layout(layout, None);
                 c.device.destroy_descriptor_set_layout(set_layout, None);
                 return Err(e);

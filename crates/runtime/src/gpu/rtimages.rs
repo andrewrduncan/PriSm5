@@ -24,6 +24,9 @@
 #![cfg_attr(windows, allow(dead_code))]
 
 use super::hal;
+#[path = "residentheap.rs"]
+mod resident;
+pub use resident::{resident_wanted, resident_on, prepare_resident, resident_line};
 use ash::vk;
 use parking_lot::Mutex;
 use rdna::translate::{
@@ -42,11 +45,14 @@ const GENS: u32 = 4096;
 const GEN_STRIDE: u64 = 256;
 /// The class word of an entry no probe takes (a learned T# whose image is gone).
 const DEAD: u32 = 0xFF;
+const RESIDENT_BLOCKS: u32 = 256;
+const RESIDENT_DIRECTORY_WORDS: u32 = 4 * RUNTIME_DIR_ENTRIES;
+const RESIDENT_DIRECTORY_BASE: u32 = RUNTIME_DIR_DWORDS.next_multiple_of(RESIDENT_DIRECTORY_WORDS);
 
 /// Asked for (`DS_RUNTIME_IMAGES=1`), read once.
 pub fn wanted() -> bool {
     static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *W.get_or_init(|| std::env::var("DS_RUNTIME_IMAGES").ok().as_deref() == Some("1"))
+    *W.get_or_init(|| std::env::var("DS_RUNTIME_IMAGES").ok().as_deref() == Some("1") || resident_wanted())
 }
 
 /// Asked for and the device has what it needs (`set_supported`, at device creation).
@@ -61,7 +67,7 @@ pub fn on() -> bool {
 pub fn set_supported(yes: bool) {
     let on = yes && wanted();
     ON.store(on, Ordering::Relaxed);
-    rdna::analysis::set_runtime_images(on);
+    rdna::analysis::set_runtime_images(on && !resident_wanted());
     if wanted() {
         crate::info!("run-time images: {}", if on { "on" } else { "asked for, but the device lacks partially bound update-after-bind sampled images: off" });
     }
@@ -197,7 +203,8 @@ fn make() -> Result<Heap, String> {
         let gen_sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, descriptor_count: 1 }];
         let gen_pool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&gen_sizes), None).map_err(|e| format!("generation's pool: {e}"))?;
         let gen_set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(gen_pool).set_layouts(&[gen_layout])).map_err(|e| format!("generation's set: {e}"))?[0];
-        let bytes = 4 * RUNTIME_DIR_DWORDS as u64;
+        let words = if resident_wanted() { RESIDENT_DIRECTORY_BASE + RESIDENT_BLOCKS * RESIDENT_DIRECTORY_WORDS } else { RUNTIME_DIR_DWORDS };
+        let bytes = 4 * words as u64;
         let (buf, _mem, ptr) = c.host_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)?;
         std::ptr::write_bytes(ptr, 0, bytes as usize);
         let info = [vk::DescriptorBufferInfo { buffer: buf, offset: 0, range: bytes }];
@@ -216,6 +223,12 @@ fn make() -> Result<Heap, String> {
 pub fn note_layout(l: vk::PipelineLayout) {
     use ash::vk::Handle;
     LAYOUTS.lock().get_or_insert_with(HashSet::new).insert(l.as_raw());
+}
+
+/// Remove a destroyed layout before its raw handle can be used for another pipeline.
+pub fn forget_layout(l: vk::PipelineLayout) {
+    use ash::vk::Handle;
+    if let Some(layouts) = LAYOUTS.lock().as_mut() { layouts.remove(&l.as_raw()); }
 }
 
 /// The generation a command of these stages binds: the oldest of those `learn` gave them. Every
@@ -247,7 +260,7 @@ pub fn bind(cmd: hal::CmdBuffer, at: hal::BindPoint, layout: hal::PipelineLayout
 /// one noted for them: a record of a batch still running may be half written), the ring and
 /// the noted keys cleared (a miss lost to the clearing is noted again).
 pub fn completed() {
-    if !on() {
+    if !on() || resident_on() {
         return;
     }
     let g = HEAP.lock();
@@ -489,6 +502,7 @@ fn note_failure(t: &[u32; 8], class: u32, e: &str) {
 
 /// The status line ("" before any miss).
 pub fn line() -> String {
+    if resident_on() { return resident_line(); }
     let m = MISSES.load(Ordering::Relaxed);
     if !on() || m == 0 {
         return String::new();

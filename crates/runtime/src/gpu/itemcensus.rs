@@ -134,6 +134,7 @@ pub fn note(pass: (u64, u64), vs: &super::shaders::Prepared, ps: Option<&super::
             super::shaders::Resolved::Image(t) => (3u8, t).hash(&mut s),
             super::shaders::Resolved::ImageTable(t) => (4u8, t).hash(&mut s),
             super::shaders::Resolved::Sampler(w) => (5u8, w).hash(&mut s),
+            super::shaders::Resolved::ResidentTable { base, count, stride, class } => (6u8, base, count, stride, class).hash(&mut s),
         }
         s.finish()
     };

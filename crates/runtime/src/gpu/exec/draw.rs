@@ -546,7 +546,7 @@ fn image_sig(stages: [Option<&Prepared>; 2], out: &mut Vec<(u32, [u32; 8])>) -> 
                     // (Null entries by their absence.)
                     out.extend(e.iter().enumerate().filter_map(|(n, t)| t.as_ref().map(|t| (at | (n as u32 + 1) << 20, t.raw))));
                 }
-                Resolved::ImageTable(_) => return false,
+                Resolved::ImageTable(_) | Resolved::ResidentTable { .. } => return false,
                 _ => {}
             }
         }
@@ -5041,7 +5041,7 @@ impl Exec {
             if delta.is_some() || expect.is_some() {
                 self.delta.count(if gens_hold { 9 } else { 10 });
             }
-            if delta.is_some() && gens_hold {
+            if delta.is_some() && gens_hold && p.tr.out.runtime_heaps == 0 {
                 self.bind_reuse = Some(k);
                 reused += 1;
             }
@@ -6557,6 +6557,7 @@ fn draw_sig(vs: &shaders::Prepared, ps: Option<&shaders::Prepared>) -> [u64; 5] 
                 shaders::Resolved::Image(t) => t.hash(&mut hi),
                 shaders::Resolved::ImageTable(e) => e.hash(&mut hi),
                 shaders::Resolved::Sampler(sm) => sm.hash(&mut hi),
+                shaders::Resolved::ResidentTable { base, count, stride, class } => (base, count, stride, class).hash(&mut hi),
             }
         }
         let n = p.sgpr_data.len().min(rdna::translate::SGPR_DATA_USER as usize);

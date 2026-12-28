@@ -1459,6 +1459,13 @@ pub(crate) fn quiet_done(t: &mut QuietTicket) -> bool {
     matches!(t.seq, Some(s) if done_seq() >= s) && !DEVICE_LOST.load(Ordering::Relaxed)
 }
 
+fn resident_image_unheld(image: hal::Image) -> bool {
+    #[cfg(gpu_vulkan)]
+    { !super::residenttables::held(image) }
+    #[cfg(not(gpu_vulkan))]
+    { let _ = image; true }
+}
+
 fn reap_dead_images() {
     if IMAGE_GRAVE_LEN.load(Ordering::Acquire) == 0 {
         return;
@@ -1485,7 +1492,7 @@ fn reap_dead_images() {
                     }
                 }
             }
-            if matches!(d.seq, Some(s) if at.done >= s) && !lost && bytes < REAP_IMAGE_BYTES {
+            if matches!(d.seq, Some(s) if at.done >= s) && !lost && bytes < REAP_IMAGE_BYTES && resident_image_unheld(d.img.image) {
                 let d = g.swap_remove(i);
                 bytes += d.img.bytes;
                 out.push(d.img);
@@ -20853,6 +20860,7 @@ fn replay_census(p: &Prepared, deferred: bool) {
                 shaders::Resolved::Image(t) => (3u8, t).hash(&mut s),
                 shaders::Resolved::ImageTable(v) => (4u8, v).hash(&mut s),
                 shaders::Resolved::Sampler(w) => (5u8, w).hash(&mut s),
+                shaders::Resolved::ResidentTable { base, count, stride, class } => (6u8, base, count, stride, class).hash(&mut s),
             }
         }
         s.finish()
@@ -31478,7 +31486,7 @@ impl Exec {
         }
         let frame = super::FRAMES.load(Ordering::Relaxed);
         // A buffer-delta draw's: the last draw's (`draw::DrawDelta`).
-        if let Some(k) = reuse {
+        if let Some(k) = reuse.filter(|_| found.tr.out.runtime_heaps == 0) {
             self.delta.bind_into(k, &mut bound);
             self.bind_note = self.delta.bind_gens().map(|g| (g, true));
             return Ok(bound);
@@ -31624,7 +31632,22 @@ impl Exec {
             // (Run-time images: those learned, kept with the command; `rtimages`.)
             #[cfg(gpu_vulkan)]
             if found.tr.out.runtime_heaps != 0 {
-                bound.runtime_gen = Some(super::rtimages::learn(im, frame, &mut bound.images)?);
+                let tables = found.resources.iter().filter_map(|r| match r {
+                    Resolved::ResidentTable { base, count, stride, class } => Some(super::residenttables::Table::new(*base, *count, *stride).map(|t| (t, *class))),
+                    _ => None,
+                }).collect::<Result<Vec<_>, _>>()?;
+                if tables.is_empty() {
+                    bound.runtime_gen = Some(super::rtimages::learn(im, frame, &mut bound.images)?);
+                } else {
+                    let publication = super::rtimages::prepare_resident(im, frame, &tables, &mut bound.images)?;
+                    bound.runtime_gen = Some(publication.generation);
+                    for (i, r) in found.resources.iter().enumerate() {
+                        if matches!(r, Resolved::ResidentTable { .. }) {
+                            p.sgpr_data[res_info + i * rdna::translate::RES_INFO_DWORDS as usize + 1] = publication.generation;
+                            p.sgpr_data[res_info + i * rdna::translate::RES_INFO_DWORDS as usize + 2] = publication.directory_offset;
+                        }
+                    }
+                }
             }
             for b in &found.tr.out.bindings {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
@@ -32325,6 +32348,7 @@ impl Exec {
     fn join_fast(&mut self, r: &mut CsRun, cp: &Cp, groups: [u32; 3], initiator: u32) -> Result<Option<Bound>, String> {
         let (batch, uses, run_groups) = (r.batch, r.uses, r.groups);
         let Some(j) = r.join.as_mut() else { return Ok(None) };
+        if j.proto.tr.out.runtime_heaps != 0 { return Ok(None); }
         if gpu_run_regs(cp) != j.regs || (initiator & (1 << 15) == 0) != j.wave64 {
             return Ok(None);
         }
@@ -32473,6 +32497,7 @@ impl Exec {
     /// data is left in `join_block`: the run's first block with this command's user words
     /// and loads and those resources' entries. None: the full path records it.
     fn join_try(&mut self, r: &CsRun, p: &mut Prepared, groups: [u32; 3], initiator: u32, start_zero: bool) -> Result<Option<Bound>, String> {
+        if p.tr.out.runtime_heaps != 0 { return Ok(None); }
         let Some(j) = r.join.as_ref() else { return Ok(None) };
         if !std::sync::Arc::ptr_eq(&p.found.tr, &j.found.tr) {
             return Ok(None);

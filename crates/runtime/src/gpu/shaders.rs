@@ -2507,6 +2507,7 @@ pub enum Resolved {
     /// dummy image).
     ImageTable(Vec<Option<Tsharp>>),
     Sampler([u32; 4]),
+    ResidentTable { base: u64, count: u32, stride: u32, class: u32 },
 }
 
 /// What preparing a stage found in guest memory, shared by the
@@ -7107,6 +7108,7 @@ pub fn describe_resources(p: &Prepared) -> Vec<String> {
             match r {
                 Resolved::Buffer(v) => format!("{i}: V# {:#x}{} stride {} records {} format {} dst_sel {:#x} oob {} {rw}", v.base, owner_tag(v.base), v.stride, v.num_records, v.format, v.dst_sel, v.oob_select),
                 Resolved::Global(a, n) => format!("{i}: global {a:#x}{} {rw}", n.map(|n| format!("+{n:#x}")).unwrap_or_default()),
+                Resolved::ResidentTable { base, count, stride, class } => format!("resident table {base:#x}+{count}x{stride} class {class}"),
                 Resolved::ImageTable(e) => {
                     let list: Vec<String> = e.iter().enumerate().filter_map(|(k, t)| t.map(|t| format!("{k}:{:#x} {}x{}x{} f{}", t.base, t.width, t.height, t.depth, t.format))).collect();
                     format!("{i}: image table of {} entries {rw}, {} [{}]", e.len(), table_kind(p, i), list.join(", "))
@@ -10512,6 +10514,26 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // a 32-bit mask).
                 let TableShape { tbase, n, stop, cut } = table_shape(res, &w);
                 let (mut tbase, tstride) = (tbase + res.layout.start as u64, res.layout.stride as u64);
+                #[cfg(gpu_vulkan)]
+                if super::rtimages::resident_on() && cut && !res.written && res.dwords.len() == 4 && res.layout.stride >= 32
+                    && plan.runtime_samplers.is_empty()
+                    && !insts.iter().any(|x| x.enc == rdna::Enc::Mimg && x.w0 & (1 << 15) != 0)
+                    && !insts.iter().any(|x| x.enc == rdna::Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|&(r, _)| plan.resources[r].kind == ResKind::ImageTable) && (x.mimg_dim() == 3 || x.mimg_dim() >= 6))
+                    && plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).all(|r| !r.written && r.dwords.len() == 4 && r.layout.stride >= 32 && !r.table.and_then(|pc| plan.table_picks.get(&pc)).is_some_and(|p| p.by_branch()))
+                {
+                    let v = Vsharp::decode(&w);
+                    let base = v.base.checked_add(res.layout.start as u64).ok_or("resident table base overflow")?;
+                    let count = v.extent().checked_sub(res.layout.start as u64 + 32).map_or(0, |n| n / res.layout.stride as u64 + 1);
+                    let count = u32::try_from(count).map_err(|_| "resident table count overflow")?;
+                    let table = super::residenttables::Table::new(base, count, res.layout.stride)?;
+                    let dim = insts.iter().find(|x| x.enc == rdna::Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|y| y.0 == i)).map(|x| x.mimg_dim()).unwrap_or(1);
+                    let dim = match dim { 0 => ImageDim::D1, 2 => ImageDim::D3, 4 => ImageDim::D1Array, 5 => ImageDim::D2Array, _ => ImageDim::D2 };
+                    let class = guess_image_class(&insts, &plan, i);
+                    spec.resources.push(ResSpec::ResidentImage { dim, class });
+                    resources.push(Resolved::ResidentTable { base: table.base(), count: table.count(), stride: table.stride(), class: translate::runtime_heap_class(dim, class) });
+                    continue;
+                }
+
                 // Entries that a draw's records name, wherever they lie in the table (a title's
                 // thousands of textures).
                 let pick = res.table.and_then(|pc| plan.table_picks.get(&pc));
