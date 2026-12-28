@@ -9330,7 +9330,7 @@ impl Exec {
                 if let Some(mark)=crate::arrival::take_shader(p.addr) {
                     let images:Vec<_>=bound.images.iter().filter(|i|crate::arrival::image_handle_watched(i.as_raw())).map(|i|format!("{i:?}")).collect();
                     let code=super::capture::save_program(p.addr).map(|p|p.display().to_string());
-                    crate::arrival::record(serde_json::json!({"kind":"sampled-image-bindings","label":mark.label,"shader":p.addr,"code_hash":format!("{:016x}",shaders::unsalted(p.tr.program_hash)),"translation_key":format!("{:016x}",p.tr.key),"code_file":code,"images":images,"resources":shaders::describe_resources(p)}));
+                    crate::arrival::record(serde_json::json!({"kind":"sampled-image-bindings","label":mark.label,"shader":p.addr,"code_hash":format!("{:016x}",shaders::unsalted(p.tr.program_hash)),"translation_key":format!("{:016x}",p.tr.key),"code_file":code,"images":images,"resources":shaders::describe_resources(p),"specialization":format!("{:?}",p.tr.spec),"gpu_buffer_bindings":format!("{:?}",bound.bufs)}));
                 }
             }
         }
@@ -9338,20 +9338,22 @@ impl Exec {
         for (res,r) in p.resources.iter().enumerate(){
             let Resolved::Buffer(v)=r else{continue};
             let Some(n)=v.byte_size().filter(|&n|n>0&&n<=4<<20) else{continue};
-            let Some(mark)=crate::arrival::take_buffer(v.base,n) else{continue};
             let Some(bn)=p.tr.out.bindings.iter().find(|b|matches!(b.kind,BindingKind::Buffer(i) if i==res)).map(|b|b.binding) else{continue};
             let Some(info)=bound.bufs.iter().find(|(x,_)|*x==bn).map(|(_,i)|*i) else{continue};
-            if info.buffer==hal::Buffer::default() || info.range<n {
-                crate::arrival::record(serde_json::json!({"kind":"buffer-missing","label":mark.label,"base":v.base,"size":n,"shader":p.addr,"resource":res}));continue;
+            let skip=v.base & (hal::caps().min_storage_align.max(4)-1) & !3;
+            if info.buffer==hal::Buffer::default() || info.range.saturating_sub(skip)<n {
+                crate::arrival::record(serde_json::json!({"kind":"buffer-missing","base":v.base,"size":n,"shader":p.addr,"resource":res}));continue;
             }
+            let Some(mark)=crate::arrival::take_buffer(v.base,n) else{continue};
             let Ok((buf,mem,ptr))=hal::host_buffer(n,hal::BufUsage::TRANSFER_DST) else{continue};
             self.end_rendering();
             let cmd=self.cmd();
             let b=hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE,hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL,hal::Stages::TRANSFER,&[b],&[]);
-            hal::Cmd::raw(cmd).copy_buffer(info.buffer,buf,&[hal::BufferCopy{src_offset:info.offset,dst_offset:0,size:n}]);
+            hal::Cmd::raw(cmd).copy_buffer(info.buffer,buf,&[hal::BufferCopy{src_offset:info.offset+skip,dst_offset:0,size:n}]);
             let b=hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE,hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER,hal::Stages::HOST,&[b],&[]);
+            crate::arrival::record(serde_json::json!({"kind":"buffer-copy-recorded","label":mark.label,"base":v.base,"bytes":n,"source_buffer":format!("{:?}",info.buffer),"source_offset":info.offset+skip,"binding_prefix":skip,"shader":p.addr,"resource":res}));
             out.push(ArrivalBufferCopy{mark,base:v.base,shader:p.addr,resource:res,size:n,buf,mem,ptr,recorded_ms:crate::arrival::stamp()});
         }
         out
