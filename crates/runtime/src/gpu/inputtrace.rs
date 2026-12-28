@@ -198,10 +198,22 @@ pub fn bindings(queue:&str, p:&super::shaders::Prepared, groups:[u32;3]) {
     let sampling_begin=context();
     let serial=SERIAL.fetch_add(1,Ordering::Relaxed);
     let flip=super::FRAMES.load(Ordering::Relaxed);
-    let mut files=Vec::new(); let mut buffers=Vec::new();
+    let mut files=Vec::new(); let mut buffers=Vec::new(); let mut images=Vec::new(); let mut globals=Vec::new();
     for (slot,r) in p.resources.iter().enumerate() {
-        let super::shaders::Resolved::Buffer(v)=r else { continue };
         let written=p.tr.plan.resources.get(slot).is_some_and(|r| r.written);
+        if let super::shaders::Resolved::Image(t)=r {
+            images.push(json!({"slot":slot,"base":format!("{:#x}",t.base),"format":t.format,
+                "width":t.width,"height":t.height,"depth":t.depth,"type":t.ty,"last_level":t.last_level,"written":written}));
+        }
+        if let super::shaders::Resolved::Global(base,len)=r {
+            let size=len.unwrap_or(8192).min(16384);
+            let name=format!("{flip}_{serial:06}_{:x}_{slot:02}_global_{base:x}.bin",p.addr);
+            let copied=if !written {cpu_copy(*base,size)} else {None};let saved=copied.is_some();
+            if let Some(bytes)=copied {files.push((name.clone(),bytes));}
+            globals.push(json!({"slot":slot,"base":format!("{base:#x}"),"size":size,"written":written,"file":saved.then_some(name),
+                "mapping":crate::mem::input_trace_mapping(*base,size)}));
+        }
+        let super::shaders::Resolved::Buffer(v)=r else { continue };
         let size=v.byte_size().unwrap_or(0);
         let name=format!("{flip}_{serial:06}_{:x}_{slot:02}_{:x}_s{}.bin",p.addr,v.base,v.stride);
         let copied=if !written && size<=MAX_BUFFER { cpu_copy(v.base,size) } else { None };
@@ -213,11 +225,11 @@ pub fn bindings(queue:&str, p:&super::shaders::Prepared, groups:[u32;3]) {
     let user=p.user.words();
     let user_base=if user.len()>=2 {(user[1] as u64)<<32|user[0] as u64} else {0};
     let user_name=format!("{flip}_{serial:06}_{:x}_user_{user_base:x}.bin",p.addr);
-    let user_bytes=cpu_copy(user_base,4096);let saved_user=user_bytes.is_some();
+    let user_bytes=[8192,4096,2048].into_iter().find_map(|n|cpu_copy(user_base,n));let saved_user=user_bytes.is_some();
     if let Some(bytes)=user_bytes { files.push((user_name.clone(),bytes)); }
     send(json!({"kind":"bindings","queue":queue,"program":format!("{:#x}",p.addr),"code_hash":format!("{:016x}",p.code_hash),
         "sampling_begin":sampling_begin,"sampling_end":context(),
-        "groups":groups,"map_gen":p.map_gen,"buffers":buffers,"user_sgprs":user,"user_base":format!("{user_base:#x}"),
+        "groups":groups,"map_gen":p.map_gen,"buffers":buffers,"images":images,"globals":globals,"user_sgprs":user,"user_base":format!("{user_base:#x}"),
         "user_file":saved_user.then_some(user_name),"description":"CPU-visible before dispatch; GPU-written bytes may still be pending; no extra synchronization"}),files);
 }
 
