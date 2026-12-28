@@ -184,9 +184,41 @@ fn note_skipped_program(cp: &Cp, compute: bool) {
     let frame = super::FRAMES.load(Ordering::Relaxed);
     if compute {
         crate::info!("gpu omitted: flip {frame} cs {:#x}", cs_addr(cp));
+        snapshot_omitted_user_table(cp, frame);
     } else {
         let ps = ((cp.reg(Space::Sh, 0x08) as u64) | ((cp.reg(Space::Sh, 0x09) as u64 & 0xFF) << 32)) << 8;
         crate::info!("gpu omitted: flip {frame} vs {:#x} ps {ps:#x}", shaders::ngg_addr(cp));
+    }
+}
+
+/// Bounded CPU bytes at a refused dispatch, selected only for diagnosis. This does not wait
+/// for a GPU writer or stand in for a synchronized readback: pending writers are recorded.
+fn snapshot_omitted_user_table(cp: &Cp, frame: u64) {
+    static PROGRAMS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let selected = PROGRAMS.get_or_init(|| std::env::var("DS_SKIP_SNAPSHOTS").unwrap_or_default().split(',')
+        .filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect());
+    let program = cs_addr(cp);
+    if !selected.contains(&program) { return; }
+    let rsrc2 = cp.reg(Space::Sh, 0x213);
+    let n = ((rsrc2 >> 1) & 0x1f) | (((rsrc2 >> 27) & 1) << 5);
+    let at = (cp.reg(Space::Sh, 0x241) as u64) << 32 | cp.reg(Space::Sh, 0x240) as u64;
+    if n < 2 || at == 0 { return; }
+    let Some(len) = [8192u64, 4096, 2048, 1024, 512, 256].into_iter().find(|&n| super::cp::guest_readable(at, n)) else { return; };
+    static SEEN: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashSet<(u64,u64,u64)>>> = std::sync::OnceLock::new();
+    if !SEEN.get_or_init(Default::default).lock().insert((frame, program, at)) { return; }
+    let Some(dir) = crate::run_dir().map(|p| p.join("omitted")) else { return; };
+    let file = format!("{frame:06}-{program:010x}-{at:010x}");
+    let users: Vec<u32> = (0..n).map(|i| cp.reg(Space::Sh, 0x240 + i)).collect();
+    let pending = pending_writes(at, len);
+    let done = done_now();
+    let writers = reload_writers(at, len);
+    let mapping = crate::mem::vma_label(at);
+    let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(at) as *const u8, len as usize) };
+    let saved = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(format!("{file}.bin")), bytes));
+    if saved.is_ok() {
+        let text = format!("published_flip {frame}\nprogram {program:#x}\nuser_sgprs {users:x?}\naddress {at:#x}\nlength {len}\nCPU guest snapshot; not GPU readback\npending_gpu_write {pending:?}\ncompleted_sequence {done}\nrecent_gpu_writers {writers}\nmapping {mapping:?}\n");
+        let _ = std::fs::write(dir.join(format!("{file}.txt")), text);
+        crate::info!("gpu omitted user table: flip {frame} cs {program:#x} at {at:#x}+{len:#x}, pending {pending:?}, done {done}; {file}.bin");
     }
 }
 
