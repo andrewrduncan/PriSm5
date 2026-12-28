@@ -2,8 +2,9 @@
 //! The canonical form also identifies static Vulkan pipeline state and prepared recipes.
 use ash::vk;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(unix, serde(try_from = "String", into = "String"))]
 pub(crate) struct Locations {
     pub samples: u8,
     pub grid: u8,
