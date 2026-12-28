@@ -251,8 +251,9 @@ fn more(g: u64) -> Option<u64> {
 ///
 /// # Safety
 /// `ctx` is the `ucontext_t` a signal handler was given.
-/// How many alignment faults [`fix_unaligned`] has handled.
-pub static UNALIGNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How many alignment faults [`fix_unaligned`] has handled, and how many of them atomics'
+/// (those fault each time).
+pub static UNALIGNED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn fix_unaligned(ctx: *mut libc::c_void) -> bool {
@@ -260,7 +261,7 @@ pub unsafe fn fix_unaligned(ctx: *mut libc::c_void) -> bool {
         /// The access last run again (a second fault there is not the race).
         static RETRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
-    UNALIGNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    UNALIGNED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     use std::sync::atomic::{AtomicBool, Ordering, fence};
     static SPLIT: AtomicBool = AtomicBool::new(false);
     // ucontext_t.uc_mcontext (offset 48) -> mcontext64.__ss: x0-x28 at 16, sp at 264, pc at 272.
@@ -323,6 +324,7 @@ pub unsafe fn fix_unaligned(ctx: *mut libc::c_void) -> bool {
     fence(Ordering::SeqCst);
     let atomic = matches!(op, Op::Rmw(_) | Op::Cas);
     if atomic {
+        UNALIGNED[1].fetch_add(1, Ordering::Relaxed);
         while SPLIT.swap(true, Ordering::Acquire) {
             std::hint::spin_loop();
         }

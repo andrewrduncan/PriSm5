@@ -354,7 +354,7 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, skip: usize, limit: usize, state
             crate::dirty::arm();
             let r = run_at(&mut got, FN_IMAGE + l.tr.blob_offset + 4 * l.tr.stubs.enter as u64);
             if std::env::var_os("RECOMP_TIME").is_some() {
-                eprintln!("time {f:#x}: x86 {x86_time:.2?} (with the round trip), ours {:.2?} ({} alignment faults so far)", t1.elapsed(), crate::rt::UNALIGNED.load(std::sync::atomic::Ordering::Relaxed));
+                eprintln!("time {f:#x}: x86 {x86_time:.2?} (with the round trip), ours {:.2?} ({} alignment faults so far)", t1.elapsed(), crate::rt::UNALIGNED[0].load(std::sync::atomic::Ordering::Relaxed));
             }
             let off = libc::itimerval { it_interval: libc::timeval { tv_sec: 0, tv_usec: 0 }, it_value: libc::timeval { tv_sec: 0, tv_usec: 0 } };
             unsafe { libc::setitimer(libc::ITIMER_REAL, &off, std::ptr::null_mut()) };

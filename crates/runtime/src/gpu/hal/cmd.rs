@@ -36,6 +36,10 @@ impl Cmd {
         G::update_buffer(self.0, buf, offset, data)
     }
     #[inline]
+    pub fn update_label(self, buf: Buffer, offset: u64, address: u64, data: &[u8]) {
+        G::update_label(self.0, buf, offset, address, data)
+    }
+    #[inline]
     pub fn copy_buffer_to_image(self, src: Buffer, dst: Image, layout: Layout, regions: &[BufferImageCopy]) {
         G::copy_buffer_to_image(self.0, src, dst, layout, regions)
     }
@@ -103,6 +107,11 @@ impl Cmd {
         G::clear_attachments(self.0, clears, rects)
     }
 
+    /// `GpuBackend::split`.
+    #[inline]
+    pub fn split(self) -> Option<<G as GpuBackend>::Cmd> {
+        G::split(self.0)
+    }
     /// Whether `begin_conditional` works on this device.
     #[inline]
     pub fn conditional() -> bool {

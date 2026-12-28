@@ -1,0 +1,12 @@
+# NBA 2K27: patches for its translated code (`recomp::patches`).
+
+title NBA 2K27
+ids PPSA35889
+
+[render size]
+module eboot.bin
+kind hook
+at 0xeb8091   # the call that hands over the display settings just made
+expect 5 0x493328ee25e3f1ba
+handler nbasize::settings_made
+why the scene's size follows DS_NBA_RENDER_SIZE; without it the title's own

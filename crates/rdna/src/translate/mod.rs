@@ -69,6 +69,7 @@ mod bvh;
 pub use alu::{native_f16, native_float, native_float_session, set_native_f16, set_native_float};
 pub mod gs;
 pub mod link;
+pub mod corners;
 pub mod mesh;
 mod mem;
 pub use mem::exports_fit;
@@ -1207,8 +1208,7 @@ pub mod tr_set {
     /// The seven the rig measured together (2026-12-19: the card busy 50.6 ms a flip against
     /// 59.9), given.
     pub const SEVEN: u32 = 254;
-    /// The eight above on. `BUF_RUNS` is an experiment still: a run whose offsets wrap around
-    /// 4 GiB reads its later loads as out of range (`mem::runs`).
+    /// The eight above on.
     pub const ALL: u32 = 1023;
     /// [`super::mark_runs`].
     pub const MARK_RUNS: u32 = 1024;
@@ -1223,11 +1223,15 @@ pub mod tr_set {
     /// (`DS_WATCHDOG_REGS`, the runtime's), with a given set or without: diagnosis of one program,
     /// which leaves every other one's translation as it is.
     pub const WATCHDOG_REGS: u32 = 1 << 18;
-    /// Split-word page-table span checks and entry offsets ([`super::pt_index32`]); default off.
+    /// Split-word page-table span checks and entry offsets ([`super::pt_index32`]).
     pub const PT_INDEX32: u32 = 1 << 19;
     /// Runtime binding policy: read-only DIM0 tables use one two-dimensional view.
     /// Kept in the specialization so reference and keyed bindings never share a store key.
     pub const TABLE_DIM_KEYS: u32 = 1 << 20;
+    /// Diagnosis only: vertex, pixel and compute programs (this bit and the next two) don't report
+    /// the pages they miss or first read ([`super::page_reports`]), to measure what the reports'
+    /// stores and atomics cost.
+    pub const NO_PAGE_REPORTS: u32 = 1 << 21;
 }
 
 thread_local! {
@@ -1312,29 +1316,37 @@ fn whole_wave_workgroup(spec: &Spec, code: &[Inst]) -> bool {
 /// Partial-wave selection proof and read-only census API.
 pub mod partial_wave;
 
-/// Translation variable ([`tr_set::MARK_RUNS`] of a given set; off otherwise): a store's write
+/// Translation variable ([`tr_set::MARK_RUNS`] of a given set; on otherwise since 2026-12-28): a store's write
 /// marks use what the invocation knows from its earlier stores (`mem::marks::mark_runs`): no load
 /// of a map word it marked last, none of a page's touched bit it saw last. Part of every spec's
-/// hash. Without a given set: `DS_MARK_RUNS=1` (a run adds it to its usual switches).
+/// hash. Without a given set: `DS_MARK_RUNS=0` turns it off.
 pub fn mark_runs() -> bool {
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    tr_set_says(tr_set::MARK_RUNS).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_MARK_RUNS").ok().as_deref() == Some("1")))
+    tr_set_says(tr_set::MARK_RUNS).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_MARK_RUNS").ok().as_deref() != Some("0")))
 }
 
-/// Translation variable ([`tr_set::INFO_ONCE`] of a given set; off otherwise): the words about
+/// Translation variable ([`tr_set::INFO_ONCE`] of a given set; on otherwise since 2026-12-28): the words about
 /// its resources (bounds, addresses, mark words) that a program reads from its data are loaded
 /// once, at its start (`T::info_word`). Part of every spec's hash.
 pub fn info_once() -> bool {
-    // (Without a given set: `DS_INFO_ONCE=1`.)
+    // (Without a given set: `DS_INFO_ONCE=0` turns it off.)
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    tr_set_says(tr_set::INFO_ONCE).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_INFO_ONCE").ok().as_deref() == Some("1")))
+    tr_set_says(tr_set::INFO_ONCE).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_INFO_ONCE").ok().as_deref() != Some("0")))
 }
 
 /// Translation variable: with a given set's [`tr_set::PT_INDEX32`], the page-table span check
-/// and byte offset use 32-bit address halves. Default off, including without a given set.
-/// Part of every spec's hash; measured on Metal, switchable for Vulkan.
+/// and byte offset use 32-bit address halves. Without a given set: on since 2026-12-28 (measured on
+/// Metal only), `DS_PT_INDEX32=0` turns it off. Part of every spec's hash.
 pub(crate) fn pt_index32() -> bool {
-    tr_set_says(tr_set::PT_INDEX32).unwrap_or(false)
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    tr_set_says(tr_set::PT_INDEX32).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_PT_INDEX32").ok().as_deref() != Some("0")))
+}
+
+/// Whether programs tell the runtime of pages they read that aren't mapped or known. Not with a
+/// given set's [`tr_set::NO_PAGE_REPORTS`], which is for measuring a scene whose pages are all
+/// there: a page first read under it stays unmapped. Part of every spec's hash.
+pub(crate) fn page_reports(stage: Stage) -> bool {
+    !tr_set_says(tr_set::NO_PAGE_REPORTS << stage as u32).unwrap_or(false)
 }
 
 /// What the set in force says of one of its switches, if a set is given.
@@ -1444,6 +1456,9 @@ impl Spec {
         }
         if info_once() {
             0x494e_464f_u32.hash(state);
+        }
+        if !page_reports(self.stage) {
+            "no-page-reports".hash(state);
         }
         if pt_index32() {
             0x5054_4932_u32.hash(state);
@@ -11449,6 +11464,8 @@ pub(crate) mod tests {
         spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0xFAC }).collect();
         spec.write_marks = true;
         spec.touch_test = true;
+        // (Each store marked by itself: `mark_runs` has the test below.)
+        spec.tr_set = tr_set::GIVEN;
         let count = |o: &Output, op: rspirv::spirv::Op| {
             let (mut i, mut n) = (5, 0);
             while i < o.spirv.len() {
@@ -12845,7 +12862,7 @@ pub(crate) mod tests {
         // (Scalar reads only where the bases are handed in, which this thread's test setting
         // doesn't say: the given bit alone changes nothing.)
         assert!(base_push().is_some() || h(tr_set::GIVEN | tr_set::SCALAR_READS) == seen[0]);
-        for bit in [tr_set::NATIVE_WAVES, tr_set::NATIVE_MASKS, tr_set::UNDEF_REGS, tr_set::NO_WATCHDOG_SGPRS, tr_set::NATIVE_FLOAT, tr_set::BUF_RUNS, tr_set::BUF_RUNS * 2, tr_set::BUF_RUNS * 3, tr_set::MARK_RUNS, tr_set::INFO_ONCE] {
+        for bit in [tr_set::NATIVE_WAVES, tr_set::NATIVE_MASKS, tr_set::UNDEF_REGS, tr_set::NO_WATCHDOG_SGPRS, tr_set::NATIVE_FLOAT, tr_set::BUF_RUNS, tr_set::BUF_RUNS * 2, tr_set::BUF_RUNS * 3, tr_set::MARK_RUNS, tr_set::INFO_ONCE, tr_set::NO_PAGE_REPORTS << Stage::Compute as u32] {
             let x = h(tr_set::GIVEN | bit);
             assert!(!seen.contains(&x), "bit {bit}");
             seen.push(x);
@@ -12981,6 +12998,8 @@ pub(crate) mod tests {
             let plan = crate::analysis::analyze(&code, 4, 28);
             assert!(plan.resources.iter().any(|r| r.runtime), "{:?}", plan.resources);
             let mut spec = cs_spec([64, 1, 1]);
+            // (Not as a run, which looks up the pages of its first and last dword: `mem::runs`.)
+            spec.tr_set = tr_set::GIVEN;
             spec.user_sgprs = 4;
             spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
             let spirv = translate(&code, &plan, &spec).unwrap().spirv;
@@ -13085,9 +13104,9 @@ pub(crate) mod tests {
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 4;
         spec.resources = plan.resources.iter().map(|x| ResSpec::Buffer { format: if x.runtime { FORMAT_RT } else { 0 }, dst_sel: 0 }).collect();
-        mem::BUF_RUNS_TEST.with(|c| c.set(on));
+        mem::BUF_RUNS_TEST.with(|c| c.set(Some(on)));
         let out = translate(&code, &plan, &spec);
-        mem::BUF_RUNS_TEST.with(|c| c.set(0));
+        mem::BUF_RUNS_TEST.with(|c| c.set(None));
         let out = out.unwrap();
         assert!(out.guest_reads, "no guest reads with {on}");
         assert!(out.warnings.is_empty(), "with {on}: {:?}", out.warnings);
@@ -13271,9 +13290,9 @@ pub(crate) mod tests {
         let plan = crate::analysis::analyze(&code, 0, 0);
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         let loads = |on: u32| {
-            mem::BUF_RUNS_TEST.with(|c| c.set(on));
+            mem::BUF_RUNS_TEST.with(|c| c.set(Some(on)));
             let out = translate(&code, &plan, &cs_spec([64, 1, 1]));
-            mem::BUF_RUNS_TEST.with(|c| c.set(0));
+            mem::BUF_RUNS_TEST.with(|c| c.set(None));
             let out = out.unwrap();
             assert!(out.guest_reads && out.warnings.is_empty(), "with {on}: {:?}", out.warnings);
             spirv_val(&out.spirv).unwrap();
@@ -14001,10 +14020,10 @@ pub(crate) mod tests {
         assert!(!guest_access(&plain, &crate::analysis::analyze(&plain, 0, 0)));
     }
 
-    /// The opt-in split index changes the shader/key, validates, and removes the known path's
-    /// cross-word shift. Given empty sets and bits without GIVEN keep the old path.
+    /// The split index changes the shader/key, validates, and removes the known path's cross-word
+    /// shift. It is on without a given set; a given one without its bit keeps the old path.
     #[test]
-    fn pt_index32_is_opt_in_and_changes_the_translation_key() {
+    fn pt_index32_is_on_unless_a_set_says_and_changes_the_translation_key() {
         use std::hash::{Hash, Hasher};
         let code = crate::decode_program(&[0xdc308010, 0x027d0000, 0xbf810000]).unwrap();
         let plan = crate::analysis::analyze(&code, 0, 0);
@@ -14016,11 +14035,11 @@ pub(crate) mod tests {
             spec.hash(&mut h);
             (h.finish(), out.spirv)
         };
-        assert!(!pt_index32());
-        with_tr_set(tr_set::PT_INDEX32, || assert!(!pt_index32()));
+        assert!(pt_index32());
+        with_tr_set(tr_set::PT_INDEX32, || assert!(pt_index32()));
         with_tr_set(tr_set::GIVEN, || assert!(!pt_index32()));
         with_tr_set(tr_set::GIVEN | tr_set::PT_INDEX32, || assert!(pt_index32()));
-        assert!(!pt_index32());
+        assert!(pt_index32());
         let old = make(tr_set::GIVEN);
         let fast = make(tr_set::GIVEN | tr_set::PT_INDEX32);
         assert_ne!(old.0, fast.0);

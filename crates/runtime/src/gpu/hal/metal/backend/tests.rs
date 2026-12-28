@@ -57,8 +57,10 @@ fn alloc_of_image(i: Image) -> Retained<ProtocolObject<dyn MTLTexture>> {
     unsafe { image_object(i) }.expect("live image").retain()
 }
 
+/// Whether a submission made now would find `a` resident.
 fn resident(a: &ProtocolObject<dyn MTLAllocation>) -> bool {
-    let _r = RESIDENCY.lock().unwrap();
+    commit_residency();
+    let _r = COMMIT.lock().unwrap();
     device().residency.containsAllocation(a)
 }
 
@@ -577,9 +579,9 @@ fn handle_table_generations() {
 
 #[test]
 fn residency_batches_and_commits() {
-    // More creations than one batch: the set is committed along the way, and every buffer is in
-    // it; all leave on destroy.
-    let bufs: Vec<_> = (0..COMMIT_EVERY + 10).map(|_| Metal::create_buffer(256, BufUsage::STORAGE, Placement::Device).unwrap()).collect();
+    // Enough creations to wake the committing thread many times: with it and submissions both
+    // committing, every buffer is in the set, and all leave on destroy.
+    let bufs: Vec<_> = (0..266).map(|_| Metal::create_buffer(256, BufUsage::STORAGE, Placement::Device).unwrap()).collect();
     let objs: Vec<_> = bufs.iter().map(|b| alloc_of_buffer(b.buffer)).collect();
     assert!(objs.iter().all(|o| resident(o.as_ref())));
     for b in bufs {

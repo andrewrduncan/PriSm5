@@ -2010,6 +2010,16 @@ pub fn target_layers(s: &Surface, layers: u32) -> Result<Target, String> {
 /// Colour targets waiting for their first contents (`Images::first_contents`), read without the
 /// cache's lock.
 static FRESH_TARGETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The same by the bucket of their base (`base_bucket`): a draw whose target falls in an empty one
+/// takes no lock. (One target made and never settled had every later draw take it.)
+static FRESH_TARGET_BUCKETS: [std::sync::atomic::AtomicU32; 4096] = [const { std::sync::atomic::AtomicU32::new(0) }; 4096];
+/// Draws' targets looked at while some waited: [under the lock, passed over without it].
+static FRESH_LOOKS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Which of 4096 buckets the address `base` falls in.
+fn base_bucket(base: u64) -> usize {
+    ((base >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize
+}
 /// New colour targets by `Images::first_contents`' reason: loaded, the card wrote their memory
 /// since our last image there; loaded, nothing of ours was there; made empty, memory not newer
 /// than our last image there; made empty, DCC; made empty, a fast clear pending (its first
@@ -2036,7 +2046,7 @@ pub fn first_contents_line() -> String {
     let now = std::time::Instant::now();
     let rate = g.map_or(0.0, |(t, b)| (bytes - b) as f64 / (1 << 20) as f64 / now.duration_since(t).as_secs_f64().max(1e-3));
     *g = Some((now, bytes));
-    format!("    new colour targets' first contents: loaded {} (card wrote since our last image there) + {} (nothing of ours there), {:.1} MiB, {rate:.2} MiB/s; made empty {} (our older image may be newer than memory), {} (DCC), {} (fast clear pending); {} made by another lookup\n", c[0], c[1], bytes as f64 / (1 << 20) as f64, c[2], c[3], c[4], c[5])
+    format!("    new colour targets' first contents: loaded {} (card wrote since our last image there) + {} (nothing of ours there), {:.1} MiB, {rate:.2} MiB/s; made empty {} (our older image may be newer than memory), {} (DCC), {} (fast clear pending); {} made by another lookup; {} wait now, looks for them under the lock {}, passed over without it {}\n", c[0], c[1], bytes as f64 / (1 << 20) as f64, c[2], c[3], c[4], c[5], FRESH_TARGETS.load(Relaxed), FRESH_LOOKS[0].load(Relaxed), FRESH_LOOKS[1].load(Relaxed))
 }
 
 /// New colour targets take their first contents from memory (`tune rt_first_contents`).
@@ -2089,7 +2099,7 @@ static DEPTH_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 static DEPTH_WAIT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 fn depth_wait_bucket(base: u64) -> &'static std::sync::atomic::AtomicU32 {
-    &DEPTH_WAIT_BUCKETS[((base >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize]
+    &DEPTH_WAIT_BUCKETS[base_bucket(base)]
 }
 
 /// Whether one of the textures `ts` may read a depth image with layers still memory's, and the
@@ -2142,7 +2152,13 @@ pub fn depth_from_memory_line() -> String {
 /// first contents from its memory (`Images::first_contents`; not with DCC, `dcc`: compressed
 /// bytes); `sw_mode` is its CB_COLORn_ATTRIB3.COLOR_SW_MODE.
 pub fn first_contents(k: ImageKey, sw_mode: u32, dcc: bool) {
-    if FRESH_TARGETS.load(std::sync::atomic::Ordering::Acquire) != 0 {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if FRESH_TARGETS.load(Acquire) == 0 {
+        return;
+    }
+    let waits = FRESH_TARGET_BUCKETS[base_bucket(k.base)].load(Acquire) != 0;
+    FRESH_LOOKS[!waits as usize].fetch_add(1, Relaxed);
+    if waits {
         with(|im| im.first_contents(k, sw_mode, dcc));
     }
 }
@@ -8271,6 +8287,14 @@ static OWN_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 static OWN_SUBMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static OWN_NUMBERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+thread_local! {
+    /// Some while this thread commits a re-upload (`run_refresh`): whether the open command buffer
+    /// got full, to be submitted after the image cache's lock. A camera cut's re-uploads fill
+    /// several, and a submission waits for the memory made for them: every recording thread stood
+    /// at the lock behind it (NBA 2K27 on Metal, 2026-12-28).
+    static AFTER_LOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Records an upload (`f`) into the shared open command buffer; its staging
 /// (buffer, memory), if it has one, is freed once that completes.
 fn record_batched(staging: Option<StageMem>, bytes: u64, f: &dyn Fn(hal::CmdBuffer)) -> Result<(), String> {
@@ -8300,7 +8324,12 @@ fn record_batched(staging: Option<StageMem>, bytes: u64, f: &dyn Fn(hal::CmdBuff
     o.3 += bytes;
     BATCHED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if o.3 >= BATCHED_OPEN_BYTES {
-        b.submit_open();
+        // (A re-upload's thread submits it once it has given back the image cache's lock.)
+        if AFTER_LOCK.get().is_some() && o.3 < 2 * BATCHED_OPEN_BYTES {
+            AFTER_LOCK.set(Some(true));
+        } else {
+            b.submit_open();
+        }
     }
     Ok(())
 }
@@ -14703,6 +14732,7 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     }
     stream_census(job.first, job.range.0, job.range.1, t0.elapsed().as_nanos() as u64);
     let t_lock = std::time::Instant::now();
+    AFTER_LOCK.set(Some(false));
     let r = with(|im| {
         if super::tune::tex_census() {
             tex_own(5, 1);
@@ -14716,6 +14746,9 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     });
     *job.wait.done.lock() = true;
     job.wait.cv.notify_all();
+    if AFTER_LOCK.take() == Some(true) {
+        flush_uploads();
+    }
     r
 }
 
@@ -22521,12 +22554,18 @@ impl Images {
                 self.plain_made.insert(key);
             }
             if !is_depth(key.format) && !key.ty3d && key.layers == 1 && key.levels == 1 && first_contents_on() {
+                use std::sync::atomic::Ordering::{AcqRel, Release};
                 if self.fresh_targets.len() >= 4096 {
+                    for k in self.fresh_targets.keys() {
+                        FRESH_TARGET_BUCKETS[base_bucket(k.base)].fetch_sub(1, AcqRel);
+                    }
                     self.fresh_targets.clear();
                 }
                 // (The stamp of the lookup that makes it is set below, with the base's.)
-                self.fresh_targets.insert(key, (self.target_drawn.get(&key.base).copied(), 0));
-                FRESH_TARGETS.store(self.fresh_targets.len(), std::sync::atomic::Ordering::Release);
+                if self.fresh_targets.insert(key, (self.target_drawn.get(&key.base).copied(), 0)).is_none() {
+                    FRESH_TARGET_BUCKETS[base_bucket(key.base)].fetch_add(1, AcqRel);
+                }
+                FRESH_TARGETS.store(self.fresh_targets.len(), Release);
             }
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             if is_depth(key.format) {
@@ -22706,6 +22745,7 @@ impl Images {
     fn first_contents(&mut self, k: ImageKey, sw_mode: u32, dcc: bool) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let Some((drawn, made)) = self.fresh_targets.remove(&k) else { return };
+        FRESH_TARGET_BUCKETS[base_bucket(k.base)].fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         FRESH_TARGETS.store(self.fresh_targets.len(), Release);
         let (last, clear) = (self.target_drawn.get(&k.base).copied(), self.clears_pending(&[k]));
         if let Some(r) = first_contents_kept(made, last, clear, dcc) {

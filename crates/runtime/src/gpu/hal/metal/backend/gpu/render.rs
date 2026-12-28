@@ -39,6 +39,8 @@
 //! in a buffer, and indirect draws of mesh pipelines, run a small kernel first that writes the
 //! draws' arguments (zero past the count) or mesh threadgroup counts and descriptions.
 
+pub(super) mod quiet;
+
 use super::*;
 use crate::gpu::hal::{BlendState, LoadOp};
 use objc2_metal::{
@@ -82,6 +84,14 @@ pub(super) struct Gfx {
     depth_clamp: bool,
     /// Triangle fill (`GfxBuild::fill`), applied with the pipeline (`setTriangleFillMode`).
     fill: u8,
+    /// The stages whose shaders write memory (`shader::writes_memory`).
+    wrote: MTLStages,
+    /// The vertex (or mesh) stage reads images.
+    vimages: bool,
+    /// Its second state, without the emulator's page reports.
+    quiet: Option<Box<quiet::Quiet>>,
+    /// The vertex stage writes memory, be it only the emulator's reports.
+    tells: bool,
 }
 unsafe impl Send for Gfx {}
 unsafe impl Sync for Gfx {}
@@ -366,6 +376,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
         _ => None,
     };
     let (ngg_spirv, fs_spirv) = narrowed.as_ref().map_or((vs.spirv, fs.map(|f| f.spirv)), |(m, f)| (m, Some(f)));
+    let mut again = None;
     // The vertex (or mesh) function.
     let (route, vmsl) = match route_gs {
         _ if ngg.is_some() => (Route::Ngg { threads: mesh_threads(vs.spirv)? }, msl(ngg_spirv)?),
@@ -387,6 +398,27 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
             let draw_binding = vl.slots.last().map_or(0, |s| s.binding + 1);
             let spec = rdna::translate::mesh::MeshSpec { io: &io, ps_in_mask, batch, draw_binding };
             let mesh = rdna::translate::mesh::vertex_to_mesh(vs.spirv, &spec).map_err(|e| format!("{}: {e}", vs.name))?;
+            // (Its second state: a vertex pipeline, where the pixel stage only interpolates the
+            // vertices' values, without the reports where they are all the vertex stage writes; else
+            // the mesh stage without them.)
+            let own = if matches!(b.writes, Some([false, _])) { shader::without_address_writes(vs_alone) } else { None };
+            let (quieter, alone) = (own.is_some(), own.unwrap_or_else(|| vs_alone.to_vec()));
+            let (io, pixels) = (io.clone(), fs.spirv.to_vec());
+            use rdna::translate::corners;
+            again = Some(Box::new(move |vertex: bool| {
+                if vertex {
+                    // (By what the answer follows from: kept across sessions, a refusal too.)
+                    let more: Vec<u32> = io.bary.iter().copied().chain(io.per_vertex.iter().flat_map(|(l, [a, b])| [*l, *a, *b])).collect();
+                    let from = super::super::super::store::hash(&[&alone, &pixels, &more, &[corners::SOURCE as u32, (corners::SOURCE >> 32) as u32]]);
+                    let (v, f) = super::super::super::store::global().msl_pair(from, || corners::to_vertex(&alone, &pixels, &io))?;
+                    return Ok((v, Some(f)));
+                }
+                if !quieter {
+                    return Err("no reports to leave out".into());
+                }
+                let spec = rdna::translate::mesh::MeshSpec { io: &io, ps_in_mask, batch, draw_binding };
+                Ok((msl(&rdna::translate::mesh::vertex_to_mesh(&alone, &spec)?)?, None))
+            }) as quiet::Stages);
             (Route::Mesh { draw_binding }, msl(&mesh)?)
         }
     };
@@ -429,6 +461,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
     let (fsrc, fentry) = fmsl.as_ref().map_or(("", ""), |m| (m.source.as_str(), m.entry.as_str()));
     let state_desc = format!("{:?}", (b.colors, b.blend, b.depth, b.topology_class, route, MESH_THREADS));
     let pkey = super::super::super::store::hash_bytes(&[vmsl.source.as_bytes(), vmsl.entry.as_bytes(), fsrc.as_bytes(), fentry.as_bytes(), state_desc.as_bytes()]);
+    let mut quiet = None;
     let state = match route {
         Route::Mesh { .. } | Route::Ngg { .. } => {
             let d = MTLMeshRenderPipelineDescriptor::new();
@@ -441,6 +474,15 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
                 Route::Ngg { threads } => threads as usize,
                 _ => MESH_THREADS,
             });
+            if let Some(stages) = again.take() {
+                let rest = super::super::super::store::hash_bytes(&[fsrc.as_bytes(), fentry.as_bytes(), state_desc.as_bytes()]);
+                let v = MTLRenderPipelineDescriptor::new();
+                colors(&|i| unsafe { v.colorAttachments().objectAtIndexedSubscript(i) });
+                v.setDepthAttachmentPixelFormat(dpf);
+                v.setStencilAttachmentPixelFormat(spf);
+                unsafe { v.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle) };
+                quiet = Some(Box::new(quiet::Quiet::of(stages, &vs.name, quiet::Desc::Mesh(objc2_foundation::NSCopying::copy(&*d), v), rest)));
+            }
             store.mesh_pipeline(pkey, &d)?
         }
         _ => {
@@ -456,11 +498,25 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
                 _ => MTLPrimitiveTopologyClass::Triangle,
             };
             unsafe { d.setInputPrimitiveTopology(class) };
+            // (Only where the title's program writes nothing: what is written is the emulator's.)
+            if matches!((route, b.writes), (Route::Vertex, Some([false, _]))) {
+                let rest = super::super::super::store::hash_bytes(&[fsrc.as_bytes(), fentry.as_bytes(), state_desc.as_bytes()]);
+                quiet = quiet::Quiet::new(vs_alone, &vs.name, &d, rest).map(Box::new);
+            }
             store.render_pipeline(pkey, &d)?
         }
     };
     let (flayout, fpush) = fmsl.map_or((shader::Layout::default(), false), |m| (m.layout, m.push_constants));
-    let g = Arc::new(Gfx { state, route, vlayout: vmsl.layout, vpush: vmsl.push_constants, flayout, fpush, class: b.topology_class, depth_clamp: b.depth_clamp, fill: b.fill });
+    let [geometry, pixels] = b.writes.unwrap_or_else(|| [shader::writes_memory(ngg_spirv) || shader::writes_memory(vs_alone), fs_spirv.is_some_and(shader::writes_memory)]);
+    let mut wrote = MTLStages::empty();
+    if geometry {
+        wrote |= super::GEOMETRY_STAGES;
+    }
+    if pixels {
+        wrote |= MTLStages::Fragment;
+    }
+    let vimages = vmsl.layout.slots.iter().any(|s| s.image.is_some());
+    let g = Arc::new(Gfx { state, route, vlayout: vmsl.layout, vpush: vmsl.push_constants, flayout, fpush, class: b.topology_class, depth_clamp: b.depth_clamp, fill: b.fill, wrote, vimages, quiet, tells: shader::writes_memory(vs_alone) });
     CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Cached(g.clone()));
     store.note('G', key);
     Ok(g)
@@ -847,6 +903,31 @@ pub(super) fn note_reopen(at: &'static std::panic::Location<'static>) {
     }
 }
 
+/// `DS_METAL_ROUTE_STATS=1`: work for a compute encoder, asked at `at` (`opens`: it opens one).
+/// Every 5 s, the encoders by where the pass before them ended, what opened them and how much
+/// they held.
+pub(super) fn note_compute(at: &'static std::panic::Location<'static>, opens: bool) {
+    type Key = ((&'static str, u32), u32, usize);
+    static M: Mutex<Option<(std::time::Instant, HashMap<Key, u64>)>> = Mutex::new(None);
+    thread_local!(static CUR: std::cell::Cell<Option<((&'static str, u32), u32, usize)>> = const { std::cell::Cell::new(None) });
+    if !opens {
+        CUR.set(CUR.get().map(|(e, l, n)| (e, l, n + 1)));
+        return;
+    }
+    let end = crate::gpu::exec::draw::PASS_END_AT.take().map_or(("-", 0), |l| (l.file().rsplit('/').next().unwrap_or("?"), l.line()));
+    let Some((e, l, n)) = CUR.replace(Some((end, at.line(), 1))) else { return };
+    let mut m = M.lock().unwrap();
+    let (since, map) = m.get_or_insert_with(|| (std::time::Instant::now(), HashMap::new()));
+    *map.entry((e, l, n.next_power_of_two())).or_insert(0) += 1;
+    if since.elapsed().as_secs() >= 5 {
+        let mut v: Vec<_> = std::mem::take(map).into_iter().collect();
+        *since = std::time::Instant::now();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        let s: Vec<String> = v.iter().take(24).map(|(((f, a), l, n), c)| format!("{c} after {f}:{a} opened at {l} with up to {n}")).collect();
+        crate::warn!("metal compute encoders (5 s): {}", s.join("; "));
+    }
+}
+
 /// `DS_METAL_ROUTE_STATS=1`: a pass begun right after one with the same attachments (`same`:
 /// Some((same attachments, other work in between))), and whether it only loads them.
 fn note_begin(same: Option<(bool, bool)>, loads: bool) {
@@ -855,6 +936,12 @@ fn note_begin(same: Option<(bool, bool)>, loads: bool) {
     // between and clearing, compute between and loading, compute between and clearing]
     static S: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     S[0].fetch_add(1, Relaxed);
+    // (Where the instance before ended, for those begun again with nothing between.)
+    static ENDS: Mutex<Option<HashMap<(&'static str, u32), u64>>> = Mutex::new(None);
+    if let Some((true, false)) = same {
+        let end = crate::gpu::exec::draw::PASS_END_AT.get().map_or(("-", 0), |l| (l.file().rsplit('/').next().unwrap_or("?"), l.line()));
+        *ENDS.lock().unwrap().get_or_insert_with(HashMap::new).entry(end).or_insert(0) += 1;
+    }
     if let Some((true, between)) = same {
         S[1 + 2 * between as usize + !loads as usize].fetch_add(1, Relaxed);
     }
@@ -865,6 +952,9 @@ fn note_begin(same: Option<(bool, bool)>, loads: bool) {
     if now >= last + 5 && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
         let v: Vec<u64> = S.iter().map(|a| a.swap(0, Relaxed)).collect();
         crate::warn!("metal pass begins (5 s): {}; after a pass with the same attachments: {} with nothing between (loading), {} (clearing), {} with compute between (loading), {} (clearing)", v[0], v[1], v[2], v[3], v[4]);
+        let mut e: Vec<_> = ENDS.lock().unwrap().take().into_iter().flatten().collect();
+        e.sort_by(|a, b| b.1.cmp(&a.1));
+        crate::warn!("metal passes begun again with nothing between (5 s), by where the one before ended: {}", e.iter().take(12).map(|((f, l), n)| format!("{n} {f}:{l}")).collect::<Vec<_>>().join(", "));
     }
 }
 
@@ -918,7 +1008,7 @@ fn open(r: &mut Rec) -> Option<Mtl<dyn MTL4RenderCommandEncoder>> {
         e.setLabel(Some(l));
     }
     if !r.scoped_in(&*e, RENDER_STAGES) && !r.barred.is_empty() {
-        e.barrierAfterQueueStages_beforeStages_visibilityOptions(r.barred, RENDER_STAGES, super::visibility());
+        super::render_barrier(&e, r.barred, RENDER_STAGES, true);
         if !super::sticky_barrier() {
             r.barred = MTLStages::empty();
         }
@@ -1399,8 +1489,24 @@ pub(super) fn draw(r: &mut Rec, call: Call) {
         }
         (_, t) => t,
     };
+    let mut g = g;
+    let mut picked = false;
     if let Route::Mesh { draw_binding } = g.route {
-        return mesh_draw(r, &g, call, topology, draw_binding);
+        // (A vertex pipeline in its place: right for lists, `rdna::translate::corners`.)
+        if let Some(other) = pick(&g, &call, topology) {
+            if r.gfx.applied.is_some_and(|a| a.pipeline != &*other as *const Gfx) {
+                r.gfx.dirty = true;
+            }
+            g = other;
+            picked = true;
+            #[cfg(test)]
+            quiet::VERTEX.set(quiet::VERTEX.get() + (g.route == Route::Vertex) as u32);
+        } else if r.gfx.applied.is_some_and(|a| a.pipeline != &*g as *const Gfx) {
+            r.gfx.dirty = true;
+        }
+        if g.route != Route::Vertex {
+            return mesh_draw(r, &g, call, topology, draw_binding);
+        }
     }
     if let Route::Ngg { .. } = g.route {
         once!("metal: a vertex draw of an NGG mesh pipeline (drawn by draw_mesh_tasks); skipped");
@@ -1450,6 +1556,10 @@ pub(super) fn draw(r: &mut Rec, call: Call) {
             counted = Some((out.gpu, per as u32 * 4));
         }
         _ => {}
+    }
+    let g = if picked { g } else { pick(&g, &call, topology).unwrap_or(g) };
+    if r.gfx.applied.is_some_and(|a| a.pipeline != Arc::as_ptr(&g)) {
+        r.gfx.dirty = true;
     }
     let Some(e) = open(r) else { return };
     apply(r, &e, &g);
@@ -1537,7 +1647,21 @@ pub(super) fn draw(r: &mut Rec, call: Call) {
 }
 
 /// The argument buffers (vertex or mesh stage, pixel stage) and push constants of a draw.
+/// What a draw means for the order of geometry work (`geometry_fence`): later passes' geometry waits
+/// for what its shaders write, and its own for the images earlier passes drew when it reads any.
+fn order_geometry(r: &mut Rec, g: &Gfx) {
+    r.wrote |= g.wrote;
+    if g.vimages && !r.geometry_waits && super::geometry_fence().is_some() {
+        r.geometry_waits = true;
+        if let Enc::Render(e) = &r.enc {
+            e.barrierAfterQueueStages_beforeStages_visibilityOptions(super::ALL_STAGES, super::GEOMETRY_STAGES, super::visibility());
+            super::GEOMETRY_WAITS[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn bind_args(r: &mut Rec, g: &Gfx, extra: &[(u32, u64)]) {
+    order_geometry(r, g);
     if let Some(a) = write_args(&mut r.ring, &g.vlayout, &r.gfx.binds, extra) {
         unsafe { r.vtable.setAddress_atIndex(a, shader::ARGUMENT_BUFFER_INDEX as usize) };
     }
@@ -1640,6 +1764,17 @@ pub(super) fn draw_mesh(r: &mut Rec, call: MeshCall) {
             }
         }
     }
+}
+
+/// The state to draw `call` with in place of `g` (`quiet::pick`).
+fn pick(g: &Arc<Gfx>, call: &Call, topology: Topology) -> Option<Arc<Gfx>> {
+    let other = match *call {
+        Call::Direct { count, instances, .. } => quiet::pick(g, count as u64 * instances as u64, count as u64),
+        // (Counts only the GPU knows: such draws report in turn.)
+        Call::Indirect { max, .. } => quiet::pick(g, max as u64 * 256, 0),
+    }?;
+    // (In a mesh stage's place only for lists: vertex 0 of a strip's odd triangles isn't its first.)
+    (matches!(g.route, Route::Vertex | Route::Rect) || other.route != Route::Vertex || topology == Topology::TriangleList).then_some(other)
 }
 
 /// A draw of a mesh pipeline: mesh threadgroups of 32 triangles, one instance per Y.

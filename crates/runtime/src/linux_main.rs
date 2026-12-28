@@ -692,6 +692,11 @@ fn run() -> Result<(), String> {
                 info!("{}", platform::sparse::status());
                 info!("{}", audio::status());
                 info!("{}", hle::libs::audio2::status());
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    let n = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+                    info!("translated code: {} accesses faulted on their alignment ({} of them atomics); {} accesses patched to reach relocated memory", n(&recomp::rt::UNALIGNED[0]), n(&recomp::rt::UNALIGNED[1]), n(&recomp::rt::RELOCATED_ACCESSES[0]));
+                }
                 info!("attachment metadata rebindings: {}", gpu::images::METADATA_REBINDS.load(std::sync::atomic::Ordering::Relaxed));
             }
         }).map_err(|e| e.to_string())?;

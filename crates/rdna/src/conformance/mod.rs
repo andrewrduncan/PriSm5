@@ -111,6 +111,11 @@ pub fn cases() -> Vec<Case> {
     v
 }
 
+/// Cases for the GPU only: they read memory the interpreter has none of.
+pub fn gpu_cases() -> Vec<Case> {
+    cases::gpu()
+}
+
 /// Cases for a dispatch sized in threads that ends inside its workgroup, with that size (the GPU
 /// only: the interpreter starts whole workgroups).
 pub fn sized_cases() -> Vec<(Case, u32)> {

@@ -16,6 +16,8 @@ const RECT_FS: &[u8] = include_bytes!("rect_fs.spv");
 const PV_VS: &[u8] = include_bytes!("pv_vs.spv");
 const PV_REF: &[u8] = include_bytes!("pv_ref.spv");
 const PV_MESH: &[u8] = include_bytes!("pv_mesh.spv");
+/// `corners.frag` (spirv-opt --inline-entry-points-exhaustive --eliminate-dead-functions).
+const PV_CORNERS: &[u8] = include_bytes!("pv_corners.spv");
 const CLIP_VS: &[u8] = include_bytes!("clip_vs.spv");
 
 fn words(b: &[u8]) -> Vec<u32> {
@@ -110,7 +112,7 @@ fn gfx(stages: &[(StageKind, &[u32])], colors: &[Format], blend: &[BlendState], 
         blend,
         depth,
         cache_key: 0,
-        code_fingerprint: 0,
+        code_fingerprint: 0, writes: None,
         describe: &|| "test pipeline".into(),
     })
     .unwrap_or_else(|e| panic!("{e}"))
@@ -626,6 +628,8 @@ fn per_vertex_mesh_route() {
     let blends = [no_blend(), no_blend()];
     let reference = gfx(&[(StageKind::Vertex, &vs), (StageKind::Fragment, &refs)], &[f32x4, f32x4], &blends, Format::UNDEFINED, &[], 0);
     let mesh = gfx(&[(StageKind::Vertex, &vs), (StageKind::Geometry, &gs), (StageKind::Fragment, &meshfs)], &[f32x4, f32x4], &blends, Format::UNDEFINED, &[], 0);
+    let dec = words(PV_CORNERS);
+    let decoding = gfx(&[(StageKind::Vertex, &vs), (StageKind::Geometry, &gs), (StageKind::Fragment, &dec)], &[f32x4, f32x4], &blends, Format::UNDEFINED, &[], 0);
     let t = [target(f32x4, w, h), target(f32x4, w, h)];
     let idx_data: Vec<u32> = (0..200u32).map(|i| (i * 7 + 3) % 61).collect();
     let idx32 = host(1024);
@@ -689,15 +693,23 @@ fn per_vertex_mesh_route() {
             M::draw_indexed_indirect_count(c, ind.buffer, 64, cnt.buffer, 0, 2, 32);
         }
     };
-    let render = |p: &Built<Pipeline, PipelineLayout, BindLayout>, d: D| -> [Vec<f32>; 2] {
+    // (Culling, the front's winding, a small picture off the middle behind a scissor.)
+    type How = (CullMode, FrontFace, bool);
+    let hows: Vec<How> = [CullMode::None, CullMode::Back, CullMode::Front].into_iter().flat_map(|c| [FrontFace::Clockwise, FrontFace::CounterClockwise].into_iter().flat_map(move |f| [false, true].map(|s| (c, f, s)))).collect();
+    let mut drawn = 0;
+    let render = |p: &Built<Pipeline, PipelineLayout, BindLayout>, d: D, how: How| -> [Vec<f32>; 2] {
         let mut out = (None, None);
         one_shot(|c| {
             let clear = ClearColor::Float([-7.0; 4]);
             let colors = [Some(ColorAttachment { view: t[0].view, load: LoadOp::Clear, clear }), Some(ColorAttachment { view: t[1].view, load: LoadOp::Clear, clear })];
             M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 0, y: 0, width: w, height: h }, layers: 1 });
             M::bind_pipeline(c, BindPoint::Graphics, p.pipeline);
-            M::set_viewport(c, Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 });
-            M::set_scissor(c, Rect { x: 0, y: 0, width: w, height: h });
+            let (cull, front, small) = how;
+            let v = if small { [30.3, 90.6, 47.0, -61.0] } else { [0.0, h as f32, w as f32, -(h as f32)] };
+            M::set_viewport(c, Viewport { x: v[0], y: v[1], width: v[2], height: v[3], min_depth: 0.0, max_depth: 1.0 });
+            M::set_scissor(c, if small { Rect { x: 35, y: 41, width: 33, height: 40 } } else { Rect { x: 0, y: 0, width: w, height: h } });
+            M::set_cull_mode(c, cull);
+            M::set_front_face(c, front);
             draw(c, d);
             M::end_rendering(c);
             out = (Some(t[0].read_back(c, Aspects::COLOR, 16)), Some(t[1].read_back(c, Aspects::COLOR, 16)));
@@ -705,9 +717,13 @@ fn per_vertex_mesh_route() {
         [read::<f32>(&out.0.unwrap()), read::<f32>(&out.1.unwrap())]
     };
     let mut failures = Vec::new();
-    for (name, d) in cases {
-        let [rp, ra] = render(&reference, d);
-        let [mp, ma] = render(&mesh, d);
+    // (`second`: a pixel stage that decodes the vertices' values, with the mesh stage and with the
+    // vertex pipeline that takes its place for lists, `rdna::translate::corners`.)
+    for (((name, d), &how), second) in cases.iter().flat_map(|c| hows.iter().map(move |h| (*c, h))).flat_map(|x| [(x, false), (x, true)]) {
+        let [rp, ra] = render(if second { &decoding } else { &reference }, d, how);
+        quiet::ALWAYS.set(second);
+        let [mp, ma] = render(if second { &decoding } else { &mesh }, d, how);
+        quiet::ALWAYS.set(false);
         let (mut cov_ref, mut cov_mesh, mut differ, mut worst_pv, mut worst_a) = (0, 0, 0, 0f32, 0f32);
         for i in (0..rp.len()).step_by(4) {
             let (r, m) = (rp[i + 3] != -7.0, mp[i + 3] != -7.0);
@@ -725,13 +741,15 @@ fn per_vertex_mesh_route() {
                 worst_a = worst_a.max((ra[i + k] - ma[i + k]).abs() / ra[i + k].abs().max(1.0));
             }
         }
-        let ok = cov_ref > 0 && differ <= cov_ref / 1000 && worst_pv < 1e-3 && worst_a < 1e-3;
-        eprintln!("{name:24} {} coverage ref {cov_ref:6} mesh {cov_mesh:6} differ {differ:4} | pv rel {worst_pv:.2e} | a rel {worst_a:.2e}", if ok { "OK  " } else { "FAIL" });
+        drawn += (cov_ref > 0) as u32;
+        let ok = (cov_ref > 0 || how.0 != CullMode::None) && differ <= cov_ref / 1000 && worst_pv < 1e-3 && worst_a < 1e-3;
+        eprintln!("{name:24} second {second} {how:?} {} coverage ref {cov_ref:6} mesh {cov_mesh:6} differ {differ:4} | pv rel {worst_pv:.2e} | a rel {worst_a:.2e}", if ok { "OK  " } else { "FAIL" });
         if !ok {
-            failures.push(name);
+            failures.push((name, second, how));
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+    assert!(drawn > 200 && quiet::PICKED.get() == 144 && quiet::VERTEX.get() == 96, "{drawn} drawn, {} by the second state, {} of them without a mesh stage", quiet::PICKED.get(), quiet::VERTEX.get());
 }
 
 /// A clip distance (the vertex's x) cuts the left half of a full-screen triangle, in a vertex
@@ -832,7 +850,7 @@ fn title_graphics_stages() {
         let r = match stage {
             shader::Stage::Vertex => (|| {
                 let st = [GfxStage { kind: StageKind::Vertex, spirv: &w, name: name.clone() }];
-                let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() };
+                let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, writes: None, describe: &|| String::new() };
                 compile(&b)?;
                 vs_ok += 1;
                 let spec = rdna::translate::mesh::MeshSpec { io: &io, ps_in_mask: 1 | (1 << 20) | (1 << 21) | (1 << 24) | (1 << 25), batch: false, draw_binding: 60 };
@@ -946,7 +964,7 @@ fn ngg_triangle(distance: bool) {
         blend: &[no_blend()],
         depth: Format::UNDEFINED,
         cache_key: 0,
-        code_fingerprint: 0,
+        code_fingerprint: 0, writes: None,
         describe: &|| "ngg mesh test".into(),
     })
     .unwrap_or_else(|e| panic!("{e}"));
@@ -1059,7 +1077,7 @@ fn ngg_indexed_triangles() {
         blend: &[no_blend()],
         depth: Format::UNDEFINED,
         cache_key: 0,
-        code_fingerprint: 0,
+        code_fingerprint: 0, writes: None,
         describe: &|| "ngg triangles test".into(),
     })
     .unwrap_or_else(|e| panic!("{e}"));
@@ -1171,7 +1189,7 @@ fn refusals() {
     // (A mesh stage with a vertex stage: the per-vertex route sends the geometry stage instead.)
     for kind in [StageKind::TessControl, StageKind::Mesh] {
         let st = [GfxStage { kind: StageKind::Vertex, spirv: &vs, name: "vs".into() }, GfxStage { kind, spirv: &vs, name: "x".into() }];
-        let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| "refused".into() };
+        let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, writes: None, describe: &|| "refused".into() };
         assert!(M::build_graphics(&b).is_err(), "{kind:?}");
     }
     assert!(lost().is_ok());
@@ -1196,7 +1214,7 @@ fn captured_failures_build() {
             _ => StageKind::Fragment,
         };
         let st: Vec<GfxStage> = stages.iter().map(|(n, w)| GfxStage { kind: kind(w), spirv: w, name: n.to_string() }).collect();
-        let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() };
+        let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, writes: None, describe: &|| String::new() };
         match compile(&b) {
             Ok(_) => made += 1,
             Err(e) => failed.push(format!("{set}: {}", e.lines().take(3).collect::<Vec<_>>().join(" | "))),

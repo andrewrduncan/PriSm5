@@ -621,6 +621,46 @@ fn instructions(words: &[u32]) -> impl Iterator<Item = (usize, u32, &[u32])> {
     })
 }
 
+/// Whether a module writes memory other work can read: a storage buffer, memory by address, or an
+/// image.
+pub fn writes_memory(words: &[u32]) -> bool {
+    use rspirv::spirv::StorageClass;
+    let shared = |c: u32| [StorageClass::StorageBuffer, StorageClass::PhysicalStorageBuffer, StorageClass::Uniform].iter().any(|&s| s as u32 == c);
+    let types: std::collections::HashSet<u32> = instructions(words).filter(|(_, op, i)| *op == Op::TypePointer as u32 && shared(i[2])).map(|(_, _, i)| i[1]).collect();
+    // (Any instruction whose first operand is such a type makes a pointer of it: chains, casts,
+    // variables, parameters.)
+    let pointers: std::collections::HashSet<u32> = instructions(words).filter(|(_, _, i)| i.len() > 2 && types.contains(&i[1])).map(|(_, _, i)| i[2]).collect();
+    instructions(words).any(|(_, op, i)| match op {
+        o if o == Op::ImageWrite as u32 || o == Op::ImageTexelPointer as u32 => true,
+        o if o == Op::Store as u32 || o == Op::CopyMemory as u32 || o == Op::AtomicStore as u32 => pointers.contains(&i[1]),
+        o if (Op::AtomicExchange as u32..=Op::AtomicXor as u32).contains(&o) || o == Op::AtomicFAddEXT as u32 || o == Op::AtomicFMinEXT as u32 || o == Op::AtomicFMaxEXT as u32 => pointers.contains(&i[3]),
+        _ => false,
+    })
+}
+
+/// The module without its writes to memory by address (stores, and atomics, whose results become
+/// their operands). None: it has none, or it writes in other ways too.
+pub fn without_address_writes(words: &[u32]) -> Option<Vec<u32>> {
+    use rspirv::spirv::StorageClass;
+    let types: std::collections::HashSet<u32> =
+        instructions(words).filter(|(_, op, i)| *op == Op::TypePointer as u32 && i[2] == StorageClass::PhysicalStorageBuffer as u32).map(|(_, _, i)| i[1]).collect();
+    let pointers: std::collections::HashSet<u32> = instructions(words).filter(|(_, _, i)| i.len() > 2 && types.contains(&i[1])).map(|(_, _, i)| i[2]).collect();
+    let mut out = words.get(..5)?.to_vec();
+    let mut found = false;
+    for (_, op, i) in instructions(words) {
+        if op == Op::Store as u32 && pointers.contains(&i[1]) {
+            found = true;
+        } else if (Op::AtomicIAdd as u32..=Op::AtomicXor as u32).contains(&op) && pointers.contains(&i[3]) {
+            // (Type, result, pointer, scope, semantics, value.)
+            out.extend([4 << 16 | Op::CopyObject as u32, i[1], i[2], *i.get(6)?]);
+            found = true;
+        } else {
+            out.extend_from_slice(i);
+        }
+    }
+    (found && !writes_memory(&out)).then_some(out)
+}
+
 /// Whether a module loads memory with the Volatile operand: the translator's reads that must see
 /// what other workgroups write meanwhile (`rdna`'s glc loads).
 fn has_volatile_loads(words: &[u32]) -> bool {

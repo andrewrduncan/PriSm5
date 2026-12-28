@@ -45,7 +45,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 311] = [
+    static ALL: [Tunable; 313] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -248,7 +248,7 @@ pub mod tune {
         Tunable { name: "submit_hold", env: "DS_SUBMIT_HOLD", default: 3000, value: AtomicU64::new(UNSET) },
         Tunable { name: "image_reload_gpu", env: "DS_IMAGE_RELOAD_GPU", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_gpu", env: "DS_CLEAR_GPU", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "draw_args_gpu", env: "DS_DRAW_ARGS_GPU", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "draw_args_gpu", env: "DS_DRAW_ARGS_GPU", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "adopt_written", env: "DS_ADOPT_WRITTEN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_cp", env: "DS_FORWARD_CP", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "cleared_reads", env: "DS_CLEARED_READS", default: 3, value: AtomicU64::new(UNSET) },
@@ -300,7 +300,7 @@ pub mod tune {
         Tunable { name: "reload_log", env: "DS_RELOAD_LOG", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reload_rows", env: "DS_RELOAD_ROWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
-        Tunable { name: "multi_share", env: "DS_MULTI_SHARE", default: if cfg!(target_os = "macos") { 0 } else { 8 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "multi_share", env: "DS_MULTI_SHARE", default: if cfg!(target_os = "macos") { 1 } else { 8 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "textures_back", env: "DS_TEXTURES_BACK", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "empty_slabs", env: "DS_EMPTY_SLABS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "image_ages", env: "DS_IMAGE_AGES", default: 0, value: AtomicU64::new(UNSET) },
@@ -318,14 +318,14 @@ pub mod tune {
         Tunable { name: "slot_check_all", env: "DS_SLOT_CHECK_ALL", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "cost_by_program", env: "DS_COST_BY_PROGRAM", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "pick_base", env: "DS_PICK_BASE", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_ways", env: "DS_LEAN_WAYS", default: 4, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_census", env: "DS_TEX_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_tex", env: "DS_FIRST_TEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_helpers", env: "DS_TEX_HELPERS", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
-        Tunable { name: "lockfree_due", env: "DS_LOCKFREE_DUE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lockfree_due", env: "DS_LOCKFREE_DUE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "empty_views", env: "DS_EMPTY_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
@@ -365,6 +365,8 @@ pub mod tune {
         Tunable { name: "depth_first_contents", env: "DS_DEPTH_FIRST_CONTENTS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "applied_fills", env: "DS_APPLIED_FILLS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "msaa_real", env: "DS_MSAA_REAL", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "metal_stages", env: "DS_METAL_STAGES", default: 7, value: AtomicU64::new(UNSET) },
+        Tunable { name: "metal_quiet", env: "DS_METAL_QUIET", default: 31, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -422,8 +424,8 @@ pub mod tune {
     }
 
     /// Indirect draws whose arguments GPU work is still to write take them on the GPU
-    /// (`Exec::args_pending`; 0: the CPU waits for that work and reads them). Off by default: the
-    /// waits it saves have not made frames shorter where it was measured (the GPU was the limit).
+    /// (`Exec::args_pending`; 0: the CPU waits for that work and reads them: one 7 ms wait a frame
+    /// in Gran Turismo 7 on Metal, 2026-12-28).
     #[inline]
     pub fn draw_args_gpu() -> bool {
         get(DRAW_ARGS_GPU) != 0
@@ -654,6 +656,8 @@ pub mod tune {
     /// (`images::handed_wait`), a re-upload after a mapping change too (without them its draws
     /// sample the image's old contents until it is done). 0: none, the binding thread runs them
     /// itself. The count is taken at the first hand-over; 0 again later stops handing over.
+    /// 0 on macOS: NBA 2K27 in play ran 22.4 fps with 4 and 23.1 without (three runs each,
+    /// 2026-12-28), more threads waiting for the image cache's lock.
     #[inline]
     pub fn tex_helpers() -> u64 {
         get(TEX_HELPERS)
@@ -1306,6 +1310,29 @@ pub mod tune {
 
     const MSAA_REAL: usize = 310;
 
+    /// Metal: less waiting between passes (bits): 1 a pass's geometry stages wait for compute work
+    /// and shader writes by a fence, not for the pixels of the passes before it; 2 labels are
+    /// written together at the next compute encoder or the command buffer's end, not each in an
+    /// encoder of its own; 4 a render pass's barriers leave out memory reached at two GPU
+    /// addresses. 8 (measurement only, wrong pictures): nothing waits. Live.
+    #[inline]
+    pub fn metal_stages() -> u64 {
+        get(METAL_STAGES)
+    }
+
+    const METAL_STAGES: usize = 311;
+
+    /// Metal: vertex pipelines that draw much get a second state without the emulator's page
+    /// reports, which make vertex work slow on Apple GPUs whatever they write; one draw in this
+    /// many still reports, besides those of new geometry (`hal::metal::backend::gpu::render::quiet`).
+    /// 0: every draw reports. Live.
+    #[inline]
+    pub fn metal_quiet() -> u64 {
+        get(METAL_QUIET)
+    }
+
+    const METAL_QUIET: usize = 312;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1403,7 +1430,8 @@ pub mod tune {
     /// fewest draws of such a part (`cp::share_places`; needs `run_multi_start` 2). 0: a packet is
     /// one worker's, however many draws it makes (one of 130 took 15 ms, the others waiting).
     /// In play of a title limited by this thread a frame took 69 and 69 ms with 0, 58 and 54 with 8
-    /// (two starts on an 8-core desktop, 2026-12-25). Not measured on macOS: 0 there.
+    /// (two starts on an 8-core desktop, 2026-12-25). 1 on macOS: 122 to 106 ms a frame in a wide view
+    /// of NBA 2K27 (five pairs of runs, 2026-12-28), no difference close up.
     #[inline]
     pub fn multi_share() -> u64 {
         get(MULTI_SHARE)
@@ -2790,11 +2818,17 @@ pub mod tune {
         match get(COMPILE_AHEAD) {
             COMPILE_AHEAD_AUTO => {
                 static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-                *N.get_or_init(|| (crate::gpu::prio::logical_cpus().unwrap_or(6) as u64 / 3).clamp(2, 12))
+                *N.get_or_init(|| (crate::gpu::prio::logical_cpus().unwrap_or(6) as u64 / COMPILE_SHARE as u64).clamp(2, 12))
             }
             n => n,
         }
     }
+
+    /// The logical CPUs for each worker of `compile_ahead`'s and `async_gfx_workers`' defaults. On
+    /// macOS two: there are fewer of them than on the machines a third was measured on, none is the
+    /// second thread of a core, and the compiler takes as many at once as it is given (24 large
+    /// shaders in 61 s on 4 threads, 34 on 8, 30 on 12; M4 Max, 2026-12-28).
+    const COMPILE_SHARE: usize = if cfg!(target_os = "macos") { 2 } else { 3 };
 
     /// `compile_ahead`'s default: workers by the logical CPUs.
     pub const COMPILE_AHEAD_AUTO: u64 = 99;
@@ -3181,7 +3215,7 @@ pub mod tune {
     /// 755 (at most 2.1 against 4.2 s), its frames x0.976 while it compiled).
     pub fn async_gfx_workers() -> usize {
         match get(ASYNC_GFX_WORKERS) {
-            0 => (crate::gpu::prio::logical_cpus().unwrap_or(8) / 3).max(2),
+            0 => (crate::gpu::prio::logical_cpus().unwrap_or(8) / COMPILE_SHARE).max(2),
             n => (n as usize).min(16),
         }
     }
@@ -5331,6 +5365,18 @@ fn profile_summary() -> String {
         }
     }
     s
+}
+
+/// The command processors' states in a few words (`overdue`).
+pub fn queues_line() -> String {
+    let qs: Vec<&'static Queue> = QUEUES.try_lock().map(|g| g.clone()).unwrap_or_default();
+    let said = cp::STATE.try_lock().map(|g| g.iter().cloned().collect::<Vec<_>>()).unwrap_or_default();
+    let of = |q: &&'static Queue| {
+        let name = if q.id == GFX { "gpu-gfx".to_string() } else { format!("gpu-acb{:#x}", q.id) };
+        let state = said.iter().find(|(n, _)| *n == name).map_or("idle", |(_, s)| s.as_str());
+        format!("{name} {} pending, {state}", q.pending.try_lock().map_or(-1, |g| g.len() as i64))
+    };
+    qs.iter().map(of).collect::<Vec<_>>().join("; ")
 }
 
 /// One line per queue for hang reports.

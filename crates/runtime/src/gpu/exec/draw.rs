@@ -135,6 +135,11 @@ struct Fixed {
     lookup_gen: u64,
 }
 
+thread_local! {
+    /// Where the recording thread last ended a rendering instance (`DS_METAL_ROUTE_STATS`).
+    pub(crate) static PASS_END_AT: std::cell::Cell<Option<&'static std::panic::Location<'static>>> = const { std::cell::Cell::new(None) };
+}
+
 impl Fixed {
     /// Whether the full path's results are these (`tune buffer_delta 2`).
     fn same_as(&self, o: &Fixed) -> bool {
@@ -3457,6 +3462,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         }
     };
     let describe = || format!("graphics pipeline g{hkey:016x}: vs {:#x} (translation {:016x}), ps {}, rect-list gs {:?}, barycentric gs {}", vs.1, vs.0.key, ps.map_or("none".to_string(), |p| format!("{:#x} (translation {:016x})", p.1, p.0.key)), key.rect_gs, bary_gs_of(key, vs, ps).is_some());
+    let writes = |t: &crate::gpu::shaders::Translated| t.writes_unbound || t.plan.resources.iter().any(|r| r.written);
     let b = hal::build_graphics(&hal::GfxBuild {
         stages: &stages,
         bindings: &bindings,
@@ -3472,6 +3478,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         depth: hal::Format::from_raw(key.depth),
         cache_key: hkey,
         code_fingerprint,
+        writes: Some([writes(&vs.0), ps.is_some_and(|p| writes(&p.0))]),
         describe: &describe,
     })?;
     if c.validation && missing != 0 {
@@ -3934,6 +3941,8 @@ impl Exec {
     #[track_caller]
     pub(super) fn end_rendering(&mut self) {
         if self.rendering.take().is_some() {
+            self.hull_side = None;
+            PASS_END_AT.set(Some(std::panic::Location::caller()));
             self.pair_ring_n = 0;
             hal::Cmd::raw(self.cmd()).end_rendering();
             self.ops[super::OP_PASS_ENDS] += 1;
@@ -3954,6 +3963,8 @@ impl Exec {
         if !super::super::tune::merge_barriers() {
             self.end_rendering();
         } else if self.rendering.take().is_some() {
+            self.hull_side = None;
+            PASS_END_AT.set(Some(std::panic::Location::caller()));
             hal::Cmd::raw(self.cmd()).end_rendering();
             self.ops[super::OP_PASS_ENDS] += 1;
             MERGED_PASS_BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3968,6 +3979,7 @@ impl Exec {
     }
 
     fn begin_rendering(&mut self, colors: [Option<Target>; MAX_RT], depth: Option<Target>, area: (u32, u32)) {
+        let first = self.hull_side.as_ref().is_some_and(|s| s.uses == self.cmd_uses.get());
         self.since_draws = true;
         // (Its draws are asked one by one; the instance itself writes its targets alone.)
         self.unseen.recorded(super::unseen_draw([]));
@@ -3977,6 +3989,7 @@ impl Exec {
         let rd = hal::RenderingDesc { colors: &color_atts, depth: depth_att, area: hal::Rect { x: 0, y: 0, width: area.0, height: area.1 }, layers: colors.iter().chain([&depth]).flatten().map(|t| t.layers).min().unwrap_or(1) };
         super::note_vk(super::VK_RENDER_PASSES);
         hal::Cmd::raw(self.cmd()).begin_rendering(&rd);
+        self.hull_side = self.hull_side.take().filter(|_| first).map(|s| super::HullSide { instance: true, ..s });
         self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2] });
     }
 
@@ -6028,6 +6041,10 @@ impl Exec {
             }
             let why = super::unseen_draw([Some(&vs), ps.as_ref()].into_iter().flatten().zip(bounds.iter()).map(|(p, b)| super::unseen_by(&p.tr, b)));
             self.unseen.recorded(why);
+            // (What it writes beside its targets and listed buffers: no hull pass goes ahead of it.)
+            if self.hull_side.is_some() && [Some(&vs), ps.as_ref()].into_iter().flatten().zip(bounds.iter()).any(|(p, b)| super::unseen_by(&p.tr, b) != 0) {
+                self.hull_side = None;
+            }
             // (The draws appended to its run use its programs and bindings.)
             if let Some(r) = self.draw_run.as_mut().filter(|r| r.fresh) {
                 r.unseen = why;

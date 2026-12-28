@@ -157,7 +157,7 @@ fn captured_stages_build() {
                 let pc: &[PushRange] = if push { &pc } else { &[] };
                 let gfx = |stages: &[GfxStage], colors: &[Format]| {
                     let blend: Vec<crate::gpu::hal::BlendState> = colors.iter().map(|_| crate::gpu::hal::BlendState { enable: false, src_color: crate::gpu::hal::BlendFactor::One, dst_color: crate::gpu::hal::BlendFactor::Zero, color_op: crate::gpu::hal::BlendOp::Add, src_alpha: crate::gpu::hal::BlendFactor::One, dst_alpha: crate::gpu::hal::BlendFactor::Zero, alpha_op: crate::gpu::hal::BlendOp::Add, write_mask: 0xf }).collect();
-                    M::build_graphics(&GfxBuild { stages, bindings: &bindings, push_mode: true, push_constants: pc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors, blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() }).map(|_| ())
+                    M::build_graphics(&GfxBuild { stages, bindings: &bindings, push_mode: true, push_constants: pc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors, blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, writes: None, describe: &|| String::new() }).map(|_| ())
                 };
                 match stage {
                     shader::Stage::Compute => {
@@ -503,6 +503,36 @@ fn dispatch_base_offsets_workgroup_ids() {
     }
 }
 
+/// Labels: the last value of each place is there once the command buffer completed, whether kept
+/// (`tune metal_stages` 2) or written at once, with places that overlap in part in order.
+#[test]
+fn labels_hold_their_last_values() {
+    let a = host(64);
+    u32s(&a).iter_mut().for_each(|v| *v = 0xAAAA_AAAA);
+    one_shot(|c| {
+        let put = |at: u64, v: &[u8]| {
+            barrier(c);
+            M::update_label(c, a.buffer, at, 0x1000 + at, v);
+            barrier(c);
+        };
+        put(0, &0u32.to_le_bytes());
+        put(0, &1u32.to_le_bytes());
+        put(8, &7u64.to_le_bytes());
+        put(12, &9u32.to_le_bytes());
+        put(16, &3u32.to_le_bytes());
+        M::fill_buffer(c, a.buffer, 32, 8, 5);
+        barrier(c);
+        put(16, &4u32.to_le_bytes());
+    });
+    assert_eq!(u32s(&a)[..10], [1, 0xAAAA_AAAA, 7, 9, 4, 0xAAAA_AAAA, 0xAAAA_AAAA, 0xAAAA_AAAA, 5, 5]);
+}
+
+#[test]
+fn shaders_that_write_memory_are_known() {
+    assert!(crate::gpu::hal::metal::shader::writes_memory(&words(CHAIN)));
+    assert!(!crate::gpu::hal::metal::shader::writes_memory(&words(include_bytes!("render/draw_fs.spv"))));
+}
+
 /// dispatch -> copy -> dispatch over 4 MiB, ordered only by barriers (resources untracked).
 #[test]
 fn barriers_order_dispatch_copy_dispatch() {
@@ -539,6 +569,97 @@ fn barriers_order_dispatch_copy_dispatch() {
         assert_eq!(*v, (i as u32 * 3 + 1) * 2 + 5, "element {i}");
     }
     eprintln!("barriers: {N} elements through dispatch -> copy -> dispatch");
+}
+
+/// A chain of dispatches, each in a command buffer of its own that starts with a full barrier (as a
+/// batch's prologue does), reads what the one before wrote: submitted together, by twos (a prologue
+/// and its batch) and one by one.
+#[test]
+fn a_barrier_at_a_command_buffers_start_orders_it_after_the_queues_earlier_ones() {
+    const N: u64 = 1 << 20;
+    const LINKS: usize = 32;
+    let spirv = words(CHAIN);
+    let bd = |binding| BindingDesc { binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE };
+    let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 8 }];
+    let built = M::build_compute(&ComputeBuild { spirv: &spirv, bindings: &[bd(0), bd(1)], push_mode: true, push_constants: &pc, cache_key: None, program_hash: None, temporary: None }).unwrap();
+    let (a, b) = (host(N * 4), host(N * 4));
+    let pool = M::create_cmd_pool(Queue::Main, true).unwrap();
+    for together in [LINKS, 2, 1] {
+        for (i, v) in u32s(&a).iter_mut().enumerate() {
+            *v = i as u32;
+        }
+        u32s(&b).fill(0);
+        let cmds = M::allocate_cmds(pool, LINKS as u32).unwrap();
+        for (k, &c) in cmds.iter().enumerate() {
+            let (src, dst) = if k % 2 == 0 { (a.buffer, b.buffer) } else { (b.buffer, a.buffer) };
+            let r = |b| M::buffer_range(b, 0, N * 4);
+            M::begin(c, true).unwrap();
+            barrier(c);
+            M::bind_pipeline(c, BindPoint::Compute, built.pipeline);
+            M::push_bindings(c, BindPoint::Compute, built.layout, &[(0, DescKind::StorageBuffer, r(src)), (1, DescKind::StorageBuffer, r(dst))], &[]);
+            let mut p = [0u8; 8];
+            p[..4].copy_from_slice(&1u32.to_le_bytes());
+            p[4..].copy_from_slice(&(k as u32 + 1).to_le_bytes());
+            M::push_constants(c, built.layout, ShaderStages::COMPUTE, 0, &p);
+            M::dispatch(c, (N / 256) as u32, 1, 1);
+            M::end(c).unwrap();
+        }
+        let fence = M::create_fence(false).unwrap();
+        let groups: Vec<&[Cmd]> = cmds.chunks(together).collect();
+        for (k, g) in groups.iter().enumerate() {
+            M::submit(Queue::Main, g, &[], &[], (k + 1 == groups.len()).then_some(fence)).unwrap();
+        }
+        assert!(M::wait_fence(fence, 10 * SECOND).unwrap(), "GPU work did not finish");
+        M::destroy_fence(fence);
+        let sum = (1..=LINKS as u32).sum::<u32>();
+        let wrong = u32s(&a).iter().enumerate().filter(|&(i, v)| *v != i as u32 + sum).count();
+        assert_eq!(wrong, 0, "{together} command buffers a submission");
+    }
+    M::destroy_cmd_pool(pool);
+}
+
+/// `split`: the command buffer between runs after what was recorded before it and before what was
+/// recorded after, whenever its own dispatches are recorded; again with the recycled ones.
+#[test]
+fn a_split_command_buffer_runs_between() {
+    const N: u64 = 1 << 20;
+    const SPLITS: u32 = 8;
+    let spirv = words(CHAIN);
+    let bd = |binding| BindingDesc { binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE };
+    let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 8 }];
+    let built = M::build_compute(&ComputeBuild { spirv: &spirv, bindings: &[bd(0), bd(1)], push_mode: true, push_constants: &pc, cache_key: None, program_hash: None, temporary: None }).unwrap();
+    let (a, b) = (host(N * 4), host(N * 4));
+    let pass = |c: Cmd, src: Buffer, dst: Buffer, mul: u32, add: u32| {
+        let r = |b| M::buffer_range(b, 0, N * 4);
+        M::bind_pipeline(c, BindPoint::Compute, built.pipeline);
+        M::push_bindings(c, BindPoint::Compute, built.layout, &[(0, DescKind::StorageBuffer, r(src)), (1, DescKind::StorageBuffer, r(dst))], &[]);
+        let mut p = [0u8; 8];
+        p[..4].copy_from_slice(&mul.to_le_bytes());
+        p[4..].copy_from_slice(&add.to_le_bytes());
+        M::push_constants(c, built.layout, ShaderStages::COMPUTE, 0, &p);
+        M::dispatch(c, (N / 256) as u32, 1, 1);
+    };
+    for _ in 0..3 {
+        for (i, v) in u32s(&a).iter_mut().enumerate() {
+            *v = i as u32;
+        }
+        u32s(&b).fill(0);
+        // a -> b (x1 + 1) in the command buffer, b -> a (x3 + k) in the one split off after it.
+        one_shot(|c| {
+            let mut sides = Vec::new();
+            for _ in 0..SPLITS {
+                pass(c, a.buffer, b.buffer, 1, 1);
+                sides.push(M::split(c).expect("a split"));
+            }
+            pass(c, a.buffer, b.buffer, 1, 0);
+            for (k, side) in sides.into_iter().enumerate().rev() {
+                pass(side, b.buffer, a.buffer, 3, k as u32);
+            }
+        });
+        let want = |i: u32| (0..SPLITS).fold(i, |v, k| v.wrapping_add(1).wrapping_mul(3).wrapping_add(k));
+        let wrong = u32s(&b).iter().enumerate().filter(|&(i, v)| *v != want(i as u32)).count();
+        assert_eq!(wrong, 0);
+    }
 }
 
 #[test]
@@ -908,7 +1029,7 @@ fn refusals_and_draws_outside_passes() {
         blend: &[],
         depth: Format::UNDEFINED,
         cache_key: 0,
-        code_fingerprint: 0,
+        code_fingerprint: 0, writes: None,
         describe: &|| String::new(),
     };
     assert!(M::build_graphics(&gb).unwrap_err().contains("without a vertex stage"));
@@ -1075,7 +1196,7 @@ fn submissions_are_ordered() {
     let st = [GfxStage { kind: StageKind::Vertex, spirv: &vs, name: "vs".into() }, GfxStage { kind: StageKind::Fragment, spirv: &fs, name: "fs".into() }];
     let f32x4 = Format::R32G32B32A32_SFLOAT;
     let blend = [crate::gpu::hal::BlendState { enable: false, src_color: crate::gpu::hal::BlendFactor::One, dst_color: crate::gpu::hal::BlendFactor::Zero, color_op: crate::gpu::hal::BlendOp::Add, src_alpha: crate::gpu::hal::BlendFactor::One, dst_alpha: crate::gpu::hal::BlendFactor::Zero, alpha_op: crate::gpu::hal::BlendOp::Add, write_mask: 0xf }];
-    let draw = M::build_graphics(&GfxBuild { stages: &st, bindings: &vb, push_mode: true, push_constants: &vpc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[f32x4], blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() }).unwrap();
+    let draw = M::build_graphics(&GfxBuild { stages: &st, bindings: &vb, push_mode: true, push_constants: &vpc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[f32x4], blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, writes: None, describe: &|| String::new() }).unwrap();
     let target = M::create_image(&ImageDesc { format: f32x4, dim: ImageDim::D2, width: 8, height: 8, depth_or_layers: 1, levels: 1, usage: ImageUsage::COLOR_TARGET | ImageUsage::TRANSFER_SRC, cube: false, mutable_format: false, block_views: false, samples: 1 }, false).unwrap().0;
     let tview = M::create_view(target, &ViewDesc { format: f32x4, dim: ViewDim::D2, swizzle: [Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A], range: Subresources::COLOR, usage: ViewUsage::ColorTarget, min_lod: 0.0 }).unwrap();
     let dev = |n| M::create_buffer(n, BufUsage::STORAGE | BufUsage::TRANSFER_SRC | BufUsage::TRANSFER_DST, Placement::Device).unwrap();

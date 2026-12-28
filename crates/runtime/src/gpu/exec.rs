@@ -11923,6 +11923,84 @@ pub(crate) mod unseen {
 /// `copies_into_guest_memory_are_listed` holds the recorders there are.
 const IMAGES_IN_GUEST_MEMORY: bool = cfg!(gpu_metal);
 
+/// `DS_TESS_AHEAD`: the hull passes of tessellated draws go into a command buffer of their own
+/// ahead of the rendering instance (`HullSide`; 1, the default), where the backend can put one
+/// there (`GpuBackend::split`: Metal). 0: each right before its draw, which ends the instance and
+/// begins it again. A tile renderer stores and loads the attachments for that: Gran Turismo 7's
+/// track is ~310 such draws a frame.
+fn hull_ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TESS_AHEAD").map_or(true, |v| v != "0"))
+}
+
+/// Hull passes: [ahead of the instance, with those before; not with those: not possible here, no
+/// instance with one ahead of it, commands recorded while binding, the instance writes what it
+/// reads or its writes are not all known, it reads a target of the instance; command buffers made].
+static HULLS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// A command buffer that runs after everything recorded before the current rendering instance and
+/// before the instance: the hull passes of the instance's draws.
+pub(super) struct HullSide {
+    cmd: hal::CmdBuffer,
+    batch: u64,
+    /// `Exec::cmd_uses` after it was put there. The instance must be what is recorded next.
+    pub(super) uses: u64,
+    /// The instance began, and nothing else was recorded between.
+    pub(super) instance: bool,
+    /// What its passes write (the rings).
+    writes: Vec<(u64, u64)>,
+    pushed: PushedSet,
+}
+
+/// The guest range an image may take at most (its levels, and some for tiling and alignment).
+fn images_reach(key: &super::images::ImageKey) -> (u64, u64) {
+    let texels = key.width.max(1) as u64 * key.height.max(1) as u64 * key.layers.max(1) as u64;
+    (key.base, texels * super::images::texel_bytes(key.format).max(4) as u64 * 3 / 2 + 0x10000)
+}
+
+/// The slots of the hull stage's two rings (off-chip and factors, one of each a threadgroup) taken
+/// by the hull passes of one command buffer, which run together ahead of their draws.
+#[derive(Default)]
+struct HullSlots {
+    /// The next free slot, and the factor ring's bytes taken (a slot's there differ by pass).
+    next: u32,
+    factors: u32,
+}
+
+impl HullSlots {
+    /// The first of `groups` slots for a pass with `factor_bytes` a threadgroup; None: no room.
+    fn take(&mut self, groups: u32, factor_bytes: u32, slots: u32, factor_ring: u32) -> Option<u32> {
+        let fb = factor_bytes.max(1);
+        let base = self.next.max(self.factors.div_ceil(fb));
+        let end = base.checked_add(groups).filter(|&e| e <= slots.min(factor_ring / fb))?;
+        (self.next, self.factors) = (end, end * fb);
+        Some(base)
+    }
+}
+
+#[cfg(test)]
+mod hull_slot_tests {
+    use super::HullSlots;
+
+    #[test]
+    fn passes_have_slots_of_their_own_until_the_ring_is_full() {
+        let mut h = HullSlots::default();
+        let mut take = |groups| h.take(groups, 100, 10, 100_000);
+        assert_eq!([take(4), take(1), take(3), take(3), take(2), take(1)], [Some(0), Some(4), Some(5), None, Some(8), None]);
+        assert_eq!(HullSlots::default().take(11, 100, 10, 100_000), None);
+    }
+
+    /// The factor ring runs out first where it is the smaller one, and passes with different
+    /// factor sizes do not meet in it.
+    #[test]
+    fn the_factor_ring_limits_too() {
+        let mut h = HullSlots::default();
+        let mut take = |groups, factors| h.take(groups, factors, 512, 8000);
+        // (Slot 200 is where 10 bytes a slot pass the first one's 2000; 1000 a slot has 8 slots.)
+        assert_eq!([take(2, 1000), take(2, 10), take(1, 1000)], [Some(0), Some(200), None]);
+    }
+}
+
 /// The kinds of unseen work a program is as bound (`unseen` bits; 0: all it writes is on the lists).
 /// One that only loads through addresses it computes is none (290,582 of a race's 959,000 clamps
 /// were kept out of the prologue for programs that reach such addresses, loads included).
@@ -12251,6 +12329,14 @@ thread_local! {
 /// A [count, microseconds] counter pair as numbers.
 fn pair(c: &[AtomicU64; 2]) -> [u64; 2] {
     c.each_ref().map(|v| v.load(Ordering::Relaxed))
+}
+
+/// Whether `Exec::reload_on_gpu` can load an image's guest bytes in the command stream here: from
+/// front end 2's mirror, or on Metal from guest memory itself, which the GPU shares. (Textures
+/// were borrowed and adopted with the mirror only until 2026-12-28: Gran Turismo 7 stopped its
+/// graphics thread 29 ms a frame for one 1920x1080 texture its shaders write through a buffer.)
+fn reloads_in_stream() -> bool {
+    super::tune::image_reload_gpu() != 0 && (super::fe2::on() || cfg!(gpu_metal)) && !super::homes::any()
 }
 
 fn args_on_gpu() -> bool {
@@ -19748,6 +19834,10 @@ pub struct Exec {
     /// The last dispatch was refused (its program could not be prepared): a tessellated draw's
     /// domain pass is then not drawn (`Cp::draw_tess`).
     pub(super) dispatch_refused: bool,
+    /// The command buffer ahead of the rendering instance (`HullSide`).
+    pub(super) hull_side: Option<HullSide>,
+    /// The rings' slots its hull passes have taken.
+    hull_slots: HullSlots,
     reported: HashMap<String, u64>,
     /// Bindings read as zeros that the log names ([`zeros_key`]).
     zeros_told: std::collections::HashSet<(u64, usize, u64, u64)>,
@@ -21785,6 +21875,8 @@ impl Exec {
                 args_read: false,
                 dispatched: false,
                 dispatch_refused: false,
+                hull_side: None,
+                hull_slots: HullSlots::default(),
                 reported: HashMap::new(),
                 zeros_told: Default::default(),
                 name: name.to_string(),
@@ -22975,6 +23067,7 @@ impl Exec {
         self.pre_after.clear();
         self.pre_args.clear();
         self.pre_clamps.clear();
+        self.hull_side = None;
         self.mm_cp.clear();
         self.res_mine.clear();
         self.stage_used = 0;
@@ -23583,6 +23676,50 @@ impl Exec {
             hal::end(pre).ok();
         }
         Some(pre)
+    }
+
+    /// Whether the hull pass just bound can go ahead of the rendering instance, with those of the
+    /// draws before it: nothing recorded since writes what it reads. Else why not (`HULLS`).
+    fn hull_joins(&self, bound: &Bound, writes: &[(u64, u64)], index: (u64, u64), recorded: bool) -> Result<hal::CmdBuffer, usize> {
+        let (Some(side), Some(r)) = (&self.hull_side, &self.rendering) else { return Err(2) };
+        if side.batch != self.batch_count || !side.instance {
+            return Err(2);
+        }
+        if recorded || !self.cpw_open.is_empty() {
+            return Err(3);
+        }
+        // (Lost count of the writes: `SINCE_MAX`.)
+        let Some(since) = &self.since_barrier else { return Err(4) };
+        let over = |(a, n): (u64, u64), (b, m): (u64, u64)| a < b.saturating_add(m) && b < a.saturating_add(n);
+        // (The rings: each pass has slots of its own.)
+        let ring = |w: &(u64, u64)| side.writes.contains(w);
+        let targets = || r.colors.iter().chain([&r.depth]).flatten();
+        let reads = || bound.reads.iter().copied().chain([index]).filter(|x| x.1 != 0);
+        let own = || writes.iter().filter(|w| !ring(w)).copied();
+        if since.iter().filter(|w| !ring(w)).any(|&w| reads().chain(own()).any(|x| over(x, w))) {
+            return Err(4);
+        }
+        if targets().any(|t| bound.images.contains(&t.image) || IMAGES_IN_GUEST_MEMORY && reads().chain(own()).any(|x| over(x, images_reach(&t.key)))) {
+            return Err(5);
+        }
+        Ok(side.cmd)
+    }
+
+    /// The first ring slot for a hull pass of `groups` threadgroups with `factor_bytes` of factors
+    /// each. The rings start again with the command buffer ahead of the instance: that one runs
+    /// after everything recorded until then.
+    pub(super) fn hull_base(&mut self, groups: u32, factor_bytes: u32, slots: u32, factor_ring: u32) -> u32 {
+        if self.rendering.is_none() || self.hull_side.as_ref().is_none_or(|s| s.batch != self.batch_count) {
+            self.hull_side = None;
+        }
+        if self.hull_side.is_some() {
+            if let Some(base) = self.hull_slots.take(groups, factor_bytes, slots, factor_ring) {
+                return base;
+            }
+            self.hull_side = None;
+        }
+        self.hull_slots = HullSlots::default();
+        self.hull_slots.take(groups, factor_bytes, slots, factor_ring).unwrap_or(0)
     }
 
     /// Records the batch's copies for the copy queue (`Slot::xpre`), if any.
@@ -28014,7 +28151,7 @@ impl Exec {
             && !self.deferred;
         // (As for a texture stored into, `adopt_stored_textures`: its bytes are loaded in the
         // command stream with the command's pending reloads, `resolve_overwrites`.)
-        let borrow = !self.held && !self.deferred && super::images::borrow_written_on() && super::tune::image_reload_gpu() != 0 && super::fe2::on() && !super::homes::any();
+        let borrow = !self.held && !self.deferred && super::images::borrow_written_on() && reloads_in_stream();
         let fine: Vec<(u64, u64)> = super::images::with(|im| hit.into_iter().filter(|t| im.reads_guest(t) && !(claim && im.claim_cleared(t)) && !(borrow && im.borrow_written(t))).map(|t| (t.base, super::images::guest_size(t).unwrap_or((t.width as u64 * t.height as u64 * t.depth.max(1) as u64 * 16).min(1 << 30)))).collect());
         self.sync_for(&fine, why)
     }
@@ -28024,7 +28161,7 @@ impl Exec {
     /// `resolve_overwrites` loads their bytes in the command stream.
     fn adopt_stored_textures(&mut self, p: &Prepared) {
         // (The conditions of `reload_on_gpu`: a parallel recorder's reload is a stop.)
-        if !super::tune::adopt_written() || super::tune::image_reload_gpu() == 0 || !super::fe2::on() || super::homes::any() {
+        if !super::tune::adopt_written() || !reloads_in_stream() {
             return;
         }
         for (r, plan) in p.resources.iter().zip(&p.tr.plan.resources) {
@@ -29043,6 +29180,8 @@ impl Exec {
             None => match what {
                 CpData::Fill(v) => hal::Cmd::raw(cmd).fill_buffer(to, at, bytes, v),
                 CpData::Counters(v) => (0..bytes.div_ceil(16)).for_each(|k| hal::Cmd::raw(cmd).update_buffer(to, at + 16 * k, &v.to_le_bytes())),
+                // (A label its waiters take from the promise: `pending_promises`.)
+                _ if label.is_some() && raw.len() <= 8 && fe2_mirror.is_none() && !super::zk::clears(a, bytes) => hal::Cmd::raw(cmd).update_label(to, at, a, raw),
                 _ => hal::Cmd::raw(cmd).update_buffer(to, at, raw),
             },
         };
@@ -33311,6 +33450,7 @@ impl Exec {
         }
         let kind = self.cs_kind(indirect.is_some());
         let first = self.batch_shaders.is_empty();
+        let recorded_before = (self.batch_count, self.cmd_uses.get());
         super::fe2::set_first_command(first);
         let mut lap = Laps::for_dispatch(kind, first);
         // Runs of direct dispatches of one program make it batchable (one
@@ -34064,6 +34204,51 @@ impl Exec {
             self.write_set(set, std::slice::from_ref(&bound));
         }
         lap.mark(10);
+        if tess {
+            let simple = hull_ahead_on() && !(self.held || self.past_grow || self.batch_c || p.tr.out.batched || indirect.is_some() || bound.gds || bound.window.is_some());
+            let mut why = 1;
+            let mut side = None;
+            if simple && unseen_by(&p.tr, &bound) == 0 && bound.stored.is_empty() && self.resident.is_empty() {
+                let recorded = recorded_before != (self.batch_count, self.cmd_uses.get());
+                match self.hull_joins(&bound, &writes_here, cp.hull_index(), recorded) {
+                    Ok(cmd) => (why, side) = (0, Some(cmd)),
+                    Err(e) => {
+                        // A new one, after all recorded so far; the instance goes on after it.
+                        why = e;
+                        self.end_rendering();
+                        side = hal::Cmd::raw(self.cmd()).split();
+                        self.hull_side = side.map(|cmd| HullSide { cmd, batch: self.batch_count, uses: self.cmd_uses.get(), instance: false, writes: writes_here.clone(), pushed: PushedSet::default() });
+                        if side.is_some() {
+                            HULLS[6].fetch_add(1, Ordering::Relaxed);
+                            self.barrier_noted();
+                        }
+                    }
+                }
+            }
+            HULLS[why].fetch_add(1, Ordering::Relaxed);
+            if let (Some(cmd), Some(s)) = (side, self.hull_side.as_mut()) {
+                let start = [0x204, 0x205, 0x206].map(|r| cp.reg(Space::Sh, r));
+                let n: [u32; 3] = std::array::from_fn(|k| groups[k].saturating_sub(start[k]));
+                hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipeline);
+                bind_descriptors(cmd, hal::BindPoint::Compute, layout, set, std::slice::from_ref(&bound), &mut s.pushed, true);
+                push_sgpr_bases(cmd, layout, hal::ShaderStages::COMPUTE, std::slice::from_ref(&bound));
+                hal::Cmd::raw(cmd).dispatch_base(start[0], start[1], start[2], n[0], n[1], n[2]);
+                for w in &writes_here {
+                    if !s.writes.contains(w) {
+                        s.writes.push(*w);
+                    }
+                }
+                self.noting = p.addr;
+                for &(b, n) in &writes_here {
+                    self.note_write(b, n);
+                }
+                self.noting = 0;
+                self.batch_shaders.push(p.addr);
+                EXECUTED.fetch_add(1, Ordering::Relaxed);
+                self.recycle(bound);
+                return Ok(());
+            }
+        }
         self.end_rendering();
         let qp = self.slots[self.cur].queries;
         let ti = self.batch_shaders.len() as u32;
@@ -34883,11 +35068,12 @@ fn heap_window_line() -> String {
 /// Status line of the tessellated draws (`Cp::draw_tess`, `DS_TESS`), empty without any.
 fn tess_line() -> String {
     use super::cp::{TESS_APPENDED, TESS_DRAWS, TESS_FEWER, TESS_HULL_REFUSED, TESS_INSTANCED, TESS_LAYOUT_UNKNOWN, TESS_REFUSED, TESS_UNCULLED};
+    let hulls = HULLS.each_ref().map(|c| c.load(Ordering::Relaxed));
     let [draws, instanced, unculled, appended, refused, fewer, unknown, hull_refused] = [&TESS_DRAWS, &TESS_INSTANCED, &TESS_UNCULLED, &TESS_APPENDED, &TESS_REFUSED, &TESS_FEWER, &TESS_LAYOUT_UNKNOWN, &TESS_HULL_REFUSED].map(|c| c.load(Ordering::Relaxed));
     if draws + refused == 0 {
         return String::new();
     }
-    format!("    tessellated draws: {draws} ({instanced} of several instances; {unculled} with the patches the hull stage discards drawn too; {appended} with a pass's parameters appended to its data; {fewer} with fewer patches a workgroup than a threadgroup, to fit the off-chip slot, {unknown} whose slot layout was not followed), {refused} skipped or drawn for one instance alone, {hull_refused} passes whose hull program was refused and whose domain pass was left out\n")
+    format!("    tessellated draws: {draws} ({instanced} of several instances; {unculled} with the patches the hull stage discards drawn too; {appended} with a pass's parameters appended to its data; {fewer} with fewer patches a workgroup than a threadgroup, to fit the off-chip slot, {unknown} whose slot layout was not followed), {refused} skipped or drawn for one instance alone, {hull_refused} passes whose hull program was refused and whose domain pass was left out; hull passes ahead of the instance (`DS_TESS_AHEAD`) {} in {} command buffers, else {:?} (not possible, none ahead yet, recorded while binding, listed writes, a target)\n", hulls[0], hulls[6], &hulls[1..6])
 }
 
 /// Status line of the vertex-stage first-lane reads translated as the lane's own value

@@ -717,6 +717,7 @@ sysv! {
         static VBLANK_THREAD: std::sync::Once = std::sync::Once::new();
         VBLANK_THREAD.call_once(|| {
             crate::thread::spawn_host("vblank", 1 << 20, Box::new(vblank_thread)).expect("vblank thread");
+            crate::overdue::start();
         });
         crate::info!("sceVideoOutOpen -> 1");
         1

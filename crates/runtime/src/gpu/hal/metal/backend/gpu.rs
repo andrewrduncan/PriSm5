@@ -477,6 +477,32 @@ struct Rec {
     /// Inside `begin_conditional`: the GPU address of the dword deciding the clears recorded
     /// (`render::clear_quads` reads it; 0: none).
     pub(super) cond: u64,
+    /// Labels not written yet (`update_label`), one per place.
+    labels: Vec<Label>,
+    /// The open render encoder: the stages whose shaders write memory, and whether its geometry
+    /// stages wait for the earlier passes' pixels (`geometry_fence`).
+    wrote: MTLStages,
+    geometry_waits: bool,
+    /// What runs before `cb` (`split`): the command buffer it went on from, and the one between.
+    parts: Vec<(Mtl<dyn MTL4CommandBuffer>, Cmd)>,
+}
+
+/// Command buffers of `split` whose GPU work is done.
+static SPARE_SIDES: StdMutex<Vec<Cmd>> = StdMutex::new(Vec::new());
+
+/// A label write kept for the command buffer's next compute encoder.
+struct Label {
+    buf: Buffer,
+    offset: u64,
+    address: u64,
+    data: [u8; 8],
+    len: usize,
+}
+
+impl Label {
+    fn overlaps(&self, address: u64, len: usize) -> bool {
+        self.address < address + len as u64 && address < self.address + self.len as u64
+    }
 }
 
 /// `DS_SCOPED_BARRIERS=compute|graphics` (measurement only, unsafe; docs/design/async-compute.md
@@ -593,6 +619,72 @@ fn visibility() -> MTL4VisibilityOptions {
 const COMPUTE_STAGES: MTLStages = MTLStages::Dispatch.union(MTLStages::Blit);
 const RENDER_STAGES: MTLStages = MTLStages::Vertex.union(MTLStages::Fragment).union(MTLStages::Object).union(MTLStages::Mesh);
 const ALL_STAGES: MTLStages = COMPUTE_STAGES.union(RENDER_STAGES);
+/// The stages of a render pass before its rasterizer.
+const GEOMETRY_STAGES: MTLStages = MTLStages::Vertex.union(MTLStages::Object).union(MTLStages::Mesh);
+
+/// `tune metal_stages` 1: the fence a render pass's geometry stages wait for, in place of a queue
+/// barrier. A barrier before them, even one after compute work alone, holds a pass's vertex work
+/// until the pass before it has drawn its last pixel; a fence does not (M4 Max, macOS 27.2, Metal
+/// System Trace: NBA 2K27's ~300 passes a frame, 3 ms of GPU time). Every compute encoder updates
+/// it, and every pass whose shaders write memory (`Rec::wrote`); a pass whose geometry stages read
+/// images waits for the earlier passes' pixels as before (`order_geometry`).
+fn geometry_fence() -> Option<&'static ProtocolObject<dyn objc2_metal::MTLFence>> {
+    if crate::gpu::tune::metal_stages() & 1 == 0 {
+        return None;
+    }
+    struct Shared(Mtl<dyn objc2_metal::MTLFence>);
+    // SAFETY: MTLFence is thread-safe; only encoders use it.
+    unsafe impl Send for Shared {}
+    unsafe impl Sync for Shared {}
+    static F: OnceLock<Shared> = OnceLock::new();
+    Some(&F.get_or_init(|| Shared(device().dev.newFence().expect("Metal: fence"))).0)
+}
+
+/// Render encoders since the last report: all, those whose shaders wrote memory, and those whose
+/// geometry stages waited for earlier pixels (`geometry_fence`).
+static GEOMETRY_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The frame times line's part for `geometry_fence`, a frame ("" while it is off).
+pub fn passes_clause(flips: u64) -> String {
+    let [all, wrote, waited] = GEOMETRY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / flips.max(1) as f64);
+    if all == 0.0 {
+        return String::new();
+    }
+    format!("; render passes a frame {all:.0} (their shaders write memory {wrote:.0}, geometry waited for earlier pixels {waited:.0})")
+}
+
+/// The frame times line's part for `tune metal_quiet`.
+pub fn quiet_clause(flips: u64) -> String {
+    render::quiet::clause(flips)
+}
+
+/// Makes compute encoder `e`'s work wait for the queue's earlier work of the stages `after`.
+fn compute_barrier(e: &ProtocolObject<dyn MTL4ComputeCommandEncoder>, after: MTLStages, before: MTLStages) {
+    if crate::gpu::tune::metal_stages() & 8 == 0 {
+        e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, before, visibility());
+    }
+}
+
+/// Makes render encoder `e`'s work wait for the queue's earlier work of the stages `after`: its
+/// geometry stages by the fence where that is on (`open`: at the encoder's start).
+fn render_barrier(e: &ProtocolObject<dyn MTL4RenderCommandEncoder>, after: MTLStages, before: MTLStages, open: bool) {
+    let mode = crate::gpu::tune::metal_stages();
+    if mode & 8 != 0 {
+        return;
+    }
+    let mut before = before;
+    if let Some(f) = geometry_fence() {
+        if open {
+            GEOMETRY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+            e.waitForFence_beforeEncoderStages(f, GEOMETRY_STAGES);
+        }
+        before &= !GEOMETRY_STAGES;
+    }
+    let visible = if mode & 4 != 0 { MTL4VisibilityOptions::Device } else { visibility() };
+    if !before.is_empty() {
+        e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, before, visible);
+    }
+}
 
 impl Rec {
     fn new() -> Result<Rec, String> {
@@ -627,6 +719,10 @@ impl Rec {
             scoped: None,
             ended: None,
             cond: 0,
+            labels: Vec::new(),
+            wrote: MTLStages::empty(),
+            geometry_waits: false,
+            parts: Vec::new(),
         })
     }
 
@@ -646,12 +742,15 @@ impl Rec {
     /// Gives back what the last recording used (the GPU is done with it).
     fn recycle(&mut self) {
         self.close();
+        self.end_sides();
+        SPARE_SIDES.lock().unwrap().extend(self.parts.drain(..).map(|p| p.1));
         self.ring.recycle();
         for b in self.temps.drain(..) {
             Metal::destroy_buffer(b);
         }
         self.views.clear();
         self.compute = Binds::default();
+        self.labels.clear();
         self.barred = MTLStages::empty();
         self.pass = None;
         self.gfx = render::GfxState::default();
@@ -672,10 +771,19 @@ impl Rec {
         match std::mem::replace(&mut self.enc, Enc::None) {
             Enc::Compute(e) => {
                 self.scoped_out(&*e, COMPUTE_STAGES);
+                if let Some(f) = geometry_fence() {
+                    e.updateFence_afterEncoderStages(f, COMPUTE_STAGES);
+                }
                 e.endEncoding()
             }
             Enc::Render(e) => {
                 self.scoped_out(&*e, RENDER_STAGES);
+                let wrote = std::mem::replace(&mut self.wrote, MTLStages::empty());
+                self.geometry_waits = false;
+                if let (Some(f), false) = (geometry_fence(), wrote.is_empty()) {
+                    e.updateFence_afterEncoderStages(f, wrote);
+                    GEOMETRY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+                }
                 e.endEncoding()
             }
             Enc::None => {}
@@ -709,13 +817,16 @@ impl Rec {
     /// The compute encoder, opened if needed.
     #[track_caller]
     fn compute(&mut self) -> Mtl<dyn MTL4ComputeCommandEncoder> {
+        if render::route_stats_on() {
+            render::note_compute(std::panic::Location::caller(), !matches!(self.enc, Enc::Compute(_)));
+        }
         if let Enc::Compute(e) = &self.enc {
             return e.clone();
         }
         self.close();
         let e = encoder(|| self.cb.computeCommandEncoder()).expect("Metal: compute encoder");
         if !self.scoped_in(&*e, COMPUTE_STAGES) && !self.barred.is_empty() {
-            e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, COMPUTE_STAGES, visibility());
+            compute_barrier(&e, self.barred, COMPUTE_STAGES);
             if !sticky_barrier() {
                 self.barred = MTLStages::empty();
             }
@@ -725,7 +836,43 @@ impl Rec {
             e.setLabel(Some(l));
         }
         self.enc = Enc::Compute(e.clone());
+        self.write_labels(&e);
         e
+    }
+
+    /// Writes the labels kept so far into `e`, just opened (its barrier orders them after the
+    /// work before them), and orders `e`'s later work after them.
+    fn write_labels(&mut self, e: &Mtl<dyn MTL4ComputeCommandEncoder>) {
+        if self.labels.is_empty() {
+            return;
+        }
+        for l in std::mem::take(&mut self.labels) {
+            let Some(d) = buffer_obj(l.buf) else { continue };
+            let a = self.ring.write(&l.data[..l.len]);
+            let src = buffer_obj(a.buffer).unwrap();
+            unsafe { e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(src, a.offset as usize, d, l.offset as usize, l.len) };
+        }
+        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Blit, COMPUTE_STAGES, visibility());
+    }
+
+    /// Ends the command buffers of `split` still being recorded.
+    fn end_sides(&self) {
+        for (_, side) in &self.parts {
+            let mut s = rec(*side);
+            if s.recording {
+                s.finish();
+                s.cb.endCommandBuffer();
+                s.recording = false;
+            }
+        }
+    }
+
+    /// The command buffer's end: the labels still kept, and the open encoder.
+    fn finish(&mut self) {
+        if !self.labels.is_empty() {
+            self.compute();
+        }
+        self.close();
     }
 
     /// A render pass (the caller ends it).
@@ -737,7 +884,7 @@ impl Rec {
             e.setLabel(Some(l));
         }
         if !self.scoped_in(&*e, RENDER_STAGES) && !self.barred.is_empty() {
-            e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, RENDER_STAGES, visibility());
+            render_barrier(&e, self.barred, RENDER_STAGES, true);
             if !sticky_barrier() {
                 self.barred = MTLStages::empty();
             }
@@ -1368,10 +1515,34 @@ impl GpuBackend for Metal {
         if !r.recording {
             return Err("end: not recording".into());
         }
-        r.close();
+        r.finish();
         r.cb.endCommandBuffer();
+        r.end_sides();
         r.recording = false;
         Ok(())
+    }
+    fn split(cmd: Cmd) -> Option<Cmd> {
+        let mut r = rec(cmd);
+        // (Debug groups and a scoped fence belong to one command buffer.)
+        if !r.recording || r.pass.is_some() || r.cond != 0 || r.scoped.is_some() || r.label.is_some() || !start_barrier() || crate::gpu::hal::labels_on() {
+            return None;
+        }
+        let next = device().dev.newCommandBuffer()?;
+        let spare = SPARE_SIDES.lock().unwrap().pop();
+        let side = match spare {
+            Some(c) => c,
+            None => Cmd(insert(&CMDS, CmdState { pool: 0, rec: Mutex::new(Rec::new().ok()?) }, "command buffers").ok()?),
+        };
+        if Self::begin(side, true).is_err() {
+            return None;
+        }
+        r.finish();
+        r.cb.endCommandBuffer();
+        next.beginCommandBufferWithAllocator(&r.alloc);
+        let before = std::mem::replace(&mut r.cb, next);
+        r.parts.push((before, side));
+        r.barred = ALL_STAGES;
+        Some(side)
     }
     fn reset(cmd: Cmd) -> Result<(), String> {
         let mut r = rec(cmd);
@@ -1606,7 +1777,7 @@ impl GpuBackend for Metal {
                     e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, visibility());
                 }
                 if !scoped {
-                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, visibility());
+                    compute_barrier(e, after, b);
                 }
             }
             Enc::Render(e) => {
@@ -1617,7 +1788,7 @@ impl GpuBackend for Metal {
                     e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, visibility());
                 }
                 if !scoped {
-                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, visibility());
+                    render_barrier(e, after, b, false);
                 }
             }
             Enc::None => {}
@@ -1667,6 +1838,28 @@ impl GpuBackend for Metal {
         let src = buffer_obj(a.buffer).unwrap();
         let e = r.compute();
         unsafe { e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(src, a.offset as usize, d, offset as usize, data.len()) };
+    }
+    fn update_label(cmd: Cmd, buf: Buffer, offset: u64, address: u64, data: &[u8]) {
+        let mut r = rec(cmd);
+        if crate::gpu::tune::metal_stages() & 2 == 0 || matches!(r.enc, Enc::Compute(_)) || data.len() > 8 {
+            drop(r);
+            return Metal::update_buffer(cmd, buf, offset, data);
+        }
+        // (One write per place, the last value: an encoder's copies have no order between them.
+        // Places that overlap in part are written now, in order.)
+        if let Some(l) = r.labels.iter_mut().find(|l| l.address == address && l.len == data.len()) {
+            l.buf = buf;
+            l.offset = offset;
+            l.data[..data.len()].copy_from_slice(data);
+            return;
+        }
+        if r.labels.iter().any(|l| l.overlaps(address, data.len())) {
+            drop(r);
+            return Metal::update_buffer(cmd, buf, offset, data);
+        }
+        let mut d = [0u8; 8];
+        d[..data.len()].copy_from_slice(data);
+        r.labels.push(Label { buf, offset, address, data: d, len: data.len() });
     }
     fn copy_buffer_to_image(cmd: Cmd, src: Buffer, dst: Image, _layout: Layout, regions: &[BufferImageCopy]) {
         let _internal = Internal::begin(cmd, "buffer to image");
@@ -2161,7 +2354,7 @@ impl GpuBackend for Metal {
         let mib = |b: u64| b >> 20;
         let [b, i, v, s] = live_counts();
         [
-            format!("metal: unified memory, working set {} MiB, allocated {} MiB", mib(d.recommendedMaxWorkingSetSize()), mib(d.currentAllocatedSize() as u64)),
+            format!("metal: unified memory, working set {} MiB, allocated {} MiB; {}", mib(d.recommendedMaxWorkingSetSize()), mib(d.currentAllocatedSize() as u64), super::residency_status()),
             "metal: no allocation gate".to_string(),
             "metal: no host fallback (unified memory)".to_string(),
             format!("metal: {b} buffers, {i} images, {v} views, {s} samplers"),
@@ -2540,12 +2733,19 @@ fn zero_texture(e: &ProtocolObject<dyn MTL4ComputeCommandEncoder>, zeros: &Proto
 static SUBMIT: Mutex<()> = Mutex::new(());
 
 fn command_buffers(cmds: &[Cmd]) -> Result<Vec<Mtl<dyn MTL4CommandBuffer>>, String> {
-    cmds.iter()
-        .map(|c| {
-            let r = rec(*c);
-            if r.recording { Err("submit of a command buffer still recording".to_string()) } else { Ok(r.cb.clone()) }
-        })
-        .collect()
+    let mut all = Vec::with_capacity(cmds.len());
+    for c in cmds {
+        let r = rec(*c);
+        if r.recording {
+            return Err("submit of a command buffer still recording".to_string());
+        }
+        for (before, side) in &r.parts {
+            all.push(before.clone());
+            all.push(rec(*side).cb.clone());
+        }
+        all.push(r.cb.clone());
+    }
+    Ok(all)
 }
 
 /// Whether each command buffer starts after the one committed before it has completed on the GPU

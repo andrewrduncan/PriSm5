@@ -1701,12 +1701,21 @@ fn page_in(addresses: Vec<u64>) {
         let (what, bytes) = super::exec::import_missed(at);
         room = room.saturating_sub(bytes);
         PAGED_IN.fetch_add(bytes, Ordering::Relaxed);
+        PAGE_INS.fetch_add((bytes != 0) as u64, Ordering::Relaxed);
         static LOGGED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
         if LOGGED[what as usize].fetch_add(1, Ordering::Relaxed) < 16 {
             let entry = if what == super::exec::Missed::Window { written_entry(at) } else { None };
             crate::info!("gpu: guest page table: {at:#x} read unmapped by a shader ({} such reads so far): {what:?}{}; {}{}; batch {} completed", misses().0, entry.map_or(String::new(), |e| format!(", its entry {e:#x}")), crate::hle::libs::ampr::history::of(at), lost_tree_line(at), super::exec::completed_seq());
         }
     }
+}
+
+/// Imports made for reads that missed.
+static PAGE_INS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(gpu_metal)]
+pub fn page_ins() -> u64 {
+    PAGE_INS.load(Ordering::Relaxed)
 }
 
 /// Bytes imported for reads that missed (status).
