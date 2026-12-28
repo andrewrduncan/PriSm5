@@ -200,7 +200,10 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
     let element = tr.rt_format.clone().filter(|_| !in_run && !tr.spec.pt_linear && name.starts_with("buffer_load_format_"));
     // (The address read, not the buffer's first byte: a page missing further in, or behind a hole in
     // the title's mappings, was never named, so never imported. A run's lookup reports its own.)
-    if let Some(v) = tr.rt_vsharp.filter(|_| !in_run && !writing) {
+    // Keep legacy store-miss paging feedback: suppressing it would change
+    // which windows become visible, independently of the write guard. This
+    // legacy counter therefore remains mixed; the new batch counter is separate.
+    if let Some(v) = tr.rt_vsharp.filter(|_| !in_run) {
         match &element {
             Some(f) => element_span(tr, v, addr, f)?,
             None => {

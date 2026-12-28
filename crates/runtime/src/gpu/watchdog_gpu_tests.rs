@@ -131,7 +131,8 @@ fn rejected_stores_keep_their_first_owner_and_read_only_pages_still_load() {
             let record=WatchdogRecord::new().unwrap();
             let (target,tm,tp)=hal::host_buffer(4096,hal::BufUsage::STORAGE).unwrap();
             let (output,om,op)=hal::host_buffer(4096,hal::BufUsage::STORAGE).unwrap();
-            let (table,pm,pp)=hal::host_buffer(4096,hal::BufUsage::STORAGE).unwrap();
+            let (table,pm,pp)=hal::host_buffer(tr::PT_FEEDBACK+16,hal::BufUsage::STORAGE).unwrap();
+            let (feedback,fm,fp)=hal::host_buffer(4096,hal::BufUsage::STORAGE).unwrap();
             let (zero,zm,zp)=hal::host_buffer(4096,hal::BufUsage::STORAGE).unwrap();
             let len=tr::sgpr_data_dwords(&plan) as usize;
             let (sgpr,sm,sp)=hal::host_buffer(4*len as u64,hal::BufUsage::STORAGE).unwrap();
@@ -139,6 +140,9 @@ fn rejected_stores_keep_their_first_owner_and_read_only_pages_still_load() {
             let zero_va=hal::buffer_address(zero); let guest=tr::PT_BASE;
             unsafe {
                 std::ptr::write_bytes(zp,0,4096); std::ptr::write_bytes(pp,0,4096);
+                std::ptr::write_bytes(fp,0,4096);
+                *(pp.add(tr::PT_FEEDBACK as usize) as *mut u64)=hal::buffer_address(feedback);
+                *(fp.add(tr::PT_MISS_MIX as usize) as *mut u64)=0x9e3779b97f4a7c15;
                 let bindings:Vec<_>=shader.bindings.iter().filter(|b| !matches!(b.kind,BindingKind::Address(_))).map(|b| {
                     assert!(matches!(b.kind,BindingKind::SgprData|BindingKind::Buffer(_)|BindingKind::Address(_)|BindingKind::Watchdog),"{name}: {:?}",b.kind);
                     vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -194,10 +198,11 @@ fn rejected_stores_keep_their_first_owner_and_read_only_pages_still_load() {
                     assert_eq!(count(),0);
                 } else {
                     for (guard,entry,denied) in [(0,rw,false),(1,ro,true),(1,rw,false),(1,0,true)] {
-                        record.clear(); *(tp as *mut u32)=7;
+                        record.clear(); *(tp as *mut u32)=7; *(fp as *mut u32)=0;
                         launch(guard,entry,0x123000,9);
                         assert_eq!(*(tp as *const u32),if denied {7} else if atomic {16} else {9},"{name} linear={linear} guard={guard} entry={entry:#x}");
                         assert_eq!(count(),denied as u32,"{name} linear={linear}: count");
+                        assert_eq!(*(fp as *const u32),(resolved && !linear && entry==0) as u32,"{name}: preserve legacy page-in feedback separately");
                         if denied {
                             assert_eq!(read64(tr::STORE_MISS_ADDRESS_AT),guest);
                             assert_eq!(read64(tr::STORE_MISS_PROGRAM_AT),0x123000);
@@ -214,7 +219,7 @@ fn rejected_stores_keep_their_first_owner_and_read_only_pages_still_load() {
                 dev.destroy_pipeline(pipeline,None); dev.destroy_shader_module(module,None); dev.destroy_pipeline_layout(layout,None);
                 dev.destroy_descriptor_pool(pool,None); dev.destroy_descriptor_set_layout(own,None);
             }
-            for (b,m) in [(target,tm),(output,om),(table,pm),(zero,zm),(sgpr,sm)] {hal::free_buffer(b,m);}
+            for (b,m) in [(target,tm),(output,om),(table,pm),(feedback,fm),(zero,zm),(sgpr,sm)] {hal::free_buffer(b,m);}
         }
     }
 }
