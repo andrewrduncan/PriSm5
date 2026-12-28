@@ -5,6 +5,8 @@ use super::*;
 use crate::gpu::{residenttables::{GuestTables, Table, Pin}, track};
 use std::collections::BTreeSet;
 type Key = ([u32; 8], u32);
+#[path = "residentmisses.rs"]
+mod misses;
 
 struct Watch(u32);
 impl Drop for Watch { fn drop(&mut self) { track::unwatch(self.0); } }
@@ -35,6 +37,9 @@ struct State {
     publication: Option<Publication>,
     free_blocks: Vec<u32>,
     retired_blocks: Vec<RetiredBlock>,
+    census: std::collections::BTreeMap<u32, misses::Snapshot>,
+    census_bytes: usize,
+    census_dropped: u64,
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -43,6 +48,10 @@ pub fn resident_wanted() -> bool {
     *ON.get_or_init(|| std::env::var("DS_RESIDENT_TABLES").ok().as_deref() == Some("1"))
 }
 pub fn resident_on() -> bool { on() && resident_wanted() }
+pub fn census_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_RESIDENT_MISS_CENSUS").ok().as_deref() == Some("1"))
+}
 
 fn valid(words: &[u32; 8]) -> Option<(super::super::desc::Tsharp, u64)> {
     if words[3] >> 28 < 8 { return None; }
@@ -292,16 +301,23 @@ pub fn prepare_resident(im: &mut super::super::images::Images, frame: u64, table
             s.entries.insert(key, Entry { image, view, slot, directory, watch: Some(watch), id, _pin: pin });
             s.dirty.remove(&key);
         }
-        let directory_offset = RESIDENT_DIRECTORY_BASE + block * RESIDENT_DIRECTORY_WORDS;
+        let directory_offset = resident_directory_base() + block * RESIDENT_DIRECTORY_WORDS;
         // This entire block is unused by recordings. Never write directory words a prior
         // publication can still probe, even when its expected key would not match.
         unsafe { std::ptr::copy_nonoverlapping(s.directory.as_ptr(), h.dir.add(directory_offset as usize), s.directory.len()); }
         std::sync::atomic::fence(Ordering::Release);
         s.free_blocks.pop();
         if let Some(old) = s.publication {
-            s.retired_blocks.push(RetiredBlock { block: (old.directory_offset - RESIDENT_DIRECTORY_BASE) / RESIDENT_DIRECTORY_WORDS, ticket: super::super::exec::quiet_ticket() });
+            s.retired_blocks.push(RetiredBlock { block: (old.directory_offset - resident_directory_base()) / RESIDENT_DIRECTORY_WORDS, ticket: super::super::exec::quiet_ticket() });
         }
         s.publication = Some(Publication { generation, directory_offset });
+        if census_wanted() {
+            let context = misses::Snapshot::capture(directory_offset, s.entries.keys().copied().collect());
+            if s.census_bytes.saturating_add(context.bytes()) <= 128 << 20 {
+                s.census_bytes += context.bytes();
+                s.census.insert(generation, context);
+            } else { s.census_dropped += 1; }
+        }
         s.directory_dirty = false;
         h.generation = generation;
     }
@@ -309,6 +325,50 @@ pub fn prepare_resident(im: &mut super::super::images::Images, frame: u64, table
     // every image it can reach, and its graveyard protocol covers its recorded uses.
     images.extend(s.entries.values().map(|e| e.image));
     Ok(s.publication.unwrap())
+}
+
+/// The title's submission path must be held and all relevant recording/GPU work joined.
+/// Never resets a live ring; an inconsistent or incomplete census is explicitly unknown.
+pub fn dump_census_quiet() -> Result<String, String> {
+    if !resident_on() || !census_wanted() { return Err("resident miss census was not enabled at boot".into()); }
+    let mut ticket = super::super::exec::quiet_ticket();
+    if !super::super::exec::quiet_done(&mut ticket) { return Err("resident miss census: recordings or GPU work are not quiet".into()); }
+    let state = STATE.lock();
+    let s = state.as_ref().ok_or("resident miss census: no table publication")?;
+    let heap = HEAP.lock();
+    let h = heap.as_ref().ok_or("resident miss census: no heap")?;
+    let at = |i: u32| unsafe { std::ptr::read_volatile(h.dir.add(i as usize)) };
+    let count = at(RUNTIME_DIR_HEADER);
+    let attempts = at(RUNTIME_DIR_HEADER + 1);
+    let capacity = rdna::translate::RUNTIME_CENSUS_RING;
+    let mut groups = std::collections::BTreeMap::<(misses::Kind, [u32; 8], u32), (u64, u32, u32)>::new();
+    let mut totals = std::collections::BTreeMap::<misses::Kind, u64>::new();
+    for index in 0..count.min(capacity) {
+        let base = RUNTIME_DIR_RING + 12 * index;
+        let words = std::array::from_fn(|k| at(base + k as u32));
+        let (class, generation, directory, marker) = (at(base + 8), at(base + 9), at(base + 10), at(base + 11));
+        let kind = misses::classify(words, class, generation, directory, marker, &s.census);
+        *totals.entry(kind).or_default() += 1;
+        let entry = groups.entry((kind, words, class)).or_insert((0, generation, generation));
+        entry.0 += 1; entry.1 = entry.1.min(generation); entry.2 = entry.2.max(generation);
+    }
+    if count != at(RUNTIME_DIR_HEADER) || attempts != at(RUNTIME_DIR_HEADER + 1) { return Err("resident miss census: a writer advanced while supposedly quiet".into()); }
+    let overflow = count.saturating_sub(capacity);
+    let count_of = |k| totals.get(&k).copied().unwrap_or(0);
+    let real = count_of(misses::Kind::RealNotPublished) + count_of(misses::Kind::RealDirectory) + count_of(misses::Kind::RealClass);
+    let unknown = count_of(misses::Kind::UnknownContext) + count_of(misses::Kind::UnknownRecord) + u64::from(overflow) + u64::from(attempts.abs_diff(count));
+    let by_kind: std::collections::BTreeMap<_, _> = totals.iter().map(|(k, n)| (k.name(), *n)).collect();
+    let records: Vec<_> = groups.into_iter().map(|((kind, words, class), (count, first, last))| serde_json::json!({
+        "kind":kind.name(),"words":words,"words_hex":words.map(|w|format!("{w:08x}")),"requested_class":class,"records":count,"first_generation":first,"last_generation":last
+    })).collect();
+    let data = serde_json::json!({"record_attempts":attempts,"ring_count":count,"recorded":count.min(capacity),"capacity":capacity,"overflow":overflow,
+        "real_losses":real,"unknown":unknown,"history_bytes":s.census_bytes,"history_dropped_generations":s.census_dropped,"counts":by_kind,"descriptors":records,
+        "note":"Counts are ring-record attempts after hash-slot repeat suppression, not pixels or every lookup. Native dimension mismatch is reported separately; it is not evidence that the affected read is correct."});
+    if let Some(dir) = crate::run_dir() { std::fs::write(dir.join("resident-miss-census.json"), data.to_string()).map_err(|e|e.to_string())?; }
+    let summary = format!("resident miss census: attempts {attempts}, records {}, overflow {overflow}, null {}, dimension {}, multisample {}, unmapped {}, REAL {real}, UNKNOWN {unknown}",
+        count.min(capacity), count_of(misses::Kind::Null), count_of(misses::Kind::Dimension), count_of(misses::Kind::Multisample), count_of(misses::Kind::Unmapped));
+    crate::info!("{summary}");
+    Ok(summary)
 }
 
 pub fn resident_line() -> String {

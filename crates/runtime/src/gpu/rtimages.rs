@@ -26,7 +26,7 @@
 use super::hal;
 #[path = "residentheap.rs"]
 mod resident;
-pub use resident::{resident_wanted, resident_on, prepare_resident, resident_line};
+pub use resident::{resident_wanted, resident_on, prepare_resident, resident_line, census_wanted, dump_census_quiet};
 use ash::vk;
 use parking_lot::Mutex;
 use rdna::translate::{
@@ -48,6 +48,9 @@ const DEAD: u32 = 0xFF;
 const RESIDENT_BLOCKS: u32 = 256;
 const RESIDENT_DIRECTORY_WORDS: u32 = 4 * RUNTIME_DIR_ENTRIES;
 const RESIDENT_DIRECTORY_BASE: u32 = RUNTIME_DIR_DWORDS.next_multiple_of(RESIDENT_DIRECTORY_WORDS);
+fn resident_directory_base() -> u32 {
+    if census_wanted() { (RUNTIME_DIR_RING + 12 * rdna::translate::RUNTIME_CENSUS_RING).next_multiple_of(RESIDENT_DIRECTORY_WORDS) } else { RESIDENT_DIRECTORY_BASE }
+}
 
 /// Asked for (`DS_RUNTIME_IMAGES=1`), read once.
 pub fn wanted() -> bool {
@@ -203,7 +206,7 @@ fn make() -> Result<Heap, String> {
         let gen_sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, descriptor_count: 1 }];
         let gen_pool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&gen_sizes), None).map_err(|e| format!("generation's pool: {e}"))?;
         let gen_set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(gen_pool).set_layouts(&[gen_layout])).map_err(|e| format!("generation's set: {e}"))?[0];
-        let words = if resident_wanted() { RESIDENT_DIRECTORY_BASE + RESIDENT_BLOCKS * RESIDENT_DIRECTORY_WORDS } else { RUNTIME_DIR_DWORDS };
+        let words = if resident_wanted() { resident_directory_base() + RESIDENT_BLOCKS * RESIDENT_DIRECTORY_WORDS } else { RUNTIME_DIR_DWORDS };
         let bytes = 4 * words as u64;
         let (buf, _mem, ptr) = c.host_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)?;
         std::ptr::write_bytes(ptr, 0, bytes as usize);

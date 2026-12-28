@@ -539,6 +539,33 @@ pub fn start(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) -> 
     Ok(())
 }
 
+/// A diagnostic hold at a completed frame boundary, without replaying or copying a frame.
+/// The resident probe reads its ring only after every queue has joined its earlier work.
+#[cfg(gpu_vulkan)]
+pub fn resident_census() -> Result<(), String> {
+    if !super::rtimages::resident_on() || !super::rtimages::census_wanted() { return Err("run with resident tables and DS_RESIDENT_MISS_CENSUS=1".into()); }
+    {
+        let mut g = ST.lock();
+        if g.phase != Phase::Off || ACTIVE.load(Ordering::SeqCst) { return Err("a frame diagnostic hold is already active".into()); }
+        g.phase = Phase::Armed;
+        g.frame.clear();
+        ACTIVE.store(true, Ordering::SeqCst);
+    }
+    let result = crate::thread::spawn_host("resident-census", 1 << 20, Box::new(|| {
+        crate::log::set_thread_name("resident-census");
+        let result = if !wait_held(Phase::Start, Duration::from_secs(30)) {
+            Err("resident miss census: no frame-boundary hold within 30 seconds".to_string())
+        } else if !quiesce(QUIET) {
+            Err("resident miss census: queues did not become quiet; no census read".to_string())
+        } else { super::rtimages::dump_census_quiet() };
+        if let Err(error) = result { crate::warn!("{error}"); }
+        set_phase(Phase::Off);
+        ACTIVE.store(false, Ordering::SeqCst);
+    }));
+    if let Err(error) = result { set_phase(Phase::Off); ACTIVE.store(false, Ordering::SeqCst); return Err(format!("resident census thread: {error}")); }
+    Ok(())
+}
+
 /// Steps 1 and 2: a frame recorded between two idle points; false if none.
 fn record() -> bool {
     for attempt in 1..=3 {

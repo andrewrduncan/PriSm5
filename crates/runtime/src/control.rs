@@ -92,7 +92,7 @@ pub const COMMANDS: &[&str] = &[
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "treecheck", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
-    "findsize", "setsize", "frametimes", "gputimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
+    "findsize", "setsize", "frametimes", "residentcensus", "gputimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "memscan", "panel", "fds", "peek", "quit",
 ];
@@ -1003,6 +1003,8 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     _ => Err("usage: setsize <from> <to> <w> <h>".into()),
                 }
             }
+            #[cfg(gpu_vulkan)]
+            "residentcensus" => gpu::replay::resident_census(),
             "gputimes" => {
                 // `gputimes on`, `gputimes off`: the GPU's time by shader between the two, a table in
                 // the run's directory (`gpu::exec::gpu_times`).

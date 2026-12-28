@@ -8316,7 +8316,7 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
     // (Kept across runs: `gpu::trcache`.)
     // (Not for a plan with run-time images or samplers: the store never holds one with them, and one
     // kept while they were off, a default sampler in their place, has the same key.)
-    let heap = !plan.runtime_samplers.is_empty() || plan.resources.iter().any(|r| r.kind == ResKind::RuntimeImage) || spec.resources.iter().any(|r| matches!(r, ResSpec::ResidentImage { .. }));
+    let heap = !plan.runtime_samplers.is_empty() || plan.resources.iter().any(|r| r.kind == ResKind::RuntimeImage) || spec.resources.iter().any(|r| matches!(r, ResSpec::ResidentImage { .. } | ResSpec::ResidentImageCensus { .. }));
     let out = match (!heap).then(|| super::trcache::load(plan_key, spec_hash)).flatten() {
         Some(o) => {
             if super::trcache::verify() {
@@ -10538,7 +10538,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     let dim = insts.iter().find(|x| x.enc == rdna::Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|y| y.0 == i)).map(|x| x.mimg_dim()).unwrap_or(1);
                     let dim = match dim { 0 => ImageDim::D1, 2 => ImageDim::D3, 4 => ImageDim::D1Array, 5 => ImageDim::D2Array, _ => ImageDim::D2 };
                     let class = guess_image_class(&insts, &plan, i);
-                    spec.resources.push(ResSpec::ResidentImage { dim, class });
+                    spec.resources.push(if super::rtimages::census_wanted() { ResSpec::ResidentImageCensus { dim, class } } else { ResSpec::ResidentImage { dim, class } });
                     resources.push(Resolved::ResidentTable { base: table.base(), count: table.count(), stride: table.stride(), class: translate::runtime_heap_class(dim, class) });
                     continue;
                 }

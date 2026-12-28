@@ -166,7 +166,7 @@ fn translated_fetch_path(texture: &[u32; 8], publication: Publication, reference
     let mut spec = tr::Spec::from_words("s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4").unwrap();
     spec.user_sgprs=12; spec.wave64=false; spec.cs_local_size=[1,1,1]; spec.addresses=false; spec.gpu_res=0; spec.gpu_loads=0; spec.sgpr_ubo=0; spec.write_marks=false;
     spec.resources=plan.resources.iter().map(|r|match r.kind {
-        ResKind::ImageTable if reference.is_none() => ResSpec::ResidentImage { dim: ImageDim::D2, class: NumClass::Float },
+        ResKind::ImageTable if reference.is_none() => if census_wanted() { ResSpec::ResidentImageCensus { dim: ImageDim::D2, class: NumClass::Float } } else { ResSpec::ResidentImage { dim: ImageDim::D2, class: NumClass::Float } },
         ResKind::ImageTable => ResSpec::Image { dim: ImageDim::D2, class: class_shape(native_key(*texture).unwrap().1).1, depth: false, order: 0 },
         ResKind::Buffer => ResSpec::Buffer { format: 0, dst_sel: 0 },
         ResKind::Sampler => ResSpec::Sampler,
@@ -261,6 +261,20 @@ fn resident_images_are_present_on_first_use_and_keep_older_recordings_alive() {
     let mut images=Vec::new();
     let g1=super::super::super::images::with(|im|prepare_resident(im,1,&tables,&mut images)).unwrap();
     assert_eq!(STATE.lock().as_ref().unwrap().entries.len(),4,"all places, before any shader use");
+    if census_wanted() {
+        assert_eq!(translated_fetch_path(&late,g1,None,false),[0.;4]);
+        let mut null=red; null[0]=0; null[1]=56<<20;
+        assert_eq!(translated_fetch_path(&null,g1,None,false),[0.;4]);
+        let mut dimension=red; dimension[3]=(dimension[3]&0x0fff_ffff)|10<<28;
+        assert_eq!(translated_fetch_path(&dimension,g1,None,false),[0.;4]);
+        let mut absent=red; absent[3]^=1;
+        assert_eq!(translated_fetch_path(&absent,g1,None,false),[0.;4]);
+        let census=dump_census_quiet().unwrap();
+        for text in ["records 4,", "overflow 0,", "null 1,", "dimension 1,", "unmapped 1,", "REAL 1,", "UNKNOWN 0"] {
+            assert!(census.contains(text),"{text}: {census}");
+        }
+    }
+
     let ctx=super::super::super::vk::ctx(); let dev=&ctx.device;
     let (buffer,mem,ptr)=hal::host_buffer(16,hal::BufUsage::STORAGE).unwrap();
     let spirv=sample_program();
