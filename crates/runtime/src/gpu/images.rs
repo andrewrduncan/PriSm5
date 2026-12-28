@@ -25107,6 +25107,40 @@ mod dry_lookup_tests {
         assert!(!depth_written_last(Some(5), Some(5), true) && depth_written_last(Some(6), Some(5), true) && !depth_written_last(None, Some(5), false));
     }
 
+    /// A color attachment can occupy a depth plane's address before a camera cut, without
+    /// ever being a storage image. Its exact-format cache entry must not hide later depth draws.
+    #[test]
+    fn an_exact_color_target_gives_way_to_later_depth() {
+        use hal::Format as F;
+        for (n, color_format, depth_format) in [(0, F::R32_SFLOAT, F::D32_SFLOAT), (1, F::R16_UNORM, F::D16_UNORM)] {
+            let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+            let color = ImageKey { base: 0x7658_0000 + n * 0x10000, format: color_format, width: 64, height: 32, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
+            let depth = ImageKey { format: depth_format, ..color };
+            for (key, raw) in [(color, 1), (depth, 2)] {
+                im.map.insert(key, Image { image: <hal::Image as hal::AsRaw>::from_raw(raw), key, views: HashMap::default(), gpu_written: true,
+                    source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
+                    write_gen: 0, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None,
+                    mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false,
+                    writer: 0, mem: super::super::slab::Mem::test_empty(), bytes: 0, used: UseStamp::new(1) });
+                im.by_base.entry(key.base).or_default().push(key);
+                im.gpu_bases.insert(key.base);
+            }
+            let c = im.map[&color].used;
+            let d = im.map[&depth].used;
+            c.stamp_filled(12);
+            assert_eq!(im.lookup(&color, false), Some((color, "exact")));
+            let before = base_gen(color.base).load(std::sync::atomic::Ordering::Relaxed);
+            d.stamp_drawn(12);
+            im.note_drawn_again(&depth);
+            assert_ne!(base_gen(color.base).load(std::sync::atomic::Ordering::Relaxed), before);
+            assert_eq!(im.lookup(&color, false), Some((depth, "depth of")), "{color_format:?}: old exact color target masks drawn depth");
+            assert_eq!(im.lookup(&color, true), Some((color, "exact")), "storage stays on the color image");
+            c.stamp_filled(12);
+            im.note_drawn_again(&color);
+            assert_eq!(im.lookup(&color, false), Some((color, "exact")), "later color writes win again");
+        }
+    }
+
     /// A stencil plane's R8 uint view a dispatch stores to (a deferred renderer's class pass):
     /// reads take the depth image's stencil while the depth image was written after the view's
     /// last stores, the view itself after them; a store binding first takes the stencil into the
@@ -30907,3 +30941,7 @@ mod export_lease_tests {
 #[cfg(test)]
 #[path = "images_array_views_tests.rs"]
 mod array_views_tests;
+
+#[cfg(all(test, gpu_vulkan))]
+#[path = "images_depth_feed_tests.rs"]
+mod depth_feed_tests;
