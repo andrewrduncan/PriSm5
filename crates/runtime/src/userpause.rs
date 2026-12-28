@@ -3,10 +3,13 @@
 //! (`pause_focus`, off: a game on a second screen goes on). `DS_PAUSE_PANEL` and `DS_PAUSE_FOCUS`
 //! (0 or 1) take precedence.
 //!
-//! The title's thread is held at its next frame boundary (`gpu::pace`: `sceAgcSuspendPoint`, or its
-//! flip), where a PS5 suspends a title; its clock stands still and the mixer is silent meanwhile
-//! (`time::stop_clock`), and the last picture is shown again for what lies over it. The title is
-//! told nothing. Its other threads run on until they wait for the held one.
+//! The title's clock stands still and the mixer is silent from the vblank thread's next pass on
+//! (`tick`, `time::stop_clock`), and the last picture is shown again for what lies over it. Its
+//! thread is held when it comes to its next frame boundary (`boundary`, `gpu::pace`:
+//! `sceAgcSuspendPoint`, or its flip), where a PS5 suspends a title: a frame under way is finished
+//! first, which can take many seconds while shaders are made (GTA VI's opening, 2026-12-27: with
+//! the clock stopped only at the boundary, the panel open for 15 s paused nothing). The title is
+//! told nothing. Its other threads run on until they wait for the held one, or for the clock.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
@@ -14,7 +17,7 @@ use std::time::Duration;
 static ON_PANEL: AtomicBool = AtomicBool::new(true);
 static ON_FOCUS: AtomicBool = AtomicBool::new(false);
 static UNFOCUSED: AtomicBool = AtomicBool::new(false);
-/// The title's thread is held now.
+/// The title's time stands still now.
 static HELD: AtomicBool = AtomicBool::new(false);
 
 /// The game's window has the keyboard, or no longer.
@@ -51,31 +54,43 @@ fn wanted() -> bool {
     wanted_by(crate::panel::active(), UNFOCUSED.load(Relaxed), ON_PANEL.load(Relaxed), ON_FOCUS.load(Relaxed))
 }
 
-/// Whether the title is held now (its last picture is then shown again).
+/// Whether the game is paused now (its last picture is then shown again).
 pub fn held() -> bool {
     HELD.load(Relaxed)
 }
 
-/// A frame boundary on a title's thread: returns once nothing asks for a pause.
-pub fn boundary() {
-    if !wanted() {
+/// The vblank thread's, each pass: the title's time stops once a pause is asked for, and goes on
+/// once nothing asks for one.
+pub fn tick() {
+    use crate::hle::kernel::time::{Stop, run_clock, stop_clock};
+    static SINCE: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+    let want = wanted();
+    if want == held() {
         return;
     }
-    // (A second thread's boundary waits too; the first one stops and starts the clock.)
-    let first = !HELD.swap(true, Relaxed);
-    let t = std::time::Instant::now();
-    if first {
-        crate::hle::kernel::time::stop_clock(crate::hle::kernel::time::Stop::User);
+    if want {
+        stop_clock(Stop::User);
+        *SINCE.lock() = Some(std::time::Instant::now());
         crate::info!("pause: the game is paused ({})", if crate::panel::active() { "the panel is open" } else { "another window is in front" });
+    } else {
+        run_clock(Stop::User);
+        let t = SINCE.lock().take().map_or(0.0, |t| t.elapsed().as_secs_f64());
+        crate::info!("pause: the game goes on after {t:.1} s");
     }
-    while wanted() || !first && held() {
+    HELD.store(want, Relaxed);
+}
+
+/// A frame boundary on a title's thread: returns once nothing asks for a pause and the title's
+/// time goes on.
+pub fn boundary() {
+    if !wanted() && !held() {
+        return;
+    }
+    let t = std::time::Instant::now();
+    while wanted() || held() {
         std::thread::sleep(Duration::from_millis(5));
     }
-    if first {
-        crate::hle::kernel::time::run_clock(crate::hle::kernel::time::Stop::User);
-        HELD.store(false, Relaxed);
-        crate::info!("pause: the game goes on after {:.1} s", t.elapsed().as_secs_f64());
-    }
+    crate::info!("pause: a thread of the title was held at its frame boundary for {:.1} s", t.elapsed().as_secs_f64());
 }
 
 #[cfg(test)]
