@@ -820,6 +820,7 @@ pub(super) fn runtime_slot(tr: &mut T, ins: &Inst, base: u32, four: bool, hc: u3
     let mut found = tr.bool_c(false);
     let resident = tr.plan.inst_res.get(&ins.pc).map(|p| p.0).filter(|r| tr.resident_images.contains(r));
     let directory_base = match resident { Some(r) => tr.res_info(r, 2)?, None => zero };
+    let census = resident.is_some_and(|r| tr.resident_census.contains(&r));
     let word = |tr: &mut T, at: Word| -> R<Word> {
         let at = e(tr.b.i_add(u, None, at, directory_base))?;
         let p = e(tr.b.access_chain(tr.t.sb_u32, None, dir, [zero, at]))?;
@@ -897,14 +898,20 @@ pub(super) fn runtime_slot(tr: &mut T, ins: &Inst, base: u32, four: bool, hc: u3
             let pn = e(tr.b.access_chain(tr.t.sb_u32, None, dir, [zero, hb1]))?;
             e(tr.b.atomic_i_add(u, None, pn, scope, zero, one))?;
             let i = e(tr.b.atomic_i_add(u, None, pc, scope, zero, one))?;
-            let cap = tr.u(RUNTIME_RING);
+            let cap = tr.u(if census { crate::translate::RUNTIME_CENSUS_RING } else { RUNTIME_RING });
             let room = e(tr.b.u_less_than(bt, None, i, cap))?;
             tr.guarded(room, &mut |tr| {
                 let twelve = tr.u(12);
                 let rb = tr.u(RUNTIME_DIR_RING);
                 let off = e(tr.b.i_mul(u, None, i, twelve))?;
                 let off = e(tr.b.i_add(u, None, rb, off))?;
-                for (k, &x) in w.iter().chain(std::iter::once(&class)).enumerate() {
+                let mut record: Vec<Word> = w.iter().copied().chain(std::iter::once(class)).collect();
+                if census {
+                    record.push(batch_gen);
+                    record.push(directory_base);
+                    record.push(tr.u(0x5253_4944));
+                }
+                for (k, &x) in record.iter().enumerate() {
                     let kk = tr.u(k as u32);
                     let a = e(tr.b.i_add(u, None, off, kk))?;
                     let p = e(tr.b.access_chain(tr.t.sb_u32, None, dir, [zero, a]))?;

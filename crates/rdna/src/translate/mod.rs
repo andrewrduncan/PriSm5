@@ -369,6 +369,8 @@ pub enum ResSpec {
     /// A read-only descriptor table published before its first use in the shared image heap.
     /// Its instructions look up their actual T# words; no per-program image array is bound.
     ResidentImage { dim: ImageDim, class: NumClass },
+    /// Diagnostic-only resident lookup, with a larger, generation-labelled miss ring.
+    ResidentImageCensus { dim: ImageDim, class: NumClass },
 }
 
 /// On which side of the interpolated depth a pixel program's own lies (`Spec::depth_side`).
@@ -1700,6 +1702,7 @@ pub const RUNTIME_GEN_BINDING: u32 = 0;
 pub const RUNTIME_SAMPLER_BINDING: u32 = 17;
 pub const RUNTIME_SAMPLER_CLASS: u32 = 15;
 pub const RUNTIME_RING: u32 = 256;
+pub const RUNTIME_CENSUS_RING: u32 = 65536;
 pub const RUNTIME_DIR_HEADER: u32 = 4 * RUNTIME_DIR_ENTRIES;
 pub const RUNTIME_DIR_NOTED: u32 = RUNTIME_DIR_HEADER + 4;
 pub const RUNTIME_DIR_RING: u32 = RUNTIME_DIR_NOTED + 2 * RUNTIME_NOTED;
@@ -2720,6 +2723,7 @@ pub(crate) struct T<'a> {
     /// variable; the heap bindings used (`Output::runtime_heaps`); each class's heap variable.
     pub runtime_images: HashMap<usize, u32>,
     pub resident_images: BTreeSet<usize>,
+    pub resident_census: BTreeSet<usize>,
     pub resident_variants: HashMap<(usize, NumClass), ImageRes>,
     pub resident_format_masks: Option<[Word; 2]>,
     pub runtime_dir: Option<Word>,
@@ -6098,7 +6102,8 @@ fn push_block(tr: &mut T, word: Option<u32>) -> R<Option<Word>> {
 }
 
 fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<Output> {
-    let resident: BTreeSet<usize> = spec.resources.iter().enumerate().filter_map(|(i, s)| matches!(s, ResSpec::ResidentImage { .. }).then_some(i)).collect();
+    let resident: BTreeSet<usize> = spec.resources.iter().enumerate().filter_map(|(i, s)| matches!(s, ResSpec::ResidentImage { .. } | ResSpec::ResidentImageCensus { .. }).then_some(i)).collect();
+    let census: BTreeSet<usize> = spec.resources.iter().enumerate().filter_map(|(i, s)| matches!(s, ResSpec::ResidentImageCensus { .. }).then_some(i)).collect();
     let mut normalized;
     let spec = if resident.is_empty() {
         spec
@@ -6109,7 +6114,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
             if r.kind != ResKind::ImageTable || r.written || spec.learn != Learn::No {
                 return Err("resident image requires a read-only table without miss learning".into());
             }
-            if let ResSpec::ResidentImage { dim, class } = spec.resources[i] {
+            if let ResSpec::ResidentImage { dim, class } | ResSpec::ResidentImageCensus { dim, class } = spec.resources[i] {
                 if matches!(dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray | ImageDim::D3OrD2)
                     || matches!(dim, ImageDim::Cube | ImageDim::CubeArray) && code.iter().any(|x| plan.inst_res.get(&x.pc).is_some_and(|u| u.0 == i) && matches!(x.name(), Some("image_load" | "image_load_mip"))) {
                     return Err("unsupported resident image dimension or cube texel alias".into());
@@ -6385,6 +6390,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         image_tables: HashMap::default(),
         runtime_images: HashMap::default(),
         resident_images: resident.clone(),
+        resident_census: census,
         resident_variants: HashMap::default(),
         resident_format_masks: None,
         runtime_dir: None,
@@ -10325,6 +10331,7 @@ impl Spec {
                     ResSpec::TexelSampler => "t".into(),
                     ResSpec::Global => "g".into(),
                     ResSpec::ResidentImage { dim: d, class: c } => format!("h{}.{}", dim(*d), class(*c)),
+                    ResSpec::ResidentImageCensus { dim: d, class: c } => format!("H{}.{}", dim(*d), class(*c)),
                 })
                 .collect::<Vec<_>>()
                 .join(",")
@@ -10486,9 +10493,10 @@ impl Spec {
                         let (a, d) = b.split_once('.')?;
                         return Some(ResSpec::Buffer { format: a.parse().ok()?, dst_sel: d.parse().ok()? });
                     }
-                    if let Some(h) = w.strip_prefix('h') {
+                    if let Some(h) = w.strip_prefix('h').or_else(|| w.strip_prefix('H')) {
                         let (d, c) = h.split_once('.')?;
-                        return Some(ResSpec::ResidentImage { dim: dim(d.parse().ok()?)?, class: class(c.parse().ok()?)? });
+                        let (dim, class) = (dim(d.parse().ok()?)?, class(c.parse().ok()?)?);
+                        return Some(if w.starts_with('H') { ResSpec::ResidentImageCensus { dim, class } } else { ResSpec::ResidentImage { dim, class } });
                     }
                     let i = w.strip_prefix('i')?;
                     let n = i.split('.').map(|v| v.parse::<u32>().ok()).collect::<Option<Vec<u32>>>()?;
@@ -10620,6 +10628,7 @@ pub(crate) mod tests {
             ResSpec::Image { dim: ImageDim::D2Array, class: NumClass::Uint, depth: true, order: 0 },
             ResSpec::Image { dim: ImageDim::D3OrD2, class: NumClass::Sint, depth: false, order: 0 },
             ResSpec::ResidentImage { dim: ImageDim::Cube, class: NumClass::Float },
+            ResSpec::ResidentImageCensus { dim: ImageDim::D2, class: NumClass::Uint },
             ResSpec::Sampler,
             ResSpec::Global,
         ];
@@ -13255,6 +13264,12 @@ pub(crate) mod tests {
         assert!(!shared.bindings.iter().any(|b| matches!(b.kind, BindingKind::ImageArray(_) | BindingKind::Missed)));
         assert!(uses_runtime_set(&shared.spirv));
         spirv_val(&shared.spirv).unwrap();
+        let mut diagnostic = spec.clone();
+        diagnostic.resources[r] = ResSpec::ResidentImageCensus { dim: ImageDim::D2, class: NumClass::Float };
+        let probe = translate(&code, &plan, &diagnostic).unwrap();
+        assert_eq!(probe.runtime_heaps, shared.runtime_heaps);
+        assert!(probe.spirv.len() > shared.spirv.len(), "only the probe adds generation-labelled miss records");
+        spirv_val(&probe.spirv).unwrap();
         let mut old = spec.clone();
         old.resources[r] = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 };
         let hash = |s: &Spec| {
