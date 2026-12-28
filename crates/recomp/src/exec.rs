@@ -321,6 +321,92 @@ mod tests {
     }
 
     #[test]
+    fn pdep_and_pext() {
+        // pdep ebx, esi, edi / pext ebx, esi, edi, and the 64-bit forms.
+        for (w, x64) in [(0u8, false), (0x80, true)] {
+            let dep = lifted(&[0xc4, 0xe2, 0x4b | w, 0xf5, 0xdf]);
+            let ext = lifted(&[0xc4, 0xe2, 0x4a | w, 0xf5, 0xdf]);
+            for (s, m) in [(0u64, 0u64), (!0, !0), (0x1234_5678_9abc_def0, 0x0f0f_00ff_8000_0001), (0xb5, 0xf0f0_f0f0), (!0, 1 << 63 | 1 << 31), (5, 0x7000_0000_0000_0007)] {
+                let (mut want_dep, mut want_ext, mut k) = (0u64, 0u64, 0);
+                for b in 0..if x64 { 64 } else { 32 } {
+                    if m >> b & 1 != 0 {
+                        want_dep |= (s >> k & 1) << b;
+                        want_ext |= (s >> b & 1) << k;
+                        k += 1;
+                    }
+                }
+                for (body, want) in [(&dep, want_dep), (&ext, want_ext)] {
+                    let mut c = Cpu { rflags: 0x202 | crate::state::flag::CF | crate::state::flag::ZF, ..Default::default() };
+                    (c.gpr[3], c.gpr[6], c.gpr[7]) = (!0, s, m);
+                    let before = c.rflags;
+                    run(&mut c, body).unwrap();
+                    assert_eq!((c.gpr[3], c.gpr[6], c.gpr[7]), (want, s, m), "{s:#x} {m:#x}");
+                    assert_eq!(c.rflags & crate::state::flag::ARITH, before & crate::state::flag::ARITH);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gathers_load_the_masked_lanes_alone() {
+        let table: Vec<u32> = (0..65).map(|x| 0x1000 + x).collect();
+        let table = std::hint::black_box(&table);
+        let mid = table[32..].as_ptr() as u64;
+        let q = |v: [u32; 4]| [v[0] as u64 | (v[1] as u64) << 32, v[2] as u64 | (v[3] as u64) << 32];
+        let idx: [i32; 8] = [0, -32, 31, 7, -1, 2, 30, -5];
+        let mask: [u32; 8] = [1 << 31, 0x7fff_ffff, !0, 0, !0, 1 << 31, 0, 1 << 31];
+        let old: [u32; 8] = std::array::from_fn(|k| 0xaa00 + k as u32);
+        let halves = |v: [u32; 8]| (q(v[..4].try_into().unwrap()), q(v[4..].try_into().unwrap()));
+        let cpu = |ymm: bool| {
+            let mut c = Cpu { rflags: 0x202, ..Default::default() };
+            c.gpr[0] = mid - 8;
+            for (r, v) in [(1, old), (2, idx.map(|x| x as u32)), (3, mask)] {
+                (c.xmm[r], c.ymm_hi[r]) = halves(v);
+            }
+            if !ymm {
+                c.ymm_hi[1] = [0; 2];
+            }
+            c
+        };
+        // vgatherdps and vpgatherdd: 1, [rax + 2 * 4 + 8], 3; 256 and 128 bits.
+        for op in [0x92u8, 0x90] {
+            for (l, n) in [(4u8, 8usize), (0, 4)] {
+                let mut c = cpu(n == 8);
+                run(&mut c, &lifted(&[0xc4, 0xe2, 0x61 | l, op, 0x4c, 0x90, 0x08])).unwrap();
+                let want: [u32; 8] = std::array::from_fn(|k| if k >= n { 0 } else if mask[k] >> 31 != 0 { table[(32 + idx[k]) as usize] } else { old[k] });
+                assert_eq!((c.xmm[1], c.ymm_hi[1]), halves(want), "{op:#x}, {n} lanes");
+                assert_eq!((c.xmm[3], c.ymm_hi[3], c.xmm[2]), ([0; 2], [0; 2], halves(idx.map(|x| x as u32)).0), "the mask cleared, the indices kept");
+            }
+        }
+        // vpgatherdq ymm1, [rax + xmm2 * 4 + 8], ymm3: 64-bit lanes, 32-bit indices.
+        let mut c = cpu(true);
+        run(&mut c, &lifted(&[0xc4, 0xe2, 0xe5, 0x90, 0x4c, 0x90, 0x08])).unwrap();
+        let olds = [halves(old).0, halves(old).1].concat();
+        let want: Vec<u64> = (0..4)
+            .map(|k| {
+                let at = (32 + idx[k]) as usize;
+                if mask[2 * k + 1] >> 31 != 0 { table[at] as u64 | (table[at + 1] as u64) << 32 } else { olds[k] }
+            })
+            .collect();
+        assert_eq!([c.xmm[1], c.ymm_hi[1]].concat(), want);
+    }
+
+    #[test]
+    fn carryless_multiply() {
+        let (x, y) = ([0x1234_5678_9abc_def0u64, 0x8000_0000_0000_0001], [0xffff_0000_1111_2222u64, 0xdead_beef_0bad_f00d]);
+        for imm in [0u8, 1, 0x10, 0x11] {
+            let mut c = Cpu { rflags: 0x202, ..Default::default() };
+            (c.xmm[1], c.xmm[0]) = (x, y);
+            // pclmulqdq xmm1, xmm0, imm
+            run(&mut c, &lifted(&[0x66, 0x0f, 0x3a, 0x44, 0xc8, imm])).unwrap();
+            let (a, b) = (x[(imm & 1) as usize], y[(imm >> 4) as usize]);
+            let want = (0..64).filter(|k| b >> k & 1 != 0).fold(0u128, |r, k| r ^ (a as u128) << k);
+            assert_eq!(c.xmm[1], [want as u64, (want >> 64) as u64], "imm {imm:#x}");
+            assert_eq!(c.xmm[0], y);
+        }
+    }
+
+    #[test]
     fn double_shifts_of_16_bits() {
         use crate::state::flag;
         // shld si, cx, n and shrd dx, cx, n, against the definition by hand.

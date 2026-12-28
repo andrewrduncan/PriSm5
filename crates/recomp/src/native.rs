@@ -330,7 +330,15 @@ mod tests {
             c.add(eax, 1).unwrap();
             c.ret().unwrap();
         });
-        let funcs = vec![f0, f1, f2, f3, f4];
+        // Its function table entry ends inside its `add rsp, 8` (4 bytes, the `ret` after them).
+        let f5 = put(0x600, &|c| {
+            c.lea(eax, dword_ptr(rdi + 7)).unwrap();
+            c.sub(rsp, 8).unwrap();
+            c.add(rsp, 8).unwrap();
+            c.ret().unwrap();
+        });
+        let f5 = (f5.0, f5.1 - 2);
+        let funcs = vec![f0, f1, f2, f3, f4, f5];
         let img = Image { bytes: out, code: (0, 0x800), entry: 0, eh_frame_hdr: None, writable: vec![(0x800, 0x1000)], relocs: Vec::new(), symbols: Vec::new(), init: Vec::new(), function_list: Some(funcs.clone()) };
         (img, funcs)
     }
@@ -381,6 +389,8 @@ mod tests {
         // Code the translation lacks, translated when reached: (7 + 42) + 1.
         assert_eq!(call_with(&mut cpu, BASE + 0x500, &[7], run), Ok(50));
         assert_eq!(crate::rt::MORE_CHUNKS.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // (Its `ret`, past the entry's end, translated when reached.)
+        assert_eq!(call_with(&mut cpu, BASE + 0x600, &[5], run), Ok(12), "past the function table's end");
         drop(lookup);
     }
 }

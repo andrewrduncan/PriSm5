@@ -605,6 +605,8 @@ impl<'a> Lifter<'a> {
             M::Shld | M::Shrd => self.double_shift(i),
             M::Shlx | M::Shrx | M::Sarx => self.shiftx(i),
             M::Rorx => self.rorx(i),
+            M::Pdep => self.pdep_pext(i, true),
+            M::Pext => self.pdep_pext(i, false),
             M::Imul => self.imul(i),
             M::Mul => self.mul1(i, false),
             M::Div | M::Idiv => self.div(i),
@@ -1465,6 +1467,39 @@ impl<'a> Lifter<'a> {
             Mnemonic::Shrx => self.a.lsrv(x64, d.host, s, c),
             _ => self.a.asrv(x64, d.host, s, c),
         }
+        Ok(())
+    }
+
+    /// pdep: the source's low bits to where the mask's bits are; pext: the source's bits there
+    /// to the low bits. A turn for each bit set in the mask; no flags change on x86, and none
+    /// here (they are live in NZCV).
+    fn pdep_pext(&mut self, i: &Instruction, deposit: bool) -> R<()> {
+        let d = gpr(i.op_register(0)).ok_or_else(|| Unsupported("pdep/pext".into()))?;
+        let s = gpr(i.op_register(1)).ok_or_else(|| Unsupported("pdep/pext".into()))?.host;
+        let x64 = d.bits == 64;
+        let ad = self.mem_addr_if_any(i)?;
+        let m = self.read(i, 2, ad, T0)?;
+        let a = &mut *self.a;
+        // T1 the mask's bits left, T2 the result, T3 the low position.
+        a.mov(x64, T1, m);
+        a.mov_imm(true, T2, 0);
+        a.mov_imm(true, T3, 0);
+        let done = a.label();
+        let again = a.new_bound();
+        a.cbz(x64, T1, done);
+        a.rbit(x64, T4, T1);
+        a.clz(x64, T4, T4);
+        let (from, to) = if deposit { (T3, T4) } else { (T4, T3) };
+        a.lsrv(x64, T5, s, from);
+        a.and_imm(x64, T5, T5, 1);
+        a.lslv(x64, T5, T5, to);
+        a.orr(x64, T2, T2, T5);
+        a.add_imm(true, T3, T3, 1);
+        a.sub_imm(x64, T4, T1, 1);
+        a.and(x64, T1, T1, T4);
+        a.b(again);
+        a.bind(done);
+        a.mov(x64, d.host, T2);
         Ok(())
     }
 

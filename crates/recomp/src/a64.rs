@@ -1110,6 +1110,10 @@ impl Asm {
     pub fn smov(&mut self, size: u32, d: u32, n: u32, i: u32) {
         self.emit(0x4e00_2c00 | Self::imm5(size, i) << 16 | n << 5 | d);
     }
+    /// `pmull d.1q, n.1d, m.1d`: carry-less multiply of the low halves.
+    pub fn pmull_1q(&mut self, d: u32, n: u32, m: u32) {
+        self.emit(0x0ee0_e000 | m << 16 | n << 5 | d);
+    }
     /// `movi d.2d, #0`.
     pub fn zero_v(&mut self, d: u32) {
         self.emit(0x6f00_e400 | d);

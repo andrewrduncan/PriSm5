@@ -130,10 +130,14 @@ enum Unit {
     List(Vec<Instruction>),
 }
 
+/// The instructions that start in [s, e). (The last one whole, also where it ends past `e`: code
+/// patched into a game doesn't keep to the function table, as in a Gran Turismo 7 copy, whose
+/// `add rsp, 8` across a function's end was cut into an invalid instruction.)
 fn decode_range(img: &Image, s: u64, e: u64) -> Vec<Instruction> {
     let mut out = Vec::new();
-    let mut d = Decoder::with_ip(64, &img.bytes[s as usize..e as usize], s, DecoderOptions::NONE);
-    while d.can_decode() {
+    let room = (e as usize + 15).min(img.bytes.len());
+    let mut d = Decoder::with_ip(64, &img.bytes[s as usize..room], s, DecoderOptions::NONE);
+    while d.can_decode() && d.ip() < e {
         out.push(d.decode());
     }
     out
