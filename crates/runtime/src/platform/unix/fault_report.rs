@@ -178,7 +178,7 @@ fn runtime_writes(fault:u64, rip:u64, pointers:[u64;4], others:[u64;12], cutoff:
     report("fault",fault);
     for (name,at) in names.into_iter().zip(values) {report(name,at);}
     let start=rip.saturating_sub(64);let mut code=[0u8;80];
-    if unsafe {crate::platform::sys::read_memory(::platform::guestspace::host(start),code.as_mut_ptr(),code.len())}!=code.len() as isize {return;}
+    if unsafe {crate::platform::sys::read_memory(::platform::guestspace::host(start),code.as_mut_ptr().cast(),code.len())}!=code.len() as isize {return;}
     let read=|at:u64| {let mut word=[0u64];read_words(::platform::guestspace::host(at),&mut word).then_some(word[0])};
     for (slot,load) in source_slots(start,&code,rip,values,&read) {
         crate::error!("runtime writer pointer-source candidate {slot:#x}, load at {load:#x}: bounded straight-line MOV/ADD replay matches the fault register; not an execution trace");

@@ -24711,7 +24711,7 @@ impl Exec {
         if recorded {
             if crate::write_history::on() {
                 // Destination ranges known to this batch, not the GPU's actual dirty mask.
-                for &(a,n) in &self.pending {
+                for (a,n) in self.pending.iter() {
                     crate::write_history::note(crate::write_history::Kind::Mirror, crate::write_history::Phase::Recorded, a,n,&self.name,self.batch_count,site as u64,0);
                 }
             }
