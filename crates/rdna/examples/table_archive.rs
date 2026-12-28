@@ -1,12 +1,13 @@
 //! Audit local code archives without embedding their contents in the repository.
-//! table_archive archive.code specs.txt output-directory [runtime-images]
+//! table_archive archive.code specs.txt output-directory [runtime-images|unknown-images]
 use rdna::{analysis::{self, GpuLoads, Prov, ResKind}, translate::{self, ImageDim, NumClass, ResSpec, Spec, Stage}, Enc};
 use std::{collections::{BTreeMap, HashMap}, path::PathBuf};
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    assert!(args.len() >= 3, "archive.code specs.txt output-directory [runtime-images]");
-    analysis::runtime_images_here(args.get(3).is_some_and(|s| s == "runtime-images"));
+    assert!(args.len() >= 3, "archive.code specs.txt output-directory [runtime-images|unknown-images]");
+    let unknown = args.get(3).is_some_and(|s| s == "unknown-images");
+    analysis::runtime_images_here(unknown || args.get(3).is_some_and(|s| s == "runtime-images"));
     let out = PathBuf::from(&args[2]);
     std::fs::create_dir_all(&out).unwrap();
     let mut specs: HashMap<u64, Vec<Spec>> = HashMap::new();
@@ -28,8 +29,9 @@ fn main() {
         at += 12 + 4*n;
         all += 1;
         let Ok(insts) = rdna::decode_program(&code) else { continue };
-        if !insts.iter().any(|i| i.enc == Enc::Mimg && i.mimg_r128()) { continue; }
-        r128 += 1;
+        let has_r128 = insts.iter().any(|i| i.enc == Enc::Mimg && i.mimg_r128());
+        if !has_r128 && !unknown { continue; }
+        r128 += has_r128 as usize;
         let recorded = specs.get(&h);
         let mut fallback = Spec::compute([64,1,1]);
         fallback.user_sgprs = 32;
@@ -46,10 +48,13 @@ fn main() {
                     r.kind == ResKind::ImageTable || r.dwords.iter().any(|p|matches!(p,Prov::Table(..)))
                 })
             });
-            if !table { continue; }
+            let runtime = plan.resources.iter().filter(|r| r.kind == ResKind::RuntimeImage).count();
+            if if unknown { runtime == 0 } else { !table } { continue; }
             tables += 1;
-            let layout: Vec<_> = plan.resources.iter().enumerate().filter(|(_,r)| r.kind == ResKind::ImageTable).map(|(i,r)|format!("{i}:{:?}",r.layout)).collect();
-            let status = if !plan.errors.is_empty() {
+            let layout: Vec<_> = plan.resources.iter().enumerate().filter(|(_,r)| matches!(r.kind, ResKind::ImageTable | ResKind::RuntimeImage)).map(|(i,r)|format!("{i}:{:?}:{:?}",r.kind,r.layout)).collect();
+            let status = if runtime > 0 && !plan.calls.is_empty() {
+                format!("REFUSED_RUNTIME_CALLS {runtime} runtime images with {} function calls: executor safety guard",plan.calls.len())
+            } else if !plan.errors.is_empty() {
                 format!("REFUSED {}", plan.errors.join("; "))
             } else {
                 if recorded.is_none() {
