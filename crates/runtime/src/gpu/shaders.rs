@@ -9450,7 +9450,8 @@ fn a_shifted_recipe_fits_no_plan_and_a_good_one_gives_the_sessions_key() {
     let img = ResSpec::Image { dim: ImageDim::D2, class: rdna::translate::NumClass::Float, depth: false, order: 0 };
     let res: Vec<ResSpec> = plan.resources.iter().map(|r| if r.kind == ResKind::Sampler { ResSpec::Sampler } else { img.clone() }).collect();
     assert_eq!(res.len(), 2, "{:?}", plan.resources.iter().map(|r| r.kind).collect::<Vec<_>>());
-    let good = Spec { user_sgprs: 28, resources: res.clone(), ..Spec::compute([8, 8, 1]) };
+    let mut good = Spec { user_sgprs: 28, resources: res.clone(), ..Spec::compute([8, 8, 1]) };
+    table_policy_spec(&mut good);
     let shifted = Spec { resources: res.into_iter().rev().collect(), ..good.clone() };
     assert!(spec_fits_code(&code, h, &good));
     assert!(!spec_fits_code(&code, h, &shifted));
