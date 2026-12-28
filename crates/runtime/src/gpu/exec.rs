@@ -16001,6 +16001,11 @@ fn log_watchdog(queue: &str, seq: u64, shaders: &[u64], p: *mut u32, n: u32) {
     } else {
         Vec::new()
     };
+    let user_meta = unsafe { std::ptr::read_volatile(p.add(rdna::translate::WATCHDOG_USER_META_AT as usize)) };
+    let user_n = (user_meta & 0xffff).min(rdna::translate::SGPR_DATA_USER) as usize;
+    let user_base = (user_meta >> 16) as u16;
+    let user: Vec<u32> = (0..user_n).map(|k| unsafe { std::ptr::read_volatile(p.add(rdna::translate::WATCHDOG_USER_AT as usize + k)) }).collect();
+    let user_words: Vec<String> = user.iter().map(|v| format!("{v:08x}")).collect();
     let list: Vec<String> = shaders.iter().map(|a| format!("{a:#x}")).collect();
     let regs: Vec<String> = sgprs
         .iter()
@@ -16033,16 +16038,40 @@ fn log_watchdog(queue: &str, seq: u64, shaders: &[u64], p: *mut u32, n: u32) {
         }
     }
     let saved = dump.then(|| super::capture::save_program(addr)).flatten().map(|f| format!("; program saved to {}", f.display())).unwrap_or_default();
+    if dump && crate::write_history::on() {
+        // Resolve ONLY descriptors fully present in the captured immutable
+        // user block. Never read a descriptor table's current guest bytes
+        // and present them as the sampled dispatch's original inputs.
+        if let Ok((words, _)) = shaders::program_code(addr) {
+            if let Ok(code) = rdna::decode_program(&words) {
+                let plan = rdna::analysis::analyze(&code, user_n as u16, user_base);
+                for (index, resource) in plan.resources.iter().enumerate().take(16) {
+                    if resource.kind != rdna::analysis::ResKind::Buffer || resource.dwords.len() != 4 { continue; }
+                    let raw: Option<Vec<u32>> = resource.dwords.iter().map(|p| match p {
+                        rdna::analysis::Prov::User(k) => user.get(*k as usize).copied(),
+                        rdna::analysis::Prov::Const(v) => Some(*v),
+                        _ => None,
+                    }).collect();
+                    let Some(raw) = raw else { continue };
+                    let v = super::desc::Vsharp::decode(&raw);
+                    let bytes = v.extent();
+                    if v.base < crate::mem::GUEST_BASE || v.base.saturating_add(bytes) > crate::mem::GUEST_END || bytes == 0 { continue; }
+                    crate::info!("watchdog input batch #{seq} queue {queue} shader {addr:#x} resource {index} read={} written={} V# {:#x}..{:#x} stride {} records {} oob {}; writer candidates {:?}", resource.read, resource.written, v.base, v.base+bytes, v.stride, v.num_records, v.oob_select, crate::write_history::near(v.base, bytes));
+                }
+            }
+        }
+    }
+
     // Where it comes from, and the background compiles pending then (a
     // particle program's dispatches run while others of its effect are
     // left out).
     let from = super::shaders::program_hash(addr).ok().and_then(super::particles::origin).map(|d| format!(" from {d}")).unwrap_or_default();
     let pending = ASYNC_QUEUED.lock().as_ref().map_or(0, |s| s.len());
     crate::warn!(
-        "gpu[{queue}]: loop watchdog batch #{seq} flip {flip}: {n} stopped invocation(s) in this batch; first sample shader {addr:#x}{from}, loop {at:#x}, limit {} blocks; its results are wrong (batch shaders {}; {pending} background compiles pending){saved}; sample SGPRs/VGPRs: {}",
+        "gpu[{queue}]: loop watchdog batch #{seq} flip {flip}: {n} stopped invocation(s) in this batch; first sample shader {addr:#x}{from}, loop {at:#x}, limit {} blocks; its results are wrong (batch shaders {}; {pending} background compiles pending){saved}; sample SGPRs/VGPRs: {}; immutable user block s{user_base} count {user_n}: {}",
         rdna::translate::loop_limit(),
         list.join(" "),
-        regs.join(" ")
+        regs.join(" "), user_words.join(" ")
     );
 }
 

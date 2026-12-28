@@ -2284,7 +2284,10 @@ pub const WATCHDOG_JOIN: u32 = 1 << 14;
 pub const WATCHDOG_JOIN_EVERY: u32 = 1 << 12;
 /// Size of the watchdog binding in dwords (`LOOP_LIMIT`'s record).
 pub const WATCHDOG_CLAIM_AT: u32 = WATCHDOG_VGPRS_AT + WATCHDOG_VGPRS;
-pub const WATCHDOG_DWORDS: u32 = WATCHDOG_CLAIM_AT + 1;
+/// Packed count/base of the immutable user-data block for the sampled dispatch.
+pub const WATCHDOG_USER_META_AT: u32 = WATCHDOG_CLAIM_AT + 1;
+pub const WATCHDOG_USER_AT: u32 = WATCHDOG_USER_META_AT + 1;
+pub const WATCHDOG_DWORDS: u32 = WATCHDOG_USER_AT + SGPR_DATA_USER;
 /// The first of the record's VGPR dwords (`watchdog_vgprs`).
 pub const WATCHDOG_VGPRS_AT: u32 = WATCHDOG_SGPRS_AT + WATCHDOG_SGPRS;
 /// VGPRs the record keeps with `DS_WATCHDOG_VGPRS=1`: v0-v127 of the stopped invocation.
@@ -9693,6 +9696,20 @@ fn emit_watchdog_record(tr: &mut T) -> R<()> {
     let i3 = tr.u(WATCHDOG_PC_AT);
     let p3 = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, i3]))?;
     ok(tr.b.store(p3, at, None, []))?;
+    // Read the sampled dispatch's original immutable user-data block now.
+    // Live SGPRs may have been repurposed in the loop. These late reads do
+    // not extend their live ranges through the normal program.
+    let users = tr.spec.user_sgprs.min(SGPR_DATA_USER as u16) as u32;
+    let meta = tr.u(users | (tr.spec.user_base as u32) << 16);
+    let mi = tr.u(WATCHDOG_USER_META_AT);
+    let mp = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, mi]))?;
+    ok(tr.b.store(mp, meta, None, []))?;
+    for k in 0..users {
+        let value = tr.sgpr_data(k)?;
+        let ki = tr.u(WATCHDOG_USER_AT + k);
+        let kp = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, ki]))?;
+        ok(tr.b.store(kp, value, None, []))?;
+    }
     // Its SGPRs as they were when it stopped (a loop's bound read from
     // memory, the user data's pointers). With the VGPRs, only a lane that EXEC has on writes
     // them: lanes that are done stop too, with their wave.

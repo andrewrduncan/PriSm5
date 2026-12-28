@@ -79,6 +79,9 @@ fn watchdog_sample_keeps_its_first_owner_and_stopped_work_does_not_store() {
             launch(1_000_000,0x123000,0x11223344);
             let first_count=*record.ptr();assert!(first_count>0);
             assert_eq!(*record.ptr().add(1),0x123000);
+            assert_eq!(*record.ptr().add(tr::WATCHDOG_USER_META_AT as usize)&0xffff,8);
+            assert_eq!(*record.ptr().add(tr::WATCHDOG_USER_AT as usize+4),1_000_000,"initial count lost after live s5 changed");
+            assert_eq!(*record.ptr().add(tr::WATCHDOG_USER_AT as usize+6),0x11223344);
             assert_eq!(*record.ptr().add(tr::WATCHDOG_SGPRS_AT as usize+6),0x11223344);
             launch(1_000_000,0x456000,0xaabbccdd);
             assert!(*record.ptr()>first_count,"second dispatch was not counted");
