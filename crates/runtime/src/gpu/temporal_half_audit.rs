@@ -13,8 +13,10 @@ struct Instruction {
 
 fn source(code: u16, port: usize, scalar: &mut Vec<usize>) -> u32 {
     match code {
-        0..=105 => { scalar.push(port); 16 + port as u32 }
-        106..=127 => panic!("special scalar source {code}: needs an explicit fixture"),
+        // VCC_LO/HI can hold ordinary uniform data too (the captured min_f16 reads HI).
+        // These VALU instructions only read the bits; the fixture keeps the uniform source kind.
+        0..=107 => { scalar.push(port); 16 + port as u32 }
+        108..=127 => panic!("special scalar source {code}: needs an explicit fixture"),
         128..=255 => code as u32, // Inline constants and the original literal stay unchanged.
         _ => 256 + 10 + port as u32,
     }
@@ -29,7 +31,11 @@ fn canonical(inst: &Inst, code: &[u32], name: &str) -> Instruction {
     let mut scalar_sources = Vec::new();
     match inst.enc {
         Enc::Vop3 | Enc::Vop3p => {
-            let n = if matches!(name, "v_cvt_pkrtz_f16_f32" | "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16") { 2 } else { 3 };
+            let n = match name {
+                "v_fma_f16" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" | "v_pk_fma_f16" | "v_min3_f16" | "v_max3_f16" => 3,
+                "v_rcp_f16" | "v_exp_f16" | "v_cvt_f32_f16" | "v_cvt_f16_f32" => 1,
+                _ => 2,
+            };
             w[0] = (w[0] & !255) | 5;
             for port in 0..n {
                 let s = source(inst.src(port), port, &mut scalar_sources);
