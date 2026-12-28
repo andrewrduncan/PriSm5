@@ -573,7 +573,7 @@ struct Emitter<'a> {
     stats: &'a mut Stats,
     pcmap: Vec<(u32, u32)>,
     patches: &'a crate::patches::Applied,
-    /// Guest targets reached through `dispatch` instead of a direct branch (out of reach).
+    /// Guest targets reached by their address instead of a direct branch (out of its reach).
     far: HashSet<u64>,
     /// Where the stubs `dispatch` and `ret_miss` name were placed.
     island: usize,
@@ -622,13 +622,13 @@ impl Emitter<'_> {
         let l = self.label(t);
         // (A conditional branch `near` stays in its unit; a `b` reaches as far as any.)
         if (c.is_none() || !near) && self.far.contains(&t) {
-            // (Out of a branch's reach: through `dispatch`; T0 and flags are free at a branch.)
+            // (Out of a branch's reach: by its address; T0 and flags are free at a branch.)
             let skip = self.a.label();
             if let Some(c) = c {
                 self.a.b_cond(c.invert(), skip);
             }
-            guest_addr(&mut self.a, T0, t, Some(self.blob));
-            self.a.b(self.dispatch);
+            self.a.adr_far(T0, l);
+            self.a.br(T0);
             self.a.bind(skip);
             return;
         }
@@ -645,8 +645,8 @@ impl Emitter<'_> {
     }
 
     /// Pushes the guest return address (and the host pair), then `bl`s to `to` (None: to
-    /// `dispatch` with the target in T2 moved to T0).
-    fn call(&mut self, i: &Instruction, to: Option<Label>) {
+    /// `dispatch` with the target in T2 moved to T0), or `blr`s where `far`.
+    fn call(&mut self, i: &Instruction, to: Option<Label>, far: bool) {
         let a = &mut self.a;
         guest_addr(a, T0, i.next_ip(), Some(self.blob));
         a.str_pre(Size::X, T0, RSP, -8);
@@ -654,6 +654,10 @@ impl Emitter<'_> {
         a.adr(T1, after);
         a.stp_pre(T0, T1, SP, -16);
         match to {
+            Some(l) if far => {
+                a.adr_far(T2, l);
+                a.blr(T2);
+            }
             Some(l) => a.bl(l),
             None => {
                 a.mov(true, T0, T2);
@@ -700,13 +704,8 @@ impl Emitter<'_> {
                 }
                 FlowControl::Call => {
                     let t = i.near_branch_target();
-                    if self.far.contains(&t) {
-                        guest_addr(&mut self.a, T2, t, Some(self.blob));
-                        self.call(i, None);
-                    } else {
-                        let l = self.label(t);
-                        self.call(i, Some(l));
-                    }
+                    let l = self.label(t);
+                    self.call(i, Some(l), self.far.contains(&t));
                 }
                 FlowControl::IndirectCall => {
                     let mut l = Lifter::new(&mut self.a, live);
@@ -716,7 +715,7 @@ impl Emitter<'_> {
                         self.a.emit(0);
                         continue;
                     }
-                    self.call(i, None);
+                    self.call(i, None, false);
                 }
                 FlowControl::Return => {
                     let a = &mut self.a;
@@ -1126,8 +1125,11 @@ pub fn translate_patched(img: &Image, patches: &crate::patches::Applied) -> Resu
     }
 
     // Pass 2: each unit analysed and emitted.
-    // (Again, with the targets some branch could not reach sent through `dispatch`, while
-    // any are: modules over 128 MiB of translation.)
+    // (Again, with the targets some branch could not reach branched to by their address, while
+    // any are: modules over 128 MiB of translation. Those within `SPARE` of being so too: the
+    // longer branches move the code after them, and NBA 2K27's was still being pushed out of
+    // reach, by 2,287 words, after four rounds.)
+    const SPARE: i64 = 1 << 20;
     let blob = blob_offset(img);
     let starts: HashSet<u64> = starts_v.iter().copied().collect();
     let mut far: HashSet<u64> = HashSet::new();
@@ -1224,9 +1226,10 @@ pub fn translate_patched(img: &Image, patches: &crate::patches::Applied) -> Resu
             em.a.b(em.dispatch);
         }
         let by_label: HashMap<u32, u64> = em.labels.iter().map(|(g, l)| (l.0, *g)).collect();
-        let mut more_far: Vec<u64> = em.a.out_of_reach().iter().filter_map(|l| by_label.get(&l.0).copied()).collect();
-        more_far.retain(|g| !em.far.contains(g));
-        if !more_far.is_empty() && attempt < 4 {
+        let guest = |l: &Label| by_label.get(&l.0).copied().filter(|g| !em.far.contains(g));
+        // (Ends: `far` grows each time.)
+        if em.a.out_of_reach(0).iter().any(|l| guest(l).is_some()) {
+            let more_far: Vec<u64> = em.a.out_of_reach(SPARE).iter().filter_map(guest).collect();
             far = std::mem::take(&mut em.far);
             far.extend(more_far);
             continue;
