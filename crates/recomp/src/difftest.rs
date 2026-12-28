@@ -182,6 +182,9 @@ fn testable(i: &Instruction) -> Result<(), &'static str> {
     if matches!(i.mnemonic(), Mnemonic::Insertq | Mnemonic::Extrq) {
         return Err("SSE4a (not in Rosetta)");
     }
+    if matches!(i.mnemonic(), Mnemonic::Sha1rnds4 | Mnemonic::Sha1nexte | Mnemonic::Sha1msg1 | Mnemonic::Sha1msg2) {
+        return Err("SHA (not in Rosetta)");
+    }
     if i.mnemonic() == Mnemonic::Adcx {
         return Err("ADX (not in Rosetta)");
     }
