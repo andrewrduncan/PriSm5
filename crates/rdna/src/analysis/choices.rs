@@ -171,8 +171,9 @@ impl Track {
     }
 
     pub fn forget(&mut self, mask: u32) {
-        self.known.retain(|_, v| !v.coverage.contains(&mask));
-        self.pending.retain(|_, p| !p.mask.within.contains(&mask) && !p.previous.as_ref().is_some_and(|v| v.coverage.contains(&mask)));
+        let has = |m: &u32| *m & !Lanes::QUADS == mask;
+        self.known.retain(|_, v| !v.coverage.iter().any(has));
+        self.pending.retain(|_, p| !p.mask.within.iter().any(has) && !p.previous.as_ref().is_some_and(|v| v.coverage.iter().any(has)));
     }
 
     pub fn merge(&mut self, other: &Self) -> bool {
@@ -198,5 +199,19 @@ impl Track {
             }
         }
         *self != before
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renamed_masks_forget_descriptor_quad_coverage_too() {
+        let mut track = Track::default();
+        track.known.insert(17, Known { coverage: vec![9 | Lanes::QUADS], sources: HashSet::new() });
+        track.forget(9);
+        assert!(!track.known.contains_key(&17));
     }
 }
