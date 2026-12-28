@@ -35442,7 +35442,8 @@ mod htile_join_history_tests {
             let (w, h) = (32 + case as u32, 8u32);
             // These small surfaces use one 32 KiB HTILE block.
             let len = 0x8000u64.next_multiple_of(PAGE);
-            let meta = crate::mem::MMAP_BASE + 0x7800_0000 + case * 0x10_0000;
+            // An actual uncounted/import address, above the Linux mirror ending at 96 GiB.
+            let meta = 0x20_7800_0000 + case * 0x10_0000;
             assert!(!crate::gpu::fe2::in_span(meta, len), "the uncounted/import path");
             let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len, PAGE, 3).unwrap();
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
