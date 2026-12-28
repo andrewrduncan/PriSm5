@@ -131,10 +131,13 @@ impl StageSeen {
     fn recorded(tr: &super::shaders::Translated, code: u64, fused: Option<super::shaders::FusedCode>) -> Option<Self> {
         let words = tr.spec.to_words();
         // A future unsupported field must not silently become another pipeline's recipe.
-        if Spec::from_words(&words).as_ref() != Some(&tr.spec) { return None; }
+        if Spec::from_words(&words).as_ref() != Some(&tr.spec) { GFX_NOT_RECORDED[1].fetch_add(1, Ordering::Relaxed); return None; }
         let mut seen = Self::of(&tr.spec);
         seen.exact = Some(words);
-        seen.mode = Some(super::shaders::captured_plan_mode(tr, code)?);
+        seen.mode = Some(super::shaders::captured_plan_mode(tr, code).or_else(|| {
+            GFX_NOT_RECORDED[2].fetch_add(1, Ordering::Relaxed);
+            None
+        })?);
         seen.fused = fused;
         Some(seen)
     }
@@ -1564,6 +1567,17 @@ pub(crate) fn prepare_gfx(i: usize) -> bool {
 /// in rotation].
 static GFX_DONE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// Recipes learned now, and rejected captures: missing fused source, Spec round-trip,
+/// unknown plan mode. Count failures even with DS_PRECOMPILE=0 and in store-only starts.
+static GFX_RECORDED: AtomicU64 = AtomicU64::new(0);
+static GFX_NOT_RECORDED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn gfx_record_line() -> String {
+    let [source, spec, mode] = GFX_NOT_RECORDED.each_ref().map(|n| n.load(Ordering::Relaxed));
+    format!("    graphics recipes: {} recorded; not recorded: {source} missing fused source, {spec} stage Specs not round-tripping, {mode} unknown plan modes; recording {}; store-loaded draw pipelines are recorded while learning (already-live pipelines are not revisited)\n",
+        GFX_RECORDED.load(Ordering::Relaxed), if learning() { "on" } else { "off" })
+}
+
 /// A graphics pipeline was created on a draw's path (`exec::draw`): its
 /// stages' specs and state are learned (once).
 pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&super::shaders::Translated, u64)>, state: &super::exec::GfxState) {
@@ -1573,7 +1587,7 @@ pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&sup
     let code = |t: &super::shaders::Translated| super::shaders::unsalted(t.program_hash);
     let (vs_hash, ps_hash) = (code(vs.0), ps.map_or(0, |p| code(p.0)));
     let source = super::shaders::fused_code(vs.1, vs_hash);
-    if vs.0.spec.fused_back != 0 && source.is_none() { return; }
+    if vs.0.spec.fused_back != 0 && source.is_none() { GFX_NOT_RECORDED[0].fetch_add(1, Ordering::Relaxed); return; }
     let Some(vs_seen) = StageSeen::recorded(vs.0, vs_hash, source.map(|s| s.0)) else { return; };
     let ps_seen = match ps {
         Some(p) => match StageSeen::recorded(p.0, ps_hash, None) { Some(s) => Some(s), None => return },
@@ -1595,6 +1609,7 @@ pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&sup
     if new {
         STATS[LEARNT].fetch_add(1, Ordering::Relaxed);
         store_line(&format_gfx(&r));
+        GFX_RECORDED.fetch_add(1, Ordering::Relaxed);
     }
     // (A recipe learned before its programs' code was kept, GTA VI's 2,396 of them, keeps it
     // now: `translate_ahead` and `early` make only recipes whose code is there.)
@@ -2669,12 +2684,12 @@ fn differs(g: &Spec, a: &Spec) -> usize {
     }
 }
 
-/// One status line ("" when off).
+/// Preparation status, including graphics capture failures when preparation is off.
 pub fn status() -> String {
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     if TR_ONLY.load(Ordering::Relaxed) {
         let a: Vec<u64> = TR_AHEAD.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-        return format!("    translated ahead (a new translation store, `DS_TR_AHEAD`): {} compute programs and {} graphics pipelines' stages ({:.1} s of the workers)\n", a[0], a[1], a[2] as f64 / 1e9);
+        return format!("    translated ahead (a new translation store, `DS_TR_AHEAD`): {} compute programs and {} graphics pipelines' stages ({:.1} s of the workers)\n", a[0], a[1], a[2] as f64 / 1e9) + &gfx_record_line();
     }
     if LIVE_ONLY.load(Ordering::Relaxed) {
         let a: Vec<u64> = LIVE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
@@ -2695,10 +2710,10 @@ pub fn status() -> String {
             a[0] + a[4],
             s[LEARNT],
             s[CODES_KEPT]
-        );
+        ) + &gfx_record_line();
     }
     if s[OBJECTS] == 0 || super::tune::precompile() == 0 {
-        return String::new();
+        return gfx_record_line();
     }
     let diffs: Vec<String> = DIFF_NAMES.iter().enumerate().filter(|(k, _)| s[DIFF + k] > 0).map(|(k, n)| format!("{n} {}", s[DIFF + k])).collect();
     let m: Vec<u64> = MODIFIER.iter().map(|c| c.load(Ordering::Relaxed)).collect();
@@ -2789,7 +2804,7 @@ pub fn status() -> String {
         m[1],
         m[2],
         m[3]
-    )
+    ) + &gfx_record_line()
 }
 
 #[cfg(test)]
@@ -2972,6 +2987,31 @@ mod tests {
     }
 
     #[test]
+    fn graphics_recording_reports_rejected_stages() {
+        const NAME: &str = "gpu::precompile::tests::graphics_recording_reports_rejected_stages";
+        const CHILD: &str = "PRISM_RECORD_FAILURE_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"]).env(CHILD, "1").status().unwrap().success());
+            return;
+        }
+        let code = [0xBF81_0000];
+        let h = super::super::shaders::hash_words(&code);
+        let mut tr = super::super::shaders::translate_code_unkept(&code, h, Spec { stage: rdna::translate::Stage::Vertex, ..Spec::compute([1, 1, 1]) }).unwrap();
+        tr.spec.fused_back = 0x100;
+        let state = super::super::exec::GfxState { rect: false, colors: [0; 8], blend: [0; 8], masks: [0; 8], depth: 0, topology_class: 0, depth_clamp: 0, fill: 0 };
+        learn_gfx((&tr, 0), None, &state);
+        tr.spec.fused_back = 0;
+        tr.spec.learn = Learn::Tables(Learn::MOST + 1);
+        assert!(StageSeen::recorded(&tr, h, None).is_none());
+        tr.spec.learn = Learn::No;
+        tr.program_hash ^= 1;
+        assert!(StageSeen::recorded(&tr, h, None).is_none());
+        assert_eq!(GFX_NOT_RECORDED.each_ref().map(|n| n.load(Ordering::Relaxed)), [1, 1, 1]);
+        let report = gfx_record_line();
+        assert!(report.contains("1 missing fused source") && report.contains("1 stage Specs not round-tripping") && report.contains("1 unknown plan modes"), "{report}");
+    }
+
+    #[test]
     fn exact_mesh_recipe_keeps_specs_state_and_link_parts() {
         let mut spec = Spec::compute([128, 1, 1]);
         spec.stage = rdna::translate::Stage::Vertex;
@@ -3091,7 +3131,16 @@ mod tests {
                 let (spec, _) = gfx_specs(&r, 0, 0).unwrap();
                 let tr = stored_stage(r.vs, &r.vs_seen, 0, spec).unwrap();
                 assert_eq!(tr.key.to_string(), std::fs::read_to_string(root.join("expected-key")).unwrap());
+                // Remove the recipe while keeping its binary: a draw loading that binary
+                // must learn the missing recipe too, without a source compile.
+                *GFX.lock() = Some(GfxLearned::default());
+                std::fs::write(root.join("shader-specs.txt"), "").unwrap();
+                super::super::shaders::remember_fused(0, r.vs, 0, r.vs_seen.fused.unwrap());
                 super::super::exec::draw::replay_gfx_for_test((&tr, 0), None, &r.state).unwrap();
+                assert!(super::super::aside::flush(std::time::Duration::from_secs(5)));
+                assert_eq!(GFX_RECORDED.load(Ordering::Relaxed), 1, "a stored binary without its recipe must be recorded");
+                let line = std::fs::read_to_string(root.join("shader-specs.txt")).unwrap();
+                assert!(line.lines().filter_map(|l| l.strip_prefix("G ")).filter_map(parse_gfx).any(|back| back == r));
                 let report = super::super::pcache::reuse_report();
                 println!("mesh recipe lookup: {report}");
                 assert_eq!(report["binary_hits"], 1);

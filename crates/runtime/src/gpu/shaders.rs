@@ -6375,6 +6375,35 @@ pub(crate) fn fused_code(addr: u64, hash: u64) -> Option<(FusedCode, u64)> {
     FUSED_CODE.lock().as_ref().and_then(|m| m.get(&(addr, hash)).copied())
 }
 
+/// A cached link may run at another address. Record that identity once per thread,
+/// without taking the global metadata lock for every draw of the same pair.
+pub(super) fn remember_fused(addr: u64, hash: u64, back: u64, source: FusedCode) -> bool {
+    use std::cell::RefCell;
+    thread_local! {
+        static SEEN: RefCell<std::collections::HashSet<(u64, u64, u64)>> = RefCell::new(Default::default());
+    }
+    let first = SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        let key = (addr, hash, back);
+        if s.contains(&key) { return false; }
+        if s.len() >= 4096 { s.clear(); }
+        s.insert(key)
+    });
+    if first { FUSED_CODE.lock().get_or_insert_with(HashMap::new).insert((addr, hash), (source, back)); }
+    first
+}
+
+#[test]
+fn a_fused_link_records_new_addresses_without_relocking_each_draw() {
+    let source = FusedCode { front: 0x1234, back: 0x5678, offset: 0x100 };
+    let hash = source.hash();
+    assert!(remember_fused(0x5000, hash, 0x5100, source));
+    for _ in 0..1000 { assert!(!remember_fused(0x5000, hash, 0x5100, source)); }
+    assert!(remember_fused(0x6000, hash, 0x6100, source));
+    assert_eq!(fused_code(0x5000, hash), Some((source, 0x5100)));
+    assert_eq!(fused_code(0x6000, hash), Some((source, 0x6100)));
+}
+
 fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64) -> (Arc<Local<Vec<rdna::Inst>>>, u64, u32) {
     use std::cell::RefCell;
     thread_local! {
@@ -6402,7 +6431,7 @@ fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, 
     // `USER_ADDR`; translations stored before stay unused.)
     let source = FusedCode { front: code_hash, back: back_hash, offset: off };
     let hash = source.hash();
-    FUSED_CODE.lock().get_or_insert_with(HashMap::new).insert((addr, hash), (source, back));
+    remember_fused(addr, hash, back, source);
     if let Some(v) = LINKED.with(|m| m.borrow().get(&key).cloned()) {
         return (Arc::new(Local(v)), hash, off as u32);
     }
