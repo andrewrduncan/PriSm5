@@ -230,6 +230,7 @@ struct Res {
     /// A read-only image table the lane takes (`lean_tables`): its instructions' facts, and whether
     /// the plan lists records that pick its entries (then taken only when listed whole).
     table: Option<(super::ImageFacts, bool)>,
+    image_dim: Option<super::ImageDimKey>,
 }
 
 /// A scalar load: `dwords` at `off` from `from`; `data`: `Plan::load_data`.
@@ -734,7 +735,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         let delegate = lean_expr() && r.dwords.len() <= 8 && r.dwords.iter().any(no_rule) && r.dwords.iter().zip(&words).all(|(p, w)| !matches!(w, Word::Bad) || no_rule(p));
         let parts = if delegate { part_numbers(&mut nodes, &r.dwords) } else { None };
         let expr = matches!(r.dwords.first(), Some(Prov::Expr(_)));
-        res.push(Res { parts, expr, kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords), table });
+        res.push(Res { parts, expr, kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords), table, image_dim: super::image_dim_key(key, insts, &plan, i, stage) });
     }
     #[cfg(test)]
     drop(plan_resources);
@@ -1282,6 +1283,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let nres = lp.res.len();
     let mut resources = pool::resolved(nres);
     let mut res_addrs = pool::addrs(nres);
+    let mut dim_checks = Vec::new();
     specs.clear();
     let mut picks: Vec<(usize, Vec<u32>)> = Vec::new();
     let compute = stage == Stage::Compute;
@@ -1384,6 +1386,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
             ResKind::Image => {
                 let t = Tsharp::decode(&w);
+                super::keep_image_dim_check(&mut dim_checks, i, t, r.image_dim);
+                let dim_key = r.image_dim.filter(|_| super::image_dim_keys());
                 // (A picked T# naming no usable texture is a null image with its instructions'
                 // dimension on the full path: left to it.)
                 if r.delegate && !r.written && matches!(lp.plan.resources[i].dwords[0], Prov::Expr(_)) && (!t.has_address() || super::super::images::vk_format(t.format).is_none() || t.dim().is_none()) {
@@ -1394,15 +1398,15 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 // (None bound, as the full path has it: `ResKind::Image` in `prepare`. The
                 // dimension is known once that path met such a slot of this program.)
                 let dim = t.dim().filter(|_| t.has_address());
-                let none = dim.is_none() || !r.written && (t.is_fmask() || super::odd_null() && super::super::images::vk_format(t.format).is_none());
+                let none = dim_key.is_some_and(|k| dim.is_some_and(|d| !super::dim_fits_strict(k.inst, d))) || dim.is_none() || !r.written && (t.is_fmask() || super::odd_null() && super::super::images::vk_format(t.format).is_none());
                 if none {
-                    let known = if !r.written || super::super::hal::caps().null_images { super::table_dim_known(lp.key, i) } else { None };
+                    let known = if let Some(k) = dim_key { Some(k.dim) } else if !r.written || super::super::hal::caps().null_images { super::table_dim_known(lp.key, i) } else { None };
                     let Some(dim) = known else {
                         FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
                         fail(resources, res_addrs);
                         return None;
                     };
-                    let (dim, class) = if r.written { (dim, translate::NumClass::Float) } else { super::null_shape(lp.key, i, dim) };
+                    let (dim, class) = if r.written { (dim, translate::NumClass::Float) } else { super::image_null_shape(lp.key, i, dim, dim_key) };
                     specs.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                     resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
                     continue;
@@ -1421,6 +1425,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 } else {
                     dim
                 };
+                let dim = dim_key.map_or(dim, |k| super::image_key_dim(k, dim));
                 let order = if r.written { super::super::images::shader_order(t.format, t.dst_sel) } else { 0 };
                 specs.push(ResSpec::Image { dim, class: super::num_class(t.format), depth: true, order });
                 resources.push(Resolved::Image(t));
@@ -1607,7 +1612,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     if parted {
         PARTED.fetch_add(1, Ordering::Relaxed);
     }
-    let found = Arc::new(Found { insts: insts.clone(), tr, resources, res_addrs, reads, words, unread, data_loads });
+    let found = Arc::new(Found { insts: insts.clone(), tr, resources, res_addrs, reads, words, unread, data_loads, dim_checks });
     mark(4);
     if phases {
         PHASE_LOCAL.with(|c| {

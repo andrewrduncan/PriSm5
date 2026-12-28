@@ -1727,6 +1727,40 @@ thread_local! {
     static DUMMY_VIEWS: std::cell::RefCell<[[Option<hal::ImageView>; 5]; 3]> = const { std::cell::RefCell::new([[None; 5]; 3]) };
 }
 
+/// A compatible sampled view chosen by the instruction, without changing the image memory.
+fn instruction_view(t: &Tsharp, want: Option<hal::ViewDim>, storage: bool) -> Option<(hal::ViewDim, u32, u32)> {
+    use hal::ViewDim as D;
+    match (t.ty, want) {
+        (11, Some(D::D2Array)) => Some((D::D2Array, t.base_array, t.depth.saturating_sub(t.base_array).max(1))),
+        (8, Some(D::D2Array)) if !storage => Some((D::D2Array, 0, 1)),
+        (9, Some(D::D2Array)) => Some((D::D2Array, 0, 1)),
+        (12, Some(D::D2)) if !storage => Some((D::D2, t.base_array, 1)),
+        (13, Some(D::D2)) => Some((D::D2, t.base_array, 1)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn declared_sample_views_keep_the_right_faces_and_layers() {
+    use hal::ViewDim as D;
+    let mut t = Tsharp::decode(&[0; 8]);
+    t.ty = 11; t.depth = 18; t.base_array = 6;
+    assert_eq!(instruction_view(&t, Some(D::Cube), false), None, "cube arrays retain every slice");
+    assert_eq!(instruction_view(&t, Some(D::Cube), true), None, "storage path stays unchanged");
+    assert_eq!(instruction_view(&t, Some(D::D2Array), false), Some((D::D2Array, 6, 12)));
+    for ty in [8, 9] {
+        t.ty = ty;
+        assert_eq!(instruction_view(&t, Some(D::D2Array), false), Some((D::D2Array, 0, 1)));
+    }
+    for ty in [12, 13] {
+        t.ty = ty; t.base_array = 3;
+        assert_eq!(instruction_view(&t, Some(D::D2), false), Some((D::D2, 3, 1)));
+    }
+    t.ty = 9;
+    assert_eq!(instruction_view(&t, Some(D::Cube), false), None, "a 2D placeholder is not a cube");
+}
+
 /// The dimension of the view bound for an image without a texture, whose program declares `dim`.
 fn dummy_dim(dim: rdna::translate::ImageDim) -> hal::ViewDim {
     use rdna::translate::ImageDim as D;
@@ -24420,14 +24454,8 @@ impl Images {
         let _ = levels;
         let (vt, base_layer, layer_count) = if key.ty3d {
             (hal::ViewDim::D3, 0, 1)
-        } else if t.ty == 11 && want == Some(hal::ViewDim::D2Array) {
-            // Exact cube texel loads: the same image, format, mip range and swizzle, with
-            // one array layer per face. Integer coordinates are relative to BASE_ARRAY.
-            (hal::ViewDim::D2Array, t.base_array, t.depth.saturating_sub(t.base_array).max(1))
-        } else if t.ty == 9 && want == Some(hal::ViewDim::D2Array) {
-            (hal::ViewDim::D2Array, 0, 1)
-        } else if t.ty == 13 && want == Some(hal::ViewDim::D2) {
-            (hal::ViewDim::D2, t.base_array, 1)
+        } else if let Some(view) = instruction_view(t, want, storage) {
+            view
         } else {
             match t.ty {
                 11 => match t.cube_faces() {

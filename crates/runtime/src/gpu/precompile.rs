@@ -73,6 +73,12 @@ struct Seen {
 }
 
 impl Seen {
+    fn key_resources(&mut self, code: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan) {
+        let mut spec = self.spec(0, code);
+        super::shaders::key_learned_spec(code, insts, plan, &mut spec);
+        self.resources = spec.resources;
+    }
+
     /// The spec it stands for, of the program `code_hash` at `addr`.
     fn spec(&self, addr: u64, code_hash: u64) -> Spec {
         let s = super::shaders::compute_spec(addr, code_hash, self.rsrc2, self.local, self.wave64, self.resources.clone(), self.batched);
@@ -266,7 +272,7 @@ fn live_done() {
 /// 498 graphics pipelines at their draw in its first cutscenes (fb1, 2026-12-20: 8.8 s and
 /// 5.1 s on the command processors, nearly all made from stored binaries). From the session's
 /// start the precompile workers, at the lowest priority, now make and keep the pipelines the
-/// last sessions used (`pipeuse::ahead_rank`: `DS_PIPE_AHEAD_SESSIONS`, 2) whose binaries the
+/// last sessions used (`pipeuse::ahead_rank`: `DS_PIPE_AHEAD_SESSIONS`, 1) whose binaries the
 /// pipeline store holds, in the order of their first use then: from the exact key specs
 /// (compute) and the learned recipes (graphics) with the programs' kept code. Never a compile:
 /// one not stored stays with its first use. Needs no shader objects (a title may create none).
@@ -344,7 +350,8 @@ fn gfx_specs(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) -> Option<(Spec, Option<
 /// exact key specs (`pipelines_ahead`).
 fn live_code(h: u64) {
     let Some(code) = code_of(h) else { return };
-    let specs: Vec<Spec> = EXACT.lock().as_ref().map(|m| m.iter().filter(|((eh, _), _)| *eh == h).map(|(_, s)| s.clone()).collect()).unwrap_or_default();
+    let mut specs: Vec<Spec> = EXACT.lock().as_ref().map(|m| m.iter().filter(|((eh, _), _)| *eh == h).map(|(_, s)| s.clone()).collect()).unwrap_or_default();
+    specs.sort_by_key(|s| super::exec::compute_ahead_rank(super::shaders::key_for_spec(h, s)));
     for spec in specs {
         if super::exec::compute_ahead_rank(super::shaders::key_for_spec(h, &spec)).is_none() {
             continue;
@@ -1590,10 +1597,10 @@ fn run(addr: u64) {
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
         if let Ok((insts, plan, _)) = super::shaders::stage_plan(addr, user_sgprs, 0) {
             super::shaders::traces(code_hash, &insts);
+            s.key_resources(code_hash, &insts, &plan);
             if !fits(code_hash, &insts, &plan, &s) {
                 continue;
             }
-            super::shaders::key_learned(code_hash, &insts, &plan, &mut s.resources);
         }
         let spec = s.spec(addr, code_hash);
         for spec in super::shaders::dispatch_variants(spec) {
@@ -1682,7 +1689,7 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32]) -> Vec<Spec> {
                 plans.len() - 1
             }
         };
-        super::shaders::key_learned(h, &insts, &plans[k].1, &mut s.resources);
+        s.key_resources(h, &insts, &plans[k].1);
         let spec = s.spec(0, h);
         for spec in super::shaders::dispatch_variants(spec) {
             if !done.contains(&spec) {
@@ -1726,10 +1733,10 @@ fn run_code(h: u64) {
                     plans.len() - 1
                 }
             };
+            s.key_resources(h, insts, &plans[k].1);
             if !fits(h, insts, &plans[k].1, &s) {
                 continue;
             }
-            super::shaders::key_learned(h, insts, &plans[k].1, &mut s.resources);
         }
         let spec = s.spec(0, h);
         for spec in super::shaders::dispatch_variants(spec) {
