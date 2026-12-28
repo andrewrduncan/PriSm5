@@ -448,7 +448,8 @@ fn vs_listed(cp: &Cp) -> bool {
 /// layer 0; every mip of an integer texture: a virtual texture's page table; a wide atlas as
 /// each of its cached images holds it), at the first draw or dispatch of each program in the
 /// frame. Targets a frame uses again for something else are gone by its end. A selector is a
-/// hex address or `=<hex>`, the hash of the program's start (`emucheck`'s).
+/// hex address, `=<hex>` for the hash of its first 256 bytes (`emucheck`'s), or
+/// `#<hex>` for its whole code hash (the shader store's).
 #[derive(Default)]
 struct InputSelectors {
     addresses: Vec<u64>,
