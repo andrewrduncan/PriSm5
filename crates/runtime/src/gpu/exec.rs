@@ -198,11 +198,10 @@ fn snapshot_omitted_user_table(cp: &Cp, frame: u64) {
     let selected = PROGRAMS.get_or_init(|| std::env::var("DS_SKIP_SNAPSHOTS").unwrap_or_default().split(',')
         .filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect());
     let program = cs_addr(cp);
-    if !selected.contains(&program) { return; }
+    if !selected.contains(&program) || DEVICE_LOST.load(Ordering::Relaxed) { return; }
     let rsrc2 = cp.reg(Space::Sh, 0x213);
     let n = ((rsrc2 >> 1) & 0x1f) | (((rsrc2 >> 27) & 1) << 5);
-    let at = (cp.reg(Space::Sh, 0x241) as u64) << 32 | cp.reg(Space::Sh, 0x240) as u64;
-    if n < 2 || at == 0 { return; }
+    let Some(at) = super::capture::user_table(n, cp.reg(Space::Sh, 0x240), cp.reg(Space::Sh, 0x241)) else { return; };
     let Some(len) = [8192u64, 4096, 2048, 1024, 512, 256].into_iter().find(|&n| super::cp::guest_readable(at, n)) else { return; };
     static SEEN: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashSet<(u64,u64,u64)>>> = std::sync::OnceLock::new();
     if !SEEN.get_or_init(Default::default).lock().insert((frame, program, at)) { return; }

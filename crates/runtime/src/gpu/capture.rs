@@ -1406,7 +1406,7 @@ pub fn dispatch(cp: &Cp, what: &str) {
 
 /// The address of a compute program's user-data table: user SGPRs 0 and 1 hold it (low, high), when
 /// the program has at least two.
-fn user_table(user_sgprs: u32, lo: u32, hi: u32) -> Option<u64> {
+pub(super) fn user_table(user_sgprs: u32, lo: u32, hi: u32) -> Option<u64> {
     let at = (hi as u64) << 32 | lo as u64;
     (user_sgprs >= 2 && at != 0).then_some(at)
 }
