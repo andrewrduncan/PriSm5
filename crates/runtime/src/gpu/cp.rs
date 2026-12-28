@@ -9661,6 +9661,9 @@ impl Cp {
             }
             Op::Dispatch(dispatch) => {
                 DISPATCHES.fetch_add(1, Ordering::Relaxed);
+                // Before indirect-argument handling: zero groups must not hide a missing tree.
+                let cs = ((self.reg(Space::Sh, 0x20C) as u64) | ((self.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8;
+                super::treecheck::census(self, cs);
                 let mut indirect_groups = None;
                 let mut indirect_extra: Option<[u32; 2]> = None;
                 let mut gpu_read = false;

@@ -15133,6 +15133,7 @@ fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, ac
     });
     let mut q = BATCHES.lock();
     let seq = NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
+    super::treecheck::note_batch(seq, name, &shaders);
     #[cfg(target_os = "linux")]
     if _native_tracked_effect || !actions.is_empty() || !checks.is_empty() || !gpu_labels.is_empty() {
         note_native_handoff_effect(seq);
@@ -15229,6 +15230,9 @@ static SUBMIT_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 /// for a fence only once its batch was submitted).
 static SUBMITTED: Mutex<u64> = Mutex::new(0);
 static SUBMITTED_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// All device queues, unlike `submitted_seq` (main queue only).
+pub(super) fn submitted_prefix() -> u64 { *SUBMITTED.lock() }
 
 fn note_submitted(seq: u64) {
     let mut g = SUBMITTED.lock();

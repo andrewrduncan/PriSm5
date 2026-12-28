@@ -52,6 +52,121 @@ pub(super) fn at_dispatch(cp: &Cp, cs: u64) {
     }
 }
 
+/// Opt-in, bounded guest-header census; no GPU wait, readback or full tree walk.
+/// Entries are `cs:sgpr:offset`, separated by commas. Addresses/offsets are hex.
+pub(super) fn census(cp: &Cp, cs: u64) {
+    use std::sync::OnceLock;
+    static CFG: OnceLock<Vec<(u64, u32, u64)>> = OnceLock::new();
+    let cfg = CFG.get_or_init(|| std::env::var("DS_TREE_CENSUS").unwrap_or_default().split(',').filter_map(|entry| {
+        let mut p = entry.split(':');
+        let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+        let cs = hex(p.next()?)?;
+        let sgpr = p.next()?.parse::<u32>().ok()?;
+        let offset = hex(p.next()?)?;
+        (sgpr <= 14 && offset <= u32::MAX as u64 && p.next().is_none()).then_some((cs, sgpr, offset))
+    }).collect());
+    if !cfg.iter().any(|e| e.0 == cs) { return; }
+    let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+    static LAST: parking_lot::Mutex<BTreeMap<(String, u64, u32, u64), u64>> = parking_lot::Mutex::new(BTreeMap::new());
+    for &(_, sgpr, offset) in cfg.iter().filter(|e| e.0 == cs) {
+        if LAST.lock().insert((cp.name.clone(), cs, sgpr, offset), flip) == Some(flip) { continue; }
+        let started = std::time::Instant::now();
+        let mut m = Guest::default();
+        let table = cp.reg(Space::Sh, 0x240 + sgpr) as u64 | (cp.reg(Space::Sh, 0x241 + sgpr) as u64 & 0xffff) << 32;
+        let top = m.u64(table + offset).unwrap_or(0);
+        let summary = header_census(&mut m, top);
+        let done = super::exec::completed_seq();
+        let submitted = super::exec::submitted_prefix();
+        let writer = if top != 0 { super::exec::pending_writes(top, 128) } else { None };
+        let builds = batch_counts(submitted, done);
+        crate::info!("tree census: flip {flip} queue {} cs {cs:#x} user {sgpr}+{offset:#x} top {top:#x} guest-only {summary:?}; top_header_pending_writer {writer:?}; submitted_prefix {submitted} completed_prefix {done}; builder_guest_commands queued/submitted/completed {builds:?}; {} us", cp.name, started.elapsed().as_micros());
+    }
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct HeaderCensus {
+    count: Option<u32>,
+    inspected: u32,
+    unread_instances: u32,
+    null_bottom: u32,
+    unique_bottom: u32,
+    unread_roots: u32,
+    zero_roots: u32,
+    empty_box_roots: u32,
+    invalid_root_kind: u32,
+    /// Hash of instance-index, bottom pointer and root; not a geometry identity.
+    links_hash: u64,
+    truncated: bool,
+}
+
+fn header_census(m: &mut dyn Memory, top: u64) -> HeaderCensus {
+    let mut s = HeaderCensus::default();
+    if top == 0 || top >= (1u64 << 48) - 128 { return s; }
+    s.count = m.u32(top + 0x70);
+    let (Some(count), Some(offset)) = (s.count, m.u64(top + 0x30)) else { return s; };
+    const LIMIT: u32 = 8192;
+    s.truncated = count > LIMIT;
+    let mut roots = HashSet::new();
+    s.links_hash = 0xcbf29ce484222325;
+    for k in 0..count.min(LIMIT) {
+        let Some(at) = top.checked_add(offset).and_then(|a| a.checked_add(128 * k as u64)) else { s.unread_instances += 1; continue; };
+        let (Some(p), Some(root)) = (m.u64(at + 48), m.u32(at + 56)) else { s.unread_instances += 1; continue; };
+        s.inspected += 1;
+        let base = (p & ((1 << 54) - 1)) << 3;
+        for w in [k as u64, base, root as u64] { s.links_hash = (s.links_hash ^ w).wrapping_mul(0x100000001b3); }
+        if base == 0 { s.null_bottom += 1; continue; }
+        if !roots.insert((base, root)) { continue; }
+        if root & 7 > 5 { s.invalid_root_kind += 1; continue; }
+        let at = base + (root & !7) as u64 * 8;
+        let words: Option<Vec<u32>> = (0..4).map(|k| m.u32(at + 4 * k)).collect();
+        match words {
+            None => s.unread_roots += 1,
+            Some(w) if w.iter().all(|&w| w == 0) => s.zero_roots += 1,
+            Some(w) if root & 7 >= 4 && w.iter().all(|w| NONE.contains(w)) => s.empty_box_roots += 1,
+            _ => (),
+        }
+    }
+    s.unique_bottom = roots.len() as u32;
+    s
+}
+
+// Guest commands can join one physical dispatch. Completion is the conservative global
+// batch prefix, including CP effects; these are NOT engine worklist-job or dispatch counts.
+struct BuildCounts {
+    completed: u64,
+    pending: std::collections::VecDeque<(u64, u64)>,
+}
+impl BuildCounts {
+    fn counts(&mut self, submitted: u64, done: u64) -> [u64; 3] {
+        while self.pending.front().is_some_and(|e| e.0 <= done) {
+            self.completed += self.pending.pop_front().unwrap().1;
+        }
+        let mut n = [self.completed; 3];
+        for &(seq, count) in &self.pending {
+            n[0] += count;
+            if seq <= submitted { n[1] += count; }
+        }
+        n
+    }
+}
+static BUILD_BATCHES: parking_lot::Mutex<BuildCounts> = parking_lot::Mutex::new(BuildCounts { completed: 0, pending: std::collections::VecDeque::new() });
+pub(super) fn note_batch(seq: u64, queue: &str, shaders: &[u64]) {
+    static ADDRS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let addrs = ADDRS.get_or_init(|| std::env::var("DS_BUILD_CENSUS").unwrap_or_default().split(',').filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect());
+    if addrs.is_empty() { return; }
+    let n = shaders.iter().filter(|s| addrs.contains(s)).count() as u64;
+    if n == 0 { return; }
+    let mut b = BUILD_BATCHES.lock();
+    b.counts(0, super::exec::completed_seq());
+    if b.pending.len() >= 65536 { crate::warn!("build census: pending batch limit reached, counts incomplete"); return; }
+    b.pending.push_back((seq, n));
+    crate::info!("build census: flip {} queue {queue} batch {seq} selected_guest_commands {n}", crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1);
+}
+
+fn batch_counts(submitted: u64, done: u64) -> [u64; 3] {
+    BUILD_BATCHES.lock().counts(submitted, done)
+}
+
 /// Memory read by address, None where there is none.
 trait Memory {
     fn u32(&mut self, a: u64) -> Option<u32>;
@@ -214,6 +329,43 @@ mod tests {
     use super::*;
     const NIL: u32 = NONE[0];
     const LAST: u32 = 1 << 31 | 5;
+
+    #[test]
+    fn build_counts_separate_queued_submitted_and_completed_commands() {
+        let mut b = BuildCounts { completed: 0, pending: [(2, 7), (4, 3), (6, 5)].into() };
+        assert_eq!(b.counts(4, 1), [15, 10, 0]);
+        assert_eq!(b.counts(6, 3), [15, 15, 7]);
+        assert_eq!(b.pending.len(), 2);
+        assert_eq!(b.counts(6, 6), [15, 15, 15]);
+        assert!(b.pending.is_empty());
+        b.pending.push_back((8, 2));
+        assert_eq!(b.counts(6, 6), [17, 15, 15]);
+        assert_eq!(b.counts(8, 8), [17, 17, 17]);
+    }
+
+    #[test]
+    fn header_census_counts_actual_instances_and_bounds_missing_memory() {
+        struct Sparse(BTreeMap<u64, u32>);
+        impl Memory for Sparse {
+            fn u32(&mut self, a: u64) -> Option<u32> { self.0.get(&a).copied() }
+        }
+        let mut m = Sparse(BTreeMap::from([
+            (0x1030, 0x800), (0x1034, 0), (0x1070, 3),
+            (0x1830, 0x800), (0x1834, 0), (0x1838, ROOT),
+            (0x18b0, 0), (0x18b4, 0), (0x18b8, ROOT),
+            (0x4100, 30), (0x4104, 30), (0x4108, 30), (0x410c, 30),
+        ]));
+        let s = header_census(&mut m, 0x1000);
+        assert_eq!((s.count, s.inspected, s.unread_instances), (Some(3), 2, 1));
+        assert_eq!((s.unique_bottom, s.null_bottom, s.empty_box_roots), (1, 1, 1));
+        assert_eq!((s.zero_roots, s.unread_roots), (0, 0));
+        assert!(!s.truncated);
+        m.0.insert(0x1070, u32::MAX);
+        let s = header_census(&mut m, 0x1000);
+        assert!(s.truncated);
+        assert_eq!(s.inspected + s.unread_instances, 8192);
+        assert_eq!(header_census(&mut m, u64::MAX), HeaderCensus::default());
+    }
 
     struct Words(BTreeMap<u64, u32>);
     impl Memory for Words {
