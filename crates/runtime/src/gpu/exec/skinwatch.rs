@@ -25,7 +25,7 @@ pub(super) fn wanted(addr: u64) -> bool {
     !STOP.load(Ordering::Acquire) && selector().is_some_and(|h| super::super::emucheck::starts_with_code(addr, &[h]))
 }
 
-/// CPU address selection is bounded to four lanes and never writes guest memory.
+/// CPU address selection is bounded to the first wave and never writes guest memory.
 #[derive(Default)]
 struct Select {
     reads: BTreeMap<u64, u32>,
@@ -119,7 +119,7 @@ pub(super) fn prepare(e: &Exec, cp: &Cp, p: &Prepared, bound: &Bound, initiator:
     let count = u32_at(task + 0x38).ok_or("unmapped vertex count")?;
     if count == 0 { return Err("zero vertices".into()); }
     let (code, _) = shaders::program(p.addr)?;
-    // This selected family has independent per-vertex lanes. Four lanes preserve vertex IDs 0..3;
+    // This selected family has independent per-vertex lanes. A prefix keeps the original vertex IDs;
     // no title dispatch is replaced or run with a different size.
     let mut launch = rdna::emu::Launch { wave64: initiator & (1 << 15) == 0, local_size: [4, 1, 1],
         rsrc2: cp.reg(Space::Sh, 0x213), user: user.clone(), group: [0; 3], threads: [0; 3],
@@ -146,7 +146,7 @@ pub(super) fn prepare(e: &Exec, cp: &Cp, p: &Prepared, bound: &Bound, initiator:
     let mut probe = Probe { lease: Some(lease), copies: Vec::new(), expected: selected.reads, bytes: 0,
         id: IDS.fetch_add(1, Ordering::Relaxed), flip: super::super::capture::flips(), program: p.addr,
         batch: e.batch_count, command: e.cmd().as_raw(), queue: e.name.clone(), field, count, task, selection_lanes, cpu_sample: None, user, sgpr: p.sgpr_data.clone(), float_positions: field & 0x2000_0000 != 0 };
-    // Coalesce adjacent dwords, not gaps: every captured input was selected by an actual read.
+    // Coalesce adjacent dwords, not gaps: selected reads and explicit task selection guards.
     let addresses: Vec<_> = probe.expected.keys().copied().collect();
     let mut at = 0;
     while at < addresses.len() {
@@ -247,7 +247,7 @@ fn complete(mut probe: Probe) {
     if list.len() > MAX_REPORTS { list.pop_front(); }
     if nan && r.triggered.is_none() {
         r.triggered = Some(key.clone()); STOP.store(true, Ordering::Release);
-        crate::warn!("skin watch TRIGGER queue {} batch {}: canonical ffc00000 output; first four vertices only; no added CPU wait", key.0, key.1);
+        crate::warn!("skin watch TRIGGER queue {} batch {}: canonical ffc00000 output; first four plus used first-wave vertices; no added CPU wait", key.0, key.1);
     }
     if r.triggered.as_ref() == Some(&key) {
         let list = r.batches.remove(&key).unwrap_or_default();
@@ -260,7 +260,7 @@ fn report(e: &Completed) {
     text.push_str(&format!("changed_sgpr_words={} selection_lanes={}\n", e.changed_sgpr, p.selection_lanes));
     if let Some(bytes) = &p.cpu_sample {
         let words: Vec<_> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-        text.push_str(&format!("CPU four-lane output at recording={words:08x?}; this is a prediction, not GPU data\n"));
+        text.push_str(&format!("CPU first-four output at recording={words:08x?}; this is a prediction, not GPU data\n"));
     }
     for copy in &p.copies {
         let s = &copy.sample;
@@ -271,7 +271,7 @@ fn report(e: &Completed) {
         text.push_str(&format!("{} {:#x}+{:#x} actual_bound={} gpu={:08x?}\nwrite_history={}\ncpu_write_history={:?}\n", s.role, s.address, s.size, s.bound, words,
             super::super::writehist::near(s.address, s.size), super::super::replay::recent_writes_near(s.address, s.size)));
     }
-    text.push_str("Only unchanged selection words validate CPU-chosen sample addresses. Inputs are partial: finite samples do not prove every skinning input finite. Unbound samples are labelled; indirect global stores are absent from write_history.\n");
+    text.push_str("Unchanged selection and SGPR words are necessary checks for the CPU-chosen addresses, not proof that every input was good. Inputs are partial: finite samples do not prove every skinning input finite. Unbound samples are labelled; indirect global stores are absent from write_history. Histories are queried at completion and may include later-recorded work; they are not GPU dependency proof.\n");
     if let Some(dir) = crate::run_dir() { let path = dir.join(format!("skin-watch-{:06}.txt", p.id)); if let Err(v) = std::fs::write(&path, &text) { crate::warn!("skin watch: write {}: {v}", path.display()); } }
     crate::info!("skin watch report launch={} flip={} queue={} batch={} cs={:#x} output_nan={} changed_selection_words={} bytes={}", p.id, p.flip, p.queue, p.batch, p.program, e.nan, e.changed, e.bytes.len());
 }
