@@ -91,13 +91,14 @@ pub static ASYNC_GFX: Setting = Setting {
 };
 
 /// The shader progress (the runtime's `shaderprog`, which reads the choice by this id): a small
-/// box in the picture's corner while a game's shaders are being built (not while finished ones load), how far along and about
-/// how long is left, so stutters and missing graphics then have a reason.
+/// box in the picture's corner while a game's shaders are being built (and, if chosen, while
+/// finished ones load), how far along and about how long is left, so stutters and missing graphics
+/// then have a reason.
 pub static SHADER_PROGRESS: Setting = Setting {
     id: "shader_progress",
     name: "Shader progress",
-    about: "Shows a small box in the corner while a game's shaders are being built: why it stutters or misses graphics for now, and about how long until it smooths out.",
-    choices: &[Choice { key: "auto", label: "Automatic" }, Choice { key: "off", label: "Off" }],
+    about: "Shows a small box in the corner while a game's shaders are being built: why it stutters or misses graphics for now, and about how long until it smooths out. It can also show while shaders built before are only being loaded.",
+    choices: &[Choice { key: "auto", label: "Building only" }, Choice { key: "all", label: "Loading and building" }, Choice { key: "off", label: "Off" }],
     automatic: "auto",
     systems: &["windows", "linux", "macos"],
 };

@@ -13,7 +13,9 @@
 //! second from the overlays (`sample`, `Tracker`):
 //! - a spell begins when a shader is compiled from source, and the box shows once they have been
 //!   for `SHOW_AFTER` (a short compile or two shows nothing); it ends `HIDE_AFTER` after the last
-//!   one. Jobs that only load what an earlier start made never show it;
+//!   one. Jobs that only load what an earlier start made don't show it, unless the player
+//!   chose "Loading and building": then they do, titled "Loading shaders" while nothing was
+//!   compiled for `BUILDING_FOR`, and the count is all the jobs finished and waiting;
 //! - the count is the shaders built in the spell (`pcache::source_builds`; where that isn't
 //!   counted, the jobs finished and waiting);
 //! - the bar is the shaders built and the jobs still waiting: one that turns out to load only
@@ -42,6 +44,8 @@ const HIDE_AFTER: Duration = Duration::from_secs(3);
 const ESTIMATE_AFTER: Duration = Duration::from_secs(3);
 /// "Some graphics may be missing" this long after a draw was last left out.
 const MISSING_FOR: Duration = Duration::from_secs(2);
+/// With loads shown: "Building shaders" this long after a compile last ran, else "Loading shaders".
+const BUILDING_FOR: Duration = Duration::from_secs(2);
 /// The queues are read this often.
 const EVERY: Duration = Duration::from_millis(250);
 
@@ -49,6 +53,8 @@ const EVERY: Duration = Duration::from_millis(250);
 const STILL_FROM: u64 = 3;
 
 static OFF: AtomicBool = AtomicBool::new(false);
+/// Jobs that only load show the box too (the setting's "Loading and building").
+static LOADS: AtomicBool = AtomicBool::new(false);
 /// Seconds since the title's last frame while a compile holds it up (0: it runs).
 static STILL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -73,19 +79,26 @@ pub fn standstill(since_frame: Duration) -> bool {
     still
 }
 
+/// (off, loads shown) by the environment (`0` off, `1` building only, `2` loads too), else the
+/// player's choice.
+fn shows(env: Option<&str>, chosen: Option<&str>) -> (bool, bool) {
+    match env.map(str::trim) {
+        Some("0") => (true, false),
+        Some("1") => (false, false),
+        Some("2") => (false, true),
+        _ => (chosen == Some("off"), chosen == Some("all")),
+    }
+}
+
 /// The setting read again from advanced.txt (at the start, when the panel opens and every 2 s
 /// while it is open); true when it changed.
 pub fn reload() -> bool {
     let env = std::env::var("DS_SHADER_PROGRESS").ok();
     let chosen = crate::hdr::advanced_file().and_then(|f| dsconfig::advanced::SHADER_PROGRESS.chosen_in(&f).map(str::to_string));
-    let off = match env.as_deref().map(str::trim) {
-        Some("0") => true,
-        Some("1") => false,
-        _ => chosen.as_deref() == Some("off"),
-    };
-    let changed = OFF.swap(off, Relaxed) != off;
+    let (off, loads) = shows(env.as_deref(), chosen.as_deref());
+    let changed = (OFF.swap(off, Relaxed) != off) | (LOADS.swap(loads, Relaxed) != loads);
     if changed {
-        crate::info!("shaderprog: {}", if off { "off" } else { "on" });
+        crate::info!("shaderprog: {}", if off { "off" } else if loads { "loading and building" } else { "building only" });
     }
     // (The pause settings are kept and shown with this one.)
     crate::userpause::reload() || changed
@@ -142,8 +155,11 @@ pub struct Shown {
     /// Seconds left, once estimated.
     pub left: Option<u64>,
     pub missing: bool,
-    /// Shaders built from source in this spell (None: not counted on this backend).
+    /// Shaders built from source in this spell (None: all the jobs are counted instead, or this
+    /// backend doesn't count them).
     pub built: Option<u64>,
+    /// The jobs only load what an earlier start made (never without the loads shown).
+    pub loading: bool,
     /// Seconds the picture has stood still waiting for a compile (`standstill`), from `STILL_FROM`.
     pub still: Option<u64>,
     /// The title's time stands still meanwhile (`gpu::shaderpause`).
@@ -168,11 +184,13 @@ pub struct Tracker {
     /// Jobs finished a second, averaged.
     rate: f64,
     last_missing: Option<Instant>,
+    last_building: Option<Instant>,
 }
 
 impl Tracker {
-    /// The sample `s` at `now`: what the box says, None while it doesn't show.
-    pub fn step(&mut self, now: Instant, s: Sample) -> Option<Shown> {
+    /// The sample `s` at `now`: what the box says, None while it doesn't show. With `loads`, jobs
+    /// that only load show it as well.
+    pub fn step(&mut self, now: Instant, s: Sample, loads: bool) -> Option<Shown> {
         let mut busy = s.building > 0;
         let mut built0 = s.built;
         if let Some((t, before)) = self.last {
@@ -190,8 +208,13 @@ impl Tracker {
                 self.last_missing = Some(now);
             }
         }
+        if busy {
+            self.last_building = Some(now);
+        }
         self.last = Some((now, s));
         let missing = self.last_missing.is_some_and(|t| now - t < MISSING_FOR);
+        busy |= loads && (s.waiting > 0 || missing);
+        let loading = loads && self.last_building.is_none_or(|t| now - t >= BUILDING_FOR);
         match &mut self.spell {
             None if busy => {
                 self.spell = Some(Spell { start: now, done0: s.done, built0, last_busy: now });
@@ -205,10 +228,10 @@ impl Tracker {
         if sp.last_busy - sp.start < SHOW_AFTER {
             return None;
         }
-        let built = s.built.zip(sp.built0).map(|(n, n0)| n.saturating_sub(n0));
+        let built = s.built.zip(sp.built0).filter(|_| !loads).map(|(n, n0)| n.saturating_sub(n0));
         let done = built.unwrap_or(s.done.saturating_sub(sp.done0));
         let left = (now - sp.start >= ESTIMATE_AFTER && s.waiting > 0 && self.rate > 0.05).then(|| (s.waiting as f64 / self.rate).ceil() as u64);
-        Some(Shown { done, total: done + s.waiting, left, missing, built, still: None, paused: false })
+        Some(Shown { done, total: done + s.waiting, left, missing, built, loading, still: None, paused: false })
     }
 }
 
@@ -224,7 +247,7 @@ fn shown() -> Option<Shown> {
     {
         return s.clone();
     }
-    let mut s = STATE.lock().get_or_insert_with(Tracker::default).step(now, sample());
+    let mut s = STATE.lock().get_or_insert_with(Tracker::default).step(now, sample(), LOADS.load(Relaxed));
     if let Some(x) = &mut s {
         let still = STILL.load(Relaxed);
         // (From a second on: shorter ones come and go too fast to read.)
@@ -253,7 +276,7 @@ pub fn lines(s: &Shown) -> (String, String, String, Option<String>) {
     };
     let missing = s.missing.then(|| "Some graphics may be missing until then".to_string());
     let count = s.built.map_or_else(|| format!("{} / {}", s.done, s.total), |n| format!("{n} built"));
-    (if s.paused { "Game paused" } else { "Building shaders" }.into(), count, left, missing)
+    (if s.paused { "Game paused" } else if s.loading { "Loading shaders" } else { "Building shaders" }.into(), count, left, missing)
 }
 
 /// The box's picture.
@@ -423,9 +446,9 @@ mod tests {
         let t0 = Instant::now();
         let mut t = Tracker::default();
         let s = |waiting, done, building| Sample { waiting, done, left_out: 0, building, built: Some(done) };
-        assert_eq!(t.step(t0, s(0, 100, 0)), None, "idle");
-        assert_eq!(t.step(at(t0, 250), s(40, 100, 1)), None, "too soon");
-        let shown = t.step(at(t0, 1000), s(36, 104, 1)).expect("shown after SHOW_AFTER");
+        assert_eq!(t.step(t0, s(0, 100, 0), false), None, "idle");
+        assert_eq!(t.step(at(t0, 250), s(40, 100, 1), false), None, "too soon");
+        let shown = t.step(at(t0, 1000), s(36, 104, 1), false).expect("shown after SHOW_AFTER");
         assert_eq!((shown.done, shown.total, shown.left, shown.built), (4, 40, None, Some(4)));
         // Four jobs a second: 20 left take about 5 s.
         let mut done = 104;
@@ -434,16 +457,16 @@ mod tests {
         for i in 1..=16 {
             done += 1;
             waiting -= 1;
-            last = t.step(at(t0, 1000 + i * 250), s(waiting, done, 1));
+            last = t.step(at(t0, 1000 + i * 250), s(waiting, done, 1), false);
         }
         let last = last.unwrap();
         assert_eq!((last.done, last.total), (20, 40));
         let left = last.left.expect("estimated after ESTIMATE_AFTER");
         assert!((4..=7).contains(&left), "{left}");
         // Nothing built since 5 s: still shown until HIDE_AFTER has passed, loads or not.
-        assert!(t.step(at(t0, 5250), s(9, 120, 0)).is_some());
-        assert!(t.step(at(t0, 7750), s(9, 120, 0)).is_some());
-        assert_eq!(t.step(at(t0, 8100), s(9, 120, 0)), None);
+        assert!(t.step(at(t0, 5250), s(9, 120, 0), false).is_some());
+        assert!(t.step(at(t0, 7750), s(9, 120, 0), false).is_some());
+        assert_eq!(t.step(at(t0, 8100), s(9, 120, 0), false), None);
     }
 
     /// Shaders an earlier start built only load: however many, the box stays away, graphics left
@@ -453,8 +476,34 @@ mod tests {
         let t0 = Instant::now();
         let mut t = Tracker::default();
         for i in 0..40 {
-            assert_eq!(t.step(at(t0, i * 250), Sample { waiting: 1543 - i, done: i, left_out: i, building: 0, built: Some(7) }), None);
+            assert_eq!(t.step(at(t0, i * 250), Sample { waiting: 1543 - i, done: i, left_out: i, building: 0, built: Some(7) }, false), None);
         }
+    }
+
+    /// "Loading and building": loads show the box with all the jobs counted, titled by whether
+    /// something was compiled lately.
+    #[test]
+    fn loads_show_when_chosen() {
+        let t0 = Instant::now();
+        let mut t = Tracker::default();
+        let mut said = |ms, building| {
+            let s = Sample { waiting: 9, done: ms / 250, left_out: 0, building, built: Some(0) };
+            t.step(at(t0, ms), s, true).map(|s| (lines(&s).0, lines(&s).1))
+        };
+        assert_eq!(said(0, 0), None);
+        assert_eq!(said(1000, 0), Some(("Loading shaders".into(), "4 / 13".into())));
+        assert_eq!(said(1250, 1).unwrap().0, "Building shaders");
+        assert_eq!(said(2500, 0).unwrap().0, "Building shaders");
+        assert_eq!(said(3500, 0).unwrap().0, "Loading shaders");
+    }
+
+    #[test]
+    fn the_setting_picks_what_shows() {
+        assert_eq!(shows(None, None), (false, false), "building only by itself");
+        assert_eq!(shows(None, Some("auto")), (false, false));
+        assert_eq!(shows(None, Some("all")), (false, true));
+        assert_eq!(shows(None, Some("off")), (true, false));
+        assert_eq!((shows(Some("0"), Some("all")), shows(Some("1"), Some("off")), shows(Some("2"), None)), ((true, false), (false, false), (false, true)));
     }
 
     /// One short compile shows nothing, not even later; a draw left out while shaders are built
@@ -464,18 +513,18 @@ mod tests {
         let t0 = Instant::now();
         let s = |waiting, done, left_out, building| Sample { waiting, done, left_out, building, built: Some(done) };
         let mut t = Tracker::default();
-        assert_eq!(t.step(t0, s(1, 0, 0, 1)), None);
+        assert_eq!(t.step(t0, s(1, 0, 0, 1), false), None);
         for i in 1..20 {
-            assert_eq!(t.step(at(t0, i * 250), s(0, 1, 0, 0)), None);
+            assert_eq!(t.step(at(t0, i * 250), s(0, 1, 0, 0), false), None);
         }
         let mut t = Tracker::default();
-        t.step(t0, s(5, 0, 0, 1));
-        let x = t.step(at(t0, 1000), s(4, 1, 3, 1)).unwrap();
+        t.step(t0, s(5, 0, 0, 1), false);
+        let x = t.step(at(t0, 1000), s(4, 1, 3, 1), false).unwrap();
         assert!(x.missing);
         let (title, count, left, missing) = lines(&x);
         assert_eq!((title.as_str(), count.as_str(), left.as_str()), ("Building shaders", "1 built", "Calculating…"));
         assert_eq!(missing.as_deref(), Some("Some graphics may be missing until then"));
-        let x = t.step(at(t0, 3500), s(3, 2, 3, 1)).unwrap();
+        let x = t.step(at(t0, 3500), s(3, 2, 3, 1), false).unwrap();
         assert!(!x.missing, "no draw left out for MISSING_FOR");
     }
 
@@ -484,8 +533,8 @@ mod tests {
     fn loads_beside_builds_are_not_counted() {
         let t0 = Instant::now();
         let mut t = Tracker::default();
-        t.step(t0, Sample { waiting: 100, done: 0, left_out: 0, building: 1, built: Some(0) });
-        let x = t.step(at(t0, 1000), Sample { waiting: 8, done: 92, left_out: 0, building: 1, built: Some(2) }).unwrap();
+        t.step(t0, Sample { waiting: 100, done: 0, left_out: 0, building: 1, built: Some(0) }, false);
+        let x = t.step(at(t0, 1000), Sample { waiting: 8, done: 92, left_out: 0, building: 1, built: Some(2) }, false).unwrap();
         assert_eq!((x.done, x.total, lines(&x).1), (2, 10, "2 built".to_string()));
     }
 
@@ -497,26 +546,26 @@ mod tests {
         let mut t = Tracker::default();
         let mut x = None;
         for i in 0..5 {
-            x = t.step(at(t0, i * 250), Sample { waiting: 3, done: i, left_out: 0, building: 0, built: Some(i) });
+            x = t.step(at(t0, i * 250), Sample { waiting: 3, done: i, left_out: 0, building: 0, built: Some(i) }, false);
         }
         assert_eq!(x.unwrap().built, Some(4));
         let mut t = Tracker::default();
         let mut x = None;
         for i in 0..5 {
-            x = t.step(at(t0, i * 250), Sample { waiting: 3, done: i, left_out: 0, building: 1, built: None });
+            x = t.step(at(t0, i * 250), Sample { waiting: 3, done: i, left_out: 0, building: 1, built: None }, false);
         }
         assert_eq!(lines(&x.unwrap()).1, "4 / 7");
     }
 
     #[test]
     fn a_paused_title_is_named_with_its_seconds() {
-        let (title, _, left, _) = lines(&Shown { done: 1, total: 2, left: Some(5), missing: false, built: None, still: Some(4), paused: true });
+        let (title, _, left, _) = lines(&Shown { done: 1, total: 2, left: Some(5), missing: false, built: None, loading: false, still: Some(4), paused: true });
         assert_eq!((title.as_str(), left.as_str()), ("Game paused", "Waiting for shaders: 4 s"));
     }
 
     #[test]
     fn time_left_reads_as_people_say_it() {
-        let s = |left| lines(&Shown { done: 1, total: 2, left: Some(left), missing: false, built: None, still: None, paused: false }).2;
+        let s = |left| lines(&Shown { done: 1, total: 2, left: Some(left), missing: false, built: None, loading: false, still: None, paused: false }).2;
         assert_eq!((s(1), s(40), s(89), s(90), s(150)), ("Almost done".into(), "About 40 s left".into(), "About 89 s left".into(), "About 2 min left".into(), "About 3 min left".into()));
     }
 }

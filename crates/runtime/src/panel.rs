@@ -1396,12 +1396,12 @@ mod tests {
         // (No advanced settings file in tests: the automatic choice.)
         let rows = advanced_rows();
         assert_eq!(rows.iter().map(|r| (r.key.as_str(), r.label.as_str(), r.text(r.value))).collect::<Vec<_>>(), [
-            ("adv:shader_progress", "Shader progress", "Automatic".to_string()),
+            ("adv:shader_progress", "Shader progress", "Building only".to_string()),
             ("adv:pause_panel", "Pause while this panel is open", "On".to_string()),
             ("adv:pause_focus", "Pause when another app is in front", "Off".to_string()),
         ]);
         assert_eq!(value_now("adv:shader_progress"), Some(0));
-        assert_eq!(rows[0].text(1), "Off");
+        assert_eq!((rows[0].text(1), rows[0].text(2)), ("Loading and building".into(), "Off".into()));
     }
 
     #[test]
