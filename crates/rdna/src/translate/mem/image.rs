@@ -220,6 +220,48 @@ pub(super) fn cube_dir(tr: &mut T, s: Word, t: Word, face: Word) -> R<Word> {
 }
 
 pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
+    if let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) {
+        if tr.resident_images.contains(&ri) {
+            // A global table can mix float, unsigned and signed T#s. Arithmetic on the
+            // result cannot reliably identify its class (raw loads may just be copied).
+            // Select the typed heap from the actual descriptor, independently of the
+            // class guessed when this program was discovered.
+            let main = tr.images[&ri];
+            let hc = tr.runtime_images[&ri];
+            let w1 = tr.sreg(ins.mimg_srsrc() as u32 + 1)?;
+            let shift = tr.u(20);
+            let fmt = e(tr.b.shift_right_logical(tr.t.u32, None, w1, shift))?;
+            let mask = tr.u(511);
+            let fmt = e(tr.b.bitwise_and(tr.t.u32, None, fmt, mask))?;
+            let mut conditions = Vec::new();
+            for num in [crate::format::Num::Uint, crate::format::Num::Sint] {
+                let mut cond = tr.b.constant_false(tr.t.bool_);
+                for k in 0..512 {
+                    if crate::format::gfx10(k).is_some_and(|f| f.num == num) {
+                        let k = tr.u(k as u32);
+                        let eq = e(tr.b.i_equal(tr.t.bool_, None, fmt, k))?;
+                        cond = e(tr.b.logical_or(tr.t.bool_, None, cond, eq))?;
+                    }
+                }
+                conditions.push(cond);
+            }
+            let integer = e(tr.b.logical_or(tr.t.bool_, None, conditions[0], conditions[1]))?;
+            let float = e(tr.b.logical_not(tr.t.bool_, None, integer))?;
+            for (class, cond) in [(NumClass::Float, float), (NumClass::Uint, conditions[0]), (NumClass::Sint, conditions[1])] {
+                tr.images.insert(ri, tr.resident_variants[&(ri, class)]);
+                tr.runtime_images.insert(ri, crate::translate::runtime_heap_class(main.dim, class));
+                let result = tr.guarded(cond, &mut |tr| image_inner(tr, ins));
+                tr.images.insert(ri, main);
+                tr.runtime_images.insert(ri, hc);
+                result?;
+            }
+            return Ok(());
+        }
+    }
+    image_inner(tr, ins)
+}
+
+fn image_inner(tr: &mut T, ins: &Inst) -> R<()> {
     if ins.name().is_some_and(|n| n.starts_with("image_bvh")) {
         return crate::translate::bvh::intersect(tr, ins);
     }
@@ -779,14 +821,21 @@ pub(super) fn runtime_slot(tr: &mut T, ins: &Inst, base: u32, four: bool, hc: u3
     let class = tr.u(hc);
     let mut slot = zero;
     let mut found = tr.bool_c(false);
+    let resident = tr.plan.inst_res.get(&ins.pc).map(|p| p.0).filter(|r| tr.resident_images.contains(r));
+    let directory_base = match resident { Some(r) => tr.res_info(r, 2)?, None => zero };
     let word = |tr: &mut T, at: Word| -> R<Word> {
+        let at = e(tr.b.i_add(u, None, at, directory_base))?;
         let p = e(tr.b.access_chain(tr.t.sb_u32, None, dir, [zero, at]))?;
         e(tr.b.load(u, None, p, None, []))
     };
     // (The batch's generation: entries learned after it was recorded are not taken.)
     let gv = tr.runtime_gen.ok_or("run-time image without its generation")?;
     let gp = e(tr.b.access_chain(tr.t.sb_u32, None, gv, [zero, zero]))?;
-    let batch_gen = e(tr.b.load(u, None, gp, None, []))?;
+    let batch_gen = match resident {
+        Some(r) => tr.res_info(r, 1)?,
+        None => e(tr.b.load(u, None, gp, None, []))?,
+    };
+    let mut latest = zero;
     let (low8, eight) = (tr.u(0xFF), tr.u(8));
     for k in 0..RUNTIME_DIR_PROBES {
         let kk = tr.u(k);
@@ -810,8 +859,13 @@ pub(super) fn runtime_slot(tr: &mut T, ins: &Inst, base: u32, four: bool, hc: u3
         let hit = e(tr.b.logical_and(bt, None, m0, m1))?;
         let hit = e(tr.b.logical_and(bt, None, hit, mc))?;
         let hit = e(tr.b.logical_and(bt, None, hit, mg))?;
-        let not_yet = e(tr.b.logical_not(bt, None, found))?;
-        let take = e(tr.b.logical_and(bt, None, hit, not_yet))?;
+        let eligible = if resident.is_some() {
+            e(tr.b.u_greater_than_equal(bt, None, cg, latest))?
+        } else {
+            e(tr.b.logical_not(bt, None, found))?
+        };
+        let take = e(tr.b.logical_and(bt, None, hit, eligible))?;
+        latest = e(tr.b.select(u, None, take, cg, latest))?;
         slot = e(tr.b.select(u, None, take, s, slot))?;
         found = e(tr.b.logical_or(bt, None, found, hit))?;
     }

@@ -2350,7 +2350,8 @@ pub struct Output {
 pub const SGPR_DATA_USER: u32 = 32;
 /// Dwords per resource info block: [byte bias of the resource base within
 /// the bound range, stride, bound bytes, records an index may address
-/// (structured range check; u32::MAX: none)].
+/// (structured range check; u32::MAX: none)]. Resident image tables instead use words 1
+/// and 2 for their publication generation and immutable directory offset in dwords.
 pub const RES_INFO_DWORDS: u32 = 4;
 
 /// Offsets (in dwords) of each scalar load in the SGPR data buffer.
@@ -2665,6 +2666,8 @@ pub(crate) struct T<'a> {
     /// Run-time images (`ResKind::RuntimeImage`): resource -> its heap class; the directory
     /// variable; the heap bindings used (`Output::runtime_heaps`); each class's heap variable.
     pub runtime_images: HashMap<usize, u32>,
+    pub resident_images: BTreeSet<usize>,
+    pub resident_variants: HashMap<(usize, NumClass), ImageRes>,
     pub runtime_dir: Option<Word>,
     /// The batch's generation (`RUNTIME_GEN_BINDING`).
     pub runtime_gen: Option<Word>,
@@ -6053,6 +6056,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 return Err("resident image requires a read-only table without miss learning".into());
             }
             if let ResSpec::ResidentImage { dim, class } = spec.resources[i] {
+                if matches!(dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray | ImageDim::D3OrD2)
+                    || matches!(dim, ImageDim::Cube | ImageDim::CubeArray) && code.iter().any(|x| plan.inst_res.get(&x.pc).is_some_and(|u| u.0 == i) && matches!(x.name(), Some("image_load" | "image_load_mip"))) {
+                    return Err("unsupported resident image dimension or cube texel alias".into());
+                }
                 normalized.resources[i] = ResSpec::Image { dim, class, depth: false, order: 0 };
             }
         }
@@ -6323,6 +6330,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         lane_slots: HashMap::default(),
         image_tables: HashMap::default(),
         runtime_images: HashMap::default(),
+        resident_images: resident.clone(),
+        resident_variants: HashMap::default(),
         runtime_dir: None,
         runtime_gen: None,
         runtime_heaps: 0,
@@ -6530,42 +6539,46 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                     Some(ResSpec::Image { class, .. }) => *class,
                     _ => NumClass::Float,
                 };
-                let hc = runtime_heap_class(dim, class);
-                let (sampled_ty, (sd, arrayed)) = (
-                    match class {
-                        NumClass::Float => tr.t.f32,
-                        NumClass::Sint => tr.t.i32,
-                        NumClass::Uint => tr.t.u32,
-                    },
-                    match dim {
-                        ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0),
-                        ImageDim::D3 | ImageDim::D3OrD2 => (spirv::Dim::Dim3D, 0),
-                        ImageDim::Cube => (spirv::Dim::DimCube, 0),
-                        ImageDim::CubeArray => (spirv::Dim::DimCube, 1),
-                        ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1),
-                    },
-                );
-                tr.b.extension("SPV_EXT_descriptor_indexing");
-                tr.b.capability(Capability::ShaderNonUniform);
-                tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
-                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, 1, spirv::ImageFormat::Unknown, None);
-                let v = match tr.heap_vars.get(&hc) {
-                    Some(&v) => v,
-                    None => {
-                        let n = tr.u(RUNTIME_HEAP_LEN);
-                        let arr = tr.b.type_array(img_ty, n);
-                        let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, arr);
-                        let v = tr.global_var(pt, StorageClass::UniformConstant);
-                        tr.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
-                        tr.b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(1 + hc)]);
-                        tr.heap_vars.insert(hc, v);
-                        tr.runtime_heaps |= 1 << (1 + hc);
-                        v
-                    }
-                };
-                tr.runtime_directory();
-                tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false });
-                tr.runtime_images.insert(i, hc);
+                let classes: &[NumClass] = if resident.contains(&i) { &[NumClass::Float, NumClass::Uint, NumClass::Sint] } else { std::slice::from_ref(&class) };
+                for &variant in classes {
+                    let hc = runtime_heap_class(dim, variant);
+                    let (sampled_ty, (sd, arrayed)) = (
+                        match variant {
+                            NumClass::Float => tr.t.f32,
+                            NumClass::Sint => tr.t.i32,
+                            NumClass::Uint => tr.t.u32,
+                        },
+                        match dim {
+                            ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0),
+                            ImageDim::D3 | ImageDim::D3OrD2 => (spirv::Dim::Dim3D, 0),
+                            ImageDim::Cube => (spirv::Dim::DimCube, 0),
+                            ImageDim::CubeArray => (spirv::Dim::DimCube, 1),
+                            ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1),
+                        },
+                    );
+                    tr.b.extension("SPV_EXT_descriptor_indexing");
+                    tr.b.capability(Capability::ShaderNonUniform);
+                    tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
+                    let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, 1, spirv::ImageFormat::Unknown, None);
+                    let v = match tr.heap_vars.get(&hc) {
+                        Some(&v) => v,
+                        None => {
+                            let n = tr.u(RUNTIME_HEAP_LEN);
+                            let arr = tr.b.type_array(img_ty, n);
+                            let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, arr);
+                            let v = tr.global_var(pt, StorageClass::UniformConstant);
+                            tr.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
+                            tr.b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(1 + hc)]);
+                            tr.heap_vars.insert(hc, v);
+                            tr.runtime_heaps |= 1 << (1 + hc);
+                            v
+                        }
+                    };
+                    tr.runtime_directory();
+                    let image = ImageRes { var: v, img_ty, dim, class: variant, storage: false, depth: false, mips: false };
+                    if resident.contains(&i) { tr.resident_variants.insert((i, variant), image); }
+                    if variant == class { tr.images.insert(i, image); tr.runtime_images.insert(i, hc); }
+                }
             }
             (ResKind::Buffer, _) if r.runtime => {
                 // (No binding: each access takes the V# from its SGPRs.)
@@ -13183,7 +13196,7 @@ pub(crate) mod tests {
             _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
         }).collect();
         let shared = translate(&code, &plan, &spec).unwrap();
-        assert_eq!(shared.runtime_heaps, 1 | 1 << (1 + runtime_heap_class(ImageDim::D2, NumClass::Float)));
+        assert_eq!(shared.runtime_heaps, 1 | (0b111 << (1 + runtime_heap_class(ImageDim::D2, NumClass::Float))));
         assert!(!shared.bindings.iter().any(|b| matches!(b.kind, BindingKind::ImageArray(_) | BindingKind::Missed)));
         assert!(uses_runtime_set(&shared.spirv));
         spirv_val(&shared.spirv).unwrap();
@@ -13196,6 +13209,9 @@ pub(crate) mod tests {
             h.finish()
         };
         assert_ne!(hash(&spec), hash(&old));
+        let mut cube = spec.clone();
+        cube.resources[r] = ResSpec::ResidentImage { dim: ImageDim::Cube, class: NumClass::Float };
+        assert!(translate(&code, &plan, &cube).is_err());
         spec.learn = Learn::Tables(0);
         assert!(translate(&code, &plan, &spec).is_err());
         let mut written = plan.clone();
