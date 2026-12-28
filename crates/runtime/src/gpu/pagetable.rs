@@ -1634,13 +1634,14 @@ const PAGE_IN_MAX: u64 = 32 << 20;
 /// again (a title loading a match, 2026-12-23; 5f3b35b56 on the breadth line). While one pass runs
 /// the slots stay as they are for a later flip.
 pub fn page_in_misses() {
+    miss_audit_tick();
     if misses().0 == 0 {
         return;
     }
     static ONE: Alone = Alone::new();
     let Some(pass) = ONE.enter() else { return };
     let addresses = take_misses();
-    if addresses.is_empty() {
+    if addresses.is_empty() && !miss_audit_on() {
         return;
     }
     let run = move || {
@@ -1693,6 +1694,7 @@ fn one_pass_at_a_time() {
 
 /// Imports what lies at the guest addresses shaders missed.
 fn page_in(addresses: Vec<u64>) {
+    audit_page_misses(&addresses);
     let mut room = PAGE_IN_MAX;
     for at in addresses {
         // (What is left is read again, and reported again.)
@@ -1989,5 +1991,88 @@ mod tests {
         assert_eq!(blocks(PT_SPACE - PAGE, 2 * PAGE), vec![((PT_SPACE >> PT_DIR_SHIFT) - 1, LEAF - 1, 1, PT_SPACE - PAGE)]);
         // (Where GTA VI maps its streamed memory.)
         assert_eq!(blocks(0x405_D767_E000, PAGE), vec![(0x405_D767_E000 >> PT_DIR_SHIFT, 0x7E, 1, 0x405_D767_E000)]);
+    }
+}
+
+/// CPU-only sampled miss diagnosis. Feedback slots contain addresses, NOT program IDs
+/// or a count per address. Mapping queries describe observation time, not GPU read time.
+fn miss_audit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PT_MISS_AUDIT").ok().as_deref() == Some("1"))
+}
+
+#[derive(Default)]
+struct MissAudit {
+    second: u64,
+    samples: [u64; 3],
+    distinct: Vec<u64>,
+    read_count_start: u32,
+}
+static MISS_AUDIT: Mutex<Option<MissAudit>> = Mutex::new(None);
+
+// A: usable guest mapping and readable host backing NOW; B: guest has no
+// committed accessible mapping NOW; C: guest and host evidence disagree.
+fn miss_sample_class(mapping: Option<(crate::mem::VmaKind, u32)>, host_readable: bool) -> usize {
+    match mapping {
+        None | Some((crate::mem::VmaKind::Reserved, _)) | Some((_, 0)) => 1,
+        Some(_) if host_readable => 0,
+        Some(_) => 2,
+    }
+}
+
+fn miss_audit_tick() {
+    if !miss_audit_on() { return; }
+    let second = (crate::log::elapsed_ms() / 1000.0) as u64;
+    let total = misses().0;
+    let mut audit = MISS_AUDIT.lock();
+    if let Some(a) = audit.as_ref() {
+        if a.second == second { return; }
+        crate::info!("pt-miss-audit second={} sampled_A={} sampled_B={} sampled_C={} first_distinct={:x?} global_reads_delta_unattributed={} program=unknown mapping_time=CPU_observation NOT_GPU_read", a.second, a.samples[0], a.samples[1], a.samples[2], a.distinct, total.wrapping_sub(a.read_count_start));
+    }
+    *audit = Some(MissAudit { second, read_count_start: total, ..MissAudit::default() });
+}
+
+fn audit_page_misses(addresses: &[u64]) {
+    if !miss_audit_on() { return; }
+    miss_audit_tick();
+    let (_, last) = misses();
+    // Last includes addresses below PT_MISS_FLOOR which hashed slots omit.
+    // Do NOT feed it into import_missed or otherwise change the import policy.
+    let extra = (last != 0 && !addresses.contains(&last)).then_some(last);
+    for at in addresses.iter().copied().chain(extra) {
+        let mapping = crate::mem::mapping_read().find(at).map(|v| (v.kind, v.prot, v.start, v.size));
+        let host = crate::mem::os_readable(at, 1);
+        let class = miss_sample_class(mapping.map(|v| (v.0, v.1)), host);
+        let first = {
+            let mut audit = MISS_AUDIT.lock();
+            let Some(a) = audit.as_mut() else { continue; };
+            a.samples[class] += 1;
+            let first = a.distinct.len() < 32 && !a.distinct.contains(&at);
+            if first { a.distinct.push(at); }
+            first
+        };
+        if first {
+            crate::info!("pt-miss-sample address={at:#x} class={} program=unknown guest_now={mapping:x?} host_readable_now={host} table_entry_last_written={:?} completed_through={} OS={} history={}", ["A", "B", "C"][class], written_entry(at), super::exec::completed_seq(), crate::mem::os_regions(at, 1, 1), crate::hle::libs::ampr::history::of(at));
+        }
+    }
+}
+
+#[cfg(test)]
+mod miss_audit_tests {
+    use super::miss_sample_class;
+    use crate::mem::VmaKind;
+    #[test]
+    fn mapped_guest_page_with_host_backing_is_a() {
+        assert_eq!(miss_sample_class(Some((VmaKind::Direct, 0x33)), true), 0);
+    }
+    #[test]
+    fn host_reservation_is_not_a_guest_mapping() {
+        assert_eq!(miss_sample_class(None, true), 1);
+        assert_eq!(miss_sample_class(Some((VmaKind::Reserved, 0x33)), true), 1);
+        assert_eq!(miss_sample_class(Some((VmaKind::Direct, 0)), true), 1);
+    }
+    #[test]
+    fn guest_host_disagreement_is_uncertain() {
+        assert_eq!(miss_sample_class(Some((VmaKind::Direct, 0x33)), false), 2);
     }
 }
