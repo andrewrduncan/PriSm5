@@ -2159,3 +2159,16 @@ mod write_permission_tests {
         assert_eq!(cells, [0x1234_5000 | PT_KNOWN | PT_IN_MIRROR, 0]);
     }
 }
+
+/// Fault-service observation only. Never waits for a CPU lock or submits GPU work.
+pub fn fault_permission(guest: u64) -> String {
+    let Some(entries) = ENTRIES.try_lock() else { return "CPU-recorded PT unavailable (lock busy); NOT a GPU readback".into() };
+    let entry = entry_of(&entries, guest);
+    drop(entries);
+    let granted = write_guard_on().then(|| WRITABLE.try_lock().map(|w| w.contains(guest & !(PAGE - 1), PAGE))).flatten();
+    let pending = PENDING.try_lock().map(|runs| {
+        let page = guest.checked_sub(PT_BASE).map(|a| a / PAGE);
+        runs.iter().filter(|r| r.buf == 0 && page.is_some_and(|p| (r.first..r.first+r.n).contains(&p))).count()
+    });
+    format!("CPU-recorded PT={entry:#x?} mapped={:?} readonly={:?} write_permitted={:?} declared_write={granted:?} pending_updates={pending:?}; NOT a GPU readback", entry.map(|e| e & !PT_FLAGS != 0), entry.map(|e| e & PT_READ_ONLY != 0), entry.map(|e| e & !PT_FLAGS != 0 && e & PT_READ_ONLY == 0))
+}

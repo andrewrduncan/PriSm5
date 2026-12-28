@@ -1,6 +1,9 @@
 //! Additional page-fault evidence, collected by the recovery service, never the signal handler.
 //! Reserved host memory alone does not establish a guest allocation or permission to commit it.
 
+#[path = "fault_memory.rs"]
+mod fault_memory;
+
 fn read_words(address: u64, words: &mut [u64]) -> bool {
     let len = std::mem::size_of_val(words);
     if address.checked_add(len as u64).is_none() { return false; }
@@ -64,6 +67,7 @@ const OTHERS: [&str; 12] = ["rax", "rcx", "rdx", "rbp", "r8", "r9", "r10", "r11"
 /// wrote them (`DS_WRITE_HIST=1`). A pointer or a vtable changed under the title's code shows as a
 /// value of another kind among its neighbours.
 pub(super) fn written(fault: u64, rip: u64, pointers: [u64; 4], others: [u64; 12], cutoff:crate::write_history::Cutoff) {
+    fault_memory::report(rip, pointers, others, cutoff);
     if crate::write_history::on() { runtime_writes(fault, rip, pointers, others, cutoff); }
     if !crate::gpu::writehist::on() {
         return;
