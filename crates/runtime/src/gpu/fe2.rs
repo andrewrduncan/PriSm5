@@ -4950,6 +4950,7 @@ pub fn cpu_written(pages: &[u64]) {
             c.cgen.fetch_add(1, Ordering::AcqRel);
         }
         if c.ours[w].load(Ordering::Acquire) & bit != 0 && c.ours[w].fetch_and(!bit, Ordering::AcqRel) & bit != 0 {
+            super::pagetable::unmarked(p, 1);
             c.vgen.fetch_add(1, Ordering::AcqRel);
             moved = true;
         }
@@ -5001,7 +5002,9 @@ pub fn invalidate(base: u64, len: u64) {
                 c.changed();
                 c.cgen.fetch_add(1, Ordering::AcqRel);
             }
-            if c.ours[w].load(Ordering::Acquire) & mask != 0 && c.ours[w].fetch_and(!mask, Ordering::AcqRel) & mask != 0 {
+            let had = if c.ours[w].load(Ordering::Acquire) & mask != 0 { c.ours[w].fetch_and(!mask, Ordering::AcqRel) & mask } else { 0 };
+            if had != 0 {
+                super::pagetable::unmarked(x & !(64 * PAGE - 1), had);
                 c.changed();
             }
             c.wgen[w].fetch_add(1, Ordering::AcqRel);

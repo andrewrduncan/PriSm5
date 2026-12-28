@@ -1177,6 +1177,160 @@ fn not_mirrored(first: u64, n: u64) {
     super::fe2::any_changed();
 }
 
+/// Pages whose mark as GPU-written a CPU write took (`fe2::cpu_written`, `fe2::invalidate`), with
+/// the flip it did. A batch recorded, not submitted yet, may have written such a page and read it
+/// through the table: its own words are in the mirror alone until its write-back, but the next look
+/// (any queue's, `point_at_mirror`) turns the entry to guest memory, ahead of that batch. (GTA VI's
+/// sort of ray tree leaves: its table of places shares a page with constants the title writes; the
+/// pass then took an old table, the tree lost leaves and gained loops, 2026-12-28.)
+static UNMARKED: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::collections::BTreeMap::new());
+/// Counts them: a batch looks again only after a new one (`unmarks`).
+static UNMARKS: AtomicU64 = AtomicU64::new(0);
+/// Flips a page is remembered for: longer than a batch stays open.
+const UNMARKED_FLIPS: u64 = 4;
+/// What batches that read through the table wrote of those pages, by batch (`own_pages`).
+static OWN: Mutex<std::collections::BTreeMap<u64, Vec<(u64, u64)>>> = Mutex::new(std::collections::BTreeMap::new());
+/// Batches with such pages, pages found, pages whose entry led to guest memory at the submission.
+static OWN_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `DS_PT_OWN=0`: batches run with the entries as the last look left them; 2: counted only.
+fn own_mode() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PT_OWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
+}
+
+/// Pages `bits` of the 64 (or fewer) at guest `at` are marked GPU-written no longer.
+pub fn unmarked(at: u64, bits: u64) {
+    if own_mode() == 0 || !(PT_BASE..PT_END).contains(&at) {
+        return;
+    }
+    let now = super::FRAMES.load(Ordering::Relaxed);
+    let first = (at - PT_BASE) >> PT_PAGE_SHIFT;
+    let mut m = UNMARKED.lock();
+    if m.len() > 1 << 16 {
+        m.retain(|_, f| *f + UNMARKED_FLIPS >= now);
+    }
+    UNMARKS.fetch_add(1, Ordering::AcqRel);
+    let mut b = bits;
+    while b != 0 {
+        m.insert(first + b.trailing_zeros() as u64, now);
+        b &= b - 1;
+    }
+}
+
+/// How often marks were taken so far.
+pub fn unmarks() -> u64 {
+    UNMARKS.load(Ordering::Acquire)
+}
+
+/// The unmarked pages of `writes`, as runs of (first page, pages).
+fn unmarked_in(m: &mut std::collections::BTreeMap<u64, u64>, now: u64, writes: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut old = Vec::new();
+    for (a, n) in writes {
+        let (a, e) = (a.max(PT_BASE), a.saturating_add(n).min(PT_END));
+        if a >= e {
+            continue;
+        }
+        let (lo, hi) = ((a - PT_BASE) >> PT_PAGE_SHIFT, (e - 1 - PT_BASE) >> PT_PAGE_SHIFT);
+        for (&p, &f) in m.range(lo..=hi) {
+            if f + UNMARKED_FLIPS < now {
+                old.push(p);
+                continue;
+            }
+            match runs.last_mut() {
+                Some(r) if p < r.0 + r.1 && p >= r.0 => {}
+                Some(r) if r.0 + r.1 == p => r.1 += 1,
+                _ => runs.push((p, 1)),
+            }
+        }
+    }
+    for p in old {
+        m.remove(&p);
+    }
+    runs
+}
+
+/// The pages among `writes` (what an open batch wrote) whose mark a CPU write took: guest (base,
+/// bytes). What the CPU wrote there is not in the mirror unless it is placed again.
+pub fn own_pages(writes: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
+    if own_mode() == 0 {
+        return Vec::new();
+    }
+    let mut m = UNMARKED.lock();
+    if m.is_empty() {
+        return Vec::new();
+    }
+    unmarked_in(&mut m, super::FRAMES.load(Ordering::Relaxed), writes).into_iter().map(|(p, n)| (PT_BASE + (p << PT_PAGE_SHIFT), n << PT_PAGE_SHIFT)).collect()
+}
+
+/// Batch `seq`, about to be submitted, reads through the table and wrote `writes`.
+pub fn batch_reads_own(seq: u64, writes: &[(u64, u64)]) {
+    let own = own_pages(writes.iter().copied());
+    if !own.is_empty() {
+        OWN.lock().insert(seq, own);
+    }
+}
+
+/// Whether batch `seq` has pages of its own to read (it is submitted by itself: the entries it
+/// needs are not those of the batches behind it).
+pub fn has_own(seq: u64) -> bool {
+    OWN.lock().contains_key(&seq)
+}
+
+/// For the batches up to `seq`: the entries of their own pages led into the mirror for them, and
+/// back to where the last look left them for the batches after. (Under `PENDING`.)
+fn own_runs(seq: u64) -> (Vec<Run>, Vec<Run>) {
+    let own = {
+        let mut o = OWN.lock();
+        if o.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let later = o.split_off(&(seq + 1));
+        std::mem::replace(&mut *o, later)
+    };
+    let mut pages: Vec<u64> = own.values().flatten().flat_map(|&(a, n)| (a - PT_BASE) >> PT_PAGE_SHIFT..(a + n - PT_BASE) >> PT_PAGE_SHIFT).collect();
+    pages.sort_unstable();
+    pages.dedup();
+    OWN_STATS[0].fetch_add(own.len() as u64, Ordering::Relaxed);
+    OWN_STATS[1].fetch_add(pages.len() as u64, Ordering::Relaxed);
+    let m = MIRRORED.lock();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for p in pages {
+        let led = m.range(..=p).next_back().is_some_and(|(&at, m)| m.bits.get(((p - at) / 64) as usize).is_some_and(|w| w >> ((p - at) % 64) & 1 != 0));
+        if led {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(r) if r.0 + r.1 == p => r.1 += 1,
+            _ => runs.push((p, 1)),
+        }
+    }
+    drop(m);
+    let n: u64 = runs.iter().map(|r| r.1).sum();
+    if n != 0 && OWN_STATS[2].fetch_add(n, Ordering::Relaxed) < 40 {
+        let (p, k) = runs[0];
+        crate::info!("gpu: page table: batches up to #{seq} wrote {n} page(s) whose entries lead to guest memory, the first {k} from {:#x}: led into the mirror for them", PT_BASE + (p << PT_PAGE_SHIFT));
+    }
+    if own_mode() != 1 {
+        return (Vec::new(), Vec::new());
+    }
+    let to = |dev: u64| runs.iter().map(|&(p, n)| Run::table(p, n, dev)).collect();
+    (to(FLAG_ON), to(FLAG_OFF))
+}
+
+#[cfg(test)]
+#[test]
+fn unmarked_pages_of_a_batchs_writes_are_found_once_and_forgotten() {
+    let page = |p: u64| PT_BASE + (p << PT_PAGE_SHIFT);
+    let mut m = std::collections::BTreeMap::from([(10, 100), (11, 100), (13, 100), (20, 90)]);
+    let writes = [(page(9) + 8, 3 << PT_PAGE_SHIFT), (page(11), 16), (page(13) + 100, 4), (page(20), 4)];
+    assert_eq!(unmarked_in(&mut m, 101, writes.into_iter()), vec![(10, 2), (13, 1)], "each page once; an old one not");
+    assert!(!m.contains_key(&20), "the old one forgotten");
+    assert_eq!(unmarked_in(&mut m, 101, [(page(12), 1 << PT_PAGE_SHIFT)].into_iter()), vec![], "beside them");
+    assert_eq!(unmarked_in(&mut m, 101, [(16, 16)].into_iter()), vec![], "outside the table's span");
+}
+
 /// Whether pages are flagged (`DS_PT_MIRROR=0`: guest memory itself is read).
 fn mirror_entries() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1287,11 +1441,11 @@ fn ride() -> bool {
 pub(super) fn pending_for(seq: u64, cwait: u64) -> Result<Option<hal::CmdBuffer>, String> {
     // (With a compute queue the update waits for that queue's work, the batch need not.)
     if !ride() || hal::timelines().compute.is_some() {
-        return submit_pending(cwait).map(|_| None);
+        return submit_pending(seq, cwait).map(|_| None);
     }
     let _trace = super::timeline::section("record pagetable");
     let mut u = UPDATER.lock();
-    let Some((cmd, staging)) = record_pending(&mut u)? else { return Ok(None) };
+    let Some((cmd, staging)) = record_pending(&mut u, seq)? else { return Ok(None) };
     u.as_mut().ok_or("no page table updater")?.flights.push(Flight { cmd, landed: Landed::Batch(seq), staging, id: flight_runs() });
     Ok(Some(cmd))
 }
@@ -1300,10 +1454,10 @@ pub(super) fn pending_for(seq: u64, cwait: u64) -> Result<Option<hal::CmdBuffer>
 /// batch about to be submitted (called in sequence order, `submit_batch`),
 /// after batch `cwait` of the compute family's queue (ordered async
 /// compute: its shaders read the old entries; 0: none).
-pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
+pub(super) fn submit_pending(seq: u64, cwait: u64) -> Result<(), String> {
     let _trace = super::timeline::section("submit pagetable");
     let mut u = UPDATER.lock();
-    let Some((cmd, staging)) = record_pending(&mut u)? else { return Ok(()) };
+    let Some((cmd, staging)) = record_pending(&mut u, seq)? else { return Ok(()) };
     let fence = hal::create_fence(false).map_err(|e| format!("page table fence: {e}"))?;
     super::exec::sent_unstamped();
     match hal::timelines().compute {
@@ -1316,15 +1470,20 @@ pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
 
 /// The queued updates recorded: the command buffer and the buffer it copies from (None: none
 /// queued). Frees the earlier ones that have run, their buffers kept for the next.
-fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Staging)>, String> {
+fn record_pending(u: &mut Option<Updater>, seq: u64) -> Result<Option<(hal::CmdBuffer, Staging)>, String> {
     if !made() {
         return Ok(None);
     }
     let runs = {
         let mut q = PENDING.lock();
         TAKE_STAMP.store(PUSHES.load(Ordering::Acquire), Ordering::Release);
-        std::mem::take(&mut *q)
+        let (on, off) = own_runs(seq);
+        let taken = std::mem::replace(&mut *q, off);
+        (taken, on)
     };
+    let (mut runs, on) = runs;
+    let queued = runs.len();
+    runs.extend(on);
     if runs.is_empty() {
         return Ok(None);
     }
@@ -1334,6 +1493,8 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
     // writing an entry twice is harmless.)
     match record_runs(u, &runs) {
         Err(e) => {
+            // (Not those for this batch alone: the entries stay as the last look left them.)
+            runs.truncate(queued);
             put_back(&mut PENDING.lock(), runs);
             RUNS_KEPT_AT_ERROR.fetch_add(1, Ordering::Relaxed);
             Err(e)
@@ -1957,7 +2118,15 @@ pub fn status() -> String {
         super::fe2::SHARED_CHECKS[1].load(Ordering::Relaxed),
         super::fe2::SHARED_CHECKS[2].load(Ordering::Relaxed) / 1000
     );
-    line + &stale
+    let own = match OWN_STATS[0].load(Ordering::Relaxed) {
+        0 => String::new(),
+        n => format!(
+            "    guest page table: {n} batches read pages they wrote after a CPU write took their mark: {} pages, {} of them led into the mirror for their batch\n",
+            OWN_STATS[1].load(Ordering::Relaxed),
+            OWN_STATS[2].load(Ordering::Relaxed)
+        ),
+    };
+    line + &stale + &own
 }
 
 #[cfg(test)]
