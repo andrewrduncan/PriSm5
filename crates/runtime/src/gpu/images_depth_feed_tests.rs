@@ -155,7 +155,7 @@ fn exact_color_depth_reads_in_compute_and_fragment() {
         im.map[&depth].used.stamp_drawn(12);
         im.note_drawn_again(&depth);
         for color_newer in [false, true] {
-            if color_newer { im.map[&color].used.stamp_filled(12); im.note_drawn_again(&color); }
+            if color_newer { im.map[&color].used.stamp_filled(12); }
             values.fill(u32::MAX);
             let (view, _, _) = im.view_full(&tex, false, 14, None, None).unwrap();
             let image = [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
