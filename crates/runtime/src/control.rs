@@ -976,7 +976,13 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             "frametimes" => {
                 // Intervals between presented flips since the last
                 // `frametimes` (`gpu::pacing`).
-                info!("frame times at flip {flip}: {}", gpu::pacing::report_and_reset());
+                if let Some(n) = parts.next() {
+                    let n = n.parse::<usize>().map_err(|_| "usage: frametimes [presented interval count]".to_string())?;
+                    gpu::pacing::capture(n)?;
+                    info!("frame window: armed {n} presented intervals at flip {flip}");
+                } else {
+                    info!("frame times at flip {flip}: {}", gpu::pacing::report_and_reset());
+                }
                 Ok(())
             }
             "findsize" => {
