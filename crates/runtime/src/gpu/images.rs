@@ -17480,7 +17480,7 @@ impl Images {
                 self.map.get(k).is_some_and(|i| i.gpu_written) && k.width == key.width && k.height == key.height && k.layers >= key.layers && !k.ty3d && !key.ty3d && k.samples == key.samples && depths.contains(&k.format)
             })
             .copied()
-            .max_by_key(|k| k.layers)
+            .max_by_key(|k| (self.map[k].used.order(), k.layers))
     }
 
     /// The cached image a texture of `key` uses, and how it was found. A
@@ -17902,16 +17902,14 @@ impl Images {
         let color = |base: u64| at(base).iter().any(|k| !is_depth(k.format));
         if !is_depth(k.format) {
             if at(k.base).iter().any(|k| is_depth(k.format)) || self.stencil_of.contains_key(&k.base) {
-                if !self.watch_depth_sides(k.base) {
-                    depth_side_changed(k.base);
-                }
+                self.watch_depth_sides(k.base);
+                depth_side_changed(k.base);
             }
             return;
         }
         if color(k.base) {
-            if !self.watch_depth_sides(k.base) {
-                depth_side_changed(k.base);
-            }
+            self.watch_depth_sides(k.base);
+            depth_side_changed(k.base);
         }
         if has_stencil(k.format) {
             for (&base, _) in self.stencil_of.iter().filter(|&(&base, d)| d == k && base != k.base) {
@@ -25218,6 +25216,23 @@ mod dry_lookup_tests {
             assert_eq!(base_gen(color.base).load(std::sync::atomic::Ordering::Acquire).wrapping_sub(before), 1, "1000 depth draws change the winner once");
             c.stamp_filled(12);
             assert_eq!(base_gen(color.base).load(std::sync::atomic::Ordering::Acquire).wrapping_sub(before), 2, "one color clear changes it once more");
+            // Another depth image at the same address returns after a pause. The side stays
+            // depth, but the backing changes, so the old resolved-key memo must expire.
+            let other = ImageKey { format: if n == 0 { F::D32_SFLOAT_S8_UINT } else { F::D16_UNORM_S8_UINT }, ..depth };
+            let used = UseStamp::new(1);
+            im.map.insert(other, Image { image: <hal::Image as hal::AsRaw>::from_raw(3), key: other, views: HashMap::default(), gpu_written: true,
+                source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
+                write_gen: 0, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None,
+                mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false,
+                writer: 0, mem: super::super::slab::Mem::test_empty(), bytes: 0, used });
+            im.by_base.entry(other.base).or_default().push(other);
+            d.stamp_drawn(12);
+            assert_eq!(im.resolved_key(&tex, false), Some(depth));
+            let before = base_gen(color.base).load(std::sync::atomic::Ordering::Acquire);
+            assert!(used.stamp_drawn(15));
+            im.note_drawn_again(&other);
+            assert_ne!(base_gen(color.base).load(std::sync::atomic::Ordering::Acquire), before);
+            assert_eq!(im.resolved_key(&tex, false), Some(other));
         }
     }
 
