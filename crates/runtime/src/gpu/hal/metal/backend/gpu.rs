@@ -648,6 +648,11 @@ pub fn passes_clause(flips: u64) -> String {
     format!("; render passes a frame {all:.0} (their shaders write memory {wrote:.0}, geometry waited for earlier pixels {waited:.0})")
 }
 
+/// The frame times line's part for `tune metal_quiet`.
+pub fn quiet_clause(flips: u64) -> String {
+    render::quiet::clause(flips)
+}
+
 /// Makes compute encoder `e`'s work wait for the queue's earlier work of the stages `after`.
 fn compute_barrier(e: &ProtocolObject<dyn MTL4ComputeCommandEncoder>, after: MTLStages, before: MTLStages) {
     if crate::gpu::tune::metal_stages() & 8 == 0 {

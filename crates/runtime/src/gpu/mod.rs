@@ -45,7 +45,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 312] = [
+    static ALL: [Tunable; 313] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -366,6 +366,7 @@ pub mod tune {
         Tunable { name: "applied_fills", env: "DS_APPLIED_FILLS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "msaa_real", env: "DS_MSAA_REAL", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "metal_stages", env: "DS_METAL_STAGES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "metal_quiet", env: "DS_METAL_QUIET", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1318,6 +1319,17 @@ pub mod tune {
     }
 
     const METAL_STAGES: usize = 311;
+
+    /// Metal: vertex pipelines that draw much get a second state without the emulator's page
+    /// reports, which make vertex work slow on Apple GPUs whatever they write; one draw in this
+    /// many still reports, besides those of new geometry (`hal::metal::backend::gpu::render::quiet`).
+    /// 0: every draw reports. Live.
+    #[inline]
+    pub fn metal_quiet() -> u64 {
+        get(METAL_QUIET)
+    }
+
+    const METAL_QUIET: usize = 312;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion

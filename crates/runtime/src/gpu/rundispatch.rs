@@ -296,7 +296,7 @@ fn one(req: &[u32]) -> Result<Vec<u32>, String> {
 pub fn conformance() -> i32 {
     use rdna::conformance as c;
     let mut failed = 0;
-    let whole = c::cases().into_iter().map(|c| { let shape = [c.threads(), 1, 1]; (c, None, shape) });
+    let whole = c::cases().into_iter().chain(c::gpu_cases()).map(|c| { let shape = [c.threads(), 1, 1]; (c, None, shape) });
     let sized = c::sized_cases().into_iter().map(|(c, n)| { let shape = [c.threads(), 1, 1]; (c, Some([n, 1, 1]), shape) });
     let partial = c::partial_wave_cases().into_iter().map(|(c, shape)| (c, None, shape));
     // (A device's own reciprocal of a double may be an approximation.)

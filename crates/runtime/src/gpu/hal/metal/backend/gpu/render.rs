@@ -39,6 +39,8 @@
 //! in a buffer, and indirect draws of mesh pipelines, run a small kernel first that writes the
 //! draws' arguments (zero past the count) or mesh threadgroup counts and descriptions.
 
+pub(super) mod quiet;
+
 use super::*;
 use crate::gpu::hal::{BlendState, LoadOp};
 use objc2_metal::{
@@ -86,6 +88,10 @@ pub(super) struct Gfx {
     wrote: MTLStages,
     /// The vertex (or mesh) stage reads images.
     vimages: bool,
+    /// Its second state, without the emulator's page reports.
+    quiet: Option<Box<quiet::Quiet>>,
+    /// The vertex stage writes memory, be it only the emulator's reports.
+    tells: bool,
 }
 unsafe impl Send for Gfx {}
 unsafe impl Sync for Gfx {}
@@ -370,6 +376,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
         _ => None,
     };
     let (ngg_spirv, fs_spirv) = narrowed.as_ref().map_or((vs.spirv, fs.map(|f| f.spirv)), |(m, f)| (m, Some(f)));
+    let mut again = None;
     // The vertex (or mesh) function.
     let (route, vmsl) = match route_gs {
         _ if ngg.is_some() => (Route::Ngg { threads: mesh_threads(vs.spirv)? }, msl(ngg_spirv)?),
@@ -391,6 +398,22 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
             let draw_binding = vl.slots.last().map_or(0, |s| s.binding + 1);
             let spec = rdna::translate::mesh::MeshSpec { io: &io, ps_in_mask, batch, draw_binding };
             let mesh = rdna::translate::mesh::vertex_to_mesh(vs.spirv, &spec).map_err(|e| format!("{}: {e}", vs.name))?;
+            // (Its second state: a vertex pipeline, where the pixel stage only interpolates the
+            // vertices' values, without the reports where they are all the vertex stage writes; else
+            // the mesh stage without them.)
+            let own = if matches!(b.writes, Some([false, _])) { shader::without_address_writes(vs_alone) } else { None };
+            let (quieter, alone) = (own.is_some(), own.unwrap_or_else(|| vs_alone.to_vec()));
+            let (io, pixels) = (io.clone(), fs.spirv.to_vec());
+            again = Some(Box::new(move |vertex: bool| {
+                if vertex {
+                    return rdna::translate::corners::to_vertex(&alone, &pixels, &io).map(|(v, f)| (v, Some(f)));
+                }
+                if !quieter {
+                    return Err("no reports to leave out".into());
+                }
+                let spec = rdna::translate::mesh::MeshSpec { io: &io, ps_in_mask, batch, draw_binding };
+                Ok((rdna::translate::mesh::vertex_to_mesh(&alone, &spec)?, None))
+            }) as quiet::Stages);
             (Route::Mesh { draw_binding }, msl(&mesh)?)
         }
     };
@@ -433,6 +456,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
     let (fsrc, fentry) = fmsl.as_ref().map_or(("", ""), |m| (m.source.as_str(), m.entry.as_str()));
     let state_desc = format!("{:?}", (b.colors, b.blend, b.depth, b.topology_class, route, MESH_THREADS));
     let pkey = super::super::super::store::hash_bytes(&[vmsl.source.as_bytes(), vmsl.entry.as_bytes(), fsrc.as_bytes(), fentry.as_bytes(), state_desc.as_bytes()]);
+    let mut quiet = None;
     let state = match route {
         Route::Mesh { .. } | Route::Ngg { .. } => {
             let d = MTLMeshRenderPipelineDescriptor::new();
@@ -445,6 +469,15 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
                 Route::Ngg { threads } => threads as usize,
                 _ => MESH_THREADS,
             });
+            if let Some(stages) = again.take() {
+                let rest = super::super::super::store::hash_bytes(&[fsrc.as_bytes(), fentry.as_bytes(), state_desc.as_bytes()]);
+                let v = MTLRenderPipelineDescriptor::new();
+                colors(&|i| unsafe { v.colorAttachments().objectAtIndexedSubscript(i) });
+                v.setDepthAttachmentPixelFormat(dpf);
+                v.setStencilAttachmentPixelFormat(spf);
+                unsafe { v.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle) };
+                quiet = Some(Box::new(quiet::Quiet::of(stages, &vs.name, quiet::Desc::Mesh(objc2_foundation::NSCopying::copy(&*d), v), rest)));
+            }
             store.mesh_pipeline(pkey, &d)?
         }
         _ => {
@@ -460,6 +493,11 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
                 _ => MTLPrimitiveTopologyClass::Triangle,
             };
             unsafe { d.setInputPrimitiveTopology(class) };
+            // (Only where the title's program writes nothing: what is written is the emulator's.)
+            if matches!((route, b.writes), (Route::Vertex, Some([false, _]))) {
+                let rest = super::super::super::store::hash_bytes(&[fsrc.as_bytes(), fentry.as_bytes(), state_desc.as_bytes()]);
+                quiet = quiet::Quiet::new(vs_alone, &vs.name, &d, rest).map(Box::new);
+            }
             store.render_pipeline(pkey, &d)?
         }
     };
@@ -473,7 +511,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
         wrote |= MTLStages::Fragment;
     }
     let vimages = vmsl.layout.slots.iter().any(|s| s.image.is_some());
-    let g = Arc::new(Gfx { state, route, vlayout: vmsl.layout, vpush: vmsl.push_constants, flayout, fpush, class: b.topology_class, depth_clamp: b.depth_clamp, fill: b.fill, wrote, vimages });
+    let g = Arc::new(Gfx { state, route, vlayout: vmsl.layout, vpush: vmsl.push_constants, flayout, fpush, class: b.topology_class, depth_clamp: b.depth_clamp, fill: b.fill, wrote, vimages, quiet, tells: shader::writes_memory(vs_alone) });
     CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Cached(g.clone()));
     store.note('G', key);
     Ok(g)
@@ -1412,8 +1450,24 @@ pub(super) fn draw(r: &mut Rec, call: Call) {
         }
         (_, t) => t,
     };
+    let mut g = g;
+    let mut picked = false;
     if let Route::Mesh { draw_binding } = g.route {
-        return mesh_draw(r, &g, call, topology, draw_binding);
+        // (A vertex pipeline in its place: right for lists, `rdna::translate::corners`.)
+        if let Some(other) = pick(&g, &call, topology) {
+            if r.gfx.applied.is_some_and(|a| a.pipeline != &*other as *const Gfx) {
+                r.gfx.dirty = true;
+            }
+            g = other;
+            picked = true;
+            #[cfg(test)]
+            quiet::VERTEX.set(quiet::VERTEX.get() + (g.route == Route::Vertex) as u32);
+        } else if r.gfx.applied.is_some_and(|a| a.pipeline != &*g as *const Gfx) {
+            r.gfx.dirty = true;
+        }
+        if g.route != Route::Vertex {
+            return mesh_draw(r, &g, call, topology, draw_binding);
+        }
     }
     if let Route::Ngg { .. } = g.route {
         once!("metal: a vertex draw of an NGG mesh pipeline (drawn by draw_mesh_tasks); skipped");
@@ -1463,6 +1517,10 @@ pub(super) fn draw(r: &mut Rec, call: Call) {
             counted = Some((out.gpu, per as u32 * 4));
         }
         _ => {}
+    }
+    let g = if picked { g } else { pick(&g, &call, topology).unwrap_or(g) };
+    if r.gfx.applied.is_some_and(|a| a.pipeline != Arc::as_ptr(&g)) {
+        r.gfx.dirty = true;
     }
     let Some(e) = open(r) else { return };
     apply(r, &e, &g);
@@ -1667,6 +1725,17 @@ pub(super) fn draw_mesh(r: &mut Rec, call: MeshCall) {
             }
         }
     }
+}
+
+/// The state to draw `call` with in place of `g` (`quiet::pick`).
+fn pick(g: &Arc<Gfx>, call: &Call, topology: Topology) -> Option<Arc<Gfx>> {
+    let other = match *call {
+        Call::Direct { count, instances, .. } => quiet::pick(g, count as u64 * instances as u64, count as u64),
+        // (Counts only the GPU knows: such draws report in turn.)
+        Call::Indirect { max, .. } => quiet::pick(g, max as u64 * 256, 0),
+    }?;
+    // (In a mesh stage's place only for lists: vertex 0 of a strip's odd triangles isn't its first.)
+    (matches!(g.route, Route::Vertex | Route::Rect) || other.route != Route::Vertex || topology == Topology::TriangleList).then_some(other)
 }
 
 /// A draw of a mesh pipeline: mesh threadgroups of 32 triangles, one instance per Y.
