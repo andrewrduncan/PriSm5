@@ -75,6 +75,13 @@ pub fn compiling_source() -> u64 {
     compiling()
 }
 
+/// Pipelines compiled from source so far, quiet threads' left out ([`compiling_quiet`]).
+pub fn source_builds() -> u64 {
+    SOURCE_BUILT.load(Ordering::Relaxed)
+}
+
+static SOURCE_BUILT: AtomicU64 = AtomicU64::new(0);
+
 /// Pipelines being compiled from source now on quiet threads (`quiet_thread`), which
 /// [`compiling`] leaves out.
 pub fn compiling_quiet() -> u64 {
@@ -1569,6 +1576,9 @@ fn create_pipeline_now(
             reuse_record(kind, key, fp, if result.is_ok() { "source" } else { "source_failed" }, elapsed.as_secs_f64() * 1000.0);
             if result.is_ok() && let Some(source_time) = source_time {
                 source_time.set(elapsed);
+            }
+            if !QUIET.with(|q| q.get()) {
+                SOURCE_BUILT.fetch_add(1, Ordering::Relaxed);
             }
             SOURCE_CALLS.fetch_add(1, Ordering::Relaxed);
             SOURCE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
