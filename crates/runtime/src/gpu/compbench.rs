@@ -582,6 +582,7 @@ fn spec_hash(s: &rdna::translate::Spec) -> u64 {
 /// date, the counts, the device and its driver, for which the pipelines hold).
 pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Option<&std::path::Path>, marker: Option<&std::path::Path>) -> i32 {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    super::compile::preparing_only();
     if let Err(e) = crate::gpu::hal::init() {
         crate::error!("precompile all: Vulkan: {e}");
         return 2;

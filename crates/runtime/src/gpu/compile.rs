@@ -858,7 +858,21 @@ pub const BIG_COMPILE_WORDS: usize = 300_000;
 const BIG_BYTES_PER_WORD: u64 = if cfg!(gpu_metal) { 1024 } else { 512 };
 /// The largest programs that was measured on. A compiler's memory for one very large function need
 /// not grow in step, so larger ones go two at a time, as on other drivers.
-const BIG_MEASURED_WORDS: usize = if cfg!(gpu_metal) { 1_000_000 } else { 862_000 };
+// RADV 26.3.1 custom ray driver, 2026-12-28: one 1,004,123-word module, a forced driver miss, peaked at
+// 449,464 KiB for the entire process (458 bytes/word). Keep the other
+// drivers' measured limits.
+const BIG_MEASURED_WORDS: usize = if cfg!(all(gpu_vulkan, target_os = "linux")) { 1_004_123 } else if cfg!(gpu_metal) { 1_000_000 } else { 862_000 };
+
+/// A standalone preparation has no game sharing its CPUs. Set before its workers start.
+static PREPARING_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn preparing_only() {
+    PREPARING_ONLY.store(true, Ordering::Relaxed);
+}
+
+fn big_cpu_limit(cpus: usize, preparing: bool) -> usize {
+    if cfg!(gpu_vulkan) && preparing { cpus.max(2) } else { (cpus / 2).max(2) }
+}
 /// Memory left alone by them. Less on macOS, where the free memory read leaves out what the system
 /// would give up, and its own word on pressure is asked too (`big_room`): beside GTA VI's 20 GiB of
 /// 36, 4 GiB let in one at a time, 15 s each, with half the CPU idle (2026-12-27).
@@ -1011,18 +1025,20 @@ fn big_room(words: usize) -> Option<u64> {
 }
 
 /// A permit for a driver compile of `words` SPIR-V words: none below [`BIG_COMPILE_WORDS`];
-/// above it, as many at a time as the free memory allows, and at most half the CPUs.
+/// above it, as many at a time as the free memory allows, and at most half the CPUs
+/// during play (all CPUs for Vulkan's standalone preparation).
 /// `DS_BIG_COMPILES=<n>`: n at a time, whatever the memory.
 pub fn big_permit(words: usize) -> BigPermit<'static> {
     if words < BIG_COMPILE_WORDS {
         return BigPermit(None);
     }
-    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let most = big_cpu_limit(*CPUS.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get())), PREPARING_ONLY.load(Ordering::Relaxed));
     let need = words as u64 * BIG_BYTES_PER_WORD;
     let rank = Rank::of(&crate::log::thread_name());
     match big_fixed() {
         Some(n) => BIG_GATE.enter(need, n, rank, || Some(u64::MAX)),
-        None => BIG_GATE.enter_with_vulkan_beside(need, *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2))), rank, true, || big_room(words)),
+        None => BIG_GATE.enter_with_vulkan_beside(need, most, rank, true, || big_room(words)),
     }
 }
 
@@ -1049,6 +1065,22 @@ fn big_status() -> String {
 #[cfg(test)]
 mod compile_limit_tests {
     use super::*;
+    #[test]
+    fn standalone_preparation_uses_the_cpus_that_play_leaves_free() {
+        assert_eq!(big_cpu_limit(16, false), 8);
+        assert_eq!(big_cpu_limit(1, false), 2);
+        assert_eq!(big_cpu_limit(16, true), if cfg!(gpu_vulkan) { 16 } else { 8 });
+        // More CPUs do not bypass the memory reserve or unknown driver limits.
+        let need = 1_000_000 * BIG_BYTES_PER_WORD;
+        let most = big_cpu_limit(16, true);
+        assert!(!big_admits(2, 2 * need, need, Some(BIG_SPARE + 2 * need), most));
+        assert!(!big_admits(2, 2 * need, need, None, most));
+        assert!(big_admits(7, 7 * need, need, Some(BIG_SPARE + 16 * need), most));
+        if cfg!(all(gpu_vulkan, target_os = "linux")) {
+            assert!(by_memory(1_004_123, true));
+            assert!(!by_memory(1_004_124, true));
+        }
+    }
     /// New programs first, then new state, whatever the limit; then other descriptors up to it.
     #[test]
     fn a_scan_hands_over_new_programs_first() {
