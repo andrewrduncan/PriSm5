@@ -549,6 +549,36 @@ fn per_vertex_mesh() -> bool {
     *ON.get_or_init(|| std::env::var("DS_METAL_PER_VERTEX").ok().as_deref() != Some("0"))
 }
 
+/// Whether Metal takes a cube image of `layers` faces of `width` x `height`: it aborts the process
+/// on one whose faces are not square or an array of more than 2048 / 6 cubes. (Two Gran
+/// Turismo 7 runs ended in texture validation; one named a cube array of 451, not square,
+/// 2026-12-28.)
+fn cube_fits(width: u32, height: u32, layers: u32) -> Result<(), String> {
+    if layers % 6 != 0 {
+        return Err(format!("cube image with {layers} layers"));
+    }
+    if width != height {
+        return Err("Metal's cube faces are square".into());
+    }
+    if layers / 6 > 2048 / 6 {
+        return Err(format!("a cube array of {} (Metal takes 341)", layers / 6));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod cube_tests {
+    /// A cube image Metal would abort the process on is refused as an error.
+    #[test]
+    fn cubes_metal_aborts_on_are_refused() {
+        assert!(super::cube_fits(64, 64, 6).is_ok());
+        assert!(super::cube_fits(64, 64, 341 * 6).is_ok());
+        assert!(super::cube_fits(64, 64, 342 * 6).is_err());
+        assert!(super::cube_fits(64, 32, 6).is_err());
+        assert!(super::cube_fits(64, 64, 7).is_err());
+    }
+}
+
 // ---- the backend -----------------------------------------------------------------------------
 
 impl Backend for Metal {
@@ -732,9 +762,7 @@ impl Backend for Metal {
         let (ty, array_len, depth, layers) = match d.dim {
             ImageDim::D3 => (MTLTextureType::Type3D, 1, n, 1),
             ImageDim::D2 if d.cube => {
-                if n % 6 != 0 {
-                    return Err(format!("cube image with {n} layers"));
-                }
+                cube_fits(d.width.max(1), d.height.max(1), n).map_err(|e| format!("{e}: {d:?}"))?;
                 if n == 6 { (MTLTextureType::TypeCube, 1, 1, n) } else { (MTLTextureType::TypeCubeArray, n / 6, 1, n) }
             }
             ImageDim::D2 if n > 1 => (MTLTextureType::Type2DArray, n, 1, n),
