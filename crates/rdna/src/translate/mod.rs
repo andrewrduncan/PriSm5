@@ -75,6 +75,7 @@ pub use mem::exports_fit;
 pub mod tess;
 pub mod native;
 pub(crate) mod relative;
+mod softf64;
 pub use relative::loops_count;
 #[cfg(test)]
 mod wellformed;
@@ -1913,7 +1914,8 @@ pub const GDS_ORDER_BYTES: u32 = 256;
 /// ns a block), a walk's 584 ms frame; level loads (2026-10-12/13) and a
 /// 9-level tour (2026-11-11) at 2^14 stopped nothing.
 /// Whether f64 VALU operations translate as Float64 arithmetic (the runtime sets it once with
-/// the device's `shaderFloat64`; Metal has none); else they are unsupported (a warning).
+/// the device's `shaderFloat64`; Metal has none); else in 64-bit integers ([`softf64`]; the square
+/// roots are unsupported there, a warning).
 static FLOAT64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn set_float64(on: bool) {
     FLOAT64.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -2963,6 +2965,8 @@ pub(crate) struct T<'a> {
     pub base: Option<Word>,
     /// The ray intersection function, once an instruction calls it (`bvh`).
     pub bvh_fn: Option<bvh::BvhFn>,
+    /// The f64 operations made of integers ([`softf64`]) this program calls.
+    f64_fns: softf64::Functions,
     /// [`BVH_SET`]'s import, once an instruction uses it.
     pub bvh_set: Option<Word>,
     /// `Spec::batched`: this workgroup's x within its command, and its
@@ -6367,6 +6371,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         zero_addr: None,
         base: None,
         bvh_fn: None,
+        f64_fns: Default::default(),
         bvh_set: None,
         bvh_lists: if bvh::list_end(spec) { bvh::list_reads(code) } else { Default::default() },
         batch_wg: None,
@@ -7119,6 +7124,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     }
     ok(tr.b.end_function())?;
     bvh::emit_function(&mut tr)?;
+    softf64::emit_functions(&mut tr)?;
 
     let model = match spec.stage {
         Stage::Vertex => ExecutionModel::Vertex,
@@ -15458,7 +15464,7 @@ pub(crate) mod tests {
 
     /// f64 arithmetic (Ghost of Yotei's (a * b) / c - b in doubles: v_cvt_f64_i32, v_rcp_f64,
     /// v_mul_f64, v_fma_f64 with a negated source, then v_cvt_f32_f64; a compare with 0) with `float64`: Float64
-    /// operations, no warnings, valid SPIR-V; without it they are unsupported.
+    /// operations, no warnings, valid SPIR-V; without it the same in integers, and no Float64.
     #[test]
     fn f64_arithmetic() {
         let words = [0x7E06_0907, 0x7E0A_0901, 0x7E02_090A, 0x7E06_5F03, 0xD565_0005, 0x0002_0305, 0xD54C_0001, 0x8406_0705, 0x7E02_1F01, 0xD422_006B, 0x0000_C880, 0xBF81_0000];
@@ -15476,7 +15482,10 @@ pub(crate) mod tests {
         let m = rspirv::dr::load_words(&o.spirv).unwrap();
         assert!(m.capabilities.iter().any(|i| i.operands[0] == rspirv::dr::Operand::Capability(spirv::Capability::Float64)));
         let o = translate(&code, &plan, &spec).unwrap();
-        assert!(o.warnings.iter().any(|w| w.contains("unsupported v_rcp_f64")), "{:?}", o.warnings);
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        spirv_val(&o.spirv).unwrap();
+        let m = rspirv::dr::load_words(&o.spirv).unwrap();
+        assert!(!m.capabilities.iter().any(|i| i.operands[0] == rspirv::dr::Operand::Capability(spirv::Capability::Float64)));
     }
 
     /// 64-bit LDS atomics (add and subtract with the low dword's carry into the high one, the
