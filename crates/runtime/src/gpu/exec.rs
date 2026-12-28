@@ -9323,6 +9323,14 @@ impl Exec {
 
     fn arrival_buffers(&mut self,p:&Prepared,bound:&Bound)->Vec<ArrivalBufferCopy>{
         if !crate::arrival::buffers_active(){return Vec::new();}
+        if p.resources.iter().any(|r|matches!(r,Resolved::Image(t) if t.base==crate::arrival::image())) {
+            #[cfg(gpu_vulkan)]
+            {
+                use ash::vk::Handle;
+                let images:Vec<_>=bound.images.iter().filter(|i|crate::arrival::image_handle_watched(i.as_raw())).map(|i|format!("{i:?}")).collect();
+                crate::arrival::record(serde_json::json!({"kind":"sampled-image-bindings","shader":p.addr,"images":images}));
+            }
+        }
         let mut out=Vec::new();
         for (res,r) in p.resources.iter().enumerate(){
             let Resolved::Buffer(v)=r else{continue};
