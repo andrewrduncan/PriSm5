@@ -2974,11 +2974,27 @@ pub(super) fn promised_writer(addr: u64, v: u64, wide: bool) -> Option<u64> {
     let same = if wide { bytes >= 8 && value == v } else { value & 0xFFFF_FFFF == v & 0xFFFF_FFFF };
     (same && seq > super::exec::completed_seq()).then_some(seq)
 }
+thread_local! {
+    // One CP thread cannot execute two waits concurrently. Reset at every wait.
+    static WAIT_TRACE_PROOF: std::cell::Cell<(u64, bool, u64, u32, u64)> = const { std::cell::Cell::new((0, false, 0, 0, 0)) };
+}
+fn wait_trace_address() -> Option<u64> {
+    static CFG: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CFG.get_or_init(|| std::env::var("DS_WAIT_TRACE").ok().and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()))
+}
+fn wait_trace_proof(seq: u64, by_cpu: bool) {
+    WAIT_TRACE_PROOF.with(|p| { let (_, _, v, f, m) = p.get(); p.set((seq, by_cpu, v, f, m)); });
+}
 const LABEL_LOG_CAP: usize = 1 << 15;
 
 fn label_event(queue: &str, kind: u8, addr: u64, value: u64, reference: u64, packet: u64) {
     let a = addr & !7;
-    if kind == b'W' && !WAITED.lock().as_ref().is_some_and(|w| w.contains_key(&a)) {
+    if wait_trace_address() == Some(addr) && matches!(kind, b'I' | b'P' | b'M' | b'K' | b'L' | b'E') {
+        let (seq, by_cpu, initial, func, mask) = WAIT_TRACE_PROOF.with(|p| p.get());
+        // last_write is historical provenance, not proof the CPU/GPU wrote this observed value.
+        crate::info!("wait-edge queue={queue} packet={packet:#x} address={addr:#x} source_kind={} initial={initial:#x} seen={value:#x} ref={reference:#x} func={func} mask={mask:#x} dependency_seq={seq} dependency_cpu={by_cpu} completed_through={} last_recorded_write={:?} writer_batches={}", kind as char, super::exec::completed_seq(), last_write_at(addr), super::exec::wait_trace_batches());
+    }
+    if kind == b'W'  && !WAITED.lock().as_ref().is_some_and(|w| w.contains_key(&a)) {
         return;
     }
     // (The log's clock: the label events line up with logged CPU-side events.)
@@ -10737,6 +10753,7 @@ impl Cp {
         self.last_wait_kind = b'-';
         self.last_wait_func = func;
         let v0 = read();
+        WAIT_TRACE_PROOF.with(|p| p.set((0, false, v0, func, mask)));
         if compare(func, v0 & mask, reference & mask) {
             if self.ir_check.is_some() {
                 note_early_pass(a, wide, func, mask, reference);
@@ -10756,6 +10773,7 @@ impl Cp {
             if let Some(e) = self.exec.as_mut() {
                 RELAYED.fetch_add(self.relay_exec as u64, Ordering::Relaxed);
                 e.depend_on(seq, by_cpu);
+                wait_trace_proof(seq, by_cpu);
                 PROMISED.fetch_add(1, Ordering::Relaxed);
                 self.last_wait_kind = b'P';
                 self.last_wait_epoch = epoch;
@@ -11003,6 +11021,7 @@ impl Cp {
             if let (Some((seq, by_cpu, epoch)), Some(e)) = (promised(a, wide, func, mask, reference), self.exec.as_mut()) {
                 RELAYED.fetch_add(self.relay_exec as u64, Ordering::Relaxed);
                 e.depend_on(seq, by_cpu);
+                wait_trace_proof(seq, by_cpu);
                 PROMISED.fetch_add(1, Ordering::Relaxed);
                 kind = b'P';
                 self.last_wait_epoch = epoch;
