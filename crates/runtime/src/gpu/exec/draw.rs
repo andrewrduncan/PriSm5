@@ -3895,6 +3895,21 @@ impl Exec {
     }
 
     fn draw_inner(&mut self, cp: &Cp, a: &DrawArgs, fg_hudless: bool) -> Result<bool, String> {
+        let mut fg_done = false;
+        let r = self.draw_prepare(cp, a, fg_hudless, &mut fg_done);
+        #[cfg(gpu_vulkan)]
+        if r.as_ref().is_err_and(|e| e == super::super::rtimages::PREPARE_LEGACY) {
+            // The refusal is returned by image binding, before this command's draw,
+            // depth/stencil/blending, or write notes. Rebuild its preparation once.
+            // A separately issued HUDless composite is preserved across this retry.
+            self.delta.at = None; self.draw_same = false; self.bind_reuse = None; self.bind_only = None;
+            for b in std::mem::take(&mut self.draw_bounds) { self.recycle(b); }
+            return self.draw_prepare(cp, a, fg_hudless, &mut fg_done);
+        }
+        r
+    }
+
+    fn draw_prepare(&mut self, cp: &Cp, a: &DrawArgs, fg_hudless: bool, fg_done: &mut bool) -> Result<bool, String> {
         self.fe2_min_want = u32::MAX;
         let mut read_from = super::done_seq();
         let delta_at = self.delta.at.take();
@@ -3985,7 +4000,7 @@ impl Exec {
         let fg_composite = { let _ = fg_hudless; false };
         if fg_composite && self.held { self.stop("frame generation pre-UI snapshot"); return Err(super::STOPPED.into()); }
         #[cfg(unix)]
-        if fg_composite && !fg_hudless {
+        if fg_composite && !fg_hudless && !*fg_done {
             // The final SDR shader reads the scene AND the UI and applies gamma. With
             // a transparent UI input it writes the exact HUDless display colour. The
             // real draw below overwrites the temporary output in the same command order.
@@ -3997,6 +4012,8 @@ impl Exec {
                 Err(e) => crate::gpu::framegen::note("HUDless draw failed", e),
             }
         }
+
+        *fg_done = true;
 
         // Stages prepared ahead by the workers (`gpu::ahead`) when they still
         // hold, else here. A draw whose arguments the GPU reads takes the
@@ -4253,6 +4270,8 @@ impl Exec {
             super::super::lodstats::bound(&p.resources);
             ps = Some(p);
         }
+        vs = shaders::ordinary_after_refusal(vs)?;
+        ps = ps.map(shaders::ordinary_after_refusal).transpose()?;
         self.sync_readers = [vs.addr, ps.as_ref().map_or(0, |p| p.addr)];
         // (Again after a new preparation: pointers it found changed lead to other reads.)
         for _ in 0..super::SYNC_ROUNDS {
@@ -6225,6 +6244,7 @@ impl Exec {
         };
         let at = (self.batch_count, self.cmd_uses.get());
         let Some(g) = r.gpu.as_ref() else { return Ok(None) };
+        if g.stages.iter().any(|p| p.has_resident_tables()) { return Ok(None); }
         if g.pair != (vs_addr, ps_addr) || !r.appendable || r.fresh || (r.batch, r.uses) != at || r.n >= r.max || r.index.is_some() != a.index.is_some() || a.base_inst != g.base_inst || self.rendering.is_none() || self.stopped || [cp.reg(Space::Sh, 0x8B), cp.reg(Space::Sh, 0x0B)] != g.rsrc2 {
             stats[3].fetch_add(1, Ordering::Relaxed);
             return Ok(None);

@@ -31639,7 +31639,11 @@ impl Exec {
                 if tables.is_empty() {
                     bound.runtime_gen = Some(super::rtimages::learn(im, frame, &mut bound.images)?);
                 } else {
-                    let publication = super::rtimages::prepare_resident(im, frame, &tables, &mut bound.images)?;
+                    let publication = super::rtimages::prepare_resident(im, frame, &tables, &mut bound.images).map_err(|e| {
+                        if DEVICE_LOST.load(Ordering::Relaxed) { return e; }
+                        super::rtimages::resident_close_admission(&e);
+                        super::rtimages::PREPARE_LEGACY.to_string()
+                    })?;
                     bound.runtime_gen = Some(publication.generation);
                     for (i, r) in found.resources.iter().enumerate() {
                         if matches!(r, Resolved::ResidentTable { .. }) {
@@ -32699,6 +32703,7 @@ impl Exec {
 
     fn gpu_append_to(&mut self, r: &mut CsRun, cp: &Cp, groups: [u32; 3], initiator: u32) -> bool {
         let Some(g) = r.gpu.as_ref() else { return false };
+        if g.found.has_resident_tables() { return false; }
         if cs_addr(cp) != g.addr {
             return false;
         }
@@ -32877,7 +32882,19 @@ impl Exec {
 
     /// `indirect`: the arguments' guest address (the GPU reads the group
     /// counts; `groups` is unused).
-    fn dispatch_inner(&mut self, cp: &Cp, mut groups: [u32; 3], initiator: u32, indirect: Option<u64>) -> Result<(), String> {
+    fn dispatch_inner(&mut self, cp: &Cp, groups: [u32; 3], initiator: u32, indirect: Option<u64>) -> Result<(), String> {
+        let r = self.dispatch_prepare(cp, groups, initiator, indirect);
+        #[cfg(gpu_vulkan)]
+        if r.as_ref().is_err_and(|e| e == super::rtimages::PREPARE_LEGACY) {
+            // The refusal originates in binding, before vkCmdDispatch and before the
+            // dispatch's write notes. No GPU dispatch has been issued to repeat.
+            self.bind_reuse = None; self.bind_only = None;
+            return self.dispatch_prepare(cp, groups, initiator, indirect);
+        }
+        r
+    }
+
+    fn dispatch_prepare(&mut self, cp: &Cp, mut groups: [u32; 3], initiator: u32, indirect: Option<u64>) -> Result<(), String> {
         if ballast_progs().is_empty() || ballast_progs().contains(&cs_addr(cp)) {
             ballast_cp(self.ballast_kind, cp.ballast_part());
         }
@@ -32992,6 +33009,7 @@ impl Exec {
             // (Prepared ahead, before the program was known to need it.)
             p = shaders::prepare_compute(cp, wave64)?;
         }
+        p = shaders::ordinary_after_refusal(p)?;
         taa_probe(&p);
         if super::passmap::armed() {
             super::passmap::dispatch(&self.name, &p, groups);
@@ -35005,3 +35023,6 @@ mod open_gen_tests {
         assert!(may_destroy(&e, bury()));
     }
 }
+
+#[cfg(test)]
+pub(super) fn test_command_counts() -> (u64, u64) { (EXECUTED.load(Ordering::Relaxed), SKIPPED.load(Ordering::Relaxed)) }
