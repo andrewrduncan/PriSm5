@@ -40,6 +40,25 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_SHADER_PAUSE").is_ok_and(|v| v == "1"))
 }
 
+/// Opt-in clock samples for comparing a shader wait with the time the title sees.
+/// Sampling is independent of whether shader pauses are enabled.
+fn trace_clock() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_CLOCK_TRACE").is_ok_and(|v| v == "1")) {
+        return;
+    }
+    static LAST: parking_lot::Mutex<Option<(Instant, bool)>> = parking_lot::Mutex::new(None);
+    let now = Instant::now();
+    let stopped = paused();
+    let mut last = LAST.lock();
+    if last.is_some_and(|(at, was)| was == stopped && now.duration_since(at) < Duration::from_millis(250)) {
+        return;
+    }
+    *last = Some((now, stopped));
+    drop(last);
+    crate::info!("guest clock: flip {} guest_us {} shader_paused {}", crate::gpu::FRAMES.load(Ordering::Relaxed), crate::hle::kernel::time::guest_time_us(), stopped);
+}
+
 #[derive(Default)]
 struct Pause {
     since: Option<Instant>,
@@ -86,6 +105,7 @@ pub fn tick(since_frame: Duration) {
     static PAUSE: parking_lot::Mutex<Pause> = parking_lot::Mutex::new(Pause { since: None, needed: None, rest_until: None });
     static TOTAL: parking_lot::Mutex<(u32, Duration)> = parking_lot::Mutex::new((0, Duration::ZERO));
     if !on() || since_frame < LATE && !paused() {
+        trace_clock();
         return;
     }
     match PAUSE.lock().step(Instant::now(), since_frame, crate::shaderprog::waiting() > 0) {
@@ -104,6 +124,7 @@ pub fn tick(since_frame: Duration) {
         }
         None => {}
     }
+    trace_clock();
 }
 
 #[cfg(test)]
