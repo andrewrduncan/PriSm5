@@ -333,7 +333,7 @@ pub mod tune {
         Tunable { name: "flip_raise", env: "DS_FLIP_RAISE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_user_fx", env: "DS_NGS2_USER_FX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_ramp", env: "DS_NGS2_RAMP", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_279", env: "DS_RESERVED_279", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "grow_ride", env: "DS_GROW_RIDE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_280", env: "DS_RESERVED_280", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
@@ -654,6 +654,13 @@ pub mod tune {
     /// that the next frame's first read of the guest memory's import waits for all of this frame.
     pub fn flip_raise() -> bool {
         get(FLIP_RAISE) != 0
+    }
+
+    /// An array that gets more layers is copied into its new image on the GPU's time, behind the
+    /// batch that used it, where all batches run on one queue (`images::grow_rides`). 0: the
+    /// recording thread waits for the GPU first.
+    pub fn grow_ride() -> bool {
+        get(GROW_RIDE) != 0
     }
 
     /// The lean lane's compiled plans per thread: entries a key may take in the table
@@ -1055,6 +1062,7 @@ pub mod tune {
     const CLEAR_OUTSIDE: usize = 266;
     const IMPORT_EXACT: usize = 275;
     const FLIP_RAISE: usize = 276;
+    const GROW_RIDE: usize = 279;
     const LEAN_WAYS: usize = 267;
     const TEX_CENSUS: usize = 268;
     const FIRST_TEX: usize = 269;
@@ -1986,6 +1994,7 @@ pub mod tune {
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
         assert_eq!(ALL[IMPORT_EXACT].name, "import_exact");
         assert_eq!(ALL[FLIP_RAISE].name, "flip_raise");
+        assert_eq!(ALL[GROW_RIDE].name, "grow_ride");
         assert_eq!(ALL[LEAN_WAYS].name, "lean_ways");
         assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
         assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");
