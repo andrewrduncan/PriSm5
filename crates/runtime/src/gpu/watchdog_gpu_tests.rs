@@ -116,12 +116,15 @@ fn rejected_stores_keep_their_first_owner_and_read_only_pages_still_load() {
     ];
     for (name, words, resolved, atomic, load) in cases {
         let code = rdna::decode_program(&words).unwrap();
-        let plan = rdna::analysis::analyze(&code, 8, 0);
+        let mut plan = rdna::analysis::analyze(&code, 8, 0);
+        // Writable GPU-selected V#s use the runtime-resource path. gpu_res
+        // is deliberately restricted to read-only CPU-resolved buffers.
+        if resolved { assert_eq!(plan.resources.len(),1); plan.resources[0].runtime=true; }
         assert!(plan.errors.is_empty(), "{name}: {:?}", plan.errors);
         for linear in [false, true] {
             let mut spec = tr::Spec::compute([1,1,1]);
             spec.user_sgprs=8; spec.wave64=false; spec.addresses=true;
-            spec.gpu_res=if resolved {1} else {0}; spec.sgpr_ubo=0;
+            spec.gpu_res=0; spec.sgpr_ubo=0;
             spec.pt_linear=linear; spec.tr_set=tr::tr_set::GIVEN;
             spec.resources=plan.resources.iter().map(|_|tr::ResSpec::Buffer{format:0,dst_sel:0xfac}).collect();
             let shader=tr::translate(&code,&plan,&spec).unwrap();
@@ -164,10 +167,10 @@ fn rejected_stores_keep_their_first_owner_and_read_only_pages_still_load() {
                     let info=[vk::DescriptorBufferInfo{buffer,offset:0,range}];
                     dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b.binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)],&[]);
                 }
-                let launch=|guard:u32,entry:u64,program:u32,payload:u32| {
+                let launch=|guard:u32,entry:u64,program:u32,payload:u32,guest_at:u64| {
                     *(pp as *mut u64)=entry;
                     let mut data=vec![0u32;len];
-                    data[..8].copy_from_slice(&[guest as u32,(guest>>32) as u32,4,0xfac,guest as u32,(guest>>32) as u32,payload,0]);
+                    data[..8].copy_from_slice(&[guest_at as u32,(guest_at>>32) as u32,4,0xfac,guest_at as u32,(guest_at>>32) as u32,payload,0]);
                     let ai=tr::addr_info_offset(&plan) as usize;
                     let address=if linear {target_va} else {table_va};
                     data[ai..ai+8].copy_from_slice(&[zero_va as u32,(zero_va>>32) as u32,address as u32,(address>>32) as u32,table_va as u32,(table_va>>32) as u32,guard,0]);
@@ -193,13 +196,13 @@ fn rejected_stores_keep_their_first_owner_and_read_only_pages_still_load() {
                 let rw=target_va|tr::PT_KNOWN; let ro=rw|tr::PT_READ_ONLY;
                 if load {
                     *(tp as *mut u32)=0x12345678; *(op as *mut u32)=0;
-                    launch(1,ro,0x123000,9);
+                    launch(1,ro,0x123000,9,guest);
                     assert_eq!(*(op as *const u32),0x12345678,"{name} linear={linear}: protection broke a load");
                     assert_eq!(count(),0);
                 } else {
                     for (guard,entry,denied) in [(0,rw,false),(1,ro,true),(1,rw,false),(1,0,true)] {
-                        record.clear(); *(tp as *mut u32)=7; *(fp as *mut u32)=0;
-                        launch(guard,entry,0x123000,9);
+                        record.clear(); *(tp as *mut u32)=7; *(tp as *mut u32).add(1)=7; *(fp as *mut u32)=0;
+                        launch(guard,entry,0x123000,9,guest);
                         assert_eq!(*(tp as *const u32),if denied {7} else if atomic {16} else {9},"{name} linear={linear} guard={guard} entry={entry:#x}");
                         assert_eq!(count(),denied as u32,"{name} linear={linear}: count");
                         assert_eq!(*(fp as *const u32),(resolved && !linear && entry==0) as u32,"{name}: preserve legacy page-in feedback separately");
@@ -207,8 +210,10 @@ fn rejected_stores_keep_their_first_owner_and_read_only_pages_still_load() {
                             assert_eq!(read64(tr::STORE_MISS_ADDRESS_AT),guest);
                             assert_eq!(read64(tr::STORE_MISS_PROGRAM_AT),0x123000);
                             assert_eq!(*record.ptr().add(tr::STORE_MISS_USER_AT as usize+6),9);
-                            launch(guard,entry,0x456000,17);
+                            launch(guard,entry,0x456000,17,guest+4);
                             assert_eq!(count(),2);
+                            assert_eq!(read64(tr::STORE_MISS_ADDRESS_AT),guest,"first address replaced");
+                            assert_eq!(*(tp as *const u32).add(1),7,"second rejected address stored");
                             assert_eq!(read64(tr::STORE_MISS_PROGRAM_AT),0x123000,"first owner replaced");
                             assert_eq!(*record.ptr().add(tr::STORE_MISS_USER_AT as usize+6),9,"first payload replaced");
                             assert_eq!(*(tp as *const u32),7);
