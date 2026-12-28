@@ -159,6 +159,9 @@ unsafe fn each_frame(g: &[i64], most: usize, mut each: impl FnMut(u64)) {
 }
 
 /// A hit trap: reported, its byte restored and rip moved back to it. False: not one of ours.
+/// (Not inlined into [`handler`]: every recovered fault would pay for this [`Line`], and a host
+/// thread's signal stack may have only 8 KiB; see [`fatal`].)
+#[inline(never)]
 unsafe fn trap_hit(context: *mut libc::c_void) -> bool {
     let uc = context as *const libc::ucontext_t;
     let g = unsafe { crate::platform::sys::gregs(uc) };
@@ -267,7 +270,10 @@ fn own_words(at: u64, out: &mut [u64]) -> usize {
 }
 
 /// `words` words from `rsp` on, eight a line (` <what> 0x<address>: ...`), to stderr.
+/// (Not inlined into [`handler`]: every recovered fault would pay for this [`Line`], and a host
+/// thread's signal stack may have only 8 KiB; see [`fatal`].)
 #[cfg(target_os = "linux")]
+#[inline(never)]
 fn write_words(what: &[u8], rsp: u64, words: usize) {
     let mut done = 0;
     while done < words {
@@ -529,6 +535,9 @@ pub fn arm_watch(_addrs: &[u64], _on: WatchOn) -> Result<usize, String> {
 }
 
 /// A watchpoint hit (SIGTRAP from a perf breakpoint): reported; execution goes on.
+/// (Not inlined into [`handler`]: every recovered fault would pay for this [`Line`], and a host
+/// thread's signal stack may have only 8 KiB; see [`fatal`].)
+#[inline(never)]
 unsafe fn watch_hit(info: *mut libc::siginfo_t, context: *mut libc::c_void) -> bool {
     if unsafe { (*info).si_code } != TRAP_PERF {
         return false;

@@ -4497,6 +4497,7 @@ pub fn prep_parts_line() -> String {
     let hz = super::threadcpu::tsc_hz();
     let mut s = lean::status() + &tmpl_census_line();
     s.push_str(&table_laps_line());
+    s.push_str(&dim0_table_line());
     for (k, name) in ["vertex", "pixel", "compute", "compute, indirect dispatches", "pixel with image tables (from the plan on)"].iter().enumerate() {
         let v: Vec<u64> = PREP_PARTS[k].iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
         let n = v[PREP_PARTS_N];
@@ -5084,6 +5085,7 @@ pub(crate) fn bvh_hw() -> bool {
 /// the specs earlier sessions kept (`precompile::exact_work`): a preparation on a device whose modes
 /// changed then makes the variants its dispatches look up (the review of 2026-11-23 night).
 pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
+    spec.tr_set = table_policy_set(spec.tr_set, table_dim_keys());
     spec.per_lane = false;
     spec.lane_votes = false;
     if super::tune::per_lane() != 0 && per_lane_program(code_hash) && !plain_modes() {
@@ -5451,7 +5453,7 @@ fn marks_held_wanted() -> bool {
 fn tr_set_in_force() -> u32 {
     use rdna::translate::tr_set as bit;
     let asked = super::tune::tr_set();
-    let set = set_in_force(asked);
+    let set = table_policy_set(set_in_force(asked), table_dim_keys());
     if set == 0 {
         return 0;
     }
@@ -5468,6 +5470,11 @@ fn tr_set_in_force() -> u32 {
         crate::info!("translation set: tr_set {asked} asked for, {set} in force ({floats}{})", if set != asked { "; bit 128 (once the fixed addresses) means nothing now" } else { "" });
     }
     set
+}
+
+fn table_policy_set(set: u32, on: bool) -> u32 {
+    let bit = rdna::translate::tr_set::TABLE_DIM_KEYS;
+    (set & !bit) | if on { bit } else { 0 }
 }
 
 /// [`tr_set_in_force`]'s rule: a set without its `GIVEN` bit is none, a given one loses the retired
@@ -7565,12 +7572,33 @@ pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resource
 
 pub(crate) fn key_learned_spec(code: u64, insts: &[rdna::Inst], plan: &Plan, spec: &mut Spec) {
     key_learned(code, insts, plan, &mut spec.resources);
-    if !image_dim_keys() { return; }
     let key = code ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ plan_mode(code);
+    key_table_spec(key, insts, plan, spec);
+    if !image_dim_keys() { return; }
     for (r, resource) in spec.resources.iter_mut().enumerate() {
         if let ResSpec::Image { dim, .. } = resource {
             let Some(k) = image_binding_key(image_dim_key(key, insts, plan, r, spec.stage), Some(*dim)) else { continue; };
             *dim = image_key_dim(k, *dim);
+        }
+    }
+}
+
+pub(crate) fn table_policy_spec(spec: &mut Spec) {
+    spec.tr_set = table_policy_set(spec.tr_set, table_dim_keys());
+}
+
+// The same normalization for exact graphics recipes; no compute-mode defaults or buffer
+// format changes are applied to them.
+fn key_table_spec(key: u64, insts: &[rdna::Inst], plan: &Plan, spec: &mut Spec) {
+    table_policy_spec(spec);
+    if dim_by_instructions() && table_dim_keys() {
+        for (r, resource) in spec.resources.iter_mut().enumerate() {
+            if plan.resources.get(r).is_some_and(|x| x.kind == ResKind::ImageTable && !x.written)
+                && table_keyed(key, insts, plan, r).0 == Some(ImageDim::D2)
+                && table_dim_kept(key, insts, plan, r) == ImageDim::D1
+                && let ResSpec::Image { dim, .. } = resource {
+                *dim = ImageDim::D2;
+            }
         }
     }
 }
@@ -8259,7 +8287,7 @@ fn a_runtime_written_buffer_refuses_its_program_unless_told() {
 }
 
 /// An image table's key by its instructions (`dim_by_instructions`): the dimension when they
-/// address it only as 2D or only as a 2D array, and whether they only sample it (then it is
+/// address it only as 1D, 2D or a 2D array, and whether they only sample it (then it is
 /// declared float, and textures of integer formats read 0). GTA 6's bindless tables hold 2D
 /// textures, 2D arrays, cubes and integer textures side by side; keyed by their first usable
 /// entry, its 13-18K-instruction compute programs (600K+ SPIR-V words, 1-2 s each to compile)
@@ -8275,28 +8303,79 @@ fn table_keyed(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> (O
     if let Some(k) = KEYED.with(|m| m.borrow().get(&(plan_key, r)).copied()) {
         return k;
     }
-    let (mut d2, mut d2a, mut other, mut sampled, mut any) = (false, false, false, true, false);
+    let (mut mask, mut sampled, mut any) = (0u8, true, false);
     for i in insts.iter().filter(|i| i.enc == rdna::Enc::Mimg) {
-        if plan.inst_res.get(&i.pc).is_none_or(|&(x, _)| x != r) {
-            continue;
-        }
+        if plan.inst_res.get(&i.pc).is_none_or(|&(x, _)| x != r) { continue; }
         any = true;
-        match i.mimg_dim() {
-            1 => d2 = true,
-            5 => d2a = true,
-            _ => other = true,
-        }
+        mask |= 1 << i.mimg_dim();
         let n = i.name().unwrap_or("");
         sampled &= n.starts_with("image_sample") || n.starts_with("image_gather");
     }
-    let dim = match (d2, d2a, other) {
-        (true, false, false) => Some(ImageDim::D2),
-        (false, true, false) => Some(ImageDim::D2Array),
-        _ => None,
-    };
-    let k = (dim, any && sampled);
+    let resource = &plan.resources[r];
+    let d1 = table_dim_keys() && resource.kind == ResKind::ImageTable && !resource.written && !mixed_image_table(plan, r);
+    let k = (table_keyed_dim(mask, d1), any && sampled);
     KEYED.with(|m| m.borrow_mut().insert((plan_key, r), k));
     k
+}
+
+/// The additional 1D table rule has its own store policy switch. Other dimensions retain
+/// their existing rule until their descriptor/view combinations have output proofs too.
+fn table_dim_keys() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TABLE_DIM_KEYS").ok().as_deref() != Some("0"))
+}
+
+fn table_keyed_dim(mask: u8, d1: bool) -> Option<ImageDim> {
+    match mask {
+        1 if d1 => Some(ImageDim::D2),
+        2 => Some(ImageDim::D2),
+        32 => Some(ImageDim::D2Array),
+        _ => None,
+    }
+}
+
+static DIM0_TABLE_PREPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIM0_TABLE_OTHER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIM0_TABLE_EXAMPLES: Mutex<Vec<(u64, usize, u64, u32)>> = Mutex::new(Vec::new());
+static DIM0_TABLE_EXAMPLES_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn dim0_table_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!("    DIM0 tables keyed D2: {} preparations, {} entries of another shape seen (information only)\n",
+        DIM0_TABLE_PREPS.load(Relaxed), DIM0_TABLE_OTHER.load(Relaxed))
+}
+
+fn note_dim0_table(read: &[Option<Tsharp>], resource: usize, program: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    DIM0_TABLE_PREPS.fetch_add(1, Relaxed);
+    for (entry, t) in read.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|t| (i, t))) {
+        if t.dim() == Some(ImageDim::D2) { continue; }
+        DIM0_TABLE_OTHER.fetch_add(1, Relaxed);
+        if DIM0_TABLE_EXAMPLES_FULL.load(Relaxed) { continue; }
+        let record = {
+            let mut examples = DIM0_TABLE_EXAMPLES.lock();
+            let id = (program, resource, t.base, t.ty);
+            let record = examples.len() < 8 && !examples.contains(&id);
+            if record { examples.push(id); }
+            if examples.len() >= 8 { DIM0_TABLE_EXAMPLES_FULL.store(true, Relaxed); }
+            record
+        };
+        if record {
+            crate::info!("DIM0 table shape: program {program:#x}, resource {resource}, entry {entry}, address {:#x}, {}x{}x{}, format {}, type {}, mapped at base {} (information only)",
+                t.base, t.width, t.height, t.depth, t.format, t.ty, crate::mem::mapped(t.base, 1));
+        }
+    }
+}
+
+fn keyed_table_fits(key: ImageDim, bound: Option<ImageDim>, inst: ImageDim) -> bool {
+    if inst == ImageDim::D1 && key == ImageDim::D2 {
+        return matches!(bound, Some(ImageDim::D1 | ImageDim::D2));
+    }
+    match key {
+        ImageDim::D1 => matches!(bound, Some(ImageDim::D1 | ImageDim::D1Array)),
+        ImageDim::D2 | ImageDim::D2Array => matches!(bound, Some(ImageDim::D2 | ImageDim::D2Array)),
+        _ => false,
+    }
 }
 
 thread_local! {
@@ -9133,13 +9212,42 @@ fn has_runtime_heaps(plan: &Plan, spec: &Spec) -> bool {
         || spec.resources.iter().any(|r| matches!(r, ResSpec::ResidentImage { .. }))
 }
 
-/// Called in preparation workers, never in the serial work-list construction. A disabled
-/// store needs no disk result; runtime heaps have an explicit not-serializable marker.
-pub(crate) fn prepared_translation_present(code_hash: u64, spec: &Spec) -> bool {
-    let (plan, hash) = stored_spec_keys(code_hash, spec);
-    super::trcache::written(plan, hash).is_none()
-        || super::trcache::runtime_heap_translation(plan, hash)
-        || super::trcache::load(plan, hash).is_some()
+/// One preparation item's specialization and keys, shared by its pipeline lookup,
+/// translation lookup and eventual translation. Keep this snapshot if observations grow.
+pub(crate) struct PreparedCode<'a> {
+    code: &'a [u32],
+    code_hash: u64,
+    decoded: Option<(Vec<rdna::Inst>, Plan)>,
+    plan_key: u64,
+    spec_hash: u64,
+    spec: Spec,
+}
+
+impl PreparedCode<'_> {
+    pub(crate) fn key(&self) -> u64 {
+        self.plan_key ^ self.spec_hash.rotate_left(1)
+    }
+}
+
+pub(crate) fn prepared_code(code: &[u32], code_hash: u64, mut spec: Spec) -> Result<PreparedCode<'_>, String> {
+    let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ plan_mode(code_hash);
+    // Held items need no plan unless observations can change their key. In particular,
+    // a plan now refused must not invalidate a translation and pipeline already held.
+    let decoded = if super::holes::stored(plan_key) & !spec.gpu_res != 0 {
+        let (insts, plan) = stored_plan(code, code_hash, plan_key, &spec)?;
+        stored_holes(&mut spec, plan_key, &plan);
+        Some((insts, plan))
+    } else { None };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    spec.hash(&mut h);
+    Ok(PreparedCode { code, code_hash, decoded, plan_key, spec_hash: h.finish(), spec })
+}
+
+/// A disabled store needs no disk result; runtime heaps have a not-serializable marker.
+pub(crate) fn prepared_translation_present(input: &PreparedCode<'_>) -> bool {
+    super::trcache::written(input.plan_key, input.spec_hash).is_none()
+        || super::trcache::runtime_heap_translation(input.plan_key, input.spec_hash)
+        || super::trcache::load(input.plan_key, input.spec_hash).is_some()
 }
 
 static PREPARATION_TRANSLATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -9170,19 +9278,35 @@ fn keep_prepared_output(plan: u64, hash: u64, out: &Output) {
 
 /// Keep the disk result, without retaining thousands of translations in memory. Failure to
 /// serialize or write this optional result must not prevent preparing its pipeline.
-pub(crate) fn translate_code_prepared(code: &[u32], code_hash: u64, spec: Spec) -> Result<Translated, String> {
-    let (plan_key, spec_hash) = stored_spec_keys(code_hash, &spec);
-    let (insts, plan) = stored_plan(code, code_hash, plan_key, &spec)?;
+pub(crate) fn translate_code_prepared(input: PreparedCode<'_>) -> Result<Translated, String> {
+    let PreparedCode { code, code_hash, decoded, plan_key, spec_hash, spec } = input;
+    let (insts, plan) = match decoded {
+        Some(decoded) => decoded,
+        None => stored_plan(code, code_hash, plan_key, &spec)?,
+    };
     let out = match (!has_runtime_heaps(&plan, &spec)).then(|| super::trcache::load(plan_key, spec_hash)).flatten() {
         Some(out) => out,
         None => {
-            let out = translate::translate(&insts, &plan, &spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", spec.stage))?;
+            let out = translate::translate(&insts, &plan, &spec).map_err(|e| format!("{:?} shader program {plan_key:#x}: {e}", spec.stage))?;
             PREPARATION_TRANSLATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             keep_prepared_output(plan_key, spec_hash, &out);
             out
         }
     };
     Ok(translated(&insts, out, &Arc::new(plan), plan_key, spec_hash, spec))
+}
+
+#[test]
+fn a_held_preparation_key_needs_no_analysis_without_new_hole_bits() {
+    // A store hit can still use its kept translation even if today's decoder refuses
+    // the code. A miss must check the code when it actually asks for a translation.
+    let code = [0xffff_ffff];
+    let hash = hash_words(&code);
+    let spec = Spec::compute([1, 1, 1]);
+    let input = prepared_code(&code, hash, spec.clone()).unwrap();
+    assert!(input.decoded.is_none());
+    assert_eq!(input.key(), key_for_spec(hash, &spec));
+    assert!(translate_code_prepared(input).is_err());
 }
 
 /// A graphics recipe must leave its stages on disk even when its pipeline was held.
@@ -9193,6 +9317,112 @@ pub(crate) fn keep_prepared_translation(tr: &Translated) {
         out.spirv = tr.spirv().into_owned();
         keep_prepared_output(plan, hash, &out);
     }
+}
+
+#[cfg(all(gpu_vulkan, unix))]
+#[test]
+#[ignore = "requires a Vulkan device; run alone under the GPU lock with DS_SECTIONS=1"]
+fn preparation_and_play_share_recorded_holes() {
+    const NAME: &str = "gpu::shaders::preparation_and_play_share_recorded_holes";
+    const CASE: &str = "PRISM_PREPARED_HOLES_CASE";
+    let Ok(case) = std::env::var(CASE) else {
+        for case in ["absent", "recorded", "growing"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CASE, case).status().unwrap();
+            assert!(status.success(), "prepared holes case {case}");
+        }
+        return;
+    };
+    // SAFETY: isolated child, before any renderer threads.
+    unsafe {
+        std::env::set_var("DS_GPU", "1");
+        std::env::set_var("DS_FE2", "1");
+        std::env::set_var("DS_TRCACHE_PRELOAD", "0");
+    }
+    crate::hle::kernel::time::init();
+    crate::mem::reserve_guest_range().unwrap();
+    assert!(crate::sections::on());
+    assert!(super::exec::enabled());
+    assert_ne!(super::pagetable::address(), 0, "the play path's page-table capability");
+    // Two raw buffer reads, then a store of their results to a third buffer.
+    let code = [0xe030_2000, 0x8000_0000, 0xe030_2000, 0x8001_0100,
+        0xe070_1000, 0x8002_0002, 0xe070_1004, 0x8002_0102, 0xbf81_0000];
+    let hash = hash_words(&code);
+    let mut spec = Spec { user_sgprs: 12, pt_linear: true,
+        resources: vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; 3], ..Spec::compute([32, 1, 1]) };
+    // The preparation's work list settles these device modes before creating an item.
+    apply_modes(&mut spec, hash);
+    let plan_key = hash ^ (spec.user_sgprs as u64) << 48 ^ plan_mode(hash);
+    let (_, plan) = stored_plan(&code, hash, plan_key, &spec).unwrap();
+    assert_eq!(plan.resources.len(), 3);
+    assert!(plan.resources[..2].iter().all(|r| r.kind == ResKind::Buffer && !r.written));
+    assert!(plan.resources[2].written);
+    let root = std::env::temp_dir().join(format!("prism-prepared-holes-{}", std::process::id()));
+    let dir = root.join(rdna::SOURCE_HASH);
+    std::fs::create_dir_all(&dir).unwrap();
+    if case != "absent" {
+        let row = format!("{plan_key:016x} 0000000000000001\n");
+        let checksum = row.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        std::fs::write(dir.join("holes.txt"), format!("DSHOLES2\n{row}end 1 {checksum:016x}\n")).unwrap();
+    }
+    super::trcache::set_dir(root.clone());
+    assert_eq!(super::holes::from_file(plan_key), if case == "absent" { 0 } else { 1 });
+    // Seed only the old unmasked translation: it must not satisfy a masked lookup.
+    let unmasked = translate_code_unkept(&code, hash, spec.clone()).unwrap();
+    keep_prepared_translation(&unmasked);
+    let input = prepared_code(&code, hash, spec.clone()).unwrap();
+    assert_eq!(prepared_translation_present(&input), case == "absent", "lookup must use the normalized translation key");
+    let reference = translate_code_for_spec_mode(&code, hash, spec.clone(), Some(0)).unwrap();
+    assert_eq!(input.key(), reference.key, "preparation and play must use the same recorded hole mask");
+    // Each path must translate independently; neither may pass by loading the other's IR.
+    let clear_translations = || {
+        super::trcache::flush();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            if entry.path().extension().is_some_and(|e| e == "tr") { std::fs::remove_file(entry.path()).unwrap(); }
+        }
+    };
+    clear_translations();
+    let first_key = input.key();
+    let before = PREPARATION_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed);
+    let prepared = translate_code_prepared(input).unwrap();
+    assert_eq!(PREPARATION_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed), before + 1);
+    assert_eq!(prepared.key, first_key, "kept key is the lookup snapshot");
+    assert_eq!(prepared.spec, reference.spec);
+    assert_eq!(prepared.spirv(), reference.spirv(), "same shader, byte-identical play-path output");
+    let again = prepared_code(&code, hash, spec.clone()).unwrap();
+    assert_eq!(again.key(), first_key);
+    assert!(prepared_translation_present(&again));
+    if case == "growing" {
+        // A new hole is learned after this item was queued. Its old key stays valid;
+        // a rebuild with the accumulated observations must have the new play key.
+        let snapshot = prepared_code(&code, hash, spec.clone()).unwrap();
+        super::holes::keep(plan_key, hash, 1);
+        let later_spec = Spec { gpu_res: 2, ..spec.clone() };
+        let later = super::holes::with_kept(|| prepared_code(&code, hash, spec.clone())).unwrap();
+        assert_eq!(later.spec.gpu_res, 3);
+        assert_ne!(later.key(), snapshot.key(), "a growing mask must not alias the earlier key");
+        assert!(!prepared_translation_present(&later));
+        let later_play = translate_code_for_spec_mode(&code, hash, later_spec, Some(0)).unwrap();
+        assert_eq!(later.key(), later_play.key);
+        clear_translations();
+        let old = translate_code_prepared(snapshot).unwrap();
+        assert_eq!(old.key, first_key);
+        assert_eq!(old.spirv(), reference.spirv());
+        let new = translate_code_prepared(later).unwrap();
+        assert_eq!(new.spec, later_play.spec);
+        assert_eq!(new.spirv(), later_play.spirv());
+        assert!(super::holes::with_kept(|| prepared_translation_present(&prepared_code(&code, hash, spec).unwrap())));
+        let persisted = format!("{plan_key:016x} 0000000000000003");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !std::fs::read_to_string(dir.join("holes.txt")).is_ok_and(|text| text.lines().any(|line| line == persisted)) {
+            assert!(std::time::Instant::now() < deadline, "the grown mask was not persisted");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(super::holes::from_file(plan_key), 1, "a live session keeps its original file snapshot");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    eprintln!("prepared holes {case}: matching key and byte-identical play-path SPIR-V");
 }
 
 #[test]
@@ -9213,11 +9443,11 @@ fn preparation_keeps_pipelines_when_translation_storage_is_unavailable() {
     let hash = hash_words(&code);
     let spec = Spec::compute([1, 1, 1]);
     if mode == "disabled" {
-        assert!(prepared_translation_present(hash, &spec), "disabled store must not cause repeated preparation");
-        assert!(!translate_code_prepared(&code, hash, spec).unwrap().spirv().is_empty());
+        assert!(prepared_translation_present(&prepared_code(&code, hash, spec.clone()).unwrap()), "disabled store must not cause repeated preparation");
+        assert!(!translate_code_prepared(prepared_code(&code, hash, spec).unwrap()).unwrap().spirv().is_empty());
         return;
     }
-    assert!(!prepared_translation_present(hash, &spec));
+    assert!(!prepared_translation_present(&prepared_code(&code, hash, spec.clone()).unwrap()));
     let reference = translate_code_unkept(&code, hash, spec.clone()).unwrap();
     if mode == "heaps" {
         let op = |table: &[(u16, &str)], name: &str| table.iter().find(|(_, n)| n.split('/').next() == Some(name)).unwrap().0 as u32;
@@ -9236,11 +9466,11 @@ fn preparation_keeps_pipelines_when_translation_storage_is_unavailable() {
             ResKind::Sampler => ResSpec::Sampler,
             _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
         }).collect(), ..Spec::compute([64, 1, 1]) };
-        let heap = translate_code_prepared(&code, hash, spec.clone()).expect("runtime heaps must still produce pipeline input");
+        let heap = translate_code_prepared(prepared_code(&code, hash, spec.clone()).unwrap()).expect("runtime heaps must still produce pipeline input");
         assert_ne!(heap.out.runtime_heaps, 0);
         assert!(!heap.spirv().is_empty());
         let (plan, sh) = stored_spec_keys(hash, &spec);
-        assert!(prepared_translation_present(hash, &spec));
+        assert!(prepared_translation_present(&prepared_code(&code, hash, spec.clone()).unwrap()));
         assert!(super::trcache::runtime_heap_translation(plan, sh));
         assert!(super::trcache::load(plan, sh).is_none());
         assert_eq!(PREPARATION_NOT_KEPT[0].load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -9254,7 +9484,7 @@ fn preparation_keeps_pipelines_when_translation_storage_is_unavailable() {
         let file = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).find(|e| e.path().extension().is_some_and(|x| x == "tr")).unwrap().path();
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
-        let made = translate_code_prepared(&code, hash, spec).expect("write failure must not fail pipeline preparation");
+        let made = translate_code_prepared(prepared_code(&code, hash, spec).unwrap()).expect("write failure must not fail pipeline preparation");
         assert_eq!(made.spirv(), reference.spirv());
         assert_eq!(PREPARATION_NOT_KEPT[1].load(std::sync::atomic::Ordering::Relaxed), 1);
     }
@@ -9279,14 +9509,14 @@ fn preparation_keeps_each_variant_and_reuses_it_without_translation() {
     specs.extend([Stage::Vertex, Stage::Fragment].map(|stage| Spec { stage, ..Spec::compute([1, 1, 1]) }));
     let references: Vec<_> = specs.iter().map(|s| translate_code_unkept(&code, hash, s.clone()).unwrap()).collect();
     for (i, (spec, reference)) in specs.iter().zip(&references).enumerate() {
-        assert!(!prepared_translation_present(hash, spec));
+        assert!(!prepared_translation_present(&prepared_code(&code, hash, spec.clone()).unwrap()));
         if i < 4 {
-            let prepared = translate_code_prepared(&code, hash, spec.clone()).unwrap();
+            let prepared = translate_code_prepared(prepared_code(&code, hash, spec.clone()).unwrap()).unwrap();
             assert_eq!(prepared.spirv(), reference.spirv());
         } else {
             keep_prepared_translation(reference);
         }
-        assert!(prepared_translation_present(hash, spec));
+        assert!(prepared_translation_present(&prepared_code(&code, hash, spec.clone()).unwrap()));
     }
     let count_files = || std::fs::read_dir(&root).unwrap().filter_map(Result::ok)
         .filter(|e| e.path().is_dir()).flat_map(|e| std::fs::read_dir(e.path()).unwrap().filter_map(Result::ok))
@@ -9296,7 +9526,7 @@ fn preparation_keeps_each_variant_and_reuses_it_without_translation() {
     let before = PREPARATION_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(before, 4);
     for (spec, reference) in specs.iter().zip(&references) {
-        let loaded = translate_code_prepared(&code, hash, spec.clone()).unwrap();
+        let loaded = translate_code_prepared(prepared_code(&code, hash, spec.clone()).unwrap()).unwrap();
         assert_eq!(loaded.spirv(), reference.spirv());
     }
     assert_eq!(PREPARATION_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed), before);
@@ -9409,7 +9639,8 @@ fn a_shifted_recipe_fits_no_plan_and_a_good_one_gives_the_sessions_key() {
     let img = ResSpec::Image { dim: ImageDim::D2, class: rdna::translate::NumClass::Float, depth: false, order: 0 };
     let res: Vec<ResSpec> = plan.resources.iter().map(|r| if r.kind == ResKind::Sampler { ResSpec::Sampler } else { img.clone() }).collect();
     assert_eq!(res.len(), 2, "{:?}", plan.resources.iter().map(|r| r.kind).collect::<Vec<_>>());
-    let good = Spec { user_sgprs: 28, resources: res.clone(), ..Spec::compute([8, 8, 1]) };
+    let mut good = Spec { user_sgprs: 28, resources: res.clone(), ..Spec::compute([8, 8, 1]) };
+    table_policy_spec(&mut good);
     let shifted = Spec { resources: res.into_iter().rev().collect(), ..good.clone() };
     assert!(spec_fits_code(&code, h, &good));
     assert!(!spec_fits_code(&code, h, &shifted));
@@ -9458,6 +9689,11 @@ pub(crate) fn translate_code_for_spec_mode(code: &[u32], code_hash: u64, mut key
     // specs come here with their kept code, and without them the precompiler made the masks of
     // the start that learned them, which the next start's draws no longer ask for.)
     stored_holes(&mut key_spec, plan_key, &plan);
+    let insts = match insts {
+        Some(i) => i,
+        None => rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?,
+    };
+    key_table_spec(plan_key, &insts, &plan, &mut key_spec);
     let spec_hash = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         key_spec.hash(&mut h);
@@ -9466,10 +9702,7 @@ pub(crate) fn translate_code_for_spec_mode(code: &[u32], code_hash: u64, mut key
     if let Some(t) = TRANSLATIONS.lock().as_ref().and_then(|m| m.get(&(plan_key, spec_hash)).cloned()) {
         return Ok(t);
     }
-    let insts = match insts {
-        Some(i) => i,
-        None => rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?,
-    };
+
     if let Some(why) = refused(&plan) {
         return Err(why);
     }
@@ -9489,6 +9722,7 @@ pub(crate) fn translate_fused_for_spec(front: &[u32], back: &[u32], source: Fuse
     let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ salt_of(how);
     let plan = plan_once(plan_key, || rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, how, gpu_lengths()));
     stored_holes(&mut spec, plan_key, &plan);
+    key_table_spec(plan_key, &insts, &plan, &mut spec);
     if let Some(why) = refused(&plan) { return Err(why); }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     spec.hash(&mut h);
@@ -10285,6 +10519,28 @@ pub(super) struct TableShape {
     pub cut: bool,
 }
 
+/// A proven finite list can name distinct images. Workgroup-derived lists
+/// remain restricted to views of the first image. Each storage binding still
+/// uses the lead descriptor's format, dimensional type and component mapping.
+fn written_table_compatible(t: &Tsharp, lead: &Tsharp, finite: bool) -> bool {
+    t.has_address() && (finite || t.base == lead.base)
+        && (t.format, t.ty, t.dst_sel) == (lead.format, lead.ty, lead.dst_sel)
+}
+
+#[test]
+fn finite_storage_table_keeps_distinct_compatible_images() {
+    let image = |base: u32, format: u32, ty: u32, sel: u32| Tsharp::decode(&[base, format << 20, 0, ty << 28 | sel, 0, 0, 0, 0]);
+    let lead = image(0x1000, 13, 9, 0x204);
+    let other = image(0x2000, 13, 9, 0x204);
+    assert!(written_table_compatible(&other, &lead, true));
+    assert!(!written_table_compatible(&other, &lead, false));
+    assert!(written_table_compatible(&lead, &lead, false));
+    for t in [image(0, 13, 9, 0x204), image(0x2000, 14, 9, 0x204),
+        image(0x2000, 13, 8, 0x204), image(0x2000, 13, 9, 0x20c)] {
+        assert!(!written_table_compatible(&t, &lead, true));
+    }
+}
+
 pub(super) fn table_shape(res: &rdna::analysis::Resource, w: &[u32; 8]) -> TableShape {
     let len = rdna::translate::IMAGE_TABLE_LEN as u64;
     // More entries than are bound: the last one bound stands for all past it
@@ -10338,7 +10594,7 @@ fn table_picks_of(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, sto
     let fits = |t: &Tsharp| {
         let dim = t.dim();
         match keyed {
-            Some(_) => matches!(dim, Some(ImageDim::D2 | ImageDim::D2Array)),
+            Some(key) => keyed_table_fits(key, dim, inst),
             None => (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d))),
         }
     };
@@ -10360,6 +10616,41 @@ fn table_picks_of(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, sto
         entries.push(t.filter(|_| usable));
     }
     (entries, first)
+}
+
+fn descriptor_choice_address(v: &Vsharp, offset: u32, first: u32, words: usize) -> Option<u64> {
+    let at = (offset as u64).checked_add(first as u64)?;
+    if at.checked_add((4 * words) as u64)? > v.extent() { return None; }
+    v.base.checked_add(at)
+}
+
+/// Complete, finite descriptor choices: unlike a learned table, every nonnull
+/// candidate must be representable. Silently dropping one would change a valid
+/// first-frame texture read into zero.
+fn descriptor_choices(raw: Vec<[u32; 8]>, res_dim: u8, facts: ImageFacts) -> Result<(Vec<Option<Tsharp>>, ImageDim, rdna::translate::NumClass, u16), String> {
+    if raw.is_empty() || raw.len() * 8 > translate::IMAGE_TABLE_LEN as usize {
+        return Err("descriptor choice count exceeds the word list".into());
+    }
+    let mut read = Vec::with_capacity(raw.len());
+    let mut order = None;
+    for d in &raw {
+        if *d == [0; 8] { read.push(None); continue; }
+        let t = Tsharp::decode(d);
+        if !t.has_address() || t.dim().is_none() || t.is_fmask() || super::images::vk_format(t.format).is_none() {
+            return Err("unsupported nonnull descriptor choice".into());
+        }
+        let o = super::images::shader_order(t.format, t.dst_sel);
+        if order.is_some_and(|old| old != o) { return Err("descriptor choices need different shader swizzles".into()); }
+        order = Some(o);
+        read.push(Some(t));
+    }
+    let (entries, first) = table_picks_of(read, res_dim, facts, false);
+    if entries.iter().zip(&raw).any(|(e, d)| e.is_none() && *d != [0; 8]) {
+        return Err("descriptor choice has an incompatible dimension or number class".into());
+    }
+    let dim = facts.keyed.or(first.map(|x| x.0)).unwrap_or(facts.dim);
+    let class = if facts.sampled { rdna::translate::NumClass::Float } else { first.map_or(rdna::translate::NumClass::Float, |x| num_class(x.1)) };
+    Ok((entries, dim, class, order.unwrap_or(0)))
 }
 
 /// A read-only image table's entries, from `tbase` (`picked`: at those offsets, else `n` from
@@ -10397,6 +10688,9 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
         }
         read.push(image.then_some(t));
     }
+    if keyed == Some(ImageDim::D2) && inst == ImageDim::D1 {
+        note_dim0_table(&read, i, addr);
+    }
     let (mut entries, first) = table_picks_of(read, res.dim, facts, stop);
     // An index past the bound entries reads 0 and not the last one's texture. (GTA VI's
     // people, with entry 63 of its array a depth image of two channels, had yellow
@@ -10423,14 +10717,19 @@ pub(super) fn image_facts_of(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r
     image_facts(None, plan_key, insts, plan, r)
 }
 
+fn mixed_image_table(plan: &Plan, r: usize) -> bool {
+    let res = &plan.resources[r];
+    res.kind == ResKind::ImageTable && plan.resources.iter().any(|x|
+        x.kind == ResKind::ImageTable && x.table == res.table && x.dwords == res.dwords
+        && x.layout == res.layout && x.dim != res.dim)
+}
+
 fn image_facts(rec: Option<&mut PlanRec>, plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageFacts {
     if let Some(f) = rec.as_ref().and_then(|x| x.images.get(r).copied().flatten()) {
         return f;
     }
     let (keyed, sampled) = table_keyed(plan_key, insts, plan, r);
-    let res = &plan.resources[r];
-    let mixed = res.kind == ResKind::ImageTable
-        && plan.resources.iter().any(|x| x.kind == ResKind::ImageTable && x.table == res.table && x.dwords == res.dwords && x.layout == res.layout && x.dim != res.dim);
+    let mixed = mixed_image_table(plan, r);
     let f = ImageFacts { keyed, sampled, dim: table_dim_kept(plan_key, insts, plan, r), mixed };
     if let Some(x) = rec {
         x.images.resize(plan.resources.len(), None);
@@ -11131,6 +11430,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                             _ => return Err(unnamed()),
                         }
                     }
+                    None if plan.finite_tables.contains_key(&pc) => {
+                        let at = plan.finite_tables[&pc].clone();
+                        if at.is_empty() || at.len() > rdna::translate::IMAGE_TABLE_LEN as usize { return Err(unlisted()); }
+                        let first = at[0];
+                        (at, first)
+                    }
                     None if by_group => {
                         let (from, step) = (res.layout.start - res.layout.first(), res.layout.stride);
                         let last = v.extent().checked_sub(res.layout.start as u64 + size as u64).ok_or_else(unnamed)? / step as u64;
@@ -11149,7 +11454,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let named = at.len();
                 let mut entries = Vec::with_capacity(at.len());
                 at.retain(|&p| match load(p) {
-                    Some(t) if (t.base, t.format, t.ty, t.dst_sel) == (t0.base, t0.format, t0.ty, t0.dst_sel) => {
+                    Some(t) if written_table_compatible(&t, &t0, plan.finite_tables.contains_key(&pc)) => {
                         entries.push(Some(t));
                         true
                     }
@@ -11169,6 +11474,24 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 spec.resources.push(ResSpec::Image { dim, class: num_class(t0.format), depth: false, order: super::images::shader_order(t0.format, t0.dst_sel) });
                 resources.push(Resolved::ImageTable(entries));
                 picks.push((i, at));
+            }
+            ResKind::ImageTable if res.table.is_some_and(|pc| plan.table_choices.contains_key(&pc)) => {
+                let at = &plan.table_choices[&res.table.unwrap()];
+                let v = Vsharp::decode(&w);
+                let words = if res.layout.r128 { 4 } else { 8 };
+                let mut raw = Vec::with_capacity(at.len());
+                for &offset in at {
+                    let a = descriptor_choice_address(&v, offset, res.layout.first(), words)
+                        .ok_or_else(|| format!("shader {addr:#x}: descriptor choice is outside its buffer"))?;
+                    let mut d = [0u32; 8];
+                    if !rd.read_into(a, &mut d[..words]) { return Err(format!("shader {addr:#x}: descriptor choice is unreadable")); }
+                    raw.push(d);
+                }
+                let facts = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
+                let (entries, dim, class, order) = descriptor_choices(raw, res.dim, facts)?;
+                spec.resources.push(ResSpec::Image { dim, class, depth: false, order });
+                resources.push(Resolved::ImageTable(entries));
+                picks.push((i, at.clone()));
             }
             ResKind::ImageTable => {
                 let tl0 = if prep_laps_on() { crate::hostarch::cycles() } else { 0 };
@@ -11530,9 +11853,19 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     for (r, p) in &picks {
         let Some(at) = translate::pick_info_offset(&tr.plan, *r) else { continue };
         let list = &mut sgpr_data[at as usize..][..translate::IMAGE_TABLE_LEN as usize];
-        // (Past the last one: never at or below an offset.)
-        list.fill(u32::MAX);
-        list[..p.len()].copy_from_slice(p);
+        if tr.plan.resources[*r].table.is_some_and(|pc| tr.plan.table_choices.contains_key(&pc)) {
+            // The shader compares all eight live words, not a possibly aliased
+            // base address. Empty entries are explicit all-zero descriptors.
+            list.fill(0);
+            let Resolved::ImageTable(entries) = &resources[*r] else { return Err("descriptor choices have no image array".into()) };
+            for (k, entry) in entries.iter().enumerate() {
+                if let Some(t) = entry { list[k * 8..k * 8 + 8].copy_from_slice(&t.raw); }
+            }
+        } else {
+            // (Past the last one: never at or below an offset.)
+            list.fill(u32::MAX);
+            list[..p.len()].copy_from_slice(p);
+        }
     }
     if spec.learn != translate::Learn::No {
         sgpr_data.resize((translate::sgpr_data_dwords(&tr.plan) + translate::learn_dwords(&tr.plan, spec.learn)) as usize, 0);
@@ -11758,4 +12091,147 @@ mod code_copy_tests {
         assert_eq!(super::copy_words(p as u64, words), None);
         assert_eq!(unsafe { libc::munmap(p, page) }, 0);
     }
+}
+
+#[cfg(test)]
+mod table_shape_tests {
+    use super::*;
+
+    fn program() -> (Vec<rdna::Inst>, Plan) {
+        let insts = rdna::decode_program(&[
+            0x7e100300, 0x7e4c0280, 0x7e4e0280, 0x7e500280, 0x7e180508,
+            0x8f0c850c, 0xf42c0502, 0x18000000,
+            (0x3c << 26) | (0xf << 8), 0x00051e26, 0xbf810000,
+        ]).unwrap();
+        let plan = rdna::analysis::analyze(&insts, 12, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        (insts, plan)
+    }
+
+    #[test]
+    fn complete_descriptor_choices_keep_every_candidate_or_refuse() {
+        let texture = |a: u32, format: u32, ty: u32| [a, format << 20, 0, (ty << 28) | 0xfac, 0, 0, 0, 0];
+        let facts = ImageFacts { keyed: Some(ImageDim::D2), sampled: true, dim: ImageDim::D2, mixed: false };
+        let short = Vsharp::decode(&[0x1000, 0, 16, 0, 0, 0, 0, 0]);
+        let full = Vsharp::decode(&[0x1000, 0, 32, 0, 0, 0, 0, 0]);
+        assert_eq!(descriptor_choice_address(&short, 0, 0, 4), Some(0x1000));
+        assert_eq!(descriptor_choice_address(&short, 0, 0, 8), None);
+        assert_eq!(descriptor_choice_address(&short, 0, 16, 4), None);
+        assert_eq!(descriptor_choice_address(&full, 0, 16, 4), Some(0x1010), "second R128 entry of an eight-word load");
+        assert_eq!(descriptor_choice_address(&full, 4, 0, 8), None);
+        let a = texture(0x100000, 56, 9);
+        let b = texture(0x200000, 56, 9);
+        let (entries, dim, class, _) = descriptor_choices(vec![a, b, [0; 8]], 1, facts).unwrap();
+        assert_eq!(dim, ImageDim::D2);
+        assert_eq!(class, translate::NumClass::Float);
+        assert_eq!(entries.iter().map(|t| t.map(|t| t.raw)).collect::<Vec<_>>(), [Some(a), Some(b), None]);
+        // Every candidate is checked, including later words of another view at
+        // the same address and an unsupported candidate after a valid one.
+        let mut view = a;
+        view[5] = 1;
+        assert_eq!(descriptor_choices(vec![a, view], 1, facts).unwrap().0[1].unwrap().raw, view);
+        for bad in [texture(0x300000, 511, 9), texture(0x300000, 60, 9), texture(0x300000, 56, 11), texture(0, 56, 9)] {
+            assert!(descriptor_choices(vec![a, bad], 1, facts).is_err(), "{bad:x?}");
+        }
+        assert!(descriptor_choices(Vec::new(), 1, facts).is_err());
+        assert!(descriptor_choices(vec![a; 9], 1, facts).is_err());
+        assert!(descriptor_choices(vec![[0; 8]; 8], 1, facts).is_ok());
+    }
+
+    #[test]
+    fn one_dim_tables_keep_one_key_whatever_the_first_entry() {
+        let (insts, plan) = program();
+        let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
+        assert_eq!(table_keyed(0x10000000000001, &insts, &plan, r).0, Some(ImageDim::D2));
+        let mut keys = Vec::new();
+        for dim in [ImageDim::D1, ImageDim::D2, ImageDim::Cube] {
+            let mut spec = Spec::from_words("s1 c 12 0 0 0 614c01e1 1,1,1 0 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - -").unwrap();
+            spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+            spec.resources[r] = ResSpec::Image { dim, class: translate::NumClass::Float, depth: false, order: 0 };
+            key_learned_spec(0x10000000000001, &insts, &plan, &mut spec);
+            assert!(matches!(spec.resources[r], ResSpec::Image { dim: ImageDim::D2, .. }));
+            keys.push(spec.to_words());
+        }
+        assert!(keys.windows(2).all(|w| w[0] == w[1]));
+        assert_eq!(table_keyed_dim(1, false), None, "reference policy");
+        assert_eq!(table_keyed_dim(3, true), None, "mixed instructions");
+        assert_eq!(table_keyed_dim(0, true), None, "no instruction");
+        assert_eq!(table_keyed_dim(8, true), None, "cube policy needs its own proof");
+        assert_ne!(table_policy_set(0, true), table_policy_set(0, false), "A/B policies have separate serialized keys");
+        let hash = |s: &Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let mut reference = Spec::compute([1, 1, 1]);
+        reference.tr_set = table_policy_set(reference.tr_set, false);
+        let mut keyed = reference.clone();
+        keyed.tr_set = table_policy_set(keyed.tr_set, true);
+        assert_ne!(hash(&reference), hash(&keyed), "the real store hash must separate A/B policies too");
+    }
+
+    #[test]
+    fn one_dim_tables_with_other_dimensions_keep_their_original_rule() {
+        let (insts, mut plan) = program();
+        let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
+        let mut other = plan.resources[r].clone();
+        other.dim = 1;
+        plan.resources.push(other);
+        assert!(mixed_image_table(&plan, r));
+        assert_eq!(table_keyed(0x10000000000003, &insts, &plan, r).0, None);
+    }
+
+    /// Optional captured plaintext inputs, kept outside the repository: prove normalization
+    /// on the very programs whose field-by-field variants were observed.
+    #[test]
+    #[ignore = "requires an external captured table-shape fixture"]
+    fn captured_one_dim_table_variants_have_identical_keys() {
+        let root = std::path::PathBuf::from(std::env::var_os("PRISM_TABLE_SHAPE_FIXTURE").expect("fixture directory"));
+        let cases: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("key-pairs.json")).unwrap()).unwrap();
+        for case in cases.as_array().unwrap() {
+            let hash = u64::from_str_radix(case["code"].as_str().unwrap(), 16).unwrap();
+            let bytes = std::fs::read(root.join(format!("{hash:016x}.bin"))).unwrap();
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            assert_eq!(hash_words(&words), hash);
+            let insts = rdna::decode_program(&words).unwrap();
+            let r = case["resource"].as_u64().unwrap() as usize;
+            // Resource indices and resource vectors belong to this captured analysis mode.
+            // GPU-load analysis may reorder them: feeding it the CPU vector tests another
+            // binding, not another path through this same specialization.
+            {
+                let gpu_loads = case["gpu_loads"].as_bool().expect("captured analysis mode");
+                let mut before = Spec::from_words(case["before"].as_str().unwrap()).unwrap();
+                let mut after = Spec::from_words(case["after"].as_str().unwrap()).unwrap();
+                let plan = rdna::analysis::analyze_opts(&insts, before.user_sgprs, before.user_base, gpu_loads, false);
+                assert_eq!(plan.resources[r].kind, ResKind::ImageTable);
+                assert!(!plan.resources[r].written);
+                let dims = image_dim_masks(&insts, &plan);
+                assert_eq!(dims[r], 1, "{hash:016x} slot{r}: every instruction uses DIM0");
+                key_learned_spec(hash, &insts, &plan, &mut before);
+                key_learned_spec(hash, &insts, &plan, &mut after);
+                assert_eq!(before.to_words(), after.to_words(), "same program{hash:016x}, gpu_loads{gpu_loads}");
+                assert!(matches!(after.resources[r], ResSpec::Image { dim: ImageDim::D2, .. }));
+                eprintln!("captured table key: {hash:016x} slot{r} gpu_loads{gpu_loads}, D1/D2 variants identical");
+            }
+        }
+    }
+
+    #[test]
+    fn one_dim_tables_keep_both_one_and_two_dimensional_entries() {
+        let texture = |ty: u32| Tsharp::decode(&[0x2214_c000, 0x0380_0000, 0, (ty << 28) | 0x0090_0fac, 0, 0x0070_0000, 0, 0]);
+        let (one, flat, cube, array) = (texture(8), texture(9), texture(11), texture(12));
+        assert_eq!((one.dim(), flat.dim(), cube.dim()), (Some(ImageDim::D1), Some(ImageDim::D2), Some(ImageDim::Cube)));
+        let facts = ImageFacts { keyed: Some(ImageDim::D2), sampled: false, dim: ImageDim::D1, mixed: false };
+        let (entries, first) = table_picks_of(vec![Some(flat), Some(one), Some(cube), None, Some(array)], 0, facts, false);
+        assert_eq!(entries.iter().map(|t| t.map(|t| t.base)).collect::<Vec<_>>(), [Some(flat.base), Some(one.base), None, None, None]);
+        assert_eq!(first.map(|f| f.0), Some(ImageDim::D2));
+        let (entries, first) = table_picks_of(vec![Some(flat), Some(cube)], 0, facts, false);
+        assert_eq!(entries.iter().map(|t| t.map(|t| t.base)).collect::<Vec<_>>(), [Some(flat.base), None]);
+        assert_eq!(first.map(|f| f.0), Some(ImageDim::D2));
+    }
+}
+
+#[cfg(all(test, gpu_vulkan))]
+pub(crate) fn one_dim_table_test_entries(read: Vec<Option<Tsharp>>) -> Vec<Option<Tsharp>> {
+    table_picks_of(read, 0, ImageFacts { keyed: Some(ImageDim::D2), sampled: false, dim: ImageDim::D1, mixed: false }, false).0
 }

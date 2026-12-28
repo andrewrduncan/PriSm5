@@ -637,11 +637,27 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             let levels = if storage || ms { tr.i(1) } else { e(tr.b.image_query_levels(tr.t.i32, None, image))? };
             // 1D images are 2D on the host: 1D arrays report (width, layers).
             let order: [u32; 3] = if rdim == ImageDim::D1Array { [0, 2, 1] } else { [0, 1, 2] };
+            // A DIM0 table may use one 2D view for both 1D and 2D entries. The T#
+            // remains in the program's SGPRs: keep a 1D entry's height query as 1,
+            // including ignored nonzero HEIGHT bits, while a 2D entry keeps its size.
+            let one_d_entry = if idim == ImageDim::D1 && rdim == ImageDim::D2 && table.is_some()
+                && dmask & 2 != 0 && tr.spec.tr_set & crate::translate::tr_set::TABLE_DIM_KEYS != 0 {
+                let raw = tr.sreg(ins.mimg_srsrc() as u32 + 3)?;
+                let shift = tr.u(28);
+                let ty = e(tr.b.shift_right_logical(u, None, raw, shift))?;
+                let eight = tr.u(8);
+                Some(e(tr.b.i_equal(tr.t.bool_, None, ty, eight))?)
+            } else { None };
             let mut vals = Vec::new();
             for (pos, c) in order.into_iter().enumerate() {
                 let one_d = matches!(rdim, ImageDim::D1) && pos == 1;
                 if c < n && !one_d {
-                    vals.push(e(tr.b.composite_extract(tr.t.i32, None, size, [c]))?);
+                    let size = e(tr.b.composite_extract(tr.t.i32, None, size, [c]))?;
+                    let size = if pos == 1 && let Some(one_d) = one_d_entry {
+                        let one = tr.i(1);
+                        e(tr.b.select(tr.t.i32, None, one_d, one, size))?
+                    } else { size };
+                    vals.push(size);
                 } else {
                     vals.push(tr.i(1));
                 }
@@ -972,6 +988,30 @@ pub(super) fn table_index(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<Word> 
     // (The instruction's own load, of those the table stands for.)
     let pc = tr.plan.inst_tables.get(&ins.pc).copied().unwrap_or(pc);
     let layout = tr.plan.resources[r].layout;
+    if let Some(n) = tr.plan.table_choices.get(&pc).map(Vec::len) {
+        let list = crate::translate::pick_info_offset(&tr.plan, r).ok_or("descriptor choices without their word list")?;
+        let mut words = Vec::with_capacity(8);
+        for k in 0..8 {
+            words.push(if layout.r128 && k >= 4 { tr.u(0) } else { tr.sreg(ins.mem_srsrc() as u32 + k)? });
+        }
+        // Every word belongs to the same candidate. Comparing only its address
+        // would conflate different views, formats, mip ranges or descriptor flags.
+        let mut idx = tr.u(crate::translate::IMAGE_TABLE_LEN - 1);
+        for k in 0..n {
+            let mut equal = tr.bool_c(true);
+            for (j, &word) in words.iter().enumerate() {
+                let at = tr.u(list + (8 * k + j) as u32);
+                let at = tr.sgpr_index(at)?;
+                let candidate = tr.sgpr_raw(at)?;
+                let same = e(tr.b.i_equal(tr.t.bool_, None, word, candidate))?;
+                equal = e(tr.b.logical_and(tr.t.bool_, None, equal, same))?;
+            }
+            let slot = tr.u(k as u32);
+            idx = e(tr.b.select(u, None, equal, slot, idx))?;
+        }
+        tr.b.decorate(idx, Decoration::NonUniform, []);
+        return Ok(idx);
+    }
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
     let learned = crate::translate::learn_info_offset(&tr.plan, r, tr.spec.learn);

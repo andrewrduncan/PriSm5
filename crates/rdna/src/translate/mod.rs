@@ -1225,10 +1225,13 @@ pub mod tr_set {
     pub const WATCHDOG_REGS: u32 = 1 << 18;
     /// Split-word page-table span checks and entry offsets ([`super::pt_index32`]).
     pub const PT_INDEX32: u32 = 1 << 19;
+    /// Runtime binding policy: read-only DIM0 tables use one two-dimensional view.
+    /// Kept in the specialization so reference and keyed bindings never share a store key.
+    pub const TABLE_DIM_KEYS: u32 = 1 << 20;
     /// Diagnosis only: vertex, pixel and compute programs (this bit and the next two) don't report
     /// the pages they miss or first read ([`super::page_reports`]), to measure what the reports'
     /// stores and atomics cost.
-    pub const NO_PAGE_REPORTS: u32 = 1 << 20;
+    pub const NO_PAGE_REPORTS: u32 = 1 << 21;
 }
 
 thread_local! {
@@ -1462,6 +1465,9 @@ impl Spec {
         }
         if self.tr_set & tr_set::WATCHDOG_REGS != 0 {
             0x5744_5247_u32.hash(state);
+        }
+        if self.tr_set & tr_set::TABLE_DIM_KEYS != 0 {
+            0x5442_4c32_u32.hash(state);
         }
         if native_waves() {
             0x0a71_4e3a_u32.hash(state);
@@ -2535,9 +2541,9 @@ pub fn pick_info_offset(plan: &Plan, r: usize) -> Option<u32> {
 }
 
 /// Whether `x` is an image table whose entries a draw's records pick (`Plan::table_picks`), or a
-/// dispatch's workgroups (`Plan::group_tables`).
+/// dispatch's workgroups (`Plan::group_tables`), or a proven finite scalar range.
 fn picked_table(plan: &Plan, x: &crate::analysis::Resource) -> bool {
-    x.kind == ResKind::ImageTable && x.table.is_some_and(|pc| plan.table_picks.contains_key(&pc) || plan.group_tables.contains_key(&pc))
+    x.kind == ResKind::ImageTable && x.table.is_some_and(|pc| plan.table_picks.contains_key(&pc) || plan.group_tables.contains_key(&pc) || x.written && plan.finite_tables.contains_key(&pc) || plan.table_choices.contains_key(&pc))
 }
 
 /// Dwords per resource in the address block (`Spec::addresses`): the
@@ -8440,14 +8446,29 @@ fn eq_compare(i: &Inst) -> Option<(u16, u16, u16)> {
 /// Whether `i` may write SGPR `r` (or the pair it begins or ends): scalar destinations,
 /// compare masks, carry-outs, lane reads; unknown writers count.
 pub(crate) fn may_write_sgpr(i: &Inst, r: u16) -> bool {
-    let hits = |d: u16, n: u16| d <= r && r < d + n || d == r + 1;
+    scalar_write(i, r, true)
+}
+
+/// A write to this word, without the neighbouring word that pointer-pair checks
+/// also invalidate. Relative destinations remain conservative.
+pub(crate) fn may_write_sgpr_word(i: &Inst, r: u16) -> bool {
+    // RDNA CMPX writes EXEC, preserving VCC (often the waterfall's saved lanes).
+    if matches!(i.enc, Enc::Vopc | Enc::Vop3) && i.base_name().is_some_and(|n| n.starts_with("v_cmpx")) {
+        return (crate::OP_EXEC_LO..crate::OP_EXEC_LO + 2).contains(&r);
+    }
+    scalar_write(i, r, false)
+}
+
+fn scalar_write(i: &Inst, r: u16, neighbour: bool) -> bool {
+    let hits = |d: u16, n: u16| d <= r && r < d + n || neighbour && d == r + 1;
     let name = i.base_name().unwrap_or("");
-    let wide = |n: &str| if n.ends_with("_b64") || n.ends_with("_u64") || n.ends_with("_i64") { 2 } else { 1 };
+    let wide = |n: &str| if n.ends_with("_b64") || n.ends_with("_u64") || n.ends_with("_i64") || n == "s_bitreplicate_b64_b32" { 2 } else { 1 };
     match i.enc {
+        Enc::Sop1 if name.starts_with("s_movreld") => true,
         Enc::Sop1 | Enc::Sop2 | Enc::Sopk => hits(i.sdst(), wide(name)) || name.contains("saveexec") && r >= crate::OP_EXEC_LO,
         Enc::Smem => {
-            let n = [("x16", 16), ("x8", 8), ("x4", 4), ("x2", 2)].iter().find(|(s, _)| name.ends_with(s)).map_or(1, |x| x.1);
-            (name.starts_with("s_load") || name.starts_with("s_buffer_load") || name.starts_with("s_mem")) && hits(i.sdst(), n)
+            let n = if matches!(name, "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup") { 2 } else { [("x16", 16), ("x8", 8), ("x4", 4), ("x2", 2)].iter().find(|(s, _)| name.ends_with(s)).map_or(1, |x| x.1) };
+            (name.starts_with("s_load") || name.starts_with("s_buffer_load") || name.starts_with("s_mem") || name == "s_get_waveid_in_workgroup") && hits(i.sdst(), n)
         }
         Enc::Sopc | Enc::Sopp => false,
         Enc::Vopc => hits(i.sdwa_sdst().unwrap_or(crate::OP_VCC_LO), 2),

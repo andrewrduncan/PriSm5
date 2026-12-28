@@ -300,6 +300,121 @@ pub fn retry_leaves() {
     }
 }
 
+/// The list of where entries lead: a map over part of a range keeps the rest, a clear cuts it out,
+/// and a device range finds exactly the guest pages that lead into it, clipped to it.
+#[cfg(test)]
+#[test]
+fn leads_follow_maps_and_clears() {
+    let p = PAGE;
+    let mut l = Leads::new();
+    l.set(0x10 * p, 0x20 * p, 0x1000_0000);
+    // (A later map over its middle, elsewhere; a clear over its tail.)
+    l.set(0x14 * p, 0x16 * p, 0x2000_0000);
+    l.set(0x1e * p, 0x22 * p, 0);
+    assert_eq!(l.len(), 3);
+    let into = |va, len| l.toward(va, len).into_iter().map(|(a, b, _)| (a / p, b / p)).collect::<Vec<_>>();
+    // The first import: its pages before and after the later map, less the cleared tail.
+    assert_eq!(into(0x1000_0000, 0x10 * p), [(0x10, 0x14), (0x16, 0x1e)]);
+    // Only the part of it that a device range covers.
+    assert_eq!(into(0x1000_0000 + 2 * p, 3 * p), [(0x12, 0x14)]);
+    assert_eq!(into(0x2000_0000, 0x100 * p), [(0x14, 0x16)]);
+    assert!(into(0x3000_0000, 0x10 * p).is_empty());
+    l.set(0, 0x100 * p, 0);
+    assert_eq!(l.len(), 0);
+}
+
+/// An entry a window listed now maps at the same address on purpose stays: only the others count as
+/// leading into the import at its free; one the window maps elsewhere counts.
+#[cfg(test)]
+#[test]
+fn entries_a_window_maps_on_purpose_are_not_leading_at_a_free() {
+    let p = PAGE;
+    let mut l = Leads::new();
+    l.set(0x10 * p, 0x18 * p, 0x1000_0000);
+    // A window over pages 0x12..0x14 at the same address; one over 0x16..0x18 at another.
+    let window = |a: u64| match a / p {
+        0x12..0x14 => Some((0x12 * p, 0x14 * p, 0x1000_0000 + 2 * p)),
+        0x16..0x18 => Some((0x16 * p, 0x18 * p, 0x5000_0000)),
+        _ => None,
+    };
+    let got = leading_ranges_with(&l, 0x1000_0000, 0x8 * p, window);
+    assert_eq!(got.iter().map(|&(a, b)| (a / p, b / p)).collect::<Vec<_>>(), [(0x10, 0x12), (0x14, 0x18)]);
+    assert!(leading_ranges_with(&Leads::new(), 0x1000_0000, 0x8 * p, window).is_empty());
+}
+
+/// A map of the game's memory to a new import while the old import's free looks and clears: the
+/// new entries stay whatever the order (look and clear are one step under the list's lock, as maps
+/// take it), and the old import's pages that were not mapped again are cleared.
+#[cfg(test)]
+#[test]
+fn a_map_between_look_and_clear_keeps_its_new_entries() {
+    let p = PAGE;
+    let (old, new) = (0x1000_0000u64, 0x2000_0000u64);
+    for _ in 0..200 {
+        let list = std::sync::Mutex::new(Leads::new());
+        list.lock().unwrap().set(0x10 * p, 0x18 * p, old);
+        std::thread::scope(|t| {
+            t.spawn(|| list.lock().unwrap().set(0x12 * p, 0x14 * p, new));
+            t.spawn(|| {
+                let mut l = list.lock().unwrap();
+                look_and_clear(&mut l, old, 8 * p, |_| None, |l, a, b| l.set(a, b, 0));
+            });
+        });
+        let l = list.lock().unwrap();
+        let into_new: Vec<(u64, u64)> = l.toward(new, 2 * p).into_iter().map(|(a, b, _)| (a / p, b / p)).collect();
+        assert_eq!(into_new, [(0x12, 0x14)], "the new import's entries were cleared");
+        assert!(l.toward(old, 8 * p).is_empty(), "the old import still has entries");
+    }
+}
+
+/// A batch in flight that took the queue before the clears were pushed does not carry them: an
+/// import waits for a batch whose take saw them, and that batch must be done.
+#[cfg(test)]
+#[test]
+fn clears_count_as_run_only_once_a_batch_that_took_them_is_done() {
+    let mut t = Takes::new();
+    // Batch 7 took the queue at stamp 3; the clears were pushed after, by stamp 4.
+    t.note(7, 3, 0);
+    assert!(!t.landed(4, 7), "batch 7 did not carry them");
+    t.note(8, 4, 7);
+    assert!(!t.landed(4, 7), "batch 8 carries them and is not done");
+    assert!(t.landed(4, 8));
+    assert!(t.landed(3, 9) && t.landed(0, 0), "earlier pushes, and none at all");
+    t.note(9, 6, 8);
+    assert!(t.landed(5, 9) && !t.landed(7, 9));
+}
+
+/// History is pruned by submissions even when there is no grave to ask
+/// landed(). Only the completed carrier and outstanding updates remain.
+#[cfg(test)]
+#[test]
+fn takes_history_is_bounded_without_reaper_queries() {
+    let mut t = Takes::new();
+    for seq in 1..=100_000u64 {
+        t.note(seq, seq, seq.saturating_sub(3));
+        assert!(t.q.len() <= 4);
+    }
+    assert!(t.landed(99_997, 99_997));
+    assert!(!t.landed(100_000, 99_997));
+    let mut unchanged = Takes::new();
+    for seq in 1..=100_000 {
+        unchanged.note(seq, 1, 0);
+    }
+    assert_eq!(unchanged.q.len(), 1, "the earliest carrier suffices for an unchanged stamp");
+}
+
+/// Runs of a recording that failed go back in front of the runs queued meanwhile, in their order:
+/// none is lost, and a later run of the same page still wins.
+#[cfg(test)]
+#[test]
+fn runs_of_a_failed_recording_go_back_in_front() {
+    let run = |first, dev| Run { buf: 1, first, n: 1, dev };
+    let mut queue = vec![run(7, 0x2000)];
+    put_back(&mut queue, vec![run(7, 0), run(9, 0)]);
+    let got: Vec<(u64, u64)> = queue.iter().map(|r| (r.first, r.dev)).collect();
+    assert_eq!(got, [(7, 0), (9, 0), (7, 0x2000)]);
+}
+
 #[cfg(test)]
 #[test]
 fn leaves_grow_again_after_a_refusal() {
@@ -349,7 +464,10 @@ fn push_outside(guest: u64, len: u64, dev: u64) -> u64 {
     let mut l = LEAVES.lock();
     let mut runs = Vec::new();
     let pages = outside_runs(&mut l, &mut runs, guest, len, dev);
-    PENDING.lock().extend(runs);
+    let mut p = PENDING.lock();
+    p.extend(runs);
+    PUSHES.fetch_add(1, Ordering::AcqRel);
+    drop(p);
     pages
 }
 
@@ -551,15 +669,28 @@ pub fn map(guest: u64, len: u64, dev: u64) {
     if !made() || dev == 0 {
         return;
     }
+    // (The list of where entries lead and the queue change under the list's lock: in the same
+    // order for every thread, and no free looks between the two (`clear_leading`).)
+    let mut leads = LEADS.lock();
     STATS[0].fetch_add(push_outside(guest, len, dev), Ordering::Relaxed);
+    lead(&mut leads, guest, len, dev);
     let Some((first, n, lo)) = pages(guest, len) else { return };
     // The device address of page `lo` (import windows start on a page).
     let d = dev.wrapping_add(lo.wrapping_sub(guest));
     let mut p = PENDING.lock();
+    PUSHES.fetch_add(1, Ordering::AcqRel);
     p.push(Run::table(first, n, d));
     not_mirrored(first, n);
     drop(p);
     STATS[0].fetch_add(n, Ordering::Relaxed);
+}
+
+/// `LEADS` for the whole pages of guest [guest, guest+len), their first byte at device `dev` (0:
+/// cleared), as `map`, `unmap` and `repoint` queue them (the table's span and the leaves alike).
+/// Lock order: the import list (`exec::SPANS`) where taken, `LEADS`, the leaves, `PENDING`.
+fn lead(leads: &mut Leads, guest: u64, len: u64, dev: u64) {
+    let (lo, hi) = (guest & !(PAGE - 1), guest.saturating_add(len).next_multiple_of(PAGE));
+    leads.set(lo, hi, if dev == 0 { 0 } else { dev.wrapping_add(lo.wrapping_sub(guest)) });
 }
 
 /// Guest [guest, guest+len) is no longer mapped from the next batch on.
@@ -567,9 +698,16 @@ pub fn unmap(guest: u64, len: u64) {
     if !made() {
         return;
     }
+    unmap_in(&mut LEADS.lock(), guest, len);
+}
+
+/// `unmap` under the list's lock (`LEADS`).
+fn unmap_in(leads: &mut Leads, guest: u64, len: u64) {
     STATS[1].fetch_add(push_outside(guest, len, 0), Ordering::Relaxed);
+    lead(leads, guest, len, 0);
     let Some((first, n, _)) = pages(guest, len) else { return };
     let mut p = PENDING.lock();
+    PUSHES.fetch_add(1, Ordering::AcqRel);
     p.push(Run::table(first, n, 0));
     not_mirrored(first, n);
     super::dmempool::note(first, n, false);
@@ -584,7 +722,9 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     if !made() {
         return;
     }
-    // (The parts outside the table's span in the same update. Lock order: the leaves, then the queue.)
+    // (The parts outside the table's span in the same update. Lock order: the list of where entries
+    // lead, the leaves, then the queue.)
+    let mut leads = LEADS.lock();
     let mut l = LEAVES.lock();
     let mut runs = Vec::new();
     STATS[1].fetch_add(outside_runs(&mut l, &mut runs, guest, len, 0), Ordering::Relaxed);
@@ -592,6 +732,7 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
         STATS[0].fetch_add(outside_runs(&mut l, &mut runs, g, n, dev), Ordering::Relaxed);
     }
     let mut p = PENDING.lock();
+    PUSHES.fetch_add(1, Ordering::AcqRel);
     p.extend(runs);
     if len > 0 {
         if let Some((first, n, _)) = pages(guest, len) {
@@ -609,6 +750,211 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
             STATS[0].fetch_add(n, Ordering::Relaxed);
         }
     }
+    drop((p, l));
+    if len > 0 {
+        lead(&mut leads, guest, len, 0);
+    }
+    for &(g, n, dev) in maps {
+        lead(&mut leads, g, n, dev);
+    }
+}
+
+/// Where the table's entries lead, by guest range, as the updates were queued: [start, end) of whole
+/// pages at device address `dev` (of `start`). Kept at every map, clear and repoint, so that an
+/// import's free finds the entries still leading into it (`leading_ranges`) with memory per range
+/// mapped, not per page (a copy of the entries: 8 bytes a page, `DS_PT_FREE_CHECK`). Lock order:
+/// import list, this list, leaves, pending updates.
+#[derive(Default)]
+pub(crate) struct Leads {
+    /// start -> (end, dev).
+    by_guest: std::collections::BTreeMap<u64, (u64, u64)>,
+    /// (dev, start), for the ranges leading into a device range.
+    by_dev: std::collections::BTreeSet<(u64, u64)>,
+    /// The longest range ever kept: where `toward` starts looking.
+    longest: u64,
+}
+
+impl Leads {
+    pub(crate) const fn new() -> Leads {
+        Leads { by_guest: std::collections::BTreeMap::new(), by_dev: std::collections::BTreeSet::new(), longest: 0 }
+    }
+
+    fn put(&mut self, s: u64, e: u64, dev: u64) {
+        self.by_guest.insert(s, (e, dev));
+        self.by_dev.insert((dev, s));
+        self.longest = self.longest.max(e - s);
+    }
+
+    /// Guest [s, e) leads to `dev` (of `s`) from now on; 0: to nothing (cleared). Ranges it covers
+    /// in part keep their other parts.
+    pub(crate) fn set(&mut self, s: u64, e: u64, dev: u64) {
+        if e <= s {
+            return;
+        }
+        // (Disjoint and in order: going down from `e`, the ends fall too.)
+        let over: Vec<(u64, u64, u64)> = self.by_guest.range(..e).rev().take_while(|&(_, &(end, _))| end > s).map(|(&a, &(end, d))| (a, end, d)).collect();
+        for (a, end, d) in over {
+            self.by_guest.remove(&a);
+            self.by_dev.remove(&(d, a));
+            if a < s {
+                self.put(a, s, d);
+            }
+            if end > e {
+                self.put(e, end, d.wrapping_add(e - a));
+            }
+        }
+        if dev != 0 {
+            self.put(s, e, dev);
+        }
+    }
+
+    /// The guest pieces whose entries lead into device [va, va+len): (start, end, device address of
+    /// start), in device order.
+    pub(crate) fn toward(&self, va: u64, len: u64) -> Vec<(u64, u64, u64)> {
+        let end = va.saturating_add(len);
+        let mut out = Vec::new();
+        for &(d, s) in self.by_dev.range((va.saturating_sub(self.longest), 0)..(end, 0)) {
+            let Some(&(e, _)) = self.by_guest.get(&s) else { continue };
+            let (lo, hi) = (d.max(va), d.saturating_add(e - s).min(end));
+            if lo < hi {
+                out.push((s + (lo - d), s + (hi - d), lo));
+            }
+        }
+        out
+    }
+
+    /// Ranges kept.
+    pub(crate) fn len(&self) -> usize {
+        self.by_guest.len()
+    }
+}
+
+static LEADS: Mutex<Leads> = Mutex::new(Leads::new());
+
+/// The guest ranges (whole pages) whose entries, as queued, still lead into device [va, va+len),
+/// less the pages that a window listed now maps at the same address on purpose (`on_purpose`: the
+/// window holding a guest address, (start, end, device address of start), `exec::window_of`).
+pub(crate) fn leading_ranges_with(leads: &Leads, va: u64, len: u64, on_purpose: impl Fn(u64) -> Option<(u64, u64, u64)>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (g0, g1, d0) in leads.toward(va, len) {
+        let mut a = g0;
+        while a < g1 {
+            match on_purpose(a) {
+                Some((s, e, w)) if w.wrapping_add(a - s) == d0 + (a - g0) && e > a => a = e.min(g1),
+                _ => {
+                    match out.last_mut() {
+                        Some(last) if last.1 == a => last.1 = a + PAGE,
+                        _ => out.push((a, a + PAGE)),
+                    }
+                    a += PAGE;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Clears the entries that, as queued, still lead into device [va, va+len), less those a window
+/// listed now maps there on purpose: looked up and cleared in one step, under the import list's read
+/// lock and `LEADS`, so that no map (made under the same locks) falls between the look and the clear:
+/// a window imported again meanwhile keeps its new entries. Returns the guest ranges cleared and the
+/// queue's stamp once their clears are in it (`taken`). Lock order: `exec::SPANS`, `LEADS`, the
+/// leaves, `PENDING`; map, unmap and repoint take the same from `LEADS` on, some of them with
+/// `exec::SPANS` held.
+pub(crate) fn clear_leading(va: u64, len: u64) -> (Vec<(u64, u64)>, u64) {
+    if !made() || va == 0 || len == 0 {
+        return (Vec::new(), 0);
+    }
+    super::exec::with_windows(|window| {
+        let mut leads = LEADS.lock();
+        let t = std::time::Instant::now();
+        LOOKS[2].fetch_max(leads.longest, Ordering::Relaxed);
+        let ranges = look_and_clear(&mut leads, va, len, window, |l, a, b| unmap_in(l, a, b - a));
+        LOOKS[0].fetch_add(1, Ordering::Relaxed);
+        LOOKS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        (ranges, PUSHES.load(Ordering::Acquire))
+    })
+}
+
+/// The ranges leading into device [va, va+len) (`leading_ranges_with`), each cleared by `clear` on
+/// the same list, with no change between: the caller holds the list.
+fn look_and_clear(leads: &mut Leads, va: u64, len: u64, window: impl Fn(u64) -> Option<(u64, u64, u64)>, mut clear: impl FnMut(&mut Leads, u64, u64)) -> Vec<(u64, u64)> {
+    let ranges = leading_ranges_with(leads, va, len, window);
+    for &(a, b) in &ranges {
+        clear(leads, a, b);
+    }
+    ranges
+}
+
+/// `clear_leading`'s looks: [count, ns, the longest range listed (where every look starts)].
+static LOOKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Updates pushed onto `PENDING` so far (raised under its lock by `push_outside` and every push of
+/// a map or a clear): a stamp that orders a push against a take (`taken`).
+static PUSHES: AtomicU64 = AtomicU64::new(0);
+
+/// A retirement's fixed watermark, read after its replacements/clears were
+/// queued. Do not replace it with newer unrelated pushes at later frees.
+pub(super) fn queued_stamp() -> u64 {
+    PUSHES.load(Ordering::Acquire)
+}
+
+/// `PUSHES` as the latest take of `PENDING` (`record_pending`) read it, under the queue's lock: the
+/// submitter thread's, which notes it with the batch's number right after (`note_take`).
+static TAKE_STAMP: AtomicU64 = AtomicU64::new(0);
+
+/// Takes of the queue by numbered batches: (batch, stamp as of the take), in batch order.
+#[derive(Default)]
+pub(crate) struct Takes {
+    q: std::collections::VecDeque<(u64, u64)>,
+}
+
+impl Takes {
+    pub(crate) const fn new() -> Takes {
+        Takes { q: std::collections::VecDeque::new() }
+    }
+
+    pub(crate) fn note(&mut self, seq: u64, stamp: u64, done: u64) {
+        self.prune(done);
+        // The first carrier suffices. More batches with no new updates do
+        // not add history, even when no import is currently being reaped.
+        if self.q.back().is_none_or(|&(_, old)| old != stamp) {
+            self.q.push_back((seq, stamp));
+        }
+    }
+
+    fn prune(&mut self, done: u64) {
+        while self.q.len() >= 2 && self.q[1].0 <= done {
+            self.q.pop_front();
+        }
+    }
+
+    /// Whether what was pushed by stamp `stamp` has been taken by a batch that is done (every
+    /// batch up to `done` is): one done whose take saw the stamp. Stamps rise with batches, so a
+    /// later take that is done covers an earlier one, which is dropped.
+    pub(crate) fn landed(&mut self, stamp: u64, done: u64) -> bool {
+        self.prune(done);
+        stamp == 0 || self.q.iter().any(|&(seq, st)| seq <= done && st >= stamp)
+    }
+}
+
+static TAKES: Mutex<Takes> = Mutex::new(Takes::new());
+
+/// The batch `seq` has taken the queue (`pending_for`, `submit_pending`; the batch is numbered
+/// before it is submitted, `exec::push_batch`): what was pushed by the stamp its take read is
+/// carried by it or by an earlier batch.
+pub(crate) fn note_take(seq: u64) {
+    TAKES.lock().note(seq, TAKE_STAMP.load(Ordering::Acquire), super::exec::completed_seq());
+}
+
+/// Whether the updates pushed by `stamp` (`clear_leading`) have run: taken by a batch now done.
+pub(crate) fn landed(stamp: u64, done: u64) -> bool {
+    TAKES.lock().landed(stamp, done)
+}
+
+/// Ranges in `LEADS`, the longest, and `clear_leading`'s looks: (ranges, longest bytes, looks, ms).
+pub(crate) fn leads_kept() -> (usize, u64, u64, u64) {
+    (LEADS.lock().len(), LOOKS[2].load(Ordering::Relaxed), LOOKS[0].load(Ordering::Relaxed), LOOKS[1].load(Ordering::Relaxed) / 1_000_000)
 }
 
 /// The mirror's address the table holds (`PT_MIRROR`; 0: there was no mirror, nothing is flagged).
@@ -662,6 +1008,9 @@ static LEAF_COPY: Mutex<std::collections::BTreeMap<u32, Vec<u64>>> = Mutex::new(
 /// old entry], and the frees with any. A card that reads such an entry once the memory is gone loses the device (a GPUVM fault
 /// in freed memory).
 pub static STALE_AT_FREE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Frees with entries still leading into them that were logged (`check_at_free`).
+static STALE_FREES_SAID: AtomicU64 = AtomicU64::new(0);
 
 /// What `leading_into` found: the first entries still leading into the import (page, entry), and
 /// the counts as in `STALE_AT_FREE`.
@@ -744,14 +1093,21 @@ pub fn check_at_free(guest: u64, end: u64, va: u64, len: u64) {
     STALE_AT_FREE[0].fetch_add(r.stale, Ordering::Relaxed);
     STALE_AT_FREE[1].fetch_add(r.queued, Ordering::Relaxed);
     STALE_AT_FREE[2].fetch_add(r.unfinished, Ordering::Relaxed);
-    if STALE_AT_FREE[3].fetch_add(1, Ordering::Relaxed) < 20 {
+    // (The first 20 frees with anything, and every one with entries still leading into it, up to
+    // 500 of those: they are the ones a card can fault on.)
+    let nth = STALE_AT_FREE[3].fetch_add(1, Ordering::Relaxed);
+    let leading = if r.stale > 0 { STALE_FREES_SAID.fetch_add(1, Ordering::Relaxed) < 500 } else { false };
+    if nth < 20 || leading {
         let list: Vec<String> = r.first.iter().map(|(a, e)| format!("{a:#x} -> {e:#x}")).collect();
+        // Where the first such page's memory is imported now, if anywhere.
+        let now = r.first.first().and_then(|&(a, _)| super::exec::window_of(a)).map_or("none".to_string(), |(s, e, w)| format!("{s:#x}..{e:#x} at {w:#x}"));
         crate::warn!(
-            "gpu: guest page table: at the free of import {guest:#x}..{end:#x} (device {va:#x}+{len:#x}): {} entries still lead into it ({}), {} with their update still queued, {} changed by an update not yet run",
+            "gpu: guest page table: at the free of import {guest:#x}..{end:#x} (device {va:#x}+{len:#x}): {} entries still lead into it ({}; the first page's window now {now}), {} with their update still queued, {} changed by an update not yet run; recordings that failed and kept their runs so far {}",
             r.stale,
             list.join(", "),
             r.queued,
-            r.unfinished
+            r.unfinished,
+            RUNS_KEPT_AT_ERROR.load(Ordering::Relaxed)
         );
     }
 }
@@ -964,10 +1320,39 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
     if !made() {
         return Ok(None);
     }
-    let runs = std::mem::take(&mut *PENDING.lock());
+    let runs = {
+        let mut q = PENDING.lock();
+        TAKE_STAMP.store(PUSHES.load(Ordering::Acquire), Ordering::Release);
+        std::mem::take(&mut *q)
+    };
     if runs.is_empty() {
         return Ok(None);
     }
+    // (A failure past this point must not lose the runs: a lost clear leaves the card an entry into
+    // memory that is freed later, and the GPUVM fault that follows names a freed import (a title,
+    // 2026-12-27). They go back in front of what was queued meanwhile, and are recorded next time;
+    // writing an entry twice is harmless.)
+    match record_runs(u, &runs) {
+        Err(e) => {
+            put_back(&mut PENDING.lock(), runs);
+            RUNS_KEPT_AT_ERROR.fetch_add(1, Ordering::Relaxed);
+            Err(e)
+        }
+        ok => ok,
+    }
+}
+
+/// Runs taken for a recording that failed, back in front of those queued meanwhile: later runs of
+/// the same pages win, so the order stays the order they were queued in.
+fn put_back(queue: &mut Vec<Run>, runs: Vec<Run>) {
+    let later = std::mem::replace(queue, runs);
+    queue.extend(later);
+}
+
+/// Recordings of queued updates that failed and put their runs back (`record_pending`).
+pub static RUNS_KEPT_AT_ERROR: AtomicU64 = AtomicU64::new(0);
+
+fn record_runs(u: &mut Option<Updater>, runs: &[Run]) -> Result<Option<(hal::CmdBuffer, Staging)>, String> {
     let t = table().ok_or("no page table")?;
     let up = match u.as_mut() {
         Some(x) => x,
@@ -1011,7 +1396,7 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
     }
     let mut spans: Vec<(u64, u64)> = Vec::new();
     let mut others: Vec<Run> = Vec::new();
-    for r in &runs {
+    for r in runs {
         if r.buf == 0 && r.first < PAGES {
             apply(&mut entries[r.first as usize..(r.first + r.n) as usize], r.first, r.dev);
             spans.push((r.first, r.first + r.n));
@@ -1530,6 +1915,7 @@ pub fn status() -> String {
             STALE_AT_FREE[2].load(Ordering::Relaxed)
         ),
     };
+    let stale = format!("{stale}; {}", super::exec::leading_at_free_status());
     let line = format!(
         "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), kept in pieces {} ({} MiB kept, {} MiB of changed pages imported again; pieces joined again once settled {}, {} MiB), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),

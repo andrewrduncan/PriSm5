@@ -118,6 +118,8 @@ pub struct Sample {
     pub built: Option<u64>,
     /// Shaders found in no store and not built yet: being compiled, or queued.
     pub to_build: u64,
+    /// Actual source completion time, when supplied by the backend.
+    pub last_build: Option<Instant>,
 }
 
 /// The queues now.
@@ -129,7 +131,7 @@ fn sample() -> Sample {
     // (A compile worker's job compiles from source as a rule: the larger of the two.)
     let building = crate::gpu::pcache::compiling_source();
     let busy = (crun as u64).max(crate::gpu::pcache::compiling());
-    Sample { waiting: (cq + pq + gq + aq) as u64 + busy, done: cd + pd + gd + ad, left_out: gl + al, building, built: built(), to_build: building + crate::gpu::compile::queued_builds() + crate::gpu::exec::draw::async_gfx_builds() }
+    Sample { waiting: (cq + pq + gq + aq) as u64 + busy, done: cd + pd + gd + ad, left_out: gl + al, building, built: built(), to_build: building + crate::gpu::compile::queued_builds() + crate::gpu::exec::draw::async_gfx_builds(), last_build: last_build() }
 }
 
 #[cfg(gpu_vulkan)]
@@ -175,7 +177,15 @@ struct Spell {
     built0: Option<u64>,
     /// When a shader was last being built.
     last_busy: Instant,
+    /// Only pending build work earns the show delay; the closing tail earns none.
+    show_since: Option<Instant>,
+    shown: bool,
 }
+
+#[cfg(gpu_vulkan)]
+fn last_build() -> Option<Instant> { crate::gpu::pcache::last_source_build() }
+#[cfg(not(gpu_vulkan))]
+fn last_build() -> Option<Instant> { None }
 
 /// The spells, from the samples.
 #[derive(Debug, Default)]
@@ -192,11 +202,18 @@ impl Tracker {
     /// The sample `s` at `now`: what the box says, None while it doesn't show. With `loads`, jobs
     /// that only load show it as well.
     pub fn step(&mut self, now: Instant, s: Sample, loads: bool) -> Option<Shown> {
-        let mut busy = s.building > 0;
+        let mut busy = s.building > 0 || s.to_build > 0;
+        let mut build_at = busy.then_some(now);
         let mut built0 = s.built;
         if let Some((t, before)) = self.last {
             // (One that began and ended between two samples is seen by the count.)
-            busy |= s.built > before.built;
+            if s.built > before.built {
+                let finished = s.last_build.unwrap_or(now).min(now);
+                if now - finished < HIDE_AFTER {
+                    busy = true;
+                    build_at = Some(build_at.map_or(finished, |active| active.max(finished)));
+                }
+            }
             built0 = before.built;
             let dt = (now - t).as_secs_f64();
             if dt > 0.0 {
@@ -212,26 +229,37 @@ impl Tracker {
                 self.last_missing = Some(now);
             }
         }
-        if busy {
-            self.last_building = Some(now);
+        if let Some(at) = build_at {
+            self.last_building = Some(at);
         }
         self.last = Some((now, s));
         let missing = self.last_missing.is_some_and(|t| now - t < MISSING_FOR);
-        busy |= loads && (s.waiting > 0 || missing);
+        let loading_busy = loads && (s.waiting > 0 || missing);
+        busy |= loading_busy;
+        let busy_at = if loading_busy { now } else { build_at.unwrap_or(now) };
         let loading = loads && self.last_building.is_none_or(|t| now - t >= BUILDING_FOR);
+        let pending = s.building > 0 || s.to_build > 0 || loading_busy;
         match &mut self.spell {
-            None if busy => {
-                self.spell = Some(Spell { start: now, done0: s.done, built0, last_busy: now });
+            None if pending => {
+                self.spell = Some(Spell { start: now, done0: s.done, built0, last_busy: busy_at, show_since: Some(now), shown: false });
                 self.rate = 0.0;
             }
-            Some(sp) if busy => sp.last_busy = now,
-            Some(sp) if now - sp.last_busy >= HIDE_AFTER => self.spell = None,
+            Some(sp) => {
+                if pending {
+                    let since = sp.show_since.get_or_insert(now);
+                    sp.shown |= now - *since >= SHOW_AFTER;
+                } else {
+                    sp.show_since = None;
+                }
+                if busy { sp.last_busy = sp.last_busy.max(busy_at); }
+                if (!pending && !sp.shown) || now - sp.last_busy >= HIDE_AFTER {
+                    self.spell = None;
+                }
+            }
             _ => {}
         }
         let sp = self.spell?;
-        if sp.last_busy - sp.start < SHOW_AFTER {
-            return None;
-        }
+        if !sp.shown { return None; }
         let built = s.built.zip(sp.built0).filter(|_| !loads).map(|(n, n0)| n.saturating_sub(n0));
         let done = built.unwrap_or(s.done.saturating_sub(sp.done0));
         let waiting = if built.is_some() { s.to_build } else { s.waiting };
@@ -450,7 +478,7 @@ mod tests {
     fn a_spell_shows_counts_estimates_and_hides() {
         let t0 = Instant::now();
         let mut t = Tracker::default();
-        let s = |waiting, done, building| Sample { waiting, done, left_out: 0, building, built: Some(done), to_build: waiting };
+        let s = |waiting, done, building| Sample { waiting, done, left_out: 0, building, built: Some(done), to_build: if building > 0 { waiting } else { 0 }, last_build: None };
         assert_eq!(t.step(t0, s(0, 100, 0), false), None, "idle");
         assert_eq!(t.step(at(t0, 250), s(40, 100, 1), false), None, "too soon");
         let shown = t.step(at(t0, 1000), s(36, 104, 1), false).expect("shown after SHOW_AFTER");
@@ -481,7 +509,18 @@ mod tests {
         let t0 = Instant::now();
         let mut t = Tracker::default();
         for i in 0..40 {
-            assert_eq!(t.step(at(t0, i * 250), Sample { waiting: 1543 - i, done: i, left_out: i, building: 0, built: Some(7), to_build: 0 }, false), None);
+            assert_eq!(t.step(at(t0, i * 250), Sample { waiting: 1543 - i, done: i, left_out: i, building: 0, built: Some(7), to_build: 0, last_build: None }, false), None);
+        }
+    }
+
+    /// Several simultaneous slow binary loads completed before the first source call. Their
+    /// completion timestamps may coincide; none starts a building-only spell.
+    #[test]
+    fn slow_binary_loads_before_the_first_source_build_show_no_notice() {
+        let t0 = Instant::now();
+        let mut t = Tracker::default();
+        for (ms, done, waiting) in [(0, 0, 5), (332, 5, 0), (1000, 643, 2400), (10000, 2100, 900)] {
+            assert_eq!(t.step(at(t0, ms), Sample { waiting, done, left_out: 0, building: 0, built: Some(0), to_build: 0, last_build: None }, false), None);
         }
     }
 
@@ -492,7 +531,7 @@ mod tests {
         let t0 = Instant::now();
         let mut t = Tracker::default();
         let mut said = |ms, building| {
-            let s = Sample { waiting: 9, done: ms / 250, left_out: 0, building, built: Some(0), to_build: building };
+            let s = Sample { waiting: 9, done: ms / 250, left_out: 0, building, built: Some(0), to_build: building, last_build: None };
             t.step(at(t0, ms), s, true).map(|s| (lines(&s).0, lines(&s).1))
         };
         assert_eq!(said(0, 0), None);
@@ -500,6 +539,58 @@ mod tests {
         assert_eq!(said(1250, 1).unwrap().0, "Building shaders");
         assert_eq!(said(2500, 0).unwrap().0, "Building shaders");
         assert_eq!(said(3500, 0).unwrap().0, "Loading shaders");
+    }
+
+    #[test]
+    fn delayed_sampling_does_not_restart_the_last_builds_hide_deadline() {
+        let t0 = Instant::now();
+        let sample = |building, built, last_build| Sample { building, built: Some(built), last_build, ..Sample::default() };
+        let begin = || {
+            let mut tracker = Tracker::default();
+            assert!(tracker.step(t0, sample(1, 0, None), false).is_none());
+            assert!(tracker.step(at(t0, 1000), sample(1, 0, None), false).is_some());
+            tracker
+        };
+        // The unchanged fallback records completion at its next sample, extending the notice.
+        assert!(begin().step(at(t0, 6000), sample(0, 1, None), false).is_some());
+        // The actual compile ended while no overlay frame was sampled.
+        let ended = at(t0, 1500);
+        assert!(begin().step(at(t0, 6000), sample(0, 1, Some(ended)), false).is_none());
+        let mut tracker = begin();
+        assert!(tracker.step(at(t0, 4000), sample(0, 1, Some(ended)), false).is_some());
+        assert!(tracker.step(at(t0, 4500), sample(0, 1, Some(ended)), false).is_none());
+        // Subsequent binary loads do not change the source completion or reopen the notice.
+        assert!(tracker.step(at(t0, 9000), Sample { waiting: 4, done: 100, ..sample(0, 1, Some(ended)) }, false).is_none());
+    }
+
+    #[test]
+    fn four_short_builds_from_the_prepared_run_never_open_the_box() {
+        let t0 = Instant::now();
+        let mut tracker = Tracker::default();
+        let mut built = 2;
+        // Completion counter changes observed at these millisecond timestamps in open-1
+        // after full preparation; each driver's duration is rounded up to a millisecond.
+        for (finished, duration) in [(158703, 85), (161704, 166), (164701, 31), (167701, 31)] {
+            let active = Sample { building: 1, to_build: 1, built: Some(built), ..Sample::default() };
+            assert!(tracker.step(at(t0, finished - duration), active, false).is_none());
+            built += 1;
+            let idle = Sample { built: Some(built), last_build: Some(at(t0, finished)), ..Sample::default() };
+            for ms in [finished, finished + 1000, finished + 2000] {
+                assert!(tracker.step(at(t0, ms), idle, false).is_none(), "short source work showed at {ms}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_unprepared_runs_continuous_work_opens_with_its_build_count() {
+        let t0 = Instant::now();
+        let mut tracker = Tracker::default();
+        // One-second open-1 telemetry: [time ms, source creates completed, active creates].
+        for (ms, built, active) in [(34945, 15, 0), (35945, 27, 4)] {
+            assert!(tracker.step(at(t0, ms), Sample { building: active, to_build: active, built: Some(built), ..Sample::default() }, false).is_none());
+        }
+        let shown = tracker.step(at(t0, 36943), Sample { building: 5, to_build: 5, built: Some(74), ..Sample::default() }, false).unwrap();
+        assert_eq!((shown.built, shown.done, shown.total), (Some(59), 59, 64));
     }
 
     #[test]
@@ -516,7 +607,7 @@ mod tests {
     #[test]
     fn short_work_hides_and_missing_shows() {
         let t0 = Instant::now();
-        let s = |waiting, done, left_out, building| Sample { waiting, done, left_out, building, built: Some(done), to_build: waiting };
+        let s = |waiting, done, left_out, building| Sample { waiting, done, left_out, building, built: Some(done), to_build: waiting, last_build: None };
         let mut t = Tracker::default();
         assert_eq!(t.step(t0, s(1, 0, 0, 1), false), None);
         for i in 1..20 {
@@ -539,28 +630,28 @@ mod tests {
     fn loads_beside_builds_are_not_counted() {
         let t0 = Instant::now();
         let mut t = Tracker::default();
-        t.step(t0, Sample { waiting: 100, done: 0, left_out: 0, building: 1, built: Some(0), to_build: 5 }, false);
-        let x = t.step(at(t0, 1000), Sample { waiting: 8, done: 92, left_out: 0, building: 1, built: Some(2), to_build: 3 }, false).unwrap();
+        t.step(t0, Sample { waiting: 100, done: 0, left_out: 0, building: 1, built: Some(0), to_build: 5, last_build: None }, false);
+        let x = t.step(at(t0, 1000), Sample { waiting: 8, done: 92, left_out: 0, building: 1, built: Some(2), to_build: 3, last_build: None }, false).unwrap();
         assert_eq!((x.done, x.total, lines(&x).1), (2, 5, "2 / 5".to_string()));
-        let x = t.step(at(t0, 4000), Sample { waiting: 900, done: 5000, left_out: 0, building: 1, built: Some(3), to_build: 2 }, false).unwrap();
+        let x = t.step(at(t0, 4000), Sample { waiting: 900, done: 5000, left_out: 0, building: 1, built: Some(3), to_build: 2, last_build: None }, false).unwrap();
         assert!(x.left.is_some_and(|n| n >= 4), "loads finishing don't shorten it: {:?}", x.left);
     }
 
     /// Compiles shorter than a sample are seen by their count, the first one included; where
     /// none is kept, the jobs are shown.
     #[test]
-    fn compiles_between_samples_count() {
+    fn short_completions_between_samples_do_not_accumulate_show_time() {
         let t0 = Instant::now();
         let mut t = Tracker::default();
         let mut x = None;
         for i in 0..5 {
-            x = t.step(at(t0, i * 250), Sample { waiting: 3, done: i, left_out: 0, building: 0, built: Some(i), to_build: 0 }, false);
+            x = t.step(at(t0, i * 250), Sample { waiting: 3, done: i, left_out: 0, building: 0, built: Some(i), to_build: 0, last_build: None }, false);
         }
-        assert_eq!(x.unwrap().built, Some(4));
+        assert!(x.is_none(), "idle closing tails cannot earn the show delay");
         let mut t = Tracker::default();
         let mut x = None;
         for i in 0..5 {
-            x = t.step(at(t0, i * 250), Sample { waiting: 3, done: i, left_out: 0, building: 1, built: None, to_build: 1 }, false);
+            x = t.step(at(t0, i * 250), Sample { waiting: 3, done: i, left_out: 0, building: 1, built: None, to_build: 1, last_build: None }, false);
         }
         assert_eq!(lines(&x.unwrap()).1, "4 / 7");
     }

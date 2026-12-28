@@ -356,12 +356,12 @@ fn live_jobs() -> Vec<(u32, Job)> {
 fn gfx_specs(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) -> Option<(Spec, Option<Spec>)> {
     let v = &r.vs_seen;
     // Exact records already carry graphics mode bits. Compute defaults would change their keys.
-    let vs = match &v.exact {
+    let mut vs = match &v.exact {
         Some(words) => Spec::from_words(words)?,
         None => Spec { learn: v.learn, ..super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone(), v.pos_xform)? },
     };
     if vs.stage != rdna::translate::Stage::Vertex { return None; }
-    let ps = match &r.ps_seen {
+    let mut ps = match &r.ps_seen {
         Some(p) if r.ps != 0 => {
             let spec = match &p.exact {
                 Some(words) => Spec::from_words(words)?,
@@ -372,6 +372,8 @@ fn gfx_specs(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) -> Option<(Spec, Option<
         }
         _ => None,
     };
+    super::shaders::table_policy_spec(&mut vs);
+    if let Some(ps) = ps.as_mut() { super::shaders::table_policy_spec(ps); }
     Some((vs, ps))
 }
 
@@ -1406,7 +1408,12 @@ static GFX_FAIL_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// Makes the learned graphics pipeline `i` from the programs of the
 /// objects created for its stages.
 fn run_gfx(i: usize, keep_ok: bool) {
-    let Some(r) = gfx_learned(|g| g.recipes.get(i).map(|e| e.1.clone())) else { return };
+    let _ = run_gfx_result(i, keep_ok, false);
+}
+
+fn run_gfx_result(i: usize, keep_ok: bool, full: bool) -> super::compbench::PreparationOutcome {
+    use super::compbench::PreparationOutcome as Outcome;
+    let Some(r) = gfx_learned(|g| g.recipes.get(i).map(|e| e.1.clone())) else { return Outcome::Skipped };
     let (vs_addr, ps_addr) = {
         let m = HASH_ADDR.lock();
         let m = m.as_ref();
@@ -1414,7 +1421,8 @@ fn run_gfx(i: usize, keep_ok: bool) {
     };
     // A stage's translation: from the kept code, else the object's program.
     let t = std::time::Instant::now();
-    let live = LIVE_ONLY.load(Ordering::Relaxed);
+    let live = !full && LIVE_ONLY.load(Ordering::Relaxed);
+    let translations_only = !full && TR_ONLY.load(Ordering::Relaxed);
     // (A primitive shader making its own primitives is a mesh stage, `Spec::ngg_mesh`, where it
     // draws a point list, made at its first draw: its key needs the draw's GS registers. Drawn
     // otherwise it is the vertex stage the recipe gives (`shaders::without_mesh`), and every
@@ -1424,16 +1432,18 @@ fn run_gfx(i: usize, keep_ok: bool) {
     // only its translations are made (`translate_ahead`). Recipes learned from a mesh stage's
     // pipeline, before `learn_gfx` left them out, give a key no draw used.)
     let mesh = r.vs_seen.exact.is_none() && !live
-        && !TR_ONLY.load(Ordering::Relaxed)
+        && !translations_only
         && crate::gpu::hal::caps().mesh_shader
         && ambiguous_mesh_recipe(r.state.topology_class, || code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i))));
+    let skipped = std::cell::Cell::new(false);
     let made = (|| -> Result<Option<bool>, String> {
         if mesh {
+            skipped.set(true);
             return Err("a point list's vertex program that makes primitives (maybe a mesh stage)".into());
         }
-        let Some((vs_spec, ps_spec)) = gfx_specs(&r, vs_addr, ps_addr) else { return Err(format!("no stage spec (object of vs {vs_addr:#x}, ps {ps_addr:#x})")) };
+        let Some((vs_spec, ps_spec)) = gfx_specs(&r, vs_addr, ps_addr) else { skipped.set(true); return Err(format!("no stage spec (object of vs {vs_addr:#x}, ps {ps_addr:#x})")) };
         // (With a new translation store each is a translation and a write: paced by the writer.)
-        if TR_ONLY.load(Ordering::Relaxed) || live {
+        if translations_only || live {
             super::trcache::wait_backlog(32);
         }
         let vs_tr = stored_stage(r.vs, &r.vs_seen, vs_addr, vs_spec)?;
@@ -1445,7 +1455,7 @@ fn run_gfx(i: usize, keep_ok: bool) {
             super::shaders::keep_prepared_translation(&vs_tr);
             if let Some((tr, _)) = &ps_tr { super::shaders::keep_prepared_translation(tr); }
         }
-        if TR_ONLY.load(Ordering::Relaxed) {
+        if translations_only {
             super::shaders::release_unused(vs_tr);
             if let Some((t, _)) = ps_tr {
                 super::shaders::release_unused(t);
@@ -1471,6 +1481,7 @@ fn run_gfx(i: usize, keep_ok: bool) {
             if made.is_none() {
                 alive.set(false);
             }
+            skipped.set(made.is_none());
             made.or(Some(false))
         } else {
             super::exec::precompile_gfx_translations((&vs_tr, vs_addr), ps_tr.as_ref().map(|(t, a)| (&**t, *a)), &r.state, keep_ok, &alive)
@@ -1491,6 +1502,14 @@ fn run_gfx(i: usize, keep_ok: bool) {
         }
         Ok(made)
     })();
+    let outcome = match &made {
+        Ok(Some(true)) => Outcome::Built,
+        Ok(Some(false)) if !translations_only && !skipped.get() => Outcome::Hit,
+        Ok(_) => Outcome::Skipped,
+        Err(_) if skipped.get() => Outcome::Skipped,
+        Err(_) => Outcome::Failed,
+    };
+    if outcome == Outcome::Skipped { return outcome; }
     match made {
         Ok(Some(true)) => {
             GFX_DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -1515,6 +1534,7 @@ fn run_gfx(i: usize, keep_ok: bool) {
             }
         }
     }
+    outcome
 }
 
 /// The player's learned work for the launcher's preparation (`compbench::precompile_all`):
@@ -1557,9 +1577,12 @@ pub(crate) fn recipe_codes(i: usize) -> (u64, u64) {
 /// Makes learned graphics recipe `i`'s pipeline into the store (the preparation's; as a
 /// session's start does, `run_gfx`): whether it was made or found.
 pub(crate) fn prepare_gfx(i: usize) -> bool {
-    let before = GFX_DONE[3].load(Ordering::Relaxed);
-    run_gfx(i, false);
-    GFX_DONE[3].load(Ordering::Relaxed) == before
+    prepare_gfx_outcome(i).ready()
+}
+
+/// Full work-list preparation builds missing pipelines even when startup enabled live-only loads.
+pub(crate) fn prepare_gfx_outcome(i: usize) -> super::compbench::PreparationOutcome {
+    run_gfx_result(i, false, true)
 }
 
 /// Graphics pipelines made from objects: [created, their ns, present
@@ -3033,7 +3056,9 @@ mod tests {
         let line = format_gfx(&r);
         let parse = |line: &str| parse_gfx(line.trim_end().strip_prefix("G ").unwrap());
         assert!(parse(&line).as_ref() == Some(&r));
-        assert_eq!(gfx_specs(&parse(&line).unwrap(), 0, 0).unwrap().0, spec);
+        let mut current = spec.clone();
+        super::super::shaders::table_policy_spec(&mut current);
+        assert_eq!(gfx_specs(&parse(&line).unwrap(), 0, 0).unwrap().0, current);
         let pixel = Spec { stage: rdna::translate::Stage::Fragment, user_sgprs: 12,
             user_base: 8, barycentric: true, bary_gs: true, pops_interlock: true,
             ..Spec::compute([1, 1, 1]) };
@@ -3043,7 +3068,9 @@ mod tests {
         let with_pixel = GfxRecipe { ps: 0x123456, ps_seen: Some(pixel_seen), ..r.clone() };
         let back = parse(&format_gfx(&with_pixel)).unwrap();
         assert!(back == with_pixel);
-        assert_eq!(gfx_specs(&back, 0, 0).unwrap().1, Some(pixel));
+        let mut current_pixel = pixel;
+        super::super::shaders::table_policy_spec(&mut current_pixel);
+        assert_eq!(gfx_specs(&back, 0, 0).unwrap().1, Some(current_pixel));
         assert!(parse(&line.replace("z1", "z3")).is_none());
         assert!(parse(&line.replace("/100", "/104")).is_none());
         assert!(parse(&line.replace(&format!("{:016x}", r.vs), "0000000000000001")).is_none());
@@ -3108,23 +3135,54 @@ mod tests {
                 state: super::super::exec::GfxState { rect: false, colors: [0; 8], blend: [0; 8], masks: [0; 8], depth: 0, topology_class: 0, depth_clamp: 0, fill: 0 },
             };
             append_line(&format_gfx(&recipe));
+            // A whole recorded row whose stage cannot serve a vertex pipeline.
+            let mut unpreparable = recipe.clone();
+            let mut invalid_stage = spec.clone();
+            invalid_stage.stage = rdna::translate::Stage::Compute;
+            unpreparable.vs_seen.exact = Some(invalid_stage.to_words());
+            append_line(&format_gfx(&unpreparable));
             std::fs::write(root.join("shader-specs.code"), [code_record(&front), code_record(&back)].concat()).unwrap();
             std::fs::write(root.join("expected-key"), tr.key.to_string()).unwrap();
             assert_eq!(super::super::pcache::reuse_report()["source_create_calls"], 0);
         } else {
             load();
-            assert_eq!(gfx_learned(|g| g.recipes.len()), 1);
+            assert_eq!(gfx_learned(|g| g.recipes.len()), 2);
             let (compute, graphics) = learned_work();
             assert!(compute.is_empty());
-            assert_eq!(graphics.len(), 1, "fused code parts must be eligible for --precompile-all");
+            assert_eq!(graphics.len(), 2, "fused code parts must be eligible for --precompile-all");
             if phase == "prepare" {
+                LIVE_ONLY.store(true, Ordering::Relaxed);
                 super::super::compile::preparing_only();
-                assert!(prepare_gfx(graphics[0].0));
+                let outcome = if std::env::var_os("PRISM_PREPARATION_REFERENCE_LIVE_ONLY").is_some() {
+                    run_gfx_result(graphics[0].0, false, false)
+                } else {
+                    prepare_gfx_outcome(graphics[0].0)
+                };
+                assert_eq!(outcome, super::super::compbench::PreparationOutcome::Built);
+                let counts = super::super::compbench::PreparationCounts::default();
+                counts.record(outcome);
+                assert_eq!(counts.snapshot(), [1, 0, 0, 0]);
+                assert!(counts.has_ready());
                 assert_eq!(GFX_DONE[3].load(Ordering::Relaxed), 0);
                 let report = super::super::pcache::reuse_report();
                 println!("mesh recipe prepare: {report}");
                 assert_eq!(report["source_create_calls"], 1);
                 assert_eq!(report["captured"], 1);
+                let marker = root.join("prepared.txt");
+                let source = dsconfig::zar::Source::Dir(root.clone());
+                assert_eq!(super::super::compbench::precompile_all(&source, 1, None, Some(&marker)), 0);
+                let text = std::fs::read_to_string(&marker).unwrap();
+                assert!(text.contains("programs = 1 of 2\n"), "{text}");
+                assert!(text.contains("graphics_skipped = 1\n"), "{text}");
+                assert!(text.contains("graphics_failed = 0\n"), "{text}");
+                // Retain only the unpreparable row: strict test mode reports an empty class,
+                // yet still publishes an honest marker. Normal players keep a zero status.
+                gfx_learned(|g| { g.recipes.retain(|(_, r)| gfx_specs(r, 0, 0).is_none()); });
+                unsafe { std::env::set_var("DS_PREPARE_STRICT", "1"); }
+                assert_eq!(super::super::compbench::precompile_all(&source, 1, None, Some(&marker)), 2);
+                let text = std::fs::read_to_string(&marker).unwrap();
+                assert!(text.contains("programs = 0 of 1\n"), "{text}");
+                assert!(text.contains("warning = A listed shader class"), "{text}");
             } else {
                 assert_eq!(phase, "lookup");
                 let r = gfx_learned(|g| g.recipes[0].1.clone());

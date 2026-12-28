@@ -8,6 +8,8 @@
 //! merged at joins (values that differ between paths become unknown), so a
 //! register clobbered on one branch does not affect the others.
 
+mod choices;
+
 use crate::{Enc, Inst};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use crate::HashMap;
@@ -743,7 +745,7 @@ pub struct TableLayout {
     pub start: u32,
     pub stride: u32,
     pub add: i32,
-    /// The only entries loads pick (a constant offset: one).
+    /// The only entries loads pick, when constant or proven finite.
     pub count: Option<u32>,
     /// 128-bit T#s (MIMG R128): an entry is its first 16 bytes, words 4-7 read as 0 whatever
     /// follows them (records whose next fields are not a T#'s: a decal list's).
@@ -829,6 +831,13 @@ pub struct Plan {
     /// Per such load: its immediate offset, its whole offset when constant, and a number its
     /// offset register is known to be a multiple of (`TableLayout::of`).
     pub table_offsets: HashMap<u32, (u32, Option<u32>, u32)>,
+    /// Proven inclusive byte-offset bounds of scalar table loads.
+    pub table_ranges: HashMap<u32, (u32, u32, u32)>,
+    /// Proven finite scalar load offsets, used as an exact checked storage-table list.
+    pub finite_tables: HashMap<u32, Vec<u32>>,
+    /// Complete CPU-resolvable descriptors selected in subsets of initialized lanes.
+    /// Offsets into the V# of table_loads; the sampler matches all eight words.
+    pub table_choices: HashMap<u32, Vec<u32>>,
     /// By image instruction: the table load its T# came from, where the table is listed under
     /// another load of the same list of textures (`Resource::table`). Each has its own index.
     pub inst_tables: HashMap<u32, u32>,
@@ -959,6 +968,7 @@ impl Plan {
 #[derive(Clone, PartialEq)]
 struct State {
     s: Vec<Prov>,
+    image_choices: choices::Track,
     /// SGPR values spilled into VGPR lanes (v_writelane with constant lanes).
     lanes: Vec<((u16, u32), Prov)>,
     /// SCC as the comparison of an expression with a constant (`s_cmp_*`), for
@@ -986,6 +996,8 @@ struct State {
     /// Numbers (above 1) that SGPRs not otherwise known are multiples of: an index times the
     /// size of what it indexes.
     mult: Vec<(u16, u32)>,
+    /// Nonwrapping unsigned bounds; conflicting incoming ranges are forgotten.
+    ranges: Vec<(u16, (u32, u32, u32))>,
     /// SGPRs not otherwise known that hold a known value plus a multiple of a number: a list's
     /// start in a pool plus an index times its entries' size.
     sums: Vec<(u16, Prov, u32)>,
@@ -1304,7 +1316,10 @@ impl State {
     }
     /// Merges another path's state into this one; returns whether it changed.
     fn merge(&mut self, o: &State) -> bool {
-        let mut changed = false;
+        let n = self.ranges.len();
+        self.ranges.retain(|r| o.ranges.contains(r));
+        let mut changed = n != self.ranges.len();
+        changed |= self.image_choices.merge(&o.image_choices);
         let mut mult = Vec::new();
         if !self.mult.is_empty() || !o.mult.is_empty() {
             for r in 0..self.s.len() as u16 {
@@ -1450,6 +1465,7 @@ impl State {
     }
     /// Gives the name of a mask made before to the one `name`d now.
     fn rename(&mut self, name: u32) {
+        self.image_choices.forget(name);
         self.exec.forget(name);
         self.masks.iter_mut().for_each(|m| m.1.forget(name));
         self.defaults.retain(|d| d.lanes & !Lanes::QUADS != name);
@@ -1483,7 +1499,9 @@ impl State {
     }
     fn set(&mut self, r: u16, p: Prov) {
         if (r as usize) < self.s.len() && r != crate::OP_NULL {
+            self.image_choices.modeled(r);
             self.s[r as usize] = p;
+            self.ranges.retain(|x| x.0 != r);
             if !self.saved.is_empty() {
                 self.saved.retain(|&x| x != r && x + 1 != r);
             }
@@ -1737,7 +1755,7 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_loads: i
     // Again for a program that picks T#s from a table at run time, following the values it reads
     // from buffers: an offset made from the draw's constants names one texture, whichever entry of
     // a table of any length, and the plan has that image in place of the table.
-    let tables = |p: &Plan| p.resources.iter().filter(|r| r.kind == ResKind::ImageTable && r.dwords.len() == 4 && r.layout.count.is_none() && !r.table.is_some_and(|pc| p.table_picks.contains_key(&pc))).count();
+    let tables = |p: &Plan| p.resources.iter().filter(|r| r.kind == ResKind::ImageTable && r.dwords.len() == 4 && r.layout.count.is_none() && !r.table.is_some_and(|pc| p.table_picks.contains_key(&pc) || p.table_choices.contains_key(&pc))).count();
     // (And for one that writes a buffer whose V# it picks from a table: `Resource::picked`.)
     let written = |p: &Plan| p.resources.iter().filter(|r| r.runtime && r.written).count();
     let mut follow = false;
@@ -2092,7 +2110,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     let writes: Vec<std::ops::Range<u16>> = code.iter().map(written_vgprs).collect();
     let input = |v: u16| code.iter().zip(&writes).find_map(|(i, w)| if crate::wavered::reads_vgpr(i, v) { Some(true) } else { w.contains(&v).then_some(false) }) == Some(true);
     let written = defaulted.iter().copied().filter(|&v| v < 32 && input(v)).collect();
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, scc_e: None, facts: Vec::new(), tags: Vec::new(), carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new(), words: words.then(|| std::sync::Arc::new(WordsRun { reads: crate::flat::flat_reads(code), user_sgprs: user_sgprs.min(32) })) };
+    let mut init = State { image_choices: if thorough { choices::Track::new(code) } else { choices::Track::default() }, s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, scc_e: None, facts: Vec::new(), tags: Vec::new(), carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), ranges: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new(), words: words.then(|| std::sync::Arc::new(WordsRun { reads: crate::flat::flat_reads(code), user_sgprs: user_sgprs.min(32) })) };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -2198,7 +2216,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     while let Some(b) = work.pop_front() {
         queued[b] = false;
         let mut st = entry[b].clone().unwrap();
-        let noted = |p: &Plan| -> Vec<_> { code[starts[b]..end(b)].iter().filter_map(|i| Some((p.table_loads.get(&i.pc)?.clone(), p.table_offsets.get(&i.pc).cloned(), p.table_sums.get(&i.pc).cloned()))).collect() };
+        let noted = |p: &Plan| -> Vec<_> { code[starts[b]..end(b)].iter().filter_map(|i| Some((p.table_loads.get(&i.pc)?.clone(), p.table_offsets.get(&i.pc).cloned(), p.table_sums.get(&i.pc).cloned(), p.table_choices.get(&i.pc).cloned()))).collect() };
         // (Only a run that follows reads the notes, `list_word`.)
         let before = if follow { noted(&scratch) } else { Vec::new() };
         for (ins, w) in code[starts[b]..end(b)].iter().zip(&writes[starts[b]..end(b)]) {
@@ -2206,7 +2224,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         }
         // (Where the s_buffer_loads read stays noted for the blocks after this one, which may
         // calculate with a loaded word, `list_word`. They are done again if it changes.)
-        scratch = Plan { joined, table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_sums: std::mem::take(&mut scratch.table_sums), flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
+        scratch = Plan { joined, table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_ranges: std::mem::take(&mut scratch.table_ranges), table_sums: std::mem::take(&mut scratch.table_sums), table_choices: std::mem::take(&mut scratch.table_choices), flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
         if follow && visits[b] > 0 && noted(&scratch) != before {
             for x in 0..starts.len() {
                 if entry[x].is_some() && x != b && !queued[x] {
@@ -2286,17 +2304,25 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     if follow {
         // What the loads read, as it was found: a loop's body may come before the load whose word
         // it calculates with.
-        (plan.table_loads, plan.table_offsets, plan.table_sums) = (scratch.table_loads, scratch.table_offsets, scratch.table_sums);
+        (plan.table_loads, plan.table_offsets, plan.table_sums, plan.table_ranges, plan.table_choices) = (scratch.table_loads, scratch.table_offsets, scratch.table_sums, scratch.table_ranges, scratch.table_choices);
     }
     for b in 0..starts.len() {
         let Some(mut st) = entry[b].clone() else { continue };
         for (ins, w) in code[starts[b]..end(b)].iter().zip(&writes[starts[b]..end(b)]) {
             if follow && plan.table_loads.remove(&ins.pc).is_some() {
                 plan.table_offsets.remove(&ins.pc);
+                plan.table_ranges.remove(&ins.pc);
                 plan.table_sums.remove(&ins.pc);
             }
             step(&mut st, ins, w, &mut plan, force);
         }
+    }
+    // A partial/corrupt read group may have left notes for its first words.
+    // Keep synthetic tables only when a complete image descriptor uses them.
+    let unused: Vec<_> = plan.table_choices.keys().copied().filter(|pc| !plan.resources.iter().any(|r| r.kind == ResKind::ImageTable && r.table == Some(*pc))).collect();
+    for pc in unused {
+        plan.table_choices.remove(&pc);
+        plan.table_loads.remove(&pc);
     }
     plan.blocks = plan
         .resources
@@ -2444,6 +2470,10 @@ fn wave32_by_code(code: &[Inst]) -> bool {
 
 /// Transfer function of one instruction (records resources/loads in `plan`).
 fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Plan, force: &HashSet<u32>) {
+    let range = result_range(st, ins);
+    // A join may know only which masks EXEC is within. Give that exact active
+    // set a name before a complete descriptor assignment initializes it.
+    if st.thorough && st.image_choices.active() { st.lanes(ins); }
     let multiple = result_multiple(st, ins);
     let tag = scaled_tag(st, ins);
     let sum = if st.follow { result_sum(st, ins) } else { None };
@@ -2456,8 +2486,14 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
     } else {
         None
     };
+    let choice = if st.thorough {
+        let mut tracker = std::mem::take(&mut st.image_choices);
+        let value = tracker.before(st, ins, writes, plan, shared.is_none() && record.is_none());
+        st.image_choices = tracker;
+        value
+    } else { None };
     let copied = if st.loaded.is_empty() { None } else { copied_load(st, ins) };
-    let (exec, mask) = if st.follow {
+    let (exec, mask) = if st.follow || st.thorough && st.image_choices.active() {
         // (EXEC about to be saved has a name by then: words noted under it later outlast its
         // return.)
         if matches!(ins.enc, Enc::Sop1 | Enc::Sop2) {
@@ -2467,7 +2503,14 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
     } else {
         (None, None)
     };
+    st.image_choices.scalar_write(ins);
+    st.image_choices.begin();
     step_values(st, ins, plan, force);
+    // Unsupported scalar writers must not leave old descriptor words behind.
+    // State::set records every word the transfer function actually modeled.
+    for r in st.image_choices.missing(ins) { st.set(r, Prov::Unknown); }
+    st.image_choices.begin();
+    if st.thorough { st.image_choices.load(ins, plan); }
     if exec.is_some() || mask.is_some() {
         let name = mask_name(ins);
         // (What the new masks lie in was said before this instruction ran again.)
@@ -2504,7 +2547,7 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
     if st.thorough && st.full && ins.enc == Enc::Sop1 && ins.base_name() == Some("s_mov_b64") && ins.ssrc0() == crate::OP_EXEC_LO {
         st.saved.push(ins.sdst());
     }
-    if let Some(v) = shared {
+    if let Some(v) = shared.or(choice) {
         st.set(ins.vdst(), v);
     }
     if let Some(t) = tag {
@@ -2515,9 +2558,14 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
         st.mult.push((ins.sdst(), multiple));
         st.mult.sort_unstable();
     }
+    // Every possible scalar writer kills the old fact, even when step_values
+    // does not model its result. Only this instruction's proven result survives.
+    st.ranges.retain(|x| !crate::translate::may_write_sgpr_word(ins, x.0));
+    if let Some(range) = range.filter(|_| ins.sdst() < crate::OP_VCC_LO) { st.ranges.push((ins.sdst(), range)); }
     if let Some((from, m)) = sum.filter(|_| st.get(ins.sdst()) == Prov::Unknown) {
         st.sums.push((ins.sdst(), from, m));
     }
+    st.image_choices.begin();
 }
 
 /// The dwords of a loaded T# (`State::loaded`) that a move copies: the first SGPR of the copy, the
@@ -2728,6 +2776,44 @@ fn result_sum(st: &State, ins: &Inst) -> Option<(Prov, u32)> {
     let (from, r, p) = if known(&y) { (y, a, x) } else if by == 0 && known(&x) { (x, b, y) } else { return None };
     let m = st.multiple(&p, r).checked_shl(by).filter(|&m| m >= 4 && m % 4 == 0 && m <= 1 << 16)?;
     matches!(p, Prov::Unknown | Prov::Table(..)).then_some((from, m))
+}
+
+/// Bounds are independent of descriptor provenance: even a GPU-produced word has a
+/// finite unsigned bitfield. Reject wrapping arithmetic and forget unsupported writes.
+fn result_range(st: &State, ins: &Inst) -> Option<(u32, u32, u32)> {
+    let get = |r| {
+        // EXEC, VCC and other special SGPRs have implicit writers. Their bits
+        // may be the unknown input of BFE, but never a bound or its constant spec.
+        if (crate::OP_VCC_LO..128).contains(&r) { return None; }
+        match src_operand(st, ins, r) {
+            Prov::Const(k) => Some((k, k, 0)),
+            _ => st.ranges.iter().find(|x| x.0 == r).map(|x| x.1),
+        }
+    };
+    let add = |a: (u32, u32, u32), b: (u32, u32, u32)| Some((a.0.checked_add(b.0)?, a.1.checked_add(b.1)?, gcd(a.2, b.2)));
+    match (ins.enc, ins.base_name()?) {
+        (Enc::Sop1, "s_mov_b32") => get(ins.ssrc0()),
+        (Enc::Sop2, "s_bfe_u32") => {
+            let (k, hi, _) = get(ins.ssrc1())?;
+            if k != hi { return None; }
+            let width = (k >> 16 & 127).min(32 - (k & 31));
+            Some((0, if width == 32 { u32::MAX } else { (1u32 << width) - 1 }, 1))
+        }
+        (Enc::Sop2, "s_lshl_b32") => {
+            let (k, hi, _) = get(ins.ssrc1())?;
+            if k != hi { return None; }
+            let (lo, hi, step) = get(ins.ssrc0())?;
+            let factor = 1u32 << (k & 31);
+            Some((lo.checked_mul(factor)?, hi.checked_mul(factor)?, step.checked_mul(factor)?))
+        }
+        (Enc::Sop2, "s_add_u32" | "s_add_i32") => add(get(ins.ssrc0())?, get(ins.ssrc1())?),
+        (Enc::Sopk, "s_addk_i32") => {
+            let (lo, hi, step) = get(ins.sdst())?;
+            let k = ins.simm16() as i16 as i32;
+            Some((u32::try_from(lo as i64 + k as i64).ok()?, u32::try_from(hi as i64 + k as i64).ok()?, step))
+        }
+        _ => None,
+    }
 }
 
 /// What the result of a scalar instruction that scales or sums offsets is a multiple of (1:
@@ -3168,6 +3254,10 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                             let at = bias.wrapping_add(ins.smem_offset() as u32);
                             plan.table_loads.insert(ins.pc, vec![Prov::PtrLo(p.clone(), at), Prov::PtrHi(p, at)]);
                             plan.table_offsets.insert(ins.pc, (0, None, st.multiple(&st.get(soff), soff)));
+                            match st.ranges.iter().find(|x| x.0 == soff) {
+                                Some((_, range)) => { plan.table_ranges.insert(ins.pc, *range); }
+                                None => { plan.table_ranges.remove(&ins.pc); }
+                            }
                             for k in 0..n {
                                 st.set(d + k as u16, Prov::Table(ins.pc, k as u8));
                             }
@@ -3288,9 +3378,23 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             // words from the load, the rest 0 above.)
             let r128 = ins.mimg_r128();
             let table = match dwords.first() {
+                Some(Prov::Table(pc, _)) if store && plan.table_choices.contains_key(pc) => None,
                 Some(&Prov::Table(pc, first)) if dwords.iter().enumerate().all(|(k, p)| *p == Prov::Table(pc, first + k as u8) || r128 && k >= 4 && *p == Prov::Const(0)) => plan.table_loads.get(&pc).cloned().map(|v| {
                     let (at, constant, multiple) = plan.table_offsets.get(&pc).copied().unwrap_or((0, None, 1));
-                    (pc, TableLayout { r128, ..TableLayout::of(v.len() == 2, at, constant, first as u32, multiple) }, v)
+                    let mut layout = TableLayout { r128, ..TableLayout::of(v.len() == 2, at, constant, first as u32, multiple) };
+                    if let Some(&(lo, hi, step)) = plan.table_ranges.get(&pc).filter(|_| store) {
+                        if step >= 32 && lo <= hi && (hi - lo) % step == 0 {
+                            let count = (hi - lo) / step + 1;
+                            if count <= crate::translate::IMAGE_TABLE_LEN {
+                                layout.start = lo + 4 * first as u32;
+                                layout.stride = step;
+                                layout.add = if step > 32 { (lo as i32).wrapping_neg() } else { 4 * first as i32 };
+                                layout.count = Some(count);
+                                plan.finite_tables.insert(pc, (0..count).map(|k| lo + k * step).collect());
+                            }
+                        }
+                    }
+                    (pc, layout, v)
                 }),
                 _ => None,
             };
@@ -3503,6 +3607,165 @@ mod tests {
         lane.extend(&words[2..]);
         let plan = analyze(&crate::decode_program(&lane).unwrap(), 16, 0);
         assert_eq!(plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).count(), 1);
+    }
+
+    #[test]
+    fn finite_bitfield_offsets_name_written_table_entries() {
+        let program = |shift: u32, overwrite: u8| {
+            let mut w = vec![sop2("s_bfe_u32", 64, 107, LIT), 0x50010,
+                sop2("s_lshl_b32", 27, 64, 128 + shift)];
+            // SOPK s_addk_i32 s27, 0x830.
+            let op = op_of(crate::tables::SOPK, "s_addk_i32");
+            w.push(0xb0000000 | op << 23 | 27 << 16 | 0x830);
+            match overwrite {
+                1 => w.push(sop1("s_mov_b32", 27, 107)),
+                // VOP3 compare explicitly names s27 as its scalar destination.
+                2 => w.extend([0xd4c2001b, 0x00020300]),
+                // The high word of a wide result overwrites s27 too.
+                3 => w.push(sop1("s_mov_b64", 26, 106)),
+                4 => w.extend(smem("s_memtime", 26, 0, None, 0)),
+                // M0 can name s27 even though SDST itself is not s27.
+                5 => w.push(sop1("s_movreld_b32", 20, 107)),
+                6 => w.push(sop1("s_bitreplicate_b64_b32", 26, 107)),
+                // A write to the next word does not write the offset itself.
+                7 => w.push(sop1("s_mov_b32", 28, 107)),
+                _ => {}
+            }
+            w.extend(smem("s_load_dwordx8", 20, 0, Some(27), 0));
+            w.extend([0xf020_0708, 0x0005_000c, 0xbf81_0000]);
+            analyze(&crate::decode_program(&w).unwrap(), 2, 0)
+        };
+        for p in [program(5, 0), program(5, 7)] {
+            let (r, t) = p.resources.iter().enumerate().find(|(_, r)| r.kind == ResKind::ImageTable).unwrap();
+            assert!(t.written);
+            assert_eq!(p.finite_tables[&t.table.unwrap()], (0..32).map(|k| 0x830 + 32 * k).collect::<Vec<_>>());
+            assert_eq!((t.layout.start, t.layout.stride, t.layout.count), (0x830, 32, Some(32)));
+            assert!(crate::translate::pick_info_offset(&p, r).is_some());
+        }
+        // Overflow and an unsupported replacement must never invent a finite list.
+        for p in [program(31, 0), program(5, 1), program(5, 2), program(5, 3), program(5, 4), program(5, 5), program(5, 6)] {
+            assert!(p.resources.iter().filter(|r| r.kind == ResKind::ImageTable).all(|r| r.layout.count.is_none()));
+        }
+    }
+
+    #[test]
+    fn finite_offset_ranges_do_not_survive_conflicting_paths() {
+        // Each path writes a different finite bitfield range to s64. At their
+        // join an unknown value must remain unknown, rather than taking one path.
+        let mut w = vec![sopc("s_cmp_eq_u32", 107, 128), 0xbf850003,
+            sop2("s_bfe_u32", 64, 107, LIT), 0x50010, 0xbf820002,
+            sop2("s_bfe_u32", 64, 107, LIT), 0x60010,
+            sop2("s_lshl_b32", 27, 64, 133)];
+        w.extend(smem("s_load_dwordx8", 20, 0, Some(27), 0));
+        w.extend([0xf020_0708, 0x0005_000c, 0xbf81_0000]);
+        let p = analyze(&crate::decode_program(&w).unwrap(), 2, 0);
+        assert!(p.finite_tables.is_empty());
+    }
+
+    #[test]
+    fn masked_descriptor_copies_form_one_readonly_table() {
+        let program = |escape: bool, corrupt: bool, damage: &[u32], interior: bool| {
+            let vop = |name, d: u32, a: u32| 0x7e00_0000 | d << 17 | op_of(crate::tables::VOP1, name) << 9 | a;
+            let mut w = vec![sop1("s_mov_b64", 106, 8), sop1("s_and_saveexec_b64", 12, 106)];
+            w.extend(smem("s_buffer_load_dwordx8", 20, 0, None, 0));
+            w.extend_from_slice(damage);
+            for k in 0..8 { w.push(vop("v_mov_b32", 17 + k, 20 + k)); }
+            w.push(sop1("s_and_saveexec_b64", 14, 16));
+            w.extend(smem("s_buffer_load_dwordx8", 20, 0, None, 64));
+            w.extend_from_slice(damage);
+            for k in 0..8 {
+                if k == 3 {
+                    w.push(sop2("s_xor_b32", 10, 8, 9));
+                    // The already-copied first words can be reused by scalar
+                    // compares while the remaining descriptor words stay live.
+                    w.push(sop1("s_mov_b32", 20, 128));
+                    w.push(sop1("s_mov_b32", 21, 128));
+                }
+                w.push(vop("v_mov_b32", 17 + k, 20 + k));
+            }
+            w.push(sop1("s_mov_b64", 126, if escape { 12 } else { 14 }));
+            if corrupt { w.push(vop("v_mov_b32", 18, crate::OP_VGPR0 as u32)); }
+            if interior { w.push(0xbf82_0001); } // branch over the first word
+            for k in 0..8 { w.push(vop("v_readfirstlane_b32", 4 + k, crate::OP_VGPR0 as u32 + 17 + k)); }
+            w.extend([0xf09c_0108, 0x00e1_0000, 0xbf81_0000]);
+            let code = crate::decode_program(&w).unwrap();
+            let pc = code.iter().find(|i| i.enc == Enc::Mimg).unwrap().pc;
+            let plan = analyze_opts(&code, 32, 0, false, false);
+            let r = plan.inst_res[&pc].0;
+            (plan.resources[r].kind, plan.resources[r].dwords.clone())
+        };
+        let (kind, _) = program(false, false, &[], false);
+        assert_eq!(kind, ResKind::ImageTable, "eight complete descriptor words, replaced only in subsets of their initialized lanes");
+        // Lanes outside the first initialization and a partially replaced word
+        // must not be admitted as one of the complete descriptor choices.
+        assert_ne!(program(true, false, &[], false).0, ResKind::ImageTable);
+        assert_ne!(program(false, true, &[], false).0, ResKind::ImageTable);
+        assert_ne!(program(false, false, &[], true).0, ResKind::ImageTable);
+        // Relative destinations, and the high word of otherwise unsupported
+        // wide writers, must erase their old scalar load provenance.
+        for damage in [
+            vec![sop1("s_movreld_b32", 20, 0)],
+            vec![sop1("s_bitreplicate_b64_b32", 19, 0)],
+        ] {
+            assert_ne!(program(false, false, &damage, false).0, ResKind::ImageTable);
+        }
+
+    }
+
+    #[test]
+    fn independently_selected_scalar_descriptor_words_are_not_whole_choices() {
+        let vop = |name, d: u32, a: u32| 0x7e00_0000 | d << 17 | op_of(crate::tables::VOP1, name) << 9 | a;
+        let mut w = vec![sop1("s_mov_b64", 106, 8), sop1("s_and_saveexec_b64", 12, 106)];
+        w.extend(smem("s_buffer_load_dwordx8", 20, 0, None, 0));
+        w.extend(smem("s_buffer_load_dwordx8", 32, 0, None, 64));
+        // Word0 and words1..7 select independently. Every word has the same
+        // possible {A,B} sources, yet a mixed eight-word descriptor is possible.
+        for (first, count, condition) in [(0, 1, 8), (1, 7, 9)] {
+            w.push(sopc("s_cmp_eq_u32", condition, 128));
+            let choose = w.len(); w.push(0xbf85_0000);
+            for k in first..first + count { w.push(sop1("s_mov_b32", 48 + k, 20 + k)); }
+            let join = w.len(); w.push(0xbf82_0000);
+            let other = w.len();
+            for k in first..first + count { w.push(sop1("s_mov_b32", 48 + k, 32 + k)); }
+            let end = w.len();
+            w[choose] |= (other - choose - 1) as u32;
+            w[join] |= (end - join - 1) as u32;
+        }
+        for k in 0..8 { w.push(vop("v_mov_b32", 17 + k, 48 + k)); }
+        for k in 0..8 { w.push(vop("v_readfirstlane_b32", 4 + k, crate::OP_VGPR0 as u32 + 17 + k)); }
+        w.extend([0xf09c_0108, 0x00e1_0000, 0xbf81_0000]);
+        let code = crate::decode_program(&w).unwrap();
+        let plan = analyze(&code, 32, 0);
+        assert!(plan.table_choices.is_empty(), "independently selected words are not one complete descriptor");
+        assert!(!plan.resources.iter().any(|r| r.kind == ResKind::ImageTable));
+    }
+
+    #[test]
+    fn descriptor_waterfall_cmpx_preserves_its_saved_vcc_mask() {
+        let op = op_of(crate::tables::VOPC, "v_cmpx_eq_u32");
+        let code = crate::decode_program(&[0x7c00_0000 | op << 17 | 17 << 9 | 4]).unwrap();
+        let ins = &code[0];
+        assert_eq!(ins.base_name(), Some("v_cmpx_eq_u32"));
+        assert!(!crate::translate::may_write_sgpr_word(ins, crate::OP_VCC_LO));
+        assert!(!crate::translate::may_write_sgpr_word(ins, crate::OP_VCC_HI));
+        assert!(crate::translate::may_write_sgpr_word(ins, crate::OP_EXEC_LO));
+        assert!(crate::translate::may_write_sgpr_word(ins, crate::OP_EXEC_HI));
+    }
+
+    #[test]
+    fn complete_descriptor_assignment_covers_an_initially_unknown_mask() {
+        let vop = |name, d: u32, a: u32| 0x7e00_0000 | d << 17 | op_of(crate::tables::VOP1, name) << 9 | a;
+        for escape in [false, true] {
+            let mut w = vec![sop1("s_mov_b64", 12, 126), sop2("s_cselect_b64", 126, 8, 10)];
+            w.extend(smem("s_buffer_load_dwordx8", 20, 0, None, 0));
+            for k in 0..8 { w.push(vop("v_mov_b32", 17 + k, 20 + k)); }
+            if escape { w.push(sop1("s_mov_b64", 126, 12)); }
+            for k in 0..8 { w.push(vop("v_readfirstlane_b32", 4 + k, crate::OP_VGPR0 as u32 + 17 + k)); }
+            w.extend([0xf09c_0108, 0x00e1_0000, 0xbf81_0000]);
+            let code = crate::decode_program(&w).unwrap();
+            let plan = analyze(&code, 32, 0);
+            assert_eq!(plan.resources.iter().any(|r| r.kind == ResKind::ImageTable), !escape);
+        }
     }
 
     /// An array of structures with the T#s a workgroup writes, by its number: each is an entry.

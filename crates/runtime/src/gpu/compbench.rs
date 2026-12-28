@@ -30,6 +30,7 @@ pub(crate) const PREPARATION_ENV: &[&str] = &[
     "DS_GPU_VSHARP",
     "DS_GPU_VSHARPS",
     "DS_IMAGE_DIM_KEYS",
+    "DS_TABLE_DIM_KEYS",
     "DS_LOCKSTEP_FREE",
     "DS_LOCKSTEP_HASHES",
     "DS_LOD_CS",
@@ -682,6 +683,7 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
     let done = AtomicUsize::new(0);
     let code_done = AtomicU64::new(0);
     let failed = AtomicUsize::new(0);
+    let outcomes: Vec<_> = (0..all).map(|_| parking_lot::Mutex::new(PreparationOutcome::Skipped)).collect();
     // (The failed items, made once more after the list: below.)
     let failed_items = parking_lot::Mutex::new(Vec::<usize>::new());
     let compile_ns = AtomicU64::new(0);
@@ -701,9 +703,10 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
                 }
                 let i = order[i];
                 let (ns, words, ok) = work_item(&progs, &recipes, i);
+                *outcomes[i].lock() = ok;
                 compile_ns.fetch_add(ns, Relaxed);
                 code_done.fetch_add(words, Relaxed);
-                if !ok {
+                if ok == PreparationOutcome::Failed {
                     failed.fetch_add(1, Relaxed);
                     failed_items.lock().push(i);
                 }
@@ -815,8 +818,9 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
                         break;
                     }
                     let (ns, _, ok) = work_item(&progs, &recipes, again[k]);
+                    *outcomes[again[k]].lock() = ok;
                     compile_ns.fetch_add(ns, Relaxed);
-                    if !ok {
+                    if !ok.ready() {
                         still.fetch_add(1, Relaxed);
                     }
                     done2.fetch_add(1, Relaxed);
@@ -894,20 +898,42 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
     if let Some(p) = progress {
         let _ = std::fs::write(p, format!("{} {}\n{} {}\n", all, all, total_words, total_words));
     }
+    let compute = PreparationCounts::default();
+    let graphics = PreparationCounts::default();
+    for (i, outcome) in outcomes.iter().enumerate() {
+        (if i < progs.len() { &compute } else { &graphics }).record(*outcome.lock());
+    }
+    for (kind, counts) in [("compute", &compute), ("graphics", &graphics)] {
+        let [built, hits, skipped, failed] = counts.snapshot();
+        crate::info!("precompile all: {kind}: {built} built, {hits} hits, {skipped} skipped, {failed} failed");
+    }
+    let empty_class = (!progs.is_empty() && !compute.has_ready()) || (!recipes.is_empty() && !graphics.has_ready());
+    if empty_class { crate::error!("precompile all: a nonempty class prepared no pipelines"); }
     if let Some(m) = marker {
         // (The marker counts what the store holds now: those the list left out as held are
         // programs prepared before, as `work_item`'s own skips. Without them a resumed
         // preparation said "0 skipped" after an earlier run had made half the list.)
         let held = LISTED_HELD.load(Relaxed);
         STORED_SKIPS.fetch_add(held as u64, Relaxed);
-        write_marker(src, m, all + held, all + held, failed.load(Relaxed), t_all.elapsed().as_secs_f64());
+        let [cb, ch, cs, cf] = compute.snapshot();
+        let [gb, gh, gs, gf] = graphics.snapshot();
+        let summary = format!("compute_built = {cb}\ncompute_hits = {ch}\ncompute_skipped = {cs}\ncompute_failed = {cf}\ngraphics_built = {gb}\ngraphics_hits = {gh}\ngraphics_skipped = {gs}\ngraphics_failed = {gf}\nwarning = {}\n", if empty_class { "A listed shader class prepared no pipelines; see the preparation log" } else { "" });
+        write_marker_summary(src, m, cb + ch + gb + gh + held, all + held, cf + gf, t_all.elapsed().as_secs_f64(), &summary);
     }
-    0
+    preparation_status(empty_class, std::env::var("DS_PREPARE_STRICT").ok().as_deref() == Some("1"))
+}
+
+fn preparation_status(empty_class: bool, strict: bool) -> i32 {
+    if empty_class && strict { 2 } else { 0 }
 }
 
 /// The prepared shaders' marker (`prepared.txt`, the launcher's "prepared": the date, the
 /// counts, the device and its driver, the translation, for which the pipelines hold).
 pub fn write_marker(src: &dsconfig::zar::Source, m: &std::path::Path, done: usize, all: usize, failed: usize, seconds: f64) {
+    write_marker_summary(src, m, done, all, failed, seconds, "");
+}
+
+fn write_marker_summary(src: &dsconfig::zar::Source, m: &std::path::Path, done: usize, all: usize, failed: usize, seconds: f64, summary: &str) {
     let id = crate::gpu::hal::identity();
     let uuid: String = id.cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
     // (What the pipelines were translated as: another build that translates differently
@@ -919,12 +945,14 @@ pub fn write_marker(src: &dsconfig::zar::Source, m: &std::path::Path, done: usiz
     let programs = if done == all { all.to_string() } else { format!("{done} of {all}") };
     // (Of them, those the store held already: made by an earlier preparation or session.)
     let skipped = STORED_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
-    let t = format!(
-        "# The game's shaders prepared ahead (prism5 --precompile-all, or the self-play's sessions); written when they were done\ndate = {}\nprograms = {programs}\nskipped = {skipped}\nfailed = {failed}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ncache_uuid = {uuid}\ntranslation = {translation}\n",
+    let mut t = format!(
+        "# The game's shaders prepared ahead (prism5 --precompile-all, or the self-play's sessions); written when they were done\ncoverage_revision = {}\ndate = {}\nprograms = {programs}\nskipped = {skipped}\nfailed = {failed}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ncache_uuid = {uuid}\ntranslation = {translation}\n",
+        dsconfig::paths::SHADER_PREPARATION_REVISION,
         crate::utc_stamp(),
         id.name,
         id.driver,
     );
+    t.push_str(summary);
     // (Written beside, flushed to the drive, then put in place: a power loss while it was
     // written would leave an empty marker, read as nothing prepared.)
     let tmp = m.with_extension("txt.new");
@@ -962,24 +990,91 @@ fn store_trusted() -> bool {
 /// `EXIT_DEVICE_LOST`: the launcher begins the step once more).
 static DEVICE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Per item, never inferred from process-wide counters that other workers can change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreparationOutcome { Built, Hit, Skipped, Failed }
+impl PreparationOutcome {
+    pub(crate) fn ready(self) -> bool { matches!(self, Self::Built | Self::Hit) }
+}
+
+/// Built includes a newly instantiated pipeline; Hit means the store already holds it.
+#[derive(Default)]
+pub(crate) struct PreparationCounts([std::sync::atomic::AtomicUsize; 4]);
+impl PreparationCounts {
+    pub(crate) fn record(&self, outcome: PreparationOutcome) {
+        self.0[outcome as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub(crate) fn snapshot(&self) -> [usize; 4] {
+        self.0.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    pub(crate) fn has_ready(&self) -> bool { let [built, hits, _, _] = self.snapshot(); built + hits > 0 }
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_requires_real_pipelines_and_keeps_worker_outcomes_separate() {
+    let counts = std::sync::Arc::new(PreparationCounts::default());
+    counts.record(PreparationOutcome::Skipped);
+    counts.record(PreparationOutcome::Failed);
+    assert!(!counts.has_ready(), "processed rows alone must not certify preparation");
+    std::thread::scope(|scope| {
+        for outcome in [PreparationOutcome::Built, PreparationOutcome::Hit] {
+            let counts = counts.clone();
+            scope.spawn(move || counts.record(outcome));
+        }
+    });
+    assert_eq!(counts.snapshot(), [1, 1, 1, 1]);
+    assert!(counts.has_ready());
+}
+
+#[cfg(test)]
+#[test]
+fn partial_preparation_is_nonfatal_and_empty_class_is_strict_only() {
+    let graphics = PreparationCounts::default();
+    graphics.record(PreparationOutcome::Built);
+    graphics.record(PreparationOutcome::Skipped);
+    assert_eq!(graphics.snapshot(), [1, 0, 1, 0]);
+    assert_eq!(preparation_status(!graphics.has_ready(), false), 0);
+    assert_eq!(preparation_status(!PreparationCounts::default().has_ready(), false), 0);
+    assert_eq!(preparation_status(!PreparationCounts::default().has_ready(), true), 2);
+}
+
+/// This thread's (builds, finds) in the pipeline store, which tell a made item from a found one.
+#[cfg(gpu_vulkan)]
+fn store_activity() -> (u64, u64) { super::pcache::preparation_activity() }
+/// (Only Vulkan's store counts them: elsewhere an item that was found counts as made.)
+#[cfg(not(gpu_vulkan))]
+fn store_activity() -> (u64, u64) { (0, 0) }
+
 /// Item `i` of a work list (`work_list`) made: its pipeline translated and made through the
 /// store (compute), or the learned graphics recipe prepared; (ns, code words, made).
-fn work_item(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64, bool) {
+fn work_item(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64, PreparationOutcome) {
+    let before = store_activity();
+    let (ns, words, mut outcome) = work_item_inner(progs, recipes, i);
+    let after = store_activity();
+    if outcome == PreparationOutcome::Built && after.0 == before.0 && after.1 > before.1 {
+        outcome = PreparationOutcome::Hit;
+    }
+    (ns, words, outcome)
+}
+
+fn work_item_inner(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64, PreparationOutcome) {
+    use PreparationOutcome as Outcome;
     if let Some((h, code, spec, n)) = progs.get(i) {
-        // (One the store holds, as an earlier stage of the shader preparation left it: its key
-        // looked up before translating, `shaders::translate_code_unkept`'s.)
-        let plan_key = h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56;
-        let pipeline_held = store_trusted() && super::exec::compute_key_prepared(plan_key ^ spec_hash(spec).rotate_left(1));
-        if pipeline_held && super::shaders::prepared_translation_present(*h, spec) {
-            STORED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return (0, *n as u64, true);
-        }
         let t = Instant::now();
-        let r = super::shaders::translate_code_prepared(code, *h, spec.clone()).and_then(|tr| {
-            if pipeline_held { Ok(std::time::Duration::ZERO) } else { super::exec::store_compute_pipeline(&tr) }
-        });
+        let r: Result<(std::time::Duration, Outcome), String> = (|| {
+            let input = super::shaders::prepared_code(code, *h, spec.clone())?;
+            let pipeline_held = store_trusted() && super::exec::compute_key_prepared(input.key());
+            if pipeline_held && super::shaders::prepared_translation_present(&input) {
+                STORED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok((std::time::Duration::ZERO, Outcome::Hit));
+            }
+            let tr = super::shaders::translate_code_prepared(input)?;
+            let d = if pipeline_held { std::time::Duration::ZERO } else { super::exec::store_compute_pipeline(&tr)? };
+            Ok((d, if pipeline_held { Outcome::Hit } else { Outcome::Built }))
+        })();
         match r {
-            Ok(d) => (d.as_nanos() as u64, *n as u64, true),
+            Ok((d, outcome)) => (d.as_nanos() as u64, *n as u64, outcome),
             Err(e) => {
                 static WARNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
@@ -988,13 +1083,13 @@ fn work_item(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64,
                 if e.contains("DEVICE_LOST") {
                     DEVICE_LOST.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                (t.elapsed().as_nanos() as u64, *n as u64, false)
+                (t.elapsed().as_nanos() as u64, *n as u64, Outcome::Failed)
             }
         }
     } else {
         let (r, n) = recipes[i - progs.len()];
         let t = Instant::now();
-        let ok = super::precompile::prepare_gfx(r);
+        let ok = super::precompile::prepare_gfx_outcome(r);
         (t.elapsed().as_nanos() as u64, n as u64, ok)
     }
 }
@@ -1078,7 +1173,7 @@ fn spawn_list_worker(list: std::sync::Arc<List>, t0: Instant) {
             // (In the tail at normal priority: the game waits for the list.)
             set_priority(TAIL.load(Relaxed));
             let (_, words, ok) = work_item(progs, recipes, order[i]);
-            if !ok {
+            if !ok.ready() {
                 BACKGROUND[2].fetch_add(1, Relaxed);
             }
             BACKGROUND[4].fetch_add(words, Relaxed);

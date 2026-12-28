@@ -389,6 +389,53 @@ unsafe fn resolve_list(prefix: Option<&str>, paths: *const u64, count: u32, ids:
 
 static COUNTERS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 
+/// The last writes of the counters, for the report of a wait that takes long: which submission
+/// of which queue wrote what over what.
+struct CounterWrite {
+    ms: f64,
+    index: u8,
+    old: u32,
+    new: u32,
+    submission: u32,
+    queue: usize,
+}
+static COUNTER_WRITES: Mutex<VecDeque<CounterWrite>> = Mutex::new(VecDeque::new());
+
+fn write_counter(index: u8, value: u32, submission: u32, queue: usize) {
+    // (Under the lock: the list has the order the counter saw.)
+    let mut writes = COUNTER_WRITES.lock();
+    let old = COUNTERS[index as usize].swap(value, Ordering::AcqRel);
+    if writes.len() == 64 {
+        writes.pop_front();
+    }
+    writes.push_back(CounterWrite { ms: crate::log::elapsed_ms(), index, old, new: value, submission, queue });
+}
+
+/// What a wait for counter `index` that takes long is told with: the counter's last writes, and
+/// what each queue runs and holds.
+fn counter_report(index: u8) -> String {
+    let writes: Vec<String> = COUNTER_WRITES
+        .lock()
+        .iter()
+        .rev()
+        .filter(|w| w.index == index)
+        .take(8)
+        .map(|w| format!("{:.0} ms {:#x} -> {:#x} by {} on apr{}", w.ms, w.old, w.new, w.submission, w.queue))
+        .collect();
+    let queues: Vec<&'static Queue> = QUEUES.lock().clone();
+    let held: Vec<String> = queues
+        .iter()
+        .enumerate()
+        .filter_map(|(n, q)| {
+            let running = q.running.load(Ordering::Relaxed);
+            let state = q.state.lock();
+            let next: Vec<u32> = state.pending.iter().take(4).map(|s| s.id).collect();
+            (running != 0 || !next.is_empty()).then(|| format!("apr{n} runs {running}, {} more {next:?}", state.pending.len()))
+        })
+        .collect();
+    format!("its last writes, newest first: [{}]; queues: [{}]; next submission {}", writes.join(", "), held.join("; "), NEXT_ID.load(Ordering::Relaxed))
+}
+
 struct Submission {
     id: u32,
     cb: u64,
@@ -409,6 +456,8 @@ struct QueueState {
 struct Queue {
     state: Mutex<QueueState>,
     cv: Condvar,
+    /// The submission its worker runs now (0: none).
+    running: AtomicU32,
 }
 
 static QUEUES: Mutex<Vec<&'static Queue>> = Mutex::new(Vec::new());
@@ -421,7 +470,7 @@ fn queue(prio: u32) -> &'static Queue {
     let prio = prio.min(15) as usize;
     let mut qs = QUEUES.lock();
     while qs.len() <= prio {
-        let q: &'static Queue = Box::leak(Box::new(Queue { state: Mutex::new(QueueState::default()), cv: Condvar::new() }));
+        let q: &'static Queue = Box::leak(Box::new(Queue { state: Mutex::new(QueueState::default()), cv: Condvar::new(), running: AtomicU32::new(0) }));
         let n = qs.len();
         crate::thread::spawn_host(&format!("apr{n}"), 1 << 20, Box::new(move || worker(n, q))).expect("apr worker thread");
         qs.push(q);
@@ -480,7 +529,9 @@ fn worker(n: usize, q: &'static Queue) {
             }
         };
         let begun = std::time::Instant::now();
-        let (res, err_off) = execute(&mut s, pipeline::enabled());
+        q.running.store(s.id, Ordering::Relaxed);
+        let (res, err_off) = execute(&mut s, pipeline::enabled(), n);
+        q.running.store(0, Ordering::Relaxed);
         if s.file {
             crate::hle::iostat::apr_worker(n, begun.duration_since(s.at), begun.elapsed());
         }
@@ -659,8 +710,8 @@ fn compare(value: u64, reference: u64, cmp: u8, bits: u32) -> bool {
     }
 }
 
-/// Runs one submission. Returns (result, failing record offset).
-fn execute(s: &mut Submission, ahead: bool) -> (i32, u32) {
+/// Runs one submission of queue `queue`. Returns (result, failing record offset).
+fn execute(s: &mut Submission, ahead: bool, queue: usize) -> (i32, u32) {
     let r = &s.records;
     let mut pos = 0usize;
     let mut gs = GsState::default();
@@ -729,7 +780,7 @@ fn execute(s: &mut Submission, ahead: bool) -> (i32, u32) {
                 }
                 op::WRITE_COUNTER => {
                     let (idx, _, _, v) = fixed_fields(take(REC_FIXED)?);
-                    COUNTERS[idx as usize].store(v as u32, Ordering::Release);
+                    write_counter(idx, v as u32, s.id, queue);
                     Ok(REC_FIXED)
                 }
                 op::WAIT_ADDR | op::WAIT_COUNTER => {
@@ -751,7 +802,11 @@ fn execute(s: &mut Submission, ahead: bool) -> (i32, u32) {
                         }
                         if !warned && start.elapsed() > std::time::Duration::from_secs(5) {
                             warned = true;
-                            crate::warn!("apr: submission {} waiting > 5 s on {} {a:#x} (cmp {cmp}, want {v:#x}, have {cur:#x})", s.id, if opc == op::WAIT_ADDR { "address" } else { "counter" });
+                            if opc == op::WAIT_ADDR {
+                                crate::warn!("apr: submission {} waiting > 5 s on address {a:#x} (cmp {cmp}, want {v:#x}, have {cur:#x})", s.id);
+                            } else {
+                                crate::warn!("apr: submission {} waiting > 5 s on counter {idx} (cmp {cmp}, want {v:#x}, have {cur:#x}); {}", s.id, counter_report(idx));
+                            }
                         }
                     }
                     Ok(REC_FIXED)
@@ -1551,6 +1606,17 @@ mod amm_record_tests {
         assert_eq!(MEM.lock().find(va).unwrap().phys, phys + 3 * PAGE);
     }
 
+    #[test]
+    fn a_long_counter_wait_names_the_writers_in_their_order() {
+        // (An index no title may write: the counters are shared by all tests.)
+        write_counter(201, 0x26, 11, 1);
+        write_counter(201, 0x25, 10, 0);
+        let said = counter_report(201);
+        let late = said.find("0x26 -> 0x25 by 10 on apr0").expect(&said);
+        let first = said.find("0x0 -> 0x26 by 11 on apr1").expect(&said);
+        assert!(late < first, "newest first: {said}");
+    }
+
     /// Fixed records keep their fields in 16 bytes (the highest address APR accepts included).
     #[test]
     fn fixed_records_round_trip() {
@@ -1859,6 +1925,9 @@ sysv! {
     fn sceAmprCommandBufferWriteCounter_04_00(cb: u64, index: u32, access: u32, value: u64, op_: u32, on_completion: u32) -> i32 {
         if index > 255 { return sce(EINVAL); }
         once_log("WriteCounter", format!("counter {index} access {access} value {value:#x} op {op_} flag {on_completion} (unconfirmed: stores value)"));
+        if op_ != 0 || access != 1 {
+            once_log("WriteCounter another form", format!("counter {index} access {access} value {value:#x} op {op_}: stored as a 32-bit value all the same"));
+        }
         fixed(cb, op::WRITE_COUNTER, index as u8, access as u8, op_ as u8, 0, value)
     }
     fn sceAmprCommandBufferWaitOnAddress_04_00(cb: u64, addr: u64, value: u64, cmp: u32, flags: u32) -> i32 {
@@ -2232,14 +2301,14 @@ mod io_tests {
             let mut records = read_rec(id, destination, bytes.len() as u64, 0);
             records.extend_from_slice(&fixed_rec(op::WRITE_ADDR, 0, 0, &mut marker as *mut u64 as u64, 1));
             let mut submission = Submission { id: 1, cb: 0, records, result: 0, at: std::time::Instant::now(), file: true, crosses: false, prepared: Default::default() };
-            assert_eq!(execute(&mut submission, false), (0, 0));
+            assert_eq!(execute(&mut submission, false, 0), (0, 0));
             assert_eq!(marker, 1);
             assert_eq!(std::slice::from_raw_parts(::platform::guestspace::host(destination as u64) as *const u8, bytes.len()), bytes);
             // Metadata still advertises the original length; the actual file ends early.
             // APR must fail the read and leave the following completion marker untouched.
             marker = 0;
             file.set_len(4097).unwrap();
-            assert_eq!(execute(&mut submission, false), (sce(EIO), 0));
+            assert_eq!(execute(&mut submission, false, 0), (sce(EIO), 0));
             assert_eq!(marker, 0);
             assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
         }
