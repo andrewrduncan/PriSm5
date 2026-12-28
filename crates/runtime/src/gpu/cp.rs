@@ -7226,6 +7226,42 @@ impl Cp {
         }
     }
 
+    /// Diagnostic synchronization shared by direct and indirect dispatches.
+    /// Workers replay selected packets on the immediate CP before doing any work.
+    fn dispatch_sync_hook(&mut self, before: bool, indirect: bool) -> bool {
+        let pre = super::emucheck::sync_before(self);
+        let post = super::emucheck::sync_after(self);
+        if !pre && !post { return true; }
+        if before && (self.held.is_some() || self.exec.as_ref().is_some_and(|e| e.is_deferred())) {
+            if let Some(e) = self.exec.as_mut() {
+                e.stop_chunk("dispatch synchronization diagnosis");
+            }
+            return false;
+        }
+        if !(if before { pre } else { post }) { return true; }
+        let all = before && std::env::var("DS_SYNC_BEFORE_ALL").ok().as_deref() == Some("1");
+        let mut seq = 0;
+        if before && !all && std::env::var("DS_SYNC_MODE").ok().as_deref() == Some("submit") {
+            if let Some(e) = self.exec.as_mut() { e.submit_for("sync-before (diagnosis)"); }
+        } else {
+            self.sync();
+            if all {
+                // Snapshot work already handed to the submission machinery on ALL
+                // queues. Open/unrecorded work is deliberately outside this test.
+                seq = super::exec::next_seq().saturating_sub(1);
+                super::exec::wait_done(seq);
+            } else if !before && std::env::var("DS_SYNC_AFTER_WAIT").ok().as_deref() == Some("1") {
+                if let Some(e) = self.exec.as_ref() { e.wait_own(); }
+            }
+        }
+        if std::env::var("DS_SYNC_AFTER_WAIT").ok().as_deref() == Some("2") {
+            super::images::with(|im| im.one_shot_empty());
+        }
+        let cs = ((self.reg(Space::Sh, 0x20C) as u64) | ((self.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8;
+        super::emucheck::note_dispatch_sync(cs, before, indirect, all, seq, &self.name);
+        true
+    }
+
     /// Completes recorded GPU work (at synchronization points: the CP waits
     /// for shader work only where the packet stream asks it to).
     #[track_caller]
@@ -9675,6 +9711,10 @@ impl Cp {
                 }
             }
             Op::Dispatch(dispatch) => {
+                // Both dispatch forms pass this gate, before argument reads or recording.
+                if !self.dispatch_sync_hook(true, matches!(dispatch, Dispatch::Indirect { .. })) {
+                    return Flow::Next;
+                }
                 DISPATCHES.fetch_add(1, Ordering::Relaxed);
                 let mut indirect_groups = None;
                 let mut indirect_extra: Option<[u32; 2]> = None;
@@ -9697,21 +9737,6 @@ impl Cp {
                     super::emucheck::race_check(self, initiator);
                     super::emucheck::res_hash(self, initiator);
                     super::emucheck::table_words(self);
-                    // `DS_SYNC_BEFORE=<shader>[,...]` (diagnosis): this queue's earlier GPU work and
-                    // deferred effects complete before each dispatch of those shaders.
-                    if super::emucheck::sync_before(self) {
-                        // (`DS_SYNC_MODE=submit`: the work so far is submitted, not waited for.)
-                        if std::env::var("DS_SYNC_MODE").ok().as_deref() == Some("submit") {
-                            if let Some(e) = self.exec.as_mut() {
-                                e.submit_for("sync-before (diagnosis)");
-                            }
-                        } else {
-                            self.sync();
-                        }
-                        if std::env::var("DS_SYNC_AFTER_WAIT").ok().as_deref() == Some("2") {
-                            super::images::with(|im| im.one_shot_empty());
-                        }
-                    }
                     super::emucheck::race_watch(self, initiator);
                     // DS_EMU_CHECK: interpret a sample of the groups first.
                     let check = if super::exec::enabled() && super::emucheck::wanted(self) {
@@ -9720,22 +9745,7 @@ impl Cp {
                     } else {
                         None
                     };
-                    let after = super::emucheck::sync_after(self);
                     self.dispatch(groups, initiator);
-                    if after {
-                        self.sync();
-                        // (`DS_SYNC_AFTER_WAIT=1`: and waits for that work to complete.)
-                        match std::env::var("DS_SYNC_AFTER_WAIT").ok().as_deref() {
-                            Some("1") => {
-                                if let Some(e) = self.exec.as_ref() {
-                                    e.wait_own();
-                                }
-                            }
-                            // (2: an empty one-shot on the main queue, waited for under the cache's lock.)
-                            Some("2") => super::images::with(|im| im.one_shot_empty()),
-                            _ => {}
-                        }
-                    }
                     if let Some(c) = check {
                         self.sync();
                         super::emucheck::compare(c);
@@ -9839,6 +9849,7 @@ impl Cp {
                     }
                 }
                 }
+                self.dispatch_sync_hook(false, matches!(dispatch, Dispatch::Indirect { .. }));
                 // DS_TRACE_CS=<shader>[,<shader>..]: the first 8 dispatches of
                 // each of those compute shaders log their resources and what
                 // the image cache holds for each image (diagnostics).
