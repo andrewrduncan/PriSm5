@@ -133,7 +133,7 @@ fn array_view_card(from: u16, to: u16, offset: u64, grow: bool) {
         let image = if grow {
             let first = Tsharp { depth: 1, ..small };
             im.view_as(&first, true, 1, Some(hal::ViewDim::D2Array)).unwrap();
-            im.remake(Images::key_of(&first).unwrap(), small.depth, false, Leaves::Waited).unwrap();
+            im.remake(Images::key_of(&first).unwrap(), small.depth, false, false).unwrap();
             im.map[&key].image
         } else {
             im.view_as(&small, true, 1, Some(hal::ViewDim::D2Array)).unwrap().1

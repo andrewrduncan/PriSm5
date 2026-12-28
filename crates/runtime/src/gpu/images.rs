@@ -2241,27 +2241,6 @@ pub fn target(s: &Surface) -> Result<Target, String> {
     Ok(t)
 }
 
-/// What still uses the image `Images::remake` replaces.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Leaves {
-    /// Nothing: the caller waited for the GPU.
-    Waited,
-    /// Nothing in flight; moved out to system memory (`LEAVING`).
-    Idle,
-    /// Batches submitted, on the queue the uploads go to.
-    Submitted,
-}
-
-/// Whether the batched uploads run on the queue every batch does, in the order submitted.
-fn one_queue_uploads() -> bool {
-    super::tune::upload_batch() && hal::timelines().compute.is_none()
-}
-
-/// Whether an array may grow behind the work that used it (`Images::grow_layers_behind`).
-pub fn grow_rides() -> bool {
-    super::tune::grow_ride() && one_queue_uploads()
-}
-
 /// `Images::color_to_grow`, from this thread's memo when it holds (a draw asks for each array it
 /// renders into). Colour formats are no depth format, so the two kinds' entries never meet.
 pub fn color_to_grow(s: &Surface) -> Option<ImageKey> {
@@ -17411,13 +17390,7 @@ impl Images {
     /// contents (layers above stay cleared). The caller has completed the
     /// work that used `old`.
     pub fn grow_layers(&mut self, old: ImageKey, layers: u32) -> Result<ImageKey, String> {
-        self.remake(old, layers, big_on_small_card(&ImageKey { layers, ..old }), Leaves::Waited)
-    }
-
-    /// `grow_layers` whose caller has only submitted the work that used `old` (`grow_rides`): the
-    /// copy goes with the batched uploads, behind that work and ahead of the next batch.
-    pub fn grow_layers_behind(&mut self, old: ImageKey, layers: u32) -> Result<ImageKey, String> {
-        self.remake(old, layers, big_on_small_card(&ImageKey { layers, ..old }), Leaves::Submitted)
+        self.remake(old, layers, big_on_small_card(&ImageKey { layers, ..old }), false)
     }
 
     /// The layers colour view `old` stored last are `new`'s, which holds them. `seq`: `old`'s last
@@ -17487,14 +17460,14 @@ impl Images {
         NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
-    /// `grow_layers`, the new image's memory system memory first with `system_first`. Unless the
-    /// caller waited, the copy goes with the batched uploads ahead of the next batch and is not
-    /// waited for (`Leaves`).
-    fn remake(&mut self, old: ImageKey, layers: u32, system_first: bool, leaves: Leaves) -> Result<ImageKey, String> {
+    /// `grow_layers`, the new image's memory system memory first with `system_first`. With `idle`
+    /// nothing in flight uses `old`: its copy goes with the batched uploads ahead of the next batch
+    /// and is not waited for (`LEAVING`).
+    fn remake(&mut self, old: ImageKey, layers: u32, system_first: bool, idle: bool) -> Result<ImageKey, String> {
         #[cfg(target_os = "linux")]
         if lease::key_reserved(&old) { return Err("grow involves native image work".into()); }
         let new_key = ImageKey { layers, ..old };
-        let (image, mem, bytes) = self.create_in_mode(new_key, system_first, if leaves == Leaves::Idle { hal::GuestImageUse::MovedOut } else { hal::GuestImageUse::Target })?;
+        let (image, mem, bytes) = self.create_in_mode(new_key, system_first, if idle { hal::GuestImageUse::MovedOut } else { hal::GuestImageUse::Target })?;
         self.to_general(image, new_key.format);
         let Some(prev) = self.map_remove(&old) else { return Err("grow_layers: image gone".into()) };
         let copy = |cmd: hal::CmdBuffer| {
@@ -17506,7 +17479,7 @@ impl Images {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
         };
         // (Another queue's work may not be ordered after the uploads: waited for there.)
-        let rides = leaves != Leaves::Waited && one_queue_uploads() && record_batched(None, 0, &copy).is_ok();
+        let rides = idle && super::tune::upload_batch() && hal::timelines().compute.is_none() && record_batched(None, 0, &copy).is_ok();
         if !rides {
             self.one_shot(copy);
         }
@@ -17535,9 +17508,7 @@ impl Images {
         }
         // Destroyed once the batches that may name it are done.
         let gone = Evicted { image: prev.image, mem: prev.mem, views: prev.views.values().copied().collect(), bytes: prev.bytes };
-        if rides && leaves == Leaves::Submitted {
-            super::exec::bury_copied(gone);
-        } else if rides {
+        if rides {
             LEAVING.lock().push((super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), gone));
         } else {
             super::exec::bury_images(vec![gone]);
@@ -20904,7 +20875,7 @@ impl Images {
         // them. Put back as it was, none if none. VULKAN on 2df1e69b8.)
         let base_line = self.card_bytes.get(&key).copied();
         let layer_gens = i.layer_gens.clone();
-        let made = self.remake(key, key.layers, out || big_on_small_card(&key), if out { Leaves::Idle } else { Leaves::Waited });
+        let made = self.remake(key, key.layers, out || big_on_small_card(&key), out);
         put_alias(&mut self.placed, &mut self.copied, key, alias);
         put_base_line(&mut self.card_bytes, key, base_line);
         made?;

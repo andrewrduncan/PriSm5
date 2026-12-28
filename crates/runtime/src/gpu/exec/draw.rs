@@ -4894,7 +4894,12 @@ impl Exec {
                     // looked up: growing replaces the image.
                     for s in surfs.iter().flatten() {
                         let Some(old) = images::color_to_grow(s) else { continue };
-                        self.grow_array(old, s.layers, "array growth")?;
+                        self.end_rendering();
+                        self.flush_for("array growth");
+                        if self.stopped {
+                            return Err(super::STOPPED.into());
+                        }
+                        images::with(|im| im.grow_layers(old, s.layers))?;
                     }
                     for i in 0..MAX_RT as u32 {
                         let m = (target_mask >> (4 * i)) & 0xF;
@@ -4979,7 +4984,12 @@ impl Exec {
                     // (after the work that used it) instead of a separate image.
                     let s = dsurf.as_ref().unwrap();
                     if let Some(old) = images::depth_to_grow(s.base, s.width, s.height, s.format, s.layers) {
-                        self.grow_array(old, s.layers, "depth growth")?;
+                        self.end_rendering();
+                        self.flush_for("depth growth");
+                        if self.stopped {
+                            return Err(super::STOPPED.into());
+                        }
+                        images::with(|im| im.grow_layers(old, s.layers))?;
                     }
                     // The same surface without a stencil plane so far: one image from here on.
                     if let Some(old) = images::depth_to_join(s) {

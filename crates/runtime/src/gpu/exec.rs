@@ -26709,11 +26709,12 @@ impl Exec {
                     continue;
                 }
                 let Some(old) = super::images::depth_to_grow(k.base, k.width, k.height, k.format, k.layers) else { continue };
-                let grown = self.grow_array(old, k.layers, "depth growth");
+                self.end_rendering();
+                self.flush_for("depth growth");
                 if self.stopped {
                     return;
                 }
-                if let Err(e) = grown {
+                if let Err(e) = super::images::with(|im| im.grow_layers(old, k.layers)) {
                     self.report(format!("images: growing depth image {:#x}: {e}", k.base));
                 }
             }
@@ -31007,24 +31008,6 @@ impl Exec {
         self.flush_why = why;
         self.flush();
         self.flush_why = "";
-    }
-
-    /// Replaces image `old` by one of `layers` layers with its contents, after the work that used
-    /// it: behind it on the GPU where that can be (`images::grow_rides`), else waited for. (Racer
-    /// draws a cube a face at a time into memory other targets had: five growths a frame, each a
-    /// wait for all the GPU had queued, 2026-12-28.)
-    pub(super) fn grow_array(&mut self, old: super::images::ImageKey, layers: u32, why: &'static str) -> Result<(), String> {
-        self.end_rendering();
-        let rides = !self.held && !self.deferred && super::images::grow_rides();
-        if rides {
-            self.submit_for(why);
-        } else {
-            self.flush_for(why);
-        }
-        if self.stopped {
-            return Err(STOPPED.into());
-        }
-        super::images::with(|im| if rides { im.grow_layers_behind(old, layers) } else { im.grow_layers(old, layers) }).map(|_| ())
     }
 
     /// Submits the batches this deferred executor closed, in order (the
