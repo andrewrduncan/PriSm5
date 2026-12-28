@@ -173,6 +173,23 @@ fn sync_cs(addr: u64) -> bool {
     !s.is_empty() && super::tune::sync_cs() && s.contains(&addr)
 }
 pub static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// One record per omitted command, for counting refusals by published flip and program.
+/// Ordinary runs retain their existing once-per-reason warnings.
+fn note_skipped_program(cp: &Cp, compute: bool) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_SKIP_PROGRAMS").ok().as_deref() == Some("1")) {
+        return;
+    }
+    let frame = super::FRAMES.load(Ordering::Relaxed);
+    if compute {
+        crate::info!("gpu omitted: flip {frame} cs {:#x}", cs_addr(cp));
+    } else {
+        let ps = ((cp.reg(Space::Sh, 0x08) as u64) | ((cp.reg(Space::Sh, 0x09) as u64 & 0xFF) << 32)) << 8;
+        crate::info!("gpu omitted: flip {frame} vs {:#x} ps {ps:#x}", shaders::ngg_addr(cp));
+    }
+}
+
 pub static FLUSHES: AtomicU64 = AtomicU64::new(0);
 /// Completions waited for so the CP could read memory, by reason: CP reads
 /// (indirect arguments, labels, ...), dispatch shader reads (descriptors and
@@ -32163,11 +32180,13 @@ impl Exec {
         self.delta.at = None;
         self.pair_ring_n = 0;
         if DEVICE_LOST.load(Ordering::Relaxed) {
+            note_skipped_program(cp, true);
             SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
         super::treecheck::at_dispatch(cp, cs_addr(cp));
         if skip_cs(cp) || super::tune::skip_cmds() & 2 != 0 {
+            note_skipped_program(cp, true);
             SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -32188,6 +32207,7 @@ impl Exec {
         self.dispatch_refused = r.as_ref().is_err_and(|e| e != STOPPED);
         if let Err(e) = r {
             if e != STOPPED {
+                note_skipped_program(cp, true);
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 self.report(e);
             }
@@ -32961,6 +32981,7 @@ impl Exec {
         }
         super::treecheck::at_dispatch(cp, cs_addr(cp));
         if skip_cs(cp) || super::tune::skip_cmds() & 2 != 0 {
+            note_skipped_program(cp, true);
             SKIPPED.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -32980,6 +33001,7 @@ impl Exec {
         }
         if let Err(e) = r {
             if e != STOPPED {
+                note_skipped_program(cp, true);
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 self.report(e);
             }

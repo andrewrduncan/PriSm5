@@ -10561,13 +10561,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let l = res.table.and_then(|pc| plan.table_picks.get(&pc)).ok_or_else(|| format!("{:?} shader {addr:#x}: image table {i} is written without a list of its entries", spec.stage))?;
                 let tbase = Vsharp::decode(&w).base;
                 let mut at = rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user);
-                let lead = match l.place(32, &mut ExprReader { rd: &mut rd, user, record: FIRST_RECORD }) {
+                let lead = match l.place(if res.layout.r128 { 16 } else { 32 }, &mut ExprReader { rd: &mut rd, user, record: FIRST_RECORD }) {
                     Some(Some(p)) => p,
                     _ => return Err(format!("{:?} shader {addr:#x}: written image table {i} names no entry", spec.stage)),
                 };
                 let mut load = |p: u32| {
                     let mut d = [0u32; 8];
-                    rd.read_into(tbase + p as u64 + res.layout.first() as u64, &mut d).then(|| Tsharp::decode(&d))
+                    let words = if res.layout.r128 { 4 } else { 8 };
+                    rd.read_into(tbase + p as u64 + res.layout.first() as u64, &mut d[..words]).then(|| Tsharp::decode(&d))
                 };
                 let t0 = load(lead).filter(|t| t.has_address() && super::images::vk_format(t.format).is_some()).ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has no usable T#", spec.stage))?;
                 let dim = t0.dim().ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has type {}", spec.stage, t0.ty))?;
@@ -10603,11 +10604,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let TableShape { tbase, n, stop, cut } = table_shape(res, &w);
                 let (mut tbase, tstride) = (tbase + res.layout.start as u64, res.layout.stride as u64);
                 #[cfg(gpu_vulkan)]
-                if super::rtimages::resident_on() && cut && !res.written && res.dwords.len() == 4 && res.layout.stride >= 32
+                // The resident heap currently reads eight words; four-word entries use the CPU table reader.
+                if super::rtimages::resident_on() && cut && !res.written && !res.layout.r128 && res.dwords.len() == 4 && res.layout.stride >= 32
                     && plan.runtime_samplers.is_empty()
                     && !insts.iter().any(|x| x.enc == rdna::Enc::Mimg && x.w0 & (1 << 15) != 0)
                     && !insts.iter().any(|x| x.enc == rdna::Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|&(r, _)| plan.resources[r].kind == ResKind::ImageTable) && (x.mimg_dim() == 3 || x.mimg_dim() >= 6))
-                    && plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).all(|r| !r.written && r.dwords.len() == 4 && r.layout.stride >= 32 && !r.table.and_then(|pc| plan.table_picks.get(&pc)).is_some_and(|p| p.by_branch()))
+                    && plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).all(|r| !r.written && !r.layout.r128 && r.dwords.len() == 4 && r.layout.stride >= 32 && !r.table.and_then(|pc| plan.table_picks.get(&pc)).is_some_and(|p| p.by_branch()))
                 {
                     let v = Vsharp::decode(&w);
                     let base = v.base.checked_add(res.layout.start as u64).ok_or("resident table base overflow")?;

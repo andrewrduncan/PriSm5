@@ -3481,10 +3481,12 @@ impl Exec {
             super::ballast_cp(self.ballast_kind, cp.ballast_part());
         }
         if DEVICE_LOST.load(Ordering::Relaxed) {
+            super::note_skipped_program(cp, false);
             DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return "skipped (device lost)".into();
         }
         if super::super::tune::skip_cmds() & 1 != 0 {
+            super::note_skipped_program(cp, false);
             DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return "skipped (`tune skip_cmds`)".into();
         }
@@ -3492,6 +3494,7 @@ impl Exec {
         // (Forlorn Outpost's odd-flip culls: the occluders' 1024x512 depth, 0x10f6470000).
         if let Some(d) = skip_depth() {
             if depth_surface(cp).is_some_and(|s| s.base == d) {
+                super::note_skipped_program(cp, false);
                 DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 return "skipped (`DS_SKIP_DEPTH`)".into();
             }
@@ -3501,6 +3504,7 @@ impl Exec {
         // triangles' bisection by program: code hashes are the same in every boot, the
         // programs' addresses are not).
         if skip_progs_on() && skip_by_program(cp) {
+            super::note_skipped_program(cp, false);
             DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return "skipped (`DS_SKIP_NGG` / `DS_SKIP_PS`)".into();
         }
@@ -3577,6 +3581,7 @@ impl Exec {
             Err(e) if e == super::STOPPED => "stopped (parallel run)".into(),
             Err(e) if e == NEEDS_CPU_ARGS => NEEDS_CPU_ARGS.into(),
             Err(e) => {
+                super::note_skipped_program(cp, false);
                 DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 let s = format!("skipped: {e}");
                 self.report(e);
