@@ -24,6 +24,10 @@ use crate::mem;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+#[cfg(all(test, gpu_vulkan))]
+#[path = "temporal_half_audit.rs"]
+mod temporal_half_audit;
+
 const REQ: u32 = u32::from_le_bytes(*b"RUN1");
 const RSP: u32 = u32::from_le_bytes(*b"RSP1");
 
