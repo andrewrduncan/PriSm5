@@ -2451,9 +2451,10 @@ pub fn pick_info_offset(plan: &Plan, r: usize) -> Option<u32> {
     l.is[r][0].then(|| lod_info_offset(plan) + IMAGE_TABLE_LEN * (l.all()[0] + l.before[r][1]))
 }
 
-/// Whether `x` is an image table whose entries a draw's records pick (`Plan::table_picks`).
+/// Whether `x` is an image table whose entries a draw's records pick (`Plan::table_picks`), or a
+/// dispatch's workgroups (`Plan::group_tables`).
 fn picked_table(plan: &Plan, x: &crate::analysis::Resource) -> bool {
-    x.kind == ResKind::ImageTable && x.table.is_some_and(|pc| plan.table_picks.contains_key(&pc))
+    x.kind == ResKind::ImageTable && x.table.is_some_and(|pc| plan.table_picks.contains_key(&pc) || plan.group_tables.contains_key(&pc))
 }
 
 /// Dwords per resource in the address block (`Spec::addresses`): the

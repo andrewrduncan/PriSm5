@@ -7089,7 +7089,8 @@ fn table_kind(p: &Prepared, i: usize) -> String {
         };
         return format!("{kind} (exact) at [{}]", offsets(at, len).join(" "));
     }
-    match translate::pick_info_offset(plan, i).filter(|_| plan.resources[i].table.is_some_and(|pc| plan.table_picks.contains_key(&pc))) {
+    match translate::pick_info_offset(plan, i) {
+        Some(at) if plan.resources[i].table.is_some_and(|pc| plan.group_tables.contains_key(&pc)) => format!("one a workgroup at [{}]", offsets(at, translate::IMAGE_TABLE_LEN).join(" ")),
         Some(at) => format!("picked by records at [{}]", offsets(at, translate::IMAGE_TABLE_LEN).join(" ")),
         None if by_branch => "bounded records not picked (tune pick_base 0, or learning off): in order".to_string(),
         None => "in order".to_string(),
@@ -10471,12 +10472,30 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             // write). GTA VI's terrain clears and moves the levels of its page table so, a level
             // per workgroup layer.
             ResKind::ImageTable if res.written => {
-                let l = res.table.and_then(|pc| plan.table_picks.get(&pc)).ok_or_else(|| format!("{:?} shader {addr:#x}: image table {i} is written without a list of its entries", spec.stage))?;
-                let tbase = Vsharp::decode(&w).base;
-                let mut at = rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user);
-                let lead = match l.place(32, &mut ExprReader { rd: &mut rd, user, record: FIRST_RECORD }) {
-                    Some(Some(p)) => p,
-                    _ => return Err(format!("{:?} shader {addr:#x}: written image table {i} names no entry", spec.stage)),
+                let v = Vsharp::decode(&w);
+                let tbase = v.base;
+                let unlisted = || format!("{:?} shader {addr:#x}: image table {i} is written without a list of its entries", spec.stage);
+                let pc = res.table.ok_or_else(unlisted)?;
+                let unnamed = || format!("{:?} shader {addr:#x}: written image table {i} names no entry", spec.stage);
+                // (Each workgroup's own, by its number: one of the SGPRs that follow the user data,
+                // `COMPUTE_PGM_RSRC2`'s TGID_X_EN to TGID_Z_EN. The first workgroup's is always run.)
+                let ids = (spec.cs_rsrc2 >> 7 & 7).count_ones() as u16;
+                let by_group = plan.group_tables.get(&pc).is_some_and(|&s| spec.stage == Stage::Compute && s < spec.user_base + spec.user_sgprs + ids);
+                let (mut at, lead) = match plan.table_picks.get(&pc) {
+                    Some(l) => {
+                        let at = rd.record_picks((plan_key, pc), l, user);
+                        match l.place(32, &mut ExprReader { rd: &mut rd, user, record: FIRST_RECORD }) {
+                            Some(Some(p)) => (at, p),
+                            _ => return Err(unnamed()),
+                        }
+                    }
+                    None if by_group => {
+                        let (from, step) = (res.layout.start - res.layout.first(), res.layout.stride);
+                        let last = v.extent().checked_sub(res.layout.start as u64 + 32).ok_or_else(unnamed)? / step as u64;
+                        let at: Vec<u32> = (0..=last.min(rdna::translate::IMAGE_TABLE_LEN as u64 - 1)).map(|k| from + step * k as u32).collect();
+                        (at, from)
+                    }
+                    None => return Err(unlisted()),
                 };
                 let mut load = |p: u32| {
                     let mut d = [0u32; 8];
@@ -10497,6 +10516,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let mut seen = SEEN.lock();
                 if !seen.contains(&addr) {
                     seen.push(addr);
+                    if by_group && entries.len() < named {
+                        crate::warn!("shaders: {addr:#x}: image table {i} has {named} workgroups' images, {} of them the first one's: stores to the others are left out", entries.len());
+                    }
                     let levels: Vec<u32> = entries.iter().flatten().map(|t: &Tsharp| t.base_level).collect();
                     crate::info!("shaders: {addr:#x} writes image table {i}: {:#x} {}x{} format {}, levels {levels:?} of {named} entries named", t0.base, t0.width, t0.height, t0.format);
                 }
