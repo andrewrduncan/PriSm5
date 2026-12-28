@@ -472,7 +472,7 @@ fn check_budget_fallback(base: u64) {
 #[test]
 #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
 fn one_dim_table_reads_match_and_stale_shapes_read_zero() {
-    use crate::gpu::{images, shaders};
+    use crate::gpu::{desc::Tsharp, images, shaders};
     crate::hle::kernel::time::init();
     crate::gpu::vk::init().unwrap();
     crate::mem::reserve_guest_range().unwrap();
@@ -481,7 +481,7 @@ fn one_dim_table_reads_match_and_stale_shapes_read_zero() {
     crate::mem::MEM.lock().map(base, 0x10000, crate::mem::VmaKind::Flexible,
         crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE,
         0, 0, "one dimensional table test").unwrap();
-    let raw = |ty| [(base >> 8) as u32, ((base >> 40) as u32) | (56 << 20), 0, (ty << 28) | 0xfac, 0, 0, 0, 0];
+    let raw = |ty: u32| [(base >> 8) as u32, ((base >> 40) as u32) | (56 << 20), 0, (ty << 28) | 0xfac, 0, 0, 0, 0];
     unsafe { std::ptr::write_volatile(::platform::guestspace::host(base) as *mut u32, 0xff204080); }
     let raws = [raw(8), raw(9), raw(11), raw(12)];
     let textures: Vec<_> = raws.iter().map(|w| Tsharp::decode(w)).map(Some).collect();

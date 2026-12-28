@@ -11874,7 +11874,7 @@ mod table_shape_tests {
 
     #[test]
     fn one_dim_tables_keep_matching_entries_and_null_stale_shapes() {
-        let texture = |ty| Tsharp::decode(&[0x2214_c000, 0x0380_0000, 0, (ty << 28) | 0x0090_0fac, 0, 0x0070_0000, 0, 0]);
+        let texture = |ty: u32| Tsharp::decode(&[0x2214_c000, 0x0380_0000, 0, (ty << 28) | 0x0090_0fac, 0, 0x0070_0000, 0, 0]);
         let (one, flat, cube, array) = (texture(8), texture(9), texture(11), texture(12));
         assert_eq!((one.dim(), flat.dim(), cube.dim()), (Some(ImageDim::D1), Some(ImageDim::D2), Some(ImageDim::Cube)));
         let facts = ImageFacts { keyed: Some(ImageDim::D1), sampled: false, dim: ImageDim::D1, mixed: false };
