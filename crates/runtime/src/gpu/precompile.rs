@@ -1408,7 +1408,12 @@ static GFX_FAIL_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// Makes the learned graphics pipeline `i` from the programs of the
 /// objects created for its stages.
 fn run_gfx(i: usize, keep_ok: bool) {
-    let Some(r) = gfx_learned(|g| g.recipes.get(i).map(|e| e.1.clone())) else { return };
+    let _ = run_gfx_result(i, keep_ok, false);
+}
+
+fn run_gfx_result(i: usize, keep_ok: bool, full: bool) -> super::compbench::PreparationOutcome {
+    use super::compbench::PreparationOutcome as Outcome;
+    let Some(r) = gfx_learned(|g| g.recipes.get(i).map(|e| e.1.clone())) else { return Outcome::Skipped };
     let (vs_addr, ps_addr) = {
         let m = HASH_ADDR.lock();
         let m = m.as_ref();
@@ -1416,7 +1421,8 @@ fn run_gfx(i: usize, keep_ok: bool) {
     };
     // A stage's translation: from the kept code, else the object's program.
     let t = std::time::Instant::now();
-    let live = LIVE_ONLY.load(Ordering::Relaxed);
+    let live = !full && LIVE_ONLY.load(Ordering::Relaxed);
+    let translations_only = !full && TR_ONLY.load(Ordering::Relaxed);
     // (A primitive shader making its own primitives is a mesh stage, `Spec::ngg_mesh`, where it
     // draws a point list, made at its first draw: its key needs the draw's GS registers. Drawn
     // otherwise it is the vertex stage the recipe gives (`shaders::without_mesh`), and every
@@ -1426,16 +1432,17 @@ fn run_gfx(i: usize, keep_ok: bool) {
     // only its translations are made (`translate_ahead`). Recipes learned from a mesh stage's
     // pipeline, before `learn_gfx` left them out, give a key no draw used.)
     let mesh = r.vs_seen.exact.is_none() && !live
-        && !TR_ONLY.load(Ordering::Relaxed)
+        && !translations_only
         && crate::gpu::hal::caps().mesh_shader
         && ambiguous_mesh_recipe(r.state.topology_class, || code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i))));
+    let skipped = std::cell::Cell::new(false);
     let made = (|| -> Result<Option<bool>, String> {
         if mesh {
             return Err("a point list's vertex program that makes primitives (maybe a mesh stage)".into());
         }
         let Some((vs_spec, ps_spec)) = gfx_specs(&r, vs_addr, ps_addr) else { return Err(format!("no stage spec (object of vs {vs_addr:#x}, ps {ps_addr:#x})")) };
         // (With a new translation store each is a translation and a write: paced by the writer.)
-        if TR_ONLY.load(Ordering::Relaxed) || live {
+        if translations_only || live {
             super::trcache::wait_backlog(32);
         }
         let vs_tr = stored_stage(r.vs, &r.vs_seen, vs_addr, vs_spec)?;
@@ -1447,7 +1454,7 @@ fn run_gfx(i: usize, keep_ok: bool) {
             super::shaders::keep_prepared_translation(&vs_tr);
             if let Some((tr, _)) = &ps_tr { super::shaders::keep_prepared_translation(tr); }
         }
-        if TR_ONLY.load(Ordering::Relaxed) {
+        if translations_only {
             super::shaders::release_unused(vs_tr);
             if let Some((t, _)) = ps_tr {
                 super::shaders::release_unused(t);
@@ -1473,6 +1480,7 @@ fn run_gfx(i: usize, keep_ok: bool) {
             if made.is_none() {
                 alive.set(false);
             }
+            skipped.set(made.is_none());
             made.or(Some(false))
         } else {
             super::exec::precompile_gfx_translations((&vs_tr, vs_addr), ps_tr.as_ref().map(|(t, a)| (&**t, *a)), &r.state, keep_ok, &alive)
@@ -1493,6 +1501,12 @@ fn run_gfx(i: usize, keep_ok: bool) {
         }
         Ok(made)
     })();
+    let outcome = match &made {
+        Ok(Some(true)) => Outcome::Built,
+        Ok(Some(false)) if !translations_only && !skipped.get() => Outcome::Hit,
+        Ok(_) => Outcome::Skipped,
+        Err(_) => Outcome::Failed,
+    };
     match made {
         Ok(Some(true)) => {
             GFX_DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -1517,6 +1531,7 @@ fn run_gfx(i: usize, keep_ok: bool) {
             }
         }
     }
+    outcome
 }
 
 /// The player's learned work for the launcher's preparation (`compbench::precompile_all`):
@@ -1559,9 +1574,12 @@ pub(crate) fn recipe_codes(i: usize) -> (u64, u64) {
 /// Makes learned graphics recipe `i`'s pipeline into the store (the preparation's; as a
 /// session's start does, `run_gfx`): whether it was made or found.
 pub(crate) fn prepare_gfx(i: usize) -> bool {
-    let before = GFX_DONE[3].load(Ordering::Relaxed);
-    run_gfx(i, false);
-    GFX_DONE[3].load(Ordering::Relaxed) == before
+    prepare_gfx_outcome(i).ready()
+}
+
+/// Full work-list preparation builds missing pipelines even when startup enabled live-only loads.
+pub(crate) fn prepare_gfx_outcome(i: usize) -> super::compbench::PreparationOutcome {
+    run_gfx_result(i, false, true)
 }
 
 /// Graphics pipelines made from objects: [created, their ns, present
@@ -3124,8 +3142,18 @@ mod tests {
             assert!(compute.is_empty());
             assert_eq!(graphics.len(), 1, "fused code parts must be eligible for --precompile-all");
             if phase == "prepare" {
+                LIVE_ONLY.store(true, Ordering::Relaxed);
                 super::super::compile::preparing_only();
-                assert!(prepare_gfx(graphics[0].0));
+                let outcome = if std::env::var_os("PRISM_PREPARATION_REFERENCE_LIVE_ONLY").is_some() {
+                    run_gfx_result(graphics[0].0, false, false)
+                } else {
+                    prepare_gfx_outcome(graphics[0].0)
+                };
+                assert_eq!(outcome, super::super::compbench::PreparationOutcome::Built);
+                let counts = super::super::compbench::PreparationCounts::default();
+                counts.record(outcome);
+                assert_eq!(counts.snapshot(), [1, 0, 0, 0]);
+                assert!(counts.has_ready());
                 assert_eq!(GFX_DONE[3].load(Ordering::Relaxed), 0);
                 let report = super::super::pcache::reuse_report();
                 println!("mesh recipe prepare: {report}");
