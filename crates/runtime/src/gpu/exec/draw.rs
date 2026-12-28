@@ -2650,6 +2650,11 @@ pub fn async_gfx_work() -> (usize, u64, u64) {
     (pending, s(3) + s(7), s(0))
 }
 
+/// The background workers' queued pipelines that no store holds (`crate::shaderprog`).
+pub fn async_gfx_builds() -> u64 {
+    ASYNC_GFX.lock().as_ref().map_or(0, |s| s.jobs.iter().chain(&s.ahead).filter(|j| !j.stored).count() as u64)
+}
+
 /// Whether a key's stored pipeline passed the inline budget and is still being made (its draws
 /// left out, not waiting for it again, `inline_make`).
 fn inline_late(hkey: u64) -> bool {
