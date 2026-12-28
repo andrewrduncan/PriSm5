@@ -108,6 +108,12 @@ pub fn take_buffer(base:u64,n:u64)->Option<Mark>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn nested_read_request_times_restore_the_submission_context(){
+        let first=Instant::now();let _outer=Requested::new(first);
+        assert_eq!(REQUESTED.with(|c|c.get()),Some(first));
+        {let next=Instant::now();let _inner=Requested::new(next);assert_eq!(REQUESTED.with(|c|c.get()),Some(next));}
+        assert_eq!(REQUESTED.with(|c|c.get()),Some(first));
+    }
     #[test]fn range_end_is_exclusive_and_overflow_does_not_wrap(){
         assert!(!overlaps(10,5,15,3));assert!(overlaps(10,6,15,3));assert!(!overlaps(10,0,10,3));
         assert!(overlaps(u64::MAX-3,8,u64::MAX-2,1));assert!(!overlaps(u64::MAX-3,8,0,2));
