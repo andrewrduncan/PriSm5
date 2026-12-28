@@ -66,7 +66,7 @@ struct Copy { source: hal::Buffer, at: u64, sample: Sample }
 pub(super) struct Probe {
     lease: Option<Lease>, copies: Vec<Copy>, expected: BTreeMap<u64, u32>, bytes: u64,
     id: u64, flip: u64, program: u64, batch: u64, command: u64, queue: String,
-    field: u32, count: u32, task: u64, cpu_sample: Option<Vec<u8>>, user: Vec<u32>, sgpr: Vec<u32>, float_positions: bool,
+    field: u32, count: u32, task: u64, selection_lanes: u32, cpu_sample: Option<Vec<u8>>, user: Vec<u32>, sgpr: Vec<u32>, float_positions: bool,
 }
 
 /// Finds the actual bound buffer first. Otherwise samples an already-existing mirror/import:
@@ -121,12 +121,20 @@ pub(super) fn prepare(e: &Exec, cp: &Cp, p: &Prepared, bound: &Bound, initiator:
     let (code, _) = shaders::program(p.addr)?;
     // This selected family has independent per-vertex lanes. Four lanes preserve vertex IDs 0..3;
     // no title dispatch is replaced or run with a different size.
-    let launch = rdna::emu::Launch { wave64: initiator & (1 << 15) == 0, local_size: [4, 1, 1],
+    let mut launch = rdna::emu::Launch { wave64: initiator & (1 << 15) == 0, local_size: [4, 1, 1],
         rsrc2: cp.reg(Space::Sh, 0x213), user: user.clone(), group: [0; 3], threads: [0; 3],
         lds_bytes: 0, code_base: p.addr, float_mode: cp.reg(Space::Sh, 0x212) >> 12 & 255, probe: None };
-    let mut selected = Select::default();
-    rdna::emu::Group::new(&code, &mut selected, launch).run(100_000).map_err(|v| format!("address selection: {v}"))?;
-    if selected.bad { return Err("unstable/unmapped address selection".into()); }
+    let mut selected;
+    let mut selection_lanes = 4;
+    loop {
+        selected = Select::default();
+        launch.local_size[0] = selection_lanes;
+        rdna::emu::Group::new(&code, &mut selected, launch.clone()).run(100_000).map_err(|v| format!("address selection: {v}"))?;
+        if selected.bad { return Err("unstable/unmapped address selection".into()); }
+        let reads_palette = matches!(p.resources.get(8), Some(Resolved::Buffer(v)) if selected.reads.keys().any(|&a| a >= v.base && a < v.base + v.extent()));
+        if reads_palette || selection_lanes == 32 { break; }
+        selection_lanes *= 2;
+    }
     // Preserve the pointer/selector/count even if an unsupported CPU branch did not consume them.
     for a in [params + 0x70, params + 0x74, task + 0x34, task + 0x38] {
         selected.reads.insert(a, u32_at(a).ok_or("unmapped selection guard")?);
@@ -137,7 +145,7 @@ pub(super) fn prepare(e: &Exec, cp: &Cp, p: &Prepared, bound: &Bound, initiator:
     let lease = Lease(ring()?.lock().free.pop().ok_or("ring full; no sample overwritten")?);
     let mut probe = Probe { lease: Some(lease), copies: Vec::new(), expected: selected.reads, bytes: 0,
         id: IDS.fetch_add(1, Ordering::Relaxed), flip: super::super::capture::flips(), program: p.addr,
-        batch: e.batch_count, command: e.cmd().as_raw(), queue: e.name.clone(), field, count, task, cpu_sample: None, user, sgpr: p.sgpr_data.clone(), float_positions: field & 0x2000_0000 != 0 };
+        batch: e.batch_count, command: e.cmd().as_raw(), queue: e.name.clone(), field, count, task, selection_lanes, cpu_sample: None, user, sgpr: p.sgpr_data.clone(), float_positions: field & 0x2000_0000 != 0 };
     // Coalesce adjacent dwords, not gaps: every captured input was selected by an actual read.
     let addresses: Vec<_> = probe.expected.keys().copied().collect();
     let mut at = 0;
@@ -158,6 +166,17 @@ pub(super) fn prepare(e: &Exec, cp: &Cp, p: &Prepared, bound: &Bound, initiator:
     let (a, bytes) = output_range(field, count, output.base);
     probe.cpu_sample = (a..a + bytes).map(|at| selected.writes.get(&at).copied()).collect();
     probe.add(p, bound, a, bytes, "output")?;
+    // Leading sentinel vertices need no matrices. Also retain the first four non-sentinel
+    // vertices discovered in this first wave, while always keeping the literal first four above.
+    if probe.float_positions {
+        let used: Vec<_> = (4..selection_lanes.min(count)).filter(|&i| {
+            let at = a + 12 * i as u64;
+            let words: Option<Vec<_>> = (at..at + 12).map(|v| selected.writes.get(&v).copied()).collect();
+            words.is_some_and(|b| b.iter().any(|&v| v != 255))
+        }).take(4).collect();
+        for i in used { probe.add(p, bound, a + i as u64 * 12, 12, "output-used")?; }
+    }
+
     Ok(probe)
 }
 
@@ -168,7 +187,7 @@ fn output_range(field: u32, count: u32, base: u64) -> (u64, u64) {
 // Vulkan buffer barriers cover the sampled ranges only. No queue submission or CPU wait.
 fn copy(cmd: hal::CmdBuffer, probe: &Probe, output: bool) {
     let c = ctx(); let dst = ring().unwrap().lock().buffer;
-    let copies: Vec<_> = probe.copies.iter().filter(|v| (v.sample.role == "output") == output).collect();
+    let copies: Vec<_> = probe.copies.iter().filter(|v| (v.sample.role.starts_with("output")) == output).collect();
     let before: Vec<_> = copies.iter().map(|v| vk::BufferMemoryBarrier::default().buffer(v.source)
         .offset(v.at).size(v.sample.size).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)).collect();
@@ -208,7 +227,7 @@ fn complete(mut probe: Probe) {
     let mut changed = 0; let mut changed_sgpr = 0; let mut nan = false;
     for s in probe.copies.iter().map(|v| &v.sample) {
         let b = &bytes[s.offset as usize..(s.offset + s.size) as usize];
-        if s.role == "output" { nan |= canonical_nan(b, probe.float_positions); }
+        if s.role.starts_with("output") { nan |= canonical_nan(b, probe.float_positions); }
         else if s.role == "launch-sgpr" {
             changed_sgpr += b.chunks_exact(4).enumerate().filter(|(i, w)| probe.sgpr.get(*i).copied() != Some(u32::from_le_bytes((*w).try_into().unwrap()))).count();
         } else { for (k, w) in b.chunks_exact(4).enumerate() {
@@ -238,7 +257,7 @@ fn complete(mut probe: Probe) {
 fn report(e: &Completed) {
     let p = &e.probe;
     let mut text = format!("command={:#x} queue={} batch={} launch={} flip={} cs={:#x} task={:#x} field={:#x} vertices={} NaN={} changed_selection_words={}\nuser={:08x?}\nsgpr={:08x?}\n", p.command, p.queue, p.batch, p.id, p.flip, p.program, p.task, p.field, p.count, e.nan, e.changed, p.user, p.sgpr);
-    text.push_str(&format!("changed_sgpr_words={}\n", e.changed_sgpr));
+    text.push_str(&format!("changed_sgpr_words={} selection_lanes={}\n", e.changed_sgpr, p.selection_lanes));
     if let Some(bytes) = &p.cpu_sample {
         let words: Vec<_> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
         text.push_str(&format!("CPU four-lane output at recording={words:08x?}; this is a prediction, not GPU data\n"));
@@ -275,7 +294,7 @@ mod tests {
             Copy { source, at: 16, sample: Sample { address: 0x2000, offset: 16, size: 48, role: "output", bound: true } },
         ], expected: (0..4).map(|k| (0x1000 + 4*k, 0x3f80_0000)).collect(), bytes: 64,
             id: 0, flip: 0, program: 0, batch: 0, command: 0, queue: "card-copy-test".into(),
-            field: 0x6000_0000, count: 4, task: 0, cpu_sample: None, user: Vec::new(), sgpr: Vec::new(), float_positions: true };
+            field: 0x6000_0000, count: 4, task: 0, selection_lanes: 4, cpu_sample: None, user: Vec::new(), sgpr: Vec::new(), float_positions: true };
         crate::gpu::images::with(|im| im.one_shot(|cmd| {
             copy(cmd, &probe, false);
             hal::Cmd::raw(cmd).fill_buffer(source, 16, 48, 0xffc0_0000);
