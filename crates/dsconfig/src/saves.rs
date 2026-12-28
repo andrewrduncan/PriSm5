@@ -899,6 +899,12 @@ mod tests {
         let source = user.join("ABCD12345 (imported 20261222-100000)/SAVEDATA0Slot");
         save(&source, "original progress");
         std::fs::set_permissions(source.join("USR-DATA"), std::fs::Permissions::from_mode(0)).unwrap();
+        if std::fs::read(source.join("USR-DATA")).is_ok() {
+            // (Root, as in a container, reads any file: none can be made unreadable.)
+            eprintln!("not tested: this user reads files without permission");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
         let r = recover_title(&saves, "ABCD12345");
         assert!(r.imported.is_empty() && !r.notes.is_empty());
         assert!(!user.join("ABCD12345/SAVEDATA0Slot/USR-DATA").exists());

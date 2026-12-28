@@ -637,11 +637,27 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             let levels = if storage || ms { tr.i(1) } else { e(tr.b.image_query_levels(tr.t.i32, None, image))? };
             // 1D images are 2D on the host: 1D arrays report (width, layers).
             let order: [u32; 3] = if rdim == ImageDim::D1Array { [0, 2, 1] } else { [0, 1, 2] };
+            // A DIM0 table may use one 2D view for both 1D and 2D entries. The T#
+            // remains in the program's SGPRs: keep a 1D entry's height query as 1,
+            // including ignored nonzero HEIGHT bits, while a 2D entry keeps its size.
+            let one_d_entry = if idim == ImageDim::D1 && rdim == ImageDim::D2 && table.is_some()
+                && dmask & 2 != 0 && tr.spec.tr_set & crate::translate::tr_set::TABLE_DIM_KEYS != 0 {
+                let raw = tr.sreg(ins.mimg_srsrc() as u32 + 3)?;
+                let shift = tr.u(28);
+                let ty = e(tr.b.shift_right_logical(u, None, raw, shift))?;
+                let eight = tr.u(8);
+                Some(e(tr.b.i_equal(tr.t.bool_, None, ty, eight))?)
+            } else { None };
             let mut vals = Vec::new();
             for (pos, c) in order.into_iter().enumerate() {
                 let one_d = matches!(rdim, ImageDim::D1) && pos == 1;
                 if c < n && !one_d {
-                    vals.push(e(tr.b.composite_extract(tr.t.i32, None, size, [c]))?);
+                    let size = e(tr.b.composite_extract(tr.t.i32, None, size, [c]))?;
+                    let size = if pos == 1 && let Some(one_d) = one_d_entry {
+                        let one = tr.i(1);
+                        e(tr.b.select(tr.t.i32, None, one_d, one, size))?
+                    } else { size };
+                    vals.push(size);
                 } else {
                     vals.push(tr.i(1));
                 }

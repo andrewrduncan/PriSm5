@@ -445,7 +445,7 @@ fn main() {
                 println!("    picked by the program: the first record's V# bound");
             }
             if let Some(pc) = r.table {
-                println!("    table loaded at {pc:#x}, DIM {}, {}", r.dim, if plan.table_picks.contains_key(&pc) { "entries picked" } else { "entries from its start" });
+                println!("    table loaded at {pc:#x}, DIM {}, {}", r.dim, if plan.table_picks.contains_key(&pc) { "entries picked" } else if plan.group_tables.contains_key(&pc) { "an entry a workgroup" } else { "entries from its start" });
             }
             for (k, d) in r.dwords.iter().enumerate() {
                 println!("    dword {k}: {d:?}");

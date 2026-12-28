@@ -485,6 +485,17 @@ mod tests {
         }
     }
 
+    /// Several simultaneous slow binary loads completed before the first source call. Their
+    /// completion timestamps may coincide; none starts a building-only spell.
+    #[test]
+    fn slow_binary_loads_before_the_first_source_build_show_no_notice() {
+        let t0 = Instant::now();
+        let mut t = Tracker::default();
+        for (ms, done, waiting) in [(0, 0, 5), (332, 5, 0), (1000, 643, 2400), (10000, 2100, 900)] {
+            assert_eq!(t.step(at(t0, ms), Sample { waiting, done, left_out: 0, building: 0, built: Some(0), to_build: 0 }, false), None);
+        }
+    }
+
     /// "Loading and building": loads show the box with all the jobs counted, titled by whether
     /// something was compiled lately.
     #[test]

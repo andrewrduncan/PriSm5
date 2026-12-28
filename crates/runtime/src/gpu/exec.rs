@@ -907,6 +907,16 @@ struct Span {
 /// until imports failed (run 20261011-224123).
 struct Dead {
     span: Span,
+    retirement: ImportRetirement,
+    /// Additional clears found by the final reverse lookup (diagnostics only).
+    rounds: u32,
+}
+
+/// An import remains alive until both its old readers and the table update
+/// replacing its addresses have completed. The stamp is fixed at release;
+/// unrelated later updates must not keep extending its lifetime.
+#[derive(Clone, Copy)]
+struct ImportRetirement {
     generation: u64,
     seq: Option<u64>,
     /// The guest page table may still lead to it (its pages' entries until
@@ -915,6 +925,162 @@ struct Dead {
     held: bool,
     /// Uploads that may read through it (`reap_dead_spans`).
     uploads: Option<super::images::Uploads>,
+    /// Fixed queue watermark after this retirement's replacements/clears were queued.
+    /// A completed carrier must cover it (`pagetable::landed`); 0: no updates yet.
+    stamp: u64,
+}
+
+impl ImportRetirement {
+    fn held() -> Self {
+        Self { generation: u64::MAX, seq: None, held: true, uploads: None, stamp: 0 }
+    }
+
+    /// Called only after this retirement's clears/replacements were queued.
+    fn release(&mut self, generation: u64, stamp: u64) {
+        *self = Self { generation, seq: None, held: false, uploads: None, stamp };
+    }
+
+    fn ready(&mut self, at: &GraveView, landed: impl FnOnce(u64, u64) -> bool, lost: bool) -> bool {
+        if !self.held && self.seq.is_none() {
+            if self.uploads.is_none() && at.last_use(self.generation).is_some() {
+                self.uploads = Some(at.opened);
+            }
+            self.seq = self.uploads.and_then(|u| at.last_use_after(self.generation, super::images::Uploads { batched: 0, ..u }));
+        }
+        !self.held && self.seq.is_some_and(|s| at.done >= s) && !lost && landed(self.stamp, at.done)
+    }
+}
+
+#[cfg(test)]
+mod import_retirement_order_tests {
+    use super::{GraveView, ImportRetirement};
+    use crate::gpu::pagetable::{Leads, Takes, leading_ranges_with};
+
+    fn view(next: u64, done: u64) -> GraveView {
+        GraveView { uploads: Default::default(), opened: Default::default(), oldest_open: u64::MAX, next, done }
+    }
+
+    /// The same CPU-visible-entry oracle that is red on main: the old
+    /// readers ended, but the queued clear has not reached the device.
+    #[test]
+    fn import_retirement_keeps_memory_until_the_table_clear_is_visible() {
+        const VA: u64 = 0xffff_8019_9320_0000;
+        let mut gpu_entry = VA + 0xff000;
+        let mut import_alive = true;
+        let mut retired = ImportRetirement::held();
+        retired.release(6, 4);
+        let mut takes = Takes::new();
+        takes.note(7, 3, 7); // completed, but took the queue before the clear
+        let mut at = view(8, 7);
+        if retired.ready(&at, |s, d| takes.landed(s, d), false) {
+            import_alive = false;
+        }
+        let dangling_before_clear = !import_alive && (VA..VA + 0x20_0000).contains(&gpu_entry);
+        assert!(!dangling_before_clear, "the production reaper destroyed the import while the GPU table still named it");
+
+        // Recording the later carrier alone does not make its clear visible.
+        takes.note(8, 4, 7);
+        assert!(!retired.ready(&at, |s, d| takes.landed(s, d), false));
+        gpu_entry = 0;
+        at.done = 8;
+        if retired.ready(&at, |s, d| takes.landed(s, d), false) {
+            import_alive = false;
+        }
+        assert_eq!(gpu_entry, 0);
+        assert!(!import_alive, "completed clears must allow reclamation");
+    }
+
+    #[test]
+    fn import_retirement_waits_for_the_acb_reader_in_the_completion_prefix() {
+        let mut retired = ImportRetirement::held();
+        retired.release(6, 4);
+        let mut takes = Takes::new();
+        takes.note(7, 4, 7); // table clear is visible, old acb20 batch 8 is not done
+        let mut at = view(9, 7);
+        assert!(!retired.ready(&at, |s, d| takes.landed(s, d), false));
+        assert_eq!(retired.seq, Some(8));
+        at.done = 8;
+        assert!(retired.ready(&at, |s, d| takes.landed(s, d), false));
+        assert!(!retired.ready(&at, |s, d| takes.landed(s, d), true));
+    }
+
+    #[test]
+    fn import_retirement_waits_for_an_old_unsubmitted_recording() {
+        let mut retired = ImportRetirement::held();
+        retired.release(6, 4);
+        let mut at = view(8, 7);
+        at.oldest_open = 5;
+        assert!(!retired.ready(&at, |_, _| true, false));
+        assert_eq!(retired.seq, None);
+        at.oldest_open = 6;
+        assert!(retired.ready(&at, |_, _| true, false));
+    }
+
+    /// Desired entries can already point elsewhere, so clear_leading finds
+    /// nothing. Every ordinary retirement must still have its initial stamp.
+    #[test]
+    fn import_retirement_waits_for_an_already_queued_replacement() {
+        let (guest, old, new) = (0x1b2040_0000, 0xffff_8019_9320_0000, 0xffff_8019_9400_0000);
+        let mut desired = Leads::new();
+        desired.set(guest, guest + 0x20_0000, new);
+        assert!(leading_ranges_with(&desired, old, 0x20_0000, |_| None).is_empty());
+        let mut retired = ImportRetirement::held();
+        retired.release(6, 4);
+        assert_eq!(retired.stamp, 4);
+        let mut takes = Takes::new();
+        takes.note(7, 3, 7);
+        let at = view(8, 7);
+        assert!(!retired.ready(&at, |s, d| takes.landed(s, d), false));
+        takes.note(8, 4, 8);
+        assert!(retired.ready(&view(9, 8), |s, d| takes.landed(s, d), false));
+    }
+
+    /// With a bounded two-flip completion lag, steady retirements occupy at
+    /// most that lag plus one arrival batch. Once use ends, all drain even
+    /// while unrelated table updates continue (the stored stamps stay fixed).
+    #[test]
+    fn import_retirement_graveyard_is_bounded_and_drains_after_use() {
+        const PER_FLIP: usize = 8;
+        const LAG: u64 = 2;
+        const FLIPS: u64 = 1000;
+        let mut grave: Vec<ImportRetirement> = Vec::new();
+        let mut takes = Takes::new();
+        let mut peak = 0;
+        for flip in 1..=FLIPS + LAG + 1 {
+            if flip <= FLIPS {
+                for _ in 0..PER_FLIP {
+                    let mut r = ImportRetirement::held();
+                    r.release(flip, flip);
+                    grave.push(r);
+                }
+            }
+            peak = peak.max(grave.len());
+            let done = flip.saturating_sub(LAG);
+            takes.note(flip, flip, done);
+            let at = view(flip + 1, done);
+            grave.retain_mut(|r| !r.ready(&at, |s, d| takes.landed(s, d), false));
+        }
+        assert!(peak <= PER_FLIP * (LAG as usize + 1));
+        assert!(grave.is_empty(), "unused imports must not become permanent after their fixed fences land");
+        assert_eq!(peak * 65536, PER_FLIP * (LAG as usize + 1) * 65536, "bounded pinned bytes for 64 KiB windows");
+    }
+
+    /// More late clears than the parked repair's old retry limit: each
+    /// republishes a real fence, and the final acknowledged one still frees.
+    #[test]
+    fn import_retirement_repeated_clears_do_not_become_permanent() {
+        let mut retired = ImportRetirement::held();
+        let mut takes = Takes::new();
+        for round in 1..=12 {
+            retired.release(round, round);
+            let seq = round * 2;
+            takes.note(seq, round, seq);
+            assert!(retired.ready(&view(seq + 1, seq), |s, d| takes.landed(s, d), false));
+            // A final reverse lookup may find another old reference: the
+            // production bury_again uses this same release for its new clear.
+        }
+        assert!(retired.ready(&view(25, 24), |s, d| takes.landed(s, d), false));
+    }
 }
 
 static GRAVEYARD: Mutex<Vec<Dead>> = Mutex::new(Vec::new());
@@ -971,7 +1137,7 @@ pub fn import_diag(guest: u64) -> String {
         .lock()
         .iter()
         .filter(|d| d.span.start <= page && page < d.span.end)
-        .map(|d| format!("{:#x}..{:#x} born flip {} held {} dev {:#x}", d.span.start, d.span.end, d.span.born, d.held, hal::buffer_address(d.span.buffer) + (page - d.span.start)))
+        .map(|d| format!("{:#x}..{:#x} born flip {} held {} dev {:#x}", d.span.start, d.span.end, d.span.born, d.retirement.held, hal::buffer_address(d.span.buffer) + (page - d.span.start)))
         .collect();
     // (The entry as last written: in play, a copy from the GPU waits behind its batches.)
     let entry = super::pagetable::written_entry(page);
@@ -1058,12 +1224,12 @@ fn backlog_census(oldest_open: u64, waiting: u64, now: std::time::Instant) {
         let g = GRAVEYARD.lock();
         for d in g.iter() {
             bytes += d.span.end - d.span.start;
-            if d.held {
+            if d.retirement.held {
                 held += 1;
-            } else if d.seq.is_none() {
+            } else if d.retirement.seq.is_none() {
                 gen_wait += 1;
-                oldest_needed = oldest_needed.min(d.generation);
-            } else if d.seq.is_some_and(|s| done < s) {
+                oldest_needed = oldest_needed.min(d.retirement.generation);
+            } else if d.retirement.seq.is_some_and(|s| done < s) || !super::pagetable::landed(d.retirement.stamp, done) {
                 gpu_wait += 1;
             }
         }
@@ -1553,37 +1719,39 @@ fn reap_dead_spans() {
     // driver's unpinning took up to tens of milliseconds a batch of them,
     // and a recording thread meeting a remap waits for that lock to bury
     // its windows); listed in FREEING meanwhile (`imports_may_cover`).
-    let free: Vec<Span> = {
+    let free: Vec<(Span, u32)> = {
         let mut g = GRAVEYARD.lock();
         let mut out = Vec::new();
         let mut i = 0;
         while i < g.len() {
             let d = &mut g[i];
-            if !d.held && d.seq.is_none() {
-                // (The untiling reads guest memory through imports in submissions of its own: those
-                // opened once every recording that may have named this one had ended.)
-                if d.uploads.is_none() && at.last_use(d.generation).is_some() {
-                    d.uploads = Some(at.opened);
-                }
-                d.seq = d.uploads.and_then(|u| at.last_use_after(d.generation, super::images::Uploads { batched: 0, ..u }));
-            }
-            if !d.held && d.seq.is_some_and(|s| at.done >= s) && !DEVICE_LOST.load(Ordering::Relaxed) {
-                out.push(g.swap_remove(i).span);
+            if d.retirement.ready(&at, super::pagetable::landed, DEVICE_LOST.load(Ordering::Relaxed)) {
+                let d = g.swap_remove(i);
+                out.push((d.span, d.rounds));
             } else {
                 i += 1;
             }
         }
         GRAVEYARD_LEN.store(g.len() as u64, Ordering::Release);
         if !out.is_empty() {
-            FREEING.lock().extend(out.iter().map(|s| (s.start, s.end, s.alias)));
+            FREEING.lock().extend(out.iter().map(|(s, _)| (s.start, s.end, s.alias)));
         }
         out
     };
     if free.is_empty() {
         return;
     }
-    for span in &free {
-        // (Nothing may lead into it now: GPUVM faults in freed imports, `DS_PT_FREE_CHECK`.)
+    for (span, rounds) in free {
+        // Nothing may lead into it now: entries that still do are cleared (to the zero page) and
+        // it is buried again (`bury_again`). A card that read one once the memory was gone lost
+        // the device (GPUVM fault in a freed import, a title, 2026-12-27).
+        // (Looked up and cleared in one step: `pagetable::clear_leading`.)
+        let (leads, stamp) = super::pagetable::clear_leading(hal::buffer_address(span.buffer), span.end - span.start);
+        if !leads.is_empty() {
+            bury_again(span, rounds, &leads, stamp);
+            continue;
+        }
+        // (`DS_PT_FREE_CHECK`: the entries themselves, as a second opinion.)
         super::pagetable::check_at_free(span.start, span.end, hal::buffer_address(span.buffer), span.end - span.start);
         hal::note_gpu_freed(span.buffer);
         let t = std::time::Instant::now();
@@ -1601,6 +1769,56 @@ fn reap_dead_spans() {
             f.swap_remove(k);
         }
     }
+}
+
+/// Final checks that found old table addresses: [checks, pages cleared].
+pub static LEADING_AT_FREE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// An import taken for its free with guest ranges `leads` still leading into it, their entries'
+/// clears queued by `stamp` (`pagetable::clear_leading`): back to the graveyard, freed once a batch
+/// that took the clears is done (`pagetable::landed`) and a look then finds none leading into it;
+/// No retry count makes an import permanent: after the last producer and
+/// its acknowledged clear, the next eligible pass frees it.
+fn bury_again(span: Span, rounds: u32, leads: &[(u64, u64)], stamp: u64) {
+    let pages: u64 = leads.iter().map(|&(a, b)| (b - a) >> rdna::translate::PT_PAGE_SHIFT).sum();
+    let generation = SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let n = LEADING_AT_FREE[0].fetch_add(1, Ordering::Relaxed);
+    LEADING_AT_FREE[1].fetch_add(pages, Ordering::Relaxed);
+    if n < 200 {
+        let list: Vec<String> = leads.iter().take(4).map(|&(a, b)| format!("{a:#x}..{b:#x}")).collect();
+        crate::warn!(
+            "gpu: import {:#x}..{:#x} at its free: {} pages' entries still lead into it ({}{}): cleared (queue stamp {stamp}), freed once a batch that took them is done (round {})",
+            span.start,
+            span.end,
+            pages,
+            list.join(", "),
+            if leads.len() > 4 { ", ..." } else { "" },
+            rounds.saturating_add(1)
+        );
+    }
+    {
+        let mut f = FREEING.lock();
+        if let Some(k) = f.iter().position(|&r| r == (span.start, span.end, span.alias)) {
+            f.swap_remove(k);
+        }
+    }
+    let mut retirement = ImportRetirement::held();
+    retirement.release(generation, stamp);
+    let mut g = GRAVEYARD.lock();
+    g.push(Dead { span, retirement, rounds: rounds.saturating_add(1) });
+    GRAVEYARD_LEN.store(g.len() as u64, Ordering::Release);
+}
+
+/// The status line's part for `bury_again`.
+pub(crate) fn leading_at_free_status() -> String {
+    let (ranges, longest, looks, ms) = super::pagetable::leads_kept();
+    let v: Vec<u64> = LEADING_AT_FREE.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+    format!(
+        "imports with entries leading into them at their free: {} times, {} pages cleared; ranges listed for the table {ranges} (the longest {} MiB: every look starts that far below), looks {looks} in {ms} ms",
+        v[0],
+        v[1],
+        longest >> 20
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -3027,6 +3245,14 @@ fn note_table_reader(addr: u64, tr: &super::shaders::Translated) {
     }
 }
 
+/// `f` with the windows listed now, looked up by guest address as `window_of` does, under the list's
+/// read lock (held throughout: `pagetable::clear_leading`).
+pub(super) fn with_windows<R>(f: impl FnOnce(&dyn Fn(u64) -> Option<(u64, u64, u64)>) -> R) -> R {
+    let l = spans_read();
+    let look = |a: u64| l.iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, hal::buffer_address(s.buffer)));
+    f(&look)
+}
+
 /// The valid import window over guest address `a`: (start, end, device
 /// address, buffer, the flip it was imported at), without importing.
 pub(super) fn window_buffer_of(a: u64) -> Option<(u64, u64, u64, hal::Buffer, u64)> {
@@ -3329,7 +3555,7 @@ fn revalidate_spans() {
         gy.extend(dead.into_iter().map(|mut span| {
             span.valid = false;
             hal::note_gpu_dropped(span.buffer);
-            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true }
+            Dead { span, retirement: ImportRetirement::held(), rounds: 0 }
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
@@ -3483,7 +3709,7 @@ fn rejoin_pieces() {
         gy.extend(dead.into_iter().map(|mut span| {
             span.valid = false;
             hal::note_gpu_dropped(span.buffer);
-            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true }
+            Dead { span, retirement: ImportRetirement::held(), rounds: 0 }
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
@@ -3631,11 +3857,13 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
     // Buried now the table no longer leads to them (the maps and clears
     // above apply before the next batch): batches begun until now may still
     // reach them through it.
+    // Fixed after all replacements/clears above, even when the reverse lookup
+    // already sees no old address. Desired CPU state is not GPU visibility.
+    let stamp = super::pagetable::queued_stamp();
     let generation = SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let mut gy = GRAVEYARD.lock();
-    for d in gy.iter_mut().filter(|d| d.held && ranges_dead.iter().any(|r| r.buffer == d.span.buffer)) {
-        d.held = false;
-        d.generation = generation;
+    for d in gy.iter_mut().filter(|d| d.retirement.held && ranges_dead.iter().any(|r| r.buffer == d.span.buffer)) {
+        d.retirement.release(generation, stamp);
     }
 }
 
@@ -5354,7 +5582,7 @@ fn evict_cold_imports() {
         gy.extend(dead.into_iter().map(|mut span| {
             span.valid = false;
             hal::note_gpu_dropped(span.buffer);
-            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true }
+            Dead { span, retirement: ImportRetirement::held(), rounds: 0 }
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
@@ -5863,7 +6091,7 @@ fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, me
         gy.extend(dead.into_iter().map(|mut span| {
             span.valid = false;
             hal::note_gpu_dropped(span.buffer);
-            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true }
+            Dead { span, retirement: ImportRetirement::held(), rounds: 0 }
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
@@ -8001,6 +8229,8 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
     } else {
         super::pagetable::pending_for(seq, XQ_SUBMITTED.load(Ordering::Acquire))?
     };
+    // (Numbered before, in `push_batch`: the take is this batch's, `pagetable::landed`.)
+    super::pagetable::note_take(seq);
     // (Texture uploads first, as when they were submitted ahead of the batch; with a compute queue,
     // which `on_c` implies, still by themselves: `images::uploads_for`.)
     let uploads = super::images::uploads_for(seq, !on_c);
@@ -8917,6 +9147,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                     return;
                 }
             };
+            // (The copy goes ahead of the first batch's commands.)
+            super::pagetable::note_take(specs[i].0);
             let uploads = super::images::uploads_for(specs[j - 1].0, true);
             note_unstamped(specs[i].0, table.is_some());
             let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
@@ -8954,6 +9186,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 return;
             }
         };
+        // (The copy goes ahead of the first batch's commands.)
+        super::pagetable::note_take(specs[i].0);
         // (Texture uploads recorded batched ahead of them, as `submit_batch`
         // has them: the batches may use those images.)
         let uploads = super::images::uploads_for(specs[j - 1].0, true);

@@ -75,6 +75,7 @@ pub use mem::exports_fit;
 pub mod tess;
 pub mod native;
 pub(crate) mod relative;
+mod softf64;
 pub use relative::loops_count;
 #[cfg(test)]
 mod wellformed;
@@ -1224,6 +1225,9 @@ pub mod tr_set {
     pub const WATCHDOG_REGS: u32 = 1 << 18;
     /// Split-word page-table span checks and entry offsets ([`super::pt_index32`]); default off.
     pub const PT_INDEX32: u32 = 1 << 19;
+    /// Runtime binding policy: read-only DIM0 tables use one two-dimensional view.
+    /// Kept in the specialization so reference and keyed bindings never share a store key.
+    pub const TABLE_DIM_KEYS: u32 = 1 << 20;
 }
 
 thread_local! {
@@ -1446,6 +1450,9 @@ impl Spec {
         }
         if self.tr_set & tr_set::WATCHDOG_REGS != 0 {
             0x5744_5247_u32.hash(state);
+        }
+        if self.tr_set & tr_set::TABLE_DIM_KEYS != 0 {
+            0x5442_4c32_u32.hash(state);
         }
         if native_waves() {
             0x0a71_4e3a_u32.hash(state);
@@ -1980,7 +1987,8 @@ pub const GDS_ORDER_BYTES: u32 = 256;
 /// ns a block), a walk's 584 ms frame; level loads (2026-10-12/13) and a
 /// 9-level tour (2026-11-11) at 2^14 stopped nothing.
 /// Whether f64 VALU operations translate as Float64 arithmetic (the runtime sets it once with
-/// the device's `shaderFloat64`; Metal has none); else they are unsupported (a warning).
+/// the device's `shaderFloat64`; Metal has none); else in 64-bit integers ([`softf64`]; the square
+/// roots are unsupported there, a warning).
 static FLOAT64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn set_float64(on: bool) {
     FLOAT64.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -2517,9 +2525,10 @@ pub fn pick_info_offset(plan: &Plan, r: usize) -> Option<u32> {
     l.is[r][0].then(|| lod_info_offset(plan) + IMAGE_TABLE_LEN * (l.all()[0] + l.before[r][1]))
 }
 
-/// Whether `x` is an image table whose entries a draw's records pick (`Plan::table_picks`).
+/// Whether `x` is an image table whose entries a draw's records pick (`Plan::table_picks`), or a
+/// dispatch's workgroups (`Plan::group_tables`).
 fn picked_table(plan: &Plan, x: &crate::analysis::Resource) -> bool {
-    x.kind == ResKind::ImageTable && x.table.is_some_and(|pc| plan.table_picks.contains_key(&pc))
+    x.kind == ResKind::ImageTable && x.table.is_some_and(|pc| plan.table_picks.contains_key(&pc) || plan.group_tables.contains_key(&pc))
 }
 
 /// Dwords per resource in the address block (`Spec::addresses`): the
@@ -3034,6 +3043,8 @@ pub(crate) struct T<'a> {
     pub base: Option<Word>,
     /// The ray intersection function, once an instruction calls it (`bvh`).
     pub bvh_fn: Option<bvh::BvhFn>,
+    /// The f64 operations made of integers ([`softf64`]) this program calls.
+    f64_fns: softf64::Functions,
     /// [`BVH_SET`]'s import, once an instruction uses it.
     pub bvh_set: Option<Word>,
     /// `Spec::batched`: this workgroup's x within its command, and its
@@ -6239,8 +6250,23 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // for a wave64, of the 32 every compute program has for a wave32).
     // (A mesh stage's program opens by turning on its lanes: no mask read. One that reads masks
     // as values, a geometry half counting its output with ballots (a text program), runs in real
-    // waves where its subgroups are its waves of 64, `Spec::wave_sg64`.)
-    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || spec.wave_sg64 && spec.fused_back != 0) && !one_wave && !exact_waves && needs_masks();
+    // waves where its subgroups are its waves of 64, `Spec::wave_sg64`, or pair waves without
+    // those: Gran Turismo 7's text on Metal.)
+    // (Pair waves also for lane reads where the waves have parted: only blocks the whole workgroup
+    // runs exchange between barriers, `T::wave_read`, and elsewhere a read stayed in its own half.)
+    let parted_reads = || {
+        spec.wave64
+            && !spec.wave_sg64
+            && pair_waves_refusal(spec, code, structured, one_wave).is_none()
+            && {
+                let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec), starts_full(spec, code));
+                code.iter().any(|i| matches!(i.base_name(), Some("v_readlane_b32" | "v_readfirstlane_b32")) && !u.is_uniform(i.pc))
+            }
+    };
+    // (And a single wave of 64 started with lanes off that would run in lockstep, as real waves do
+    // below: counts of its EXEC took in one lane alone.)
+    let parted_pair = one_wave && lockstep && spec.partial && spec.wave64 && !spec.wave_sg64 && pair_waves_refusal(spec, code, structured, one_wave).is_none();
+    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || (spec.wave_sg64 || spec.pair_waves) && spec.fused_back != 0) && !exact_waves && (parted_pair || !one_wave && (needs_masks() || parted_reads()));
     let masked_waves_why = if masked_waves { real_waves_refusal(spec, code, structured, one_wave) } else { None };
     // Without subgroups of 64: each wave a pair of subgroups of 32, where it can be.
     let (pair, pair_why) = match masked_waves_why {
@@ -6463,6 +6489,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         zero_addr: None,
         base: None,
         bvh_fn: None,
+        f64_fns: Default::default(),
         bvh_set: None,
         bvh_lists: if bvh::list_end(spec) { bvh::list_reads(code) } else { Default::default() },
         batch_wg: None,
@@ -7235,6 +7262,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     }
     ok(tr.b.end_function())?;
     bvh::emit_function(&mut tr)?;
+    softf64::emit_functions(&mut tr)?;
 
     let model = match spec.stage {
         Stage::Vertex => ExecutionModel::Vertex,
@@ -13442,7 +13470,15 @@ pub(crate) mod tests {
         let Ok(bin) = std::env::var("MESH_BIN") else { return };
         let bytes = std::fs::read(bin).unwrap();
         let words: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
-        let code = crate::decode_program(&words).unwrap();
+        let mut code = crate::decode_program(&words).unwrap();
+        // (`MESH_BACK=<back half's .bin>`: joined 0x400 past the front half's start, as the runtime does.)
+        let back = std::env::var("MESH_BACK").ok().map(|b| std::fs::read(b).unwrap());
+        if let Some(b) = &back {
+            let words: Vec<u32> = b.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let b = crate::decode_program(&words).unwrap();
+            code = crate::pcflow::link_decoded(crate::pcflow::front_half(&code), &[(0x400, &b[..])]).unwrap();
+            crate::pcflow::branch_to_back_half(&mut code, 0x400);
+        }
         let users: u16 = std::env::var("MESH_USERS").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
         let rsrc2 = std::env::var("MESH_RSRC2").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
         let plan = crate::analysis::analyze(&code, users, 8);
@@ -13453,6 +13489,10 @@ pub(crate) mod tests {
         spec.ngg_mesh = true;
         spec.wave64 = true;
         spec.cs_rsrc2 = mesh::ngg_rsrc2(rsrc2);
+        if back.is_some() {
+            spec.fused_back = 0x400;
+            spec.cs_rsrc2 = mesh::ngg_lds_rsrc2(rsrc2, &code);
+        }
         // (`MESH_RES`: the stored group's resource tokens, `b<format>/<dst_sel>`, `i<dim>/<class>/<depth>`, `s`.)
         if let Ok(r) = std::env::var("MESH_RES") {
             let dims = [ImageDim::D1, ImageDim::D2, ImageDim::D3, ImageDim::Cube, ImageDim::D1Array, ImageDim::D2Array, ImageDim::D2Msaa, ImageDim::D2MsaaArray, ImageDim::CubeArray, ImageDim::D3OrD2];
@@ -13477,8 +13517,10 @@ pub(crate) mod tests {
                 })
                 .collect();
         }
-        for sg64 in [false, true] {
+        for (sg64, pair) in [(false, false), (true, false), (false, true)] {
             spec.wave_sg64 = sg64;
+            spec.pair_waves = pair;
+            eprintln!("subgroups of 64 {sg64}, pairs {pair}:");
             let out = translate(&code, &plan, &spec).unwrap();
             println!("wave_sg64 {sg64}: lockstep {} wave masks {} sg_waves {} asks 64 {} warnings {:?}", out.lockstep, out.wave_masks, out.sg_waves, asks_wave_subgroups(&out.spirv), out.warnings);
             if sg64 {
@@ -13895,7 +13937,13 @@ pub(crate) mod tests {
         // Without subgroups of 64: as before.
         spec.wave_sg64 = false;
         let out = translate(&code, &plan, &spec).unwrap();
-        assert!(!asks_wave_subgroups(&out.spirv));
+        assert!(!out.pair_waves && !asks_wave_subgroups(&out.spirv));
+        // As pairs of subgroups of 32 where the device has those (Metal).
+        spec.pair_waves = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(out.pair_waves && !asks_wave_subgroups(&out.spirv));
+        spec.pair_waves = false;
         // A mesh stage that is no joined pair keeps its mode where subgroups of 64 are given.
         spec.wave_sg64 = true;
         spec.fused_back = 0;
@@ -15638,7 +15686,7 @@ pub(crate) mod tests {
 
     /// f64 arithmetic (Ghost of Yotei's (a * b) / c - b in doubles: v_cvt_f64_i32, v_rcp_f64,
     /// v_mul_f64, v_fma_f64 with a negated source, then v_cvt_f32_f64; a compare with 0) with `float64`: Float64
-    /// operations, no warnings, valid SPIR-V; without it they are unsupported.
+    /// operations, no warnings, valid SPIR-V; without it the same in integers, and no Float64.
     #[test]
     fn f64_arithmetic() {
         let words = [0x7E06_0907, 0x7E0A_0901, 0x7E02_090A, 0x7E06_5F03, 0xD565_0005, 0x0002_0305, 0xD54C_0001, 0x8406_0705, 0x7E02_1F01, 0xD422_006B, 0x0000_C880, 0xBF81_0000];
@@ -15656,7 +15704,10 @@ pub(crate) mod tests {
         let m = rspirv::dr::load_words(&o.spirv).unwrap();
         assert!(m.capabilities.iter().any(|i| i.operands[0] == rspirv::dr::Operand::Capability(spirv::Capability::Float64)));
         let o = translate(&code, &plan, &spec).unwrap();
-        assert!(o.warnings.iter().any(|w| w.contains("unsupported v_rcp_f64")), "{:?}", o.warnings);
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        spirv_val(&o.spirv).unwrap();
+        let m = rspirv::dr::load_words(&o.spirv).unwrap();
+        assert!(!m.capabilities.iter().any(|i| i.operands[0] == rspirv::dr::Operand::Capability(spirv::Capability::Float64)));
     }
 
     /// 64-bit LDS atomics (add and subtract with the low dword's carry into the high one, the

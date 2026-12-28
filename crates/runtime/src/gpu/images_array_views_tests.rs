@@ -1,5 +1,14 @@
 use super::*;
 
+#[cfg(gpu_vulkan)]
+fn test_memory() -> hal::ImageMemory {
+    super::super::slab::Mem::test_empty()
+}
+#[cfg(gpu_metal)]
+fn test_memory() -> hal::ImageMemory {
+    Default::default()
+}
+
 fn array_key(format: hal::Format, layers: u32) -> ImageKey {
     ImageKey { base: 0x7300_0000, format, width: 32, height: 32, layers, levels: 1, ty3d: false, cube: false, samples: 1 }
 }
@@ -14,7 +23,7 @@ fn compatible_color_arrays_merge_across_view_formats() {
             source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
             write_gen: 1, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None,
             mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: Some(layout), overwritten: false,
-            writer: 0, mem: super::super::slab::Mem::test_empty(), bytes: 0, used: UseStamp::new(1) });
+            writer: 0, mem: test_memory(), bytes: 0, used: UseStamp::new(1) });
         im.by_base.entry(key.base).or_default().push(key);
     }
     for (from, to) in [(hal::Format::R8_UNORM, hal::Format::R8_SRGB), (hal::Format::R8_SRGB, hal::Format::R8_UNORM)] {

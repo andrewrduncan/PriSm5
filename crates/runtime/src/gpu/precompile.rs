@@ -356,12 +356,12 @@ fn live_jobs() -> Vec<(u32, Job)> {
 fn gfx_specs(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) -> Option<(Spec, Option<Spec>)> {
     let v = &r.vs_seen;
     // Exact records already carry graphics mode bits. Compute defaults would change their keys.
-    let vs = match &v.exact {
+    let mut vs = match &v.exact {
         Some(words) => Spec::from_words(words)?,
         None => Spec { learn: v.learn, ..super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone(), v.pos_xform)? },
     };
     if vs.stage != rdna::translate::Stage::Vertex { return None; }
-    let ps = match &r.ps_seen {
+    let mut ps = match &r.ps_seen {
         Some(p) if r.ps != 0 => {
             let spec = match &p.exact {
                 Some(words) => Spec::from_words(words)?,
@@ -372,6 +372,8 @@ fn gfx_specs(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) -> Option<(Spec, Option<
         }
         _ => None,
     };
+    super::shaders::table_policy_spec(&mut vs);
+    if let Some(ps) = ps.as_mut() { super::shaders::table_policy_spec(ps); }
     Some((vs, ps))
 }
 
@@ -3033,7 +3035,9 @@ mod tests {
         let line = format_gfx(&r);
         let parse = |line: &str| parse_gfx(line.trim_end().strip_prefix("G ").unwrap());
         assert!(parse(&line).as_ref() == Some(&r));
-        assert_eq!(gfx_specs(&parse(&line).unwrap(), 0, 0).unwrap().0, spec);
+        let mut current = spec.clone();
+        super::super::shaders::table_policy_spec(&mut current);
+        assert_eq!(gfx_specs(&parse(&line).unwrap(), 0, 0).unwrap().0, current);
         let pixel = Spec { stage: rdna::translate::Stage::Fragment, user_sgprs: 12,
             user_base: 8, barycentric: true, bary_gs: true, pops_interlock: true,
             ..Spec::compute([1, 1, 1]) };
@@ -3043,7 +3047,9 @@ mod tests {
         let with_pixel = GfxRecipe { ps: 0x123456, ps_seen: Some(pixel_seen), ..r.clone() };
         let back = parse(&format_gfx(&with_pixel)).unwrap();
         assert!(back == with_pixel);
-        assert_eq!(gfx_specs(&back, 0, 0).unwrap().1, Some(pixel));
+        let mut current_pixel = pixel;
+        super::super::shaders::table_policy_spec(&mut current_pixel);
+        assert_eq!(gfx_specs(&back, 0, 0).unwrap().1, Some(current_pixel));
         assert!(parse(&line.replace("z1", "z3")).is_none());
         assert!(parse(&line.replace("/100", "/104")).is_none());
         assert!(parse(&line.replace(&format!("{:016x}", r.vs), "0000000000000001")).is_none());

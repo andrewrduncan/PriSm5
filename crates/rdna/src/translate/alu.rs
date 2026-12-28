@@ -1559,9 +1559,23 @@ fn vsrc64(tr: &mut T, ins: &Inst, op: u16) -> R<(Word, Word)> {
 /// sign-extended to 64 bits (read as a double's bits, as the hardware does), an inline float
 /// constant as that double, a literal as the high dword (the low one zero); then abs and neg.
 fn f64src(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
-    let op = v.src[k];
     let f64t = tr.b.type_float(64, None);
-    let (lo, hi) = match op {
+    let (lo, hi) = f64pair(tr, ins, v, k)?;
+    let w = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
+    let mut x = e(tr.b.bitcast(f64t, None, w))?;
+    if v.abs >> k & 1 != 0 {
+        x = tr.glsl1(f64t, GLOp::FAbs, x)?;
+    }
+    if v.neg >> k & 1 != 0 {
+        x = e(tr.b.f_negate(f64t, None, x))?;
+    }
+    Ok(x)
+}
+
+/// [`f64src`]'s bits before abs and neg: (low, high) dword.
+fn f64pair(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<(Word, Word)> {
+    let op = v.src[k];
+    Ok(match op {
         240..=248 => {
             let x: f64 = [0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0, 0.15915494309189535][(op - 240) as usize];
             let b = x.to_bits();
@@ -1572,16 +1586,60 @@ fn f64src(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
             (tr.u(0), l)
         }
         _ => vsrc64(tr, ins, op)?,
-    };
-    let w = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
-    let mut x = e(tr.b.bitcast(f64t, None, w))?;
+    })
+}
+
+/// [`f64src`] as a u64 of the double's bits, abs and neg applied (`softf64`).
+fn f64bits(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
+    let (lo, mut hi) = f64pair(tr, ins, v, k)?;
     if v.abs >> k & 1 != 0 {
-        x = tr.glsl1(f64t, GLOp::FAbs, x)?;
+        let m = tr.u(0x7FFF_FFFF);
+        hi = e(tr.b.bitwise_and(tr.t.u32, None, hi, m))?;
     }
     if v.neg >> k & 1 != 0 {
-        x = e(tr.b.f_negate(f64t, None, x))?;
+        let m = tr.u(0x8000_0000);
+        hi = e(tr.b.bitwise_xor(tr.t.u32, None, hi, m))?;
     }
-    Ok(x)
+    to64(tr, lo, hi)
+}
+
+/// [`f64_op`] without the device's doubles. False: an operation not done that way.
+fn soft_f64_op(tr: &mut T, ins: &Inst, v: &V, name: &str) -> R<bool> {
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
+    let s = match name {
+        "v_cvt_f64_i32" | "v_cvt_f64_u32" | "v_cvt_f64_f32" => {
+            let a = if name == "v_cvt_f64_f32" {
+                let a = fsrc(tr, ins, v, 0)?;
+                tr.to_u(a)?
+            } else {
+                usrc(tr, ins, v, 0)?
+            };
+            vec![e(tr.b.u_convert(u64t, None, a))?]
+        }
+        _ => {
+            let n = match name {
+                "v_fma_f64" => 3,
+                "v_mul_f64" | "v_add_f64" | "v_min_f64" | "v_max_f64" => 2,
+                _ => 1,
+            };
+            (0..n).map(|k| f64bits(tr, ins, v, k)).collect::<R<Vec<_>>>()?
+        }
+    };
+    let Some(r) = super::softf64::op(tr, name, &s)? else { return Ok(false) };
+    if matches!(name, "v_cvt_i32_f64" | "v_cvt_u32_f64") {
+        let r = e(tr.b.u_convert(u, None, r))?;
+        uout(tr, v, r)?;
+        return Ok(true);
+    }
+    let r = if v.clamp { super::softf64::clamp01(tr, r)? } else { r };
+    let (lo, hi) = from64(tr, r)?;
+    let en = write_enable(tr, v)?;
+    for (k, x) in [lo, hi].into_iter().enumerate() {
+        let old = tr.vreg(v.dst as u32 + k as u32)?;
+        let nv = e(tr.b.select(u, None, en, x, old))?;
+        tr.set_vreg_raw(v.dst as u32 + k as u32, nv)?;
+    }
+    Ok(true)
 }
 
 /// f64 VALU operations (`super::float64`): sources as doubles (`f64src`; 32-bit ones for the
@@ -2341,6 +2399,21 @@ fn fminmax(tr: &mut T, a: Word, b: Word, max: bool) -> R<Word> {
     e(tr.b.select(f, None, eq, z, m))
 }
 
+/// [`fminmax`] for values of `ty` ([`f16_ty`]'s): -0 is below +0 there too (Apple's GPUs give
+/// either). The f32 steps on the exact widenings where the device has no such order of its own.
+fn fminmax16(tr: &mut T, ty: Word, a: Word, b: Word, max: bool) -> R<Word> {
+    let f = tr.t.f32;
+    if native(Native::MinMax) {
+        return tr.glsl2(ty, if max { GLOp::NMax } else { GLOp::NMin }, a, b);
+    }
+    if ty == f {
+        return fminmax(tr, a, b, max);
+    }
+    let (a, b) = (e(tr.b.f_convert(f, None, a))?, e(tr.b.f_convert(f, None, b))?);
+    let m = fminmax(tr, a, b, max)?;
+    e(tr.b.f_convert(ty, None, m))
+}
+
 fn fmed3(tr: &mut T, a: Word, b: Word, c: Word) -> R<Word> {
     let f = tr.t.f32;
     if native(Native::MinMax) {
@@ -2476,6 +2549,11 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     }
                     _ => fcmp(tr, a, b, cmp)?,
                 }
+            }
+            (_, "f64") if !matches!(cmp, "class" | "f" | "tru") => {
+                let a = f64bits(tr, ins, &v, 0)?;
+                let b = f64bits(tr, ins, &v, 1)?;
+                super::softf64::cmp(tr, a, b, cmp)?
             }
             // 16-bit compares (f16 halves widen exactly to f32).
             (_, "f16") if cmp != "class" && ops16() => {
@@ -2909,8 +2987,8 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 let r = match name {
                     "v_pk_add_f16" => e(tr.b.f_add(h, None, x[0], x[1]))?,
                     "v_pk_mul_f16" => e(tr.b.f_mul(h, None, x[0], x[1]))?,
-                    "v_pk_min_f16" => tr.glsl2(h, GLOp::NMin, x[0], x[1])?,
-                    "v_pk_max_f16" => tr.glsl2(h, GLOp::NMax, x[0], x[1])?,
+                    "v_pk_min_f16" => fminmax16(tr, h, x[0], x[1], false)?,
+                    "v_pk_max_f16" => fminmax16(tr, h, x[0], x[1], true)?,
                     "v_pk_fma_f16" => fma(tr, h, x[0], x[1], x[2])?,
                     _ => {
                         let c = half_as(tr, h, old.unwrap(), hi)?;
@@ -3021,20 +3099,20 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let a = fsrc16_as(tr, ins, &v, 0, h)?;
             let b = fsrc16_as(tr, ins, &v, 1, h)?;
             let r = match name {
-                "v_min_f16" => tr.glsl2(h, GLOp::NMin, a, b)?,
-                "v_max_f16" => tr.glsl2(h, GLOp::NMax, a, b)?,
+                "v_min_f16" => fminmax16(tr, h, a, b, false)?,
+                "v_max_f16" => fminmax16(tr, h, a, b, true)?,
                 _ => {
                     let c = fsrc16_as(tr, ins, &v, 2, h)?;
                     match name {
                         "v_med3_f16" if native(Native::Trinary16) => native_med3(tr, h, a, b, c)?,
                         _ if native(Native::Trinary16) => trinary(tr, h, if name == "v_min3_f16" { Trinary::Min } else { Trinary::Max }, a, b, c)?,
                         "v_min3_f16" => {
-                            let m = tr.glsl2(h, GLOp::NMin, a, b)?;
-                            tr.glsl2(h, GLOp::NMin, m, c)?
+                            let m = fminmax16(tr, h, a, b, false)?;
+                            fminmax16(tr, h, m, c, false)?
                         }
                         "v_max3_f16" => {
-                            let m = tr.glsl2(h, GLOp::NMax, a, b)?;
-                            tr.glsl2(h, GLOp::NMax, m, c)?
+                            let m = fminmax16(tr, h, a, b, true)?;
+                            fminmax16(tr, h, m, c, true)?
                         }
                         _ if h != f => {
                             // (The f32 steps on the exact widenings.)
@@ -3935,12 +4013,15 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             }
             uout(tr, &v, r)?;
         }
-        // ---- f64 arithmetic, with the device's Float64 (`super::float64`; Metal has none): the
-        // operands' register pairs as doubles, the result back in a pair.
-        "v_cvt_f64_i32" | "v_cvt_f64_u32" | "v_cvt_f64_f32" | "v_cvt_i32_f64" | "v_cvt_u32_f64" | "v_rcp_f64" | "v_rsq_f64" | "v_sqrt_f64" | "v_mul_f64" | "v_add_f64" | "v_fma_f64" | "v_min_f64" | "v_max_f64" | "v_trunc_f64" | "v_floor_f64" | "v_ceil_f64" | "v_rndne_f64" | "v_fract_f64"
-            if super::float64() =>
-        {
-            f64_op(tr, ins, &v, name)?;
+        // ---- f64 arithmetic, with the device's Float64 (`super::float64`), or in integers
+        // (`super::softf64`; Metal has none): the operands' register pairs as doubles, the result
+        // back in a pair.
+        "v_cvt_f64_i32" | "v_cvt_f64_u32" | "v_cvt_f64_f32" | "v_cvt_i32_f64" | "v_cvt_u32_f64" | "v_rcp_f64" | "v_rsq_f64" | "v_sqrt_f64" | "v_mul_f64" | "v_add_f64" | "v_fma_f64" | "v_min_f64" | "v_max_f64" | "v_trunc_f64" | "v_floor_f64" | "v_ceil_f64" | "v_rndne_f64" | "v_fract_f64" => {
+            if super::float64() {
+                f64_op(tr, ins, &v, name)?;
+            } else if !soft_f64_op(tr, ins, &v, name)? {
+                unsupported(tr, ins);
+            }
         }
         "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
             let s = usrc(tr, ins, &v, 0)?;

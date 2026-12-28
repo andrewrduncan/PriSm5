@@ -478,6 +478,9 @@ impl Lifter<'_> {
             M::Vdppd => self.vdppd(i),
             M::Vpmaskmovd | M::Vmaskmovps => self.vmaskmov(i, 2),
             M::Vpmaskmovq | M::Vmaskmovpd => self.vmaskmov(i, 3),
+            M::Vgatherdps | M::Vpgatherdd => self.gather(i, 2),
+            M::Vgatherdpd | M::Vpgatherdq => self.gather(i, 3),
+            M::Pclmulqdq | M::Vpclmulqdq => self.pclmul(i),
             M::Vcvtph2ps => self.vcvtph2ps(i),
             M::Vcvtps2ph => self.vcvtps2ph(i),
             M::Vpsadbw => self.vpsadbw(i),
@@ -1890,6 +1893,71 @@ impl Lifter<'_> {
         if !store {
             self.clear_upper(i);
         }
+        Ok(())
+    }
+
+    /// The gathers with 32-bit indices: lane k of the destination from base + index[k] * scale
+    /// where the top bit of the mask's lane k is set, else as it was; the mask then zero.
+    /// (The three registers are different ones, or x86 raises #UD.)
+    fn gather(&mut self, i: &Instruction, size: u32) -> R<()> {
+        let (Some(idx), Some(mask)) = (vnum(i.memory_index()), vnum(i.op_register(2))) else {
+            return Err(Unsupported(format!("{:?}: gather operands", i.code())));
+        };
+        let scale = i.memory_index_scale().trailing_zeros();
+        let base = self.addr_reg(i)?;
+        self.a.mov(true, T5, base);
+        let per = 16 >> size;
+        for h in 0..if Self::wide(i) { 2 } else { 1 } {
+            let m = self.vsrc(i, 2, h, V1)?;
+            let old = self.vsrc(i, 0, h, V2)?;
+            if old != V2 {
+                self.a.mov_v(V2, old);
+            }
+            for k in 0..per {
+                let skip = self.a.label();
+                self.a.umov(size, T0, m, k);
+                self.a.tbz(T0, (8 << size) - 1, skip);
+                let n = h * per + k;
+                let x = if n < 4 {
+                    host::xmm(idx)
+                } else {
+                    self.a.ldr_q(V0, host::CPU, Self::hi_off(idx) as u32);
+                    V0
+                };
+                self.a.smov(2, T0, x, n % 4);
+                self.a.add_sh(true, T1, T5, T0, crate::a64::Shift::Lsl, scale);
+                self.a.ld1_lane(size, V2, k, T1);
+                self.a.bind(skip);
+            }
+            self.vdst(i, h, V2)?;
+        }
+        self.a.zero_v(host::xmm(mask));
+        self.a.str(Size::X, ZR, host::CPU, Self::hi_off(mask));
+        self.a.str(Size::X, ZR, host::CPU, Self::hi_off(mask) + 8);
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// Carry-less multiply of one 64-bit half of each source (imm8 bits 0 and 4).
+    fn pclmul(&mut self, i: &Instruction) -> R<()> {
+        if Self::wide(i) {
+            return Err(Unsupported(format!("{:?}: 256 bits", i.code())));
+        }
+        let first = i.op_count() - 3;
+        let imm = i.immediate(i.op_count() - 1);
+        let mut x = self.vsrc(i, first, 0, V0)?;
+        let mut y = self.vsrc(i, first + 1, 0, V1)?;
+        if imm & 1 != 0 {
+            self.a.ext(true, V0, x, x, 8);
+            x = V0;
+        }
+        if imm & 0x10 != 0 {
+            self.a.ext(true, V1, y, y, 8);
+            y = V1;
+        }
+        self.a.pmull_1q(V2, x, y);
+        self.vdst(i, 0, V2)?;
+        self.clear_upper(i);
         Ok(())
     }
 
