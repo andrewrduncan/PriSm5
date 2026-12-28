@@ -1220,8 +1220,8 @@ impl<'a, E: Env> Group<'a, E> {
                 let value = match name {
                     "v_pk_add_f16" => a + b,
                     "v_pk_mul_f16" => a * b,
-                    "v_pk_min_f16" => a.min(b),
-                    "v_pk_max_f16" => a.max(b),
+                    "v_pk_min_f16" => fmin(a as f32, b as f32) as f64,
+                    "v_pk_max_f16" => fmax(a as f32, b as f32) as f64,
                     "v_pk_fma_f16" => a * b + self.fsrc16(w, ins, &v, 2, lane)? as f64,
                     _ => unreachable!(),
                 };
@@ -1839,6 +1839,22 @@ impl<'a, E: Env> Group<'a, E> {
                         (old & 0xFFFF_0000) | r
                     }
                 }
+                "v_pk_fmac_f16" => {
+                    if ins.enc != Enc::Vop2 || v.sdwa.is_some() {
+                        return Err(format!("{:#x}: {name} in this encoding not emulated", ins.pc));
+                    }
+                    let a = us(0)?;
+                    let b = us(1)?;
+                    let old = self.waves[w].v[(v.dst & 255) as usize][l];
+                    let mut result = 0;
+                    for shift in [0, 16] {
+                        let x = half_to_f32((a >> shift) as u16) as f64;
+                        let y = half_to_f32((b >> shift) as u16) as f64;
+                        let z = half_to_f32((old >> shift) as u16) as f64;
+                        result |= u32::from(f64_to_half(x * y + z)) << shift;
+                    }
+                    result
+                }
                 "v_cvt_f32_f16" => Self::fres(&v, half_to_f32(us(0)? as u16)),
                 // Exact f32 widenings retain every f16 value, including denormals. The
                 // non-IEEE min/max NaN and signed-zero rules are shared with f32;
@@ -1881,8 +1897,9 @@ impl<'a, E: Env> Group<'a, E> {
                         "v_subrev_f16" => b - a,
                         "v_mul_f16" => a * b,
                         "v_fma_f16" => a * b + self.fsrc16(w, ins, &v, 2, l)? as f64,
-                        "v_min_f16" => if b.is_nan() || a < b { a } else { b },
-                        _ => if b.is_nan() || a > b { a } else { b },
+                        "v_min_f16" => fmin(a as f32, b as f32) as f64,
+                        "v_max_f16" => fmax(a as f32, b as f32) as f64,
+                        _ => unreachable!(),
                     };
                     let mut r = f64_to_half(x);
                     if v.clamp {
@@ -3559,6 +3576,43 @@ mod volume_tests {
         }
         assert_eq!(run_half_trinary("v_max3_f16", [0x4000, 0x4200, 0x4400], Mods { clamp: true, ..Mods::default() }) & 0xFFFF, 0x3C00);
         assert_eq!(run_half_trinary("v_min3_f16", [0xBC00, 0x4200, 0x4400], Mods { clamp: true, ..Mods::default() }) & 0xFFFF, 0);
+    }
+
+    #[test]
+    fn packed_half_fmac_reads_both_old_destination_halves() {
+        use crate::asm::{Asm, Src::V};
+        let mut a = Asm::new();
+        a.vop2("v_pk_fmac_f16", 2, V(0), 1);
+        a.end();
+        let code = crate::decode_program(&a.words()).unwrap();
+        let mut env = Volume { nan: false };
+        let mut g = Group::new(&code, &mut env, launch());
+        g.waves[0].v[0] = [0x4000_3C00; 64]; // 2,1
+        g.waves[0].v[1] = [0x4400_4200; 64]; // 4,3
+        g.waves[0].v[2] = [0x4600_4500; 64]; // 6,5
+        g.run(100).unwrap();
+        assert_eq!(g.waves[0].v[2][0], 0x4B00_4800); // 14,8
+        assert_eq!(g.waves[0].v[0][0], 0x4000_3C00);
+        assert_eq!(g.waves[0].v[1][0], 0x4400_4200);
+    }
+
+    #[test]
+    fn packed_half_minmax_orders_signed_zero_and_ignores_one_nan() {
+        let mut env = Volume { nan: false };
+        let mut g = Group::new(&[], &mut env, launch());
+        let op = ins(Enc::Vop3p, 2, 256 | (257 << 9) | (3 << 27));
+        g.waves[0].v[0] = [0x0000_8000; 64];
+        g.waves[0].v[1] = [0x8000_0000; 64];
+        g.vop3p(0, &op, "v_pk_min_f16").unwrap();
+        assert_eq!(g.waves[0].v[2][0], 0x8000_8000);
+        g.vop3p(0, &op, "v_pk_max_f16").unwrap();
+        assert_eq!(g.waves[0].v[2][0], 0);
+        g.waves[0].v[0] = [0x7E00_3C00; 64];
+        g.waves[0].v[1] = [0x4000_7D01; 64];
+        for name in ["v_pk_min_f16", "v_pk_max_f16"] {
+            g.vop3p(0, &op, name).unwrap();
+            assert_eq!(g.waves[0].v[2][0], 0x4000_3C00);
+        }
     }
 
     #[test]
