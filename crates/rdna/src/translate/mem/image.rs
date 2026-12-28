@@ -988,6 +988,30 @@ pub(super) fn table_index(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<Word> 
     // (The instruction's own load, of those the table stands for.)
     let pc = tr.plan.inst_tables.get(&ins.pc).copied().unwrap_or(pc);
     let layout = tr.plan.resources[r].layout;
+    if let Some(n) = tr.plan.table_choices.get(&pc).map(Vec::len) {
+        let list = crate::translate::pick_info_offset(&tr.plan, r).ok_or("descriptor choices without their word list")?;
+        let mut words = Vec::with_capacity(8);
+        for k in 0..8 {
+            words.push(if layout.r128 && k >= 4 { tr.u(0) } else { tr.sreg(ins.mem_srsrc() as u32 + k)? });
+        }
+        // Every word belongs to the same candidate. Comparing only its address
+        // would conflate different views, formats, mip ranges or descriptor flags.
+        let mut idx = tr.u(crate::translate::IMAGE_TABLE_LEN - 1);
+        for k in 0..n {
+            let mut equal = tr.bool_c(true);
+            for (j, &word) in words.iter().enumerate() {
+                let at = tr.u(list + (8 * k + j) as u32);
+                let at = tr.sgpr_index(at)?;
+                let candidate = tr.sgpr_raw(at)?;
+                let same = e(tr.b.i_equal(tr.t.bool_, None, word, candidate))?;
+                equal = e(tr.b.logical_and(tr.t.bool_, None, equal, same))?;
+            }
+            let slot = tr.u(k as u32);
+            idx = e(tr.b.select(u, None, equal, slot, idx))?;
+        }
+        tr.b.decorate(idx, Decoration::NonUniform, []);
+        return Ok(idx);
+    }
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
     let learned = crate::translate::learn_info_offset(&tr.plan, r, tr.spec.learn);

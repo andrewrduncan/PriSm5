@@ -2528,7 +2528,7 @@ pub fn pick_info_offset(plan: &Plan, r: usize) -> Option<u32> {
 /// Whether `x` is an image table whose entries a draw's records pick (`Plan::table_picks`), or a
 /// dispatch's workgroups (`Plan::group_tables`), or a proven finite scalar range.
 fn picked_table(plan: &Plan, x: &crate::analysis::Resource) -> bool {
-    x.kind == ResKind::ImageTable && x.table.is_some_and(|pc| plan.table_picks.contains_key(&pc) || plan.group_tables.contains_key(&pc) || x.written && plan.finite_tables.contains_key(&pc))
+    x.kind == ResKind::ImageTable && x.table.is_some_and(|pc| plan.table_picks.contains_key(&pc) || plan.group_tables.contains_key(&pc) || x.written && plan.finite_tables.contains_key(&pc) || plan.table_choices.contains_key(&pc))
 }
 
 /// Dwords per resource in the address block (`Spec::addresses`): the
@@ -8437,6 +8437,10 @@ pub(crate) fn may_write_sgpr(i: &Inst, r: u16) -> bool {
 /// A write to this word, without the neighbouring word that pointer-pair checks
 /// also invalidate. Relative destinations remain conservative.
 pub(crate) fn may_write_sgpr_word(i: &Inst, r: u16) -> bool {
+    // RDNA CMPX writes EXEC, preserving VCC (often the waterfall's saved lanes).
+    if matches!(i.enc, Enc::Vopc | Enc::Vop3) && i.base_name().is_some_and(|n| n.starts_with("v_cmpx")) {
+        return (crate::OP_EXEC_LO..crate::OP_EXEC_LO + 2).contains(&r);
+    }
     scalar_write(i, r, false)
 }
 

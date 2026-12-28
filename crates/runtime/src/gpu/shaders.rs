@@ -10618,6 +10618,41 @@ fn table_picks_of(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, sto
     (entries, first)
 }
 
+fn descriptor_choice_address(v: &Vsharp, offset: u32, first: u32, words: usize) -> Option<u64> {
+    let at = (offset as u64).checked_add(first as u64)?;
+    if at.checked_add((4 * words) as u64)? > v.extent() { return None; }
+    v.base.checked_add(at)
+}
+
+/// Complete, finite descriptor choices: unlike a learned table, every nonnull
+/// candidate must be representable. Silently dropping one would change a valid
+/// first-frame texture read into zero.
+fn descriptor_choices(raw: Vec<[u32; 8]>, res_dim: u8, facts: ImageFacts) -> Result<(Vec<Option<Tsharp>>, ImageDim, rdna::translate::NumClass, u16), String> {
+    if raw.is_empty() || raw.len() * 8 > translate::IMAGE_TABLE_LEN as usize {
+        return Err("descriptor choice count exceeds the word list".into());
+    }
+    let mut read = Vec::with_capacity(raw.len());
+    let mut order = None;
+    for d in &raw {
+        if *d == [0; 8] { read.push(None); continue; }
+        let t = Tsharp::decode(d);
+        if !t.has_address() || t.dim().is_none() || t.is_fmask() || super::images::vk_format(t.format).is_none() {
+            return Err("unsupported nonnull descriptor choice".into());
+        }
+        let o = super::images::shader_order(t.format, t.dst_sel);
+        if order.is_some_and(|old| old != o) { return Err("descriptor choices need different shader swizzles".into()); }
+        order = Some(o);
+        read.push(Some(t));
+    }
+    let (entries, first) = table_picks_of(read, res_dim, facts, false);
+    if entries.iter().zip(&raw).any(|(e, d)| e.is_none() && *d != [0; 8]) {
+        return Err("descriptor choice has an incompatible dimension or number class".into());
+    }
+    let dim = facts.keyed.or(first.map(|x| x.0)).unwrap_or(facts.dim);
+    let class = if facts.sampled { rdna::translate::NumClass::Float } else { first.map_or(rdna::translate::NumClass::Float, |x| num_class(x.1)) };
+    Ok((entries, dim, class, order.unwrap_or(0)))
+}
+
 /// A read-only image table's entries, from `tbase` (`picked`: at those offsets, else `n` from
 /// `tstride` apart) as `prepare` binds them, and the dimension and number class of its view: one
 /// loop for the full path and the lean lane (the same reads in the same order).
@@ -11440,6 +11475,24 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 resources.push(Resolved::ImageTable(entries));
                 picks.push((i, at));
             }
+            ResKind::ImageTable if res.table.is_some_and(|pc| plan.table_choices.contains_key(&pc)) => {
+                let at = &plan.table_choices[&res.table.unwrap()];
+                let v = Vsharp::decode(&w);
+                let words = if res.layout.r128 { 4 } else { 8 };
+                let mut raw = Vec::with_capacity(at.len());
+                for &offset in at {
+                    let a = descriptor_choice_address(&v, offset, res.layout.first(), words)
+                        .ok_or_else(|| format!("shader {addr:#x}: descriptor choice is outside its buffer"))?;
+                    let mut d = [0u32; 8];
+                    if !rd.read_into(a, &mut d[..words]) { return Err(format!("shader {addr:#x}: descriptor choice is unreadable")); }
+                    raw.push(d);
+                }
+                let facts = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
+                let (entries, dim, class, order) = descriptor_choices(raw, res.dim, facts)?;
+                spec.resources.push(ResSpec::Image { dim, class, depth: false, order });
+                resources.push(Resolved::ImageTable(entries));
+                picks.push((i, at.clone()));
+            }
             ResKind::ImageTable => {
                 let tl0 = if prep_laps_on() { crate::hostarch::cycles() } else { 0 };
                 // Entries of 32 bytes (T#s) from the table's base: a V#'s
@@ -11800,9 +11853,19 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     for (r, p) in &picks {
         let Some(at) = translate::pick_info_offset(&tr.plan, *r) else { continue };
         let list = &mut sgpr_data[at as usize..][..translate::IMAGE_TABLE_LEN as usize];
-        // (Past the last one: never at or below an offset.)
-        list.fill(u32::MAX);
-        list[..p.len()].copy_from_slice(p);
+        if tr.plan.resources[*r].table.is_some_and(|pc| tr.plan.table_choices.contains_key(&pc)) {
+            // The shader compares all eight live words, not a possibly aliased
+            // base address. Empty entries are explicit all-zero descriptors.
+            list.fill(0);
+            let Resolved::ImageTable(entries) = &resources[*r] else { return Err("descriptor choices have no image array".into()) };
+            for (k, entry) in entries.iter().enumerate() {
+                if let Some(t) = entry { list[k * 8..k * 8 + 8].copy_from_slice(&t.raw); }
+            }
+        } else {
+            // (Past the last one: never at or below an offset.)
+            list.fill(u32::MAX);
+            list[..p.len()].copy_from_slice(p);
+        }
     }
     if spec.learn != translate::Learn::No {
         sgpr_data.resize((translate::sgpr_data_dwords(&tr.plan) + translate::learn_dwords(&tr.plan, spec.learn)) as usize, 0);
@@ -12043,6 +12106,36 @@ mod table_shape_tests {
         let plan = rdna::analysis::analyze(&insts, 12, 0);
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         (insts, plan)
+    }
+
+    #[test]
+    fn complete_descriptor_choices_keep_every_candidate_or_refuse() {
+        let texture = |a: u32, format: u32, ty: u32| [a, format << 20, 0, (ty << 28) | 0xfac, 0, 0, 0, 0];
+        let facts = ImageFacts { keyed: Some(ImageDim::D2), sampled: true, dim: ImageDim::D2, mixed: false };
+        let short = Vsharp::decode(&[0x1000, 0, 16, 0, 0, 0, 0, 0]);
+        let full = Vsharp::decode(&[0x1000, 0, 32, 0, 0, 0, 0, 0]);
+        assert_eq!(descriptor_choice_address(&short, 0, 0, 4), Some(0x1000));
+        assert_eq!(descriptor_choice_address(&short, 0, 0, 8), None);
+        assert_eq!(descriptor_choice_address(&short, 0, 16, 4), None);
+        assert_eq!(descriptor_choice_address(&full, 0, 16, 4), Some(0x1010), "second R128 entry of an eight-word load");
+        assert_eq!(descriptor_choice_address(&full, 4, 0, 8), None);
+        let a = texture(0x100000, 56, 9);
+        let b = texture(0x200000, 56, 9);
+        let (entries, dim, class, _) = descriptor_choices(vec![a, b, [0; 8]], 1, facts).unwrap();
+        assert_eq!(dim, ImageDim::D2);
+        assert_eq!(class, translate::NumClass::Float);
+        assert_eq!(entries.iter().map(|t| t.map(|t| t.raw)).collect::<Vec<_>>(), [Some(a), Some(b), None]);
+        // Every candidate is checked, including later words of another view at
+        // the same address and an unsupported candidate after a valid one.
+        let mut view = a;
+        view[5] = 1;
+        assert_eq!(descriptor_choices(vec![a, view], 1, facts).unwrap().0[1].unwrap().raw, view);
+        for bad in [texture(0x300000, 511, 9), texture(0x300000, 60, 9), texture(0x300000, 56, 11), texture(0, 56, 9)] {
+            assert!(descriptor_choices(vec![a, bad], 1, facts).is_err(), "{bad:x?}");
+        }
+        assert!(descriptor_choices(Vec::new(), 1, facts).is_err());
+        assert!(descriptor_choices(vec![a; 9], 1, facts).is_err());
+        assert!(descriptor_choices(vec![[0; 8]; 8], 1, facts).is_ok());
     }
 
     #[test]
