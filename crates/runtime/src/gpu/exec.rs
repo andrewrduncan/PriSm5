@@ -21538,6 +21538,45 @@ pub static AT_PROBE: parking_lot::Mutex<Option<(u32, Vec<u64>, u64, f32, f32)>> 
 /// time, across the recording threads; the release review of 2026-11-20 night).
 pub static AT_PROBE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Inspect a pending request without consuming it until the executor has
+/// submitted and waited. Deferred workers leave it for packet replay.
+fn atprobe_take(request: &mut Option<(u32, Vec<u64>, u64, f32, f32)>, program: u64, completed: bool) -> Result<Option<(u64, f32, f32)>, ()> {
+    match request.as_mut() {
+        Some(q) if q.1.contains(&program) => {
+            if !completed { return Err(()); }
+            let sample = (q.2, q.3, q.4);
+            q.0 = q.0.saturating_sub(1);
+            if q.0 == 0 { *request = None; }
+            Ok(Some(sample))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod atprobe_wait_tests {
+    use super::atprobe_take;
+    #[test]
+    fn unsubmitted_worker_keeps_request_for_completed_replay() {
+        let mut request = Some((1, vec![0x1000], 0x2000, 0.25, 0.75));
+        let original = request.clone();
+        assert_eq!(atprobe_take(&mut request, 0x1000, false), Err(()));
+        assert_eq!(request, original, "a worker must not consume the requested sample");
+        assert_eq!(atprobe_take(&mut request, 0x1000, true), Ok(Some((0x2000, 0.25, 0.75))));
+        assert!(request.is_none());
+    }
+    #[test]
+    fn unrelated_packets_leave_request_and_wait_budget_untouched() {
+        let mut request = Some((2, vec![0x1000], 0x2000, 0.5, 0.5));
+        let original = request.clone();
+        assert_eq!(atprobe_take(&mut request, 0x3000, false), Ok(None));
+        assert_eq!(request, original);
+        assert!(atprobe_take(&mut request, 0x1000, true).unwrap().is_some());
+        assert_eq!(request.as_ref().unwrap().0, 1);
+    }
+}
+
+
 /// `DS_MEM_POLL=<hex address>:<bytes>` (diagnosis, 2026-11-20): from boot (Linux) or the first `atprobe` on, a
 /// thread reads that guest range as fast as it can (one core) and logs each change it sees
 /// (`mem poll` lines: the words that changed, old and new, the flip queued and the time), at most
@@ -33415,23 +33454,26 @@ impl Exec {
         // dispatches of that program, the frame's work before it completed, a 4x4 block of the
         // image at that base.)
         if !self.held && AT_PROBE_ON.load(Ordering::Relaxed) {
-            let take = {
-                let mut g = AT_PROBE.lock();
-                match g.as_mut() {
-                    Some(q) if q.1.contains(&p.addr) => {
-                        let r = (q.2, q.3, q.4);
-                        q.0 = q.0.saturating_sub(1);
-                        if q.0 == 0 {
-                            *g = None;
-                            AT_PROBE_ON.store(false, Ordering::Relaxed);
-                        }
-                        Some(r)
-                    }
-                    _ => None,
+            let waiting = atprobe_take(&mut AT_PROBE.lock(), p.addr, false).is_err();
+            if waiting {
+                if self.deferred {
+                    self.stop("program probe");
+                    return Err(STOPPED.into());
                 }
-            };
-            if let Some((base, u, v)) = take {
+                // A main executor's flush submits and waits for last_seq,
+                // including the preceding chunks and their completion effects.
                 self.flush_for("program probe");
+                if self.stopped || DEVICE_LOST.load(Ordering::Relaxed) {
+                    return Err(STOPPED.into());
+                }
+            }
+            let take = if waiting {
+                let mut request = AT_PROBE.lock();
+                let take = atprobe_take(&mut request, p.addr, true).ok().flatten();
+                if request.is_none() { AT_PROBE_ON.store(false, Ordering::Relaxed); }
+                take
+            } else { None };
+            if let Some((base, u, v)) = take {
                 let lines = super::images::with(|im| im.probe_used(u, v));
                 let want = format!("{base:#x} ");
                 let mine: Vec<&String> = lines.iter().filter(|l| base == 0 || l.starts_with(&want)).collect();
