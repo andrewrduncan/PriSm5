@@ -17,18 +17,46 @@ use super::gs::BaryIo;
 use rspirv::binary::Assemble;
 use rspirv::dr::{self, Builder, Instruction, Module, Operand};
 use rspirv::spirv::{BuiltIn, Capability, Decoration, GlslStd450Op, Op, StorageClass, Word};
-use std::collections::{HashMap, HashSet};
 
 type R<T> = Result<T, String>;
+
+/// A hash of this file: what is kept of its answers is of this version.
+pub const SOURCE: u64 = match u64::from_str_radix(env!("RDNA_CORNERS_HASH"), 16) {
+    Ok(h) => h,
+    Err(_) => panic!("RDNA_CORNERS_HASH"),
+};
+
+/// A quick hash for ids and small keys of them (FxHash's step), the same in every session: what is
+/// made here follows the tables' order in places, and the pipeline store finds it by its text. (With
+/// std's, seeded anew each time, every session built all of NBA 2K27's second states again,
+/// 2026-12-28.)
+#[derive(Clone, Copy, Default)]
+struct Quick(u64);
+impl std::hash::Hasher for Quick {
+    fn finish(&self) -> u64 {
+        // (The table takes its place from the low bits and its tag from the top ones.)
+        self.0 ^ self.0 >> 32
+    }
+    fn write(&mut self, b: &[u8]) {
+        b.iter().for_each(|&b| self.write_u64(b as u64));
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(x as u64);
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+}
+type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<Quick>>;
+type HashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<Quick>>;
 
 /// Most terms a sum is followed with.
 const TERMS: usize = 24;
 /// Most values given to the interpolator in place of the vertices' own.
 const VALUES: usize = 32;
-
-fn er(e: rspirv::dr::Error) -> String {
-    format!("corners: {e}")
-}
 
 /// A term: `c` × a weight × `f` of a vertex × the values `s`.
 #[derive(Clone, Debug)]
@@ -130,7 +158,7 @@ fn new_id(m: &mut Module) -> Word {
 fn registers_to_values(m: &mut Module, f: usize) -> R<()> {
     let blocks = &m.functions[f].blocks;
     // The variables only loaded and stored whole.
-    let mut vars: HashMap<Word, (usize, Word, Option<Word>)> = HashMap::new();
+    let mut vars: HashMap<Word, (usize, Word, Option<Word>)> = HashMap::default();
     let pointee: HashMap<Word, Word> = m.types_global_values.iter().filter(|i| i.class.opcode == Op::TypePointer).map(|i| (i.result_id.unwrap(), i.operands[1].unwrap_id_ref())).collect();
     for i in blocks[0].instructions.iter().filter(|i| i.class.opcode == Op::Variable) {
         vars.insert(i.result_id.unwrap(), (0, pointee[&i.result_type.unwrap()], i.operands.get(1).map(|o| o.unwrap_id_ref())));
@@ -218,7 +246,7 @@ fn registers_to_values(m: &mut Module, f: usize) -> R<()> {
             break;
         }
     }
-    let mut undefs: HashMap<Word, Word> = HashMap::new();
+    let mut undefs: HashMap<Word, Word> = HashMap::default();
     let mut start = vec![0; nv];
     for (n, &(ty, init)) in types.iter().enumerate() {
         start[n] = match init {
@@ -237,7 +265,7 @@ fn registers_to_values(m: &mut Module, f: usize) -> R<()> {
     // Each block's values, with a phi for every live variable where paths meet.
     let mut phis: Vec<Vec<(usize, Word)>> = vec![Vec::new(); blocks_len(m, f)];
     let mut outs: Vec<Option<Vec<Word>>> = vec![None; blocks_len(m, f)];
-    let mut same: HashMap<Word, Word> = HashMap::new();
+    let mut same: HashMap<Word, Word> = HashMap::default();
     for &b in &order {
         let mut now = match prev[b].as_slice() {
             [] => start.clone(),
@@ -311,8 +339,8 @@ fn fold(m: &mut Module, f: usize) {
     let bits: HashMap<Word, u32> = m.types_global_values.iter().filter(|i| i.class.opcode == Op::Constant && i.operands.len() == 1).filter_map(|i| Some((i.result_id?, if let Operand::LiteralBit32(b) = i.operands[0] { b } else { return None }))).collect();
     loop {
         // (A condition kept as a mask's bit: `cond ? 1 : 0`, and `& 1`.)
-        let mut masks: HashMap<Word, (Word, u32, u32)> = HashMap::new();
-        let mut same: HashMap<Word, Word> = HashMap::new();
+        let mut masks: HashMap<Word, (Word, u32, u32)> = HashMap::default();
+        let mut same: HashMap<Word, Word> = HashMap::default();
         let find = |same: &HashMap<Word, Word>, mut x: Word| {
             while let Some(&y) = same.get(&x) {
                 x = y;
@@ -380,9 +408,9 @@ fn constants(m: &mut Module, f: usize) -> bool {
     let g = &m.types_global_values;
     let Some(u) = g.iter().find(|i| i.class.opcode == Op::TypeInt && i.operands[0] == Operand::LiteralBit32(32) && i.operands[1] == Operand::LiteralBit32(0)).and_then(|i| i.result_id) else { return false };
     let glsl = m.ext_inst_imports.iter().find(|i| i.operands[0] == Operand::LiteralString("GLSL.std.450".into())).and_then(|i| i.result_id);
-    let mut bits: HashMap<Word, u32> = HashMap::new();
-    let mut words: HashMap<u32, Word> = HashMap::new();
-    let mut truth: HashMap<bool, Word> = HashMap::new();
+    let mut bits: HashMap<Word, u32> = HashMap::default();
+    let mut words: HashMap<u32, Word> = HashMap::default();
+    let mut truth: HashMap<bool, Word> = HashMap::default();
     let mut boolt = None;
     for i in g {
         match (i.class.opcode, i.operands.first()) {
@@ -459,7 +487,7 @@ fn constants(m: &mut Module, f: usize) -> bool {
 fn shed(m: &mut Module, f: usize) -> bool {
     let bits: HashMap<Word, u32> = m.types_global_values.iter().filter(|i| i.class.opcode == Op::Constant && i.operands.len() == 1).filter_map(|i| Some((i.result_id?, if let Operand::LiteralBit32(b) = i.operands[0] { b } else { return None }))).collect();
     let glsl = m.ext_inst_imports.iter().find(|i| i.operands[0] == Operand::LiteralString("GLSL.std.450".into())).and_then(|i| i.result_id);
-    let mut code: HashMap<Word, (Op, Vec<Operand>)> = HashMap::new();
+    let mut code: HashMap<Word, (Op, Vec<Operand>)> = HashMap::default();
     for i in m.functions[f].blocks.iter().flat_map(|b| &b.instructions) {
         if let Some(id) = i.result_id {
             code.insert(id, (i.class.opcode, i.operands.clone()));
@@ -500,7 +528,7 @@ fn shed(m: &mut Module, f: usize) -> bool {
         }
     };
     // What of each value is read.
-    let mut need: HashMap<Word, u32> = HashMap::new();
+    let mut need: HashMap<Word, u32> = HashMap::default();
     let mut work: Vec<Word> = Vec::new();
     let ask = |need: &mut HashMap<Word, u32>, work: &mut Vec<Word>, x: Word, n: u32| {
         if n != 0 && code.contains_key(&x) {
@@ -638,16 +666,54 @@ enum Fact {
     Isnt(Word, u32),
 }
 
-/// Sorted facts; None: everything (nothing reaches there).
-type Facts = Option<std::rc::Rc<Vec<Fact>>>;
+/// A set of facts, by its number in `Sets`; None: everything (nothing reaches there).
+type Facts = Option<u32>;
+/// No facts.
+const NOTHING: Facts = Some(0);
+
+/// The sets of facts met, each once, and what was worked out of them: a large pixel stage asks the
+/// same few questions of the same few sets hundreds of thousands of times.
+struct Sets {
+    /// Sorted.
+    all: Vec<std::rc::Rc<[Fact]>>,
+    number: HashMap<std::rc::Rc<[Fact]>, u32>,
+    both: HashMap<(u32, u32), u32>,
+    with: HashMap<(u32, u32), u32>,
+    with_one: HashMap<(u32, Fact), u32>,
+    holds: HashMap<(u32, Word), Option<bool>>,
+    /// By the facts on the way, those after it, and the way.
+    before: HashMap<(u32, u32, usize, usize), Option<Facts>>,
+}
+
+impl Sets {
+    fn new() -> Sets {
+        let none: std::rc::Rc<[Fact]> = std::rc::Rc::new([]);
+        let mut number = HashMap::default();
+        number.insert(none.clone(), 0);
+        Sets { all: vec![none], number, both: Default::default(), with: Default::default(), with_one: Default::default(), holds: Default::default(), before: Default::default() }
+    }
+    fn number(&mut self, v: Vec<Fact>) -> u32 {
+        if let Some(&n) = self.number.get(v.as_slice()) {
+            return n;
+        }
+        let (v, n): (std::rc::Rc<[Fact]>, u32) = (v.into(), self.all.len() as u32);
+        self.all.push(v.clone());
+        self.number.insert(v, n);
+        n
+    }
+}
 
 struct Logic {
     code: HashMap<Word, (Op, Vec<Word>)>,
     bits: HashMap<Word, u32>,
     truth: HashMap<Word, bool>,
+    sets: std::cell::RefCell<Sets>,
 }
 
 impl Logic {
+    fn facts(&self, a: u32) -> std::rc::Rc<[Fact]> {
+        self.sets.borrow().all[a as usize].clone()
+    }
     fn bit(&self, x: Word) -> Option<Word> {
         // (x & 1) != 0
         let (Op::INotEqual, a) = self.code.get(&x)? else { return None };
@@ -730,19 +796,63 @@ impl Logic {
     /// What holds on a way out of a block where `a` does. None: it isn't taken.
     fn along(&self, a: &Facts, way: Option<Fact>) -> Facts {
         let known = match way {
-            Some(Fact::True(x)) => self.tell(x, a.as_ref()?, 12) == Some(false),
-            Some(Fact::False(x)) => self.tell(x, a.as_ref()?, 12) == Some(true),
+            Some(Fact::True(x)) => self.known(x, (*a)?) == Some(false),
+            Some(Fact::False(x)) => self.known(x, (*a)?) == Some(true),
             _ => false,
         };
-        if known {
-            return None;
+        match way {
+            _ if known => None,
+            Some(f) => self.with_one(a, f),
+            None => *a,
         }
-        self.with(a, way.as_slice())
+    }
+    /// Facts `a` and one more.
+    fn with_one(&self, a: &Facts, f: Fact) -> Facts {
+        let a = (*a)?;
+        if let Some(&n) = self.sets.borrow().with_one.get(&(a, f)) {
+            return Some(n);
+        }
+        let n = self.with(&Some(a), &[f])?;
+        self.sets.borrow_mut().with_one.insert((a, f), n);
+        Some(n)
+    }
+    /// Facts `a` and those of `b`.
+    fn and(&self, a: &Facts, b: &Facts) -> Facts {
+        let (a, b) = ((*a)?, (*b)?);
+        if a == b || b == 0 {
+            return Some(a);
+        }
+        if let Some(&n) = self.sets.borrow().with.get(&(a, b)) {
+            return Some(n);
+        }
+        let n = self.with(&Some(a), &self.facts(b))?;
+        self.sets.borrow_mut().with.insert((a, b), n);
+        Some(n)
+    }
+    /// The facts `a` and `b` share.
+    fn both(&self, a: &Facts, b: &Facts) -> Facts {
+        let (a, b) = match (*a, *b) {
+            (None, x) | (x, None) => return x,
+            (Some(a), Some(b)) => (a.min(b), a.max(b)),
+        };
+        if a == b || a == 0 {
+            return Some(a);
+        }
+        let mut s = self.sets.borrow_mut();
+        if let Some(&n) = s.both.get(&(a, b)) {
+            return Some(n);
+        }
+        let y = &s.all[b as usize];
+        let v = s.all[a as usize].iter().filter(|f| y.binary_search(f).is_ok()).copied().collect();
+        let n = s.number(v);
+        s.both.insert((a, b), n);
+        Some(n)
     }
     fn with(&self, a: &Facts, more: &[Fact]) -> Facts {
-        let a = a.as_ref()?;
+        let n = (*a)?;
+        let a = self.facts(n);
         if more.iter().all(|f| a.binary_search(f).is_ok()) {
-            return Some(a.clone());
+            return Some(n);
         }
         let mut v = a.to_vec();
         for &f in more {
@@ -750,11 +860,20 @@ impl Logic {
         }
         v.sort_unstable();
         v.dedup();
-        Some(std::rc::Rc::new(v))
+        Some(self.sets.borrow_mut().number(v))
     }
     fn holds(&self, x: Word, a: &Facts) -> Option<bool> {
-        let Some(a) = a else { return Some(true) };
-        self.tell(x, a, 12)
+        let Some(a) = *a else { return Some(true) };
+        self.known(x, a)
+    }
+    /// Condition `x` where the set of facts `a` holds.
+    fn known(&self, x: Word, a: u32) -> Option<bool> {
+        if let Some(&t) = self.sets.borrow().holds.get(&(a, x)) {
+            return t;
+        }
+        let t = self.tell(x, &self.facts(a), 12);
+        self.sets.borrow_mut().holds.insert((a, x), t);
+        t
     }
     /// Condition `x` where the facts `a` hold.
     fn tell(&self, x: Word, a: &[Fact], deep: u32) -> Option<bool> {
@@ -827,8 +946,18 @@ impl Logic {
     }
     /// What holds on a way into a block (`edge`), where after it `by` does and the block's phis take
     /// `taken` (phi, its value on this way). None: `by` can't be, this way.
-    fn before(&self, edge: &Facts, by: &Facts, taken: &HashMap<Word, Word>) -> Option<Facts> {
-        let (Some(e), Some(b)) = (edge, by) else { return None };
+    fn before(&self, edge: &Facts, by: &Facts, way: (usize, usize), taken: &HashMap<(usize, usize), HashMap<Word, Word>>) -> Option<Facts> {
+        let (Some(e), Some(b)) = (*edge, *by) else { return None };
+        let key = (e, b, way.0, way.1);
+        if let Some(&x) = self.sets.borrow().before.get(&key) {
+            return x;
+        }
+        let x = self.work_out_before(edge, e, b, &taken[&way]);
+        self.sets.borrow_mut().before.insert(key, x);
+        x
+    }
+    fn work_out_before(&self, edge: &Facts, e: u32, b: u32, taken: &HashMap<Word, Word>) -> Option<Facts> {
+        let (e, b) = (&*self.facts(e), self.facts(b));
         let mut more = b.to_vec();
         for f in b.iter() {
             let of = |x: &Word| taken.get(x).copied();
@@ -875,14 +1004,6 @@ impl Logic {
     }
 }
 
-fn both(a: &Facts, b: &Facts) -> Facts {
-    match (a, b) {
-        (None, x) | (x, None) => x.clone(),
-        (Some(x), Some(y)) if std::rc::Rc::ptr_eq(x, y) => Some(x.clone()),
-        (Some(x), Some(y)) => Some(std::rc::Rc::new(x.iter().filter(|f| y.binary_search(f).is_ok()).copied().collect())),
-    }
-}
-
 /// Whether other lanes see an instruction's operands.
 fn crosses(op: Op) -> bool {
     let n = format!("{op:?}");
@@ -894,7 +1015,7 @@ fn crosses(op: Op) -> bool {
 /// what the function does, under which conditions each value matters: a select's arm that needs the
 /// opposite goes, a phi's becomes undefined. Whether anything went.
 fn settle(m: &mut Module, f: usize) -> bool {
-    let mut l = Logic { code: HashMap::new(), bits: HashMap::new(), truth: HashMap::new() };
+    let mut l = Logic { code: Default::default(), bits: Default::default(), truth: Default::default(), sets: Sets::new().into() };
     for i in &m.types_global_values {
         if let (Op::Constant, Some(id), Some(Operand::LiteralBit32(b))) = (i.class.opcode, i.result_id, i.operands.first()) {
             l.bits.insert(id, *b);
@@ -931,11 +1052,11 @@ fn settle(m: &mut Module, f: usize) -> bool {
         }
     }
     let mut here: Vec<Facts> = vec![None; blocks.len()];
-    here[0] = Some(Default::default());
+    here[0] = NOTHING;
     for _ in 0..blocks.len() + 1 {
         let mut more = false;
         for n in 1..blocks.len() {
-            let v = ways[n].iter().fold(None, |a, (p, w)| both(&a, &l.along(&here[*p], *w)));
+            let v = ways[n].iter().fold(None, |a, (p, w)| l.both(&a, &l.along(&here[*p], *w)));
             if v != here[n] {
                 here[n] = v;
                 more = true;
@@ -945,7 +1066,7 @@ fn settle(m: &mut Module, f: usize) -> bool {
             break;
         }
     }
-    let mut taken: HashMap<(usize, usize), HashMap<Word, Word>> = HashMap::new();
+    let mut taken: HashMap<(usize, usize), HashMap<Word, Word>> = HashMap::default();
     for (n, b) in blocks.iter().enumerate() {
         for i in b.instructions.iter().take_while(|i| i.class.opcode == Op::Phi) {
             for o in i.operands.chunks(2) {
@@ -953,9 +1074,8 @@ fn settle(m: &mut Module, f: usize) -> bool {
             }
         }
     }
-    let nothing: Facts = Some(Default::default());
-    // (Backwards again and again, for loops: a value's conditions only get fewer.)
-    let mut need: HashMap<Word, Facts> = HashMap::new();
+        // (Backwards again and again, for loops: a value's conditions only get fewer.)
+    let mut need: HashMap<Word, Facts> = Default::default();
     let mut steady = false;
     for _ in 0..64 {
         let mut more = false;
@@ -963,8 +1083,8 @@ fn settle(m: &mut Module, f: usize) -> bool {
             if by.is_none() || !l.code.contains_key(&x) {
                 return;
             }
-            let old = need.get(&x).cloned().unwrap_or(None);
-            let new = both(&old, &by);
+            let old = need.get(&x).copied().flatten();
+            let new = l.both(&old, &by);
             if new != old {
                 need.insert(x, new);
                 more = true;
@@ -974,13 +1094,15 @@ fn settle(m: &mut Module, f: usize) -> bool {
             for i in b.instructions.iter().rev() {
                 let op = i.class.opcode;
                 if !removable(op) {
-                    let by = if crosses(op) { &nothing } else { &here[n] };
-                    ids(i).for_each(|x| ask(&mut need, x, by.clone()));
+                    let by = if crosses(op) { NOTHING } else { here[n] };
+                    ids(i).for_each(|x| ask(&mut need, x, by));
                     continue;
                 }
-                let by = need.get(&i.result_id.unwrap()).cloned().unwrap_or(None);
-                let Some(have) = &by else { continue };
-                let by = l.with(&here[n], have);
+                let have = need.get(&i.result_id.unwrap()).copied().flatten();
+                if have.is_none() {
+                    continue;
+                }
+                let by = l.and(&here[n], &have);
                 match op {
                     Op::Select => {
                         let a: Vec<Word> = ids(i).collect();
@@ -988,9 +1110,9 @@ fn settle(m: &mut Module, f: usize) -> bool {
                             Some(true) => ask(&mut need, a[1], by),
                             Some(false) => ask(&mut need, a[2], by),
                             None => {
-                                ask(&mut need, a[0], by.clone());
-                                ask(&mut need, a[1], l.with(&by, &[Fact::True(a[0])]));
-                                ask(&mut need, a[2], l.with(&by, &[Fact::False(a[0])]));
+                                ask(&mut need, a[0], by);
+                                ask(&mut need, a[1], l.with_one(&by, Fact::True(a[0])));
+                                ask(&mut need, a[2], l.with_one(&by, Fact::False(a[0])));
                             }
                         }
                     }
@@ -1003,16 +1125,16 @@ fn settle(m: &mut Module, f: usize) -> bool {
                             // (Round a loop a condition is of another time.)
                             if around {
                                 ask(&mut need, x, edge);
-                            } else if let Some(by) = l.before(&edge, &by, &taken[&(n, from)]) {
+                            } else if let Some(by) = l.before(&edge, &by, (n, from), &taken) {
                                 ask(&mut need, x, by);
                             }
                         }
                     }
                     Op::LogicalAnd | Op::LogicalOr => match other(&l, i, &by) {
                         Some(x) => ask(&mut need, x, by),
-                        None => ids(i).for_each(|x| ask(&mut need, x, by.clone())),
+                        None => ids(i).for_each(|x| ask(&mut need, x, by)),
                     },
-                    _ => ids(i).for_each(|x| ask(&mut need, x, by.clone())),
+                    _ => ids(i).for_each(|x| ask(&mut need, x, by)),
                 }
             }
         }
@@ -1030,9 +1152,11 @@ fn settle(m: &mut Module, f: usize) -> bool {
     let mut went = false;
     for (n, b) in m.functions[f].blocks.iter_mut().enumerate() {
         for i in &mut b.instructions {
-            let Some(by) = i.result_id.and_then(|x| need.get(&x)).cloned() else { continue };
-            let Some(have) = &by else { continue };
-            let by = l.with(&here[n], have);
+            let have = i.result_id.and_then(|x| need.get(&x)).copied().flatten();
+            if have.is_none() {
+                continue;
+            }
+            let by = l.and(&here[n], &have);
             match i.class.opcode {
                 Op::Select => {
                     if let Some(t) = l.holds(i.operands[0].unwrap_id_ref(), &by) {
@@ -1052,7 +1176,7 @@ fn settle(m: &mut Module, f: usize) -> bool {
                     for o in i.operands.chunks_mut(2) {
                         let from = at[&o[1].unwrap_id_ref()];
                         let way = ways[n].iter().find(|w| w.0 == from).and_then(|w| w.1);
-                        if l.before(&l.along(&here[from], way), &by, &taken[&(n, from)]).is_none() {
+                        if l.before(&l.along(&here[from], way), &by, (n, from), &taken).is_none() {
                             let u = *undefs.entry(ty).or_insert_with(|| {
                                 made.push(Instruction::new(Op::Undef, Some(ty), Some(bound), vec![]));
                                 bound += 1;
@@ -1087,7 +1211,7 @@ fn other(l: &Logic, i: &Instruction, by: &Facts) -> Option<Word> {
 
 /// Drops what function `f` computes for nothing.
 fn sweep(m: &mut Module, f: usize) {
-    let mut by: HashMap<Word, &Instruction> = HashMap::new();
+    let mut by: HashMap<Word, &Instruction> = HashMap::default();
     let mut work: Vec<Word> = Vec::new();
     for i in m.functions[f].blocks.iter().flat_map(|b| &b.instructions) {
         if removable(i.class.opcode) {
@@ -1096,7 +1220,7 @@ fn sweep(m: &mut Module, f: usize) {
             work.extend(ids(i));
         }
     }
-    let mut live: HashSet<Word> = HashSet::new();
+    let mut live: HashSet<Word> = HashSet::default();
     while let Some(x) = work.pop() {
         if let Some(i) = by.get(&x) {
             if live.insert(x) {
@@ -1324,8 +1448,8 @@ pub fn to_vertex(vs: &[u32], fs: &[u32], io: &BaryIo) -> R<(Vec<u32>, Vec<u32>)>
     let main = m.entry_points[0].operands[1].unwrap_id_ref();
     let f = m.functions.iter().position(|f| f.def.as_ref().unwrap().result_id == Some(main)).ok_or("corners: no entry function")?;
     let fins = located(&m, StorageClass::Input);
-    let mut inputs: HashMap<Word, (u32, u8)> = HashMap::new();
-    let mut bary: HashMap<Word, u8> = HashMap::new();
+    let mut inputs: HashMap<Word, (u32, u8)> = HashMap::default();
+    let mut bary: HashMap<Word, u8> = HashMap::default();
     for &(l, id, _) in &fins {
         for (at, more) in &io.per_vertex {
             if let Some(k) = [*at, more[0], more[1]].iter().position(|&x| x == l) {
@@ -1371,7 +1495,7 @@ pub fn to_vertex(vs: &[u32], fs: &[u32], io: &BaryIo) -> R<(Vec<u32>, Vec<u32>)>
     let boolt = g.iter().find(|i| i.class.opcode == Op::TypeBool).and_then(|i| i.result_id).ok_or("corners: no bool")?;
     let glsl = m.ext_inst_imports.iter().find(|i| i.operands[0] == Operand::LiteralString("GLSL.std.450".into())).and_then(|i| i.result_id);
     let base = m.header.as_ref().unwrap().bound + (1 << 20);
-    let mut v = Values { kinds: HashMap::new(), canons: HashMap::new(), negs: HashMap::new(), casts: HashMap::new(), types: HashMap::new(), bits: HashMap::new(), f32t, boolt, inputs: &inputs, bary, defs: HashMap::new(), made: Vec::new(), next: base + (1 << 20), wanted: Vec::new(), base };
+    let mut v = Values { kinds: HashMap::default(), canons: HashMap::default(), negs: HashMap::default(), casts: HashMap::default(), types: HashMap::default(), bits: HashMap::default(), f32t, boolt, inputs: &inputs, bary, defs: HashMap::default(), made: Vec::new(), next: base + (1 << 20), wanted: Vec::new(), base };
     for i in g {
         let Some(id) = i.result_id else { continue };
         match i.class.opcode {
@@ -1390,7 +1514,7 @@ pub fn to_vertex(vs: &[u32], fs: &[u32], io: &BaryIo) -> R<(Vec<u32>, Vec<u32>)>
         }
     }
     // (Access chains into the inputs: the variable and the component.)
-    let mut chains: HashMap<Word, (Word, u32)> = HashMap::new();
+    let mut chains: HashMap<Word, (Word, u32)> = HashMap::default();
     let mut sums: Vec<(Word, Vec<Term>)> = Vec::new();
     for i in m.functions[f].blocks.iter().flat_map(|b| &b.instructions) {
         let (Some(id), Some(ty), op) = (i.result_id, i.result_type, i.class.opcode) else { continue };
@@ -1610,7 +1734,7 @@ pub fn to_vertex(vs: &[u32], fs: &[u32], io: &BaryIo) -> R<(Vec<u32>, Vec<u32>)>
     let v4 = b.type_vector(f32t, 4);
     let pin = b.type_pointer(None, StorageClass::Input, v4);
     let mut head: Vec<Instruction> = Vec::new();
-    let mut loaded: HashMap<u32, Word> = HashMap::new();
+    let mut loaded: HashMap<u32, Word> = HashMap::default();
     let mut news: Vec<Word> = Vec::new();
     for &(l, linear) in &vectors {
         let var = b.variable(pin, None, StorageClass::Input, None);
@@ -1633,8 +1757,8 @@ pub fn to_vertex(vs: &[u32], fs: &[u32], io: &BaryIo) -> R<(Vec<u32>, Vec<u32>)>
     let v3 = b.type_vector(f32t, 3);
     let pin3 = b.type_pointer(None, StorageClass::Input, v3);
     let f0 = b.constant_bit32(f32t, 0);
-    let mut weights: HashMap<u8, Word> = HashMap::new();
-    let mut coords: HashMap<Word, (Word, Word)> = HashMap::new();
+    let mut weights: HashMap<u8, Word> = HashMap::default();
+    let mut coords: HashMap<Word, (Word, Word)> = HashMap::default();
     for (&id, &k) in bary.iter().filter(|x| fins.iter().any(|f| f.1 == *x.0)) {
         let var = b.variable(pin3, None, StorageClass::Input, None);
         b.decorate(var, Decoration::BuiltIn, [Operand::BuiltIn(if k == 0 { BuiltIn::BaryCoordKHR } else { BuiltIn::BaryCoordNoPerspKHR })]);
@@ -1649,7 +1773,7 @@ pub fn to_vertex(vs: &[u32], fs: &[u32], io: &BaryIo) -> R<(Vec<u32>, Vec<u32>)>
         coords.insert(id, (var, four));
         news.push(var);
     }
-    let mut new: HashMap<Word, Vec<Instruction>> = HashMap::new();
+    let mut new: HashMap<Word, Vec<Instruction>> = HashMap::default();
     for (id, terms) in sums {
         let mut out = Vec::new();
         let mut total = None;
@@ -1731,7 +1855,7 @@ pub fn to_vertex(vs: &[u32], fs: &[u32], io: &BaryIo) -> R<(Vec<u32>, Vec<u32>)>
 
     // The vertex stage's own outputs and what the pixel stage reads that it doesn't write.
     let flat: HashSet<u32> = inputs.iter().filter(|(id, _)| used.contains(id)).map(|(_, x)| x.0).collect();
-    let mut im = Import { code: &code, exts: &m.ext_inst_imports, ids: HashMap::new() };
+    let mut im = Import { code: &code, exts: &m.ext_inst_imports, ids: HashMap::default() };
     let vmain = vb.module_ref().entry_points[0].operands[1].unwrap_id_ref();
     let vf = vb.module_ref().functions.iter().position(|f| f.def.as_ref().unwrap().result_id == Some(vmain)).ok_or("corners: no vertex entry function")?;
     let vf32 = vb.type_float(32, None);
@@ -1760,7 +1884,7 @@ pub fn to_vertex(vs: &[u32], fs: &[u32], io: &BaryIo) -> R<(Vec<u32>, Vec<u32>)>
             outs.push(var);
         }
     }
-    let mut whole: HashMap<u32, Word> = HashMap::new();
+    let mut whole: HashMap<u32, Word> = HashMap::default();
     for (l, _) in &io.per_vertex {
         whole.insert(*l, match vouts.iter().find(|o| o.0 == *l) {
             Some(&(_, var, _)) => {
@@ -1771,7 +1895,7 @@ pub fn to_vertex(vs: &[u32], fs: &[u32], io: &BaryIo) -> R<(Vec<u32>, Vec<u32>)>
             None => zero,
         });
     }
-    let mut given: HashMap<u32, [Word; 4]> = HashMap::new();
+    let mut given: HashMap<u32, [Word; 4]> = HashMap::default();
     let zf = vb.constant_bit32(vf32, 0);
     for ((f, _), &(l, k)) in wanted.iter().zip(&places) {
         let mut product = None;
@@ -1956,6 +2080,16 @@ mod tests {
             for (l, _, _) in located(&f, StorageClass::Input) {
                 assert!(given.contains(&l), "{name}: location {l} is read and not given");
             }
+        }
+    }
+
+    /// The same stages come out as the same words every time (the pipeline store finds them by it).
+    #[test]
+    fn the_answer_is_the_same_every_time() {
+        let once = || to_vertex(&words(VS), &words(DECODE), &io()).unwrap();
+        let first = once();
+        for _ in 0..8 {
+            assert!(once() == first);
         }
     }
 

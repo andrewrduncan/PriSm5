@@ -5,6 +5,8 @@
 //! written-bit map's layout, which translations use). The `src/kernels/` modules
 //! likewise contain only runtime/diagnostic kernels. Until 2026-11-15 a kernel
 //! edit made every stored translation cold (translated again at its first use).
+//! `src/translate/corners.rs` rewrites translated stages for a second pipeline and
+//! never what is stored (it has a hash of its own, `RDNA_CORNERS_HASH`).
 //! The pipeline store depends on its keys and SPIR-V instead of this hash.
 
 use std::path::{Path, PathBuf};
@@ -36,7 +38,7 @@ fn main() {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for f in &files {
         let name = f.to_string_lossy().replace('\\', "/");
-        if name.starts_with("src/bin/") || name.starts_with("src/kernels/") {
+        if name.starts_with("src/bin/") || name.starts_with("src/kernels/") || name == "src/translate/corners.rs" {
             continue;
         }
         let bytes = without_cr(std::fs::read(f).unwrap_or_default());
@@ -58,4 +60,7 @@ fn main() {
         }
     }
     println!("cargo:rustc-env=RDNA_SOURCE_HASH={h:016x}");
+    let corners = without_cr(std::fs::read("src/translate/corners.rs").unwrap_or_default());
+    let h = corners.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    println!("cargo:rustc-env=RDNA_CORNERS_HASH={h:016x}");
 }

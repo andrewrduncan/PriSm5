@@ -404,15 +404,20 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
             let own = if matches!(b.writes, Some([false, _])) { shader::without_address_writes(vs_alone) } else { None };
             let (quieter, alone) = (own.is_some(), own.unwrap_or_else(|| vs_alone.to_vec()));
             let (io, pixels) = (io.clone(), fs.spirv.to_vec());
+            use rdna::translate::corners;
             again = Some(Box::new(move |vertex: bool| {
                 if vertex {
-                    return rdna::translate::corners::to_vertex(&alone, &pixels, &io).map(|(v, f)| (v, Some(f)));
+                    // (By what the answer follows from: kept across sessions, a refusal too.)
+                    let more: Vec<u32> = io.bary.iter().copied().chain(io.per_vertex.iter().flat_map(|(l, [a, b])| [*l, *a, *b])).collect();
+                    let from = super::super::super::store::hash(&[&alone, &pixels, &more, &[corners::SOURCE as u32, (corners::SOURCE >> 32) as u32]]);
+                    let (v, f) = super::super::super::store::global().msl_pair(from, || corners::to_vertex(&alone, &pixels, &io))?;
+                    return Ok((v, Some(f)));
                 }
                 if !quieter {
                     return Err("no reports to leave out".into());
                 }
                 let spec = rdna::translate::mesh::MeshSpec { io: &io, ps_in_mask, batch, draw_binding };
-                Ok((rdna::translate::mesh::vertex_to_mesh(&alone, &spec)?, None))
+                Ok((msl(&rdna::translate::mesh::vertex_to_mesh(&alone, &spec)?)?, None))
             }) as quiet::Stages);
             (Route::Mesh { draw_binding }, msl(&mesh)?)
         }

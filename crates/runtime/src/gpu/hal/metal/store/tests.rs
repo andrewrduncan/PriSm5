@@ -45,6 +45,29 @@ fn n(s: &Store, i: usize) -> u64 {
     s.counts[i].load(Ordering::Relaxed)
 }
 
+/// A rewritten pair of stages, and a refusal, are made once: a store opened later on the same
+/// directory answers without asking again, and one that lost a stage's file makes the pair anew.
+#[test]
+fn a_rewritten_pair_is_kept_across_sessions() {
+    let (v, f) = (words(include_bytes!("../../../../../../rdna/tests/data/corners_vs.spv")), words(include_bytes!("../../../../../../rdna/tests/data/corners_plain_fs.spv")));
+    let dir = temp_dir("pair");
+    let first = Store::open(Some(&dir), false);
+    let made = first.msl_pair(7, || Ok((v.clone(), f.clone()))).unwrap();
+    assert_eq!(first.msl_pair(8, || Err("no: \u{e9}".into())).unwrap_err(), "no: \u{e9}");
+    first.flush();
+    let later = Store::open(Some(&dir), false);
+    let kept = later.msl_pair(7, || panic!("made again")).unwrap();
+    assert_eq!((&kept.0.source, &kept.1.source), (&made.0.source, &made.1.source));
+    assert_eq!((kept.0.stage as u32, kept.1.stage as u32), (made.0.stage as u32, made.1.stage as u32));
+    assert_eq!(later.msl_pair(8, || panic!("asked again")).unwrap_err(), "no: \u{e9}");
+    let gone = dir.join(later.dir().unwrap().file_name().unwrap()).join("msl").join(format!("{:016x}", Store::msl_key(&v, false)));
+    std::fs::remove_file(gone).unwrap();
+    let asked = std::cell::Cell::new(false);
+    Store::open(Some(&dir), false).msl_pair(7, || { asked.set(true); Ok((v.clone(), f.clone())) }).unwrap();
+    assert!(asked.get());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Cold (empty store), then warm in a new store opened on the same directory (no in-memory
 /// state: as a new process): every stage's MSL from its file, every pipeline from the archive,
 /// and faster.

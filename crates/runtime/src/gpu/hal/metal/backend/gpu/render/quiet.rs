@@ -53,7 +53,7 @@ unsafe impl Sync for Quiet {}
 
 /// Gives the vertex (or mesh) stage, and the pixel stage where it is another one. Of a pipeline with
 /// a mesh stage: as a vertex pipeline (true), or still with the mesh stage.
-pub(super) type Stages = Box<dyn Fn(bool) -> Result<(Vec<u32>, Option<Vec<u32>>), String> + Send + Sync>;
+pub(super) type Stages = Box<dyn Fn(bool) -> Result<(shader::Msl, Option<shader::Msl>), String> + Send + Sync>;
 
 /// What the pipeline is made from, but for its vertex (or mesh) function. (A mesh pipeline's as a
 /// vertex pipeline too, without the pixel function.)
@@ -67,7 +67,7 @@ impl Quiet {
     /// nothing at all, or something that can't be taken out.
     pub fn new(words: &[u32], name: &str, desc: &Retained<MTLRenderPipelineDescriptor>, rest: u64) -> Option<Quiet> {
         let words = shader::without_address_writes(words)?;
-        Some(Self::of(Box::new(move |_| Ok((words.clone(), None))), name, Desc::Vertex(desc.copy()), rest))
+        Some(Self::of(Box::new(move |_| Ok((msl(&words)?, None))), name, Desc::Vertex(desc.copy()), rest))
     }
 
     pub fn of(stages: Stages, name: &str, desc: Desc, rest: u64) -> Quiet {
@@ -96,7 +96,7 @@ impl Quiet {
                 }
             }
         }
-        let m = msl(&(self.stages)(false)?.0)?;
+        let m = (self.stages)(false)?.0;
         let f = function(&*lib(&m.source, &m.entry, &self.name)?, &m.entry)?;
         let key = hash(&[m.source.as_bytes(), m.entry.as_bytes(), &self.rest.to_le_bytes()]);
         let state = match &self.desc {
@@ -121,8 +121,8 @@ impl Quiet {
             return Err("DS_METAL_CORNERS=0".into());
         }
         let store = super::super::super::super::store::global();
-        let (v, f) = (self.stages)(true)?;
-        let (m, p) = (msl(&v)?, msl(&f.ok_or("no pixel stage")?)?);
+        let (m, p) = (self.stages)(true)?;
+        let p = p.ok_or("no pixel stage")?;
         let vf = function(&*lib(&m.source, &m.entry, &self.name)?, &m.entry)?;
         let ff = function(&*lib(&p.source, &p.entry, &self.name)?, &p.entry)?;
         d.setVertexFunction(Some(&vf));
@@ -221,12 +221,27 @@ pub(super) fn pick(g: &Arc<Gfx>, vertices: u64, geometry: u64) -> Option<Arc<Gfx
     None
 }
 
+/// Lowers the calling thread to utility QoS: nothing waits for these states, and they must not take a
+/// performance core from the threads that make the frame. The shader compiler (a process of its own)
+/// works at the class of the thread that asks.
+fn utility() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos: u32, relative: i32) -> i32;
+    }
+    const QOS_CLASS_UTILITY: u32 = 0x11;
+    let r = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+    if r != 0 {
+        once!("metal: the thread for the states without page reports keeps its priority ({r})");
+    }
+}
+
 /// Has the second state of `g` made.
 fn ask(g: Arc<Gfx>) {
     static TO: OnceLock<Mutex<std::sync::mpsc::Sender<Arc<Gfx>>>> = OnceLock::new();
     let to = TO.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Arc<Gfx>>();
         let run = move || {
+            utility();
             for g in rx {
                 objc2::rc::autoreleasepool(|_| {
                     let q = g.quiet.as_ref().unwrap();

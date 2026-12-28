@@ -2815,11 +2815,17 @@ pub mod tune {
         match get(COMPILE_AHEAD) {
             COMPILE_AHEAD_AUTO => {
                 static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-                *N.get_or_init(|| (crate::gpu::prio::logical_cpus().unwrap_or(6) as u64 / 3).clamp(2, 12))
+                *N.get_or_init(|| (crate::gpu::prio::logical_cpus().unwrap_or(6) as u64 / COMPILE_SHARE as u64).clamp(2, 12))
             }
             n => n,
         }
     }
+
+    /// The logical CPUs for each worker of `compile_ahead`'s and `async_gfx_workers`' defaults. On
+    /// macOS two: there are fewer of them than on the machines a third was measured on, none is the
+    /// second thread of a core, and the compiler takes as many at once as it is given (24 large
+    /// shaders in 61 s on 4 threads, 34 on 8, 30 on 12; M4 Max, 2026-12-28).
+    const COMPILE_SHARE: usize = if cfg!(target_os = "macos") { 2 } else { 3 };
 
     /// `compile_ahead`'s default: workers by the logical CPUs.
     pub const COMPILE_AHEAD_AUTO: u64 = 99;
@@ -3206,7 +3212,7 @@ pub mod tune {
     /// 755 (at most 2.1 against 4.2 s), its frames x0.976 while it compiled).
     pub fn async_gfx_workers() -> usize {
         match get(ASYNC_GFX_WORKERS) {
-            0 => (crate::gpu::prio::logical_cpus().unwrap_or(8) / 3).max(2),
+            0 => (crate::gpu::prio::logical_cpus().unwrap_or(8) / COMPILE_SHARE).max(2),
             n => (n as usize).min(16),
         }
     }

@@ -92,6 +92,8 @@ pub fn hash_bytes(parts: &[&[u8]]) -> u64 {
 // ---- MSL files -----------------------------------------------------------------------------------
 
 const MAGIC: &[u8; 8] = b"RXMSL\0\0\x01";
+/// A file of `msl_pair`: the keys of its two MSL files, or `!` and why there are none.
+const PAIR: &[u8] = b"RXPAIR\0\x01";
 
 fn encode_msl(m: &Msl) -> Vec<u8> {
     let mut b = Vec::with_capacity(m.source.len() + 256);
@@ -529,24 +531,8 @@ impl Store {
     /// The MSL of a SPIR-V stage (`shader::to_msl_with`), from memory, its file, or converted.
     pub fn to_msl(&self, words: &[u32], dispatch_base: bool) -> Result<Arc<Msl>, String> {
         let key = Self::msl_key(words, dispatch_base);
-        if let Some(m) = self.msl.lock().unwrap().get(key) {
-            self.count(MSL_MEM, 1);
+        if let Some(m) = self.kept_msl(key) {
             return Ok(m);
-        }
-        if let Some(d) = &self.dir {
-            if let Ok(b) = std::fs::read(d.join("msl").join(format!("{key:016x}"))) {
-                match decode_msl(&b) {
-                    Some(m) => {
-                        self.count(MSL_FILE, 1);
-                        let m = Arc::new(m);
-                        self.msl.lock().unwrap().insert(key, m.clone());
-                        return Ok(m);
-                    }
-                    None => {
-                        self.count(BAD_FILES, 1);
-                    }
-                }
-            }
         }
         let m = Arc::new(shader::to_msl_with(words, dispatch_base)?);
         self.count(MSL_MADE, 1);
@@ -555,6 +541,64 @@ impl Store {
         }
         self.msl.lock().unwrap().insert(key, m.clone());
         Ok(m)
+    }
+
+    /// The MSL kept as `key`, from memory or its file.
+    fn kept_msl(&self, key: u64) -> Option<Arc<Msl>> {
+        if let Some(m) = self.msl.lock().unwrap().get(key) {
+            self.count(MSL_MEM, 1);
+            return Some(m);
+        }
+        if let Some(d) = &self.dir {
+            if let Ok(b) = std::fs::read(d.join("msl").join(format!("{key:016x}"))) {
+                match decode_msl(&b) {
+                    Some(m) => {
+                        self.count(MSL_FILE, 1);
+                        let m = Arc::new(m);
+                        self.msl.lock().unwrap().insert(key, m.clone());
+                        return Some(m);
+                    }
+                    None => {
+                        self.count(BAD_FILES, 1);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The MSL of two stages that `make` rewrites from others, or its refusal: made once and found
+    /// again in later sessions by `from`, a hash of all the answer follows from (the rewriting
+    /// code's own too).
+    pub fn msl_pair(&self, from: u64, make: impl FnOnce() -> Result<(Vec<u32>, Vec<u32>), String>) -> Result<(Msl, Msl), String> {
+        let read = self.dir.as_ref().and_then(|d| std::fs::read(d.join("msl").join(format!("{from:016x}"))).ok());
+        if let Some(b) = read.as_deref().and_then(|b| b.strip_prefix(PAIR)) {
+            if let Some(e) = b.strip_prefix(b"!") {
+                return Err(String::from_utf8_lossy(e).into_owned());
+            }
+            if let Ok(keys) = <[u8; 16]>::try_from(b) {
+                let [v, f] = [0, 8].map(|at| self.kept_msl(u64::from_le_bytes(keys[at..at + 8].try_into().unwrap())));
+                if let (Some(v), Some(f)) = (v, f) {
+                    return Ok(((*v).clone(), (*f).clone()));
+                }
+            }
+        }
+        let keep = |b: &[u8]| {
+            if self.dir.is_some() && !self.read_only {
+                self.msl_pending.lock().unwrap().push((from, [PAIR, b].concat()));
+            }
+        };
+        match make() {
+            Ok((v, f)) => {
+                let made = (self.to_msl(&v, false)?, self.to_msl(&f, false)?);
+                keep(&[Self::msl_key(&v, false).to_le_bytes(), Self::msl_key(&f, false).to_le_bytes()].concat());
+                Ok(((*made.0).clone(), (*made.1).clone()))
+            }
+            Err(e) => {
+                keep(&[b"!", e.as_bytes()].concat());
+                Err(e)
+            }
+        }
     }
 
     /// The library of `source` (`entry` one of its functions): from its file, else compiled with
