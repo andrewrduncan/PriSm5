@@ -29187,7 +29187,10 @@ mod promote_tests {
         };
         let mut exec = super::super::exec::Exec::new("gpu-gfx").unwrap();
         let mut feed = |samples: u32| {
+            #[cfg(gpu_vulkan)]
             assert!(exec.feed_stencil(&target, samples, None));
+            #[cfg(gpu_metal)]
+            assert!(exec.feed_stencil(&target, samples));
             exec.submit_for("stencil feed test");
             exec.wait_own();
         };
@@ -29349,7 +29352,10 @@ mod promote_tests {
             super::super::exec::STENCIL_FEED_BY_BITS.store(by_bits, Relaxed);
             let way = if export && !by_bits { 5 } else { 6 };
             let (f0, w0) = (fed(0), fed(way));
+            #[cfg(gpu_vulkan)]
             assert!(exec.feed_stencil(&target, 4, None));
+            #[cfg(gpu_metal)]
+            assert!(exec.feed_stencil(&target, 4));
             exec.submit_for("multisampled stencil feed test");
             exec.wait_own();
             assert_eq!((fed(0), fed(way)), (f0 + 1, w0 + 1), "fed, the {} way", if way == 5 { "export" } else { "eight-draw" });

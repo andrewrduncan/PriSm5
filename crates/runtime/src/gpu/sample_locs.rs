@@ -12,7 +12,7 @@ pub(crate) struct Locations {
 
 impl Locations {
     pub fn from_words(samples: u8, mut words: [u32; 16]) -> Option<Self> {
-        if !matches!(samples, 2 | 4 | 8 | 16) {
+        if !matches!(samples, 2 | 4 | 8 | 16) || words == [0; 16] {
             return None;
         }
         let used = (samples as usize).div_ceil(4);
@@ -38,16 +38,13 @@ impl Locations {
     }
 
     /// Absolute coordinates in sixteenths of a pixel, ordered by pixel and sample index.
-    pub fn positions(self) -> Vec<[u8; 2]> {
-        let mut out =
-            Vec::with_capacity(self.samples as usize * self.grid as usize * self.grid as usize);
-        for pixel in 0..self.grid as usize * self.grid as usize {
-            for sample in 0..self.samples as usize {
+    pub fn positions(self) -> impl Iterator<Item = [u8; 2]> {
+        (0..self.grid as usize * self.grid as usize).flat_map(move |pixel| {
+            (0..self.samples as usize).map(move |sample| {
                 let w = self.words[pixel * 4 + sample / 4] >> (8 * (sample % 4));
-                out.push([((w & 15) ^ 8) as u8, (((w >> 4) & 15) ^ 8) as u8]);
-            }
-        }
-        out
+                [((w & 15) ^ 8) as u8, (((w >> 4) & 15) ^ 8) as u8]
+            })
+        })
     }
 
     fn standard(self) -> bool {
@@ -87,8 +84,8 @@ impl Locations {
             _ => return false,
         };
         self.positions()
-            .chunks(self.samples as usize)
-            .all(|p| p == standard)
+            .enumerate()
+            .all(|(i, p)| p == standard[i % self.samples as usize])
     }
 
     pub fn vk_positions(self) -> Vec<vk::SampleLocationEXT> {
@@ -170,10 +167,62 @@ impl Limits {
                 .grid
                 .iter()
                 .all(|&v| v >= pattern.grid as u32 && v % pattern.grid as u32 == 0)
-            && pattern.positions().iter().flatten().all(|&v| {
+            && pattern.positions().flatten().all(|v| {
                 v % quantum == 0 && (self.range[0]..=self.range[1]).contains(&(v as f32 / 16.))
             })
     }
+}
+
+pub(crate) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SAMPLE_LOCATIONS").ok().as_deref() != Some("0"))
+}
+
+pub(crate) fn for_words(samples: u8, words: [u32; 16]) -> Option<Locations> {
+    if samples <= 1 || !enabled() {
+        return None;
+    }
+    type Memo = (u8, [u32; 16], Option<Locations>);
+    thread_local! {
+        static MEMO: std::cell::Cell<Option<Memo>> = const { std::cell::Cell::new(None) };
+    }
+    MEMO.with(|memo| {
+        if let Some((n, w, locations)) = memo.get() {
+            if n == samples && w == words {
+                return locations;
+            }
+        }
+        let locations = supported(samples, words);
+        memo.set(Some((samples, words, locations)));
+        locations
+    })
+}
+
+fn supported(samples: u8, words: [u32; 16]) -> Option<Locations> {
+    if words == [0; 16] {
+        static LOG: std::sync::Once = std::sync::Once::new();
+        LOG.call_once(|| {
+            crate::info!("sample locations: registers unprogrammed; retaining standard locations")
+        });
+        return None;
+    }
+    let p = Locations::from_words(samples, words)?;
+    if crate::gpu::vk::ctx()
+        .sample_locations
+        .is_some_and(|l| l.accepts(p))
+    {
+        return Some(p);
+    }
+    static SEEN: std::sync::Mutex<Vec<Locations>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&p) && seen.len() < 16 {
+        seen.push(p);
+        crate::warn!(
+            "sample locations {} unsupported by this device; retaining standard locations",
+            p.token()
+        );
+    }
+    None
 }
 
 #[cfg(test)]
@@ -190,7 +239,11 @@ mod tests {
     fn quarter_grid_is_signed_from_centre_and_keeps_index_order() {
         let p = Locations::from_words(4, uniform(0x444cc4cc)).unwrap();
         assert_eq!(p.grid, 1);
-        assert_eq!(p.positions(), [[4, 4], [12, 4], [4, 12], [12, 12]]);
+        assert_eq!(
+            p.positions().collect::<Vec<_>>(),
+            [[4, 4], [12, 4], [4, 12], [12, 12]]
+        );
+        assert!(Locations::from_words(4, [0; 16]).is_none());
         assert_eq!(Locations::parse(&p.token()), Some(p));
         assert!(Locations::from_words(4, uniform(0x622ae6ae)).is_none());
     }
@@ -200,7 +253,7 @@ mod tests {
         w[4] = 0x44c44ccc;
         let p = Locations::from_words(4, w).unwrap();
         assert_eq!(p.grid, 2);
-        assert_eq!(p.positions().len(), 16);
+        assert_eq!(p.positions().count(), 16);
         assert_eq!(Locations::parse(&p.token()), Some(p));
         let l = Limits {
             counts: 4,
@@ -227,34 +280,6 @@ mod tests {
             .accepts(p)
         );
     }
-}
-
-pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_SAMPLE_LOCATIONS").ok().as_deref() != Some("0"))
-}
-
-pub(crate) fn for_words(samples: u8, words: [u32; 16]) -> Option<Locations> {
-    if !enabled() {
-        return None;
-    }
-    let p = Locations::from_words(samples, words)?;
-    if crate::gpu::vk::ctx()
-        .sample_locations
-        .is_some_and(|l| l.accepts(p))
-    {
-        return Some(p);
-    }
-    static SEEN: std::sync::Mutex<Vec<Locations>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&p) && seen.len() < 16 {
-        seen.push(p);
-        crate::warn!(
-            "sample locations {} unsupported by this device; retaining standard locations",
-            p.token()
-        );
-    }
-    None
 }
 
 impl From<Locations> for String {

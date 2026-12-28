@@ -1774,7 +1774,7 @@ fn surface_samples(cp: &Cp, log2: u32) -> u8 {
 
 /// The sample positions a multisampled draw sets (PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0: four
 /// samples of 4-bit signed x, y in 1/16 pixel), logged once for each set seen. (The host
-/// rasterizes in the device's standard positions.)
+/// uses these positions when programmable sample locations are supported.)
 fn note_sample_locs(cp: &Cp, n: u8) {
     static SEEN: std::sync::Mutex<Vec<(u8, u32)>> = std::sync::Mutex::new(Vec::new());
     let w = ctx_reg(cp, 0x28BF8);
@@ -2231,11 +2231,13 @@ pub(crate) fn gfx_key_prepared(hkey: u64) -> bool {
 /// (else made into the store only).
 pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, state: &GfxState, keep_ok: bool, alive: &std::cell::Cell<bool>) -> Option<bool> {
     let key = GfxKey {
-                    #[cfg(gpu_vulkan)]
-                    sample_locs: state.sample_locs,
+        #[cfg(gpu_vulkan)]
+        sample_locs: state.sample_locs,
         vs: vs.0.key,
         ps: ps.map_or(0, |p| p.0.key),
-        rect_gs: state.rect.then(|| rect_gs_mask(vs.0.out.param_mask, ps.map_or(0, |p| p.0.out.in_mask))),
+        rect_gs: state
+            .rect
+            .then(|| rect_gs_mask(vs.0.out.param_mask, ps.map_or(0, |p| p.0.out.in_mask))),
         colors: state.colors,
         blend: state.blend,
         masks: state.masks,
@@ -2288,11 +2290,21 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
 #[cfg(all(test, gpu_vulkan, unix))]
 pub(crate) fn replay_gfx_for_test(vs: StageTr, ps: Option<StageTr>, state: &GfxState) -> Result<(), String> {
     let key = GfxKey {
-                    #[cfg(gpu_vulkan)]
-                    sample_locs: state.sample_locs, vs: vs.0.key, ps: ps.map_or(0, |p| p.0.key),
-        rect_gs: state.rect.then(|| rect_gs_mask(vs.0.out.param_mask, ps.map_or(0, |p| p.0.out.in_mask))),
-        colors: state.colors, blend: state.blend, masks: state.masks, depth: state.depth,
-        topology_class: state.topology_class, depth_clamp: state.depth_clamp, fill: state.fill };
+        #[cfg(gpu_vulkan)]
+        sample_locs: state.sample_locs,
+        vs: vs.0.key,
+        ps: ps.map_or(0, |p| p.0.key),
+        rect_gs: state
+            .rect
+            .then(|| rect_gs_mask(vs.0.out.param_mask, ps.map_or(0, |p| p.0.out.in_mask))),
+        colors: state.colors,
+        blend: state.blend,
+        masks: state.masks,
+        depth: state.depth,
+        topology_class: state.topology_class,
+        depth_clamp: state.depth_clamp,
+        fill: state.fill,
+    };
     let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| b.count).sum();
     let push_mode = super::super::tune::push_desc() && bindings <= hal::caps().max_push_bindings;
     let hkey = super::push_key(hash_gfx_key(&key), push_mode);
@@ -2305,8 +2317,19 @@ pub(crate) fn replay_gfx_for_test(vs: StageTr, ps: Option<StageTr>, state: &GfxS
 /// translations' masks). None: not used then, or not stored.
 pub(crate) fn gfx_ahead_rank(vs: u64, ps: u64, state: &GfxState) -> Option<u32> {
     let key = GfxKey {
-                    #[cfg(gpu_vulkan)]
-                    sample_locs: state.sample_locs, vs, ps, rect_gs: None, colors: state.colors, blend: state.blend, masks: state.masks, depth: state.depth, topology_class: state.topology_class, depth_clamp: state.depth_clamp, fill: state.fill };
+        #[cfg(gpu_vulkan)]
+        sample_locs: state.sample_locs,
+        vs,
+        ps,
+        rect_gs: None,
+        colors: state.colors,
+        blend: state.blend,
+        masks: state.masks,
+        depth: state.depth,
+        topology_class: state.topology_class,
+        depth_clamp: state.depth_clamp,
+        fill: state.fill,
+    };
     let h = hash_gfx_key(&key);
     [true, false].into_iter().map(|m| super::push_key(h, m)).filter_map(|k| super::super::pipeuse::ahead_rank(k).filter(|_| crate::gpu::pcache::stored_cheap('g', k))).min()
 }
@@ -2317,11 +2340,13 @@ pub(crate) fn gfx_ahead_rank(vs: u64, ps: u64, state: &GfxState) -> Option<u32> 
 /// unset), or failed.
 pub(crate) fn gfx_live_ahead(vs: StageTr, ps: Option<StageTr>, state: &GfxState, alive: &std::cell::Cell<bool>) -> Option<bool> {
     let key = GfxKey {
-                    #[cfg(gpu_vulkan)]
-                    sample_locs: state.sample_locs,
+        #[cfg(gpu_vulkan)]
+        sample_locs: state.sample_locs,
         vs: vs.0.key,
         ps: ps.map_or(0, |p| p.0.key),
-        rect_gs: state.rect.then(|| rect_gs_mask(vs.0.out.param_mask, ps.map_or(0, |p| p.0.out.in_mask))),
+        rect_gs: state
+            .rect
+            .then(|| rect_gs_mask(vs.0.out.param_mask, ps.map_or(0, |p| p.0.out.in_mask))),
         colors: state.colors,
         blend: state.blend,
         masks: state.masks,
@@ -2409,15 +2434,20 @@ pub(crate) struct GfxRegs {
     /// Sample count and per-sample shading at this point in the scan.
     sample_fill: u8,
     #[cfg(gpu_vulkan)]
-    sample_words: [u32;16],
+    sample_words: [u32; 16],
 }
 
 impl GfxRegs {
     /// From a context register reader (`ctx(0x28xxx)`) and VGT_PRIMITIVE_TYPE.
     pub(crate) fn capture(ctx: &dyn Fn(u32) -> u32, prim: u32) -> GfxRegs {
+        let (samples, _) = samples_from(&|r| ctx(r));
         GfxRegs {
             #[cfg(gpu_vulkan)]
-            sample_words: std::array::from_fn(|i| ctx(0x28BF8 + i as u32 * 4)),
+            sample_words: if samples > 1 {
+                std::array::from_fn(|i| ctx(0x28BF8 + i as u32 * 4))
+            } else {
+                [0; 16]
+            },
             cb_color_control: ctx(0x28808),
             clip: ctx(0x28810),
             db_override: ctx(0x2800C),
@@ -2437,7 +2467,6 @@ impl GfxRegs {
             prim: prim | if shaders::geometry_stage(ctx(0x28B54)) && ctx(0x28B90) & 1 == 0 { GEOMETRY_STAGE } else { 0 },
             base_inst: None,
             sample_fill: {
-                let (samples, _) = samples_from(&|r| ctx(r));
                 let per_sample = ctx(0x286CC) & 0x11 != 0 && shaders::iterates_samples(ctx(0x28A4C), ctx(0x28804));
                 ms_fill_bits(samples, per_sample)
             },
@@ -2487,8 +2516,19 @@ fn ahead_fill(g: &GfxRegs, class: u8, pixel: bool) -> u8 {
 fn ahead_and_draw_keys_agree_for_one_two_and_four_samples() {
     let mut g = GfxRegs::capture(&|_| 0, 4);
     let base = GfxKey {
-                    #[cfg(gpu_vulkan)]
-                    sample_locs: None, vs: 1, ps: 2, rect_gs: None, colors: [0; MAX_RT], blend: [0; MAX_RT], masks: [0; MAX_RT], depth: 0, topology_class: 2, depth_clamp: 0, fill: 0 };
+        #[cfg(gpu_vulkan)]
+        sample_locs: None,
+        vs: 1,
+        ps: 2,
+        rect_gs: None,
+        colors: [0; MAX_RT],
+        blend: [0; MAX_RT],
+        masks: [0; MAX_RT],
+        depth: 0,
+        topology_class: 2,
+        depth_clamp: 0,
+        fill: 0,
+    };
     for (samples, pixel_fill, sample_fill) in [(1, 0, 0), (2, 0x10, 0x90), (4, 0x20, 0xa0)] {
         for (per_sample, expected) in [(false, pixel_fill), (true, sample_fill)] {
             g.sample_fill = ms_fill_bits(samples, per_sample);
@@ -2569,15 +2609,21 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
         return None;
     }
     let key = GfxKey {
-                    #[cfg(gpu_vulkan)]
-                    sample_locs: crate::gpu::sample_locs::for_words(1 << ((ahead_fill(g, class, ps.is_some()) >> 4) & 3), g.sample_words),
+        #[cfg(gpu_vulkan)]
+        sample_locs: crate::gpu::sample_locs::for_words(
+            1 << ((ahead_fill(g, class, ps.is_some()) >> 4) & 3),
+            g.sample_words,
+        ),
         vs: vs.tr.key,
         ps: ps.map(|p| p.tr.key).unwrap_or(0),
-        rect_gs: rect.then(|| rect_gs_mask(vs.tr.out.param_mask, ps.map_or(0, |p| p.tr.out.in_mask))),
+        rect_gs: rect
+            .then(|| rect_gs_mask(vs.tr.out.param_mask, ps.map_or(0, |p| p.tr.out.in_mask))),
         colors,
         blend,
         masks,
-        depth: depth.map(|d| d.as_raw()).unwrap_or(hal::Format::UNDEFINED.as_raw()),
+        depth: depth
+            .map(|d| d.as_raw())
+            .unwrap_or(hal::Format::UNDEFINED.as_raw()),
         topology_class: class,
         depth_clamp: depth_mode_of(g.clip, g.db_override, hal::caps().viewport_clamp),
         fill: ahead_fill(g, class, ps.is_some()),
@@ -3189,7 +3235,7 @@ fn gfx_pipe_once(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push
 
 /// What of a pipeline's key the shader lists keep beside its stages.
 fn gfx_state(key: &GfxKey) -> GfxState {
-    GfxState { rect: key.rect_gs.is_some(), colors: key.colors, blend: key.blend, masks: key.masks, depth: key.depth, topology_class: key.topology_class, depth_clamp: key.depth_clamp, fill: key.fill }
+    GfxState { #[cfg(gpu_vulkan)] sample_locs: key.sample_locs, rect: key.rect_gs.is_some(), colors: key.colors, blend: key.blend, masks: key.masks, depth: key.depth, topology_class: key.topology_class, depth_clamp: key.depth_clamp, fill: key.fill }
 }
 
 fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
@@ -4044,7 +4090,17 @@ impl Exec {
         super::note_vk(super::VK_RENDER_PASSES);
         hal::Cmd::raw(self.cmd()).begin_rendering(&rd);
         self.hull_side = self.hull_side.take().filter(|_| first).map(|s| super::HullSide { instance: true, ..s });
-        self.rendering = Some(Rendering { #[cfg(gpu_vulkan)] sample_locs: None, colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2] });
+        self.rendering = Some(Rendering {
+            #[cfg(gpu_vulkan)]
+            sample_locs: None,
+            colors,
+            depth,
+            area,
+            written: Vec::new(),
+            sampled: Vec::new(),
+            ds_written: [false; 2],
+            ds_sampled: [false; 2],
+        });
     }
 
     /// The last full draw's results when this draw can take them over (a
@@ -4861,6 +4917,15 @@ impl Exec {
         // the same context state takes over that draw's texture sync,
         // targets, pipeline, image hazards, rendering instance and dynamic
         // state (`delta_holds`); 2 runs the full path and compares.
+        #[cfg(gpu_vulkan)]
+        let sample_locs = {
+            let samples = draw_samples(cp);
+            if samples > 1 && crate::gpu::sample_locs::enabled() {
+                crate::gpu::sample_locs::for_words(samples, std::array::from_fn(|i| ctx_reg(cp, 0x28BF8 + i as u32 * 4)))
+            } else {
+                None
+            }
+        };
         let delta_mode = super::super::tune::buffer_delta();
         let mut sig = std::mem::take(&mut self.delta_sig);
         let keys = [vs.tr.key, ps.as_ref().map_or(0, |p| p.tr.key)];
@@ -5179,17 +5244,31 @@ impl Exec {
                 let depth_clamp = depth_mode_of(clip, reg(0x2800C), hal::caps().viewport_clamp);
                 let key = GfxKey {
                     #[cfg(gpu_vulkan)]
-                    sample_locs: crate::gpu::sample_locs::for_words(1 << ((ms_fill(cp, ps.is_some()) >> 4) & 3), std::array::from_fn(|i| ctx_reg(cp, 0x28BF8 + i as u32 * 4))),
+                    sample_locs,
                     vs: vs.tr.key,
                     ps: ps.as_ref().map(|p| p.tr.key).unwrap_or(0),
-                    rect_gs: rect.then(|| rect_gs_mask(vs.tr.out.param_mask, ps.as_ref().map_or(0, |p| p.tr.out.in_mask))),
-                    colors: colors.map(|c| c.map(|t| t.format.as_raw()).unwrap_or(hal::Format::UNDEFINED.as_raw())),
+                    rect_gs: rect.then(|| {
+                        rect_gs_mask(
+                            vs.tr.out.param_mask,
+                            ps.as_ref().map_or(0, |p| p.tr.out.in_mask),
+                        )
+                    }),
+                    colors: colors.map(|c| {
+                        c.map(|t| t.format.as_raw())
+                            .unwrap_or(hal::Format::UNDEFINED.as_raw())
+                    }),
                     blend,
                     masks,
-                    depth: depth.map(|d| d.format.as_raw()).unwrap_or(hal::Format::UNDEFINED.as_raw()),
+                    depth: depth
+                        .map(|d| d.format.as_raw())
+                        .unwrap_or(hal::Format::UNDEFINED.as_raw()),
                     topology_class: class,
                     depth_clamp,
-                    fill: (if class == 2 { fill_of(ctx_reg(cp, 0x28814)) } else { 0 }) | ms_fill(cp, ps.is_some()),
+                    fill: (if class == 2 {
+                        fill_of(ctx_reg(cp, 0x28814))
+                    } else {
+                        0
+                    }) | ms_fill(cp, ps.is_some()),
                 };
                 let push_mode = match &ps {
                     Some(p) => super::push_fits(&[&vs, p]),
@@ -5411,7 +5490,7 @@ impl Exec {
                             // DB_Z_INFO.NUM_SAMPLES [3:2]: log2 of the surface's samples.
                             let samples = 1u32 << ((reg(0x28040) >> 2) & 3);
                             #[cfg(gpu_vulkan)]
-                            self.feed_stencil(d, samples, crate::gpu::sample_locs::for_words(samples as u8, std::array::from_fn(|i| ctx_reg(cp, 0x28BF8 + i as u32 * 4))));
+                            self.feed_stencil(d, samples, sample_locs);
                             #[cfg(not(gpu_vulkan))]
                             self.feed_stencil(d, samples);
                         }
@@ -5680,8 +5759,6 @@ impl Exec {
                 });
                 color || ds
             });
-            #[cfg(gpu_vulkan)]
-            let sample_locs = crate::gpu::sample_locs::for_words(1 << ((ms_fill(cp, ps.is_some()) >> 4) & 3), std::array::from_fn(|i| ctx_reg(cp, 0x28BF8 + i as u32 * 4)));
             let same = self.rendering.as_ref().is_some_and(|r| r.colors == colors && r.depth == depth);
             #[cfg(gpu_vulkan)]
             let same = same && self.rendering.as_ref().is_some_and(|r| r.sample_locs == sample_locs);
@@ -7736,7 +7813,19 @@ fn standard_sample_pipeline_hash_preserves_legacy_identity() {
     struct Legacy { vs:u64, ps:u64, rect_gs:Option<u32>, colors:[i32;MAX_RT], blend:[u32;MAX_RT], masks:[u8;MAX_RT], depth:i32, topology_class:u8, depth_clamp:u8, fill:u8 }
     let old = Legacy { vs:17, ps:29, rect_gs:None, colors:[44;MAX_RT], blend:[0x40000123;MAX_RT], masks:[15;MAX_RT], depth:130, topology_class:2, depth_clamp:1, fill:0xa0 };
     let mut hasher = std::collections::hash_map::DefaultHasher::new(); old.hash(&mut hasher);
-    let mut key=GfxKey { sample_locs:None, vs:old.vs, ps:old.ps, rect_gs:old.rect_gs, colors:old.colors, blend:old.blend, masks:old.masks, depth:old.depth, topology_class:old.topology_class, depth_clamp:old.depth_clamp, fill:old.fill };
+    let mut key=GfxKey {
+        sample_locs: None,
+        vs: old.vs,
+        ps: old.ps,
+        rect_gs: old.rect_gs,
+        colors: old.colors,
+        blend: old.blend,
+        masks: old.masks,
+        depth: old.depth,
+        topology_class: old.topology_class,
+        depth_clamp: old.depth_clamp,
+        fill: old.fill,
+    };
     assert_eq!(hash_gfx_key(&key),hasher.finish(),"unchanged standard-position pipeline store key");
     let mut words=[0;16]; for i in 0..4 { words[i*4]=0x444cc4cc; }
     key.sample_locs=crate::gpu::sample_locs::Locations::from_words(4,words);
