@@ -1177,7 +1177,7 @@ impl<'a, E: Env> Group<'a, E> {
             let mut s = [0f32; 3];
             for (k, sk) in s.iter_mut().enumerate() {
                 let raw = self.vsrc(w, ins, &v, k, l)?;
-                let mut x = if opsel_hi >> k & 1 != 0 { half_to_f32(if opsel >> k & 1 != 0 { (raw >> 16) as u16 } else { raw as u16 }) } else { f32::from_bits(raw) };
+                let mut x = if opsel_hi >> k & 1 != 0 { half_to_f32(if opsel >> k & 1 != 0 { (raw >> 16) as u16 } else { raw as u16 }) } else { ftz(self.f32_flush(), f32::from_bits(raw)) };
                 if neg_hi >> k & 1 != 0 {
                     x = x.abs();
                 }
@@ -1186,7 +1186,7 @@ impl<'a, E: Env> Group<'a, E> {
                 }
                 *sk = x;
             }
-            let mut r = s[0].mul_add(s[1], s[2]);
+            let mut r = ftz(self.f32_flush(), s[0].mul_add(s[1], s[2]));
             if clamp {
                 r = if r.is_nan() { 0.0 } else { r.clamp(0.0, 1.0) };
             }
@@ -3576,6 +3576,37 @@ mod volume_tests {
         }
         assert_eq!(run_half_trinary("v_max3_f16", [0x4000, 0x4200, 0x4400], Mods { clamp: true, ..Mods::default() }) & 0xFFFF, 0x3C00);
         assert_eq!(run_half_trinary("v_min3_f16", [0xBC00, 0x4200, 0x4400], Mods { clamp: true, ..Mods::default() }) & 0xFFFF, 0);
+    }
+
+    #[test]
+    fn mixed_fma_obeys_single_denormal_mode_without_flushing_half_inputs() {
+        use crate::asm::{Asm, Src::*};
+        let run = |name: &str, words: [u32; 2], half: u32, neg: u32, mode: u32| {
+            let mut a = Asm::new();
+            a.vop3p(name, 3, &[V(0), V(1), I(0)], 0, half, neg, 0);
+            a.end();
+            let code = crate::decode_program(&a.words()).unwrap();
+            let mut env = Volume { nan: false };
+            let mut l = launch();
+            l.float_mode = mode;
+            let mut g = Group::new(&code, &mut env, l);
+            g.waves[0].v[0] = [words[0]; 64];
+            g.waves[0].v[1] = [words[1]; 64];
+            g.waves[0].v[3] = [0xCAFE_BABE; 64];
+            g.run(100).unwrap();
+            g.waves[0].v[3][0]
+        };
+        // The first captured mixhi mismatch: f32 negative denormal times f16 -infinity.
+        // Flushing the first source makes zero*infinity NaN, rather than +infinity.
+        let got = run("v_fma_mixhi_f16", [0x8000_3C00, 0x3C00_FC00], 2, 4, 0xC0);
+        assert_eq!(got & 0xFFFF, 0xBABE);
+        assert!(half_to_f32((got >> 16) as u16).is_nan());
+        assert_eq!(run("v_fma_mixhi_f16", [0x8000_3C00, 0x3C00_FC00], 2, 4, 0xF0), 0x7C00_BABE);
+        // The half's smallest denormal survives: it is a normal f32 after widening.
+        assert_eq!(run("v_fma_mixlo_f16", [1, 0x3F80_0000], 1, 0, 0xC0), 0xCAFE_0001);
+        // The f32 destination observes the same mode for a denormal result.
+        assert_eq!(run("v_fma_mix_f32", [0x0080_0000, 0x3F00_0000], 0, 0, 0xC0), 0);
+        assert_eq!(run("v_fma_mix_f32", [0x0080_0000, 0x3F00_0000], 0, 0, 0xF0), 0x0040_0000);
     }
 
     #[test]
