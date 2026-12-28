@@ -4,7 +4,8 @@ import argparse, hashlib, json, os, time
 from pathlib import Path
 from PIL import Image
 p=argparse.ArgumentParser()
-p.add_argument('--mode', choices=('tree','classes'), default='tree')
+p.add_argument('--mode', choices=('tree','classes','toggles'), default='tree')
+p.add_argument('--toggle-list', type=Path)
 p.add_argument('--pid', type=int, required=True)
 p.add_argument('--control', type=Path, required=True)
 p.add_argument('--run-dir', type=Path, required=True)
@@ -31,6 +32,15 @@ def grid(f):
 def digest(f):
     with Image.open(f) as im: return hashlib.sha256(im.convert('RGB').tobytes()).hexdigest()
 template=digest(a.template)
+toggles=json.loads(a.toggle_list.read_text()) if a.mode=='toggles' else []
+assert a.mode!='toggles' or 1<=len(toggles)<=10
+schedule=[]; active=None
+for round_no in (1,2):
+    for i,item in enumerate(toggles):
+        base=8+(round_no-1)*60+i*6
+        tag=f"toggle-r{round_no}-{i+1:02d}-{item['name']}"
+        schedule.extend([(base,'off',item,tag),(base+2,'off-shot',item,tag),(base+3,'on',item,tag),(base+5,'on-shot',item,tag)])
+schedule.sort(key=lambda e:e[0]); action_index=0
 seen=set(); first_menu=None; pressed=False; retried=False; post=[]; white=None; last=-1
 with (a.run_dir/'start-controller.jsonl').open('x') as out:
     def record(**kw): out.write(json.dumps(dict(second=round(age(),2),**kw))+'\n'); out.flush()
@@ -57,15 +67,29 @@ with (a.run_dir/'start-controller.jsonl').open('x') as out:
                 if menu and first_menu is not None and sec-first_menu>=20:
                     record(action='quit',reason='CONTINUE remained for 20 seconds'); send('quit'); raise SystemExit
                 if sec>=60 and white is None and sum(min(rgb)>=235 for rgb in g[16:-16])/112>=.98:
-                    send('treecheck 1072f86400:4:30\nnote treecheck-armed-at-white' if a.mode=='tree' else 'note classes-white-start')
-                    white=sec; record(action='treecheck armed' if a.mode=='tree' else 'class sampling white onset',file=f.name)
+                    send('treecheck 1072f86400:4:30\nnote treecheck-armed-at-white' if a.mode=='tree' else 'note diagnostic-white-start')
+                    white=sec; record(action='treecheck armed' if a.mode=='tree' else 'diagnostic white onset',file=f.name)
             if white is not None:
                 log=(a.run_dir/'prism5.log').read_text(errors='replace')
+                if a.mode=='toggles':
+                    while action_index<len(schedule) and age()-white>=schedule[action_index][0]:
+                        _,action,item,tag=schedule[action_index]
+                        if action=='off':
+                            assert active is None
+                            send('note '+tag+'-off\nskipcs '+item['cs']); active=item['cs']
+                        elif action=='on':
+                            assert active==item['cs']
+                            send('note '+tag+'-on\nskipcs '+item['cs']); active=None
+                        else: send('shot '+tag+('-off' if action=='off-shot' else '-on'))
+                        record(action=action,program=item['cs'],name=item['name'],round=tag.split('-')[1]); action_index+=1
+                    if action_index==len(schedule) and age()-white>=130:
+                        assert active is None
+                        record(action='quit',reason='both toggle rounds complete and all programs restored'); send('profile report\nquit'); break
                 if a.mode=='classes' and age()-white>=60 and 'tap cs 0x10718e5400 res 1' in log and 'tap cs 0x10718e5400 res 2' in log:
                     record(action='quit',reason='60 seconds after white; raw classes and arguments saved'); send('profile report\nquit'); break
                 if a.mode=='tree' and 'treecheck: ' in log and 'object trees:' in log and log.count('tap args cs 0x1072f86400 ')+log.count('tap args cpu cs 0x1072f86400 ')>=40:
                     record(action='quit',reason='tree report and at least 40 argument samples saved'); send('profile report\nquit'); break
-                if age()-white>90:
+                if a.mode!='toggles' and age()-white>90:
                     record(action='quit',reason='diagnostic timeout after white'); send('profile report\nquit'); break
             time.sleep(.1)
         else: record(action='quit',reason='420 second deadline'); send('quit')

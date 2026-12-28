@@ -5,7 +5,7 @@ from pathlib import Path
 p=argparse.ArgumentParser()
 p.add_argument('--root',type=Path,required=True)
 p.add_argument('--after',required=True)
-p.add_argument('--mode',choices=('tree','classes'),required=True)
+p.add_argument('--mode',choices=('tree','classes','toggles'),required=True)
 a=p.parse_args()
 for attempt in range(240):
     found=[]
@@ -25,7 +25,7 @@ for attempt in range(240):
         runs=list((home/'linux-runs').glob('*-'+pid))
         if runs:
             tools=Path(__file__).parent
-            cmd=['python3',str(tools/'owned-start-controller.py'),'--mode',a.mode,'--pid',pid,'--control',str(ctl),'--run-dir',str(runs[0]),'--template',str(tools/'elapsed-0140s.png')]
+            cmd=['python3',str(tools/'owned-start-controller.py'),'--mode',a.mode,'--toggle-list',str(tools/'light-toggles.json'),'--pid',pid,'--control',str(ctl),'--run-dir',str(runs[0]),'--template',str(tools/'elapsed-0140s.png')]
             print(pid,ctl,runs[0],flush=True)
             raise SystemExit(subprocess.call(cmd))
     time.sleep(.25)
