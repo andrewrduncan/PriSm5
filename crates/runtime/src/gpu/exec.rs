@@ -9100,6 +9100,8 @@ mod arrival_retirement_tests {
         let mut exec = Exec::new("gpu-gfx-par-arrival-fixture").unwrap();
         exec.set_deferred();
         exec.set_par_worker();
+        exec.begin();
+        assert!(exec.recording, "fixture must record a real deferred batch");
         let cmd = exec.cmd();
         hal::Cmd::raw(cmd).copy_buffer(src, buf, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: 4096 }]);
         let barrier = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
