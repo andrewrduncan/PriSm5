@@ -414,6 +414,12 @@ fn learn_timed(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal:
         }
         let ts = super::desc::Tsharp::decode(&t);
         let (dim, _) = class_shape(class);
+        // A multisampled image (`tune msaa_real`) stays out: the heap's arrays are single-sampled
+        // (its probes find no entry, as for an image that is gone; counted).
+        if super::images::Images::key_of(&ts).is_some_and(|k| k.samples > 1) {
+            super::images::MS_HEAP_LEFT.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let (view, image) = match im.view_as(&ts, false, frame, Some(view_dim(dim))) {
             Ok(v) => v,
             Err(e) => {

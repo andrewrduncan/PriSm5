@@ -439,7 +439,11 @@ pub static DEPTH_COPIES: AtomicU64 = AtomicU64::new(0);
 /// dropped by a stencil clear, refused for a sample count other than the view's texel bytes,
 /// colour writes at a stencil base not taken (size or format), not recorded (not the graphics
 /// queue, no buffer or kernel)].
-pub static STENCIL_FEEDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+pub static STENCIL_FEEDS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// (Of `STENCIL_FEEDS[0]`, which were fed into a multisampled stencil: [5] by one draw that
+/// writes each sample's stencil (stencil export), [6] by eight draws, one a bit.)
+/// Card tests: 1 makes the multisampled feed take the eight draws where stencil export is there.
+pub static STENCIL_FEED_BY_BITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The status line of `tune relay_waits` ("" before any).
 fn relay_line() -> String {
@@ -455,7 +459,7 @@ fn stencil_feed_line() -> String {
     if v.iter().all(|&x| x == 0) {
         return String::new();
     }
-    format!("    stencils fed from colour views of their plane (`tune stencil_feed`): {} fed, {} dropped by a clear, {} refused (sample count), {} writes not taken (size, format), {} not recorded\n", v[0], v[1], v[2], v[3], v[4])
+    format!("    stencils fed from colour views of their plane (`tune stencil_feed`): {} fed, {} dropped by a clear, {} refused (sample count), {} writes not taken (size, format), {} not recorded; multisampled: {} by stencil export, {} by eight draws\n", v[0], v[1], v[2], v[3], v[4], v[5], v[6])
 }
 /// Storage images bound one view per mip level (image_store_mip /
 /// image_load_mip programs).
@@ -6630,7 +6634,7 @@ fn d3or2d_bound(spec: &rdna::translate::Spec, kind: BindingKind, i: usize, t: &s
 /// difference in any of them read "code_base only").
 pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) -> String {
     let mut d: Vec<String> = Vec::new();
-    let rdna::translate::Spec { stage, user_sgprs, user_base, code_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, resources, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, dom_nest, reg_vars, lane_guards, mip_views, lod_stats, lod_lean, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, tr_set, sg_waves, sg_appends, known_active, hw_bounds, bvh_miss, bvh_hw, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, mark_twice, touch_twice, part_twice, dep_loads, marks_part, marks_held, marks_lean, sgpr_ubo, gpu_loads, gpu_res, pt_linear, lds_device, wave_sg64, pair_waves, pops_interlock, partial, outlier, pos_xform, ngg_mesh, fused_back, tess } = a;
+    let rdna::translate::Spec { stage, user_sgprs, user_base, code_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, resources, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, dom_nest, reg_vars, lane_guards, mip_views, lod_stats, lod_lean, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, tr_set, sg_waves, sg_appends, known_active, hw_bounds, bvh_miss, bvh_hw, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, mark_twice, touch_twice, part_twice, dep_loads, marks_part, marks_held, marks_lean, sgpr_ubo, gpu_loads, gpu_res, pt_linear, lds_device, wave_sg64, pair_waves, pops_interlock, ms_real, partial, outlier, pos_xform, ngg_mesh, fused_back, tess } = a;
     macro_rules! fields {
         ($($f:ident),*) => {
             $(if *$f != b.$f {
@@ -6638,7 +6642,7 @@ pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) ->
             })*
         };
     }
-    fields!(stage, user_sgprs, user_base, code_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, dom_nest, reg_vars, lane_guards, mip_views, lod_stats, lod_lean, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, tr_set, sg_waves, sg_appends, known_active, hw_bounds, bvh_miss, bvh_hw, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, mark_twice, touch_twice, part_twice, dep_loads, marks_part, marks_held, marks_lean, sgpr_ubo, gpu_loads, gpu_res, pt_linear, lds_device, wave_sg64, pair_waves, pops_interlock, partial, outlier, pos_xform, ngg_mesh, fused_back, tess);
+    fields!(stage, user_sgprs, user_base, code_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, dom_nest, reg_vars, lane_guards, mip_views, lod_stats, lod_lean, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, tr_set, sg_waves, sg_appends, known_active, hw_bounds, bvh_miss, bvh_hw, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, mark_twice, touch_twice, part_twice, dep_loads, marks_part, marks_held, marks_lean, sgpr_ubo, gpu_loads, gpu_res, pt_linear, lds_device, wave_sg64, pair_waves, pops_interlock, ms_real, partial, outlier, pos_xform, ngg_mesh, fused_back, tess);
     if resources.len() != b.resources.len() {
         d.push(format!("resources {:?} -> {:?}", resources, b.resources));
     } else {
@@ -9995,14 +9999,15 @@ type SeenViews = super::fx::Map<(super::desc::Tsharp, Option<hal::ViewDim>), hal
 
 /// An image table's bindings from this thread's memos (`faces`: a table of cubes as 2D arrays,
 /// `BindingKind::CubeFacesArray`), its images added to `images` (once a command: `seen`); None
-/// when one is not there.
+/// when one is not there. An entry of other samples than the declaration stays the dummy, as in
+/// the locked lookup (`images::table_entry_bound`).
 fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, count: u32, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews) -> Option<Vec<hal::ImageBinding>> {
     let (dim, class) = spec_image(spec, i)?;
     let dim = if faces { rdna::translate::ImageDim::D2Array } else { dim };
     let none = hal::image_binding(super::images::dummy_hit((dim, class))?);
     let mut infos = vec![none; count as usize];
     for (info, t) in infos.iter_mut().zip(entries) {
-        if let Some(t) = t {
+        if let Some(t) = t.as_ref().filter(|t| super::images::table_entry_bound(t, dim)) {
             let want = table_view_dim(dim, t);
             let view = match seen.get(&(*t, want)) {
                 Some(&v) => v,
@@ -10280,6 +10285,33 @@ fn stencil_pick_pipe() -> Result<&'static super::images::DetilePipe, String> {
     })
     .as_ref()
     .map_err(|e| e.clone())
+}
+
+/// The pipelines of `rdna::kernels::stencil_feed_fs` (`Exec::feed_stencil_samples`), per depth
+/// format, samples and way: stencil test always, replace (with the exported value, or the
+/// reference where the eight draws' bit is 1); no depth test or write.
+#[cfg(gpu_vulkan)]
+fn stencil_feed_pipe(format: hal::Format, samples: u32, export: bool) -> Result<(hal::Pipeline, hal::PipelineLayout), String> {
+    static PIPES: Mutex<Option<HashMap<(i32, u32, bool), Result<(hal::Pipeline, hal::PipelineLayout), String>>>> = Mutex::new(None);
+    let mut g = PIPES.lock();
+    g.get_or_insert_with(HashMap::new)
+        .entry((format.as_raw(), samples, export))
+        .or_insert_with(|| {
+            let (vs, fs) = (rdna::kernels::fullscreen_vs(), rdna::kernels::stencil_feed_fs(export));
+            hal::vulkan_gpu::own_graphics_pipeline(&hal::vulkan_gpu::OwnGfx {
+                vs: &vs,
+                fs: &fs,
+                colors: &[],
+                depth: format,
+                samples,
+                per_sample: true,
+                stencil: Some((hal::CompareOp::Always, hal::StencilOp::Replace)),
+                depth_test: None,
+                pc_bytes: 4 * rdna::kernels::STENCIL_FEED_PC_WORDS,
+            })
+            .map_err(|e| format!("stencil feed {e}"))
+        })
+        .clone()
 }
 
 /// The pipeline of `rdna::kernels::depth16_convert`.
@@ -11878,11 +11910,11 @@ mod unseen_tests {
             let f = functions.iter().find(|f| f.0 == name).unwrap_or_else(|| panic!("{name} is gone"));
             assert!(lists(&f.1), "{name} does not list its range");
         }
-        // (`tap_cs`: a diagnosis's own buffer; `feed_stencil`, `copy_depth_planes`: a staging buffer
-        // of ours.)
+        // (`tap_cs`: a diagnosis's own buffer; `feed_stencil`, `feed_stencil_samples`,
+        // `copy_depth_planes`: a staging buffer of ours, the depth-copy buffer.)
         let copy = concat!(".copy_image_", "to_buffer(");
         let from_images: Vec<&str> = functions.iter().filter(|f| f.1.contains(copy)).map(|f| f.0).collect();
-        assert_eq!(from_images, ["tap_cs", "linear_write_back", "feed_stencil", "copy_depth_planes"]);
+        assert_eq!(from_images, ["tap_cs", "linear_write_back", "feed_stencil", "feed_stencil_samples", "copy_depth_planes"]);
     }
 
     /// A clamp is freed only when every kind its batch had is.
@@ -13111,7 +13143,7 @@ mod open_fixes_tests {
 
     #[test]
     fn only_the_owner_of_a_used_image_is_asked() {
-        let key = |base| ImageKey { base, format: hal::Format::R8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+        let key = |base| ImageKey { base, format: hal::Format::R8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
         let [a, b, c] = [(); 3].map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let fixes = vec![(key(0x1000), a.clone()), (key(0x2000), b.clone())];
         let asked = || [&a, &b, &c].map(|x| x.swap(false, Ordering::SeqCst));
@@ -13128,7 +13160,7 @@ mod open_fixes_tests {
 
     #[test]
     fn an_image_is_reloaded_by_one_executor_at_a_time() {
-        let key = |base| ImageKey { base, format: hal::Format::R8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+        let key = |base| ImageKey { base, format: hal::Format::R8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
         let [a, b] = [(); 2].map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let (x, y, z) = (key(0x7771_0000), key(0x7772_0000), key(0x7773_0000));
         let held = |k: ImageKey| RELOADING.lock().iter().filter(|(q, _)| *q == k).count();
@@ -13248,7 +13280,7 @@ mod span_lookup_tests {
     fn a_clear_found_inside_a_run_is_left_to_the_main_command_processor() {
         crate::hle::kernel::time::init();
         super::super::vk::init().unwrap();
-        let key = super::super::images::ImageKey { base: 0x20_02f2_0000, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false };
+        let key = super::super::images::ImageKey { base: 0x20_02f2_0000, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
         let pending = || super::super::images::with(|im| im.clears_pending(&[key]));
         let mut worker = super::Exec::new("first-clear-worker").unwrap();
         worker.set_deferred();
@@ -26877,6 +26909,12 @@ impl Exec {
         self.xq_image_work();
         self.begin();
         self.end_rendering_then_barrier();
+        // A multisampled stencil takes no buffer copy: each sample's byte drawn in.
+        #[cfg(gpu_vulkan)]
+        if hal::vulkan::image_samples(depth.image) > 1 {
+            self.feed_stencil_samples(depth, src, tb, buf, va);
+            return true;
+        }
         let cmd = self.cmd();
         // (Texels in the buffer's first three quarters, the packed bytes after them.)
         const PACKED_AT: u64 = (DEPTH_COPY_BYTES / 4 * 3) & !255;
@@ -26933,6 +26971,97 @@ impl Exec {
             crate::info!("images: stencil of {:#x} {}x{} fed from its GPU-written colour view ({tb}-byte texels, {samples} samples: sample 0's byte; logged once, each write of the view)", depth.key.base, w, h);
         }
         true
+    }
+
+    /// `feed_stencil` into a multisampled depth image: the colour view's texels copied to the
+    /// depth-copy buffer in bands of rows, and each band drawn into the stencil once a sample
+    /// (`rdna::kernels::stencil_feed_fs`): sample s takes byte s of its texel. With stencil
+    /// export one draw replaces it; else the band's stencil is cleared to 0 and eight draws, write
+    /// mask 1 << b and reference 0xFF, set bit b where it is 1 (the others discard). The depth
+    /// plane is attached unchanged (loaded, no depth test or write). Layer 0, as the copy does.
+    #[cfg(gpu_vulkan)]
+    fn feed_stencil_samples(&mut self, depth: &super::images::Target, src: hal::Image, tb: u32, buf: hal::Buffer, va: u64) {
+        let n = hal::vulkan::image_samples(depth.image) as u32;
+        let export = crate::gpu::vk::STENCIL_EXPORT.load(Ordering::Relaxed) && !STENCIL_FEED_BY_BITS.load(Ordering::Relaxed);
+        if n > tb {
+            STENCIL_FEEDS[2].fetch_add(1, Ordering::Relaxed);
+            self.report(format!("images: stencil of {:#x} not fed: {n} samples, {tb}-byte texels in its colour view", depth.key.base));
+            return;
+        }
+        if !depth.format.has_stencil() {
+            STENCIL_FEEDS[4].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let (pipeline, layout) = match stencil_feed_pipe(depth.format, n, export) {
+            Ok(p) => p,
+            Err(e) => {
+                STENCIL_FEEDS[4].fetch_add(1, Ordering::Relaxed);
+                self.report(format!("images: stencil of {:#x} not fed ({n} samples): {e}", depth.key.base));
+                return;
+            }
+        };
+        let cmd = self.cmd();
+        let (w, h) = (depth.width, depth.height);
+        let row = w as u64 * tb as u64;
+        let band = ((DEPTH_COPY_BYTES / row.max(1)) as u32).clamp(1, h.max(1));
+        let att = hal::DepthAttachment { view: depth.view, load: hal::LoadOp::Load, clear_depth: 0.0, clear_stencil: 0, depth: depth.format != hal::Format::S8_UINT, stencil: true };
+        let mut y = 0;
+        while y < h {
+            let bh = band.min(h - y);
+            if y != 0 {
+                self.barrier();
+            }
+            let region = hal::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                image_offset: hal::Offset3D { x: 0, y: y as i32, z: 0 },
+                image_extent: hal::Extent3D { width: w, height: bh, depth: 1 },
+            };
+            hal::Cmd::raw(cmd).copy_image_to_buffer(src, hal::Layout::General, buf, &[region]);
+            self.barrier();
+            let rect = hal::Rect { x: 0, y: y as i32, width: w, height: bh };
+            let c = hal::Cmd::raw(cmd);
+            c.begin_rendering(&hal::RenderingDesc { colors: &[], depth: Some(att), area: rect, layers: 1 });
+            c.bind_pipeline(hal::BindPoint::Graphics, pipeline);
+            c.set_viewport(hal::Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 });
+            c.set_scissor(rect);
+            let push = |bit: u32| {
+                let pc = [va as u32, (va >> 32) as u32, w, y, tb, bit];
+                let bytes: Vec<u8> = pc.iter().flat_map(|x| x.to_le_bytes()).collect();
+                c.push_constants(layout, hal::ShaderStages::FRAGMENT, 0, &bytes);
+            };
+            let mask = |m: u32, r: u32| {
+                for f in [hal::StencilFace::Front, hal::StencilFace::Back] {
+                    c.set_stencil_write_mask(f, m);
+                    c.set_stencil_reference(f, r);
+                }
+            };
+            if export {
+                mask(0xFF, 0);
+                push(0);
+                c.draw(3, 1, 0, 0);
+            } else {
+                c.clear_attachments(&[hal::ClearAttachment::Stencil(0)], &[rect]);
+                for b in 0..8 {
+                    mask(1 << b, 0xFF);
+                    push(b);
+                    c.draw(3, 1, 0, 0);
+                }
+            }
+            c.end_rendering();
+            y += bh;
+        }
+        // The title's next draw binds its own pipeline and sets its own state.
+        self.dyncache = Default::default();
+        self.barrier();
+        STENCIL_FEEDS[0].fetch_add(1, Ordering::Relaxed);
+        STENCIL_FEEDS[if export { 5 } else { 6 }].fetch_add(1, Ordering::Relaxed);
+        static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+        if SEEN.lock().get_or_insert_with(HashSet::new).insert(depth.key.base) {
+            crate::info!("images: stencil of {:#x} {}x{} ({n} samples) fed from its GPU-written colour view, each sample its byte ({tb}-byte texels; {}; logged once, each write of the view)", depth.key.base, w, h, if export { "stencil export" } else { "eight draws, one a bit" });
+        }
     }
 
     /// Records depth plane copies (`sync_depth_views`): color view to depth image, or `back`.
@@ -31728,7 +31857,8 @@ impl Exec {
                         // (The translation's dimension: a table may hold null T#s only. A table of
                         // cubes' faces: its entries as 2D arrays.)
                         let (dim, class) = b.kind_resource().and_then(|i| spec_image(&found.tr.spec, i)).ok_or("image table without a dimension")?;
-                        // (From this thread's memos when all its entries are there, as above.)
+                        // (From this thread's memos when all its entries are there, as above; each
+                        // entry's samples checked there as below.)
                         if memo_in_lock && super::tune::table_views() {
                             if let Some(infos) = b.kind_resource().and_then(|i| table_hits(&found.tr.spec, i, matches!(b.kind, BindingKind::CubeFacesArray(_)), b.count, entries, frame, &mut bound.images, &mut seen_in_lock)) {
                                 if profiling_on() {
@@ -31742,6 +31872,8 @@ impl Exec {
                         let mut infos = Vec::with_capacity(b.count as usize);
                         for k in 0..b.count as usize {
                             let view = match entries.get(k).copied().flatten() {
+                                // (An entry of other samples than the table's declaration: the dummy.)
+                                Some(t) if !super::images::table_entry_bound(&t, dim) => None,
                                 // (A table keyed by its instructions' dimension, `shaders::table_keyed`:
                                 // 2D textures and 2D arrays in the keyed view.)
                                 Some(t) => match im.view_as(&t, false, frame, table_view_dim(dim, &t)) {
@@ -31766,17 +31898,26 @@ impl Exec {
                     }
                     // (A written table, `shaders::prepare`: views of one image, each at its entry's
                     // place. The shader writes to none past them; the first stands there.)
-                    (BindingKind::StorageImageArray(_), Some(Resolved::ImageTable(entries))) => {
-                        let mut infos = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
-                        for t in entries.iter().flatten().take(rdna::translate::IMAGE_TABLE_LEN as usize) {
+                    (BindingKind::StorageImageArray(i), Some(Resolved::ImageTable(entries))) => {
+                        // (Each entry at its own index, as the shader's places name them: one of other
+                        // samples than the declaration, or none, holds the first that fits instead;
+                        // `shaders::prepare` keeps a written table's entries all present and alike.)
+                        let sdim = spec_image(&found.tr.spec, i).map(|d| d.0);
+                        let mut views: Vec<Option<hal::ImageBinding>> = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
+                        for t in entries.iter().take(rdna::translate::IMAGE_TABLE_LEN as usize) {
+                            let Some(t) = t.as_ref().filter(|t| sdim.is_none_or(|d| super::images::table_entry_fits(t, d))) else {
+                                views.push(None);
+                                continue;
+                            };
                             let (view, image) = im.view(t, true, frame)?;
                             if !bound.stored.contains(&image) {
                                 bound.images.push(image);
                                 bound.stored.push(image);
                             }
-                            infos.push(hal::image_binding(view));
+                            views.push(Some(hal::image_binding(view)));
                         }
-                        let Some(&lead) = infos.first() else { return Err("written image table without entries".into()) };
+                        let Some(lead) = views.iter().flatten().next().copied() else { return Err("written image table without entries".into()) };
+                        let mut infos: Vec<_> = views.iter().map(|v| v.unwrap_or(lead)).collect();
                         infos.resize(rdna::translate::IMAGE_TABLE_LEN as usize, lead);
                         bound.img_arrays.push((b.binding, hal::DescKind::StorageImage, infos));
                     }

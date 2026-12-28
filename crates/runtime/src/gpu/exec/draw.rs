@@ -1612,6 +1612,161 @@ fn equal_bias() -> Option<f32> {
 
 /// Resolve passes done (`Exec::resolve_msaa`).
 pub(crate) static MSAA_RESOLVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Resolves of multisampled targets (`tune msaa_real`): done, and left (another format or a
+/// multisampled destination).
+pub(crate) static MS_RESOLVES: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// Multisampled draws rendered with their samples (`tune msaa_real`), and those rendered
+/// single-sampled because a bound target's format takes no such count on this device.
+/// (Third: draws whose AA count is not their targets' own, rendered at their targets' one sample.)
+pub(crate) static MS_DRAWS: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// The samples the draw's targets have and it rasterizes (PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES):
+/// 1 without `tune msaa_real`, and 1 when a bound colour target's or the depth surface's
+/// format takes no such count (the attachments of one draw must agree: all single-sampled).
+pub(crate) fn draw_samples(cp: &Cp) -> u8 {
+    draw_samples_why(cp).0
+}
+
+/// The registers `draw_samples` reads: AA_CONFIG, CB_TARGET_MASK, CB_SHADER_MASK, DB_Z_INFO,
+/// DB_STENCIL_INFO, then each colour slot's INFO and ATTRIB.
+fn samples_regs(ctx: &impl Fn(u32) -> u32) -> [u32; 21] {
+    let mut k = [0u32; 21];
+    k[0] = ctx(0x28BE0);
+    (k[1], k[2], k[3], k[4]) = (ctx(0x28238), ctx(0x2823C), ctx(0x28040), ctx(0x28044));
+    for i in 0..8u32 {
+        k[5 + 2 * i as usize] = ctx(0x28C60 + 0x3C * i + 0x10);
+        k[6 + 2 * i as usize] = ctx(0x28C60 + 0x3C * i + 0x14);
+    }
+    k
+}
+
+thread_local! {
+    /// The last `draw_samples_why` answer and the registers it was worked out from: a draw asks
+    /// up to ten times (each colour slot, depth, `ms_fill`), each check of a format behind
+    /// `hal::vulkan::takes_samples`'s lock; worked out once while its registers stay.
+    static SAMPLES_MEMO: std::cell::Cell<Option<([u32; 21], (u8, u8))>> = const { std::cell::Cell::new(None) };
+}
+
+/// `draw_samples` and why it is 1 for a draw that asks for more: 0 it is not (or asks for 1),
+/// 1 a target's format takes no such count (`MS_DRAWS[1]`), 2 the targets' own counts differ from
+/// the draw's (`MS_DRAWS[2]`). (Counted by `ms_fill`, once a draw.)
+fn draw_samples_why(cp: &Cp) -> (u8, u8) {
+    samples_from(&|r| ctx_reg(cp, r))
+}
+
+fn samples_from(ctx: &impl Fn(u32) -> u32) -> (u8, u8) {
+    let aa = ctx(0x28BE0) & 7;
+    if aa == 0 || !images::ms_real() {
+        return (1, 0);
+    }
+    // (Other backends keep every target single-sampled.)
+    if !cfg!(gpu_vulkan) {
+        return (1, 0);
+    }
+    let regs = samples_regs(ctx);
+    if let Some((k, v)) = SAMPLES_MEMO.with(|m| m.get()) {
+        if k == regs {
+            return v;
+        }
+    }
+    let v = draw_samples_worked(ctx, aa);
+    SAMPLES_MEMO.with(|m| m.set(Some((regs, v))));
+    v
+}
+
+fn draw_samples_worked(ctx: &impl Fn(u32) -> u32, aa: u32) -> (u8, u8) {
+    let n = 1u8 << aa.min(3);
+    // The bound targets' own counts (colour slots enabled in CB_TARGET_MASK & CB_SHADER_MASK with a
+    // format: CB_COLORn_ATTRIB.NUM_SAMPLES; the depth surface: DB_Z_INFO.NUM_SAMPLES) must all be
+    // the draw's: Vulkan takes no pipeline of 4 samples over a 1-sample attachment, where the
+    // hardware draws a 4-sample AA_CONFIG into a 1x target (its NUM_SAMPLES rules there).
+    if !attachments_have(ctx, aa.min(3)) {
+        return (1, 2);
+    }
+    #[cfg(gpu_vulkan)]
+    {
+        let takes = |f: hal::Format| hal::vulkan::takes_samples(f, n, false);
+        for i in 0..8u32 {
+            let info = ctx(0x28C60 + 0x3C * i + 0x10);
+            let fmt = (info >> 2) & 0x1F;
+            if fmt == 0 {
+                continue;
+            }
+            if let Some(f) = images::cb_format(fmt, (info >> 8) & 7, (info >> 11) & 3) {
+                if !takes(f) {
+                    return (1, 1);
+                }
+            }
+        }
+        let (zinfo, sinfo) = (ctx(0x28040), ctx(0x28044));
+        let depth = match (zinfo & 3, sinfo & 1) {
+            (0, 0) => None,
+            (1, 0) => Some(hal::Format::D16_UNORM),
+            (3, 0) => Some(hal::Format::D32_SFLOAT),
+            (_, 1) => Some(hal::Format::D32_SFLOAT_S8_UINT),
+            _ => None,
+        };
+        if depth.is_some_and(|f| !takes(f)) {
+            return (1, 1);
+        }
+    }
+    (n, 0)
+}
+
+/// Whether every target the draw binds has `log2` samples by its own register (colour slots
+/// enabled in CB_TARGET_MASK & CB_SHADER_MASK with a format; the depth surface when it has one).
+fn attachments_have(ctx: &impl Fn(u32) -> u32, log2: u32) -> bool {
+    let mask = ctx(0x28238) & ctx(0x2823C);
+    for i in 0..8u32 {
+        if (mask >> (4 * i)) & 0xF == 0 || (ctx(0x28C60 + 0x3C * i + 0x10) >> 2) & 0x1F == 0 {
+            continue;
+        }
+        if (ctx(0x28C60 + 0x3C * i + 0x14) >> 12) & 7 != log2 {
+            return false;
+        }
+    }
+    let (zinfo, sinfo) = (ctx(0x28040), ctx(0x28044));
+    !(zinfo & 3 != 0 || sinfo & 1 != 0) || (zinfo >> 2) & 3 == log2
+}
+
+/// A surface's samples from its own log2 count: kept when the draw renders that many
+/// (`draw_samples`), else 1.
+fn surface_samples(cp: &Cp, log2: u32) -> u8 {
+    if log2 == 0 {
+        return 1;
+    }
+    let n = 1u8 << log2.min(3);
+    if draw_samples(cp) == n {
+        note_sample_locs(cp, n);
+        n
+    } else {
+        1
+    }
+}
+
+/// The sample positions a multisampled draw sets (PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0: four
+/// samples of 4-bit signed x, y in 1/16 pixel), logged once for each set seen. (The host
+/// rasterizes in the device's standard positions.)
+fn note_sample_locs(cp: &Cp, n: u8) {
+    static SEEN: std::sync::Mutex<Vec<(u8, u32)>> = std::sync::Mutex::new(Vec::new());
+    let w = ctx_reg(cp, 0x28BF8);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&(n, w)) || seen.len() >= 16 {
+        return;
+    }
+    seen.push((n, w));
+    let s4 = |v: u32| ((v & 0xF) as i32 ^ 8) - 8;
+    let pos: Vec<(i32, i32)> = (0..n.min(4) as u32).map(|i| (s4(w >> (8 * i)), s4(w >> (8 * i + 4)))).collect();
+    let mut xs: Vec<i32> = pos.iter().map(|p| p.0).collect();
+    let mut ys: Vec<i32> = pos.iter().map(|p| p.1).collect();
+    xs.sort();
+    xs.dedup();
+    ys.sort();
+    ys.dedup();
+    let grid = n == 4 && xs.len() == 2 && ys.len() == 2 && pos.iter().collect::<std::collections::HashSet<_>>().len() == 4;
+    crate::info!("msaa_real: {n} samples at {pos:?} (1/16 pixel, PA_SC_AA_SAMPLE_LOCS {w:#010x}){}", if grid { ": a regular 2x2 grid" } else { "" });
+}
 
 /// Color target n from CB_COLORn_* (None: no target bound).
 pub(crate) fn color_surface(cp: &Cp, n: u32) -> Result<Option<Surface>, String> {
@@ -1654,6 +1809,8 @@ pub(crate) fn color_surface(cp: &Cp, n: u32) -> Result<Option<Surface>, String> 
         meta_extent: None, // Until the guest DCC topology has been qualified.
         cmask,
         clear: [r(0x2C), r(0x30)],
+        // CB_COLORn_ATTRIB.NUM_SAMPLES [14:12] (a resolve's target has 1 where the draw has 4).
+        samples: surface_samples(cp, r(0x14) >> 12 & 7),
     }))
 }
 
@@ -1721,6 +1878,8 @@ pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
         // (No stencil plane: its clears leave stencil alone, which its image may have,
         // `Images::depth_to_join`.)
         clear: [ctx_reg(cp, 0x2802C), (ctx_reg(cp, 0x28028) & 0xFF) | (sinfo >> 29 & 1 | !sinfo & 1) << 31],
+        // DB_Z_INFO.NUM_SAMPLES [3:2].
+        samples: surface_samples(cp, zinfo >> 2 & 3),
     })
 }
 
@@ -1789,6 +1948,87 @@ pub(crate) fn depth_mode_of(clip: u32, over: u32, viewport_clamp: bool) -> u8 {
     } else {
         0
     }
+}
+
+/// Per-sample pixel programs (`ms_fill` bit 7) in multisampled draws, counted.
+pub(crate) static MS_SAMPLE_RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Draws with a colour target whose CB_COLORn_ATTRIB NUM_FRAGMENTS (bits 15-16, the samples it
+/// stores) differs from its NUM_SAMPLES (bits 12-14, the coverage samples: EQAA).
+pub(crate) static MS_EQAA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts an EQAA draw (`MS_EQAA`) and logs the first. (Our multisampled images hold NUM_SAMPLES
+/// samples; the console stores NUM_FRAGMENTS of them.)
+fn note_eqaa(cp: &Cp) {
+    let mask = ctx_reg(cp, 0x28238) & ctx_reg(cp, 0x2823C);
+    for i in 0..8u32 {
+        if (mask >> (4 * i)) & 0xF == 0 || (ctx_reg(cp, 0x28C60 + 0x3C * i + 0x10) >> 2) & 0x1F == 0 {
+            continue;
+        }
+        let a = ctx_reg(cp, 0x28C60 + 0x3C * i + 0x14);
+        let (samples, frags) = ((a >> 12) & 7, (a >> 15) & 3);
+        if samples != frags {
+            if MS_EQAA.fetch_add(1, Ordering::Relaxed) == 0 {
+                crate::info!("msaa_real: first EQAA draw: colour slot {i} has 2^{samples} samples, 2^{frags} stored fragments (ATTRIB {a:#x})");
+            }
+            return;
+        }
+    }
+}
+
+/// Multisampled draws whose pixel program interpolates at the sample in a draw that does not
+/// iterate its samples (run once a pixel).
+pub(crate) static MS_SAMPLE_NO_ITER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The multisampling part of a pipeline key's `fill` byte (`tune msaa_real`): bits 4-5 log2 of
+/// the draw's samples (`draw_samples`), bit 7 set when the draw iterates its samples
+/// (`shaders::iterates_samples`: PA_SC_MODE_CNTL_1 PS_ITER_SAMPLE with DB_EQAA PS_ITER_SAMPLES) and
+/// its pixel program interpolates at the sample (SPI_PS_INPUT_ENA PERSP_SAMPLE or
+/// LINEAR_SAMPLE): it then runs once a sample, as on the console. Without iteration the console
+/// runs it once a pixel; such draws are counted (`MS_SAMPLE_NO_ITER`). (A program that reads the
+/// sample, ANCILLARY, in an iterating draw runs once a sample through `SampleId` itself.)
+pub(crate) fn ms_fill(cp: &Cp, ps: bool) -> u8 {
+    let (n, why) = draw_samples_why(cp);
+    if why != 0 {
+        MS_DRAWS[why as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    if ctx_reg(cp, 0x28BE0) & 7 != 0 && images::ms_real() {
+        note_eqaa(cp);
+    }
+    if n <= 1 {
+        return 0;
+    }
+    let at_sample = ps && ctx_reg(cp, 0x286CC) & 0x11 != 0;
+    let iterates = crate::gpu::shaders::iterates_samples(ctx_reg(cp, 0x28A4C), ctx_reg(cp, 0x28804));
+    let per_sample = at_sample && iterates;
+    if per_sample {
+        MS_SAMPLE_RATE.fetch_add(1, Ordering::Relaxed);
+    } else if at_sample {
+        MS_SAMPLE_NO_ITER.fetch_add(1, Ordering::Relaxed);
+    }
+    let k = MS_DRAWS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if k.is_power_of_two() {
+        let r = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        #[cfg(gpu_vulkan)]
+        let copies = r(&hal::vulkan::MS_COPIES_SKIPPED);
+        #[cfg(not(gpu_vulkan))]
+        let copies = 0;
+        #[cfg(gpu_vulkan)]
+        let by_surface = hal::vulkan::ms_refused_line(8);
+        #[cfg(not(gpu_vulkan))]
+        let by_surface = String::new();
+        crate::info!(
+            "msaa_real: {k} multisampled draws ({} of them shaded once a sample, {} at the sample but once a pixel: no iteration), EQAA draws {}, ANCILLARY programs once a pixel {} / once a sample {}, {} left single-sampled (a format without the count), {} calls single-sampled for 1x targets; images made {} ({} without storage); copies left {}; resolves {} done, {} left; not written back {}; table entries of other samples {}, kept out of the heap {}{}",
+            r(&MS_SAMPLE_RATE), r(&MS_SAMPLE_NO_ITER), r(&MS_EQAA), r(&crate::gpu::shaders::PS_ANCILLARY_ITER[0]), r(&crate::gpu::shaders::PS_ANCILLARY_ITER[1]), r(&MS_DRAWS[1]), r(&MS_DRAWS[2]), r(&images::MS_IMAGES_MADE), r(&images::MS_NO_STORAGE),
+            copies, r(&MS_RESOLVES[0]), r(&MS_RESOLVES[1]), r(&images::MS_NOT_WRITTEN_BACK), r(&images::MS_TABLE_MISMATCH), r(&images::MS_HEAP_LEFT),
+            if by_surface.is_empty() { String::new() } else { format!("; copies left by surface: {by_surface}") }
+        );
+    }
+    ms_fill_bits(n, per_sample)
+}
+
+fn ms_fill_bits(samples: u8, per_sample: bool) -> u8 {
+    if samples <= 1 { return 0; }
+    (samples.trailing_zeros() as u8) << 4 | (per_sample as u8) << 7
 }
 
 /// The host polygon fill mode (`hal::GfxBuild::fill`: 0 fill, 1 lines, 2 points) of
@@ -2058,6 +2298,8 @@ pub(crate) struct GfxRegs {
     /// gl_BaseInstance (`shaders::with_base_instance`; 17 of 21 keys made ahead differed from
     /// their draws' without it, 2026-11-19).
     base_inst: Option<u16>,
+    /// Sample count and per-sample shading at this point in the scan.
+    sample_fill: u8,
 }
 
 impl GfxRegs {
@@ -2082,6 +2324,11 @@ impl GfxRegs {
             blend: std::array::from_fn(|n| ctx(0x28780 + 4 * n as u32)),
             prim: prim | if shaders::geometry_stage(ctx(0x28B54)) && ctx(0x28B90) & 1 == 0 { GEOMETRY_STAGE } else { 0 },
             base_inst: None,
+            sample_fill: {
+                let (samples, _) = samples_from(&|r| ctx(r));
+                let per_sample = ctx(0x286CC) & 0x11 != 0 && shaders::iterates_samples(ctx(0x28A4C), ctx(0x28804));
+                ms_fill_bits(samples, per_sample)
+            },
         }
     }
 
@@ -2109,6 +2356,30 @@ impl GfxRegs {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.hash(&mut h);
         h.finish()
+    }
+}
+
+fn ahead_fill(g: &GfxRegs, class: u8, pixel: bool) -> u8 {
+    let polygon = if class == 2 { fill_of(g.su_mode) } else { 0 };
+    // Without a pixel stage the attachment count still matters, but sample shading does not.
+    polygon | (g.sample_fill & if pixel { 0xff } else { 0x7f })
+}
+
+#[cfg(test)]
+#[test]
+fn ahead_and_draw_keys_agree_for_one_two_and_four_samples() {
+    let mut g = GfxRegs::capture(&|_| 0, 4);
+    let base = GfxKey { vs: 1, ps: 2, rect_gs: None, colors: [0; MAX_RT], blend: [0; MAX_RT], masks: [0; MAX_RT], depth: 0, topology_class: 2, depth_clamp: 0, fill: 0 };
+    for (samples, pixel_fill, sample_fill) in [(1, 0, 0), (2, 0x10, 0x90), (4, 0x20, 0xa0)] {
+        for (per_sample, expected) in [(false, pixel_fill), (true, sample_fill)] {
+            g.sample_fill = ms_fill_bits(samples, per_sample);
+            assert_eq!(g.sample_fill, expected);
+            let ahead = GfxKey { fill: ahead_fill(&g, 2, true), ..base };
+            let draw = GfxKey { fill: expected, ..base };
+            assert!(ahead == draw, "ahead/draw key mismatch at {samples} samples, per_sample {per_sample}");
+            let no_pixel = GfxKey { fill: ahead_fill(&g, 2, false), ..base };
+            assert!(no_pixel == GfxKey { fill: pixel_fill, ..base });
+        }
     }
 }
 
@@ -2188,7 +2459,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
         depth: depth.map(|d| d.as_raw()).unwrap_or(hal::Format::UNDEFINED.as_raw()),
         topology_class: class,
         depth_clamp: depth_mode_of(g.clip, g.db_override, hal::caps().viewport_clamp),
-        fill: if class == 2 { fill_of(g.su_mode) } else { 0 },
+        fill: ahead_fill(g, class, ps.is_some()),
     };
     let push_mode = match ps {
         Some(p) => super::push_fits(&[vs, p]),
@@ -3876,7 +4147,23 @@ impl Exec {
         let layers = |t: &Target, sf: &Surface| hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: sf.mip.min(t.key.levels - 1), base_array_layer: if t.key.ty3d { 0 } else { sf.slice.min(t.key.layers - 1) }, layer_count: 1 };
         let (ss, ds) = (layers(&s, &src), layers(&d, &dst));
         let cmd = self.cmd();
-        if s.key.format == d.key.format && s.format == d.format {
+        if s.key.samples > 1 {
+            // A multisampled target (`tune msaa_real`): resolved, its samples averaged as the
+            // hardware's resolve does, into a single-sampled target of its format; others are
+            // left (counted).
+            #[cfg(gpu_vulkan)]
+            if d.key.samples == 1 && s.key.format == d.key.format {
+                use ash::vk;
+                let sub = |l: hal::ImageLayers| vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: l.mip_level, base_array_layer: l.base_array_layer, layer_count: 1 };
+                let region = vk::ImageResolve { src_subresource: sub(ss), src_offset: vk::Offset3D::default(), dst_subresource: sub(ds), dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: w, height: h, depth: 1 } };
+                crate::gpu::vk::defer::resolve_image(cmd, s.image, vk::ImageLayout::GENERAL, d.image, vk::ImageLayout::GENERAL, &[region]);
+                MS_RESOLVES[0].fetch_add(1, Ordering::Relaxed);
+            } else {
+                MS_RESOLVES[1].fetch_add(1, Ordering::Relaxed);
+            }
+            #[cfg(not(gpu_vulkan))]
+            MS_RESOLVES[1].fetch_add(1, Ordering::Relaxed);
+        } else if s.key.format == d.key.format && s.format == d.format {
             let region = hal::ImageCopy { src_subresource: ss, src_offset: hal::Offset3D::default(), dst_subresource: ds, dst_offset: hal::Offset3D::default(), extent: hal::Extent3D { width: w, height: h, depth: 1 } };
             hal::Cmd::raw(cmd).copy_image(s.image, hal::Layout::General, d.image, hal::Layout::General, &[region]);
         } else {
@@ -4723,7 +5010,7 @@ impl Exec {
                     depth: depth.map(|d| d.format.as_raw()).unwrap_or(hal::Format::UNDEFINED.as_raw()),
                     topology_class: class,
                     depth_clamp,
-                    fill: if class == 2 { fill_of(ctx_reg(cp, 0x28814)) } else { 0 },
+                    fill: (if class == 2 { fill_of(ctx_reg(cp, 0x28814)) } else { 0 }) | ms_fill(cp, ps.is_some()),
                 };
                 let push_mode = match &ps {
                     Some(p) => super::push_fits(&[&vs, p]),
