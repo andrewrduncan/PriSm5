@@ -3035,7 +3035,9 @@ mod tests {
         let line = format_gfx(&r);
         let parse = |line: &str| parse_gfx(line.trim_end().strip_prefix("G ").unwrap());
         assert!(parse(&line).as_ref() == Some(&r));
-        assert_eq!(gfx_specs(&parse(&line).unwrap(), 0, 0).unwrap().0, spec);
+        let mut current = spec.clone();
+        super::super::shaders::table_policy_spec(&mut current);
+        assert_eq!(gfx_specs(&parse(&line).unwrap(), 0, 0).unwrap().0, current);
         let pixel = Spec { stage: rdna::translate::Stage::Fragment, user_sgprs: 12,
             user_base: 8, barycentric: true, bary_gs: true, pops_interlock: true,
             ..Spec::compute([1, 1, 1]) };
@@ -3045,7 +3047,9 @@ mod tests {
         let with_pixel = GfxRecipe { ps: 0x123456, ps_seen: Some(pixel_seen), ..r.clone() };
         let back = parse(&format_gfx(&with_pixel)).unwrap();
         assert!(back == with_pixel);
-        assert_eq!(gfx_specs(&back, 0, 0).unwrap().1, Some(pixel));
+        let mut current_pixel = pixel;
+        super::super::shaders::table_policy_spec(&mut current_pixel);
+        assert_eq!(gfx_specs(&back, 0, 0).unwrap().1, Some(current_pixel));
         assert!(parse(&line.replace("z1", "z3")).is_none());
         assert!(parse(&line.replace("/100", "/104")).is_none());
         assert!(parse(&line.replace(&format!("{:016x}", r.vs), "0000000000000001")).is_none());
