@@ -394,9 +394,22 @@ fn vgpr_read(i: &Inst, v: u16) -> bool {
 /// Whether `i` surely writes VGPR `v` in the lanes it runs (any encoding; a v_writelane only
 /// one lane: no).
 fn vgpr_written(i: &Inst, v: u16) -> bool {
+    // A DWORD SDWA destination replaces the whole register. Smaller destinations may
+    // preserve old bits; DPP may preserve lanes. Neither proves the old value dead here.
+    let full = match i.ext {
+        Ext::None => true,
+        Ext::Sdwa(d) => crate::bits(d, 8, 3) == 6,
+        _ => false,
+    };
     match i.enc {
         Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem => false,
-        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => i.const_lane_op().is_none() && i.base_name().is_some_and(|n| !n.contains("writelane")) && i.vdst() == v && writes_vgpr(i, v) && !matches!(i.ext, Ext::Sdwa(_) | Ext::Dpp16(_) | Ext::Dpp8(..)),
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
+            i.const_lane_op().is_none()
+                && i.base_name().is_some_and(|n| !n.contains("writelane"))
+                && i.vdst() == v
+                && writes_vgpr(i, v)
+                && full
+        }
         _ => load_dsts(i).is_some_and(|(d, n)| d <= v && v < d + n),
     }
 }
@@ -455,7 +468,42 @@ fn mask_mov(wave64: bool) -> &'static str {
     if wave64 { "s_mov_b64" } else { "s_mov_b32" }
 }
 fn writes_mask(i: &Inst, r: u16, wave64: bool) -> bool {
-    crate::translate::may_write_sgpr(i, r) || wave64 && crate::translate::may_write_sgpr(i, r + 1)
+    // These are mask words, not pointer pairs: writing sN+1 cannot invalidate a wave32 sN.
+    crate::translate::may_write_sgpr_word(i, r)
+        || wave64 && crate::translate::may_write_sgpr_word(i, r + 1)
+}
+
+/// A local excursion that widened EXEC and restored that exact saved mask. Neither the saved
+/// mask nor the input mask may have changed inside it. Refuse nested/unknown EXEC writes and
+/// block boundaries; an arbitrary restore from some other mask proves nothing.
+fn restored_widening(
+    code: &[Inst],
+    starts: &std::collections::BTreeSet<u32>,
+    restore: usize,
+    mask: u16,
+    wave64: bool,
+) -> Option<usize> {
+    let i = &code[restore];
+    if i.enc != Enc::Sop1 || i.base_name()? != mask_mov(wave64) || i.sdst() != OP_EXEC_LO {
+        return None;
+    }
+    let saved = i.ssrc0();
+    let mut j = restore;
+    while j > 0 && !starts.contains(&code[j].pc) {
+        j -= 1;
+        let i = &code[j];
+        if widens(code, j, wave64) == Some(saved) {
+            return (!writes_mask(i, mask, wave64)).then_some(j);
+        }
+        if writes_mask(i, saved, wave64)
+            || writes_mask(i, mask, wave64)
+            || writes_mask(i, OP_EXEC_LO, wave64)
+            || i.base_name().is_some_and(|n| n.starts_with("v_cmpx"))
+        {
+            return None;
+        }
+    }
+    None
 }
 
 /// Whether the mask at `m` holds lanes of EXEC only before the widening at `code[k]`: earlier
@@ -475,10 +523,18 @@ fn within_exec(code: &[Inst], k: usize, m: u16, wave64: bool) -> bool {
         let i = &code[j];
         if writes_mask(i, m, wave64) {
             let exec = |s: u16| s == OP_EXEC_LO || equals_exec(code, j, s, wave64);
-            return i.enc == Enc::Sop2 && i.base_name() == Some(and) && i.sdst() == m && (exec(i.ssrc0()) || exec(i.ssrc1()));
+            return i.enc == Enc::Sop2
+                && i.base_name() == Some(and)
+                && i.sdst() == m
+                && (exec(i.ssrc0()) || exec(i.ssrc1()));
         }
-        if writes_mask(i, OP_EXEC_LO, wave64) || i.base_name().is_some_and(|n| n.starts_with("v_cmpx")) {
-            return false;
+        if writes_mask(i, OP_EXEC_LO, wave64)
+            || i.base_name().is_some_and(|n| n.starts_with("v_cmpx"))
+        {
+            match restored_widening(code, &starts, j, m, wave64) {
+                Some(widen) => j = widen,
+                None => return false,
+            }
         }
     }
     false
@@ -504,11 +560,31 @@ fn equals_exec(code: &[Inst], k: usize, s: u16, wave64: bool) -> bool {
     while j > 0 {
         j -= 1;
         let i = &code[j];
-        let copy = i.enc == Enc::Sop1 && i.base_name() == Some(mask_mov(wave64)) && (i.sdst() == OP_EXEC_LO && i.ssrc0() == s || i.sdst() == s && i.ssrc0() == OP_EXEC_LO);
+        let copy = i.enc == Enc::Sop1
+            && i.base_name() == Some(mask_mov(wave64))
+            && (i.sdst() == OP_EXEC_LO && i.ssrc0() == s
+                || i.sdst() == s && i.ssrc0() == OP_EXEC_LO);
         if copy {
             return true;
         }
-        if writes_mask(i, s, wave64) || writes_mask(i, OP_EXEC_LO, wave64) || i.base_name().is_some_and(|n| n.starts_with("v_cmpx")) || starts.contains(&i.pc) {
+        if writes_mask(i, s, wave64) {
+            return false;
+        }
+        if writes_mask(i, OP_EXEC_LO, wave64)
+            || i.base_name().is_some_and(|n| n.starts_with("v_cmpx"))
+        {
+            match restored_widening(code, &starts, j, s, wave64) {
+                Some(widen) => {
+                    j = widen;
+                    if starts.contains(&code[widen].pc) {
+                        return false;
+                    }
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if starts.contains(&i.pc) {
             return false;
         }
     }
@@ -1141,6 +1217,153 @@ pub(crate) mod tests {
         let code2 = crate::decode_program(&w2).unwrap();
         assert_eq!(code2[0].base_name(), Some("s_mov_b64"));
         assert!(find(&code2, true).is_empty());
+    }
+
+    #[test]
+    fn an_exec_alias_before_a_block_entry_is_not_proved_at_its_restore() {
+        use crate::asm::{Asm, Src::*};
+        let mut a = Asm::new();
+        a.sopp("s_cbranch_scc0", 2); // Another predecessor bypasses the copy.
+        a.sop1("s_mov_b32", 20, Code(OP_EXEC_LO));
+        a.sopp("s_branch", 0); // Target is exactly the next widening.
+        a.sop1("s_orn2_saveexec_b32", 60, Code(OP_EXEC_LO));
+        a.sop1("s_mov_b32", OP_EXEC_LO, S(60));
+        let code = crate::decode_program(&a.words()).unwrap();
+        assert!(crate::translate::block_starts(&code).contains(&code[3].pc));
+        assert!(!equals_exec(&code, code.len(), 20, false));
+    }
+
+    fn minimum_with_gap(gap: impl FnOnce(&mut crate::asm::Asm)) -> Vec<Inst> {
+        let mut a = crate::asm::Asm::new();
+        gap(&mut a);
+        let words: Vec<u32> = MIN32[..3]
+            .iter()
+            .copied()
+            .chain(a.words())
+            .chain(MIN32[3..].iter().copied())
+            .collect();
+        crate::decode_program(&words).unwrap()
+    }
+
+    #[test]
+    fn wave32_masks_survive_writes_to_the_next_scalar_word() {
+        use crate::asm::Src::*;
+        let code = minimum_with_gap(|a| {
+            a.sop1("s_mov_b32", 31, I(0));
+        });
+        let found = find(&code, false);
+        assert_eq!(found.len(), 1);
+        assert!(partials_dead(&code, &found[0]));
+        for wide in [false, true] {
+            let code = minimum_with_gap(|a| {
+                a.sop1(
+                    if wide { "s_mov_b64" } else { "s_mov_b32" },
+                    if wide { 29 } else { 30 },
+                    I(0),
+                );
+            });
+            assert!(
+                find(&code, false).is_empty(),
+                "a real write to mask word30 must invalidate the proof"
+            );
+        }
+    }
+
+    #[test]
+    fn wave64_masks_track_both_words_but_not_the_next_one() {
+        use crate::asm::{Asm, Src::*};
+        for (written, expected) in [(8, true), (7, false), (6, false)] {
+            let mut a = Asm::new();
+            a.sop2("s_and_b64", 6, Code(OP_EXEC_LO), S(24));
+            a.sop1("s_mov_b32", written, I(0));
+            a.sop1("s_orn2_saveexec_b64", OP_VCC_LO, Code(OP_EXEC_LO));
+            let code = crate::decode_program(&a.words()).unwrap();
+            assert_eq!(
+                within_exec(&code, code.len() - 1, 6, true),
+                expected,
+                "write to s{written}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mask_stays_within_exec_across_a_proved_widen_restore_pair() {
+        use crate::asm::Src::*;
+        let code = minimum_with_gap(|a| {
+            a.sop1("s_orn2_saveexec_b32", 60, Code(OP_EXEC_LO));
+            a.sopp("s_nop", 0);
+            a.sop1("s_mov_b32", OP_EXEC_LO, S(60));
+        });
+        let found = find(&code, false);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(partials_dead(&code, &found[0]));
+    }
+
+    #[test]
+    fn changed_masks_or_saved_exec_and_unmatched_restores_remain_refused() {
+        use crate::asm::Src::*;
+        for mutation in 0..5 {
+            let code = minimum_with_gap(|a| {
+                a.sop1("s_orn2_saveexec_b32", 60, Code(OP_EXEC_LO));
+                match mutation {
+                    0 => {
+                        a.sop1("s_mov_b32", 60, I(0));
+                    }
+                    1 => {
+                        a.sop1("s_mov_b32", 30, I(0));
+                    }
+                    2 => {
+                        a.sop1("s_mov_b32", OP_EXEC_LO, I(0));
+                    }
+                    3 => {
+                        a.sopp("s_cbranch_scc1", 0);
+                    }
+                    _ => {}
+                }
+                a.sop1(
+                    "s_mov_b32",
+                    OP_EXEC_LO,
+                    S(if mutation == 4 { 61 } else { 60 }),
+                );
+            });
+            assert!(
+                find(&code, false).is_empty(),
+                "mutation{mutation} must remain unproved"
+            );
+        }
+        let mut words = MIN32;
+        words[6] = (words[6] & !0x1ff) | 128; // cndmask identity0 is wrong for unsigned minimum.
+        assert!(find(&crate::decode_program(&words).unwrap(), false).is_empty());
+    }
+
+    #[test]
+    fn only_a_whole_word_sdwa_overwrite_kills_a_reduction_partial() {
+        use crate::asm::{Asm, Src::*};
+        for (dst, unused, dead) in [
+            (6, 0, true),
+            (6, 2, true),
+            (4, 2, false),
+            (5, 2, false),
+            (0, 2, false),
+        ] {
+            let mut a = Asm::new();
+            a.vop2("v_mul_f32", 79, Code(249), 3);
+            let mut words = MIN32[..MIN32.len() - 1].to_vec();
+            words.extend(a.words());
+            words.push(0x0606_0002 | dst << 8 | unused << 11);
+            let mut a = Asm::new();
+            a.vop1("v_mov_b32", 80, V(79));
+            a.sopp("s_endpgm", 0);
+            words.extend(a.words());
+            let code = crate::decode_program(&words).unwrap();
+            let sections = find(&code, false);
+            assert_eq!(sections.len(), 1);
+            assert_eq!(
+                partials_dead(&code, &sections[0]),
+                dead,
+                "SDWA dst_sel{dst}, unused{unused}"
+            );
+        }
     }
 
     /// A wave32 light-list walk's minimum: EXEC put back from s73, the mask `s_and_b32 s30, s73,
