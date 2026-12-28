@@ -182,9 +182,24 @@ pub fn load_bytes(bytes: Vec<u8>, path: &Path, is_main: bool) -> Result<Arc<Load
     let size = image_size + TRAMPOLINE_SPACE;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let size = size.max(translated.span());
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if is_main {
+        let mut named: Vec<u64> = Vec::new();
+        for (i, ph) in m.phdrs.iter().enumerate().filter(|(_, ph)| ph.p_type == sce_elf::PT_LOAD && ph.p_flags & PF_X != 0) {
+            named.extend(m.segment_data(i).map(|d| crate::moduleplace::named(&d[..d.len().min(ph.p_filesz as usize)])).unwrap_or_default());
+        }
+        named.sort_unstable();
+        let st = mem::MEM.lock();
+        let base = crate::moduleplace::base(&named, |b| st.vmas_over(b, b + crate::moduleplace::ROOM).next().is_none());
+        drop(st);
+        mem::set_module_base(base);
+        if base != mem::MODULE_BASE {
+            crate::info!("modules at {base:#x}: the title's code names addresses at or near the usual {:#x} ({named:x?})", mem::MODULE_BASE);
+        }
+    }
     let base = {
         let (mut st, base) = mem::lock_image_mapping_plan(
-            |st| if is_main { Some(mem::MODULE_BASE) } else { st.find_free(mem::MODULE_BASE, size, 0x10_0000, mem::MODULE_END) },
+            |st| if is_main { Some(mem::module_base()) } else { st.find_free(mem::module_base(), size, 0x10_0000, mem::module_end()) },
             |_, base| base.map_or_else(gpu_backend::TicketSet::default, |base| mem::image_mapping_tickets_for(&[(base, size)])),
         );
         let base = base.ok_or("no module space")?;

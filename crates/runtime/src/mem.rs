@@ -54,6 +54,18 @@ pub const MODULE_END: u64 = 0x10_0000_0000;
 pub const MODULE_BASE: u64 = 0xF4_0000_0000;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub const MODULE_END: u64 = 0xF8_0000_0000;
+/// Where this run's modules are: `MODULE_BASE`, or where `moduleplace` put them.
+static MODULES_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(MODULE_BASE);
+pub fn module_base() -> u64 {
+    MODULES_AT.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn module_end() -> u64 {
+    module_base() + (MODULE_END - MODULE_BASE)
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn set_module_base(base: u64) {
+    MODULES_AT.store(base, std::sync::atomic::Ordering::Relaxed);
+}
 /// The application area: where a title's fixed and hinted mappings go (from here up).
 pub const MMAP_BASE: u64 = 0x10_0000_0000;
 /// Mappings without an address go first in the system-managed area below the executable, as

@@ -845,6 +845,10 @@ pub struct Plan {
     /// of a buffer's records (`Prov::Record`): the entries are those the records name, found by
     /// their offsets (`translate::pick_info_offset`), instead of the table's first ones.
     pub table_picks: HashMap<u32, BufLoad>,
+    /// s_buffer_load pc of an image table that is written -> the SGPR its offset is a multiple of,
+    /// one the dispatch starts the wave with (a workgroup number, for the runtime to tell:
+    /// [`group_tables`]): entry k is workgroup k's.
+    pub group_tables: HashMap<u32, u16>,
     /// What the offsets in the program's SGPR data are made of (`translate::DataLayout`), counted
     /// when first asked for: the plan is not to change after that.
     pub layout: std::sync::OnceLock<crate::translate::DataLayout>,
@@ -1713,6 +1717,7 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_loads: i
         p.load_data = data_only_loads(&p);
         let mut opened = p.clone();
         p.load_lengths = if open_lengths(&mut opened) { data_only_loads(&opened) } else { p.load_data.clone() };
+        group_tables(&mut p, code, user_base + user_sgprs);
         table_extents(&mut p);
         address_windows(&mut p, code);
         p.number_chains();
@@ -1788,6 +1793,41 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_loads: i
         p2.lengths = lengths_before(&p2, &plan);
     }
     p2
+}
+
+/// `Plan::group_tables`: written tables whose T#s lie in an array of structures, the structure's
+/// number an SGPR past the user data (from `first`) that still holds what the wave started with.
+/// (Gran Turismo 7 writes two small textures of light a workgroup so, `s_mul_i32 s, s4, 0x94`: the
+/// dispatch was refused, and its cars were lit by whatever the textures' memory held.)
+fn group_tables(plan: &mut Plan, code: &[Inst], first: u16) {
+    // (A load's own width: `writes_sgpr` takes each for the widest.)
+    let writes_sgpr = |i: &Inst, s: u16| {
+        let width = |n: &str| n.rsplit_once("dword").map_or(16, |(_, x)| x.trim_start_matches('x').parse().unwrap_or(1u16));
+        crate::translate::writes_sgpr(i, s) && (i.enc != Enc::Smem || s < i.sdst() + i.base_name().map_or(16, width))
+    };
+    let backward = |i: &Inst| i.branch_target().is_some_and(|t| t <= i.pc);
+    let tables: Vec<(u32, u32)> = plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable && r.written && r.dwords.len() == 4 && r.layout.count.is_none() && r.layout.stride > 32).filter_map(|r| Some((r.table?, r.layout.stride))).collect();
+    if tables.is_empty() || code.iter().any(|i| backward(i) || crate::pcflow::is_pc_op(i)) {
+        return;
+    }
+    let targets: HashSet<u32> = code.iter().filter_map(|i| i.branch_target()).collect();
+    for (pc, stride) in tables {
+        let number = || {
+            let at = code.iter().position(|i| i.pc == pc)?;
+            let offset = code[at].smem_soffset();
+            let made = code[..at].iter().rposition(|i| writes_sgpr(i, offset))?;
+            let m = &code[made];
+            // (Reached from its making alone.)
+            if m.base_name() != Some("s_mul_i32") || m.lit != Some(stride) || code[made + 1..=at].iter().any(|i| targets.contains(&i.pc)) {
+                return None;
+            }
+            let s = if m.ssrc0() == 255 { m.ssrc1() } else { m.ssrc0() };
+            (s >= first && s < 104 && !code[..made].iter().any(|i| writes_sgpr(i, s))).then_some(s)
+        };
+        if let (false, Some(s)) = (plan.table_picks.contains_key(&pc), number()) {
+            plan.group_tables.insert(pc, s);
+        }
+    }
 }
 
 /// `Plan::lengths` of `open` from `closed`, the plan of the same program with its lengths.
@@ -3463,6 +3503,30 @@ mod tests {
         lane.extend(&words[2..]);
         let plan = analyze(&crate::decode_program(&lane).unwrap(), 16, 0);
         assert_eq!(plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).count(), 1);
+    }
+
+    /// An array of structures with the T#s a workgroup writes, by its number: each is an entry.
+    #[test]
+    fn a_workgroup_number_picks_the_images_written() {
+        // s_mul_i32 s12, s4, 0x94; s_buffer_load_dwordx8 s[20:27], s[0:3], s12 (+ 0x20);
+        // image_store v0, [v12], s[20:27] dmask:7 dim:1; s_endpgm
+        let program = |before: &[u32]| {
+            let mut w = before.to_vec();
+            w.extend([sop2("s_mul_i32", 12, 4, LIT), 0x94]);
+            w.extend(smem("s_load_dword", 11, 0, None, 0x30)); // (beside the offset, not over it)
+            w.extend(smem("s_buffer_load_dwordx8", 20, 0, Some(12), 0x20));
+            w.extend([0xf020_0708, 0x0005_000c, 0xbf81_0000]);
+            analyze(&crate::decode_program(&w).unwrap(), 4, 0)
+        };
+        let plan = program(&[]);
+        let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).expect("a table");
+        assert!(plan.resources[r].written && plan.table_picks.is_empty(), "{:?}", plan.resources);
+        assert_eq!(plan.group_tables.values().collect::<Vec<_>>(), [&4]);
+        assert_eq!((plan.resources[r].layout.stride, plan.resources[r].layout.first()), (0x94, 0));
+        assert!(crate::translate::pick_info_offset(&plan, r).is_some());
+        // The register holds something else by then: not the workgroup's number.
+        let plan = program(&[sop1("s_mov_b32", 4, 129)]);
+        assert!(plan.group_tables.is_empty());
     }
 
     /// The texture of an instance's material, the instance known by pixel alone: the table stays,

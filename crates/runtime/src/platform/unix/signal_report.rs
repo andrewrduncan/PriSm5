@@ -182,7 +182,7 @@ fn judge_compiles(tid: i32, rip: u64) {
         || COMPILES.iter().any(|s| s.tid.load(Ordering::SeqCst) == tid);
     if compiling {
         end_compiles(tid);
-    } else if (crate::mem::MODULE_BASE..crate::mem::MODULE_END).contains(&rip) {
+    } else if (crate::mem::module_base()..crate::mem::module_end()).contains(&rip) {
         end_compiles(0);
     }
 }

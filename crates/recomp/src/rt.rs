@@ -375,7 +375,7 @@ pub unsafe fn fix_unaligned(ctx: *mut libc::c_void) -> bool {
     ok
 }
 
-/// Thunk room found in a module's blob (`translate::THUNK_WORDS` after each island's stubs):
+/// Thunk room found in a module's blob (`translate::thunk_words` after each island's stubs):
 /// (blob's address, [(next free word's address, room's end)]).
 static THUNK_ROOM: std::sync::Mutex<Vec<(u64, Vec<(u64, u64)>)>> = std::sync::Mutex::new(Vec::new());
 /// Accesses patched to reach relocated memory, and those that could not be.
@@ -383,22 +383,25 @@ pub static RELOCATED_ACCESSES: [std::sync::atomic::AtomicU64; 2] = [const { std:
 
 /// The thunk rooms of the blob at `code` (`code_len` bytes): each island's, found by its marks.
 fn thunk_rooms(code: u64, code_len: u64) -> Vec<(u64, u64)> {
-    use crate::translate::{THUNK_MARK, THUNK_WORDS};
+    use crate::translate::THUNK_MARK;
     let word = |a: u64| unsafe { std::ptr::read((a) as *const u32) };
     let end = code + code_len;
     let mut out = Vec::new();
     let mut at = code;
-    while at + 4 * THUNK_WORDS as u64 <= end {
-        // (The next run of marks: the room is whole, `THUNK_WORDS` of them.)
+    while at < end {
+        // (The next run of marks: a room, whole while none of it is used.)
         while at < end && word(at) != THUNK_MARK {
             at += 4;
         }
-        if at + 4 * THUNK_WORDS as u64 > end {
-            break;
+        let from = at;
+        while at < end && word(at) == THUNK_MARK {
+            at += 4;
         }
-        out.push((at, at + 4 * THUNK_WORDS as u64));
-        // (Islands are `ISLAND_WORDS` apart at least: the next one's stubs come after that.)
-        at += 4 * ((1u64 << 24) - 4096).max(THUNK_WORDS as u64);
+        if at > from {
+            out.push((from, at));
+            // (Islands are `ISLAND_WORDS` apart at least: the next one's stubs come after that.)
+            at = at.max(from + 4 * ((1u64 << 24) - 4096));
+        }
     }
     out
 }

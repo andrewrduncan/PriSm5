@@ -5284,6 +5284,24 @@ pub struct Stamps {
     /// (`stamp_stencil`: a draw that writes or clears the stencil, a clear or copy with the
     /// stencil aspect). Depth-only draws, clears and copies leave it (`stencil_written_last`).
     stencil_order: std::sync::atomic::AtomicU64,
+    /// Present only where a color and depth image share an address.
+    depth_side: std::sync::OnceLock<DepthSide>,
+}
+
+/// One shared last-writer atomic per watched address. Repeated writes by the same side do
+/// not expire every lookup memo; only a change between color and depth does.
+struct DepthSide {
+    base: u64,
+    writer: u8,
+    last: &'static std::sync::atomic::AtomicU8,
+}
+
+impl DepthSide {
+    fn wrote(&self) {
+        if self.last.swap(self.writer, std::sync::atomic::Ordering::AcqRel) != self.writer {
+            depth_side_changed(self.base);
+        }
+    }
 }
 
 /// The order of the writes `UseStamp` notes, across all images: one more at each.
@@ -5291,7 +5309,7 @@ static WRITE_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 impl UseStamp {
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0), stencil_order: std::sync::atomic::AtomicU64::new(0) })))
+        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0), stencil_order: std::sync::atomic::AtomicU64::new(0), depth_side: std::sync::OnceLock::new() })))
     }
 
     /// Notes a use in `frame` (one store per image and frame).
@@ -5344,6 +5362,9 @@ impl UseStamp {
     #[inline]
     fn note_order(&self) {
         self.0.order.store(WRITE_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(side) = self.0.depth_side.get() {
+            side.wrote();
+        }
     }
 
     /// A draw writes or clears the stencil of this depth image (after `stamp_drawn`), or a clear
@@ -17459,7 +17480,7 @@ impl Images {
                 self.map.get(k).is_some_and(|i| i.gpu_written) && k.width == key.width && k.height == key.height && k.layers >= key.layers && !k.ty3d && !key.ty3d && k.samples == key.samples && depths.contains(&k.format)
             })
             .copied()
-            .max_by_key(|k| k.layers)
+            .max_by_key(|k| (self.map[k].used.order(), k.layers))
     }
 
     /// The cached image a texture of `key` uses, and how it was found. A
@@ -17812,6 +17833,11 @@ impl Images {
                 if let Some(k) = self.newer_stencil(key) {
                     return Some((k, "stencil of"));
                 }
+                if matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM)
+                    && let Some(k) = self.depth_alias(key).filter(|d| self.written_last(d, key, key))
+                {
+                    return Some((k, "depth of"));
+                }
             }
             return Some((*key, "exact"));
         }
@@ -17833,7 +17859,40 @@ impl Images {
     /// target was, whose image stays here until it is evicted.
     fn written_last(&self, d: &ImageKey, c: &ImageKey, key: &ImageKey) -> bool {
         let at = |k: &ImageKey| self.map.get(k).and_then(|i| i.used.last_written());
-        depth_written_last(at(d), at(c), c.format == key.format)
+        if c.format == key.format && matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) {
+            // An exact color target may have been cleared before a depth draw in this very
+            // frame. Storage generations do not record attachment writes; their order does.
+            let order = |k| self.map.get(k).map_or(0, |i| i.used.order());
+            order(d) > order(c)
+        } else {
+            depth_written_last(at(d), at(c), c.format == key.format)
+        }
+    }
+
+    /// Writes to either side must expire sampled-view and key memos even when another draw
+    /// already used the image in this frame. Ordinary images keep the existing pause check.
+    fn watch_depth_sides(&self, base: u64) -> bool {
+        let keys = self.by_base.get(&base).map_or(&[][..], |v| &v[..]);
+        let color = |k: &ImageKey| matches!(k.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM);
+        if !keys.iter().any(color) {
+            return false;
+        }
+        let last = keys.iter().find_map(|k| self.map.get(k)?.used.0.depth_side.get().map(|s| s.last))
+            .unwrap_or_else(|| Box::leak(Box::new(std::sync::atomic::AtomicU8::new(0))));
+        let mut newest = (0, 0);
+        for k in keys.iter().filter(|k| color(k) || is_depth(k.format)) {
+            if let Some(i) = self.map.get(k) {
+                let writer = if is_depth(k.format) { 2 } else { 1 };
+                i.used.0.depth_side.get_or_init(|| DepthSide { base, writer, last });
+                if i.used.order() > newest.0 {
+                    newest = (i.used.order(), writer);
+                }
+            }
+        }
+        if newest.1 != 0 {
+            DepthSide { base, writer: newest.1, last }.wrote();
+        }
+        true
     }
 
     /// `drawn_again`: lookups at the address of `k` (a depth image: of its stencil plane too) are
@@ -17843,11 +17902,13 @@ impl Images {
         let color = |base: u64| at(base).iter().any(|k| !is_depth(k.format));
         if !is_depth(k.format) {
             if at(k.base).iter().any(|k| is_depth(k.format)) || self.stencil_of.contains_key(&k.base) {
+                self.watch_depth_sides(k.base);
                 depth_side_changed(k.base);
             }
             return;
         }
         if color(k.base) {
+            self.watch_depth_sides(k.base);
             depth_side_changed(k.base);
         }
         if has_stencil(k.format) {
@@ -25107,6 +25168,74 @@ mod dry_lookup_tests {
         assert!(!depth_written_last(Some(5), Some(5), true) && depth_written_last(Some(6), Some(5), true) && !depth_written_last(None, Some(5), false));
     }
 
+    /// A color attachment can occupy a depth plane's address before a camera cut, without
+    /// ever being a storage image. Its exact-format cache entry must not hide later depth draws.
+    #[test]
+    fn an_exact_color_target_gives_way_to_later_depth() {
+        use hal::Format as F;
+        for (n, color_format, depth_format) in [(0, F::R32_SFLOAT, F::D32_SFLOAT), (1, F::R16_UNORM, F::D16_UNORM)] {
+            let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+            let color = ImageKey { base: 0x7658_0000 + n * 0x10000, format: color_format, width: 64, height: 32, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
+            let depth = ImageKey { format: depth_format, ..color };
+            for (key, raw) in [(color, 1), (depth, 2)] {
+                im.map.insert(key, Image { image: <hal::Image as hal::AsRaw>::from_raw(raw), key, views: HashMap::default(), gpu_written: true,
+                    source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
+                    write_gen: 0, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None,
+                    mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false,
+                    writer: 0, mem: super::super::slab::Mem::test_empty(), bytes: 0, used: UseStamp::new(1) });
+                im.by_base.entry(key.base).or_default().push(key);
+                im.gpu_bases.insert(key.base);
+            }
+            let c = im.map[&color].used;
+            let d = im.map[&depth].used;
+            c.stamp_filled(12);
+            assert_eq!(im.lookup(&color, false), Some((color, "exact")));
+            let before = base_gen(color.base).load(std::sync::atomic::Ordering::Relaxed);
+            d.stamp_drawn(12);
+            im.note_drawn_again(&depth);
+            assert_ne!(base_gen(color.base).load(std::sync::atomic::Ordering::Relaxed), before);
+            assert_eq!(im.lookup(&color, false), Some((depth, "depth of")), "{color_format:?}: old exact color target masks drawn depth");
+            assert_eq!(im.lookup(&color, true), Some((color, "exact")), "storage stays on the color image");
+            let mut tex = Tsharp::decode(&[0; 8]);
+            (tex.base, tex.format, tex.ty, tex.width, tex.height, tex.depth) = (color.base, if n == 0 { 22 } else { 7 }, 9, 64, 32, 1);
+            assert_eq!(im.resolved_key(&tex, false), Some(depth));
+            let before = base_gen(color.base).load(std::sync::atomic::Ordering::Acquire);
+            c.stamp_filled(12);
+            assert_ne!(base_gen(color.base).load(std::sync::atomic::Ordering::Acquire), before);
+            assert_eq!(im.lookup(&color, false), Some((color, "exact")), "later color writes win again");
+            assert_eq!(im.resolved_key(&tex, false), Some(color), "the cached key expires within the frame");
+            // A second depth draw in that same frame is not a draw after a pause, but must
+            // still expire the memo that just chose the color target.
+            assert!(!d.stamp_drawn(12));
+            assert_eq!(im.resolved_key(&tex, false), Some(depth));
+            c.stamp_filled(12);
+            let before = base_gen(color.base).load(std::sync::atomic::Ordering::Acquire);
+            for _ in 0..1000 {
+                assert!(!d.stamp_drawn(12));
+            }
+            assert_eq!(base_gen(color.base).load(std::sync::atomic::Ordering::Acquire).wrapping_sub(before), 1, "1000 depth draws change the winner once");
+            c.stamp_filled(12);
+            assert_eq!(base_gen(color.base).load(std::sync::atomic::Ordering::Acquire).wrapping_sub(before), 2, "one color clear changes it once more");
+            // Another depth image at the same address returns after a pause. The side stays
+            // depth, but the backing changes, so the old resolved-key memo must expire.
+            let other = ImageKey { format: if n == 0 { F::D32_SFLOAT_S8_UINT } else { F::D16_UNORM_S8_UINT }, ..depth };
+            let used = UseStamp::new(1);
+            im.map.insert(other, Image { image: <hal::Image as hal::AsRaw>::from_raw(3), key: other, views: HashMap::default(), gpu_written: true,
+                source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
+                write_gen: 0, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None,
+                mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false,
+                writer: 0, mem: super::super::slab::Mem::test_empty(), bytes: 0, used });
+            im.by_base.entry(other.base).or_default().push(other);
+            d.stamp_drawn(12);
+            assert_eq!(im.resolved_key(&tex, false), Some(depth));
+            let before = base_gen(color.base).load(std::sync::atomic::Ordering::Acquire);
+            assert!(used.stamp_drawn(15));
+            im.note_drawn_again(&other);
+            assert_ne!(base_gen(color.base).load(std::sync::atomic::Ordering::Acquire), before);
+            assert_eq!(im.resolved_key(&tex, false), Some(other));
+        }
+    }
+
     /// A stencil plane's R8 uint view a dispatch stores to (a deferred renderer's class pass):
     /// reads take the depth image's stencil while the depth image was written after the view's
     /// last stores, the view itself after them; a store binding first takes the stencil into the
@@ -30907,3 +31036,7 @@ mod export_lease_tests {
 #[cfg(test)]
 #[path = "images_array_views_tests.rs"]
 mod array_views_tests;
+
+#[cfg(all(test, gpu_vulkan))]
+#[path = "images_depth_feed_tests.rs"]
+mod depth_feed_tests;

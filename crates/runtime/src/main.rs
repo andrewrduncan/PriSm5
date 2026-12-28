@@ -47,6 +47,8 @@ mod vm_observer;
 #[cfg(target_os = "linux")]
 mod native_vm;
 mod memlock;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod moduleplace;
 mod sections;
 mod spatial;
 mod patch;

@@ -299,7 +299,10 @@ pub fn conformance() -> i32 {
     let whole = c::cases().into_iter().map(|c| { let shape = [c.threads(), 1, 1]; (c, None, shape) });
     let sized = c::sized_cases().into_iter().map(|(c, n)| { let shape = [c.threads(), 1, 1]; (c, Some([n, 1, 1]), shape) });
     let partial = c::partial_wave_cases().into_iter().map(|(c, shape)| (c, None, shape));
-    let cases: Vec<_> = whole.chain(sized).chain(partial).collect();
+    // (A device's own reciprocal of a double may be an approximation.)
+    let doubles = c::doubles::case(!rdna::translate::float64());
+    let shape = [doubles.threads(), 1, 1];
+    let cases: Vec<_> = whole.chain(sized).chain(partial).chain([(doubles, None, shape)]).collect();
     for (case, sized, shape) in &cases {
         let d = Dispatch {
             wave64: case.wave64,
