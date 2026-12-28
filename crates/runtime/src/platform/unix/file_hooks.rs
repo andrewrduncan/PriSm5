@@ -77,6 +77,7 @@ fn read_history_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_LINUX_IO_HISTORY").ok().as_deref() == Some("1"))
 }
 pub fn note_kernel_read(base: u64, len: u64, offset: u64, result: &std::io::Result<usize>, what: &dyn Fn() -> String) {
+    if let Ok(n) = result { crate::write_history::note(crate::write_history::Kind::File, crate::write_history::Phase::Completed, base, *n as u64, "kernel-read", offset, 0, 0); }
     if !read_history_enabled() { return; }
     let text = format!("{} at {:.0} ms, flip {}: destination {base:#x}+{len:#x}, offset {offset:#x}, result {result:?}",
         what(), crate::log::elapsed_ms(), crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));

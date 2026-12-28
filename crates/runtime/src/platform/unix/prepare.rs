@@ -211,7 +211,7 @@ fn policy_switch(key: &str) -> bool {
     crate::gpu::compbench::preparation_switch(key)
 }
 fn child_switch(key: &str) -> bool {
-    policy_switch(key) || ["DS_PREPARE_EXPECT_IDENTITY", "DS_PREPARE_LEVELS", "DS_PREPARE_TOUR", "DS_PREPARE_SHOTS", "DS_READONLY_ROOTS", "DS_COMPILE_WORKERS", "DS_COMPILE_AHEAD", "DS_PRECOMPILE_WORKERS", "DS_ASYNC_GFX_WORKERS", "DS_RELAY_FPS_LIMIT", "DS_RELAY_STOP_FILE", "DS_LINUX_WRITE_WATCH", "DS_LINUX_IO_HISTORY", "DS_LINUX_ARMING", "DS_FE2_ARM_GPU", "DS_REMAP_RANGE_GATE", "DS_RANGED_TAKES"].contains(&key)
+    policy_switch(key) || ["DS_PREPARE_EXPECT_IDENTITY", "DS_PREPARE_LEVELS", "DS_PREPARE_TOUR", "DS_PREPARE_SHOTS", "DS_READONLY_ROOTS", "DS_COMPILE_WORKERS", "DS_COMPILE_AHEAD", "DS_PRECOMPILE_WORKERS", "DS_ASYNC_GFX_WORKERS", "DS_RELAY_FPS_LIMIT", "DS_RELAY_STOP_FILE", "DS_LINUX_WRITE_WATCH", "DS_LINUX_IO_HISTORY", "DS_GUEST_WRITE_HISTORY", "DS_LINUX_ARMING", "DS_FE2_ARM_GPU", "DS_REMAP_RANGE_GATE", "DS_RANGED_TAKES"].contains(&key)
 }
 fn filter_child_environment(cmd: &mut Command, switches: impl IntoIterator<Item = std::ffi::OsString>) {
     for k in switches {

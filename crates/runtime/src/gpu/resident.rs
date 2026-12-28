@@ -5573,6 +5573,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
                     mm &= mm - 1;
                 }
             }
+            crate::write_history::masked(crate::write_history::Kind::Mirror, crate::write_history::Phase::Completed, pg, unsafe { std::slice::from_raw_parts(masks, 32) }, "resident-cpu-copy", seq);
             n_pg += 1;
         }
         if !plain {

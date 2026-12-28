@@ -8555,6 +8555,7 @@ fn store_pages(f: &Fallback, lock: parking_lot::ReentrantMutexGuard<'static, ()>
         } else if old != PAGE_READWRITE {
             let _ = vm::protect(p, PAGE, old);
         }
+        crate::write_history::masked(crate::write_history::Kind::Mirror, crate::write_history::Phase::Completed, p, &m, "fe2-cpu-fallback", since);
         n_pg += 1;
     }
     drop(lock);

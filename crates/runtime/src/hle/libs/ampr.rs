@@ -144,13 +144,15 @@ unsafe fn rd32(a: u64) -> u32 {
     unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) }
 }
 unsafe fn wr32(a: u64, v: u32) {
-    unsafe { std::ptr::write_volatile(::platform::guestspace::host(a as u64) as *mut u32, v) }
+    unsafe { std::ptr::write_volatile(::platform::guestspace::host(a as u64) as *mut u32, v) };
+    crate::write_history::note(crate::write_history::Kind::Kernel, crate::write_history::Phase::Completed, a, 4, "apr-cpu", 0, 0, v as u64);
 }
 unsafe fn rd64(a: u64) -> u64 {
     unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u64) }
 }
 unsafe fn wr64(a: u64, v: u64) {
-    unsafe { std::ptr::write_volatile(::platform::guestspace::host(a as u64) as *mut u64, v) }
+    unsafe { std::ptr::write_volatile(::platform::guestspace::host(a as u64) as *mut u64, v) };
+    crate::write_history::note(crate::write_history::Kind::Kernel, crate::write_history::Phase::Completed, a, 8, "apr-cpu", 0, 0, v as u64);
 }
 
 /// Appends a record to the command buffer at `cb` (space-checked).
@@ -2245,3 +2247,6 @@ mod io_tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) fn history_test_store(address:u64,value:u32) { unsafe {wr32(address,value)} }

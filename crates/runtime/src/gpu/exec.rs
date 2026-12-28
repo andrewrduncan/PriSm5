@@ -1587,7 +1587,10 @@ fn reap_dead_spans() {
         super::pagetable::check_at_free(span.start, span.end, hal::buffer_address(span.buffer), span.end - span.start);
         hal::note_gpu_freed(span.buffer);
         let t = std::time::Instant::now();
+        let device = hal::buffer_address(span.buffer);
+        crate::write_history::note(crate::write_history::Kind::ImportFree, crate::write_history::Phase::Observed, span.start, span.end-span.start, "gpu-reaper", 0, device, 0);
         hal::free_buffer(span.buffer, span.mem);
+        crate::write_history::note(crate::write_history::Kind::ImportFree, crate::write_history::Phase::Completed, span.start, span.end-span.start, "gpu-reaper", 0, device, 0);
         if import_log() {
             crate::info!("gpu: freed import {:#x}..{:#x} ({} MiB) in {} us", span.start, span.end, (span.end - span.start) >> 20, t.elapsed().as_micros());
         }
@@ -6218,6 +6221,7 @@ fn import_once(base: u64, size: u64, window: u64, narrow: bool) -> Option<Option
                 return None;
             }
             hal::note_gpu_range(buffer, va, end - start, || format!("guest import {start:#x}..{end:#x}"));
+            crate::write_history::note(crate::write_history::Kind::ImportMap, crate::write_history::Phase::Observed, start, end-start, "gpu-import", 0, va, 0);
             #[cfg(gpu_vulkan)]
             super::vk::defer::digest::register_guest_buffer(buffer, "import", start, end - start, Some(SPAN_GEN.load(Ordering::Acquire)));
             let ms = ns / 1_000_000;
@@ -24463,6 +24467,12 @@ impl Exec {
         // (Its first barrier holds it after all earlier work and its last
         // all later work after it: a full one for what follows.)
         if recorded {
+            if crate::write_history::on() {
+                // Destination ranges known to this batch, not the GPU's actual dirty mask.
+                for &(a,n) in &self.pending {
+                    crate::write_history::note(crate::write_history::Kind::Mirror, crate::write_history::Phase::Recorded, a,n,&self.name,self.batch_count,site as u64,0);
+                }
+            }
             self.barrier_noted();
         }
         self.ops[OP_FE2_SCATTERS] += 1;
@@ -28367,6 +28377,7 @@ impl Exec {
             }
         }
         super::writehist::note(a, n, self.noting);
+        crate::write_history::note(crate::write_history::Kind::Shader, crate::write_history::Phase::Recorded, a, n, &self.name, 0, self.noting, 0);
         super::precache::invalidate_gpu(a, n);
         super::resident::slots_written(a, n);
         self.forward_ids.extend(super::forward::claimed(self.noting, a, n));
@@ -28932,6 +28943,14 @@ impl Exec {
                 }
             }
         }
+        let (kind, source, value) = match what {
+            CpData::Words(w) => (if end_of_pipe { crate::write_history::Kind::Label } else { crate::write_history::Kind::WriteData }, 0, w.first().copied().unwrap_or(0) as u64 | (w.get(1).copied().unwrap_or(0) as u64) << 32),
+            CpData::Fill(v) => (crate::write_history::Kind::Dma, 0, v as u64),
+            CpData::Copy(src) => (crate::write_history::Kind::Dma, src, 0),
+            CpData::Gds(off) => (crate::write_history::Kind::Gds, off, 0),
+            CpData::Counters(v) => (crate::write_history::Kind::Query, 0, v),
+        };
+        crate::write_history::note(kind, crate::write_history::Phase::Recorded, a, bytes, &self.name, 0, source, value);
         GPU_CP_WRITES.fetch_add(1, Ordering::Relaxed);
         true
     }

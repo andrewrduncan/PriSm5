@@ -726,7 +726,7 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
         }
     }
     // (An assertion of the title's, `int 41h` in GTA VI: who wrote what it found wrong.)
-    if signal == libc::SIGTRAP && !context.is_null() && crate::gpu::writehist::on() {
+    if signal == libc::SIGTRAP && !context.is_null() && (crate::gpu::writehist::on() || crate::write_history::active()) {
         let uc = unsafe { &*(context as *const libc::ucontext_t) };
         let g = unsafe { crate::platform::sys::gregs(uc) };
         let rip = g[crate::platform::sys::REG_RIP as usize] as u64;
@@ -1331,6 +1331,7 @@ struct Request {
     rip: u64,
     pointers: [u64; 4], // rbx (stream object), rsi, rdi, rsp
     others: [u64; 12],  // `fault_report::OTHERS`
+    writer_cutoff: crate::write_history::Cutoff,
     done: AtomicI32,
 }
 
@@ -1394,6 +1395,7 @@ unsafe fn ask(address: u64, write: bool, trap: bool, context: &libc::ucontext_t)
             use crate::platform::sys as r;
             [r::REG_RAX, r::REG_RCX, r::REG_RDX, r::REG_RBP, r::REG_R8, r::REG_R9, r::REG_R10, r::REG_R11, r::REG_R12, r::REG_R13, r::REG_R14, r::REG_R15].map(|x| registers[x as usize] as u64)
         },
+        writer_cutoff: crate::write_history::cutoff(),
         done: AtomicI32::new(0),
     };
     let pointer = &request as *const Request as usize;
@@ -1429,7 +1431,7 @@ fn answer(pointer: usize) {
     if r.trap {
         crate::error!("the title stopped itself at {}: its first argument is {:#x}", crate::loader::describe_addr(r.rip), r.address);
         fault_report::unrecovered(r.address, r.rip, r.pointers);
-        fault_report::written(r.address, r.pointers, r.others);
+        fault_report::written(r.address, r.rip, r.pointers, r.others, r.writer_cutoff);
         crate::log::flush();
         let done = r.done.as_ptr();
         r.done.store(2, Ordering::Release);
@@ -1473,7 +1475,7 @@ fn answer(pointer: usize) {
             crate::mem::describe_host(r.address, 1)
         );
         fault_report::unrecovered(r.address, r.rip, r.pointers);
-        fault_report::written(r.address, r.pointers, r.others);
+        fault_report::written(r.address, r.rip, r.pointers, r.others, r.writer_cutoff);
         if let Some(dir) = crate::run_dir() {
             if let Ok(maps) = std::fs::read("/proc/self/maps") {
                 let _ = std::fs::write(dir.join("fault-maps.txt"), maps);

@@ -1905,10 +1905,12 @@ unsafe fn rd64(a: u64) -> u64 {
 unsafe fn wr32(a: u64, v: u32) {
     super::precache::invalidate(a, 4);
     unsafe { std::ptr::write_volatile(::platform::guestspace::host(a as u64) as *mut u32, v) }
+    crate::write_history::note(crate::write_history::Kind::WriteData, crate::write_history::Phase::Completed, a, 4, "cp-cpu", 0, 0, v as u64);
 }
 unsafe fn wr64(a: u64, v: u64) {
     super::precache::invalidate(a, 8);
     unsafe { std::ptr::write_volatile(::platform::guestspace::host(a as u64) as *mut u64, v) }
+    crate::write_history::note(crate::write_history::Kind::WriteData, crate::write_history::Phase::Completed, a, 8, "cp-cpu", 0, 0, v as u64);
 }
 
 fn addr64(lo: u32, hi: u32) -> u64 {
@@ -7348,6 +7350,7 @@ impl Cp {
             }
         }
         self.fence_pending = false;
+        crate::write_history::note(if end_of_pipe { crate::write_history::Kind::Label } else { crate::write_history::Kind::WriteData }, crate::write_history::Phase::Recorded, a, bytes, &self.name, self.cur_packet, self.cur_opcode as u64, label.map(|l|l.0).unwrap_or(first));
         if held {
             return true;
         }
@@ -7397,6 +7400,18 @@ impl Cp {
                 super::smalltrack::cp_write(a, n, false);
             }
         }
+        let f = if crate::write_history::on() {
+            if let Some((a, n)) = write {
+                let (queue, packet, opcode) = (self.name.clone(), self.cur_packet, self.cur_opcode as u64);
+                let kind = match self.cur_opcode as u32 {
+                    x if x == op::RELEASE_MEM as u32 => crate::write_history::Kind::Label,
+                    x if x == op::WRITE_DATA as u32 => crate::write_history::Kind::WriteData,
+                    x if x == op::DMA_DATA as u32 || x == op::COPY_DATA as u32 => crate::write_history::Kind::Dma,
+                    _ => crate::write_history::Kind::Query,
+                };
+                Box::new(move || { f(); crate::write_history::note(kind, crate::write_history::Phase::ScopeEnded, a, n, &queue, packet, opcode, 0); }) as Box<dyn FnOnce()+Send>
+            } else { f }
+        } else { f };
         // Mirror mode: the pages it changes are copied into the mirror at
         // the next placement over them (`resident::cp_wrote`).
         let f = match write {

@@ -285,7 +285,11 @@ sysv! {
         let deadline = if timeout.is_null() { None } else { Some(Instant::now() + Duration::from_micros(*timeout as u64)) };
         let buf = std::slice::from_raw_parts_mut(ev, num as usize);
         let n = q.wait(buf, deadline);
-        if !out.is_null() { *out = n as i32; }
+        crate::write_history::note(crate::write_history::Kind::Kernel, crate::write_history::Phase::Completed, ::platform::guestspace::guest_of(ev as u64).unwrap_or(ev as u64), (n * std::mem::size_of::<Kevent>()) as u64, "equeue-events", h, 0, 0);
+        if !out.is_null() {
+            *out = n as i32;
+            crate::write_history::note(crate::write_history::Kind::Kernel, crate::write_history::Phase::Completed, ::platform::guestspace::guest_of(out as u64).unwrap_or(out as u64), 4, "equeue-count", h, 0, n as u64);
+        }
         if n == 0 {
             super::note_timeout("equeue", h, &q.name, if timeout.is_null() { 0 } else { *timeout as u64 });
             sce(ETIMEDOUT)

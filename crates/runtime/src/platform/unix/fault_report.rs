@@ -63,7 +63,8 @@ const OTHERS: [&str; 12] = ["rax", "rcx", "rdx", "rbp", "r8", "r9", "r10", "r11"
 /// For every register that points into the guest's memory: the words there and the GPU work that
 /// wrote them (`DS_WRITE_HIST=1`). A pointer or a vtable changed under the title's code shows as a
 /// value of another kind among its neighbours.
-pub(super) fn written(fault: u64, pointers: [u64; 4], others: [u64; 12]) {
+pub(super) fn written(fault: u64, rip: u64, pointers: [u64; 4], others: [u64; 12], cutoff:crate::write_history::Cutoff) {
+    if crate::write_history::on() { runtime_writes(fault, rip, pointers, others, cutoff); }
     if !crate::gpu::writehist::on() {
         return;
     }
@@ -163,4 +164,96 @@ mod tests {
         assert!(!read_words(memory.base() as u64 + PAGE as u64 - 8, &mut words));
         assert!(!read_words(u64::MAX, &mut words));
     }
+}
+
+fn runtime_writes(fault:u64, rip:u64, pointers:[u64;4], others:[u64;12], cutoff:crate::write_history::Cutoff) {
+    let values=[others[0],pointers[0],others[1],others[2],pointers[2],pointers[1],others[3],pointers[3],others[4],others[5],others[6],others[7],others[8],others[9],others[10],others[11]];
+    let names=["rax","rbx","rcx","rdx","rdi","rsi","rbp","rsp","r8","r9","r10","r11","r12","r13","r14","r15"];
+    let report=|name:&str,at:u64| {
+        if !(crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&at) {return;}
+        let from=at.saturating_sub(64);let mut words=[0u64;16];
+        let readable=read_words(::platform::guestspace::host(from),&mut words);
+        crate::error!("runtime writers {name} {at:#x}, +/-64 bytes from {from:#x}: readable={readable}, words={words:x?}; writes={:?}; file reads={:?}",crate::write_history::near_before(from,128,cutoff),crate::platform::file_hooks::read_history(at));
+    };
+    report("fault",fault);
+    for (name,at) in names.into_iter().zip(values) {report(name,at);}
+    let start=rip.saturating_sub(64);let mut code=[0u8;80];
+    if unsafe {crate::platform::sys::read_memory(::platform::guestspace::host(start),code.as_mut_ptr(),code.len())}!=code.len() as isize {return;}
+    let read=|at:u64| {let mut word=[0u64];read_words(::platform::guestspace::host(at),&mut word).then_some(word[0])};
+    for (slot,load) in source_slots(start,&code,rip,values,&read) {
+        crate::error!("runtime writer pointer-source candidate {slot:#x}, load at {load:#x}: bounded straight-line MOV/ADD replay matches the fault register; not an execution trace");
+        report("pointer-source",slot);
+    }
+}
+
+/// Replays supported loads/arithmetic ending exactly at RIP. A candidate is retained only
+/// when the pointer used by the faulting instruction agrees with the captured register.
+/// This is deliberately bounded and reports candidates, not reconstructed execution history.
+fn source_slots(start:u64,code:&[u8],rip:u64,initial:[u64;16],read:&dyn Fn(u64)->Option<u64>)->Vec<(u64,u64)> {
+    use iced_x86::{Decoder,DecoderOptions,Instruction,Mnemonic,OpKind,Register,InstructionInfoFactory,OpAccess};
+    const REGS:[Register;16]=[Register::RAX,Register::RBX,Register::RCX,Register::RDX,Register::RDI,Register::RSI,Register::RBP,Register::RSP,Register::R8,Register::R9,Register::R10,Register::R11,Register::R12,Register::R13,Register::R14,Register::R15];
+    let index=|r:Register| REGS.iter().position(|&x|x==r.full_register());
+    let at_fault=(rip-start) as usize;if at_fault>=code.len(){return Vec::new();}
+    let fault=Decoder::with_ip(64,&code[at_fault..],rip,DecoderOptions::NONE).decode();
+    let Some(target)=index(fault.memory_base()) else {return Vec::new()};
+    let address=|i:&Instruction,regs:&[Option<u64>;16]|->Option<u64> {
+        if i.is_ip_rel_memory_operand(){return Some(i.ip_rel_memory_address());}
+        if !matches!(i.memory_segment(),Register::DS|Register::SS){return None;}
+        let get=|r:Register|if r==Register::None {Some(0)} else {index(r).and_then(|k|regs[k])};
+        Some(get(i.memory_base())?.wrapping_add(get(i.memory_index())?.wrapping_mul(i.memory_index_scale() as u64)).wrapping_add(i.memory_displacement64()))
+    };
+    let mut out=Vec::new();let mut info=InstructionInfoFactory::new();
+    for offset in 0..at_fault {
+        let mut d=Decoder::with_ip(64,&code[offset..at_fault],start+offset as u64,DecoderOptions::NONE);
+        let mut regs=initial.map(Some);let mut slots=[None;16];let mut valid=true;let mut jumped_to_fault=false;
+        while d.can_decode() {
+            let i=d.decode();if i.is_invalid() {valid=false;break;}
+            if i.flow_control()==iced_x86::FlowControl::ConditionalBranch && i.near_branch_target()==rip {jumped_to_fault=true;break;}
+            if i.flow_control()!=iced_x86::FlowControl::Next {valid=false;break;}
+            let dst=index(i.op0_register());let mut handled=None;
+            if let Some(k)=dst.filter(|&k|i.op0_kind()==OpKind::Register && i.op0_register()==REGS[k]) {
+                match (i.mnemonic(),i.op1_kind()) {
+                    (Mnemonic::Mov,OpKind::Memory)=>{
+                        let a=address(&i,&regs);regs[k]=a.and_then(read);slots[k]=a.map(|a|(a,i.ip()));handled=Some(k);
+                    }
+                    (Mnemonic::Mov,OpKind::Register)=>{regs[k]=index(i.op1_register()).and_then(|x|regs[x]);slots[k]=index(i.op1_register()).and_then(|x|slots[x]);handled=Some(k);}
+                    (Mnemonic::Add|Mnemonic::Sub,OpKind::Immediate8to64)=>{
+                        let v=i.immediate8to64() as u64;regs[k]=regs[k].map(|x|if i.mnemonic()==Mnemonic::Add{x.wrapping_add(v)}else{x.wrapping_sub(v)});handled=Some(k);
+                    }
+                    (Mnemonic::Lea,OpKind::Memory)=>{regs[k]=address(&i,&regs);slots[k]=None;handled=Some(k);}
+                    _=>{}
+                }
+            }
+            for r in info.info(&i).used_registers() {
+                if matches!(r.access(),OpAccess::Write|OpAccess::CondWrite|OpAccess::ReadWrite|OpAccess::ReadCondWrite) {
+                    if let Some(k)=index(r.register()).filter(|k|Some(*k)!=handled) {regs[k]=None;slots[k]=None;}
+                }
+            }
+        }
+        if valid && (d.ip()==rip || jumped_to_fault) && regs[target]==Some(initial[target]) {
+            if let Some(slot)=slots[target] {if !out.contains(&slot){out.push(slot);}}
+        }
+    }
+    out.truncate(8);out
+}
+
+#[cfg(test)]
+#[test]
+fn pointer_source_replay_finds_nested_load_and_field_adjustment() {
+    // mov rax,[rsp+60h]; shr rdx,1; mov rax,[rax+48h]; add rax,4; cmp [rax],rsi
+    let code=[0x48,0x8b,0x44,0x24,0x60,0x48,0xd1,0xea,0x48,0x8b,0x40,0x48,0x48,0x83,0xc0,4,0x48,0x39,0x30];
+    let mut regs=[0;16];regs[0]=0xbd99c0bc3f0e702b;regs[7]=0x10000;
+    let read=|a|match a {0x10060=>Some(0x20000),0x20048=>Some(0xbd99c0bc3f0e7027),_=>None};
+    assert!(source_slots(0x8000,&code,0x8010,regs,&read).contains(&(0x20048,0x8008)));
+}
+
+#[cfg(test)]
+#[test]
+fn pointer_source_replay_follows_a_branch_directly_to_the_fault() {
+    // mov rcx,[r8+20h]; cmp rcx,r8; ja fault; (unexecuted bytes); fault:mov rbx,[rcx+38h]
+    let mut code=vec![0x49,0x8b,0x48,0x20,0x4c,0x39,0xc1,0x77,0x26];
+    code.extend([0xcc;0x26]);let rip=0x8000+code.len() as u64;code.extend([0x48,0x8b,0x59,0x38]);
+    let mut regs=[0;16];regs[2]=0x723e65d53426f724;regs[8]=0x1149fe3bc0;
+    let read=|at|(at==0x1149fe3be0).then_some(0x723e65d53426f724);
+    assert!(source_slots(0x8000,&code,rip,regs,&read).contains(&(0x1149fe3be0,0x8000)));
 }
