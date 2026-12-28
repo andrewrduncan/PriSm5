@@ -576,6 +576,12 @@ impl<'a, E: Env> Group<'a, E> {
         ins.lit.unwrap_or(0)
     }
 
+    /// VCC_HI is independent scalar storage in wave32, not part of its lane mask.
+    fn vcc_mask(&self, w: usize) -> u64 {
+        let pair = self.waves[w].s64(VCC);
+        if self.lanes == 32 { pair & u32::MAX as u64 } else { pair }
+    }
+
     /// 32-bit scalar operand.
     fn sop(&self, w: usize, ins: &Inst, op: u16) -> R<u32> {
         let wv = &self.waves[w];
@@ -599,7 +605,7 @@ impl<'a, E: Env> Group<'a, E> {
             247 => u(-4.0),
             248 => 0x3E22_F983,
             235 | 237 => 0,
-            251 => (wv.s64(VCC) == 0) as u32,
+            251 => (self.vcc_mask(w) == 0) as u32,
             252 => (wv.exec() == 0) as u32,
             253 => wv.scc as u32,
             255 => self.lit(ins),
@@ -696,8 +702,8 @@ impl<'a, E: Env> Group<'a, E> {
             "s_branch" => true,
             "s_cbranch_scc0" => !wv.scc,
             "s_cbranch_scc1" => wv.scc,
-            "s_cbranch_vccz" => wv.s64(VCC) == 0,
-            "s_cbranch_vccnz" => wv.s64(VCC) != 0,
+            "s_cbranch_vccz" => self.vcc_mask(w) == 0,
+            "s_cbranch_vccnz" => self.vcc_mask(w) != 0,
             "s_cbranch_execz" => wv.exec() == 0,
             "s_cbranch_execnz" => wv.exec() != 0,
             "s_barrier" => {
@@ -3665,6 +3671,28 @@ mod volume_tests {
             g.waves[0].set_exec(if wave64 { u64::MAX } else { 0xFFFF_FFFF });
             g.run(100).unwrap();
             assert_eq!((g.waves[0].s[10], g.waves[0].s[11]), (8, if wave64 { 1 << 8 } else { 0x1234 }));
+        }
+    }
+
+    /// VCC_HI is an independent scalar in wave32; branch/VCCZ only see the active mask.
+    #[test]
+    fn vcc_zero_branches_ignore_the_high_scalar_in_wave32() {
+        for wave64 in [false, true] {
+            for (lo, hi, zero32, zero64) in [(0, 0, true, true), (0, 0x1234_5678, true, false), (1, 0, false, false), (1, 0x1234_5678, false, false)] {
+                let zero = if wave64 { zero64 } else { zero32 };
+                for (opcode, branch_on_zero) in [(0xbf86_0001, true), (0xbf87_0001, false)] {
+                    let code = crate::decode_program(&[opcode, 0xbf81_0000, 0xbf81_0000]).unwrap();
+                    let mut env = Volume { nan: false };
+                    let mut group = Group::new(&code, &mut env, Launch { wave64, local_size: [if wave64 { 64 } else { 32 }, 1, 1], ..launch() });
+                    group.waves[0].s[VCC] = lo;
+                    group.waves[0].s[VCC + 1] = hi;
+                    assert_eq!(group.sop(0, &code[0], 251).unwrap(), u32::from(zero), "VCCZ wave64={wave64} lo={lo:x} hi={hi:x}");
+                    group.run(10).unwrap();
+                    let take = if branch_on_zero { zero } else { !zero };
+                    assert_eq!(group.waves[0].pc, if take { 3 } else { 2 }, "branch {opcode:x} wave64={wave64} lo={lo:x} hi={hi:x}");
+                    assert_eq!(group.waves[0].s[VCC + 1], hi, "mask reads must preserve the independent high scalar");
+                }
+            }
         }
     }
 
