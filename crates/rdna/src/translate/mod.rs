@@ -1451,6 +1451,9 @@ impl Spec {
         if self.tr_set & tr_set::WATCHDOG_REGS != 0 {
             0x5744_5247_u32.hash(state);
         }
+        if self.tr_set & tr_set::TABLE_DIM_KEYS != 0 {
+            0x5442_4c31_u32.hash(state);
+        }
         if native_waves() {
             0x0a71_4e3a_u32.hash(state);
         }

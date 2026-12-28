@@ -11844,6 +11844,16 @@ mod table_shape_tests {
         assert_eq!(table_keyed_dim(0, true), None, "no instruction");
         assert_eq!(table_keyed_dim(8, true), None, "cube policy needs its own proof");
         assert_ne!(table_policy_set(0, true), table_policy_set(0, false), "A/B policies have separate serialized keys");
+        let hash = |s: &Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let mut reference = Spec::compute([1, 1, 1]);
+        reference.tr_set = table_policy_set(reference.tr_set, false);
+        let mut keyed = reference.clone();
+        keyed.tr_set = table_policy_set(keyed.tr_set, true);
+        assert_ne!(hash(&reference), hash(&keyed), "the real store hash must separate A/B policies too");
     }
 
     #[test]
