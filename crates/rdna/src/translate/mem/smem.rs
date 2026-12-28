@@ -150,7 +150,9 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst, within: Option<Word>) -> R<()> 
         // binding's range (`Spec::hw_bounds`, a buffer only scalar loads
         // read: the runtime binds it to end where these checks would,
         // `Output::unchecked_res`).
-        let unchecked = tr.spec.hw_bounds && r < 64 && tr.scalar_only & (1u64 << r) != 0;
+        // (`Resource::open`: the range bound is longer than the buffer, whose own length counts.)
+        let open = tr.plan.resources[r].open;
+        let unchecked = !open && tr.spec.hw_bounds && r < 64 && tr.scalar_only & (1u64 << r) != 0;
         if unchecked {
             tr.unchecked_res |= 1u64 << r;
         }
@@ -158,6 +160,8 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst, within: Option<Word>) -> R<()> 
         let addr = e(tr.b.i_add(u, None, off, bias))?;
         let two = tr.u(2);
         let idx0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
+        // (Set together: a load may write over its own V#.)
+        let mut vals = Vec::with_capacity(n as usize);
         for j in 0..n {
             let kj = tr.u(j);
             let idx = e(tr.b.i_add(u, None, idx0, kj))?;
@@ -166,13 +170,19 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst, within: Option<Word>) -> R<()> 
                 Some(size) => {
                     let kb = tr.u(4 * j);
                     let o = e(tr.b.i_add(u, None, off, kb))?;
-                    let inr = e(tr.b.u_less_than(tr.t.bool_, None, o, size))?;
+                    let mut inr = e(tr.b.u_less_than(tr.t.bool_, None, o, size))?;
+                    if let Some(own) = buffer::own_range(tr, r, ins.smem_sbase() as u32, None, o)? {
+                        inr = e(tr.b.logical_and(tr.t.bool_, None, inr, own))?;
+                    }
                     let z = tr.u(0);
                     e(tr.b.select(u, None, inr, v, z))?
                 }
                 None => v,
             };
-            tr.set_sreg(d + j, v)?;
+            vals.push(v);
+        }
+        for (j, v) in vals.into_iter().enumerate() {
+            tr.set_sreg(d + j as u32, v)?;
         }
         return Ok(());
     }

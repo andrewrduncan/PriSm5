@@ -34,6 +34,15 @@ pub(super) fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     }
     let so = tr.operand(ins, ins.buf_soffset())?;
     addr = e(tr.b.i_add(u, None, addr, so))?;
+    if rt.is_none() {
+        let index = if ins.buf_idxen() { Some(tr.vreg(ins.buf_vaddr() as u32)?) } else { None };
+        if let Some(own) = own_range(tr, r, ins.buf_srsrc() as u32, index, addr)? {
+            in_range = Some(match in_range {
+                Some(ok) => e(tr.b.logical_and(tr.t.bool_, None, ok, own))?,
+                None => own,
+            });
+        }
+    }
     // A GPU-resolved resource's offsets are from its V#'s base.
     let bias = match rt {
         Some(v) => v.bias,
@@ -64,6 +73,38 @@ pub(super) fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
         }
         None => Ok(addr),
     }
+}
+
+/// Whether an access at byte `at` of buffer `r` (its lane's `index` in that, for one with an index)
+/// lies inside the length in the program's registers (the V# at `sr`), for a buffer whose length
+/// the runtime left to the program (`Resource::open`): it is bound with more than that
+/// (`shaders::open_records`), and behind the buffer's end lies other data. GTA VI unpacks its
+/// streamed ray tracing trees in a pool, one beside the other, and an access past NUM_RECORDS is
+/// to do nothing there. None: the range bound is the buffer's own, or the V# checks nothing.
+pub(super) fn own_range(tr: &mut T, r: usize, sr: u32, index: Option<Word>, at: Word) -> R<Option<Word>> {
+    let res = &tr.plan.resources[r];
+    if !res.open || res.runtime {
+        return Ok(None);
+    }
+    // OOB_SELECT (word 3 bits 28-29; `open_lengths` leaves word 3 a constant): 2 checks nothing,
+    // 0 and 1 the index of a structured buffer.
+    let how = match res.dwords.get(3) {
+        Some(crate::analysis::Prov::Const(w)) => bits(*w, 28, 2),
+        _ => 0,
+    };
+    if how == 2 {
+        return Ok(None);
+    }
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let records = tr.sreg(sr + 2)?;
+    let (stride, zero, one) = (tr.res_info(r, 1)?, tr.u(0), tr.u(1));
+    let strided = e(tr.b.i_not_equal(b, None, stride, zero))?;
+    let by = e(tr.b.select(u, None, strided, stride, one))?;
+    let mut record = e(tr.b.u_div(u, None, at, by))?;
+    if let (Some(i), true) = (index, how < 2) {
+        record = e(tr.b.select(u, None, strided, i, record))?;
+    }
+    Ok(Some(e(tr.b.u_less_than(b, None, record, records))?))
 }
 
 pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
