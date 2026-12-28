@@ -501,6 +501,7 @@ mod tests {
         }
         assert_eq!(x.unwrap().built, Some(4));
         let mut t = Tracker::default();
+        let mut x = None;
         for i in 0..5 {
             x = t.step(at(t0, i * 250), Sample { waiting: 3, done: i, left_out: 0, building: 1, built: None });
         }
