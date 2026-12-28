@@ -11882,7 +11882,11 @@ mod table_shape_tests {
             assert_eq!(hash_words(&words), hash);
             let insts = rdna::decode_program(&words).unwrap();
             let r = case["resource"].as_u64().unwrap() as usize;
-            for gpu_loads in [false, true] {
+            // Resource indices and resource vectors belong to this captured analysis mode.
+            // GPU-load analysis may reorder them: feeding it the CPU vector tests another
+            // binding, not another path through this same specialization.
+            {
+                let gpu_loads = case["gpu_loads"].as_bool().expect("captured analysis mode");
                 let mut before = Spec::from_words(case["before"].as_str().unwrap()).unwrap();
                 let mut after = Spec::from_words(case["after"].as_str().unwrap()).unwrap();
                 let plan = rdna::analysis::analyze_opts(&insts, before.user_sgprs, before.user_base, gpu_loads, false);
