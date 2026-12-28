@@ -1,28 +1,13 @@
 // The program icon (`link_icon`), shared with the launcher's build script.
 include!("../icon_res.rs");
-include!("../rdna/source_hash.rs");
+#[path = "src/gpu/gfx_contract.rs"]
+mod graphics_contract;
 
 fn main() {
-    use std::hash::{Hash, Hasher};
-
-    let mut graphics_contract = std::collections::hash_map::DefaultHasher::new();
-    for path in [
-        "src/gpu/hal/api_gpu.rs",
-        "src/gpu/hal/bind.rs",
-        "src/gpu/hal/format.rs",
-        "src/gpu/hal/gfx_replay.rs",
-        "src/gpu/hal/mod.rs",
-        "src/gpu/hal/state.rs",
-        "src/gpu/hal/vulkan.rs",
-        "src/gpu/hal/vulkan_gpu.rs",
-        "src/gpu/exec.rs",
-        "src/gpu/exec/draw.rs",
-        "src/gpu/pcache.rs",
-    ] {
-        println!("cargo:rerun-if-changed={path}");
-        without_cr(std::fs::read(path).expect("graphics replay contract source")).hash(&mut graphics_contract);
-    }
-    println!("cargo:rustc-env=PRISM5_GFX_CONTRACT={:016x}", graphics_contract.finish());
+    // Only replay compatibility changes renew these records. Unrelated source edits
+    // must not discard pipelines the player has already prepared.
+    println!("cargo:rerun-if-changed=src/gpu/gfx_contract.rs");
+    println!("cargo:rustc-env=PRISM5_GFX_CONTRACT={:016x}", graphics_contract::REVISION);
 
     // A profile-instrumented build for PGO passes `--cfg prism5_pgo_gen` with
     // `-Cprofile-generate` (docs/WORKFLOW.md).

@@ -378,8 +378,8 @@ fn recorded_build_preserves_the_live_identity_and_bound_state() {
         alpha_op: BlendOp::Add, write_mask: 1 }];
     let b = GfxBuild {
         stages: &stages, bindings: &bindings, push_mode: true, push_constants: &ranges,
-        topology_class: Topology::TriangleList, patches: false, depth_clamp: true, viewport_clamp: false,
-        fill: 1, colors: &[Format::R8_UNORM], blend: &blend, depth: Format::UNDEFINED,
+        topology_class: Topology::TriangleList, patches: true, depth_clamp: true, viewport_clamp: true,
+        fill: 0xa2, colors: &[Format::R8_UNORM], blend: &blend, depth: Format::D32_SFLOAT_S8_UINT,
         cache_key: 0x278c_7bf0_cd31_0b10, code_fingerprint: 21, describe: &|| "witness".into(),
     };
     let contract = Contract {
@@ -398,10 +398,15 @@ fn recorded_build_preserves_the_live_identity_and_bound_state() {
         assert_eq!(replay.blend, b.blend);
         assert_eq!(replay.bindings, b.bindings);
         assert_eq!(replay.push_constants, b.push_constants);
-        assert_eq!(replay.stages[0].spirv, b.stages[0].spirv);
-        assert_eq!(replay.stages[0].kind, b.stages[0].kind);
+        assert_eq!(replay.stages.len(), b.stages.len());
+        for (actual, expected) in replay.stages.iter().zip(b.stages) {
+            assert_eq!(actual.spirv, expected.spirv);
+            assert_eq!(actual.kind, expected.kind);
+            assert_eq!(actual.name, expected.name);
+        }
         assert_eq!(replay.topology_class, b.topology_class);
-        assert_eq!((replay.push_mode, replay.fill, replay.depth_clamp), (true, 1, true));
+        assert_eq!((replay.push_mode, replay.fill, replay.depth_clamp, replay.viewport_clamp, replay.patches), (true, 0xa2, true, true, true));
+        assert_eq!(replay.depth, b.depth);
     });
     assert!(!qualifies(MIN_SOURCE - Duration::from_nanos(1)));
     assert!(qualifies(Duration::from_nanos(read.source_ns)));

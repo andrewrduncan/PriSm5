@@ -2263,6 +2263,34 @@ fn hash_gfx_key(key: &GfxKey) -> u64 {
     h.finish()
 }
 
+/// The explicit literal makes adding a key field a compile failure here. The golden
+/// values also catch field order/width/Hash changes, including descriptor push mode.
+#[cfg(test)]
+#[test]
+fn graphics_key_layout_is_pinned_to_the_replay_revision() {
+    let key = GfxKey {
+        vs: 0x0123_4567_89ab_cdef,
+        ps: 0xfedc_ba98_7654_3210,
+        rect_gs: None,
+        colors: [-1, 0, 9, 37, 44, 97, 126, 129],
+        blend: [0x1234_5678, 0x8765_4321, 0xa5a5_a5a5, 0x5a5a_5a5a, 1, 0x8000_0000, 0x00ff_ffff, 0xffff_ffff],
+        masks: [0, 1, 2, 4, 8, 15, 0x55, 0xaa],
+        depth: -42,
+        topology_class: 2,
+        depth_clamp: 2,
+        fill: 0xa2,
+    };
+    let rect = GfxKey { rect_gs: Some(0xfedc_ba98), ..key };
+    let actual = [
+        super::push_key(hash_gfx_key(&key), false), super::push_key(hash_gfx_key(&key), true),
+        super::push_key(hash_gfx_key(&rect), false), super::push_key(hash_gfx_key(&rect), true),
+    ];
+    assert_eq!((crate::gpu::gfx_contract::REVISION, actual), (
+        0x8ffa_a21e_2ef0_51b8,
+        [0x99bc_e84d_4c88_3e90, 0x078b_91f4_33c2_4285, 0x7a41_79d6_ad01_3664, 0xe476_006f_d24b_4a71],
+    ), "a key layout/meaning change requires a reviewed replay revision and golden update");
+}
+
 /// Graphics pipelines being created, by cache hash: a thread that needs
 /// one waits for it instead of compiling it again (compiles ahead of use).
 static GFX_FLIGHTS: parking_lot::Mutex<Option<HashMap<u64, std::sync::Arc<PipeFlight>>>> = parking_lot::Mutex::new(None);
