@@ -1396,8 +1396,8 @@ fn run_gfx(i: usize, keep_ok: bool) {
             None => None,
         };
         if super::compile::is_preparing_only() {
-            super::shaders::keep_prepared_translation(&vs_tr)?;
-            if let Some((tr, _)) = &ps_tr { super::shaders::keep_prepared_translation(tr)?; }
+            super::shaders::keep_prepared_translation(&vs_tr);
+            if let Some((tr, _)) = &ps_tr { super::shaders::keep_prepared_translation(tr); }
         }
         if TR_ONLY.load(Ordering::Relaxed) {
             super::shaders::release_unused(vs_tr);

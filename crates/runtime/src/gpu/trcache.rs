@@ -754,6 +754,43 @@ pub fn written(plan_key: u64, spec_hash: u64) -> Option<bool> {
     path(plan_key, spec_hash).map(|p| p.exists())
 }
 
+/// A runtime-heap output cannot be serialized. Remember that decision under its full
+/// translation key so a held pipeline does not cause another preparation every time.
+pub(super) fn runtime_heap_translation(plan: u64, spec: u64) -> bool {
+    path(plan, spec).is_some_and(|p| std::fs::read(p.with_extension("heaps")).is_ok_and(|b| b == b"DSTRHEAP1"))
+}
+
+pub(super) fn note_runtime_heap_translation(plan: u64, spec: u64) -> Result<(), String> {
+    let Some(p) = path(plan, spec) else { return Ok(()) };
+    let p = p.with_extension("heaps");
+    std::fs::write(&p, b"DSTRHEAP1").map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// Diagnostic for the serial scan removed from standalone preparation. The manifest is
+/// supplied outside the repository; no saved shader material is part of the test.
+#[cfg(unix)]
+#[test]
+#[ignore = "timing diagnostic over 5,022 saved translation files"]
+fn preparation_presence_scan_time() {
+    let manifest = std::env::var_os("PRISM_PREPARATION_SCAN_FILES").expect("file manifest");
+    let files = std::fs::read_to_string(manifest).unwrap();
+    let files: Vec<_> = files.lines().collect();
+    assert_eq!(files.len(), 5022);
+    let t = std::time::Instant::now();
+    let (mut valid, mut bytes) = (0, 0usize);
+    for file in &files {
+        let name = std::path::Path::new(file).file_name().unwrap().to_str().unwrap();
+        let mut fields = name.split(['-', '.']);
+        let plan = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let spec = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let z = std::fs::read(file).unwrap();
+        bytes += z.len();
+        let out = miniz_oxide::inflate::decompress_to_vec(&z).ok().and_then(|b| decode(&b, plan, spec));
+        valid += out.is_some() as usize;
+    }
+    println!("preparation serial scan: {} files, {valid} decoded, {bytes} compressed bytes, {:.3} ms; new work_list does zero translation file reads/decodes (worker checks only)", files.len(), t.elapsed().as_secs_f64() * 1000.0);
+}
+
 /// Keeps `out` as the translation of (`plan_key`, `spec_hash`): deflated and
 /// written by the `trcache-write` thread.
 pub fn store(plan_key: u64, spec_hash: u64, out: &Output) {

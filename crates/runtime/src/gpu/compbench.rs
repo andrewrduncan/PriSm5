@@ -890,6 +890,7 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
         compile_ns.load(Relaxed) as f64 / 1e9,
         failed.load(Relaxed)
     );
+    crate::info!("precompile all: {}", super::shaders::preparation_retention_line());
     if let Some(p) = progress {
         let _ = std::fs::write(p, format!("{} {}\n{} {}\n", all, all, total_words, total_words));
     }
@@ -1234,13 +1235,9 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         recipes.truncate(n);
         crate::warn!("precompile all: DS_PRECOMPILE_LIMIT={n}: the list cut to its first {n} compute and graphics items (a test)");
     }
-    // (Those the store holds, as an earlier step of the shader preparation left them, out: the
-    // list and its progress are the work left. `work_item` looks again for those made since.)
+    // Translation validation inflates and decodes a module: do it in work_item's workers,
+    // after progress starts, instead of serially scanning thousands of files here.
     let listed = progs.len();
-    if store_trusted() {
-        progs.retain(|(h, _, spec, _)| !super::exec::compute_key_prepared(h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ spec_hash(spec).rotate_left(1))
-            || !super::shaders::prepared_translation_present(*h, spec));
-    }
     let held = listed - progs.len();
     // (`DS_PREPARE_RECENT=1`: only the compute pipelines recent sessions used (`pipeuse::recent`,
     // `DS_PIPE_RECENT` sessions) and no graphics: after an update that translates differently, what

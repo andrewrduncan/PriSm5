@@ -8617,7 +8617,7 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
     // (Kept across runs: `gpu::trcache`.)
     // (Not for a plan with run-time images or samplers: the store never holds one with them, and one
     // kept while they were off, a default sampler in their place, has the same key.)
-    let heap = !plan.runtime_samplers.is_empty() || plan.resources.iter().any(|r| r.kind == ResKind::RuntimeImage) || spec.resources.iter().any(|r| matches!(r, ResSpec::ResidentImage { .. }));
+    let heap = has_runtime_heaps(plan, spec);
     let out = match (!heap).then(|| super::trcache::load(plan_key, spec_hash)).flatten() {
         Some(o) => {
             if super::trcache::verify() {
@@ -9046,26 +9046,57 @@ fn stored_plan(code: &[u32], code_hash: u64, plan_key: u64, key_spec: &Spec) -> 
     Ok((insts, plan))
 }
 
-/// Pipeline presence alone does not mean the next frame can load its translation.
+fn has_runtime_heaps(plan: &Plan, spec: &Spec) -> bool {
+    !plan.runtime_samplers.is_empty() || plan.resources.iter().any(|r| r.kind == ResKind::RuntimeImage)
+        || spec.resources.iter().any(|r| matches!(r, ResSpec::ResidentImage { .. }))
+}
+
+/// Called in preparation workers, never in the serial work-list construction. A disabled
+/// store needs no disk result; runtime heaps have an explicit not-serializable marker.
 pub(crate) fn prepared_translation_present(code_hash: u64, spec: &Spec) -> bool {
     let (plan, hash) = stored_spec_keys(code_hash, spec);
-    super::trcache::load(plan, hash).is_some()
+    super::trcache::written(plan, hash).is_none()
+        || super::trcache::runtime_heap_translation(plan, hash)
+        || super::trcache::load(plan, hash).is_some()
 }
 
 static PREPARATION_TRANSLATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREPARATION_NOT_KEPT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Keep the disk result, without retaining thousands of translations in memory.
+pub(crate) fn preparation_retention_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!("{} translations not kept: run-time heaps; {} translation writes failed (pipelines still prepared)",
+        PREPARATION_NOT_KEPT[0].load(Relaxed), PREPARATION_NOT_KEPT[1].load(Relaxed))
+}
+
+fn preparation_write_warning(error: String) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if PREPARATION_NOT_KEPT[1].fetch_add(1, Relaxed) == 0 {
+        crate::warn!("precompile all: translation not kept ({error}); pipeline preparation continues");
+    }
+}
+
+fn keep_prepared_output(plan: u64, hash: u64, out: &Output) {
+    if super::trcache::written(plan, hash).is_none() { return; }
+    if out.runtime_heaps != 0 {
+        PREPARATION_NOT_KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = super::trcache::note_runtime_heap_translation(plan, hash) { preparation_write_warning(e); }
+    } else if let Err(e) = super::trcache::store_prebuilt(plan, hash, out) {
+        preparation_write_warning(e);
+    }
+}
+
+/// Keep the disk result, without retaining thousands of translations in memory. Failure to
+/// serialize or write this optional result must not prevent preparing its pipeline.
 pub(crate) fn translate_code_prepared(code: &[u32], code_hash: u64, spec: Spec) -> Result<Translated, String> {
     let (plan_key, spec_hash) = stored_spec_keys(code_hash, &spec);
     let (insts, plan) = stored_plan(code, code_hash, plan_key, &spec)?;
-    let out = match super::trcache::load(plan_key, spec_hash) {
+    let out = match (!has_runtime_heaps(&plan, &spec)).then(|| super::trcache::load(plan_key, spec_hash)).flatten() {
         Some(out) => out,
         None => {
             let out = translate::translate(&insts, &plan, &spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", spec.stage))?;
             PREPARATION_TRANSLATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if super::trcache::written(plan_key, spec_hash).is_some() {
-                super::trcache::store_prebuilt(plan_key, spec_hash, &out)?;
-            }
+            keep_prepared_output(plan_key, spec_hash, &out);
             out
         }
     };
@@ -9073,14 +9104,79 @@ pub(crate) fn translate_code_prepared(code: &[u32], code_hash: u64, spec: Spec) 
 }
 
 /// A graphics recipe must leave its stages on disk even when its pipeline was held.
-pub(crate) fn keep_prepared_translation(tr: &Translated) -> Result<(), String> {
+pub(crate) fn keep_prepared_translation(tr: &Translated) {
     let (plan, hash) = kept_key(tr);
-    if super::trcache::written(plan, hash).is_some() && super::trcache::load(plan, hash).is_none() {
+    if super::trcache::written(plan, hash).is_some() && (tr.out.runtime_heaps != 0 || super::trcache::load(plan, hash).is_none()) {
         let mut out = tr.out.clone();
         out.spirv = tr.spirv().into_owned();
-        super::trcache::store_prebuilt(plan, hash, &out)?;
+        keep_prepared_output(plan, hash, &out);
     }
-    Ok(())
+}
+
+#[test]
+fn preparation_keeps_pipelines_when_translation_storage_is_unavailable() {
+    const NAME: &str = "gpu::shaders::preparation_keeps_pipelines_when_translation_storage_is_unavailable";
+    const CHILD: &str = "PRISM_PREPARATION_RETENTION_TEST";
+    let Ok(mode) = std::env::var(CHILD) else {
+        for mode in ["disabled", "heaps", "write-failure"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"]).env(CHILD, mode).status().unwrap();
+            assert!(status.success(), "retention case {mode}");
+        }
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("prism-preparation-retention-{}", std::process::id()));
+    if mode != "disabled" { super::trcache::set_dir(root.clone()); }
+    let code = [0xbf81_0000];
+    let hash = hash_words(&code);
+    let spec = Spec::compute([1, 1, 1]);
+    if mode == "disabled" {
+        assert!(prepared_translation_present(hash, &spec), "disabled store must not cause repeated preparation");
+        assert!(!translate_code_prepared(&code, hash, spec).unwrap().spirv().is_empty());
+        return;
+    }
+    assert!(!prepared_translation_present(hash, &spec));
+    let reference = translate_code_unkept(&code, hash, spec.clone()).unwrap();
+    if mode == "heaps" {
+        let op = |table: &[(u16, &str)], name: &str| table.iter().find(|(_, n)| n.split('/').next() == Some(name)).unwrap().0 as u32;
+        let code = [0x7E04_0500, 0xF40C_0401, 0xFA00_0000, 0xBF8C_C07F,
+            (0x3C << 26) | (op(rdna::tables::MIMG, "image_sample_lz") << 18) | (0xF << 8) | (1 << 3),
+            4 << 8 | 4 << 16 | 2 << 21,
+            (0x38 << 26) | (op(rdna::tables::MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+            4 << 8 | 3 << 16 | 0x80 << 24, 0xBF81_0000];
+        rdna::analysis::runtime_images_here(true);
+        let hash = hash_words(&code);
+        let insts = rdna::decode_program(&code).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 16, 0, GpuLoads::Cpu, gpu_lengths());
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let spec = Spec { user_sgprs: 16, resources: plan.resources.iter().map(|r| match r.kind {
+            ResKind::RuntimeImage => ResSpec::Image { dim: ImageDim::D2, class: rdna::translate::NumClass::Float, depth: false, order: 0 },
+            ResKind::Sampler => ResSpec::Sampler,
+            _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+        }).collect(), ..Spec::compute([64, 1, 1]) };
+        let heap = translate_code_prepared(&code, hash, spec.clone()).expect("runtime heaps must still produce pipeline input");
+        assert_ne!(heap.out.runtime_heaps, 0);
+        assert!(!heap.spirv().is_empty());
+        let (plan, sh) = stored_spec_keys(hash, &spec);
+        assert!(prepared_translation_present(hash, &spec));
+        assert!(super::trcache::runtime_heap_translation(plan, sh));
+        assert!(super::trcache::load(plan, sh).is_none());
+        assert_eq!(PREPARATION_NOT_KEPT[0].load(std::sync::atomic::Ordering::Relaxed), 1);
+        rdna::analysis::runtime_images_here(false);
+    } else {
+        assert_eq!(mode, "write-failure");
+        // A directory in place of the final file makes rename fail, even for root.
+        let dir = std::fs::read_dir(&root).unwrap().filter_map(Result::ok).find(|e| e.path().is_dir()).unwrap().path();
+        // Get the exact device-selector suffix by first writing a valid result.
+        keep_prepared_translation(&reference);
+        let file = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).find(|e| e.path().extension().is_some_and(|x| x == "tr")).unwrap().path();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let made = translate_code_prepared(&code, hash, spec).expect("write failure must not fail pipeline preparation");
+        assert_eq!(made.spirv(), reference.spirv());
+        assert_eq!(PREPARATION_NOT_KEPT[1].load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -9106,7 +9202,7 @@ fn preparation_keeps_each_variant_and_reuses_it_without_translation() {
             let prepared = translate_code_prepared(&code, hash, spec.clone()).unwrap();
             assert_eq!(prepared.spirv(), reference.spirv());
         } else {
-            keep_prepared_translation(reference).unwrap();
+            keep_prepared_translation(reference);
         }
         assert!(prepared_translation_present(hash, spec));
     }
