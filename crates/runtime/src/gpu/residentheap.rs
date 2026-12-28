@@ -43,6 +43,42 @@ pub fn resident_wanted() -> bool {
     *ON.get_or_init(|| std::env::var("DS_RESIDENT_TABLES").ok().as_deref() == Some("1"))
 }
 pub fn resident_on() -> bool { on() && resident_wanted() }
+// A refusal closes eager admission for this process. Existing recordings retain their
+// immutable publications; subsequent command preparation uses the ordinary bindings.
+static ADMISSION_CLOSED: AtomicBool = AtomicBool::new(false);
+pub const PREPARE_LEGACY: &str = "resident publication refused before command issue";
+pub fn accepting() -> bool { resident_on() && !ADMISSION_CLOSED.load(Ordering::Acquire) }
+pub fn admission_closed() -> bool { ADMISSION_CLOSED.load(Ordering::Acquire) }
+pub fn close_admission(reason: &str) {
+    if ADMISSION_CLOSED.swap(true, Ordering::AcqRel) { return; }
+    crate::warn!("resident texture tables: {reason}; preparing this and subsequent commands with ordinary texture bindings");
+    let mut state = STATE.lock();
+    if let Some(s) = state.as_mut() {
+        for key in s.entries.keys().copied().collect::<Vec<_>>() { retire(s, key); }
+        s.snapshots.clear(); s.tables.clear(); s.refs.clear(); s.dirty.clear();
+        s.sources.clear(); s.ranges.clear(); s.ids.clear();
+    }
+}
+pub(super) fn completed() {
+    if !admission_closed() { return; }
+    if let Some(s) = STATE.lock().as_mut() { reclaim(s); }
+}
+
+/// Named bytes are a conservative sum over all descriptor views, including aliases.
+/// Keep half the effective device budget for ordinary targets/buffers and an additional
+/// eighth (at least 512 MiB) free while preparing new resident views. No budget report
+/// means ordinary bindings, rather than assuming an unlimited heap.
+fn memory_admission(named: u64, pending: u64, budget: Option<(u64, u64)>) -> Result<(), String> {
+    #[cfg(test)]
+    if REFUSE_NEXT.swap(false, Ordering::Relaxed) { return Err("forced resident budget refusal".into()); }
+    let Some((used, limit)) = budget else { return Err("no device-memory budget is available".into()); };
+    let reserve = (limit / 8).max(512 << 20);
+    if named > (limit / 2).min(12 << 30) || pending.saturating_add(reserve) > limit.saturating_sub(used) {
+        return Err(format!("resident memory admission refused: {} MiB named, {} MiB pending, {} MiB used / {} MiB budget, {} MiB reserve", named >> 20, pending >> 20, used >> 20, limit >> 20, reserve >> 20));
+    }
+    Ok(())
+}
+
 
 fn valid(words: &[u32; 8]) -> Option<(super::super::desc::Tsharp, u64)> {
     if words[3] >> 28 < 8 { return None; }
@@ -120,7 +156,7 @@ fn source_changes(s: &mut State) {
 /// Failure retains pending work and returns an error; it never substitutes a zero image for
 /// a valid descriptor. Null/malformed descriptors deliberately have no heap entry.
 pub fn prepare_resident(im: &mut super::super::images::Images, frame: u64, tables: &[(Table, u32)], images: &mut Vec<hal::Image>) -> Result<Publication, String> {
-    if !resident_on() { return Err("resident texture tables are unavailable".into()); }
+    if !accepting() { return Err("resident texture tables are unavailable or admission is closed".into()); }
     super::super::residenttables::observe_sources();
     let mut state = STATE.lock();
     let s = state.get_or_insert_with(State::default);
@@ -192,8 +228,9 @@ pub fn prepare_resident(im: &mut super::super::images::Images, frame: u64, table
                 return Err("resident texture directory key collision".into());
             }
         }
-        let limit = hal::budget_share(1, 12u64 << 30);
-        if bytes > limit { return Err(format!("resident texture publication waits for memory: {} MiB named, limit {} MiB", bytes >> 20, limit >> 20)); }
+        // A changed view can need a replacement while its old publication is in flight.
+        let pending = s.dirty.iter().filter(|k| s.refs.contains_key(k)).filter_map(|(w, _)| valid(w).filter(|(t, n)| super::super::cp::guest_readable(t.base, *n) || !im.reads_guest(t)).map(|(_, n)| n)).fold(0u64, u64::saturating_add);
+        memory_admission(bytes, pending, hal::device_budget())?;
         ranges(s);
         s.admitted = true;
     }
@@ -318,9 +355,28 @@ pub fn resident_line() -> String {
     let Some(h) = heap.as_ref() else { return String::new() };
     let misses = unsafe { std::ptr::read_volatile(h.dir.add((RUNTIME_DIR_HEADER + 1) as usize)) };
     let bytes = s.refs.keys().filter_map(|(w, _)| valid(w).map(|(_, n)| n)).fold(0u64, u64::saturating_add);
-    format!("    resident texture tables: {} tables, {} images, {} retired versions, {} pending updates, generation {}, {} MiB named, GPU lookup misses {}\n", s.tables.len(), s.entries.len(), s.retired.len(), s.dirty.len(), h.generation, bytes >> 20, misses)
+    let closed = if admission_closed() { " (admission closed; ordinary bindings)" } else { "" };
+    format!("    resident texture tables{closed}: {} tables, {} images, {} retired versions, {} pending updates, generation {}, {} MiB named, GPU lookup misses {}\n", s.tables.len(), s.entries.len(), s.retired.len(), s.dirty.len(), h.generation, bytes >> 20, misses)
 }
 
 #[cfg(test)]
 #[path = "residentheap_test.rs"]
 mod tests;
+
+#[cfg(test)]
+static REFUSE_NEXT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    #[test]
+    fn effective_budget_reserves_room_on_small_cards() {
+        let gib = 1u64 << 30;
+        assert!(memory_admission(1318 << 20, 1318 << 20, Some((4*gib, 8*gib))).is_ok());
+        assert!(memory_admission(1318 << 20, 1318 << 20, Some((7*gib, 8*gib))).is_err());
+        assert!(memory_admission(5*gib, 0, Some((gib, 8*gib))).is_err());
+        assert!(memory_admission(gib, 0, Some((7*gib+1, 8*gib))).is_err());
+        assert!(memory_admission(gib, 0, None).is_err());
+        assert!(memory_admission(1318 << 20, 1318 << 20, Some((8*gib, 16*gib))).is_ok());
+    }
+}

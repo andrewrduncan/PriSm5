@@ -249,7 +249,7 @@ fn resident_images_are_present_on_first_use_and_keep_older_recordings_alive() {
     crate::mem::reserve_guest_range().unwrap();
     #[cfg(unix)] crate::platform::signals::ensure_installed().unwrap();
     let base=crate::mem::MMAP_BASE+0x9e00_0000;
-    crate::mem::MEM.lock().map(base,0x10000,crate::mem::VmaKind::Flexible,crate::mem::PROT_CPU_READ|crate::mem::PROT_CPU_WRITE,0,0,"resident image test").unwrap();
+    crate::mem::MEM.lock().map(base,0x10000,crate::mem::VmaKind::Flexible,crate::mem::PROT_CPU_READ|crate::mem::PROT_CPU_WRITE|crate::mem::PROT_GPU_READ|crate::mem::PROT_GPU_WRITE,0,0,"resident image test").unwrap();
     let t = |a:u64| [(a>>8) as u32, ((a>>40) as u32) | 56<<20, 0, 9<<28 | 0xfac, 0, 0, 0, 0];
     let (red,green)=(t(base+0x4000),t(base+0x8000));
     let late=t(base+0x20000);
@@ -333,7 +333,51 @@ fn resident_images_are_present_on_first_use_and_keep_older_recordings_alive() {
         let ready=super::super::super::images::with(|im|prepare_resident(im,7,&tables,&mut images)).unwrap();
         assert_eq!(translated_fetch(&late,ready),[1.,1.,0.,1.],"mapping a source publishes its unchanged table place before first use");
         super::super::super::exec::reap_images_now();
+        check_budget_fallback(base);
         dev.destroy_pipeline(a,None); dev.destroy_pipeline(b,None); dev.destroy_shader_module(module,None); super::super::forget_layout(layout); dev.destroy_pipeline_layout(layout,None); dev.destroy_descriptor_pool(pool,None); dev.destroy_descriptor_set_layout(own,None);
     }
     hal::free_buffer(buffer,mem);
+}
+
+// Exercise the real command-preparation/binding/pipeline path. A forced budget refusal
+// must issue exactly one dispatch using ordinary image-table bindings, with the same bytes
+// as its resident control. The first attempt has not issued a dispatch or write notes.
+fn check_budget_fallback(base: u64) {
+    use crate::gpu::{cp::{Cp, Space}, exec, shaders};
+    let write = |a:u64,w:&[u32]| { for (i,v) in w.iter().enumerate() { unsafe { std::ptr::write_volatile(::platform::guestspace::host(a+4*i as u64) as *mut u32,*v); } } };
+    let store = rdna::tables::MUBUF.iter().find(|(_, n)| n.split('/').next() == Some("buffer_store_dwordx4")).unwrap().0 as u32;
+    let code = [0x7e100300,0x7e4c0280,0x7e4e0280,0x7e180508,0x8f0c850c,0xf42c0502,0x18000000,
+        (0x3c<<26)|(0xf<<8)|(1<<3),0x00051e26,(0x38<<26)|(store<<18)|(1<<13),(30<<8)|(0x80<<24),0xbf810000];
+    let addr=base+0x2000;let output=base+0x3000;
+    write(addr,&code);write(output,&[0;4]);
+    let mut cp=Cp::new("gpu-resident-budget-test",true);
+    for (reg,value) in [(0x20c,(addr>>8)as u32),(0x20d,(addr>>40)as u32),(0x213,12<<1),(0x207,1),(0x208,1),(0x209,1)] {cp.write_reg(Space::Sh,reg,value);}
+    let users=[output as u32,((output>>32)as u32)|16<<16,1,0xfac,base as u32,(base>>32)as u32,32*256,0xfac,0,0,0,0];
+    for (i,w) in users.into_iter().enumerate(){cp.write_reg(Space::Sh,0x240+i as u32,w);}
+    let p=shaders::prepare_compute(&cp,false).unwrap();assert!(p.has_resident_tables(),"control must actually use resident specialization");
+    let mut e=exec::Exec::new("gpu-resident-budget-test").unwrap();
+    e.dispatch(&cp,[1,1,1],1<<15);e.flush();
+    let read=|| std::array::from_fn::<_,4,_>(|i|unsafe {std::ptr::read_volatile(::platform::guestspace::host(output+4*i as u64)as *const u32)});
+    let expected=read();assert_eq!(expected,[0f32.to_bits(),0f32.to_bits(),1f32.to_bits(),1f32.to_bits()],"control must write the blue sampled texel");
+    let texture=std::array::from_fn(|i|unsafe{std::ptr::read_volatile(::platform::guestspace::host(base+4*i as u64)as *const u32)});
+    let (publication,old_image)={let state=STATE.lock();let s=state.as_ref().unwrap();(s.publication.unwrap(),s.entries[&native_key(texture).unwrap()].image)};
+    let old_recording=exec::test_recorder();old_recording.store(1,Ordering::SeqCst);
+    write(output,&[0;4]);
+    STATE.lock().as_mut().unwrap().admitted=false;
+    REFUSE_NEXT.store(true,Ordering::Relaxed);
+    let before=exec::test_command_counts();
+    e.dispatch(&cp,[1,1,1],1<<15);e.flush();
+    let after=exec::test_command_counts();
+    assert!(admission_closed());assert_eq!(after.0-before.0,1,"only the ordinary dispatch is issued");assert_eq!(after.1,before.1,"budget refusal must not skip a command");
+    assert_eq!(read(),expected,"budget refusal must keep the picture through ordinary bindings");
+    let fallback=shaders::ordinary_after_refusal(p).unwrap();assert!(!fallback.has_resident_tables(),"cached resident preparations must also become ordinary");
+    completed();
+    assert!(STATE.lock().as_ref().unwrap().entries.is_empty(),"resident entries retire after fallback");
+    assert!(super::super::super::residenttables::held(old_image),"an older recording still holds the refused resident views");
+    assert_eq!(translated_fetch_path(&texture,publication,None,false).map(f32::to_bits),expected,"the older immutable publication still works after fallback");
+    old_recording.store(u64::MAX,Ordering::SeqCst);
+    completed();
+    assert!(STATE.lock().as_ref().unwrap().retired.is_empty(),"retired resident pins release once the old recording and GPU are quiet");
+    assert!(!super::super::super::residenttables::held(old_image));
+    crate::info!("resident budget fallback: actual ordinary dispatch, one issued / zero skipped, output 16 bytes identical to resident control");
 }
