@@ -60,6 +60,16 @@ pub unsafe fn write_code(at: u64, words: &[u32]) {
     }
 }
 
+/// Whether `w` is an ordered load (true) or store (false) as `lift` makes them: those that
+/// [`fix_unaligned`] turns into plain accesses with a barrier.
+pub(crate) fn ordered(w: u32) -> Option<bool> {
+    match (w & 0x3fff_fc00, w & 0x3fe0_0c00) {
+        (0x38bf_c000 | 0x08df_fc00, _) | (_, 0x1940_0000) => Some(true),
+        (0x089f_fc00, _) | (_, 0x1900_0000) => Some(false),
+        _ => None,
+    }
+}
+
 /// The ordered load or store at `pc` (`ldapr`/`ldapur`, `stlr`/`stlur`; `w` its word) made
 /// one that is right at any alignment, in place: a plain access with a barrier in the `nop`
 /// the translation left beside it. A load gets `dmb ishld` after it, which keeps later
@@ -251,8 +261,9 @@ fn more(g: u64) -> Option<u64> {
 ///
 /// # Safety
 /// `ctx` is the `ucontext_t` a signal handler was given.
-/// How many alignment faults [`fix_unaligned`] has handled.
-pub static UNALIGNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How many alignment faults [`fix_unaligned`] has handled, and how many of them atomics'
+/// (those fault each time).
+pub static UNALIGNED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn fix_unaligned(ctx: *mut libc::c_void) -> bool {
@@ -260,7 +271,7 @@ pub unsafe fn fix_unaligned(ctx: *mut libc::c_void) -> bool {
         /// The access last run again (a second fault there is not the race).
         static RETRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
-    UNALIGNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    UNALIGNED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     use std::sync::atomic::{AtomicBool, Ordering, fence};
     static SPLIT: AtomicBool = AtomicBool::new(false);
     // ucontext_t.uc_mcontext (offset 48) -> mcontext64.__ss: x0-x28 at 16, sp at 264, pc at 272.
@@ -323,6 +334,7 @@ pub unsafe fn fix_unaligned(ctx: *mut libc::c_void) -> bool {
     fence(Ordering::SeqCst);
     let atomic = matches!(op, Op::Rmw(_) | Op::Cas);
     if atomic {
+        UNALIGNED[1].fetch_add(1, Ordering::Relaxed);
         while SPLIT.swap(true, Ordering::Acquire) {
             std::hint::spin_loop();
         }

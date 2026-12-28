@@ -163,7 +163,17 @@ pub fn thunk(acc: &Access, at: u64, back: u64, table: u64, shift: u32) -> Vec<u3
     a.ldr_reg(Size::B, S2, S1, S2, false);
     a.add_sh(true, EA, EA, S2, Shift::Lsl, shift);
     a.ldp_post(S1, S2, 31, 16);
+    // (Room for the barrier, as beside the access itself in `lift`: without it one that is not
+    // aligned faulted every time instead of once. Gran Turismo 7, nearly all of whose memory is
+    // relocated, spent some 80% of its job threads' time in those faults, 2026-12-28.)
+    let ordered = crate::rt::ordered(acc.word);
+    if ordered == Some(false) {
+        a.nop();
+    }
     a.emit(acc.word);
+    if ordered == Some(true) {
+        a.nop();
+    }
     if acc.writeback != 0 {
         add_const(&mut a, acc.rn, acc.rn, acc.writeback);
     }
@@ -229,6 +239,27 @@ mod tests {
         assert_eq!(decode(asm(|a| a.ldr(Size::X, 1, 31, 8))), None);
         // Not an access.
         assert_eq!(decode(asm(|a| a.add(true, 1, 2, 3))), None);
+    }
+
+    /// A thunk leaves `rt::backpatch` its `nop`: after an ordered load, before an ordered store.
+    #[test]
+    fn thunks_of_ordered_accesses_have_room_for_a_barrier() {
+        const NOP: u32 = 0xd503_201f;
+        let at = |w: u32| {
+            let acc = decode(w).unwrap();
+            let t = thunk(&acc, 0x1000, 0x2000, 0x10_0000, 44);
+            let k = t.iter().position(|&x| x == acc.word).unwrap();
+            (t[k - 1] == NOP, t[k + 1] == NOP)
+        };
+        for w in [asm(|a| a.ldapr(Size::X, 1, 2)), asm(|a| a.ldapr(Size::H, 1, 2)), asm(|a| a.ldapur(Size::W, 1, 2, -8)), asm(|a| a.ldar(Size::W, 1, 2))] {
+            assert_eq!(at(w), (false, true), "{w:#x}");
+        }
+        for w in [asm(|a| a.stlr(Size::X, 1, 2)), asm(|a| a.stlur(Size::H, 1, 2, 255))] {
+            assert_eq!(at(w), (true, false), "{w:#x}");
+        }
+        for w in [asm(|a| a.ldr(Size::X, 1, 2, 24)), asm(|a| a.casal(Size::X, 0, 1, 2)), asm(|a| a.swpal(Size::X, 0, 1, 2))] {
+            assert_eq!(at(w), (false, false), "{w:#x}");
+        }
     }
 
     /// Runs each form through its thunk against a relocated window, natively.
