@@ -14,6 +14,80 @@
 
 use std::time::Instant;
 
+pub(crate) const PREPARATION_ENV: &[&str] = &[
+    "DS_PLAIN_MODES", "DS_MAX_RECONV", "DS_NAN_PRESERVE", "DS_PER_LANE", "DS_SG_APPENDS",
+    "DS_MARKS_PART", "DS_IMG_DIM_INST", "DS_FMT_SEED", "DS_FMT_RT_ONLY",
+    "DS_PIPELINE_BINARIES", "DS_PB_NO_INTERNAL", "DS_PIPELINE_STATS", "DS_PUSH_DESC",
+    "DS_SUBGROUP32", "DS_BARY_GS", "DS_GPU_COMPAT", "DS_OUTPUT_SIZE", "DS_RENDER_SIZE",
+    "DS_WAIT_IDLE", "DS_PIXEL_INTERLOCK",
+    "DS_BATCH_CS",
+    "DS_BVH_MISS",
+    "DS_DEPTH_SIDE",
+    "DS_DUAL_SOURCE",
+    "DS_GPU_DATA_LOADS",
+    "DS_GPU_LENGTHS",
+    "DS_GPU_PERDRAW",
+    "DS_GPU_VSHARP",
+    "DS_GPU_VSHARPS",
+    "DS_IMAGE_DIM_KEYS",
+    "DS_LOCKSTEP_FREE",
+    "DS_LOCKSTEP_HASHES",
+    "DS_LOD_CS",
+    "DS_LOD_CS_WAIT",
+    "DS_LOD_LATE",
+    "DS_LOD_SKIP",
+    "DS_LOD_STATS",
+    "DS_NULL_FMT",
+    "DS_NULL_SHAPE",
+    "DS_ODD_NULL",
+    "DS_NGG_TRIS",
+    "DS_PARTIAL_GROUPS",
+    "DS_PAIR_WAVES",
+    "DS_PICKED_WRITES",
+    "DS_RUNTIME_BUFFER_WRITES",
+    "DS_UNBATCH_TESS_MORPH_INTERIOR",
+    "DS_VS_OUTLIER",
+    "DS_VS_OUTLIER_LOW",
+    "DS_BATCH_CS_ONLY",
+    "DS_BATCH_CS_SKIP",
+    "DS_RT_HW",
+    "DS_TR_SET",
+    "DS_SGPR_PC",
+    "DS_SGPR_UBO",
+    "DS_LEARN_TABLES",
+    "DS_PREP_POOL",
+    "DS_LEAN",
+    "DS_LEAN_EXPR",
+    "DS_LEAN_PAIR",
+    "DS_LEAN_POS",
+    "DS_LEAN_RUNTIME",
+    "DS_GS_MESH",
+    "DS_NOOP_PS",
+    "DS_RAYS",
+    "DS_TESS",
+    "DS_WRITE_MARKS",
+    "DS_CMP_EMULATE",
+    "DS_REG_VARS",
+    "DS_MARKS_LEAN",
+    "DS_MARK_TOUCH",
+    "DS_TR_BALLAST",
+    "DS_OPEN_GROW",
+    "DS_EARLY_AUTO",
+];
+
+/// Player choices that can change shader specs or the pipeline creation contract.
+pub(crate) fn preparation_switch(key: &str) -> bool {
+    PREPARATION_ENV.contains(&key) || super::trcache::TRANSLATOR_ENV.contains(&key) || key.starts_with("RDNA_")
+}
+
+fn preparation_selectors() -> Vec<(String, String)> {
+    let mut vars: Vec<_> = std::env::vars().filter(|(k, _)| preparation_switch(k)
+        || matches!(k.as_str(), "VK_DRIVER_FILES" | "VK_ICD_FILENAMES" | "MESA_VK_DEVICE_SELECT" | "AMD_VULKAN_ICD")
+        || k.starts_with("RADV_")).collect();
+    vars.sort();
+    vars
+}
+
 /// `DS_CB_GUESS=1`: no compiles; every learned compute program's spec
 /// guessed as from its shader object (`shaders::guess_compute_spec`, with
 /// its learned RSRC2 and thread-group size) and compared with what its
@@ -586,6 +660,19 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
     if let Err(e) = crate::gpu::hal::init() {
         crate::error!("precompile all: Vulkan: {e}");
         return 2;
+    }
+    #[cfg(gpu_vulkan)]
+    {
+        println!("preparation selectors: {:?}", preparation_selectors());
+        let expected = std::env::var("DS_PREPARE_EXPECT_IDENTITY").ok();
+        match super::pcache::preparation_identity(expected.as_deref()) {
+            Ok(identity) => println!("pipeline store identity: {identity}"),
+            Err(e) => {
+                crate::error!("precompile all: {e}");
+                eprintln!("precompile all: {e}");
+                return 2;
+            }
+        }
     }
     super::fixedva::init();
     let t_all = Instant::now();
