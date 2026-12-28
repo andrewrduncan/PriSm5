@@ -16084,7 +16084,14 @@ fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
         let mut g = SEEN.lock();
         let seen = g.get_or_insert_with(HashMap::new);
         match seen.get(&addr) {
-            Some(&at) if vgprs.is_empty() || flip < at + 100 => return,
+            Some(&at) if vgprs.is_empty() || flip < at + 100 => {
+                // (Each stop holds the GPU for half a second: the first ones named, one line each.)
+                static MORE: AtomicU64 = AtomicU64::new(0);
+                if MORE.fetch_add(1, Ordering::Relaxed) < 64 {
+                    crate::warn!("gpu[{queue}]: loop watchdog again at flip {flip}: {n} invocation(s) of {addr:#x}");
+                }
+                return;
+            }
             Some(_) => {
                 seen.insert(addr, flip);
                 crate::warn!("gpu[{queue}]: loop watchdog again at flip {flip}: {n} invocation(s) of {addr:#x} (batch shaders {}), in the loop at {at:#x}: {}", list.join(" "), regs.join(" "));
@@ -33595,6 +33602,9 @@ impl Exec {
             p = shaders::prepare_compute(cp, wave64)?;
         }
         p = shaders::ordinary_after_refusal(p)?;
+        if indirect.is_none() && !sized && !tess {
+            groups = share_groups(&p, groups);
+        }
         taa_probe(&p);
         if super::passmap::armed() {
             super::passmap::dispatch(&self.name, &p, groups);
@@ -35430,6 +35440,58 @@ pub fn status() -> String {
             REAP_NS[2].load(Ordering::Relaxed) / 1_000_000,
             WAIT_EXTENDED.load(Ordering::Relaxed)
         )
+}
+
+/// The groups to run of a dispatch whose groups are all alike and share one queue of work
+/// (`shares_queue`): `tune share_groups` for each of the GPU's cores at most, where waves that wait
+/// keep others from running (`hal::waiting_cores`). Unreal's culling starts as many as the console
+/// runs at once, 1,440, which wait in a loop for each other's nodes; an Apple GPU left a few that
+/// held work without their turn until the loop watchdog had stopped all the rest, half a second
+/// later. Fewer take the same work from the queue.
+fn share_groups(p: &super::shaders::Prepared, groups: [u32; 3]) -> [u32; 3] {
+    let per_core = super::tune::share_groups();
+    if per_core == 0 || groups[1] != 1 || groups[2] != 1 {
+        return groups;
+    }
+    let Some(most) = hal::waiting_cores().map(|c| c.saturating_mul(per_core)).filter(|&m| groups[0] > m) else { return groups };
+    // (No workgroup number among the SGPRs: `COMPUTE_PGM_RSRC2`'s TGID_X_EN to TGID_Z_EN.)
+    if p.tr.spec.cs_rsrc2 >> 7 & 7 != 0 {
+        return groups;
+    }
+    static KNOWN: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+    let shares = *KNOWN.lock().get_or_insert_with(HashMap::new).entry(p.code_hash).or_insert_with(|| {
+        let shares = shares_queue(&p.insts);
+        if shares {
+            crate::info!("gpu: cs {:#x} (hash {:#x}): its {} workgroups are alike and share a queue of work: {most} at most run", p.addr, p.code_hash, groups[0]);
+        }
+        shares
+    });
+    if shares { [most, 1, 1] } else { groups }
+}
+
+/// Whether a program takes work from a queue in a loop that also looks for what other waves put
+/// there: one that holds an atomic whose result it reads and a load past the caches (glc).
+fn shares_queue(code: &[rdna::Inst]) -> bool {
+    let loops = code.iter().filter_map(|i| i.branch_target().filter(|&t| t <= i.pc).map(|t| (t, i.pc)));
+    loops.into_iter().any(|(from, to)| {
+        let has = |what: &str| code.iter().any(|i| i.pc >= from && i.pc <= to && i.glc() && i.name().is_some_and(|n| n.contains(what)));
+        has("_atomic_") && has("_load_")
+    })
+}
+
+#[test]
+fn queue_loops_are_known() {
+    const LOAD: [u32; 2] = [0xE030_2000, 0x8000_0100]; // buffer_load_dword v1, v0, s[0:3], 0 idxen
+    const LOAD_GLC: [u32; 2] = [0xE030_6000, 0x8000_0100];
+    const TAKE: [u32; 2] = [0xE0CC_6000, 0x8000_0100]; // buffer_atomic_sub ... glc
+    const END: u32 = 0xBF81_0000;
+    let shares = |w: &[u32]| shares_queue(&rdna::decode_program(w).unwrap());
+    let back = 0xBF87_FFFB; // s_cbranch_vccnz, to the first instruction from the fifth word
+    assert!(shares(&[TAKE[0], TAKE[1], LOAD_GLC[0], LOAD_GLC[1], back, END]));
+    // A plain load: it waits for nobody.
+    assert!(!shares(&[TAKE[0], TAKE[1], LOAD[0], LOAD[1], back, END]));
+    // No loop: each group does its one part.
+    assert!(!shares(&[TAKE[0], TAKE[1], LOAD_GLC[0], LOAD_GLC[1], END]));
 }
 
 /// `DS_DISASM_CS=<hex>[,...]` (diagnosis): the first dispatch of each of those compute programs

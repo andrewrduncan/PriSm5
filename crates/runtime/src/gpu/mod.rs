@@ -334,7 +334,7 @@ pub mod tune {
         Tunable { name: "ngs2_user_fx", env: "DS_NGS2_USER_FX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_ramp", env: "DS_NGS2_RAMP", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_279", env: "DS_RESERVED_279", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_280", env: "DS_RESERVED_280", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "share_groups", env: "DS_SHARE_GROUPS", default: 4, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
@@ -647,6 +647,15 @@ pub mod tune {
     /// in STAR WARS: Galactic Racer, 2026-12-28).
     pub fn import_exact() -> bool {
         get(IMPORT_EXACT) != 0
+    }
+
+    /// The most workgroups per GPU core of a dispatch whose groups are all alike and share one queue
+    /// of work (`exec::share_groups`), where the backend asks for it (`GpuBackend::waiting_cores`); 0: as
+    /// many as the title asks for. STAR WARS: Galactic Racer on an M4 Max, 32 cores, 2026-12-28:
+    /// frozen half a second at a time with 16 and with the title's 45 a core, never with 2, 4 or 8;
+    /// and a frame 3 ms shorter.
+    pub fn share_groups() -> u32 {
+        get(SHARE_GROUPS) as u32
     }
 
     /// A flip queued behind GPU work counts as an interrupt does (`Exec::raise_after_gpu`): it marks
@@ -1055,6 +1064,7 @@ pub mod tune {
     const CLEAR_OUTSIDE: usize = 266;
     const IMPORT_EXACT: usize = 275;
     const FLIP_RAISE: usize = 276;
+    const SHARE_GROUPS: usize = 280;
     const LEAN_WAYS: usize = 267;
     const TEX_CENSUS: usize = 268;
     const FIRST_TEX: usize = 269;
@@ -1986,6 +1996,7 @@ pub mod tune {
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
         assert_eq!(ALL[IMPORT_EXACT].name, "import_exact");
         assert_eq!(ALL[FLIP_RAISE].name, "flip_raise");
+        assert_eq!(ALL[SHARE_GROUPS].name, "share_groups");
         assert_eq!(ALL[LEAN_WAYS].name, "lean_ways");
         assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
         assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");

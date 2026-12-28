@@ -596,6 +596,55 @@ impl Drop for Internal {
     }
 }
 
+/// The GPU's core count, from its entry in the I/O registry (Metal has no call for it).
+fn gpu_cores() -> Option<u32> {
+    use std::ffi::{c_char, c_void};
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+        fn IOServiceGetMatchingService(port: u32, matching: *mut c_void) -> u32;
+        fn IORegistryEntryCreateCFProperty(entry: u32, key: *const c_void, allocator: *const c_void, options: u32) -> *const c_void;
+        fn IOObjectRelease(object: u32) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithCString(allocator: *const c_void, s: *const c_char, encoding: u32) -> *const c_void;
+        fn CFGetTypeID(v: *const c_void) -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFNumberGetValue(n: *const c_void, kind: isize, out: *mut c_void) -> u8;
+        fn CFRelease(v: *const c_void);
+    }
+    const UTF8: u32 = 0x0800_0100;
+    const SINT32: isize = 3;
+    // SAFETY: the matching dictionary is given up to the lookup; what is created here is released.
+    unsafe {
+        let service = IOServiceGetMatchingService(0, IOServiceMatching(c"AGXAccelerator".as_ptr()));
+        if service == 0 {
+            return None;
+        }
+        let key = CFStringCreateWithCString(std::ptr::null(), c"gpu-core-count".as_ptr(), UTF8);
+        let v = IORegistryEntryCreateCFProperty(service, key, std::ptr::null(), 0);
+        CFRelease(key);
+        IOObjectRelease(service);
+        if v.is_null() {
+            return None;
+        }
+        let mut n = 0i32;
+        let ok = CFGetTypeID(v) == CFNumberGetTypeID() && CFNumberGetValue(v, SINT32, (&raw mut n).cast()) != 0;
+        CFRelease(v);
+        u32::try_from(n).ok().filter(|&n| ok && n > 0)
+    }
+}
+
+#[test]
+fn the_gpu_names_its_cores() {
+    // (A virtual Mac's GPU, as the build machines have, has no such entry.)
+    if let Some(n) = gpu_cores() {
+        assert!((7..=1024).contains(&n), "{n}");
+    }
+    assert!(crate::gpu::hal::waiting_cores().is_some_and(|n| n >= 7));
+}
+
 /// `METAL_STICKY_BARRIER=0` (diagnosis, under-orders): only the first encoder after a barrier
 /// starts with the queue barrier, to measure what the later encoders' queue barriers cost.
 fn sticky_barrier() -> bool {
@@ -2324,6 +2373,12 @@ impl GpuBackend for Metal {
         if n > 0 {
             unsafe { d.heap.invalidateCounterRange(NSRange::new((d.base + first) as usize, n as usize)) };
         }
+    }
+
+    fn waiting_cores() -> Option<u32> {
+        static N: OnceLock<u32> = OnceLock::new();
+        // (Unknown: as the smallest Apple silicon GPU.)
+        Some(*N.get_or_init(|| gpu_cores().unwrap_or(7)))
     }
 
     // ---- memory ----

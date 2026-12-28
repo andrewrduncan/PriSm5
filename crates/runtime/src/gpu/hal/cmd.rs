@@ -472,6 +472,11 @@ pub mod mark {
     pub const EDGE: u64 = 8;
 }
 
+/// See `GpuBackend::waiting_cores`.
+pub fn waiting_cores() -> Option<u32> {
+    G::waiting_cores()
+}
+
 // ---- memory ----
 
 /// The device-local heap a card of 16 GB or more has at least: part of its memory is the driver's
