@@ -8,7 +8,7 @@ type Key = ([u32; 8], u32);
 
 struct Watch(u32);
 impl Drop for Watch { fn drop(&mut self) { track::unwatch(self.0); } }
-struct Entry { image: hal::Image, view: hal::ImageView, slot: u32, directory: u32, watch: Option<Watch>, id: u64, _pin: Pin }
+struct Entry { image: hal::Image, view: hal::ImageView, array_view: Option<hal::ImageView>, slot: u32, directory: u32, watch: Option<Watch>, id: u64, _pin: Pin }
 struct Retired { entry: Entry, class: u32, ticket: crate::gpu::exec::QuietTicket }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Publication { pub generation: u32, pub directory_offset: u32 }
@@ -108,12 +108,16 @@ fn retire(s: &mut State, key: Key) {
     }
 }
 
+// A 2D entry also names its array view at the same slot. Sharing the free pool
+// with native array entries prevents either view from overwriting the other.
+fn slot_family(class: u32) -> u32 { if (3..6).contains(&class) { class - 3 } else { class } }
+
 fn reclaim(s: &mut State) {
     let mut i = 0;
     while i < s.retired.len() {
         if !super::super::exec::quiet_done(&mut s.retired[i].ticket) { i += 1; continue; }
         let r = s.retired.swap_remove(i);
-        s.free.entry(r.class).or_default().push(r.entry.slot);
+        s.free.entry(slot_family(r.class)).or_default().push(r.entry.slot);
     }
     let mut i = 0;
     while i < s.retired_blocks.len() {
@@ -280,8 +284,13 @@ pub fn prepare_resident(im: &mut super::super::images::Images, frame: u64, table
         };
         let (dim, _) = class_shape(key.1);
         let (view, image) = im.view_as(&t, false, frame, Some(view_dim(dim)))?;
-        if s.entries.get(&key).is_some_and(|e| e.view == view && e.image == image) { s.dirty.remove(&key); continue; }
-        prepared.push((key, view, image, Pin::new(image), watch, id));
+        let array_view = if t.ty == 9 {
+            let (array, owner) = im.view_as(&t, false, frame, Some(hal::ViewDim::D2Array))?;
+            if owner != image { return Err("compatible resident views require the same image owner".into()); }
+            Some(array)
+        } else { None };
+        if s.entries.get(&key).is_some_and(|e| e.view == view && e.array_view == array_view && e.image == image) { s.dirty.remove(&key); continue; }
+        prepared.push((key, view, array_view, image, Pin::new(image), watch, id));
     }
     if !h.zeros {
         let dev = &super::super::vk::ctx().device;
@@ -299,7 +308,7 @@ pub fn prepare_resident(im: &mut super::super::images::Images, frame: u64, table
         let mut next = h.next;
         let mut free = s.free.clone();
         let mut allocations = Vec::new();
-        for (key, _, _, _, _, _) in &prepared {
+        for (key, _, _, _, _, _, _) in &prepared {
             let start = runtime_image_start(runtime_image_key(&key.0));
             let e = match s.entries.get(key) {
                 Some(old) => old.directory,
@@ -309,24 +318,35 @@ pub fn prepare_resident(im: &mut super::super::images::Images, frame: u64, table
                 }).ok_or("resident directory full")?,
             };
             reserved.insert(e);
-            let slot = match free.entry(key.1).or_default().pop() {
+            let family = slot_family(key.1) as usize;
+            let slot = match free.entry(family as u32).or_default().pop() {
                 Some(slot) => slot,
-                None => { let n = next[key.1 as usize]; if n >= RUNTIME_HEAP_LEN { return Err("resident descriptor class full; waiting for older generations".into()); } next[key.1 as usize] += 1; n }
+                None => {
+                    let n = if key.1 < 6 { next[family].max(next[family + 3]) } else { next[family] };
+                    if n >= RUNTIME_HEAP_LEN { return Err("resident descriptor class full; waiting for older generations".into()); }
+                    next[family] = n + 1;
+                    if key.1 < 6 { next[family + 3] = n + 1; }
+                    n
+                }
             };
             allocations.push((slot, e));
         }
         h.next = next;
         s.free = free;
-        for ((key, view, image, pin, watch, id), (slot, directory)) in prepared.into_iter().zip(allocations) {
+        for ((key, view, array_view, image, pin, watch, id), (slot, directory)) in prepared.into_iter().zip(allocations) {
             let info = [hal::image_binding(view)];
             unsafe { super::super::vk::ctx().device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.sets[0]).dst_binding(1+key.1).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)], &[]) };
+            if let Some(array) = array_view {
+                let info = [hal::image_binding(array)];
+                unsafe { super::super::vk::ctx().device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.sets[0]).dst_binding(1+key.1+3).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)], &[]) };
+            }
             let watch = watch.or_else(|| s.entries.get_mut(&key).and_then(|old| old.watch.take())).unwrap();
             retire(s, key);
             let at = 4 * directory as usize;
             let hash = runtime_image_key(&key.0);
             s.directory[at..at+4].copy_from_slice(&[hash.0, hash.1, slot, key.1 | generation << 8]);
             s.ids.insert(id, key);
-            s.entries.insert(key, Entry { image, view, slot, directory, watch: Some(watch), id, _pin: pin });
+            s.entries.insert(key, Entry { image, view, array_view, slot, directory, watch: Some(watch), id, _pin: pin });
             s.dirty.remove(&key);
         }
         let directory_offset = RESIDENT_DIRECTORY_BASE + block * RESIDENT_DIRECTORY_WORDS;
