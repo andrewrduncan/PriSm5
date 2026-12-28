@@ -12,6 +12,80 @@ fn ctx() -> &'static crate::gpu::vk::Ctx {
     crate::gpu::vk::ctx()
 }
 
+/// One of the runtime's own graphics pipelines: a full-screen draw (no vertex input; viewport,
+/// scissor, stencil write mask and reference dynamic), fragment push constants of `pc_bytes`.
+pub struct OwnGfx<'a> {
+    pub vs: &'a [u32],
+    pub fs: &'a [u32],
+    pub colors: &'a [Format],
+    /// `Format::UNDEFINED`: none.
+    pub depth: Format,
+    pub samples: u32,
+    /// Shaded once a sample.
+    pub per_sample: bool,
+    /// The stencil test: its compare and the op where it passes (None: off).
+    pub stencil: Option<(CompareOp, StencilOp)>,
+    /// The depth test (None: off); depth is never written.
+    pub depth_test: Option<CompareOp>,
+    pub pc_bytes: u32,
+}
+
+/// Makes an `OwnGfx` pipeline and its layout.
+pub fn own_graphics_pipeline(d: &OwnGfx) -> Result<(vk::Pipeline, vk::PipelineLayout), String> {
+    let c = ctx();
+    let layout = <Vulkan as GpuBackend>::create_pipeline_layout(None, &[PushRange { stages: ShaderStages::FRAGMENT, offset: 0, size: d.pc_bytes }])?;
+    unsafe {
+        let vs = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(d.vs), None).map_err(|e| format!("shader module: {e}"))?;
+        let fs = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(d.fs), None).map_err(|e| format!("shader module: {e}"))?;
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
+        ];
+        let vi = vk::PipelineVertexInputStateCreateInfo::default();
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let rs = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).cull_mode(vk::CullModeFlags::NONE).line_width(1.0);
+        let samples = super::vulkan::sample_count(d.samples as u8);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples).sample_shading_enable(d.per_sample).min_sample_shading(if d.per_sample { 1.0 } else { 0.0 });
+        let face = |(cmp, pass): (CompareOp, StencilOp)| vk::StencilOpState::default().fail_op(vk::StencilOp::KEEP).pass_op(stencil_op(pass)).depth_fail_op(stencil_op(pass)).compare_op(compare_op(cmp)).compare_mask(0xFF);
+        let mut ds = vk::PipelineDepthStencilStateCreateInfo::default();
+        if let Some(st) = d.stencil {
+            ds = ds.stencil_test_enable(true).front(face(st)).back(face(st));
+        }
+        if let Some(t) = d.depth_test {
+            ds = ds.depth_test_enable(true).depth_compare_op(compare_op(t));
+        }
+        let atts: Vec<vk::PipelineColorBlendAttachmentState> = d.colors.iter().map(|_| vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)).collect();
+        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
+        let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::STENCIL_WRITE_MASK, vk::DynamicState::STENCIL_REFERENCE];
+        let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+        let formats: Vec<vk::Format> = d.colors.iter().map(|&f| super::vulkan::format(f)).collect();
+        let depth = super::vulkan::format(d.depth);
+        let mut rinfo = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats).depth_attachment_format(depth);
+        if d.depth.has_stencil() {
+            rinfo = rinfo.stencil_attachment_format(depth);
+        }
+        let ci = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vi)
+            .input_assembly_state(&ia)
+            .viewport_state(&vps)
+            .rasterization_state(&rs)
+            .multisample_state(&ms)
+            .depth_stencil_state(&ds)
+            .color_blend_state(&cb)
+            .dynamic_state(&dy)
+            .layout(layout)
+            .push_next(&mut rinfo);
+        let r = c.device.create_graphics_pipelines(vk::PipelineCache::null(), &[ci], None);
+        c.device.destroy_shader_module(vs, None);
+        c.device.destroy_shader_module(fs, None);
+        let pipeline = r.map(|p| p[0]).map_err(|(_, e)| format!("graphics pipeline: {e}"))?;
+        crate::gpu::vk::defer::digest::register_internal_graphics(pipeline, layout, d);
+        Ok((pipeline, layout))
+    }
+}
+
 pub fn shader_stages(s: ShaderStages) -> vk::ShaderStageFlags {
     let mut f = vk::ShaderStageFlags::empty();
     if s.contains(ShaderStages::VERTEX) {
@@ -164,6 +238,7 @@ impl GpuBackend for Vulkan {
         Ok(layout)
     }
     fn destroy_pipeline_layout(l: vk::PipelineLayout) {
+        crate::gpu::rtimages::forget_layout(l);
         unsafe { ctx().device.destroy_pipeline_layout(l, None) };
     }
     fn create_compute_pipeline(d: &ComputeDesc<vk::PipelineLayout>) -> Result<vk::Pipeline, String> {
@@ -759,7 +834,7 @@ fn build_compute(b: &ComputeBuild) -> Result<Built<vk::Pipeline, vk::PipelineLay
         let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None).map_err(|e| format!("set layout: {e}"))?;
         // (With the run-time image heap's set as set 1 where the program has it.)
         let runtime = rdna::translate::uses_runtime_set(b.spirv);
-        let heap = if runtime { Some(crate::gpu::rtimages::layout().ok_or("run-time images are off")?) } else { None };
+        let heap = if runtime { Some(crate::gpu::rtimages::layout().ok_or_else(|| if crate::gpu::rtimages::resident_admission_closed() { crate::gpu::rtimages::PREPARE_LEGACY } else { "run-time images are off" })?) } else { None };
         let layouts: Vec<vk::DescriptorSetLayout> = [set_layout].into_iter().chain(heap.into_iter().flatten()).collect();
         let ranges: Vec<vk::PushConstantRange> = b.push_constants.iter().map(|r| vk::PushConstantRange { stage_flags: shader_stages(r.stages), offset: r.offset, size: r.size }).collect();
         let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges), None).map_err(|e| format!("pipeline layout: {e}"))?;
@@ -837,6 +912,7 @@ fn build_compute(b: &ComputeBuild) -> Result<Built<vk::Pipeline, vk::PipelineLay
         match pipeline {
             Ok(pipeline) => Ok(Built { pipeline, layout, set_layout, push }),
             Err(e) => {
+                crate::gpu::rtimages::forget_layout(layout);
                 c.device.destroy_pipeline_layout(layout, None);
                 c.device.destroy_descriptor_set_layout(set_layout, None);
                 Err(e)
@@ -869,6 +945,7 @@ pub(super) fn replay_graphics(b: &GfxBuild, expected: &super::gfx_replay::Contra
     let device = &ctx().device;
     unsafe {
         device.destroy_pipeline(built.pipeline, None);
+        crate::gpu::rtimages::forget_layout(built.layout);
         device.destroy_pipeline_layout(built.layout, None);
         device.destroy_descriptor_set_layout(built.set_layout, None);
     }
@@ -892,7 +969,7 @@ fn build_graphics_checked(
         let (push, flags) = if b.push_mode && n <= c.max_push { (true, vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR) } else { (false, vk::DescriptorSetLayoutCreateFlags::empty()) };
         let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None).map_err(|e| format!("set layout: {e}"))?;
         let runtime = b.stages.iter().any(|s| rdna::translate::uses_runtime_set(s.spirv));
-        let heap = if runtime { Some(crate::gpu::rtimages::layout().ok_or("run-time images are off")?) } else { None };
+        let heap = if runtime { Some(crate::gpu::rtimages::layout().ok_or_else(|| if crate::gpu::rtimages::resident_admission_closed() { crate::gpu::rtimages::PREPARE_LEGACY } else { "run-time images are off" })?) } else { None };
         let layouts: Vec<vk::DescriptorSetLayout> = [set_layout].into_iter().chain(heap.into_iter().flatten()).collect();
         let ranges: Vec<vk::PushConstantRange> = b.push_constants.iter().map(|r| vk::PushConstantRange { stage_flags: shader_stages(r.stages), offset: r.offset, size: r.size }).collect();
         let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges), None).map_err(|e| format!("pipeline layout: {e}"))?;
@@ -915,6 +992,7 @@ fn build_graphics_checked(
                     for (_, m) in modules {
                         c.device.destroy_shader_module(m, None);
                     }
+                    crate::gpu::rtimages::forget_layout(layout);
                     c.device.destroy_pipeline_layout(layout, None);
                     c.device.destroy_descriptor_set_layout(set_layout, None);
                     return Err(e);
@@ -951,7 +1029,7 @@ fn build_graphics_checked(
         let tsi = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(3);
         let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
         // (Lines and points need fillModeNonSolid; without it, filled.)
-        let polygon = match b.fill {
+        let polygon = match b.fill & 0xF {
             1 if crate::gpu::vk::FILL_NON_SOLID.load(std::sync::atomic::Ordering::Relaxed) => vk::PolygonMode::LINE,
             2 if crate::gpu::vk::FILL_NON_SOLID.load(std::sync::atomic::Ordering::Relaxed) => vk::PolygonMode::POINT,
             _ => vk::PolygonMode::FILL,
@@ -964,7 +1042,10 @@ fn build_graphics_checked(
         if range_clamp {
             rs = rs.push_next(&mut clip_state);
         }
-        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        // (`fill` bits 4-5: log2 of the samples, bit 7: shaded once a sample; `draw::ms_fill`.)
+        let samples = super::vulkan::sample_count(1 << (b.fill >> 4 & 3));
+        let per_sample = b.fill & 0x80 != 0 && samples != vk::SampleCountFlags::TYPE_1;
+        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples).sample_shading_enable(per_sample).min_sample_shading(if per_sample { 1.0 } else { 0.0 });
         let ds = vk::PipelineDepthStencilStateCreateInfo::default();
         let atts: Vec<vk::PipelineColorBlendAttachmentState> = b
             .blend
@@ -1111,6 +1192,7 @@ fn build_graphics_checked(
         let pipeline = match r {
             Ok(p) => p,
             Err(e) => {
+                crate::gpu::rtimages::forget_layout(layout);
                 c.device.destroy_pipeline_layout(layout, None);
                 c.device.destroy_descriptor_set_layout(set_layout, None);
                 return Err(e);

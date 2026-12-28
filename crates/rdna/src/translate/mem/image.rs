@@ -160,21 +160,46 @@ pub(super) fn int_coord(tr: &mut T, idim: ImageDim, rdim: ImageDim, cs: Vec<Word
     if xy.len() == 1 { Ok(xy[0]) } else { e(tr.b.composite_construct(cty, None, xy)) }
 }
 
+/// The sample an access to a multisampled host image names (`Spec::ms_real`): the fragment
+/// coordinate of a multisampled instruction (dims 6 and 7: after x, y and the layer), sample 0
+/// for any other instruction on such a resource. None: the host image is single-sampled
+/// (no `ms_real`, a non-multisampled resource, or an image from the run-time heap, which stays
+/// a single-sampled declaration).
+pub(super) fn ms_sample(tr: &mut T, idim: ImageDim, ms_host: bool, cs: &[Word]) -> Option<Word> {
+    if !ms_host {
+        return None;
+    }
+    Some(match idim {
+        ImageDim::D2Msaa => cs.get(2).copied().unwrap_or_else(|| tr.i(0)),
+        ImageDim::D2MsaaArray => cs.get(3).copied().unwrap_or_else(|| tr.i(0)),
+        _ => tr.i(0),
+    })
+}
+
+/// Image operands naming a sample (`ms_sample`), or none.
+fn sample_ops(s: Option<Word>) -> (Option<ImageOperands>, Vec<Operand>) {
+    match s {
+        Some(s) => (Some(ImageOperands::SAMPLE), vec![Operand::IdRef(s)]),
+        None => (None, Vec::new()),
+    }
+}
+
 /// Sample 0 of a multisampled image at the texel normalized coordinates
 /// (u, v[, layer]) fall in (clamped to the image), for sampling
-/// instructions on multisampled resources.
-pub(super) fn ms_fetch(tr: &mut T, image: Word, coord: Word, arrayed: bool, res_ty: Word) -> R<Word> {
+/// instructions on multisampled resources. `real`: a multisampled host image
+/// (`Spec::ms_real`), else a single-sampled one whose level 0 stands for sample 0;
+/// `texels`: the coordinates are in texels already.
+pub(super) fn ms_fetch(tr: &mut T, image: Word, coord: Word, arrayed: bool, res_ty: Word, real: bool, texels: bool) -> R<Word> {
     let (f, i) = (tr.t.f32, tr.t.i32);
     let sty = if arrayed { tr.t.v3i } else { tr.t.v2i };
     let (zero, one) = (tr.i(0), tr.i(1));
-    // (Declared single-sampled, `mod.rs`: level 0 stands for sample 0.)
-    let size = e(tr.b.image_query_size_lod(sty, None, image, zero))?;
+    let size = if real { e(tr.b.image_query_size(sty, None, image))? } else { e(tr.b.image_query_size_lod(sty, None, image, zero))? };
     let mut parts = Vec::new();
     for k in 0..2 {
         let n = e(tr.b.composite_extract(i, None, size, [k]))?;
         let nf = e(tr.b.convert_s_to_f(f, None, n))?;
         let c = e(tr.b.composite_extract(f, None, coord, [k]))?;
-        let s = e(tr.b.f_mul(f, None, c, nf))?;
+        let s = if texels && real { c } else { e(tr.b.f_mul(f, None, c, nf))? };
         let fl = tr.glsl1(f, GLOp::Floor, s)?;
         let v = e(tr.b.convert_f_to_s(i, None, fl))?;
         let hi = e(tr.b.i_sub(i, None, n, one))?;
@@ -186,7 +211,8 @@ pub(super) fn ms_fetch(tr: &mut T, image: Word, coord: Word, arrayed: bool, res_
         parts.push(e(tr.b.convert_f_to_s(i, None, r))?);
     }
     let ic = e(tr.b.composite_construct(sty, None, parts))?;
-    e(tr.b.image_fetch(res_ty, None, image, ic, Some(ImageOperands::LOD), [Operand::IdRef(zero)]))
+    let op = if real { ImageOperands::SAMPLE } else { ImageOperands::LOD };
+    e(tr.b.image_fetch(res_ty, None, image, ic, Some(op), [Operand::IdRef(zero)]))
 }
 
 /// Cube coordinates (s+1.5, t+1.5, face) -> direction vector.
@@ -220,6 +246,45 @@ pub(super) fn cube_dir(tr: &mut T, s: Word, t: Word, face: Word) -> R<Word> {
 }
 
 pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
+    if let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) {
+        if tr.resident_images.contains(&ri) {
+            // A global table can mix float, unsigned and signed T#s. Arithmetic on the
+            // result cannot reliably identify its class (raw loads may just be copied).
+            // Select the typed heap from the actual descriptor, independently of the
+            // class guessed when this program was discovered.
+            let main = tr.images[&ri];
+            let hc = tr.runtime_images[&ri];
+            let w1 = tr.sreg(ins.mimg_srsrc() as u32 + 1)?;
+            let shift = tr.u(20);
+            let fmt = e(tr.b.shift_right_logical(tr.t.u32, None, w1, shift))?;
+            let mask = tr.u(511);
+            let fmt = e(tr.b.bitwise_and(tr.t.u32, None, fmt, mask))?;
+            let masks = match tr.resident_format_masks {
+                Some(masks) => masks,
+                None => {
+                    let masks = crate::translate::resident_format_mask_vars(&mut tr.b);
+                    tr.resident_format_masks = Some(masks);
+                    masks
+                }
+            };
+            let conditions = crate::translate::resident_format_conditions(&mut tr.b, masks, fmt)?;
+            let integer = e(tr.b.logical_or(tr.t.bool_, None, conditions[0], conditions[1]))?;
+            let float = e(tr.b.logical_not(tr.t.bool_, None, integer))?;
+            for (class, cond) in [(NumClass::Float, float), (NumClass::Uint, conditions[0]), (NumClass::Sint, conditions[1])] {
+                tr.images.insert(ri, tr.resident_variants[&(ri, class)]);
+                tr.runtime_images.insert(ri, crate::translate::runtime_heap_class(main.dim, class));
+                let result = tr.guarded(cond, &mut |tr| image_inner(tr, ins));
+                tr.images.insert(ri, main);
+                tr.runtime_images.insert(ri, hc);
+                result?;
+            }
+            return Ok(());
+        }
+    }
+    image_inner(tr, ins)
+}
+
+fn image_inner(tr: &mut T, ins: &Inst) -> R<()> {
     if ins.name().is_some_and(|n| n.starts_with("image_bvh")) {
         return crate::translate::bvh::intersect(tr, ins);
     }
@@ -330,6 +395,8 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
     // Whether a written table binds the entry the instruction names.
     let mut listed = None;
     let runtime = tr.runtime_images.get(&ri).copied();
+    // (A table's entries are multisampled images too, `ResKind::ImageTable`; the heap stays single-sampled.)
+    let ms_host = tr.spec.ms_real && matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray) && runtime.is_none();
     let image = match table {
         // A T# only known when the program runs: the heap view its words name (`runtime_slot`).
         _ if runtime.is_some() => {
@@ -415,6 +482,8 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 let v = ad.take_int(tr, a16)?;
                 cs.push(tr.to_i(v)?);
             }
+            let smp = ms_sample(tr, idim, ms_host, &cs);
+            let (rops, rargs) = sample_ops(smp);
             let coord = int_coord(tr, idim, rdim, cs)?;
             let res = if storage {
                 // image_load_mip reads the level its operand selects.
@@ -431,7 +500,7 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                     let w64 = tr.b.type_int(64, (class == NumClass::Sint) as u32);
                     let v4w = tr.b.type_vector(w64, 4);
                     let u64t = tr.b.type_int(64, 0);
-                    let t = e(tr.b.image_read(v4w, None, img, coord, None, []))?;
+                    let t = e(tr.b.image_read(v4w, None, img, coord, rops, rargs.clone()))?;
                     let x = e(tr.b.composite_extract(w64, None, t, [0]))?;
                     let x = if class == NumClass::Sint { e(tr.b.bitcast(u64t, None, x))? } else { x };
                     let lo = e(tr.b.u_convert(u, None, x))?;
@@ -445,9 +514,12 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                     }
                     e(tr.b.composite_construct(res_ty, None, cs))?
                 } else {
-                    let t = e(tr.b.image_read(res_ty, None, img, coord, None, []))?;
+                    let t = e(tr.b.image_read(res_ty, None, img, coord, rops, rargs.clone()))?;
                     load_order(tr, t, order, class, comp_ty, res_ty)?
                 }
+            } else if let Some(sm) = smp {
+                // (A multisampled host image: the sample the instruction names.)
+                e(tr.b.image_fetch(res_ty, None, image, coord, Some(ImageOperands::SAMPLE), [Operand::IdRef(sm)]))?
             } else if matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray) {
                 // (Single-sampled on the host: level 0 for sample 0.)
                 let l = tr.i(0);
@@ -486,6 +558,7 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                     tr.warn(format!("{:#x}: image_store_mip writes the bound mip level", ins.pc));
                 }
             }
+            let (wops, wargs) = sample_ops(ms_sample(tr, idim, ms_host, &cs));
             let coord = int_coord(tr, idim, rdim, cs)?;
             let mut comps = Vec::new();
             let mut k = 0;
@@ -541,7 +614,7 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             if let Some(k) = in_range {
                 act = e(tr.b.logical_and(tr.t.bool_, None, act, k))?;
             }
-            tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, None, [])))
+            tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, wops, wargs.clone())))
         }
         "image_get_resinfo" => {
             // [width, height, depth or layers, levels]
@@ -554,7 +627,8 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             };
             let ms = matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray);
             // (Multisampled resources are single-sampled host images: their level 0.)
-            let size = if storage {
+            let size = if storage || ms_host {
+                // (Multisampled images take no level: OpImageQuerySize.)
                 e(tr.b.image_query_size(sty, None, image))?
             } else {
                 let lod = if ms { tr.i(0) } else { lod };
@@ -601,6 +675,7 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 let v = ad.take_int(tr, a16)?;
                 cs.push(tr.to_i(v)?);
             }
+            let asmp = ms_sample(tr, idim, ms_host, &cs);
             let coord = int_coord(tr, idim, rdim, cs)?;
             let ptr_img = if mips {
                 let z = tr.u(0);
@@ -642,10 +717,11 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                         let (mark, z) = (tr.b.constant_bit64(ty, mark), tr.b.constant_bit64(ty, 0));
                         let texel = e(tr.b.composite_construct(v4w, None, [v, mark, z, z]))?;
                         let img = e(tr.b.load(img_ty, None, ptr_img, None, []))?;
-                        return tr.b.image_write(img, coord, texel, None, []).map_err(|e| format!("{e:?}"));
+                        let (o, a) = sample_ops(asmp);
+                        return tr.b.image_write(img, coord, texel, o, a).map_err(|e| format!("{e:?}"));
                     }
                     let pt = tr.b.type_pointer(None, StorageClass::Image, ty);
-                    let zero = tr.u(0);
+                    let zero = match asmp { Some(sm) => sm, None => tr.u(0) };
                     let p = e(tr.b.image_texel_pointer(pt, None, ptr_img, coord, zero))?;
                     let v = join(tr, v_raw, v_hi)?;
                     let c = match c_raw {
@@ -670,7 +746,7 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             }
             tr.guarded(act, &mut |tr| {
                 let pt = tr.b.type_pointer(None, StorageClass::Image, comp_ty);
-                let zero = tr.u(0);
+                let zero = match asmp { Some(sm) => sm, None => tr.u(0) };
                 let p = e(tr.b.image_texel_pointer(pt, None, ptr_img, coord, zero))?;
                 let old = match class {
                     NumClass::Uint => match atomic_op(tr, &op, p, spirv::Scope::Device, v_raw, c_raw)? {
@@ -779,14 +855,32 @@ pub(super) fn runtime_slot(tr: &mut T, ins: &Inst, base: u32, four: bool, hc: u3
     let class = tr.u(hc);
     let mut slot = zero;
     let mut found = tr.bool_c(false);
+    let resident = tr.plan.inst_res.get(&ins.pc).map(|p| p.0).filter(|r| tr.resident_images.contains(r));
+    // Native 2D descriptors publish a single-layer array view at the same slot.
+    // Keep the requested heap and miss record class; only its directory key uses
+    // the native class. The legacy runtime-image lookup remains unchanged.
+    let directory_class = if resident.is_some() && hc / 3 == 1 {
+        let shift = tr.u(28);
+        let ty = e(tr.b.shift_right_logical(u, None, w[3], shift))?;
+        let nine = tr.u(9);
+        let native_2d = e(tr.b.i_equal(bt, None, ty, nine))?;
+        let native_class = tr.u(hc - 3);
+        e(tr.b.select(u, None, native_2d, native_class, class))?
+    } else { class };
+    let directory_base = match resident { Some(r) => tr.res_info(r, 2)?, None => zero };
     let word = |tr: &mut T, at: Word| -> R<Word> {
+        let at = e(tr.b.i_add(u, None, at, directory_base))?;
         let p = e(tr.b.access_chain(tr.t.sb_u32, None, dir, [zero, at]))?;
         e(tr.b.load(u, None, p, None, []))
     };
     // (The batch's generation: entries learned after it was recorded are not taken.)
     let gv = tr.runtime_gen.ok_or("run-time image without its generation")?;
     let gp = e(tr.b.access_chain(tr.t.sb_u32, None, gv, [zero, zero]))?;
-    let batch_gen = e(tr.b.load(u, None, gp, None, []))?;
+    let batch_gen = match resident {
+        Some(r) => tr.res_info(r, 1)?,
+        None => e(tr.b.load(u, None, gp, None, []))?,
+    };
+    let mut latest = zero;
     let (low8, eight) = (tr.u(0xFF), tr.u(8));
     for k in 0..RUNTIME_DIR_PROBES {
         let kk = tr.u(k);
@@ -804,14 +898,19 @@ pub(super) fn runtime_slot(tr: &mut T, ins: &Inst, base: u32, four: bool, hc: u3
         let m0 = e(tr.b.i_equal(bt, None, k0, lo))?;
         let m1 = e(tr.b.i_equal(bt, None, k1, h))?;
         let cl = e(tr.b.bitwise_and(u, None, c, low8))?;
-        let mc = e(tr.b.i_equal(bt, None, cl, class))?;
+        let mc = e(tr.b.i_equal(bt, None, cl, directory_class))?;
         let cg = e(tr.b.shift_right_logical(u, None, c, eight))?;
         let mg = e(tr.b.u_less_than_equal(bt, None, cg, batch_gen))?;
         let hit = e(tr.b.logical_and(bt, None, m0, m1))?;
         let hit = e(tr.b.logical_and(bt, None, hit, mc))?;
         let hit = e(tr.b.logical_and(bt, None, hit, mg))?;
-        let not_yet = e(tr.b.logical_not(bt, None, found))?;
-        let take = e(tr.b.logical_and(bt, None, hit, not_yet))?;
+        let eligible = if resident.is_some() {
+            e(tr.b.u_greater_than_equal(bt, None, cg, latest))?
+        } else {
+            e(tr.b.logical_not(bt, None, found))?
+        };
+        let take = e(tr.b.logical_and(bt, None, hit, eligible))?;
+        latest = e(tr.b.select(u, None, take, cg, latest))?;
         slot = e(tr.b.select(u, None, take, s, slot))?;
         found = e(tr.b.logical_or(bt, None, found, hit))?;
     }

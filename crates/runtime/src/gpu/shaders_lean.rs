@@ -115,6 +115,7 @@ enum Root {
 /// A pointer read at `off` from `from` (one structurally distinct `Ptr::Mem` of the plan), or
 /// (`words`) made of two descriptor-word rules, low and high (`Ptr::Words`, `lean_chains`).
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 struct Node {
     from: Root,
     off: u32,
@@ -127,6 +128,7 @@ struct Node {
 
 /// How a descriptor dword is made (`Reader::eval`).
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 enum Word {
     User(u16),
     Const(u32),
@@ -228,10 +230,12 @@ struct Res {
     /// A read-only image table the lane takes (`lean_tables`): its instructions' facts, and whether
     /// the plan lists records that pick its entries (then taken only when listed whole).
     table: Option<(super::ImageFacts, bool)>,
+    image_dim: Option<super::ImageDimKey>,
 }
 
 /// A scalar load: `dwords` at `off` from `from`; `data`: `Plan::load_data`.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct Load {
     from: Root,
     off: u32,
@@ -425,12 +429,14 @@ pub(super) fn check_on() -> bool {
 /// A plan's nodes while it is compiled, with an index by chain hash: finding a chain's node costs
 /// one lookup, not a search of the nodes so far (a wide plan has thousands).
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 struct Build {
     v: Vec<(Ptr, Node)>,
     at: std::collections::HashMap<u64, Vec<u16>>,
     /// The plan's distinct parts, those a part is made from before it, and each one's number.
     parts: Vec<Part>,
     part_at: std::collections::HashMap<Part, u16>,
+
 }
 
 impl Build {
@@ -615,10 +621,48 @@ fn part_numbers(nodes: &mut Build, dwords: &[Prov]) -> Option<[u16; 8]> {
     Some(v)
 }
 
+#[cfg(test)]
+thread_local! { static SCALAR_LAST: Cell<bool> = const { Cell::new(true) }; }
+
 fn compile_loads(plan: &Plan, nodes: &mut Build) -> Option<Vec<Load>> {
+    #[cfg(test)]
+    if !SCALAR_LAST.with(|v| v.get()) {
+        return compile_loads_original(plan, nodes);
+    }
+    compile_loads_last(plan, nodes)
+}
+
+#[cfg(test)]
+fn compile_loads_original(plan: &Plan, nodes: &mut Build) -> Option<Vec<Load>> {
     let mut v = Vec::with_capacity(plan.loads.len());
     for (j, l) in plan.loads.iter().enumerate() {
-        v.push(Load { from: root_of(&l.ptr, nodes)?, off: l.offset, dwords: l.dwords, data: plan.load_data.get(j).copied().unwrap_or(false) });
+        v.push(Load {
+            from: root_of(&l.ptr, nodes)?,
+            off: l.offset,
+            dwords: l.dwords,
+            data: plan.load_data.get(j).copied().unwrap_or(false),
+        });
+    }
+    Some(v)
+}
+
+/// Repeated loads at different offsets often share their pointer tree.
+/// A compiled root stays valid: nodes and parts are only appended.
+fn compile_loads_last(plan: &Plan, nodes: &mut Build) -> Option<Vec<Load>> {
+    let mut previous: Option<(usize, Root)> = None;
+    let mut v = Vec::with_capacity(plan.loads.len());
+    for (j, l) in plan.loads.iter().enumerate() {
+        let from = match previous {
+            Some((i, root)) if plan.loads[i].ptr == l.ptr => root,
+            _ => root_of(&l.ptr, nodes)?,
+        };
+        previous = Some((j, from));
+        v.push(Load {
+            from,
+            off: l.offset,
+            dwords: l.dwords,
+            data: plan.load_data.get(j).copied().unwrap_or(false),
+        });
     }
     Some(v)
 }
@@ -687,7 +731,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         let delegate = lean_expr() && r.dwords.len() <= 8 && r.dwords.iter().any(no_rule) && r.dwords.iter().zip(&words).all(|(p, w)| !matches!(w, Word::Bad) || no_rule(p));
         let parts = if delegate { part_numbers(&mut nodes, &r.dwords) } else { None };
         let expr = matches!(r.dwords.first(), Some(Prov::Expr(_)));
-        res.push(Res { parts, expr, kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords), table });
+        res.push(Res { parts, expr, kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords), table, image_dim: super::image_dim_key(key, insts, &plan, i, stage) });
     }
     ROOT_FAIL.with(|c| c.set(0));
     if compile_loads(&plan, &mut nodes).is_none() {
@@ -1223,6 +1267,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let nres = lp.res.len();
     let mut resources = pool::resolved(nres);
     let mut res_addrs = pool::addrs(nres);
+    let mut dim_checks = Vec::new();
     specs.clear();
     let mut picks: Vec<(usize, Vec<u32>)> = Vec::new();
     let compute = stage == Stage::Compute;
@@ -1325,6 +1370,14 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
             ResKind::Image => {
                 let t = Tsharp::decode(&w);
+                if super::image_dim_check() {
+                    // The lean path's former admission differs from the full path's
+                    // odd-shape check. Audit the path this preparation actually took.
+                    let was_bound = t.has_address() && t.dim().is_some() && !t.is_fmask()
+                        && (!super::odd_null() || super::super::images::vk_format(t.format).is_some());
+                    super::keep_image_dim_check(&mut dim_checks, i, t, r.image_dim, was_bound);
+                }
+                let dim_key = super::image_binding_key(r.image_dim, t.dim());
                 // (A picked T# naming no usable texture is a null image with its instructions'
                 // dimension on the full path: left to it.)
                 if r.delegate && !r.written && matches!(lp.plan.resources[i].dwords[0], Prov::Expr(_)) && (!t.has_address() || super::super::images::vk_format(t.format).is_none() || t.dim().is_none()) {
@@ -1337,13 +1390,13 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 let dim = t.dim().filter(|_| t.has_address());
                 let none = dim.is_none() || !r.written && (t.is_fmask() || super::odd_null() && super::super::images::vk_format(t.format).is_none());
                 if none {
-                    let known = if !r.written || super::super::hal::caps().null_images { super::table_dim_known(lp.key, i) } else { None };
+                    let known = if let Some(k) = dim_key { Some(k.dim) } else if !r.written || super::super::hal::caps().null_images { super::table_dim_known(lp.key, i) } else { None };
                     let Some(dim) = known else {
                         FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
                         fail(resources, res_addrs);
                         return None;
                     };
-                    let (dim, class) = if r.written { (dim, translate::NumClass::Float) } else { super::null_shape(lp.key, i, dim) };
+                    let (dim, class) = if r.written { (dim, translate::NumClass::Float) } else { super::image_null_shape(lp.key, i, dim, dim_key) };
                     specs.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                     resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
                     continue;
@@ -1362,6 +1415,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 } else {
                     dim
                 };
+                let dim = dim_key.map_or(dim, |k| super::image_key_dim(k, dim));
                 let order = if r.written { super::super::images::shader_order(t.format, t.dst_sel) } else { 0 };
                 specs.push(ResSpec::Image { dim, class: super::num_class(t.format), depth: true, order });
                 resources.push(Resolved::Image(t));
@@ -1548,7 +1602,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     if parted {
         PARTED.fetch_add(1, Ordering::Relaxed);
     }
-    let found = Arc::new(Found { insts: insts.clone(), tr, resources, res_addrs, reads, words, unread, data_loads });
+    let found = Arc::new(Found { insts: insts.clone(), tr, resources, res_addrs, reads, words, unread, data_loads, dim_checks });
     mark(4);
     if phases {
         PHASE_LOCAL.with(|c| {
@@ -2241,6 +2295,86 @@ mod bench {
 mod tests {
     use super::*;
     use rdna::analysis::BufLoad;
+
+    #[test]
+    fn scalar_load_reuse_preserves_nodes_and_load_parameters() {
+        use rdna::analysis::ScalarLoad;
+        let pointers = [
+            Ptr::User(0),
+            Ptr::Pc(16),
+            Ptr::Mem(Shared::new(Ptr::User(2)), 8),
+            Ptr::Base(Shared::new(Ptr::User(4)), 16),
+        ];
+        for count in [0, 1, 2, 64] {
+            let mut plan = Plan::default();
+            plan.loads = (0..count)
+                .map(|i| ScalarLoad {
+                    ptr: pointers[(i / 2) % pointers.len()].clone(),
+                    offset: (i * 4) as u32,
+                    dwords: (i % 4 + 1) as u32,
+                })
+                .collect();
+            plan.load_data = (0..count).map(|i| i % 2 == 0).collect();
+            for ids in [
+                Vec::new(),
+                vec![u32::MAX; count],
+                vec![0; count],
+                (0..count).map(|i| i as u32).collect(),
+            ] {
+                plan.chain_ids = ids;
+                for chain_count in [0, 1, 4, u32::MAX] {
+                    plan.chain_count = chain_count;
+                    let mut a = Build::default();
+                    let mut b = Build::default();
+                    let x = compile_loads_original(&plan, &mut a);
+                    let y = compile_loads_last(&plan, &mut b);
+                    let mut c = Build::default();
+                    assert_eq!(x, compile_loads_last(&plan, &mut c));
+                    assert_eq!(a.v, c.v);
+                    assert_eq!(x, y);
+                    assert_eq!(a.v, b.v);
+                    assert_eq!(a.parts, b.parts);
+                    assert_eq!(a.at, b.at);
+                }
+            }
+        }
+        let mut plan = Plan::default();
+        plan.loads = vec![
+            ScalarLoad {
+                ptr: Ptr::Mem(Shared::new(Ptr::User(0)), 8),
+                offset: 0,
+                dwords: 1
+            };
+            2
+        ];
+        plan.chain_count = 1;
+        plan.chain_ids = vec![0; 2];
+        let mut a = Build::default();
+        a.v = (0..WIDE_NODES)
+            .map(|i| {
+                (
+                    Ptr::Pc(i as u64),
+                    Node {
+                        from: Root::Pc(0),
+                        off: 0,
+                        mask: 0,
+                        words: None,
+                        hash: 0,
+                    },
+                )
+            })
+            .collect();
+        let mut b = a.clone();
+        ROOT_FAIL.with(|v| v.set(0));
+        let x = compile_loads_original(&plan, &mut a);
+        let why = ROOT_FAIL.with(|v| v.get());
+        ROOT_FAIL.with(|v| v.set(0));
+        let y = compile_loads_last(&plan, &mut b);
+        assert!(x.is_none());
+        assert_eq!(x, y);
+        assert_eq!(why, ROOT_FAIL.with(|v| v.get()));
+        assert_eq!(a.v, b.v);
+    }
 
     /// Keys that share a slot (and so a set of any size up to PLAN_SLOTS).
     fn same_slot(n: usize) -> Vec<u64> {

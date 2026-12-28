@@ -130,16 +130,33 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                             }
                         }
                         // ANCILLARY: the render target's layer in [26:16] (a colour table drawn slice by slice: each
-                        // layer's blue is worked out from it), one sample, no other part.
-                        13 if addr & crate::translate::PS_LAYER != 0 => {
-                            tr.b.capability(spirv::Capability::Geometry);
-                            let l = tr.input(tr.t.u32, Some(BuiltIn::Layer), None);
-                            tr.b.decorate(l, Decoration::Flat, []);
-                            let l = e(tr.b.load(tr.t.u32, None, l, None, []))?;
-                            let mask = tr.u(0x7FF);
-                            let by = tr.u(16);
-                            let l = e(tr.b.bitwise_and(tr.t.u32, None, l, mask))?;
-                            e(tr.b.shift_left_logical(tr.t.u32, None, l, by))?
+                        // layer's blue is worked out from it), and with `Spec::ms_real` in a draw that iterates
+                        // its samples (`PS_ITER_SAMPLES`) the sample in [11:8] (the program then runs once a
+                        // sample; otherwise sample 0, once a pixel); no other part.
+                        13 if addr & crate::translate::PS_LAYER != 0 || (tr.spec.ms_real && addr & crate::translate::PS_ITER_SAMPLES != 0) => {
+                            let mut v = tr.u(0);
+                            if addr & crate::translate::PS_LAYER != 0 {
+                                tr.b.capability(spirv::Capability::Geometry);
+                                let l = tr.input(tr.t.u32, Some(BuiltIn::Layer), None);
+                                tr.b.decorate(l, Decoration::Flat, []);
+                                let l = e(tr.b.load(tr.t.u32, None, l, None, []))?;
+                                let mask = tr.u(0x7FF);
+                                let by = tr.u(16);
+                                let l = e(tr.b.bitwise_and(tr.t.u32, None, l, mask))?;
+                                v = e(tr.b.shift_left_logical(tr.t.u32, None, l, by))?;
+                            }
+                            if tr.spec.ms_real && addr & crate::translate::PS_ITER_SAMPLES != 0 {
+                                tr.b.capability(spirv::Capability::SampleRateShading);
+                                let sid = tr.input(tr.t.i32, Some(BuiltIn::SampleId), None);
+                                tr.b.decorate(sid, Decoration::Flat, []);
+                                let sid = e(tr.b.load(tr.t.i32, None, sid, None, []))?;
+                                let sid = e(tr.b.bitcast(tr.t.u32, None, sid))?;
+                                let (mask, by) = (tr.u(0xF), tr.u(8));
+                                let sid = e(tr.b.bitwise_and(tr.t.u32, None, sid, mask))?;
+                                let sid = e(tr.b.shift_left_logical(tr.t.u32, None, sid, by))?;
+                                v = e(tr.b.bitwise_or(tr.t.u32, None, v, sid))?;
+                            }
+                            v
                         }
                         14 => tr.u(1),
                         _ => tr.u(0),

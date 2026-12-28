@@ -367,6 +367,9 @@ pub enum ResSpec {
     TexelSampler,
     /// Base address of GLOBAL instructions (bound like a raw buffer).
     Global,
+    /// A read-only descriptor table published before its first use in the shared image heap.
+    /// Its instructions look up their actual T# words; no per-program image array is bound.
+    ResidentImage { dim: ImageDim, class: NumClass },
 }
 
 /// On which side of the interpolated depth a pixel program's own lies (`Spec::depth_side`).
@@ -735,6 +738,11 @@ pub struct Spec {
     /// pixel shading waits (`pops_waits`) then runs its body as one ordered critical section
     /// (`PixelInterlockOrderedEXT`), as the console orders them; without it the waits only pass.
     pub pops_interlock: bool,
+    /// Multisampled resources (T# types 14/15, instruction dims 6/7) are multisampled images on
+    /// the host (the runtime's `tune msaa_real`): declared `MS`, and every access names its sample
+    /// (the instruction's fragment coordinate, sample 0 for sampling instructions). false: they are
+    /// single-sampled images, and a sample index reads and writes the one texel (`mem::image`).
+    pub ms_real: bool,
     /// Compute: the device's subgroups can be the program's waves: 32 lanes, or 64 for a module
     /// that asks for them ([`WAVE_SUBGROUPS_MARK`]), and it reconverges maximally (`VK_KHR_shader_maximal_reconvergence`): the invocations a block
     /// runs together are the lanes EXEC has on. A single wave whose lockstep comes only from
@@ -819,6 +827,12 @@ pub fn clip_bits(vs_out_cntl: u32) -> u32 {
 /// USE_VTX_RENDER_TARGET_INDX, bit 18, with the miscellaneous vector exported, bit 21). Set for a
 /// fused geometry stage alone (`Spec::fused_back`): its mesh stage writes each primitive's layer.
 pub const POS_LAYER: u32 = 1 << 26;
+
+/// `Spec::ps_input_addr` beside the register's bits, with `Spec::ms_real`: the draw iterates its
+/// samples (PA_SC_MODE_CNTL_1 PS_ITER_SAMPLE with DB_EQAA PS_ITER_SAMPLES): the ancillary input carries
+/// the sample (the program then runs once a sample); without it the sample there is 0 and the
+/// program runs once a pixel, as on the console.
+pub const PS_ITER_SAMPLES: u32 = 1 << 29;
 
 /// `Spec::ps_input_addr` beside the register's bits: the ancillary input (bit 13) carries the layer
 /// drawn into (0 without the mark, as before 2026-12-22: no draw had chosen one).
@@ -1736,6 +1750,59 @@ pub fn runtime_heap_class(dim: ImageDim, class: NumClass) -> u32 {
     }
 }
 
+/// Numeric classes of all nine-bit gfx10 image formats, in two 512-bit masks.
+/// The first mask names unsigned formats, the second signed; all others are float.
+pub fn resident_format_masks() -> [[u32; 16]; 2] {
+    let mut masks = [[0; 16]; 2];
+    for fmt in 0..512u16 {
+        let class = match crate::format::gfx10(fmt).map(|f| f.num) {
+            Some(crate::format::Num::Uint) => 0,
+            Some(crate::format::Num::Sint) => 1,
+            _ => continue,
+        };
+        masks[class][fmt as usize >> 5] |= 1 << (fmt & 31);
+    }
+    masks
+}
+
+/// Declare immutable numeric masks once per module. Public for the card oracle, which
+/// checks this exact lookup emitter against the previous comparison chain for all formats.
+pub fn resident_format_mask_vars(b: &mut Builder) -> [Word; 2] {
+    let u = b.type_int(32, 0);
+    let n = b.constant_bit32(u, 16);
+    let arr = b.type_array(u, n);
+    let ptr = b.type_pointer(None, StorageClass::Private, arr);
+    resident_format_masks().map(|words| {
+        let words: Vec<_> = words.into_iter().map(|w| b.constant_bit32(u, w)).collect();
+        let init = b.constant_composite(arr, words);
+        let var = b.id();
+        b.module_mut().types_global_values.push(rspirv::dr::Instruction::new(spirv::Op::Variable, Some(ptr), Some(var), vec![Operand::StorageClass(StorageClass::Private), Operand::IdRef(init)]));
+        var
+    })
+}
+
+/// `fmt` is a nine-bit FORMAT value. Each class takes one constant-word lookup and bit test.
+pub fn resident_format_conditions(b: &mut Builder, masks: [Word; 2], fmt: Word) -> R<[Word; 2]> {
+    let u = b.type_int(32, 0);
+    let bt = b.type_bool();
+    let ptr = b.type_pointer(None, StorageClass::Private, u);
+    let five = b.constant_bit32(u, 5);
+    let low = b.constant_bit32(u, 31);
+    let one = b.constant_bit32(u, 1);
+    let zero = b.constant_bit32(u, 0);
+    let word = e(b.shift_right_logical(u, None, fmt, five))?;
+    let bit = e(b.bitwise_and(u, None, fmt, low))?;
+    let mut conditions = [0; 2];
+    for (i, mask) in masks.into_iter().enumerate() {
+        let p = e(b.access_chain(ptr, None, mask, [word]))?;
+        let mask = e(b.load(u, None, p, None, []))?;
+        let shifted = e(b.shift_right_logical(u, None, mask, bit))?;
+        let set = e(b.bitwise_and(u, None, shifted, one))?;
+        conditions[i] = e(b.i_not_equal(bt, None, set, zero))?;
+    }
+    Ok(conditions)
+}
+
 /// Views bound for a storage image whose program selects mip levels
 /// (`BindingKind::StorageImageMips`).
 pub const MIP_VIEWS: u32 = 16;
@@ -2349,7 +2416,8 @@ pub struct Output {
 pub const SGPR_DATA_USER: u32 = 32;
 /// Dwords per resource info block: [byte bias of the resource base within
 /// the bound range, stride, bound bytes, records an index may address
-/// (structured range check; u32::MAX: none)].
+/// (structured range check; u32::MAX: none)]. Resident image tables instead use words 1
+/// and 2 for their publication generation and immutable directory offset in dwords.
 pub const RES_INFO_DWORDS: u32 = 4;
 
 /// Offsets (in dwords) of each scalar load in the SGPR data buffer.
@@ -2665,6 +2733,9 @@ pub(crate) struct T<'a> {
     /// Run-time images (`ResKind::RuntimeImage`): resource -> its heap class; the directory
     /// variable; the heap bindings used (`Output::runtime_heaps`); each class's heap variable.
     pub runtime_images: HashMap<usize, u32>,
+    pub resident_images: BTreeSet<usize>,
+    pub resident_variants: HashMap<(usize, NumClass), ImageRes>,
+    pub resident_format_masks: Option<[Word; 2]>,
     pub runtime_dir: Option<Word>,
     /// The batch's generation (`RUNTIME_GEN_BINDING`).
     pub runtime_gen: Option<Word>,
@@ -5657,6 +5728,7 @@ impl Spec {
             pt_linear: false,
             lds_device: false,
             pops_interlock: false,
+            ms_real: false,
             wave_sg64: false,
             pair_waves: false,
             partial: false,
@@ -6043,6 +6115,28 @@ fn push_block(tr: &mut T, word: Option<u32>) -> R<Option<Word>> {
 }
 
 fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<Output> {
+    let resident: BTreeSet<usize> = spec.resources.iter().enumerate().filter_map(|(i, s)| matches!(s, ResSpec::ResidentImage { .. }).then_some(i)).collect();
+    let mut normalized;
+    let spec = if resident.is_empty() {
+        spec
+    } else {
+        normalized = spec.clone();
+        for &i in &resident {
+            let r = plan.resources.get(i).ok_or("resident image resource is absent")?;
+            if r.kind != ResKind::ImageTable || r.written || spec.learn != Learn::No {
+                return Err("resident image requires a read-only table without miss learning".into());
+            }
+            if let ResSpec::ResidentImage { dim, class } = spec.resources[i] {
+                if matches!(dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray | ImageDim::D3OrD2)
+                    || matches!(dim, ImageDim::Cube | ImageDim::CubeArray) && code.iter().any(|x| plan.inst_res.get(&x.pc).is_some_and(|u| u.0 == i) && matches!(x.name(), Some("image_load" | "image_load_mip"))) {
+                    return Err("unsupported resident image dimension or cube texel alias".into());
+                }
+                normalized.resources[i] = ResSpec::Image { dim, class, depth: false, order: 0 };
+            }
+        }
+        &normalized
+    };
+
     if code.is_empty() {
         return Err("empty program".into());
     }
@@ -6322,6 +6416,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         lane_slots: HashMap::default(),
         image_tables: HashMap::default(),
         runtime_images: HashMap::default(),
+        resident_images: resident.clone(),
+        resident_variants: HashMap::default(),
+        resident_format_masks: None,
         runtime_dir: None,
         runtime_gen: None,
         runtime_heaps: 0,
@@ -6515,7 +6612,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         .collect();
     // Resource bindings in plan order.
     for (i, r) in plan.resources.iter().enumerate() {
-        match (r.kind, spec.resources.get(i)) {
+        let kind = if resident.contains(&i) { ResKind::RuntimeImage } else { r.kind };
+        match (kind, spec.resources.get(i)) {
             (ResKind::RuntimeImage, sp) => {
                 // The heap array of its class, in `RUNTIME_SET` (one variable a class for every
                 // such resource), and the directory. Dimension: the instructions' own (a T# the
@@ -6529,42 +6627,46 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                     Some(ResSpec::Image { class, .. }) => *class,
                     _ => NumClass::Float,
                 };
-                let hc = runtime_heap_class(dim, class);
-                let (sampled_ty, (sd, arrayed)) = (
-                    match class {
-                        NumClass::Float => tr.t.f32,
-                        NumClass::Sint => tr.t.i32,
-                        NumClass::Uint => tr.t.u32,
-                    },
-                    match dim {
-                        ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0),
-                        ImageDim::D3 | ImageDim::D3OrD2 => (spirv::Dim::Dim3D, 0),
-                        ImageDim::Cube => (spirv::Dim::DimCube, 0),
-                        ImageDim::CubeArray => (spirv::Dim::DimCube, 1),
-                        ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1),
-                    },
-                );
-                tr.b.extension("SPV_EXT_descriptor_indexing");
-                tr.b.capability(Capability::ShaderNonUniform);
-                tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
-                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, 1, spirv::ImageFormat::Unknown, None);
-                let v = match tr.heap_vars.get(&hc) {
-                    Some(&v) => v,
-                    None => {
-                        let n = tr.u(RUNTIME_HEAP_LEN);
-                        let arr = tr.b.type_array(img_ty, n);
-                        let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, arr);
-                        let v = tr.global_var(pt, StorageClass::UniformConstant);
-                        tr.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
-                        tr.b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(1 + hc)]);
-                        tr.heap_vars.insert(hc, v);
-                        tr.runtime_heaps |= 1 << (1 + hc);
-                        v
-                    }
-                };
-                tr.runtime_directory();
-                tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false });
-                tr.runtime_images.insert(i, hc);
+                let classes: &[NumClass] = if resident.contains(&i) { &[NumClass::Float, NumClass::Uint, NumClass::Sint] } else { std::slice::from_ref(&class) };
+                for &variant in classes {
+                    let hc = runtime_heap_class(dim, variant);
+                    let (sampled_ty, (sd, arrayed)) = (
+                        match variant {
+                            NumClass::Float => tr.t.f32,
+                            NumClass::Sint => tr.t.i32,
+                            NumClass::Uint => tr.t.u32,
+                        },
+                        match dim {
+                            ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0),
+                            ImageDim::D3 | ImageDim::D3OrD2 => (spirv::Dim::Dim3D, 0),
+                            ImageDim::Cube => (spirv::Dim::DimCube, 0),
+                            ImageDim::CubeArray => (spirv::Dim::DimCube, 1),
+                            ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1),
+                        },
+                    );
+                    tr.b.extension("SPV_EXT_descriptor_indexing");
+                    tr.b.capability(Capability::ShaderNonUniform);
+                    tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
+                    let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, 1, spirv::ImageFormat::Unknown, None);
+                    let v = match tr.heap_vars.get(&hc) {
+                        Some(&v) => v,
+                        None => {
+                            let n = tr.u(RUNTIME_HEAP_LEN);
+                            let arr = tr.b.type_array(img_ty, n);
+                            let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, arr);
+                            let v = tr.global_var(pt, StorageClass::UniformConstant);
+                            tr.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
+                            tr.b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(1 + hc)]);
+                            tr.heap_vars.insert(hc, v);
+                            tr.runtime_heaps |= 1 << (1 + hc);
+                            v
+                        }
+                    };
+                    tr.runtime_directory();
+                    let image = ImageRes { var: v, img_ty, dim, class: variant, storage: false, depth: false, mips: false };
+                    if resident.contains(&i) { tr.resident_variants.insert((i, variant), image); }
+                    if variant == class { tr.images.insert(i, image); tr.runtime_images.insert(i, hc); }
+                }
             }
             (ResKind::Buffer, _) if r.runtime => {
                 // (No binding: each access takes the V# from its SGPRs.)
@@ -6637,13 +6739,19 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                     ImageDim::Cube => (spirv::Dim::DimCube, 0, 0),
                     ImageDim::CubeArray => (spirv::Dim::DimCube, 1, 0),
                     ImageDim::D1Array | ImageDim::D2Array => (spirv::Dim::Dim2D, 1, 0),
-                    // (Multisampled resources are single-sampled images on the host: the runtime
-                    // makes no multisampled image, and a multisampled declaration never matched
-                    // the image bound. Sample fetches read level 0, `mem::ms_fetch`.)
-                    ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0, 0),
-                    ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1, 0),
+                    // (Without `ms_real`, multisampled resources are single-sampled images on the
+                    // host: a multisampled declaration would not match the image bound. Sample
+                    // fetches read level 0, `mem::ms_fetch`. With it they are multisampled.)
+                    ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0, tr.spec.ms_real as u32),
+                    ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1, tr.spec.ms_real as u32),
                 };
                 let storage = r.written;
+                if ms == 1 && storage {
+                    tr.b.capability(Capability::StorageImageMultisample);
+                    if arrayed == 1 {
+                        tr.b.capability(Capability::ImageMSArray);
+                    }
+                }
                 let mips = storage && spec.mip_views && mip_res.contains(&i);
                 let format = match (atomic_res.contains(&i), class) {
                     _ if wide && class == NumClass::Uint => spirv::ImageFormat::R64ui,
@@ -6708,7 +6816,16 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 tr.b.extension("SPV_EXT_descriptor_indexing");
                 tr.b.capability(Capability::ShaderNonUniform);
                 tr.b.capability(if storage { Capability::StorageImageArrayNonUniformIndexing } else { Capability::SampledImageArrayNonUniformIndexing });
-                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
+                // (With `ms_real` a table of multisampled resources holds multisampled images, as a
+                // single one is: the runtime binds each entry's image or a multisampled dummy.)
+                let ms = (tr.spec.ms_real && matches!(dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray)) as u32;
+                if ms == 1 && storage {
+                    tr.b.capability(Capability::StorageImageMultisample);
+                    if arrayed == 1 {
+                        tr.b.capability(Capability::ImageMSArray);
+                    }
+                }
+                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
                 let n = tr.u(if storage { IMAGE_TABLE_LEN } else { table_len(&tr.plan, i, spec.learn) });
                 let arr = tr.b.type_array(img_ty, n);
                 let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, arr);
@@ -10136,6 +10253,7 @@ impl Spec {
             pt_linear,
             lds_device,
             pops_interlock,
+            ms_real,
             wave_sg64,
             pair_waves,
             partial,
@@ -10192,6 +10310,7 @@ impl Spec {
             *bvh_hw,
             *pair_waves,
             *pops_interlock,
+            *ms_real,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -10256,6 +10375,7 @@ impl Spec {
                     ResSpec::Sampler => "s".into(),
                     ResSpec::TexelSampler => "t".into(),
                     ResSpec::Global => "g".into(),
+                    ResSpec::ResidentImage { dim: d, class: c } => format!("h{}.{}", dim(*d), class(*c)),
                 })
                 .collect::<Vec<_>>()
                 .join(",")
@@ -10417,6 +10537,10 @@ impl Spec {
                         let (a, d) = b.split_once('.')?;
                         return Some(ResSpec::Buffer { format: a.parse().ok()?, dst_sel: d.parse().ok()? });
                     }
+                    if let Some(h) = w.strip_prefix('h') {
+                        let (d, c) = h.split_once('.')?;
+                        return Some(ResSpec::ResidentImage { dim: dim(d.parse().ok()?)?, class: class(c.parse().ok()?)? });
+                    }
                     let i = w.strip_prefix('i')?;
                     let n = i.split('.').map(|v| v.parse::<u32>().ok()).collect::<Option<Vec<u32>>>()?;
                     if !matches!(n.len(), 3 | 4) {
@@ -10487,6 +10611,7 @@ impl Spec {
             bvh_hw: f(42),
             pair_waves: f(43),
             pops_interlock: f(44),
+            ms_real: f(45),
             base_instance_sgpr,
             sgpr_pc,
             addresses: f(20),
@@ -10546,6 +10671,7 @@ pub(crate) mod tests {
             ResSpec::Buffer { format: 20, dst_sel: 4 },
             ResSpec::Image { dim: ImageDim::D2Array, class: NumClass::Uint, depth: true, order: 0 },
             ResSpec::Image { dim: ImageDim::D3OrD2, class: NumClass::Sint, depth: false, order: 0 },
+            ResSpec::ResidentImage { dim: ImageDim::Cube, class: NumClass::Float },
             ResSpec::Sampler,
             ResSpec::Global,
         ];
@@ -10591,6 +10717,7 @@ pub(crate) mod tests {
         s.pt_linear = b();
         s.lds_device = b();
         s.pops_interlock = b();
+        s.ms_real = b();
         s.wave_sg64 = b();
         s.pair_waves = b();
         s.partial = b();
@@ -11726,7 +11853,11 @@ pub(crate) mod tests {
             for inst in 0..8u32 {
                 for dim in [D1, D2, D3, Cube, D1Array, D2Array, D2Msaa, D2MsaaArray, CubeArray] {
                     for class in [NumClass::Float, NumClass::Uint] {
-                        for pixel in [false, true] {
+                        for (pixel, ms_real) in [(false, false), (true, false), (false, true), (true, true)] {
+                            // (`ms_real` changes only multisampled resources.)
+                            if ms_real && !matches!(dim, D2Msaa | D2MsaaArray) {
+                                continue;
+                            }
                             let words = [(0x3C << 26) | ((op.0 as u32) << 18) | (1 << 8) | (inst << 3), 4 << 8 | 2 << 21, 0xBF81_0000];
                             let Ok(code) = crate::decode_program(&words) else { continue };
                             let plan = crate::analysis::analyze(&code, 12, 0);
@@ -11734,6 +11865,7 @@ pub(crate) mod tests {
                             if pixel {
                                 spec.stage = Stage::Fragment;
                             }
+                            spec.ms_real = ms_real;
                             spec.user_sgprs = 12;
                             spec.resources = plan.resources.iter().map(|r| match r.kind {
                                 ResKind::Image => ResSpec::Image { dim, class, depth: false, order: 0 },
@@ -11742,7 +11874,7 @@ pub(crate) mod tests {
                             let Ok(out) = translate(&code, &plan, &spec) else { continue };
                             made += 1;
                             if let Err(e) = spirv_val(&out.spirv) {
-                                bad.push(format!("{name} DIM {inst} on {dim:?} {class:?} pixel {pixel}: {}", e.lines().next().unwrap_or("")));
+                                bad.push(format!("{name} DIM {inst} on {dim:?} {class:?} pixel {pixel} ms_real {ms_real}: {}", e.lines().next().unwrap_or("")));
                             }
                         }
                     }
@@ -11751,6 +11883,38 @@ pub(crate) mod tests {
         }
         assert!(made > 1000, "{made} modules");
         assert!(bad.is_empty(), "{} of {made} invalid:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    /// With `ms_real` a multisampled resource is a multisampled image (MS 1) and a dim-6 load or
+    /// store names the sample its third coordinate holds; without it the image is single-sampled
+    /// and no sample is named (as before 2026-12-27).
+    #[test]
+    fn ms_real_keeps_the_sample_of_a_multisampled_access() {
+        use crate::tables::*;
+        for name in ["image_load", "image_store"] {
+            let op = MIMG.iter().find(|(_, x)| x.split('/').next() == Some(name)).unwrap().0 as u32;
+            for ms_real in [false, true] {
+                let words = [(0x3C << 26) | (op << 18) | (1 << 8) | (6 << 3), 4 << 8 | 2 << 21, 0xBF81_0000];
+                let code = crate::decode_program(&words).unwrap();
+                let plan = crate::analysis::analyze(&code, 12, 0);
+                let mut spec = cs_spec([64, 1, 1]);
+                spec.user_sgprs = 12;
+                spec.ms_real = ms_real;
+                spec.resources = plan.resources.iter().map(|r| match r.kind {
+                    ResKind::Image => ResSpec::Image { dim: ImageDim::D2Msaa, class: NumClass::Float, depth: false, order: 0 },
+                    _ => ResSpec::Sampler,
+                }).collect();
+                let out = translate(&code, &plan, &spec).unwrap();
+                spirv_val(&out.spirv).unwrap();
+                let m = rspirv::dr::load_words(&out.spirv).unwrap();
+                let ms = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::TypeImage).any(|i| matches!(i.operands.get(4), Some(rspirv::dr::Operand::LiteralBit32(1))));
+                // (A load of an image the program does not write is a fetch.)
+                let want: &[spirv::Op] = if name == "image_store" { &[spirv::Op::ImageWrite] } else { &[spirv::Op::ImageRead, spirv::Op::ImageFetch] };
+                let acc = m.all_inst_iter().find(|i| want.contains(&i.class.opcode)).unwrap_or_else(|| panic!("{name}: no {want:?}"));
+                let sample = acc.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::ImageOperands(y) if y.contains(spirv::ImageOperands::SAMPLE)));
+                assert_eq!((ms, sample), (ms_real, ms_real), "{name} ms_real {ms_real}");
+            }
+        }
     }
 
     /// Samples with gradients take the level a cube's name, and keep to a finest level given.
@@ -13162,6 +13326,43 @@ pub(crate) mod tests {
         spirv_val(&out.spirv).unwrap();
         let m = rspirv::dr::load_words(&out.spirv).unwrap();
         assert_eq!(m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ImageFetch).count(), 1);
+    }
+
+    #[test]
+    fn resident_tables_use_the_shared_heap_before_any_miss() {
+        let words = [0x7e18_0508, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000, 0xf000_0708, 0x0005_1e26, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = plan.resources.iter().map(|r| match r.kind {
+            ResKind::ImageTable => ResSpec::ResidentImage { dim: ImageDim::D2, class: NumClass::Float },
+            _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+        }).collect();
+        let shared = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(shared.runtime_heaps, 1 | (0b111 << (1 + runtime_heap_class(ImageDim::D2, NumClass::Float))));
+        assert!(!shared.bindings.iter().any(|b| matches!(b.kind, BindingKind::ImageArray(_) | BindingKind::Missed)));
+        assert!(uses_runtime_set(&shared.spirv));
+        spirv_val(&shared.spirv).unwrap();
+        let mut old = spec.clone();
+        old.resources[r] = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 };
+        let hash = |s: &Spec| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        assert_ne!(hash(&spec), hash(&old));
+        let mut cube = spec.clone();
+        cube.resources[r] = ResSpec::ResidentImage { dim: ImageDim::Cube, class: NumClass::Float };
+        assert!(translate(&code, &plan, &cube).is_err());
+        spec.learn = Learn::Tables(0);
+        assert!(translate(&code, &plan, &spec).is_err());
+        let mut written = plan.clone();
+        written.resources[r].written = true;
+        spec.learn = Learn::No;
+        assert!(translate(&code, &written, &spec).is_err());
     }
 
     /// Under `Spec::learn` a table without a list compares the offset with the learned ones and

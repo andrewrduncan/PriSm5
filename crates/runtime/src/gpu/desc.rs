@@ -118,7 +118,14 @@ impl Tsharp {
     /// The shader's kind of this image: a cube of more than one cube's faces is a cube array, the
     /// same choice as its view's (`Images::view`).
     pub fn dim(&self) -> Option<rdna::translate::ImageDim> {
-        rdna::translate::ImageDim::from_type(self.ty, if self.ty == 11 { self.cube_faces().1 } else { self.depth })
+        // (With `tune msaa_real` a multisampled type of one sample, LAST_LEVEL 0, is the
+        // single-sampled image its key names, `Images::key_of`.)
+        let ty = match self.ty {
+            14 if crate::gpu::images::ms_real() && self.raw[3] >> 16 & 0xF == 0 => 9,
+            15 if crate::gpu::images::ms_real() && self.raw[3] >> 16 & 0xF == 0 => 13,
+            t => t,
+        };
+        rdna::translate::ImageDim::from_type(ty, if ty == 11 { self.cube_faces().1 } else { self.depth })
     }
 
     /// Whether the T# has an address an image can be at: not zero, and below the end of guest

@@ -411,7 +411,7 @@ thread_local! {
     /// capacity instead of doubling from empty (their growth was ~4% of the
     /// graphics command processor's busy samples, run 20261013-143720).
     static READ_HINTS: std::cell::RefCell<super::fx::Map<u64, [u32; 3]>> = std::cell::RefCell::new(super::fx::Map::default());
-    static LOCAL_TRANSLATIONS: std::cell::RefCell<HashMap<(u64, u64), Arc<Translated>>> = std::cell::RefCell::new(HashMap::new());
+    static LOCAL_TRANSLATIONS: std::cell::RefCell<super::fx::Map<(u64, u64), Arc<Translated>>> = std::cell::RefCell::new(super::fx::Map::default());
     /// Translations by (plan key, fast hash of the specialization), checked
     /// by comparing the specialization: SipHashing the whole Spec for every
     /// command took about a microsecond per stage.
@@ -882,6 +882,46 @@ mod odd_format_tests {
         assert!(odd_format(&v(0, 0x1000, 0)));
         assert!(odd_format(&v(0, 0, 16)));
         assert_eq!(v(96, 0, 0).format, 96);
+    }
+}
+
+#[cfg(test)]
+mod iter_samples_tests {
+    use super::*;
+
+    /// A draw iterates its samples by PA_SC_MODE_CNTL_1 bit 16 with DB_EQAA bits 4-6 not 0;
+    /// nothing else in either register (MW4's two 4x states: 0x6020000 / 0x6030000 with 0x100222).
+    #[test]
+    fn a_draw_iterates_its_samples_only_by_its_registers() {
+        assert!(!iterates_samples(0, 0));
+        assert!(!iterates_samples(1 << 16, 0));
+        assert!(!iterates_samples(0, 2 << 4));
+        assert!(!iterates_samples(0x602_0000, 0x10_0222));
+        assert!(iterates_samples(0x603_0000, 0x10_0222));
+        assert!(iterates_samples(1 << 16, 7 << 4));
+        assert!(!iterates_samples(!(1 << 16), !(7 << 4)));
+        assert_eq!(translate::PS_ITER_SAMPLES & (0xFFFF | translate::PS_LAYER | translate::PS_FRONT_FACE_ALL_BITS), 0);
+    }
+
+    /// Every register `ps_input_addr` reads is one whose write invalidates a cached pixel
+    /// preparation (`reg_lists`), with and without `tune msaa_real`: else a preparation outlives a
+    /// change of that register alone (MW4 switches PS_ITER_SAMPLE draw by draw, one program).
+    #[test]
+    fn every_register_the_pixel_input_word_reads_invalidates_a_cached_preparation() {
+        for ms in [false, true] {
+            let read = std::cell::RefCell::new(Vec::new());
+            // (Every input bit set: each branch reads its registers.)
+            let ctx = |r: u32| {
+                read.borrow_mut().push(r);
+                u32::MAX
+            };
+            let _ = ps_input_addr_with(&ctx, ms);
+            let list = ps_ctx_list(false, ms);
+            for r in read.borrow().iter() {
+                assert!(list.contains(r), "register {r:#x} read with ms_real {ms} is not in the pixel preparation's list");
+            }
+            assert_eq!(list.contains(&PA_SC_MODE_CNTL_1) && list.contains(&DB_EQAA), ms);
+        }
     }
 }
 
@@ -2507,6 +2547,7 @@ pub enum Resolved {
     /// dummy image).
     ImageTable(Vec<Option<Tsharp>>),
     Sampler([u32; 4]),
+    ResidentTable { base: u64, count: u32, stride: u32, class: u32 },
 }
 
 /// What preparing a stage found in guest memory, shared by the
@@ -2533,6 +2574,7 @@ pub struct Found {
     /// dwords sit in `sgpr_data`, the guest address, and where their words
     /// start in `words`.
     pub data_loads: Vec<DataLoad>,
+    pub(super) dim_checks: Vec<ImageDimCheck>,
 }
 
 impl Drop for Found {
@@ -2612,6 +2654,15 @@ mod pool {
     kind!(loads, put_loads, loads, DataLoad);
 }
 
+impl Found {
+    pub fn has_resident_tables(&self) -> bool {
+        #[cfg(gpu_vulkan)]
+        { super::rtimages::resident_wanted() && self.resources.iter().any(|r| matches!(r, Resolved::ResidentTable { .. })) }
+        #[cfg(not(gpu_vulkan))]
+        { false }
+    }
+}
+
 /// Everything needed to bind one shader stage for a draw/dispatch: what was
 /// found (`Found`, shared by copies; fields reached through `Deref`), and
 /// the SGPR data and user data, a copy's own.
@@ -2636,6 +2687,20 @@ pub struct Prepared {
     /// Where it was made, for `DS_FE2_CALLERS` (`fe2::StageSource`): 1 by
     /// the thread binding it, 2 ahead by a worker (`gpu::ahead`).
     pub ahead: u8,
+}
+
+/// Cached preparations made before an admission refusal cannot keep their resident
+/// specialization: rebuild resource reads and translation using the original unlinked code.
+/// This is called before the normal read/hazard synchronization of the replacement command.
+pub fn ordinary_after_refusal(p: Prepared) -> Result<Prepared, String> {
+    #[cfg(gpu_vulkan)]
+    if super::rtimages::resident_admission_closed() && p.has_resident_tables() {
+        let mut spec = p.tr.spec.clone();
+        spec.resources.clear();
+        let (insts, hash) = program_local(p.addr)?;
+        return prepare(p.addr, insts, hash, &p.user, &mut spec, 0);
+    }
+    Ok(p)
 }
 
 impl Clone for Prepared {
@@ -2810,18 +2875,7 @@ pub(super) fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         let joined = super::tune::gs_mesh() || super::tune::tess();
         let vs_sh: Vec<u32> = [ES_PGM_LO, ES_PGM_LO + 1, GS_PGM_LO, GS_PGM_LO + 1, GS_RSRC2].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).chain(merged_sh(joined)).collect();
         let ps_sh: Vec<u32> = [PS_PGM_LO, PS_PGM_LO + 1, PS_RSRC2].into_iter().chain(PS_USER_DATA..PS_USER_DATA + 32).collect();
-        // (The depth and stencil state `early_ok` and `ps_key` read: without them every pixel
-        // stage prepared from a snapshot missed, 2026-11-19.)
-        let mut ps_ctx: Vec<u32> = vec![SPI_PS_IN_CONTROL, SPI_PS_INPUT_ADDR, SPI_BARYC_CNTL, SPI_SHADER_COL_FORMAT, CB_SHADER_MASK, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_ALPHA_TO_MASK];
-        ps_ctx.extend((0..32).map(|n| SPI_PS_INPUT_CNTL_0 + 4 * n));
-        ps_ctx.extend((0..8).map(|m| CB_COLOR0_INFO + 0x3C * m));
-        // (Target 0's blend, which `MrtSpec::apply_dual_source` reads: without it a pixel stage
-        // prepared ahead missed, and a cached preparation outlived a change of the blend alone,
-        // its MRT1 export at location 1 where the pipeline blends with source 1.)
-        // (Only where that is on: elsewhere each blend state would prepare the stage again.)
-        if cfg!(gpu_metal) || dual_source_on() {
-            ps_ctx.push(CB_BLEND0_CONTROL);
-        }
+        let ps_ctx = ps_ctx_list(cfg!(gpu_metal) || dual_source_on(), super::images::ms_real());
         // (The clip and viewport state `pos_xform` reads: without it every vertex stage prepared
         // from a snapshot missed, and no draw's pipeline was ever made ahead, 2026-12-17.)
         let vs_ctx: Vec<u32> = [VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C, PA_CL_VS_OUT_CNTL].into_iter().chain(joined_ctx(joined)).collect();
@@ -2835,6 +2889,31 @@ pub(super) fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
     });
     let e = &l[kind as usize];
     (&e.0, &e.1)
+}
+
+/// The context registers a pixel stage's preparation reads (`reg_lists`), with target 0's blend
+/// where dual-source blending is on (`blend0`) and the sample iteration with `tune msaa_real`
+/// (`ms`).
+fn ps_ctx_list(blend0: bool, ms: bool) -> Vec<u32> {
+    // (The depth and stencil state `early_ok` and `ps_key` read: without them every pixel
+    // stage prepared from a snapshot missed, 2026-11-19.)
+    let mut ps_ctx: Vec<u32> = vec![SPI_PS_IN_CONTROL, SPI_PS_INPUT_ADDR, SPI_BARYC_CNTL, SPI_SHADER_COL_FORMAT, CB_SHADER_MASK, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_ALPHA_TO_MASK];
+    ps_ctx.extend((0..32).map(|n| SPI_PS_INPUT_CNTL_0 + 4 * n));
+    ps_ctx.extend((0..8).map(|m| CB_COLOR0_INFO + 0x3C * m));
+    // (Target 0's blend, which `MrtSpec::apply_dual_source` reads: without it a pixel stage
+    // prepared ahead missed, and a cached preparation outlived a change of the blend alone,
+    // its MRT1 export at location 1 where the pipeline blends with source 1.)
+    // (Only where that is on: elsewhere each blend state would prepare the stage again.)
+    if blend0 {
+        ps_ctx.push(CB_BLEND0_CONTROL);
+    }
+    // (The sample iteration `ps_input_addr` reads with `tune msaa_real`, `iterates_samples`:
+    // without it a cached preparation outlived a change of PS_ITER_SAMPLE alone, MW4's draw
+    // by draw with one program. Only where that is on: elsewhere they change nothing.)
+    if ms {
+        ps_ctx.extend([PA_SC_MODE_CNTL_1, DB_EQAA]);
+    }
+    ps_ctx
 }
 
 /// Register writes that invalidate a cached vertex or pixel preparation.
@@ -3190,7 +3269,7 @@ impl DrawPayload {
         let Reader { reads, words, unread, .. } = rd;
         p.found = Arc::new(Found {
             insts: old.insts.clone(), tr: old.tr.clone(), resources: old.resources.clone(),
-            res_addrs: old.res_addrs.clone(), reads, words, unread, data_loads,
+            res_addrs: old.res_addrs.clone(), reads, words, unread, data_loads, dim_checks: old.dim_checks.clone(),
         });
         Some(p)
     }
@@ -4442,6 +4521,10 @@ pub fn prep_parts_line() -> String {
 }
 
 pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
+    ordinary_after_refusal(prepare_compute_budget_inner(cp, wave64)?)
+}
+
+fn prepare_compute_budget_inner<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
     if super::tune::r2() && matches!(super::tune::gpu_chains(), 0 | 3) && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && FORCE_BATCHED.with(|f| f.get()) == 0 && tess_pass() == 0 {
         return prepare_compute_r2(cp, wave64);
     }
@@ -4821,6 +4904,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64,
         pt_linear: false,
         lds_device: false,
         pops_interlock: false,
+        ms_real: super::images::ms_real(),
         wave_sg64: false,
         pair_waves: false,
         partial: false,
@@ -5512,6 +5596,10 @@ fn vertex_words<R: RegRead + ?Sized>(cp: &R, code_hash: u64, user_sgprs: u16, us
 
 /// Resolves and translates the pixel shader bound on `cp`.
 pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    ordinary_after_refusal(prepare_ps_budget_inner(cp)?)
+}
+
+fn prepare_ps_budget_inner<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     VERTEX_WORDS_OF.with(|c| c.set(0));
     match prepare_ps_once(cp) {
         // (Its plan was made just now: `vertex_words` knows it from here on.)
@@ -5938,6 +6026,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32, holes: u64) -> Spec 
         // (The device's pixel interlock: a pixel program with POPS waits runs ordered. apply_modes,
         // which sets it too, runs for compute programs only.)
         pops_interlock: crate::gpu::hal::translation().pixel_interlock,
+        ms_real: super::images::ms_real(),
         wave_sg64: false,
         pair_waves: false,
         partial: false,
@@ -6180,6 +6269,10 @@ fn tess_spec(spec: &mut Spec) {
 
 /// Resolves and translates the NGG (vertex) shader bound on `cp`.
 pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    ordinary_after_refusal(prepare_ngg_budget_inner(cp)?)
+}
+
+fn prepare_ngg_budget_inner<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     // (A fused pair takes the full path: its program is two halves.)
     if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() && tess_pass() == 0 {
         let addr = ngg_addr_of(cp);
@@ -6261,6 +6354,56 @@ fn fused_pair<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
 /// program, its hash (covering both halves and the offset) and `Spec::fused_back`. Otherwise
 /// unchanged, offset 0. (Translated alone, the front half of a fused export and geometry pair
 /// draws nothing.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FusedCode {
+    pub front: u64,
+    pub back: u64,
+    pub offset: u64,
+}
+
+impl FusedCode {
+    pub(crate) fn hash(self) -> u64 {
+        self.front.rotate_left(11) ^ self.back.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.offset.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0004
+    }
+}
+
+// Addresses are used only to take verified copies when a pipeline records its recipe.
+static FUSED_CODE: Mutex<Option<HashMap<(u64, u64), (FusedCode, u64)>>> = Mutex::new(None);
+
+pub(crate) fn fused_code(addr: u64, hash: u64) -> Option<(FusedCode, u64)> {
+    FUSED_CODE.lock().as_ref().and_then(|m| m.get(&(addr, hash)).copied())
+}
+
+/// A cached link may run at another address. Record that identity once per thread,
+/// without taking the global metadata lock for every draw of the same pair.
+pub(super) fn remember_fused(addr: u64, hash: u64, back: u64, source: FusedCode) -> bool {
+    use std::cell::RefCell;
+    thread_local! {
+        static SEEN: RefCell<std::collections::HashSet<(u64, u64, u64)>> = RefCell::new(Default::default());
+    }
+    let first = SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        let key = (addr, hash, back);
+        if s.contains(&key) { return false; }
+        if s.len() >= 4096 { s.clear(); }
+        s.insert(key)
+    });
+    if first { FUSED_CODE.lock().get_or_insert_with(HashMap::new).insert((addr, hash), (source, back)); }
+    first
+}
+
+#[test]
+fn a_fused_link_records_new_addresses_without_relocking_each_draw() {
+    let source = FusedCode { front: 0x1234, back: 0x5678, offset: 0x100 };
+    let hash = source.hash();
+    assert!(remember_fused(0x5000, hash, 0x5100, source));
+    for _ in 0..1000 { assert!(!remember_fused(0x5000, hash, 0x5100, source)); }
+    assert!(remember_fused(0x6000, hash, 0x6100, source));
+    assert_eq!(fused_code(0x5000, hash), Some((source, 0x5100)));
+    assert_eq!(fused_code(0x6000, hash), Some((source, 0x6100)));
+}
+
 fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64) -> (Arc<Local<Vec<rdna::Inst>>>, u64, u32) {
     use std::cell::RefCell;
     thread_local! {
@@ -6286,7 +6429,9 @@ fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, 
     let key = (code_hash, back_hash, off);
     // (Salted: the jump is a branch, `branch_to_back_half`, and the back half's user SGPRs come from memory,
     // `USER_ADDR`; translations stored before stay unused.)
-    let hash = code_hash.rotate_left(11) ^ back_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ off.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0004;
+    let source = FusedCode { front: code_hash, back: back_hash, offset: off };
+    let hash = source.hash();
+    remember_fused(addr, hash, back, source);
     if let Some(v) = LINKED.with(|m| m.borrow().get(&key).cloned()) {
         return (Arc::new(Local(v)), hash, off as u32);
     }
@@ -6656,6 +6801,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         pt_linear: false,
         lds_device: false,
         pops_interlock: false,
+        ms_real: super::images::ms_real(),
         wave_sg64: false,
         pair_waves: false,
         partial: false,
@@ -7111,6 +7257,7 @@ pub fn describe_resources(p: &Prepared) -> Vec<String> {
             match r {
                 Resolved::Buffer(v) => format!("{i}: V# {:#x}{} stride {} records {} format {} dst_sel {:#x} oob {} {rw}", v.base, owner_tag(v.base), v.stride, v.num_records, v.format, v.dst_sel, v.oob_select),
                 Resolved::Global(a, n) => format!("{i}: global {a:#x}{} {rw}", n.map(|n| format!("+{n:#x}")).unwrap_or_default()),
+                Resolved::ResidentTable { base, count, stride, class } => format!("resident table {base:#x}+{count}x{stride} class {class}"),
                 Resolved::ImageTable(e) => {
                     let list: Vec<String> = e.iter().enumerate().filter_map(|(k, t)| t.map(|t| format!("{k}:{:#x} {}x{}x{} f{}", t.base, t.width, t.height, t.depth, t.format))).collect();
                     format!("{i}: image table of {} entries {rw}, {} [{}]", e.len(), table_kind(p, i), list.join(", "))
@@ -7416,6 +7563,18 @@ pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resource
     key_learned_as(code, insts, plan, resources, formats_at_run_time(plan.resources.len(), odd_null()));
 }
 
+pub(crate) fn key_learned_spec(code: u64, insts: &[rdna::Inst], plan: &Plan, spec: &mut Spec) {
+    key_learned(code, insts, plan, &mut spec.resources);
+    if !image_dim_keys() { return; }
+    let key = code ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ plan_mode(code);
+    for (r, resource) in spec.resources.iter_mut().enumerate() {
+        if let ResSpec::Image { dim, .. } = resource {
+            let Some(k) = image_binding_key(image_dim_key(key, insts, plan, r, spec.stage), Some(*dim)) else { continue; };
+            *dim = image_key_dim(k, *dim);
+        }
+    }
+}
+
 /// `key_learned`; `many`: `formats_at_run_time`. Specs learned without it held whatever lay in the
 /// slots: 1,320 of 1,898 of GTA VI's large programs (2026-12-27), whose pipelines were made again
 /// in every run while its dispatches waited for a compile slot.
@@ -7541,14 +7700,242 @@ fn raw_buffers_keep_no_format_past_64_resources() {
     assert_eq!((low_bit(63), low_bit(64), low_bit(120)), (1 << 63, 0, 0));
 }
 
+/// Reference switch for comparing the same captured frame with the unchanged path.
+pub(crate) fn image_dim_keys() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_IMAGE_DIM_KEYS").ok().as_deref() != Some("0"))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ImageDimKey {
+    inst: u32,
+    dim: ImageDim,
+}
+
+// One DIM for a slot is a view contract. Mixed-DIM, multisample and written slots keep
+// their existing path; they cannot safely be reduced to one sampled view by this rule.
+fn declared_image_dim(inst: u32, stage: Stage) -> Option<ImageDimKey> {
+    let dim = match inst {
+        0 => ImageDim::D1,
+        1 => ImageDim::D2,
+        2 if stage == Stage::Compute => ImageDim::D3OrD2,
+        3 => ImageDim::Cube,
+        4 => ImageDim::D1Array,
+        5 => ImageDim::D2Array,
+        _ => return None,
+    };
+    Some(ImageDimKey { inst, dim })
+}
+
+fn image_dim_masks(insts: &[rdna::Inst], plan: &Plan) -> Vec<u8> {
+    let mut masks = vec![0u8; plan.resources.len()];
+    let mut reads = vec![false; plan.resources.len()];
+    for i in insts.iter().filter(|i| i.enc == rdna::Enc::Mimg) {
+        if let Some(&(r, _)) = plan.inst_res.get(&i.pc) {
+            if let Some(mask) = masks.get_mut(r) {
+                *mask |= 1 << i.mimg_dim();
+                let name = i.name().unwrap_or("");
+                reads[r] |= name.starts_with("image_sample") || name.starts_with("image_gather") || name.starts_with("image_load");
+            }
+        }
+    }
+    for (mask, reads) in masks.iter_mut().zip(reads) {
+        if !reads { *mask = 0; }
+    }
+    masks
+}
+
+pub(super) fn image_dim_key(key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize, stage: Stage) -> Option<ImageDimKey> {
+    if !(image_dim_keys() || image_dim_check()) || !dim_by_instructions() || plan.resources.get(r).is_none_or(|r| r.written || r.kind != ResKind::Image) { return None; }
+    thread_local! {
+        static DIMS: std::cell::RefCell<super::fx::Map<u64, Vec<u8>>> = std::cell::RefCell::new(Default::default());
+    }
+    let mask = DIMS.with(|d| {
+        let mut d = d.borrow_mut();
+        let masks = d.entry(key).or_insert_with(|| {
+            image_dim_masks(insts, plan)
+        });
+        masks.get(r).copied().unwrap_or(0)
+    });
+    (mask.count_ones() == 1).then(|| mask.trailing_zeros()).and_then(|dim| declared_image_dim(dim, stage))
+}
+
+// Cube instructions can select a cube-array slice in the high face bits.
+// Array instructions on a cube also retain cube filtering across face edges.
+// Those are real distinctions; DIM alone cannot erase them.
+pub(super) fn image_key_dim(key: ImageDimKey, bound: ImageDim) -> ImageDim {
+    match (key.inst, bound) {
+        (3, ImageDim::CubeArray) | (5, ImageDim::Cube | ImageDim::CubeArray) => bound,
+        _ => key.dim,
+    }
+}
+
+fn dim_fits_strict(inst: u32, dim: ImageDim) -> bool {
+    use ImageDim::*;
+    match dim {
+        D1 | D1Array => matches!(inst, 0 | 4),
+        D2 => matches!(inst, 1 | 2 | 5),
+        D2Array => matches!(inst, 1 | 5),
+        D3 | D3OrD2 => inst == 2,
+        Cube | CubeArray => matches!(inst, 3 | 5),
+        D2Msaa | D2MsaaArray => matches!(inst, 6 | 7),
+    }
+}
+
+pub(super) fn image_null_shape(plan_key: u64, r: usize, inst: ImageDim, key: Option<ImageDimKey>) -> Shape {
+    let (dim, class) = null_shape(plan_key, r, inst);
+    (key.map_or(dim, |k| k.dim), class)
+}
+
+pub(super) fn image_dim_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_IMAGE_DIM_CHECK").ok().as_deref() == Some("1"))
+}
+
+/// Kept only in a check build's prepared snapshot, never re-read from live guest memory.
+#[derive(Clone)]
+pub(super) struct ImageDimCheck {
+    resource: usize,
+    raw: Tsharp,
+    inst: u32,
+    was_bound: bool,
+}
+
+/// A descriptor previously admitted by the preparation, independently of the new DIM rule.
+pub(super) fn legacy_image_bound(t: &Tsharp, facts: ImageFacts, picked: bool) -> bool {
+    let Some(dim) = t.dim().filter(|_| t.has_address() && !t.is_fmask()) else { return false; };
+    let format = super::images::vk_format(t.format).is_some();
+    let shape = match facts.keyed {
+        Some(_) => matches!(dim, ImageDim::D2 | ImageDim::D2Array),
+        None => !no_texture_of(facts.dim, dim),
+    };
+    !(picked && !format || odd_null() && (!shape || !format))
+}
+
+// Unproved descriptor/instruction pairs retain their former binding and key.
+// A DIM mismatch alone is no evidence that the program never samples the slot.
+pub(super) fn image_binding_key(key: Option<ImageDimKey>, dim: Option<ImageDim>) -> Option<ImageDimKey> {
+    key.filter(|k| image_dim_keys() && dim.is_none_or(|d| {
+        // The full ODD_NULL path formerly rejected cubes under array DIM,
+        // while lean preparations retained cube filtering. Keep each path's
+        // former binding and key until this pair has its own output proof.
+        dim_fits_strict(k.inst, d) && !(k.inst == 5 && matches!(d, ImageDim::Cube | ImageDim::CubeArray))
+    }))
+}
+
+pub(super) fn keep_image_dim_check(checks: &mut Vec<ImageDimCheck>, resource: usize, raw: Tsharp, key: Option<ImageDimKey>, was_bound: bool) {
+    if image_dim_check() {
+        if let Some(key) = key { checks.push(ImageDimCheck { resource, raw, inst: key.inst, was_bound }); }
+    }
+}
+
+/// On the actual dispatch path, including reused preparations. A zero count is only an
+/// admission check; target pictures must separately match the reference path.
+pub(crate) fn check_image_dims(p: &Prepared) {
+    if !image_dim_check() { return; }
+    let mut bad = 0;
+    for c in &p.dim_checks {
+        let none = matches!(p.resources.get(c.resource), Some(Resolved::Image(t)) if !t.has_address());
+        let mismatch = c.raw.dim().is_some_and(|d| !dim_fits_strict(c.inst, d));
+        if c.was_bound && mismatch {
+            static SEEN: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashSet<(u64, usize, u32, u32)>>> = std::sync::OnceLock::new();
+            if SEEN.get_or_init(Default::default).lock().insert((p.code_hash, c.resource, c.inst, c.raw.ty)) {
+                crate::warn!("image-dim check: program {:016x}, slot {}, DIM {}, T# type {}: had an address, was bound before, is none now = {}; proposed mismatch retained = {}", p.code_hash, c.resource, c.inst, c.raw.ty, none, !none);
+            }
+        }
+        if c.was_bound && none {
+            bad += 1;
+            crate::warn!("image-dim check: cs {:#x}, slot {}, DIM {}, descriptor {:?}: bound before, now none (including descriptors rejected by DIM)", p.addr, c.resource, c.inst, c.raw.dim());
+        }
+    }
+    crate::info!("image-dim check: cs {:#x}, code {:016x}, keyed {}, checked {}, bound as none although the DIM fits = {bad}", p.addr, p.code_hash, image_dim_keys(), p.dim_checks.len());
+}
+
 /// `learned_fits` for an instruction's DIM field.
 fn dim_fits(inst: u32, dim: ImageDim) -> bool {
+    dim_fits_legacy(inst, dim)
+}
+
+fn dim_fits_legacy(inst: u32, dim: ImageDim) -> bool {
     match dim {
         ImageDim::Cube | ImageDim::CubeArray => matches!(inst, 3 | 5),
         ImageDim::D2Msaa | ImageDim::D2MsaaArray => matches!(inst, 6 | 7),
         ImageDim::D1 | ImageDim::D1Array => matches!(inst, 0 | 4),
         _ => true,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn declared_image_keys_cover_only_fitting_read_views() {
+    use ImageDim::*;
+    for (inst, key) in [(0, D1), (1, D2), (2, D3OrD2), (3, Cube), (4, D1Array), (5, D2Array)] {
+        let declared = declared_image_dim(inst, Stage::Compute).unwrap();
+        assert_eq!(declared.dim, key);
+        assert!(dim_fits_strict(inst, declared.dim));
+    }
+    assert!(declared_image_dim(6, Stage::Compute).is_none());
+    assert!(declared_image_dim(7, Stage::Compute).is_none());
+    assert!(declared_image_dim(2, Stage::Fragment).is_none());
+    for dim in [D1, D2, D3, D1Array, D2Array, D2Msaa, D2MsaaArray] {
+        assert!(!dim_fits_strict(3, dim), "{dim:?} cannot serve cube coordinates");
+    }
+    assert!(dim_fits_strict(3, CubeArray));
+    assert_eq!(image_key_dim(declared_image_dim(3, Stage::Compute).unwrap(), CubeArray), CubeArray);
+    assert_eq!(image_key_dim(declared_image_dim(5, Stage::Compute).unwrap(), Cube), Cube);
+    assert!(dim_fits_strict(5, Cube) && dim_fits_strict(5, CubeArray), "cube faces remain usable as an array");
+    assert!(dim_fits_strict(0, D1Array) && dim_fits_strict(4, D1));
+}
+
+#[test]
+fn unproved_dimension_pairs_retain_the_original_binding_key() {
+    use ImageDim::*;
+    for (inst, bound) in [(1, D3), (1, Cube), (0, D2), (3, D2Array)] {
+        let key = declared_image_dim(inst, Stage::Compute).unwrap();
+        assert!(!dim_fits_strict(inst, bound));
+        assert!(image_binding_key(Some(key), Some(bound)).is_none(), "DIM {inst} with {bound:?} keeps its former path");
+    }
+    for bound in [Cube, CubeArray] {
+        let array = declared_image_dim(5, Stage::Compute).unwrap();
+        assert!(dim_fits_strict(5, bound), "a compatible pair still needs its former filtering");
+        assert!(image_binding_key(Some(array), Some(bound)).is_none(), "DIM5 cube admission must keep its old full/lean path");
+        let cube = declared_image_dim(3, Stage::Compute).unwrap();
+        assert!(image_binding_key(Some(cube), Some(bound)).is_some());
+        assert_eq!(image_key_dim(cube, bound), bound);
+    }
+    // Independently of DIM acceptance, the previous preparation admitted an addressed
+    // 2D texture to a cube read. The audit must see it even though strict DIM rejects it.
+    let mut t = Tsharp::decode(&[0; 8]);
+    t.base = 0x10000;
+    t.ty = 9;
+    t.format = 77;
+    let facts = ImageFacts { keyed: None, sampled: true, dim: Cube, mixed: false };
+    assert!(legacy_image_bound(&t, facts, false));
+    assert!(!dim_fits_strict(3, t.dim().unwrap()));
+    t.base = 0;
+    assert!(!legacy_image_bound(&t, facts, false));
+}
+
+#[test]
+fn image_dim_masks_keep_high_slots_mixed_dims_and_queries_separate() {
+    let code = [0xf09c_0108u32, 0x00c4_070c, 0xbf81_0000];
+    let mut insts = rdna::decode_program(&code).unwrap();
+    let mut plan = rdna::analysis::analyze(&insts, 28, 0);
+    let resource = plan.inst_res[&0].0;
+    let image = plan.resources[resource].clone();
+    plan.resources.resize(72, image);
+    plan.inst_res.insert(0, (70, None));
+    let masks = image_dim_masks(&insts, &plan);
+    assert_eq!(masks[70], 1 << 1);
+    assert_eq!(masks[63], 0, "slots above 63 do not alias slot 63");
+    let mut other = insts[0];
+    other.pc = 12;
+    other.w0 = (other.w0 & !(7 << 3)) | (3 << 3);
+    insts.push(other);
+    plan.inst_res.insert(12, (70, None));
+    assert_eq!(image_dim_masks(&insts, &plan)[70], (1 << 1) | (1 << 3));
+    insts.clear();
+    assert!(image_dim_masks(&insts, &plan).iter().all(|&m| m == 0));
 }
 
 /// The first image bound as a kind its instructions cannot address sensibly (resource, DIM field,
@@ -7574,7 +7961,10 @@ fn learned_images_fit_their_instructions() {
     assert!(!dim_fits(1, ImageDim::D1) && !dim_fits(2, ImageDim::D1Array));
     assert!(!dim_fits(1, ImageDim::CubeArray) && !dim_fits(1, ImageDim::D2MsaaArray) && dim_fits(7, ImageDim::D2MsaaArray));
     assert!(dim_fits(0, ImageDim::D1) && dim_fits(4, ImageDim::D1Array));
-    assert!([ImageDim::D2, ImageDim::D2Array, ImageDim::D3].iter().all(|&d| (0..6).all(|i| dim_fits(i, d))), "left to the translation, as before");
+    assert!([ImageDim::D2, ImageDim::D2Array, ImageDim::D3].iter().all(|&d| (0..6).all(|i| dim_fits_legacy(i, d))), "unchanged reference path");
+    assert!(!dim_fits_strict(3, ImageDim::D2) && !dim_fits_strict(3, ImageDim::D2Array));
+    assert!(!dim_fits_strict(0, ImageDim::D2) && !dim_fits_strict(1, ImageDim::D3));
+    assert!(dim_fits_strict(5, ImageDim::Cube) && dim_fits_strict(2, ImageDim::D2));
 }
 
 /// (The preparation's and the lean preparation's bit of resource `i` in these masks and
@@ -8309,7 +8699,7 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
     // (Kept across runs: `gpu::trcache`.)
     // (Not for a plan with run-time images or samplers: the store never holds one with them, and one
     // kept while they were off, a default sampler in their place, has the same key.)
-    let heap = !plan.runtime_samplers.is_empty() || plan.resources.iter().any(|r| r.kind == ResKind::RuntimeImage);
+    let heap = has_runtime_heaps(plan, spec);
     let out = match (!heap).then(|| super::trcache::load(plan_key, spec_hash)).flatten() {
         Some(o) => {
             if super::trcache::verify() {
@@ -8721,6 +9111,12 @@ pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec
 }
 
 fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: &Spec) -> Result<(Vec<rdna::Inst>, Plan, Output), String> {
+    let (insts, plan) = stored_plan(code, code_hash, plan_key, key_spec)?;
+    let out = translate::translate(&insts, &plan, key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?;
+    Ok((insts, plan, out))
+}
+
+fn stored_plan(code: &[u32], code_hash: u64, plan_key: u64, key_spec: &Spec) -> Result<(Vec<rdna::Inst>, Plan), String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
@@ -8729,8 +9125,184 @@ fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: 
     if let Some(why) = refused(&plan) {
         return Err(why);
     }
-    let out = translate::translate(&insts, &plan, key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?;
-    Ok((insts, plan, out))
+    Ok((insts, plan))
+}
+
+fn has_runtime_heaps(plan: &Plan, spec: &Spec) -> bool {
+    !plan.runtime_samplers.is_empty() || plan.resources.iter().any(|r| r.kind == ResKind::RuntimeImage)
+        || spec.resources.iter().any(|r| matches!(r, ResSpec::ResidentImage { .. }))
+}
+
+/// Called in preparation workers, never in the serial work-list construction. A disabled
+/// store needs no disk result; runtime heaps have an explicit not-serializable marker.
+pub(crate) fn prepared_translation_present(code_hash: u64, spec: &Spec) -> bool {
+    let (plan, hash) = stored_spec_keys(code_hash, spec);
+    super::trcache::written(plan, hash).is_none()
+        || super::trcache::runtime_heap_translation(plan, hash)
+        || super::trcache::load(plan, hash).is_some()
+}
+
+static PREPARATION_TRANSLATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREPARATION_NOT_KEPT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(crate) fn preparation_retention_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!("{} translations not kept: run-time heaps; {} translation writes failed (pipelines still prepared)",
+        PREPARATION_NOT_KEPT[0].load(Relaxed), PREPARATION_NOT_KEPT[1].load(Relaxed))
+}
+
+fn preparation_write_warning(error: String) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if PREPARATION_NOT_KEPT[1].fetch_add(1, Relaxed) == 0 {
+        crate::warn!("precompile all: translation not kept ({error}); pipeline preparation continues");
+    }
+}
+
+fn keep_prepared_output(plan: u64, hash: u64, out: &Output) {
+    if super::trcache::written(plan, hash).is_none() { return; }
+    if out.runtime_heaps != 0 {
+        PREPARATION_NOT_KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = super::trcache::note_runtime_heap_translation(plan, hash) { preparation_write_warning(e); }
+    } else if let Err(e) = super::trcache::store_prebuilt(plan, hash, out) {
+        preparation_write_warning(e);
+    }
+}
+
+/// Keep the disk result, without retaining thousands of translations in memory. Failure to
+/// serialize or write this optional result must not prevent preparing its pipeline.
+pub(crate) fn translate_code_prepared(code: &[u32], code_hash: u64, spec: Spec) -> Result<Translated, String> {
+    let (plan_key, spec_hash) = stored_spec_keys(code_hash, &spec);
+    let (insts, plan) = stored_plan(code, code_hash, plan_key, &spec)?;
+    let out = match (!has_runtime_heaps(&plan, &spec)).then(|| super::trcache::load(plan_key, spec_hash)).flatten() {
+        Some(out) => out,
+        None => {
+            let out = translate::translate(&insts, &plan, &spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", spec.stage))?;
+            PREPARATION_TRANSLATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            keep_prepared_output(plan_key, spec_hash, &out);
+            out
+        }
+    };
+    Ok(translated(&insts, out, &Arc::new(plan), plan_key, spec_hash, spec))
+}
+
+/// A graphics recipe must leave its stages on disk even when its pipeline was held.
+pub(crate) fn keep_prepared_translation(tr: &Translated) {
+    let (plan, hash) = kept_key(tr);
+    if super::trcache::written(plan, hash).is_some() && (tr.out.runtime_heaps != 0 || super::trcache::load(plan, hash).is_none()) {
+        let mut out = tr.out.clone();
+        out.spirv = tr.spirv().into_owned();
+        keep_prepared_output(plan, hash, &out);
+    }
+}
+
+#[test]
+fn preparation_keeps_pipelines_when_translation_storage_is_unavailable() {
+    const NAME: &str = "gpu::shaders::preparation_keeps_pipelines_when_translation_storage_is_unavailable";
+    const CHILD: &str = "PRISM_PREPARATION_RETENTION_TEST";
+    let Ok(mode) = std::env::var(CHILD) else {
+        for mode in ["disabled", "heaps", "write-failure"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"]).env(CHILD, mode).status().unwrap();
+            assert!(status.success(), "retention case {mode}");
+        }
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("prism-preparation-retention-{}", std::process::id()));
+    if mode != "disabled" { super::trcache::set_dir(root.clone()); }
+    let code = [0xbf81_0000];
+    let hash = hash_words(&code);
+    let spec = Spec::compute([1, 1, 1]);
+    if mode == "disabled" {
+        assert!(prepared_translation_present(hash, &spec), "disabled store must not cause repeated preparation");
+        assert!(!translate_code_prepared(&code, hash, spec).unwrap().spirv().is_empty());
+        return;
+    }
+    assert!(!prepared_translation_present(hash, &spec));
+    let reference = translate_code_unkept(&code, hash, spec.clone()).unwrap();
+    if mode == "heaps" {
+        let op = |table: &[(u16, &str)], name: &str| table.iter().find(|(_, n)| n.split('/').next() == Some(name)).unwrap().0 as u32;
+        let code = [0x7E04_0500, 0xF40C_0401, 0xFA00_0000, 0xBF8C_C07F,
+            (0x3C << 26) | (op(rdna::tables::MIMG, "image_sample_lz") << 18) | (0xF << 8) | (1 << 3),
+            4 << 8 | 4 << 16 | 2 << 21,
+            (0x38 << 26) | (op(rdna::tables::MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+            4 << 8 | 3 << 16 | 0x80 << 24, 0xBF81_0000];
+        rdna::analysis::runtime_images_here(true);
+        let hash = hash_words(&code);
+        let insts = rdna::decode_program(&code).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 16, 0, GpuLoads::Cpu, gpu_lengths());
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let spec = Spec { user_sgprs: 16, resources: plan.resources.iter().map(|r| match r.kind {
+            ResKind::RuntimeImage => ResSpec::Image { dim: ImageDim::D2, class: rdna::translate::NumClass::Float, depth: false, order: 0 },
+            ResKind::Sampler => ResSpec::Sampler,
+            _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+        }).collect(), ..Spec::compute([64, 1, 1]) };
+        let heap = translate_code_prepared(&code, hash, spec.clone()).expect("runtime heaps must still produce pipeline input");
+        assert_ne!(heap.out.runtime_heaps, 0);
+        assert!(!heap.spirv().is_empty());
+        let (plan, sh) = stored_spec_keys(hash, &spec);
+        assert!(prepared_translation_present(hash, &spec));
+        assert!(super::trcache::runtime_heap_translation(plan, sh));
+        assert!(super::trcache::load(plan, sh).is_none());
+        assert_eq!(PREPARATION_NOT_KEPT[0].load(std::sync::atomic::Ordering::Relaxed), 1);
+        rdna::analysis::runtime_images_here(false);
+    } else {
+        assert_eq!(mode, "write-failure");
+        // A directory in place of the final file makes rename fail, even for root.
+        let dir = std::fs::read_dir(&root).unwrap().filter_map(Result::ok).find(|e| e.path().is_dir()).unwrap().path();
+        // Get the exact device-selector suffix by first writing a valid result.
+        keep_prepared_translation(&reference);
+        let file = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).find(|e| e.path().extension().is_some_and(|x| x == "tr")).unwrap().path();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let made = translate_code_prepared(&code, hash, spec).expect("write failure must not fail pipeline preparation");
+        assert_eq!(made.spirv(), reference.spirv());
+        assert_eq!(PREPARATION_NOT_KEPT[1].load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn preparation_keeps_each_variant_and_reuses_it_without_translation() {
+    const NAME: &str = "gpu::shaders::preparation_keeps_each_variant_and_reuses_it_without_translation";
+    const CHILD: &str = "PRISM_PREPARATION_DISK_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"]).env(CHILD, "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("prism-preparation-disk-{}", std::process::id()));
+    super::trcache::set_dir(root.clone());
+    let code = [0xbf81_0000]; // s_endpgm
+    let hash = hash_words(&code);
+    let mut specs: Vec<_> = [1, 2, 4, 8].map(|n| Spec::compute([n, 1, 1])).into();
+    specs.extend([Stage::Vertex, Stage::Fragment].map(|stage| Spec { stage, ..Spec::compute([1, 1, 1]) }));
+    let references: Vec<_> = specs.iter().map(|s| translate_code_unkept(&code, hash, s.clone()).unwrap()).collect();
+    for (i, (spec, reference)) in specs.iter().zip(&references).enumerate() {
+        assert!(!prepared_translation_present(hash, spec));
+        if i < 4 {
+            let prepared = translate_code_prepared(&code, hash, spec.clone()).unwrap();
+            assert_eq!(prepared.spirv(), reference.spirv());
+        } else {
+            keep_prepared_translation(reference);
+        }
+        assert!(prepared_translation_present(hash, spec));
+    }
+    let count_files = || std::fs::read_dir(&root).unwrap().filter_map(Result::ok)
+        .filter(|e| e.path().is_dir()).flat_map(|e| std::fs::read_dir(e.path()).unwrap().filter_map(Result::ok))
+        .filter(|e| e.path().extension().is_some_and(|s| s == "tr")).count();
+    assert_eq!(count_files(), specs.len());
+    assert_eq!(super::trcache::stored_count(), specs.len() as u64);
+    let before = PREPARATION_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(before, 4);
+    for (spec, reference) in specs.iter().zip(&references) {
+        let loaded = translate_code_prepared(&code, hash, spec.clone()).unwrap();
+        assert_eq!(loaded.spirv(), reference.spirv());
+    }
+    assert_eq!(PREPARATION_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed), before);
+    assert_eq!(count_files(), specs.len());
+    assert_eq!(super::trcache::stored_count(), specs.len() as u64);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -8846,11 +9418,30 @@ fn a_shifted_recipe_fits_no_plan_and_a_good_one_gives_the_sessions_key() {
     assert!(translate_code_for_spec(&code, h, shifted).is_err());
 }
 
-pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, mut key_spec: Spec) -> Result<Arc<Translated>, String> {
+pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Arc<Translated>, String> {
+    translate_code_for_spec_mode(code, code_hash, key_spec, None)
+}
+
+pub(crate) fn captured_plan_mode(tr: &Translated, code_hash: u64) -> Option<u8> {
+    let salt = tr.program_hash ^ code_hash;
+    [GpuLoads::Cpu, GpuLoads::Data, GpuLoads::Vsharps].into_iter().position(|m| salt_of(m) == salt).map(|n| n as u8)
+}
+
+fn recipe_mode(code_hash: u64, mode: Option<u8>) -> Result<GpuLoads, String> {
+    match mode {
+        None => Ok(gpu_loads(code_hash)),
+        Some(0) => Ok(GpuLoads::Cpu),
+        Some(1) => Ok(GpuLoads::Data),
+        Some(2) => Ok(GpuLoads::Vsharps),
+        Some(n) => Err(format!("unknown stored scalar-load mode {n}")),
+    }
+}
+
+pub(crate) fn translate_code_for_spec_mode(code: &[u32], code_hash: u64, mut key_spec: Spec, mode: Option<u8>) -> Result<Arc<Translated>, String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
-    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
+    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ salt_of(recipe_mode(code_hash, mode)?);
     let cached = PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned());
     // (Decoded only when needed: the plan is cached, the program here.)
     let mut insts = None;
@@ -8883,6 +9474,25 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, mut key_spec
         return Err(why);
     }
     translate_kept(0, &insts, &plan, plan_key, spec_hash, &key_spec.clone(), key_spec)
+}
+
+pub(crate) fn translate_fused_for_spec(front: &[u32], back: &[u32], source: FusedCode, mut spec: Spec, mode: Option<u8>) -> Result<Arc<Translated>, String> {
+    if hash_words(front) != source.front || hash_words(back) != source.back || spec.fused_back != source.offset as u32 {
+        return Err("fused recipe code or link offset does not match its hashes/spec".into());
+    }
+    let front = rdna::decode_program(front).map_err(|e| e.0.to_string())?;
+    let back = rdna::decode_program(back).map_err(|e| e.0.to_string())?;
+    let mut insts = rdna::pcflow::link_decoded(rdna::pcflow::front_half(&front), &[(source.offset as i64, &back[..])]).map_err(|e| e.0.to_string())?;
+    rdna::pcflow::branch_to_back_half(&mut insts, source.offset as u32);
+    let code_hash = source.hash();
+    let how = recipe_mode(code_hash, mode)?;
+    let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ salt_of(how);
+    let plan = plan_once(plan_key, || rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, how, gpu_lengths()));
+    stored_holes(&mut spec, plan_key, &plan);
+    if let Some(why) = refused(&plan) { return Err(why); }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    spec.hash(&mut h);
+    translate_kept(0, &insts, &plan, plan_key, h.finish(), &spec.clone(), spec)
 }
 
 /// `program_hash` without keeping the decoded program (`gpu::precompile`
@@ -9023,7 +9633,7 @@ fn stored_hole_bits_are_taken_only_where_they_fit_the_plan() {
         atomic: false,
         table: None,
         extent: None,
-        layout: rdna::analysis::TableLayout { start: 0, stride: 0, add: 0, count: None },
+        layout: rdna::analysis::TableLayout { start: 0, stride: 0, add: 0, count: None, r128: false },
         dim: 0,
         runtime,
         open: false,
@@ -9436,6 +10046,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         pt_linear: false,
         lds_device: false,
         pops_interlock: false,
+        ms_real: super::images::ms_real(),
         wave_sg64: false,
         pair_waves: false,
         partial: false,
@@ -9512,6 +10123,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         pt_linear: false,
         lds_device: false,
         pops_interlock: false,
+        ms_real: super::images::ms_real(),
         wave_sg64: false,
         pair_waves: false,
         partial: false,
@@ -9607,6 +10219,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         pt_linear: false,
         lds_device: false,
         pops_interlock: false,
+        ms_real: super::images::ms_real(),
         wave_sg64: false,
         pair_waves: false,
         partial: false,
@@ -9687,12 +10300,26 @@ pub(super) fn table_shape(res: &rdna::analysis::Resource, w: &[u32; 8]) -> Table
         let v = Vsharp::decode(w);
         let l = &res.layout;
         // Entries whose whole T# lies in the V#'s range.
-        let n = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
+        let n = v.extent().checked_sub(l.start as u64 + if l.r128 { 16 } else { 32 }).map_or(0, |room| room / l.stride as u64 + 1);
         let n = n.min(l.count.map_or(u64::MAX, |c| c as u64));
         cut = n > len;
         (v.base, n.min(len), false)
     };
     TableShape { tbase, n, stop, cut }
+}
+
+#[test]
+fn r128_table_keeps_the_final_sixteen_byte_descriptor() {
+    use rdna::analysis::{Prov, ResKind, Resource, TableLayout};
+    let mut r = Resource { kind: ResKind::ImageTable, dwords: vec![Prov::Const(0); 4], written: false, read: true,
+        formatted: false, atomic: false, table: None, extent: None,
+        layout: TableLayout { start: 0x80, stride: 0x3f8, add: -0x80, count: None, r128: true },
+        dim: 1, runtime: false, open: false, picked: false };
+    // A byte-addressed V# ending at the second 16-byte descriptor: the following words are absent.
+    let words = [0x1000, 1 << 16, 0x80 + 0x3f8 + 16, 0, 0, 0, 0, 0];
+    assert_eq!(table_shape(&r, &words).n, 2);
+    r.layout.r128 = false;
+    assert_eq!(table_shape(&r, &words).n, 1, "an eight-word descriptor does not fit there");
 }
 
 /// The entries of a table's T#s `read` (None: no texture) that its view can hold, the others as
@@ -9753,7 +10380,12 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
             None => tbase + tstride * k,
         };
         let mut d = [0u32; 8];
-        let ok = rd.read_into(a, &mut d);
+        let words = if res.layout.r128 { 4 } else { 8 };
+        let ok = rd.read_into(a, &mut d[..words]);
+        // (A 128-bit T#'s last four words are 0: `TableLayout::r128`.)
+        if res.layout.r128 {
+            d[4..].fill(0);
+        }
         null &= ok && d == [0; 8];
         let t = Tsharp::decode(&d);
         if ok {
@@ -10235,6 +10867,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     }
     let mut resources = pool::resolved(plan.resources.len());
     let mut res_addrs = pool::addrs(plan.resources.len());
+    let mut dim_checks = Vec::new();
     spec.resources.clear();
     spec.resources.reserve(plan.resources.len());
     let fmt_mask = if plan.resources.iter().any(|r| r.kind == ResKind::Buffer) {
@@ -10369,6 +11002,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
             ResKind::Image => {
                 let mut t = Tsharp::decode(&w);
+                let dim_info = image_dim_key(plan_key, &insts, &plan, i, spec.stage);
+                if image_dim_check() {
+                    let facts = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
+                    keep_image_dim_check(&mut dim_checks, i, t, dim_info, legacy_image_bound(&t, facts, picked));
+                }
+                let dim_key = image_binding_key(dim_info, t.dim());
                 if res.dwords.len() == 4 {
                     R128_IMAGES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if t.has_address() && t.dim().is_some() {
@@ -10385,7 +11024,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 if !res.written && (null || t.is_fmask() || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
                     let inst = image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim;
-                    let (dim, class) = null_shape(plan_key, i, inst);
+                    let (dim, class) = image_null_shape(plan_key, i, inst, dim_key);
                     spec.resources.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                     resources.push(Resolved::Image(t));
                     continue;
@@ -10409,13 +11048,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let mut by_inst = None;
                 if !res.written && odd_null() {
                     let ImageFacts { keyed, dim: inst, .. } = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
-                    let shape = match keyed {
-                        Some(_) => matches!(dim, ImageDim::D2 | ImageDim::D2Array),
-                        None => !no_texture_of(inst, dim),
+                    let shape = match (dim_key, keyed) {
+                        (Some(k), _) => dim_fits_strict(k.inst, dim),
+                        (_, Some(_)) => matches!(dim, ImageDim::D2 | ImageDim::D2Array),
+                        (_, None) => !no_texture_of(inst, dim),
                     };
                     if !shape || super::images::vk_format(t.format).is_none() {
                         ODD_NULLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let (dim, class) = null_shape(plan_key, i, inst);
+                        let (dim, class) = image_null_shape(plan_key, i, inst, dim_key);
                         spec.resources.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                         resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
                         continue;
@@ -10457,6 +11097,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 } else {
                     dim
                 };
+                let dim = dim_key.map_or(dim, |k| image_key_dim(k, dim));
                 super::lodstats::note(&t.raw);
                 // `depth` is decided below for all images at once.
                 let order = if res.written { super::images::shader_order(t.format, t.dst_sel) } else { 0 };
@@ -10473,6 +11114,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             // per workgroup layer.
             ResKind::ImageTable if res.written => {
                 let v = Vsharp::decode(&w);
+                let size = if res.layout.r128 { 16 } else { 32 };
                 let tbase = v.base;
                 let unlisted = || format!("{:?} shader {addr:#x}: image table {i} is written without a list of its entries", spec.stage);
                 let pc = res.table.ok_or_else(unlisted)?;
@@ -10484,14 +11126,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let (mut at, lead) = match plan.table_picks.get(&pc) {
                     Some(l) => {
                         let at = rd.record_picks((plan_key, pc), l, user);
-                        match l.place(32, &mut ExprReader { rd: &mut rd, user, record: FIRST_RECORD }) {
+                        match l.place(size, &mut ExprReader { rd: &mut rd, user, record: FIRST_RECORD }) {
                             Some(Some(p)) => (at, p),
                             _ => return Err(unnamed()),
                         }
                     }
                     None if by_group => {
                         let (from, step) = (res.layout.start - res.layout.first(), res.layout.stride);
-                        let last = v.extent().checked_sub(res.layout.start as u64 + 32).ok_or_else(unnamed)? / step as u64;
+                        let last = v.extent().checked_sub(res.layout.start as u64 + size as u64).ok_or_else(unnamed)? / step as u64;
                         let at: Vec<u32> = (0..=last.min(rdna::translate::IMAGE_TABLE_LEN as u64 - 1)).map(|k| from + step * k as u32).collect();
                         (at, from)
                     }
@@ -10499,7 +11141,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 };
                 let mut load = |p: u32| {
                     let mut d = [0u32; 8];
-                    rd.read_into(tbase + p as u64 + res.layout.first() as u64, &mut d).then(|| Tsharp::decode(&d))
+                    let words = if res.layout.r128 { 4 } else { 8 };
+                    rd.read_into(tbase + p as u64 + res.layout.first() as u64, &mut d[..words]).then(|| Tsharp::decode(&d))
                 };
                 let t0 = load(lead).filter(|t| t.has_address() && super::images::vk_format(t.format).is_some()).ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has no usable T#", spec.stage))?;
                 let dim = t0.dim().ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has type {}", spec.stage, t0.ty))?;
@@ -10537,6 +11180,27 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // a 32-bit mask).
                 let TableShape { tbase, n, stop, cut } = table_shape(res, &w);
                 let (mut tbase, tstride) = (tbase + res.layout.start as u64, res.layout.stride as u64);
+                #[cfg(gpu_vulkan)]
+                // The resident heap currently reads eight words; four-word entries use the CPU table reader.
+                if super::rtimages::resident_accepting() && cut && !res.written && !res.layout.r128 && res.dwords.len() == 4 && res.layout.stride >= 32
+                    && plan.runtime_samplers.is_empty()
+                    && !insts.iter().any(|x| x.enc == rdna::Enc::Mimg && x.w0 & (1 << 15) != 0)
+                    && !insts.iter().any(|x| x.enc == rdna::Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|&(r, _)| plan.resources[r].kind == ResKind::ImageTable) && (x.mimg_dim() == 3 || x.mimg_dim() >= 6))
+                    && plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).all(|r| !r.written && !r.layout.r128 && r.dwords.len() == 4 && r.layout.stride >= 32 && !r.table.and_then(|pc| plan.table_picks.get(&pc)).is_some_and(|p| p.by_branch()))
+                {
+                    let v = Vsharp::decode(&w);
+                    let base = v.base.checked_add(res.layout.start as u64).ok_or("resident table base overflow")?;
+                    let count = v.extent().checked_sub(res.layout.start as u64 + 32).map_or(0, |n| n / res.layout.stride as u64 + 1);
+                    let count = u32::try_from(count).map_err(|_| "resident table count overflow")?;
+                    let table = super::residenttables::Table::new(base, count, res.layout.stride)?;
+                    let dim = insts.iter().find(|x| x.enc == rdna::Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|y| y.0 == i)).map(|x| x.mimg_dim()).unwrap_or(1);
+                    let dim = match dim { 0 => ImageDim::D1, 2 => ImageDim::D3, 4 => ImageDim::D1Array, 5 => ImageDim::D2Array, _ => ImageDim::D2 };
+                    let class = guess_image_class(&insts, &plan, i);
+                    spec.resources.push(ResSpec::ResidentImage { dim, class });
+                    resources.push(Resolved::ResidentTable { base: table.base(), count: table.count(), stride: table.stride(), class: translate::runtime_heap_class(dim, class) });
+                    continue;
+                }
+
                 // Entries that a draw's records name, wherever they lie in the table (a title's
                 // thousands of textures).
                 let pick = res.table.and_then(|pc| plan.table_picks.get(&pc));
@@ -10599,7 +11263,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let picked = match picked {
                     None if pool || cut && learn && super::tune::learn_tables() > 0 => {
                         let v = Vsharp::decode(&w);
-                        let entries = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
+                        let entries = v.extent().checked_sub(l.start as u64 + if l.r128 { 16 } else { 32 }).map_or(0, |room| room / l.stride as u64 + 1);
                         let (k, p, g) = super::tablelearn::list((plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), (entries, offset), super::tablelearn::most_growth(&plan));
                         number = k;
                         growth = growth.max(g);
@@ -10936,7 +11600,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let prepared = Prepared {
         stage: spec.stage,
         addr,
-        found: Arc::new(Found { insts, tr, resources, res_addrs, reads, words, unread, data_loads }),
+        found: Arc::new(Found { insts, tr, resources, res_addrs, reads, words, unread, data_loads, dim_checks }),
         sgpr_data,
         user: UserData::new(user),
         map_gen,
@@ -11025,9 +11689,38 @@ fn a_vertex_snapshot_holds_what_its_preparation_reads() {
 /// `Spec::ps_input_addr` from the context registers: SPI_PS_INPUT_ADDR with the front-face input's
 /// form beside it (`translate::PS_FRONT_FACE_ALL_BITS`), where the input is read.
 fn ps_input_addr(ctx: &dyn Fn(u32) -> u32) -> u32 {
-    let addr = ctx(SPI_PS_INPUT_ADDR);
-    if addr & 1 << 12 != 0 && ctx(SPI_BARYC_CNTL) & 1 << 24 != 0 { addr | translate::PS_FRONT_FACE_ALL_BITS } else { addr }
+    ps_input_addr_with(ctx, super::images::ms_real())
 }
+
+/// `ps_input_addr` with `tune msaa_real` given (`ms`).
+fn ps_input_addr_with(ctx: &dyn Fn(u32) -> u32, ms: bool) -> u32 {
+    let addr = ctx(SPI_PS_INPUT_ADDR);
+    let addr = if addr & 1 << 12 != 0 && ctx(SPI_BARYC_CNTL) & 1 << 24 != 0 { addr | translate::PS_FRONT_FACE_ALL_BITS } else { addr };
+    // (With `tune msaa_real`, a program reading ANCILLARY gets the sample only where the draw
+    // iterates its samples, `translate::PS_ITER_SAMPLES`: otherwise once a pixel, sample 0.)
+    if addr & 1 << 13 != 0 && ms {
+        let iter = iterates_samples(ctx(PA_SC_MODE_CNTL_1), ctx(DB_EQAA));
+        PS_ANCILLARY_ITER[iter as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if iter {
+            return addr | translate::PS_ITER_SAMPLES;
+        }
+    }
+    addr
+}
+
+const PA_SC_MODE_CNTL_1: u32 = 0x28A4C;
+const DB_EQAA: u32 = 0x28804;
+
+/// Whether a draw's pixel programs run once a sample: PA_SC_MODE_CNTL_1 PS_ITER_SAMPLE (bit 16,
+/// the switch) with DB_EQAA PS_ITER_SAMPLES (bits 4-6, log2 of the samples iterated) not 0. (MW4
+/// keeps PS_ITER_SAMPLES at 2 in every 4x draw and turns the switch on and off by draw.)
+pub(crate) fn iterates_samples(mode_cntl_1: u32, eqaa: u32) -> bool {
+    mode_cntl_1 >> 16 & 1 != 0 && eqaa >> 4 & 7 != 0
+}
+
+/// Pixel-program preparations reading ANCILLARY with `tune msaa_real`, [once a pixel, once a
+/// sample] (`iterates_samples`).
+pub(crate) static PS_ANCILLARY_ITER: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 #[cfg(test)]
 mod front_face_tests {

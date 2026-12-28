@@ -745,12 +745,15 @@ pub struct TableLayout {
     pub add: i32,
     /// The only entries loads pick (a constant offset: one).
     pub count: Option<u32>,
+    /// 128-bit T#s (MIMG R128): an entry is its first 16 bytes, words 4-7 read as 0 whatever
+    /// follows them (records whose next fields are not a T#'s: a decal list's).
+    pub r128: bool,
 }
 
 impl Default for TableLayout {
     /// T#s one after the other.
     fn default() -> Self {
-        TableLayout { start: 0, stride: 32, add: 0, count: None }
+        TableLayout { start: 0, stride: 32, add: 0, count: None, r128: false }
     }
 }
 
@@ -761,14 +764,14 @@ impl TableLayout {
     fn of(pointer: bool, at: u32, constant: Option<u32>, first: u32, multiple: u32) -> Self {
         let f = 4 * first;
         match constant {
-            Some(c) if !pointer => return TableLayout { start: c.wrapping_add(f), stride: 32, add: (c as i32).wrapping_neg(), count: Some(1) },
+            Some(c) if !pointer => return TableLayout { start: c.wrapping_add(f), stride: 32, add: (c as i32).wrapping_neg(), count: Some(1), r128: false },
             _ => {}
         }
         let at = if pointer { 0 } else { at };
         if multiple > 32 {
-            return TableLayout { start: at.wrapping_add(f), stride: multiple, add: (at as i32).wrapping_neg(), count: None };
+            return TableLayout { start: at.wrapping_add(f), stride: multiple, add: (at as i32).wrapping_neg(), count: None, r128: false };
         }
-        TableLayout { start: at.wrapping_add(f) % 32, stride: 32, add: f as i32, count: None }
+        TableLayout { start: at.wrapping_add(f) % 32, stride: 32, add: f as i32, count: None, r128: false }
     }
 
     /// The byte of its load that the T# begins at, for a load at a run-time offset.
@@ -3281,11 +3284,13 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 }
             }
             // A whole T# from one table load: an image table.
-            // (Or one of several descriptors a wider load reads.)
+            // (Or one of several descriptors a wider load reads; a 128-bit T#, R128: its four
+            // words from the load, the rest 0 above.)
+            let r128 = ins.mimg_r128();
             let table = match dwords.first() {
-                Some(&Prov::Table(pc, first)) if dwords.iter().enumerate().all(|(k, p)| *p == Prov::Table(pc, first + k as u8)) => plan.table_loads.get(&pc).cloned().map(|v| {
+                Some(&Prov::Table(pc, first)) if dwords.iter().enumerate().all(|(k, p)| *p == Prov::Table(pc, first + k as u8) || r128 && k >= 4 && *p == Prov::Const(0)) => plan.table_loads.get(&pc).cloned().map(|v| {
                     let (at, constant, multiple) = plan.table_offsets.get(&pc).copied().unwrap_or((0, None, 1));
-                    (pc, TableLayout::of(v.len() == 2, at, constant, first as u32, multiple), v)
+                    (pc, TableLayout { r128, ..TableLayout::of(v.len() == 2, at, constant, first as u32, multiple) }, v)
                 }),
                 _ => None,
             };
@@ -3415,7 +3420,7 @@ mod tests {
             assert!(plan.errors.is_empty(), "{:?}", plan.errors);
             plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).map(|r| r.layout).collect()
         };
-        let at = |start, stride, add, count| TableLayout { start, stride, add, count };
+        let at = |start, stride, add, count| TableLayout { start, stride, add, count, r128: false };
         assert_eq!(tables(&words), [at(0, 0x1b8, 0, None), at(32, 0x1b8, 0, None)]);
         // The same loads 0x28 bytes into the structure.
         let mut inner = words;
@@ -3428,6 +3433,16 @@ mod tests {
         // A constant offset (no offset register): that entry alone.
         unknown[1] = 0xfa000148;
         assert_eq!(tables(&unknown), [at(0x148, 32, -0x148, Some(1)), at(0x168, 32, -0x148, Some(1))]);
+        // 128-bit T#s (R128, a decal list's records): the same tables, entries of four words.
+        let mut r128 = words;
+        r128[4] |= 1 << 15;
+        r128[6] |= 1 << 15;
+        let wide = |l: TableLayout| TableLayout { r128: true, ..l };
+        assert_eq!(tables(&r128), [wide(at(0, 0x1b8, 0, None)), wide(at(32, 0x1b8, 0, None))]);
+        // Four-word descriptors in records of 0x3f8 bytes, not packed eight-word T#s.
+        // One load of four words at 0x80 in each record; adjacent fields are not image words.
+        let record = [0x9356ff53, 0x3f8, 0xf4280012, 0xac000080, 0xf09c8108, 0x0100070c, 0xbf810000];
+        assert_eq!(tables(&record), [wide(at(0x80, 0x3f8, -0x80, None))]);
     }
 
     /// An S# read from a buffer of descriptors (an engine's sampler block): its words lie behind
@@ -4647,4 +4662,12 @@ mod tests {
         assert_eq!(words, (0..8).map(|k| Some(0xa0 + k)).collect::<Vec<_>>());
     }
 
+}
+
+#[test]
+fn r128_record_table_uses_the_record_stride() {
+    let words = [0x9356ff53, 0x3f8, 0xf4280012, 0xac000080, 0xf09c8108, 0x0100070c, 0xbf810000];
+    let plan = analyze(&crate::decode_program(&words).unwrap(), 32, 8);
+    assert!(plan.errors.is_empty(), "four-word record descriptors must resolve: {:?}", plan.errors);
+    assert!(plan.resources.iter().any(|r| r.kind == ResKind::ImageTable && r.layout.stride == 0x3f8 && r.layout.start == 0x80));
 }

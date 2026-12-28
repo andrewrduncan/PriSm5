@@ -730,6 +730,13 @@ fn init_inner() -> Result<(), String> {
         let dev_has = |n: &CStr| dev_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
         #[cfg(target_os = "linux")]
         let image_export = image_export::device_extensions(&instance, pdev, props.vendor_id, &dev_has, &mut dexts);
+        // Stencil export for feeding a multisampled stencil from its colour view in one draw
+        // (`Exec::feed_stencil`), only with `tune msaa_real`: without it eight draws, one a bit.
+        // (Off, the device's extensions and so its pipelines' contract stay as they were.)
+        if crate::gpu::tune::msaa_real() && dev_has(ash::ext::shader_stencil_export::NAME) {
+            dexts.push(ash::ext::shader_stencil_export::NAME.as_ptr());
+            STENCIL_EXPORT.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         // (M7a GPU edges: the batch timeline exported, native timelines imported.)
         if external_edges() && dev_has(ash::khr::external_semaphore_fd::NAME) && !dexts.iter().any(|&e| CStr::from_ptr(e) == ash::khr::external_semaphore_fd::NAME) {
             dexts.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
@@ -1252,6 +1259,8 @@ fn init_inner() -> Result<(), String> {
         // Clip and cull distances that vertices export (`rdna::translate::clip_bits`).
         let distances = core.shader_clip_distance != 0 && core.shader_cull_distance != 0 && std::env::var("DS_CLIP_DISTANCES").ok().as_deref() != Some("0");
         crate::gpu::shaders::CLIP_DISTANCES.store(distances, std::sync::atomic::Ordering::Relaxed);
+        // Multisampled targets (`tune msaa_real`): stored by sample where the device can.
+        crate::gpu::images::MS_STORAGE.store(core.shader_storage_image_multisample != 0 && core.sample_rate_shading != 0, std::sync::atomic::Ordering::Relaxed);
         // Gathers with offsets declare ImageGatherExtended (the validation
         // layer reported every such module without it).
         let mut features = vk::PhysicalDeviceFeatures::default()
@@ -1278,6 +1287,7 @@ fn init_inner() -> Result<(), String> {
             .fragment_stores_and_atomics(core.fragment_stores_and_atomics != 0)
             .multi_draw_indirect(core.multi_draw_indirect != 0)
             .sample_rate_shading(core.sample_rate_shading != 0)
+            .shader_storage_image_multisample(core.shader_storage_image_multisample != 0)
             .shader_float64(float64)
             .shader_clip_distance(distances)
             .shader_cull_distance(distances)
@@ -4345,6 +4355,8 @@ mod validation_switch_tests {
 pub static DEPTH_BOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether the device has fillModeNonSolid (line and point polygon modes; enabled when present).
 pub static FILL_NON_SOLID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The device writes a fragment's stencil value (VK_EXT_shader_stencil_export, enabled with `tune msaa_real`).
+pub static STENCIL_EXPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the device taken has video memory of its own (a discrete card): the mirror's slots
 /// are on by default there alone (`resident::slots_wanted`).

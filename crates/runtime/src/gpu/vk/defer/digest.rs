@@ -174,6 +174,29 @@ pub(crate) fn register_internal_compute(
     ids.pipelines.insert(pipeline, d.finish());
 }
 
+pub(crate) fn register_internal_graphics(pipeline: vk::Pipeline, layout: vk::PipelineLayout, b: &crate::gpu::hal::vulkan_gpu::OwnGfx<'_>) {
+    if !crate::gpu::replay::digest_enabled() { return; }
+    let mut ids = IDENTITIES.lock();
+    let ids = ids.get_or_insert_with(Identities::default);
+    let Some(&layout) = ids.layouts.get(&layout) else {
+        ids.pipelines.remove(&pipeline);
+        return;
+    };
+    let mut d = Digest::new();
+    d.bytes(b"internal-graphics-v1");
+    d.u64(layout);
+    d.words(b.vs);
+    d.words(b.fs);
+    d.u64(b.colors.len() as u64);
+    for c in b.colors { d.u32(c.as_raw() as u32); }
+    d.u32(b.depth.as_raw() as u32);
+    d.u32(b.samples);
+    d.u32(u32::from(b.per_sample));
+    d.u32(b.stencil.map_or(u32::MAX, |(c, o)| (c as u32) << 8 | o as u32));
+    d.u32(b.depth_test.map_or(u32::MAX, |c| c as u32));
+    ids.pipelines.insert(pipeline, d.finish());
+}
+
 pub(super) fn forget_pipeline(handle: vk::Pipeline) {
     if !crate::gpu::replay::digest_enabled() { return; }
     if let Some(ids) = IDENTITIES.lock().as_mut() { ids.pipelines.remove(&handle); }
@@ -670,6 +693,12 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
             image_identity(d, &mut incomplete, image);
             buffer_identity(d, &mut incomplete, buffer, 0);
             unresolved!("image copy fields");
+        }
+        Op::ResolveImage(src, a, dst, b, regions) => {
+            tag!("ResolveImage", a.as_raw(), b.as_raw(), regions.n);
+            image_identity(d, &mut incomplete, src);
+            image_identity(d, &mut incomplete, dst);
+            unresolved!("image resolve fields");
         }
         Op::UpdateBuffer(buffer, offset, span) => {
             tag!("UpdateBuffer", offset);

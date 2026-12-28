@@ -75,6 +75,13 @@ pub fn compiling_source() -> u64 {
     compiling()
 }
 
+/// Pipelines compiled from source so far, quiet threads' left out ([`compiling_quiet`]).
+pub fn source_builds() -> u64 {
+    SOURCE_BUILT.load(Ordering::Relaxed)
+}
+
+static SOURCE_BUILT: AtomicU64 = AtomicU64::new(0);
+
 /// Pipelines being compiled from source now on quiet threads (`quiet_thread`), which
 /// [`compiling`] leaves out.
 pub fn compiling_quiet() -> u64 {
@@ -1570,6 +1577,9 @@ fn create_pipeline_now(
             if result.is_ok() && let Some(source_time) = source_time {
                 source_time.set(elapsed);
             }
+            if !QUIET.with(|q| q.get()) {
+                SOURCE_BUILT.fetch_add(1, Ordering::Relaxed);
+            }
             SOURCE_CALLS.fetch_add(1, Ordering::Relaxed);
             SOURCE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -2436,6 +2446,28 @@ fn sim_refuse() -> bool {
 
 /// This device's name and pipeline cache id (`vk::init`): the store's binary mode is theirs.
 static IDENTITY: OnceLock<(String, String)> = OnceLock::new();
+
+fn checked_preparation_identity(actual: String, expected: Option<&str>) -> Result<String, String> {
+    if expected.is_some_and(|wanted| wanted != actual) {
+        return Err(format!("preparation pipeline identity {actual:?} differs from the game's {expected:?}"));
+    }
+    Ok(actual)
+}
+
+/// The standalone compiler must use the device and driver the game uses.
+pub(super) fn preparation_identity(expected: Option<&str>) -> Result<String, String> {
+    let (device, cache) = IDENTITY.get().ok_or("pipeline store identity was not initialized")?;
+    checked_preparation_identity(format!("{device}; {cache}"), expected)
+}
+
+#[test]
+fn preparation_refuses_another_game_identity() {
+    let actual = "device; driver-a".to_string();
+    assert!(checked_preparation_identity(actual.clone(), Some("device; driver-a")).is_ok());
+    assert!(checked_preparation_identity(actual.clone(), Some("device; driver-b")).is_err());
+    assert!(checked_preparation_identity(actual.clone(), Some("other-device; driver-a")).is_err());
+    assert!(checked_preparation_identity(actual, None).is_ok());
+}
 
 pub fn set_identity(device: &str, cache_id: &str) {
     crate::info!("pipeline store identity: {device}; {cache_id}; {:?}", DIR.get());

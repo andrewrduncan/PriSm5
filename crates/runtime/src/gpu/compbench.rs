@@ -14,6 +14,80 @@
 
 use std::time::Instant;
 
+pub(crate) const PREPARATION_ENV: &[&str] = &[
+    "DS_PLAIN_MODES", "DS_MAX_RECONV", "DS_NAN_PRESERVE", "DS_PER_LANE", "DS_SG_APPENDS",
+    "DS_MARKS_PART", "DS_IMG_DIM_INST", "DS_FMT_SEED", "DS_FMT_RT_ONLY",
+    "DS_PIPELINE_BINARIES", "DS_PB_NO_INTERNAL", "DS_PIPELINE_STATS", "DS_PUSH_DESC",
+    "DS_SUBGROUP32", "DS_BARY_GS", "DS_GPU_COMPAT", "DS_OUTPUT_SIZE", "DS_RENDER_SIZE",
+    "DS_WAIT_IDLE", "DS_PIXEL_INTERLOCK",
+    "DS_BATCH_CS",
+    "DS_BVH_MISS",
+    "DS_DEPTH_SIDE",
+    "DS_DUAL_SOURCE",
+    "DS_GPU_DATA_LOADS",
+    "DS_GPU_LENGTHS",
+    "DS_GPU_PERDRAW",
+    "DS_GPU_VSHARP",
+    "DS_GPU_VSHARPS",
+    "DS_IMAGE_DIM_KEYS",
+    "DS_LOCKSTEP_FREE",
+    "DS_LOCKSTEP_HASHES",
+    "DS_LOD_CS",
+    "DS_LOD_CS_WAIT",
+    "DS_LOD_LATE",
+    "DS_LOD_SKIP",
+    "DS_LOD_STATS",
+    "DS_NULL_FMT",
+    "DS_NULL_SHAPE",
+    "DS_ODD_NULL",
+    "DS_NGG_TRIS",
+    "DS_PARTIAL_GROUPS",
+    "DS_PAIR_WAVES",
+    "DS_PICKED_WRITES",
+    "DS_RUNTIME_BUFFER_WRITES",
+    "DS_UNBATCH_TESS_MORPH_INTERIOR",
+    "DS_VS_OUTLIER",
+    "DS_VS_OUTLIER_LOW",
+    "DS_BATCH_CS_ONLY",
+    "DS_BATCH_CS_SKIP",
+    "DS_RT_HW",
+    "DS_TR_SET",
+    "DS_SGPR_PC",
+    "DS_SGPR_UBO",
+    "DS_LEARN_TABLES",
+    "DS_PREP_POOL",
+    "DS_LEAN",
+    "DS_LEAN_EXPR",
+    "DS_LEAN_PAIR",
+    "DS_LEAN_POS",
+    "DS_LEAN_RUNTIME",
+    "DS_GS_MESH",
+    "DS_NOOP_PS",
+    "DS_RAYS",
+    "DS_TESS",
+    "DS_WRITE_MARKS",
+    "DS_CMP_EMULATE",
+    "DS_REG_VARS",
+    "DS_MARKS_LEAN",
+    "DS_MARK_TOUCH",
+    "DS_TR_BALLAST",
+    "DS_OPEN_GROW",
+    "DS_EARLY_AUTO",
+];
+
+/// Player choices that can change shader specs or the pipeline creation contract.
+pub(crate) fn preparation_switch(key: &str) -> bool {
+    PREPARATION_ENV.contains(&key) || super::trcache::TRANSLATOR_ENV.contains(&key) || key.starts_with("RDNA_")
+}
+
+fn preparation_selectors() -> Vec<(String, String)> {
+    let mut vars: Vec<_> = std::env::vars().filter(|(k, _)| preparation_switch(k)
+        || matches!(k.as_str(), "VK_DRIVER_FILES" | "VK_ICD_FILENAMES" | "MESA_VK_DEVICE_SELECT" | "AMD_VULKAN_ICD")
+        || k.starts_with("RADV_")).collect();
+    vars.sort();
+    vars
+}
+
 /// `DS_CB_GUESS=1`: no compiles; every learned compute program's spec
 /// guessed as from its shader object (`shaders::guess_compute_spec`, with
 /// its learned RSRC2 and thread-group size) and compared with what its
@@ -116,7 +190,7 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
             let mut actual = spec.clone();
             actual.code_base = guess.code_base;
             // (Keyed as a preparation keys it now.)
-            super::shaders::key_learned(h, &insts, &plan, &mut actual.resources);
+            super::shaders::key_learned_spec(h, &insts, &plan, &mut actual);
             {
                 let mut g = guess.clone();
                 if g.lod_stats && !g.batched && super::shaders::cs_lod_rotation() && !actual.lod_stats {
@@ -195,7 +269,7 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
                         // plan's count: this one an older build's.)
                         let stale = specs.iter().any(|o| o.resources.len() == g2.resources.len());
                         *other_why.entry(if stale { "resource count (another spec of the program has the plan's)" } else { "resource count" }).or_default() += 1;
-                        let kinds = |v: &[ResSpec]| v.iter().map(|r| match r { ResSpec::Buffer { .. } => 'b', ResSpec::Image { .. } => 'i', ResSpec::Sampler => 's', ResSpec::TexelSampler => 't', ResSpec::Global => 'g' }).collect::<String>();
+                        let kinds = |v: &[ResSpec]| v.iter().map(|r| match r { ResSpec::Buffer { .. } => 'b', ResSpec::Image { .. } => 'i', ResSpec::Sampler => 's', ResSpec::TexelSampler => 't', ResSpec::Global => 'g', ResSpec::ResidentImage { .. } => 'h' }).collect::<String>();
                         *pairs.entry(format!("resources {} -> {}", kinds(&g2.resources), kinds(&actual.resources))).or_default() += 1;
                     } else if g2.wave64 != actual.wave64 {
                         *other_why.entry("wave64").or_default() += 1;
@@ -567,7 +641,7 @@ fn spec_hash(s: &rdna::translate::Spec) -> u64 {
 }
 
 /// `--precompile-all [threads]`: every compute program of the game's shader
-/// files with a shader object (`bundle_compute`) is translated (not kept)
+/// files with a shader object (`bundle_compute`) has its translation kept on disk
 /// and its pipeline made through the pipeline store under the key its
 /// dispatches look up, the largest first, on `threads` threads (default 8):
 /// later sessions then find it instead of compiling it at the program's
@@ -582,9 +656,23 @@ fn spec_hash(s: &rdna::translate::Spec) -> u64 {
 /// date, the counts, the device and its driver, for which the pipelines hold).
 pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Option<&std::path::Path>, marker: Option<&std::path::Path>) -> i32 {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    super::compile::preparing_only();
     if let Err(e) = crate::gpu::hal::init() {
         crate::error!("precompile all: Vulkan: {e}");
         return 2;
+    }
+    #[cfg(gpu_vulkan)]
+    {
+        println!("preparation selectors: {:?}", preparation_selectors());
+        let expected = std::env::var("DS_PREPARE_EXPECT_IDENTITY").ok();
+        match super::pcache::preparation_identity(expected.as_deref()) {
+            Ok(identity) => println!("pipeline store identity: {identity}"),
+            Err(e) => {
+                crate::error!("precompile all: {e}");
+                eprintln!("precompile all: {e}");
+                return 2;
+            }
+        }
     }
     super::fixedva::init();
     let t_all = Instant::now();
@@ -802,6 +890,7 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
         compile_ns.load(Relaxed) as f64 / 1e9,
         failed.load(Relaxed)
     );
+    crate::info!("precompile all: {}", super::shaders::preparation_retention_line());
     if let Some(p) = progress {
         let _ = std::fs::write(p, format!("{} {}\n{} {}\n", all, all, total_words, total_words));
     }
@@ -880,12 +969,15 @@ fn work_item(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64,
         // (One the store holds, as an earlier stage of the shader preparation left it: its key
         // looked up before translating, `shaders::translate_code_unkept`'s.)
         let plan_key = h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56;
-        if store_trusted() && super::exec::compute_key_prepared(plan_key ^ spec_hash(spec).rotate_left(1)) {
+        let pipeline_held = store_trusted() && super::exec::compute_key_prepared(plan_key ^ spec_hash(spec).rotate_left(1));
+        if pipeline_held && super::shaders::prepared_translation_present(*h, spec) {
             STORED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return (0, *n as u64, true);
         }
         let t = Instant::now();
-        let r = super::shaders::translate_code_unkept(code, *h, spec.clone()).and_then(|tr| super::exec::store_compute_pipeline(&tr));
+        let r = super::shaders::translate_code_prepared(code, *h, spec.clone()).and_then(|tr| {
+            if pipeline_held { Ok(std::time::Duration::ZERO) } else { super::exec::store_compute_pipeline(&tr) }
+        });
         match r {
             Ok(d) => (d.as_nanos() as u64, *n as u64, true),
             Err(e) => {
@@ -1143,12 +1235,9 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         recipes.truncate(n);
         crate::warn!("precompile all: DS_PRECOMPILE_LIMIT={n}: the list cut to its first {n} compute and graphics items (a test)");
     }
-    // (Those the store holds, as an earlier step of the shader preparation left them, out: the
-    // list and its progress are the work left. `work_item` looks again for those made since.)
+    // Translation validation inflates and decodes a module: do it in work_item's workers,
+    // after progress starts, instead of serially scanning thousands of files here.
     let listed = progs.len();
-    if store_trusted() {
-        progs.retain(|(h, _, spec, _)| !super::exec::compute_key_prepared(h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ spec_hash(spec).rotate_left(1)));
-    }
     let held = listed - progs.len();
     // (`DS_PREPARE_RECENT=1`: only the compute pipelines recent sessions used (`pipeuse::recent`,
     // `DS_PIPE_RECENT` sessions) and no graphics: after an update that translates differently, what
@@ -1510,7 +1599,7 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
             let learned = spec.resources.clone();
             // (Their single formats noted first, as the title's load does.)
             super::shaders::seed_formats(*h, &specs.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
-            super::shaders::key_learned(*h, &insts, &plan, &mut spec.resources);
+            super::shaders::key_learned_spec(*h, &insts, &plan, &mut spec);
             if std::env::var("DS_CB_FORMATS").ok().as_deref() == Some("1") {
                 for (r, l) in spec.resources.iter_mut().zip(learned.iter()) {
                     if matches!(r, rdna::translate::ResSpec::Buffer { format, .. } if *format == rdna::translate::FORMAT_RT) {

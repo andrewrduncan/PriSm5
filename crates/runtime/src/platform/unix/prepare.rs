@@ -207,18 +207,16 @@ pub fn validate_child(root: &Path, paths: &dsconfig::paths::Paths) -> Result<(),
 
 // Keep player translation choices through the isolated child environment. The parent has
 // already applied diagnostics.txt, with explicit environment variables taking precedence.
-const POLICY_ENV: &[&str] = &[
-    "DS_PLAIN_MODES", "DS_MAX_RECONV", "DS_NAN_PRESERVE", "DS_PER_LANE", "DS_SG_APPENDS",
-    "DS_MARKS_PART", "DS_IMG_DIM_INST", "DS_FMT_SEED", "DS_FMT_RT_ONLY",
-    "DS_PIPELINE_BINARIES", "DS_PB_NO_INTERNAL", "DS_PIPELINE_STATS", "DS_PUSH_DESC",
-    "DS_SUBGROUP32", "DS_BARY_GS", "DS_GPU_COMPAT", "DS_OUTPUT_SIZE", "DS_RENDER_SIZE",
-    "DS_WAIT_IDLE", "DS_PIXEL_INTERLOCK",
-];
 fn policy_switch(key: &str) -> bool {
-    POLICY_ENV.contains(&key) || crate::gpu::trcache::TRANSLATOR_ENV.contains(&key) || key.starts_with("RDNA_")
+    crate::gpu::compbench::preparation_switch(key)
 }
 fn child_switch(key: &str) -> bool {
-    policy_switch(key) || ["DS_PREPARE_LEVELS", "DS_PREPARE_TOUR", "DS_PREPARE_SHOTS", "DS_READONLY_ROOTS", "DS_COMPILE_WORKERS", "DS_COMPILE_AHEAD", "DS_PRECOMPILE_WORKERS", "DS_ASYNC_GFX_WORKERS", "DS_RELAY_FPS_LIMIT", "DS_RELAY_STOP_FILE", "DS_LINUX_WRITE_WATCH", "DS_LINUX_IO_HISTORY", "DS_LINUX_ARMING", "DS_FE2_ARM_GPU", "DS_REMAP_RANGE_GATE", "DS_RANGED_TAKES"].contains(&key)
+    policy_switch(key) || ["DS_PREPARE_EXPECT_IDENTITY", "DS_PREPARE_LEVELS", "DS_PREPARE_TOUR", "DS_PREPARE_SHOTS", "DS_READONLY_ROOTS", "DS_COMPILE_WORKERS", "DS_COMPILE_AHEAD", "DS_PRECOMPILE_WORKERS", "DS_ASYNC_GFX_WORKERS", "DS_RELAY_FPS_LIMIT", "DS_RELAY_STOP_FILE", "DS_LINUX_WRITE_WATCH", "DS_LINUX_IO_HISTORY", "DS_LINUX_ARMING", "DS_FE2_ARM_GPU", "DS_REMAP_RANGE_GATE", "DS_RANGED_TAKES"].contains(&key)
+}
+fn filter_child_environment(cmd: &mut Command, switches: impl IntoIterator<Item = std::ffi::OsString>) {
+    for k in switches {
+        if k.to_string_lossy().starts_with("DS_") && !child_switch(&k.to_string_lossy()) { cmd.env_remove(k); }
+    }
 }
 fn policy_identity(mut switches: Vec<(String, String)>, settings: &str, display: &[u8]) -> Result<String, String> {
     switches.retain(|(k, _)| policy_switch(k));
@@ -233,15 +231,14 @@ fn policy_identity(mut switches: Vec<(String, String)>, settings: &str, display:
 /// parts) the pipeline store's checks (Vulkan: they record the driver, whose change replays the
 /// tour), the new game, the compile stage and the tour's parts.
 fn stages(tour: bool, parts: usize, probe: bool) -> Vec<String> {
-    if !tour { return vec!["compile".into()]; }
     let mut stages: Vec<String> = Vec::new();
     if cfg!(gpu_vulkan) {
         if probe { stages.push("check-probe".into()); }
         stages.extend(["check-write".into(), "check-read".into()]);
     }
-    stages.push("newgame".into());
+    if tour { stages.push("newgame".into()); }
     stages.push("compile".into());
-    stages.extend((1..=parts).map(|i| format!("tour-{i}")));
+    if tour { stages.extend((1..=parts).map(|i| format!("tour-{i}"))); }
     stages
 }
 
@@ -350,8 +347,12 @@ fn run_in(app: &Path, threads: u32, seconds: u64, root: Option<&Path>, tour: boo
             let log_path = root.join(format!("{stage}-{attempt}.log"));
             let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
             let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-            for (k, _) in std::env::vars_os() {
-                if k.to_string_lossy().starts_with("DS_") && !child_switch(&k.to_string_lossy()) { cmd.env_remove(k); }
+            filter_child_environment(&mut cmd, std::env::vars_os().map(|(k, _)| k));
+            if cfg!(gpu_vulkan) && stage == "compile" {
+                let requested = std::env::var("DS_PREPARE_EXPECT_IDENTITY").ok();
+                let expected = requested.as_deref().or_else(|| state.driver.as_ref().and_then(serde_json::Value::as_str))
+                    .ok_or("preparation has no checked game pipeline identity")?;
+                cmd.env("DS_PREPARE_EXPECT_IDENTITY", expected);
             }
             cmd.args([std::ffi::OsStr::new("--app"), game.app.as_os_str()]).arg("--offscreen")
                 .env("DSPORT_HOME", &user).env("DS_LINUX_SHADER_CACHE", &shaders)
@@ -519,6 +520,19 @@ mod tests {
         assert_ne!(base, policy_identity(vec![], "Setting_PC_RenderScale=5", b"").unwrap());
     }
     #[test]
+    fn key_switches_survive_in_the_child_but_unknown_switches_do_not() {
+        use std::ffi::{OsStr, OsString};
+        let keys = ["DS_IMAGE_DIM_KEYS", "DS_ODD_NULL", "DS_NULL_SHAPE", "DS_LOD_STATS", "DS_RT_HW",
+            "DS_GPU_LENGTHS", "DS_PAIR_WAVES", "VK_DRIVER_FILES", "RADV_PERFTEST", "DS_UNKNOWN_PREPARATION_SWITCH"];
+        let mut cmd = Command::new("runtime");
+        for key in keys { cmd.env(key, "0"); }
+        filter_child_environment(&mut cmd, keys.map(OsString::from));
+        for key in &keys[..keys.len() - 1] {
+            assert!(cmd.get_envs().any(|(k, v)| k == OsStr::new(key) && v == Some(OsStr::new("0"))), "{key}");
+        }
+        assert!(cmd.get_envs().any(|(k, v)| k == "DS_UNKNOWN_PREPARATION_SWITCH" && v.is_none()));
+    }
+    #[test]
     fn child_failure_timeout_and_success() {
         let stop = std::env::temp_dir().join(format!("prism5-prepare-test-{}.stop", std::process::id()));
         assert_eq!(bounded(Command::new("/bin/sh").args(["-c", "exit 0"]), 2, &stop).unwrap(), 0);
@@ -566,7 +580,7 @@ mod tests {
     }
     #[test]
     fn compile_alone_unless_the_tour_is_asked_for() {
-        assert_eq!(stages(false, 3, true), ["compile"]);
+        assert_eq!(stages(false, 3, true), if cfg!(gpu_vulkan) { vec!["check-probe", "check-write", "check-read", "compile"] } else { vec!["compile"] });
         let t = stages(true, 3, false);
         assert_eq!(t[t.len() - 5..], ["newgame", "compile", "tour-1", "tour-2", "tour-3"]);
         assert_eq!(t.iter().any(|s| s.starts_with("check-")), cfg!(gpu_vulkan));

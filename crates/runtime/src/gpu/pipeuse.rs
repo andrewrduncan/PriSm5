@@ -37,9 +37,18 @@ struct State {
 }
 
 /// Sessions whose pipelines a session's start makes ahead (`precompile::pipelines_ahead`):
-/// `DS_PIPE_AHEAD_SESSIONS`, default 2.
+/// `DS_PIPE_AHEAD_SESSIONS`, default 2 (the last session, then the preceding one).
 fn ahead_sessions() -> u64 {
     std::env::var("DS_PIPE_AHEAD_SESSIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
+}
+
+// Order whole sessions newest first, and each session by first use. Repeated
+// uses in another world must not move a key later in that session.
+fn ahead_order(placed: &HashMap<u64, (u64, u32)>, top: u64, back: u64) -> HashMap<u64, u32> {
+    let mut keys: Vec<_> = placed.iter().filter(|(_, (s, _))| back > 0 && top.saturating_sub(*s) < back)
+        .map(|(&key, &(session, rank))| (std::cmp::Reverse(session), rank, key)).collect();
+    keys.sort_unstable();
+    keys.into_iter().enumerate().map(|(rank, (_, _, key))| (key, rank as u32)).collect()
 }
 
 /// The place of the pipeline of `key` in the order in which one of the last sessions first
@@ -159,18 +168,25 @@ fn state() -> &'static State {
         if lines > 2 * (last.len() + world_lines) as u64 + 4096 {
             if let Some(p) = PATH.get() {
                 let mut out = String::new();
-                for (k, s) in &last {
+                // A rewrite must preserve first-use order too: hash-map iteration
+                // would scramble the next boot's preparation ranks.
+                let mut rows: Vec<(u64, u32, u64, &str)> = Vec::new();
+                for (&k, &s) in &last {
                     if s + 4 * keep >= session {
-                        out.push_str(&format!("{s} {k:016x}\n"));
+                        rows.push((s, placed[&k].1, k, ""));
                     }
                 }
                 for (w, keys) in &world_last {
                     let from = first_kept(w);
                     for (k, s) in keys {
                         if *s >= from {
-                            out.push_str(&format!("{s} {k:016x} {w}\n"));
+                            rows.push((*s, placed[k].1, *k, w.as_str()));
                         }
                     }
+                }
+                rows.sort_unstable();
+                for (s, _, k, w) in rows {
+                    out.push_str(&format!("{s} {k:016x} {w}\n"));
                 }
                 let tmp = p.with_extension("used.tmp");
                 if std::fs::write(&tmp, out).is_ok() {
@@ -193,7 +209,7 @@ fn state() -> &'static State {
             flush();
         });
         let back = ahead_sessions();
-        let latest: HashMap<u64, u32> = placed.into_iter().filter(|&(_, (s, _))| s + back >= session).map(|(k, (_, n))| (k, n)).collect();
+        let latest = ahead_order(&placed, top, back);
         State { session, recent, by_world, latest }
     })
 }
@@ -234,7 +250,9 @@ fn note_slow(key: u64, world: u64) {
         }
         h.1.insert(key);
     });
-    let first = NOTED.lock().get_or_insert_with(HashSet::new).insert((key, world));
+    // Keep insertion and enqueue in one order across recording threads.
+    let mut noted = NOTED.lock();
+    let first = noted.get_or_insert_with(HashSet::new).insert((key, world));
     if first {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         PENDING.lock().push((key, world));
@@ -283,4 +301,17 @@ pub fn line() -> String {
         STATS[4].load(Ordering::Relaxed),
         STATS[5].load(Ordering::Relaxed)
     )
+}
+
+#[test]
+fn ahead_uses_only_the_last_session_in_first_use_order() {
+    let placed = HashMap::from([(10, (4, 0)), (20, (5, 7)), (30, (5, 2)), (40, (3, 0))]);
+    let last = ahead_order(&placed, 5, 1);
+    assert_eq!(last, HashMap::from([(30, 0), (20, 1)]));
+    assert_eq!(ahead_order(&placed, 5, 2), HashMap::from([(30, 0), (20, 1), (10, 2)]));
+    // A short title-screen-only session must not discard the previous film's work.
+    let short = HashMap::from([(10, (4, 0)), (20, (4, 7)), (30, (5, 0))]);
+    assert_eq!(ahead_order(&short, 5, 2), HashMap::from([(30, 0), (10, 1), (20, 2)]));
+    assert!(ahead_order(&placed, 5, 0).is_empty());
+    assert!(ahead_order(&HashMap::new(), 0, 1).is_empty());
 }
