@@ -10368,6 +10368,28 @@ pub(super) struct TableShape {
     pub cut: bool,
 }
 
+/// A proven finite list can name distinct images. Workgroup-derived lists
+/// remain restricted to views of the first image. Each storage binding still
+/// uses the lead descriptor's format, dimensional type and component mapping.
+fn written_table_compatible(t: &Tsharp, lead: &Tsharp, finite: bool) -> bool {
+    t.has_address() && (finite || t.base == lead.base)
+        && (t.format, t.ty, t.dst_sel) == (lead.format, lead.ty, lead.dst_sel)
+}
+
+#[test]
+fn finite_storage_table_keeps_distinct_compatible_images() {
+    let image = |base, format, ty, sel| Tsharp::decode(&[base, format << 20, 0, ty << 28 | sel, 0, 0, 0, 0]);
+    let lead = image(0x1000, 13, 9, 0x204);
+    let other = image(0x2000, 13, 9, 0x204);
+    assert!(written_table_compatible(&other, &lead, true));
+    assert!(!written_table_compatible(&other, &lead, false));
+    assert!(written_table_compatible(&lead, &lead, false));
+    for t in [image(0, 13, 9, 0x204), image(0x2000, 14, 9, 0x204),
+        image(0x2000, 13, 8, 0x204), image(0x2000, 13, 9, 0x20c)] {
+        assert!(!written_table_compatible(&t, &lead, true));
+    }
+}
+
 pub(super) fn table_shape(res: &rdna::analysis::Resource, w: &[u32; 8]) -> TableShape {
     let len = rdna::translate::IMAGE_TABLE_LEN as u64;
     // More entries than are bound: the last one bound stands for all past it
@@ -11246,7 +11268,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let named = at.len();
                 let mut entries = Vec::with_capacity(at.len());
                 at.retain(|&p| match load(p) {
-                    Some(t) if (t.base, t.format, t.ty, t.dst_sel) == (t0.base, t0.format, t0.ty, t0.dst_sel) => {
+                    Some(t) if written_table_compatible(&t, &t0, plan.finite_tables.contains_key(&pc)) => {
                         entries.push(Some(t));
                         true
                     }
