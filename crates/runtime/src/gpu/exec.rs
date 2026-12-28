@@ -9132,6 +9132,8 @@ mod arrival_retirement_tests {
         let mut exec = Exec::new("gpu-gfx-par-arrival-fixture").unwrap();
         exec.set_deferred();
         exec.set_par_worker();
+        exec.begin();
+        assert!(exec.recording, "fixture must record a real deferred batch");
         let cmd = exec.cmd();
         hal::Cmd::raw(cmd).copy_buffer(src, buf, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: 4096 }]);
         let barrier = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
@@ -9159,6 +9161,8 @@ mod arrival_retirement_tests {
         assert!(wait_done_for(batch, std::time::Duration::from_secs(10)));
         // A cancelled deferred batch frees its destinations without reading them.
         let (buf, mem, ptr) = hal::host_buffer(4096, hal::BufUsage::TRANSFER_DST).unwrap();
+        exec.begin();
+        assert!(exec.recording);
         let cmd = exec.cmd();
         hal::Cmd::raw(cmd).copy_buffer(src, buf, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: 4096 }]);
         let (completed, result) = std::sync::mpsc::channel();
