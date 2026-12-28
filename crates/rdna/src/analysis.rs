@@ -2526,14 +2526,9 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
         st.mult.push((ins.sdst(), multiple));
         st.mult.sort_unstable();
     }
-    // These scalar results are not otherwise modelled by step_values.
-    let name = ins.base_name().unwrap_or("");
-    if ins.enc == Enc::Smem && matches!(name, "s_memtime" | "s_memrealtime") {
-        st.ranges.retain(|x| x.0 != ins.sdst() && x.0 != ins.sdst() + 1);
-    }
-    if ins.enc == Enc::Vop2 && (name.contains("_co_") || name.contains("_ci_")) {
-        st.ranges.retain(|x| x.0 != crate::OP_VCC_LO && x.0 != crate::OP_VCC_HI);
-    }
+    // Every possible scalar writer kills the old fact, even when step_values
+    // does not model its result. Only this instruction's proven result survives.
+    st.ranges.retain(|x| !crate::translate::may_write_sgpr(ins, x.0));
     if let Some(range) = range.filter(|_| ins.sdst() < crate::OP_VCC_LO) { st.ranges.push((ins.sdst(), range)); }
     if let Some((from, m)) = sum.filter(|_| st.get(ins.sdst()) == Prov::Unknown) {
         st.sums.push((ins.sdst(), from, m));
@@ -3582,25 +3577,32 @@ mod tests {
 
     #[test]
     fn finite_bitfield_offsets_name_written_table_entries() {
-        let program = |shift: u32, overwrite: bool| {
+        let program = |shift: u32, overwrite: u8| {
             let mut w = vec![sop2("s_bfe_u32", 64, 107, LIT), 0x50010,
                 sop2("s_lshl_b32", 27, 64, 128 + shift)];
             // SOPK s_addk_i32 s27, 0x830.
             let op = op_of(crate::tables::SOPK, "s_addk_i32");
             w.push(0xb0000000 | op << 23 | 27 << 16 | 0x830);
-            if overwrite { w.push(sop1("s_mov_b32", 27, 107)); }
+            match overwrite {
+                1 => w.push(sop1("s_mov_b32", 27, 107)),
+                // VOP3 compare explicitly names s27 as its scalar destination.
+                2 => w.extend([0xd4c2001b, 0x00020300]),
+                // The high word of a wide result overwrites s27 too.
+                3 => w.push(sop1("s_mov_b64", 26, 106)),
+                _ => {}
+            }
             w.extend(smem("s_load_dwordx8", 20, 0, Some(27), 0));
             w.extend([0xf020_0708, 0x0005_000c, 0xbf81_0000]);
             analyze(&crate::decode_program(&w).unwrap(), 2, 0)
         };
-        let p = program(5, false);
+        let p = program(5, 0);
         let (r, t) = p.resources.iter().enumerate().find(|(_, r)| r.kind == ResKind::ImageTable).unwrap();
         assert!(t.written);
         assert_eq!(p.finite_tables[&t.table.unwrap()], (0..32).map(|k| 0x830 + 32 * k).collect::<Vec<_>>());
         assert_eq!((t.layout.start, t.layout.stride, t.layout.count), (0x830, 32, Some(32)));
         assert!(crate::translate::pick_info_offset(&p, r).is_some());
         // Overflow and an unsupported replacement must never invent a finite list.
-        for p in [program(31, false), program(5, true)] {
+        for p in [program(31, 0), program(5, 1), program(5, 2), program(5, 3)] {
             assert!(p.resources.iter().filter(|r| r.kind == ResKind::ImageTable).all(|r| r.layout.count.is_none()));
         }
     }
