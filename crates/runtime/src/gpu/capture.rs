@@ -458,18 +458,26 @@ struct InputSelectors {
 
 impl InputSelectors {
     fn parse(list: &str) -> Self {
-        let hex = |a: &str| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok();
-        let (heads, addresses): (Vec<&str>, Vec<&str>) = list.split([',', ';']).map(str::trim).partition(|a| a.starts_with('='));
-        Self {
-            addresses: addresses.into_iter().filter_map(hex).collect(),
-            heads: heads.into_iter().filter_map(|a| hex(&a[1..])).collect(),
-            codes: Vec::new(),
+        let mut selectors = Self::default();
+        for token in list.split([',', ';']).map(str::trim) {
+            let (out, hex) = if let Some(hex) = token.strip_prefix('#') {
+                (&mut selectors.codes, hex)
+            } else if let Some(hex) = token.strip_prefix('=') {
+                (&mut selectors.heads, hex)
+            } else {
+                (&mut selectors.addresses, token)
+            };
+            if let Ok(n) = u64::from_str_radix(hex.trim_start_matches("0x"), 16) {
+                out.push(n);
+            }
         }
+        selectors
     }
 
-    fn matches(&self, addr: u64, _code: Option<u64>, head_matches: bool) -> bool {
-        self.addresses.contains(&addr) || head_matches
+    fn matches(&self, addr: u64, code: Option<u64>, head_matches: bool) -> bool {
+        self.addresses.contains(&addr) || head_matches || code.is_some_and(|h| self.codes.contains(&h))
     }
+
 }
 
 static INPUTS: Mutex<InputSelectors> = Mutex::new(InputSelectors { addresses: Vec::new(), heads: Vec::new(), codes: Vec::new() });
@@ -482,8 +490,16 @@ pub fn set_input_dumps(list: &str) {
 
 fn inputs_listed(addr: u64) -> bool {
     let g = INPUTS.lock();
-    let head_matches = !g.addresses.contains(&addr) && super::emucheck::starts_with_code(addr, &g.heads);
-    g.matches(addr, None, head_matches)
+    let address_matches = g.addresses.contains(&addr);
+    let head_matches = !address_matches && super::emucheck::starts_with_code(addr, &g.heads);
+    // Whole-code hashes are needed only for this requested capture. A short
+    // shared prologue can otherwise select several different material programs.
+    let code = if !g.codes.is_empty() && !address_matches && !head_matches {
+        super::shaders::program_code(addr).ok().map(|(_, hash)| hash)
+    } else {
+        None
+    };
+    g.matches(addr, code, head_matches)
 }
 
 /// The program of a dispatch or draw about to be captured is on the `capture inputs=` list (the
