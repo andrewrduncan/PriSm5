@@ -613,8 +613,8 @@ unsafe fn add_field(p: &Port, n: usize, field: &mut [Vec<f32>]) {
 
 /// Headphones: an 8-channel bed port's speakers (the title's L R C LFE Ls Rs Lb Rb) added to
 /// the context's field as plane waves from their places in the 7.1 layout the title mixes for
-/// (L and R at +-30 degrees, C ahead, the sides at +-90, the backs at +-150; LFE left out, as in
-/// the stereo fold-down, or ahead like C with `tune lfe_fold`), so the head model renders them as
+/// (L and R at +-30 degrees, C ahead, the sides at +-90, the backs at +-150; LFE ahead
+/// like C, or left out with `tune lfe_fold` 0, as in the stereo fold-down), so the head model renders them as
 /// virtual speakers: each reaches both
 /// ears with the head's level, shadow and delay (a console renders its bed so for headphones).
 /// The stereo fold-down put the surrounds hard into one ear each. Returns whether it did.
@@ -816,7 +816,7 @@ unsafe fn mix_port_body(p: &Port, n: usize, out: &mut [f32], och: usize) {
             }
             _ => {
                 // Front left/right; in stereo the other channels (center, surrounds) fold down
-                // (LFE left out, or at -3 dB into both like the centre with `tune lfe_fold`).
+                // (LFE at -3 dB into both like the centre; left out with `tune lfe_fold` 0).
                 let mut l = sample(base) * p.gains[0];
                 let mut r = sample(base + 1) * p.gains[1];
                 if ch >= 8 {
@@ -1260,8 +1260,8 @@ mod port_tests {
         assert_eq!(port(0x880, 512).grain_bytes(), 512 * 8 * 4);
     }
 
-    /// An 8-channel bed holding only LFE (#57): silent in stereo by default, at -3 dB into both
-    /// sides with `tune lfe_fold`; 5.1 has it in its LFE channel either way.
+    /// An 8-channel bed holding only LFE (#57): at -3 dB into both sides in stereo, silent there
+    /// with `tune lfe_fold` 0; 5.1 has it in its LFE channel either way.
     #[test]
     fn a_beds_lfe_reaches_stereo_only_with_the_fold() {
         let n = 4;
@@ -1283,7 +1283,7 @@ mod port_tests {
         let s = mix(2);
         assert!((s[0] - 0.5 * 0.7071).abs() < 1e-6 && (s[1] - 0.5 * 0.7071).abs() < 1e-6, "{s:?}");
         assert_eq!(mix(6)[3], 0.5);
-        assert!(crate::gpu::tune::set("lfe_fold", 0));
+        // (Left at the default.)
     }
 }
 
