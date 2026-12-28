@@ -95,3 +95,125 @@ fn watchdog_sample_keeps_its_first_owner_and_stopped_work_does_not_store() {
         hal::free_buffer(out,om);hal::free_buffer(sgpr,sm);
     }
 }
+
+/// All buffers are synthetic. The entry flags are the runtime updater's output;
+/// each dispatch completes before the test reads its record or changes a flag.
+#[test]
+#[ignore = "requires a Vulkan GPU; run alone under the EVO and GPU locks"]
+fn rejected_stores_keep_their_first_owner_and_read_only_pages_still_load() {
+    crate::hle::kernel::time::init();
+    super::super::vk::init().unwrap();
+    tr::set_mirror_pages(false);
+    let atomic = rdna::tables::MUBUF.iter().find(|(_, n)| n.split('/').next() == Some("buffer_atomic_add")).unwrap().0 as u32;
+    let cases = [
+        ("global store", vec![0x7e000204, 0x7e020205, 0x7e040206, 0xdc708000, 0x007d0200, 0xbf810000], false, false, false),
+        ("flat store", vec![0x7e000204, 0x7e020205, 0x7e040206, 0xdc700000, 0x007d0200, 0xbf810000], false, false, false),
+        ("global atomic", vec![0x7e000204, 0x7e020205, 0x7e040206, 0xdcc98000, 0x047d0200, 0xbf810000], false, true, false),
+        ("flat atomic", vec![0x7e000204, 0x7e020205, 0x7e040206, 0xdcc90000, 0x047d0200, 0xbf810000], false, true, false),
+        ("resolved store", vec![0x7e020206, 0xe0700000, 0x80000100, 0xbf810000], true, false, false),
+        ("resolved atomic", vec![0x7e020206, (0x38<<26)|(atomic<<18), 0x80000100, 0xbf810000], true, true, false),
+        ("load protected page", vec![0x7e000204, 0x7e020205, 0xdc308000, 0x027d0000, 0xe0700000, 0x80000200, 0xbf810000], false, false, true),
+    ];
+    for (name, words, resolved, atomic, load) in cases {
+        let code = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{name}: {:?}", plan.errors);
+        for linear in [false, true] {
+            let mut spec = tr::Spec::compute([1,1,1]);
+            spec.user_sgprs=8; spec.wave64=false; spec.addresses=true;
+            spec.gpu_res=if resolved {1} else {0}; spec.sgpr_ubo=0;
+            spec.pt_linear=linear; spec.tr_set=tr::tr_set::GIVEN;
+            spec.resources=plan.resources.iter().map(|_|tr::ResSpec::Buffer{format:0,dst_sel:0xfac}).collect();
+            let shader=tr::translate(&code,&plan,&spec).unwrap();
+            assert!(shader.warnings.is_empty(), "{name}: {:?}",shader.warnings);
+            assert!(shader.guest_reads,"{name} must actually use guest-address translation");
+            let c=super::super::vk::ctx(); let dev=&c.device;
+            let record=WatchdogRecord::new().unwrap();
+            let (target,tm,tp)=hal::host_buffer(4096,hal::BufUsage::STORAGE).unwrap();
+            let (output,om,op)=hal::host_buffer(4096,hal::BufUsage::STORAGE).unwrap();
+            let (table,pm,pp)=hal::host_buffer(4096,hal::BufUsage::STORAGE).unwrap();
+            let (zero,zm,zp)=hal::host_buffer(4096,hal::BufUsage::STORAGE).unwrap();
+            let len=tr::sgpr_data_dwords(&plan) as usize;
+            let (sgpr,sm,sp)=hal::host_buffer(4*len as u64,hal::BufUsage::STORAGE).unwrap();
+            let target_va=hal::buffer_address(target); let table_va=hal::buffer_address(table);
+            let zero_va=hal::buffer_address(zero); let guest=tr::PT_BASE;
+            unsafe {
+                std::ptr::write_bytes(zp,0,4096); std::ptr::write_bytes(pp,0,4096);
+                let bindings:Vec<_>=shader.bindings.iter().map(|b| {
+                    assert!(matches!(b.kind,BindingKind::SgprData|BindingKind::Buffer(_)|BindingKind::Address(_)|BindingKind::Watchdog),"{name}: {:?}",b.kind);
+                    vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)
+                }).collect();
+                let own=dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None).unwrap();
+                let layout=dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[own]),None).unwrap();
+                let module=dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&shader.spirv),None).unwrap();
+                let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+                let pipeline=dev.create_compute_pipelines(vk::PipelineCache::null(),&[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],None).unwrap()[0];
+                let sizes=[vk::DescriptorPoolSize{ty:vk::DescriptorType::STORAGE_BUFFER,descriptor_count:bindings.len() as u32}];
+                let pool=dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),None).unwrap();
+                let set=dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[own])).unwrap()[0];
+                for b in &shader.bindings {
+                    let (buffer,range)=match b.kind {
+                        BindingKind::SgprData=>(sgpr,4*len as u64),
+                        BindingKind::Buffer(_)|BindingKind::Address(_)=>(output,4096),
+                        BindingKind::Watchdog=>(record.buffer,tr::WATCHDOG_DWORDS as u64*4),_=>unreachable!(),
+                    };
+                    let info=[vk::DescriptorBufferInfo{buffer,offset:0,range}];
+                    dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b.binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)],&[]);
+                }
+                let launch=|guard:u32,entry:u64,program:u32,payload:u32| {
+                    *(pp as *mut u64)=entry;
+                    let mut data=vec![0u32;len];
+                    data[..8].copy_from_slice(&[guest as u32,(guest>>32) as u32,4,0xfac,guest as u32,(guest>>32) as u32,payload,0]);
+                    let ai=tr::addr_info_offset(&plan) as usize;
+                    let address=if linear {target_va} else {table_va};
+                    data[ai..ai+8].copy_from_slice(&[zero_va as u32,(zero_va>>32) as u32,address as u32,(address>>32) as u32,table_va as u32,(table_va>>32) as u32,guard,0]);
+                    for i in 0..plan.resources.len() {
+                        let ri=tr::res_info_offset(&plan) as usize+4*i;
+                        data[ri..ri+4].copy_from_slice(&[0,0,4,u32::MAX]);
+                        let at=ai+tr::ADDR_HEADER_DWORDS as usize+tr::ADDR_INFO_DWORDS as usize*i;
+                        data[at..at+2].copy_from_slice(&[target_va as u32,(target_va>>32) as u32]);
+                    }
+                    let ci=tr::code_base_offset(&plan) as usize; data[ci]=program;
+                    std::ptr::copy_nonoverlapping(data.as_ptr(),sp as *mut u32,len);
+                    super::super::resident::one_off_now(|cmd| {
+                        dev.cmd_bind_pipeline(cmd,vk::PipelineBindPoint::COMPUTE,pipeline);
+                        dev.cmd_bind_descriptor_sets(cmd,vk::PipelineBindPoint::COMPUTE,layout,0,&[set],&[]);
+                        dev.cmd_dispatch(cmd,1,1,1);
+                        let mb=hal::MemoryBarrier::new(hal::Access::SHADER_WRITE,hal::Access::HOST_READ);
+                        hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE,hal::Stages::HOST,&[mb],&[]);
+                    }).unwrap();
+                };
+                let count=|| *record.ptr().add(tr::STORE_MISS_COUNT_AT as usize);
+                let read64=|at:u32| *record.ptr().add(at as usize) as u64|(*record.ptr().add(at as usize+1) as u64)<<32;
+                let rw=target_va|tr::PT_KNOWN; let ro=rw|tr::PT_READ_ONLY;
+                if load {
+                    *(tp as *mut u32)=0x12345678; *(op as *mut u32)=0;
+                    launch(1,ro,0x123000,9);
+                    assert_eq!(*(op as *const u32),0x12345678,"{name} linear={linear}: protection broke a load");
+                    assert_eq!(count(),0);
+                } else {
+                    for (guard,entry,denied) in [(0,rw,false),(1,ro,true),(1,rw,false),(1,0,true)] {
+                        record.clear(); *(tp as *mut u32)=7;
+                        launch(guard,entry,0x123000,9);
+                        assert_eq!(*(tp as *const u32),if denied {7} else if atomic {16} else {9},"{name} linear={linear} guard={guard} entry={entry:#x}");
+                        assert_eq!(count(),denied as u32,"{name} linear={linear}: count");
+                        if denied {
+                            assert_eq!(read64(tr::STORE_MISS_ADDRESS_AT),guest);
+                            assert_eq!(read64(tr::STORE_MISS_PROGRAM_AT),0x123000);
+                            assert_eq!(*record.ptr().add(tr::STORE_MISS_USER_AT as usize+6),9);
+                            launch(guard,entry,0x456000,17);
+                            assert_eq!(count(),2);
+                            assert_eq!(read64(tr::STORE_MISS_PROGRAM_AT),0x123000,"first owner replaced");
+                            assert_eq!(*record.ptr().add(tr::STORE_MISS_USER_AT as usize+6),9,"first payload replaced");
+                            assert_eq!(*(tp as *const u32),7);
+                        }
+                    }
+                }
+                eprintln!("store guard {name} linear={linear}: PASS (accepted/rejected bytes, first immutable payload, protected load)");
+                dev.destroy_pipeline(pipeline,None); dev.destroy_shader_module(module,None); dev.destroy_pipeline_layout(layout,None);
+                dev.destroy_descriptor_pool(pool,None); dev.destroy_descriptor_set_layout(own,None);
+            }
+            for (b,m) in [(target,tm),(output,om),(table,pm),(zero,zm),(sgpr,sm)] {hal::free_buffer(b,m);}
+        }
+    }
+}

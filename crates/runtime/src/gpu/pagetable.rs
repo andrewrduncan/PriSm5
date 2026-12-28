@@ -2114,7 +2114,7 @@ fn forget_written(a: u64, n: u64) {
 }
 
 /// A range explicitly declared written by a recorded command, never a computed
-/// store's observed address. Authorization lasts until its mapping/import ends.
+/// store's observed address. Authorization lasts until its guest mapping is repointed; import eviction alone keeps it.
 pub fn declare_written(a: u64, n: u64) {
     if !write_guard_on() || n == 0 || a >= PT_SPACE { return; }
     let lo = a & !(PAGE - 1);
