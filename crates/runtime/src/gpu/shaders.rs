@@ -9214,34 +9214,37 @@ fn has_runtime_heaps(plan: &Plan, spec: &Spec) -> bool {
 
 /// One preparation item's specialization and keys, shared by its pipeline lookup,
 /// translation lookup and eventual translation. Keep this snapshot if observations grow.
-pub(crate) struct PreparedCode {
-    insts: Vec<rdna::Inst>,
-    plan: Plan,
+pub(crate) struct PreparedCode<'a> {
+    code: &'a [u32],
+    code_hash: u64,
+    decoded: Option<(Vec<rdna::Inst>, Plan)>,
     plan_key: u64,
     spec_hash: u64,
     spec: Spec,
 }
 
-impl PreparedCode {
+impl PreparedCode<'_> {
     pub(crate) fn key(&self) -> u64 {
         self.plan_key ^ self.spec_hash.rotate_left(1)
     }
 }
 
-pub(crate) fn prepared_code(code: &[u32], code_hash: u64, mut spec: Spec) -> Result<PreparedCode, String> {
+pub(crate) fn prepared_code(code: &[u32], code_hash: u64, mut spec: Spec) -> Result<PreparedCode<'_>, String> {
     let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ plan_mode(code_hash);
-    let (insts, plan) = stored_plan(code, code_hash, plan_key, &spec)?;
-    // Match the play path before any pipeline or translation lookup.
-    if super::holes::stored(plan_key) & !spec.gpu_res != 0 {
+    // Held items need no plan unless observations can change their key. In particular,
+    // a plan now refused must not invalidate a translation and pipeline already held.
+    let decoded = if super::holes::stored(plan_key) & !spec.gpu_res != 0 {
+        let (insts, plan) = stored_plan(code, code_hash, plan_key, &spec)?;
         stored_holes(&mut spec, plan_key, &plan);
-    }
+        Some((insts, plan))
+    } else { None };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     spec.hash(&mut h);
-    Ok(PreparedCode { insts, plan, plan_key, spec_hash: h.finish(), spec })
+    Ok(PreparedCode { code, code_hash, decoded, plan_key, spec_hash: h.finish(), spec })
 }
 
 /// A disabled store needs no disk result; runtime heaps have a not-serializable marker.
-pub(crate) fn prepared_translation_present(input: &PreparedCode) -> bool {
+pub(crate) fn prepared_translation_present(input: &PreparedCode<'_>) -> bool {
     super::trcache::written(input.plan_key, input.spec_hash).is_none()
         || super::trcache::runtime_heap_translation(input.plan_key, input.spec_hash)
         || super::trcache::load(input.plan_key, input.spec_hash).is_some()
@@ -9275,8 +9278,12 @@ fn keep_prepared_output(plan: u64, hash: u64, out: &Output) {
 
 /// Keep the disk result, without retaining thousands of translations in memory. Failure to
 /// serialize or write this optional result must not prevent preparing its pipeline.
-pub(crate) fn translate_code_prepared(input: PreparedCode) -> Result<Translated, String> {
-    let PreparedCode { insts, plan, plan_key, spec_hash, spec } = input;
+pub(crate) fn translate_code_prepared(input: PreparedCode<'_>) -> Result<Translated, String> {
+    let PreparedCode { code, code_hash, decoded, plan_key, spec_hash, spec } = input;
+    let (insts, plan) = match decoded {
+        Some(decoded) => decoded,
+        None => stored_plan(code, code_hash, plan_key, &spec)?,
+    };
     let out = match (!has_runtime_heaps(&plan, &spec)).then(|| super::trcache::load(plan_key, spec_hash)).flatten() {
         Some(out) => out,
         None => {
@@ -9287,6 +9294,19 @@ pub(crate) fn translate_code_prepared(input: PreparedCode) -> Result<Translated,
         }
     };
     Ok(translated(&insts, out, &Arc::new(plan), plan_key, spec_hash, spec))
+}
+
+#[test]
+fn a_held_preparation_key_needs_no_analysis_without_new_hole_bits() {
+    // A store hit can still use its kept translation even if today's decoder refuses
+    // the code. A miss must check the code when it actually asks for a translation.
+    let code = [0xffff_ffff];
+    let hash = hash_words(&code);
+    let spec = Spec::compute([1, 1, 1]);
+    let input = prepared_code(&code, hash, spec.clone()).unwrap();
+    assert!(input.decoded.is_none());
+    assert_eq!(input.key(), key_for_spec(hash, &spec));
+    assert!(translate_code_prepared(input).is_err());
 }
 
 /// A graphics recipe must leave its stages on disk even when its pipeline was held.
