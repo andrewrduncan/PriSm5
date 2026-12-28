@@ -915,15 +915,32 @@ impl Rank {
     }
 }
 
+// Vulkan's extra urgent compile keeps the measured estimate and reserve, including the
+// conservative second accounting of compiles already under way. Unknown room cannot bypass.
+fn beside_room(held: u64, need: u64, free: Option<u64>) -> bool {
+    let required = BIG_SPARE.checked_add(held).and_then(|n| n.checked_add(need));
+    matches!((free, required), (Some(free), Some(required)) if free >= required)
+}
+
 impl BigGate {
     const fn new() -> Self {
         BigGate { active: Mutex::new((0, 0, 0)), waiting: [const { AtomicUsize::new(0) }; 3], wake: Condvar::new(), stats: [const { AtomicU64::new(0) }; 3] }
     }
     fn enter(&self, need: u64, most: usize, rank: Rank, room: impl Fn() -> Option<u64>) -> BigPermit<'_> {
+        self.enter_with_vulkan_beside(need, most, rank, false, room)
+    }
+
+    fn enter_with_vulkan_beside(&self, need: u64, most: usize, rank: Rank, beside: bool, room: impl Fn() -> Option<u64>) -> BigPermit<'_> {
         let mut a = self.active.lock();
         let first = || self.waiting[rank as usize + 1..].iter().all(|w| w.load(Ordering::Relaxed) == 0);
         let now = rank == Rank::Now;
-        let admits = |a: &(usize, u64, usize)| NOW_BESIDE && now && a.2 == 0 || big_admits(a.0, a.1, need, room(), most);
+        let admits = |a: &(usize, u64, usize)| {
+            NOW_BESIDE && now && a.2 == 0 || {
+                let free = room();
+                big_admits(a.0, a.1, need, free, most)
+                    || cfg!(gpu_vulkan) && beside && now && a.2 == 0 && beside_room(a.1, need, free)
+            }
+        };
         if !first() || !admits(&a) {
             let t = std::time::Instant::now();
             self.waiting[rank as usize].fetch_add(1, Ordering::Relaxed);
@@ -1005,7 +1022,7 @@ pub fn big_permit(words: usize) -> BigPermit<'static> {
     let rank = Rank::of(&crate::log::thread_name());
     match big_fixed() {
         Some(n) => BIG_GATE.enter(need, n, rank, || Some(u64::MAX)),
-        None => BIG_GATE.enter(need, *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2))), rank, || big_room(words)),
+        None => BIG_GATE.enter_with_vulkan_beside(need, *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2))), rank, true, || big_room(words)),
     }
 }
 
@@ -1128,6 +1145,35 @@ mod compile_limit_tests {
         });
         assert_eq!(*gate.active.lock(), (1, 1, 0));
     }
+    #[test]
+    fn vulkan_urgent_room_keeps_the_budget() {
+        assert!(!beside_room(100, 200, None));
+        assert!(!beside_room(100, 200, Some(BIG_SPARE + 299)));
+        assert!(beside_room(100, 200, Some(BIG_SPARE + 300)));
+        assert!(!beside_room(u64::MAX, 1, Some(u64::MAX)));
+        if !cfg!(gpu_vulkan) { return; }
+        let gate = BigGate::new();
+        let enough = || Some(BIG_SPARE + 2);
+        let background = gate.enter(1, 1, Rank::Ahead, enough);
+        let urgent = gate.enter_with_vulkan_beside(1, 1, Rank::Now, true, enough);
+        assert_eq!(*gate.active.lock(), (2, 2, 1));
+        drop(urgent); drop(background);
+        assert_eq!(*gate.active.lock(), (0, 0, 0));
+        for free in [None, Some(0)] {
+            let background = gate.enter(1, 1, Rank::Ahead, || free);
+            std::thread::scope(|scope| {
+                let t = scope.spawn(|| drop(gate.enter_with_vulkan_beside(1, 1, Rank::Now, true, || free)));
+                let start = std::time::Instant::now();
+                while gate.waiting[Rank::Now as usize].load(Ordering::Relaxed) == 0 && !t.is_finished() && start.elapsed().as_secs() < 2 {
+                    std::thread::yield_now();
+                }
+                let waiting = gate.waiting[Rank::Now as usize].load(Ordering::Relaxed);
+                drop(background); t.join().unwrap();
+                assert_eq!(waiting, 1, "no memory proof: urgent compile must wait");
+            });
+        }
+    }
+
     #[test]
     fn aggregate_limit_and_release() {
         let gate = CompileGate { active: Mutex::new(0), wake: Condvar::new(), limit: 2 };
