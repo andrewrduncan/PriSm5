@@ -7733,7 +7733,12 @@ pub(super) fn legacy_image_bound(t: &Tsharp, facts: ImageFacts, picked: bool) ->
 // Unproved descriptor/instruction pairs retain their former binding and key.
 // A DIM mismatch alone is no evidence that the program never samples the slot.
 pub(super) fn image_binding_key(key: Option<ImageDimKey>, dim: Option<ImageDim>) -> Option<ImageDimKey> {
-    key.filter(|k| image_dim_keys() && dim.is_none_or(|d| dim_fits_strict(k.inst, d)))
+    key.filter(|k| image_dim_keys() && dim.is_none_or(|d| {
+        // The full ODD_NULL path formerly rejected cubes under array DIM,
+        // while lean preparations retained cube filtering. Keep each path's
+        // former binding and key until this pair has its own output proof.
+        dim_fits_strict(k.inst, d) && !(k.inst == 5 && matches!(d, ImageDim::Cube | ImageDim::CubeArray))
+    }))
 }
 
 pub(super) fn keep_image_dim_check(checks: &mut Vec<ImageDimCheck>, resource: usize, raw: Tsharp, key: Option<ImageDimKey>, was_bound: bool) {
@@ -7807,6 +7812,14 @@ fn unproved_dimension_pairs_retain_the_original_binding_key() {
         let key = declared_image_dim(inst, Stage::Compute).unwrap();
         assert!(!dim_fits_strict(inst, bound));
         assert!(image_binding_key(Some(key), Some(bound)).is_none(), "DIM {inst} with {bound:?} keeps its former path");
+    }
+    for bound in [Cube, CubeArray] {
+        let array = declared_image_dim(5, Stage::Compute).unwrap();
+        assert!(dim_fits_strict(5, bound), "a compatible pair still needs its former filtering");
+        assert!(image_binding_key(Some(array), Some(bound)).is_none(), "DIM5 cube admission must keep its old full/lean path");
+        let cube = declared_image_dim(3, Stage::Compute).unwrap();
+        assert!(image_binding_key(Some(cube), Some(bound)).is_some());
+        assert_eq!(image_key_dim(cube, bound), bound);
     }
     // Independently of DIM acceptance, the previous preparation admitted an addressed
     // 2D texture to a cube read. The audit must see it even though strict DIM rejects it.
