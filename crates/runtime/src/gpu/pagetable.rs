@@ -1272,15 +1272,11 @@ pub fn batch_reads_own(seq: u64, writes: &[(u64, u64)]) {
     }
 }
 
-/// Whether batch `seq` has pages of its own the table leads to guest memory for (it is submitted by
-/// itself: the entries it needs are not those of the batches behind it). An entry turned after this
-/// look was turned for a batch recorded later than any that waits for its submission now.
+/// Whether batch `seq` has pages of its own to read (it is submitted by itself: the entries it needs
+/// are not those of the batches behind it). Whatever their entries say now: they may be turned
+/// between this look and the submission, which plays the lists first.
 pub fn has_own(seq: u64) -> bool {
-    let o = OWN.lock();
-    o.get(&seq).is_some_and(|own| {
-        let m = MIRRORED.lock();
-        own.iter().any(|&(a, n)| !led_out(&m, (a - PT_BASE) >> PT_PAGE_SHIFT, n >> PT_PAGE_SHIFT).is_empty())
-    })
+    OWN.lock().contains_key(&seq)
 }
 
 /// The pages of [first, first+n) whose entries do not lead into the mirror (`Mirrored::bits`), as
