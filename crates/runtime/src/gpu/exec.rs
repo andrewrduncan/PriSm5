@@ -15957,6 +15957,7 @@ fn check_watchdog(queue: &str, seq: u64, shaders: &[u64], record: Option<&Watchd
     let p = record.ptr();
     // The owning batch fence has completed. No GPU writes this slot until
     // its owner reuses it, after this diagnostic and release bookkeeping.
+    check_store_misses(queue, seq, p);
     let n = unsafe { std::ptr::read_volatile(p) };
     if n == 0 {
         return;
@@ -15971,6 +15972,28 @@ fn check_watchdog(queue: &str, seq: u64, shaders: &[u64], record: Option<&Watchd
         tap_all_write();
     }
     report_release_fault(queue, || log_watchdog(queue, seq, shaders, p, n));
+}
+
+fn check_store_misses(queue: &str, seq: u64, p: *mut u32) {
+    use rdna::translate::{STORE_MISS_COUNT_AT, STORE_MISS_CLAIM_AT, STORE_MISS_ADDRESS_AT,
+        STORE_MISS_PROGRAM_AT, STORE_MISS_USER_META_AT, STORE_MISS_USER_AT, SGPR_DATA_USER};
+    let read = |at:u32| unsafe { std::ptr::read_volatile(p.add(at as usize)) };
+    let count = read(STORE_MISS_COUNT_AT);
+    if count == 0 { return; }
+    if read(STORE_MISS_CLAIM_AT) == 0 {
+        crate::warn!("gpu[{queue}]: dropped-store batch #{seq}: {count} checked store units dropped; no first-owner sample");
+        return;
+    }
+    let address = read(STORE_MISS_ADDRESS_AT) as u64 | (read(STORE_MISS_ADDRESS_AT+1) as u64)<<32;
+    let program = read(STORE_MISS_PROGRAM_AT) as u64 | (read(STORE_MISS_PROGRAM_AT+1) as u64)<<32;
+    let meta = read(STORE_MISS_USER_META_AT);
+    let users:Vec<String> = (0..(meta&0xffff).min(SGPR_DATA_USER)).map(|k|format!("{:08x}",read(STORE_MISS_USER_AT+k))).collect();
+    crate::warn!("gpu[{queue}]: dropped-store batch #{seq}: {count} checked store units dropped across batch; FIRST address={address:#x} program={program:#x} immutable_user_base={} words=[{}]; count is NOT per-program, collection after owning fence",meta>>16,users.join(" "));
+    if crate::write_history::on() {
+        for candidate in crate::write_history::near(address,8) {
+            crate::info!("gpu[{queue}]: dropped-store first address history candidate: {candidate}");
+        }
+    }
 }
 
 /// Diagnosis (`DS_GDS_WATCH=1`): after each completed batch, GDS dwords 0 and 1 (a count a
