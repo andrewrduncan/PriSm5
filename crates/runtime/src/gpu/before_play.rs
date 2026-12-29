@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 mod journal;
-pub(crate) use journal::{EntryState, entry_states, note_entry};
+pub(crate) use journal::{EntryState, entry_states, note_entry, attempt_append, attempt_rows};
 pub(super) use journal::append as append_record;
 
 /// Programs of every stage handed over since `build_list` last took them, and how long ago the last
@@ -136,7 +136,7 @@ pub(super) fn record_head() -> String {
     let contract = super::pcache::presence_scope();
     #[cfg(not(gpu_vulkan))]
     let contract = String::new();
-    format!("# programs built before play; {} r{}; {device}; {contract}", rdna::SOURCE_HASH, super::compbench::PREPARATION_RULES)
+    format!("# programs built before play; {} r{}; {device}; native-index-v1 {contract}", rdna::SOURCE_HASH, super::compbench::PREPARATION_RULES)
 }
 
 fn record_line(id: u64, keys: &[Key]) -> String {
@@ -170,15 +170,18 @@ fn with_done<R>(f: impl FnOnce(&mut Done) -> R) -> R {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(_) => return Done::new(),
         };
-        let had = parse_record(&text, &head);
+        let old_head = text.lines().next();
+        let legacy = old_head == head.split_once("; native-index-v1 ").map(|(h,_)| h);
+        let had = parse_record(&text, if legacy { old_head.unwrap_or(&head) } else { &head });
         // File receipts share this journal. A valid header with no whole-program row
         // must not erase pipelines completed by a draw, dispatch or interrupted set.
         if text.lines().next() != Some(head.as_str()) {
             // Native filenames alone do not identify a translator. An old translator's
             // unindexed files must not be adopted merely because their driver still matches.
-            let same_translator = text.lines().next().is_some_and(|h| h.contains(&format!("; {} r", rdna::SOURCE_HASH)));
-            let strict = if same_translator { "" } else { "# native receipts only\n" };
-            let _ = std::fs::write(&p, format!("{head}\n{strict}"));
+            let strict = if legacy { "" } else { "# native receipts only\n" };
+            let mut initial = format!("{head}\n{strict}");
+            for (&id,keys) in &had { initial.push_str(&record_line(id,keys)); }
+            let _ = std::fs::write(&p, initial);
         }
         had
     }))

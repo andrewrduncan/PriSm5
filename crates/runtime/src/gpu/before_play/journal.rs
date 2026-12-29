@@ -22,6 +22,10 @@ fn compact_key(line: &str) -> Option<String> {
         return Some(format!("F:{}:{}:{}", v.get("scope")?.as_str()?, v.pointer("/file/binary")?.as_bool()?, v.pointer("/file/name")?.as_str()?));
     }
     let words: Vec<_> = body.split_whitespace().collect();
+    if words.len() >= 5 && attempt_tag(words[0]) && words[1].len() == 64
+        && words[1].bytes().all(|b| b.is_ascii_hexdigit()) && attempt_fields(&words[2..]) {
+        return Some(format!("A:{}:{}:{}:{}",words[1],words[2],words[3],words[4]));
+    }
     if words.first() == Some(&"E1") && words.len() == 4
         && words[1].len() == 64 && words[1].bytes().all(|b| b.is_ascii_hexdigit())
         && words[2].len() == 16 && u64::from_str_radix(words[2],16).is_ok()
@@ -114,6 +118,52 @@ pub(crate) fn entry_states() -> io::Result<HashMap<u64, EntryState>> {
     states(&read(&path)?, &super::record_head())
 }
 
+fn attempt_tag(s:&str)->bool { matches!(s,"@begin"|"@done"|"@failed"|"@cancel") }
+fn attempt_fields(words:&[&str])->bool {
+    words.len()>=3 && words[0].len()==16 && u64::from_str_radix(words[0],16).is_ok()
+        && words[1].parse::<u32>().is_ok()
+        && !words[2].is_empty() && words[2].len()<=64
+        && words[2].bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'))
+}
+
+/// Loader-owned guard policy and process/session identity. Caller rows are
+/// `@begin|@done|@failed|@cancel <entry16hex> <pid> <session> [details]`.
+/// Scope and the complete-row terminator are supplied here, in the SAME journal.
+pub(crate) fn attempt_append(record:&str)->io::Result<()> {
+    if record.len()>4096 || record.bytes().any(|b|!b.is_ascii()||b.is_ascii_control()) {
+        return Err(io::Error::other("invalid entry attempt record"));
+    }
+    let words:Vec<_>=record.split_whitespace().collect();
+    if words.is_empty() || !attempt_tag(words[0]) || !attempt_fields(&words[1..]) {
+        return Err(io::Error::other("invalid entry attempt fields"));
+    }
+    super::ensure_record();
+    let path=super::record_path().ok_or_else(||io::Error::other("build journal unavailable"))?;
+    let head=super::record_head();
+    if header(&path)?!=head {return Err(io::Error::other("build journal identity unavailable"));}
+    let row=format!("{} {} {} .\n",words[0],scope(&head)?,words[1..].join(" "));
+    append(&path,&row,true)
+}
+
+fn attempts(text:&str,head:&str)->io::Result<Vec<String>> {
+    let mut lines=text.lines();
+    if lines.next()!=Some(head) {return Ok(Vec::new());}
+    let wanted=scope(head)?;
+    Ok(lines.filter_map(|line| {
+        if line.len()>8192 {return None;}
+        let body=line.strip_suffix(" .")?;
+        let words:Vec<_>=body.split_whitespace().collect();
+        if words.len()<5 || !attempt_tag(words[0]) || words[1]!=wanted || !attempt_fields(&words[2..]) {return None;}
+        Some(format!("{} {}",words[0],words[2..].join(" ")))
+    }).collect())
+}
+
+pub(crate) fn attempt_rows()->io::Result<Vec<String>> {
+    super::ensure_record();
+    let path=super::record_path().ok_or_else(||io::Error::other("build journal unavailable"))?;
+    attempts(&read(&path)?,&super::record_head())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,7 +204,8 @@ mod tests {
     #[ignore="child of durable_begin_survives_process_death; no game or GPU"]
     fn process_dies_after_durable_begin() {
         let p=PathBuf::from(std::env::var_os("PRISM_ENTRY_CRASH_JOURNAL").expect("child journal"));
-        append(&p,&row("# child scope",42,'B'),true).unwrap();
+        let record=std::env::var("PRISM_ENTRY_CRASH_RECORD").unwrap_or_else(|_|row("# child scope",42,'B'));
+        append(&p,&record,true).unwrap();
         std::process::exit(87);
     }
     #[test]
@@ -168,5 +219,35 @@ mod tests {
         assert_eq!(states(&read(&p).unwrap(),head).unwrap(),HashMap::from([(42,EntryState::Begun)]));
         append(&p,&row(head,42,'D'),true).unwrap();
         assert_eq!(states(&read(&p).unwrap(),head).unwrap(),HashMap::from([(42,EntryState::Done)]));
+    }
+    #[test]
+    fn loader_attempts_keep_process_sessions_cancel_and_scope() {
+        let t=temp();let p=t.0.join("built-ahead.txt");let head="# child scope";
+        let s=scope(head).unwrap();
+        let records=[
+            format!("@begin {s} 000000000000002a 123 session-a .\n"),
+            format!("@begin {s} 000000000000002a 456 session-b .\n"),
+            format!("@cancel {s} 000000000000002a 123 session-a .\n"),
+        ];
+        std::fs::write(&p,format!("{head}\n{}",records.concat())).unwrap();
+        compact(&p).unwrap();
+        let rows=attempts(&read(&p).unwrap(),head).unwrap();
+        assert_eq!(rows.len(),2);
+        assert!(rows.iter().any(|r|r.starts_with("@cancel ")&&r.ends_with("123 session-a")));
+        assert!(rows.iter().any(|r|r.starts_with("@begin ")&&r.ends_with("456 session-b")));
+        assert!(attempts(&read(&p).unwrap(),"# other driver").unwrap().is_empty());
+        assert!(!attempt_fields(&["bad-id","123","session-a"]));
+        assert!(!attempt_fields(&["000000000000002a","bad-pid","session-a"]));
+    }
+    #[test]
+    fn loader_begun_survives_a_real_child_exit_in_the_same_journal() {
+        let t=temp();let p=t.0.join("built-ahead.txt");let head="# child scope";
+        std::fs::write(&p,format!("{head}\n")).unwrap();
+        let record=format!("@begin {} 000000000000002a 123 session-a .\n",scope(head).unwrap());
+        let status=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","gpu::before_play::journal::tests::process_dies_after_durable_begin","--test-threads=1"])
+            .env("PRISM_ENTRY_CRASH_JOURNAL",&p).env("PRISM_ENTRY_CRASH_RECORD",record).status().unwrap();
+        assert_eq!(status.code(),Some(87));
+        assert_eq!(attempts(&read(&p).unwrap(),head).unwrap(),vec!["@begin 000000000000002a 123 session-a"]);
     }
 }

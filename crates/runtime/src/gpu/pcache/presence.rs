@@ -95,7 +95,9 @@ impl Config {
 pub(crate) fn presence_scope() -> String {
     if !crate::gpu::hal::ready() { return String::new(); }
     let c = ctx();
-    match &c.pbin { Some(p) => format!("binaries {}", hex(&p.global)), None => "pipeline cache data".into() }
+    let p = unsafe { c.instance.get_physical_device_properties(c.pdev) };
+    let mode = match &c.pbin { Some(p) => format!("binaries {}", hex(&p.global)), None => "pipeline cache data".into() };
+    format!("{:08x}:{:08x} driver {:08x}; {mode}",p.vendor_id,p.device_id,p.driver_version)
 }
 
 struct State { config: Config, files: HashMap<Name, Receipt> }
