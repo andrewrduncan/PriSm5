@@ -650,8 +650,10 @@ mod tests {
             let Recipe::Compute(ref mut c) = r.recipe else { unreachable!() };
             c.learned = l;
             assert_eq!(decode_line(&encode_line(&r).unwrap()), Some(r.clone()));
-            assert_eq!(book.insert(r), Insertion::Added);
+            let expected=if l==Some(Learned::No) {Insertion::Duplicate}else{Insertion::Added};
+            assert_eq!(book.insert(r),expected,"known No replaces the earlier unknown");
         }
+        assert_eq!(book.len(),4,"only four actually known learning modes, no legacy duplicate");
         let mut old = value();
         old["compute"].as_object_mut().unwrap().remove("learned");
         let Recipe::Compute(old) = row(&old).unwrap().recipe else { unreachable!() };
