@@ -161,29 +161,19 @@ fn coordinate() {
         let began = std::time::Instant::now();
         crate::info!("build before play: pause, {} programs, up to {threads} workers, 4 GiB reserve", work.0.lock().total);
         super::compile::pause_began();
-        let workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        for n in 0..threads {
-            let w = work.clone();
-            let live = workers.clone();
-            let name = format!("gpu-prep-first{n}");
-            live.fetch_add(1, Ordering::AcqRel);
-            if let Err(e) = crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || {
-                crate::log::set_thread_name(&name);
-                crate::exception::arm_watch_current_thread(false);
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(&w, threads))).is_err() {
-                    crate::warn!("build before play: a worker failed");
-                }
-                live.fetch_sub(1, Ordering::AcqRel);
-                w.1.notify_all();
-            })) {
-                workers.fetch_sub(1, Ordering::AcqRel);
-                crate::warn!("build before play: no worker ({e})");
-            }
+        loop {
+            run_workers(&work, threads);
+            let (objects, _) = super::before_play::handed_over();
+            if super::shutting_down() || SKIPPED.load(Ordering::Acquire) || objects == seen { break; }
+            seen = objects;
+            let jobs = super::before_play::build_list();
+            if jobs.is_empty() { break; }
+            let mut b = work.0.lock();
+            b.total += jobs.len();
+            b.jobs.extend(jobs.into_iter().map(|a| { let n = reservation(a.words); (a, n) }));
+            // Keep the same clock hold while late arrivals are listed and built.
         }
-        let mut b = work.0.lock();
-        while !b.drained() && workers.load(Ordering::Acquire) > 0 && !super::shutting_down() {
-            work.1.wait_for(&mut b, POLL);
-        }
+        let b = work.0.lock();
         crate::info!("build before play: {} / {} attempts, {} failed; {:.3} s elapsed{}", b.done, b.total, b.failed, began.elapsed().as_secs_f64(), if b.skipped { ", player continued" } else { "" });
         drop(b);
         drop(hold);
@@ -191,6 +181,33 @@ fn coordinate() {
         // The next look includes objects handed over during this batch. Failed attempts are not
         // re-listed in a loop: only a genuinely new object inventory requests another batch.
     }
+}
+
+fn run_workers(work: &std::sync::Arc<Work>, threads: usize) {
+    let workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for n in 0..threads {
+        let w = work.clone();
+        let live = workers.clone();
+        let name = format!("gpu-prep-first{n}");
+        live.fetch_add(1, Ordering::AcqRel);
+        if let Err(e) = crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || {
+            crate::log::set_thread_name(&name);
+            crate::exception::arm_watch_current_thread(false);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(&w, threads))).is_err() {
+                crate::warn!("build before play: a worker failed");
+            }
+            live.fetch_sub(1, Ordering::AcqRel);
+            w.1.notify_all();
+        })) {
+            workers.fetch_sub(1, Ordering::AcqRel);
+            crate::warn!("build before play: no worker ({e})");
+        }
+    }
+    let mut b = work.0.lock();
+    while workers.load(Ordering::Acquire) > 0 && !super::shutting_down() {
+        work.1.wait_for(&mut b, POLL);
+    }
+    drop(b);
 }
 
 fn worker(work: &Work, threads: usize) {
