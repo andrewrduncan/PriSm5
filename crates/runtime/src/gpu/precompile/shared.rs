@@ -758,6 +758,29 @@ mod tests {
         code
     }
     #[test]
+    fn primitive_stage_keeps_the_ordinary_vertex_local_marker() {
+        // Ordinary primitive stages retain the vertex default, not the mesh
+        // translator's workgroup width, in the recorded key.
+        let words = [0xbf810000];
+        let h = crate::gpu::shaders::hash_words(&words);
+        let mut spec = Spec::compute([1, 1, 1]);
+        spec.stage = rdna::translate::Stage::Vertex;
+        spec.user_base = 8;
+        spec.ngg_mesh = true;
+        spec.cs_rsrc2 = 1 << 15;
+        let mut seen = StageSeen::of(&spec);
+        seen.exact = Some(spec.to_words());
+        let record = stage_record(h, &seen, &words, true)
+            .expect("a recorded ordinary primitive stage must be representable");
+        assert_eq!(record.primitive, Some(wire::Primitive { lds_bytes: 512, triangles: false }));
+        let mut triangle = spec;
+        triangle.cs_local_size = [rdna::translate::mesh::NGG_TRI_THREADS, 1, 1];
+        let mut seen = StageSeen::of(&triangle);
+        seen.exact = Some(triangle.to_words());
+        assert!(stage_record(h, &seen, &words, true).unwrap().primitive.unwrap().triangles);
+    }
+
+    #[test]
     fn export_requires_real_use_for_exact_prepared_rows() {
         let t = Temp::new();
         source(&t.0, false);
