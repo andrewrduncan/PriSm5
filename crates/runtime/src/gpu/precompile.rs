@@ -285,7 +285,10 @@ struct GfxLearned {
 }
 
 static GFX: Mutex<Option<GfxLearned>> = Mutex::new(None);
-/// Learned programs' code by code hash (`<store>.code`).
+/// The programs whose code is in the code file (or on its way there).
+static STORED_CODES: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// Programs' code by code hash: the code file's (`<store>.code`), this session's, and that of the
+/// programs a list names, which is in no file yet (`STORED_CODES`).
 static CODES: Mutex<Option<HashMap<u64, std::sync::Arc<Vec<u32>>>>> = Mutex::new(None);
 /// Compute programs whose learned specs were queued (by code hash): made
 /// once per session, early or when their object was created.
@@ -698,6 +701,7 @@ fn load() {
         STATS[CODES_LOADED].fetch_add(codes.len() as u64, Ordering::Relaxed);
         *LEARNED.lock() = Some(m);
         *GFX.lock() = Some(g);
+        *STORED_CODES.lock() = Some(codes.keys().copied().collect());
         *CODES.lock() = Some(codes);
         *EXACT.lock() = Some(exact);
     });
@@ -1060,10 +1064,18 @@ fn code_path() -> Option<std::path::PathBuf> {
     STORE.get().map(|p| p.with_extension("code"))
 }
 
+/// Whether the code of `h` is still to be written to the code file; the caller that gets `true`
+/// writes it. (Not by `CODES`: a list's programs are there from the moment the game hands them over,
+/// and until 2026-12-29 none of them was ever written: 1,693 programs of a first GTA VI
+/// session with a list, so the next session had their versions and not their code.)
+fn claim_code(h: u64) -> bool {
+    STORED_CODES.lock().get_or_insert_with(Default::default).insert(h)
+}
+
 /// Keeps the code of the program at `addr` (code hash `h`) unless kept.
 fn keep_code(addr: u64, h: u64) {
     load();
-    if CODES.lock().as_ref().is_some_and(|m| m.contains_key(&h)) {
+    if STORED_CODES.lock().as_ref().is_some_and(|m| m.contains(&h)) {
         return;
     }
     let Ok((words, hash)) = super::shaders::program_code(addr) else { return };
@@ -1076,14 +1088,10 @@ fn keep_code(addr: u64, h: u64) {
     for w in &words {
         rec.extend_from_slice(&w.to_le_bytes());
     }
-    {
-        let mut g = CODES.lock();
-        let m = g.get_or_insert_with(HashMap::new);
-        if m.contains_key(&h) {
-            return;
-        }
-        m.insert(h, std::sync::Arc::new(words));
+    if !claim_code(h) {
+        return;
     }
+    CODES.lock().get_or_insert_with(HashMap::new).entry(h).or_insert_with(|| std::sync::Arc::new(words));
     STATS[CODES_KEPT].fetch_add(1, Ordering::Relaxed);
     if let Some(p) = code_path() {
         super::aside::later(move || {
@@ -3322,6 +3330,14 @@ mod tests {
         assert!(w.starts_with("W ") && parse(&w).is_none());
         assert_eq!(parse_exact(w.trim_end().strip_prefix("W ").unwrap()), Some(Ok((h, sh, spec.clone()))));
         assert_ne!(exact_id(sh, true), exact_id(sh, false));
+    }
+
+    #[test]
+    fn the_code_of_a_lists_program_is_still_written_once() {
+        let h = 0x5EED_C0DE_0000_0001;
+        CODES.lock().get_or_insert_with(HashMap::new).insert(h, std::sync::Arc::new(vec![1]));
+        assert!(claim_code(h), "in memory from the list, in no file");
+        assert!(!claim_code(h));
     }
 
     #[test]
