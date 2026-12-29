@@ -72,6 +72,12 @@ fn live_memory_queue_preserves_machine_code_and_dispatch_output() {
     assert!(compile::BIG_MEASURED.load(std::sync::atomic::Ordering::Relaxed), "the oracle must use the calibrated driver family");
     exec::FORCE_NONCE.store(true, std::sync::atomic::Ordering::Relaxed);
     let outputs: Vec<_> = paths.iter().map(|p| trcache::oracle_output(p)).collect();
+    for (path, out) in paths.iter().zip(&outputs) {
+        let native = exec::module_code(&out.spirv);
+        assert!(compile::by_memory(native.len(), true),
+            "calibrated module {} must remain measured after backend declarations: {} -> {} words",
+            path.display(), out.spirv.len(), native.len());
+    }
     let sources = [
         26_284, 26_223, 26_325, 26_240, 26_218, 26_237, 26_258, 26_211,
     ]

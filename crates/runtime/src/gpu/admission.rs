@@ -261,10 +261,10 @@ mod tests {
     #[test]
     fn observed_size_classes_fill_sixteen_slots_at_live_free_memory() {
         // W-GTA16:51:10.7GiBfree, old maximum884663words. Sixteen copies of the
-        // still-larger calibrated1,037,362-word module bound all known live-size mixes.
+        // still-larger calibrated1,037,391-word native module bound all known live-size mixes.
         // This does not invent an exact simultaneously live job list.
         let mut b = Budget::default();
-        for words in [1_037_362; 16] {
+        for words in [1_037_391; 16] {
             let n = need(words, true);
             assert!(b.fits(n, Some((10 << 30) + (716 << 20))));
             b.add(n);
