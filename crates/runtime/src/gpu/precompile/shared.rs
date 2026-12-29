@@ -89,16 +89,9 @@ fn resource(r: &ResSpec, kind: ResKind) -> Option<wire::Resource> {
                 order: *order,
             }
         }
-        ResSpec::ResidentImage { dim, class: c }
-            if matches!(kind, ResKind::ImageTable | ResKind::RuntimeImage) =>
-        {
-            wire::Resource::Image {
-                dimension: dimension(*dim),
-                class: class(*c),
-                depth: false,
-                order: 0,
-            }
-        }
+        // A resident table has a different shader ABI from an ordinary image
+        // table. Version one's image metadata cannot distinguish that ABI.
+        // Count it as incompatible instead of exporting an ambiguous recipe.
         ResSpec::Sampler | ResSpec::TexelSampler if kind == ResKind::Sampler => {
             wire::Resource::Sampler {
                 unnormalized: matches!(r, ResSpec::TexelSampler),
@@ -691,7 +684,8 @@ mod tests {
     fn source(root: &Path, played: bool) -> u64 {
         let words = [0xbf810000u32];
         let code = crate::gpu::shaders::hash_words(&words);
-        let spec = Spec::compute([1, 1, 1]);
+        let mut spec = Spec::compute([1, 1, 1]);
+        spec.cs_rsrc2 = 4;
         let sh = spec_hash_of(&spec);
         let body = format!(
             "{code:016x} {sh:016x} r{} {}",

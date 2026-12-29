@@ -73,8 +73,7 @@ fn native_resource(r: &wire::Resource, kind: ResKind) -> Option<ResSpec> {
         wire::Resource::Image { dimension, class, depth, order } => {
             let (dim, class) = (image_dim(*dimension)?, number_class(*class)?);
             match kind {
-                ResKind::Image => ResSpec::Image { dim, class, depth:*depth, order:*order },
-                ResKind::ImageTable | ResKind::RuntimeImage if !depth && *order==0 => ResSpec::ResidentImage { dim, class },
+                ResKind::Image | ResKind::ImageTable | ResKind::RuntimeImage => ResSpec::Image { dim, class, depth:*depth, order:*order },
                 _=>return None,
             }
         }
@@ -200,7 +199,7 @@ fn valid_state(s: &wire::GraphicsState) -> Option<crate::gpu::exec::GfxState> {
 
 fn stage_spec(s: &wire::Stage, words: &[u32], h:u64, vertex:bool, blend:u32) -> Option<StageSeen> {
     // Unsupported linking/mesh inputs are not guessed from incomplete metadata.
-    if s.fused.is_some() || s.tessellation != 0 || wire::Fingerprint::of_words(words).ok()? != s.code { return None; }
+    if s.batched || s.fused.is_some() || s.tessellation != 0 || wire::Fingerprint::of_words(words).ok()? != s.code { return None; }
     let insts = rdna::decode_program(words).ok()?;
     let plan = rdna::analysis::analyze_opts(&insts, s.users as u16, if vertex {8}else{0}, crate::gpu::shaders::gpu_loads(h), crate::gpu::shaders::gpu_lengths());
     let resources = rebind(&plan, &s.bindings)?;
@@ -212,7 +211,7 @@ fn stage_spec(s: &wire::Stage, words: &[u32], h:u64, vertex:bool, blend:u32) -> 
         for (i,t) in s.targets.iter().enumerate() {
             mrt[i] = MrtSpec { export_format:t.export, class:t.class, swizzle:MrtSpec::pack_perm(t.permutation) }.with_target(i as u8,t.target);
         }
-        if crate::gpu::shaders::dual_source_on() { MrtSpec::apply_dual_source(&mut mrt,blend); }
+        if crate::gpu::shaders::dual_source_on() && s.targets[0].target == Some(0) { MrtSpec::apply_dual_source(&mut mrt,blend); }
         let inputs = s.inputs.iter().map(|p|PsInput{param:p.parameter,flat:p.flat,default:p.default,custom:p.custom}).collect();
         let side = match s.depth_side {0=>rdna::translate::DepthSide::Any,1=>rdna::translate::DepthSide::Less,2=>rdna::translate::DepthSide::Greater,_=>return None};
         crate::gpu::shaders::pixel_spec(0,s.users as u16,s.wave64,s.ps_input_addr,inputs,mrt,s.early_tests,s.early_ok,side,resources,false)
