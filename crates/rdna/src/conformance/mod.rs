@@ -19,6 +19,7 @@ mod cases;
 pub mod doubles;
 pub mod masks;
 mod partial_wave;
+mod relative;
 pub mod rays;
 pub mod valu;
 pub mod valu16;
@@ -96,6 +97,11 @@ impl Case {
 pub fn raw_buffer(base: u64, bytes: u32) -> [u32; 4] {
     let dst_sel = 4 | 5 << 3 | 6 << 6 | 7 << 9;
     [base as u32, (base >> 32) as u32 & 0xFFFF, bytes, dst_sel | 22 << 12 | 1 << 24 | 3 << 28]
+}
+
+/// A bounded-destination / unknown-source fixture, with reference integer outputs.
+pub fn relative_mixed_case(wave64: bool, base: u16, bound: u32, index: u32) -> Case {
+    relative::case(wave64, base, bound, index)
 }
 
 /// Every case.

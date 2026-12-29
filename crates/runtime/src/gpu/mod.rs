@@ -5588,3 +5588,6 @@ pub mod framegen;
 
 #[cfg(all(test, gpu_vulkan))]
 mod indirect_buffer_tests;
+
+#[cfg(all(test, gpu_vulkan))]
+mod relative_register_tests;

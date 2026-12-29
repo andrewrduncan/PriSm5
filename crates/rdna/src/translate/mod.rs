@@ -1232,6 +1232,10 @@ pub mod tr_set {
     /// the pages they miss or first read ([`super::page_reports`]), to measure what the reports'
     /// stores and atomics cost.
     pub const NO_PAGE_REPORTS: u32 = 1 << 21;
+    /// Bounded relative destinations with conservative relative sources, independent of GIVEN.
+    pub const RELATIVE_MIXED: u32 = 1 << 24;
+    /// Reference path for relative registers, independent of GIVEN and the session default.
+    pub const RELATIVE_ARRAYS: u32 = 1 << 25;
 }
 
 thread_local! {
@@ -1293,6 +1297,16 @@ impl Spec {
 /// The set in force on this thread (0: none given, the environment's switches).
 pub(crate) fn tr_set_now() -> u32 {
     TR_SET.with(|c| c.get())
+}
+
+/// Bounded relative writes may share register variables with unknown relative reads.
+/// Explicit reference/fast bits keep card comparisons independent of other translation switches.
+pub fn relative_mixed() -> bool {
+    let set = tr_set_now();
+    if set & tr_set::RELATIVE_ARRAYS != 0 { return false; }
+    if set & tr_set::RELATIVE_MIXED != 0 { return true; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_RELATIVE_MIXED").ok().as_deref() == Some("1"))
 }
 
 /// Partial compute waves keep every hardware lane available. The diagnostic switch is
@@ -1530,6 +1544,7 @@ impl Spec {
         self.force_dispatcher.hash(state);
         self.dispatcher_for_loops.hash(state);
         self.reg_vars.hash(state);
+        if relative_mixed() { 0x7265_6c6d_u32.hash(state); }
         self.lane_guards.hash(state);
         self.mip_views.hash(state);
         self.lod_stats.hash(state);
@@ -6878,8 +6893,14 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let (rel_s, rel_v) = (relative("s_movrel"), relative("v_movrel"));
     // (Unless each relative move's M0 has few known values: then they select among their
     // candidate registers, `relative::m0_sets`; arrays went to scratch memory.)
-    let sets = if rel_v && spec.reg_vars { relative::m0_sets(code) } else { None };
-    let reads = if rel_v && spec.reg_vars && sets.is_none() { relative::read_candidates(code) } else { None };
+    let mut sets = if rel_v && spec.reg_vars { relative::m0_sets(code) } else { None };
+    let mut reads = if rel_v && spec.reg_vars && sets.is_none() { relative::read_candidates(code) } else { None };
+    if rel_v && spec.reg_vars && sets.is_none() && reads.is_none() && relative_mixed() {
+        if let Some((writes, sources)) = relative::mixed(code) {
+            sets = Some(writes);
+            reads = Some(sources);
+        }
+    }
     let z = tr.u(0);
     if rel_s || !spec.reg_vars {
         tr.sgpr = tr.b.variable(p_arr_s, None, StorageClass::Function, None);

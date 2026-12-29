@@ -9,6 +9,9 @@
 //! registers stay variables of their own and each access selects among its candidates
 //! (`m0_sets`). A loop's counter is such an index too (`counted`).
 
+mod mixed;
+pub(crate) use mixed::analyze as mixed;
+
 use crate::{Inst, OP_M0};
 use std::collections::HashMap;
 
