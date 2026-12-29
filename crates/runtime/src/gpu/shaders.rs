@@ -10096,21 +10096,29 @@ pub(crate) fn object_wave64(modifier: u32) -> Option<bool> {
 /// was seen: the one rule for the objects a running title creates (`precompile::run`) and those the
 /// launcher's preparation finds in its files (`compbench::precompile_all`).
 pub(crate) fn object_builds(addr: u64, insts: &[rdna::Inst], plan: &Plan, code_hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> Vec<Spec> {
-    let mut guess = guess_compute_spec(addr, insts, plan, code_hash, rsrc2, local, object_wave64(modifier));
-    by_modifier(&mut guess, modifier);
+    let guess = guess_compute_spec(addr, insts, plan, code_hash, rsrc2, local, object_wave64(modifier));
     let open = open_as_integers(&guess, insts, plan);
     let mut builds = guess_views(guess);
     builds.extend(open);
-    builds
+    with_partial(builds, modifier)
 }
 
-/// What a compute object's dispatch modifier says of its dispatches: bit 5 is their initiator's
-/// USE_THREAD_DIMENSIONS (of 947 programs of GTA VI's start 40 of the 47 with it ran partial, none
-/// without it).
-pub(super) fn by_modifier(spec: &mut Spec, modifier: u32) {
-    if modifier & (1 << 5) != 0 && !spec.partial {
-        make_partial(spec);
+/// The partial build beside each of `builds` for a compute object whose dispatches are sized in
+/// threads: bit 5 of its dispatch modifier is their initiator's USE_THREAD_DIMENSIONS. Its programs
+/// run whole until a size ends inside a workgroup and partial from then on (`mark_thread_sized`);
+/// which comes first is chance (in three starts of GTA VI 40 of 47, 28 of 46 and 5 of 28 partial at
+/// their first dispatch, of ~900 others none ever).
+pub(super) fn with_partial(mut builds: Vec<Spec>, modifier: u32) -> Vec<Spec> {
+    if modifier & (1 << 5) != 0 {
+        for k in 0..builds.len() {
+            let mut partial = builds[k].clone();
+            make_partial(&mut partial);
+            if !builds.contains(&partial) {
+                builds.push(partial);
+            }
+        }
     }
+    builds
 }
 
 /// The build with every image integer whose class nothing in the program tells (guessed Float);
@@ -12799,6 +12807,15 @@ fn a_guess_is_built_for_cubes_as_the_title_binds_them() {
     for n in [[0, 0], [1, 5], [5, 1]] {
         assert_eq!(guess_views_as(flat.clone(), n), [flat.clone()], "nothing to choose: one build");
     }
+}
+
+#[test]
+fn a_program_sized_in_threads_gets_both_builds() {
+    let whole = Spec { batched: true, sg_waves: true, ..Spec::compute([8, 8, 1]) };
+    assert_eq!(with_partial(vec![whole.clone()], 0x8041), [whole.clone()]);
+    let both = with_partial(vec![whole.clone()], 0x8061);
+    assert!(both.len() == 2 && both[0] == whole && both[1].partial && !both[1].batched && !both[1].sg_waves);
+    assert_eq!(with_partial(both.clone(), 0x8061), both, "each once");
 }
 
 #[test]
