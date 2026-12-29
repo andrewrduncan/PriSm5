@@ -317,6 +317,26 @@ fn worker(work: &Work, threads: usize) {
 mod tests {
     use super::*;
     #[test]
+    fn live_pause_can_admit_sixteen_translators_with_eleven_gib_free() {
+        // Live report 29 Dec: 16 workers, 10.7–11 GiB available, only five running.
+        // Source-word sizes from the measured largest corpus; native SPIR-V admission is
+        // separate, after translation knows its actual size.
+        let jobs = (0..16).map(|i| (i, reservation(if i < 8 { 18_407 } else { 10_000 })));
+        let mut b = Batch::new(jobs);
+        b.paused = true;
+        let mut admitted = 0;
+        while b.take(Some(11 << 30), 16, false).is_some() { admitted += 1; }
+        assert_eq!(admitted, 16, "translation must not reserve a driver's expanded memory");
+    }
+
+    #[test]
+    fn live_queue_takes_a_small_job_when_its_first_job_cannot_fit() {
+        let mut b = Batch::new([(1, 8 << 30), (2, 64 << 20)]);
+        b.paused = true;
+        assert_eq!(b.take(Some(5 << 30), 16, false), Some((2, 64 << 20)));
+        assert_eq!(b.jobs.front().map(|x| x.0), Some(1), "the large job keeps its order");
+    }
+    #[test]
     #[ignore = "global clock state; run alone in a native test process"]
     fn the_set_hold_and_the_recording_guard_release_independently() {
         use crate::hle::kernel::time::{Stop, stop_clock, run_clock, stands_still};
