@@ -16,7 +16,8 @@
 //! - and returns as a translated `ret` does.
 //!
 //! The guest's stack pointer is also stored in its `Cpu` while the host function runs, so a
-//! call back into guest code from it ([`call`]) runs below the caller's frame.
+//! call back into guest code from it ([`call`]) runs below the caller's frame; so are the
+//! registers a call keeps, for what reads the title's state at a call (a collector's roots).
 
 use crate::a64::{Asm, Label, Shift, Size, SP};
 use crate::state::{Cpu, host, off};
@@ -107,7 +108,12 @@ fn shared(ret_miss: u64, key: u64) -> Vec<u32> {
     a.str(Size::W, 17, SP, 128);
     a.ldr(Size::H, 17, cpu, off::X87 as i64);
     a.str(Size::H, 17, SP, 136);
-    a.str(Size::X, rsp, cpu, (off::GPR + 8 * 4) as i64);
+    // (rbx and rsp, rbp, r12 to r15.)
+    const { assert!(host::gpr(3) == 3 && host::gpr(5) == 5 && host::gpr(12) == 12 && host::gpr(15) == 15) };
+    a.stp(3, rsp, cpu, off::GPR as i32 + 8 * 3);
+    a.str(Size::X, 5, cpu, (off::GPR + 8 * 5) as i64);
+    a.stp(12, 13, cpu, off::GPR as i32 + 8 * 12);
+    a.stp(14, 15, cpu, off::GPR as i32 + 8 * 14);
     // (The guest's stack arguments: the 7th and 8th go in x6 and x7, the rest on the host's
     // stack.)
     // (x20: the guest stack's host address, `host_address`.)
@@ -243,6 +249,7 @@ mod tests {
 
     /// Host functions the test module calls.
     extern "C" fn mix(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> u64 {
+        KEPT.with(|k| k.set(unsafe { (*CPU.with(|c| c.get())).gpr }));
         a + 10 * b + 100 * c + 1000 * d + 10_000 * e + 100_000 * f + 1_000_000 * g + 10_000_000 * h
     }
     extern "C" fn scale(x: f64, k: u64) -> f64 {
@@ -254,6 +261,8 @@ mod tests {
         call(cpu, g, &[a, a + 1]) * 2
     }
     thread_local! {
+        /// The registers in the `Cpu` while `mix` ran.
+        static KEPT: std::cell::Cell<[u64; 16]> = const { std::cell::Cell::new([0; 16]) };
         static CPU: std::cell::Cell<*mut Cpu> = const { std::cell::Cell::new(std::ptr::null_mut()) };
     }
 
@@ -343,6 +352,25 @@ mod tests {
         (img, funcs)
     }
 
+    /// Functions no function list has are translated ahead where their address is taken or they
+    /// are called, and can be entered from outside: code translated at run time calls them too.
+    #[test]
+    fn unlisted_functions_are_entry_points() {
+        let mut bytes = vec![0xcc; 0x800];
+        let mut put = |at: usize, b: &[u8]| bytes[at..at + b.len()].copy_from_slice(b);
+        // The one listed function takes the address of the one at 0x100, which calls 0x200's.
+        let first = [0x48, 0x8d, 0x05, 0xf9, 0, 0, 0, 0xc3]; // lea rax, [rip + 0xf9]; ret
+        let n = first.len();
+        put(0, &first);
+        put(0x100, &[0xe8, 0xfb, 0, 0, 0, 0xc3]); // call +0xfb; ret
+        put(0x200, &[0xc3]);
+        let img = Image { bytes, code: (0, 0x800), entry: 0, eh_frame_hdr: None, writable: Vec::new(), relocs: Vec::new(), symbols: Vec::new(), init: Vec::new(), function_list: Some(vec![(0, n as u64)]) };
+        let tr = crate::translate::translate(&img).unwrap();
+        for at in [0, 0x100, 0x200] {
+            assert!(tr.entries.iter().any(|e| e.0 == at), "{at:#x} is not an entry point: {:x?}", tr.entries);
+        }
+    }
+
     #[test]
     fn guest_and_host_call_each_other() {
         let (img, _) = module();
@@ -373,12 +401,20 @@ mod tests {
         let mut cpu = Cpu { lookup: lookup.as_mut_ptr() as u64, resolve: crate::rt::resolve as *const () as u64, interp: crate::interp::entry as *const () as u64, ..Default::default() };
         cpu.gpr[4] = STACK + 0x10000 - 64;
         cpu.gpr[3] = 0x1234;
+        for r in [5, 12, 13, 14, 15] {
+            cpu.gpr[r] = 0x5000 + r as u64;
+        }
         CPU.with(|c| c.set(&mut cpu));
         set_current(&mut cpu);
         // Eight arguments, two of them on the stack; rbx kept.
         let run = |cpu: &mut Cpu, at| crate::exec::run_at(cpu, at);
         assert_eq!(call_with(&mut cpu, BASE, &[], run), Ok(87_654_321 + 77));
         assert_eq!(cpu.gpr[3], 0x1234);
+        // (The host function saw the registers a call keeps as the guest code had them.)
+        let kept = KEPT.with(|k| k.get());
+        assert_eq!(kept[3], 77);
+        assert_eq!([5, 12, 13, 14, 15].map(|r| kept[r]), [0x5005, 0x500c, 0x500d, 0x500e, 0x500f]);
+        assert_eq!(unsafe { *((kept[4] + 8) as *const [u64; 2]) }, [7, 8], "the stack pointer at the call");
         // A double argument and result: xmm0 = 2.5 * 3.
         cpu.xmm[0] = [2.5f64.to_bits(), 0];
         call_with(&mut cpu, BASE + 0x100, &[], run).unwrap();

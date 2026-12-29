@@ -366,22 +366,37 @@ mod call_guest_tests {
     }
 }
 
+/// The 6 argument registers of a call with `args`: 0 where it has none. (A title's function may
+/// take more than its caller here passes: a module's start calls its third argument unless that
+/// is 0. What the register held before sent God of War Sons of Sparta to address 0x73.)
+fn six_args(args: &[u64]) -> [u64; 6] {
+    let mut a = [0u64; 6];
+    for (to, from) in a.iter_mut().zip(args) {
+        *to = *from;
+    }
+    a
+}
+
+#[test]
+fn arguments_not_given_are_zero() {
+    assert_eq!(six_args(&[]), [0; 6]);
+    assert_eq!(six_args(&[7, 8]), [7, 8, 0, 0, 0, 0]);
+    assert_eq!(six_args(&[1, 2, 3, 4, 5, 6]), [1, 2, 3, 4, 5, 6]);
+}
+
 /// Calls a guest function with up to 6 integer arguments (System V ABI).
 pub unsafe fn call_guest(addr: u64, args: &[u64]) -> u64 {
     // Native arm64: through the translation (fibers' own stacks not yet).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         let depth = crate::hle::kernel::guest_exception::guest_call_begin();
-        let r = crate::native::call(addr, args);
+        let r = crate::native::call(addr, &six_args(args));
         crate::hle::kernel::guest_exception::guest_call_end(depth);
         return r;
     }
     #[allow(unreachable_code)]
     unsafe {
-        let mut a = [0u64; 6];
-        for (to, from) in a.iter_mut().zip(args) {
-            *to = *from;
-        }
+        let a = six_args(args);
         let depth = crate::hle::kernel::guest_exception::guest_call_begin();
         let r = libs::fiber::guest_callback(|| ds_call_guest(&a, addr));
         crate::hle::kernel::guest_exception::guest_call_end(depth);

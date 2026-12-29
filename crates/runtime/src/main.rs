@@ -82,6 +82,8 @@ mod titlemem;
 mod gtasize;
 #[cfg(not(target_arch = "x86_64"))]
 mod nbasize;
+#[cfg(not(target_arch = "x86_64"))]
+mod uerange;
 mod overdue;
 mod gtaslots;
 mod gtawatch;

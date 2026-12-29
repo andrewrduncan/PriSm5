@@ -961,6 +961,12 @@ impl Asm {
     pub fn aesimc(&mut self, d: u32, n: u32) {
         self.emit(0x4e28_7800 | n << 5 | d);
     }
+    /// `sha1c/sha1p/sha1m d, n, m.4s` (`f` 0, 1, 2): four rounds with the choice, parity or
+    /// majority function; d = {a, b, c, d}, the lowest lane first, n = e, m = the rounds' words
+    /// with their constant added.
+    pub fn sha1_rounds(&mut self, f: u32, d: u32, n: u32, m: u32) {
+        self.emit(0x5e00_0000 | f << 12 | m << 16 | n << 5 | d);
+    }
     pub fn eor_v(&mut self, q: bool, d: u32, n: u32, m: u32) {
         self.v3(0x2e20_1c00, q, 0, d, n, m);
     }

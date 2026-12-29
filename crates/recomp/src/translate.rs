@@ -1054,6 +1054,12 @@ pub fn translate_patched(img: &Image, patches: &crate::patches::Applied) -> Resu
                 if in_code(t) && !inside(t) {
                     outside.push(t);
                 }
+                // (Functions only called directly too: code translated at run time calls them, and
+                // would translate each again, and all it calls. STAR WARS: Galactic Racer made
+                // 43,287 such pieces before its first picture.)
+                if i.flow_control() == FlowControl::Call && in_code(t) {
+                    entries.insert(t);
+                }
             }
             _ => {}
         }
@@ -1061,7 +1067,12 @@ pub fn translate_patched(img: &Image, patches: &crate::patches::Applied) -> Resu
             entries.insert(i.next_ip());
         }
         if i.mnemonic() == Mnemonic::Lea && i.is_ip_rel_memory_operand() && in_code(i.memory_displacement64()) {
-            entries.insert(i.memory_displacement64());
+            // (A function whose address is taken, translated also where no function list has it.)
+            let t = i.memory_displacement64();
+            entries.insert(t);
+            if !inside(t) {
+                outside.push(t);
+            }
         }
     };
     for &(s, e) in &funcs {

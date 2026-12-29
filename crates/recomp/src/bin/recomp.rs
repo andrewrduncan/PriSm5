@@ -221,6 +221,25 @@ fn imm(a: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `bytes <game> <module> <hex bytes>|"text"`: where the module's image holds them, code no
+/// function list covers too.
+fn bytes(a: &[String]) -> Result<(), String> {
+    let img = recomp::image::Image::from_file(read_module(Path::new(&a[0]), &a[1])?)?;
+    let want: Vec<u8> = match a[2].strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        Some(t) => t.bytes().collect(),
+        None => (0..a[2].len() / 2).map(|k| u8::from_str_radix(&a[2][2 * k..2 * k + 2], 16).map_err(|e| e.to_string())).collect::<Result<_, _>>()?,
+    };
+    if want.is_empty() {
+        return Err("no bytes to look for".into());
+    }
+    for (at, w) in img.bytes.windows(want.len()).enumerate() {
+        if w == want {
+            println!("{at:#x}{}", if (at as u64) < img.code.1 { " (code)" } else { "" });
+        }
+    }
+    Ok(())
+}
+
 /// `refs <game> <module> <address>...`: the instructions of the module's functions with a memory
 /// operand at one of the addresses (relative to the instruction), and their functions.
 fn refs(a: &[String]) -> Result<(), String> {
@@ -333,6 +352,7 @@ fn main() {
         Some("translate") if a.len() >= 2 => translate(&a[1..]),
         Some("dis") if a.len() >= 4 => dis(&a[1..]),
         Some("imm") if a.len() >= 5 => imm(&a[1..]),
+        Some("bytes") if a.len() >= 4 => bytes(&a[1..]),
         Some("refs") if a.len() >= 4 => refs(&a[1..]),
         Some("hostdis") if a.len() >= 4 => hostdis(&a[1..]),
         Some("guestpc") if a.len() >= 4 => guestpc(&a[1..]),
@@ -361,6 +381,7 @@ fn main() {
             "       recomp fntest <game> [--module M] [--skip N] [--limit N] [--states N] [--seed N] [--only ADDR]",
             "       recomp dis <game> <module> <hex address> [count] [back]",
             "       recomp imm <game> <module> <hex mask> <hex value>  (instructions with an immediate i: i & mask == value)",
+            "       recomp bytes <game> <module> <hex bytes>|'\"text\"'  (where the image holds them)",
             "       recomp refs <game> <module> <hex address>...  (instructions with a memory operand there)",
             "       recomp hostdis <game> <module> <hex address> [count]",
             "       recomp guestpc <game> <module> <hex offset of translated code>...",

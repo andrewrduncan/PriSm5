@@ -75,8 +75,7 @@ fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32, kind
 /// guard at 63-448 GiB; the PS5 C library maps its heap at a fixed 12 GiB (Astro Bot). Only
 /// right when the title takes the address it is given back.
 fn host_held_fixed(st: &MemState, hint: u64, size: u64, align: u64) -> Option<u64> {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !cfg!(target_os = "macos") || !*ON.get_or_init(|| std::env::var("DS_FIXED_MOVE").is_ok_and(|v| v == "1")) {
+    if !fixed_move() {
         return None;
     }
     let held = st.vmas.range(..hint + size).rev().take_while(|(_, v)| v.end() > hint).any(|(_, v)| v.host_hole());
@@ -89,6 +88,21 @@ fn host_held_fixed(st: &MemState, hint: u64, size: u64, align: u64) -> Option<u6
         crate::info!("map: fixed {hint:#x}+{size:#x} lies in memory the host holds; placed at {a:#x} (`DS_FIXED_MOVE`)");
     }
     Some(a)
+}
+
+fn fixed_move() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(target_os = "macos") && *ON.get_or_init(|| std::env::var("DS_FIXED_MOVE").is_ok_and(|v| v == "1"))
+}
+
+/// The mapping a title's query at `addr` finds, or with `next` the first one after it. A window
+/// the host held at the start is no mapping of the title's: `free` (a fixed mapping there is
+/// relocated, `mem::relocate_held`), it is told nothing is there, as on the console. (Unreal
+/// asks before it commits memory at an address of its own choosing, and leaves out what is
+/// mapped: STAR WARS: Galactic Racer wrote to memory it had never mapped.)
+fn queried(st: &MemState, addr: u64, next: bool, free: bool) -> Option<&mem::Vma> {
+    let shown = |v: &&mem::Vma| !(free && v.host_hole());
+    st.find(addr).filter(shown).or_else(|| if next { st.vmas.range(addr..).map(|(_, v)| v).find(shown) } else { None })
 }
 
 /// Whether [a, e) lies wholly in ranges the title reserved (and has not mapped since).
@@ -400,11 +414,7 @@ sysv! {
     fn sceKernelVirtualQuery(addr: u64, flags: i32, info: *mut u8, size: u64) -> i32 {
         if info.is_null() || size < std::mem::size_of::<VirtualQueryInfo>() as u64 { return sce(EINVAL); }
         let st = MEM.lock();
-        let v = match st.find(addr) {
-            Some(v) => Some(v.clone()),
-            None if flags & 1 != 0 => st.vmas.range(addr..).next().map(|(_, v)| v.clone()),
-            None => None,
-        };
+        let v = queried(&st, addr, flags & 1 != 0, mem::relocation_on() && !fixed_move()).cloned();
         let Some(v) = v else {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
@@ -539,6 +549,15 @@ mod tests {
                 assert_eq!(choose_addr(&st, hole + size, PAGE, 0, MAP_FIXED, kind), Ok(hole + size));
             }
         }
+        // A query: nothing there where a mapping would be relocated, else what is; the next one
+        // is the title's.
+        let after = hole + size + 2 * PAGE;
+        assert!(st.map(after, PAGE, VmaKind::Flexible, 3, 0, 0, "test").is_ok());
+        assert!(queried(&st, hole + PAGE, false, true).is_none());
+        assert!(queried(&st, hole + PAGE, false, false).unwrap().host_hole());
+        assert_eq!(queried(&st, hole + PAGE, true, true).unwrap().start, after);
+        assert_eq!(queried(&st, after, false, true).unwrap().start, after);
+        st.unmap_range(after, after + PAGE);
         let keys: Vec<u64> = st.vmas.range(hole..hole + size).map(|(k, _)| *k).collect();
         for k in keys {
             st.vmas.remove(&k);
