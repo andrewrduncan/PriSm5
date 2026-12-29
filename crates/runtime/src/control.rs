@@ -1024,7 +1024,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             }
             "capture" => {
                 // `capture [<from>-<to>] [dispatches] [images=<base>[,..]]
-                // [buffers=<shader>[,..]] [inputs=<shader>[,..]] [pixel=<x>,<y>]`:
+                // [buffers=<shader>[,..]] [inputs=<shader>[,..]] [pixel=<x>,<y>|off]`:
                 // the next frame, optionally with per-draw reports for that
                 // range of its events, dumps of the images its dispatches
                 // write and of the buffers those compute shaders bind.
@@ -1039,6 +1039,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         gpu::capture::set_dispatch_dumps(true);
                     } else if let Some(p) = arg.strip_prefix("pixel=") {
                         // ... reporting the cb0 value of that pixel per draw.
+                        // `pixel=off` clears a previous global watch for an inputs-only capture.
                         let xy: Vec<u32> = p.split(',').filter_map(|v| v.parse().ok()).collect();
                         gpu::capture::set_watch_pixel((xy.len() == 2).then(|| (xy[0], xy[1])));
                     } else if let Some(list) = arg.strip_prefix("ps=") {

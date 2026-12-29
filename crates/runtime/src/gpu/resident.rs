@@ -3811,13 +3811,20 @@ fn make_mirror(_note: &dyn Fn(&str)) -> Result<Mirror, String> {
 /// that have none yet (synchronously: the bind completes before return).
 pub fn back(base: u64, len: u64) -> Result<(), String> {
     let m = MIRROR.get().ok_or("no mirror")?;
+    // Backed already (most calls): nothing to make or wait for. Asked before the spare block: with
+    // video memory full each placement tried for one, was refused at once, and every other thread
+    // placing meanwhile slept 1 ms here for pages it had (GTA VI's prologue on a 16 GB card,
+    // 2026-12-28: a third of the graphics thread's time, 77 ms of a 170 ms frame).
+    if backed_now(base, len) {
+        return Ok(());
+    }
     refill_spare(m);
     // (Another thread making the spare: waited for here, outside the lock, at most 200 ms; a
     // driver slower than that leaves `take_page` to go without a new block.)
     if SPARE_EMPTY.load(Ordering::Acquire) && SPARE_FILLING.load(Ordering::Acquire) {
         let t = std::time::Instant::now();
         while SPARE_FILLING.load(Ordering::Acquire) && t.elapsed() < std::time::Duration::from_millis(200) {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            crate::thread::short_sleep(std::time::Duration::from_micros(50));
         }
     }
     back_in(m, base, len, &STATS[S_BACKED])

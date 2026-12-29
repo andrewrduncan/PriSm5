@@ -8220,7 +8220,7 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
     // the compute family's queue's batches, which read the old entries),
     // and texture uploads recorded batched (`tune upload_batch`).
     let table = if on_c {
-        super::pagetable::submit_pending(XQ_SUBMITTED.load(Ordering::Acquire))?;
+        super::pagetable::submit_pending(seq, XQ_SUBMITTED.load(Ordering::Acquire))?;
         None
     } else {
         super::pagetable::pending_for(seq, XQ_SUBMITTED.load(Ordering::Acquire))?
@@ -9076,7 +9076,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         }
         let mut j = i + 1;
         if plain(&specs[i].1) {
-            while j < specs.len() && j - i < max && joins_group(&specs[j].1) && !ends_group(&specs[j - 1]) {
+            // (Not a batch the page table is turned for, nor one behind it: `pagetable::has_own`.)
+            while j < specs.len() && j - i < max && joins_group(&specs[j].1) && !ends_group(&specs[j - 1]) && !super::pagetable::has_own(specs[j - 1].0) && !super::pagetable::has_own(specs[j].0) {
                 j += 1;
             }
         }
@@ -19727,6 +19728,9 @@ pub struct Exec {
     /// Scratch: the runs of an upload this batch claimed (`fe2::run_claim`).
     fe2_claimed: Vec<(u64, u64)>,
     fe2_marked: bool,
+    /// The open batch reads guest memory through the page table: `pagetable::unmarks` as of the last
+    /// look for pages of its own there.
+    table_read: Option<u64>,
     /// Written ranges this batch placed whose import failed, each with the repage sequence at
     /// its placement: copied out after the batch's last write-back (`fallback`) and stored by the
     /// CPU at its completion (`fe2::record_fallback`, `fe2::store_fallback`).
@@ -20337,6 +20341,18 @@ pub static BATCHABLE_AHEAD: AtomicU64 = AtomicU64::new(0);
 const BATCH_MAX_GROUPS: u32 = 4096;
 /// A batched dispatch's arguments and table in the ring.
 const BATCH_TABLE_BYTES: u64 = 16 + 4 * (rdna::translate::BATCH_ENTRY_DWORDS * BATCH_MAX_GROUPS) as u64;
+
+/// Commands kept out of a run that was still open by a wait before them (`gpu_append_to`): the
+/// first ones by program.
+fn note_append_wait(queue: &str, addr: u64, r: &CsRun, batch: u64, uses: u64) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if r.batch == batch && r.uses == uses {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n < 40 || n.is_power_of_two() {
+            crate::info!("gpu[{queue}]: cs {addr:#x} waits for its run's earlier commands: not appended to it ({} so far)", n + 1);
+        }
+    }
+}
 
 /// `DS_BATCH_NO_APPEND=1` (diagnosis): batched dispatches are never left open for later
 /// commands: each holds its first command alone, its group count and table final when
@@ -21449,6 +21465,8 @@ struct Closed {
     slot: usize,
     /// Its write-backs without an import (`Exec::fallback`), stored at its completion.
     fallback: Option<super::fe2::Fallback>,
+    /// `Exec::table_read` of the batch.
+    table_read: bool,
     pre: Option<hal::CmdBuffer>,
     shared: Vec<(u64, u64, u64, bool)>,
     /// `Exec::copy_wait` of the batch.
@@ -21840,6 +21858,7 @@ impl Exec {
                 fe2_mine: Default::default(),
                 fe2_claimed: Vec::new(),
                 fe2_marked: false,
+                table_read: None,
                 unimported: Vec::new(),
                 fallback: None,
                 wb_unheld: 0,
@@ -22475,6 +22494,7 @@ impl Exec {
             }
         }
         self.fe2_marked = false;
+        self.table_read = None;
         self.fe2_memo.clear();
         // Every batch follows all earlier ones: also a parallel run's chunks,
         // which the title left unordered, as their shadows of a buffer they
@@ -22805,7 +22825,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), table_read: self.table_read.take().is_some(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
@@ -22886,13 +22906,15 @@ impl Exec {
         // (Texture uploads handed to the helpers are committed first: `images::handed_wait`.)
         super::images::handed_wait();
         // (Pushed and its writes noted under the note gate: `NOTE_GATE`.)
+        // (What it wrote, for the entries of its own pages: `pagetable::batch_reads_own`.)
+        let table_writes: Vec<(u64, u64)> = if self.table_read.take().is_some() { self.pending.iter().collect() } else { Vec::new() };
         let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
         let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, native_handoff_tracks(&self.pending), move |seq| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 return None;
             }
+            super::pagetable::batch_reads_own(seq, &table_writes);
             // (Deferred recording: `submit_specs` plays the lists.)
-            let _ = seq;
             Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited, xwait: 0, cpu_wait, name })
         });
         note_batch_disp(&self.name, seq, std::mem::take(&mut self.batch_disp));
@@ -23080,6 +23102,7 @@ impl Exec {
             f3_check_rewrites();
         }
         self.fe2_marked = false;
+        self.table_read = None;
         self.owned.clear();
         self.eager_action = None;
         self.pre_after.clear();
@@ -31093,10 +31116,12 @@ impl Exec {
                 let (up, gens) = (b.fe2_up.clone(), self.fe2_gens.clone());
                 acts.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
             }
-            let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, native_handoff_tracks(&b.writes), move |_| {
+            let table_writes: Vec<(u64, u64)> = if b.table_read { b.writes.iter().collect() } else { Vec::new() };
+            let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, native_handoff_tracks(&b.writes), move |seq| {
                 if DEVICE_LOST.load(Ordering::Relaxed) {
                     return None;
                 }
+                super::pagetable::batch_reads_own(seq, &table_writes);
                 // (Deferred recording: `submit_specs` plays the lists.)
                 Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited: false, xwait: 0, cpu_wait, name })
             });
@@ -31340,6 +31365,16 @@ impl Exec {
                     let want = self.fe2_want(ep);
                     self.fe2_min_want = self.fe2_min_want.min(want);
                     super::pagetable::point_at_mirror(want, ep);
+                    // (Pages this batch wrote and the CPU has written since: read in the mirror for
+                    // it, `pagetable::batch_reads_own`, with what the CPU wrote brought there ahead
+                    // of the batch.)
+                    let marks = super::pagetable::unmarks();
+                    if self.table_read != Some(marks) {
+                        self.table_read = Some(marks);
+                        for (a, n) in super::pagetable::own_pages(self.pending.iter()) {
+                            let _ = self.fe2_place(a, n, false);
+                        }
+                    }
                 }
                 p.sgpr_data[addr_at + 2] = pt as u32;
                 p.sgpr_data[addr_at + 3] = (pt >> 32) as u32;
@@ -33294,6 +33329,13 @@ impl Exec {
         let Some(g) = r.gpu.as_ref() else { return false };
         if g.found.has_resident_tables() { return false; }
         if cs_addr(cp) != g.addr {
+            return false;
+        }
+        // (The title waits between this command and the run, or a CP write the GPU performs is still
+        // open: the full path records the barrier and a new batched dispatch, as `join_fast`.)
+        if self.barrier_wanted || (!self.cpw_open.is_empty() && !cpw_lazy_here()) {
+            GPU_APPENDS[2].fetch_add(1, Ordering::Relaxed);
+            note_append_wait(&self.name, g.addr, r, self.batch_count, self.cmd_uses.get());
             return false;
         }
         if r.batch != self.batch_count || r.uses != self.cmd_uses.get() || !self.recording || self.held || initiator & (1 << 5) != 0 || groups[1] != 1 || groups[2] != 1 || groups[0] == 0 || r.groups + groups[0] > BATCH_MAX_GROUPS || (0x204..0x207).any(|x| cp.reg(Space::Sh, x) != 0) || gpu_run_regs(cp) != g.regs {

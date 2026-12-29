@@ -541,6 +541,43 @@ fn input_buffer_bytes(base: u64, n: u64, mirrored: bool) -> Result<Vec<u8>, Stri
     Ok(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(base) as *const u8, n as usize) }.to_vec())
 }
 
+fn input_buffer_len(base: u64, declared: u64) -> Option<u64> {
+    if declared == 0 || declared > 128 << 20 || !super::cp::guest_readable(base, 1) {
+        return None;
+    }
+    if super::cp::guest_readable(base, declared) {
+        return Some(declared);
+    }
+    // Whole-prefix readability is monotone: stop at the first hole rather
+    // than touching the declared tail or skipping over an unreadable range.
+    let (mut readable, mut unreadable) = (1, declared);
+    while unreadable - readable > 1 {
+        let mid = readable + (unreadable - readable) / 2;
+        if super::cp::guest_readable(base, mid) {
+            readable = mid;
+        } else {
+            unreadable = mid;
+        }
+    }
+    Some(readable)
+}
+
+fn write_input_buffer(dir: &std::path::Path, name: &str, base: u64, declared: u64, saved: u64, mirrored: bool) -> Result<String, String> {
+    let guest = input_buffer_bytes(base, saved, false)?;
+    let lengths = format!("declared {declared} saved {saved} bytes");
+    if mirrored {
+        let guest_name = name.replace(".bin", "_guest.bin");
+        std::fs::write(dir.join(&guest_name), &guest).map_err(|e| e.to_string())?;
+        let bytes = input_buffer_bytes(base, saved, true)?;
+        let different = bytes.iter().zip(&guest).filter(|(a, b)| a != b).count();
+        std::fs::write(dir.join(name), bytes).map_err(|e| e.to_string())?;
+        Ok(format!("{lengths}; guest beside it: {guest_name}; {different}/{saved} bytes differ"))
+    } else {
+        std::fs::write(dir.join(name), guest).map_err(|e| e.to_string())?;
+        Ok(lengths)
+    }
+}
+
 fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s: &mut String) {
     if !super::exec::enabled() || !inputs_listed(addr) {
         return;
@@ -561,27 +598,19 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
         // (Buffers as the program found or left them, for lists as the images name them: a
         // visibility buffer's cluster numbers.)
         if let super::shaders::Resolved::Buffer(v) = r {
-            if let Some(n) = v.byte_size().filter(|&n| n > 0 && n <= 128 << 20 && super::cp::guest_readable(v.base, n)) {
+            if let Some(declared) = v.byte_size() {
                 let name = format!("{flip}_{event:04}_{i:02}_{:010x}_s{}.bin", v.base, v.stride);
-                let mirrored = super::fe2::on() && super::fe2::placed(v.base, n);
+                let Some(saved) = input_buffer_len(v.base, declared) else {
+                    let _ = writeln!(s, "      input: {name} not saved; declared {declared} saved 0 bytes; no verified prefix or over 128 MiB; V# {:08x?}", v.raw);
+                    continue;
+                };
+                // Classification belongs to the original view, not to a shorter export.
+                let mirrored = super::fe2::on() && super::fe2::placed(v.base, declared);
                 let source = if mirrored { "fe2 mirror" } else { "guest memory" };
-                let result = (|| -> Result<String, String> {
-                    let guest = input_buffer_bytes(v.base, n, false)?;
-                    if mirrored {
-                        let guest_name = name.replace(".bin", "_guest.bin");
-                        std::fs::write(dir.join(&guest_name), &guest).map_err(|e| e.to_string())?;
-                        let bytes = input_buffer_bytes(v.base, n, true)?;
-                        let different = bytes.iter().zip(&guest).filter(|(a, b)| a != b).count();
-                        std::fs::write(dir.join(&name), bytes).map_err(|e| e.to_string())?;
-                        Ok(format!("; guest beside it: {guest_name}; {different}/{n} bytes differ"))
-                    } else {
-                        std::fs::write(dir.join(&name), guest).map_err(|e| e.to_string())?;
-                        Ok(String::new())
-                    }
-                })();
+                let result = write_input_buffer(&dir, &name, v.base, declared, saved, mirrored);
                 match result {
-                    Ok(note) => { let _ = writeln!(s, "      input: {name} from {source}{note}; V# {:08x?}", v.raw); }
-                    Err(e) => { let _ = writeln!(s, "      input: {name} from {source} failed: {e}; V# {:08x?}", v.raw); }
+                    Ok(note) => { let _ = writeln!(s, "      input: {name} from {source}; {note}; V# {:08x?}", v.raw); }
+                    Err(e) => { let _ = writeln!(s, "      input: {name} from {source}; declared {declared} saved 0 bytes; verified prefix {saved}; failed: {e}; V# {:08x?}", v.raw); }
                 }
             }
             continue;
