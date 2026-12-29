@@ -197,7 +197,10 @@ pub(crate) fn build_list() -> Vec<Ahead> {
     for (addr, object) in super::precompile::take_objects() {
         // (A program its title has unmapped again is left out.)
         let Ok((code, _, hash)) = super::shaders::program_copy(addr) else { continue };
-        super::precompile::shared::loading::supplied(hash,Arc::new(code.clone()));
+        let code=Arc::new(code);
+        if super::precompile::shared::loading::active() {
+            super::precompile::shared::loading::supplied(hash,code.clone());
+        }
         let Some((rsrc2, local, modifier)) = object else {
             words.insert(hash, code.len());
             drawn.push((hash, addr));

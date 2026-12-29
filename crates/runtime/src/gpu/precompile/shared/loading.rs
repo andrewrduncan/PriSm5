@@ -16,7 +16,11 @@ struct Catalog {
 }
 impl Catalog {
     fn from_book(book: wire::Book) -> Self {
-        let mut out = Self { revision: book_revision(&book).unwrap_or(0), ..Self::default() };
+        let Ok(revision)=book_revision(&book) else {
+            crate::warn!("shared recipes: inventory identity unavailable; ordinary preparation retained");
+            return Self::default();
+        };
+        let mut out = Self { revision, ..Self::default() };
         for mut r in book.records().into_iter().cloned() {
             // The queue reserves the high bit for its own startup flag.
             r.first_use = r.first_use.min(super::super::STARTUP - 1);
@@ -282,6 +286,7 @@ pub(crate) fn supplied(h: u64, code: Arc<Vec<u32>>) {
 }
 
 pub(crate) fn compute(h:u64,code:&[u32],addr:u64)->Vec<Spec> {
+    if code.len()>1<<18 {return Vec::new();}
     let Some(catalog)=CATALOG.get().filter(|c|!c.compute.is_empty()) else{return Vec::new()};
     let Ok(fp)=wire::Fingerprint::of_words(code) else{return Vec::new()};
     let rows:Vec<&wire::Compute>=catalog.compute.get(&fp).into_iter().flatten().map(|(_,c)|c).collect();
