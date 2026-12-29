@@ -1,0 +1,1035 @@
+//! Resolve portable metadata against this player's code and current renderer.
+//! No metadata row supplies code, an address, or a native pipeline handle.
+use super::*;
+use std::sync::{Arc, OnceLock};
+
+// Reviewed declarative inputs only; the bounded reader verifies their transport.
+const SHIPPED: &[(&str, &str, &[u8])] = &[(
+    "PPSA38500", "01.002.001",
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA38500/01.002.001.jsonl.zst")),
+)];
+
+#[derive(Default)]
+struct Catalog {
+    revision: u64,
+    compute: BTreeMap<wire::Fingerprint, Vec<(u32, wire::Compute)>>,
+    graphics: Vec<wire::Record>,
+    graphics_by_code: BTreeMap<wire::Fingerprint, Vec<usize>>,
+}
+impl Catalog {
+    fn from_book(book: wire::Book) -> Self {
+        let Ok(revision) = book_revision(&book) else {
+            crate::warn!(
+                "shared recipes: inventory identity unavailable; ordinary preparation retained"
+            );
+            return Self::default();
+        };
+        let mut out = Self {
+            revision,
+            ..Self::default()
+        };
+        let mut invalid_states=0;
+        for mut r in book.records().into_iter().cloned() {
+            // The queue reserves the high bit for its own startup flag.
+            r.first_use = r.first_use.min(super::super::STARTUP - 1);
+            match r.recipe.clone() {
+                wire::Recipe::Compute(c) => out
+                    .compute
+                    .entry(c.code)
+                    .or_default()
+                    .push((r.first_use, c)),
+                wire::Recipe::Graphics { vertex, pixel, ref state } => {
+                    if valid_state(state).is_none() {invalid_states+=1;continue;}
+                    let i = out.graphics.len();
+                    for fp in [Some(vertex.code), pixel.map(|s| s.code)]
+                        .into_iter()
+                        .flatten()
+                        .collect::<BTreeSet<_>>()
+                    {
+                        out.graphics_by_code.entry(fp).or_default().push(i);
+                    }
+                    out.graphics.push(r);
+                }
+            }
+        }
+        if invalid_states!=0 {crate::warn!("shared recipes: {invalid_states} unsupported graphics states skipped");}
+        out
+    }
+    fn needs(&self, fp: wire::Fingerprint) -> bool {
+        self.compute.contains_key(&fp) || self.graphics_by_code.contains_key(&fp)
+    }
+}
+// This is an inventory identity, not a translator or driver identity. A list
+// update must not inherit a "done" record containing only the old guesses.
+fn book_revision(book: &wire::Book) -> io::Result<u64> {
+    if book.is_empty() {
+        return Ok(0);
+    }
+    let mut bytes = Vec::new();
+    wire::write(book, &mut bytes)?;
+    let mut hash = dsconfig::sha::Sha256::new()?;
+    hash.update(b"P5RECIPES1\0")?;
+    hash.update(&bytes)?;
+    Ok(u64::from_le_bytes(hash.finish()?[..8].try_into().unwrap()).max(1))
+}
+pub(crate) fn revision() -> u64 {
+    CATALOG.get().map_or(0, |c| c.revision)
+}
+
+static CATALOG: OnceLock<Catalog> = OnceLock::new();
+
+// Package labels choose what is read first. An older list can still prepare
+// unchanged programs: the supplied code's fingerprint is the authority.
+fn selected_lists<T: Copy>(
+    entries: &[(&str, &str, T)],
+    game: &str,
+    version: &str,
+) -> Vec<T> {
+    entries
+        .iter()
+        .filter(|(id, v, _)| *id == game && *v == version)
+        .chain(
+            entries
+                .iter()
+                .filter(|(id, v, _)| *id == game && *v != version),
+        )
+        .map(|(_, _, text)| *text)
+        .collect()
+}
+
+/// Called for both normal execution and the app's preparation, before workers.
+/// A diagnostic override never uploads or adds a file to the shipped registry.
+pub(crate) fn configure(game_code: &str, content_version: &str) {
+    CATALOG.get_or_init(|| {
+        let mut book = wire::Book::default();
+        let mut merge = |bytes: &[u8]| {
+            if let Ok((loaded, report)) = wire::read_asset(bytes) {
+                crate::info!(
+                    "shared recipes: {} accepted, {} skipped, limited={}",
+                    report.accepted,
+                    report.skipped,
+                    report.limited
+                );
+                let mut excess=0;
+                for row in loaded.records() {
+                    if matches!(book.insert(row.clone()),wire::Insertion::Full|wire::Insertion::ShaderFull){excess+=1;}
+                }
+                if excess>0 {crate::warn!("shared recipes: {excess} entries exceeded the merged game or shader limit; skipped");}
+            }
+        };
+        for text in selected_lists(SHIPPED, game_code, content_version) {
+            merge(text);
+        }
+        if let Some(path) = std::env::var_os("DS_SHADER_RECIPES") {
+            match read_file(Path::new(&path), wire::MAX_PACKED_BYTES as u64) {
+                Ok(bytes) => merge(&bytes),
+                Err(e) => crate::warn!(
+                    "shared recipes: diagnostic list unavailable ({:?})",
+                    e.kind()
+                ),
+            }
+        }
+        Catalog::from_book(book)
+    });
+}
+
+fn image_dim(n: u8) -> Option<ImageDim> {
+    Some(match n {
+        0 => ImageDim::D1,
+        1 => ImageDim::D2,
+        2 => ImageDim::D3,
+        3 => ImageDim::Cube,
+        4 => ImageDim::D1Array,
+        5 => ImageDim::D2Array,
+        6 => ImageDim::D2Msaa,
+        7 => ImageDim::D2MsaaArray,
+        8 => ImageDim::CubeArray,
+        9 => ImageDim::D3OrD2,
+        _ => return None,
+    })
+}
+fn number_class(n: u8) -> Option<NumClass> {
+    Some(match n {
+        0 => NumClass::Float,
+        1 => NumClass::Sint,
+        2 => NumClass::Uint,
+        _ => return None,
+    })
+}
+fn native_resource(r: &wire::Resource, kind: ResKind) -> Option<ResSpec> {
+    Some(match r {
+        wire::Resource::Buffer { format, selectors } if kind == ResKind::Buffer => {
+            ResSpec::Buffer {
+                format: match format {
+                    wire::BufferFormat::Runtime => rdna::translate::FORMAT_RT,
+                    wire::BufferFormat::Fixed(n) => *n,
+                },
+                dst_sel: *selectors,
+            }
+        }
+        wire::Resource::Image {
+            dimension,
+            class,
+            depth,
+            order,
+        } => {
+            let (dim, class) = (image_dim(*dimension)?, number_class(*class)?);
+            match kind {
+                ResKind::Image | ResKind::ImageTable | ResKind::RuntimeImage => ResSpec::Image {
+                    dim,
+                    class,
+                    depth: *depth,
+                    order: *order,
+                },
+                _ => return None,
+            }
+        }
+        wire::Resource::Sampler { unnormalized } if kind == ResKind::Sampler => {
+            if *unnormalized {
+                ResSpec::TexelSampler
+            } else {
+                ResSpec::Sampler
+            }
+        }
+        wire::Resource::Global if kind == ResKind::Global => ResSpec::Global,
+        _ => return None,
+    })
+}
+
+/// Rebind by instruction site, allowing the current analysis to split or join
+/// resource ordinals. Every saved site and every current binding must agree.
+fn rebind(plan: &Plan, bindings: &[wire::Binding]) -> Option<Vec<ResSpec>> {
+    if !plan.errors.is_empty() || plan.resources.len() > wire::MAX_SITES {
+        return None;
+    }
+    let mut supplied = BTreeMap::new();
+    for b in bindings {
+        for &site in &b.sites {
+            if supplied
+                .insert(site, &b.resource)
+                .is_some_and(|old| old != &b.resource)
+            {
+                return None;
+            }
+        }
+    }
+    let mut resources = vec![None; plan.resources.len()];
+    let mut matched = BTreeSet::new();
+    for (&pc, &(r, sampler)) in &plan.inst_res {
+        for (index, is_sampler) in [Some((r, false)), sampler.map(|s| (s, true))]
+            .into_iter()
+            .flatten()
+        {
+            let site = wire::Site {
+                pc,
+                sampler: is_sampler,
+            };
+            let property = supplied.get(&site)?;
+            let value = native_resource(property, plan.resources.get(index)?.kind)?;
+            let slot = resources.get_mut(index)?;
+            if slot.as_ref().is_some_and(|old| old != &value) {
+                return None;
+            }
+            *slot = Some(value);
+            matched.insert(site);
+        }
+    }
+    if matched.len() != supplied.len() {
+        return None;
+    }
+    resources.into_iter().collect()
+}
+
+fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifier: u32) -> Vec<Spec> {
+    if code.len() > 1 << 18 || crate::gpu::shaders::hash_words(code) != h {
+        return Vec::new();
+    }
+    let Ok(fp) = wire::Fingerprint::of_words(code) else {
+        return Vec::new();
+    };
+    if !rows.iter().any(|c|c.code==fp){return Vec::new();}
+    let Ok(insts) = rdna::decode_program(code) else {
+        return Vec::new();
+    };
+    crate::gpu::shaders::note_program(code, &insts, h);
+    let mut plans = BTreeMap::new();
+    let mut ready = Vec::new();
+    for &c in rows {
+        if c.code != fp {
+            continue;
+        }
+        let users = ((c.rsrc2 >> 1) & 31).min(16) as u16;
+        let plan = plans.entry(users).or_insert_with(|| {
+            rdna::analysis::analyze_opts(
+                &insts,
+                users,
+                0,
+                crate::gpu::shaders::gpu_loads(h),
+                crate::gpu::shaders::gpu_lengths(),
+            )
+        });
+        if let Some(resources) = rebind(plan, &c.bindings) {
+            ready.push((c, users, resources));
+        }
+    }
+    // As for the player's learned records: seed the whole set together. Seeding
+    // one row at a time would incorrectly call a format single-valued.
+    let resources: Vec<&[ResSpec]> = ready.iter().map(|(_, _, r)| r.as_slice()).collect();
+    crate::gpu::shaders::seed_formats(h, &resources);
+    let mut out = Vec::new();
+    let mut excess=0usize;
+    for (c, users, resources) in ready {
+        let mut spec = crate::gpu::shaders::compute_spec(
+            addr, h, c.rsrc2, c.local, c.wave64, resources, c.batched,
+        );
+        if c.partial == Some(true) {
+            crate::gpu::shaders::make_partial(&mut spec);
+        }
+        crate::gpu::shaders::key_learned_spec(h, &insts, &plans[&users], &mut spec);
+        let builds=if c.partial.is_none() {
+            crate::gpu::shaders::with_partial(vec![spec],modifier)
+        } else {vec![spec]};
+        for spec in builds.into_iter().flat_map(crate::gpu::shaders::variants_ahead) {
+            if !out.contains(&spec) {
+                if out.len()<wire::MAX_VARIANTS_PER_SHADER {out.push(spec);}else{excess+=1;}
+            }
+        }
+    }
+    if excess>0 {crate::warn!("shared shader list: {excess} excess compute variants skipped for {h:016x}");}
+    out
+}
+#[cfg(test)]
+fn compute_spec(c: &wire::Compute, code: &[u32], h: u64, addr: u64) -> Option<Vec<Spec>> {
+    let specs = compute_rows(&[c], code, h, addr, 0);
+    (!specs.is_empty()).then_some(specs)
+}
+
+#[derive(Default)]
+struct Supplied {
+    fingerprints: HashMap<u64, wire::Fingerprint>,
+    code: BTreeMap<wire::Fingerprint, (u64, Arc<Vec<u32>>)>,
+    installed: BTreeSet<usize>,
+    secondary: BTreeSet<usize>,
+    words: usize,
+}
+static SUPPLIED: Mutex<Option<Supplied>> = Mutex::new(None);
+
+/// Bounded retained code, exclusively programs actually supplied by the player.
+/// Unknown programs retain only a fingerprint, never a second copy of their code.
+pub(crate) fn supplied(h: u64, code: Arc<Vec<u32>>) {
+    let Some(catalog) = CATALOG
+        .get()
+        .filter(|c| !c.compute.is_empty() || !c.graphics.is_empty())
+    else {
+        return;
+    };
+    if code.len() > 1 << 18 || crate::gpu::shaders::hash_words(&code) != h {
+        return;
+    }
+    let candidates = {
+        let mut locked = SUPPLIED.lock();
+        let state = locked.get_or_insert_with(Supplied::default);
+        if state.fingerprints.contains_key(&h) || state.fingerprints.len() >= wire::MAX_RECORDS {
+            return;
+        }
+        let Ok(fp) = wire::Fingerprint::of_words(&code) else {
+            return;
+        };
+        state.fingerprints.insert(h, fp);
+        if !catalog.needs(fp) || state.words.saturating_add(code.len()) > (64 << 20) / 4 {
+            return;
+        }
+        state.words += code.len();
+        state.code.insert(fp, (h, code.clone()));
+        catalog
+            .graphics_by_code
+            .get(&fp)
+            .cloned()
+            .unwrap_or_default()
+    };
+    super::super::load();
+    CODES.lock().get_or_insert_with(HashMap::new).insert(h,code);
+    for i in candidates {
+        install_graphics(catalog, i);
+    }
+}
+
+pub(crate) fn compute(h: u64, code: &[u32], addr: u64, modifier: u32) -> Vec<Spec> {
+    // A player's actual observed set supersedes a contributed set. Both
+    // callers use keyed_learned_specs, which retains those local versions.
+    if super::super::recorded(h) { return Vec::new(); }
+    if code.len() > 1 << 18 {
+        return Vec::new();
+    }
+    let Some(catalog) = CATALOG.get().filter(|c| !c.compute.is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(fp) = wire::Fingerprint::of_words(code) else {
+        return Vec::new();
+    };
+    let rows: Vec<&wire::Compute> = catalog
+        .compute
+        .get(&fp)
+        .into_iter()
+        .flatten()
+        .map(|(_, c)| c)
+        .collect();
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    compute_rows(&rows, code, h, addr, modifier)
+}
+
+pub(crate) fn active() -> bool {
+    CATALOG
+        .get()
+        .is_some_and(|c| !c.compute.is_empty() || !c.graphics.is_empty())
+}
+
+pub(crate) fn has_graphics() -> bool {
+    CATALOG.get().is_some_and(|c| !c.graphics.is_empty())
+}
+
+pub(crate) fn priority(h: u64) -> Option<u32> {
+    let state = SUPPLIED.lock();
+    let fp = state.as_ref()?.fingerprints.get(&h)?;
+    let c = CATALOG.get()?;
+    c.compute
+        .get(fp)
+        .into_iter()
+        .flatten()
+        .map(|(r, _)| *r)
+        .chain(
+            c.graphics_by_code
+                .get(fp)
+                .into_iter()
+                .flatten()
+                .map(|&i| c.graphics[i].first_use),
+        )
+        .min()
+}
+
+pub(crate) fn rank(h: u64) -> Option<u32> {
+    let state = SUPPLIED.lock();
+    let fp = state.as_ref()?.fingerprints.get(&h)?;
+    CATALOG
+        .get()?
+        .compute
+        .get(fp)?
+        .iter()
+        .map(|(rank, _)| *rank)
+        .min()
+}
+
+fn valid_state(s: &wire::GraphicsState) -> Option<crate::gpu::exec::GfxState> {
+    let valid = |raw: u32, depth: bool| {
+        raw == 0
+            || i32::try_from(raw).ok().is_some_and(|v| {
+                let f = crate::gpu::hal::Format::from_raw(v);
+                f.name().is_some() && f.is_depth() == depth && f.texel_bytes() > 0
+            })
+    };
+    if !s.colors.iter().all(|&f| valid(f, false)) || !valid(s.depth, true) {
+        return None;
+    }
+    Some(crate::gpu::exec::GfxState {
+        rect: s.rectangle,
+        colors: s.colors.map(|f| f as i32),
+        blend: s.blend,
+        masks: s.masks,
+        depth: s.depth as i32,
+        topology_class: s.topology,
+        depth_clamp: s.depth_clamp,
+        fill: s.fill,
+    })
+}
+
+fn stage_spec(
+    s: &wire::Stage,
+    words: &[u32],
+    h: u64,
+    vertex: bool,
+    blend: u32,
+    measure: bool,
+) -> Option<StageSeen> {
+    // Unsupported linking/mesh inputs are not guessed from incomplete metadata.
+    if s.batched
+        || s.fused.is_some()
+        || s.tessellation != 0
+        || wire::Fingerprint::of_words(words).ok()? != s.code
+    {
+        return None;
+    }
+    let insts = rdna::decode_program(words).ok()?;
+    crate::gpu::shaders::note_program(words, &insts, h);
+    let plan = rdna::analysis::analyze_opts(
+        &insts,
+        s.users as u16,
+        if vertex { 8 } else { 0 },
+        crate::gpu::shaders::gpu_loads(h),
+        crate::gpu::shaders::gpu_lengths(),
+    );
+    let resources = rebind(&plan, &s.bindings)?;
+    let mut spec = if vertex {
+        crate::gpu::shaders::vertex_spec(
+            0,
+            s.users as u16,
+            s.wave64,
+            s.base_instance.map(u16::from),
+            resources,
+            s.position,
+        )?
+    } else {
+        let mut mrt = [MrtSpec::default(); 8];
+        for (i, t) in s.targets.iter().enumerate() {
+            mrt[i] = MrtSpec {
+                export_format: t.export,
+                class: t.class,
+                swizzle: MrtSpec::pack_perm(t.permutation),
+            }
+            .with_target(i as u8, t.target);
+        }
+        if crate::gpu::shaders::dual_source_on() && s.targets[0].target == Some(0) {
+            MrtSpec::apply_dual_source(&mut mrt, blend);
+        }
+        let inputs = s
+            .inputs
+            .iter()
+            .map(|p| PsInput {
+                param: p.parameter,
+                flat: p.flat,
+                default: p.default,
+                custom: p.custom,
+            })
+            .collect();
+        let side = match s.depth_side {
+            0 => rdna::translate::DepthSide::Any,
+            1 => rdna::translate::DepthSide::Less,
+            2 => rdna::translate::DepthSide::Greater,
+            _ => return None,
+        };
+        crate::gpu::shaders::pixel_spec(
+            0,
+            s.users as u16,
+            s.wave64,
+            s.ps_input_addr,
+            inputs,
+            mrt,
+            s.early_tests,
+            s.early_ok,
+            side,
+            resources,
+            measure,
+        )
+    };
+    if let Some(p) = s.primitive {
+        if !vertex
+            || !crate::gpu::hal::caps().mesh_shader
+            || !rdna::translate::mesh::makes_primitives(&insts)
+        {
+            return None;
+        }
+        spec.ngg_mesh = true;
+        spec.cs_local_size = [
+            if p.triangles {
+                rdna::translate::mesh::NGG_TRI_THREADS
+            } else {
+                // Ordinary draws keep the vertex default in their key. The
+                // mesh translator chooses its workgroup width independently.
+                1
+            },
+            1,
+            1,
+        ];
+        spec.cs_rsrc2 = (p.lds_bytes / 512) << 15;
+        spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
+        spec.batched = false;
+        spec.addresses = false;
+    }
+    // Ordinary graphics do not take compute's apply_modes or buffer-format
+    // normalization. Their typed formats remain specialized; pixel interlock
+    // follows the current device, as ps_spec does on an ordinary draw.
+    if !vertex {
+        spec.pops_interlock = crate::gpu::hal::translation().pixel_interlock;
+    }
+    crate::gpu::shaders::table_policy_spec(&mut spec);
+    let mut seen = StageSeen::of(&spec);
+    seen.exact = Some(spec.to_words());
+    Some(seen)
+}
+
+fn stage_variants(
+    s: &wire::Stage,
+    words: &[u32],
+    h: u64,
+    vertex: bool,
+    blend: u32,
+) -> Vec<StageSeen> {
+    let mut out = Vec::new();
+    for measure in [false, true] {
+        if vertex && measure {
+            continue;
+        }
+        if let Some(spec) = stage_spec(s, words, h, vertex, blend, measure) {
+            if !out.contains(&spec) {
+                out.push(spec);
+            }
+        }
+    }
+    out
+}
+/// Instrumentation variants follow guesses, rather than changing a donor's
+/// renderer policy or being admitted beside a running title.
+pub(crate) fn is_secondary(index: usize) -> bool {
+    SUPPLIED
+        .lock()
+        .as_ref()
+        .is_some_and(|s| s.secondary.contains(&index))
+}
+pub(crate) fn known_words(hash: u64) -> Option<usize> {
+    let s = SUPPLIED.lock();
+    let s = s.as_ref()?;
+    let fp = s.fingerprints.get(&hash)?;
+    Some(s.code.get(fp)?.1.len())
+}
+
+fn install_graphics(catalog: &Catalog, i: usize) {
+    let wire::Recipe::Graphics {
+        vertex,
+        pixel,
+        state,
+    } = &catalog.graphics[i].recipe
+    else {
+        return;
+    };
+    let hashes = {
+        let state=SUPPLIED.lock();
+        let Some(s)=state.as_ref() else {return};
+        let Some(v)=s.code.get(&vertex.code) else {return};
+        let p=match pixel {Some(p)=>match s.code.get(&p.code){Some(p)=>p.0,None=>return},None=>0};
+        (v.0,p)
+    };
+    if super::super::has_observed_pair(hashes.0,hashes.1) {return;}
+    let (vs, ps) = {
+        let state = SUPPLIED.lock();
+        let Some(s) = state.as_ref() else { return };
+        if s.installed.contains(&i) {
+            return;
+        }
+        let Some(vs) = s.code.get(&vertex.code).cloned() else {
+            return;
+        };
+        let ps = match pixel {
+            Some(p) => match s.code.get(&p.code).cloned() {
+                Some(p) => Some(p),
+                None => return,
+            },
+            None => None,
+        };
+        (vs, ps)
+    };
+    let Some(native) = valid_state(state) else {
+        return;
+    };
+    let Some(vs_seen) = stage_spec(vertex, &vs.1, vs.0, true, state.blend[0], false) else {
+        return;
+    };
+    let choices: Vec<(Option<StageSeen>, bool)> = match (pixel, ps.as_ref()) {
+        (Some(s), Some((h, c))) => stage_variants(s, c, *h, false, state.blend[0])
+            .into_iter()
+            .enumerate()
+            .map(|(k, s)| (Some(s), k != 0))
+            .collect(),
+        (None, None) => vec![(None, false)],
+        _ => return,
+    };
+    if choices.is_empty() {
+        return;
+    }
+    let recipes: Vec<_> = choices
+        .into_iter()
+        .map(|(ps_seen, secondary)| {
+            (
+                GfxRecipe {
+                    vs: vs.0,
+                    vs_seen: vs_seen.clone(),
+                    ps: ps.as_ref().map_or(0, |p| p.0),
+                    ps_seen,
+                    state: native,
+                },
+                secondary,
+            )
+        })
+        .collect();
+    let mut supplied = SUPPLIED.lock();
+    if !supplied.as_mut().is_some_and(|s| s.installed.insert(i)) {
+        return;
+    }
+    drop(supplied);
+    super::super::load();
+    {
+        let mut codes = CODES.lock();
+        let codes = codes.get_or_insert_with(HashMap::new);
+        codes.insert(vs.0, vs.1);
+        if let Some((h, code)) = ps {
+            codes.insert(h, code);
+        }
+    }
+    // Do not insert into the learned set: a later real use must still be
+    // recorded, rather than mistaken for a previous player's observation.
+    // Readers inspect secondary status after releasing GFX. Holding SUPPLIED
+    // here makes the recipe and its admission class visible together.
+    let mut supplied = SUPPLIED.lock();
+    let Some(supplied) = supplied.as_mut() else {
+        return;
+    };
+    let mut g = GFX.lock();
+    let g = g.get_or_insert_with(GfxLearned::default);
+    let rank = catalog.graphics[i].first_use;
+    for (recipe, secondary) in recipes {
+        let (index, new) = match g.recipes.iter().position(|(_, r)| *r == recipe) {
+            Some(i) => (i, false),
+            None => {
+                let i = g.recipes.len();
+                super::super::add_recipe(g, rank, recipe);
+                (i, true)
+            }
+        };
+        if !secondary {
+            supplied.secondary.remove(&index);
+        } else if new || supplied.secondary.contains(&index) {
+            supplied.secondary.insert(index);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn package_version_orders_lists_without_discarding_unchanged_code() {
+        let entries = [("A", "1", "old"), ("B", "2", "other"), ("A", "2", "new")];
+        assert_eq!(selected_lists(&entries, "A", "2"), ["new", "old"]);
+        assert_eq!(selected_lists(&entries, "A", "3"), ["old", "new"]);
+        assert!(selected_lists(&entries, "C", "1").is_empty());
+    }
+
+    #[test]
+    fn inventory_identity_is_canonical_and_queue_rank_has_no_flags() {
+        let row = |code, rank| wire::Record {
+            recipe: wire::Recipe::Compute(wire::Compute {
+                code: wire::Fingerprint([code; 32]),
+                rsrc2: 0,
+                local: [1, 1, 1],
+                wave64: true,
+                batched: false,
+                partial: Some(false),
+                bindings: Vec::new(),
+            }),
+            runs: 1,
+            runs_exact: false,
+            first_use: rank,
+            source_count: 1,
+        };
+        let (mut a, mut b) = (wire::Book::default(), wire::Book::default());
+        assert_eq!(book_revision(&a).unwrap(), 0);
+        a.insert(row(1, 0));
+        a.insert(row(2, u32::MAX));
+        b.insert(row(2, u32::MAX));
+        b.insert(row(1, 0));
+        assert_eq!(book_revision(&a).unwrap(), book_revision(&b).unwrap());
+        let old = book_revision(&a).unwrap();
+        b.insert(row(3, 1));
+        assert_ne!(old, book_revision(&b).unwrap());
+        let catalog = Catalog::from_book(a);
+        assert_eq!(
+            catalog.compute[&wire::Fingerprint([2; 32])][0].0,
+            super::super::super::STARTUP - 1
+        );
+    }
+
+    #[test]
+    fn current_resource_ordinals_can_change_but_sites_cannot() {
+        // Two buffer reads with distinct descriptor SGPRs.
+        let words = [
+            0xe030_0000,
+            0x8000_0001,
+            0xe030_0000,
+            0x8001_0002,
+            0xbf81_0000,
+        ];
+        let code = rdna::decode_program(&words).unwrap();
+        let mut plan = rdna::analysis::analyze_opts(&code, 8, 0, false, false);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.resources.len(), 2);
+        let expected = vec![
+            ResSpec::Buffer {
+                format: 4,
+                dst_sel: 0xfac,
+            },
+            ResSpec::Buffer {
+                format: 7,
+                dst_sel: 0xfac,
+            },
+        ];
+        let bindings = anchored_checked(&plan, &expected).unwrap();
+        assert_eq!(rebind(&plan, &bindings), Some(expected.clone()));
+        plan.resources.swap(0, 1);
+        for (r, s) in plan.inst_res.values_mut() {
+            *r = 1 - *r;
+            assert!(s.is_none());
+        }
+        assert_eq!(
+            rebind(&plan, &bindings),
+            Some(vec![expected[1].clone(), expected[0].clone()])
+        );
+        let first_pc = *plan.inst_res.keys().next().unwrap();
+        plan.inst_res.remove(&first_pc);
+        assert!(
+            rebind(&plan, &bindings).is_none(),
+            "lost site must fall back"
+        );
+    }
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "needs Vulkan capabilities; run through evo-turn and gpu.lock"]
+    fn reconstructed_compute_matches_the_ordinary_key_and_spirv() {
+        crate::hle::kernel::time::init();
+        crate::gpu::fe2::specs_as_hosted();
+        crate::gpu::vk::init().unwrap();
+        let words = [0xe030_0000, 0x8000_0001, 0xbf81_0000];
+        let h = crate::gpu::shaders::hash_words(&words);
+        let insts = rdna::decode_program(&words).unwrap();
+        crate::gpu::shaders::note_program(&words, &insts, h);
+        let mode = crate::gpu::shaders::gpu_loads(h);
+        let lengths = crate::gpu::shaders::gpu_lengths();
+        let plan = rdna::analysis::analyze_opts(&insts, 4, 0, mode, lengths);
+        assert_eq!(plan.resources.len(), 1);
+        let resources = vec![ResSpec::Buffer {
+            format: 0,
+            dst_sel: 0,
+        }];
+        let mut ordinary =
+            crate::gpu::shaders::compute_spec(0, h, 8, [1, 1, 1], true, resources, false);
+        crate::gpu::shaders::key_learned_spec(h, &insts, &plan, &mut ordinary);
+        let record = compute_record(h, &ordinary, &words, &[(mode, lengths)], 0).unwrap();
+        let bytes = wire::encode_line(&record).unwrap();
+        let wire::Recipe::Compute(c) = wire::decode_line(&bytes).unwrap().recipe else {
+            panic!("compute");
+        };
+        let reconstructed = compute_spec(&c, &words, h, 0).unwrap();
+        let expected = crate::gpu::shaders::variants_ahead(ordinary);
+        assert_eq!(
+            reconstructed, expected,
+            "current settings and resource ABI must agree"
+        );
+        for (a, b) in reconstructed.into_iter().zip(expected) {
+            let actual = crate::gpu::shaders::translate_code_for_spec(&words, h, a).unwrap();
+            let unchanged = rdna::translate::translate(&insts, &plan, &b).unwrap();
+            assert_eq!(
+                &*actual.spirv(),
+                &unchanged.spirv,
+                "same shader, byte-identical module"
+            );
+        }
+        // Unknown history follows the same object-modifier rule as old local
+        // records. Known whole/partial records must stay exact.
+        let mut unknown = c.clone();
+        unknown.partial = None;
+        let whole = compute_rows(&[&c], &words, h, 0, 0);
+        let both = whole.clone().into_iter().flat_map(|s| crate::gpu::shaders::with_partial(vec![s], 1 << 5)).collect::<Vec<_>>();
+        assert_eq!(compute_rows(&[&unknown], &words, h, 0, 1 << 5), both);
+        assert_eq!(compute_rows(&[&unknown], &words, h, 0, 0), whole);
+        assert_eq!(compute_rows(&[&c], &words, h, 0, 1 << 5), whole);
+        let mut partial=c.clone();
+        partial.partial=Some(true);
+        let mut expected=whole[0].clone();
+        crate::gpu::shaders::make_partial(&mut expected);
+        assert_eq!(compute_rows(&[&partial], &words, h, 0, 1 << 5), [expected]);
+        // A valid but wrong setting can only build a different native key.
+        // The real dispatch still looks up its unchanged ordinary key.
+        let mut other=c.clone();other.local=[2,1,1];
+        let wrong_specs=compute_spec(&other,&words,h,0).unwrap();
+        let real_keys:std::collections::HashSet<_>=whole.iter().flat_map(|s|crate::gpu::before_play::compute_store_keys(crate::gpu::shaders::key_for_spec(h,s))).collect();
+        for s in wrong_specs {
+            let key=crate::gpu::shaders::key_for_spec(h,&s);
+            assert!(crate::gpu::before_play::compute_store_keys(key).iter().all(|k|!real_keys.contains(k)),"wrong settings cannot satisfy an ordinary dispatch");
+        }
+        let mut wrong = c.clone();
+        wrong.code = wire::Fingerprint::of_words(&[0xbf810000]).unwrap();
+        assert!(
+            compute_spec(&wrong, &words, h, 0).is_none(),
+            "fingerprint mismatch must use the ordinary fallback"
+        );
+    }
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "explicit local shader store and GPU lock required"]
+    fn supplied_graphics_recipes_match_current_preparation() {
+        crate::hle::kernel::time::init();
+        crate::gpu::fe2::specs_as_hosted();
+        crate::gpu::vk::init().unwrap();
+        let root = std::path::PathBuf::from(
+            std::env::var_os("PRISM_RECIPE_SOURCE").expect("explicit local source"),
+        );
+        let text = read_file(&root.join("shader-specs.txt"), wire::MAX_FILE_BYTES as u64).unwrap();
+        let bytes = read_file(&root.join("shader-specs.code"), MAX_CODE_FILE).unwrap();
+        let (codes, _, bad) = parse_codes(&bytes);
+        assert_eq!(bad, 0);
+        // An independently exported list can be supplied to exercise metadata
+        // made by an older translator against this program's current rules.
+        let portable = std::env::var_os("PRISM_RECIPE_LIST").map(|path| {
+            let (book, report) = wire::read(std::io::BufReader::new(
+                std::fs::File::open(path).unwrap(),
+            )).unwrap();
+            assert_eq!(report.skipped, 0);
+            assert!(!report.limited);
+            book
+        });
+        let (mut represented, mut same, mut samples, mut different) = (0, 0, 0, 0);
+        for (row, line) in std::str::from_utf8(&text).unwrap().lines().enumerate() {
+            let Some(old) = line.strip_prefix("G ").and_then(parse_gfx) else {
+                continue;
+            };
+            let Some(record) = graphics_record(&old, &codes, row as u32) else {
+                continue;
+            };
+            let record = if let Some(book) = portable.as_ref() {
+                // Compare complete declarative inputs, never a donor runtime key.
+                let Some(saved) = book.records().into_iter()
+                    .find(|r| r.recipe == record.recipe) else { continue };
+                saved.clone()
+            } else { record };
+            let bytes = wire::encode_line(&record).expect("bounded graphics metadata");
+            let wire::Recipe::Graphics {
+                vertex,
+                pixel,
+                state,
+            } = wire::decode_line(&bytes).unwrap().recipe
+            else {
+                panic!("graphics")
+            };
+            if vertex.primitive.is_some() && !crate::gpu::hal::caps().mesh_shader {
+                continue;
+            }
+            represented += 1;
+            assert_eq!(valid_state(&state).unwrap(), old.state);
+            // Exact donor records contain donor capability bits. The ordinary
+            // current constructors provide the reference after an update.
+            let donor_vertex = old.vs_seen.exact.as_deref().and_then(Spec::from_words);
+            let mut ordinary = old.clone();
+            ordinary.vs_seen.exact = None;
+            ordinary.vs_seen.learn = rdna::translate::Learn::No;
+            if let Some(ps) = ordinary.ps_seen.as_mut() {
+                ps.exact = None;
+                ps.learn = rdna::translate::Learn::No;
+            }
+            let (mut expected_vs, mut expected_ps) =
+                super::super::super::gfx_specs(&ordinary, 0, 0).unwrap();
+            if let Some(vs) = donor_vertex.filter(|s| s.ngg_mesh) {
+                expected_vs.ngg_mesh = true;
+                expected_vs.cs_local_size = vs.cs_local_size;
+                expected_vs.cs_rsrc2 = vs.cs_rsrc2;
+                expected_vs.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
+                expected_vs.batched = false;
+                expected_vs.addresses = false;
+            }
+            // The draw's ps_spec sets this from current device capabilities;
+            // legacy preparation's pixel_spec helper predates that repair.
+            if let Some(ps) = expected_ps.as_mut() {
+                ps.pops_interlock = crate::gpu::hal::translation().pixel_interlock;
+            }
+            let actual_vs = stage_spec(
+                &vertex,
+                &codes[&old.vs],
+                old.vs,
+                true,
+                state.blend[0],
+                false,
+            )
+            .and_then(|s| s.exact.and_then(|w| Spec::from_words(&w)));
+            let actual_ps = match pixel.as_ref() {
+                Some(p) => stage_variants(p, &codes[&old.ps], old.ps, false, state.blend[0])
+                    .into_iter()
+                    .filter_map(|s| s.exact.and_then(|w| Spec::from_words(&w)))
+                    .find(|s| Some(s) == expected_ps.as_ref()),
+                None => None,
+            };
+            if actual_vs.as_ref() != Some(&expected_vs) || actual_ps != expected_ps {
+                different += 1;
+                if different <= 3 {
+                    eprintln!("portable mismatch row {row}: vs expected {expected_vs:?} actual {actual_vs:?}; ps expected {expected_ps:?} actual {actual_ps:?}");
+                }
+                continue;
+            }
+            same += 1;
+            // Sample throughout the whole input, on the identical source words.
+            if represented % 32 == 1 {
+                for (hash, spec) in [(old.vs, Some(expected_vs)), (old.ps, expected_ps)] {
+                    let Some(spec) = spec else { continue };
+                    let code = &codes[&hash];
+                    let insts = rdna::decode_program(code).unwrap();
+                    let plan = rdna::analysis::analyze_opts(
+                        &insts,
+                        spec.user_sgprs,
+                        spec.user_base,
+                        crate::gpu::shaders::gpu_loads(hash),
+                        crate::gpu::shaders::gpu_lengths(),
+                    );
+                    let actual =
+                        crate::gpu::shaders::translate_code_for_spec(code, hash, spec.clone())
+                            .unwrap();
+                    let expected = rdna::translate::translate(&insts, &plan, &spec).unwrap();
+                    assert_eq!(&*actual.spirv(), &expected.spirv);
+                    samples += 1;
+                }
+            }
+        }
+        eprintln!(
+            "portable fixture: represented={represented} equal_current_specs={same} different={different} identical_modules={samples}"
+        );
+        assert!(represented > 0);
+        assert_eq!(different, 0);
+        assert!(samples > 0);
+    }
+    #[test]
+    fn approved_assets_have_only_known_fields() {
+        for (_, _, text) in SHIPPED {
+            let (_, r) = wire::read_asset(text).unwrap();
+            assert_eq!(r.skipped, 0);
+            assert!(!r.limited);
+        }
+    }
+    #[test]
+    fn empty_plan_rejects_claimed_sites_and_bad_formats() {
+        let code = rdna::decode_program(&[0xbf810000]).unwrap();
+        let plan = rdna::analysis::analyze_opts(&code, 0, 0, false, false);
+        assert_eq!(rebind(&plan, &[]), Some(Vec::new()));
+        let bindings = [wire::Binding {
+            sites: vec![wire::Site {
+                pc: 0,
+                sampler: false,
+            }],
+            resource: wire::Resource::Global,
+        }];
+        assert!(rebind(&plan, &bindings).is_none());
+        let mut s = wire::GraphicsState {
+            rectangle: false,
+            colors: [0; 8],
+            blend: [0; 8],
+            masks: [0; 8],
+            depth: 0,
+            topology: 2,
+            depth_clamp: 0,
+            fill: 0,
+        };
+        assert!(valid_state(&s).is_some());
+        s.colors[0] = u32::MAX;
+        assert!(valid_state(&s).is_none());
+        s.colors[0] = crate::gpu::hal::Format::D32_SFLOAT.as_raw() as u32;
+        assert!(valid_state(&s).is_none());
+        s.colors[0] = 0;
+        s.depth = crate::gpu::hal::Format::R8G8B8A8_UNORM.as_raw() as u32;
+        assert!(valid_state(&s).is_none());
+    }
+}

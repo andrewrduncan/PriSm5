@@ -38,6 +38,8 @@
 //! compute pipelines take ~330 s of compiles, more than the boot leaves if
 //! they start only when the objects are created.
 
+pub(crate) mod shared;
+
 use parking_lot::{Condvar, Mutex};
 use rdna::translate::{ImageDim, Learn, MrtSpec, NumClass, PsInput, ResSpec, Spec};
 use std::collections::HashMap;
@@ -88,6 +90,17 @@ pub(super) fn recorded(code_hash: u64) -> bool {
     learned(|m| m.contains_key(&code_hash))
 }
 
+/// Actual observations remain distinct from shared recipes inserted for preparation.
+pub(super) fn has_observed_pair(vs:u64,ps:u64)->bool {
+    gfx_learned(|g|g.set.iter().any(|r|r.vs==vs&&r.ps==ps))
+}
+fn observed_pairs(g:&GfxLearned)->std::collections::HashSet<(u64,u64)> {
+    g.set.iter().map(|r|(r.vs,r.ps)).collect()
+}
+fn wanted_graphics(g:&GfxLearned,r:&GfxRecipe,owned:&std::collections::HashSet<(u64,u64)>)->bool {
+    !owned.contains(&(r.vs,r.ps))||g.set.contains(r)
+}
+
 /// The recorded graphics pipelines whose programs are all there now that those of the code hashes
 /// `new` (with their addresses) are: (index, a number that names the recipe).
 pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
@@ -100,10 +113,11 @@ pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
         let mut ids: Vec<usize> = new.iter().filter_map(|(h, _)| g.by_hash.get(h)).flatten().copied().collect();
         ids.sort_unstable();
         ids.dedup();
+        let owned=observed_pairs(g);
         ids.into_iter()
             .filter(|&i| {
                 let r = &g.recipes[i].1;
-                (present.contains_key(&r.vs) || r.vs_seen.exact.is_some()) && (r.ps == 0 || present.contains_key(&r.ps) || r.ps_seen.as_ref().is_some_and(|s| s.exact.is_some()))
+                wanted_graphics(g,r,&owned) && (present.contains_key(&r.vs) || r.vs_seen.exact.is_some()) && (r.ps == 0 || present.contains_key(&r.ps) || r.ps_seen.as_ref().is_some_and(|s| s.exact.is_some()))
             })
             .map(|i| {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -112,6 +126,14 @@ pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
             })
             .collect()
     })
+}
+
+/// The same full recipe identity used by before-play and the app.
+pub(crate) fn recipe_entry_id(index:usize)->Option<u64> {
+    use std::hash::{Hash,Hasher};
+    gfx_learned(|g|g.recipes.get(index).filter(|(_,r)|wanted_graphics(g,r,&observed_pairs(g))).map(|(_,r)|{
+        let mut h=std::collections::hash_map::DefaultHasher::new();r.hash(&mut h);h.finish()
+    }))
 }
 
 /// The folder of the shader lists.
@@ -1477,6 +1499,9 @@ fn classify(addr: u64) {
         return;
     };
     HASH_ADDR.lock().get_or_insert_with(HashMap::new).insert(code_hash, addr);
+    if shared::loading::active() {
+        if let Ok((code,h))=super::shaders::program_code(addr) {shared::loading::supplied(h,std::sync::Arc::new(code));}
+    }
     let compute = CREATED.lock().as_ref().is_some_and(|m| m.contains_key(&addr));
     if compute {
         // (A program in a loaded module's image without learned specs: its guess, first.)
@@ -1560,7 +1585,12 @@ static GFX_FAIL_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// Makes the learned graphics pipeline `i` from the programs of the
 /// objects created for its stages.
 fn run_gfx(i: usize, keep_ok: bool) {
-    let _ = run_gfx_result(i, keep_ok, false);
+    let Some(id)=recipe_entry_id(i) else {return};
+    let _=shared::guard::run_runtime(id,||{
+        let (outcome,key)=super::exec::with_ahead_key(||run_gfx_result(i,keep_ok,false));
+        if outcome.ready(){if let Some(key)=key{super::before_play::note_prepared(id,('g',key));}}
+        outcome
+    },shared::guard::completed);
 }
 
 fn run_gfx_result(i: usize, keep_ok: bool, full: bool) -> super::compbench::PreparationOutcome {
@@ -1708,10 +1738,12 @@ pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>)>
         })
         .collect();
     let gfx = gfx_learned(|g| {
+        let owned=observed_pairs(g);
         g.recipes
             .iter()
             .enumerate()
             .filter_map(|(i, (_, r))| {
+                if !wanted_graphics(g,r,&owned) {return None;}
                 let vs = stage_code_words(r.vs, &r.vs_seen, &codes)?;
                 let ps = if r.ps == 0 { 0 } else { stage_code_words(r.ps, r.ps_seen.as_ref()?, &codes)? };
                 Some((i, vs + ps))
@@ -1807,7 +1839,7 @@ pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&sup
 /// learned rank, after all of them with `precompile` 3; None: nothing to
 /// make.
 fn rank(code_hash: u64) -> Option<u32> {
-    match learned(|m| m.get(&code_hash).map(|e| e.0)) {
+    match shared::loading::rank(code_hash).or_else(||learned(|m| m.get(&code_hash).map(|e| e.0))) {
         Some(r) => Some(r),
         None if super::tune::precompile() >= 3 => Some(u32::MAX),
         None => None,
@@ -1839,7 +1871,8 @@ fn run(addr: u64) {
     // again; 2026-11-19: made through the store and let go, the face encoder was compiled
     // twice at once and its dispatch still waited 2.3 s.)
     let mut keep_alive: Option<Spec> = None;
-    let mut specs: Vec<Spec> = Vec::new();
+    let mut specs=if shared::loading::active() {super::shaders::program_code(addr).ok().map_or_else(Vec::new,|(words,_)|shared::loading::compute(code_hash,&words,addr,c.modifier))}else{Vec::new()};
+    let shared_known=!specs.is_empty();
     for mut s in seen {
         // (Keyed as a preparation keys them now.)
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
@@ -1861,7 +1894,7 @@ fn run(addr: u64) {
     // alone was the measuring variant: the face encoder cs 0x8026f4100 waited 2.8 s at a new
     // player's first load for its plain one, compiled by a scan 280 ms before its dispatch,
     // its object made 6.9 s before; 2026-11-19).
-    if super::tune::precompile() >= 3 || module_guess {
+    if !shared_known && !GUESSES_ELSEWHERE.load(Ordering::Relaxed) && (super::tune::precompile() >= 3 || module_guess) {
         let user_sgprs = ((c.rsrc2 >> 1) & 0x1F).min(16) as u16;
         if let Ok((insts, plan, _)) = super::shaders::stage_plan(addr, user_sgprs, 0) {
             let builds = super::shaders::object_builds(addr, &insts, &plan, code_hash, c.rsrc2, c.local, c.modifier);
@@ -1901,7 +1934,14 @@ fn run(addr: u64) {
         // (Alive only while the store lacks it: later sessions find it there, and most of these
         // programs never run.)
         let alive = keep_alive.as_ref() == Some(&spec);
-        let r = super::shaders::translate_for_spec(addr, spec).and_then(|tr| if alive && !super::exec::compute_pipe_stored(&tr) { super::exec::precompile_translation(&tr, addr) } else { super::exec::precompile_or_warm_release(tr, addr, true) }.ok_or_else(|| "pipeline creation failed".to_string()));
+        let id=shared::reconcile::compute_id(super::shaders::key_for_spec(code_hash,&spec));
+        let compile=||super::shaders::translate_for_spec(addr,spec).and_then(|tr|{
+            let key=tr.key;
+            let result=if alive && !super::exec::compute_pipe_stored(&tr) {super::exec::precompile_translation(&tr,addr)}else{super::exec::precompile_or_warm_release(tr,addr,true)}.ok_or_else(||"pipeline creation failed".to_string());
+            if shared_known && result.is_ok(){super::before_play::note_prepared(id,('c',key));}
+            result
+        });
+        let r=if shared_known {shared::guard::run_runtime(id,compile,|r|r.is_ok()).unwrap_or_else(|e|Err(format!("preparation guard: {e:?}")))}else{compile()};
         match r {
             Ok(true) => {
                 DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -1945,7 +1985,7 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32], modifier: u32) -> Vec<Sp
     super::shaders::note_program(code, &insts, h);
     let mut plans: Vec<(u16, rdna::analysis::Plan)> = Vec::new();
     super::shaders::seed_formats(h, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
-    let mut done: Vec<Spec> = Vec::new();
+    let mut done=shared::loading::compute(h,code,0,modifier);
     for mut s in seen {
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
         let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {
@@ -3188,6 +3228,20 @@ mod tests {
         // (Whole, but of other preparation rules.)
         let body = format!("{:016x} {:016x} r{} {words}", 1u64, 2u64, crate::gpu::compbench::PREPARATION_RULES + 1);
         assert!(matches!(parse_exact(&format!("{body} {:016x}", fnv64(body.as_bytes()))), Some(Err(()))));
+    }
+
+    #[test]
+    fn actual_graphics_observations_supersede_shared_settings_for_the_pair() {
+        let mut spec=Spec::compute([1,1,1]);spec.stage=rdna::translate::Stage::Vertex;
+        let shared=GfxRecipe{vs:11,vs_seen:StageSeen::of(&spec),ps:0,ps_seen:None,
+            state:super::super::exec::GfxState{rect:false,colors:[0;8],blend:[0;8],masks:[0;8],depth:0,topology_class:0,depth_clamp:0,fill:0}};
+        let mut own=shared.clone();own.state.depth=126;
+        let mut other=shared.clone();other.vs=22;
+        let mut learned=GfxLearned::default();learned.set.insert(own.clone());
+        let observed=observed_pairs(&learned);
+        assert!(!wanted_graphics(&learned,&shared,&observed));
+        assert!(wanted_graphics(&learned,&own,&observed));
+        assert!(wanted_graphics(&learned,&other,&observed));
     }
 
     #[test]

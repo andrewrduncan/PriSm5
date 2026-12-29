@@ -69,7 +69,7 @@ impl Ahead {
     pub(crate) fn fingerprint(&self) -> (char, u64) {
         match &self.what {
             What::Recipe { id, .. } => ('g', *id),
-            What::Object { hash, .. } | What::Build { hash, .. } => ('c', *hash),
+            What::Build { hash, .. } => ('c', *hash),
         }
     }
 }
@@ -77,42 +77,7 @@ impl Ahead {
 enum What {
     /// A recorded graphics pipeline, by its index and the number that names it.
     Recipe { index: usize, id: u64 },
-    Object { addr: u64, hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32 },
-    Build { hash: u64, code: Arc<Vec<u32>>, spec: Box<Spec>, of: Arc<Program> },
-}
-
-/// A program being built: it is done when the last of its builds is.
-struct Program {
-    id: u64,
-    left: AtomicUsize,
-    /// A build failed for a reason that is not the program's: the next start tries again.
-    again: AtomicBool,
-    keys: Mutex<Vec<Key>>,
-}
-
-impl Program {
-    fn ended(&self, made: Made) {
-        match made {
-            Made::Kept(key) => self.keys.lock().push(('c', key)),
-            Made::Never => {}
-            Made::Again => self.again.store(true, Ordering::Relaxed),
-        }
-        if self.left.fetch_sub(1, Ordering::AcqRel) == 1 && !self.again.load(Ordering::Relaxed) {
-            note_done(self.id, std::mem::take(&mut *self.keys.lock()));
-        }
-    }
-}
-
-/// What came of a build: its pipeline's key in the store, no build at any time, or none now.
-enum Made {
-    Kept(u64),
-    Never,
-    Again,
-}
-
-/// A program as an object describes it (another's registers make another key).
-fn object_id(hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> u64 {
-    super::shaders::hash_words(&[hash as u32, (hash >> 32) as u32, rsrc2, local[0], local[1], local[2], modifier])
+    Build { hash: u64, code: Arc<Vec<u32>>, spec: Box<Spec>, id: u64 },
 }
 
 /// A pipeline of the store: 'c' compute or 'g' graphics, and its key.
@@ -272,90 +237,60 @@ fn done(id: u64) -> bool {
 /// What the programs handed over since the last call still need built, in the order to build it
 /// (`Ahead::order`). Reads every new program once: not for a thread the title waits on.
 pub(crate) fn build_list() -> Vec<Ahead> {
-    let mut listed = HashSet::new();
-    let mut list = Vec::new();
-    let mut words = HashMap::new();
-    let mut drawn = Vec::new();
-    for (addr, object) in super::precompile::take_objects() {
-        // (A program its title has unmapped again is left out.)
-        let Ok((code, _, hash)) = super::shaders::program_copy(addr) else { continue };
-        let Some((rsrc2, local, modifier)) = object else {
-            words.insert(hash, code.len());
-            drawn.push((hash, addr));
-            continue;
-        };
-        let id = object_id(hash, rsrc2, local, modifier);
-        if listed.insert(id) && !done(id) {
-            let why = if super::precompile::recorded(hash) { Why::Recorded } else { Why::Guess };
-            list.push(Ahead { words: code.len(), why, what: What::Object { addr, hash, rsrc2, local, modifier } });
+    use super::precompile::shared::reconcile::{self,Work};
+    let mut wanted=Vec::new();
+    let mut words=HashMap::new();let mut drawn=Vec::new();
+    for (addr,object) in super::precompile::take_objects() {
+        let Ok((code,insts,hash))=super::shaders::program_copy(addr) else {continue};
+        let code=Arc::new(code);
+        if super::precompile::shared::loading::active(){super::precompile::shared::loading::supplied(hash,code.clone());}
+        let Some((rsrc2,local,modifier))=object else {words.insert(hash,code.len());drawn.push((hash,addr));continue};
+        let (specs,known)=wanted_builds(addr,&code,&insts,hash,rsrc2,local,modifier);
+        for (n,spec) in specs.into_iter().enumerate() {
+            let key=super::shaders::key_for_spec(hash,&spec);
+            let id=reconcile::compute_id(key);
+            let why=if known{Why::Recorded}else if n==0{Why::Guess}else{Why::Second};
+            let work=Ahead{words:code.len(),why,what:What::Build{hash,code:code.clone(),spec:Box::new(spec),id}};
+            wanted.push(Work{id,pipeline:Some(('c',key)),value:work});
         }
     }
-    for (index, id) in super::precompile::recipes_with(&drawn) {
-        if !done(id) {
-            let (vs, ps) = super::precompile::recipe_codes(index);
-            // (One of an earlier set counts nothing: its size is not at hand.)
-            let size = |h: u64| words.get(&h).copied().unwrap_or(0);
-            list.push(Ahead { words: size(vs) + size(ps), why: Why::Recorded, what: What::Recipe { index, id } });
-        }
+    for (index,id) in super::precompile::recipes_with(&drawn) {
+        let(vs,ps)=super::precompile::recipe_codes(index);
+        let size=|h|words.get(&h).copied().or_else(||super::precompile::shared::loading::known_words(h)).unwrap_or(0);
+        let why=if super::precompile::shared::loading::is_secondary(index){Why::Second}else{Why::Recorded};
+        wanted.push(Work{id,pipeline:None,value:Ahead{words:size(vs)+size(ps),why,what:What::Recipe{index,id}}});
     }
-    list.sort_by_key(Ahead::order);
-    list
+    let mut list=reconcile::missing(wanted);list.sort_by_key(Ahead::order);list
 }
 
-/// Makes one build of `build_list`'s. `further` gets the other builds its program needs before this
-/// one begins, for threads that are free (by `Ahead::order` among the rest; not called for none).
-/// From any thread; the device exists (`hal::ready`) and the session's addresses are set
-/// (`fixedva::settled`).
-pub(crate) fn build(a: &Ahead, further: impl FnOnce(Vec<Ahead>)) -> PreparationOutcome {
-    match &a.what {
-        What::Recipe { index, id } => {
-            let (outcome, key) = super::exec::with_ahead_key(|| super::precompile::prepare_gfx_outcome(*index));
-            match (outcome, key) {
-                (PreparationOutcome::Built | PreparationOutcome::Hit, Some(k)) => note_done(*id, vec![('g', k)]),
-                // (Left out for good, `run_gfx_result`; a failed one is tried again at the next start.)
-                (PreparationOutcome::Skipped, _) => note_done(*id, Vec::new()),
-                _ => {}
-            }
+/// Work is already expanded and reconciled, so the initial count is the exact
+/// number of builds still missing. Each successful variant has its own receipt.
+pub(crate) fn build(a:&Ahead,_further:impl FnOnce(Vec<Ahead>))->PreparationOutcome {
+    use super::precompile::shared::guard;
+    let id=match &a.what{What::Recipe{id,..}|What::Build{id,..}=>*id};
+    guard::run_runtime(id,||match &a.what {
+        What::Recipe{index,..}=>{
+            let(outcome,key)=super::exec::with_ahead_key(||super::precompile::prepare_gfx_outcome(*index));
+            if outcome.ready() {if let Some(key)=key {note_prepared(id,('g',key));}}
             outcome
         }
-        What::Build { hash, code, spec, of } => {
-            let (outcome, made) = make(code, *hash, spec);
-            of.ended(made);
+        What::Build{hash,code,spec,..}=>{
+            let(outcome,key)=make(code,*hash,spec);
+            if outcome.ready(){if let Some(key)=key{note_prepared(id,('c',key));}}
             outcome
         }
-        What::Object { addr, hash, rsrc2, local, modifier } => {
-            let id = object_id(*hash, *rsrc2, *local, *modifier);
-            let Ok((code, insts, now)) = super::shaders::program_copy(*addr) else { return PreparationOutcome::Skipped };
-            if now != *hash {
-                return PreparationOutcome::Skipped;
-            }
-            super::shaders::note_program(&code, &insts, *hash);
-            let builds = builds(*addr, &code, &insts, *hash, *rsrc2, *local, *modifier);
-            if builds.is_empty() {
-                note_done(id, Vec::new());
-                return PreparationOutcome::Skipped;
-            }
-            let of = Arc::new(Program { id, left: AtomicUsize::new(builds.len()), again: AtomicBool::new(false), keys: Mutex::new(Vec::new()) });
-            let code = Arc::new(code);
-            let mut builds = builds.into_iter();
-            let Some(first) = builds.next() else { return PreparationOutcome::Skipped };
-            let why = if a.why == Why::Recorded { Why::Recorded } else { Why::Second };
-            let more: Vec<Ahead> = builds.map(|s| Ahead { words: a.words, why, what: What::Build { hash: *hash, code: code.clone(), spec: Box::new(s), of: of.clone() } }).collect();
-            if !more.is_empty() {
-                further(more);
-            }
-            let (outcome, made) = make(&code, *hash, &first);
-            of.ended(made);
-            outcome
-        }
-    }
+    },guard::completed).unwrap_or_else(|e|match e {
+        guard::Error::Quarantined|guard::Error::Busy=>PreparationOutcome::Skipped,
+        _=>PreparationOutcome::Failed,
+    })
 }
 
 /// The builds a program needs, the likeliest first: those its dispatches were recorded with,
 /// keyed as dispatches are now, else
 /// what its object says (`shaders::object_builds`).
-fn builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> Vec<Spec> {
+fn wanted_builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> (Vec<Spec>,bool) {
     let mut specs = super::precompile::keyed_learned_specs(hash, code, modifier);
+    let known=!specs.is_empty();
     if specs.is_empty() {
         let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
         let plan = rdna::analysis::analyze_opts(insts, user_sgprs, 0, super::shaders::gpu_loads(hash), super::shaders::gpu_lengths());
@@ -370,17 +305,17 @@ fn builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2: u32, 
             out.push(s);
         }
     }
-    out
+    (out,known)
 }
 
-fn make(code: &[u32], hash: u64, spec: &Spec) -> (PreparationOutcome, Made) {
+fn make(code: &[u32], hash: u64, spec: &Spec) -> (PreparationOutcome, Option<u64>) {
     let r = super::shaders::prepared_code(code, hash, spec.clone()).map(|p| p.key()).and_then(|key| Ok((key, super::compbench::prepare_compute(code, hash, spec)?.1)));
     match r {
-        Ok((key, outcome)) => (outcome, Made::Kept(key)),
+        Ok((key, outcome)) => (outcome, Some(key)),
         Err(e) => {
             crate::info!("build before play: program {hash:#018x}: {e}");
             // (A card or a memory that failed says nothing about the program.)
-            (PreparationOutcome::Failed, if e.contains("DEVICE") || e.contains("MEMORY") { Made::Again } else { Made::Never })
+            (PreparationOutcome::Failed,None)
         }
     }
 }
@@ -399,21 +334,6 @@ mod tests {
     }
 
     #[test]
-    fn a_program_is_done_with_the_last_of_its_builds() {
-        let program = |id| Program { id, left: AtomicUsize::new(2), again: AtomicBool::new(false), keys: Mutex::new(Vec::new()) };
-        let noted = |id: u64| with_done(|d| d.get(&id).cloned());
-        let p = program(0xfeed_0001);
-        p.ended(Made::Kept(5));
-        assert_eq!(noted(p.id), None, "one build is still to come");
-        p.ended(Made::Never);
-        assert_eq!(noted(p.id), Some(vec![('c', 5)]));
-        let p = program(0xfeed_0002);
-        p.ended(Made::Again);
-        p.ended(Made::Kept(6));
-        assert_eq!(noted(p.id), None, "the next start tries it again");
-    }
-
-    #[test]
     fn recorded_builds_come_first_then_the_largest() {
         let a = |words, why| Ahead { words, why, what: What::Recipe { index: 0, id: 0 } };
         let mut list = [a(9, Why::Second), a(5, Why::Guess), a(1, Why::Recorded), a(7, Why::Guess), a(3, Why::Recorded)];
@@ -422,11 +342,9 @@ mod tests {
     }
 
     #[test]
-    fn a_program_with_other_registers_is_another_entry() {
-        let id = object_id(1 << 40, 0x98, [8, 8, 1], 0x8041);
-        assert_eq!(id, object_id(1 << 40, 0x98, [8, 8, 1], 0x8041));
-        for other in [object_id(1, 0x98, [8, 8, 1], 0x8041), object_id(1 << 40, 0x9A, [8, 8, 1], 0x8041), object_id(1 << 40, 0x98, [8, 1, 8], 0x8041), object_id(1 << 40, 0x98, [8, 8, 1], 0x41)] {
-            assert_ne!(id, other);
-        }
+    fn build_identity_tracks_settings_and_not_list_positions() {
+        use super::super::precompile::shared::reconcile::compute_id;
+        assert_eq!(compute_id(71),compute_id(71));
+        assert_ne!(compute_id(71),compute_id(72));
     }
 }
