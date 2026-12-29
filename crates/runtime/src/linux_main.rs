@@ -488,7 +488,7 @@ fn run() -> Result<(), String> {
         if let Err(e) = audio::initialize() { warn!("audio initialization: {e}; paced null output will be used"); }
     }
 
-    gpu::precompile::shared::loading::configure(&game.id);
+    gpu::precompile::shared::loading::configure(&game.id, &game.version);
     pcsettings::init(paths.settings_file(), false);
     crate::gpu::window::placement::set_file(paths.settings_file().with_file_name("window.txt"));
     if let Some((mode, workers)) = prebuild {

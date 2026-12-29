@@ -950,7 +950,7 @@ This happens when other software takes that range. Restart the PC and try again.
         dsconfig::zar::set_threads(n);
     }
     game::set(cfg.source.clone());
-    gpu::precompile::shared::loading::configure(&hle::libs::savedata::title_id());
+    gpu::precompile::shared::loading::configure(&hle::libs::savedata::title_id(), hle::libs::app::param_json().get("contentVersion").and_then(|v|v.as_str()).unwrap_or(""));
     prepplay::start();
     exception::install();
     heapsites::start();

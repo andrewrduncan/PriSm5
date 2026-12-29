@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 // Actual lists require review before inclusion. The registry is deliberately
 // empty until that review; diagnostic files use the same bounded decoder.
-const SHIPPED: &[(&str, &str)] = &[];
+const SHIPPED: &[(&str, &str, &str)] = &[];
 
 #[derive(Default)]
 struct Catalog {
@@ -73,9 +73,17 @@ pub(crate) fn revision() -> u64 {
 
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
 
+// Package labels choose what is read first. An older list can still prepare
+// unchanged programs: the supplied code's fingerprint is the authority.
+fn selected_lists<'a>(entries:&[(&str,&str,&'a str)],game:&str,version:&str)->Vec<&'a str> {
+    entries.iter().filter(|(id,v,_)|*id==game&&*v==version)
+        .chain(entries.iter().filter(|(id,v,_)|*id==game&&*v!=version))
+        .map(|(_,_,text)|*text).collect()
+}
+
 /// Called for both normal execution and the app's preparation, before workers.
 /// A diagnostic override never uploads or adds a file to the shipped registry.
-pub(crate) fn configure(game_code: &str) {
+pub(crate) fn configure(game_code: &str, content_version: &str) {
     CATALOG.get_or_init(|| {
         let mut book = wire::Book::default();
         let mut merge = |bytes: &[u8]| {
@@ -91,9 +99,7 @@ pub(crate) fn configure(game_code: &str) {
                 }
             }
         };
-        if let Some((_, text)) = SHIPPED.iter().find(|(id, _)| *id == game_code) {
-            merge(text.as_bytes());
-        }
+        for text in selected_lists(SHIPPED,game_code,content_version) {merge(text.as_bytes());}
         if let Some(path) = std::env::var_os("DS_SHADER_RECIPES") {
             match read_file(Path::new(&path), wire::MAX_FILE_BYTES as u64) {
                 Ok(bytes) => merge(&bytes),
@@ -635,6 +641,14 @@ fn install_graphics(catalog: &Catalog, i: usize) {
 mod tests {
     use super::*;
     #[test]
+    fn package_version_orders_lists_without_discarding_unchanged_code() {
+        let entries=[("A","1","old"),("B","2","other"),("A","2","new")];
+        assert_eq!(selected_lists(&entries,"A","2"),["new","old"]);
+        assert_eq!(selected_lists(&entries,"A","3"),["old","new"]);
+        assert!(selected_lists(&entries,"C","1").is_empty());
+    }
+
+    #[test]
     fn inventory_identity_is_canonical_and_queue_rank_has_no_flags() {
         let row = |code, rank| wire::Record {
             recipe: wire::Recipe::Compute(wire::Compute {
@@ -849,7 +863,7 @@ mod tests {
     }
     #[test]
     fn approved_assets_have_only_known_fields() {
-        for (_, text) in SHIPPED {
+        for (_, _, text) in SHIPPED {
             let (_, r) = wire::read(text.as_bytes()).unwrap();
             assert_eq!(r.skipped, 0);
             assert!(!r.limited);
