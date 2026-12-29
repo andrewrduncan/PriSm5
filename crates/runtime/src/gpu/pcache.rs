@@ -34,6 +34,8 @@
 mod compile_journal;
 #[path = "one_maker.rs"]
 mod one_maker;
+mod presence;
+pub(super) use presence::{presence_scope, snapshot as presence_snapshot, prepared_rows as prepared_receipt_rows};
 
 use super::vk::ctx;
 use ash::vk;
@@ -462,7 +464,9 @@ fn touch_later(p: &Path) {
             let due = std::mem::take(&mut *TOUCH.lock());
             for p in due {
                 if let Ok(f) = std::fs::File::options().write(true).open(&p) {
-                    let _ = f.set_modified(std::time::SystemTime::now());
+                    if f.set_modified(std::time::SystemTime::now()).is_ok() {
+                        presence::touched(&p);
+                    }
                 }
             }
         });
@@ -494,6 +498,7 @@ fn write_file(p: &Path, bytes: &[u8]) -> bool {
     match write() {
         Ok(()) => {
             WRITES_OK.fetch_add(1, Ordering::Relaxed);
+            presence::written(p, bytes);
             return true;
         }
         Err(e) => {

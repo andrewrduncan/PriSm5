@@ -57,7 +57,7 @@ fn prepared_array(case: &c::Case, rsrc2: u32) -> bool {
     let p = shaders::prepare_compute(&cp, case.wave64).unwrap();
     has_register_array(&p.tr.spirv())
 }
-fn execute(case: &c::Case) -> Vec<u8> {
+pub(super) fn execute(case: &c::Case) -> Vec<u8> {
     let bytes = |v: &[u32]| v.iter().flat_map(|w| w.to_le_bytes()).collect();
     let d = rundispatch::Dispatch {
         wave64: case.wave64,

@@ -4179,6 +4179,39 @@ static FMT_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 static FMT_WORKERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FMT_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
+/// The one-format workers' thread name (a number follows).
+const FMT_WORKER: &str = "gpu-fmt";
+
+/// (Not `gpu-fmt-rt`, whose run-time variants a dispatch may wait for.)
+pub(crate) fn is_fmt_worker(thread: &str) -> bool {
+    thread.strip_prefix(FMT_WORKER).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Whether a one-format worker leaves its next job for now: another build runs or waits, or the game
+/// stands still for its shaders. Its version is an improvement over one the game already runs; in the
+/// first minute of a cold GTA VI two workers spent 213 s on 258 of them while other programs were
+/// built where their dispatches stood (2026-12-29). `DS_FMT_LAST=0`: it never does.
+fn fmt_steps_back(on: bool, others_built: bool, others_queued: u64, standing: bool) -> bool {
+    on && (others_built || others_queued != 0 || standing)
+}
+
+#[cfg(test)]
+#[test]
+fn one_format_builds_come_after_all_others() {
+    assert!(!fmt_steps_back(true, false, 0, false), "nothing else to build");
+    assert!(fmt_steps_back(true, true, 0, false) && fmt_steps_back(true, false, 1, false) && fmt_steps_back(true, false, 0, true));
+    assert!(!fmt_steps_back(false, true, 9, true), "switched off");
+    assert!(is_fmt_worker("gpu-fmt0") && !is_fmt_worker("gpu-fmt-rt") && !is_fmt_worker("gpu-gfx"));
+}
+
+fn fmt_wait_turn() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("DS_FMT_LAST").ok().as_deref() != Some("0"));
+    while fmt_steps_back(on, super::exec::needed_pipe_in_flight(), super::compile::queued_builds(), super::shaderpause::paused()) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Whether a specialized key is being made in the background.
 fn fmt_pending(plan_key: u64, spec_hash: u64) -> bool {
     FMT_PENDING_N.load(std::sync::atomic::Ordering::Acquire) != 0 && FMT_PENDING.lock().as_ref().is_some_and(|s| s.contains(&(plan_key, spec_hash)))
@@ -4298,7 +4331,7 @@ fn fmt_later(job: FmtJob) -> bool {
         if i >= 2 {
             break;
         }
-        let name = format!("gpu-fmt{i}");
+        let name = format!("{FMT_WORKER}{i}");
         let _ = crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || fmt_worker(name)));
     }
     FMT_CV.notify_one();
@@ -4321,6 +4354,7 @@ fn fmt_worker(name: String) {
                 FMT_CV.wait(&mut g);
             }
         };
+        fmt_wait_turn();
         let t = std::time::Instant::now();
         let r = translate_kept(j.addr, &j.insts, &j.plan, j.plan_key, j.spec_hash, &j.spec, j.key_spec).and_then(|tr| super::exec::precompile_translation(&tr, j.addr).ok_or_else(|| "pipeline creation failed".to_string()));
         match r {
@@ -10905,10 +10939,38 @@ pub(crate) fn dispatch_variants(spec: Spec) -> Vec<Spec> {
     }
 }
 
+/// Those of `dispatch_variants` made ahead of use, by every way that builds ahead (the pause before
+/// play and the background preparation): the one every first use has. The measuring one a dispatch
+/// asks for itself, in the background, and runs the plain one until then. The background preparation
+/// made both of every recipe: a second start of GTA VI on a full store built 1,213 pipelines (1,086 s
+/// of threads) beside the game that no dispatch had asked for (2026-12-29). `DS_LOD_CS_WAIT=1`: both,
+/// since dispatches wait for the measuring one then.
+pub(crate) fn variants_ahead(spec: Spec) -> Vec<Spec> {
+    ahead_of(dispatch_variants(spec), lod_cs_wait())
+}
+
+fn ahead_of(mut variants: Vec<Spec>, all: bool) -> Vec<Spec> {
+    if !all {
+        variants.truncate(1);
+    }
+    variants
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_first_uses_variant_is_made_ahead() {
+    let measuring = Spec { lod_stats: true, ..Spec::compute([8, 8, 1]) };
+    let plain = Spec { lod_stats: false, ..measuring.clone() };
+    let both = vec![plain.clone(), measuring];
+    assert_eq!(ahead_of(both.clone(), true), both, "dispatches wait for the measuring one");
+    assert_eq!(ahead_of(both, false), [plain.clone()], "the plain one, which comes first");
+    assert_eq!(ahead_of(vec![plain.clone()], false), [plain]);
+}
+
 /// Its last workgroup may be partial. (Lanes off from the start: not the modes that take a subgroup's
 /// lanes as all on, nor batches, whose later commands' data is copied without the size. Waves that
 /// are subgroups, `Spec::wave_sg64`, stay: there EXEC starts as a ballot of the lanes inside.)
-fn make_partial(spec: &mut Spec) {
+pub(super) fn make_partial(spec: &mut Spec) {
     spec.partial = true;
     spec.sg_waves = false;
     spec.sg_appends = false;

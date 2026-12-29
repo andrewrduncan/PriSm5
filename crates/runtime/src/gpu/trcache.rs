@@ -1190,3 +1190,14 @@ mod tests {
         assert_eq!(miniz_oxide::inflate::decompress_to_vec(&z).unwrap(), b);
     }
 }
+
+/// Strict decoder of an already-provided store fixture for the compile-only admission oracle.
+#[cfg(all(test, gpu_vulkan))]
+pub(super) fn oracle_output(path: &std::path::Path) -> Output {
+    let bytes = std::fs::read(path).unwrap();
+    let bytes = miniz_oxide::inflate::decompress_to_vec(&bytes).unwrap();
+    assert!(bytes.len() >= 28 && &bytes[..8] == MAGIC);
+    let plan = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let spec = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    decode(&bytes, plan, spec).expect("valid provided translation")
+}

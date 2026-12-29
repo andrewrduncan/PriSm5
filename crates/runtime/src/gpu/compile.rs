@@ -1040,9 +1040,9 @@ const BIG_BYTES_PER_WORD: u64 = if cfg!(gpu_metal) { 1024 } else { 512 };
 // RADV 26.3.1 custom ray driver, 2026-12-28: one 1,004,123-word module, a forced driver miss, peaked at
 // 449,464 KiB for the entire process (458 bytes/word). Keep the other
 // drivers' measured limits.
-// Eight fresh-process forced misses on RADV26.2.4, 2026-12-29: up to1,037,362 words,
+// Eight fresh-process forced misses on RADV26.2.4, 2026-12-29: up to1,037,362 translated words (1,037,391 after backend declarations),
 // whole-process peaks439.61–470.69MiB (at most477.10bytes/word).512bytes/word covers all.
-const BIG_MEASURED_WORDS: usize = if cfg!(all(gpu_vulkan, target_os = "linux")) { 1_037_362 } else if cfg!(gpu_metal) { 1_000_000 } else { 862_000 };
+const BIG_MEASURED_WORDS: usize = if cfg!(all(gpu_vulkan, target_os = "linux")) { 1_037_391 } else if cfg!(gpu_metal) { 1_000_000 } else { 862_000 };
 
 /// A standalone preparation has no game sharing its CPUs. Set before its workers start.
 static PREPARING_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1180,11 +1180,11 @@ impl BigGate {
         }
         *a = (a.0 + 1, a.1 + need, a.2 + now as usize);
         self.stats[0].fetch_max(a.0 as u64, Ordering::Relaxed);
-        BigPermit(Some((self, need, now)))
+        BigPermit(Some((self, need, now)), None)
     }
 }
 
-pub struct BigPermit<'a>(Option<(&'a BigGate, u64, bool)>);
+pub struct BigPermit<'a>(Option<(&'a BigGate, u64, bool)>, Option<super::admission::Permit>);
 impl Drop for BigPermit<'_> {
     fn drop(&mut self) {
         if let Some((gate, need, now)) = self.0 {
@@ -1200,7 +1200,7 @@ static BIG_GATE: BigGate = BigGate::new();
 
 /// Whether a compile of `words` words goes by the free memory: its need is known, by its size and
 /// the driver (`measured`). Others go two at a time.
-fn by_memory(words: usize, measured: bool) -> bool {
+pub(super) fn by_memory(words: usize, measured: bool) -> bool {
     measured && words <= BIG_MEASURED_WORDS
 }
 
@@ -1262,8 +1262,13 @@ fn big_room(words: usize) -> Option<u64> {
 /// during play (all CPUs for Vulkan's standalone preparation, and while the title's time stands still).
 /// `DS_BIG_COMPILES=<n>`: n at a time, whatever the memory.
 pub fn big_permit(words: usize) -> BigPermit<'static> {
+    if super::admission::held() && big_fixed().is_none() {
+        let measured = by_memory(words, BIG_MEASURED.load(Ordering::Relaxed));
+        let cap = if measured { cpus() } else { cpus().min(2) };
+        return BigPermit(None, Some(super::admission::enter(words, cap, Rank::of(&crate::log::thread_name()) as usize, measured)));
+    }
     if words < BIG_COMPILE_WORDS {
-        return BigPermit(None);
+        return BigPermit(None, None);
     }
     // (Read at every look: a pause can begin while one waits.)
     let most = || big_cpu_limit(cpus(), PREPARING_ONLY.load(Ordering::Relaxed) || all_cpus());
@@ -1336,7 +1341,8 @@ mod compile_limit_tests {
         if cfg!(all(gpu_vulkan, target_os = "linux")) {
             assert!(by_memory(1_004_123, true));
             assert!(by_memory(1_037_362, true));
-            assert!(!by_memory(1_037_363, true));
+            assert!(by_memory(1_037_391, true));
+            assert!(!by_memory(1_037_392, true));
         }
     }
     /// New programs first, then new state, whatever the limit; then other descriptors up to it.

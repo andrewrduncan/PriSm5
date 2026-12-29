@@ -23,6 +23,7 @@ pub mod pace;
 pub mod shaderpause;
 pub mod buildfirst;
 mod buildtrace;
+mod admission;
 pub mod desc;
 pub mod emucheck;
 pub mod drawring;
@@ -5597,3 +5598,6 @@ mod relative_register_tests;
 
 #[cfg(all(test, gpu_vulkan, target_os = "linux"))]
 mod relative_corpus_tests;
+
+#[cfg(all(test, gpu_vulkan, target_os = "linux"))]
+mod admission_tests;

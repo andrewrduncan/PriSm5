@@ -2289,7 +2289,7 @@ fn hash_gfx_key(key: &GfxKey) -> u64 {
 
 /// Graphics pipelines being created, by cache hash: a thread that needs
 /// one waits for it instead of compiling it again (compiles ahead of use).
-static GFX_FLIGHTS: parking_lot::Mutex<Option<HashMap<u64, std::sync::Arc<PipeFlight>>>> = parking_lot::Mutex::new(None);
+pub(super) static GFX_FLIGHTS: parking_lot::Mutex<Option<HashMap<u64, std::sync::Arc<PipeFlight>>>> = parking_lot::Mutex::new(None);
 /// Draws that waited for a pipeline in flight: count, nanoseconds, and
 /// compiles that saved.
 pub static GFX_FLIGHT_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
