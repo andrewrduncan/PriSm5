@@ -9,9 +9,10 @@
 use crate::mem::{MemState, MEM};
 
 const GIB: u64 = 1 << 30;
-/// The least that may be left of the range: several times the console's memory, since Unreal
-/// keeps address ranges for what it may map later.
-const LEAST: u64 = 64 * GIB;
+/// The least that may be left of the range: twice the console's memory, since Unreal keeps
+/// address ranges for what it may map later. (macOS places its own part at random: 63.7 GiB were
+/// left in starts that faulted when 64 were asked for, 2026-12-28.)
+const LEAST: u64 = 32 * GIB;
 
 /// Where the title's range [start, end) begins once what the host holds of it is left out; None
 /// where the host holds none, or too little would remain.
@@ -26,10 +27,15 @@ fn moved(regs: *const u64, start: usize, end: usize) {
     if s >= e {
         return;
     }
-    let from = start_past_host(&MEM.lock(), s, e);
+    let (from, held) = {
+        let st = MEM.lock();
+        (start_past_host(&st, s, e), st.vmas_over(s, e).any(|v| v.host_hole()))
+    };
     if let Some(from) = from {
         crate::info!("Unreal's memory range: [{from:#x}, {e:#x}) instead of from {s:#x}: the host holds what lies below");
         unsafe { (regs as *mut u64).add(start).write(from) };
+    } else if held {
+        crate::warn!("Unreal's memory range: [{s:#x}, {e:#x}) left as it is, too little of it lies above what the host holds: the title may fault");
     }
 }
 
@@ -63,8 +69,10 @@ fn the_range_starts_past_what_the_host_holds() {
     hole(base + 20 * GIB, GIB / 2);
     assert_eq!(start_past_host(&st, base, end), Some(base + 21 * GIB));
     assert_eq!(start_past_host(&st, base + 21 * GIB, end), None);
+    // (About what macOS leaves at worst.)
+    assert_eq!(start_past_host(&st, base, base + 84 * GIB), Some(base + 21 * GIB));
     // Too little left.
-    assert_eq!(start_past_host(&st, base, base + 80 * GIB), None);
+    assert_eq!(start_past_host(&st, base, base + 50 * GIB), None);
     st.vmas.remove(&base);
     st.vmas.remove(&(base + 20 * GIB));
 }

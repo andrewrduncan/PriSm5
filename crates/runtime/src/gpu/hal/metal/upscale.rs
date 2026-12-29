@@ -267,10 +267,17 @@ const RETIRE_FLIPS: u64 = 240;
 /// could not.
 pub fn record(cmd: hal::CmdBuffer, inp: &Inputs) -> bool {
     EVAL_OK.store(false, Relaxed);
-    if !active() {
+    active() && record_into(cmd, inp, None)
+}
+
+/// `record` whatever upscaler the settings name (`gpu::tsr`: the title's pack asks for it), into
+/// `into` instead of `inp.output`'s image where given.
+pub fn record_into(cmd: hal::CmdBuffer, inp: &Inputs, into: Option<&ProtocolObject<dyn MTLTexture>>) -> bool {
+    EVAL_OK.store(false, Relaxed);
+    if !ready() {
         return false;
     }
-    autoreleasepool(|_| match eval(cmd, inp) {
+    autoreleasepool(|_| match eval(cmd, inp, into) {
         Ok(()) => {
             EVAL_OK.store(true, Relaxed);
             true
@@ -282,10 +289,14 @@ pub fn record(cmd: hal::CmdBuffer, inp: &Inputs) -> bool {
     })
 }
 
-fn eval(cmd: hal::CmdBuffer, inp: &Inputs) -> Result<(), String> {
+fn eval(cmd: hal::CmdBuffer, inp: &Inputs, into: Option<&ProtocolObject<dyn MTLTexture>>) -> Result<(), String> {
     // SAFETY: the images live while commands using them are recorded (the cache's, and ours).
     let tex = |i: hal::Image, what: &str| unsafe { image_object(i) }.ok_or_else(|| format!("the {what} image has no texture"));
-    let (color, depth, motion, output) = (tex(inp.color.image, "colour")?, tex(inp.depth.image, "depth")?, tex(inp.velocity.image, "motion")?, tex(inp.output.image, "output")?);
+    let output = match into {
+        Some(t) => t,
+        None => tex(inp.output.image, "output")?,
+    };
+    let (color, depth, motion) = (tex(inp.color.image, "colour")?, tex(inp.depth.image, "depth")?, tex(inp.velocity.image, "motion")?);
     let key: Key = (color.pixelFormat(), depth.pixelFormat(), motion.pixelFormat(), output.pixelFormat(), (inp.in_width, inp.in_height), (inp.width, inp.height), true);
     let frame = crate::gpu::FRAMES.load(Relaxed);
     let mut g = STATE.lock();

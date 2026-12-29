@@ -421,13 +421,18 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
         // (1-2's crystal creatures wrote negative colors and bloomed into
         // vertical streaks).
         let arr = tr.spill_var();
-        let m0 = tr.sreg(crate::OP_M0 as u32)?;
-        let k = tr.u(off16);
-        let a = e(tr.b.i_add(u, None, m0, k))?;
-        let k7 = tr.u(7);
-        let slot = e(tr.b.shift_right_logical(u, None, a, k7))?;
-        let km = tr.u(crate::translate::SPILL_SLOTS - 1);
-        let slot = e(tr.b.bitwise_and(u, None, slot, km))?;
+        // (A compute program's, with LDS for nothing else: the slot is known, `T::spill_slots`.)
+        let slot = if let Some(&s) = tr.spill_slots.get(&ins.pc) {
+            tr.u(s)
+        } else {
+            let m0 = tr.sreg(crate::OP_M0 as u32)?;
+            let k = tr.u(off16);
+            let a = e(tr.b.i_add(u, None, m0, k))?;
+            let k7 = tr.u(7);
+            let slot = e(tr.b.shift_right_logical(u, None, a, k7))?;
+            let km = tr.u(crate::translate::SPILL_SLOTS - 1);
+            e(tr.b.bitwise_and(u, None, slot, km))?
+        };
         let pp = tr.b.type_pointer(None, StorageClass::Private, u);
         let p = e(tr.b.access_chain(pp, None, arr, [slot]))?;
         if name.starts_with("ds_read") {

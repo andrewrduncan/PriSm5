@@ -8778,6 +8778,11 @@ fn reload_check_due() -> bool {
 /// [10] there with a CPU write of ours still to run that reaches the metadata
 /// (`Exec::cpu_write_to_come_at`), [11] asked there while any CPU write was to come (not a refusal).
 pub static CLEAR_GPU_NO: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// Reads of the guest memory's import without front end 2 (`Exec::guest_import_place`): [asked,
+/// given while a CPU write elsewhere was to come, refused: the recording batch's own writes, an
+/// earlier batch's reaching the range, a home, not imported whole], [6] batches handed over first
+/// for their own writes (`Exec::own_writes_first`).
+pub static IMPORT_READS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// `tune clear_outside` 2: one gate decided by its words, against the CPU's decision from the words
 /// read back after a drain (`images::read_clear_code`, the conditions the gate opened by): counted,
 /// the first differences named with their target, metadata and words.
@@ -10854,7 +10859,7 @@ fn own_waits_line(flips: u64) -> String {
 
 /// The status line for indirect draws' arguments (`ARGS_ON_GPU`, `ARGS_REFUSED`).
 pub fn draw_args_line() -> String {
-    format!("    indirect records read from producer buffers: {}\n", ARGS_BUFFER_RECORDS.load(Ordering::Relaxed)) + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
+    format!("    indirect records read from producer buffers: {}\n", ARGS_BUFFER_RECORDS.load(Ordering::Relaxed)) + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}; for a CPU write to come, of an earlier batch / the recording one {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), ARGS_CPU_WRITE.each_ref().map(|c| c.load(Ordering::Relaxed)), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
 }
 
 fn flush_for_line(flips: u64) -> String {
@@ -12352,6 +12357,9 @@ pub(super) static ARGS_REFUSED: [[AtomicU64; 2]; 6] = [const { [const { AtomicU6
 /// Of those the executor refused: held, past a label wait, a batch_c batch, the path off or outside
 /// the mirror, a deferred run's batch (open, or closed and not submitted).
 pub(super) static ARGS_REFUSED_BY: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+/// Of the refusals outside the mirror, those for a CPU write to come: an earlier batch's that
+/// reaches the arguments, the recording batch's own.
+pub(super) static ARGS_CPU_WRITE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 thread_local! {
     /// Why `Exec::args_pending` last refused (an index of `ARGS_REFUSED_BY`).
     pub(super) static ARGS_WHY: std::cell::Cell<usize> = const { std::cell::Cell::new(4) };
@@ -16122,7 +16130,14 @@ fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
         let mut g = SEEN.lock();
         let seen = g.get_or_insert_with(HashMap::new);
         match seen.get(&addr) {
-            Some(&at) if vgprs.is_empty() || flip < at + 100 => return,
+            Some(&at) if vgprs.is_empty() || flip < at + 100 => {
+                // (Each stop holds the GPU for half a second: the first ones named, one line each.)
+                static MORE: AtomicU64 = AtomicU64::new(0);
+                if MORE.fetch_add(1, Ordering::Relaxed) < 64 {
+                    crate::warn!("gpu[{queue}]: loop watchdog again at flip {flip}: {n} invocation(s) of {addr:#x}");
+                }
+                return;
+            }
             Some(_) => {
                 seen.insert(addr, flip);
                 crate::warn!("gpu[{queue}]: loop watchdog again at flip {flip}: {n} invocation(s) of {addr:#x} (batch shaders {}), in the loop at {at:#x}: {}", list.join(" "), regs.join(" "));
@@ -19221,7 +19236,8 @@ fn batch_by_lines() -> String {
 }
 
 /// A batch's commands for the timeline: its most frequent shaders (draws
-/// by pixel shader, "d"), with counts.
+/// by pixel shader, "d"), with counts; all of them with `DS_TIMELINE_ALL=1` (each program's cost
+/// follows from many batches, without the cost of a batch for each command).
 fn batch_contents(shaders: &[u64]) -> String {
     let mut counts: Vec<(u64, u32)> = Vec::new();
     for &a in shaders {
@@ -19231,11 +19247,13 @@ fn batch_contents(shaders: &[u64]) -> String {
         }
     }
     counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let parts: Vec<String> = counts.iter().take(4).map(|&(a, n)| if a & DRAW_KEY != 0 { format!("d{:x}x{n}", a & !DRAW_KEY) } else { format!("{a:x}x{n}") }).collect();
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let most = if *ALL.get_or_init(|| std::env::var("DS_TIMELINE_ALL").is_ok_and(|v| v == "1")) { usize::MAX } else { 4 };
+    let parts: Vec<String> = counts.iter().take(most).map(|&(a, n)| if a & DRAW_KEY != 0 { format!("d{:x}x{n}", a & !DRAW_KEY) } else { format!("{a:x}x{n}") }).collect();
     if parts.is_empty() {
         String::new()
     } else {
-        format!(": {}{}", parts.join(" "), if counts.len() > 4 { " .." } else { "" })
+        format!(": {}{}", parts.join(" "), if counts.len() > most { " .." } else { "" })
     }
 }
 
@@ -26193,6 +26211,7 @@ impl Exec {
             CLEAR_GPU_NO[k].fetch_add(1, Ordering::Relaxed);
             false
         };
+        self.own_writes_first();
         let Some(list) = super::images::with(|im| im.gated_clears(keys)) else { return no(0) };
         // A clear comes over what buffer writes left in the image's memory.
         let over: Vec<super::images::ImageKey> = list.iter().map(|g| g.key).collect();
@@ -26396,18 +26415,47 @@ impl Exec {
     /// land. None, and the caller drains and reads on the CPU, when:
     /// - no one import holds all of it;
     /// - a video-memory home overlaps it (its copy there may be newer);
-    /// - CPU writes of ours to guest memory are still to run: the recording batch's own actions
-    ///   (those that only raise an interrupt aside), or an earlier batch's not yet performed.
-    ///   They land after this batch reads, and it would read the old bytes.
+    /// - CPU writes of ours that reach it are still to run: the recording batch's own actions
+    ///   (those that only raise an interrupt aside; `own_writes_first` hands them over before), or
+    ///   an earlier batch's not yet performed. They land after this batch reads, and it would read
+    ///   the old bytes. (`tune import_exact` 0: any such write, wherever it goes.)
     /// Used by `clear_on_gpu`, `reload_on_gpu` and `gds_load`. (`gpu_cp_store`'s copies order
     /// themselves after those writes instead.) (With front end 2 the first two ask
     /// `cpu_write_to_come_at` for what lies outside its span.)
     fn guest_import_place(&self, base: u64, size: u64) -> Option<(hal::Buffer, u64)> {
-        if !cfg!(gpu_metal) || size == 0 || self.cpu_writes_to_come() || super::homes::overlaps(base, size) {
+        if !cfg!(gpu_metal) || size == 0 {
             return None;
         }
-        let (buf, start, end) = span(base, size)?;
-        (start <= base && end >= base.checked_add(size)?).then_some((buf, base - start))
+        let count = |k: usize| IMPORT_READS[k].fetch_add(1, Ordering::Relaxed);
+        count(0);
+        let (hit, any) = self.cpu_write_to_come_at(base, size);
+        if hit || any && !super::tune::import_exact() {
+            count(if self.actions.len() > self.raises { 2 } else { 3 });
+            return None;
+        }
+        if super::homes::overlaps(base, size) {
+            count(4);
+            return None;
+        }
+        let place = span(base, size).filter(|&(_, start, end)| start <= base && base.checked_add(size).is_some_and(|e| end >= e));
+        let Some((buf, start, _)) = place else {
+            count(5);
+            return None;
+        };
+        if any {
+            count(1);
+        }
+        Some((buf, base - start))
+    }
+
+    /// Before work that reads the guest memory's import (`guest_import_place`): a recording batch
+    /// with CPU writes of its own is handed over, not waited for, so that they are known by their
+    /// ranges.
+    fn own_writes_first(&mut self) {
+        if cfg!(gpu_metal) && !super::fe2::on() && super::tune::import_exact() && self.recording && self.actions.len() > self.raises {
+            IMPORT_READS[6].fetch_add(1, Ordering::Relaxed);
+            self.submit_for("CPU writes before a read of the import");
+        }
     }
 
     /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions, as `reload_buffers`'s.
@@ -26802,6 +26850,7 @@ impl Exec {
         if super::homes::any() {
             return no(2);
         }
+        self.own_writes_first();
         let Some(list) = super::images::with(|im| im.gpu_reloads(keys)) else { return no(3) };
         // (On the main queue: a batch of the compute family's queue follows all of the main queue's
         // work before it, but a main-queue batch that samples the image once its mark is gone would
@@ -27755,8 +27804,14 @@ impl Exec {
             }
             self.submit_for("draw arguments");
         }
+        // (The recording batch's own CPU writes count as reaching any address: handed over, not
+        // waited for, they are known by their ranges.)
+        if !self.deferred && args_in_place() {
+            self.own_writes_first();
+        }
         if self.args_from_cpu(a, n) {
             ARGS_WHY.with(|c| c.set(3));
+            ARGS_CPU_WRITE[usize::from(self.actions.len() > self.raises)].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         true
@@ -32775,6 +32830,75 @@ impl Exec {
         super::upscale::framegen::scene(cmd, j.frame, depth, velocity, (tc.width, tc.height), (j.x, j.y));
     }
 
+    /// A step of Unreal's upscaler with MetalFX in its place (`gpu::tsr`). True: the step's own
+    /// work is left out.
+    #[cfg(gpu_metal)]
+    fn tsr_step(&mut self, p: &Prepared) -> bool {
+        use super::tsr::{self, Act, Step};
+        let Some(step) = tsr::step(p.code_hash) else { return false };
+        let image = |i: usize| match p.resources.get(i) {
+            Some(Resolved::Image(t)) => Some(t.clone()),
+            _ => None,
+        };
+        // (The images by their place among the programs' resources, the constants by theirs in
+        // the first buffer: the hashes name the exact programs.)
+        let constants = |at: u64| match p.resources.first() {
+            Some(Resolved::Buffer(v)) if super::cp::guest_readable(v.base + at, 8) => {
+                let a = ::platform::guestspace::host(v.base + at) as *const f32;
+                // SAFETY: the range was checked, constants are aligned to their size.
+                Some(unsafe { (a.read_volatile(), a.add(1).read_volatile()) })
+            }
+            _ => None,
+        };
+        let frame = super::FRAMES.load(Ordering::Relaxed);
+        if step == Step::Dilate {
+            tsr::begin(image(2));
+        }
+        if step == Step::Decimate {
+            tsr::motion(image(5));
+        }
+        let made = match tsr::act(step) {
+            Act::Run => return false,
+            Act::Skip => return true,
+            Act::Blend(from) => (|| {
+                let (scene, layer) = image(2).zip(image(4)).ok_or("its images are not where expected")?;
+                let (size, jitter) = constants(0x30).zip(constants(0x100)).ok_or("its constants are not readable")?;
+                let size = (size.0 as u32, size.1 as u32);
+                if size.0 == 0 || size.1 == 0 || size.0 > scene.width || size.1 > scene.height || !(jitter.0.abs() <= 1.0 && jitter.1.abs() <= 1.0) {
+                    return Err(format!("constants out of range: {size:?}, offset {jitter:?}"));
+                }
+                let t = super::images::with(|im| -> Result<_, String> {
+                    Ok([im.upscale_tex(&scene, false, frame)?, im.upscale_tex(&layer, false, frame)?, im.upscale_tex(&from.0, false, frame)?, im.upscale_tex(&from.1, false, frame)?])
+                })?;
+                let cmd = self.cmd();
+                tsr::blend(cmd, [&t[0], &t[1], &t[2], &t[3]], size, jitter, frame)
+            })()
+            .map(|()| true),
+            Act::Upscale => (|| {
+                let full = image(11).ok_or("its images are not where expected")?;
+                let (to, half) = super::images::with(|im| -> Result<_, String> {
+                    let half = image(13).map(|t| im.view(&t, true, frame)).transpose()?;
+                    Ok((im.upscale_tex(&full, true, frame)?, half.map(|h| h.0)))
+                })?;
+                let cmd = self.cmd();
+                tsr::upscale(cmd, to, half, (full.width, full.height), frame)
+            })()
+            .map(|()| false),
+        };
+        if let Err(e) = &made {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::warn!("upscaler: MetalFX in TSR's place: {e} (the title's own runs)");
+            }
+        }
+        match made {
+            Ok(true) => tsr::blended(true),
+            Ok(false) => tsr::upscaled(true),
+            Err(_) if step == Step::Reject => tsr::blended(false),
+            Err(_) => tsr::upscaled(false),
+        }
+    }
+
     /// The chosen upscaler after the title's TAA dispatch (`gpu::upscale`): the TAA's colour,
     /// depth and motion vectors in, the frame's jitter from the title's jitter function
     /// (`crate::jitter`), its own output image out, whose colour then replaces the TAA output's
@@ -33683,6 +33807,9 @@ impl Exec {
             p = shaders::prepare_compute(cp, wave64)?;
         }
         p = shaders::ordinary_after_refusal(p)?;
+        if indirect.is_none() && !sized && !tess {
+            groups = share_groups(&p, groups);
+        }
         taa_probe(&p);
         if super::passmap::armed() {
             super::passmap::dispatch(&self.name, &p, groups);
@@ -34270,7 +34397,8 @@ impl Exec {
             return Err(STOPPED.into());
         }
         if hal::labels_on() {
-            let l = format!("{} cs {:#x}{}", self.name, p.addr, if indirect.is_some() { " indirect" } else { "" });
+            // (The code's hash names the program in every run and on every device; the address does not.)
+            let l = format!("{} cs {:016x} {:#x}{}", self.name, p.code_hash, p.addr, if indirect.is_some() { " indirect" } else { "" });
             self.label(&l);
         }
         lap.mark(5);
@@ -34287,7 +34415,7 @@ impl Exec {
         let t_bind = since(t0);
         let set = if push { None } else { Some(self.alloc_set(set_layout)?) };
         lap.mark(8);
-        disasm_once(&p);
+        disasm_once(&p, groups);
         let writes_here = std::mem::take(&mut bound.writes);
         let sized_here = std::mem::take(&mut bound.sized_writes);
         let marked_here = std::mem::take(&mut bound.marked_writes);
@@ -34724,7 +34852,16 @@ impl Exec {
                 }
             }
         }
-        if appended {
+        // Unreal's upscaler with MetalFX in its place (`gpu::tsr`): bound and noted as ever, its
+        // work left out.
+        #[cfg(gpu_metal)]
+        let swapped = !appended && indirect.is_none() && self.tsr_step(&p);
+        #[cfg(not(gpu_metal))]
+        let swapped = false;
+        if swapped {
+            // (Pipelines and tables of other work were bound in between.)
+            self.dyncache = Default::default();
+        } else if appended {
             BATCHED[0].fetch_add(1, Ordering::Relaxed);
             if let Some(r) = self.cs_run.as_ref() {
                 if let Some(f) = r.first.as_ref() {
@@ -34878,7 +35015,7 @@ impl Exec {
                 }
             }
         }
-        if !batched {
+        if !batched && !swapped {
         {
             let cmd = self.cmd();
             let rebound = !super::tune::lean_cmd() || self.dyncache.cs_pipeline != pipeline;
@@ -35520,9 +35657,63 @@ pub fn status() -> String {
         )
 }
 
+/// The groups to run of a dispatch whose groups are all alike and share one queue of work
+/// (`shares_queue`): `tune share_groups` for each of the GPU's cores at most, where waves that wait
+/// keep others from running (`hal::waiting_cores`). Unreal's culling starts as many as the console
+/// runs at once, 1,440, which wait in a loop for each other's nodes; an Apple GPU left a few that
+/// held work without their turn until the loop watchdog had stopped all the rest, half a second
+/// later. Fewer take the same work from the queue.
+fn share_groups(p: &super::shaders::Prepared, groups: [u32; 3]) -> [u32; 3] {
+    let per_core = super::tune::share_groups();
+    if per_core == 0 || groups[1] != 1 || groups[2] != 1 {
+        return groups;
+    }
+    let Some(most) = hal::waiting_cores().map(|c| c.saturating_mul(per_core)).filter(|&m| groups[0] > m) else { return groups };
+    // (No workgroup number among the SGPRs: `COMPUTE_PGM_RSRC2`'s TGID_X_EN to TGID_Z_EN.)
+    if p.tr.spec.cs_rsrc2 >> 7 & 7 != 0 {
+        return groups;
+    }
+    static KNOWN: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+    let shares = *KNOWN.lock().get_or_insert_with(HashMap::new).entry(p.code_hash).or_insert_with(|| {
+        let shares = shares_queue(&p.insts);
+        if shares {
+            crate::info!("gpu: cs {:#x} (hash {:#x}): its {} workgroups are alike and share a queue of work: {most} at most run", p.addr, p.code_hash, groups[0]);
+        }
+        shares
+    });
+    if shares { [most, 1, 1] } else { groups }
+}
+
+/// Whether a program takes work from a queue in a loop that also looks for what other waves put
+/// there: one that holds an atomic whose result it reads and a load past the caches (glc).
+fn shares_queue(code: &[rdna::Inst]) -> bool {
+    let loops = code.iter().filter_map(|i| i.branch_target().filter(|&t| t <= i.pc).map(|t| (t, i.pc)));
+    loops.into_iter().any(|(from, to)| {
+        let has = |what: &str| code.iter().any(|i| i.pc >= from && i.pc <= to && i.glc() && i.name().is_some_and(|n| n.contains(what)));
+        has("_atomic_") && has("_load_")
+    })
+}
+
+#[test]
+fn queue_loops_are_known() {
+    const LOAD: [u32; 2] = [0xE030_2000, 0x8000_0100]; // buffer_load_dword v1, v0, s[0:3], 0 idxen
+    const LOAD_GLC: [u32; 2] = [0xE030_6000, 0x8000_0100];
+    const TAKE: [u32; 2] = [0xE0CC_6000, 0x8000_0100]; // buffer_atomic_sub ... glc
+    const END: u32 = 0xBF81_0000;
+    let shares = |w: &[u32]| shares_queue(&rdna::decode_program(w).unwrap());
+    let back = 0xBF87_FFFB; // s_cbranch_vccnz, to the first instruction from the fifth word
+    assert!(shares(&[TAKE[0], TAKE[1], LOAD_GLC[0], LOAD_GLC[1], back, END]));
+    // A plain load: it waits for nobody.
+    assert!(!shares(&[TAKE[0], TAKE[1], LOAD[0], LOAD[1], back, END]));
+    // No loop: each group does its one part.
+    assert!(!shares(&[TAKE[0], TAKE[1], LOAD_GLC[0], LOAD_GLC[1], END]));
+}
+
 /// `DS_DISASM_CS=<hex>[,...]` (diagnosis): the first dispatch of each of those compute programs
-/// logs its instructions and user SGPRs (what a kernel does, as `verify` recognises kernels).
-fn disasm_once(p: &super::shaders::Prepared) {
+/// logs its instructions and user SGPRs (what a kernel does, as `verify` recognises kernels). A
+/// number may also be the hash of a program's code, the same in every run; the first 200 dispatches
+/// from flip 1500 on of one named so log their group counts and user SGPRs.
+fn disasm_once(p: &super::shaders::Prepared, groups: [u32; 3]) {
     static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| {
         std::env::var("DS_DISASM_CS").unwrap_or_default().split([',', ';']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect()
@@ -35530,7 +35721,34 @@ fn disasm_once(p: &super::shaders::Prepared) {
     // (`ordered` in the list: every program using ds_ordered_count.)
     static ORDERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let ordered = *ORDERED.get_or_init(|| std::env::var("DS_DISASM_CS").unwrap_or_default().contains("ordered"));
-    if !list.contains(&p.addr) && !(ordered && p.insts.iter().any(|i| i.name() == Some("ds_ordered_count"))) {
+    // (`all`: the group counts and user SGPRs of each program's first 6 dispatches from flip 1500
+    // on, and its code saved.)
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var("DS_DISASM_CS").is_ok_and(|v| v == "all")) {
+        static N: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
+        if super::FRAMES.load(Ordering::Relaxed) >= 1500 {
+            let n = { let mut g = N.lock(); let n = g.get_or_insert_with(HashMap::new).entry(p.addr).or_default(); *n += 1; *n };
+            if n <= 6 {
+                let saved = (n == 1).then(|| super::capture::save_program(p.addr)).flatten().map(|f| f.display().to_string()).unwrap_or_default();
+                // (Its images too: size, layers, format and type, guest base.)
+                let image = |t: &super::desc::Tsharp| format!("{}x{}x{} f{} t{} mip{} {:#x}", t.width, t.height, t.depth, t.format, t.ty, t.base_level, t.base);
+                let images: Vec<String> = p.resources.iter().enumerate().filter_map(|(i, r)| match r {
+                    super::shaders::Resolved::Image(t) => Some(format!("#{i} {}", image(t))),
+                    _ => None,
+                }).collect();
+                crate::info!("program {:#x} hash {:#x}: {} instructions, groups {groups:?}, user {:x?} {saved}; images [{}]", p.addr, p.code_hash, p.insts.len(), p.user, images.join(", "));
+            }
+        }
+        return;
+    }
+    let by_hash = !list.is_empty() && list.contains(&p.code_hash);
+    if by_hash && super::FRAMES.load(Ordering::Relaxed) >= 1500 {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+            crate::info!("dispatch of {:#x} at flip {}: groups {groups:?}, user {:x?}", p.code_hash, super::FRAMES.load(Ordering::Relaxed), p.user);
+        }
+    }
+    if !by_hash && !list.contains(&p.addr) && !(ordered && p.insts.iter().any(|i| i.name() == Some("ds_ordered_count"))) {
         return;
     }
     static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());

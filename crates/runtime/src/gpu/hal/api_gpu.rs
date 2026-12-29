@@ -647,6 +647,12 @@ pub trait GpuBackend: super::Backend {
 
     fn write_timestamp(cmd: Self::Cmd, pool: Self::QueryPool, index: u32);
 
+    /// The GPU's cores, where waves waiting for others keep those they wait for from running
+    /// (`exec::share_groups`); None: every wave gets its turn.
+    fn waiting_cores() -> Option<u32> {
+        None
+    }
+
     // ---- memory: the budget the core's caches and fallbacks plan by, and fault-report names ----
     /// Bytes of GPU memory the game may use (video memory, or the working set on unified memory).
     fn card_size() -> u64;
