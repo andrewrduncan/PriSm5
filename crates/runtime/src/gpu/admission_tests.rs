@@ -66,6 +66,7 @@ fn live_memory_queue_preserves_machine_code_and_dispatch_output() {
     }
     crate::mem::reserve_guest_range().unwrap();
     hal::init().unwrap();
+    assert!(compile::BIG_MEASURED.load(std::sync::atomic::Ordering::Relaxed), "the oracle must use the calibrated driver family");
     exec::FORCE_NONCE.store(true, std::sync::atomic::Ordering::Relaxed);
     let outputs: Vec<_> = paths.iter().map(|p| trcache::oracle_output(p)).collect();
     let sources = [

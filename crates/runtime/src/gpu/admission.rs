@@ -18,6 +18,7 @@ pub(super) fn enabled() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     cfg!(gpu_vulkan)
+        && (cfg!(test) || super::compile::BIG_MEASURED.load(std::sync::atomic::Ordering::Relaxed))
         && *ON.get_or_init(|| std::env::var("DS_BUILD_ADMISSION").as_deref() != Ok("0"))
 }
 pub(super) fn held() -> bool {
