@@ -1,11 +1,12 @@
 //! Memory for native compilation, once translation has supplied its actual SPIR-V size.
 //! Live MemAvailable already includes resident compiler allocations. Credit that growth once;
-//! retain a further GiB above the hard four-GiB floor for translation and sampling uncertainty.
+//! stop new work below five GiB and retain four GiB beyond outstanding measured peaks.
 use parking_lot::{Condvar, Mutex};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub(super) const START_FREE: u64 = 5 << 30;
+const HARD_FREE: u64 = 4 << 30;
 const BASE: u64 = 32 << 20;
 
 pub(super) fn enabled() -> bool {
@@ -69,10 +70,10 @@ impl Budget {
         self.reserved.saturating_sub(self.resident)
     }
     fn fits(&self, bytes: u64, free: Option<u64>) -> bool {
-        let required = START_FREE
+        let required = HARD_FREE
             .checked_add(self.pending())
             .and_then(|n| n.checked_add(bytes));
-        matches!((free, required), (Some(f), Some(n)) if f >= n)
+        matches!((free, required), (Some(f), Some(n)) if f >= START_FREE && f >= n)
     }
     fn add(&mut self, bytes: u64) {
         self.reserved += bytes;
@@ -258,9 +259,10 @@ mod tests {
     #[test]
     fn observed_size_classes_fill_sixteen_slots_at_live_free_memory() {
         // W-GTA16:51: median186k, p90731k, max884663 SPIR-V words. These are reported
-        // size classes, not an invented claim to the exact sixteen concurrently live jobs.
+        // size classes. Sixteen copies of the largest observed module bound every sixteen-job mix;
+        // this is not a claim to an exact simultaneously live job list.
         let mut b = Budget::default();
-        for words in [884_663; 8].into_iter().chain([186_000; 8]) {
+        for words in [884_663; 16] {
             let n = need(words, true);
             assert!(b.fits(n, Some(11 << 30)));
             b.add(n);
@@ -319,9 +321,9 @@ mod tests {
     fn largest_fitting_native_work_goes_first_and_caps_do_not_block_other_work() {
         let mut s = State::default();
         s.waiting.push(Waiting { id: 0, bytes: 64 << 20, words: 100, rank: 0, cap: 16, name: String::new() });
-        s.waiting.push(Waiting { id: 1, bytes: 128 << 20, words: 1000, rank: 0, cap: 16, name: String::new() });
+        s.waiting.push(Waiting { id: 1, bytes: 2 << 30, words: 1000, rank: 0, cap: 16, name: String::new() });
         assert_eq!(s.first_fit(Some(20 << 30), true), Some(1));
-        assert_eq!(s.first_fit(Some(START_FREE + (64 << 20)), true), Some(0));
+        assert_eq!(s.first_fit(Some(START_FREE), true), Some(0));
         s.active = 2; s.waiting[1].cap = 2;
         assert_eq!(s.first_fit(Some(20 << 30), true), Some(0));
     }
