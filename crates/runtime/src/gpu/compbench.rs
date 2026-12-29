@@ -68,7 +68,7 @@ pub(crate) const PREPARATION_ENV: &[&str] = &[
     "DS_TESS",
     "DS_WRITE_MARKS",
     "DS_CMP_EMULATE",
-    "DS_REG_VARS",
+    "DS_REG_VARS", "DS_RELATIVE_MIXED",
     "DS_MARKS_LEAN",
     "DS_MARK_TOUCH",
     "DS_TR_BALLAST",
