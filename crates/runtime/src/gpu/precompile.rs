@@ -83,6 +83,11 @@ pub(super) fn take_objects() -> Vec<(u64, Option<(u32, [u32; 3], u32)>)> {
     new.into_iter().map(|a| (a, of(a))).collect()
 }
 
+/// Whether dispatches of the program `code_hash` were recorded.
+pub(super) fn recorded(code_hash: u64) -> bool {
+    learned(|m| m.contains_key(&code_hash))
+}
+
 /// The recorded graphics pipelines whose programs are all there now that those of the code hashes
 /// `new` (with their addresses) are: (index, a number that names the recipe).
 pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {

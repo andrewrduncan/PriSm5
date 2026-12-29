@@ -31,16 +31,31 @@ pub(crate) fn handed_over() -> (usize, Option<std::time::Duration>) {
     super::precompile::new_objects()
 }
 
+/// What speaks for a build, the surest first: the order to make them in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Why {
+    /// Draws or dispatches were recorded with it, here or in a list.
+    Recorded,
+    /// The likeliest by its program's object and code.
+    Guess,
+    /// Another its code leaves open.
+    Second,
+}
+
 /// One build to make.
 pub(crate) struct Ahead {
     /// The program's size in words: its share of the work and of the memory.
     pub words: usize,
-    /// A build the program's code leaves open beside its likeliest (`build` gives these).
-    pub second: bool,
+    pub why: Why,
     what: What,
 }
 
 impl Ahead {
+    /// The order to build in: the surest first, and of those the largest, which set the end.
+    pub(crate) fn order(&self) -> (Why, std::cmp::Reverse<usize>) {
+        (self.why, std::cmp::Reverse(self.words))
+    }
+
     /// The number that names what is built, for a trace: a compute program's code hash, or a
     /// recorded graphics pipeline's own.
     pub(crate) fn fingerprint(&self) -> (char, u64) {
@@ -160,8 +175,8 @@ fn done(id: u64) -> bool {
     keys.is_some_and(|k| k.into_iter().all(|(kind, k)| if kind == 'g' { super::exec::gfx_key_prepared(k) } else { super::exec::compute_key_prepared(k) }))
 }
 
-/// What the programs handed over since the last call still need built, the largest first: they set
-/// the end. Reads every new program once: not for a thread the title waits on.
+/// What the programs handed over since the last call still need built, in the order to build it
+/// (`Ahead::order`). Reads every new program once: not for a thread the title waits on.
 pub(crate) fn build_list() -> Vec<Ahead> {
     let mut listed = HashSet::new();
     let mut list = Vec::new();
@@ -177,7 +192,8 @@ pub(crate) fn build_list() -> Vec<Ahead> {
         };
         let id = object_id(hash, rsrc2, local, modifier);
         if listed.insert(id) && !done(id) {
-            list.push(Ahead { words: code.len(), second: false, what: What::Object { addr, hash, rsrc2, local, modifier } });
+            let why = if super::precompile::recorded(hash) { Why::Recorded } else { Why::Guess };
+            list.push(Ahead { words: code.len(), why, what: What::Object { addr, hash, rsrc2, local, modifier } });
         }
     }
     for (index, id) in super::precompile::recipes_with(&drawn) {
@@ -185,17 +201,18 @@ pub(crate) fn build_list() -> Vec<Ahead> {
             let (vs, ps) = super::precompile::recipe_codes(index);
             // (One of an earlier set counts nothing: its size is not at hand.)
             let size = |h: u64| words.get(&h).copied().unwrap_or(0);
-            list.push(Ahead { words: size(vs) + size(ps), second: false, what: What::Recipe { index, id } });
+            list.push(Ahead { words: size(vs) + size(ps), why: Why::Recorded, what: What::Recipe { index, id } });
         }
     }
-    list.sort_by_key(|a| std::cmp::Reverse(a.words));
+    list.sort_by_key(Ahead::order);
     list
 }
 
-/// Makes one build of `build_list`'s. Beside it the further builds its program needs, for the end of
-/// the list. From any thread; the device exists (`hal::ready`) and the session's addresses are set
+/// Makes one build of `build_list`'s. `further` gets the other builds its program needs before this
+/// one begins, for threads that are free (by `Ahead::order` among the rest; not called for none).
+/// From any thread; the device exists (`hal::ready`) and the session's addresses are set
 /// (`fixedva::settled`).
-pub(crate) fn build(a: &Ahead) -> (PreparationOutcome, Vec<Ahead>) {
+pub(crate) fn build(a: &Ahead, further: impl FnOnce(Vec<Ahead>)) -> PreparationOutcome {
     match &a.what {
         What::Recipe { index, id } => {
             let (outcome, key) = super::exec::with_ahead_key(|| super::precompile::prepare_gfx_outcome(*index));
@@ -205,31 +222,37 @@ pub(crate) fn build(a: &Ahead) -> (PreparationOutcome, Vec<Ahead>) {
                 (PreparationOutcome::Skipped, _) => note_done(*id, Vec::new()),
                 _ => {}
             }
-            (outcome, Vec::new())
+            outcome
         }
         What::Build { hash, code, spec, of } => {
             let (outcome, made) = make(code, *hash, spec);
             of.ended(made);
-            (outcome, Vec::new())
+            outcome
         }
         What::Object { addr, hash, rsrc2, local, modifier } => {
             let id = object_id(*hash, *rsrc2, *local, *modifier);
-            let Ok((code, insts, now)) = super::shaders::program_copy(*addr) else { return (PreparationOutcome::Skipped, Vec::new()) };
+            let Ok((code, insts, now)) = super::shaders::program_copy(*addr) else { return PreparationOutcome::Skipped };
             if now != *hash {
-                return (PreparationOutcome::Skipped, Vec::new());
+                return PreparationOutcome::Skipped;
             }
             super::shaders::note_program(&code, &insts, *hash);
             let builds = builds(*addr, &code, &insts, *hash, *rsrc2, *local, *modifier);
             if builds.is_empty() {
                 note_done(id, Vec::new());
-                return (PreparationOutcome::Skipped, Vec::new());
+                return PreparationOutcome::Skipped;
             }
             let of = Arc::new(Program { id, left: AtomicUsize::new(builds.len()), again: AtomicBool::new(false), keys: Mutex::new(Vec::new()) });
             let code = Arc::new(code);
-            let (outcome, made) = make(&code, *hash, &builds[0]);
+            let mut builds = builds.into_iter();
+            let Some(first) = builds.next() else { return PreparationOutcome::Skipped };
+            let why = if a.why == Why::Recorded { Why::Recorded } else { Why::Second };
+            let more: Vec<Ahead> = builds.map(|s| Ahead { words: a.words, why, what: What::Build { hash: *hash, code: code.clone(), spec: Box::new(s), of: of.clone() } }).collect();
+            if !more.is_empty() {
+                further(more);
+            }
+            let (outcome, made) = make(&code, *hash, &first);
             of.ended(made);
-            let more = builds.into_iter().skip(1).map(|s| Ahead { words: a.words, second: true, what: What::Build { hash: *hash, code: code.clone(), spec: Box::new(s), of: of.clone() } }).collect();
-            (outcome, more)
+            outcome
         }
     }
 }
@@ -296,6 +319,14 @@ mod tests {
         p.ended(Made::Again);
         p.ended(Made::Kept(6));
         assert_eq!(noted(p.id), None, "the next start tries it again");
+    }
+
+    #[test]
+    fn recorded_builds_come_first_then_the_largest() {
+        let a = |words, why| Ahead { words, why, what: What::Recipe { index: 0, id: 0 } };
+        let mut list = [a(9, Why::Second), a(5, Why::Guess), a(1, Why::Recorded), a(7, Why::Guess), a(3, Why::Recorded)];
+        list.sort_by_key(Ahead::order);
+        assert_eq!(list.map(|a| a.words), [3, 1, 7, 5, 9]);
     }
 
     #[test]
