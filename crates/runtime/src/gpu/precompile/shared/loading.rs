@@ -522,6 +522,22 @@ fn install_graphics(catalog: &Catalog, i: usize) {
 mod tests {
     use super::*;
     #[test]
+    fn inventory_identity_is_canonical_and_queue_rank_has_no_flags() {
+        let row=|code,rank|wire::Record{recipe:wire::Recipe::Compute(wire::Compute{
+            code:wire::Fingerprint([code;32]),rsrc2:0,local:[1,1,1],wave64:true,batched:false,bindings:Vec::new()
+        }),runs:1,runs_exact:false,first_use:rank};
+        let (mut a,mut b)=(wire::Book::default(),wire::Book::default());
+        assert_eq!(book_revision(&a).unwrap(),0);
+        a.insert(row(1,0));a.insert(row(2,u32::MAX));
+        b.insert(row(2,u32::MAX));b.insert(row(1,0));
+        assert_eq!(book_revision(&a).unwrap(),book_revision(&b).unwrap());
+        let old=book_revision(&a).unwrap();
+        b.insert(row(3,1));assert_ne!(old,book_revision(&b).unwrap());
+        let catalog=Catalog::from_book(a);
+        assert_eq!(catalog.compute[&wire::Fingerprint([2;32])][0].0,super::super::super::STARTUP-1);
+    }
+
+    #[test]
     fn current_resource_ordinals_can_change_but_sites_cannot() {
         // Two buffer reads with distinct descriptor SGPRs.
         let words = [
