@@ -92,6 +92,7 @@ fn shows(env: Option<&str>, chosen: Option<&str>) -> (bool, bool) {
 /// The setting read again from advanced.txt (at the start, when the panel opens and every 2 s
 /// while it is open); true when it changed.
 pub fn reload() -> bool {
+    crate::gpu::buildfirst::configure();
     let env = std::env::var("DS_SHADER_PROGRESS").ok();
     let chosen = crate::hdr::advanced_file().and_then(|f| dsconfig::advanced::SHADER_PROGRESS.chosen_in(&f).map(str::to_string));
     let (off, loads) = shows(env.as_deref(), chosen.as_deref());
@@ -282,15 +283,15 @@ fn shown() -> Option<Shown> {
     {
         return s.clone();
     }
-    let mut s = if let Some((done, total)) = crate::gpu::buildfirst::progress() {
-        Some(Shown { done, total, left: None, missing: false, built: Some(done), loading: false, still: None, paused: true, preparing: true })
+    let mut s = if let Some((done, total, unbuilt)) = crate::gpu::buildfirst::progress() {
+        Some(Shown { done, total, left: None, missing: unbuilt > 0, built: Some(done), loading: false, still: None, paused: true, preparing: true })
     } else {
         STATE.lock().get_or_insert_with(Tracker::default).step(now, sample(), LOADS.load(Relaxed))
     };
     if let Some(x) = &mut s {
         let still = STILL.load(Relaxed);
         // (From a second on: shorter ones come and go too fast to read.)
-        x.paused = still >= 1 && crate::gpu::shaderpause::paused();
+        x.paused = x.preparing || still >= 1 && crate::gpu::shaderpause::paused();
         x.still = Some(still).filter(|&n| n >= STILL_FROM || x.paused);
     }
     let before = g.as_ref().and_then(|(_, s)| s.clone());
@@ -314,7 +315,7 @@ pub fn lines(s: &Shown) -> (String, String, String, Option<String>) {
         Some(n @ 2..=89) => format!("About {n} s left"),
         Some(n) => format!("About {} min left", n.div_ceil(60)),
     };
-    let missing = s.missing.then(|| "Some graphics may be missing until then".to_string());
+    let missing = s.missing.then(|| if s.preparing { "Some shaders could not be built yet" } else { "Some graphics may be missing until then" }.to_string());
     let count = format!("{} / {}", s.done, s.total);
     (if s.preparing { "Building before play" } else if s.paused { "Game paused" } else if s.loading { "Loading shaders" } else { "Building shaders" }.into(), count, left, missing)
 }

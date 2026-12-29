@@ -97,6 +97,9 @@ pub(super) fn end_pause(release: impl FnOnce()) {
     release();
 }
 
+/// A UI continuation changes the gate even when no compiler is completing to wake it.
+pub(super) fn build_pause_changed() { BIG_GATE.look_again(); }
+
 /// The title's time stands still from now on (`shaderpause::tick`).
 pub fn pause_began() {
     if !enabled() || !pause_all_cpus() {
@@ -1037,7 +1040,9 @@ const BIG_BYTES_PER_WORD: u64 = if cfg!(gpu_metal) { 1024 } else { 512 };
 // RADV 26.3.1 custom ray driver, 2026-12-28: one 1,004,123-word module, a forced driver miss, peaked at
 // 449,464 KiB for the entire process (458 bytes/word). Keep the other
 // drivers' measured limits.
-const BIG_MEASURED_WORDS: usize = if cfg!(all(gpu_vulkan, target_os = "linux")) { 1_004_123 } else if cfg!(gpu_metal) { 1_000_000 } else { 862_000 };
+// Eight fresh-process forced misses on RADV26.2.4, 2026-12-29: up to1,037,362 words,
+// whole-process peaks439.61–470.69MiB (at most477.10bytes/word).512bytes/word covers all.
+const BIG_MEASURED_WORDS: usize = if cfg!(all(gpu_vulkan, target_os = "linux")) { 1_037_362 } else if cfg!(gpu_metal) { 1_000_000 } else { 862_000 };
 
 /// A standalone preparation has no game sharing its CPUs. Set before its workers start.
 static PREPARING_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1116,6 +1121,12 @@ fn beside_room(held: u64, need: u64, free: Option<u64>) -> bool {
     matches!((free, required), (Some(free), Some(required)) if free >= required)
 }
 
+/// A preparation hold has a live UI, so its first compile need not bypass the reserve for
+/// foreground progress. Both active reservations and the next job must fit, even at count0.
+fn pause_admits(count: usize, held: u64, need: u64, free: Option<u64>, most: usize) -> bool {
+    count < most && beside_room(held, need, free)
+}
+
 impl BigGate {
     const fn new() -> Self {
         BigGate { active: Mutex::new((0, 0, 0)), waiting: [const { AtomicUsize::new(0) }; 3], wake: Condvar::new(), stats: [const { AtomicU64::new(0) }; 3] }
@@ -1140,6 +1151,10 @@ impl BigGate {
         let first = || self.waiting[rank as usize + 1..].iter().all(|w| w.load(Ordering::Relaxed) == 0);
         let now = rank == Rank::Now;
         let admits = |a: &(usize, u64, usize)| {
+            if super::buildfirst::held() {
+                let cap = if room().is_some() { most() } else { most().min(2) };
+                return pause_admits(a.0, a.1, need, available_memory(), cap);
+            }
             NOW_BESIDE && now && a.2 == 0 || {
                 let free = room();
                 big_admits(a.0, a.1, need, free, most())
@@ -1152,7 +1167,11 @@ impl BigGate {
             // (One is under way, or a higher one waits for one that is: an end wakes this, and so
             // does a higher one that got its turn.)
             while !first() || !admits(&a) {
-                self.wake.wait(&mut a);
+                if super::buildfirst::held() {
+                    self.wake.wait_for(&mut a, std::time::Duration::from_millis(100));
+                } else {
+                    self.wake.wait(&mut a);
+                }
             }
             self.waiting[rank as usize].fetch_sub(1, Ordering::Relaxed);
             self.wake.notify_all();
@@ -1294,6 +1313,16 @@ mod compile_limit_tests {
     }
 
     #[test]
+    fn the_full_set_pause_does_not_bypass_the_reserve_for_its_first_job() {
+        let need = 512 << 20;
+        assert!(!pause_admits(0, 0, need, None, 32));
+        assert!(!pause_admits(0, 0, need, Some(BIG_SPARE + need - 1), 32));
+        assert!(pause_admits(0, 0, need, Some(BIG_SPARE + need), 32));
+        assert!(!pause_admits(1, need, need, Some(BIG_SPARE + need), 32));
+        assert!(pause_admits(7, 7 * need, need, Some(BIG_SPARE + 16 * need), 32));
+    }
+
+    #[test]
     fn standalone_preparation_uses_the_cpus_that_play_leaves_free() {
         assert_eq!(big_cpu_limit(16, false), 8);
         assert_eq!(big_cpu_limit(1, false), 2);
@@ -1306,7 +1335,8 @@ mod compile_limit_tests {
         assert!(big_admits(7, 7 * need, need, Some(BIG_SPARE + 16 * need), most));
         if cfg!(all(gpu_vulkan, target_os = "linux")) {
             assert!(by_memory(1_004_123, true));
-            assert!(!by_memory(1_004_124, true));
+            assert!(by_memory(1_037_362, true));
+            assert!(!by_memory(1_037_363, true));
         }
     }
     /// New programs first, then new state, whatever the limit; then other descriptors up to it.

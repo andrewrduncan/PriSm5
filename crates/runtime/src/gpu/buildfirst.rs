@@ -3,6 +3,7 @@
 //! The inventory and guesses belong to `precompile`; this module only owns scheduling. A real
 //! dispatch still chooses its actual spec. The setting does not disable `shaderpause`'s guard.
 use parking_lot::{Condvar, Mutex};
+use super::compbench::PreparationOutcome as Outcome;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -33,6 +34,11 @@ pub fn enabled() -> bool {
     })
 }
 
+/// Called with the advanced settings loaded, before the title creates its first object.
+pub fn configure() {
+    super::precompile::guesses_in_pauses(enabled());
+}
+
 pub fn held() -> bool { HELD.load(Ordering::Acquire) }
 
 /// A reservation includes translation and the driver's expansion; native SPIR-V permits still
@@ -54,6 +60,8 @@ struct Batch<T> {
     done: usize,
     total: usize,
     failed: usize,
+    ready: usize,
+    omitted: usize,
     skipped: bool,
     paused: bool,
 }
@@ -61,14 +69,14 @@ struct Batch<T> {
 impl<T> Batch<T> {
     fn new(jobs: impl IntoIterator<Item = (T, u64)>) -> Self {
         let jobs: VecDeque<_> = jobs.into_iter().collect();
-        Self { total: jobs.len(), jobs, active: 0, reserved: 0, done: 0, failed: 0, skipped: false, paused: false }
+        Self { total: jobs.len(), jobs, active: 0, reserved: 0, done: 0, failed: 0, ready: 0, omitted: 0, skipped: false, paused: false }
     }
     #[cfg(test)]
     fn take(&mut self, free: Option<u64>, threads: usize, demanded: bool) -> Option<(T, u64)> {
-        self.take_eligible(free, threads, demanded, |_| true)
+        self.take_eligible(free, threads, |_| !demanded)
     }
-    fn take_eligible(&mut self, free: Option<u64>, threads: usize, demanded: bool, eligible: impl Fn(&T) -> bool) -> Option<(T, u64)> {
-        if demanded || !eligible(&self.jobs.front()?.0) { return None; }
+    fn take_eligible(&mut self, free: Option<u64>, threads: usize, eligible: impl Fn(&T) -> bool) -> Option<(T, u64)> {
+        if !eligible(&self.jobs.front()?.0) { return None; }
         let need = self.jobs.front()?.1;
         if !admits(self.active, self.reserved, need, free, if self.paused && !self.skipped { threads } else { 1 }) { return None; }
         let item = self.jobs.pop_front()?;
@@ -76,11 +84,13 @@ impl<T> Batch<T> {
         self.reserved += need;
         Some(item)
     }
-    fn finish(&mut self, need: u64, failed: bool) {
+    fn finish(&mut self, need: u64, outcome: Outcome) {
         self.active -= 1;
         self.reserved -= need;
         self.done += 1;
-        self.failed += usize::from(failed);
+        self.failed += usize::from(outcome == Outcome::Failed);
+        self.omitted += usize::from(outcome == Outcome::Skipped);
+        self.ready += usize::from(outcome.ready());
     }
     fn drained(&self) -> bool { self.jobs.is_empty() && self.active == 0 }
 }
@@ -88,17 +98,19 @@ impl<T> Batch<T> {
 type Work = (Mutex<Batch<super::before_play::Ahead>>, Condvar);
 static CURRENT: Mutex<Option<std::sync::Arc<Work>>> = Mutex::new(None);
 
-/// Nonempty work pauses even if the ordinary progress setting is Off.
-pub fn progress() -> Option<(u64, u64)> {
+/// Ready pipelines, total jobs and unsuccessful attempts in the active held set.
+pub fn progress() -> Option<(u64, u64, u64)> {
     if !held() { return None; }
     let current = CURRENT.lock();
     let batch = current.as_ref()?.0.lock();
-    Some((batch.done as u64, batch.total as u64))
+    Some((batch.ready as u64, batch.total as u64, (batch.failed + batch.omitted) as u64))
 }
 
 fn release_clock() {
     if HELD.swap(false, Ordering::AcqRel) {
         super::precompile::build_pause(false);
+        super::compile::build_pause_changed();
+        super::buildtrace::guests();
         crate::hle::kernel::time::run_clock(crate::hle::kernel::time::Stop::BuildFirst);
         let seconds = SINCE.lock().take().map_or(0.0, |t| t.elapsed().as_secs_f64());
         crate::info!("build before play: pause ended after {seconds:.6} s");
@@ -194,7 +206,7 @@ fn coordinate() {
             if !jobs.is_empty() {
                 let pause = is_set(objects, jobs.len());
                 let mut b = work.0.lock();
-                if b.drained() { b.done = 0; b.total = 0; b.failed = 0; }
+                if b.drained() { b.done = 0; b.total = 0; b.failed = 0; b.ready = 0; b.omitted = 0; }
                 b.total += jobs.len();
                 b.jobs.extend(jobs.into_iter().map(|a| { let n = reservation(a.words); (a, n) }));
                 // Primary work already pending is sorted with the new set, largest first.
@@ -235,7 +247,7 @@ fn coordinate() {
             if b.paused && b.drained() && super::before_play::handed_over().0 == 0 {
                 b.paused = false;
                 release_clock();
-                crate::info!("build before play: set finished, {} / {} attempts, {} failed", b.done, b.total, b.failed);
+                crate::info!("build before play: set finished, {} / {} ready, {} attempts, {} failed, {} unsupported", b.ready, b.total, b.done, b.failed, b.omitted);
             }
         }
         std::thread::sleep(POLL);
@@ -260,14 +272,21 @@ fn spawn_worker(work: &std::sync::Arc<Work>, threads: usize, n: usize) -> bool {
     }
 }
 
+/// Required recorded work can finish a foreground dependency in a full pause. Speculation
+/// never starts beside a recording wait; in play only recorded background work is eligible.
+fn runnable(guess: bool, paused: bool, demanded: bool) -> bool {
+    if guess { paused && !demanded } else { paused || !demanded }
+}
+
 fn worker(work: &Work, threads: usize) {
     loop {
         let (job, need) = {
             let mut b = work.0.lock();
             loop {
                 if super::shutting_down() { return; }
-                let allow_guesses = b.paused && !b.skipped;
-                if let Some(j) = b.take_eligible(super::compile::available_memory(), threads, super::shaderpause::recording_demand(), |a| allow_guesses || a.why == super::before_play::Why::Recorded) { break j; }
+                let paused = b.paused && !b.skipped;
+                let demand = super::shaderpause::recording_demand();
+                if let Some(j) = b.take_eligible(super::compile::available_memory(), threads, |a| runnable(a.is_guess(), paused, demand)) { break j; }
                 work.1.wait_for(&mut b, POLL);
             }
         };
@@ -284,8 +303,8 @@ fn worker(work: &Work, threads: usize) {
         drop(trace);
         let mut b = work.0.lock();
         match outcome {
-            Ok(outcome) => b.finish(need, outcome == super::compbench::PreparationOutcome::Failed),
-            Err(_) => b.finish(need, true),
+            Ok(outcome) => b.finish(need, outcome),
+            Err(_) => b.finish(need, Outcome::Failed),
         }
         let skipped = b.skipped;
         drop(b);
@@ -297,6 +316,26 @@ fn worker(work: &Work, threads: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "global clock state; run alone in a native test process"]
+    fn the_set_hold_and_the_recording_guard_release_independently() {
+        use crate::hle::kernel::time::{Stop, stop_clock, run_clock, stands_still};
+        assert!(!stands_still());
+        stop_clock(Stop::BuildFirst);
+        stop_clock(Stop::Shaders);
+        run_clock(Stop::Shaders);
+        assert!(stands_still(), "the recording guard's limit cannot release the full set");
+        stop_clock(Stop::User);
+        run_clock(Stop::BuildFirst);
+        assert!(stands_still(), "Go on now cannot release another owner's hold");
+        run_clock(Stop::User);
+        assert!(!stands_still());
+        stop_clock(Stop::Shaders);
+        assert!(stands_still(), "the recording guard still works without a full-set hold");
+        run_clock(Stop::Shaders);
+        assert!(!stands_still());
+    }
+
     #[test]
     fn default_on_and_environment_wins() {
         assert!(setting(None, None));
@@ -315,9 +354,9 @@ mod tests {
         assert_eq!(b.take(Some(SPARE + need), 16, false), Some((1, need)));
         assert!(b.take(Some(SPARE + need), 16, false).is_none());
         assert!(b.take(Some(u64::MAX), 1, false).is_none());
-        b.finish(need, false);
+        b.finish(need, Outcome::Built);
         assert_eq!(b.take(Some(SPARE + need), 16, false), Some((2, need)));
-        b.finish(need, true);
+        b.finish(need, Outcome::Failed);
         assert!(b.drained());
         assert_eq!((b.done, b.total, b.failed), (2, 2, 1));
     }
@@ -328,7 +367,7 @@ mod tests {
         assert_eq!(b.take(Some(u64::MAX), 16, false).unwrap().0, 1);
         b.skipped = true;
         assert!(b.take(Some(u64::MAX), 16, false).is_none(), "in-flight finishes first");
-        b.finish(100, false);
+        b.finish(100, Outcome::Built);
         assert!(b.take(Some(u64::MAX), 16, true).is_none());
         assert_eq!(b.take(Some(u64::MAX), 16, false).unwrap().0, 2);
         assert!(b.take(Some(u64::MAX), 16, false).is_none(), "only one background job");
@@ -344,7 +383,7 @@ mod tests {
         let mut b = Batch::new([(1, 100), (2, 100)]);
         assert!(b.take(Some(u64::MAX), 32, false).is_some());
         assert!(b.take(Some(u64::MAX), 32, false).is_none(), "single worker in background");
-        b.finish(100, false);
+        b.finish(100, Outcome::Built);
         b.paused = true;
         assert!(b.take(Some(u64::MAX), 32, false).is_some(), "a later set can take the whole machine");
     }
@@ -366,13 +405,34 @@ mod tests {
     #[test]
     fn speculative_jobs_wait_for_a_pause_while_recorded_singles_can_run() {
         let mut b = Batch::new([(false, 100)]);
-        assert!(b.take_eligible(Some(u64::MAX), 32, false, |recorded| *recorded).is_none());
+        assert!(b.take_eligible(Some(u64::MAX), 32, |recorded| *recorded).is_none());
         b.paused = true;
-        assert_eq!(b.take_eligible(Some(u64::MAX), 32, false, |_| true), Some((false, 100)));
-        b.finish(100, false);
+        assert_eq!(b.take_eligible(Some(u64::MAX), 32, |_| true), Some((false, 100)));
+        b.finish(100, Outcome::Built);
         b.paused = false;
         b.jobs.push_back((true, 100));
-        assert_eq!(b.take_eligible(Some(u64::MAX), 32, false, |recorded| *recorded), Some((true, 100)));
+        assert_eq!(b.take_eligible(Some(u64::MAX), 32, |recorded| *recorded), Some((true, 100)));
+    }
+
+    #[test]
+    fn ready_progress_excludes_failed_and_unsupported_attempts() {
+        let mut b = Batch::new([(1, 100), (2, 100), (3, 100), (4, 100)]);
+        for outcome in [Outcome::Built, Outcome::Hit, Outcome::Failed, Outcome::Skipped] {
+            let (_, bytes) = b.take(Some(u64::MAX), 1, false).unwrap();
+            b.finish(bytes, outcome);
+        }
+        assert!(b.drained());
+        assert_eq!((b.done, b.ready, b.failed, b.omitted), (4, 2, 1, 1));
+    }
+
+    #[test]
+    fn a_recorded_dependency_can_progress_while_speculation_yields() {
+        assert!(runnable(false, true, true));
+        assert!(!runnable(true, true, true));
+        assert!(!runnable(true, false, false));
+        assert!(!runnable(false, false, true));
+        assert!(runnable(false, false, false));
+        assert!(runnable(true, true, false));
     }
 
     #[test]
