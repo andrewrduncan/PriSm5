@@ -45,7 +45,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 318] = [
+    static ALL: [Tunable; 319] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -373,6 +373,7 @@ pub mod tune {
         Tunable { name: "live_memo", env: "DS_LIVE_MEMO", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "bind_split", env: "DS_BIND_SPLIT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lean_learned", env: "DS_LEAN_LEARNED", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1636,6 +1637,17 @@ pub mod tune {
 
     const KEY_LISTS: usize = 317;
 
+    /// Stages with learned image tables, or tables a draw's records pick from, take the lean lane
+    /// (`shaders::StageTables`, the full path's own choice of entries); 0: the full path (GTA VI's
+    /// boat: 1,650 stages a frame at 32 us, the lane's others 1.6). 2: as 1, every lean preparation
+    /// made by the full path too and compared. Live. Off until measured.
+    #[inline]
+    pub fn lean_learned() -> u64 {
+        get(LEAN_LEARNED)
+    }
+
+    const LEAN_LEARNED: usize = 318;
+
     /// COND_EXEC waits for the work that writes its word (`Exec::flush_if_writes`); 0: for all
     /// of its queue's work. Off until measured.
     #[inline]
@@ -1999,6 +2011,7 @@ pub mod tune {
         assert_eq!(ALL[LIVE_MEMO].name, "live_memo");
         assert_eq!(ALL[BIND_SPLIT].name, "bind_split");
         assert_eq!(ALL[KEY_LISTS].name, "key_lists");
+        assert_eq!(ALL[LEAN_LEARNED].name, "lean_learned");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
