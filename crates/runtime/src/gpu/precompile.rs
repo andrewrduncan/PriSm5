@@ -91,15 +91,13 @@ pub(super) fn recorded(code_hash: u64) -> bool {
     learned(|m| m.contains_key(&code_hash))
 }
 
-/// Actual observations remain distinct from shared recipes inserted for preparation.
-pub(super) fn has_observed_pair(vs:u64,ps:u64)->bool {
-    gfx_learned(|g|g.set.iter().any(|r|r.vs==vs&&r.ps==ps))
-}
-fn observed_pairs(g:&GfxLearned)->std::collections::HashSet<(u64,u64)> {
-    g.set.iter().map(|r|(r.vs,r.ps)).collect()
-}
-fn wanted_graphics(g:&GfxLearned,r:&GfxRecipe,owned:&std::collections::HashSet<(u64,u64)>)->bool {
-    !owned.contains(&(r.vs,r.ps))||g.set.contains(r)
+/// The game's list says that the program `h` waits for data, the player's own records do not (yet):
+/// those name the form it no longer runs in, and are passed by for this session.
+fn forget_plain(h: u64) {
+    learned(|m| m.remove(&h));
+    if let Some(m) = EXACT.lock().as_mut() {
+        m.retain(|(eh, _), _| *eh != h);
+    }
 }
 
 /// The recorded graphics pipelines whose programs are all there now that those of the code hashes
@@ -114,11 +112,10 @@ pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
         let mut ids: Vec<usize> = new.iter().filter_map(|(h, _)| g.by_hash.get(h)).flatten().copied().collect();
         ids.sort_unstable();
         ids.dedup();
-        let owned=observed_pairs(g);
         ids.into_iter()
             .filter(|&i| {
                 let r = &g.recipes[i].1;
-                wanted_graphics(g,r,&owned) && (present.contains_key(&r.vs) || r.vs_seen.exact.is_some()) && (r.ps == 0 || present.contains_key(&r.ps) || r.ps_seen.as_ref().is_some_and(|s| s.exact.is_some()))
+                (present.contains_key(&r.vs) || r.vs_seen.exact.is_some()) && (r.ps == 0 || present.contains_key(&r.ps) || r.ps_seen.as_ref().is_some_and(|s| s.exact.is_some()))
             })
             .map(|i| {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -132,7 +129,7 @@ pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
 /// The same full recipe identity used by before-play and the app.
 pub(crate) fn recipe_entry_id(index:usize)->Option<u64> {
     use std::hash::{Hash,Hasher};
-    gfx_learned(|g|g.recipes.get(index).filter(|(_,r)|wanted_graphics(g,r,&observed_pairs(g))).map(|(_,r)|{
+    gfx_learned(|g|g.recipes.get(index).map(|(_,r)|{
         let mut h=std::collections::hash_map::DefaultHasher::new();r.hash(&mut h);h.finish()
     }))
 }
@@ -610,7 +607,7 @@ fn load() {
         let mut m: HashMap<u64, (u32, Vec<Seen>)> = HashMap::new();
         let mut g = GfxLearned::default();
         let mut exact: HashMap<(u64, u64), Spec> = HashMap::new();
-        let mut waiting: std::collections::BTreeMap<u64, (u32, Vec<Spec>)> = BTreeMap::new();
+        let mut waiting: std::collections::BTreeMap<u64, (u32, Vec<Spec>)> = std::collections::BTreeMap::new();
         // (Read as text even with bytes that are not: a write cut by a power loss; such lines are
         // passed, the rest read.)
         if let Some(text) = STORE.get().and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()) {
@@ -829,7 +826,7 @@ fn exact_writer() {
     }
     loop {
         let busy = EXACT_BUSY.lock();
-        let jobs: Vec<(u64, u64, u64, Spec)> = {
+        let jobs: Vec<(u64, u64, u64, bool, Spec)> = {
             let mut g = EXACT_JOBS.lock();
             if g.is_empty() {
                 drop(busy);
@@ -1787,12 +1784,10 @@ pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>)>
         })
         .collect();
     let gfx = gfx_learned(|g| {
-        let owned=observed_pairs(g);
         g.recipes
             .iter()
             .enumerate()
             .filter_map(|(i, (_, r))| {
-                if !wanted_graphics(g,r,&owned) {return None;}
                 let vs = stage_code_words(r.vs, &r.vs_seen, &codes)?;
                 let ps = if r.ps == 0 { 0 } else { stage_code_words(r.ps, r.ps_seen.as_ref()?, &codes)? };
                 Some((i, vs + ps))
@@ -1921,6 +1916,16 @@ fn run(addr: u64) {
         return;
     };
     let seen = recipes(code_hash);
+    // (The list's first: the first seeding of a program counts, and there it holds the formats of
+    // both; and a program the list knows to wait for data loses its own older versions.)
+    let shared: Vec<Spec> = if shared::loading::active() {
+        let own: Vec<&[ResSpec]> = seen.iter().map(|s| s.resources.as_slice()).collect();
+        super::shaders::program_code(addr)
+            .map_or_else(|_| Vec::new(), |(words, _)| shared::loading::compute(code_hash, &words, addr, c.modifier, &own))
+    } else {
+        Vec::new()
+    };
+    let seen = if recorded(code_hash) { seen } else { Vec::new() };
     super::shaders::seed_formats(code_hash, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
     let module_guess = seen.is_empty() && in_module(addr);
     // (A module guess's first variant, the one its dispatches use: kept alive, so that a
@@ -1928,8 +1933,8 @@ fn run(addr: u64) {
     // again; 2026-11-19: made through the store and let go, the face encoder was compiled
     // twice at once and its dispatch still waited 2.3 s.)
     let mut keep_alive: Option<Spec> = None;
-    let mut specs=if shared::loading::active() {super::shaders::program_code(addr).ok().map_or_else(Vec::new,|(words,_)|shared::loading::compute(code_hash,&words,addr,c.modifier))}else{Vec::new()};
-    let shared_known=!specs.is_empty();
+    let mut specs: Vec<Spec> = Vec::new();
+    let shared_known = !shared.is_empty();
     for mut s in seen {
         // (Keyed as a preparation keys them now.)
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
@@ -1945,6 +1950,12 @@ fn run(addr: u64) {
             if !specs.contains(&spec) {
                 specs.push(spec);
             }
+        }
+    }
+    // (The list's added to the player's own, as in `keyed_learned_specs`.)
+    for spec in shared {
+        if !specs.contains(&spec) {
+            specs.push(spec);
         }
     }
     // The guess's dispatch variants, the LOD-rotated one first, as for learned specs (the guess
@@ -2042,8 +2053,14 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32], modifier: u32) -> Vec<Sp
     let Ok(insts) = rdna::decode_program(code) else { return Vec::new() };
     super::shaders::note_program(code, &insts, h);
     let mut plans: Vec<(u16, rdna::analysis::Plan)> = Vec::new();
+    // (The list's versions are added to the player's own, which come first: a program met once has
+    // most of its versions still to come. Taken here, so that all formats are seeded before any key.)
+    let shared = shared::loading::compute(h, code, 0, modifier, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
+    // (Forgotten there: the list knows that the program waits for data, `forget_plain`.)
+    let seen = if recorded(h) { seen } else { Vec::new() };
+    // (The first seeding of a program counts: with the list's, there, where it has any.)
     super::shaders::seed_formats(h, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
-    let mut done=shared::loading::compute(h,code,0,modifier);
+    let mut done: Vec<Spec> = Vec::new();
     for mut s in seen {
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
         let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {
@@ -2061,6 +2078,11 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32], modifier: u32) -> Vec<Sp
             if !done.contains(&spec) {
                 done.push(spec);
             }
+        }
+    }
+    for spec in shared {
+        if !done.contains(&spec) {
+            done.push(spec);
         }
     }
     done
@@ -3300,20 +3322,6 @@ mod tests {
         assert!(w.starts_with("W ") && parse(&w).is_none());
         assert_eq!(parse_exact(w.trim_end().strip_prefix("W ").unwrap()), Some(Ok((h, sh, spec.clone()))));
         assert_ne!(exact_id(sh, true), exact_id(sh, false));
-    }
-
-    #[test]
-    fn actual_graphics_observations_supersede_shared_settings_for_the_pair() {
-        let mut spec=Spec::compute([1,1,1]);spec.stage=rdna::translate::Stage::Vertex;
-        let shared=GfxRecipe{vs:11,vs_seen:StageSeen::of(&spec),ps:0,ps_seen:None,
-            state:super::super::exec::GfxState{rect:false,colors:[0;8],blend:[0;8],masks:[0;8],depth:0,topology_class:0,depth_clamp:0,fill:0}};
-        let mut own=shared.clone();own.state.depth=126;
-        let mut other=shared.clone();other.vs=22;
-        let mut learned=GfxLearned::default();learned.set.insert(own.clone());
-        let observed=observed_pairs(&learned);
-        assert!(!wanted_graphics(&learned,&shared,&observed));
-        assert!(wanted_graphics(&learned,&own,&observed));
-        assert!(wanted_graphics(&learned,&other,&observed));
     }
 
     #[test]

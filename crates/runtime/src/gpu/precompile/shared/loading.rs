@@ -240,7 +240,7 @@ fn rebind(plan: &Plan, bindings: &[wire::Binding]) -> Option<Vec<ResSpec>> {
     resources.into_iter().collect()
 }
 
-fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifier: u32) -> Vec<Spec> {
+fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifier: u32, own: &[&[ResSpec]]) -> Vec<Spec> {
     if code.len() > 1 << 18 || crate::gpu::shaders::hash_words(code) != h {
         return Vec::new();
     }
@@ -274,7 +274,7 @@ fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifi
     }
     // As for the player's learned records: seed the whole set together. Seeding
     // one row at a time would incorrectly call a format single-valued.
-    let resources: Vec<&[ResSpec]> = ready.iter().map(|(_, _, r)| r.as_slice()).collect();
+    let resources: Vec<&[ResSpec]> = ready.iter().map(|(_, _, r)| r.as_slice()).chain(own.iter().copied()).collect();
     crate::gpu::shaders::seed_formats(h, &resources);
     let mut out = Vec::new();
     let mut excess=0usize;
@@ -301,7 +301,7 @@ fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifi
 }
 #[cfg(test)]
 fn compute_spec(c: &wire::Compute, code: &[u32], h: u64, addr: u64) -> Option<Vec<Spec>> {
-    let specs = compute_rows(&[c], code, h, addr, 0);
+    let specs = compute_rows(&[c], code, h, addr, 0, &[]);
     (!specs.is_empty()).then_some(specs)
 }
 
@@ -351,9 +351,9 @@ pub(crate) fn supplied(h: u64, code: Arc<Vec<u32>>) {
             .unwrap_or_default()
     };
     super::super::load();
-    // (Before its first dispatch; the player's own records win, as in `compute`.)
-    if waits && !super::super::recorded(h) {
-        crate::gpu::shaders::know_waiters([h]);
+    // (Before its first dispatch.)
+    if waits {
+        take_waiter(h);
     }
     CODES.lock().get_or_insert_with(HashMap::new).insert(h,code);
     for i in candidates {
@@ -361,10 +361,21 @@ pub(crate) fn supplied(h: u64, code: Arc<Vec<u32>>) {
     }
 }
 
-pub(crate) fn compute(h: u64, code: &[u32], addr: u64, modifier: u32) -> Vec<Spec> {
-    // A player's actual observed set supersedes a contributed set. Both
-    // callers use keyed_learned_specs, which retains those local versions.
-    if super::super::recorded(h) { return Vec::new(); }
+/// The list says that the program `h` waits for data: that form from here on.
+fn take_waiter(h: u64) -> bool {
+    let new = crate::gpu::shaders::known_waiters() && !crate::gpu::shaders::data_waiter(h);
+    if new {
+        crate::gpu::shaders::know_waiters([h]);
+        super::super::forget_plain(h);
+    }
+    new
+}
+
+/// `own`: the resources of the player's own versions, for the formats.
+pub(crate) fn compute(h: u64, code: &[u32], addr: u64, modifier: u32, own: &[&[ResSpec]]) -> Vec<Spec> {
+    // Added to the player's own versions by keyed_learned_specs. (Until 2026-12-29 a program with one
+    // version of the player's own got none of the list's: from the second start on that was every
+    // common program, though most of its versions were still to come.)
     if code.len() > 1 << 18 {
         return Vec::new();
     }
@@ -382,15 +393,14 @@ pub(crate) fn compute(h: u64, code: &[u32], addr: u64, modifier: u32) -> Vec<Spe
         .map(|(_, c)| c)
         .collect();
     // A program with a version that waits for data runs in that form from its first use.
-    let waits = crate::gpu::shaders::known_waiters() && rows.iter().any(|c| c.waits);
-    if waits {
-        crate::gpu::shaders::know_waiters([h]);
-    }
+    let waits = crate::gpu::shaders::known_waiters() && (crate::gpu::shaders::data_waiter(h) || rows.iter().any(|c| c.waits));
+    // (Then its own older versions are of the other form, `forget_plain`.)
+    let own = if waits && take_waiter(h) { &[] } else { own };
     rows.retain(|c| c.waits == waits);
     if rows.is_empty() {
         return Vec::new();
     }
-    compute_rows(&rows, code, h, addr, modifier)
+    compute_rows(&rows, code, h, addr, modifier, own)
 }
 
 /// A valid nonempty game list remains a list even if this card cannot use a row.
@@ -631,14 +641,6 @@ fn install_graphics(catalog: &Catalog, i: usize) {
     else {
         return;
     };
-    let hashes = {
-        let state=SUPPLIED.lock();
-        let Some(s)=state.as_ref() else {return};
-        let Some(v)=s.code.get(&vertex.code) else {return};
-        let p=match pixel {Some(p)=>match s.code.get(&p.code){Some(p)=>p.0,None=>return},None=>0};
-        (v.0,p)
-    };
-    if super::super::has_observed_pair(hashes.0,hashes.1) {return;}
     let (vs, ps) = {
         let state = SUPPLIED.lock();
         let Some(s) = state.as_ref() else { return };
@@ -897,16 +899,16 @@ mod tests {
         // records. Known whole/partial records must stay exact.
         let mut unknown = c.clone();
         unknown.partial = None;
-        let whole = compute_rows(&[&c], &words, h, 0, 0);
+        let whole = compute_rows(&[&c], &words, h, 0, 0, &[]);
         let both = whole.clone().into_iter().flat_map(|s| crate::gpu::shaders::with_partial(vec![s], 1 << 5)).collect::<Vec<_>>();
-        assert_eq!(compute_rows(&[&unknown], &words, h, 0, 1 << 5), both);
-        assert_eq!(compute_rows(&[&unknown], &words, h, 0, 0), whole);
-        assert_eq!(compute_rows(&[&c], &words, h, 0, 1 << 5), whole);
+        assert_eq!(compute_rows(&[&unknown], &words, h, 0, 1 << 5, &[]), both);
+        assert_eq!(compute_rows(&[&unknown], &words, h, 0, 0, &[]), whole);
+        assert_eq!(compute_rows(&[&c], &words, h, 0, 1 << 5, &[]), whole);
         let mut partial=c.clone();
         partial.partial=Some(true);
         let mut expected=whole[0].clone();
         crate::gpu::shaders::make_partial(&mut expected);
-        assert_eq!(compute_rows(&[&partial], &words, h, 0, 1 << 5), [expected]);
+        assert_eq!(compute_rows(&[&partial], &words, h, 0, 1 << 5, &[]), [expected]);
         // A valid but wrong setting can only build a different native key.
         // The real dispatch still looks up its unchanged ordinary key.
         let mut other=c.clone();other.local=[2,1,1];
@@ -993,7 +995,7 @@ mod tests {
             let waits = versions.iter().any(|v| v.1.as_ref().is_some_and(|c| c.waits));
             let versions: Vec<_> = versions.iter().filter(|v| v.1.as_ref().is_none_or(|c| c.waits == waits)).collect();
             let rows: Vec<_> = versions.iter().filter_map(|v| v.1.as_ref()).collect();
-            let specs = compute_rows(&rows, &codes[h], *h, 0, 0);
+            let specs = compute_rows(&rows, &codes[h], *h, 0, 0, &[]);
             built += specs.len();
             for (ran, row) in versions {
                 if row.is_none() {
