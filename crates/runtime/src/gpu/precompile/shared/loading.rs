@@ -750,7 +750,7 @@ mod tests {
                 dst_sel: 0xfac,
             },
         ];
-        let bindings = anchored(&plan, &expected).unwrap();
+        let bindings = anchored_checked(&plan, &expected).unwrap();
         assert_eq!(rebind(&plan, &bindings), Some(expected.clone()));
         plan.resources.swap(0, 1);
         for (r, s) in plan.inst_res.values_mut() {
