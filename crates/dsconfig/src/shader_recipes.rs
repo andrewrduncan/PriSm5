@@ -232,4 +232,4 @@ impl Book {
 }
 
 mod format;
-pub use format::{decode_line, encode_line, read, write};
+pub use format::{canonical_bindings, decode_line, encode_line, read, write};

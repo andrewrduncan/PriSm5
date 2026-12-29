@@ -16,7 +16,9 @@ struct Catalog {
 impl Catalog {
     fn from_book(book: wire::Book) -> Self {
         let mut out = Self::default();
-        for r in book.records() {
+        for mut r in book.records() {
+            // The queue reserves the high bit for its own startup flag.
+            r.first_use = r.first_use.min(super::super::STARTUP - 1);
             match r.recipe.clone() {
                 wire::Recipe::Compute(c) => out.compute.entry(c.code).or_default().push((r.first_use, c)),
                 wire::Recipe::Graphics { vertex, pixel, .. } => {
@@ -270,7 +272,7 @@ mod tests {
         let mut plan=rdna::analysis::analyze_opts(&code,8,0,false,false);
         assert!(plan.errors.is_empty(),"{:?}",plan.errors);
         assert_eq!(plan.resources.len(),2);
-        let expected=vec![ResSpec::Buffer{format:4,dst_sel:0x688},ResSpec::Buffer{format:7,dst_sel:0x688}];
+        let expected=vec![ResSpec::Buffer{format:4,dst_sel:0xfac},ResSpec::Buffer{format:7,dst_sel:0xfac}];
         let bindings=anchored(&plan,&expected).unwrap();
         assert_eq!(rebind(&plan,&bindings),Some(expected.clone()));
         plan.resources.swap(0,1);

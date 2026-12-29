@@ -143,7 +143,7 @@ fn project_bindings(
     let mut choices = Vec::new();
     for &(mode, lengths) in modes {
         let plan = rdna::analysis::analyze_opts(code, users, base, mode, lengths);
-        if let Some(bindings) = anchored(&plan, resources) {
+        if let Some(bindings) = anchored(&plan, resources).and_then(wire::canonical_bindings) {
             if !choices.contains(&bindings) {
                 choices.push(bindings);
             }
@@ -553,7 +553,9 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
         let record = wire::Record {
             recipe,
             runs,
-            runs_exact: !g.lower_bound && report.stores == 1,
+            // .used compaction retains only last visits, even in one store.
+            // Witness counts are verified lower bounds, never lifetime totals.
+            runs_exact: false,
             first_use: g.first,
         };
         match &record.recipe {
@@ -732,7 +734,7 @@ mod tests {
         assert_eq!(check.skipped, 0);
         let rows = book.records();
         assert_eq!(rows[0].runs, 2);
-        assert!(rows[0].runs_exact);
+        assert!(!rows[0].runs_exact, "a local history may have been compacted");
         let wire::Recipe::Compute(c) = &rows[0].recipe else {
             panic!("compute")
         };

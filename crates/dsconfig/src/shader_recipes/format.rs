@@ -172,7 +172,7 @@ fn bindings(v: &Value) -> Option<Vec<Binding>> {
     }
     canonical_bindings(out)
 }
-fn canonical_bindings(rows: Vec<Binding>) -> Option<Vec<Binding>> {
+pub fn canonical_bindings(rows: Vec<Binding>) -> Option<Vec<Binding>> {
     let mut sites = BTreeMap::new();
     let mut kinds = BTreeMap::<Resource, Vec<Site>>::new();
     for row in rows {
