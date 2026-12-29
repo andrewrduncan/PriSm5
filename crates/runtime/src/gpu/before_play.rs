@@ -309,8 +309,12 @@ fn wanted_builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2
             out.push(s);
         }
     }
-    if !known && super::precompile::shared::loading::has_list(){out.truncate(1);}
-    (out,known)
+    (limit_unlisted(out,known,super::precompile::shared::loading::has_list()),known)
+}
+
+fn limit_unlisted(mut specs:Vec<Spec>,known:bool,has_list:bool)->Vec<Spec> {
+    if !known && has_list {specs.truncate(1);}
+    specs
 }
 
 fn make(code: &[u32], hash: u64, spec: &Spec) -> (PreparationOutcome, Option<u64>) {
@@ -344,6 +348,21 @@ mod tests {
         let mut list = [a(9, Why::Second), a(5, Why::Guess), a(1, Why::Recorded), a(7, Why::Guess), a(3, Why::Recorded)];
         list.sort_by_key(Ahead::order);
         assert_eq!(list.map(|a| a.words), [3, 1, 7, 5, 9]);
+    }
+
+    #[test]
+    fn unlisted_programs_are_one_later_job_and_never_enlarge_the_pause() {
+        let a=|why|Ahead{words:100,why,what:What::Recipe{index:0,id:0}};
+        let jobs=(0..32).map(|_|a(Why::Recorded)).chain((0..3000).map(|_|a(Why::BackgroundGuess))).collect();
+        let (paused,later)=super::super::buildfirst::split_inventory(jobs);
+        assert_eq!((paused.len(),later.len()),(32,3000));
+        assert!(paused.iter().all(|a|a.why==Why::Recorded));
+        let (paused,_)=super::super::buildfirst::split_inventory(vec![a(Why::BackgroundGuess)]);
+        assert!(paused.is_empty(),"a set of unlisted objects must not stop the clock");
+        let variants=vec![Spec::compute([1,1,1]),Spec::compute([2,1,1])];
+        assert_eq!(limit_unlisted(variants.clone(),false,true),[variants[0].clone()]);
+        assert_eq!(limit_unlisted(variants.clone(),true,true),variants,"all and only known entries remain");
+        assert_eq!(limit_unlisted(variants.clone(),false,false),variants,"games without lists retain full preparation");
     }
 
     #[test]

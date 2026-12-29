@@ -276,7 +276,7 @@ fn coordinate() {
     work.1.notify_all();
 }
 
-fn split_inventory(jobs:Vec<super::before_play::Ahead>)->(Vec<super::before_play::Ahead>,Vec<super::before_play::Ahead>) {
+pub(super) fn split_inventory(jobs:Vec<super::before_play::Ahead>)->(Vec<super::before_play::Ahead>,Vec<super::before_play::Ahead>) {
     jobs.into_iter().partition(|a|!a.background_only())
 }
 
@@ -385,7 +385,12 @@ fn worker(work: &Work, threads: usize, number: usize) {
             }
         };
         let (kind, key) = job.fingerprint();
-        let trace = super::buildtrace::begin(if job.why == super::before_play::Why::Second { "job-secondary" } else { "job-primary" }, kind, key, job.words);
+        let phase=match job.why {
+            super::before_play::Why::Recorded=>"job-recorded",
+            super::before_play::Why::Guess|super::before_play::Why::BackgroundGuess=>"job-guess",
+            super::before_play::Why::Second=>"job-secondary",
+        };
+        let trace = super::buildtrace::begin(phase, kind, key, job.words);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::before_play::build(&job, |more| {
             let mut b = work.0.lock();
             b.total += more.len();
