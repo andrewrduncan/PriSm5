@@ -584,6 +584,7 @@ mod tests {
     #[ignore = "needs Vulkan capabilities; run through evo-turn and gpu.lock"]
     fn reconstructed_compute_matches_the_ordinary_key_and_spirv() {
         crate::hle::kernel::time::init();
+        crate::gpu::fe2::specs_as_hosted();
         crate::gpu::vk::init().unwrap();
         let words = [0xe030_0000, 0x8000_0001, 0xbf81_0000];
         let h = crate::gpu::shaders::hash_words(&words);
@@ -632,6 +633,7 @@ mod tests {
     #[ignore = "explicit local shader store and GPU lock required"]
     fn supplied_graphics_recipes_match_current_preparation() {
         crate::hle::kernel::time::init();
+        crate::gpu::fe2::specs_as_hosted();
         crate::gpu::vk::init().unwrap();
         let root=std::path::PathBuf::from(std::env::var_os("PRISM_RECIPE_SOURCE").expect("explicit local source"));
         let text=read_file(&root.join("shader-specs.txt"),wire::MAX_FILE_BYTES as u64).unwrap();
@@ -657,7 +659,7 @@ mod tests {
             }
             same+=1;
             // Sample throughout the whole input, on the identical source words.
-            if row%32==0 {
+            if represented%32==1 {
                 for (hash,spec) in [(old.vs,Some(expected_vs)),(old.ps,expected_ps)] {
                     let Some(spec)=spec else{continue};
                     let code=&codes[&hash];
