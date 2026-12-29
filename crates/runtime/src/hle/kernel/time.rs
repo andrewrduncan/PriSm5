@@ -135,6 +135,11 @@ pub fn run_clock(who: Stop) {
     }
 }
 
+/// Whether the title's time stands still.
+pub fn stands_still() -> bool {
+    *STOPS.lock() != 0
+}
+
 fn set_stopped(stop: bool) {
     boot_div();
     let real = CLOCK.get().map_or(Duration::ZERO, |c| c.start.elapsed());

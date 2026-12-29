@@ -255,6 +255,11 @@ static UNHEARD_GRAINS: AtomicU64 = AtomicU64::new(0);
 
 /// Queues one grain of `channels` interleaved channels on stream `id` (as `push_stream`).
 pub fn push_stream_ch(id: usize, grain: Vec<f32>, channels: usize, depth: usize) {
+    push_while(id, grain, channels, depth, crate::hle::kernel::time::stands_still);
+}
+
+/// `push_stream_ch`; `stands`: whether the title's time stands still.
+fn push_while(id: usize, grain: Vec<f32>, channels: usize, depth: usize, stands: impl Fn() -> bool) {
     // (The title mixes in its job system: any of its 13 job workers pushes
     // here, so raising producers raised the spinning workers to the GPU
     // front end's level and undid `gpu::prio`, run 20261013-123910.)
@@ -273,6 +278,13 @@ pub fn push_stream_ch(id: usize, grain: Vec<f32>, channels: usize, depth: usize)
         if !m.cv.wait_for(&mut s, patience).timed_out() {
             DEVICE_STALLED.store(false, Ordering::Relaxed);
         } else if s[id].grains.len() >= depth.max(1) {
+            // (The title's time stands still, and the sound with it: its mixing thread waits too.
+            // It went on unheard: 71 s of GTA VI's sound were lost in the 103 s that its first
+            // start stood still for shaders, 2026-12-29.)
+            if stands() {
+                DEVICE_STALLED.store(false, Ordering::Relaxed);
+                continue;
+            }
             if !DEVICE_STALLED.swap(true, Ordering::Relaxed) {
                 crate::warn!("audio: the output device took no sound for {} ms: stream {id}'s grains are let go unheard until it does", patience.as_millis());
             }
@@ -613,6 +625,25 @@ mod movie_tests {
         assert!(t.elapsed() >= std::time::Duration::from_millis(450), "{:?}", t.elapsed());
         assert_eq!(super::UNHEARD_GRAINS.load(std::sync::atomic::Ordering::Relaxed) - before, 4);
         assert_eq!(super::queued_grains(id), 2);
+        super::DEVICE_STALLED.store(false, std::sync::atomic::Ordering::Relaxed);
+        super::mixer().streams.lock()[id] = super::Stream::default();
+    }
+
+    /// While the title's time stands still no sound is let go: the producer waits, however long.
+    #[test]
+    fn a_title_that_stands_still_loses_no_sound() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = super::MIXER.set(super::Mixer { streams: parking_lot::Mutex::new(Vec::new()), cv: parking_lot::Condvar::new() });
+        let id = super::new_stream();
+        let before = super::UNHEARD_GRAINS.load(std::sync::atomic::Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        let stands = || t.elapsed() < std::time::Duration::from_millis(1200);
+        for _ in 0..3 {
+            super::push_while(id, vec![0.5; 512], 2, 2, stands);
+        }
+        // The third waits while the time stands, then half a second for the device that takes nothing.
+        assert!(t.elapsed() >= std::time::Duration::from_millis(1600), "{:?}", t.elapsed());
+        assert_eq!(super::UNHEARD_GRAINS.load(std::sync::atomic::Ordering::Relaxed) - before, 1);
         super::DEVICE_STALLED.store(false, std::sync::atomic::Ordering::Relaxed);
         super::mixer().streams.lock()[id] = super::Stream::default();
     }
