@@ -299,7 +299,21 @@ fn deliver_here() {
     unsafe {
         ds_exc_capture(deliver_captured, t as *const GuestThread as u64)
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    // Translated: the registers a call keeps are in the thread's `Cpu` as they were at the HLE
+    // call under way (`recomp::native`), the call's return address at its stack pointer. (The
+    // others are the callee's to lose: 0. The context's changes are not taken back, as above.)
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let cpu = recomp::native::current();
+        if cpu.is_null() {
+            return;
+        }
+        let g = unsafe { (*cpu).gpr };
+        let rip = unsafe { *(::platform::guestspace::host(g[4]) as *const u64) };
+        let mut regs = Regs { rbx: g[3], rsp: g[4], rbp: g[5], r12: g[12], r13: g[13], r14: g[14], r15: g[15], rip, rflags: 0x202, ..Default::default() };
+        deliver(t, &mut regs);
+    }
+    #[cfg(not(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
     crate::hostarch::no_title_code("guest exception delivery");
 }
 
