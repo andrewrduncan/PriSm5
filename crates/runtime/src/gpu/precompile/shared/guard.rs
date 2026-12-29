@@ -45,6 +45,12 @@ impl<J:Journal> Guard<J> {
     }
 }
 
+/// A deliberate live-only/unsupported skip is not evidence of a bad entry.
+/// Native presence remains the only completion test for the next work list.
+pub(crate) fn completed(outcome:&crate::gpu::compbench::PreparationOutcome)->bool {
+    *outcome!=crate::gpu::compbench::PreparationOutcome::Failed
+}
+
 struct RuntimeJournal;
 impl Journal for RuntimeJournal {
     fn states(&self)->io::Result<HashMap<u64,Attempt>> {
@@ -156,6 +162,16 @@ mod tests {
         assert!(!next.allows(2));assert!(next.allows(3));
         let other=Guard::new(FileJournal{scope:"translator-b driver-a".into(),..j}).unwrap();
         assert!(other.allows(2));
+    }
+    #[test]
+    fn deliberate_skip_stays_missing_without_quarantining_the_entry() {
+        use crate::gpu::compbench::PreparationOutcome as Outcome;
+        let t=Temp::new();let j=t.journal();let first=Guard::new(j.clone()).unwrap();
+        assert_eq!(first.run(7,||Outcome::Skipped,completed).unwrap(),Outcome::Skipped);
+        let next=Guard::new(j.clone()).unwrap();
+        assert!(next.allows(7),"no translation or failed compile occurred");
+        assert_eq!(next.run(7,||Outcome::Failed,completed).unwrap(),Outcome::Failed);
+        assert!(!Guard::new(j).unwrap().allows(7),"real failures remain blocked");
     }
     #[test]
     fn failed_begun_write_never_calls_the_work() {

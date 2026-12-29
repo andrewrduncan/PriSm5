@@ -279,7 +279,7 @@ pub(crate) fn build(a:&Ahead,_further:impl FnOnce(Vec<Ahead>))->PreparationOutco
             if outcome.ready(){if let Some(key)=key{note_prepared(id,('c',key));}}
             outcome
         }
-    },|outcome|outcome.ready()).unwrap_or_else(|e|match e {
+    },guard::completed).unwrap_or_else(|e|match e {
         guard::Error::Quarantined|guard::Error::Busy=>PreparationOutcome::Skipped,
         _=>PreparationOutcome::Failed,
     })

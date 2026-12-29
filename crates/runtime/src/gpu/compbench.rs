@@ -1128,7 +1128,7 @@ fn work_item_inner(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64
             let (outcome,key)=super::exec::with_ahead_key(||super::precompile::prepare_gfx_outcome(r));
             if outcome.ready(){if let Some(key)=key{super::before_play::note_prepared(id,('g',key));}}
             outcome
-        },|o|o.ready()).unwrap_or(Outcome::Failed);
+        },super::precompile::shared::guard::completed).unwrap_or(Outcome::Failed);
         (t.elapsed().as_nanos() as u64, n as u64, ok)
     }
 }

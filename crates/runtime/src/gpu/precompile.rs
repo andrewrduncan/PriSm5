@@ -1590,7 +1590,7 @@ fn run_gfx(i: usize, keep_ok: bool) {
         let (outcome,key)=super::exec::with_ahead_key(||run_gfx_result(i,keep_ok,false));
         if outcome.ready(){if let Some(key)=key{super::before_play::note_prepared(id,('g',key));}}
         outcome
-    },|outcome|outcome.ready());
+    },shared::guard::completed);
 }
 
 fn run_gfx_result(i: usize, keep_ok: bool, full: bool) -> super::compbench::PreparationOutcome {
