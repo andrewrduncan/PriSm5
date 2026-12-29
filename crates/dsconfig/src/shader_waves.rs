@@ -283,8 +283,8 @@ impl Store {
     }
 }
 fn sync_dir(path: &Path) -> io::Result<()> {
-    #[unix] { fs::File::open(path)?.sync_all()?; }
-    #[not(unix)] let _ = path;
+    #[cfg(unix)] { fs::File::open(path)?.sync_all()?; }
+    #[cfg(not(unix))] let _ = path;
     Ok(())
 }
 
