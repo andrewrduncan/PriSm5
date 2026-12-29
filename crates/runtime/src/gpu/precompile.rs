@@ -1728,10 +1728,10 @@ fn run(addr: u64) {
                 if ms {
                     Vec::new()
                 } else {
-                    super::shaders::dispatch_variants(g).into_iter().take(1).collect()
+                    super::shaders::guess_views(g).into_iter().flat_map(super::shaders::dispatch_variants).take(1).collect()
                 }
             } else {
-                super::shaders::dispatch_variants(g)
+                super::shaders::guess_views(g).into_iter().flat_map(super::shaders::dispatch_variants).collect()
             };
             if module_guess && !variants.is_empty() {
                 MODULE_GUESSES.fetch_add(1, Ordering::Relaxed);
@@ -1929,6 +1929,7 @@ pub fn first_translation(addr: u64, insts: &[rdna::Inst], plan: &rdna::analysis:
     // VI's guesses counted as equal, for differences the dispatch does not make; 2026-12-29.)
     let guess = super::shaders::dispatch_variants(guess.clone()).into_iter().find(|g| g.lod_stats == actual.lod_stats).unwrap_or(guess);
     let actual = &super::shaders::run_time_key(actual, insts, plan);
+    let guess = super::shaders::guess_views(guess.clone()).into_iter().find(|g| g == actual).unwrap_or(guess);
     if guess == *actual {
         STATS[EQUAL].fetch_add(1, Ordering::Relaxed);
         return;

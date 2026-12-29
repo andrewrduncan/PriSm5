@@ -7555,8 +7555,6 @@ thread_local! {
     static LOCAL_FORMATS: std::cell::RefCell<super::fx::Map<u64, u64>> = std::cell::RefCell::new(super::fx::Map::default());
     /// `wide_formats` by plan key.
     static LOCAL_WIDE: std::cell::RefCell<super::fx::Map<u64, u64>> = std::cell::RefCell::new(super::fx::Map::default());
-    /// `single_use_format` by plan key and resource.
-    static LOCAL_USE: std::cell::RefCell<HashMap<(u64, usize), Option<(u8, u16)>>> = std::cell::RefCell::new(HashMap::new());
     /// `d3_resources` per plan.
     static LOCAL_DIM3: std::cell::RefCell<super::fx::Map<u64, u64>> = std::cell::RefCell::new(super::fx::Map::default());
     /// `d2_resources` per plan.
@@ -7843,8 +7841,8 @@ fn dim_fits_strict(inst: u32, dim: ImageDim) -> bool {
     }
 }
 
-pub(super) fn image_null_shape(plan_key: u64, r: usize, inst: ImageDim, key: Option<ImageDimKey>) -> Shape {
-    let (dim, class) = null_shape(plan_key, r, inst);
+pub(super) fn image_null_shape(plan_key: u64, r: usize, inst: ImageDim, key: Option<ImageDimKey>, used: NumClass) -> Shape {
+    let (dim, class) = null_shape(plan_key, r, inst, used);
     (key.map_or(dim, |k| k.dim), class)
 }
 
@@ -8704,10 +8702,10 @@ fn null_shape_on() -> bool {
 /// What an empty slot whose instructions address `inst` is to keep of a texture of shape `had`;
 /// None: nothing but what it has by itself. The dimension only where the empty view is bound as
 /// any other (not cubes, read by faces, nor `D3OrD2`, two variables picked by the T#'s type).
-fn kept_shape(inst: ImageDim, had: Shape, dims: bool) -> Option<Shape> {
+fn kept_shape(inst: ImageDim, used: NumClass, had: Shape, dims: bool) -> Option<Shape> {
     use ImageDim::*;
     let dim = if dims && matches!(had.0, D1 | D2 | D3 | D1Array | D2Array) && !matches!(inst, Cube | CubeArray) { had.0 } else { inst };
-    Some((dim, had.1)).filter(|k| *k != (inst, NumClass::Float))
+    Some((dim, had.1)).filter(|k| *k != (inst, used))
 }
 
 /// The choices of earlier runs (`precompile::stored_shapes`), before the first is asked or made.
@@ -8746,11 +8744,23 @@ fn note_shapes(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, spec: &Spec) {
     for (i, (r, s)) in plan.resources.iter().zip(&spec.resources).enumerate() {
         if let (ResKind::Image, false, ResSpec::Image { dim, class, .. }) = (r.kind, r.written, s) {
             let inst = dims.get(&i).copied().unwrap_or(inst_dim(None));
-            if let Some(k) = kept_shape(inst, (*dim, *class), null_shape_on()) {
+            if let Some(k) = kept_shape(inst, null_class(spec.stage, plan_key, insts, plan, i), (*dim, *class), null_shape_on()) {
                 note_shape(plan_key, i, k);
             }
         }
     }
+}
+
+/// The class an empty image slot has by itself: by its program's use (compute stages;
+/// `DS_NULL_CLASS=0`: Float, as before 2026-12-29).
+fn null_class(stage: Stage, plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> NumClass {
+    if stage == Stage::Compute { null_class_of(uses(plan_key, insts, plan).get(r)) } else { NumClass::Float }
+}
+
+/// `null_class` of a compute program's resource; None: another stage's.
+pub(super) fn null_class_of(u: Option<&Use>) -> NumClass {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    u.filter(|_| *ON.get_or_init(|| std::env::var("DS_NULL_CLASS").map_or(true, |v| v.trim() != "0"))).map_or(NumClass::Float, |u| u.class)
 }
 
 /// The shape a read image without a texture is declared with, its instructions addressing `inst`:
@@ -8760,7 +8770,9 @@ fn note_shapes(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, spec: &Spec) {
 /// start's load, 225 s of compiling: 20261219-044903. The dimension since 2026-12-19: after 50
 /// minutes of play its 316 programs of 10,000 words or more had 1,307 variants, 2D against 1D, 3D or
 /// 2D array in ~250 slots; by the stored keys 842 with the class kept, 650 with both.)
-fn null_shape(plan_key: u64, r: usize, inst: ImageDim) -> Shape {
+/// Before any texture was there: `used`, the class its program's use of the words names
+/// (`null_class`; it reads 0 in each).
+fn null_shape(plan_key: u64, r: usize, inst: ImageDim, used: NumClass) -> Shape {
     thread_local! {
         static MINE: std::cell::RefCell<(u64, HashMap<(u64, usize), Shape>)> = std::cell::RefCell::new((0, HashMap::new()));
     }
@@ -8770,14 +8782,14 @@ fn null_shape(plan_key: u64, r: usize, inst: ImageDim) -> Shape {
         now = SHAPES_GEN.load(std::sync::atomic::Ordering::Acquire);
     }
     if now == 0 {
-        return (inst, NumClass::Float);
+        return (inst, used);
     }
     MINE.with(|m| {
         let mut m = m.borrow_mut();
         if m.0 != now {
             *m = (now, SHAPES.lock().clone().unwrap_or_default());
         }
-        m.1.get(&(plan_key, r)).copied().unwrap_or((inst, NumClass::Float))
+        m.1.get(&(plan_key, r)).copied().unwrap_or((inst, used))
     })
 }
 
@@ -8787,20 +8799,23 @@ fn a_slot_without_a_texture_keeps_its_shape() {
     use ImageDim::*;
     use NumClass::*;
     let key = 0x7e57_c1a5_5e5e_0001;
-    assert_eq!(null_shape(key, 3, D2), (D2, Float));
+    assert_eq!(null_shape(key, 3, D2, Float), (D2, Float));
     note_shape(key, 3, (D2, Uint));
     note_shape(key, 3, (D2, Sint));
     note_shape(key, 5, (D2, Float));
-    assert_eq!((null_shape(key, 3, D2), null_shape(key, 4, D2), null_shape(key + 1, 3, D3)), ((D2, Uint), (D2, Float), (D3, Float)));
-    assert_eq!(null_shape(key, 5, D3), (D2, Float), "a 2D texture where the instructions say 3D");
-    assert_eq!(kept_shape(D2, (D2, Float), true), None, "as it is by itself");
-    assert_eq!(kept_shape(D1, (D2, Float), true), Some((D2, Float)));
-    assert_eq!(kept_shape(D1, (D2, Float), false), None);
-    assert_eq!(kept_shape(D3, (D2Array, Sint), false), Some((D3, Sint)));
-    assert_eq!(kept_shape(D3, (D3OrD2, Float), true), None, "its empty view is picked by the T#'s type");
-    assert_eq!(kept_shape(D3, (D3OrD2, Sint), true), Some((D3, Sint)));
-    assert_eq!(kept_shape(D2, (Cube, Float), true), None);
-    assert_eq!(kept_shape(Cube, (D2, Float), true), None);
+    assert_eq!((null_shape(key, 3, D2, Float), null_shape(key, 4, D2, Float), null_shape(key + 1, 3, D3, Float)), ((D2, Uint), (D2, Float), (D3, Float)));
+    assert_eq!(null_shape(key, 5, D3, Float), (D2, Float), "a 2D texture where the instructions say 3D");
+    assert_eq!(kept_shape(D2, Float, (D2, Float), true), None, "as it is by itself");
+    assert_eq!(kept_shape(D1, Float, (D2, Float), true), Some((D2, Float)));
+    assert_eq!(kept_shape(D1, Float, (D2, Float), false), None);
+    assert_eq!(kept_shape(D3, Float, (D2Array, Sint), false), Some((D3, Sint)));
+    assert_eq!(kept_shape(D3, Float, (D3OrD2, Float), true), None, "its empty view is picked by the T#'s type");
+    assert_eq!(kept_shape(D3, Float, (D3OrD2, Sint), true), Some((D3, Sint)));
+    assert_eq!(kept_shape(D2, Float, (Cube, Float), true), None);
+    assert_eq!(kept_shape(Cube, Float, (D2, Float), true), None);
+    // (By itself what its words are used as; a texture of another class is kept all the same.)
+    assert_eq!((null_shape(key, 4, D2, Uint), null_shape(key, 3, D2, Float)), ((D2, Uint), (D2, Uint)));
+    assert_eq!((kept_shape(D2, Uint, (D2, Uint), true), kept_shape(D2, Uint, (D2, Float), true)), (None, Some((D2, Float))));
 }
 
 /// Translates `insts` (planned as `plan`) for `spec` and keeps the
@@ -10017,6 +10032,8 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
                     .iter()
                     .find(|i| i.enc == rdna::Enc::Mimg && plan.inst_res.get(&i.pc).is_some_and(|x| x.0 == r))
                     .map(|i| match i.mimg_dim() {
+                        // (Tables' textures are keyed 2D, `key_table_spec`.)
+                        0 if res.kind == ResKind::ImageTable && !res.written && dim_by_instructions() && table_dim_keys() => ImageDim::D2,
                         0 => ImageDim::D1,
                         1 => ImageDim::D2,
                         2 if !res.written && res.kind == ResKind::Image => ImageDim::D3OrD2,
@@ -10038,7 +10055,8 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
                     _ if !super::tune::cmp_emulate() => true,
                     _ => r < 64 && cmp & (1 << r) != 0,
                 };
-                ResSpec::Image { dim, class: guess_image_class(insts, plan, r), depth, order: 0 }
+                let class = if res.kind == ResKind::RuntimeImage { runtime_image_class(insts, plan, r) } else { guess_image_class(insts, plan, r) };
+                ResSpec::Image { dim, class, depth, order: 0 }
             }
         })
         .collect();
@@ -10051,6 +10069,18 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
 /// 341 learned specs, its 2D-array instructions on 2D textures in 309, compared images bound
 /// with colour textures). The guess with every cube image as a cube array, with every 2D array as
 /// 2D, and with both; each of those and the guess also with every depth view a colour view.
+/// The builds made ahead for a guess: its compared images as colour views first, which most are bound
+/// as (of the first specs of four titles' programs 245 of 279 images), then as depth views.
+pub(crate) fn guess_views(guess: Spec) -> Vec<Spec> {
+    let mut colour = guess.clone();
+    for r in &mut colour.resources {
+        if let ResSpec::Image { depth, .. } = r {
+            *depth = false;
+        }
+    }
+    if colour == guess { vec![guess] } else { vec![colour, guess] }
+}
+
 pub(crate) fn guess_dim_variants(guess: &Spec, keyed2d: u64) -> Vec<Spec> {
     // (2D arrays the dispatches key by their instructions, `keyed2d`, are not flipped.)
     let flippable = |i: usize| i >= 64 || keyed2d & (1 << i) == 0;
@@ -10124,7 +10154,7 @@ pub(crate) fn guess_d3_variant(guess: &Spec) -> Option<Spec> {
     Some(s)
 }
 
-/// The class a stored value's last writer computes it in (`guess_image_class`): a conversion by
+/// The class a stored value's last writer computes it in (`runtime_image_class`): a conversion by
 /// its result (`v_cvt_f32_u32` makes a float), else by its operands' type as for loads.
 fn store_class_votes(n: &str) -> (u32, u32) {
     if n.starts_with("v_cvt_f32") || n.starts_with("v_cvt_f16") || n.starts_with("v_cvt_pk") && n.contains("_f") {
@@ -10181,77 +10211,17 @@ fn passed_on_votes(insts: &[rdna::Inst], at: usize, j: &rdna::Inst, depth: u32) 
     (iv, fv)
 }
 
-/// How the first instructions after the load at `insts[k]` that read one of the `count` VGPRs it
-/// loads from `first` on compute: (integer, float) votes.
-fn loaded_votes(insts: &[rdna::Inst], k: usize, first: u32, count: u32) -> (u32, u32) {
-    let (mut int_votes, mut float_votes) = (0u32, 0u32);
-    // (The class an instruction computes in, by its name: integer, float, or neither.)
-    let class_of = |n: &str| -> (bool, bool) {
-        let int = n.contains("_u32") || n.contains("_i32") || n.contains("_b32") || n.contains("_u16") || n.contains("_i16") || n.contains("bfe") || n.contains("bfi") || n.contains("lshl") || n.contains("lshr") || n.contains("ashr") || n.contains("and_") || n.contains("or_") || n.contains("xor") || n.contains("perm") || n.starts_with("v_cvt_f32_u") || n.starts_with("v_cvt_f32_i") || n.starts_with("v_cvt_f32_ubyte");
-        let float = !int && (n.contains("_f32") || n.contains("_f16") || n.contains("_f64"));
-        (int, float)
-    };
-    let reads = |j: &rdna::Inst| -> bool {
-        let srcs: &[usize] = match j.enc {
-            rdna::Enc::Vop1 => &[0],
-            rdna::Enc::Vop2 | rdna::Enc::Vopc => &[0, 1],
-            rdna::Enc::Vop3 | rdna::Enc::Vop3p => &[0, 1, 2],
-            _ => &[],
-        };
-        srcs.iter().any(|&s| {
-            let o = j.src(s) as u32;
-            o >= 256 && (o - 256) >= first && (o - 256) < first + count
-        })
-    };
-    let mut seen = 0;
-    for j in insts[k + 1..].iter().take(64) {
-        if !reads(j) {
-            continue;
-        }
-        let Some(n) = j.name() else { break };
-        let (int, float) = class_of(n);
-        if int {
-            int_votes += 1;
-        } else if float {
-            float_votes += 1;
-        }
-        seen += 1;
-        if seen >= 3 {
-            break;
-        }
-    }
-    (int_votes, float_votes)
-}
-
-/// The format and swizzle a formatted buffer that is only loaded, one component at a time, has by
-/// what its program does with the value: one 32-bit integer or one 16-bit float. None for others.
-pub(crate) fn single_use_format(insts: &[rdna::Inst], plan: &Plan, r: usize) -> Option<(u8, u16)> {
-    let (mut int, mut float) = (0, 0);
-    let mut loads = 0;
-    for (k, i) in insts.iter().enumerate().filter(|(_, i)| plan.inst_res.get(&i.pc).is_some_and(|x| x.0 == r)) {
-        let n = i.name()?;
-        let n = n.strip_prefix('t').unwrap_or(n);
-        if !n.contains("_format_") {
-            continue;
-        }
-        if n != "buffer_load_format_x" {
-            return None;
-        }
-        loads += 1;
-        let v = loaded_votes(insts, k, i.vdst() as u32, 1);
-        int += v.0;
-        float += v.1;
-    }
-    (loads > 0).then_some(if float > int { (13, 0o1004) } else { (20, 0o1004) })
-}
-
+/// The number class of the heap a run-time image is read from, whose T#s only the running program
+/// knows (`ResKind::RuntimeImage`, resident tables): it decides what is drawn, so it stays the rule
+/// it was when `guess_image_class` got a better one (2026-12-29).
+///
 /// An image's number class as its program uses it (`guess_compute_spec`; the class itself comes
 /// from the descriptor's format at run time): an image the program only loads from or stores to,
 /// whose loaded words feed integer operations first, or whose stored words integer operations
 /// computed last (bit operations, integer arithmetic and compares, a conversion from an
 /// integer), is guessed Uint; anything else Float. (The guess report:
 /// the engine's images read with image_load alone were Uint in 952 specs and Float in 1,050.)
-fn guess_image_class(insts: &[rdna::Inst], plan: &Plan, r: usize) -> NumClass {
+fn runtime_image_class(insts: &[rdna::Inst], plan: &Plan, r: usize) -> NumClass {
     let on_r = |i: &rdna::Inst| i.enc == rdna::Enc::Mimg && plan.inst_res.get(&i.pc).is_some_and(|x| x.0 == r);
     let mut loads = insts.iter().enumerate().filter(|(_, i)| on_r(i)).peekable();
     if loads.peek().is_none() {
@@ -10260,6 +10230,12 @@ fn guess_image_class(insts: &[rdna::Inst], plan: &Plan, r: usize) -> NumClass {
     let (mut int_votes, mut float_votes) = (0u32, 0u32);
     // (What stored words' moves and selects pass on: decides only when nothing else voted.)
     let (mut passed_int, mut passed_float) = (0u32, 0u32);
+    // (The class an instruction computes in, by its name: integer, float, or neither.)
+    let class_of = |n: &str| -> (bool, bool) {
+        let int = n.contains("_u32") || n.contains("_i32") || n.contains("_b32") || n.contains("_u16") || n.contains("_i16") || n.contains("bfe") || n.contains("bfi") || n.contains("lshl") || n.contains("lshr") || n.contains("ashr") || n.contains("and_") || n.contains("or_") || n.contains("xor") || n.contains("perm") || n.starts_with("v_cvt_f32_u") || n.starts_with("v_cvt_f32_i") || n.starts_with("v_cvt_f32_ubyte");
+        let float = !int && (n.contains("_f32") || n.contains("_f16") || n.contains("_f64"));
+        (int, float)
+    };
     for (k, i) in insts.iter().enumerate().filter(|(_, i)| on_r(i)) {
         let Some(name) = i.name() else { return NumClass::Float };
         if !name.starts_with("image_load") || name.contains("d16") {
@@ -10305,14 +10281,285 @@ fn guess_image_class(insts: &[rdna::Inst], plan: &Plan, r: usize) -> NumClass {
             }
             continue;
         }
-        let (int, float) = loaded_votes(insts, k, i.vdst() as u32, i.mimg_dmask().count_ones().max(1));
-        int_votes += int;
-        float_votes += float;
+        // The loaded VGPRs and the first instructions after the load that read one of them.
+        let first = i.vdst() as u32;
+        let count = i.mimg_dmask().count_ones().max(1);
+        let reads = |j: &rdna::Inst| -> bool {
+            let srcs: &[usize] = match j.enc {
+                rdna::Enc::Vop1 => &[0],
+                rdna::Enc::Vop2 | rdna::Enc::Vopc => &[0, 1],
+                rdna::Enc::Vop3 | rdna::Enc::Vop3p => &[0, 1, 2],
+                _ => &[],
+            };
+            srcs.iter().any(|&s| {
+                let o = j.src(s) as u32;
+                o >= 256 && (o - 256) >= first && (o - 256) < first + count
+            })
+        };
+        let mut seen = 0;
+        for j in insts[k + 1..].iter().take(64) {
+            if !reads(j) {
+                continue;
+            }
+            let Some(n) = j.name() else { break };
+            let (int, float) = class_of(n);
+            if int {
+                int_votes += 1;
+            } else if float {
+                float_votes += 1;
+            }
+            seen += 1;
+            if seen >= 3 {
+                break;
+            }
+        }
     }
     if int_votes == 0 && float_votes == 0 {
         (int_votes, float_votes) = (passed_int, passed_float);
     }
     if int_votes > float_votes { NumClass::Uint } else { NumClass::Float }
+}
+
+/// Whether an instruction hands a word on as it is: what it is used as shows at its result.
+fn passes_on(n: &str) -> bool {
+    ["v_mov_b32", "v_movrel", "v_cndmask", "v_readfirstlane", "v_readlane", "v_writelane", "v_swap", "v_perm"].iter().any(|p| n.starts_with(p))
+}
+
+/// What an instruction computes in, by its name: Some(true) integers, Some(false) floats, None
+/// neither. `result`: what it gives, else what it reads (a conversion has one of each, the result's
+/// type first in its name).
+fn computes_in(n: &str, result: bool) -> Option<bool> {
+    let types = |n: &str| n.split('_').filter_map(|p| match (p.as_bytes().first()?, p.get(1..)?) {
+        (b'u' | b'i', "8" | "16" | "24" | "32" | "64") => Some(true),
+        (b'f', "16" | "32" | "64") => Some(false),
+        _ => None,
+    }).collect::<Vec<_>>();
+    if n.starts_with("v_cvt") {
+        if n.contains("ubyte") {
+            return Some(!result);
+        }
+        // (Those named for how they round read floats: `v_cvt_rpi_i32_f32`.)
+        let t = types(n);
+        return if result { t.first().copied() } else { t.last().copied() };
+    }
+    const BITS: [&str; 18] = ["bfe", "bfi", "bfm", "bcnt", "mbcnt", "ffb", "alignbit", "alignbyte", "sad", "lshl", "lshr", "ashr", "bfrev", "_not_", "xor", "xnor", "_and_", "or_b32"];
+    if BITS.iter().any(|b| n.contains(b)) || n.contains("_or3_") {
+        return Some(true);
+    }
+    let t = types(n);
+    if t.contains(&true) {
+        return Some(true);
+    }
+    (t.contains(&false) || ["cube", "interp", "mad_mix", "fma"].iter().any(|f| n.contains(f))).then_some(false)
+}
+
+/// The VGPRs of a VALU instruction's sources (with the word after it in SDWA and DPP forms).
+fn vgpr_sources(i: &rdna::Inst) -> [Option<u32>; 3] {
+    let n = match i.enc {
+        rdna::Enc::Vop1 => 1,
+        rdna::Enc::Vop2 | rdna::Enc::Vopc => 2,
+        rdna::Enc::Vop3 | rdna::Enc::Vop3p => 3,
+        _ => 0,
+    };
+    std::array::from_fn(|k| {
+        if k >= n {
+            return None;
+        }
+        match i.src(k) as u32 {
+            233 | 234 | 249 | 250 if k == 0 && n < 3 => Some(i.w1 & 0xFF),
+            s => s.checked_sub(256),
+        }
+    })
+}
+
+/// The VGPR a VALU instruction writes (none: a compare).
+fn vgpr_result(i: &rdna::Inst, n: &str) -> Option<u32> {
+    (matches!(i.enc, rdna::Enc::Vop1 | rdna::Enc::Vop2 | rdna::Enc::Vop3 | rdna::Enc::Vop3p) && !n.starts_with("v_cmp") && !n.starts_with("v_readfirstlane") && !n.starts_with("v_readlane")).then(|| i.vdst() as u32)
+}
+
+/// The VGPRs an image or buffer load writes.
+fn loaded_vgprs(i: &rdna::Inst, n: &str) -> Option<std::ops::Range<u32>> {
+    let count = match i.enc {
+        rdna::Enc::Mimg if n.contains("gather4") => 4,
+        rdna::Enc::Mimg if !n.contains("store") && !n.contains("atomic") => i.mimg_dmask().count_ones().max(1),
+        rdna::Enc::Mubuf | rdna::Enc::Mtbuf | rdna::Enc::Ds | rdna::Enc::Flat | rdna::Enc::Global if n.contains("load") || n.contains("_read") => 1,
+        _ => return None,
+    };
+    Some(i.vdst() as u32..i.vdst() as u32 + count)
+}
+
+/// Instructions looked at from a load on, and back from a store.
+const USES_AFTER: usize = 600;
+const USES_BEFORE: usize = 400;
+
+/// What the words loaded into the VGPRs `regs` by `insts[k]` are read as, through moves and selects:
+/// (integer, float) readers, in program order until none holds one of them. (Until 2026-12-29 the
+/// first three readers of the 64 instructions after it voted, and a move counted as an integer's:
+/// 75% of GTA VI's loaded images right against 95%, and 10% of its programs by size against 89%.)
+fn loaded_votes(insts: &[rdna::Inst], k: usize, regs: std::ops::Range<u32>) -> (u32, u32) {
+    let mut held = [false; 256];
+    let mut left = 0;
+    for r in regs.filter(|&r| r < 256) {
+        held[r as usize] = true;
+        left += 1;
+    }
+    let (mut int, mut float) = (0, 0);
+    for i in insts[k + 1..].iter().take(USES_AFTER) {
+        if left == 0 {
+            break;
+        }
+        let Some(n) = i.name() else { continue };
+        let (mut out, mut passed) = (loaded_vgprs(i, n), false);
+        if n.starts_with("v_") {
+            out = vgpr_result(i, n).map(|r| r..r + 1);
+            if vgpr_sources(i).into_iter().flatten().any(|r| held[(r & 255) as usize]) {
+                passed = passes_on(n);
+                match computes_in(n, false) {
+                    _ if passed => {}
+                    Some(true) => int += 1,
+                    Some(false) => float += 1,
+                    None => {}
+                }
+            }
+        }
+        for r in out.into_iter().flatten().filter(|&r| r < 256) {
+            let h = &mut held[r as usize];
+            if *h != passed {
+                *h = passed;
+                left = if passed { left + 1 } else { left - 1 };
+            }
+        }
+    }
+    (int, float)
+}
+
+/// What computed the words the store `insts[k]` takes from the VGPRs `regs`, through moves and
+/// selects: (integer, float) writers. A word that was loaded says nothing.
+fn stored_votes(insts: &[rdna::Inst], k: usize, regs: std::ops::Range<u32>) -> (u32, u32) {
+    let mut need: std::collections::HashSet<u32> = regs.collect();
+    let (mut int, mut float) = (0, 0);
+    for i in insts[..k].iter().rev().take(USES_BEFORE) {
+        if need.is_empty() {
+            break;
+        }
+        let Some(n) = i.name() else { continue };
+        if let Some(l) = loaded_vgprs(i, n) {
+            l.for_each(|r| {
+                need.remove(&r);
+            });
+            continue;
+        }
+        let Some(r) = vgpr_result(i, n).filter(|r| n.starts_with("v_") && need.contains(r)) else { continue };
+        if passes_on(n) {
+            // (A select may write some of its lanes only: what was there before counts too.)
+            if !n.starts_with("v_cndmask") {
+                need.remove(&r);
+            }
+            need.extend(vgpr_sources(i).into_iter().flatten());
+            continue;
+        }
+        need.remove(&r);
+        match computes_in(n, true) {
+            Some(true) => int += 1,
+            Some(false) => float += 1,
+            None => {}
+        }
+    }
+    (int, float)
+}
+
+/// What a program does with a resource, for what its descriptor doesn't say: an empty slot, or a
+/// shader object whose dispatches have not come yet (`guess_compute_spec`).
+#[derive(Clone, Copy)]
+pub(super) struct Use {
+    /// `single_use_format`, of a buffer.
+    pub format: Option<(u8, u16)>,
+    /// `guess_image_class`, of an image.
+    pub class: NumClass,
+}
+
+/// Each resource's `Use`, once a plan (every thread; the preparations keep it with theirs).
+pub(super) fn uses(plan_key: u64, insts: &[rdna::Inst], plan: &Plan) -> Arc<Vec<Use>> {
+    static USES: [parking_lot::Mutex<Option<super::fx::Map<u64, Arc<Vec<Use>>>>>; 16] = [const { parking_lot::Mutex::new(None) }; 16];
+    thread_local! {
+        static MINE: std::cell::RefCell<super::fx::Map<u64, Arc<Vec<Use>>>> = std::cell::RefCell::new(super::fx::Map::default());
+    }
+    MINE.with(|m| {
+        m.borrow_mut()
+            .entry(plan_key)
+            .or_insert_with(|| {
+                let shard = &USES[((plan_key ^ (plan_key >> 29)) % 16) as usize];
+                if let Some(v) = shard.lock().as_ref().and_then(|m| m.get(&plan_key).cloned()) {
+                    return v;
+                }
+                let v: Arc<Vec<Use>> = Arc::new((0..plan.resources.len()).map(|r| match plan.resources[r].kind {
+                    ResKind::Buffer => Use { format: single_use_format(insts, plan, r), class: NumClass::Float },
+                    ResKind::Image => Use { format: None, class: guess_image_class(insts, plan, r) },
+                    _ => Use { format: None, class: NumClass::Float },
+                }).collect());
+                shard.lock().get_or_insert_with(Default::default).insert(plan_key, v.clone());
+                v
+            })
+            .clone()
+    })
+}
+
+/// The format and swizzle a formatted buffer that is only loaded, one component at a time, has by
+/// what its program does with the value: one 32-bit integer or one 16-bit float. None for others.
+pub(crate) fn single_use_format(insts: &[rdna::Inst], plan: &Plan, r: usize) -> Option<(u8, u16)> {
+    let (mut int, mut float) = (0, 0);
+    let mut loads = 0;
+    for (k, i) in insts.iter().enumerate().filter(|(_, i)| plan.inst_res.get(&i.pc).is_some_and(|x| x.0 == r)) {
+        let n = i.name()?;
+        let n = n.strip_prefix('t').unwrap_or(n);
+        if !n.contains("_format_") {
+            continue;
+        }
+        if n != "buffer_load_format_x" {
+            return None;
+        }
+        loads += 1;
+        let v = loaded_votes(insts, k, i.vdst() as u32..i.vdst() as u32 + 1);
+        int += v.0;
+        float += v.1;
+    }
+    (loads > 0).then_some(if float > int { (13, 0o1004) } else { (20, 0o1004) })
+}
+
+/// An image's number class as its program uses it (`guess_compute_spec`; the class itself comes
+/// from the descriptor's format at run time): Uint where the words it loads are read as integers at
+/// least as often as as floats, or those it stores were computed so (`loaded_votes`,
+/// `stored_votes`), and where it counts in them (integer atomics); anything else Float. Textures
+/// read with a filter are Float. Signed ones can't be told: the bits are the same.
+fn guess_image_class(insts: &[rdna::Inst], plan: &Plan, r: usize) -> NumClass {
+    let (mut int, mut float) = (0, 0);
+    let mut sampled = false;
+    for (k, i) in insts.iter().enumerate().filter(|(_, i)| i.enc == rdna::Enc::Mimg && plan.inst_res.get(&i.pc).is_some_and(|x| x.0 == r)) {
+        let Some(name) = i.name() else { return NumClass::Float };
+        if name.contains("d16") {
+            return NumClass::Float;
+        }
+        if name.starts_with("image_atomic") {
+            return if name.contains("fmin") || name.contains("fmax") || name.contains("fcmp") { NumClass::Float } else { NumClass::Uint };
+        }
+        let regs = i.vdst() as u32..i.vdst() as u32 + i.mimg_dmask().count_ones().max(1);
+        let v = if name.starts_with("image_store") {
+            stored_votes(insts, k, regs)
+        } else if name.starts_with("image_load") {
+            loaded_votes(insts, k, regs)
+        } else if name.starts_with("image_gather4_lz") || name.starts_with("image_sample_lz") {
+            // (Integer textures are read so too, unfiltered.)
+            sampled = true;
+            loaded_votes(insts, k, loaded_vgprs(i, name).unwrap_or(regs))
+        } else if name.starts_with("image_get_resinfo") {
+            continue;
+        } else {
+            return NumClass::Float;
+        };
+        int += v.0;
+        float += v.1;
+    }
+    if int > 0 && if sampled { float == 0 } else { int >= float } { NumClass::Uint } else { NumClass::Float }
 }
 
 /// The key spec (code base left out) `prepare_ngg` makes for the vertex
@@ -11353,7 +11600,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 3 => ImageDim::Cube,
                 _ => ImageDim::D2,
             };
-            spec.resources.push(ResSpec::Image { dim, class: guess_image_class(&insts, &plan, i), depth: false, order: 0 });
+            spec.resources.push(ResSpec::Image { dim, class: runtime_image_class(&insts, &plan, i), depth: false, order: 0 });
             resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
             continue;
         }
@@ -11405,7 +11652,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     } else {
                         (translate::FORMAT_RT, 0)
                     }
-                } else if let Some((format, dst_sel)) = (spec.stage == Stage::Compute).then(|| null_format(code_hash, i, &v, fmt_wide, || LOCAL_USE.with(|c| *c.borrow_mut().entry((plan_key, i)).or_insert_with(|| single_use_format(&insts, &plan, i))))).flatten() {
+                } else if let Some((format, dst_sel)) = (spec.stage == Stage::Compute).then(|| null_format(code_hash, i, &v, fmt_wide, || uses(plan_key, &insts, &plan)[i].format)).flatten() {
                     if format != translate::FORMAT_RT {
                         specialized |= 1 << i.min(63);
                     }
@@ -11444,7 +11691,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 if !res.written && (null || t.is_fmask() || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
                     let inst = image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim;
-                    let (dim, class) = image_null_shape(plan_key, i, inst, dim_key);
+                    let (dim, class) = image_null_shape(plan_key, i, inst, dim_key, null_class(spec.stage, plan_key, &insts, &plan, i));
                     spec.resources.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                     resources.push(Resolved::Image(t));
                     continue;
@@ -11459,7 +11706,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         crate::info!("shaders: {:?} shader {addr:#x} writes image resource {i} through a null T# (type {}): bound as a null storage view, its stores dropped", spec.stage, t.ty);
                     }
                     t = Tsharp::decode(&[0; 8]);
-                    spec.resources.push(ResSpec::Image { dim: image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim, class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                    spec.resources.push(ResSpec::Image { dim: image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim, class: null_class(spec.stage, plan_key, &insts, &plan, i), depth: true, order: 0 });
                     resources.push(Resolved::Image(t));
                     continue;
                 }
@@ -11475,7 +11722,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     };
                     if !shape || super::images::vk_format(t.format).is_none() {
                         ODD_NULLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let (dim, class) = image_null_shape(plan_key, i, inst, dim_key);
+                        let (dim, class) = image_null_shape(plan_key, i, inst, dim_key, null_class(spec.stage, plan_key, &insts, &plan, i));
                         spec.resources.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                         resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
                         continue;
@@ -11639,7 +11886,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     let table = super::residenttables::Table::new(base, count, res.layout.stride)?;
                     let dim = insts.iter().find(|x| x.enc == rdna::Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|y| y.0 == i)).map(|x| x.mimg_dim()).unwrap_or(1);
                     let dim = match dim { 0 => ImageDim::D1, 2 => ImageDim::D3, 4 => ImageDim::D1Array, 5 => ImageDim::D2Array, _ => ImageDim::D2 };
-                    let class = guess_image_class(&insts, &plan, i);
+                    let class = runtime_image_class(&insts, &plan, i);
                     spec.resources.push(ResSpec::ResidentImage { dim, class });
                     resources.push(Resolved::ResidentTable { base: table.base(), count: table.count(), stride: table.stride(), class: translate::runtime_heap_class(dim, class) });
                     continue;
@@ -12355,4 +12602,27 @@ mod table_shape_tests {
 #[cfg(all(test, gpu_vulkan))]
 pub(crate) fn one_dim_table_test_entries(read: Vec<Option<Tsharp>>) -> Vec<Option<Tsharp>> {
     table_picks_of(read, 0, ImageFacts { keyed: Some(ImageDim::D2), sampled: false, dim: ImageDim::D1, mixed: false }, false).0
+}
+
+#[test]
+fn the_use_of_loaded_and_stored_words_names_an_images_class() {
+    let name = |n: &str| (computes_in(n, false), computes_in(n, true));
+    assert_eq!(name("v_cvt_f32_u32"), (Some(true), Some(false)));
+    assert_eq!(name("v_cvt_u32_f32"), (Some(false), Some(true)));
+    assert_eq!(name("v_cvt_f32_ubyte1"), (Some(true), Some(false)));
+    assert_eq!((name("v_lshrrev_b32").0, name("v_and_or_b32").0, name("v_mad_f32").0, name("v_mul_u32_u24").0), (Some(true), Some(true), Some(false), Some(true)));
+    assert!(passes_on("v_mov_b32") && passes_on("v_cndmask_b32") && !passes_on("v_and_b32"));
+    // v_mov_b32 v2, v1; then v2 read by an integer addition or a float one: a move is no vote.
+    let mov = 0x7e00_0200u32 | 2 << 17 | 0x101;
+    let (int, float) = (0x25 << 25 | 3 << 17 | 2 << 9 | 0x102u32, 0x03 << 25 | 3 << 17 | 2 << 9 | 0x102u32);
+    let votes = |words: &[u32]| {
+        let insts = rdna::decode_program(&[words, &[0xbf81_0000]].concat()).unwrap();
+        (loaded_votes(&insts, 0, 1..2), stored_votes(&insts, words.len(), 3..4))
+    };
+    // (The first is the load's place.)
+    assert_eq!(votes(&[0xbf80_0000, mov, int]), ((1, 0), (1, 0)));
+    assert_eq!(votes(&[0xbf80_0000, mov, float]), ((0, 1), (0, 1)));
+    // Overwritten before it is read: no vote.
+    let over = 0x7e00_0200u32 | 1 << 17 | 0x80;
+    assert_eq!(votes(&[0xbf80_0000, over, 0x25 << 25 | 3 << 17 | 1 << 9 | 0x101]).0, (0, 0));
 }
