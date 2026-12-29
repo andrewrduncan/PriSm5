@@ -79,7 +79,9 @@ fn u(v: &Value) -> Option<u32> {
 fn b(v: &Value) -> Option<bool> {
     v.as_bool()
 }
-fn fp(v:&Value)->Option<Fingerprint>{Fingerprint::from_hex(v.as_str()?)}
+fn fp(v: &Value) -> Option<Fingerprint> {
+    Fingerprint::from_hex(v.as_str()?)
+}
 
 fn fixed<T, const N: usize>(v: &Value, mut f: impl FnMut(&Value) -> Option<T>) -> Option<[T; N]> {
     let a = v.as_array()?;
@@ -202,7 +204,15 @@ fn input(v: &Value) -> Option<Input> {
         custom: b(m.get("custom")?)?,
     })
 }
-fn target(v:&Value)->Option<Target>{let m=obj(v,&["export","class","target","permutation"])?;Some(Target{export:n(m.get("export")?,9)?as u8,class:n(m.get("class")?,2)?as u8,target:opt8(m.get("target")?,7)?,permutation:fixed(m.get("permutation")?,|v|Some(n(v,3)?as u8))?})}
+fn target(v: &Value) -> Option<Target> {
+    let m = obj(v, &["export", "class", "target", "permutation"])?;
+    Some(Target {
+        export: n(m.get("export")?, 9)? as u8,
+        class: n(m.get("class")?, 2)? as u8,
+        target: opt8(m.get("target")?, 7)?,
+        permutation: fixed(m.get("permutation")?, |v| Some(n(v, 3)? as u8))?,
+    })
+}
 
 fn stage(v: &Value) -> Option<Stage> {
     let m = obj(
@@ -524,7 +534,7 @@ mod tests {
     fn compute() -> Record {
         Record {
             recipe: Recipe::Compute(Compute {
-                code: Fingerprint([1;32]),
+                code: Fingerprint([1; 32]),
                 rsrc2: 4,
                 local: [64, 1, 1],
                 wave64: true,
@@ -649,16 +659,91 @@ mod tests {
     }
     #[test]
     fn stable_code_fingerprints_do_not_use_the_runtime_hasher() {
-        let f=Fingerprint::of_words(&[1,2,3]).unwrap();assert_eq!(f.hex(),"db7e0a19e7acdaf0a1a79f96b68916947445280156105668edbadb82b025f581");assert_eq!(Fingerprint::from_hex(&f.hex()),Some(f));assert_ne!(Fingerprint::fused(f,f,4).unwrap(),f);
+        let f = Fingerprint::of_words(&[1, 2, 3]).unwrap();
+        assert_eq!(
+            f.hex(),
+            "db7e0a19e7acdaf0a1a79f96b68916947445280156105668edbadb82b025f581"
+        );
+        assert_eq!(Fingerprint::from_hex(&f.hex()), Some(f));
+        assert_ne!(Fingerprint::fused(f, f, 4).unwrap(), f);
     }
     #[test]
     fn graphics_round_trips_logical_target_mapping_and_fused_fingerprints() {
-        let front=Fingerprint::of_words(&[1]).unwrap();let back=Fingerprint::of_words(&[2]).unwrap();let code=Fingerprint::fused(front,back,16).unwrap();
-        let mut targets=[Target::default();8];targets[0]=Target{export:9,class:2,target:Some(1),permutation:[1,0,2,3]};
-        let vertex=Stage{code,users:8,wave64:false,batched:false,base_instance:Some(9),position:0,ps_input_addr:0,inputs:Vec::new(),targets:[Target::default();8],early_tests:false,early_ok:false,depth_side:0,tessellation:0,fused:Some(Fused{front,back,offset:16}),bindings:Vec::new()};
-        let pixel=Stage{code:front,users:2,wave64:true,batched:false,base_instance:None,position:0,ps_input_addr:3,inputs:vec![Input{parameter:1,flat:true,default:None,custom:false}],targets,early_tests:true,early_ok:false,depth_side:1,tessellation:0,fused:None,bindings:Vec::new()};
-        let state=GraphicsState{rectangle:false,colors:[37,0,0,0,0,0,0,0],blend:[0;8],masks:[15;8],depth:126,topology:2,depth_clamp:1,fill:0};
-        let row=Record{recipe:Recipe::Graphics{vertex,pixel:Some(pixel),state},runs:1,runs_exact:false,first_use:0};let bytes=encode_line(&row).unwrap();assert_eq!(decode_line(&bytes),Some(row));assert!(!String::from_utf8(bytes).unwrap().contains("address"));
+        let front = Fingerprint::of_words(&[1]).unwrap();
+        let back = Fingerprint::of_words(&[2]).unwrap();
+        let code = Fingerprint::fused(front, back, 16).unwrap();
+        let mut targets = [Target::default(); 8];
+        targets[0] = Target {
+            export: 9,
+            class: 2,
+            target: Some(1),
+            permutation: [1, 0, 2, 3],
+        };
+        let vertex = Stage {
+            code,
+            users: 8,
+            wave64: false,
+            batched: false,
+            base_instance: Some(9),
+            position: 0,
+            ps_input_addr: 0,
+            inputs: Vec::new(),
+            targets: [Target::default(); 8],
+            early_tests: false,
+            early_ok: false,
+            depth_side: 0,
+            tessellation: 0,
+            fused: Some(Fused {
+                front,
+                back,
+                offset: 16,
+            }),
+            bindings: Vec::new(),
+        };
+        let pixel = Stage {
+            code: front,
+            users: 2,
+            wave64: true,
+            batched: false,
+            base_instance: None,
+            position: 0,
+            ps_input_addr: 3,
+            inputs: vec![Input {
+                parameter: 1,
+                flat: true,
+                default: None,
+                custom: false,
+            }],
+            targets,
+            early_tests: true,
+            early_ok: false,
+            depth_side: 1,
+            tessellation: 0,
+            fused: None,
+            bindings: Vec::new(),
+        };
+        let state = GraphicsState {
+            rectangle: false,
+            colors: [37, 0, 0, 0, 0, 0, 0, 0],
+            blend: [0; 8],
+            masks: [15; 8],
+            depth: 126,
+            topology: 2,
+            depth_clamp: 1,
+            fill: 0,
+        };
+        let row = Record {
+            recipe: Recipe::Graphics {
+                vertex,
+                pixel: Some(pixel),
+                state,
+            },
+            runs: 1,
+            runs_exact: false,
+            first_use: 0,
+        };
+        let bytes = encode_line(&row).unwrap();
+        assert_eq!(decode_line(&bytes), Some(row));
+        assert!(!String::from_utf8(bytes).unwrap().contains("address"));
     }
-
 }

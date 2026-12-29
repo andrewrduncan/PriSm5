@@ -10,18 +10,43 @@ pub const MAX_BINDINGS: usize = 256;
 pub const MAX_SITES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Fingerprint(pub [u8;32]);
+pub struct Fingerprint(pub [u8; 32]);
 impl Fingerprint {
-    pub fn from_hex(s:&str)->Option<Self>{
-        if s.len()!=64||!s.bytes().all(|b|b.is_ascii_hexdigit()){return None;}let mut out=[0u8;32];for(k,c)in s.as_bytes().chunks_exact(2).enumerate(){out[k]=u8::from_str_radix(std::str::from_utf8(c).ok()?,16).ok()?;}Some(Self(out))
+    pub fn from_hex(s: &str) -> Option<Self> {
+        if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (k, c) in s.as_bytes().chunks_exact(2).enumerate() {
+            out[k] = u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()?;
+        }
+        Some(Self(out))
     }
     /// Stable across Rust hashers, translators and drivers. Words are little endian.
-    pub fn of_words(words:&[u32])->std::io::Result<Self>{
-        let mut h=crate::sha::Sha256::new()?;h.update(b"P5SHADER1\0")?;h.update(&(words.len()as u64).to_le_bytes())?;let mut bytes=[0u8;4096];
-        for chunk in words.chunks(1024){for(k,w)in chunk.iter().enumerate(){bytes[k*4..k*4+4].copy_from_slice(&w.to_le_bytes());}h.update(&bytes[..chunk.len()*4])?;}Ok(Self(h.finish()?))
+    pub fn of_words(words: &[u32]) -> std::io::Result<Self> {
+        let mut h = crate::sha::Sha256::new()?;
+        h.update(b"P5SHADER1\0")?;
+        h.update(&(words.len() as u64).to_le_bytes())?;
+        let mut bytes = [0u8; 4096];
+        for chunk in words.chunks(1024) {
+            for (k, w) in chunk.iter().enumerate() {
+                bytes[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            h.update(&bytes[..chunk.len() * 4])?;
+        }
+        Ok(Self(h.finish()?))
     }
-    pub fn fused(front:Self,back:Self,offset:u32)->std::io::Result<Self>{let mut h=crate::sha::Sha256::new()?;h.update(b"P5FUSED1\0")?;h.update(&front.0)?;h.update(&back.0)?;h.update(&offset.to_le_bytes())?;Ok(Self(h.finish()?))}
-    pub fn hex(self)->String{crate::sha::hex(&self.0)}
+    pub fn fused(front: Self, back: Self, offset: u32) -> std::io::Result<Self> {
+        let mut h = crate::sha::Sha256::new()?;
+        h.update(b"P5FUSED1\0")?;
+        h.update(&front.0)?;
+        h.update(&back.0)?;
+        h.update(&offset.to_le_bytes())?;
+        Ok(Self(h.finish()?))
+    }
+    pub fn hex(self) -> String {
+        crate::sha::hex(&self.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -85,9 +110,18 @@ pub struct Target {
     pub export: u8,
     pub class: u8,
     pub target: Option<u8>,
-    pub permutation: [u8;4],
+    pub permutation: [u8; 4],
 }
-impl Default for Target {fn default()->Self{Self{export:0,class:0,target:None,permutation:[0,1,2,3]}}}
+impl Default for Target {
+    fn default() -> Self {
+        Self {
+            export: 0,
+            class: 0,
+            target: None,
+            permutation: [0, 1, 2, 3],
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Fused {
