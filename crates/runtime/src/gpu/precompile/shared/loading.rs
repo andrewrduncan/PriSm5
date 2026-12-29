@@ -455,7 +455,7 @@ fn valid_state(s: &wire::GraphicsState) -> Option<crate::gpu::exec::GfxState> {
         masks: s.masks,
         depth: s.depth as i32,
         topology_class: s.topology,
-        depth_clamp: local_depth_clamp(s.depth_clamp, crate::gpu::hal::caps().viewport_clamp),
+        depth_clamp: s.depth_clamp,
         fill: s.fill,
     })
 }
@@ -645,9 +645,12 @@ fn install_graphics(catalog: &Catalog, i: usize) {
         };
         (vs, ps)
     };
-    let Some(native) = valid_state(state) else {
+    let Some(mut native) = valid_state(state) else {
         return;
     };
+    // Catalog validation precedes device initialization; only installation may
+    // consult recipient capabilities, just like the stage constructors below.
+    native.depth_clamp=local_depth_clamp(native.depth_clamp,crate::gpu::hal::caps().viewport_clamp);
     let Some(vs_seen) = stage_spec(vertex, &vs.1, vs.0, true, state.blend[0], false) else {
         return;
     };
