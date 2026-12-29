@@ -10006,20 +10006,17 @@ fn wave64_by_code(insts: &[rdna::Inst]) -> bool {
 
 /// The learned lists a program's dispatches most likely key it with (`Spec::learn`), by what the
 /// program shows: a table whose entry comes from any of a buffer's records is learned as soon as
-/// that has more than are looked at (`prepare`), one nothing lists as soon as it is longer than what
-/// is bound; both are what such tables are for.
+/// that has more than are looked at (`prepare`), as 310 of 380 of GTA VI's such programs had. (Not
+/// `Learn::Tables`: 90 of Yōtei's programs with a table nothing lists had all of it bound.)
 fn guess_learn(plan: &Plan) -> translate::Learn {
     use translate::Learn;
-    let on = super::tune::learn_tables();
-    let any = |f: &dyn Fn(usize) -> bool| (0..plan.resources.len()).any(|i| plan.resources[i].kind == ResKind::ImageTable && f(i));
-    let pick = |i: usize| plan.resources[i].table.and_then(|pc| plan.table_picks.get(&pc));
-    if on > 1 && any(&|i| translate::learned_table(plan, i, Learn::Pools(0)) && pick(i).is_some_and(|l| !l.by_branch())) {
-        Learn::Pools(0)
-    } else if on > 0 && any(&|i| translate::learned_table(plan, i, Learn::Tables(0))) {
-        Learn::Tables(0)
-    } else {
-        Learn::No
-    }
+    let pool = |i: usize| {
+        let res = &plan.resources[i];
+        res.kind == ResKind::ImageTable
+            && translate::learned_table(plan, i, Learn::Pools(0))
+            && res.table.and_then(|pc| plan.table_picks.get(&pc)).is_some_and(|l| !l.by_branch())
+    };
+    if super::tune::learn_tables() > 1 && (0..plan.resources.len()).any(pool) { Learn::Pools(0) } else { Learn::No }
 }
 
 /// The translation spec of a compute program at `addr` guessed from its

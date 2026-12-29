@@ -201,6 +201,9 @@ const LOADED: usize = 17;
 const CODES_LOADED: usize = 18;
 const CODES_KEPT: usize = 19;
 const EARLY: usize = 20;
+/// Dispatch modifier bit 5 (the initiator's USE_THREAD_DIMENSIONS) against `Spec::partial` of first
+/// translations: [set and partial, set and whole, clear and partial, clear and whole].
+static BY_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Dispatch modifier bit 15 against the wave64 of first translations:
 /// [set and wave64, set and wave32] (the rest: clear).
 static MODIFIER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -1934,6 +1937,7 @@ pub fn first_translation(addr: u64, insts: &[rdna::Inst], plan: &rdna::analysis:
     STATS[WITH_OBJECT].fetch_add(1, Ordering::Relaxed);
     let k = if c.modifier & (1 << 15) != 0 { 0 } else { 2 } + if actual.wave64 { 0 } else { 1 };
     MODIFIER[k].fetch_add(1, Ordering::Relaxed);
+    BY_THREADS[if c.modifier & (1 << 5) != 0 { 0 } else { 2 } + if actual.partial { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
     let builds = super::shaders::object_builds(addr, insts, plan, code_hash, c.rsrc2, c.local, c.modifier);
     // (As its dispatch would find it: the variant with or without LOD statistics, and formatted
     // buffers read by their V#s, `shaders::fmt_run_time`. Compared as they are, 27 of 1,058 of GTA
@@ -2772,6 +2776,7 @@ pub fn status() -> String {
     }
     let diffs: Vec<String> = DIFF_NAMES.iter().enumerate().filter(|(k, _)| s[DIFF + k] > 0).map(|(k, n)| format!("{n} {}", s[DIFF + k])).collect();
     let m: Vec<u64> = MODIFIER.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let t = BY_THREADS.each_ref().map(|c| c.load(Ordering::Relaxed));
     let d: Vec<u64> = DONE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let made = if super::tune::precompile() >= 2 {
         format!(
@@ -2832,7 +2837,7 @@ pub fn status() -> String {
     f.sort_by(|a, b| b.1.cmp(&a.1));
     let f: Vec<String> = f.iter().take(12).map(|((fm, ds), n)| format!("{fm}/{ds:#x} {n}")).collect();
     format!(
-        "    compute shader objects (`precompile`): {} created; specs {} loaded, {} learned; translated at their dispatch with specs learned {} ({} of them with a learned spec giving the same key spec, {} with none); programs' code {} loaded, {} kept; exact key specs {} loaded ({} under another hash, {} of other preparation rules, {} lines not read), {} kept; {} jobs queued at the start; {} programs translated first ({} later translations with another spec), {} of them from an object: guess equal {}, equal but for format-accessed buffers {} ({}), different {} ({}); dispatch modifier bit 15 set: wave64 {}, wave32 {}; clear: wave64 {}, wave32 {}{made}\n",
+        "    compute shader objects (`precompile`): {} created; specs {} loaded, {} learned; translated at their dispatch with specs learned {} ({} of them with a learned spec giving the same key spec, {} with none); programs' code {} loaded, {} kept; exact key specs {} loaded ({} under another hash, {} of other preparation rules, {} lines not read), {} kept; {} jobs queued at the start; {} programs translated first ({} later translations with another spec), {} of them from an object: guess equal {}, equal but for format-accessed buffers {} ({}), different {} ({}); dispatch modifier bit 15 set: wave64 {}, wave32 {}; clear: wave64 {}, wave32 {}; bit 5 set: partial {}, whole {}; clear: partial {}, whole {}{made}\n",
         s[OBJECTS],
         s[LOADED],
         s[LEARNT],
@@ -2858,7 +2863,11 @@ pub fn status() -> String {
         m[0],
         m[1],
         m[2],
-        m[3]
+        m[3],
+        t[0],
+        t[1],
+        t[2],
+        t[3]
     ) + &gfx_record_line()
 }
 
