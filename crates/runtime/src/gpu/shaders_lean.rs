@@ -1993,6 +1993,14 @@ pub(super) fn compare(a: &Prepared, b: &Prepared, second: bool) -> bool {
         crate::info!("{}", check_line());
     }
     let diffs = differences(a, b);
+    // (Those only `tune lean_learned` lets the lane take, counted apart: what a check of it covered.)
+    let plan = &b.tr.plan;
+    let learned = |l| (0..plan.resources.len()).any(|i| translate::learned_table(plan, i, l));
+    if !second && (learned(translate::Learn::Tables(0)) || learned(translate::Learn::Pools(0))) {
+        LEARNED_CHECKED[0].fetch_add(1, Ordering::Relaxed);
+        LEARNED_CHECKED[1].fetch_add((b.tr.spec.learn != translate::Learn::No) as u64, Ordering::Relaxed);
+        LEARNED_CHECKED[2].fetch_add(!diffs.is_empty() as u64, Ordering::Relaxed);
+    }
     if diffs.is_empty() {
         if second {
             STATS[7].fetch_add(1, Ordering::Relaxed);
@@ -2004,6 +2012,10 @@ pub(super) fn compare(a: &Prepared, b: &Prepared, second: bool) -> bool {
     }
     false
 }
+
+/// Checked preparations of stages with learned image tables (`tune lean_learned`): [in all, bound by
+/// learned lists (`Spec::learn`), differing at the first read].
+static LEARNED_CHECKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Of the differences left after the second lean read: [gone when both were made again (the
 /// title's writes), there every time (a wrong rule)].
@@ -2022,7 +2034,9 @@ pub(super) fn settled(b: &Prepared, agreed: bool) {
 fn check_line() -> String {
     let [made, first, _, second] = [5, 6, 7, 8].map(|k: usize| STATS[k].load(Ordering::Relaxed));
     let [gone, every] = SETTLED.each_ref().map(|c| c.load(Ordering::Relaxed));
-    format!("lean check: {made} preparations made both ways, {first} differing, {second} still at a second lean read; made again: {gone} the same (the title was writing), {every} differing every time; data loads the same but at other places in the words read {}", ORDER_ONLY.load(Ordering::Relaxed))
+    let [learned, by_list, off] = LEARNED_CHECKED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let line = format!("lean check: {made} preparations made both ways, {first} differing, {second} still at a second lean read; made again: {gone} the same (the title was writing), {every} differing every time; data loads the same but at other places in the words read {}", ORDER_ONLY.load(Ordering::Relaxed));
+    format!("{line}; of stages with learned image tables {learned} ({by_list} bound by learned lists), {off} differing at first")
 }
 
 /// Whether the two preparations are the same.
