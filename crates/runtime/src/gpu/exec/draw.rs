@@ -3042,6 +3042,7 @@ fn gfx_pipe_once(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push
     if !mine {
         let t = std::time::Instant::now();
         flight.waited();
+        let _waits = super::super::shaderpause::recording_waits();
         let r = {
             let mut d = flight.done.lock();
             while d.is_none() {

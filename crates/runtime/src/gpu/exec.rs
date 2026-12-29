@@ -7024,6 +7024,7 @@ fn compute_pipe_with(tr: &std::sync::Arc<super::shaders::Translated>, addr: u64,
     if !mine {
         let t = std::time::Instant::now();
         flight.waited();
+        let _waits = super::shaderpause::recording_waits();
         let r = {
             let mut d = flight.done.lock();
             let mut logged = false;

@@ -40,12 +40,14 @@ static DIV: AtomicU32 = AtomicU32::new(1);
 /// Whether the title's time has ever been scaled: from then on it is `Scale`'s, never the host's.
 static SCALED: AtomicBool = AtomicBool::new(false);
 /// The title's time and the real time (both since the start) at the last change of the divisor.
-static SCALE: parking_lot::RwLock<Scale> = parking_lot::RwLock::new(Scale { guest: Duration::ZERO, real: Duration::ZERO, div: 1, stopped: false });
+static SCALE: parking_lot::RwLock<Scale> = parking_lot::RwLock::new(Scale { guest: Duration::ZERO, real: Duration::ZERO, stood: Duration::ZERO, div: 1, stopped: false });
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Scale {
     guest: Duration,
     real: Duration,
+    /// How long it had stood still by then, in real time.
+    stood: Duration,
     div: u32,
     /// The title's time stands still at `guest` (`stop_clock`).
     stopped: bool,
@@ -63,7 +65,12 @@ impl Scale {
     /// The scale after a change to `div` at real time `real`: the title's time goes on from where
     /// it is (never backwards), at the new rate.
     fn rebased(&self, real: Duration, div: u32) -> Scale {
-        Scale { guest: self.guest_at(real).max(self.guest), real: real.max(self.real), div: div.clamp(1, 16), stopped: self.stopped }
+        Scale { guest: self.guest_at(real).max(self.guest), real: real.max(self.real), stood: self.stood_at(real), div: div.clamp(1, 16), stopped: self.stopped }
+    }
+
+    /// How long the title's time has stood still by real time `real`, in all.
+    fn stood_at(&self, real: Duration) -> Duration {
+        self.stood + if self.stopped { real.saturating_sub(self.real) } else { Duration::ZERO }
     }
 }
 
@@ -74,7 +81,7 @@ fn boot_div() {
         let n = div_of(std::env::var("DS_GUEST_CLOCK_DIV").ok().as_deref());
         if n > 1 {
             crate::info!("the title's clock runs {n} times slower than real time (DS_GUEST_CLOCK_DIV, diagnosis)");
-            *SCALE.write() = Scale { guest: Duration::ZERO, real: Duration::ZERO, div: n, stopped: false };
+            *SCALE.write() = Scale { guest: Duration::ZERO, real: Duration::ZERO, stood: Duration::ZERO, div: n, stopped: false };
             DIV.store(n, Ordering::Relaxed);
             SCALED.store(true, Ordering::Release);
         }
@@ -222,6 +229,43 @@ fn guest_elapsed() -> Duration {
     SCALE.read().guest_at(real)
 }
 
+/// How long the title's time has stood still so far (`stop_clock`), in real time.
+fn stood() -> Duration {
+    if !SCALED.load(Ordering::Acquire) {
+        return Duration::ZERO;
+    }
+    let real = clock().start.elapsed();
+    SCALE.read().stood_at(real)
+}
+
+/// A sleep of at least this long stands still with the title's clock. (Shorter ones are turns of a
+/// loop that looks for something, maybe the very work the clock waits for.)
+const HELD_SLEEP: Duration = Duration::from_millis(100);
+
+/// What is left of a sleep of `span` (real time) that began `slept` ago, the title's time having
+/// stood still for `stood` of it. At least 10 ms while anything is: a clock that still stands is
+/// looked at again then.
+fn sleep_left(span: Duration, slept: Duration, stood: Duration) -> Option<Duration> {
+    let left = (span + stood).saturating_sub(slept);
+    (!left.is_zero()).then(|| left.max(Duration::from_millis(10)))
+}
+
+/// A sleep of the title's, `d` of its own time: it doesn't end while the clock stands still. (A
+/// PS5 that suspends a title stops its sleeps too. GTA VI ends itself once 30 sleeps of a second
+/// pass without a frame: with only the clocks stopped it did so while its shaders were made.)
+fn title_sleep(d: Duration, sleep: impl Fn(Duration)) {
+    use crate::hle::kernel::guest_exception;
+    let span = real_span(d);
+    if d < HELD_SLEEP {
+        return guest_exception::sleep(span, sleep);
+    }
+    let (t, before) = (Instant::now(), stood());
+    guest_exception::sleep(span, &sleep);
+    while let Some(left) = sleep_left(span, t.elapsed(), stood().saturating_sub(before)) {
+        guest_exception::sleep(left, &sleep);
+    }
+}
+
 /// The host's TSC frequency.
 pub fn tsc_hz() -> u64 {
     clock().tsc_hz
@@ -306,7 +350,7 @@ pub fn sleep_us(us: u64) {
     if us == 0 {
         std::thread::yield_now();
     } else {
-        crate::hle::kernel::guest_exception::sleep(real_span(Duration::from_micros(us)), crate::thread::short_sleep);
+        title_sleep(Duration::from_micros(us), crate::thread::short_sleep);
     }
 }
 
@@ -349,11 +393,11 @@ sysv! {
     fn sceKernelReadTsc() -> u64 { guest_tsc() }
     fn sceKernelGetTscFrequency() -> u64 { guest_tsc_hz() }
     fn sceKernelUsleep(us: u32) -> i32 { sleep_us(us as u64); 0 }
-    fn sceKernelSleep(s: u32) -> i32 { crate::hle::kernel::guest_exception::sleep(real_span(Duration::from_secs(s as u64)), std::thread::sleep); 0 }
+    fn sceKernelSleep(s: u32) -> i32 { title_sleep(Duration::from_secs(s as u64), std::thread::sleep); 0 }
     fn sceKernelNanosleep(req: *const i64, rem: *mut i64) -> i32 {
         if req.is_null() { return sce(EINVAL); }
         let _c = crate::hle::waitcensus::scope(|| "nanosleep".into(), (*req).max(0) as u64 * 1_000_000 + (*req.add(1)).clamp(0, 999_999_999) as u64 / 1000);
-        crate::hle::kernel::guest_exception::sleep(real_span(Duration::new((*req).max(0) as u64, (*req.add(1)).clamp(0, 999_999_999) as u32)), crate::thread::short_sleep);
+        title_sleep(Duration::new((*req).max(0) as u64, (*req.add(1)).clamp(0, 999_999_999) as u32), crate::thread::short_sleep);
         if !rem.is_null() { *rem = 0; *rem.add(1) = 0; }
         0
     }
@@ -396,12 +440,12 @@ sysv! {
     fn nanosleep(req: *const i64, rem: *mut i64) -> i32 {
         if req.is_null() { super::set_errno(EINVAL); return -1; }
         let _c = crate::hle::waitcensus::scope(|| "nanosleep".into(), (*req).max(0) as u64 * 1_000_000 + (*req.add(1)).clamp(0, 999_999_999) as u64 / 1000);
-        crate::hle::kernel::guest_exception::sleep(real_span(Duration::new((*req).max(0) as u64, (*req.add(1)).clamp(0, 999_999_999) as u32)), crate::thread::short_sleep);
+        title_sleep(Duration::new((*req).max(0) as u64, (*req.add(1)).clamp(0, 999_999_999) as u32), crate::thread::short_sleep);
         if !rem.is_null() { *rem = 0; *rem.add(1) = 0; }
         0
     }
     fn usleep(us: u32) -> i32 { sleep_us(us as u64); 0 }
-    fn sleep(s: u32) -> u32 { crate::hle::kernel::guest_exception::sleep(real_span(Duration::from_secs(s as u64)), std::thread::sleep); 0 }
+    fn sleep(s: u32) -> u32 { title_sleep(Duration::from_secs(s as u64), std::thread::sleep); 0 }
 }
 
 pub fn register(r: &mut Registry) {
@@ -457,17 +501,37 @@ mod tests {
     #[test]
     fn a_stopped_clock_stands_still_and_goes_on_from_there() {
         let sec = Duration::from_secs;
-        let s = Scale { guest: Duration::ZERO, real: Duration::ZERO, div: 2, stopped: false };
+        let s = Scale { guest: Duration::ZERO, real: Duration::ZERO, stood: Duration::ZERO, div: 2, stopped: false };
         let stopped = Scale { stopped: true, ..s.rebased(sec(10), 2) };
         assert_eq!((stopped.guest_at(sec(10)), stopped.guest_at(sec(70))), (sec(5), sec(5)));
         let again = Scale { stopped: false, ..stopped.rebased(sec(70), 2) };
         assert_eq!((again.guest_at(sec(70)), again.guest_at(sec(74))), (sec(5), sec(7)));
     }
 
+    /// A long sleep takes as much longer as the clock stood still meanwhile, however often.
+    #[test]
+    fn a_sleep_stands_still_with_the_clock() {
+        let sec = Duration::from_secs;
+        let s = Scale { guest: Duration::ZERO, real: Duration::ZERO, stood: Duration::ZERO, div: 1, stopped: false };
+        let stopped = Scale { stopped: true, ..s.rebased(sec(10), 1) };
+        assert_eq!((s.stood_at(sec(10)), stopped.stood_at(sec(10)), stopped.stood_at(sec(40))), (sec(0), sec(0), sec(30)));
+        let again = Scale { stopped: false, ..stopped.rebased(sec(40), 1) };
+        assert_eq!(again.stood_at(sec(50)), sec(30));
+        let twice = Scale { stopped: true, ..again.rebased(sec(50), 1) };
+        assert_eq!(twice.stood_at(sec(55)), sec(35));
+        // A sleep of a second, begun half a second before the clock stopped for 30 s.
+        let ms = Duration::from_millis;
+        assert_eq!(sleep_left(sec(1), ms(1000), ms(500)), Some(ms(500)));
+        assert_eq!(sleep_left(sec(1), ms(30_900), sec(30)), Some(ms(100)));
+        assert_eq!(sleep_left(sec(1), ms(31_000), sec(30)), None);
+        assert_eq!(sleep_left(sec(1), ms(30_999), sec(30)), Some(ms(10)));
+        assert_eq!(sleep_left(sec(1), ms(1000), Duration::ZERO), None, "the clock ran: as it was");
+    }
+
     #[test]
     fn the_divisor_changes_live_and_time_never_goes_back() {
         let ms = Duration::from_millis;
-        let s = Scale { guest: Duration::ZERO, real: Duration::ZERO, div: 1, stopped: false };
+        let s = Scale { guest: Duration::ZERO, real: Duration::ZERO, stood: Duration::ZERO, div: 1, stopped: false };
         // At real time first: the title's time is the real time.
         assert_eq!(s.guest_at(ms(10_000)), ms(10_000));
         // To 4 at 10 s: from 10 s of the title's time on, a quarter as fast.
