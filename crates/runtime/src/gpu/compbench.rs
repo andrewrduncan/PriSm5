@@ -68,7 +68,7 @@ pub(crate) const PREPARATION_ENV: &[&str] = &[
     "DS_TESS",
     "DS_WRITE_MARKS",
     "DS_CMP_EMULATE",
-    "DS_REG_VARS",
+    "DS_REG_VARS", "DS_RELATIVE_MIXED",
     "DS_MARKS_LEAN",
     "DS_MARK_TOUCH",
     "DS_TR_BALLAST",
@@ -187,7 +187,7 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
         engine_learned += is_engine as u64;
         for spec in &specs {
             let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false, false);
-            let guess = super::shaders::guess_compute_spec(0, &insts, &plan, h, spec.cs_rsrc2, spec.cs_local_size);
+            let guess = super::shaders::guess_compute_spec(0, &insts, &plan, h, spec.cs_rsrc2, spec.cs_local_size, None);
             let mut actual = spec.clone();
             actual.code_base = guess.code_base;
             // (Keyed as a preparation keys it now.)
@@ -389,10 +389,10 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
     0
 }
 
-/// RSRC2 and the thread-group size a compute shader object holds, as a
+/// RSRC2, the thread-group size and the dispatch modifier a compute shader object holds, as a
 /// shader file stores it (its SH register pairs; pointers self-relative
 /// until `sceAgcCreateShader` relocates them: `hle::libs::agc::shader`).
-fn object_regs(o: &[u8]) -> Option<(u32, [u32; 3])> {
+fn object_regs(o: &[u8]) -> Option<(u32, [u32; 3], u32)> {
     let rd32 = |at: usize| o.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let rd64 = |at: usize| o.get(at..at + 8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
     // (Magic "1234", version 0x18; SH registers at 0x20, their count at 0x5C.)
@@ -415,7 +415,9 @@ fn object_regs(o: &[u8]) -> Option<(u32, [u32; 3])> {
             _ => {}
         }
     }
-    Some((rsrc2?, t))
+    // (The special registers' dispatch modifier, `hle::libs::agc::shader::specials`; 0: none.)
+    let modifier = rd64(0x28).filter(|&r| r != 0).and_then(|r| 0x28usize.checked_add(usize::try_from(r).ok()?)?.checked_add(0x10)).and_then(rd32).unwrap_or(0);
+    Some((rsrc2?, t, modifier))
 }
 
 /// The compute programs of the game's shader files (`DS_CB_BUNDLES`), each
@@ -603,7 +605,7 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
                 out.push((p.hash, code, shared));
                 continue;
             }
-            let Some((rsrc2, local)) = object_regs(&p.object) else {
+            let Some((rsrc2, local, modifier)) = object_regs(&p.object) else {
                 no_object += 1;
                 continue;
             };
@@ -612,15 +614,15 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
             super::shaders::note_program(&code, &insts, p.hash);
             let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
             let plan = rdna::analysis::analyze_opts(&insts, user_sgprs, 0, false, false);
-            let spec = super::shaders::guess_compute_spec(0, &insts, &plan, p.hash, rsrc2, local);
+            let guess = super::shaders::guess_compute_spec(0, &insts, &plan, p.hash, rsrc2, local, super::shaders::object_wave64(modifier));
+            let mut specs = super::shaders::object_builds(0, &insts, &plan, p.hash, rsrc2, local, modifier);
             // (Diagnosis, DS_CB_OBJ=<hex code hash,...>: the preparation's registers and spec.)
             if let Ok(list) = std::env::var("DS_CB_OBJ") {
                 if list.split(',').any(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok() == Some(p.hash)) {
-                    crate::info!("prep obj: code {:#x} rsrc2 {rsrc2:#x} local {local:?} user_sgprs {user_sgprs} user_base {}: {spec:?}", p.hash, spec.user_base);
+                    crate::info!("prep obj: code {:#x} rsrc2 {rsrc2:#x} local {local:?} user_sgprs {user_sgprs} user_base {}: {specs:?}", p.hash, guess.user_base);
                 }
             }
             // (The guess first; the engine's image-dimension variants after it.)
-            let mut specs = vec![spec];
             if engine {
                 // (2D arrays the dispatches key by their instructions are not flipped to 2D.)
                 let keyed2d = if super::shaders::dim_by_instructions() {
@@ -629,10 +631,14 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
                 } else {
                     0
                 };
-                specs.extend(super::shaders::guess_dim_variants(&specs[0], keyed2d));
+                for v in super::shaders::guess_dim_variants(&guess, keyed2d) {
+                    if !specs.contains(&v) {
+                        specs.push(v);
+                    }
+                }
                 variants += specs.len() as u64 - 1;
             }
-            if let Some(v) = super::shaders::guess_d3_variant(&specs[0]) {
+            if let Some(v) = super::shaders::guess_d3_variant(&specs[0]).filter(|v| !specs.contains(v)) {
                 specs.push(v);
                 d3_variants += 1;
             }
@@ -1068,22 +1074,27 @@ fn work_item(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64,
     (ns, words, outcome)
 }
 
+/// One compute program's build made into the stores, where its dispatches look for it: its
+/// translation and its pipeline, neither kept in memory. The launcher's preparation and a running
+/// title's build before play (`before_play`).
+pub(super) fn prepare_compute(code: &[u32], h: u64, spec: &rdna::translate::Spec) -> Result<(std::time::Duration, PreparationOutcome), String> {
+    use PreparationOutcome as Outcome;
+    let input = super::shaders::prepared_code(code, h, spec.clone())?;
+    let pipeline_held = store_trusted() && super::exec::compute_key_prepared(input.key());
+    if pipeline_held && super::shaders::prepared_translation_present(&input) {
+        STORED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok((std::time::Duration::ZERO, Outcome::Hit));
+    }
+    let tr = super::shaders::translate_code_prepared(input)?;
+    let d = if pipeline_held { std::time::Duration::ZERO } else { super::exec::store_compute_pipeline(&tr)? };
+    Ok((d, if pipeline_held { Outcome::Hit } else { Outcome::Built }))
+}
+
 fn work_item_inner(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64, PreparationOutcome) {
     use PreparationOutcome as Outcome;
     if let Some((h, code, spec, n)) = progs.get(i) {
         let t = Instant::now();
-        let r: Result<(std::time::Duration, Outcome), String> = (|| {
-            let input = super::shaders::prepared_code(code, *h, spec.clone())?;
-            let pipeline_held = store_trusted() && super::exec::compute_key_prepared(input.key());
-            if pipeline_held && super::shaders::prepared_translation_present(&input) {
-                STORED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok((std::time::Duration::ZERO, Outcome::Hit));
-            }
-            let tr = super::shaders::translate_code_prepared(input)?;
-            let d = if pipeline_held { std::time::Duration::ZERO } else { super::exec::store_compute_pipeline(&tr)? };
-            Ok((d, if pipeline_held { Outcome::Hit } else { Outcome::Built }))
-        })();
-        match r {
+        match prepare_compute(code, *h, spec) {
             Ok((d, outcome)) => (d.as_nanos() as u64, *n as u64, outcome),
             Err(e) => {
                 static WARNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1820,4 +1831,25 @@ mod recent_tests {
         keys.dedup();
         assert_eq!(keys.len(), 3);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_stored_shader_object_gives_its_registers_and_its_wave_size() {
+    let mut o = vec![0u8; 0x100];
+    let mut put = |at: usize, v: &[u8]| o[at..at + v.len()].copy_from_slice(v);
+    put(0, &0x3433_3231u32.to_le_bytes());
+    put(4, &0x18u32.to_le_bytes());
+    put(0x20, &0x60u64.to_le_bytes());
+    put(0x5C, &[2]);
+    for (k, (r, v)) in [(0x213u32, 0x98u32), (0x207, 8)].into_iter().enumerate() {
+        put(0x80 + 8 * k, &r.to_le_bytes());
+        put(0x84 + 8 * k, &v.to_le_bytes());
+    }
+    assert_eq!(object_regs(&o), Some((0x98, [8, 1, 1], 0)), "no special registers");
+    o[0x28] = 0x78;
+    o[0xB0..0xB4].copy_from_slice(&0x8041u32.to_le_bytes());
+    assert_eq!(object_regs(&o), Some((0x98, [8, 1, 1], 0x8041)));
+    o[0x28..0x30].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert_eq!(object_regs(&o).map(|r| r.2), Some(0), "a pointer out of the object");
 }

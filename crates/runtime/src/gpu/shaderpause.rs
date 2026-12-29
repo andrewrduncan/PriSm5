@@ -84,6 +84,9 @@ pub fn recording_waits() -> Option<RecordingWait> {
     })
 }
 
+/// Read-only scheduler hint; creates no new wait and never changes a pipeline's key.
+pub(super) fn recording_demand() -> bool { RECORDING_WAITS.load(Ordering::Acquire) > 0 }
+
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title's time stands still now (the mixer is silent then).
@@ -150,10 +153,13 @@ pub fn tick(since_frame: Duration) {
         Some(Turn::Stop) => {
             crate::hle::kernel::time::stop_clock(crate::hle::kernel::time::Stop::Shaders);
             PAUSED.store(true, Ordering::Release);
+            if super::buildtrace::enabled() { crate::info!("build trace: recording hold began"); }
+            super::compile::pause_began();
         }
         Some(Turn::Go(d, hit)) => {
+            if super::buildtrace::enabled() { crate::info!("build trace: recording hold ended wall_us={}", d.as_micros()); }
+            super::compile::end_pause(|| PAUSED.store(false, Ordering::Release));
             crate::hle::kernel::time::run_clock(crate::hle::kernel::time::Stop::Shaders);
-            PAUSED.store(false, Ordering::Release);
             let mut t = TOTAL.lock();
             *t = (t.0 + 1, t.1 + d);
             if d >= Duration::from_secs(1) || hit || t.0 % 100 == 0 {

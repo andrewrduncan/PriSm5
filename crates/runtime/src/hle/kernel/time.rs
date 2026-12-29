@@ -109,6 +109,8 @@ pub fn set_clock_div(n: u32) -> u32 {
 pub enum Stop {
     /// A frame waits for shaders (`gpu::shaderpause`).
     Shaders = 1,
+    /// Handed-over programs are built before playing (`gpu::buildfirst`).
+    BuildFirst = 4,
     /// The panel is open, or another window in front (`userpause`).
     User = 2,
 }

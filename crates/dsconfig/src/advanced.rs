@@ -103,6 +103,16 @@ pub static SHADER_PROGRESS: Setting = Setting {
     systems: &["windows", "linux", "macos"],
 };
 
+/// Build the handed-over shader programs before the title's time goes on.
+pub static BUILD_SHADERS_FIRST: Setting = Setting {
+    id: "build_shaders_first",
+    name: "Build shaders before playing",
+    about: "On: The game waits at the start until its shaders are built. The first start takes some minutes longer and then stutters less. This also applies when a level brings new shaders. Off: The game starts at once and builds shaders as they are needed.",
+    choices: &[Choice { key: "on", label: "On" }, Choice { key: "off", label: "Off" }],
+    automatic: "on",
+    systems: &["windows", "linux", "macos"],
+};
+
 /// Whether the game is paused while PriSm5's own panel is open (the runtime's `userpause`, which
 /// reads the choice by this id).
 pub static PAUSE_PANEL: Setting = Setting {
@@ -125,7 +135,7 @@ pub static PAUSE_FOCUS: Setting = Setting {
 };
 
 /// Every advanced setting, in the app's order.
-pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX, &SHADER_PROGRESS, &PAUSE_PANEL, &PAUSE_FOCUS, &crate::hdr::HDR, &crate::hdr::RANGE, &crate::hdr::PEAK, &crate::hdr::FULL_SCREEN, &crate::hdr::BLACK];
+pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX, &SHADER_PROGRESS, &BUILD_SHADERS_FIRST, &PAUSE_PANEL, &PAUSE_FOCUS, &crate::hdr::HDR, &crate::hdr::RANGE, &crate::hdr::PEAK, &crate::hdr::FULL_SCREEN, &crate::hdr::BLACK];
 
 /// The settings this system's runtime reads: the app's list.
 pub fn here() -> impl Iterator<Item = &'static Setting> {
@@ -239,6 +249,21 @@ mod tests {
             assert_eq!(s.chosen(&p), None);
         }
         assert_eq!(ADDRESS_RANGE.options()[0], (None, "Automatic (84 GB)".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn build_first_is_on_for_new_and_old_settings_and_keeps_an_explicit_off() {
+        let (p, dir) = folders("build-first");
+        assert_eq!(BUILD_SHADERS_FIRST.value(&p), "on", "no settings file");
+        std::fs::create_dir_all(&p.user).unwrap();
+        std::fs::write(p.advanced_file(), "shader_progress = all\npause_focus = off\n").unwrap();
+        assert_eq!(BUILD_SHADERS_FIRST.value(&p), "on", "old settings file");
+        BUILD_SHADERS_FIRST.choose(&p, Some("off")).unwrap();
+        assert_eq!(BUILD_SHADERS_FIRST.value(&p), "off");
+        assert_eq!(SHADER_PROGRESS.value(&p), "all");
+        BUILD_SHADERS_FIRST.choose(&p, None).unwrap();
+        assert_eq!(BUILD_SHADERS_FIRST.value(&p), "on");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

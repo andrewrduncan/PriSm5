@@ -1,0 +1,452 @@
+//! Build programs handed over by the title before its clock goes on.
+//!
+//! The inventory and guesses belong to `precompile`; this module only owns scheduling. A real
+//! dispatch still chooses its actual spec. The setting does not disable `shaderpause`'s guard.
+use parking_lot::{Condvar, Mutex};
+use super::compbench::PreparationOutcome as Outcome;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+const SPARE: u64 = 4 << 30;
+const POLL: Duration = Duration::from_millis(50);
+// Two seconds joins the two boot waves in the traced object handoffs and the stepped level
+// handoff (OBJECT-SETS desk study, 2026-12-29); short isolated arrivals remain background work.
+const QUIET: Duration = Duration::from_secs(2);
+const SET_MIN: usize = 32;
+static STARTED: AtomicBool = AtomicBool::new(false);
+static HELD: AtomicBool = AtomicBool::new(false);
+static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn setting(env: Option<&str>, chosen: Option<&str>) -> bool {
+    match env.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => chosen.unwrap_or("on") == "on",
+    }
+}
+
+pub fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let chosen = crate::hdr::advanced_file().and_then(|f| dsconfig::advanced::BUILD_SHADERS_FIRST.chosen_in(&f).map(str::to_string));
+        setting(std::env::var("DS_BUILD_SHADERS_FIRST").ok().as_deref(), chosen.as_deref())
+    })
+}
+
+/// Called with the advanced settings loaded, before the title creates its first object.
+pub fn configure() {
+    super::precompile::guesses_in_pauses(enabled());
+}
+
+pub fn held() -> bool { HELD.load(Ordering::Acquire) }
+
+/// A reservation includes translation and the driver's expansion; native SPIR-V permits still
+/// apply. Code words are only a conservative scheduling estimate, never part of a shader key.
+fn reservation(words: usize) -> u64 {
+    (512u64 << 20).saturating_add((words as u64).saturating_mul(32 << 10))
+}
+
+fn admits(active: usize, reserved: u64, need: u64, free: Option<u64>, threads: usize) -> bool {
+    active < threads && free.is_some_and(|f| SPARE.checked_add(reserved).and_then(|n| n.checked_add(need)).is_some_and(|n| f >= n))
+}
+
+/// State under the admission lock. Skip and dequeue share it: once skipped, no new whole-machine
+/// admission is possible. Already-admitted compiler calls finish safely.
+struct Batch<T> {
+    jobs: VecDeque<(T, u64)>,
+    active: usize,
+    reserved: u64,
+    done: usize,
+    total: usize,
+    failed: usize,
+    ready: usize,
+    omitted: usize,
+    skipped: bool,
+    paused: bool,
+}
+
+impl<T> Batch<T> {
+    fn new(jobs: impl IntoIterator<Item = (T, u64)>) -> Self {
+        let jobs: VecDeque<_> = jobs.into_iter().collect();
+        Self { total: jobs.len(), jobs, active: 0, reserved: 0, done: 0, failed: 0, ready: 0, omitted: 0, skipped: false, paused: false }
+    }
+    #[cfg(test)]
+    fn take(&mut self, free: Option<u64>, threads: usize, demanded: bool) -> Option<(T, u64)> {
+        self.take_eligible(free, threads, |_| !demanded)
+    }
+    fn take_eligible(&mut self, free: Option<u64>, threads: usize, eligible: impl Fn(&T) -> bool) -> Option<(T, u64)> {
+        if !eligible(&self.jobs.front()?.0) { return None; }
+        let need = self.jobs.front()?.1;
+        if !admits(self.active, self.reserved, need, free, if self.paused && !self.skipped { threads } else { 1 }) { return None; }
+        let item = self.jobs.pop_front()?;
+        self.active += 1;
+        self.reserved += need;
+        Some(item)
+    }
+    fn finish(&mut self, need: u64, outcome: Outcome) {
+        self.active -= 1;
+        self.reserved -= need;
+        self.done += 1;
+        self.failed += usize::from(outcome == Outcome::Failed);
+        self.omitted += usize::from(outcome == Outcome::Skipped);
+        self.ready += usize::from(outcome.ready());
+    }
+    fn drained(&self) -> bool { self.jobs.is_empty() && self.active == 0 }
+}
+
+type Work = (Mutex<Batch<super::before_play::Ahead>>, Condvar);
+static CURRENT: Mutex<Option<std::sync::Arc<Work>>> = Mutex::new(None);
+
+/// Ready pipelines, total jobs and unsuccessful attempts in the active held set.
+pub fn progress() -> Option<(u64, u64, u64)> {
+    if !held() { return None; }
+    let current = CURRENT.lock();
+    let batch = current.as_ref()?.0.lock();
+    Some((batch.ready as u64, batch.total as u64, (batch.failed + batch.omitted) as u64))
+}
+
+fn release_clock() {
+    if HELD.swap(false, Ordering::AcqRel) {
+        super::precompile::build_pause(false);
+        super::compile::build_pause_changed();
+        super::buildtrace::guests();
+        crate::hle::kernel::time::run_clock(crate::hle::kernel::time::Stop::BuildFirst);
+        let seconds = SINCE.lock().take().map_or(0.0, |t| t.elapsed().as_secs_f64());
+        crate::info!("build before play: pause ended after {seconds:.6} s");
+    }
+}
+
+/// The player's immediate continuation: share admission's lock, then release the separate hold.
+/// The in-flight jobs keep their normal priority; one worker finishes the rest in spare time.
+pub fn continue_now() -> bool {
+    let current = CURRENT.lock();
+    let Some(work) = current.as_ref() else { return false };
+    let mut batch = work.0.lock();
+    if !held() { return false; }
+    batch.skipped = true;
+    batch.paused = false;
+    release_clock();
+    work.1.notify_all();
+    crate::info!("build before play: player continued at {} / {}; in-flight builds finish safely", batch.done, batch.total);
+    true
+}
+
+pub fn key_down(vk: u8, repeat: bool) -> bool {
+    !crate::panel::active() && vk == 0x0d && !repeat && continue_now()
+}
+
+#[derive(Default)]
+struct PadAction { previous: u32, swallowed: u32 }
+impl PadAction {
+    fn step(&mut self, held: bool, panel: bool, buttons: u32) -> (bool, bool) {
+        let pressed = buttons & !self.previous;
+        self.previous = buttons;
+        self.swallowed &= buttons;
+        if self.swallowed != 0 { return (false, true); }
+        if held && !panel && pressed & 1 != 0 {
+            self.swallowed = buttons;
+            return (true, true);
+        }
+        (false, false)
+    }
+}
+
+/// Confirm is consumed before the title's dialogs see it, until every held button is released.
+pub fn pad_input(buttons: u32) -> bool {
+    static ACTION: Mutex<PadAction> = Mutex::new(PadAction { previous: 0, swallowed: 0 });
+    let (skip, taken) = ACTION.lock().step(held(), crate::panel::active(), buttons);
+    if skip {
+        crate::input::swallow_pad(buttons);
+        continue_now();
+    }
+    taken
+}
+
+/// A title thread stops at a frame boundary. The vblank and input threads remain free to draw
+/// progress and accept Go on now; other title threads can still hand over more objects.
+pub fn boundary() {
+    while held() && !super::shutting_down() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Vblank starts a single coordinator, never doing inventory analysis or building on vblank.
+pub fn tick() {
+    if STARTED.load(Ordering::Acquire) || !enabled() || super::before_play::handed_over().0 == 0 { return; }
+    if STARTED.swap(true, Ordering::AcqRel) { return; }
+    if let Err(e) = crate::thread::spawn_host("shader-build-first", 8 << 20, Box::new(|| {
+        crate::log::set_thread_name("shader-build-first");
+        crate::exception::arm_watch_current_thread(false);
+        if std::panic::catch_unwind(coordinate).is_err() {
+            if let Some(work) = CURRENT.lock().as_ref() { work.0.lock().paused = false; }
+            release_clock();
+            crate::warn!("build before play: coordinator failed; the game goes on");
+        }
+    })) {
+        STARTED.store(false, Ordering::Release);
+        crate::warn!("build before play: no coordinator ({e}); the game goes on");
+    }
+}
+
+/// Missing work decides the pause, never the number of objects on a fully prepared start.
+fn is_set(objects: usize, missing: usize) -> bool { objects >= SET_MIN && missing >= SET_MIN }
+
+fn coordinate() {
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 64);
+    let work = std::sync::Arc::new((Mutex::new(Batch::new([])), Condvar::new()));
+    *CURRENT.lock() = Some(work.clone());
+    let mut workers = 0;
+    while !super::shutting_down() {
+        let (objects, quiet) = super::before_play::handed_over();
+        if objects > 0 && quiet.is_some_and(|q| q >= QUIET) && super::hal::ready() && super::fixedva::settled() {
+            // This takes just the newly handed-over objects, including graphics pairs whose
+            // other stage arrived earlier. Inventory analysis never runs on the vblank thread.
+            let jobs = super::before_play::build_list();
+            if !jobs.is_empty() {
+                let pause = is_set(objects, jobs.len());
+                let mut b = work.0.lock();
+                if b.drained() { b.done = 0; b.total = 0; b.failed = 0; b.ready = 0; b.omitted = 0; }
+                b.total += jobs.len();
+                b.jobs.extend(jobs.into_iter().map(|a| { let n = reservation(a.words); (a, n) }));
+                // Primary work already pending is sorted with the new set, largest first.
+                b.jobs.make_contiguous().sort_by_key(|(a, _)| a.order());
+                if pause {
+                    b.skipped = false;
+                    b.paused = true;
+                    if !held() {
+                        super::precompile::build_pause(true);
+                        crate::hle::kernel::time::stop_clock(crate::hle::kernel::time::Stop::BuildFirst);
+                        *SINCE.lock() = Some(std::time::Instant::now());
+                        HELD.store(true, Ordering::Release);
+                        super::buildtrace::guests();
+                        crate::info!("build before play: pause, {} builds, {objects} new objects, up to {threads} normal-priority workers, 4 GiB reserve", b.total);
+                    }
+                }
+                drop(b);
+                // A fully kept start creates no builder workers. Small arrivals need only one;
+                // a later full set expands that pool while the clock is held.
+                let want = if pause { threads } else { 1 };
+                for n in workers..want {
+                    if spawn_worker(&work, threads, n) { workers += 1; } else { break; }
+                }
+                if workers == 0 {
+                    work.0.lock().paused = false;
+                    release_clock();
+                    crate::warn!("build before play: no workers; the existing just-in-time path remains active");
+                    return;
+                }
+                work.1.notify_all();
+                if pause { super::compile::pause_began(); }
+            }
+        }
+        {
+            let mut b = work.0.lock();
+            // Keep the same hold for objects still being handed over, until the whole set is
+            // quiet and listed. An explicit Go on now bypasses this immediately.
+            if b.paused && b.drained() && super::before_play::handed_over().0 == 0 {
+                b.paused = false;
+                release_clock();
+                crate::info!("build before play: set finished, {} / {} ready, {} attempts, {} failed, {} unsupported", b.ready, b.total, b.done, b.failed, b.omitted);
+            }
+        }
+        std::thread::sleep(POLL);
+    }
+    work.0.lock().paused = false;
+    release_clock();
+    work.1.notify_all();
+}
+
+fn spawn_worker(work: &std::sync::Arc<Work>, threads: usize, n: usize) -> bool {
+    let w = work.clone();
+    let name = format!("gpu-prep-first{n}");
+    match crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || {
+        crate::log::set_thread_name(&name);
+        crate::exception::arm_watch_current_thread(false);
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(&w, threads))).is_err() {
+            crate::warn!("build before play: a worker failed");
+        }
+    })) {
+        Ok(()) => true,
+        Err(e) => { crate::warn!("build before play: no worker ({e})"); false }
+    }
+}
+
+/// Required recorded work can finish a foreground dependency in a full pause. Speculation
+/// never starts beside a recording wait; in play only recorded background work is eligible.
+fn runnable(guess: bool, paused: bool, demanded: bool) -> bool {
+    if guess { paused && !demanded } else { paused || !demanded }
+}
+
+fn worker(work: &Work, threads: usize) {
+    loop {
+        let (job, need) = {
+            let mut b = work.0.lock();
+            loop {
+                if super::shutting_down() { return; }
+                let paused = b.paused && !b.skipped;
+                let demand = super::shaderpause::recording_demand();
+                if let Some(j) = b.take_eligible(super::compile::available_memory(), threads, |a| runnable(a.is_guess(), paused, demand)) { break j; }
+                work.1.wait_for(&mut b, POLL);
+            }
+        };
+        let (kind, key) = job.fingerprint();
+        let trace = super::buildtrace::begin(if job.why == super::before_play::Why::Second { "job-secondary" } else { "job-primary" }, kind, key, job.words);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::before_play::build(&job, |more| {
+            let mut b = work.0.lock();
+            b.total += more.len();
+            b.jobs.extend(more.into_iter().map(|a| { let n = reservation(a.words); (a, n) }));
+            b.jobs.make_contiguous().sort_by_key(|(a, _)| a.order());
+            drop(b);
+            work.1.notify_all();
+        })));
+        drop(trace);
+        let mut b = work.0.lock();
+        match outcome {
+            Ok(outcome) => b.finish(need, outcome),
+            Err(_) => b.finish(need, Outcome::Failed),
+        }
+        let skipped = b.skipped;
+        drop(b);
+        work.1.notify_all();
+        if skipped { std::thread::sleep(POLL); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "global clock state; run alone in a native test process"]
+    fn the_set_hold_and_the_recording_guard_release_independently() {
+        use crate::hle::kernel::time::{Stop, stop_clock, run_clock, stands_still};
+        assert!(!stands_still());
+        stop_clock(Stop::BuildFirst);
+        stop_clock(Stop::Shaders);
+        run_clock(Stop::Shaders);
+        assert!(stands_still(), "the recording guard's limit cannot release the full set");
+        stop_clock(Stop::User);
+        run_clock(Stop::BuildFirst);
+        assert!(stands_still(), "Go on now cannot release another owner's hold");
+        run_clock(Stop::User);
+        assert!(!stands_still());
+        stop_clock(Stop::Shaders);
+        assert!(stands_still(), "the recording guard still works without a full-set hold");
+        run_clock(Stop::Shaders);
+        assert!(!stands_still());
+    }
+
+    #[test]
+    fn default_on_and_environment_wins() {
+        assert!(setting(None, None));
+        assert!(setting(None, Some("on")));
+        assert!(!setting(None, Some("off")));
+        assert!(!setting(Some("0"), Some("on")));
+        assert!(setting(Some("1"), Some("off")));
+    }
+    #[test]
+    fn admission_keeps_four_gib_and_accounts_in_flight_reservations() {
+        let need = reservation(1000);
+        let mut b = Batch::new([(1, need), (2, need)]);
+        b.paused = true;
+        assert!(b.take(None, 16, false).is_none());
+        assert!(b.take(Some(SPARE + need - 1), 16, false).is_none());
+        assert_eq!(b.take(Some(SPARE + need), 16, false), Some((1, need)));
+        assert!(b.take(Some(SPARE + need), 16, false).is_none());
+        assert!(b.take(Some(u64::MAX), 1, false).is_none());
+        b.finish(need, Outcome::Built);
+        assert_eq!(b.take(Some(SPARE + need), 16, false), Some((2, need)));
+        b.finish(need, Outcome::Failed);
+        assert!(b.drained());
+        assert_eq!((b.done, b.total, b.failed), (2, 2, 1));
+    }
+    #[test]
+    fn skip_stops_new_parallel_admission_and_foreground_demand_stops_background() {
+        let mut b = Batch::new([(1, 100), (2, 100), (3, 100)]);
+        b.paused = true;
+        assert_eq!(b.take(Some(u64::MAX), 16, false).unwrap().0, 1);
+        b.skipped = true;
+        assert!(b.take(Some(u64::MAX), 16, false).is_none(), "in-flight finishes first");
+        b.finish(100, Outcome::Built);
+        assert!(b.take(Some(u64::MAX), 16, true).is_none());
+        assert_eq!(b.take(Some(u64::MAX), 16, false).unwrap().0, 2);
+        assert!(b.take(Some(u64::MAX), 16, false).is_none(), "only one background job");
+    }
+    #[test]
+    fn isolated_and_kept_work_does_not_pause_but_later_sets_do() {
+        assert!(!is_set(3800, 0), "a kept start");
+        assert!(!is_set(1, 1), "a sneaky program");
+        assert!(!is_set(3, 80), "many recipes for a few new stages");
+        assert!(!is_set(3800, 1), "only one build missing");
+        assert!(is_set(32, 32));
+        assert!(is_set(1451, 1451), "a later level, no startup-only state");
+        let mut b = Batch::new([(1, 100), (2, 100)]);
+        assert!(b.take(Some(u64::MAX), 32, false).is_some());
+        assert!(b.take(Some(u64::MAX), 32, false).is_none(), "single worker in background");
+        b.finish(100, Outcome::Built);
+        b.paused = true;
+        assert!(b.take(Some(u64::MAX), 32, false).is_some(), "a later set can take the whole machine");
+    }
+
+    #[test]
+    fn confirm_requires_a_fresh_press_and_is_kept_until_release() {
+        let mut a = PadAction::default();
+        assert_eq!(a.step(false, false, 1), (false, false));
+        assert_eq!(a.step(true, false, 1), (false, false), "held before pause");
+        assert_eq!(a.step(true, false, 0), (false, false));
+        assert_eq!(a.step(true, true, 1), (false, false), "panel has priority");
+        a.step(true, false, 0);
+        assert_eq!(a.step(true, false, 1), (true, true));
+        assert_eq!(a.step(false, false, 1), (false, true), "no confirm leaks into a dialog after resuming");
+        assert_eq!(a.step(false, false, 0), (false, false));
+        assert_eq!(a.step(false, false, 1), (false, false), "normal input after release");
+    }
+
+    #[test]
+    fn speculative_jobs_wait_for_a_pause_while_recorded_singles_can_run() {
+        let mut b = Batch::new([(false, 100)]);
+        assert!(b.take_eligible(Some(u64::MAX), 32, |recorded| *recorded).is_none());
+        b.paused = true;
+        assert_eq!(b.take_eligible(Some(u64::MAX), 32, |_| true), Some((false, 100)));
+        b.finish(100, Outcome::Built);
+        b.paused = false;
+        b.jobs.push_back((true, 100));
+        assert_eq!(b.take_eligible(Some(u64::MAX), 32, |recorded| *recorded), Some((true, 100)));
+    }
+
+    #[test]
+    fn ready_progress_excludes_failed_and_unsupported_attempts() {
+        let mut b = Batch::new([(1, 100), (2, 100), (3, 100), (4, 100)]);
+        for outcome in [Outcome::Built, Outcome::Hit, Outcome::Failed, Outcome::Skipped] {
+            let (_, bytes) = b.take(Some(u64::MAX), 1, false).unwrap();
+            b.finish(bytes, outcome);
+        }
+        assert!(b.drained());
+        assert_eq!((b.done, b.ready, b.failed, b.omitted), (4, 2, 1, 1));
+    }
+
+    #[test]
+    fn a_recorded_dependency_can_progress_while_speculation_yields() {
+        assert!(runnable(false, true, true));
+        assert!(!runnable(true, true, true));
+        assert!(!runnable(true, false, false));
+        assert!(!runnable(false, false, true));
+        assert!(runnable(false, false, false));
+        assert!(runnable(true, true, false));
+    }
+
+    #[test]
+    fn needed_pipeline_takes_precedence_even_during_the_startup_pause() {
+        let mut b = Batch::new([(1, 100)]);
+        b.paused = true;
+        assert!(b.take(Some(u64::MAX), 16, true).is_none());
+        assert_eq!(b.take(Some(u64::MAX), 16, false), Some((1, 100)));
+    }
+
+    #[test]
+    fn empty_or_kept_list_needs_no_hold_and_overflow_cannot_admit() {
+        assert!(Batch::<u8>::new([]).drained());
+        assert!(!admits(0, u64::MAX, 1, Some(u64::MAX), 16));
+        assert!(!admits(0, 0, reservation(usize::MAX), Some(u64::MAX), 16));
+    }
+}

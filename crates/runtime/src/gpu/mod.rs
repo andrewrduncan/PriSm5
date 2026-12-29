@@ -21,6 +21,8 @@ pub mod ircheck;
 pub mod labelhold;
 pub mod pace;
 pub mod shaderpause;
+pub mod buildfirst;
+mod buildtrace;
 pub mod desc;
 pub mod emucheck;
 pub mod drawring;
@@ -4023,6 +4025,7 @@ pub mod mirror_probe;
 pub mod zk;
 pub mod kco;
 pub mod fe2census;
+pub mod before_play;
 pub mod precompile;
 pub mod pipeuse;
 pub mod lockstat;
@@ -5588,3 +5591,9 @@ pub mod framegen;
 
 #[cfg(all(test, gpu_vulkan))]
 mod indirect_buffer_tests;
+
+#[cfg(all(test, gpu_vulkan))]
+mod relative_register_tests;
+
+#[cfg(all(test, gpu_vulkan, target_os = "linux"))]
+mod relative_corpus_tests;

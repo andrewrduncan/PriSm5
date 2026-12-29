@@ -236,6 +236,10 @@ impl State {
                     let ctrl = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
                     let alt = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD);
                     let vk = virtual_key(k).unwrap_or(0);
+                    if !alt && crate::gpu::buildfirst::key_down(vk, repeat) {
+                        self.swallowed.insert(k);
+                        continue;
+                    }
                     if crate::hle::libs::ime_dialog::key_down(vk, repeat, ctrl, k as u16) {
                         if !crate::hle::libs::ime_dialog::active() {
                             self.swallowed.insert(k);
@@ -311,6 +315,11 @@ impl State {
                         // (The panel's: a click on a row, its arrows or its buttons.)
                         let (px, py) = pointer_pixels_at(self.input.pointer, self.window.size(), self.window.size_in_pixels());
                         crate::panel::click(px, py, mouse_btn == B::Left);
+                    } else if mouse_btn == B::Left && {
+                        let (px, py) = pointer_pixels_at(self.input.pointer, self.window.size(), self.window.size_in_pixels());
+                        crate::shaderprog::click(px, py)
+                    } {
+                        crate::input::note_device(crate::input::DEVICE_KBM);
                     } else if crate::hle::libs::savedata::list_active() {
                         crate::input::note_device(crate::input::DEVICE_KBM);
                         crate::hle::libs::savedata::list_click(mouse_btn == B::Left);

@@ -420,7 +420,7 @@ fn add_frame(o: &mut [f32], och: usize, g: &[f32], gch: usize) {
 fn mix_into(out: &mut [f32], frames: usize, och: usize) {
     out[..och * frames].fill(0.0);
     // (A movie's start, its flips late: the sound waits for the picture.)
-    if crate::moviesync::hold(frames) || crate::gpu::shaderpause::paused() || crate::userpause::held() {
+    if crate::moviesync::hold(frames) || crate::gpu::shaderpause::paused() || crate::gpu::buildfirst::held() || crate::userpause::held() {
         if CAPTURING.load(Ordering::Relaxed) {
             capture(&vec![0f32; 2 * frames]);
         }
