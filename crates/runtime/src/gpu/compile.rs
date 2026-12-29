@@ -34,6 +34,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+mod work_order;
+
 /// A stage to prepare from scanned registers, one prepared already, or a
 /// program's batched form to prepare and make (`submit_batched`).
 enum Job {
@@ -143,10 +145,7 @@ fn ensure_helpers() {
                 crate::exception::arm_watch_current_thread(false);
                 super::profile_this_thread("compile");
                 // (What it is at when the title goes on must not take the title's processor time.)
-                #[cfg(target_os = "linux")]
-                unsafe {
-                    libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-                }
+                helper_priority();
                 helper();
             }),
         );
@@ -175,12 +174,21 @@ fn helper() {
             }
             HELPED[1].fetch_max(HELPING.fetch_add(1, Ordering::Relaxed) as u64 + 1, Ordering::Relaxed);
             RUNNING.fetch_add(1, Ordering::Relaxed);
-            q.pop_front().expect("not empty, under its lock")
+            work_order::pop(&mut q, all_cpus(), |_| work_order::Hint::default()).expect("not empty, under its lock")
         };
         HELPED[0].fetch_add(1, Ordering::Relaxed);
         take(job);
         HELPING.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+fn helper_priority() {
+    #[cfg(target_os = "linux")]
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10); }
+}
+
+pub(super) fn scan_rewind_allowed(whole: bool) -> bool {
+    work_order::rewind(whole, true, all_cpus())
 }
 
 /// Statistics: indices into STATS.
@@ -1428,6 +1436,19 @@ mod pause_tests {
     fn helpers_leave_the_reserve_alone() {
         assert!(helper_room(0, Some(BIG_SPARE + HELPER_BYTES)) && !helper_room(1, Some(BIG_SPARE + HELPER_BYTES)));
         assert!(!helper_room(0, Some(BIG_SPARE)) && !helper_room(0, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a normal-priority process; native scheduler oracle, run alone"]
+    fn a_helper_keeps_the_priority_of_the_recording_workers() {
+        let inherited = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        assert_eq!(inherited, 0, "this oracle needs a normal-priority test process");
+        let after = std::thread::spawn(|| {
+            helper_priority();
+            unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
+        }).join().unwrap();
+        assert_eq!(after, inherited, "a recording thread can wait for the helper's in-flight pipeline");
     }
 
     /// One that waits for its turn is let in when the limit rises, though none ended.

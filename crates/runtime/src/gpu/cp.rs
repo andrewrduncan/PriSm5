@@ -7032,7 +7032,7 @@ impl Cp {
                 Op::Sync(IrSync::PfpSyncMe) | Op::Memory(Memory::Dma(_)) if whole => sync = true,
                 // (What follows a REWIND is there once its valid bit is set, as the command processor
                 // has it, `walk`. Before that it may be anything: the scan ends.)
-                Op::Control(Control::Rewind { valid: true }) if whole => sync = true,
+                Op::Control(Control::Rewind { valid: true }) if super::compile::scan_rewind_allowed(whole) => sync = true,
                 // (So does its copy of a word, but to a register: a title's timestamps ended one scan
                 // in four at a cold start.)
                 Op::Memory(Memory::Copy { destination, .. }) if whole && destination != 0 => sync = true,
