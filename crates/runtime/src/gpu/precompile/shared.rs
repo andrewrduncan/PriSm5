@@ -201,6 +201,7 @@ fn compute_record(
     words: &[u32],
     modes: &[(GpuLoads, bool)],
     rank: u32,
+    waits: bool,
 ) -> Option<wire::Record> {
     if s.stage != rdna::translate::Stage::Compute
         || s.user_base != 0
@@ -226,6 +227,7 @@ fn compute_record(
             batched: s.batched,
             partial: Some(s.partial),
             learned: Some(learned_wire(s.learn)),
+            waits,
             bindings,
         }),
         runs: 0,
@@ -533,7 +535,7 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
         for line in evidence.lines() {
             if line.len()>wire::MAX_LINE_BYTES {report.malformed+=1;continue;}
             let Some((sum,body))=line.strip_prefix("U ").and_then(|s|s.split_once(' ')) else {report.malformed+=1;continue;};
-            if sum.len()!=16 || u64::from_str_radix(sum,16).ok()!=Some(fnv64(body.as_bytes())) || !(body.starts_with("K ")||body.starts_with("G ")) {
+            if sum.len()!=16 || u64::from_str_radix(sum,16).ok()!=Some(fnv64(body.as_bytes())) || !(["K ","W ","G "].iter().any(|k|body.starts_with(k))) {
                 report.malformed+=1;continue;
             }
             rows.push((body,true));
@@ -545,7 +547,8 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
                 continue;
             }
             let rank = u32::try_from(rank).unwrap_or(u32::MAX);
-            if let Some(rest) = line.strip_prefix("K ") {
+            let waits = line.starts_with("W ");
+            if let Some(rest) = line.strip_prefix("K ").or_else(|| line.strip_prefix("W ")) {
                 let Some((h, sh, s)) = exact_portable(rest) else {
                     report.malformed += 1;
                     continue;
@@ -558,6 +561,10 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
                     report.prepared_only += 1;
                     continue;
                 }
+                // (A line of the use record says which form ran; a store's K line of an older
+                // session, by the key that ran.)
+                if waits { modes=vec![(GpuLoads::Data,true)]; }
+                else if executed { modes=vec![(GpuLoads::Cpu,true)]; }
                 if modes.is_empty() {
                     modes=vec![(GpuLoads::Cpu,true),(GpuLoads::Data,true),(GpuLoads::Data,false),(GpuLoads::Vsharps,true),(GpuLoads::Vsharps,false)];
                 }
@@ -566,7 +573,7 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
                     continue;
                 };
                 let first = witnesses.values().copied().min().unwrap_or(rank);
-                let Some(record) = compute_record(h, &s, words, &modes, first) else {
+                let Some(record) = compute_record(h, &s, words, &modes, first, waits) else {
                     let why=rdna::decode_program(words).ok().map(|code|project_bindings_checked(&code,s.user_sgprs,0,&s.resources,&modes).err().unwrap_or("compute_fields")).unwrap_or("program_decode");
                     *report.omissions.entry(format!("compute:{why}")).or_default()+=1;
                     report.incompatible += 1;

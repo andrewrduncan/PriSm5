@@ -362,7 +362,7 @@ pub fn decode_line(line: &[u8]) -> Option<Record> {
             let c = obj(
                 c,
                 &[
-                    "code", "rsrc2", "local", "wave64", "batched", "partial", "learned", "bindings",
+                    "code", "rsrc2", "local", "wave64", "batched", "partial", "learned", "waits", "bindings",
                 ],
             )?;
             let local = fixed::<u32, 3>(c.get("local")?, |v| {
@@ -385,6 +385,8 @@ pub fn decode_line(line: &[u8]) -> Option<Record> {
                     Some(v) => Some(b(v)?),
                 },
                 learned: learned(c.get("learned"))?,
+                // (Absent: not; the only form lists held before.)
+                waits: c.get("waits").map_or(Some(false), b)?,
                 bindings: bindings(c.get("bindings")?)?,
             })
         }
@@ -544,6 +546,9 @@ fn record_value(r: &Record) -> Value {
         Recipe::Compute(c) => {
             v["compute"] = json!({"code":fingerprint(c.code),"rsrc2":c.rsrc2,"local":c.local,"wave64":c.wave64,"batched":c.batched,"partial":c.partial,"bindings":c.bindings.iter().map(binding_value).collect::<Vec<_>>()});
             put_learned(&mut v["compute"], c.learned);
+            if c.waits {
+                v["compute"]["waits"] = json!(true);
+            }
         }
         Recipe::Graphics {
             vertex,
@@ -598,6 +603,7 @@ mod tests {
                 batched: false,
                 partial: Some(false),
                 learned: Some(Learned::No),
+                waits: false,
                 bindings: vec![Binding {
                     sites: vec![Site {
                         pc: 8,
@@ -663,6 +669,18 @@ mod tests {
             v["compute"]["learned"] = bad;
             assert!(row(&v).is_none());
         }
+    }
+
+    #[test]
+    fn a_waiting_programs_version_is_told_apart_and_older_lists_have_none() {
+        let mut r = compute();
+        assert!(value()["compute"].get("waits").is_none());
+        let mut book = Book::default();
+        assert_eq!(book.insert(r.clone()), Insertion::Added);
+        let Recipe::Compute(ref mut c) = r.recipe else { unreachable!() };
+        c.waits = true;
+        assert_eq!(decode_line(&encode_line(&r).unwrap()), Some(r.clone()));
+        assert_eq!(book.insert(r), Insertion::Added);
     }
 
     #[test]

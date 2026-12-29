@@ -25,17 +25,14 @@ pub(crate) struct Difference<V> {
     pub duplicates: usize,
 }
 
-/// Observed settings supersede donated settings for that shader. Other shared
-/// shaders remain available; equal complete entries occur once. This does not
-/// remove a player's recipe or delete any finished build.
-pub(crate) fn prefer_observed<K: Eq + Hash + Clone, S: Eq + Hash + Clone, V>(
+/// The player's own versions first, the list's added to them; equal complete entries occur once.
+/// This does not remove a player's recipe or delete any finished build.
+pub(crate) fn observed_first<K: Eq + Hash + Clone, S, V>(
     shared: Vec<Entry<K, S, V>>,
     observed: Vec<Entry<K, S, V>>,
 ) -> Vec<Entry<K, S, V>> {
-    let owned: HashSet<S> = observed.iter().map(|e| e.shader.clone()).collect();
     let mut seen = HashSet::new();
-    observed.into_iter().chain(shared.into_iter().filter(|e| !owned.contains(&e.shader)))
-        .filter(|e| seen.insert(e.key.clone())).collect()
+    observed.into_iter().chain(shared).filter(|e| seen.insert(e.key.clone())).collect()
 }
 
 /// `lookup` is a snapshot/index lookup, not a filesystem probe or a build. The
@@ -125,7 +122,7 @@ mod tests {
         assert_eq!(index.len(),4000,"the 200 old-only builds are retained");
         let owned:Vec<_>=plan.missing.iter().take(300).map(|&k|Entry{key:k,shader:k.code,value:k}).collect();
         index.extend(owned.iter().map(|e|e.key));
-        let merged=prefer_observed(wanted(),owned);
+        let merged=observed_first(wanted(),owned);
         let plan=difference(merged,|k|if index.contains(k){Present::Ready}else{Present::Missing});
         assert_eq!((plan.ready,plan.missing.len()),(4100,1100));
     }
@@ -140,11 +137,11 @@ mod tests {
         assert!(difference(wanted(),|k|if index.contains(k){Present::Ready}else{Present::Missing}).missing.is_empty());
     }
     #[test]
-    fn own_observation_wins_without_removing_other_shaders_or_old_builds() {
-        let shared=vec![entry(1,0),entry(1,1),entry(2,0)];
+    fn a_lists_versions_are_added_to_the_players_own_which_come_first() {
+        let shared=vec![entry(1,0),entry(1,2),entry(2,0)];
         let own=vec![entry(1,2),entry(1,2)];
-        let merged=prefer_observed(shared,own);
-        assert_eq!(merged.iter().map(|e|e.key).collect::<HashSet<_>>(),HashSet::from([id(1,2),id(2,0)]));
+        let merged=observed_first(shared,own);
+        assert_eq!(merged.iter().map(|e|e.key).collect::<Vec<_>>(),[id(1,2),id(1,0),id(2,0)]);
     }
     #[test]
     fn same_twenty_thousand_entries_are_index_only_and_under_one_second() {

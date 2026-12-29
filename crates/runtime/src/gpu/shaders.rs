@@ -697,8 +697,35 @@ pub(crate) fn unsalted(k: u64) -> u64 {
     [GpuLoads::Vsharps, GpuLoads::Data].into_iter().map(|how| (how, k ^ salt_of(how))).find(|&(how, code)| gpu_loads(code) == how).map_or(k, |x| x.1)
 }
 
-/// Whether the program found waiting (`note_data_wait`) is `code`: its specs then are not those of
-/// a session's start, and are not kept for the next one's.
+/// Programs earlier sessions (or the game's list) know to wait for data: they read it on the GPU
+/// from their first use, so what is built ahead is the form they run in. (Either form is right for
+/// any values; only when a program changed was a matter of timing.) `DS_KNOWN_WAITERS=0`: each
+/// session finds them again.
+pub(crate) fn know_waiters(codes: impl IntoIterator<Item = u64>) {
+    if !known_waiters() {
+        return;
+    }
+    let mut new = 0;
+    {
+        let mut g = DATA_WAITERS.write();
+        for h in codes {
+            new += g.insert(h, 0).is_none() as u32;
+        }
+    }
+    if new > 0 {
+        DATA_WAITERS_ANY.store(true, std::sync::atomic::Ordering::Release);
+        // (The templates and memos hold plans from before.)
+        BATCH_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Whether the forms of waiting programs are kept and taken up (`know_waiters`).
+pub(crate) fn known_waiters() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_KNOWN_WAITERS").ok().as_deref() != Some("0")) && data_loads_mode().is_none() && gpu_lengths() && !gpu_vsharps()
+}
+
+/// Whether `code` was found waiting (`note_data_wait`), in this session or before.
 pub(crate) fn data_waiter(code: u64) -> bool {
     data_loads_mode().is_none() && gpu_data_loads(code)
 }
