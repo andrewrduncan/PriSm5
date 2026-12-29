@@ -158,6 +158,7 @@ pub fn layers(picture: (u32, u32, u32, u32), hdr: bool) -> Vec<Layer> {
         && p.w + 2 * margin <= rw
         && p.h + margin <= bottom.saturating_sub(ry)
     {
+        crate::shaderprog::placed(rx + rw - margin - p.w, bottom - p.h, rh);
         out.push(Layer { name: "shader progress", key: p.key, w: p.w, h: p.h, x: rx + rw - margin - p.w, y: bottom - p.h, px: Pixels::Box(p.px.clone()), corner: p.corner });
     }
     // The Advanced Settings panel, centred over the picture, over the rest.

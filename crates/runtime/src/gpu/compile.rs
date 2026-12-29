@@ -88,7 +88,7 @@ fn pause_all_cpus() -> bool {
 
 /// Whether the whole machine makes shaders now.
 pub fn all_cpus() -> bool {
-    super::shaderpause::paused() && pause_all_cpus()
+    (super::shaderpause::paused() || super::buildfirst::held()) && pause_all_cpus()
 }
 
 /// Serialize the phase change with helper dequeue: no new job starts after this returns.
@@ -167,7 +167,7 @@ fn helper() {
         let job = {
             let mut q = POOL.jobs.lock();
             loop {
-                if all_cpus() && !q.is_empty() {
+                if all_cpus() && !super::buildfirst::held() && !q.is_empty() {
                     if helper_room(HELPING.load(Ordering::Relaxed), free_memory()) {
                         break;
                     }
@@ -1194,6 +1194,20 @@ fn memory_pressure() -> bool {
 }
 
 /// The memory free now, for the helpers.
+pub(super) fn available_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return Some(crate::sections::memory_room().1);
+    #[cfg(target_os = "macos")]
+    return ::platform::sys::physical_memory().map(|m| m.1);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        return (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| m.ullAvailPhys.min(m.ullAvailPageFile));
+    }
+}
+
 fn free_memory() -> Option<u64> {
     #[cfg(target_os = "linux")]
     return Some(crate::sections::memory_room().1);

@@ -167,6 +167,8 @@ pub struct Shown {
     pub still: Option<u64>,
     /// The title's time stands still meanwhile (`gpu::shaderpause`).
     pub paused: bool,
+    /// The startup builder owns the hold; its Go on now button is shown even with progress Off.
+    pub preparing: bool,
 }
 
 /// A spell of building: when it began, and the jobs finished and shaders built before it.
@@ -264,7 +266,7 @@ impl Tracker {
         let done = built.unwrap_or(s.done.saturating_sub(sp.done0));
         let waiting = if built.is_some() { s.to_build } else { s.waiting };
         let left = (now - sp.start >= ESTIMATE_AFTER && waiting > 0 && self.rate > 0.05).then(|| (waiting as f64 / self.rate).ceil() as u64);
-        Some(Shown { done, total: done + waiting, left, missing, built, loading, still: None, paused: false })
+        Some(Shown { done, total: done + waiting, left, missing, built, loading, still: None, paused: false, preparing: false })
     }
 }
 
@@ -280,7 +282,11 @@ fn shown() -> Option<Shown> {
     {
         return s.clone();
     }
-    let mut s = STATE.lock().get_or_insert_with(Tracker::default).step(now, sample(), LOADS.load(Relaxed));
+    let mut s = if let Some((done, total)) = crate::gpu::buildfirst::progress() {
+        Some(Shown { done, total, left: None, missing: false, built: Some(done), loading: false, still: None, paused: true, preparing: true })
+    } else {
+        STATE.lock().get_or_insert_with(Tracker::default).step(now, sample(), LOADS.load(Relaxed))
+    };
     if let Some(x) = &mut s {
         let still = STILL.load(Relaxed);
         // (From a second on: shorter ones come and go too fast to read.)
@@ -300,6 +306,7 @@ fn shown() -> Option<Shown> {
 /// The box's lines: the title and the count, the time left, the missing graphics.
 pub fn lines(s: &Shown) -> (String, String, String, Option<String>) {
     let left = match s.left {
+        _ if s.preparing => "Go on now  (Enter / A)".to_string(),
         _ if s.paused => format!("Waiting for shaders: {} s", s.still.unwrap_or(0)),
         _ if s.still.is_some() => format!("The picture waits for a shader: {} s", s.still.unwrap_or(0)),
         None => "Calculating…".to_string(),
@@ -309,7 +316,7 @@ pub fn lines(s: &Shown) -> (String, String, String, Option<String>) {
     };
     let missing = s.missing.then(|| "Some graphics may be missing until then".to_string());
     let count = format!("{} / {}", s.done, s.total);
-    (if s.paused { "Game paused" } else if s.loading { "Loading shaders" } else { "Building shaders" }.into(), count, left, missing)
+    (if s.preparing { "Building before play" } else if s.paused { "Game paused" } else if s.loading { "Loading shaders" } else { "Building shaders" }.into(), count, left, missing)
 }
 
 /// The box's picture.
@@ -328,7 +335,7 @@ static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// The box for a frame `frame_h` lines high (HDR10 values when `hdr`), None while it doesn't
 /// show.
 pub fn picture(frame_h: u32, hdr: bool) -> Option<Arc<Picture>> {
-    if OFF.load(Relaxed) {
+    if OFF.load(Relaxed) && !crate::gpu::buildfirst::held() {
         return None;
     }
     let s = shown()?;
@@ -351,6 +358,23 @@ pub fn picture(frame_h: u32, hdr: bool) -> Option<Arc<Picture>> {
     Some(p)
 }
 
+// Window pixels, published only by the overlay which actually placed the box.
+static SKIP_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+
+pub fn placed(x: u32, y: u32, frame_h: u32) {
+    let scale = (frame_h as f32 / 1080.0).max(0.6);
+    let px = |n: f32| (n * scale).round() as i32;
+    *SKIP_RECT.lock() = Some((x as i32 + px(10.0), y as i32 + px(50.0), px(W - 20.0), px(28.0)));
+}
+
+pub fn click(x: i32, y: i32) -> bool {
+    if !crate::gpu::buildfirst::held() { return false; }
+    if SKIP_RECT.lock().is_some_and(|(rx, ry, w, h)| x >= rx && y >= ry && x < rx + w && y < ry + h) {
+        return crate::gpu::buildfirst::continue_now();
+    }
+    false
+}
+
 /// The box's colours: the look's (`dsconfig::theme`): a card, the bar in the accent on a rule's
 /// grey, a warning in the changed amber.
 use dsconfig::theme::{ACCENT as BAR, BACK, CHANGED as WARN, HINT as DIM, INK as TEXT, LINE as TRACK};
@@ -369,6 +393,9 @@ fn render(s: &Shown, frame_h: u32) -> (Vec<u8>, u32, u32) {
     let (w, h) = ((W * scale).round() as u32, (dh * scale).round() as u32);
     let mut c = Canvas { pixels: [BACK[2], BACK[1], BACK[0], 255].repeat((w * h) as usize), w: w as usize, h: h as usize, scale };
     // (The count as wide as it is, five-digit counts included; the title has the rest.)
+    if s.preparing {
+        c.fill_round((10.0, 50.0, W - 20.0, 28.0), 5.0, TRACK);
+    }
     let cw = (c.label_width(&count, 19.0) + 2.0).min(W - 28.0);
     c.label(&count, (W - 14.0 - cw, 8.0, cw, 26.0), 19.0, DIM, Align::Right);
     c.label(&title, (14.0, 8.0, (W - 28.0 - cw - 12.0).max(0.0), 26.0), 19.0, TEXT, Align::Left);
@@ -426,6 +453,9 @@ fn render(s: &Shown, frame_h: u32) -> (Vec<u8>, u32, u32) {
         fill(RECT { left: bx, top: by, right: bx + ((bw as f32 * f) as i32).max(2), bottom: by + bh }, BAR);
         let face: Vec<u16> = "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
         let font = |size: f32, weight: i32| CreateFontW(-px(size), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as _, OUT_TT_PRECIS as _, CLIP_DEFAULT_PRECIS as _, ANTIALIASED_QUALITY as _, (VARIABLE_PITCH as u32 | FF_SWISS as u32) as _, face.as_ptr());
+        if s.preparing {
+            fill(RECT { left: px(10.0), top: px(50.0), right: px(W - 10.0), bottom: px(78.0) }, TRACK);
+        }
         SetBkMode(dc, TRANSPARENT as _);
         let text = |t: &str, r: RECT, c: [u8; 3], flags: u32| {
             let mut v: Vec<u16> = t.encode_utf16().collect();
@@ -658,13 +688,22 @@ mod tests {
 
     #[test]
     fn a_paused_title_is_named_with_its_seconds() {
-        let (title, _, left, _) = lines(&Shown { done: 1, total: 2, left: Some(5), missing: false, built: None, loading: false, still: Some(4), paused: true });
+        let (title, _, left, _) = lines(&Shown { done: 1, total: 2, left: Some(5), missing: false, built: None, loading: false, still: Some(4), paused: true, preparing: false });
         assert_eq!((title.as_str(), left.as_str()), ("Game paused", "Waiting for shaders: 4 s"));
     }
 
     #[test]
+    fn startup_hold_has_progress_and_an_immediate_continue_action() {
+        let (title, count, action, missing) = lines(&Shown { done: 19, total: 3800, left: None, missing: false, built: Some(19), loading: false, still: None, paused: true, preparing: true });
+        assert_eq!(title, "Building before play");
+        assert_eq!(count, "19 / 3800");
+        assert_eq!(action, "Go on now  (Enter / A)");
+        assert_eq!(missing, None);
+    }
+
+    #[test]
     fn time_left_reads_as_people_say_it() {
-        let s = |left| lines(&Shown { done: 1, total: 2, left: Some(left), missing: false, built: None, loading: false, still: None, paused: false }).2;
+        let s = |left| lines(&Shown { done: 1, total: 2, left: Some(left), missing: false, built: None, loading: false, still: None, paused: false, preparing: false }).2;
         assert_eq!((s(1), s(40), s(89), s(90), s(150)), ("Almost done".into(), "About 40 s left".into(), "About 89 s left".into(), "About 2 min left".into(), "About 3 min left".into()));
     }
 }

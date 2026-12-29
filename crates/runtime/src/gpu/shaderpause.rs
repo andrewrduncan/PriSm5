@@ -84,6 +84,9 @@ pub fn recording_waits() -> Option<RecordingWait> {
     })
 }
 
+/// Read-only scheduler hint; creates no new wait and never changes a pipeline's key.
+pub(super) fn recording_demand() -> bool { RECORDING_WAITS.load(Ordering::Acquire) > 0 }
+
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title's time stands still now (the mixer is silent then).

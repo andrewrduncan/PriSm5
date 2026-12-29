@@ -674,6 +674,11 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
     // (Every poll, so that a button held when the panel opens is no press.)
     let was = LAST.swap(held, Relaxed);
     let pressed = held & !was;
+    if !active() && crate::gpu::buildfirst::held() && pressed & A != 0 {
+        crate::input::swallow_pad(held);
+        crate::gpu::buildfirst::continue_now();
+        return true;
+    }
     let now = Instant::now();
     let choice = buttons();
     if choice.combo() {
@@ -795,6 +800,9 @@ pub const HOTKEY_VK: u8 = 0x71;
 /// (A, D) change, Enter (Space, E) selects on an action row (Calibrate HDR, the Quit Game tab's
 /// items) and applies elsewhere, X applies, Esc (Backspace) closes, Tab (Q, R) changes the tab.
 pub fn key_down(vk: u8, repeat: bool) -> bool {
+    if !active() && vk == 0x0D && !repeat && crate::gpu::buildfirst::continue_now() {
+        return true;
+    }
     if vk == HOTKEY_VK {
         if !repeat {
             toggle("F2");

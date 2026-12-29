@@ -384,6 +384,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
+        WM_LBUTTONDOWN if !crate::panel::active() && crate::shaderprog::click((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32) => {
+            crate::input::note_device(crate::input::DEVICE_KBM);
+            0
+        }
         // The save list (Load Game's characters, `savedata`): the wheel chooses, a left click
         // loads, a right click goes back.
         WM_LBUTTONDOWN | WM_RBUTTONDOWN if crate::hle::libs::savedata::list_active() => {

@@ -311,6 +311,11 @@ impl State {
                         // (The panel's: a click on a row, its arrows or its buttons.)
                         let (px, py) = pointer_pixels_at(self.input.pointer, self.window.size(), self.window.size_in_pixels());
                         crate::panel::click(px, py, mouse_btn == B::Left);
+                    } else if mouse_btn == B::Left && {
+                        let (px, py) = pointer_pixels_at(self.input.pointer, self.window.size(), self.window.size_in_pixels());
+                        crate::shaderprog::click(px, py)
+                    } {
+                        crate::input::note_device(crate::input::DEVICE_KBM);
                     } else if crate::hle::libs::savedata::list_active() {
                         crate::input::note_device(crate::input::DEVICE_KBM);
                         crate::hle::libs::savedata::list_click(mouse_btn == B::Left);

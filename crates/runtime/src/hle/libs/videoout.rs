@@ -533,6 +533,7 @@ fn vblank_thread() {
         }
         // (And while the panel is open, or another app in front, as the settings say.)
         crate::userpause::tick();
+        crate::gpu::buildfirst::tick();
         // (The title's time stands still while a frame waits for shaders, `DS_SHADER_PAUSE`.)
         crate::gpu::shaderpause::tick(if flipped.is_some() || show.is_some() { Duration::ZERO } else { now.saturating_duration_since(last_flip) });
         // No new frame, because one waits for a shader: the last one again, a few times a second,
@@ -544,7 +545,7 @@ fn vblank_thread() {
         #[cfg(windows)]
         let generating = crate::gpu::upscale::framegen::active();
         // (Paused, the panel over the last picture moves as the player does.)
-        let paused = crate::userpause::held();
+        let paused = crate::userpause::held() || crate::gpu::buildfirst::held();
         if tick
             && show.is_none()
             && (crate::shaderprog::standstill(now.saturating_duration_since(last_flip)) || paused)
