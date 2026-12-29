@@ -94,7 +94,7 @@ pub const COMMANDS: &[&str] = &[
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "findsize", "setsize", "frametimes", "gputimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
-    "vmas", "memscan", "panel", "fds", "peek", "quit",
+    "bytecompare", "vmas", "memscan", "panel", "fds", "peek", "quit",
 ];
 
 fn dispatch(line: &str, flip: u64) -> Result<(), String> {
@@ -1349,6 +1349,12 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     }
                     None => Err("usage: imgstat <hex address>".into()),
                 }
+            }
+            "bytecompare" => {
+                #[cfg(gpu_vulkan)]
+                { gpu::bytecompare::command(&parts.collect::<Vec<_>>().join(" ")) }
+                #[cfg(not(gpu_vulkan))]
+                { Err("byte comparison is a Vulkan diagnosis".into()) }
             }
             "tune" => {
                 // Measurements: `tune <switch> <value>` (`gpu::tune`)

@@ -561,6 +561,8 @@ pub fn linux_write_fault(addr: u64) -> bool {
         if unsafe { crate::platform::sys::mprotect( page, PAGE, libc::PROT_READ | libc::PROT_WRITE) } == 0 {
             let frame = super::FRAMES.load(Ordering::Relaxed) as u32 + 1;
             let volatile = note_write_fault(c, i, frame);
+            #[cfg(gpu_vulkan)]
+            super::bytecompare::cpu_fault(page);
             // Publish dirty state before attention, as on_fault does. A take can clear
             // attention concurrently: flagging first let it still see CLEAN|ARMED|BUSY,
             // skip the page, then lose this fault when the state became dirty afterwards.
@@ -879,6 +881,8 @@ pub fn host_fault(page: u64) {
     if !via_host() || !faults_from_ring() {
         return;
     }
+    #[cfg(gpu_vulkan)]
+    super::bytecompare::cpu_fault(page);
     let Some(c) = chunk(page, false) else { return };
     let i = idx(page);
     STATS[S_HOST_FAULTS].fetch_add(1, Ordering::Relaxed);
@@ -1335,6 +1339,8 @@ pub fn on_fault(addr: u64, write: bool) -> bool {
             // Written again soon after the last write: volatile from now on.
             let frame = super::FRAMES.load(Ordering::Relaxed) as u32 + 1;
             let volatile = note_write_fault(c, idx(page), frame);
+            #[cfg(gpu_vulkan)]
+            super::bytecompare::cpu_fault(page);
             s.store((cur & !(ST_ARMED | ST_VALID | ST_BUSY | ST_CLEAN)) | if volatile { ST_VOLATILE } else { 0 }, Ordering::Release);
             flag(c, idx(page));
             STATS[S_FAULTS].fetch_add(1, Ordering::Relaxed);

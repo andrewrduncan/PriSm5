@@ -1361,6 +1361,8 @@ fn ps_dump(p: &Prepared) {
 /// Whether `skipvs`, `vslist`, `vsdump` or `psdump` is on: the repeat and GPU-append fast paths are then left
 /// out, so every draw reaches `draw_inner`'s check (`skipvs` missed most draws without it).
 fn diag_full_path() -> bool {
+    #[cfg(gpu_vulkan)]
+    if super::super::bytecompare::active(){return true;}
     SKIP_VS_ANY.load(Ordering::Relaxed) || VS_LIST_ON.load(Ordering::Relaxed) || VS_DUMP_ANY.load(Ordering::Relaxed) || PS_DUMP_ANY.load(Ordering::Relaxed)
 }
 
@@ -5502,6 +5504,8 @@ impl Exec {
         // batch without room left for it is submitted (`reserve`), and the next command buffer
         // has neither the instance nor any dynamic state. Both are made again then, as a full
         // draw's.)
+        #[cfg(gpu_vulkan)]
+        self.compare_bound_bytes(&mut bounds);
         let ended = self.rendering.is_none();
         if ended && delta.is_some() {
             DELTA_AGAIN.fetch_add(1, Ordering::Relaxed);
@@ -6112,7 +6116,7 @@ impl Exec {
             }
             self.delta.bind_gens = g;
         }
-        for b in bounds.drain(..) {
+        for (_stage,b) in bounds.drain(..).enumerate() {
             if !b.sized_writes.is_empty() {
                 // A held executor notes them for itself.
                 if self.held {
@@ -6123,6 +6127,10 @@ impl Exec {
             }
             for &(w, n) in &b.writes {
                 self.note_write(w, n);
+            }
+            #[cfg(gpu_vulkan)]
+            if let Some(p) = if _stage==0 { Some(&vs) } else { ps.as_ref() } {
+                super::super::bytecompare::writer(self.slots[self.cur].cmd, self.batch_count, &self.name, p.addr, p.code_hash, &b.writes);
             }
             self.recycle(b);
         }

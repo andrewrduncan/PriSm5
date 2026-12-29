@@ -5578,3 +5578,6 @@ pub mod framegen;
 #[cfg(gpu_metal)]
 #[path = "hal/metal/framegen.rs"]
 pub mod framegen;
+
+#[cfg(gpu_vulkan)]
+pub mod bytecompare;
