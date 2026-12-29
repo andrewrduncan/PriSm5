@@ -925,7 +925,8 @@ mod tests {
             "fingerprint mismatch must use the ordinary fallback"
         );
         // A program known to wait for data: its entry gives the other plan's key, from the first use.
-        let words = [0xc000_0100, 0xfa00_0000, 0xe030_0000, 0x8001_0001, 0xbf81_0000];
+        // (s_load_dword s8, [s0:1]; the read's offset is s8, its descriptor s4 to s7.)
+        let words = [0xf400_0200, 0xfa00_0000, 0xe030_0000, 0x0801_0001, 0xbf81_0000];
         let h = crate::gpu::shaders::hash_words(&words);
         let insts = rdna::decode_program(&words).unwrap();
         crate::gpu::shaders::note_program(&words, &insts, h);
