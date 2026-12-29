@@ -117,6 +117,7 @@ pub(crate) fn entry_states() -> io::Result<HashMap<u64, EntryState>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     struct Temp(PathBuf);
     impl Drop for Temp { fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); } }
