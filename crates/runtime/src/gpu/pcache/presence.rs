@@ -63,6 +63,7 @@ struct Config {
     device: u32,
     uuid: [u8; 16],
     migrate: bool,
+    bundles: Option<Arc<dsconfig::shader_waves::Store>>,
 }
 impl Config {
     fn current() -> Option<Self> {
@@ -80,7 +81,7 @@ impl Config {
         let scope = dsconfig::sha::hex(&digest.finish().ok()?);
         let c = ctx();
         let p = unsafe { c.instance.get_physical_device_properties(c.pdev) };
-        Some(Self { cache, binaries, journal, head, scope, global: c.pbin.as_ref().map(|p| p.global.clone()), vendor: p.vendor_id, device: p.device_id, uuid: p.pipeline_cache_uuid, migrate })
+        Some(Self { cache, binaries, journal, head, scope, global: c.pbin.as_ref().map(|p| p.global.clone()), vendor: p.vendor_id, device: p.device_id, uuid: p.pipeline_cache_uuid, migrate, bundles: None })
     }
     fn path(&self, n: &Name) -> PathBuf { (if n.binary { &self.binaries } else { &self.cache }).join(&n.name) }
     fn name(&self, p: &Path) -> Option<Name> {
@@ -310,7 +311,7 @@ mod tests {
     fn fixture() -> Fixture {
         let base = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let root = base.join(format!("presence-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let c = Config { cache: root.join("pipelines"), binaries: root.join("pipelines/binaries"), journal: root.join("built-ahead.txt"), head: "# test translator and driver".into(), scope: "test-scope".into(), global: Some(vec![7;36]), vendor: 0x1002, device: 1, uuid: [9;16], migrate: true };
+        let c = Config { cache: root.join("pipelines"), binaries: root.join("pipelines/binaries"), journal: root.join("built-ahead.txt"), head: "# test translator and driver".into(), scope: "test-scope".into(), global: Some(vec![7;36]), vendor: 0x1002, device: 1, uuid: [9;16], migrate: true, bundles: None };
         std::fs::create_dir_all(&c.binaries).unwrap();
         std::fs::write(&c.journal, format!("{}\n",c.head)).unwrap();
         Fixture { root, c }
@@ -370,6 +371,26 @@ mod tests {
         let (keys,rows,opens)=scan(&f.c,&known).unwrap();
         assert_eq!((keys.len(),rows.len(),opens),(4,0,0));
     }
+    #[test]
+    fn a_finished_pipeline_in_a_bundle_remains_present_after_retiring_its_single() {
+        let mut f=fixture();
+        f.c.scope=dsconfig::shader_waves::build_scope(&f.c.head).unwrap();
+        let a=pipeline(&f.c,1); let b=pipeline(&f.c,2);
+        let bytes=std::fs::read(f.c.path(&a)).unwrap();
+        let mut store=dsconfig::shader_waves::Store::open(&f.root,"TEST00001","1").unwrap();
+        let fp=dsconfig::shader_waves::program_fingerprint(&[1,2,3]).unwrap();
+        store.pack(&[fp],&f.c.scope,&[(format!("binaries/{}",a.name),f.c.path(&a)),(format!("binaries/{}",b.name),f.c.path(&b))]).unwrap();
+        f.c.bundles=Some(Arc::new(store));
+        std::fs::remove_file(f.c.path(&a)).unwrap(); std::fs::remove_file(f.c.path(&b)).unwrap();
+        let (keys,rows,opens)=scan(&f.c,&HashMap::new()).unwrap();
+        assert_eq!(keys,HashSet::from([('g',1),('g',2)]),"archived native pipelines must remain ready");
+        assert_eq!((rows.len(),opens),(2,2));
+        let known=rows.into_iter().map(|r|(r.file.clone(),r)).collect();
+        let (keys,_,opens)=scan(&f.c,&known).unwrap();
+        assert_eq!((keys.len(),opens),(2,0));
+        assert_eq!(f.c.bundles.as_ref().unwrap().read(&f.c.scope,&format!("binaries/{}",a.name)).unwrap(),bytes);
+    }
+
     #[test]
     fn an_interrupted_receipt_recovers_the_finished_variant_only() {
         let f=fixture();pipeline(&f.c,10);

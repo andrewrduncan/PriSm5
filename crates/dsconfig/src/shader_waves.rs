@@ -2,7 +2,7 @@
 //! Native compatibility and completion remain the renderer's responsibility.
 use crate::{sha, zar};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Read, Write}, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Read, Write}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::UNIX_EPOCH};
 
 const MAX_INDEX: u64 = 16 << 20;
 const MAX_PAYLOAD: u64 = 64 << 20;
@@ -77,7 +77,7 @@ fn member_name(s: &str) -> bool {
     (variant.is_empty() || variant.strip_prefix('.').is_some_and(hex16)) && contract.is_none_or(hex16)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Location {
     pub version: String,
@@ -129,7 +129,13 @@ impl Index {
 }
 
 /// A bounded, versioned location index. Opening does not read native payloads.
-pub struct Store { root: PathBuf, index: Index }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArchiveStamp { pub bytes: u64, pub modified_ns: u64 }
+struct CachedArchive { stamp: ArchiveStamp, archive: Arc<zar::Archive>, used: u64 }
+#[derive(Default)]
+struct Handles { clock: u64, archives: BTreeMap<PathBuf, CachedArchive> }
+
+pub struct Store { root: PathBuf, index: Index, handles: Mutex<Handles> }
 impl Store {
     pub fn open(root: &Path, title: &str, version: &str) -> io::Result<Self> {
         if !component(title) || !component(version) { return Err(invalid("invalid title/version")); }
@@ -144,7 +150,7 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Index { format: 1, title: title.into(), version: version.into(), waves: Vec::new(), locations: BTreeMap::new() },
             Err(e) => return Err(e),
         };
-        Ok(Self { root: root.into(), index })
+        Ok(Self { root: root.into(), index, handles: Mutex::new(Handles::default()) })
     }
     fn writer(&mut self) -> io::Result<fs::File> {
         fs::create_dir_all(self.dir())?;
@@ -162,10 +168,52 @@ impl Store {
         let l = self.location(scope, member).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         self.read_location(l)
     }
-    fn read_location(&self, l: &Location) -> io::Result<Vec<u8>> {
+    pub fn members<'a>(&'a self, scope: &'a str) -> impl Iterator<Item=(&'a str, &'a Location)> {
+        self.index.locations.iter().filter_map(move |(key, l)| {
+            let (s, name) = key.split_once('/')?; (s == scope).then_some((name.as_ref(), l))
+        })
+    }
+    pub fn archive_path(&self, l: &Location) -> io::Result<PathBuf> {
         if !l.valid() { return Err(invalid("invalid bundle location")); }
-        let path = self.root.join(&self.index.title).join(&l.version).join(&l.archive);
-        let a = zar::Archive::open(&path)?;
+        Ok(self.root.join(&self.index.title).join(&l.version).join(&l.archive))
+    }
+    pub fn archive_stamp(&self, l: &Location) -> io::Result<ArchiveStamp> {
+        let m = fs::symlink_metadata(self.archive_path(l)?)?;
+        if !m.is_file() { return Err(invalid("bundle is not a regular file")); }
+        Ok(ArchiveStamp { bytes: m.len(), modified_ns: m.modified()?.duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?.as_nanos().try_into().map_err(io::Error::other)? })
+    }
+    fn archive(&self, l: &Location) -> io::Result<Arc<zar::Archive>> {
+        let path = self.archive_path(l)?;
+        let stamp = self.archive_stamp(l)?;
+        let mut handles = self.handles.lock().map_err(|_| invalid("bundle handles unavailable"))?;
+        handles.clock = handles.clock.wrapping_add(1);
+        let clock = handles.clock;
+        if let Some(cached) = handles.archives.get_mut(&path).filter(|a| a.stamp == stamp) {
+            cached.used = clock;
+            return Ok(cached.archive.clone());
+        }
+        let archive = Arc::new(zar::Archive::open(&path)?);
+        if handles.archives.len() >= 4 {
+            if let Some(old) = handles.archives.iter().min_by_key(|(_,a)|a.used).map(|(p,_)|p.clone()) { handles.archives.remove(&old); }
+        }
+        handles.archives.insert(path, CachedArchive { stamp, archive: archive.clone(), used: clock });
+        Ok(archive)
+    }
+    /// A preparation/header hint only. Full replay uses read_location and its checksum.
+    pub fn read_prefix(&self, scope: &str, member: &str, count: usize) -> io::Result<Vec<u8>> {
+        let l = self.location(scope, member).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        if count > 4096 { return Err(invalid("bundle header limit")); }
+        let a = self.archive(l)?;
+        let n = a.lookup(&l.entry).ok_or_else(|| invalid("bundle member missing"))?;
+        if !a.is_file(n) || a.file_size(n) != l.bytes { return Err(invalid("bundle member size")); }
+        let mut bytes = vec![0u8; count.min(l.bytes as usize)];
+        let size = a.read_at(n, 0, &mut bytes)?;
+        if size != bytes.len() { return Err(invalid("short bundle header")); }
+        Ok(bytes)
+    }
+    pub fn read_location(&self, l: &Location) -> io::Result<Vec<u8>> {
+        let a = self.archive(l)?;
         let n = a.lookup(&l.entry).ok_or_else(|| invalid("bundle member missing"))?;
         if !a.is_file(n) || a.file_size(n) != l.bytes { return Err(invalid("bundle member size")); }
         let bytes = a.read_all(n)?;
