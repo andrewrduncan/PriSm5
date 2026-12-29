@@ -100,8 +100,14 @@ pub fn raw_buffer(base: u64, bytes: u32) -> [u32; 4] {
 }
 
 /// A bounded-destination / unknown-source fixture, with reference integer outputs.
-pub fn relative_mixed_case(wave64: bool, base: u16, bound: u32, index: u32) -> Case {
-    relative::case(wave64, base, bound, index)
+pub fn relative_mixed_case(wave64: bool, base: u16, bound: u32, index: u32, offset: u32) -> Case {
+    relative::case(wave64, base, bound, index, offset, false)
+}
+
+/// The same register mechanism on a grid: enable TGID_X_EN and repeat the expected
+/// per-workgroup output for each workgroup. Different groups store to disjoint ranges.
+pub fn relative_mixed_race_case() -> Case {
+    relative::case(false, 250, 3, 2, 0, true)
 }
 
 /// Every case.

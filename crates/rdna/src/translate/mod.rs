@@ -1306,7 +1306,7 @@ pub fn relative_mixed() -> bool {
     if set & tr_set::RELATIVE_ARRAYS != 0 { return false; }
     if set & tr_set::RELATIVE_MIXED != 0 { return true; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_RELATIVE_MIXED").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_RELATIVE_MIXED").ok().as_deref() != Some("0"))
 }
 
 /// Partial compute waves keep every hardware lane available. The diagnostic switch is
@@ -6893,10 +6893,16 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let (rel_s, rel_v) = (relative("s_movrel"), relative("v_movrel"));
     // (Unless each relative move's M0 has few known values: then they select among their
     // candidate registers, `relative::m0_sets`; arrays went to scratch memory.)
+    let mut mixed_registers = false;
     let mut sets = if rel_v && spec.reg_vars { relative::m0_sets(code) } else { None };
     let mut reads = if rel_v && spec.reg_vars && sets.is_none() { relative::read_candidates(code) } else { None };
     if rel_v && spec.reg_vars && sets.is_none() && reads.is_none() && relative_mixed() {
-        if let Some((writes, sources)) = relative::mixed(code) {
+        if let Some((writes, sources)) = relative::mixed(code, |pc| {
+            // branch_cond votes over divergent SCC in this mode. A wave's decision is not
+            // a comparison fact for every invocation that follows it.
+            !(lockstep && !wave_masks && tr.uniformity.divergent_branches.contains(&pc))
+        }) {
+            mixed_registers = true;
             sets = Some(writes);
             reads = Some(sources);
         }
@@ -6910,7 +6916,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if (rel_v && sets.is_none() && reads.is_none()) || !spec.reg_vars {
         tr.vgpr = tr.b.variable(p_arr_v, None, StorageClass::Function, None);
     } else {
-        let unset = (!(undef_regs() && spec.stage == Stage::Compute)).then_some(z);
+        // The reference array starts zero even with UNDEF_REGS: keep that contract.
+        let unset = (mixed_registers || !(undef_regs() && spec.stage == Stage::Compute)).then_some(z);
         tr.vregs = (0..256).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, unset)).collect();
         tr.m0_sets = sets.unwrap_or_default();
         tr.rel_reads = reads.unwrap_or_default();
