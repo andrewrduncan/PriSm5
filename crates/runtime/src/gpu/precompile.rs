@@ -131,7 +131,7 @@ pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
 /// The same full recipe identity used by before-play and the app.
 pub(crate) fn recipe_entry_id(index:usize)->Option<u64> {
     use std::hash::{Hash,Hasher};
-    gfx_learned(|g|g.recipes.get(index).map(|(_,r)|{
+    gfx_learned(|g|g.recipes.get(index).filter(|(_,r)|wanted_graphics(g,r,&observed_pairs(g))).map(|(_,r)|{
         let mut h=std::collections::hash_map::DefaultHasher::new();r.hash(&mut h);h.finish()
     }))
 }
@@ -1585,7 +1585,12 @@ static GFX_FAIL_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// Makes the learned graphics pipeline `i` from the programs of the
 /// objects created for its stages.
 fn run_gfx(i: usize, keep_ok: bool) {
-    let _ = run_gfx_result(i, keep_ok, false);
+    let Some(id)=recipe_entry_id(i) else {return};
+    let _=shared::guard::run_runtime(id,||{
+        let (outcome,key)=super::exec::with_ahead_key(||run_gfx_result(i,keep_ok,false));
+        if outcome.ready(){if let Some(key)=key{super::before_play::note_prepared(id,('g',key));}}
+        outcome
+    },|outcome|outcome.ready());
 }
 
 fn run_gfx_result(i: usize, keep_ok: bool, full: bool) -> super::compbench::PreparationOutcome {
@@ -1929,7 +1934,14 @@ fn run(addr: u64) {
         // (Alive only while the store lacks it: later sessions find it there, and most of these
         // programs never run.)
         let alive = keep_alive.as_ref() == Some(&spec);
-        let r = super::shaders::translate_for_spec(addr, spec).and_then(|tr| if alive && !super::exec::compute_pipe_stored(&tr) { super::exec::precompile_translation(&tr, addr) } else { super::exec::precompile_or_warm_release(tr, addr, true) }.ok_or_else(|| "pipeline creation failed".to_string()));
+        let id=shared::reconcile::compute_id(super::shaders::key_for_spec(code_hash,&spec));
+        let compile=||super::shaders::translate_for_spec(addr,spec).and_then(|tr|{
+            let key=tr.key;
+            let result=if alive && !super::exec::compute_pipe_stored(&tr) {super::exec::precompile_translation(&tr,addr)}else{super::exec::precompile_or_warm_release(tr,addr,true)}.ok_or_else(||"pipeline creation failed".to_string());
+            if shared_known && result.is_ok(){super::before_play::note_prepared(id,('c',key));}
+            result
+        });
+        let r=if shared_known {shared::guard::run_runtime(id,compile,|r|r.is_ok()).unwrap_or_else(|e|Err(format!("preparation guard: {e:?}")))}else{compile()};
         match r {
             Ok(true) => {
                 DONE[0].fetch_add(1, Ordering::Relaxed);
