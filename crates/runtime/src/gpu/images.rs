@@ -2023,16 +2023,19 @@ const KEY_LISTS: usize = 512;
 
 thread_local! {
     static KEY_LIST_MEMO: std::cell::RefCell<super::fx::Map<u64, KeyList>> = std::cell::RefCell::new(Default::default());
+    /// Hashes of lists met of late, by their low bits: a list is kept from its second time on, as
+    /// one that never comes again costs more to keep than its look-ups.
+    static KEY_LISTS_SEEN: std::cell::RefCell<[u32; 2048]> = const { std::cell::RefCell::new([0; 2048]) };
 }
 
 /// `tune key_lists`: [stages answered by their list, lists made, lists found outdated or of other
-/// T#s, compared (mode 2), of them different].
-static KEY_LIST_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// T#s, compared (mode 2), of them different, lists met for the first time].
+static KEY_LIST_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// `KEY_LIST_STATS`, for the status.
 pub fn key_lists_line() -> String {
     let v = KEY_LIST_STATS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
-    format!("    image keys by stage (tune key_lists): {} stages answered by their list, {} lists made, {} found outdated; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4])
+    format!("    image keys by stage (tune key_lists): {} stages answered by their list, {} lists made, {} found outdated, {} met for the first time; compared {}, different {}\n", v[0], v[1], v[2], v[5], v[3], v[4])
 }
 
 impl KeyList {
@@ -2094,6 +2097,9 @@ pub fn stage_keys<'a>(ts: impl Iterator<Item = (&'a Tsharp, bool)> + Clone, out:
     }
     if known.is_some() {
         KEY_LIST_STATS[2].fetch_add(1, Relaxed);
+    } else if !KEY_LISTS_SEEN.with(|s| std::mem::replace(&mut s.borrow_mut()[h as usize % 2048], (h >> 32) as u32) == (h >> 32) as u32) {
+        KEY_LIST_STATS[5].fetch_add(1, Relaxed);
+        return each(out);
     }
     // (The generations first: a change during the look-up leaves a list that does not hold.)
     let gpu_gen = GPU_IMAGES_GEN.load(Acquire);
