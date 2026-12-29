@@ -5285,6 +5285,23 @@ pub(super) fn flips_in(secs: u64) -> Option<u64> {
     Some(flip.saturating_sub(g.get(i.checked_sub(1)?)?.1))
 }
 
+/// Whether `evict_cold_imports` spares the windows programs read through the page table. No use
+/// stamps those, so they look the coldest of all while every frame reads them: dropped, they are
+/// back a flip later (`pagetable::page_in_misses`), nothing is won, and the reads between find
+/// zeros. GTA VI's prison cell with 13.3 of 15.8 GiB in use: 3,852 windows dropped in ten minutes
+/// (79 GB), nearly all imported again within 5 s, rays that ran in circles by the zeros up to the
+/// loop limit in two frames of three, 5.7 frames a second for 10 to 12. So age never drops them, and
+/// want of memory only at the last of it (`HOST_URGENT`), where a submission may fail instead.
+fn keeps_read(trimming: bool, urgent: bool, on: bool) -> bool {
+    trimming || on && !urgent
+}
+
+#[test]
+fn windows_read_through_the_table_go_only_at_the_last_of_the_memory() {
+    assert!(keeps_read(true, false, false) && keeps_read(true, true, true), "ageing");
+    assert!(keeps_read(false, false, true) && !keeps_read(false, true, true) && !keeps_read(false, false, false), "want of memory");
+}
+
 /// How long a window must have gone unused to be dropped by `evict_cold_imports` (and by every
 /// open batch: `window_cold`): `EVICT_COLD_FLIPS`, within `HOST_URGENT` of the budget
 /// `EVICT_MIN_FLIPS`; the coldest go first.
@@ -5468,8 +5485,8 @@ fn evict_cold_imports() {
         return;
     }
     let importing: Vec<(u64, u64)> = IMPORTING.lock().iter().map(|m| (m.start, m.end)).collect();
-    // (Age alone does not drop what programs read through the page table; want of memory does.)
-    let read = |s: &Span| trimming && read_through_table(s.start, s.end);
+    let keep = keeps_read(trimming, used.saturating_add(urgent) > budget, super::tune::keep_read());
+    let read = |s: &Span| keep && read_through_table(s.start, s.end);
     let droppable = |s: &Span, flips: u32| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !read(s) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b);
     // By what dropping frees (`chunks_to_drop`). When the coldest (`flips`) free less than wanted,
     // the less cold go too, down to `EVICT_MIN_FLIPS`; ageing takes `TRIM_PASS` a pass.

@@ -333,7 +333,8 @@ pub mod tune {
         Tunable { name: "reserved_276", env: "DS_RESERVED_276", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_user_fx", env: "DS_NGS2_USER_FX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_ramp", env: "DS_NGS2_RAMP", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_279", env: "DS_RESERVED_279", default: 0, value: AtomicU64::new(UNSET) },
+        // (1: want of memory drops no import window programs read through the page table.)
+        Tunable { name: "keep_read", env: "DS_KEEP_READ", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_280", env: "DS_RESERVED_280", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
@@ -509,6 +510,13 @@ pub mod tune {
     /// no GPU work still writes it (`Exec::open_written`); 0: up to all that is bound.
     pub fn open_lengths() -> bool {
         get(OPEN_LENGTHS) != 0
+    }
+
+    /// Import windows that programs read through the page table stay while memory is short, but for
+    /// the last of it (`exec::keeps_read`).
+    #[inline]
+    pub fn keep_read() -> bool {
+        get(KEEP_READ) != 0
     }
 
     /// Programs whose waits for GPU writes never changed a word they read do without (`still`).
@@ -968,6 +976,7 @@ pub mod tune {
     const LEARN_TABLES: usize = 207;
     const OPEN_LENGTHS: usize = 208;
     const STILL_READS: usize = 209;
+    const KEEP_READ: usize = 279;
     const SHARE_OUTSIDE: usize = 210;
     const GPU_CLOCK: usize = 211;
     const RT_HW: usize = 212;
@@ -1912,6 +1921,7 @@ pub mod tune {
         assert_eq!(ALL[LEARN_TABLES].name, "learn_tables");
         assert_eq!(ALL[OPEN_LENGTHS].name, "open_lengths");
         assert_eq!(ALL[STILL_READS].name, "still_reads");
+        assert_eq!(ALL[KEEP_READ].name, "keep_read");
         assert_eq!(ALL[SHARE_OUTSIDE].name, "share_outside");
         assert_eq!(ALL[GPU_CLOCK].name, "gpu_clock");
         assert_eq!(ALL[RT_HW].name, "rt_hw");
