@@ -21486,6 +21486,23 @@ fn desc_signature(bound: &Bound) -> Vec<u64> {
 
 unsafe impl Send for Exec {}
 
+#[cfg(all(test, gpu_vulkan))]
+pub(super) fn bytecompare_test_deferred(
+    record: impl FnOnce(hal::CmdBuffer, hal::DescSet) -> Option<Action>,
+) {
+    let mut e = Exec::new("probe-deferred").unwrap();
+    e.set_deferred();
+    e.set_par_worker();
+    e.begin();
+    let cmd = e.cmd();
+    let set = e.alloc_set(super::bytecompare::set_layout().unwrap()).unwrap();
+    e.actions.push(record(cmd, set).unwrap());
+    e.close();
+    assert_eq!(e.closed_count(), 1, "exercise the actual Closed handoff");
+    let seq = e.submit_closed().expect("one deferred batch submitted");
+    assert!(wait_done_for(seq, std::time::Duration::from_secs(5)), "actual GPU batch completed");
+}
+
 /// A batch a deferred executor closed (see `Exec::deferred`).
 struct Closed {
     slot: usize,

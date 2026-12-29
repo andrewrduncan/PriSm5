@@ -1056,4 +1056,47 @@ mod tests {
         hal::free_buffer(src, sm);
         hal::free_buffer(copy, cm);
     }
+    #[test]
+    #[ignore = "needs the card; run through evo-turn"]
+    fn a_deferred_batch_preserves_its_probe_until_the_fence() {
+        crate::hle::kernel::time::init();
+        crate::mem::reserve_guest_range().unwrap();
+        super::super::vk::init().unwrap();
+        command("arm").unwrap();
+        flip("gpu-gfx", 1000);
+        let (src, sm, sp) = hal::host_buffer(64, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
+        let (copy, cm, _) = hal::host_buffer(64, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST).unwrap();
+        unsafe { std::slice::from_raw_parts_mut(sp, 64).fill(0x11); }
+        let region = hal::BufferCopy { src_offset: 0, dst_offset: 0, size: 64 };
+        new_copy(0x900000, src, copy, region);
+        super::super::exec::bytecompare_test_deferred(|cmd, set| {
+            let c = hal::Cmd::raw(cmd);
+            copy_stamp(cmd, copy, 0, false);
+            c.copy_buffer(src, copy, &[region]);
+            copy_stamp(cmd, copy, 0, true);
+            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+            c.barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+            c.fill_buffer(src, 0, 64, 0x22222222);
+            writer(cmd, 1, "late-writer", 0x700, 0x77, &[(0x900000, 64)]);
+            let mut r = binding(0x900000, 64, copy, 0, 0, 0x800, 1, 2, 5, 1).unwrap();
+            current_source(&mut r, src, 0);
+            record(cmd, 1, "probe-deferred", r, false, 0, set)
+        });
+        let mut g = STATE.lock();
+        let s = g.as_ref().unwrap();
+        assert_eq!(s.pending, 0, "RED: deferred batch dropped its diagnostic readback");
+        assert_eq!(s.rows.len(), 1);
+        assert_eq!(s.rows[0]["differing_bytes"], 64);
+        assert_eq!(s.rows[0]["reader"]["program"], "0x800");
+        assert_eq!(s.rows[0]["last_gpu_writer_recorded"]["program"], "0x700");
+        let s = g.take().unwrap();
+        drop(g);
+        CAPTURING.store(false, Ordering::Release);
+        TARGET.store(u64::MAX, Ordering::Release);
+        CPU_ON.store(false, Ordering::Release);
+        hal::destroy_query_pool(s.pool);
+        hal::free_buffer(src, sm);
+        hal::free_buffer(copy, cm);
+    }
+
 }
