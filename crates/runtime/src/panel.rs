@@ -1397,10 +1397,13 @@ mod tests {
         let rows = advanced_rows();
         assert_eq!(rows.iter().map(|r| (r.key.as_str(), r.label.as_str(), r.text(r.value))).collect::<Vec<_>>(), [
             ("adv:shader_progress", "Shader progress", "Building only".to_string()),
+            ("adv:build_shaders_first", "Build shaders before playing", "On".to_string()),
             ("adv:pause_panel", "Pause while this panel is open", "On".to_string()),
             ("adv:pause_focus", "Pause when another app is in front", "Off".to_string()),
         ]);
         assert_eq!(value_now("adv:shader_progress"), Some(0));
+        assert_eq!(value_now("adv:build_shaders_first"), Some(0));
+        assert_eq!((rows[1].text(0), rows[1].text(1)), ("On".into(), "Off".into()));
         assert_eq!((rows[0].text(1), rows[0].text(2)), ("Loading and building".into(), "Off".into()));
     }
 
