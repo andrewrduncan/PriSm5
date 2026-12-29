@@ -37,7 +37,10 @@ fn machine_code(pipeline: hal::Pipeline) -> Vec<Vec<u8>> {
         );
         for (form, bytes) in forms.iter().zip(buffers) {
             let name = unsafe { std::ffi::CStr::from_ptr(form.name.as_ptr()) }.to_string_lossy();
-            if name.to_ascii_lowercase().contains("isa") {
+            let name = name.to_ascii_lowercase();
+            // RADV exposes the machine representation as "Assembly" (retained card logs),
+            // while other supported executable-property implementations call it ISA.
+            if name == "assembly" || name.contains("isa") {
                 output.push(bytes);
             }
         }
@@ -82,7 +85,7 @@ fn live_memory_queue_preserves_machine_code_and_dispatch_output() {
             [true, false]
         } {
             admission::test_mode(if fast { 2 } else { 1 });
-            let result = parking_lot::Mutex::new(vec![Vec::new(); 16]);
+            let compiled = parking_lot::Mutex::new((0..16).map(|_| None).collect::<Vec<_>>());
             let began = Instant::now();
             buildfirst::test_jobs(&sources, 11 << 30, 16, |job| {
                 let out = &outputs[job % outputs.len()];
@@ -108,20 +111,27 @@ fn live_memory_queue_preserves_machine_code_and_dispatch_output() {
                     temporary: None,
                 })
                 .unwrap();
-                result.lock()[job] = machine_code(built.pipeline);
+                compiled.lock()[job] = Some(built);
+            });
+            let seconds = began.elapsed().as_secs_f64();
+            let native_end_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+            // Verification is outside the timed interval and holds no result mutex. Otherwise
+            // a serialized ISA download would be mistaken for idle compiler workers.
+            let result: Vec<_> = compiled.into_inner().into_iter().map(|built| {
+                let built = built.unwrap();
+                let code = machine_code(built.pipeline);
                 hal::destroy_pipeline(built.pipeline);
                 hal::destroy_pipeline_layout(built.layout);
                 hal::destroy_bind_layout(built.set_layout);
-            });
-            let seconds = began.elapsed().as_secs_f64();
-            let result = result.into_inner();
+                code
+            }).collect();
             if let Some(reference) = &reference {
                 assert_eq!(&result, reference, "ALL ISA bytes in every arm");
             } else {
                 assert!(!fast);
                 reference = Some(result);
             }
-            let row = serde_json::json!({"pair":pair,"fast":fast,"seconds":seconds,"programs":16,"available_input_gib":11,"same_isa":true});
+            let row = serde_json::json!({"pair":pair,"fast":fast,"seconds":seconds,"native_end_ns":native_end_ns,"programs":16,"available_input_gib":11,"same_isa":true});
             eprintln!("ADMISSION_RACE {row}");
             rows.push(row);
         }
