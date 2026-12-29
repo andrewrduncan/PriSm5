@@ -190,6 +190,8 @@ pub(crate) fn build(a: &Ahead) -> (PreparationOutcome, Vec<Ahead>) {
 /// what its object says (`shaders::object_builds`).
 fn builds(addr: u64, insts: &[rdna::Inst], hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> Vec<Spec> {
     let mut specs = super::precompile::recorded_specs(hash);
+    // (A record does not say whether its dispatches came by threads.)
+    specs.iter_mut().for_each(|s| super::shaders::by_modifier(s, modifier));
     if specs.is_empty() {
         let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
         let plan = rdna::analysis::analyze_opts(insts, user_sgprs, 0, super::shaders::gpu_loads(hash), super::shaders::gpu_lengths());
