@@ -369,7 +369,7 @@ pub mod tune {
         Tunable { name: "metal_stages", env: "DS_METAL_STAGES", default: 7, value: AtomicU64::new(UNSET) },
         Tunable { name: "metal_quiet", env: "DS_METAL_QUIET", default: 31, value: AtomicU64::new(UNSET) },
         Tunable { name: "free_keeps_pool", env: "DS_FREE_KEEPS_POOL", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -434,7 +434,8 @@ pub mod tune {
         get(DRAW_ARGS_GPU) != 0
     }
 
-    /// Plain indirect records outside the mirror may use their producer's published buffer.
+    /// Plain indirect records outside the mirror are read from their producer's published buffer
+    /// (`Exec::args_pending`; 0: the CPU waits for the producer and reads them).
     pub fn draw_args_buffer() -> bool {
         get(314) != 0
     }
