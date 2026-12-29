@@ -10097,15 +10097,20 @@ pub(crate) fn object_wave64(modifier: u32) -> Option<bool> {
 /// launcher's preparation finds in its files (`compbench::precompile_all`).
 pub(crate) fn object_builds(addr: u64, insts: &[rdna::Inst], plan: &Plan, code_hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> Vec<Spec> {
     let mut guess = guess_compute_spec(addr, insts, plan, code_hash, rsrc2, local, object_wave64(modifier));
-    // (Bit 5 is the initiator's USE_THREAD_DIMENSIONS: of 947 programs of GTA VI's start 40 of the 47
-    // with it ran partial, none without it.)
-    if modifier & (1 << 5) != 0 && !thread_sized(addr) {
-        make_partial(&mut guess);
-    }
+    by_modifier(&mut guess, modifier);
     let open = open_as_integers(&guess, insts, plan);
     let mut builds = guess_views(guess);
     builds.extend(open);
     builds
+}
+
+/// What a compute object's dispatch modifier says of its dispatches: bit 5 is their initiator's
+/// USE_THREAD_DIMENSIONS (of 947 programs of GTA VI's start 40 of the 47 with it ran partial, none
+/// without it).
+pub(super) fn by_modifier(spec: &mut Spec, modifier: u32) {
+    if modifier & (1 << 5) != 0 && !spec.partial {
+        make_partial(spec);
+    }
 }
 
 /// The build with every image integer whose class nothing in the program tells (guessed Float);
@@ -10475,7 +10480,7 @@ fn vgpr_result(i: &rdna::Inst, n: &str) -> Option<u32> {
 
 /// The VGPRs a load that is no image's writes, by its name.
 fn loaded_words(n: &str) -> u32 {
-    let wide = if n.contains("64") { 2 } else { 1 };
+    let wide: u32 = if n.contains("64") { 2 } else { 1 };
     let words = match n.rsplit('_').next().unwrap_or("") {
         "dwordx2" | "xy" => 2,
         "dwordx3" | "xyz" => 3,
