@@ -7782,6 +7782,10 @@ impl Cp {
         }
         // A patch list with the hull stage on: a tessellated draw (`draw_tess`).
         if self.reg(Space::Uc, 0x242) & 0x3F == 9 && self.reg(Space::Ctx, 0x2D5) & 4 != 0 && super::tune::tess() && super::hal::ready() && super::hal::caps().mesh_shader {
+            if args.gpu.is_some_and(|a| self.exec.as_ref().is_some_and(|e| e.buffer_args_for(a))) {
+                self.last_draw = super::exec::NEEDS_CPU_ARGS.into();
+                return;
+            }
             return self.draw_tess(args);
         }
         self.draw_plain(args)
@@ -9450,7 +9454,7 @@ impl Cp {
                                     let count = if indexed { self.index_count } else { 3 };
                                     let base_inst = (slot != 0).then(|| (slot - 0x8C) as u16);
                                     let args = super::exec::DrawArgs { count, instances: 1, index, base_vertex: Some(0), first_instance: 0, base_inst, gpu: Some(a) };
-                                    if base_inst.is_none() {
+                                    if base_inst.is_none() && !self.exec.as_ref().is_some_and(|e| e.buffer_args_for(a)) {
                                         break 'args Some(args);
                                     }
                                     self.repeat_ok = false;

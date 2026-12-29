@@ -10842,7 +10842,7 @@ fn own_waits_line(flips: u64) -> String {
 
 /// The status line for indirect draws' arguments (`ARGS_ON_GPU`, `ARGS_REFUSED`).
 pub fn draw_args_line() -> String {
-    format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
+    format!("    indirect records read from producer buffers: {}\n", ARGS_BUFFER_RECORDS.load(Ordering::Relaxed)) + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
 }
 
 fn flush_for_line(flips: u64) -> String {
@@ -12373,6 +12373,19 @@ fn args_in_place() -> bool {
 /// Whether the GPU can read draw arguments at [a, a + n) (`args_in_place`, or the mirror).
 fn args_reach(a: u64, n: u64) -> bool {
     a % 4 == 0 && !super::homes::overlaps(a, n) && if args_in_place() { span(a, n).is_some_and(|(_, s, e)| s <= a && a + n <= e) } else { super::fe2::in_span(a, n) }
+}
+
+/// Plain records wholly outside the mirror, with no wrap or partial overlap.
+fn buffer_args_range(a: u64, n: u64) -> bool {
+    n == 16 && a >= 1 << 16 && a % 4 == 0
+        && a.checked_add(n).is_some_and(|end| end <= super::resident::MIRROR_BASE || a >= super::resident::MIRROR_END)
+}
+
+/// No import is created here: the producer must already have bound this exact range. The
+/// caller either only compares it, or holds OpenGen until its consumer batch has submitted.
+fn existing_args_import(a: u64) -> Option<(hal::Buffer, u64)> {
+    if super::homes::overlaps(a, 16) { return None; }
+    spans_read().iter().find(|s| s.valid && s.start <= a && a + 16 <= s.end).map(|s| (s.buffer, a - s.start))
 }
 
 /// The pipeline of `rdna::kernels::draw_args`.
@@ -20303,6 +20316,8 @@ pub struct Exec {
     await_next: bool,
     /// Where those records are written (`ARGS_SLOTS` of them, used in turn) and its address.
     args_buf: Option<(hal::Buffer, u64)>,
+    /// A producer-owned import candidate, rechecked inside the draw's OpenGen work scope.
+    buffer_args: Option<(u64, u64)>,
     args_next: u64,
     /// Mirror mode: placements (page ranges) that deferred CP writes not yet
     /// performed write into: the batch is submitted after them, and their
@@ -22089,6 +22104,7 @@ impl Exec {
                 pre_clamps: Vec::new(),
                 await_next: false,
                 args_buf: None,
+                buffer_args: None,
                 args_next: 0,
                 mm_cp: Vec::new(),
                 clamp_args: None,
@@ -27675,6 +27691,29 @@ impl Exec {
     /// Whether an indirect draw's arguments at [a, a + n) are still to be written by submitted
     /// GPU work, and the draw may take them on the GPU.
     pub fn args_pending(&mut self, a: u64, n: u64) -> bool {
+        self.buffer_args = None;
+        // Only our open producer is admitted here. submit_for publishes its resident shadows
+        // into the same imported buffer, with the usual barrier and queue order; no CPU wait.
+        if cfg!(gpu_vulkan) && super::tune::draw_args_buffer() && args_on_gpu()
+            && buffer_args_range(a, n) && !self.held && !self.past_grow && !self.batch_c && !self.deferred
+            && self.pending.overlaps_any(&[(a, n)]) && !self.cpu_write_to_come_at(a, n).0
+        {
+            revalidate_spans();
+            let generation = SPAN_GEN.load(Ordering::SeqCst);
+            if let Some((buf, off)) = existing_args_import(a) {
+                // A partially overlapping or tainted shadow cannot vouch for this record.
+                let publishes = self.resident.iter().filter(|s| a < s.guest + s.range && s.guest < a + n)
+                    .all(|s| !s.tainted && s.guest + s.bias <= a && a + n <= s.guest + s.bias + s.size.min(s.range - s.bias)
+                        && s.host == buf && s.host_off + a - s.guest == off);
+                if publishes {
+                    self.submit_for("draw arguments");
+                    if SPAN_GEN.load(Ordering::SeqCst) == generation && !self.cpu_write_to_come_at(a, n).0 {
+                        self.buffer_args = Some((a, generation));
+                        return true;
+                    }
+                }
+            }
+        }
         let r = [(a, n)];
         // (Why not, for `ARGS_REFUSED_BY`: held, past a label wait, a batch_c batch, the path off or
         // outside the mirror, a deferred run's open batch.)
@@ -27711,15 +27750,35 @@ impl Exec {
         true
     }
 
+    pub(super) fn buffer_args_for(&self, a: u64) -> bool {
+        self.buffer_args.is_some_and(|(at, _)| a == at)
+    }
+
+    /// Look up only an existing producer import, while draw()'s work generation is published.
+    /// Any later remap retires this buffer by the renderer's ordinary generation/fence path,
+    /// including submissions inside draw preparation before the argument prologue is recorded.
+    fn buffer_args_source(&self, a: u64) -> Option<(hal::Buffer, u64)> {
+        let (at, generation) = self.buffer_args?;
+        revalidate_spans();
+        if at != a || generation != SPAN_GEN.load(Ordering::SeqCst) || self.cpu_write_to_come_at(a, 16).0 {
+            return None;
+        }
+        let source = existing_args_import(a)?;
+        (generation == SPAN_GEN.load(Ordering::SeqCst)).then_some(source)
+    }
+
     /// A record `rdna::kernels::draw_args` makes, in this batch's prologue, of the indirect
     /// arguments at guest `a`: the buffer, its offset there and its device address.
     /// `tris`: for a draw of triangles its index size (| 256: a list) and its record's address.
     /// `flags`: `ARGS_NO_BASE`, `ARGS_NO_INSTANCE` (`Cp::args_flags`).
-    pub(super) fn args_record(&mut self, a: u64, kind: u32, flags: u32, group: u32, indices: u32, tris: (u32, u64)) -> Result<(hal::Buffer, u64, u64), String> {
+    pub(super) fn args_record(&mut self, a: u64, kind: u32, flags: u32, group: u32, indices: u32, tris: (u32, u64), source: Option<(hal::Buffer, u64)>) -> Result<(hal::Buffer, u64, u64), String> {
         args_pipe()?;
         let bytes = if matches!(kind, rdna::kernels::ARGS_INDEXED | rdna::kernels::ARGS_TRIS_INDEXED) { 20 } else { 16 };
         let unmapped = || format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)");
-        let src = if args_in_place() {
+        let src = if let Some((buf, off)) = source {
+            debug_assert_eq!(kind, rdna::kernels::ARGS_PLAIN);
+            hal::buffer_address(buf) + off
+        } else if args_in_place() {
             let (buf, start, _) = span(a, bytes).ok_or_else(unmapped)?;
             hal::buffer_address(buf) + (a - start)
         } else {
@@ -27740,6 +27799,9 @@ impl Exec {
         let _ = self.open_pre();
         self.pre_args.push([src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, kind | flags, group, indices, tris.0, tris.1 as u32, (tris.1 >> 32) as u32]);
         ARGS_ON_GPU[(kind as usize).min(3)].fetch_add(1, Ordering::Relaxed);
+        if source.is_some() {
+            ARGS_BUFFER_RECORDS.fetch_add(1, Ordering::Relaxed);
+        }
         Ok((buf, at, dst))
     }
 
@@ -35676,3 +35738,38 @@ pub(super) fn test_command_counts() -> (u64, u64) { (EXECUTED.load(Ordering::Rel
 #[cfg(all(test, gpu_vulkan, target_os = "linux"))]
 #[path = "exec/htile_join_history_tests.rs"]
 mod htile_join_history_tests;
+
+#[cfg(test)]
+mod buffer_args_tests {
+    use super::*;
+
+    #[test]
+    fn only_aligned_plain_records_wholly_outside_the_mirror_qualify() {
+        let start = super::super::resident::MIRROR_BASE;
+        let end = super::super::resident::MIRROR_END;
+        assert!(buffer_args_range(end, 16));
+        assert!(buffer_args_range(start - 16, 16));
+        for (a, n) in [(0, 16), (end + 1, 16), (end, 0), (end, 12), (end, 20), (u64::MAX - 15, 16), (start - 4, 16), (start, 16), (end - 4, 16)] {
+            assert!(!buffer_args_range(a, n), "{a:#x}+{n}");
+        }
+    }
+
+    #[test]
+    fn an_argument_import_survives_intermediate_submits_and_the_consumers_fence() {
+        let mut generation = OpenGen::new();
+        let outer = generation.work_begins();
+        // The source was looked up in this scope, then targets forced an intermediate submit.
+        generation.none_left();
+        let buried = SPAN_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let view = |oldest_open, next, done| GraveView { uploads: Default::default(), opened: Default::default(), oldest_open, next, done };
+        assert_eq!(view(generation.shared.load(Ordering::SeqCst), 10, 9).last_use(buried), None);
+        generation.open(); // consumer's argument prologue and draw recorded
+        generation.work_ends(outer, false);
+        assert_eq!(view(generation.shared.load(Ordering::SeqCst), 10, 9).last_use(buried), None);
+        generation.none_left(); // consumer submitted as batch 10
+        let last = view(generation.shared.load(Ordering::SeqCst), 11, 9).last_use(buried);
+        assert_eq!(last, Some(10));
+        assert!(last.unwrap() > 9, "the producer fence alone does not retire the import");
+        assert!(last.unwrap() <= 10, "the consumer fence retires it");
+    }
+}
