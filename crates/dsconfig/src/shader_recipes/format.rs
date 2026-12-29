@@ -644,6 +644,18 @@ mod tests {
         assert_eq!((r.accepted, r.skipped), (1, 1));
     }
     #[test]
+    fn code_payloads_cannot_enter_a_declarative_recipe() {
+        let good=encode_line(&compute()).unwrap();
+        for key in ["words","code_words","binary","spirv","source"] {
+            let mut bad=value();bad["compute"][key]=json!([0xbf810000u32]);
+            let mut text=serde_json::to_vec(&bad).unwrap();text.push(b'\n');text.extend(&good);
+            let (book,report)=read(text.as_slice()).unwrap();
+            assert_eq!((book.records().len(),report.skipped),(1,1),"{key}");
+        }
+        let mut bad=value();bad["compute"]["code"]=json!([0xbf810000u32]);
+        assert!(row(&bad).is_none(),"the code field is a fingerprint, never words");
+    }
+    #[test]
     fn nested_unknown_fields_and_unknown_versions_are_not_ignored() {
         let mut v = value();
         v["compute"]["bindings"][0]["binary"] = json!([1, 2]);

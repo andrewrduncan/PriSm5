@@ -696,7 +696,7 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
     }
     super::fixedva::init();
     let t_all = Instant::now();
-    let (progs, recipes, total_words, order) = work_list(src, threads);
+    let (progs, recipes, total_words, order, quarantined) = work_list(src, threads);
     let all = progs.len() + recipes.len();
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
@@ -906,6 +906,7 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
         crate::info!("precompile all: {} failed programs made once more: {} made, {} failed again", again.len(), again.len() - still.load(Relaxed), still.load(Relaxed));
         failed.store(still.load(Relaxed), Relaxed);
     }
+    failed.fetch_add(quarantined,Relaxed);
     crate::info!(
         "precompile all: {} programs in {:.1} s ({:.1} s of pipeline creation over the threads; {} failed)",
         all,
@@ -937,8 +938,9 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
         let [cb, ch, cs, cf] = compute.snapshot();
         let [gb, gh, gs, gf] = graphics.snapshot();
         let summary = format!("compute_built = {cb}\ncompute_hits = {ch}\ncompute_skipped = {cs}\ncompute_failed = {cf}\ngraphics_built = {gb}\ngraphics_hits = {gh}\ngraphics_skipped = {gs}\ngraphics_failed = {gf}\nwarning = {}\n", if empty_class { "A listed shader class prepared no pipelines; see the preparation log" } else { "" });
-        write_marker_summary(src, m, cb + ch + gb + gh + held, all + held, cf + gf, t_all.elapsed().as_secs_f64(), &summary);
+        write_marker_summary(src, m, cb + ch + gb + gh + held, all + held + quarantined, cf + gf + quarantined, t_all.elapsed().as_secs_f64(), &summary);
     }
+    if quarantined>0 {crate::warn!("precompile all: {quarantined} quarantined entries remain unprepared");return 2;}
     preparation_status(empty_class, std::env::var("DS_PREPARE_STRICT").ok().as_deref() == Some("1"))
 }
 
@@ -1097,7 +1099,15 @@ fn work_item_inner(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64
     use PreparationOutcome as Outcome;
     if let Some((h, code, spec, n)) = progs.get(i) {
         let t = Instant::now();
-        match prepare_compute(code, *h, spec) {
+        use super::precompile::shared::{guard,reconcile};
+        let key=super::shaders::key_for_spec(*h,spec);
+        let id=reconcile::compute_id(key);
+        let result=guard::run_runtime(id,||{
+            let result=prepare_compute(code,*h,spec);
+            if result.as_ref().is_ok_and(|(_,o)|o.ready()){super::before_play::note_prepared(id,('c',key));}
+            result
+        },|r|r.as_ref().is_ok_and(|(_,o)|o.ready()));
+        match result.unwrap_or_else(|e|Err(format!("preparation guard: {e:?}"))) {
             Ok((d, outcome)) => (d.as_nanos() as u64, *n as u64, outcome),
             Err(e) => {
                 static WARNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1113,7 +1123,12 @@ fn work_item_inner(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64
     } else {
         let (r, n) = recipes[i - progs.len()];
         let t = Instant::now();
-        let ok = super::precompile::prepare_gfx_outcome(r);
+        let Some(id)=super::precompile::recipe_entry_id(r) else {return (0,n as u64,Outcome::Skipped)};
+        let ok=super::precompile::shared::guard::run_runtime(id,||{
+            let (outcome,key)=super::exec::with_ahead_key(||super::precompile::prepare_gfx_outcome(r));
+            if outcome.ready(){if let Some(key)=key{super::before_play::note_prepared(id,('g',key));}}
+            outcome
+        },|o|o.ready()).unwrap_or(Outcome::Failed);
         (t.elapsed().as_nanos() as u64, n as u64, ok)
     }
 }
@@ -1134,7 +1149,7 @@ pub fn background(src: dsconfig::zar::Source, threads: usize) {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let t0 = Instant::now();
-        let (progs, recipes, total_words, order) = work_list(&src, threads);
+        let (progs, recipes, total_words, order, _quarantined) = work_list(&src, threads);
         let all = progs.len() + recipes.len();
         BACKGROUND[0].store(all as u64, Relaxed);
         BACKGROUND[3].store(total_words as u64, Relaxed);
@@ -1250,7 +1265,7 @@ pub fn background_stop() {
 
 /// The precompile's work list: every compute program's variants (guessed, and the engine's image
 /// variants), then the player's own learned specs and graphics recipes; with the code words.
-fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(usize, usize)>, usize, Vec<usize>) {
+fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(usize, usize)>, usize, Vec<usize>, usize) {
     // Each program's variants as its dispatches prepare them: with LOD statistics in rotation
     // (`shaders::cs_lod_rotation`) a dispatch is prepared without them first (every first use),
     // and a measuring one (one in `tune lod_cs`, binding counted textures: programs that sample
@@ -1356,8 +1371,16 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
     }
     // Translation validation inflates and decodes a module: do it in work_item's workers,
     // after progress starts, instead of serially scanning thousands of files here.
-    let listed = progs.len();
-    let held = listed - progs.len();
+    let listed = progs.len()+recipes.len();
+    use super::precompile::shared::reconcile::{self,Work};
+    enum Item {Compute(Prog),Graphics((usize,usize))}
+    let wanted=progs.drain(..).map(|p|{
+        let key=super::shaders::key_for_spec(p.0,&p.2);
+        Work{id:reconcile::compute_id(key),pipeline:Some(('c',key)),value:Item::Compute(p)}
+    }).chain(recipes.drain(..).filter_map(|r|super::precompile::recipe_entry_id(r.0).map(|id|Work{id,pipeline:None,value:Item::Graphics(r)}))).collect();
+    let plan=reconcile::plan(wanted);
+    let (held,quarantined)=(plan.ready,plan.failed);
+    for item in plan.missing {match item {Item::Compute(p)=>progs.push(p),Item::Graphics(r)=>recipes.push(r)}}
     // (`DS_PREPARE_RECENT=1`: only the compute pipelines recent sessions used (`pipeuse::recent`,
     // `DS_PIPE_RECENT` sessions) and no graphics: after an update that translates differently, what
     // the player needs next in minutes. The whole list took 25 minutes for 512 of 21,291 items on
@@ -1395,7 +1418,7 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
     if known > 0 {
         crate::info!("precompile all: {known} of {} items have a time from earlier sessions: made first, the longest first ({} s in all, the longest {} ms)", times.len(), times.iter().map(|&t| t as u64).sum::<u64>() / 1000, times.iter().max().unwrap_or(&0));
     }
-    (progs, recipes, total_words, order)
+    (progs, recipes, total_words, order, quarantined)
 }
 
 /// Leaves the programs whose translation key `recent` knows (`DS_PREPARE_RECENT`).

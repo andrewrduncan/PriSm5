@@ -70,7 +70,9 @@ pub(crate) struct Work<V> {pub id:u64,pub pipeline:Option<(char,u64)>,pub value:
 pub(crate) fn compute_id(translation_key:u64)->u64 {
     crate::gpu::shaders::hash_words(&[0x63524543,translation_key as u32,(translation_key>>32)as u32])
 }
-pub(crate) fn missing<V>(wanted:Vec<Work<V>>)->Vec<V> {
+pub(crate) fn missing<V>(wanted:Vec<Work<V>>)->Vec<V> { plan(wanted).missing }
+pub(crate) fn plan<V>(wanted:Vec<Work<V>>)->Difference<V> {
+    if wanted.is_empty(){return Difference{missing:Vec::new(),ready:0,failed:0,duplicates:0};}
     let start=std::time::Instant::now();
     let ids:Vec<_>=wanted.iter().map(|w|w.id).collect();
     let logical=crate::gpu::before_play::present_many(&ids);
@@ -94,7 +96,7 @@ pub(crate) fn missing<V>(wanted:Vec<Work<V>>)->Vec<V> {
     let entries=wanted.into_iter().map(|w|Entry{key:w.id,shader:(),value:w.value}).collect();
     let plan=difference(entries,|id|ready.get(id).copied().unwrap_or(Present::Missing));
     crate::info!("shader reconcile: {} missing, {} present, {} quarantined, {} duplicate entries; comparison {:.3} ms",plan.missing.len(),plan.ready,plan.failed,plan.duplicates,start.elapsed().as_secs_f64()*1000.0);
-    plan.missing
+    plan
 }
 
 #[cfg(test)]

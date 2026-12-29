@@ -245,6 +245,7 @@ fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifi
     let Ok(fp) = wire::Fingerprint::of_words(code) else {
         return Vec::new();
     };
+    if !rows.iter().any(|c|c.code==fp){return Vec::new();}
     let Ok(insts) = rdna::decode_program(code) else {
         return Vec::new();
     };
@@ -274,6 +275,7 @@ fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifi
     let resources: Vec<&[ResSpec]> = ready.iter().map(|(_, _, r)| r.as_slice()).collect();
     crate::gpu::shaders::seed_formats(h, &resources);
     let mut out = Vec::new();
+    let mut excess=0usize;
     for (c, users, resources) in ready {
         let mut spec = crate::gpu::shaders::compute_spec(
             addr, h, c.rsrc2, c.local, c.wave64, resources, c.batched,
@@ -286,11 +288,12 @@ fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifi
             crate::gpu::shaders::with_partial(vec![spec],modifier)
         } else {vec![spec]};
         for spec in builds.into_iter().flat_map(crate::gpu::shaders::variants_ahead) {
-            if !out.contains(&spec) && out.len()<wire::MAX_VARIANTS_PER_SHADER {
-                out.push(spec);
+            if !out.contains(&spec) {
+                if out.len()<wire::MAX_VARIANTS_PER_SHADER {out.push(spec);}else{excess+=1;}
             }
         }
     }
+    if excess>0 {crate::warn!("shared shader list: {excess} excess compute variants skipped for {h:016x}");}
     out
 }
 #[cfg(test)]
@@ -839,6 +842,15 @@ mod tests {
         let mut expected=whole[0].clone();
         crate::gpu::shaders::make_partial(&mut expected);
         assert_eq!(compute_rows(&[&partial], &words, h, 0, 1 << 5), [expected]);
+        // A valid but wrong setting can only build a different native key.
+        // The real dispatch still looks up its unchanged ordinary key.
+        let mut other=c.clone();other.local=[2,1,1];
+        let wrong_specs=compute_spec(&other,&words,h,0).unwrap();
+        let real_keys:std::collections::HashSet<_>=whole.iter().flat_map(|s|crate::gpu::before_play::compute_store_keys(crate::gpu::shaders::key_for_spec(h,s))).collect();
+        for s in wrong_specs {
+            let key=crate::gpu::shaders::key_for_spec(h,&s);
+            assert!(crate::gpu::before_play::compute_store_keys(key).iter().all(|k|!real_keys.contains(k)),"wrong settings cannot satisfy an ordinary dispatch");
+        }
         let mut wrong = c.clone();
         wrong.code = wire::Fingerprint::of_words(&[0xbf810000]).unwrap();
         assert!(

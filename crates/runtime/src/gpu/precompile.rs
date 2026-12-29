@@ -128,6 +128,14 @@ pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
     })
 }
 
+/// The same full recipe identity used by before-play and the app.
+pub(crate) fn recipe_entry_id(index:usize)->Option<u64> {
+    use std::hash::{Hash,Hasher};
+    gfx_learned(|g|g.recipes.get(index).map(|(_,r)|{
+        let mut h=std::collections::hash_map::DefaultHasher::new();r.hash(&mut h);h.finish()
+    }))
+}
+
 /// The folder of the shader lists.
 pub(super) fn store_dir() -> Option<std::path::PathBuf> {
     STORE.get().and_then(|p| p.parent()).map(|p| p.to_path_buf())
