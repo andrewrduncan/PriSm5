@@ -10133,8 +10133,40 @@ pub(crate) fn object_builds(addr: u64, insts: &[rdna::Inst], plan: &Plan, code_h
     let guess = guess_compute_spec(addr, insts, plan, code_hash, rsrc2, local, object_wave64(modifier));
     let open = open_as_integers(&guess, insts, plan);
     let mut builds = guess_views(guess);
+    let tables = builds.first().map(|g| other_tables(g, |r| plan.resources[r].kind == ResKind::ImageTable)).unwrap_or_default();
     builds.extend(open);
+    builds.extend(tables.into_iter().filter(|t| !builds.contains(t)).collect::<Vec<_>>());
     with_partial(builds, modifier)
+}
+
+/// The builds beside the likeliest `guess` for what only a dispatch's descriptors tell of its image
+/// tables: one read as cubes is keyed by what lies in it, 2D for 27 of 33 the guess had wrong, and a
+/// list that is learned when its buffer has many records is not when it has few (90 of 94 wrong). In
+/// GTA VI's first start with every program built ahead (2026-12-29) dispatches stood 38 of their 44
+/// long seconds for these two.
+fn other_tables(guess: &Spec, table: impl Fn(usize) -> bool) -> Vec<Spec> {
+    let mut flat = guess.clone();
+    for (r, s) in flat.resources.iter_mut().enumerate() {
+        if let ResSpec::Image { dim, .. } = s {
+            if table(r) && matches!(dim, ImageDim::Cube | ImageDim::CubeArray) {
+                *dim = ImageDim::D2;
+            }
+        }
+    }
+    let unlisted = Spec { learn: translate::Learn::No, ..guess.clone() };
+    [flat, unlisted].into_iter().filter(|s| s != guess).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn tables_get_a_flat_and_an_unlisted_build() {
+    let image = |dim| ResSpec::Image { dim, class: NumClass::Float, depth: false, order: 0 };
+    let plain = Spec { resources: vec![image(ImageDim::Cube), image(ImageDim::Cube), ResSpec::Global], ..Spec::compute([8, 8, 1]) };
+    assert!(other_tables(&plain, |_| false).is_empty(), "no tables: the guess alone");
+    let flat = Spec { resources: vec![image(ImageDim::Cube), image(ImageDim::D2), ResSpec::Global], ..plain.clone() };
+    assert_eq!(other_tables(&plain, |r| r == 1), [flat], "the table alone, not the single cube");
+    let listed = Spec { learn: translate::Learn::Pools(0), ..plain.clone() };
+    assert_eq!(other_tables(&listed, |_| false), [plain]);
 }
 
 /// The partial build beside each of `builds` for a compute object whose dispatches are sized in
