@@ -45,7 +45,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 316] = [
+    static ALL: [Tunable; 317] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -371,6 +371,7 @@ pub mod tune {
         Tunable { name: "free_keeps_pool", env: "DS_FREE_KEEPS_POOL", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "live_memo", env: "DS_LIVE_MEMO", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "bind_split", env: "DS_BIND_SPLIT", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1613,6 +1614,16 @@ pub mod tune {
     }
 
     const LIVE_MEMO: usize = 315;
+    /// A stage with an image its thread's memos miss takes that one alone from the image cache, under
+    /// its lock, and the rest from the memos as they were found before it (`Exec::bind_stage`); 0:
+    /// the whole stage under the lock. 2: both, compared (the status counts differences). Live. Off
+    /// until measured.
+    #[inline]
+    pub fn bind_split() -> u64 {
+        get(BIND_SPLIT)
+    }
+
+    const BIND_SPLIT: usize = 316;
 
     /// COND_EXEC waits for the work that writes its word (`Exec::flush_if_writes`); 0: for all
     /// of its queue's work. Off until measured.
@@ -1975,6 +1986,7 @@ pub mod tune {
         assert_eq!(ALL[EVICT_BY_TIME].name, "evict_by_time");
         assert_eq!(ALL[OWN_NARROW].name, "own_narrow");
         assert_eq!(ALL[LIVE_MEMO].name, "live_memo");
+        assert_eq!(ALL[BIND_SPLIT].name, "bind_split");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -5253,6 +5265,8 @@ pub fn profile_report() -> String {
     s.push_str(&par::status());
     s.push_str(&images::memo_stats_line());
     s.push_str(&exec::locked_binds_line());
+    s.push('\n');
+    s.push_str(&exec::bind_split_line());
     s.push_str(&exec::pre_window_line());
     if !exec::profiling_on() {
         // (With DS_PROFILE_GPU=1 the shader profile has them.)

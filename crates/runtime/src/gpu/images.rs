@@ -105,6 +105,12 @@ fn gpu_images_changed(why: usize) {
     GPU_IMAGES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+/// What a lookup of a sampled view found holds as far as the images go while these stand: one came,
+/// went or was placed elsewhere, or one became the GPU's.
+pub fn lookup_gens() -> [u64; 2] {
+    [LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire), GPU_IMAGES_GEN.load(std::sync::atomic::Ordering::Acquire)]
+}
+
 /// Generations of the images by address (4,096 buckets): a bucket moves when an image at an
 /// address in it is added or removed (`map_insert`, `map_remove`) or a depth plane's newer image
 /// changes (`depth_side_changed`). With GPU_IMAGES_GEN they hold
@@ -31299,3 +31305,175 @@ mod array_views_tests;
 #[cfg(all(test, gpu_vulkan))]
 #[path = "images_depth_feed_tests.rs"]
 mod depth_feed_tests;
+
+/// Races of `tune live_memo` and of `tune bind_split`'s way, alone: 8 threads look up stages of 20
+/// of 1,024 textures as `Exec::bind_stage` does, every tenth of them written
+/// by the CPU again and again, over frames of 2 ms, each way in turns with the old one. The
+/// same views each way; a write noticed within a frame is taken at the next use in that frame.
+#[cfg(all(test, gpu_vulkan))]
+#[test]
+#[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+fn race_live_memo() {
+    use std::sync::atomic::Ordering::Relaxed;
+    unsafe { std::env::set_var("DS_TRACK", "0") };
+    crate::hle::kernel::time::init();
+    super::vk::init().unwrap();
+    crate::mem::reserve_guest_range().unwrap();
+    const TEX: usize = 1024;
+    let page = crate::mem::PAGE;
+    let base = crate::mem::GUEST_BASE + 0x0700_0000;
+    let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+    // (From descriptor words, which the memos go by: T#s with their fields alone set are all one.)
+    let ts: Vec<Tsharp> = (0..TEX as u64)
+        .map(|i| {
+            let a = base + i * 4 * page;
+            let t = Tsharp::decode(&[(a >> 8) as u32, (a >> 40) as u32 & 0xFF | 56 << 20 | (31 & 3) << 30, 31 >> 2 | 31 << 14, 0xFAC | 9 << 20 | 9 << 28, 0, 0, 0, 0]);
+            assert_eq!((t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel), (a, 56, 9, 32, 32, 1, 9, 0xFAC));
+            t
+        })
+        .collect();
+    crate::mem::MEM.lock().map(base, TEX as u64 * 4 * page, crate::mem::VmaKind::Internal, prot, 0, 0, "race").unwrap();
+    let view = |t: &Tsharp, frame: u64| with(|im| im.view_as(t, false, frame, None).unwrap());
+    defer_refreshes(false);
+    // (By the keys their images have in the cache.)
+    let live: Vec<ImageKey> = ts.iter().step_by(10).map(|t| (view(t, 0).1)).map(|v| with(|im| im.map.values().find(|i| i.image == v).unwrap().key)).collect();
+    finish_refreshes().unwrap();
+    let next_frame = || {
+        let frame = super::FRAMES.fetch_add(1, Relaxed) + 1;
+        with(|im| {
+            for k in &live {
+                let r = im.rewritten.entry(*k).or_default();
+                (r.times, r.last) = (3, frame);
+            }
+        });
+        frame
+    };
+    let wrote = |k: &ImageKey| {
+        let source = with(|im| im.map[k].source).unwrap();
+        super::track::gen_of(source).unwrap().fetch_add(1, std::sync::atomic::Ordering::Release);
+    };
+    // (Written: what was remembered of them before they were known as such ends, as in a title.)
+    next_frame();
+    live.iter().for_each(wrote);
+    for _ in 0..30 {
+        let frame = next_frame();
+        defer_refreshes(false);
+        ts.iter().for_each(|t| drop(view(t, frame)));
+        finish_refreshes().unwrap();
+        handed_wait();
+        flush_uploads();
+    }
+    let all: Vec<_> = ts.iter().map(|t| view(t, super::FRAMES.load(Relaxed))).collect();
+    finish_refreshes().unwrap();
+    let distinct: std::collections::HashSet<_> = all.iter().map(|v| v.0).collect();
+    assert_eq!(distinct.len(), TEX, "each texture its own view");
+    let look = |on: u64| {
+        assert!(super::tune::set("live_memo", on));
+        let frame = next_frame();
+        view(&ts[0], frame);
+        frame
+    };
+    let frame = look(0);
+    assert!(view_hit(&ts[0], None, frame).is_none(), "off: never remembered");
+    assert!(view_hit(&ts[1], None, frame + 1).is_some(), "the others are, for any frame");
+    let frame = look(1);
+    assert!(view_hit(&ts[0], None, frame).is_some(), "remembered for the frame");
+    assert!(view_hit(&ts[0], None, frame + 1).is_none(), "not for the next");
+    wrote(&live[0]);
+    assert!(view_hit(&ts[0], None, frame).is_none(), "a write in the frame");
+    let cpu = || {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        t.tv_sec as f64 * 1e6 + t.tv_nsec as f64 / 1e3
+    };
+    // Ways: 0 as before, 1 `live_memo`, 2 the missing ones alone under the lock (`bind_split`), 3 both.
+    // [stages, processor us, us of the look-ups, stages that took the lock]
+    let race = |way: u64, out: u64| -> [f64; 4] {
+        super::tune::set("live_memo", way & 1);
+        let split = way & 2 != 0;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let sum = parking_lot::Mutex::new([0.0; 4]);
+        std::thread::scope(|s| {
+            for n in 0..8usize {
+                let (ts, all, stop, sum) = (&ts, &all, &stop, &sum);
+                s.spawn(move || {
+                    let (mut a, c0, mut x) = ([0.0; 4], cpu(), n as u64 | 1);
+                    let mut got: Vec<(usize, (hal::ImageView, hal::Image))> = Vec::with_capacity(40);
+                    let mut missing: Vec<usize> = Vec::with_capacity(20);
+                    while !stop.load(Relaxed) {
+                        for _ in 0..out {
+                            x = std::hint::black_box(x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (x >> 7));
+                        }
+                        let (from, frame) = (a[0] as usize * 37 + n * 131, super::FRAMES.load(Relaxed));
+                        let at = |i: usize| (from + i) % TEX;
+                        let t0 = std::time::Instant::now();
+                        got.clear();
+                        missing.clear();
+                        for j in (0..20).map(at) {
+                            match view_hit(&ts[j], None, frame) {
+                                Some(v) => got.push((j, v)),
+                                None => {
+                                    missing.push(j);
+                                    if !split {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if !missing.is_empty() {
+                            a[3] += 1.0;
+                            defer_refreshes(false);
+                            let gens = lookup_gens();
+                            with(|im| {
+                                if split {
+                                    for &j in &missing {
+                                        got.push((j, im.view_as(&ts[j], false, frame, None).unwrap()));
+                                    }
+                                    assert!(gens == lookup_gens());
+                                    got.sort_by_key(|g| (g.0 + TEX - at(0)) % TEX);
+                                } else {
+                                    got.clear();
+                                    for j in (0..20).map(at) {
+                                        got.push((j, view_hit(&ts[j], None, frame).unwrap_or_else(|| im.view_as(&ts[j], false, frame, None).unwrap())));
+                                    }
+                                }
+                            });
+                            finish_refreshes().unwrap();
+                        }
+                        a[2] += t0.elapsed().as_secs_f64() * 1e6;
+                        assert!(got.len() == 20 && got.iter().enumerate().all(|(i, g)| g.0 == at(i) && g.1 == all[g.0]), "the same views in order");
+                        a[0] += 1.0;
+                    }
+                    a[1] = cpu() - c0;
+                    let mut g = sum.lock();
+                    (0..4).for_each(|k| g[k] += a[k]);
+                });
+            }
+            for _ in 0..150 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                next_frame();
+            }
+            stop.store(true, Relaxed);
+        });
+        sum.into_inner()
+    };
+    race(3, 10_000);
+    println!("loops between | way | stages/s | processor us a stage | us of its look-ups | stages under the lock, %");
+    for out in [0u64, 10_000, 50_000] {
+        for way in [1u64, 2, 3] {
+            let rows: Vec<(u64, [f64; 4])> = (0..12u64)
+                .map(|p| {
+                    let w = if (p + p / 2) % 2 == 1 { way } else { 0 };
+                    let r = race(w, out);
+                    (w, [r[0] / 0.3, r[1] / r[0], r[2] / r[0], 100.0 * r[3] / r[0]])
+                })
+                .collect();
+            for w in [0, way] {
+                let m = |k: usize| rows.iter().filter(|r| r.0 == w).map(|r| r.1[k]).sum::<f64>() / 6.0;
+                println!("{out:>6} | {w} | {:.0} | {:.2} | {:.2} | {:.1}", m(0), m(1), m(2), m(3));
+            }
+            let won = |k: usize, less: bool| rows.chunks(2).filter(|c| { let (o, n) = if c[0].0 == 0 { (c[0].1[k], c[1].1[k]) } else { (c[1].1[k], c[0].1[k]) }; if less { n < o } else { n > o } }).count();
+            println!("    pairs way {way} ahead of the old: stages {} of 6, processor time {} of 6, look-up time {} of 6", won(0, false), won(1, true), won(2, true));
+        }
+    }
+}
