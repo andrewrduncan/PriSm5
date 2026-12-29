@@ -3091,6 +3091,11 @@ fn gfx_pipe_once(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push
     r
 }
 
+/// What of a pipeline's key the shader lists keep beside its stages.
+fn gfx_state(key: &GfxKey) -> GfxState {
+    GfxState { rect: key.rect_gs.is_some(), colors: key.colors, blend: key.blend, masks: key.masks, depth: key.depth, topology_class: key.topology_class, depth_clamp: key.depth_clamp, fill: key.fill }
+}
+
 fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
     created.set(true);
     let t0 = std::time::Instant::now();
@@ -3098,8 +3103,7 @@ fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, pu
     // What a later session makes ahead when the title creates these
     // shaders' objects (`gpu::precompile`).
     if super::super::precompile::learning() {
-        let state = GfxState { rect: key.rect_gs.is_some(), colors: key.colors, blend: key.blend, masks: key.masks, depth: key.depth, topology_class: key.topology_class, depth_clamp: key.depth_clamp, fill: key.fill };
-        super::super::precompile::learn_gfx(vs, ps, &state);
+        super::super::precompile::learn_gfx(vs, ps, &gfx_state(key));
     }
     super::PIPES_CREATED[1].fetch_add(1, Ordering::Relaxed);
     super::PIPES_NS[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -5224,7 +5228,7 @@ impl Exec {
                         p
                     }
                 };
-                super::super::pipeuse::note(hkey);
+                super::super::pipeuse::note_with(hkey, || super::super::precompile::used::graphics((&vs.tr.0, vs.addr), ps.as_ref().map(|p| &p.tr.0), gfx_state(&key)));
                 if super::super::tune::odd_formats() == 2 && (shaders::odd_formats(&vs.tr.spec.resources) || ps.as_ref().is_some_and(|p| shaders::odd_formats(&p.tr.spec.resources))) {
                     crate::gpu::compile::note_odd_draw(hkey, made_here);
                 }

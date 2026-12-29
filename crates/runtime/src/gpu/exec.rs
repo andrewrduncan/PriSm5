@@ -2187,9 +2187,9 @@ thread_local! {
 
 /// The pipeline kept under `key` in `map` (`gfx`: `GFX_PIPES`), from this thread's cache
 /// when it holds it (`PIPE_TL`), its use stamped. `noted`: called the first time this thread
-/// takes it from the map (`pipeuse::note`).
+/// takes it from the map (`pipeuse::note_with`).
 #[inline]
-fn pipe_lookup(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, gfx: bool, key: u64, noted: fn(u64)) -> Option<Pipe> {
+fn pipe_lookup(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, gfx: bool, key: u64, noted: impl FnOnce(u64)) -> Option<Pipe> {
     let pgen = PIPES_GEN.load(Ordering::Acquire);
     let now = flip_now();
     let slot = ((key ^ gfx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - PIPE_TL_SLOTS.trailing_zeros())) as usize;
@@ -6589,7 +6589,7 @@ pub fn inflight_stats() -> (u64, u64, u64) {
 /// use noted, `pipeuse`).
 fn cached_compute_pipe(p: &Prepared) -> Option<Pipe> {
     let key = push_key(p.tr.key, push_fits(&[p]));
-    pipe_lookup(&PIPES, false, key, super::pipeuse::note)
+    pipe_lookup(&PIPES, false, key, |k| super::pipeuse::note_with(k, || super::precompile::used::compute(&p.tr.0)))
 }
 
 /// Background compiles of particle programs' pipelines (`tune
@@ -6948,7 +6948,7 @@ pub(crate) fn compile_trace_on() -> bool {
 fn compute_pipe(p: &Prepared) -> Result<Pipe, String> {
     let r = compute_pipe_with(&p.tr.0, p.addr, &std::cell::Cell::new(false), true);
     if r.is_ok() {
-        super::pipeuse::note(push_key(p.tr.key, push_fits_tr(&p.tr)));
+        super::pipeuse::note_with(push_key(p.tr.key, push_fits_tr(&p.tr)), || super::precompile::used::compute(&p.tr.0));
     }
     r
 }
