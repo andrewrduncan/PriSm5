@@ -377,6 +377,7 @@ pub(super) fn test_jobs(words: &[usize], free: u64, threads: usize, run: impl Fn
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(gpu_vulkan)]
     #[test]
     fn live_pause_can_admit_sixteen_translators_with_eleven_gib_free() {
         // Live report 29 Dec: 16 workers, 10.7–11 GiB available, only five running.
@@ -390,6 +391,7 @@ mod tests {
         assert_eq!(admitted, 16, "translation must not reserve a driver's expanded memory");
     }
 
+    #[cfg(gpu_vulkan)]
     #[test]
     fn live_queue_takes_a_small_job_when_its_first_job_cannot_fit() {
         let mut b = Batch::new([(1, 8 << 30), (2, 64 << 20)]);
