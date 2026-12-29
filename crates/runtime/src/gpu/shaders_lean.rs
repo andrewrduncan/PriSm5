@@ -37,9 +37,15 @@ fn lean_tables() -> u64 {
     super::super::tune::lean_tables()
 }
 
-/// What a plan is compiled for: bit 0 `lean_chains`, bit 1 `lean_tables` (a change compiles it again).
+/// Learned image tables and those a draw's records pick from take the lane too (`tune lean_learned`).
+fn learned_too() -> bool {
+    lean_tables() != 0 && super::super::tune::lean_learned() != 0
+}
+
+/// What a plan is compiled for: bit 0 `lean_chains`, bit 1 `lean_tables`, bit 2 `lean_learned`, bit 3
+/// `group_picks` (a change compiles it again).
 fn lane_mode() -> u8 {
-    (lean_chains() != 0) as u8 | ((lean_tables() != 0) as u8) << 1
+    (lean_chains() != 0) as u8 | ((lean_tables() != 0) as u8) << 1 | (learned_too() as u8) << 2 | ((super::super::tune::group_picks() != 0) as u8) << 3
 }
 
 fn lean_chains() -> u64 {
@@ -248,6 +254,8 @@ struct Load {
 struct TrEntry {
     tkey: u64,
     resources: Vec<ResSpec>,
+    /// `Spec::learn` of the translation (the template's key has none: `StageTables`).
+    learn: translate::Learn,
     tr: Arc<Local<Translated>>,
     loads: Vec<Load>,
     sgpr_dwords: usize,
@@ -275,6 +283,8 @@ pub(super) struct LeanPlan {
     dim3: u64,
     dim2: (u64, u64),
     cmp: u64,
+    /// `super::PickGroup` of its tables (`tune lean_learned`).
+    group: Option<super::PickGroup>,
     /// The plan supports the lean path (no image tables, no errors).
     ok: bool,
     /// Why not (`WHY_NAMES`), the first reason found.
@@ -414,17 +424,18 @@ pub fn memo_window() -> String {
 }
 
 /// A translation's key in a plan's dropped set: its template and resource specializations.
-fn tr_id(tkey: u64, resources: &[ResSpec]) -> (u64, u64) {
+fn tr_id(tkey: u64, resources: &[ResSpec], learn: translate::Learn) -> (u64, u64) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     resources.hash(&mut h);
+    learn.hash(&mut h);
     (tkey, h.finish())
 }
 
 /// `DS_LEAN_CHECK=1`: every stage prepared both ways and compared (`compare`).
 pub(super) fn check_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_CHECK").ok().as_deref() == Some("1")) || lean_chains() == 2 || lean_tables() == 2
+    *ON.get_or_init(|| std::env::var("DS_LEAN_CHECK").ok().as_deref() == Some("1")) || lean_chains() == 2 || lean_tables() == 2 || super::super::tune::lean_learned() == 2
 }
 
 /// The root a pointer comes from, adding its chain's nodes (inner first).
@@ -698,7 +709,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         // Wolverine: 90% of the preparations left to the full path, 2.3 us there vs 0.9 here.)
         let runtime_ok = r.runtime && r.kind == ResKind::Buffer && !r.written && lean_runtime();
         let learned = r.kind == ResKind::ImageTable && (translate::learned_table(&plan, i, translate::Learn::Tables(0)) || translate::learned_table(&plan, i, translate::Learn::Pools(0)));
-        let table_ok = r.kind == ResKind::ImageTable && !r.written && !learned && lean_tables() != 0;
+        let table_ok = r.kind == ResKind::ImageTable && !r.written && if learned_too() { r.table.is_none_or(|pc| !plan.table_choices.contains_key(&pc)) } else { !learned && lean_tables() != 0 };
         let table = table_ok.then(|| (super::image_facts_of(key, insts, &plan, i), r.table.is_some_and(|pc| plan.table_picks.contains_key(&pc))));
         if r.kind == ResKind::ImageTable && !table_ok || (r.runtime && !runtime_ok) || r.open || r.picked {
             let w = if r.kind == ResKind::ImageTable { if learned && lean_tables() != 0 { 11 } else { 2 } } else if r.picked { 7 } else if r.runtime { 3 } else { 4 };
@@ -752,6 +763,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     let dim3 = if compute && any_image { super::LOCAL_DIM3.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::d3_resources(insts, &plan))) } else { 0 };
     let dim2 = if any_image { super::LOCAL_DIM2.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::d2_resources(insts, &plan))) } else { (0, 0) };
     let cmp = if any_image { super::compare_images(key, insts, &plan) } else { 0 };
+    let group = (learned_too() && super::super::tune::group_picks() != 0 && !plan.table_picks.is_empty()).then(|| super::PickGroup::of(&plan)).flatten();
     let n = plan.resources.len();
     let wide = nodes.len() > MAX_NODES || nodes.iter().any(|(_, n)| n.words.is_some());
     let lp = Rc::new(LeanPlan {
@@ -767,6 +779,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         dim3,
         dim2,
         cmp,
+        group,
         ok,
         why,
         whys,
@@ -1272,7 +1285,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let mut res_addrs = pool::addrs(nres);
     let mut dim_checks = Vec::new();
     specs.clear();
-    let mut picks: Vec<(usize, Vec<u32>)> = Vec::new();
+    let mut tables = super::StageTables::new(&lp.plan, plan_key, addr, stage, user, lp.group.as_ref(), translate::Learn::No);
+    let learned_tables = learned_too();
     let compute = stage == Stage::Compute;
     let mut specialized = 0u64;
     mark(0);
@@ -1433,6 +1447,23 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 let (facts, listed) = r.table.unwrap();
                 let res = &lp.plan.resources[i];
                 let sh = super::table_shape(res, &w);
+                if learned_tables {
+                    // (A table past what is bound that the full path would give its resident heap.)
+                    #[cfg(gpu_vulkan)]
+                    let resident = sh.cut && super::super::rtimages::resident_accepting();
+                    #[cfg(not(gpu_vulkan))]
+                    let resident = false;
+                    let shape = super::TableShape { tbase: sh.tbase + res.layout.start as u64, ..sh };
+                    let made = if resident { None } else { tables.table(&mut rd, i, &w, shape, 0, facts).ok() };
+                    let Some((entries, dim, class)) = made else {
+                        FAIL_AT[3].fetch_add(1, Ordering::Relaxed);
+                        fail(resources, res_addrs);
+                        return None;
+                    };
+                    specs.push(ResSpec::Image { dim, class, depth: false, order: 0 });
+                    resources.push(Resolved::ImageTable(entries));
+                    continue;
+                }
                 let whole = res.dwords.len() == 4 && !sh.cut;
                 if listed && !whole {
                     FAIL_AT[3].fetch_add(1, Ordering::Relaxed);
@@ -1449,7 +1480,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                         specs.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                         resources.push(Resolved::ImageTable(entries));
                         if let Some(p) = picked {
-                            picks.push((i, p));
+                            tables.picks.push((i, p));
                         }
                     }
                     Err(_) => {
@@ -1466,6 +1497,10 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
         }
     }
+    if learned_tables {
+        tables.finish(&mut rd, &mut resources);
+    }
+    let learn = tables.learn;
     mark(1);
     // Depth views for the images comparison instructions sample.
     let mut cmp_images = 0u64;
@@ -1493,11 +1528,11 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     // The translation by template and resource specializations.
     let found_tr = {
         let trs = lp.trs.borrow();
-        trs.iter().position(|e| e.tkey == tkey && e.resources == *specs)
+        trs.iter().position(|e| e.tkey == tkey && e.learn == learn && e.resources == *specs)
     };
     let Some(ti) = found_tr else {
         MEMO[3].fetch_add(1, Ordering::Relaxed);
-        if lp.dropped_trs.borrow().contains(&tr_id(tkey, specs)) {
+        if lp.dropped_trs.borrow().contains(&tr_id(tkey, specs, learn)) {
             MEMO[4].fetch_add(1, Ordering::Relaxed);
         }
         fail(resources, res_addrs);
@@ -1544,12 +1579,13 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         sgpr_data[te.res_info + translate::RES_INFO_DWORDS as usize * k + 3] = u32::MAX;
     }
     // (Whole tables' entry lists, as the full path writes them.)
-    for (r, p) in &picks {
+    for (r, p) in &tables.picks {
         let Some(at) = translate::pick_info_offset(&te.tr.plan, *r) else { continue };
         let list = &mut sgpr_data[at as usize..][..translate::IMAGE_TABLE_LEN as usize];
         list.fill(u32::MAX);
         list[..p.len()].copy_from_slice(p);
     }
+    tables.write_lists(&mut sgpr_data, &te.tr.plan);
     for (k, r) in resources.iter().enumerate() {
         match r {
             Resolved::Image(t) => {
@@ -1558,8 +1594,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
             // (As the full path: each entry's, in its table's slot; `table_entries` noted them.)
             Resolved::ImageTable(entries) => {
-                let at = (translate::lod_info_offset(&te.tr.plan) + translate::IMAGE_TABLE_LEN * translate::table_slot(&te.tr.plan, k)) as usize;
-                for (j, t) in entries.iter().enumerate().take(translate::IMAGE_TABLE_LEN as usize) {
+                let at = translate::table_lod_offset(&te.tr.plan, k, learn) as usize;
+                for (j, t) in entries.iter().enumerate().take(translate::table_len(&te.tr.plan, k, learn) as usize) {
                     sgpr_data[at + j] = t.as_ref().map(super::super::lodstats::info).unwrap_or(0);
                 }
             }
@@ -1907,7 +1943,7 @@ fn join_items_in(addr: u64, lp: &LeanPlan, nodes: &[(Ptr, Node)], te: &TrEntry, 
 /// for the template and resource specializations, when the translation is the one the full
 /// path finds for that specialization (not a run-time variant standing in for one).
 pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
-    if tkey == 0 || p.tr.spec.resources != spec.resources {
+    if tkey == 0 || p.tr.spec.resources != spec.resources || p.tr.spec.learn != spec.learn {
         return;
     }
     let plan_key = p.code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(p.code_hash);
@@ -1919,7 +1955,7 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
         return;
     }
     let mut trs = lp.trs.borrow_mut();
-    if trs.iter().any(|e| e.tkey == tkey && e.resources == spec.resources) {
+    if trs.iter().any(|e| e.tkey == tkey && e.learn == spec.learn && e.resources == spec.resources) {
         return;
     }
     let loads = {
@@ -1932,6 +1968,7 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
     let e = TrEntry {
         tkey,
         resources: spec.resources.clone(),
+        learn: spec.learn,
         tr: p.found.tr.clone(),
         loads,
         sgpr_dwords: translate::sgpr_data_dwords(&p.tr.plan) as usize,
@@ -1939,14 +1976,14 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
         res_info: translate::res_info_offset(&p.tr.plan) as usize,
         nres: p.tr.plan.resources.len(),
     };
-    let repeated = lp.dropped_trs.borrow().contains(&tr_id(tkey, &spec.resources));
+    let repeated = lp.dropped_trs.borrow().contains(&tr_id(tkey, &spec.resources, spec.learn));
     if let Some(gone) = trs.put(e, repeated) {
         MEMO[5].fetch_add(1, Ordering::Relaxed);
         let mut dropped = lp.dropped_trs.borrow_mut();
         if dropped.len() >= DROPPED_KEEP {
             dropped.clear();
         }
-        dropped.insert(tr_id(gone.tkey, &gone.resources));
+        dropped.insert(tr_id(gone.tkey, &gone.resources, gone.learn));
     }
 }
 
@@ -1958,6 +1995,14 @@ pub(super) fn compare(a: &Prepared, b: &Prepared, second: bool) -> bool {
         crate::info!("{}", check_line());
     }
     let diffs = differences(a, b);
+    // (Those only `tune lean_learned` lets the lane take, counted apart: what a check of it covered.)
+    let plan = &b.tr.plan;
+    let learned = |l| (0..plan.resources.len()).any(|i| translate::learned_table(plan, i, l));
+    if !second && (learned(translate::Learn::Tables(0)) || learned(translate::Learn::Pools(0))) {
+        LEARNED_CHECKED[0].fetch_add(1, Ordering::Relaxed);
+        LEARNED_CHECKED[1].fetch_add((b.tr.spec.learn != translate::Learn::No) as u64, Ordering::Relaxed);
+        LEARNED_CHECKED[2].fetch_add(!diffs.is_empty() as u64, Ordering::Relaxed);
+    }
     if diffs.is_empty() {
         if second {
             STATS[7].fetch_add(1, Ordering::Relaxed);
@@ -1969,6 +2014,10 @@ pub(super) fn compare(a: &Prepared, b: &Prepared, second: bool) -> bool {
     }
     false
 }
+
+/// Checked preparations of stages with learned image tables (`tune lean_learned`): [in all, bound by
+/// learned lists (`Spec::learn`), differing at the first read].
+static LEARNED_CHECKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Of the differences left after the second lean read: [gone when both were made again (the
 /// title's writes), there every time (a wrong rule)].
@@ -1987,7 +2036,9 @@ pub(super) fn settled(b: &Prepared, agreed: bool) {
 fn check_line() -> String {
     let [made, first, _, second] = [5, 6, 7, 8].map(|k: usize| STATS[k].load(Ordering::Relaxed));
     let [gone, every] = SETTLED.each_ref().map(|c| c.load(Ordering::Relaxed));
-    format!("lean check: {made} preparations made both ways, {first} differing, {second} still at a second lean read; made again: {gone} the same (the title was writing), {every} differing every time; data loads the same but at other places in the words read {}", ORDER_ONLY.load(Ordering::Relaxed))
+    let [learned, by_list, off] = LEARNED_CHECKED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let line = format!("lean check: {made} preparations made both ways, {first} differing, {second} still at a second lean read; made again: {gone} the same (the title was writing), {every} differing every time; data loads the same but at other places in the words read {}", ORDER_ONLY.load(Ordering::Relaxed));
+    format!("{line}; of stages with learned image tables {learned} ({by_list} bound by learned lists), {off} differing at first")
 }
 
 /// Whether the two preparations are the same.

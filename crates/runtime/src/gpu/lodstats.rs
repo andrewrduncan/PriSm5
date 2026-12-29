@@ -324,9 +324,16 @@ static BOUND: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 const ENTRIES: u64 = 0x40;
 pub const BUFFER_BYTES: u64 = ENTRIES + 8 * 256;
 
-/// Notes a texture bound by a draw or dispatch (T# words).
+/// Whether bindings are counted: `tune lod_stats` 2 alone reports them, and all recording threads
+/// write these counters.
+#[inline]
+pub fn counts_bound() -> bool {
+    super::tune::lod_stats() == 2
+}
+
+/// Notes a texture bound by a draw or dispatch (T# words), where that is reported.
 pub fn note(raw: &[u32; 8]) {
-    if (raw[5] >> 25) & 1 != 0 {
+    if (raw[5] >> 25) & 1 != 0 && counts_bound() {
         BOUND[(raw[6] & 0xFF) as usize].fetch_add(1, Ordering::Relaxed);
     }
 }
