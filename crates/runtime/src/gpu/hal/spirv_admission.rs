@@ -69,6 +69,25 @@ mod tests {
         assert!(compute(&words).is_err());
     }
     #[test]
+    #[ignore="provided program; translate four switch combinations without a device or driver"]
+    fn exports_remain_with_both_new_optimizations_disabled() {
+        unsafe{std::env::set_var("DS_LANE_SPILLS","0");}
+        let bytes=std::fs::read(std::env::var_os("PRISM_COMPUTE_CODE_WITNESS").unwrap()).unwrap();
+        let code=bytes.chunks_exact(4).map(|w|u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
+        let hash=crate::gpu::shaders::hash_words(&code);assert_eq!(hash,0xdffff8842b69499f);
+        let insts=rdna::decode_program(&code).unwrap();let plan=rdna::analysis::analyze(&insts,14,0);
+        let base=crate::gpu::shaders::guess_compute_spec(0,&insts,&plan,hash,0x9c,[64,1,1],Some(false));
+        use rdna::translate::tr_set as bit;
+        for mixed in [false,true]{for waves in [false,true]{
+            let mut spec=base.clone();spec.tr_set=bit::GIVEN|bit::TABLE_DIM_KEYS
+                |if mixed{bit::RELATIVE_MIXED}else{bit::RELATIVE_ARRAYS}
+                |if waves{0}else{bit::NO_WHOLE_WAVES};
+            let out=rdna::translate::translate(&insts,&plan,&spec).unwrap();
+            assert!(compute(&out.spirv).unwrap_err().contains("graphics output"));
+            eprintln!("EXPORT_STAGE_MATRIX mixed={mixed} whole_waves={waves} words={} output_in_compute=true",out.spirv.len());
+        }}
+    }
+    #[test]
     #[ignore="provided crash module, parser only; no device or driver"]
     fn rejects_the_provided_compute_output_module_without_a_device() {
         let path=std::env::var_os("PRISM_COMPUTE_ADMISSION_WITNESS").unwrap();
