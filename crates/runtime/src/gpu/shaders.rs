@@ -10467,10 +10467,16 @@ fn computes_in(n: &str, result: bool) -> Option<bool> {
     (t.contains(&false) || ["cube", "interp", "mad_mix", "fma"].iter().any(|f| n.contains(f))).then_some(false)
 }
 
-/// The first source an SDWA word names, as the other forms number theirs: a VGPR, or with its S0 bit
-/// a scalar or a constant.
-fn sdwa_source(w: u32) -> u32 {
-    if w & 1 << 23 != 0 { w & 0xFF } else { 256 + (w & 0xFF) }
+/// Source `k` of a VALU instruction as its 9-bit operand: with SDWA and DPP forms the first one is in
+/// the word after it (SDWA's may be a scalar or a constant, by its S0 bit; so may its second, S1).
+fn valu_source(i: &rdna::Inst, k: usize) -> u32 {
+    match (i.ext, k) {
+        (rdna::Ext::Sdwa(w), 0) if w & 1 << 23 != 0 => w & 0xFF,
+        (rdna::Ext::Sdwa(w), 1) if w & 1 << 31 != 0 => (i.src(1) as u32) & 0xFF,
+        (rdna::Ext::Sdwa(w), 0) => 256 + (w & 0xFF),
+        (rdna::Ext::Dpp16(w), 0) | (rdna::Ext::Dpp8(w, _), 0) => 256 + (w & 0xFF),
+        _ => i.src(k) as u32,
+    }
 }
 
 /// The VGPRs of a VALU instruction's sources (with the word after it in SDWA and DPP forms).
@@ -10485,11 +10491,7 @@ fn vgpr_sources(i: &rdna::Inst) -> [Option<u32>; 3] {
         if k >= n {
             return None;
         }
-        match i.src(k) as u32 {
-            249 if k == 0 && n < 3 => sdwa_source(i.w1).checked_sub(256),
-            233 | 234 | 250 if k == 0 && n < 3 => Some(i.w1 & 0xFF),
-            s => s.checked_sub(256),
-        }
+        valu_source(i, k).checked_sub(256)
     })
 }
 
@@ -10514,7 +10516,7 @@ fn loaded_words(n: &str) -> u32 {
 /// Whether an instruction asks if a word is all zeros or all ones: whether it was ever written, in
 /// any format. (GTA VI's float textures compared so were taken for integers in 70 programs.)
 fn asks_if_cleared(i: &rdna::Inst, n: &str) -> bool {
-    n.starts_with("v_cmp") && ["_eq_u32", "_ne_u32", "_lg_u32", "_eq_i32", "_ne_i32", "_lg_i32"].iter().any(|c| n.contains(c)) && (0..2).any(|k| matches!(if k == 0 && i.src(0) == 249 { sdwa_source(i.w1) } else { i.src(k) as u32 }, 128 | 193))
+    n.starts_with("v_cmp") && ["_eq_u32", "_ne_u32", "_lg_u32", "_eq_i32", "_ne_i32", "_lg_i32"].iter().any(|c| n.contains(c)) && (0..2).any(|k| matches!(valu_source(i, k), 128 | 193))
 }
 
 /// The VGPRs an image or buffer load writes.
