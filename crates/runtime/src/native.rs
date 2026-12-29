@@ -128,6 +128,8 @@ fn hook_named(name: &str) -> Option<(Hook, &'static str)> {
         "gtaslots::missing_item" => return Some((crate::gtaslots::missing_item, "gtaslots")),
         "nbasize::settings_made" => return Some((crate::nbasize::settings_made, "nbasize")),
         "gtasize::scales_set" => return Some((crate::gtasize::scales_set, "gtasize")),
+        "uerange::allocator_made" => return Some((crate::uerange::allocator_made, "uerange")),
+        "uerange::constants_stored" => return Some((crate::uerange::constants_stored, "uerange")),
         _ => return None,
     };
     Some((f, "dispmode"))

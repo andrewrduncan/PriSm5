@@ -381,6 +381,7 @@ impl Lifter<'_> {
             M::Vaesenc | M::Vaesenclast | M::Vaesdec | M::Vaesdeclast => self.aes_round(i),
             M::Vaesimc => self.unop(i, |a, d, x| a.aesimc(d, x)),
             M::Vaeskeygenassist => self.aes_keygen(i),
+            M::Sha1rnds4 | M::Sha1nexte | M::Sha1msg1 | M::Sha1msg2 => self.sha1(i),
             // Conversions.
             M::Vcvtdq2ps => self.unop(i, |a, d, x| a.scvtf_v(true, false, d, x)),
             M::Vcvttps2dq => self.vcvt_ps2dq(i, true),
@@ -826,6 +827,60 @@ impl Lifter<'_> {
         }
         self.clear_upper(i);
         Ok(())
+    }
+
+    /// SHA-1's instructions (no VEX forms: operand 0 is the first source too). x86 keeps a and
+    /// the first word in the highest lane, arm64 in the lowest.
+    fn sha1(&mut self, i: &Instruction) -> R<()> {
+        let x = self.vsrc(i, 0, 0, V0)?;
+        let y = self.vsrc(i, 1, 0, V1)?;
+        let a = &mut *self.a;
+        // d = the lanes of n rotated left by r (t: scratch).
+        let rol = |a: &mut crate::a64::Asm, d: u32, n: u32, r: u32| {
+            a.shl_v(true, 2, d, n, r);
+            a.sri_v(true, 2, d, n, 32 - r);
+        };
+        match i.mnemonic() {
+            // Four rounds; y = the words, e already added to the first.
+            Mnemonic::Sha1rnds4 => {
+                let k = i.immediate(2) as usize & 3;
+                a.rev64_v(true, 2, V2, x);
+                a.ext(true, V2, V2, V2, 8);
+                a.rev64_v(true, 2, V3, y);
+                a.ext(true, V3, V3, V3, 8);
+                a.mov_imm(false, T0, [0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c1d6][k]);
+                a.dup_gen(true, 2, V4, T0);
+                a.add_v(true, 2, V3, V3, V4);
+                a.zero_v(V4);
+                a.sha1_rounds([0, 1, 2, 1][k], V2, V4, V3);
+                a.rev64_v(true, 2, V2, V2);
+                a.ext(true, V2, V2, V2, 8);
+            }
+            // y, its highest lane + x's rotated by 30.
+            Mnemonic::Sha1nexte => {
+                a.zero_v(V4);
+                a.ext(true, V3, x, V4, 12);
+                rol(a, V2, V3, 30);
+                a.ext(true, V2, V4, V2, 4);
+                a.add_v(true, 2, V2, V2, y);
+            }
+            // Each word ^ the one two after it.
+            Mnemonic::Sha1msg1 => {
+                a.ext(true, V2, y, x, 8);
+                a.eor_v(true, V2, V2, x);
+            }
+            // (x ^ the word 13 before) rotated by 1; the last word's is this one's first result.
+            _ => {
+                a.zero_v(V4);
+                a.ext(true, V2, V4, y, 12);
+                a.eor_v(true, V2, V2, x);
+                rol(a, V3, V2, 1);
+                a.ext(true, V2, V3, V4, 12);
+                rol(a, V4, V2, 1);
+                a.eor_v(true, V2, V3, V4);
+            }
+        }
+        self.vdst(i, 0, V2)
     }
 
     /// vaeskeygenassist: SubWord of dwords 1 and 3, each followed by itself rotated and with

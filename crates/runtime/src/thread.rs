@@ -93,7 +93,8 @@ std::arch::global_asm!(
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 extern "C" fn native_thread_entry(entry: u64, a0: u64, a1: u64) -> u64 {
-    crate::native::call(entry, &[a0, a1])
+    // (No third argument: a module's start would call it.)
+    crate::native::call(entry, &[a0, a1, 0])
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
