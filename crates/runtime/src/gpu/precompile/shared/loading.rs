@@ -829,6 +829,16 @@ mod tests {
         let bytes = read_file(&root.join("shader-specs.code"), MAX_CODE_FILE).unwrap();
         let (codes, _, bad) = parse_codes(&bytes);
         assert_eq!(bad, 0);
+        // An independently exported list can be supplied to exercise metadata
+        // made by an older translator against this program's current rules.
+        let portable = std::env::var_os("PRISM_RECIPE_LIST").map(|path| {
+            let (book, report) = wire::read(std::io::BufReader::new(
+                std::fs::File::open(path).unwrap(),
+            )).unwrap();
+            assert_eq!(report.skipped, 0);
+            assert!(!report.limited);
+            book
+        });
         let (mut represented, mut same, mut samples, mut different) = (0, 0, 0, 0);
         for (row, line) in std::str::from_utf8(&text).unwrap().lines().enumerate() {
             let Some(old) = line.strip_prefix("G ").and_then(parse_gfx) else {
@@ -837,6 +847,12 @@ mod tests {
             let Some(record) = graphics_record(&old, &codes, row as u32) else {
                 continue;
             };
+            let record = if let Some(book) = portable.as_ref() {
+                // Compare complete declarative inputs, never a donor runtime key.
+                let Some(saved) = book.records().into_iter()
+                    .find(|r| r.recipe == record.recipe) else { continue };
+                saved.clone()
+            } else { record };
             let bytes = wire::encode_line(&record).expect("bounded graphics metadata");
             let wire::Recipe::Graphics {
                 vertex,
