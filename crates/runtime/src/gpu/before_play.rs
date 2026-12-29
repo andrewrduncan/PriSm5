@@ -40,6 +40,17 @@ pub(crate) struct Ahead {
     what: What,
 }
 
+impl Ahead {
+    /// The number that names what is built, for a trace: a compute program's code hash, or a
+    /// recorded graphics pipeline's own.
+    pub(crate) fn fingerprint(&self) -> (char, u64) {
+        match &self.what {
+            What::Recipe { id, .. } => ('g', *id),
+            What::Object { hash, .. } | What::Build { hash, .. } => ('c', *hash),
+        }
+    }
+}
+
 enum What {
     /// A recorded graphics pipeline, by its index and the number that names it.
     Recipe { index: usize, id: u64 },
@@ -227,9 +238,8 @@ pub(crate) fn build(a: &Ahead) -> (PreparationOutcome, Vec<Ahead>) {
 /// keyed as dispatches are now, else
 /// what its object says (`shaders::object_builds`).
 fn builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> Vec<Spec> {
-    let mut specs = super::precompile::keyed_learned_specs(hash, code);
-    // (A record does not say whether its dispatches came by threads.)
-    specs.iter_mut().for_each(|s| super::shaders::by_modifier(s, modifier));
+    // (A record does not say whether its dispatches were sized in threads.)
+    let mut specs = super::shaders::with_partial(super::precompile::keyed_learned_specs(hash, code), modifier);
     if specs.is_empty() {
         let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
         let plan = rdna::analysis::analyze_opts(insts, user_sgprs, 0, super::shaders::gpu_loads(hash), super::shaders::gpu_lengths());

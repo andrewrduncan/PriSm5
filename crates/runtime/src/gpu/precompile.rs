@@ -1303,6 +1303,21 @@ fn lower() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
 }
 
+/// The workers take no job (`build_pause`).
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While a set of programs is built with the title's time standing still (`before_play`), these
+/// workers take no new job: they would make the same graphics pairs, and in the same memory. The
+/// jobs in hand end as ever; those queued stay queued until `false`.
+pub(crate) fn build_pause(on: bool) {
+    // (Under the queue's lock: a worker between its look at the flag and its wait would sleep on.)
+    let _q = QUEUE.lock();
+    HELD.store(on, Ordering::Release);
+    if !on {
+        CV.notify_all();
+    }
+}
+
 fn ensure_workers() {
     let want = super::tune::precompile_workers().min(16) as usize;
     while WORKERS.load(Ordering::Acquire) < want {
@@ -1359,6 +1374,10 @@ fn worker() {
         let (fresh, job) = {
             let mut q = QUEUE.lock();
             loop {
+                if HELD.load(Ordering::Acquire) {
+                    CV.wait(&mut q);
+                    continue;
+                }
                 // (A job of rank 0 first: a module's guess, `classify`.)
                 if matches!(q.ready.peek(), Some(std::cmp::Reverse((0, _)))) {
                     if let Some(std::cmp::Reverse((r, j))) = q.ready.pop() {
