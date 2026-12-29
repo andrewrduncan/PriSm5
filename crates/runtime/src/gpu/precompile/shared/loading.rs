@@ -273,7 +273,7 @@ fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64) -> Vec
         let mut spec = crate::gpu::shaders::compute_spec(
             addr, h, c.rsrc2, c.local, c.wave64, resources, c.batched,
         );
-        if c.partial {
+        if c.partial == Some(true) {
             spec.partial = true;
             spec.sg_waves = false;
             spec.sg_appends = false;
@@ -699,7 +699,7 @@ mod tests {
                 local: [1, 1, 1],
                 wave64: true,
                 batched: false,
-                partial: false,
+                partial: Some(false),
                 bindings: Vec::new(),
             }),
             runs: 1,

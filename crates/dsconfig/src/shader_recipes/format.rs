@@ -358,7 +358,10 @@ pub fn decode_line(line: &[u8]) -> Option<Record> {
                 local,
                 wave64: b(c.get("wave64")?)?,
                 batched: b(c.get("batched")?)?,
-                partial: c.get("partial").map(b).unwrap_or(Some(false))?,
+                partial: match c.get("partial") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(b(v)?),
+                },
                 bindings: bindings(c.get("bindings")?)?,
             })
         }
@@ -565,7 +568,7 @@ mod tests {
                 local: [64, 1, 1],
                 wave64: true,
                 batched: false,
-                partial: false,
+                partial: Some(false),
                 bindings: vec![Binding {
                     sites: vec![Site {
                         pc: 8,
@@ -596,7 +599,7 @@ mod tests {
         let Recipe::Compute(ref mut c) = r.recipe else {
             unreachable!()
         };
-        c.partial = true;
+        c.partial = Some(true);
         let bytes = encode_line(&r).unwrap();
         assert_eq!(decode_line(&bytes), Some(r.clone()));
         let mut old = record_value(&r);
@@ -607,7 +610,7 @@ mod tests {
         let Recipe::Compute(c) = old.recipe else {
             unreachable!()
         };
-        assert!(!c.partial);
+        assert_eq!(c.partial, None);
     }
 
     #[test]

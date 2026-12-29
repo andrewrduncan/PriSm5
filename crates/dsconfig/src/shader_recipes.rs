@@ -95,7 +95,8 @@ pub struct Compute {
     /// Observed execution variant; the loader applies the current batching policy.
     pub batched: bool,
     /// Observed thread-sized dispatch variant, never expanded into an unused one.
-    pub partial: bool,
+    /// None means the legacy use record did not retain whole/partial.
+    pub partial: Option<bool>,
     pub bindings: Vec<Binding>,
 }
 

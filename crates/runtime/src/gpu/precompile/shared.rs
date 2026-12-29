@@ -181,7 +181,7 @@ fn compute_record(
             local: s.cs_local_size,
             wave64: s.wave64,
             batched: s.batched,
-            partial: s.partial,
+            partial: Some(s.partial),
             bindings,
         }),
         runs: 0,
@@ -564,10 +564,14 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
                     (GpuLoads::Data, true),
                     (GpuLoads::Data, false),
                 ];
-                let Some(record) = compute_record(h, &spec, words, &modes, rank) else {
+                let Some(mut record) = compute_record(h, &spec, words, &modes, rank) else {
                     report.incompatible += 1;
                     continue;
                 };
+                // Legacy C rows prove use but omit dispatch tail information.
+                if let wire::Recipe::Compute(c) = &mut record.recipe {
+                    c.partial = None;
+                }
                 if !gather(
                     &mut collected,
                     record,
@@ -763,6 +767,23 @@ mod tests {
         assert_eq!(r.compute, 0);
         assert_eq!(std::fs::read(out).unwrap(), b"");
     }
+    #[test]
+    fn independent_sources_are_counted_without_counting_visits_twice() {
+        let a = Temp::new();
+        let b = Temp::new();
+        source(&a.0, true);
+        source(&b.0, true);
+        let out = a.0.join("recipes.jsonl");
+        let r = export(&[a.0.clone(), b.0.clone(), a.0.clone()], &out).unwrap();
+        assert_eq!(r.stores, 2);
+        let (book, check) = wire::read(std::fs::read(out).unwrap().as_slice()).unwrap();
+        assert_eq!(check.skipped, 0);
+        assert_eq!(book.len(), 1);
+        let row = book.records()[0];
+        assert_eq!(row.source_count, 2);
+        assert_eq!(row.runs, 2, "overlapping session IDs must not be added");
+    }
+
     #[test]
     fn code_stays_local_and_repeated_visits_do_not_inflate_runs() {
         let t = Temp::new();
