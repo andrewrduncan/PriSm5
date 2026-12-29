@@ -618,8 +618,12 @@ fn run_batched(slot: &Arc<Slot>) {
 /// driver's compiler crashed on one.)
 fn run_batched_rt(addr: u64, code_hash: u64, spec: rdna::translate::Spec) {
     let t = std::time::Instant::now();
-    let Ok(tr) = shaders::translate_code_at(addr, code_hash, spec) else { return };
-    if super::exec::precompile_translation(&tr, addr) == Some(true) {
+    let key=shaders::key_for_spec(code_hash,&spec);
+    let made=super::precompile::shared::guard::compute(key,|| {
+        let tr=shaders::translate_code_at(addr,code_hash,spec)?;
+        super::exec::precompile_translation(&tr,addr).ok_or_else(||"pipeline creation failed".to_string())
+    });
+    if made == Ok(true) {
         STATS[BATCHED_RT].fetch_add(1, Ordering::Relaxed);
         STATS[COMPILE_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }

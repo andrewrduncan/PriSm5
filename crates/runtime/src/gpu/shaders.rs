@@ -4356,7 +4356,8 @@ fn fmt_worker(name: String) {
         };
         fmt_wait_turn();
         let t = std::time::Instant::now();
-        let r = translate_kept(j.addr, &j.insts, &j.plan, j.plan_key, j.spec_hash, &j.spec, j.key_spec).and_then(|tr| super::exec::precompile_translation(&tr, j.addr).ok_or_else(|| "pipeline creation failed".to_string()));
+        let key=j.plan_key ^ j.spec_hash.rotate_left(1);
+        let r = super::precompile::shared::guard::compute(key,||translate_kept(j.addr, &j.insts, &j.plan, j.plan_key, j.spec_hash, &j.spec, j.key_spec).and_then(|tr| super::exec::precompile_translation(&tr, j.addr).ok_or_else(|| "pipeline creation failed".to_string())));
         match r {
             Ok(_) => {
                 FMT_STATS[2].fetch_add(1, Ordering::Relaxed);

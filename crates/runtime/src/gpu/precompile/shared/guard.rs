@@ -97,6 +97,13 @@ pub(crate) fn run_runtime<T>(id:u64,work:impl FnOnce()->T,success:impl FnOnce(&T
     result
 }
 
+/// Every speculative compute build, regardless of where its settings came
+/// from, has the same durable guard. Ordinary dispatch does not call this.
+pub(crate) fn compute<T>(translation_key:u64,work:impl FnOnce()->Result<T,String>)->Result<T,String> {
+    let id=super::reconcile::compute_id(translation_key);
+    run_runtime(id,work,|r|r.is_ok()).unwrap_or_else(|e|Err(format!("preparation guard: {e:?}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +142,34 @@ mod tests {
         fn journal(&self)->FileJournal {FileJournal{path:self.0.join("built-ahead.txt"),scope:"translator-a driver-a".into()}}
     }
     impl Drop for Temp {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    #[test]
+    #[ignore="child of unlisted_compute_death_is_not_retried; no game or GPU"]
+    fn unlisted_compute_child() {
+        let path=PathBuf::from(std::env::var_os("PRISM_UNLISTED_STORE").expect("child store"));
+        crate::gpu::precompile::set_store(path.join("shader-specs.txt"));
+        assert!(!crate::gpu::precompile::shared::loading::has_list());
+        if std::env::var("PRISM_UNLISTED_PHASE").as_deref()==Ok("crash") {
+            let _:Result<(),String>=compute(0x1234,||std::process::exit(86));
+            panic!("first unlisted build must enter the work");
+        }
+        let journal=path.join("built-ahead.txt");
+        let before=std::fs::read(&journal).unwrap();
+        let retry:Result<(),String>=compute(0x1234,||std::process::exit(89));
+        assert!(retry.as_ref().is_err_and(|e|e.contains("Quarantined")));
+        assert_eq!(std::fs::read(&journal).unwrap(),before);
+        assert_eq!(compute(0x1235,||Ok(true)),Ok(true),"another version must remain buildable");
+    }
+    #[test]
+    fn unlisted_compute_death_is_not_retried() {
+        let t=Temp::new();
+        for (phase,expected) in [("crash",86),("retry",0)] {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored","--exact","gpu::precompile::shared::guard::tests::unlisted_compute_child","--test-threads=1"])
+                .env("PRISM_UNLISTED_STORE",&t.0).env("PRISM_UNLISTED_PHASE",phase)
+                .output().unwrap();
+            assert_eq!(output.status.code(),Some(expected),"{phase}: {}",String::from_utf8_lossy(&output.stderr));
+        }
+    }
     #[test]
     fn child_dies_inside_guarded_entry() {
         let Some(path)=std::env::var_os("PRISM_GUARD_CHILD") else{return};
