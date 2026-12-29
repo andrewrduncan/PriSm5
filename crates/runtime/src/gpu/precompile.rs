@@ -69,11 +69,6 @@ pub(super) fn object_list() -> Vec<(u64, u32, [u32; 3], u32)> {
     CREATED.lock().as_ref().map_or_else(Vec::new, |m| m.iter().map(|(&a, c)| (a, c.rsrc2, c.local, c.modifier)).collect())
 }
 
-/// The specs dispatches of the program `code_hash` were recorded with, by when they were first seen.
-pub(super) fn recorded_specs(code_hash: u64) -> Vec<Spec> {
-    learned(|m| m.get(&code_hash).map(|e| e.1.clone())).unwrap_or_default().into_iter().map(|s| s.spec(0, code_hash)).collect()
-}
-
 /// The folder of the shader lists.
 pub(super) fn store_dir() -> Option<std::path::PathBuf> {
     STORE.get().and_then(|p| p.parent()).map(|p| p.to_path_buf())
