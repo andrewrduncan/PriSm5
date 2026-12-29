@@ -1,6 +1,6 @@
 //! Portable shader build inputs. Lists contain fingerprints and bounded declarative
 //! settings only; executable code, addresses and local rendering policy stay outside.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const VERSION: u32 = 1;
 pub const MAX_FILE_BYTES: usize = 64 << 20;
@@ -231,7 +231,7 @@ pub enum Insertion {
 #[derive(Clone, Debug, Default)]
 pub struct Book {
     records: BTreeMap<Recipe, Record>,
-    variants: BTreeMap<(Fingerprint, Option<Fingerprint>, bool),usize>,
+    variants: BTreeMap<(Fingerprint, Option<Fingerprint>, bool), BTreeSet<Recipe>>,
 }
 
 impl Book {
@@ -257,38 +257,50 @@ impl Book {
             old.source_count = old.source_count.max(record.source_count);
             return Insertion::Duplicate;
         }
-        // Missing tail information is not an additional observed version.
-        // Prefer a known value only when every other input is identical. Do
-        // not transfer unknown evidence/counts to either of two known tails.
-        let mut superseded=false;
-        if let Recipe::Compute(c)=&record.recipe {
-            let mut base=c.clone();base.partial=None;
-            let unknown=Recipe::Compute(base.clone());
-            if c.partial.is_none() {
-                for partial in [false,true] {
-                    base.partial=Some(partial);
-                    if self.records.contains_key(&Recipe::Compute(base.clone())) {
-                        return Insertion::Duplicate;
-                    }
-                }
-            } else if self.records.remove(&unknown).is_some() {
-                superseded=true;
-                if let Some(n)=self.variants.get_mut(&(c.code,None,false)){*n=n.saturating_sub(1);}
-            }
-        }
-        if self.records.len() >= MAX_RECORDS {
-            return Insertion::Full;
-        }
         let group=match &record.recipe {
             Recipe::Compute(c)=>(c.code,None,false),
             Recipe::Graphics{vertex,pixel,..}=>(vertex.code,pixel.as_ref().map(|p|p.code),true),
         };
-        let count=self.variants.entry(group).or_default();
-        if *count>=MAX_VARIANTS_PER_SHADER {return Insertion::ShaderFull;}
-        *count+=1;
+        // Compare only this shader's bounded set, never the whole list. A known
+        // value refines a missing one, but incomparable partial observations
+        // must not manufacture a combination that was never observed.
+        let siblings=self.variants.entry(group).or_default();
+        let mut replaced=Vec::new();
+        for sibling in siblings.iter() {
+            if refines(sibling,&record.recipe) {return Insertion::Duplicate;}
+            if refines(&record.recipe,sibling) {replaced.push(sibling.clone());}
+        }
+        if self.records.len()-replaced.len() >= MAX_RECORDS {return Insertion::Full;}
+        if siblings.len()-replaced.len() >= MAX_VARIANTS_PER_SHADER {return Insertion::ShaderFull;}
+        for old in &replaced {
+            self.records.remove(old);
+            siblings.remove(old);
+        }
+        // Unknown evidence cannot establish counts or first use for a specific
+        // version. Only the incoming, actually observed record supplies these.
+        siblings.insert(record.recipe.clone());
         self.records.insert(record.recipe.clone(), record);
-        if superseded {Insertion::Duplicate}else{Insertion::Added}
+        if replaced.is_empty() {Insertion::Added}else{Insertion::Duplicate}
     }
+}
+
+/// Whether every fact in `less` agrees with the observation in `more`.
+fn refines(more: &Recipe, less: &Recipe) -> bool {
+    let mut comparable=more.clone();
+    match (&mut comparable,less) {
+        (Recipe::Compute(a),Recipe::Compute(b))=> {
+            if b.partial.is_none() {a.partial=None;}
+            if b.learned.is_none() {a.learned=None;}
+        }
+        (Recipe::Graphics{vertex:a,pixel:ap,..},Recipe::Graphics{vertex:b,pixel:bp,..})=> {
+            if b.learned.is_none() {a.learned=None;}
+            if let (Some(a),Some(b))=(ap,bp) {
+                if b.learned.is_none() {a.learned=None;}
+            }
+        }
+        _=>return false,
+    }
+    comparable==*less
 }
 
 mod format;
