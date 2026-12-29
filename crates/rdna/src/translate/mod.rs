@@ -2821,8 +2821,12 @@ pub(crate) struct T<'a> {
     pub lds_locks: Option<u32>,
     /// The program has such atomics.
     pub lds_wide: bool,
-    /// Register spills of stages without LDS (`spill_var`).
+    /// Register spills of stages without LDS (`spill_var`), and of a compute program that uses
+    /// LDS for nothing else (`spill_slots`).
     pub spill: Option<Word>,
+    /// [`lane_spills`]: the slot of each LDS access, all of them the lanes' own spills; empty
+    /// where LDS is memory.
+    pub spill_slots: crate::HashMap<u32, u32>,
     /// Per-lane scratch memory (`scratch_var`).
     pub scratch: Option<Word>,
     /// GDS storage buffer (when the program uses GDS instructions).
@@ -6405,6 +6409,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         lds_locks: None,
         lds_wide: code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && i.name().is_some_and(mem::needs_lds_locks)),
         spill: None,
+        spill_slots: lane_spills(spec, code),
         scratch: None,
         gds: None,
         marks: None,
@@ -8072,6 +8077,7 @@ fn start_partial(tr: &mut T) -> R<()> {
 fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -> (bool, bool) {
     let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
     let uses_lds = code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")));
+    let uses_lds = uses_lds && (lane_spills_part() < 2 || lane_spills(spec, code).is_empty());
     let one_wave = threads <= if spec.wave64 { 64 } else { 32 };
     let wave_scalars = spec.cs_rsrc2 & (1 << 10) != 0 || code.iter().any(|i| matches!(i.base_name(), Some("v_readlane_b32" | "v_readfirstlane_b32")));
     // A single wave that reads lane masks as values (ballots it stores or
@@ -8102,6 +8108,35 @@ fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -
         && !spec.lockstep_off
         && !lockstep_off(spec.code_base);
     (lockstep, one_wave)
+}
+
+/// What is made of LDS a compute program uses only for its lanes' own register spills
+/// ([`crate::lanespill`]). 0: nothing; 1: the slots are private variables, without the barriers
+/// that ordered them; 2: also, LDS is then no reason to run in lockstep. `DS_LANE_SPILLS`, else
+/// what the backend asked for ([`set_lane_spills`]), else 0 (Vulkan: not measured there).
+fn lane_spills_part() -> u32 {
+    static SAID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    SAID.get_or_init(|| std::env::var("DS_LANE_SPILLS").ok().and_then(|v| v.trim().parse().ok()))
+        .unwrap_or_else(|| if cfg!(test) { 2 } else { LANE_SPILLS.load(std::sync::atomic::Ordering::Relaxed) })
+}
+
+static LANE_SPILLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The backend's choice of `DS_LANE_SPILLS`, made before its first translation. Metal: 2 (nine of
+/// Galactic Racer's programs in 24 to 42% less time on an M4 Max, 2026-12-29).
+pub fn set_lane_spills(part: u32) {
+    LANE_SPILLS.store(part, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`crate::lanespill::slots`] of a compute program of one wave a workgroup.
+fn lane_spills(spec: &Spec, code: &[Inst]) -> crate::HashMap<u32, u32> {
+    let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+    let one_wave = threads <= if spec.wave64 { 64 } else { 32 };
+    // (A mesh or hull stage run as compute has LDS of its own making.)
+    if spec.stage != Stage::Compute || !one_wave || spec.ngg_mesh || spec.tess != 0 || lane_spills_part() == 0 {
+        return Default::default();
+    }
+    crate::lanespill::slots(code, spec.wave64, ((spec.cs_rsrc2 >> 15) & 0x1FF) * 512)
 }
 
 /// Whether every lane of the workgroup is on when the program starts: compute, but for a
@@ -11332,6 +11367,37 @@ pub(crate) mod tests {
         odd.cs_local_size = [96, 1, 1];
         let cut = translate(&code, &plan, &odd).unwrap();
         assert!(!cut.pair_waves && cut.warnings.iter().any(|w| w.contains("not as pairs of subgroups: a wave that is not whole")), "{:?}", cut.warnings);
+    }
+
+    /// A single wave that uses LDS only for its lanes' own spills has no workgroup memory and no
+    /// barrier, and does not run in lockstep for it; two waves, which share the slots, keep both.
+    #[test]
+    fn a_waves_spills_are_private() {
+        use crate::asm::{Asm, Src::*};
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", crate::OP_M0, I(0));
+        a.vop1("v_mov_b32", 2, I(1));
+        a.ds("ds_write_addtid_b32", 0, 0, 2, 0, 0);
+        a.ds("ds_write_addtid_b32", 0, 0, 2, 0, 128);
+        a.ds("ds_read_addtid_b32", 3, 0, 0, 0, 0);
+        a.end();
+        let code = crate::decode_program(&a.words()).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = cs_spec([32, 1, 1]);
+        spec.wave64 = false;
+        spec.pair_waves = true;
+        spec.cs_rsrc2 = 1 << 15;
+        let shared = |o: &Output| {
+            let m = rspirv::dr::load_words(&o.spirv).unwrap();
+            m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Variable && i.operands[0] == Operand::StorageClass(StorageClass::Workgroup)).count()
+        };
+        let one = translate(&code, &plan, &spec).unwrap();
+        assert!(!one.lockstep, "{:?}", one.warnings);
+        assert_eq!((barrier_scopes(&one.spirv), shared(&one)), (vec![], 0));
+        spirv_val(&one.spirv).unwrap();
+        spec.cs_local_size = [64, 1, 1];
+        let two = translate(&code, &plan, &spec).unwrap();
+        assert!(shared(&two) > 0 && !barrier_scopes(&two.spirv).is_empty());
     }
 
     /// A single wave whose mask is read whole needs no workgroup barrier or memory where the

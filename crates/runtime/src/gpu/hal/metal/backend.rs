@@ -707,6 +707,8 @@ impl Backend for Metal {
         }
         rdna::translate::set_native_f16(true);
         crate::info!("metal: f16 conversions native: {}", rdna::translate::native_f16());
+        // (Barriers cost an Apple GPU more than others: `rdna::lanespill`.)
+        rdna::translate::set_lane_spills(2);
         // Clip distances are MSL's `[[clip_distance]]` (vertex and mesh stages); MSL has no cull
         // distance, so those clip too (`shaders::CULL_AS_CLIP`). `DS_CLIP_DISTANCES=0`: neither,
         // as on Vulkan.
