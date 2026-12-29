@@ -627,6 +627,52 @@ mod tests {
             "fingerprint mismatch must use the ordinary fallback"
         );
     }
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "explicit local shader store and GPU lock required"]
+    fn supplied_graphics_recipes_match_current_preparation() {
+        crate::hle::kernel::time::init();
+        crate::gpu::vk::init().unwrap();
+        let root=std::path::PathBuf::from(std::env::var_os("PRISM_RECIPE_SOURCE").expect("explicit local source"));
+        let text=read_file(&root.join("shader-specs.txt"),wire::MAX_FILE_BYTES as u64).unwrap();
+        let bytes=read_file(&root.join("shader-specs.code"),MAX_CODE_FILE).unwrap();
+        let (codes,_,bad)=parse_codes(&bytes);assert_eq!(bad,0);
+        let (mut represented,mut same,mut samples,mut different)=(0,0,0,0);
+        for (row,line) in std::str::from_utf8(&text).unwrap().lines().enumerate() {
+            let Some(old)=line.strip_prefix("G ").and_then(parse_gfx) else{continue};
+            let Some(record)=graphics_record(&old,&codes,row as u32) else{continue};
+            let bytes=wire::encode_line(&record).expect("bounded graphics metadata");
+            let wire::Recipe::Graphics{vertex,pixel,state}=wire::decode_line(&bytes).unwrap().recipe else{panic!("graphics")};
+            represented+=1;
+            assert_eq!(valid_state(&state).unwrap(),old.state);
+            let (expected_vs,mut expected_ps)=super::super::super::gfx_specs(&old,0,0).unwrap();
+            // The draw's ps_spec sets this from current device capabilities;
+            // legacy preparation's pixel_spec helper predates that repair.
+            if let Some(ps)=expected_ps.as_mut(){ps.pops_interlock=crate::gpu::hal::translation().pixel_interlock;}
+            let actual_vs=stage_spec(&vertex,&codes[&old.vs],old.vs,true,state.blend[0]).and_then(|s|s.exact.and_then(|w|Spec::from_words(&w)));
+            let actual_ps=match pixel.as_ref(){Some(p)=>stage_spec(p,&codes[&old.ps],old.ps,false,state.blend[0]).and_then(|s|s.exact.and_then(|w|Spec::from_words(&w))),None=>None};
+            if actual_vs.as_ref()!=Some(&expected_vs) || actual_ps!=expected_ps {
+                different+=1;
+                continue;
+            }
+            same+=1;
+            // Sample throughout the whole input, on the identical source words.
+            if row%32==0 {
+                for (hash,spec) in [(old.vs,Some(expected_vs)),(old.ps,expected_ps)] {
+                    let Some(spec)=spec else{continue};
+                    let code=&codes[&hash];
+                    let insts=rdna::decode_program(code).unwrap();
+                    let plan=rdna::analysis::analyze_opts(&insts,spec.user_sgprs,spec.user_base,crate::gpu::shaders::gpu_loads(hash),crate::gpu::shaders::gpu_lengths());
+                    let actual=crate::gpu::shaders::translate_code_for_spec(code,hash,spec.clone()).unwrap();
+                    let expected=rdna::translate::translate(&insts,&plan,&spec).unwrap();
+                    assert_eq!(&*actual.spirv(),&expected.spirv);
+                    samples+=1;
+                }
+            }
+        }
+        eprintln!("portable fixture: represented={represented} equal_current_specs={same} different={different} identical_modules={samples}");
+        assert!(represented>0);assert_eq!(different,0);assert!(samples>0);
+    }
     #[test]
     fn approved_assets_have_only_known_fields() {
         for (_, text) in SHIPPED {
