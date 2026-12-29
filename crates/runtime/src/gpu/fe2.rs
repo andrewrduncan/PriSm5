@@ -4932,6 +4932,7 @@ pub fn trace_event(p: u64, what: &str) {
 
 /// CPU writes to these pages were found (by a take).
 pub fn cpu_written(pages: &[u64]) {
+    if super::copywatch::token() != 0 { for &page in pages { super::copywatch::cpu_observed(page); } }
     if !on() || pages.is_empty() {
         return;
     }

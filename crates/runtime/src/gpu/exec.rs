@@ -13729,6 +13729,49 @@ mod span_lookup_tests {
         MEM.lock().unmap_range(meta, meta + size);
     }
 
+    /// The selective force overrides only the size policy and keeps the copy's private bytes.
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    #[test]
+    #[ignore = "requires RADV, dma-buf imports and DS_SECTIONS=1; run alone under GPU lock"]
+    fn a_selective_copy_keeps_its_bytes_after_the_source_changes() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        // The CPU rewrite must pass through the same armed-page handler as a session.
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        super::super::vk::init().unwrap();
+        super::super::tune::set("pre_max", 0);
+        let len = 131072u64;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len, PAGE, 3).unwrap();
+        let base = crate::mem::MMAP_BASE + 0x7200_0000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        MEM.lock().map(base, len, VmaKind::Direct, prot, phys, 0, "selective copy test").unwrap();
+        let words = unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(base) as *mut u32, len as usize / 4) };
+        words.fill(0x11223344);
+        super::super::copywatch::command_watch("on").unwrap();
+        let mut exec = super::Exec::new("selective-copy").unwrap(); exec.begin();
+        let reader = super::super::copywatch::Reader { program: 0x123400, code: 1, binding: 2, descriptor_binding: 5, stage: 0 };
+        assert!(exec.pre_copy_for(base, len, reader).is_none(), "pre_max0 leaves the unselected source in place");
+        super::super::copywatch::command_force("binding 123400:2").unwrap();
+        let other = super::super::copywatch::Reader { binding: 3, ..reader };
+        assert!(exec.pre_copy_for(base, len, other).is_none(), "another binding of the same program remains unselected");
+        let (buf, off, bias) = exec.pre_copy_for(base, len, reader).expect("selected binding must receive the private copy at pre_max0");
+        exec.submit_for("selective copy test"); exec.wait_own();
+        words.fill(0x55667788);
+        assert!(super::super::copywatch::cpu_fault_observed(base, len), "the actual CPU rewrite must reach the fault observation hook");
+        let bytes = super::super::images::with(|im| im.read_buffer(buf, off + bias, len)).unwrap();
+        assert_eq!(bytes.len(), len as usize);
+        assert!(bytes.chunks_exact(4).all(|b| u32::from_ne_bytes(b.try_into().unwrap()) == 0x11223344), "a later CPU rewrite does not change the copied binding");
+        // Preserve the established refusal for a writer already declared in this batch.
+        exec.begin(); super::super::images::with(|im| im.name_test_cmask(base)); exec.expand_cmasks(&[(base, 3840, 2160)]);
+        assert!(exec.pre_copy_for(base, 81920, reader).is_none(), "force must not bypass pending GPU writes");
+        exec.submit_for("selective copy pending write test"); exec.wait_own();
+        super::super::copywatch::command_force("none").unwrap();
+        super::super::copywatch::command_watch("off").unwrap();
+        MEM.lock().unmap_range(base, base + len);
+    }
+
     /// A table of 4 GiB and more that goes on past a hole in the guest's mappings is read through the
     /// page table all the same: 2^30 records of 32 bytes are 0 bytes in 32 bits, and every read of it
     /// was past its end. By a scalar load and by a vector one, bound (no hole yet) and through the table.
@@ -25420,13 +25463,30 @@ impl Exec {
     }
 
     pub(super) fn pre_copy(&mut self, base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
+        self.pre_copy_for(base, size, super::copywatch::Reader { program: self.sync_readers[0], code: 0, binding: u32::MAX, descriptor_binding: u32::MAX, stage: 3 })
+    }
+
+    fn pre_copy_for(&mut self, base: u64, size: u64, reader: super::copywatch::Reader) -> Option<(hal::Buffer, u64, u64)> {
+        let session = super::copywatch::token();
+        let start = (session != 0).then(std::time::Instant::now);
+        let flip = super::FRAMES.load(Ordering::Relaxed);
+        let forced = super::copywatch::forced(base, reader.program, reader.binding);
+        let before = self.ops[OP_PRE];
+        let result = self.pre_copy_inner(base, size, forced);
+        if let Some(start) = start {
+            super::copywatch::read(session, flip, &self.name, reader, base, size, result.is_some(), forced, self.ops[OP_PRE].saturating_sub(before), start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
+        result
+    }
+
+    fn pre_copy_inner(&mut self, base: u64, size: u64, forced: bool) -> Option<(hal::Buffer, u64, u64)> {
         let mut clk = PreClock::start();
         // Over `pre_max`: read in place, or from a copy shared with later batches (`precache::big`).
         let shares = self.shares_pre && !self.batch_c;
         if size == 0 || self.pre_failed {
             return None;
         }
-        let big = size > super::tune::pre_max();
+        let big = !forced && size > super::tune::pre_max();
         if big && !(shares && super::precache::big(base, size)) {
             return None;
         }
@@ -31409,6 +31469,9 @@ impl Exec {
                             super::slotcensus::note(if self.compute_cp { 2 } else if self.deferred { 1 } else { 0 }, p.addr, i as u32, base, size);
                         }
                         BindClock::mark(&mut clk, 0);
+                        if size > 0 && found.tr.plan.resources[i].written {
+                            super::copywatch::gpu_writer(&self.name, super::copywatch::Reader { program: p.addr, code: p.code_hash, binding: i as u32, descriptor_binding: b.binding, stage: p.stage as u8 }, base, size);
+                        }
                         if size > 0 && !found.tr.plan.resources[i].written {
                             bound.reads.push((base, size));
                         }
@@ -31592,7 +31655,7 @@ impl Exec {
                             None
                         };
                         let snap = snap.or(cpu_snap);
-                        let pre = if read_only && snap.is_none() && mirrored.is_none() && home.is_none() && (!allow_shadow || super::tune::pre_cs()) { self.pre_copy(base, size) } else { None };
+                        let pre = if read_only && snap.is_none() && mirrored.is_none() && home.is_none() && (!allow_shadow || super::tune::pre_cs()) { self.pre_copy_for(base, size, super::copywatch::Reader { program: p.addr, code: p.code_hash, binding: i as u32, descriptor_binding: b.binding, stage: p.stage as u8 }) } else { None };
                         if pre.is_some() {
                             placement = Placement::PreCopy;
                         }

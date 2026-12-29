@@ -26,6 +26,7 @@ pub mod emucheck;
 pub mod drawring;
 pub mod frameprobe;
 pub mod slotcensus;
+pub mod copywatch;
 pub mod firsttex;
 pub mod hitch;
 pub mod runprobe;
