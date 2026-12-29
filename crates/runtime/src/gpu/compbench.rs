@@ -187,7 +187,7 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
         engine_learned += is_engine as u64;
         for spec in &specs {
             let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false, false);
-            let guess = super::shaders::guess_compute_spec(0, &insts, &plan, h, spec.cs_rsrc2, spec.cs_local_size);
+            let guess = super::shaders::guess_compute_spec(0, &insts, &plan, h, spec.cs_rsrc2, spec.cs_local_size, None);
             let mut actual = spec.clone();
             actual.code_base = guess.code_base;
             // (Keyed as a preparation keys it now.)
@@ -602,7 +602,7 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
             super::shaders::note_program(&p.code, &insts, p.hash);
             let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
             let plan = rdna::analysis::analyze_opts(&insts, user_sgprs, 0, false, false);
-            let spec = super::shaders::guess_compute_spec(0, &insts, &plan, p.hash, rsrc2, local);
+            let spec = super::shaders::guess_compute_spec(0, &insts, &plan, p.hash, rsrc2, local, None);
             // (Diagnosis, DS_CB_OBJ=<hex code hash,...>: the preparation's registers and spec.)
             if let Ok(list) = std::env::var("DS_CB_OBJ") {
                 if list.split(',').any(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok() == Some(p.hash)) {

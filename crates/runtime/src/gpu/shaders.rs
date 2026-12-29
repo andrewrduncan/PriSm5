@@ -4179,20 +4179,16 @@ fn fmt_failed(plan_key: u64, spec_hash: u64) -> bool {
     FMT_STATS[4].load(std::sync::atomic::Ordering::Relaxed) != 0 && FMT_FAILED.lock().as_ref().is_some_and(|s| s.contains(&(plan_key, spec_hash)))
 }
 
-/// The run-time variant of a compute stage whose buffers `specialized` (a
-/// bit per resource) were specialized to their one format and whose
+/// The run-time variant of a compute stage whose buffers were specialized to their one format and whose
 /// specialized translation is missing: its translation when it and its
 /// pipeline are made, or when the store holds its pipeline (else None: the
 /// specialized one is made in place). `key_spec` is the specialized key
 /// spec, `code_base` the dispatch's.
 #[allow(clippy::too_many_arguments)]
-fn fmt_run_time(key_spec: &Spec, specialized: u64, plan_key: u64, addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, code_base: u64) -> Option<Arc<Translated>> {
-    let mut rt = key_spec.clone();
-    for (i, r) in rt.resources.iter_mut().enumerate().take(64) {
-        if specialized & (1 << i) != 0 {
-            *r = ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 };
-        }
-    }
+fn fmt_run_time(key_spec: &Spec, plan_key: u64, addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, code_base: u64) -> Option<Arc<Translated>> {
+    // (All of them: past the 64th none was, and the programs of GTA VI that have one there never
+    // found their variant.)
+    let rt = run_time_key(key_spec, insts, plan);
     let h = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         rt.hash(&mut h);
@@ -4233,7 +4229,7 @@ fn fmt_run_time(key_spec: &Spec, specialized: u64, plan_key: u64, addr: u64, ins
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < limit {
                 let code_hash = plan_key ^ (rt.user_sgprs as u64) << 48 ^ (rt.user_base as u64) << 56;
-                let mut g = guess_compute_spec(0, insts, plan, code_hash, rt.cs_rsrc2, rt.cs_local_size);
+                let mut g = guess_compute_spec(0, insts, plan, code_hash, rt.cs_rsrc2, rt.cs_local_size, Some(rt.wave64));
                 if g.lod_stats && !g.batched && cs_lod_rotation() && !rt.lod_stats {
                     g.lod_stats = false;
                     g.lod_lean = false;
@@ -7590,6 +7586,13 @@ fn format_resources(insts: &[rdna::Inst], plan: &Plan) -> u64 {
     m
 }
 
+/// Whether the format of buffer `i` is read, by `format_resources`' bits. Those past 62 share one:
+/// of them the plan says which. (GTA VI's deferred programs read two of their resources past 100
+/// so, and keyed every raw buffer past 62 by whatever its format bits held.)
+fn reads_format(formats: u64, plan: &Plan, i: usize) -> bool {
+    formats & (1 << i.min(63)) != 0 && (i < 63 || plan.resources.get(i).is_none_or(|r| r.formatted))
+}
+
 /// Learned resources keyed as a preparation keys them now (the store keeps
 /// what dispatches had: typed buffers' formats, images' 2D or 3D): typed
 /// buffers' formats of the table read at run time (`FORMAT_RT`; stored ones
@@ -7643,7 +7646,7 @@ fn key_learned_as(code: u64, insts: &[rdna::Inst], plan: &Plan, resources: &mut 
     for (i, r) in resources.iter_mut().enumerate() {
         match *r {
             // (A raw buffer's format is not read: specs learned when it was kept.)
-            ResSpec::Buffer { .. } if formats & (1 << i.min(63)) == 0 => *r = ResSpec::Buffer { format: 0, dst_sel: 0 },
+            ResSpec::Buffer { .. } if !reads_format(formats, plan, i) => *r = ResSpec::Buffer { format: 0, dst_sel: 0 },
             ResSpec::Buffer { format, .. } if many && decodes_at_run_time(format) => *r = ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 },
             // (A program's one format kept, as preparations keep it:
             // `seed_formats` from its learned specs.)
@@ -7681,7 +7684,7 @@ pub(crate) fn learned_fits(insts: &[rdna::Inst], plan: &Plan, resources: &[ResSp
     }
     let formats = format_resources(insts, plan);
     let known = |f: u8| f == 0 || f == translate::FORMAT_RT || rdna::format::gfx10(f as u16).is_some();
-    resources.iter().enumerate().all(|(i, r)| !matches!(r, ResSpec::Buffer { format, .. } if formats & (1 << i.min(63)) != 0 && !known(*format))) && insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).all(|i| {
+    resources.iter().enumerate().all(|(i, r)| !matches!(r, ResSpec::Buffer { format, .. } if reads_format(formats, plan, i) && !known(*format))) && insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).all(|i| {
         let Some(&(r, _)) = plan.inst_res.get(&i.pc) else { return true };
         match resources.get(r) {
             Some(ResSpec::Image { dim, .. }) if plan.resources.get(r).is_some_and(|x| x.kind == ResKind::Image) => dim_fits(i.mimg_dim(), *dim),
@@ -9934,6 +9937,41 @@ pub(crate) fn run_time_spec(spec: &Spec) -> Option<Spec> {
     (rt != *spec).then_some(rt)
 }
 
+/// `run_time_spec` with the empty slots of formatted buffers too (no format: the run-time decode
+/// reads 0 there): the key a program's guess has (`guess_compute_spec`). `spec` itself when it has
+/// no formatted buffer.
+pub(crate) fn run_time_key(spec: &Spec, insts: &[rdna::Inst], plan: &Plan) -> Spec {
+    let mut rt = run_time_spec(spec).unwrap_or_else(|| spec.clone());
+    let formats = format_resources(insts, plan);
+    for (i, r) in rt.resources.iter_mut().enumerate() {
+        if matches!(r, ResSpec::Buffer { format: 0, dst_sel: 0 }) && reads_format(formats, plan, i) {
+            *r = ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 };
+        }
+    }
+    rt
+}
+
+#[test]
+fn a_run_time_key_takes_in_every_formatted_buffer() {
+    use rdna::analysis::{analyze, Prov, Resource};
+    // `buffer_load_dword` and `buffer_load_format_x` of two V#s in user data, and as many more of
+    // each that the last ones lie past the 64th.
+    let words = [0xe030_2000u32, 0x8000_0000, 0xe000_2000, 0x8001_0100, 0xbf81_0000];
+    let insts = rdna::decode_program(&words).unwrap();
+    let mut plan = analyze(&insts, 8, 0);
+    let (raw, typed) = (plan.resources[0].clone(), plan.resources[1].clone());
+    assert!(!raw.formatted && typed.formatted);
+    plan.resources.extend((0..68).map(|k| Resource { dwords: vec![Prov::Const(k)], ..if k % 2 == 0 { raw.clone() } else { typed.clone() } }));
+    let formats = 1 << 1 | 1 << 63;
+    assert!(!reads_format(formats, &plan, 68) && reads_format(formats, &plan, 69) && !reads_format(1 << 1, &plan, 69));
+    // (By the instructions alone, whose resources are the first two.)
+    let empty = Spec { resources: vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; 2], ..Spec::compute([8, 8, 1]) };
+    let rt = ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 };
+    assert_eq!(run_time_key(&empty, &insts, &plan).resources, [empty.resources[0].clone(), rt.clone()], "an empty slot, and no raw one");
+    let bound = Spec { resources: vec![empty.resources[0].clone(), ResSpec::Buffer { format: 20, dst_sel: 516 }], ..empty.clone() };
+    assert_eq!(run_time_key(&bound, &insts, &plan), run_time_key(&empty, &insts, &plan), "one variant, bound or not");
+}
+
 #[test]
 fn run_time_variants_follow_the_spec_alone() {
     let image = ResSpec::Image { dim: ImageDim::D2, class: rdna::translate::NumClass::Float, depth: false, order: 0 };
@@ -9946,14 +9984,19 @@ fn run_time_variants_follow_the_spec_alone() {
     assert_eq!(run_time_spec(&rt), None, "its own variant");
 }
 
+/// The wave size by the code alone: 64 lanes unless it saves EXEC in 32 bits.
+fn wave64_by_code(insts: &[rdna::Inst]) -> bool {
+    !insts.iter().any(|i| i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")))
+}
+
 /// The translation spec of a compute program at `addr` guessed from its
 /// shader object (`gpu::precompile`): the user-data count, RSRC2 and thread
-/// group size it carries; wave64 unless the code saves EXEC in 32 bits;
+/// group size it carries, and its wave size (`wave64`; None: by the code);
 /// images by their instructions' dimension as float views, those sampled
 /// with a depth comparison as depth views; buffers as `prepare` keys them
 /// (unknown for format accesses).
-pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, code_hash: u64, rsrc2: u32, local: [u32; 3]) -> Spec {
-    let wave64 = !insts.iter().any(|i| i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")));
+pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, code_hash: u64, rsrc2: u32, local: [u32; 3], wave64: Option<bool>) -> Spec {
+    let wave64 = wave64.unwrap_or_else(|| wave64_by_code(insts));
     let fmt = format_resources(insts, plan);
     let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
     let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ crate::gpu::shaders::plan_mode(code_hash);
@@ -9965,7 +10008,7 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
         .map(|(r, res)| match res.kind {
             // (Stored ones too since 2026-11-18: `FORMAT_RT` packs stores, so the
             // guess no longer picks the commonest format of the stores' width.)
-            ResKind::Buffer if fmt & (1 << r.min(63)) != 0 => ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 },
+            ResKind::Buffer if reads_format(fmt, plan, r) => ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 },
             ResKind::Buffer => ResSpec::Buffer { format: 0, dst_sel: 0 },
             ResKind::Global => ResSpec::Global,
             ResKind::Sampler => ResSpec::Sampler,
@@ -11258,7 +11301,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         0
     };
     let fmt_wide = if fmt_mask != 0 && spec.stage == Stage::Compute { LOCAL_WIDE.with(|c| *c.borrow_mut().entry(plan_key).or_insert_with(|| shared_scan(WIDE_SCAN, plan_key, || wide_formats(&insts, &plan)))) } else { 0 };
-    // Buffers specialized to their one format (a bit per resource):
+    // Buffers specialized to their one format (a bit per resource, all past 62 one):
     // `fmt_run_time` while their translation is missing.
     let mut specialized = 0u64;
     // The offsets of the entries of picked tables, by resource (`translate::pick_info_offset`).
@@ -11324,7 +11367,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             ResKind::RuntimeImage => return Err(format!("{:?} shader {addr:#x}: run-time image {i} reached the resolved ones", spec.stage)),
             ResKind::Buffer => {
                 let mut v = Vsharp::decode(&w);
-                if fmt_mask & (1 << i.min(63)) != 0 && !res.runtime {
+                if reads_format(fmt_mask, &plan, i) && !res.runtime {
                     note_odd_format(spec.stage, addr, code_hash, i, &v, &res.dwords);
                 }
                 if res.picked {
@@ -11345,7 +11388,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let (format, dst_sel) = if res.runtime {
                     // (Its V# is in the program's registers, format included.)
                     if res.formatted { (translate::FORMAT_RT, 0) } else { (0, 0) }
-                } else if fmt_mask & (1 << i.min(63)) == 0 {
+                } else if !reads_format(fmt_mask, &plan, i) {
                     (0, 0)
                 } else if many && spec.stage == Stage::Compute && decodes_at_run_time(v.format) {
                     (translate::FORMAT_RT, 0)
@@ -11357,16 +11400,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     // format: GPU busy -1.5% at the vista and -1.9% at Doran,
                     // frames +0.6-0.7%, FINDINGS.md 2026-11-06.)
                     if single_format(code_hash, i, v.format, v.dst_sel) {
-                        if i < 64 {
-                            specialized |= 1 << i;
-                        }
+                        specialized |= 1 << i.min(63);
                         (v.format, v.dst_sel)
                     } else {
                         (translate::FORMAT_RT, 0)
                     }
                 } else if let Some((format, dst_sel)) = (spec.stage == Stage::Compute).then(|| null_format(code_hash, i, &v, fmt_wide, || LOCAL_USE.with(|c| *c.borrow_mut().entry((plan_key, i)).or_insert_with(|| single_use_format(&insts, &plan, i))))).flatten() {
-                    if format != translate::FORMAT_RT && i < 64 {
-                        specialized |= 1 << i;
+                    if format != translate::FORMAT_RT {
+                        specialized |= 1 << i.min(63);
                     }
                     (format, dst_sel)
                 } else {
@@ -11853,7 +11894,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         // processor stopping for them: 370-570 ms per particle program,
         // FINDINGS.md 2026-11-06 morning).
         let run_time = match (&cached, &key_spec) {
-            (None, Some(ks)) if specialized != 0 && spec.stage == Stage::Compute && !fmt_failed(plan_key, spec_hash) => fmt_run_time(ks, specialized, plan_key, addr, &insts, &plan, spec.code_base),
+            (None, Some(ks)) if specialized != 0 && spec.stage == Stage::Compute && !fmt_failed(plan_key, spec_hash) => fmt_run_time(ks, plan_key, addr, &insts, &plan, spec.code_base),
             _ => None,
         };
         if let (Some(_), Some(ks)) = (&run_time, &key_spec) {

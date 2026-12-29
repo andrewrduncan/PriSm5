@@ -53,6 +53,14 @@ struct Created {
     modifier: u32,
 }
 
+impl Created {
+    /// Its dispatches' wave size: the modifier's bit 15 is their initiator's CS_W32_EN (2026-12-29:
+    /// of ten titles' first translations none against it in starts without a store).
+    fn wave64(&self) -> bool {
+        self.modifier & (1 << 15) == 0
+    }
+}
+
 /// Compute programs by address, as their shader objects describe them.
 static CREATED: Mutex<Option<HashMap<u64, Created>>> = Mutex::new(None);
 /// Programs whose first translation was compared (addresses).
@@ -1708,7 +1716,7 @@ fn run(addr: u64) {
     if super::tune::precompile() >= 3 || module_guess {
         let user_sgprs = ((c.rsrc2 >> 1) & 0x1F).min(16) as u16;
         if let Ok((insts, plan, _)) = super::shaders::stage_plan(addr, user_sgprs, 0) {
-            let g = super::shaders::guess_compute_spec(addr, &insts, &plan, code_hash, c.rsrc2, c.local);
+            let g = super::shaders::guess_compute_spec(addr, &insts, &plan, code_hash, c.rsrc2, c.local, Some(c.wave64()));
             // (A module's guess with a multisampled image is left out: its translation declares
             // multisampled storage images, which spirv-val refuses without the
             // StorageImageMultisample capability (8 such modules under the validation layer,
@@ -1915,7 +1923,12 @@ pub fn first_translation(addr: u64, insts: &[rdna::Inst], plan: &rdna::analysis:
     STATS[WITH_OBJECT].fetch_add(1, Ordering::Relaxed);
     let k = if c.modifier & (1 << 15) != 0 { 0 } else { 2 } + if actual.wave64 { 0 } else { 1 };
     MODIFIER[k].fetch_add(1, Ordering::Relaxed);
-    let guess = super::shaders::guess_compute_spec(addr, insts, plan, code_hash, c.rsrc2, c.local);
+    let guess = super::shaders::guess_compute_spec(addr, insts, plan, code_hash, c.rsrc2, c.local, Some(c.wave64()));
+    // (As its dispatch would find it: the variant with or without LOD statistics, and formatted
+    // buffers read by their V#s, `shaders::fmt_run_time`. Compared as they are, 27 of 1,058 of GTA
+    // VI's guesses counted as equal, for differences the dispatch does not make; 2026-12-29.)
+    let guess = super::shaders::dispatch_variants(guess.clone()).into_iter().find(|g| g.lod_stats == actual.lod_stats).unwrap_or(guess);
+    let actual = &super::shaders::run_time_key(actual, insts, plan);
     if guess == *actual {
         STATS[EQUAL].fetch_add(1, Ordering::Relaxed);
         return;
