@@ -786,6 +786,42 @@ mod tests {
         assert_eq!(book.len(),3,"two known used tails and a genuinely different unknown setting remain distinct");
     }
     #[test]
+    fn known_learning_refines_legacy_rows_without_inventing_evidence() {
+        for learned in [Learned::No, Learned::Tables(1), Learned::Pools(2)] {
+            let mut known=compute();
+            let Recipe::Compute(c)=&mut known.recipe else {unreachable!()};c.learned=Some(learned);
+            let mut unknown=known.clone();unknown.runs=777;unknown.source_count=8;unknown.first_use=0;
+            let Recipe::Compute(c)=&mut unknown.recipe else {unreachable!()};c.learned=None;
+            for input in [vec![unknown.clone(),known.clone()],vec![known.clone(),unknown.clone()]] {
+                let mut book=Book::default();for row in input {book.insert(row);}
+                assert_eq!(book.len(),1,"missing learned is not an observed No or an additional version");
+                assert_eq!(book.records()[0],&known,"unknown evidence cannot inflate a known version");
+            }
+        }
+    }
+    #[test]
+    fn learning_and_partial_refine_only_observed_combinations() {
+        let known=compute();
+        let mut pools=known.clone();
+        let Recipe::Compute(c)=&mut pools.recipe else {unreachable!()};c.learned=Some(Learned::Pools(1));
+        let mut unknown=known.clone();
+        let Recipe::Compute(c)=&mut unknown.recipe else {unreachable!()};c.learned=None;c.partial=None;
+        for input in [vec![unknown.clone(),known.clone(),pools.clone()],vec![pools.clone(),known.clone(),unknown]] {
+            let mut book=Book::default();for row in input {book.insert(row);}
+            assert_eq!(book.len(),2,"both proven No and Pools survive, legacy unknown does not");
+        }
+        let mut only_partial=known.clone();
+        let Recipe::Compute(c)=&mut only_partial.recipe else {unreachable!()};c.learned=None;
+        let mut only_learning=pools.clone();
+        let Recipe::Compute(c)=&mut only_learning.recipe else {unreachable!()};c.partial=None;
+        let mut book=Book::default();for row in [only_partial,only_learning] {book.insert(row);}
+        assert_eq!(book.len(),2,"incomparable observations must not manufacture a fully known version");
+        assert!(book.records().iter().all(|r|r.recipe!=pools.recipe));
+        book.insert(pools.clone());
+        assert_eq!(book.len(),1,"one fully observed version supersedes both incomplete descriptions");
+        assert_eq!(book.records()[0],&pools);
+    }
+    #[test]
     fn per_shader_version_limit_skips_only_the_excess_and_continues() {
         let mut text=Vec::new();
         for n in 0..MAX_VARIANTS_PER_SHADER+1 {
@@ -916,7 +952,15 @@ mod tests {
             source_count: 1,
         };
         let bytes = encode_line(&row).unwrap();
-        assert_eq!(decode_line(&bytes), Some(row));
+        assert_eq!(decode_line(&bytes), Some(row.clone()));
         assert!(!String::from_utf8(bytes).unwrap().contains("address"));
+        let mut unknown=row.clone();
+        let Recipe::Graphics{vertex,pixel,..}=&mut unknown.recipe else {unreachable!()};
+        vertex.learned=None;pixel.as_mut().unwrap().learned=None;
+        for input in [vec![unknown.clone(),row.clone()],vec![row.clone(),unknown]] {
+            let mut book=Book::default();for r in input {book.insert(r);}
+            assert_eq!(book.len(),1,"both graphics stages refine missing learning independently");
+            assert_eq!(book.records()[0],&row);
+        }
     }
 }
