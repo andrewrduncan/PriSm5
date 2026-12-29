@@ -54,10 +54,32 @@ struct Created {
     rsrc2: u32,
     local: [u32; 3],
     modifier: u32,
+    registration: Option<u64>,
 }
 
 /// Compute programs by address, as their shader objects describe them.
 static CREATED: Mutex<Option<HashMap<u64, Created>>> = Mutex::new(None);
+fn remember_created(addr: u64, object: Option<Created>) {
+    let mut created=CREATED.lock();
+    if let Some(object)=object {created.get_or_insert_with(HashMap::new).insert(addr,object);}
+    else if let Some(map)=created.as_mut(){map.remove(&addr);}
+}
+fn current_created(addr: u64) -> Option<Created> {
+    let object=CREATED.lock().as_ref()?.get(&addr).copied()?;
+    (object.registration==guest_gpu::shader_metadata::shader_registration(addr)).then_some(object)
+}
+pub(super) fn created_matches(addr:u64, rsrc2:u32, local:[u32;3], modifier:u32) -> bool {
+    current_created(addr).is_some_and(|c|c.rsrc2==rsrc2 && c.local==local && c.modifier==modifier)
+}
+
+/// Exports to raster outputs identify graphics code even if a freed shader address still
+/// has an older compute object's registers. Keep it on the graphics recipe path.
+pub(super) fn graphics_program(addr:u64, code:&[rdna::Inst]) -> bool {
+    let graphics=code.iter().any(|i|i.name()==Some("exp") && matches!(i.exp_target(),0..=8|12..=15|32..=63));
+    if graphics {remember_created(addr,None);}
+    graphics
+}
+
 /// Shader objects the title created since `take_objects` last took them, by address, and when the
 /// last came.
 static NEW_OBJECTS: Mutex<(Option<std::collections::HashSet<u64>>, Option<std::time::Instant>)> = Mutex::new((None, None));
@@ -81,8 +103,7 @@ pub(super) fn new_objects() -> (usize, Option<std::time::Duration>) {
 /// dispatch modifier beside its address, None for a vertex or pixel program.
 pub(super) fn take_objects() -> Vec<(u64, Option<(u32, [u32; 3], u32)>)> {
     let new = NEW_OBJECTS.lock().0.take().unwrap_or_default();
-    let created = CREATED.lock();
-    let of = |a: u64| created.as_ref().and_then(|m| m.get(&a)).map(|c| (c.rsrc2, c.local, c.modifier));
+    let of = |a: u64| current_created(a).map(|c| (c.rsrc2, c.local, c.modifier));
     new.into_iter().map(|a| (a, of(a))).collect()
 }
 
@@ -1275,7 +1296,7 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
     if super::exec::compile_trace_on() {
         crate::info!("compile trace: compute object created for cs {addr:#x} at flip {}", super::FRAMES.load(Ordering::Relaxed));
     }
-    CREATED.lock().get_or_insert_with(HashMap::new).insert(addr, Created { rsrc2, local, modifier });
+    remember_created(addr,Some(Created {rsrc2,local,modifier,registration:guest_gpu::shader_metadata::shader_registration(addr)}));
     note_object(addr);
     if super::tune::precompile() >= 2 {
         // (A program in a loaded module's image first: its guess is made at once, `run`; the
@@ -1294,6 +1315,8 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
 /// at `addr`: learned graphics pipelines of its program are made once the
 /// other stage's program has an object too.
 pub fn created_graphics(addr: u64, pixel: bool) {
+    // The title may reuse a former compute program's address for graphics code.
+    remember_created(addr,None);
     GFX_OBJECTS[pixel as usize].fetch_add(1, Ordering::Relaxed);
     note_object(addr);
     if super::exec::compile_trace_on() {
@@ -1506,15 +1529,14 @@ fn worker() {
 /// with learned specs queued by its rank, graphics pipelines it completes
 /// queued by theirs.
 fn classify(addr: u64) {
-    let Ok(code_hash) = super::shaders::program_hash_uncached(addr) else {
+    let Ok((code,insts,code_hash)) = super::shaders::program_copy(addr) else {
         DONE[4].fetch_add(1, Ordering::Relaxed);
         return;
     };
+    graphics_program(addr,&insts);
     HASH_ADDR.lock().get_or_insert_with(HashMap::new).insert(code_hash, addr);
-    if shared::loading::active() {
-        if let Ok((code,h))=super::shaders::program_code(addr) {shared::loading::supplied(h,std::sync::Arc::new(code));}
-    }
-    let compute = CREATED.lock().as_ref().is_some_and(|m| m.contains_key(&addr));
+    if shared::loading::active() {shared::loading::supplied(code_hash,std::sync::Arc::new(code));}
+    let compute = current_created(addr).is_some();
     if compute {
         // (A program in a loaded module's image without learned specs: its guess, first.)
         let learned_rank = rank(code_hash);
@@ -1878,11 +1900,13 @@ fn in_module(addr: u64) -> bool {
 /// dispatches used before, and for its object's guess (`precompile` 3, or a
 /// program in a loaded module's image without learned specs: `in_module`).
 fn run(addr: u64) {
-    let Some(c) = CREATED.lock().as_ref().and_then(|m| m.get(&addr).copied()) else { return };
-    let Ok(code_hash) = super::shaders::program_hash(addr) else {
+    let Some(c) = current_created(addr) else { return };
+    let Ok((_,insts,code_hash)) = super::shaders::program_copy(addr) else {
         DONE[4].fetch_add(1, Ordering::Relaxed);
         return;
     };
+    if c.registration!=guest_gpu::shader_metadata::shader_registration(addr){return;}
+    if graphics_program(addr,&insts){classify(addr);return;}
     let seen = recipes(code_hash);
     super::shaders::seed_formats(code_hash, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
     let module_guess = seen.is_empty() && in_module(addr);
@@ -2150,7 +2174,7 @@ pub fn first_translation(addr: u64, insts: &[rdna::Inst], plan: &rdna::analysis:
         return;
     }
     STATS[FIRSTS].fetch_add(1, Ordering::Relaxed);
-    let Some(c) = CREATED.lock().as_ref().and_then(|m| m.get(&addr).copied()) else { return };
+    let Some(c) = current_created(addr) else { return };
     STATS[WITH_OBJECT].fetch_add(1, Ordering::Relaxed);
     let k = if c.modifier & (1 << 15) != 0 { 0 } else { 2 } + if actual.wave64 { 0 } else { 1 };
     MODIFIER[k].fetch_add(1, Ordering::Relaxed);
@@ -3748,5 +3772,36 @@ mod corpus_tests {
         let serial = run(1);
         assert_eq!(serial.len(), 37);
         assert_eq!(run(4), serial);
+    }
+}
+
+#[cfg(test)]
+mod creation_stage_tests {
+    use super::*;
+    #[test]
+    fn exported_program_reenters_graphics_preparation_instead_of_compute_guessing() {
+        let addr=0x7fff_1001_0000;
+        remember_created(addr,Some(Created{rsrc2:0x9c,local:[64,1,1],modifier:0x8001,registration:None}));
+        let code=rdna::decode_program(&[0xf800_00cf,0x0302_0100,0xbf81_0000]).unwrap();
+        assert!(graphics_program(addr,&code));
+        assert!(current_created(addr).is_none());
+        let null=rdna::decode_program(&[0xf800_0890,0,0xbf81_0000]).unwrap();
+        assert!(!graphics_program(addr,&null));
+    }
+    #[test]
+    fn graphics_registration_replaces_old_compute_registers() {
+        let addr=0x7fff_1000_0000;
+        guest_gpu::shader_metadata::register_shader(addr,0,64,Default::default);
+        remember_created(addr,Some(Created{rsrc2:0x9c,local:[64,1,1],modifier:0x8001,registration:guest_gpu::shader_metadata::shader_registration(addr)}));
+        assert!(created_matches(addr,0x9c,[64,1,1],0x8001));
+        guest_gpu::shader_metadata::register_shader(addr,2,128,Default::default);
+        assert!(current_created(addr).is_none(),"a new registration must invalidate compute metadata even before its notification");
+        remember_created(addr,None);
+        assert!(!CREATED.lock().as_ref().unwrap().contains_key(&addr));
+        guest_gpu::shader_metadata::register_shader(addr,0,96,Default::default);
+        remember_created(addr,Some(Created{rsrc2:4,local:[32,1,1],modifier:0,registration:guest_gpu::shader_metadata::shader_registration(addr)}));
+        assert!(created_matches(addr,4,[32,1,1],0));
+        assert!(!created_matches(addr,0x9c,[64,1,1],0x8001));
+        remember_created(addr,None);
     }
 }

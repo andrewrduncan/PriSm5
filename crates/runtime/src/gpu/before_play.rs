@@ -248,7 +248,9 @@ pub(crate) fn build_list() -> Vec<Ahead> {
         let Ok((code,insts,hash))=super::shaders::program_copy(addr) else {continue};
         let code=Arc::new(code);
         if super::precompile::shared::loading::active(){super::precompile::shared::loading::supplied(hash,code.clone());}
+        let object=object.filter(|_|!super::precompile::graphics_program(addr,&insts));
         let Some((rsrc2,local,modifier))=object else {words.insert(hash,code.len());drawn.push((hash,addr));continue};
+        if !super::precompile::created_matches(addr,rsrc2,local,modifier){continue;}
         let (specs,known)=wanted_builds(addr,&code,&insts,hash,rsrc2,local,modifier);
         for (n,spec) in specs.into_iter().enumerate() {
             let key=super::shaders::key_for_spec(hash,&spec);

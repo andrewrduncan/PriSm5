@@ -7,6 +7,8 @@
 use super::vulkan::{Vulkan, access, aspects, compare_op, cull_mode, descriptor_type, filter, front_face, image_barrier, layout, memory_barrier, stencil_face, stencil_op, subresources, topology};
 use super::*;
 use ash::vk;
+#[path = "spirv_admission.rs"]
+mod spirv_admission;
 
 fn ctx() -> &'static crate::gpu::vk::Ctx {
     crate::gpu::vk::ctx()
@@ -816,6 +818,7 @@ impl GpuBackend for Vulkan {
 /// The Vulkan structures (bindings, push constant ranges, flags) are the ones the store's
 /// fingerprints were made of before the contract existed, so stored pipelines stay valid.
 fn build_compute(b: &ComputeBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout>, String> {
+    spirv_admission::compute(b.spirv)?;
     use crate::gpu::exec::fastpipe;
     use crate::gpu::pcache::CreateMode;
     use std::sync::atomic::Ordering;
