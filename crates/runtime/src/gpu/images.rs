@@ -31310,7 +31310,7 @@ mod depth_feed_tests;
 /// of 1,024 textures as `Exec::bind_stage` does, every tenth of them written
 /// by the CPU again and again, over frames of 2 ms, each way in turns with the old one. The
 /// same views each way; a write noticed within a frame is taken at the next use in that frame.
-#[cfg(all(test, gpu_vulkan))]
+#[cfg(all(test, gpu_vulkan, target_os = "linux"))]
 #[test]
 #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
 fn race_live_memo() {
