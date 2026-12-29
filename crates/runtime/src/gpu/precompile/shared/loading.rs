@@ -280,6 +280,37 @@ mod tests {
         plan.inst_res.remove(&first_pc);
         assert!(rebind(&plan,&bindings).is_none(),"lost site must fall back");
     }
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "needs Vulkan capabilities; run through evo-turn and gpu.lock"]
+    fn reconstructed_compute_matches_the_ordinary_key_and_spirv() {
+        crate::hle::kernel::time::init();
+        crate::gpu::vk::init().unwrap();
+        let words=[0xe030_0000,0x8000_0001,0xbf81_0000];
+        let h=crate::gpu::shaders::hash_words(&words);
+        let insts=rdna::decode_program(&words).unwrap();
+        crate::gpu::shaders::note_program(&words,&insts,h);
+        let mode=crate::gpu::shaders::gpu_loads(h);
+        let lengths=crate::gpu::shaders::gpu_lengths();
+        let plan=rdna::analysis::analyze_opts(&insts,4,0,mode,lengths);
+        assert_eq!(plan.resources.len(),1);
+        let resources=vec![ResSpec::Buffer{format:0,dst_sel:0}];
+        let mut ordinary=crate::gpu::shaders::compute_spec(0,h,8,[1,1,1],true,resources,false);
+        crate::gpu::shaders::key_learned_spec(h,&insts,&plan,&mut ordinary);
+        let record=compute_record(h,&ordinary,&words,&[(mode,lengths)],0).unwrap();
+        let bytes=wire::encode_line(&record).unwrap();
+        let wire::Recipe::Compute(c)=wire::decode_line(&bytes).unwrap().recipe else{panic!("compute");};
+        let reconstructed=compute_spec(&c,&words,h,0).unwrap();
+        let expected=crate::gpu::shaders::dispatch_variants(ordinary);
+        assert_eq!(reconstructed,expected,"current settings and resource ABI must agree");
+        for (a,b) in reconstructed.into_iter().zip(expected) {
+            let actual=crate::gpu::shaders::translate_code_for_spec(&words,h,a).unwrap();
+            let unchanged=rdna::translate::translate(&insts,&plan,&b).unwrap();
+            assert_eq!(&*actual.spirv(),&unchanged.spirv,"same shader, byte-identical module");
+        }
+        let mut wrong=c;wrong.code=wire::Fingerprint::of_words(&[0xbf810000]).unwrap();
+        assert!(compute_spec(&wrong,&words,h,0).is_none(),"fingerprint mismatch must use the ordinary fallback");
+    }
     #[test]
     fn approved_assets_have_only_known_fields() {
         for (_,text) in SHIPPED {
