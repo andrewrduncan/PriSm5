@@ -31,7 +31,7 @@ impl Name {
         if !hex16(key) { return None; }
         let rest = stem.get(17..)?;
         let (variant, contract) = rest.split_once(".x").map_or((rest, None), |(a,b)| (a, Some(b)));
-        if !variant.is_empty() && !variant.strip_prefix('-').is_some_and(hex16) { return None; }
+        if !variant.is_empty() && !variant.strip_prefix('.').is_some_and(hex16) { return None; }
         if contract.is_some_and(|s| !hex16(s)) || !self.binary && !rest.is_empty() { return None; }
         Some((kind, u64::from_str_radix(key, 16).ok()?))
     }
@@ -351,6 +351,24 @@ mod tests {
         assert_eq!(keys,HashSet::from([('g',2)]));assert_eq!(opens,0);
         std::fs::remove_dir_all(&f.c.binaries).unwrap();
         assert!(scan(&f.c,&loaded).unwrap().0.is_empty());
+    }
+    #[test]
+    fn renderer_variant_names_remain_present_without_rebuilding() {
+        let f=fixture();
+        for key in 1..=4 {
+            let base=pipeline(&f.c,key);
+            let path=if key%2==0 { f.c.binaries.join(variant_name('g',key,key)) } else { f.c.path(&base) };
+            let path=if key>=3 { contract_path(&path,f.c.global.as_ref().unwrap()) } else { path };
+            if path!=f.c.path(&base) { std::fs::rename(f.c.path(&base),&path).unwrap(); }
+            let name=f.c.name(&path).expect("the renderer's own published filename");
+            assert_eq!(name.key(),Some(('g',key)));
+        }
+        let (keys,rows,opens)=scan(&f.c,&HashMap::new()).unwrap();
+        assert_eq!(keys,HashSet::from([('g',1),('g',2),('g',3),('g',4)]));
+        assert_eq!((rows.len(),opens),(4,4));
+        let known=rows.into_iter().map(|r|(r.file.clone(),r)).collect();
+        let (keys,rows,opens)=scan(&f.c,&known).unwrap();
+        assert_eq!((keys.len(),rows.len(),opens),(4,0,0));
     }
     #[test]
     fn an_interrupted_receipt_recovers_the_finished_variant_only() {
