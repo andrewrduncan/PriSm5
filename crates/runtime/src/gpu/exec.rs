@@ -6589,7 +6589,7 @@ pub fn inflight_stats() -> (u64, u64, u64) {
 /// use noted, `pipeuse`).
 fn cached_compute_pipe(p: &Prepared) -> Option<Pipe> {
     let key = push_key(p.tr.key, push_fits(&[p]));
-    pipe_lookup(&PIPES, false, key, |k| super::pipeuse::note_with(k, || super::precompile::used::compute(&p.tr.0)))
+    pipe_lookup(&PIPES, false, key, |k| super::pipeuse::note_with(k, || super::precompile::used::compute(k, &p.tr.0)))
 }
 
 /// Background compiles of particle programs' pipelines (`tune
@@ -6948,7 +6948,8 @@ pub(crate) fn compile_trace_on() -> bool {
 fn compute_pipe(p: &Prepared) -> Result<Pipe, String> {
     let r = compute_pipe_with(&p.tr.0, p.addr, &std::cell::Cell::new(false), true);
     if r.is_ok() {
-        super::pipeuse::note_with(push_key(p.tr.key, push_fits_tr(&p.tr)), || super::precompile::used::compute(&p.tr.0));
+        let key = push_key(p.tr.key, push_fits_tr(&p.tr));
+        super::pipeuse::note_with(key, || super::precompile::used::compute(key, &p.tr.0));
     }
     r
 }

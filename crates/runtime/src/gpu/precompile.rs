@@ -740,7 +740,7 @@ pub(crate) fn note_compute_pipeline(addr: u64, tr: &super::shaders::Translated) 
     if addr == 0 {
         return;
     }
-    let Some((h, sh)) = kept_compute(tr) else { return };
+    let Ok((h, sh)) = kept_compute(tr) else { return };
     load();
     {
         let mut g = EXACT.lock();
@@ -757,21 +757,24 @@ pub(crate) fn note_compute_pipeline(addr: u64, tr: &super::shaders::Translated) 
     EXACT_CV.notify_one();
 }
 
-/// The code hash and spec hash a compute version is kept under; None: not one to keep.
-fn kept_compute(tr: &super::shaders::Translated) -> Option<(u64, u64)> {
+/// The code hash and spec hash a compute version is kept under; else why it is not kept.
+fn kept_compute(tr: &super::shaders::Translated) -> Result<(u64, u64), &'static str> {
     if tr.spec.stage != rdna::translate::Stage::Compute || !local_ok(tr.spec.cs_local_size) {
-        return None;
+        return Err("not a compute program with a workgroup size of the console's");
     }
     // (Not a diagnosis's variants: probes, dumps, outlier counts, exact ballasts; the review of
     // 2026-11-21.)
     let d = &tr.spec;
     if d.probe.is_some() || d.dump.is_some() || d.outlier.is_some() || d.mark_twice || d.touch_twice || d.part_twice || d.pt_linear || d.dep_loads || d.marks_untouched {
-        return None;
+        return Err("a diagnosis's variant");
     }
     let sh = spec_hash_of(&tr.spec);
     let plan_key = tr.key ^ sh.rotate_left(1);
     let h = crate::gpu::shaders::unsalted(plan_key ^ (tr.spec.user_sgprs as u64) << 48 ^ (tr.spec.user_base as u64) << 56);
-    (!crate::gpu::shaders::data_waiter(h)).then_some((h, sh))
+    if crate::gpu::shaders::data_waiter(h) {
+        return Err("its program was found waiting for data, so its form is this session's own");
+    }
+    Ok((h, sh))
 }
 
 /// The exact specs waiting for their code and line (`note_compute_pipeline`).
@@ -1797,29 +1800,29 @@ fn gfx_record_line() -> String {
         GFX_RECORDED.load(Ordering::Relaxed), if learning() { "on" } else { "off" })
 }
 
-/// The recipe of the pipeline of these stages, with its vertex stage's fused source; None: one the
-/// lists cannot say.
-fn gfx_recipe(vs: (&super::shaders::Translated, u64), ps: Option<&super::shaders::Translated>, state: &super::exec::GfxState) -> Option<(GfxRecipe, Option<(super::shaders::FusedCode, u64)>)> {
+/// The recipe of the pipeline of these stages, with its vertex stage's fused source; else why
+/// the lists cannot say it.
+fn gfx_recipe(vs: (&super::shaders::Translated, u64), ps: Option<&super::shaders::Translated>, state: &super::exec::GfxState) -> Result<(GfxRecipe, Option<(super::shaders::FusedCode, u64)>), &'static str> {
     // (The hash of the code the stage was translated from, not of what its address holds by now: a
     // title may load another program there while the pipeline is made. The list then named a
     // vertex program as a pixel stage, which every later start made ahead.)
     let code = |t: &super::shaders::Translated| super::shaders::unsalted(t.program_hash);
     let (vs_hash, ps_hash) = (code(vs.0), ps.map_or(0, code));
     let source = super::shaders::fused_code(vs.1, vs_hash);
-    if vs.0.spec.fused_back != 0 && source.is_none() { GFX_NOT_RECORDED[0].fetch_add(1, Ordering::Relaxed); return None; }
-    let vs_seen = StageSeen::recorded(vs.0, vs_hash, source.map(|s| s.0))?;
+    if vs.0.spec.fused_back != 0 && source.is_none() { GFX_NOT_RECORDED[0].fetch_add(1, Ordering::Relaxed); return Err("its joined vertex program's parts are not known"); }
+    let vs_seen = StageSeen::recorded(vs.0, vs_hash, source.map(|s| s.0)).ok_or("its vertex stage's settings do not come back from text")?;
     let ps_seen = match ps {
-        Some(p) => Some(StageSeen::recorded(p, ps_hash, None)?),
+        Some(p) => Some(StageSeen::recorded(p, ps_hash, None).ok_or("its pixel stage's settings do not come back from text")?),
         None => None,
     };
     let r = GfxRecipe { vs: vs_hash, vs_seen, ps: ps_hash, ps_seen, state: *state };
-    Some((r, source))
+    Ok((r, source))
 }
 
 /// A graphics pipeline was created on a draw's path (`exec::draw`): its
 /// stages' specs and state are learned (once).
 pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&super::shaders::Translated, u64)>, state: &super::exec::GfxState) {
-    let Some((r, source)) = gfx_recipe(vs, ps.map(|p| p.0), state) else { return };
+    let Ok((r, source)) = gfx_recipe(vs, ps.map(|p| p.0), state) else { return };
     let (vs_hash, ps_hash) = (r.vs, r.ps);
     let new = gfx_learned(|g| {
         if g.set.contains(&r) {
@@ -3044,7 +3047,7 @@ pub fn status() -> String {
             l[4],
             l[2],
             l[5],
-            super::pipeuse::line(),
+            format!("{}\n    {}", super::pipeuse::line(), used::line()),
             super::exec::pipe_evict_line()
         )
     } else {

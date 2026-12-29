@@ -5228,7 +5228,7 @@ impl Exec {
                         p
                     }
                 };
-                super::super::pipeuse::note_with(hkey, || super::super::precompile::used::graphics((&vs.tr.0, vs.addr), ps.as_ref().map(|p| &p.tr.0), gfx_state(&key)));
+                super::super::pipeuse::note_with(hkey, || super::super::precompile::used::graphics(hkey, (&vs.tr.0, vs.addr), ps.as_ref().map(|p| &p.tr.0), gfx_state(&key)));
                 if super::super::tune::odd_formats() == 2 && (shaders::odd_formats(&vs.tr.spec.resources) || ps.as_ref().is_some_and(|p| shaders::odd_formats(&p.tr.spec.resources))) {
                     crate::gpu::compile::note_odd_draw(hkey, made_here);
                 }

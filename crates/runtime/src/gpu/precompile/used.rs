@@ -8,6 +8,8 @@
 //! session only leaves references here (`pipeuse::note_with`); the text is made by the thread that
 //! writes the uses, every 10 s, and at the session's end.
 //!
+//! A pipeline whose version the lists cannot say is named in the log with its key and the reason.
+//!
 //! `DS_USED_VERSIONS=0`: none recorded.
 
 use super::*;
@@ -21,7 +23,9 @@ enum Use {
     Graphics { vs: Tr, vs_addr: u64, ps: Option<Tr>, state: Box<crate::gpu::exec::GfxState> },
 }
 
-static USES: Mutex<Vec<Use>> = Mutex::new(Vec::new());
+static USES: Mutex<Vec<(u64, Use)>> = Mutex::new(Vec::new());
+/// Pipelines first used this session, and those of them without a line.
+static COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// The hashes of the lines the file has. Held while uses are written.
 static KNOWN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
@@ -30,28 +34,28 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_USED_VERSIONS").ok().as_deref() != Some("0"))
 }
 
-/// A dispatch ran the pipeline of `tr`, for the first time this session.
+/// A dispatch ran the pipeline `key` of `tr`, for the first time this session.
 #[cold]
-pub(crate) fn compute(tr: &Tr) {
+pub(crate) fn compute(key: u64, tr: &Tr) {
     if on() {
-        USES.lock().push(Use::Compute(tr.clone()));
+        USES.lock().push((key, Use::Compute(tr.clone())));
     }
 }
 
-/// A draw ran the pipeline of these stages, for the first time this session.
+/// A draw ran the pipeline `key` of these stages, for the first time this session.
 #[cold]
-pub(crate) fn graphics(vs: (&Tr, u64), ps: Option<&Tr>, state: crate::gpu::exec::GfxState) {
+pub(crate) fn graphics(key: u64, vs: (&Tr, u64), ps: Option<&Tr>, state: crate::gpu::exec::GfxState) {
     if on() {
-        USES.lock().push(Use::Graphics { vs: vs.0.clone(), vs_addr: vs.1, ps: ps.cloned(), state: Box::new(state) });
+        USES.lock().push((key, Use::Graphics { vs: vs.0.clone(), vs_addr: vs.1, ps: ps.cloned(), state: Box::new(state) }));
     }
 }
 
-/// The version's line in the shader lists; None: a diagnosis's, or one the lists cannot say.
-fn text(u: &Use) -> Option<String> {
+/// The version's line in the shader lists, else why it has none.
+fn text(u: &Use) -> Result<String, &'static str> {
     match u {
         Use::Compute(tr) => {
             let (h, sh) = kept_compute(tr)?;
-            Some(exact_line(h, sh, &tr.spec))
+            Ok(exact_line(h, sh, &tr.spec))
         }
         Use::Graphics { vs, vs_addr, ps, state } => gfx_recipe((vs, *vs_addr), ps.as_deref(), state).map(|(r, _)| format_gfx(&r)),
     }
@@ -85,7 +89,26 @@ pub(crate) fn flush() {
     if uses.is_empty() {
         return;
     }
-    write(&path, &mut have, uses.iter().filter_map(text));
+    let mut lines = Vec::new();
+    for (key, u) in &uses {
+        match text(u) {
+            Ok(line) => lines.push(line),
+            Err(why) => {
+                COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                let kind = if matches!(u, Use::Compute(_)) { "compute" } else { "graphics" };
+                crate::info!("gpu: used {kind} pipeline {key:016x} is not in the list of used versions: {why}");
+            }
+        }
+    }
+    COUNTS[0].fetch_add(uses.len() as u64, Ordering::Relaxed);
+    write(&path, &mut have, lines.into_iter());
+}
+
+/// Status line part.
+pub(crate) fn line() -> String {
+    let [used, without] = [0, 1].map(|i| COUNTS[i].load(Ordering::Relaxed));
+    let lines = KNOWN.try_lock().and_then(|k| k.as_ref().map(HashSet::len));
+    format!("used shader versions: {used} pipelines first used this session, {without} of them without a line; {} lines in all", lines.map_or("?".into(), |n| n.to_string()))
 }
 
 fn write(path: &std::path::Path, have: &mut Option<HashSet<u64>>, lines: impl Iterator<Item = String>) {
