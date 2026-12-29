@@ -638,6 +638,12 @@ fn init_inner() -> Result<(), String> {
         );
         let (pdev, qf, props) = chosen.or(fallback).ok_or("no Vulkan device with graphics+compute")?;
         OWN_MEMORY.store(props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU, std::sync::atomic::Ordering::Relaxed);
+        // Shared-memory sweep: 512 KiB gave 16.3 FPS against 11.1 at 8 MiB;
+        // keeping the smaller copies preserved lighting in all six sampled pictures.
+        let pre_max_override = std::env::var_os("DS_PRE_MAX");
+        if let Some(limit) = pre_max_device_default(own_memory(), pre_max_override.as_deref()) {
+            super::tune::set_default("pre_max", limit);
+        }
         let device_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
         // (The design decides the translation's subgroup modes: `shaders::plain_modes`.)
         let checked = modes_checked_on(props.vendor_id, props.device_id);
@@ -4342,6 +4348,18 @@ mod validation_switch_tests {
     }
 
     #[test]
+    fn shared_memory_copy_default_respects_device_and_environment() {
+        use std::ffi::OsStr;
+        assert_eq!(super::pre_max_device_default(false, None), Some(512 << 10));
+        assert_eq!(super::pre_max_device_default(true, None), None);
+        for value in ["0", "1048576", ""] {
+            let env = Some(OsStr::new(value));
+            assert_eq!(super::pre_max_device_default(false, env), None);
+            assert_eq!(super::pre_max_device_default(true, env), None);
+        }
+    }
+
+    #[test]
     fn explicit_zero_disables_validation() {
         use std::ffi::OsStr;
         assert!(!super::validation_requested(None));
@@ -4357,6 +4375,16 @@ pub static DEPTH_BOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 pub static FILL_NON_SOLID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device writes a fragment's stencil value (VK_EXT_shader_stencil_export, enabled with `tune msaa_real`).
 pub static STENCIL_EXPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Device-specific copy limit, only when neither a discrete card nor an environment override
+/// asks to keep the existing choice. Live `tune pre_max` can still replace this boot default.
+fn pre_max_device_default(own_memory: bool, env: Option<&std::ffi::OsStr>) -> Option<u64> {
+    if own_memory || env.is_some() {
+        None
+    } else {
+        Some(512 << 10)
+    }
+}
 
 /// Whether the device taken has video memory of its own (a discrete card): the mirror's slots
 /// are on by default there alone (`resident::slots_wanted`).
