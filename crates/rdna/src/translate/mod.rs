@@ -8115,12 +8115,22 @@ fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -
 /// that ordered them; 2: also, LDS is then no reason to run in lockstep. `DS_LANE_SPILLS`, else
 /// what the backend asked for ([`set_lane_spills`]), else 0 (Vulkan: not measured there).
 fn lane_spills_part() -> u32 {
+    #[cfg(test)]
+    if let Some(v) = LANE_SPILLS_HERE.with(|c| c.get()) {
+        return v;
+    }
     static SAID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     SAID.get_or_init(|| std::env::var("DS_LANE_SPILLS").ok().and_then(|v| v.trim().parse().ok()))
         .unwrap_or_else(|| if cfg!(test) { 2 } else { LANE_SPILLS.load(std::sync::atomic::Ordering::Relaxed) })
 }
 
 static LANE_SPILLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own choice of `DS_LANE_SPILLS` (tests run with 2 otherwise).
+    static LANE_SPILLS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
 
 /// The backend's choice of `DS_LANE_SPILLS`, made before its first translation. Metal: 2 (nine of
 /// Galactic Racer's programs in 24 to 42% less time on an M4 Max, 2026-12-29).
@@ -11398,6 +11408,41 @@ pub(crate) mod tests {
         spec.cs_local_size = [64, 1, 1];
         let two = translate(&code, &plan, &spec).unwrap();
         assert!(shared(&two) > 0 && !barrier_scopes(&two.spirv).is_empty());
+    }
+
+    /// Where no backend asks for private spills (`lane_spills_part` 0: Vulkan), a single wave's
+    /// spills stay in workgroup memory, ordered as any LDS access, and LDS keeps it in lockstep.
+    #[test]
+    fn a_waves_spills_stay_memory_where_not_asked_for() {
+        use crate::asm::{Asm, Src::*};
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", crate::OP_M0, I(0));
+        a.vop1("v_mov_b32", 2, I(1));
+        a.ds("ds_write_addtid_b32", 0, 0, 2, 0, 0);
+        a.ds("ds_write_addtid_b32", 0, 0, 2, 0, 128);
+        a.ds("ds_read_addtid_b32", 3, 0, 0, 0, 0);
+        a.end();
+        let code = crate::decode_program(&a.words()).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = cs_spec([32, 1, 1]);
+        spec.wave64 = false;
+        spec.cs_rsrc2 = 1 << 15;
+        let shared = |o: &Output| {
+            let m = rspirv::dr::load_words(&o.spirv).unwrap();
+            m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Variable && i.operands[0] == Operand::StorageClass(StorageClass::Workgroup)).count()
+        };
+        let with = |part: u32| {
+            LANE_SPILLS_HERE.with(|c| c.set(Some(part)));
+            let o = translate(&code, &plan, &spec);
+            LANE_SPILLS_HERE.with(|c| c.set(None));
+            let o = o.unwrap();
+            spirv_val(&o.spirv).unwrap();
+            (o.lockstep, shared(&o) > 0, !barrier_scopes(&o.spirv).is_empty())
+        };
+        // What a backend that asks for nothing gets.
+        assert_eq!(LANE_SPILLS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(with(0), (true, true, true));
+        assert_eq!(with(2), (false, false, false));
     }
 
     /// A single wave whose mask is read whole needs no workgroup barrier or memory where the
