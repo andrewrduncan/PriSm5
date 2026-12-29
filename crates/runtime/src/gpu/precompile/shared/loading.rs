@@ -9,13 +9,14 @@ const SHIPPED: &[(&str, &str)] = &[];
 
 #[derive(Default)]
 struct Catalog {
+    revision: u64,
     compute: BTreeMap<wire::Fingerprint, Vec<(u32, wire::Compute)>>,
     graphics: Vec<wire::Record>,
     graphics_by_code: BTreeMap<wire::Fingerprint, Vec<usize>>,
 }
 impl Catalog {
     fn from_book(book: wire::Book) -> Self {
-        let mut out = Self::default();
+        let mut out = Self { revision: book_revision(&book).unwrap_or(0), ..Self::default() };
         for mut r in book.records().into_iter().cloned() {
             // The queue reserves the high bit for its own startup flag.
             r.first_use = r.first_use.min(super::super::STARTUP - 1);
@@ -44,6 +45,19 @@ impl Catalog {
         self.compute.contains_key(&fp) || self.graphics_by_code.contains_key(&fp)
     }
 }
+// This is an inventory identity, not a translator or driver identity. A list
+// update must not inherit a "done" record containing only the old guesses.
+fn book_revision(book: &wire::Book) -> io::Result<u64> {
+    if book.is_empty() { return Ok(0); }
+    let mut bytes = Vec::new();
+    wire::write(book,&mut bytes)?;
+    let mut hash = dsconfig::sha::Sha256::new()?;
+    hash.update(b"P5RECIPES1\0")?;
+    hash.update(&bytes)?;
+    Ok(u64::from_le_bytes(hash.finish()?[..8].try_into().unwrap()).max(1))
+}
+pub(crate) fn revision() -> u64 { CATALOG.get().map_or(0,|c|c.revision) }
+
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
 
 /// Called for both normal execution and the app's preparation, before workers.
@@ -187,26 +201,37 @@ fn rebind(plan: &Plan, bindings: &[wire::Binding]) -> Option<Vec<ResSpec>> {
     resources.into_iter().collect()
 }
 
-fn compute_spec(c: &wire::Compute, code: &[u32], h: u64, addr: u64) -> Option<Vec<Spec>> {
-    if wire::Fingerprint::of_words(code).ok()? != c.code {
-        return None;
+fn compute_rows(rows: &[&wire::Compute], code: &[u32], h:u64, addr:u64) -> Vec<Spec> {
+    if code.len() > 1<<18 || crate::gpu::shaders::hash_words(code) != h { return Vec::new(); }
+    let Ok(fp) = wire::Fingerprint::of_words(code) else {return Vec::new()};
+    let Ok(insts) = rdna::decode_program(code) else {return Vec::new()};
+    crate::gpu::shaders::note_program(code,&insts,h);
+    let mut plans = BTreeMap::new();
+    let mut ready = Vec::new();
+    for &c in rows {
+        if c.code != fp {continue;}
+        let users = ((c.rsrc2>>1)&31).min(16) as u16;
+        let plan = plans.entry(users).or_insert_with(|| rdna::analysis::analyze_opts(&insts,users,0,crate::gpu::shaders::gpu_loads(h),crate::gpu::shaders::gpu_lengths()));
+        if let Some(resources) = rebind(plan,&c.bindings) {ready.push((c,users,resources));}
     }
-    let insts = rdna::decode_program(code).ok()?;
-    let users = ((c.rsrc2 >> 1) & 31).min(16) as u16;
-    let plan = rdna::analysis::analyze_opts(
-        &insts,
-        users,
-        0,
-        crate::gpu::shaders::gpu_loads(h),
-        crate::gpu::shaders::gpu_lengths(),
-    );
-    let resources = rebind(&plan, &c.bindings)?;
-    crate::gpu::shaders::note_program(code, &insts, h);
-    let mut spec = crate::gpu::shaders::compute_spec(
-        addr, h, c.rsrc2, c.local, c.wave64, resources, c.batched,
-    );
-    crate::gpu::shaders::key_learned_spec(h, &insts, &plan, &mut spec);
-    Some(crate::gpu::shaders::dispatch_variants(spec))
+    // As for the player's learned records: seed the whole set together. Seeding
+    // one row at a time would incorrectly call a format single-valued.
+    let resources: Vec<&[ResSpec]> = ready.iter().map(|(_,_,r)|r.as_slice()).collect();
+    crate::gpu::shaders::seed_formats(h,&resources);
+    let mut out = Vec::new();
+    for (c,users,resources) in ready {
+        let mut spec=crate::gpu::shaders::compute_spec(addr,h,c.rsrc2,c.local,c.wave64,resources,c.batched);
+        crate::gpu::shaders::key_learned_spec(h,&insts,&plans[&users],&mut spec);
+        for spec in crate::gpu::shaders::dispatch_variants(spec) {
+            if !out.contains(&spec) {out.push(spec);}
+        }
+    }
+    out
+}
+#[cfg(test)]
+fn compute_spec(c:&wire::Compute,code:&[u32],h:u64,addr:u64)->Option<Vec<Spec>> {
+    let specs=compute_rows(&[c],code,h,addr);
+    (!specs.is_empty()).then_some(specs)
 }
 
 #[derive(Default)]
@@ -256,30 +281,12 @@ pub(crate) fn supplied(h: u64, code: Arc<Vec<u32>>) {
     }
 }
 
-pub(crate) fn compute(h: u64, code: &[u32], addr: u64) -> Vec<Spec> {
-    let Some(catalog) = CATALOG.get() else {
-        return Vec::new();
-    };
-    if catalog.compute.is_empty()
-        || code.len() > 1 << 18
-        || crate::gpu::shaders::hash_words(code) != h
-    {
-        return Vec::new();
-    }
-    let Ok(fp) = wire::Fingerprint::of_words(code) else {
-        return Vec::new();
-    };
-    let mut specs = Vec::new();
-    for (_, c) in catalog.compute.get(&fp).into_iter().flatten() {
-        if let Some(found) = compute_spec(c, code, h, addr) {
-            for spec in found {
-                if !specs.contains(&spec) {
-                    specs.push(spec);
-                }
-            }
-        }
-    }
-    specs
+pub(crate) fn compute(h:u64,code:&[u32],addr:u64)->Vec<Spec> {
+    let Some(catalog)=CATALOG.get().filter(|c|!c.compute.is_empty()) else{return Vec::new()};
+    let Ok(fp)=wire::Fingerprint::of_words(code) else{return Vec::new()};
+    let rows:Vec<&wire::Compute>=catalog.compute.get(&fp).into_iter().flatten().map(|(_,c)|c).collect();
+    if rows.is_empty(){return Vec::new();}
+    compute_rows(&rows,code,h,addr)
 }
 
 pub(crate) fn active() -> bool {
@@ -362,6 +369,7 @@ fn stage_spec(
         return None;
     }
     let insts = rdna::decode_program(words).ok()?;
+    crate::gpu::shaders::note_program(words, &insts, h);
     let plan = rdna::analysis::analyze_opts(
         &insts,
         s.users as u16,
@@ -370,7 +378,6 @@ fn stage_spec(
         crate::gpu::shaders::gpu_lengths(),
     );
     let resources = rebind(&plan, &s.bindings)?;
-    crate::gpu::shaders::note_program(words, &insts, h);
     let mut spec = if vertex {
         crate::gpu::shaders::vertex_spec(
             0,

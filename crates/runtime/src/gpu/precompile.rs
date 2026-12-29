@@ -1840,7 +1840,7 @@ fn run(addr: u64) {
     // alone was the measuring variant: the face encoder cs 0x8026f4100 waited 2.8 s at a new
     // player's first load for its plain one, compiled by a scan 280 ms before its dispatch,
     // its object made 6.9 s before; 2026-11-19).
-    if !shared_known && (super::tune::precompile() >= 3 || module_guess) {
+    if !GUESSES_ELSEWHERE.load(Ordering::Relaxed) && !shared_known && (super::tune::precompile() >= 3 || module_guess) {
         let user_sgprs = ((c.rsrc2 >> 1) & 0x1F).min(16) as u16;
         if let Ok((insts, plan, _)) = super::shaders::stage_plan(addr, user_sgprs, 0) {
             let builds = super::shaders::object_builds(addr, &insts, &plan, code_hash, c.rsrc2, c.local, c.modifier);

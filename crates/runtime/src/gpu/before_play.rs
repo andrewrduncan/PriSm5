@@ -109,7 +109,11 @@ enum Made {
 
 /// A program as an object describes it (another's registers make another key).
 fn object_id(hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> u64 {
-    super::shaders::hash_words(&[hash as u32, (hash >> 32) as u32, rsrc2, local[0], local[1], local[2], modifier])
+    let id = super::shaders::hash_words(&[hash as u32, (hash >> 32) as u32, rsrc2, local[0], local[1], local[2], modifier]);
+    inventory_id(id,super::precompile::shared::loading::revision())
+}
+fn inventory_id(id:u64,revision:u64)->u64 {
+    if revision==0 {id} else {super::shaders::hash_words(&[id as u32,(id>>32) as u32,revision as u32,(revision>>32) as u32])}
 }
 
 /// A pipeline of the store: 'c' compute or 'g' graphics, and its key.
@@ -193,6 +197,7 @@ pub(crate) fn build_list() -> Vec<Ahead> {
     for (addr, object) in super::precompile::take_objects() {
         // (A program its title has unmapped again is left out.)
         let Ok((code, _, hash)) = super::shaders::program_copy(addr) else { continue };
+        super::precompile::shared::loading::supplied(hash,Arc::new(code.clone()));
         let Some((rsrc2, local, modifier)) = object else {
             words.insert(hash, code.len());
             drawn.push((hash, addr));
@@ -200,7 +205,8 @@ pub(crate) fn build_list() -> Vec<Ahead> {
         };
         let id = object_id(hash, rsrc2, local, modifier);
         if listed.insert(id) && !done(id) {
-            let why = if super::precompile::recorded(hash) { Why::Recorded } else { Why::Guess };
+            let shared = !super::precompile::shared::loading::compute(hash,&code,addr).is_empty();
+            let why = if shared || super::precompile::recorded(hash) { Why::Recorded } else { Why::Guess };
             list.push(Ahead { words: code.len(), why, what: What::Object { addr, hash, rsrc2, local, modifier } });
         }
     }
@@ -304,6 +310,13 @@ fn make(code: &[u32], hash: u64, spec: &Spec) -> (PreparationOutcome, Made) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_recipe_inventory_does_not_inherit_completed_guesses() {
+        assert_eq!(inventory_id(7,0),7);
+        assert_eq!(inventory_id(7,9),inventory_id(7,9));
+        assert_ne!(inventory_id(7,9),inventory_id(7,10));
+    }
 
     #[test]
     fn a_record_holds_for_its_own_translator_and_driver() {

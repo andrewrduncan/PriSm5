@@ -489,7 +489,9 @@ pub fn translation_fingerprint(src: &dsconfig::zar::Source) -> Result<String, St
     let fp = if crate::gpu::hal::translation().max_reconvergence { (fp ^ 0x4d52_4331).wrapping_mul(0x100_0000_01b3) } else { fp };
     // (So are modules declaring NaN, infinity and signed-zero preservation, `vk::nan_preserve`.)
     let fp = if crate::gpu::hal::translation().nan_preserve() { (fp ^ 0x4e50_5631 ^ crate::gpu::hal::translation().nan_preserve_widths as u64).wrapping_mul(0x100_0000_01b3) } else { fp };
-    Ok(format!("{fp:016x}-{}-r{PREPARATION_RULES}", items.len()))
+    let shared=super::precompile::shared::loading::revision();
+    let suffix=if shared==0 {String::new()} else {format!("-s{shared:016x}")};
+    Ok(format!("{fp:016x}-{}-r{PREPARATION_RULES}{suffix}", items.len()))
 }
 
 /// The game's shader bundle files the compute programs come from, in the order they are read:
@@ -549,7 +551,9 @@ pub fn translation_fingerprint_cached(src: &dsconfig::zar::Source, dir: Option<&
     // when it is on, the keys without it as they were.)
     let mr = if crate::gpu::hal::translation().max_reconvergence { " mr" } else { "" };
     let np = if crate::gpu::hal::translation().nan_preserve() { " np" } else { "" };
-    let key = format!("{build} {} {driver} r{PREPARATION_RULES} {h:016x}{mr}{np}", id.name);
+    let shared=super::precompile::shared::loading::revision();
+    let suffix=if shared==0 {String::new()} else {format!(" s{shared:016x}")};
+    let key = format!("{build} {} {driver} r{PREPARATION_RULES} {h:016x}{mr}{np}{suffix}", id.name);
     let file = dir.map(|d| d.join("fingerprint.txt"));
     if let Some(t) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
         let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
