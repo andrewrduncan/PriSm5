@@ -715,6 +715,28 @@ mod tests {
         }
     }
     #[test]
+    fn known_partial_supersedes_unknown_only_for_identical_other_settings() {
+        let known=compute();
+        let mut unknown=known.clone();unknown.runs=777;unknown.source_count=8;
+        let Recipe::Compute(c)=&mut unknown.recipe else {unreachable!()};c.partial=None;
+        for input in [vec![unknown.clone(),known.clone()],vec![known.clone(),unknown.clone()]] {
+            let mut book=Book::default();
+            for row in input {book.insert(row);}
+            assert_eq!(book.len(),1,"unknown is not another used version");
+            let rows=book.records();
+            assert_eq!(rows[0].recipe,known.recipe);
+            assert_eq!(rows[0].source_count,known.source_count,"unknown tail cannot prove exact-version source counts");
+            assert_eq!(rows[0].runs,known.runs);
+        }
+        let mut partial=known.clone();
+        let Recipe::Compute(c)=&mut partial.recipe else {unreachable!()};c.partial=Some(true);
+        let mut other=unknown.clone();
+        let Recipe::Compute(c)=&mut other.recipe else {unreachable!()};c.local=[32,1,1];
+        let mut book=Book::default();
+        for r in [unknown,known,partial,other] {book.insert(r);}
+        assert_eq!(book.len(),3,"two known used tails and a genuinely different unknown setting remain distinct");
+    }
+    #[test]
     fn per_shader_version_limit_skips_only_the_excess_and_continues() {
         let mut text=Vec::new();
         for n in 0..MAX_VARIANTS_PER_SHADER+1 {
