@@ -31314,7 +31314,7 @@ impl Exec {
         let before_barrier = super::bytecompare::last_barrier(self.cmd());
         // Normal end_rendering inserts a full barrier. Disclosed in every range;
         // no claim of an unchanged ordering experiment is made.
-        self.end_rendering();
+        super::bytecompare::diagnostic_split(|| self.end_rendering());
         for b in bounds {
             for mut r in b.byte_comparisons.drain(..) {
                 let (base,size)=super::bytecompare::source_location(&r);
