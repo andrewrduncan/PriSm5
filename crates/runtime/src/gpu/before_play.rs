@@ -40,6 +40,17 @@ pub(crate) struct Ahead {
     what: What,
 }
 
+impl Ahead {
+    /// The number that names what is built, for a trace: a compute program's code hash, or a
+    /// recorded graphics pipeline's own.
+    pub(crate) fn fingerprint(&self) -> (char, u64) {
+        match &self.what {
+            What::Recipe { id, .. } => ('g', *id),
+            What::Object { hash, .. } | What::Build { hash, .. } => ('c', *hash),
+        }
+    }
+}
+
 enum What {
     /// A recorded graphics pipeline, by its index and the number that names it.
     Recipe { index: usize, id: u64 },
