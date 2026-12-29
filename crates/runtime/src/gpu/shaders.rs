@@ -760,6 +760,16 @@ fn code_copy(addr: u64) -> Option<Vec<u32>> {
     copy_words(addr, code)
 }
 
+/// A copy of the program at `addr` up to its last instruction, decoded, with its code hash.
+pub(crate) fn program_copy(addr: u64) -> Result<(Vec<u32>, Vec<rdna::Inst>, u64), String> {
+    let mut code = code_copy(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?;
+    let insts = rdna::decode_program(&code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
+    let last = insts.last().ok_or("empty program")?;
+    code.truncate((last.pc / 4 + last.len as u32) as usize);
+    let hash = hash_words(&code);
+    Ok((code, insts, hash))
+}
+
 /// `words` (the slice at `addr`) copied by a read that fails instead of faulting (one call for
 /// every system); None where not all of it could be read.
 fn copy_words(addr: u64, words: &[u32]) -> Option<Vec<u32>> {
@@ -10092,7 +10102,26 @@ pub(crate) fn object_builds(addr: u64, insts: &[rdna::Inst], plan: &Plan, code_h
     if modifier & (1 << 5) != 0 && !thread_sized(addr) {
         make_partial(&mut guess);
     }
-    guess_views(guess)
+    let open = open_as_integers(&guess, insts, plan);
+    let mut builds = guess_views(guess);
+    builds.extend(open);
+    builds
+}
+
+/// The build with every image integer whose class nothing in the program tells (guessed Float);
+/// None: it tells all.
+fn open_as_integers(guess: &Spec, insts: &[rdna::Inst], plan: &Plan) -> Option<Spec> {
+    let mut other = guess_views(guess.clone()).into_iter().next()?;
+    let mut any = false;
+    for (r, s) in other.resources.iter_mut().enumerate() {
+        if let ResSpec::Image { class, .. } = s {
+            if plan.resources[r].kind == ResKind::Image && image_class_by_use(insts, plan, r) == (NumClass::Float, true) {
+                *class = NumClass::Uint;
+                any = true;
+            }
+        }
+    }
+    any.then_some(other)
 }
 
 /// Counts what a dispatch's cubes were bound as (`CUBES`).
@@ -10444,12 +10473,31 @@ fn vgpr_result(i: &rdna::Inst, n: &str) -> Option<u32> {
     (matches!(i.enc, rdna::Enc::Vop1 | rdna::Enc::Vop2 | rdna::Enc::Vop3 | rdna::Enc::Vop3p) && !n.starts_with("v_cmp") && !n.starts_with("v_readfirstlane") && !n.starts_with("v_readlane")).then(|| i.vdst() as u32)
 }
 
+/// The VGPRs a load that is no image's writes, by its name.
+fn loaded_words(n: &str) -> u32 {
+    let wide = if n.contains("64") { 2 } else { 1 };
+    let words = match n.rsplit('_').next().unwrap_or("") {
+        "dwordx2" | "xy" => 2,
+        "dwordx3" | "xyz" => 3,
+        "dwordx4" | "xyzw" => 4,
+        _ => wide,
+    };
+    // (Halves share registers; `ds_read2` gives two values.)
+    if n.contains("d16") { words.div_ceil(2) } else if n.contains("_read2") { 2 * wide } else { words }
+}
+
+/// Whether an instruction asks if a word is all zeros or all ones: whether it was ever written, in
+/// any format. (GTA VI's float textures compared so were taken for integers in 70 programs.)
+fn asks_if_cleared(i: &rdna::Inst, n: &str) -> bool {
+    n.starts_with("v_cmp") && ["_eq_u32", "_ne_u32", "_lg_u32", "_eq_i32", "_ne_i32", "_lg_i32"].iter().any(|c| n.contains(c)) && (0..2).any(|k| matches!(i.src(k) as u32, 128 | 193))
+}
+
 /// The VGPRs an image or buffer load writes.
 fn loaded_vgprs(i: &rdna::Inst, n: &str) -> Option<std::ops::Range<u32>> {
     let count = match i.enc {
         rdna::Enc::Mimg if n.contains("gather4") => 4,
         rdna::Enc::Mimg if !n.contains("store") && !n.contains("atomic") => i.mimg_dmask().count_ones().max(1),
-        rdna::Enc::Mubuf | rdna::Enc::Mtbuf | rdna::Enc::Ds | rdna::Enc::Flat | rdna::Enc::Global if n.contains("load") || n.contains("_read") => 1,
+        rdna::Enc::Mubuf | rdna::Enc::Mtbuf | rdna::Enc::Ds | rdna::Enc::Flat | rdna::Enc::Global if n.contains("load") || n.contains("_read") => loaded_words(n),
         _ => return None,
     };
     Some(i.vdst() as u32..i.vdst() as u32 + count)
@@ -10482,7 +10530,7 @@ fn loaded_votes(insts: &[rdna::Inst], k: usize, regs: std::ops::Range<u32>) -> (
             if vgpr_sources(i).into_iter().flatten().any(|r| held[(r & 255) as usize]) {
                 passed = passes_on(n);
                 match computes_in(n, false) {
-                    _ if passed => {}
+                    _ if passed || asks_if_cleared(i, n) => {}
                     Some(true) => int += 1,
                     Some(false) => float += 1,
                     None => {}
@@ -10612,15 +10660,21 @@ pub(crate) fn single_use_format(insts: &[rdna::Inst], plan: &Plan, r: usize) -> 
 /// `stored_votes`), and where it counts in them (integer atomics); anything else Float. Textures
 /// read with a filter are Float. Signed ones can't be told: the bits are the same.
 fn guess_image_class(insts: &[rdna::Inst], plan: &Plan, r: usize) -> NumClass {
+    image_class_by_use(insts, plan, r).0
+}
+
+/// `guess_image_class`, and whether nothing in the program tells: words it only copies from an image
+/// to another, or constants it clears one with.
+fn image_class_by_use(insts: &[rdna::Inst], plan: &Plan, r: usize) -> (NumClass, bool) {
     let (mut int, mut float) = (0, 0);
-    let mut sampled = false;
+    let (mut sampled, mut touched) = (false, false);
     for (k, i) in insts.iter().enumerate().filter(|(_, i)| i.enc == rdna::Enc::Mimg && plan.inst_res.get(&i.pc).is_some_and(|x| x.0 == r)) {
-        let Some(name) = i.name() else { return NumClass::Float };
+        let Some(name) = i.name() else { return (NumClass::Float, false) };
         if name.contains("d16") {
-            return NumClass::Float;
+            return (NumClass::Float, false);
         }
         if name.starts_with("image_atomic") {
-            return if name.contains("fmin") || name.contains("fmax") || name.contains("fcmp") { NumClass::Float } else { NumClass::Uint };
+            return (if name.contains("fmin") || name.contains("fmax") || name.contains("fcmp") { NumClass::Float } else { NumClass::Uint }, false);
         }
         let regs = i.vdst() as u32..i.vdst() as u32 + i.mimg_dmask().count_ones().max(1);
         let v = if name.starts_with("image_store") {
@@ -10634,12 +10688,14 @@ fn guess_image_class(insts: &[rdna::Inst], plan: &Plan, r: usize) -> NumClass {
         } else if name.starts_with("image_get_resinfo") {
             continue;
         } else {
-            return NumClass::Float;
+            return (NumClass::Float, false);
         };
+        touched = true;
         int += v.0;
         float += v.1;
     }
-    if int > 0 && if sampled { float == 0 } else { int >= float } { NumClass::Uint } else { NumClass::Float }
+    let class = if int > 0 && if sampled { float == 0 } else { int >= float } { NumClass::Uint } else { NumClass::Float };
+    (class, touched && !sampled && int == 0 && float == 0)
 }
 
 /// The key spec (code base left out) `prepare_ngg` makes for the vertex
@@ -12731,6 +12787,24 @@ fn a_guess_is_built_for_cubes_as_the_title_binds_them() {
     for n in [[0, 0], [1, 5], [5, 1]] {
         assert_eq!(guess_views_as(flat.clone(), n), [flat.clone()], "nothing to choose: one build");
     }
+}
+
+#[test]
+fn a_load_gives_as_many_registers_as_its_name_says() {
+    let of = |n| loaded_words(n);
+    assert_eq!([of("buffer_load_dword"), of("buffer_load_dwordx2"), of("buffer_load_dwordx3"), of("global_load_dwordx4")], [1, 2, 3, 4]);
+    assert_eq!([of("buffer_load_format_x"), of("tbuffer_load_format_xyzw"), of("buffer_load_format_d16_xyz"), of("buffer_load_ubyte")], [1, 4, 2, 1]);
+    assert_eq!([of("ds_read_b32"), of("ds_read2_b32"), of("ds_read_b64"), of("ds_read2_b64")], [1, 2, 2, 4]);
+}
+
+#[test]
+fn a_test_for_cleared_words_says_nothing_of_their_class() {
+    // v_cmp_ne_u32 vcc, src0, v1 (VOPC): src0 -1, 0, 7.
+    let insts = |src0: u32| rdna::decode_program(&[0x7c00_0000 | 0xc5 << 17 | 1 << 9 | src0, 0xbf81_0000]).unwrap();
+    let asks = |v: &[rdna::Inst]| asks_if_cleared(&v[0], v[0].name().unwrap());
+    assert!(asks(&insts(193)), "{:?}", insts(193)[0].name());
+    assert!(asks(&insts(128)));
+    assert!(!asks(&insts(135)));
 }
 
 #[test]

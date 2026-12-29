@@ -55,6 +55,25 @@ struct Created {
 
 /// Compute programs by address, as their shader objects describe them.
 static CREATED: Mutex<Option<HashMap<u64, Created>>> = Mutex::new(None);
+/// When the title created its last compute object (`before_play::handed_over`).
+static LAST_OBJECT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// How many compute programs the title has handed over, and how long ago the last.
+pub(super) fn objects() -> (usize, Option<std::time::Duration>) {
+    (CREATED.lock().as_ref().map_or(0, |m| m.len()), LAST_OBJECT.lock().map(|t| t.elapsed()))
+}
+
+/// The compute programs the title has handed over: (address, RSRC2, thread-group size, dispatch
+/// modifier).
+pub(super) fn object_list() -> Vec<(u64, u32, [u32; 3], u32)> {
+    CREATED.lock().as_ref().map_or_else(Vec::new, |m| m.iter().map(|(&a, c)| (a, c.rsrc2, c.local, c.modifier)).collect())
+}
+
+/// The folder of the shader lists.
+pub(super) fn store_dir() -> Option<std::path::PathBuf> {
+    STORE.get().and_then(|p| p.parent()).map(|p| p.to_path_buf())
+}
+
 /// Programs whose first translation was compared (addresses).
 static COMPARED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
 
@@ -1147,6 +1166,7 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
         crate::info!("compile trace: compute object created for cs {addr:#x} at flip {}", super::FRAMES.load(Ordering::Relaxed));
     }
     CREATED.lock().get_or_insert_with(HashMap::new).insert(addr, Created { rsrc2, local, modifier });
+    *LAST_OBJECT.lock() = Some(std::time::Instant::now());
     if super::tune::precompile() >= 2 {
         // (A program in a loaded module's image first: its guess is made at once, `run`; the
         // title creates ~6,600 objects at its start, looked at in ~4 s.)

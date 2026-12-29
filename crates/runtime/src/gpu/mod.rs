@@ -4023,6 +4023,7 @@ pub mod mirror_probe;
 pub mod zk;
 pub mod kco;
 pub mod fe2census;
+pub mod before_play;
 pub mod precompile;
 pub mod pipeuse;
 pub mod lockstat;

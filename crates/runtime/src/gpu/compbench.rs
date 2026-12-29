@@ -1064,22 +1064,27 @@ fn work_item(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64,
     (ns, words, outcome)
 }
 
+/// One compute program's build made into the stores, where its dispatches look for it: its
+/// translation and its pipeline, neither kept in memory. The launcher's preparation and a running
+/// title's build before play (`before_play`).
+pub(super) fn prepare_compute(code: &[u32], h: u64, spec: &rdna::translate::Spec) -> Result<(std::time::Duration, PreparationOutcome), String> {
+    use PreparationOutcome as Outcome;
+    let input = super::shaders::prepared_code(code, h, spec.clone())?;
+    let pipeline_held = store_trusted() && super::exec::compute_key_prepared(input.key());
+    if pipeline_held && super::shaders::prepared_translation_present(&input) {
+        STORED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok((std::time::Duration::ZERO, Outcome::Hit));
+    }
+    let tr = super::shaders::translate_code_prepared(input)?;
+    let d = if pipeline_held { std::time::Duration::ZERO } else { super::exec::store_compute_pipeline(&tr)? };
+    Ok((d, if pipeline_held { Outcome::Hit } else { Outcome::Built }))
+}
+
 fn work_item_inner(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64, PreparationOutcome) {
     use PreparationOutcome as Outcome;
     if let Some((h, code, spec, n)) = progs.get(i) {
         let t = Instant::now();
-        let r: Result<(std::time::Duration, Outcome), String> = (|| {
-            let input = super::shaders::prepared_code(code, *h, spec.clone())?;
-            let pipeline_held = store_trusted() && super::exec::compute_key_prepared(input.key());
-            if pipeline_held && super::shaders::prepared_translation_present(&input) {
-                STORED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok((std::time::Duration::ZERO, Outcome::Hit));
-            }
-            let tr = super::shaders::translate_code_prepared(input)?;
-            let d = if pipeline_held { std::time::Duration::ZERO } else { super::exec::store_compute_pipeline(&tr)? };
-            Ok((d, if pipeline_held { Outcome::Hit } else { Outcome::Built }))
-        })();
-        match r {
+        match prepare_compute(code, *h, spec) {
             Ok((d, outcome)) => (d.as_nanos() as u64, *n as u64, outcome),
             Err(e) => {
                 static WARNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
