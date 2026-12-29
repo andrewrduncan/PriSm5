@@ -7406,7 +7406,7 @@ pub fn maybe_evict() {
     make_room(frame, ms);
     st.mark(0);
     static LAST_RETIRE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if ms >= LAST_RETIRE.load(Relaxed) + RETIRE_CHECK_MS && hal::keeps_image_memory() {
+    if ms >= LAST_RETIRE.load(Relaxed) + RETIRE_CHECK_MS && (hal::keeps_image_memory() || super::tune::retire_moved()) {
         LAST_RETIRE.store(ms, Relaxed);
         if let Some(mut g) = IMAGES.try_lock() {
             // (Nearly full: what the large images are, at most every 2 s.)

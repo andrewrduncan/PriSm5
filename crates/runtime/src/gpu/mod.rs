@@ -333,9 +333,9 @@ pub mod tune {
         Tunable { name: "flip_raise", env: "DS_FLIP_RAISE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_user_fx", env: "DS_NGS2_USER_FX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_ramp", env: "DS_NGS2_RAMP", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_279", env: "DS_RESERVED_279", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "image_keep_mib", env: "DS_IMAGE_KEEP_MIB", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "share_groups", env: "DS_SHARE_GROUPS", default: 4, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "retire_moved", env: "DS_RETIRE_MOVED", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "lfe_fold", env: "DS_LFE_FOLD", default: 1, value: AtomicU64::new(UNSET) },
@@ -647,6 +647,19 @@ pub mod tune {
     /// in STAR WARS: Galactic Racer, 2026-12-28).
     pub fn import_exact() -> bool {
         get(IMPORT_EXACT) != 0
+    }
+
+    /// Metal: at most this many MiB of large images let go are kept for the next ones of the same
+    /// shape (`metal::backend::Spare`), as the slabs keep their memory on Vulkan. 0: none.
+    pub fn image_keep_mib() -> u64 {
+        get(IMAGE_KEEP_MIB)
+    }
+
+    /// Large images whose memory others were written over go after some flips (`Images::retire`)
+    /// also where the backend keeps no freed image memory for the next ones
+    /// (`hal::keeps_image_memory`, Metal); 0: there only once video memory is full.
+    pub fn retire_moved() -> bool {
+        get(RETIRE_MOVED) != 0
     }
 
     /// The most workgroups per GPU core of a dispatch whose groups are all alike and share one queue
@@ -1064,7 +1077,9 @@ pub mod tune {
     const CLEAR_OUTSIDE: usize = 266;
     const IMPORT_EXACT: usize = 275;
     const FLIP_RAISE: usize = 276;
+    const IMAGE_KEEP_MIB: usize = 279;
     const SHARE_GROUPS: usize = 280;
+    const RETIRE_MOVED: usize = 281;
     const LEAN_WAYS: usize = 267;
     const TEX_CENSUS: usize = 268;
     const FIRST_TEX: usize = 269;
@@ -1996,7 +2011,9 @@ pub mod tune {
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
         assert_eq!(ALL[IMPORT_EXACT].name, "import_exact");
         assert_eq!(ALL[FLIP_RAISE].name, "flip_raise");
+        assert_eq!(ALL[IMAGE_KEEP_MIB].name, "image_keep_mib");
         assert_eq!(ALL[SHARE_GROUPS].name, "share_groups");
+        assert_eq!(ALL[RETIRE_MOVED].name, "retire_moved");
         assert_eq!(ALL[LEAN_WAYS].name, "lean_ways");
         assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
         assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");

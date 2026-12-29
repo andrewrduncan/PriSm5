@@ -462,6 +462,9 @@ struct Rec {
     recording: bool,
     ring: Ring,
     temps: Vec<OwnedBuffer<Metal>>,
+    /// What copies between images of different formats go through, a strip at a time
+    /// (`copy_image`); kept with the recording.
+    strip: Option<OwnedBuffer<Metal>>,
     views: Vec<Mtl<dyn MTLTexture>>,
     compute: Binds,
     push: [u8; 256],
@@ -761,6 +764,7 @@ impl Rec {
             recording: false,
             ring: Ring::default(),
             temps: Vec::new(),
+            strip: None,
             views: Vec::new(),
             compute: Binds::default(),
             push: [0; 256],
@@ -1275,6 +1279,9 @@ fn copy_unit(info: &ImageInfo, aspects: Aspects) -> Option<(u32, MTLBlitOption)>
 }
 
 /// One buffer <-> image region, layer by layer.
+/// The buffer of `Rec::strip`, bytes: within the GPU's last cache.
+const STRIP: u64 = 8 << 20;
+
 fn buffer_image(enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>, buf: &ProtocolObject<dyn MTLBuffer>, tex: &ProtocolObject<dyn MTLTexture>, info: &ImageInfo, r: &BufferImageCopy, to_image: bool) {
     let s = r.image_subresource;
     let Some((texel, opts)) = copy_unit(info, s.aspect_mask) else { return };
@@ -1651,6 +1658,7 @@ impl GpuBackend for Metal {
         // `Device::compute_queue`.)
         let cbs = command_buffers(cmds)?;
         let _q = SUBMIT.lock().unwrap();
+        super::spares_aged();
         commit_residency();
         let zeroed = flush_zeroing();
         if let (Queue::Compute, Some(cq)) = (queue, &device().compute_queue) {
@@ -1697,6 +1705,7 @@ impl GpuBackend for Metal {
         let tl = runtime_timelines().0;
         let batches_event = timeline_event(tl.batches)?;
         let _q = SUBMIT.lock().unwrap();
+        super::spares_aged();
         commit_residency();
         flush_zeroing();
         let q = &device().queue;
@@ -1967,22 +1976,54 @@ impl GpuBackend for Metal {
             let db = block(di.format);
             let layers = if s3 { 1 } else { count(c.src_subresource.base_array_layer, c.src_subresource.layer_count, si.layers) };
             let bpr = c.extent.width.div_ceil(sb) * texel;
-            let bytes = bpr as u64 * c.extent.height.div_ceil(sb) as u64 * c.extent.depth.max(1) as u64 * layers as u64;
-            let Ok(tmp) = Metal::create_buffer(bytes, BufUsage::TRANSFER_SRC | BufUsage::TRANSFER_DST, Placement::Device) else { continue };
-            let tb = buffer_obj(tmp.buffer).unwrap();
+            let rows = c.extent.height.div_ceil(sb);
+            let flat = bpr as u64 * c.extent.depth.max(1) as u64;
+            // In strips through one small buffer: whole images through one of their size each
+            // made and dropped gigabytes a second (Unreal's virtual texture atlases, 128 MiB a
+            // copy, STAR WARS: Galactic Racer 2026-12-28), every one of them wired anew.
+            let strip_rows = (STRIP / flat.max(1)).clamp(1, rows.max(1) as u64) as u32;
+            let need = flat * strip_rows as u64;
+            let used = r.strip.is_some();
+            if r.strip.as_ref().is_none_or(|t| t.size < need) {
+                let Ok(t) = Metal::create_buffer(need.max(STRIP), BufUsage::TRANSFER_SRC | BufUsage::TRANSFER_DST, Placement::Device) else { continue };
+                // (Copies recorded before still go through the smaller one.)
+                let old = r.strip.replace(t);
+                r.temps.extend(old);
+            }
+            let Some(tb) = r.strip.as_ref().and_then(|t| buffer_obj(t.buffer)) else { continue };
             let e = r.compute();
-            let mut sub = c.src_subresource;
-            sub.layer_count = layers;
-            let from = BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub, image_offset: c.src_offset, image_extent: c.extent };
-            buffer_image(&e, tb, st, &si, &from, false);
-            e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Blit, MTLStages::Blit, visibility());
-            let conv = |v: u32| v.div_ceil(sb) * db;
-            let mut dsub = c.dst_subresource;
-            dsub.layer_count = layers;
-            let ext = Extent3D { width: conv(c.extent.width), height: conv(c.extent.height), depth: c.extent.depth };
-            let to = BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: dsub, image_offset: c.dst_offset, image_extent: ext };
-            buffer_image(&e, tb, dt, &di, &to, true);
-            r.temps.push(tmp);
+            if used {
+                e.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::Blit, MTLStages::Blit, visibility());
+            }
+            for l in 0..layers {
+                let mut row = 0;
+                while row < rows {
+                    let n = strip_rows.min(rows - row);
+                    if used || l > 0 || row > 0 {
+                        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Blit, MTLStages::Blit, visibility());
+                    }
+                    let mut ssub = c.src_subresource;
+                    ssub.base_array_layer += l;
+                    ssub.layer_count = 1;
+                    let mut so = c.src_offset;
+                    so.y += (row * sb) as i32;
+                    let ext = Extent3D { width: c.extent.width, height: (n * sb).min(c.extent.height - row * sb), depth: c.extent.depth };
+                    buffer_image(&e, tb, st, &si, &BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: ssub, image_offset: so, image_extent: ext }, false);
+                    e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Blit, MTLStages::Blit, visibility());
+                    let mut dsub = c.dst_subresource;
+                    dsub.base_array_layer += l;
+                    dsub.layer_count = 1;
+                    let mut d_o = c.dst_offset;
+                    d_o.y += (row * db) as i32;
+                    // (Up to the level's edge, which may cut its last blocks.)
+                    let level = |whole: usize| (whole >> dsub.mip_level).max(1) as u32;
+                    let left = level(dt.width()).saturating_sub(d_o.x as u32);
+                    let below = level(dt.height()).saturating_sub(d_o.y as u32);
+                    let ext = Extent3D { width: (c.extent.width.div_ceil(sb) * db).min(left), height: (n * db).min(below), depth: c.extent.depth };
+                    buffer_image(&e, tb, dt, &di, &BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: dsub, image_offset: d_o, image_extent: ext }, true);
+                    row += n;
+                }
+            }
         }
     }
     fn blit_image(cmd: Cmd, src: Image, _sl: Layout, dst: Image, _dl: Layout, regions: &[ImageBlit], filter: Filter) {
@@ -3316,4 +3357,74 @@ pub fn sparse_texture_map(tex: &ProtocolObject<dyn MTLTexture>, block: u64, ops:
         unsafe { q.updateTextureMappings_heap_operations_count(tex, Some(heap), NonNull::new(ops.as_ptr() as *mut objc2_metal::MTL4UpdateSparseTextureMappingOperation).unwrap(), ops.len()) };
         Ok(())
     })
+}
+
+/// Copies between a block-compressed image and its blocks as integers go in strips through one
+/// buffer (`copy_image`): every byte arrives, over several strips and layers, with a size that ends
+/// inside a block, and with two copies in one recording.
+#[test]
+fn block_copies_in_strips_keep_every_byte() {
+    use crate::gpu::hal::{ImageDesc, ImageDim, ImageLayers, Offset3D};
+    // (1,031 x 1,029 blocks of 16 bytes: 16.2 MiB a layer, three strips.)
+    const W: u32 = 1031;
+    const H: u32 = 1029;
+    const LAYERS: u32 = 2;
+    let size = (W * H * LAYERS * 16) as u64;
+    assert!(size / LAYERS as u64 > 2 * STRIP);
+    let image = |format, width, height| {
+        let usage = ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED;
+        let d = ImageDesc { format, dim: ImageDim::D2, width, height, depth_or_layers: LAYERS, levels: 1, usage, cube: false, mutable_format: false, block_views: false, samples: 1 };
+        Metal::create_image(&d, false).expect("image")
+    };
+    let blocks = [image(Format::R32G32B32A32_UINT, W, H), image(Format::R32G32B32A32_UINT, W, H)];
+    // (Its last blocks are cut: 4 * W - 1 texels.)
+    let packed = [image(Format::BC7_UNORM_BLOCK, 4 * W - 1, 4 * H - 2), image(Format::BC7_UNORM_BLOCK, 4 * W - 1, 4 * H - 2)];
+    let host = |n: u64| Metal::create_buffer(n, BufUsage::TRANSFER_SRC | BufUsage::TRANSFER_DST, Placement::Host).expect("buffer");
+    let (from, to) = (host(2 * size), host(2 * size));
+    let words = (2 * size / 4) as usize;
+    let word = |i: usize| (i as u32).wrapping_mul(0x9E37_79B9) ^ 0x5bd1;
+    let src = unsafe { std::slice::from_raw_parts_mut(from.ptr as *mut u32, words) };
+    src.iter_mut().enumerate().for_each(|(i, w)| *w = word(i));
+    let sub = ImageLayers { aspect_mask: Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: LAYERS };
+    let part = |i: usize, w, h| BufferImageCopy {
+        buffer_offset: i as u64 * size,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: sub,
+        image_offset: Offset3D::default(),
+        image_extent: Extent3D { width: w, height: h, depth: 1 },
+    };
+    let pool = Metal::create_cmd_pool(Queue::Main, true).unwrap();
+    let cmds = Metal::allocate_cmds(pool, 1).unwrap();
+    let cmd = cmds[0];
+    Metal::begin(cmd, true).unwrap();
+    let wait = || rec(cmd).compute().barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Blit, MTLStages::Blit, visibility());
+    for (i, b) in blocks.iter().enumerate() {
+        Metal::copy_buffer_to_image(cmd, from.buffer, b.0, Layout::General, &[part(i, W, H)]);
+    }
+    wait();
+    for (b, p) in blocks.iter().zip(&packed) {
+        let all = ImageCopy { src_subresource: sub, src_offset: Offset3D::default(), dst_subresource: sub, dst_offset: Offset3D::default(), extent: Extent3D { width: W, height: H, depth: 1 } };
+        Metal::copy_image(cmd, b.0, Layout::General, p.0, Layout::General, &[all]);
+    }
+    wait();
+    for (i, p) in packed.iter().enumerate() {
+        Metal::copy_image_to_buffer(cmd, p.0, Layout::General, to.buffer, &[part(i, 4 * W - 1, 4 * H - 2)]);
+    }
+    Metal::end(cmd).unwrap();
+    let fence = Metal::create_fence(false).unwrap();
+    Metal::submit(Queue::Main, &[cmd], &[], &[], Some(fence)).unwrap();
+    assert!(Metal::wait_fence(fence, 20_000_000_000).unwrap(), "GPU work did not finish");
+    let got = unsafe { std::slice::from_raw_parts(to.ptr as *const u32, words) };
+    let wrong = got.iter().enumerate().find(|&(i, w)| *w != word(i));
+    assert!(wrong.is_none(), "{wrong:?} of {words} words");
+    assert!(rec(cmd).temps.is_empty(), "one strip buffer is enough");
+    Metal::destroy_fence(fence);
+    Metal::free_cmds(pool, &cmds);
+    Metal::destroy_cmd_pool(pool);
+    for (i, m, _) in blocks.into_iter().chain(packed) {
+        Metal::destroy_image(i, m);
+    }
+    Metal::destroy_buffer(from);
+    Metal::destroy_buffer(to);
 }

@@ -256,6 +256,93 @@ handle!(
     Sampler
 );
 
+/// Large images let go, kept for a moment for the next ones of the same shape (`tune
+/// image_keep_mib`): a title that moves its render targets has each made again at another address,
+/// and new ones of 32 to 64 MiB each took gigabytes the system had to find and wire at once (STAR
+/// WARS: Galactic Racer, 2026-12-28). They stay in the residency set.
+struct Spare {
+    shape: Shape,
+    tex: Mtl<dyn MTLTexture>,
+    bytes: u64,
+    since: std::time::Instant,
+}
+unsafe impl Send for Spare {}
+
+/// What makes two textures interchangeable: format, type, width, height, depth, slices, levels,
+/// usage.
+type Shape = [usize; 8];
+
+fn shape_of(t: &ProtocolObject<dyn MTLTexture>) -> Shape {
+    [t.pixelFormat().0, t.textureType().0, t.width(), t.height(), t.depth(), t.arrayLength(), t.mipmapLevelCount(), t.usage().0]
+}
+
+static SPARES: Mutex<Vec<Spare>> = Mutex::new(Vec::new());
+/// How many there are, read without the lock.
+static SPARES_N: AtomicUsize = AtomicUsize::new(0);
+/// Those kept at some time, those given out again.
+static SPARES_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The least bytes of an image worth keeping, and for how long.
+const SPARE_FROM: u64 = 8 << 20;
+const SPARE_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Keeps `tex`, which the GPU is done with, or gives it back.
+fn spare_keep(tex: Mtl<dyn MTLTexture>) -> Option<Mtl<dyn MTLTexture>> {
+    spare_keep_within(tex, crate::gpu::tune::image_keep_mib() << 20)
+}
+
+/// `spare_keep` with at most `most` bytes kept.
+fn spare_keep_within(tex: Mtl<dyn MTLTexture>, most: u64) -> Option<Mtl<dyn MTLTexture>> {
+    let bytes = MTLResource::allocatedSize(&*tex) as u64;
+    // (Not one the system may have taken the memory of, or that a clear still writes.)
+    if bytes < SPARE_FROM || bytes > most || tex.setPurgeableState(MTLPurgeableState::KeepCurrent) != MTLPurgeableState::NonVolatile || gpu::zeroing_pending(&tex) {
+        return Some(tex);
+    }
+    let mut out = Vec::new();
+    {
+        let mut v = SPARES.lock().unwrap();
+        let mut held: u64 = v.iter().map(|s| s.bytes).sum();
+        // (The oldest make room.)
+        while held + bytes > most {
+            let s = v.remove(0);
+            held -= s.bytes;
+            out.push(s.tex);
+        }
+        v.push(Spare { shape: shape_of(&tex), tex, bytes, since: std::time::Instant::now() });
+        SPARES_N.store(v.len(), Ordering::Relaxed);
+    }
+    SPARES_STATS[0].fetch_add(1, Ordering::Relaxed);
+    out.into_iter().for_each(gpu::remove_after_zeroing);
+    None
+}
+
+/// A kept image of this shape (the one let go last).
+fn spare_take(shape: &Shape) -> Option<Mtl<dyn MTLTexture>> {
+    if SPARES_N.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let mut v = SPARES.lock().unwrap();
+    let s = v.iter().rposition(|s| s.shape == *shape).map(|i| v.remove(i))?;
+    SPARES_N.store(v.len(), Ordering::Relaxed);
+    SPARES_STATS[1].fetch_add(1, Ordering::Relaxed);
+    Some(s.tex)
+}
+
+/// Lets go of those kept for `SPARE_FOR` (at each submission; it takes the clears' lock, so never
+/// from `commit_residency`, which `gpu::flush_zeroing` calls under it).
+fn spares_aged() {
+    if SPARES_N.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let out: Vec<Spare> = {
+        let Ok(mut v) = SPARES.try_lock() else { return };
+        let n = v.iter().take_while(|s| s.since.elapsed() >= SPARE_FOR).count();
+        let out = v.drain(..n).collect();
+        SPARES_N.store(v.len(), Ordering::Relaxed);
+        out
+    };
+    out.into_iter().for_each(|s| gpu::remove_after_zeroing(s.tex));
+}
+
 /// The memory of a buffer or image: Metal resources own theirs, so a token with nothing in it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
 pub struct NoMemory;
@@ -353,7 +440,8 @@ fn commit_changes(by: usize) {
 pub fn residency_status() -> String {
     let [s, a] = COMMITS.each_ref().map(|c| c.each_ref().map(|v| v.load(Ordering::Relaxed)));
     let part = |c: [u64; 3]| format!("{} ({:.0} ms, the longest {:.1})", c[0], c[1] as f64 / 1e6, c[2] as f64 / 1e6);
-    format!("residency commits by submissions {}, ahead of them {}", part(s), part(a))
+    let [kept, again] = SPARES_STATS.each_ref().map(|v| v.load(Ordering::Relaxed));
+    format!("residency commits by submissions {}, ahead of them {}; large images kept when let go {kept}, given out again {again}", part(s), part(a))
 }
 
 pub(crate) fn resident_add(a: &ProtocolObject<dyn MTLAllocation>) {
@@ -812,11 +900,19 @@ impl Backend for Metal {
         td.setUsage(usage);
         td.setStorageMode(MTLStorageMode::Private);
         td.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
-        let tex = device().dev.newTextureWithDescriptor(&td).ok_or_else(|| format!("Metal refused the image {d:?}"))?;
+        let shape = [pf.0, ty.0, w as usize, h as usize, depth as usize, array_len as usize, d.levels.max(1) as usize, usage.0];
+        let kept = spare_take(&shape);
+        let again = kept.is_some();
+        let tex = match kept {
+            Some(t) => t,
+            None => device().dev.newTextureWithDescriptor(&td).ok_or_else(|| format!("Metal refused the image {d:?}"))?,
+        };
         let bytes = MTLResource::allocatedSize(&*tex) as u64;
         let info = ImageInfo { format: d.format, ty, levels: d.levels.max(1), layers };
         let rid = tex.gpuResourceID().to_raw();
-        resident_add(tex.as_ref());
+        if !again {
+            resident_add(tex.as_ref());
+        }
         // (Reads as zero until written: cleared before the next submission, `gpu::zero_later`.)
         gpu::zero_later(&tex, d.format, layers);
         match IMAGES.insert(tex, [rid, info.pack()]) {
@@ -869,7 +965,11 @@ impl Backend for Metal {
             if block.is_some() {
                 gpu::forget_zeroing(&tex);
             }
-            gpu::remove_after_zeroing(tex);
+            // (One without its top levels frees its heap below.)
+            let tex = if block.is_some() { Some(tex) } else { spare_keep(tex) };
+            if let Some(tex) = tex {
+                gpu::remove_after_zeroing(tex);
+            }
         }
         if let Some(block) = block {
             gpu::sparse_free_block(block);
