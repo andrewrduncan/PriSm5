@@ -7,7 +7,7 @@
 //!   yet);
 //! - `env.defaults`: `KEY=VALUE` lines, settings the title needs, applied at boot where the
 //!   environment doesn't set them (`defaults`): those under `[all]` on every system, those under
-//!   `[mac]` on the Mac alone;
+//!   `[mac]` on the Mac alone, those under `[linux]` on Linux alone;
 //! - `README.md`: what the pack does, measured, and why each part can't be generic.
 //!
 //! Built in, so a translation's key covers them. Data only: each reader parses its own files.
@@ -30,23 +30,32 @@ pub fn named(name: &str) -> impl Iterator<Item = &'static File> + '_ {
     FILES.iter().filter(move |f| f.name == name)
 }
 
-/// The settings title `id` needs here (its `env.defaults`): those for every system, and with `mac`
-/// the Mac's own.
-pub fn defaults(id: &str, mac: bool) -> Vec<(&'static str, &'static str)> {
-    named("env.defaults").filter(|f| f.pack == id).flat_map(|f| parse(f.text).expect("the tests read every pack")).filter(|d| mac || !d.0).map(|d| (d.1, d.2)).collect()
+/// The systems a setting can be for alone. (`Mac`: Apple silicon.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum System {
+    Linux,
+    Mac,
+    Windows,
 }
 
-/// An `env.defaults`' settings: (the Mac's alone, key, value). `#` starts a comment.
-fn parse(text: &str) -> Result<Vec<(bool, &str, &str)>, String> {
-    let (mut mac, mut out) = (None, Vec::new());
+/// The settings title `id` needs on `system` (its `env.defaults`): those for every system, and
+/// that one's own.
+pub fn defaults(id: &str, system: System) -> Vec<(&'static str, &'static str)> {
+    named("env.defaults").filter(|f| f.pack == id).flat_map(|f| parse(f.text).expect("the tests read every pack")).filter(|d| d.0.is_none_or(|s| s == system)).map(|d| (d.1, d.2)).collect()
+}
+
+/// An `env.defaults`' settings: (the one system it is for, key, value). `#` starts a comment.
+fn parse(text: &str) -> Result<Vec<(Option<System>, &str, &str)>, String> {
+    let (mut of, mut out) = (None, Vec::new());
     for (n, l) in text.lines().enumerate() {
         match l.split('#').next().unwrap_or("").trim() {
             "" => {}
-            "[all]" => mac = Some(false),
-            "[mac]" => mac = Some(true),
-            l => match (mac, l.split_once('=')) {
+            "[all]" => of = Some(None),
+            "[mac]" => of = Some(Some(System::Mac)),
+            "[linux]" => of = Some(Some(System::Linux)),
+            l => match (of, l.split_once('=')) {
                 (Some(m), Some((k, v))) if !k.trim().is_empty() => out.push((m, k.trim(), v.trim())),
-                (None, _) => return Err(format!("line {}: before [all] or [mac]", n + 1)),
+                (None, _) => return Err(format!("line {}: before [all], [mac] or [linux]", n + 1)),
                 _ => return Err(format!("line {}: not KEY=VALUE", n + 1)),
             },
         }
@@ -58,6 +67,8 @@ fn parse(text: &str) -> Result<Vec<(bool, &str, &str)>, String> {
 mod tests {
     use super::*;
 
+    const SYSTEMS: [System; 3] = [System::Linux, System::Mac, System::Windows];
+
     #[test]
     fn every_packs_defaults_read() {
         for f in named("env.defaults") {
@@ -68,33 +79,35 @@ mod tests {
     /// A setting for the Mac's memory layout must not reach Linux or Windows.
     #[test]
     fn a_systems_own_defaults_stay_there() {
-        let d = parse("# why\n[all]\nA = 1 # c\n[mac]\nB=2\n").unwrap();
-        assert_eq!(d, [(false, "A", "1"), (true, "B", "2")]);
-        assert!(parse("A=1").is_err() && parse("[all]\nA").is_err() && parse("[linux]\nA=1").is_err());
+        let d = parse("# why\n[all]\nA = 1 # c\n[mac]\nB=2\n[linux]\nC=3\n").unwrap();
+        assert_eq!(d, [(None, "A", "1"), (Some(System::Mac), "B", "2"), (Some(System::Linux), "C", "3")]);
+        assert!(parse("A=1").is_err() && parse("[all]\nA").is_err() && parse("[windows]\nA=1").is_err());
         for f in named("env.defaults") {
-            let (here, mac) = (defaults(f.pack, false), defaults(f.pack, true));
-            assert!(here.len() <= mac.len() && here.iter().all(|d| mac.contains(d)), "{}", f.pack);
+            for system in SYSTEMS {
+                let own = parse(f.text).unwrap().into_iter().filter(|d| d.0.is_some_and(|s| s != system)).count();
+                assert_eq!(defaults(f.pack, system).len() + own, parse(f.text).unwrap().len(), "{}", f.pack);
+            }
         }
     }
 
     /// Learned texture tables grow in the titles that need them, on every system.
     #[test]
     fn tables_grow_in_the_title_that_needs_them() {
-        let grows = |id: &str, mac| defaults(id, mac).contains(&("DS_LEARN_GROW", "1"));
+        let grows = |id: &str, system| defaults(id, system).contains(&("DS_LEARN_GROW", "1"));
         let need = ["PPSA31246", "PPSA01649"];
         for f in named("env.defaults") {
-            assert_eq!([false, true].map(|mac| grows(f.pack, mac)), [need.contains(&f.pack); 2], "{}", f.pack);
+            assert_eq!(SYSTEMS.map(|s| grows(f.pack, s)), [need.contains(&f.pack); 3], "{}", f.pack);
         }
-        assert!(need.iter().all(|id| grows(id, false)) && !grows("PPSA35889", false));
+        assert!(need.iter().all(|id| grows(id, System::Linux)) && !grows("PPSA35889", System::Linux));
     }
 
     /// The local network (sockets inside the process alone) only in the title whose session needs
     /// its game port offline, on every system.
     #[test]
     fn the_local_network_is_on_in_the_title_that_needs_it() {
-        let on = |id: &str, mac| defaults(id, mac).contains(&("DS_LOCAL_NET", "1"));
+        let on = |id: &str, system| defaults(id, system).contains(&("DS_LOCAL_NET", "1"));
         for f in named("env.defaults") {
-            assert_eq!([false, true].map(|mac| on(f.pack, mac)), [f.pack == "PPSA01649"; 2], "{}", f.pack);
+            assert_eq!(SYSTEMS.map(|s| on(f.pack, s)), [f.pack == "PPSA01649"; 3], "{}", f.pack);
         }
     }
 
@@ -104,9 +117,18 @@ mod tests {
     fn fills_and_stencil_feeds_in_the_title_that_needs_them() {
         for (key, value) in [("DS_FILL_PARTIAL", "0"), ("DS_STENCIL_FEED", "1")] {
             for f in named("env.defaults") {
-                let set = [false, true].map(|mac| defaults(f.pack, mac).contains(&(key, value)));
-                assert_eq!(set, [f.pack == "PPSA01649"; 2], "{}: {key}", f.pack);
+                let set = SYSTEMS.map(|s| defaults(f.pack, s).contains(&(key, value)));
+                assert_eq!(set, [f.pack == "PPSA01649"; 3], "{}: {key}", f.pack);
             }
+        }
+    }
+
+    /// Direct memory imported once in the title that stands still without it, on Linux alone.
+    #[test]
+    fn memory_is_imported_once_in_the_title_that_needs_it() {
+        for f in named("env.defaults") {
+            let set = SYSTEMS.map(|s| defaults(f.pack, s).contains(&("DS_IMPORT_ONCE", "1")));
+            assert_eq!(set, [f.pack == "PPSA38500", false, false], "{}", f.pack);
         }
     }
 

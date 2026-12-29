@@ -32,13 +32,22 @@ pub fn is_demons_souls() -> bool {
     profile().map(|p| p.key) == Some(dsconfig::game::DEMONS_SOULS.key)
 }
 
+/// This system, as the title packs name them.
+const SYSTEM: title_packs::System = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    title_packs::System::Mac
+} else if cfg!(windows) {
+    title_packs::System::Windows
+} else {
+    title_packs::System::Linux
+};
+
 /// Sets what title `id`'s pack asks for on this system (`title_packs::defaults`) and returns it for
 /// the log; what the environment already gives stays. Every system's start calls this one.
 ///
 /// # Safety
 /// Only at start, while no other thread may read or set the environment.
 pub unsafe fn apply_pack_defaults(id: &str) -> Vec<(&'static str, &'static str)> {
-    let mut set = title_packs::defaults(id, cfg!(all(target_os = "macos", target_arch = "aarch64")));
+    let mut set = title_packs::defaults(id, SYSTEM);
     set.retain(|(k, _)| std::env::var_os(k).is_none());
     for (k, v) in &set {
         unsafe { std::env::set_var(k, v) };
