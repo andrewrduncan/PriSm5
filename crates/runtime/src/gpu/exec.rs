@@ -19835,6 +19835,9 @@ pub struct Exec {
     pending_log: Vec<(u64, u64)>,
     /// Actions of the batch being recorded.
     actions: Vec<Action>,
+    /// Optional GPU readbacks, not guest writes or CP effects.
+    #[cfg(gpu_vulkan)]
+    byte_observations: Vec<super::bytecompare::Observation>,
     checks: Vec<verify::Check>,
     /// Guest ranges written by submitted batches or deferred CP writes, by sequence.
     inflight: super::ranges::SeqRanges,
@@ -21487,20 +21490,22 @@ fn desc_signature(bound: &Bound) -> Vec<u64> {
 unsafe impl Send for Exec {}
 
 #[cfg(all(test, gpu_vulkan))]
-pub(super) fn bytecompare_test_deferred(
-    record: impl FnOnce(hal::CmdBuffer, hal::DescSet) -> Option<Action>,
-) {
-    let mut e = Exec::new("probe-deferred").unwrap();
-    e.set_deferred();
-    e.set_par_worker();
-    e.begin();
-    let cmd = e.cmd();
-    let set = e.alloc_set(super::bytecompare::set_layout().unwrap()).unwrap();
-    e.actions.push(record(cmd, set).unwrap());
-    e.close();
-    assert_eq!(e.closed_count(), 1, "exercise the actual Closed handoff");
-    let seq = e.submit_closed().expect("one deferred batch submitted");
-    assert!(wait_done_for(seq, std::time::Duration::from_secs(5)), "actual GPU batch completed");
+pub(super) fn bytecompare_test_deferred(record:impl FnOnce(hal::CmdBuffer,hal::DescSet)->Option<super::bytecompare::Observation>) {
+    bytecompare_test_batch(record,true);
+}
+#[cfg(all(test, gpu_vulkan))]
+pub(super) fn bytecompare_test_cancelled(record:impl FnOnce(hal::CmdBuffer,hal::DescSet)->Option<super::bytecompare::Observation>) {
+    bytecompare_test_batch(record,false);
+}
+#[cfg(all(test, gpu_vulkan))]
+fn bytecompare_test_batch(record:impl FnOnce(hal::CmdBuffer,hal::DescSet)->Option<super::bytecompare::Observation>,submit:bool) {
+    let mut e=Exec::new("probe-deferred").unwrap();e.set_deferred();e.set_par_worker();e.begin();
+    let cmd=e.cmd();let set=e.alloc_set(super::bytecompare::set_layout().unwrap()).unwrap();
+    e.byte_observations.push(record(cmd,set).unwrap());e.close();
+    assert_eq!(e.closed_count(),1,"exercise the actual Closed handoff");
+    if !submit {e.discard_closed();return;}
+    let seq=e.submit_closed().expect("one deferred batch submitted");
+    assert!(wait_done_for(seq,std::time::Duration::from_secs(5)),"actual GPU batch completed");
 }
 
 /// A batch a deferred executor closed (see `Exec::deferred`).
@@ -21522,6 +21527,8 @@ struct Closed {
     /// `ops_line` of the batch.
     ops: [u64; OPS],
     writes: super::ranges::Ranges,
+    #[cfg(gpu_vulkan)]
+    byte_observations: Vec<super::bytecompare::Observation>,
     checks: Vec<verify::Check>,
     shaders: Vec<u64>,
     /// `Exec::watch_tags` of the batch.
@@ -21937,6 +21944,8 @@ impl Exec {
                 pending: Default::default(),
                 pending_log: Vec::new(),
                 actions: Vec::new(),
+                #[cfg(gpu_vulkan)]
+                byte_observations: Vec::new(),
                 checks: Vec::new(),
                 inflight: Default::default(),
                 last_seq: 0,
@@ -22869,7 +22878,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), table_read: self.table_read.take().is_some(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
+            self.closed.push(Closed { #[cfg(gpu_vulkan)] byte_observations: std::mem::take(&mut self.byte_observations), slot: i, fallback: self.fallback.take(), table_read: self.table_read.take().is_some(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
@@ -22943,6 +22952,8 @@ impl Exec {
             let (up, gens) = (self.fe2_up.clone(), self.fe2_gens.clone());
             actions.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
         }
+        #[cfg(gpu_vulkan)]
+        actions.extend(std::mem::take(&mut self.byte_observations).into_iter().map(super::bytecompare::Observation::into_action));
         let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &self.pending, ups: &self.fe2_up, dep: self.xq_dep, why: self.xq_why, images: self.xq_img, pre_on_c });
         if let Some(w) = &self.par_writes {
             w.lock().extend(&self.pending);
@@ -23115,6 +23126,8 @@ impl Exec {
         self.end_rendering();
         hal::end(self.cmd()).ok();
         self.actions.clear();
+        #[cfg(gpu_vulkan)]
+        self.byte_observations.clear();
         self.raises = 0;
         // (Never handed over: its labels follow no batch, and nobody waits for them.)
         for w in self.cpu_labels.drain(..) {
@@ -31175,6 +31188,8 @@ impl Exec {
                 let (up, gens) = (b.fe2_up.clone(), self.fe2_gens.clone());
                 acts.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
             }
+            #[cfg(gpu_vulkan)]
+            acts.extend(b.byte_observations.into_iter().map(super::bytecompare::Observation::into_action));
             let table_writes: Vec<(u64, u64)> = if b.table_read { b.writes.iter().collect() } else { Vec::new() };
             let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, native_handoff_tracks(&b.writes), move |seq| {
                 if DEVICE_LOST.load(Ordering::Relaxed) {
@@ -31340,7 +31355,7 @@ impl Exec {
                 // shared-copy provenance remains separate; no CPU/mirror fallback.
                 super::bytecompare::current_source(&mut r,source,base-start);
                 let set=match super::bytecompare::set_layout().and_then(|l|self.alloc_set(l)){Ok(v)=>v,Err(_)=>{super::bytecompare::skip(1);continue}};
-                if let Some(action) = super::bytecompare::record(self.cmd(), self.batch_count, &self.name, r, split, before_barrier,set) { self.actions.push(action); }
+                if let Some(action) = super::bytecompare::record(self.cmd(), self.batch_count, &self.name, r, split, before_barrier,set) { self.byte_observations.push(action); }
                 // The diagnostic bound a compute pipeline/set. Its next title dispatch must rebind.
                 self.dyncache.cs_pipeline=hal::Pipeline::default();
             }

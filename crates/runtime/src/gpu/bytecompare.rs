@@ -207,6 +207,7 @@ struct State {
     skipped: u64,
     writer_drops: u64,
     split_passes: u64,
+    discarded: u64,
     errors: Vec<String>,
     closed: bool,
     started: bool,
@@ -290,6 +291,7 @@ pub fn command(arg: &str) -> Result<(), String> {
                 skipped: 0,
                 writer_drops: 0,
                 split_passes: 0,
+                discarded: 0,
                 errors: Vec::new(),
                 closed: false,
                 started: false,
@@ -315,7 +317,7 @@ pub fn command(arg: &str) -> Result<(), String> {
                 ));
             }
             CPU_ON.store(false, Ordering::Release);
-            let result = json!({"recording_flip":s.target,"flip_ticket":s.flip_ticket,"presented_flip":s.presented_flip,"comparisons":s.comparisons,"equal_ranges":s.equal,"differing_ranges":s.rows,"paired_bytes_scanned":s.bytes,"result_capacity_bytes":s.results.stride*MAX as u64,"late_ranges":s.late_ranges,"unrecorded_bindings":s.reserved,"reused_copy_origins_without_timestamp":s.unknown_origins,"skipped_ranges":s.skipped,"gpu_writer_history_drops":s.writer_drops,"barrier_scope":"non-diagnostic full barriers in this run; disabling command shortcuts also changes ordering","gpu_writer_scope":"recorded storage-write notes; zero program/code means a generic writer without shader identity; not an execution timeline","cpu_fault_observations":CPU_COUNT.load(Ordering::Acquire),"cpu_fault_overflow":CPU_COUNT.load(Ordering::Acquire).saturating_sub(CPU_MAX as u64),"cpu_write_coverage":"fault observations only; unarmed/repeated writes are not all observed; no-fault does not mean no CPU write","split_rendering_instances":s.split_passes,"report_sample_limits":{"differing_words_per_range":64,"differing_words_per_frame":4096,"cpu_events_per_range":32,"cpu_events_per_frame":4096},"diagnostic_added_barrier":"COMPUTE SHADER_READ to subsequent MEMORY_READ/WRITE; TRANSFER_WRITE to SHADER_READ and HOST_WRITE to SHADER_READ/WRITE; splitting an active rendering instance also uses its normal full barrier; these perturb ordering","errors":s.errors,"complete":s.comparisons>0&&s.presented_flip.is_some()&&s.skipped==0&&s.late_ranges==0&&s.errors.is_empty(),"scope":"actual PreCopy buffer bindings only; read sampled immediately before reader recording path, not an instrumented shader load"});
+            let result = json!({"recording_flip":s.target,"flip_ticket":s.flip_ticket,"presented_flip":s.presented_flip,"comparisons":s.comparisons,"equal_ranges":s.equal,"differing_ranges":s.rows,"paired_bytes_scanned":s.bytes,"result_capacity_bytes":s.results.stride*MAX as u64,"late_ranges":s.late_ranges,"unrecorded_bindings":s.reserved,"reused_copy_origins_without_timestamp":s.unknown_origins,"skipped_ranges":s.skipped,"gpu_writer_history_drops":s.writer_drops,"discarded_observations":s.discarded,"barrier_scope":"non-diagnostic full barriers in this run; disabling command shortcuts also changes ordering","gpu_writer_scope":"recorded storage-write notes; zero program/code means a generic writer without shader identity; not an execution timeline","cpu_fault_observations":CPU_COUNT.load(Ordering::Acquire),"cpu_fault_overflow":CPU_COUNT.load(Ordering::Acquire).saturating_sub(CPU_MAX as u64),"cpu_write_coverage":"fault observations only; unarmed/repeated writes are not all observed; no-fault does not mean no CPU write","ranges_after_diagnostic_rendering_split":s.split_passes,"report_sample_limits":{"differing_words_per_range":64,"differing_words_per_frame":4096,"cpu_events_per_range":32,"cpu_events_per_frame":4096},"diagnostic_added_barrier":"COMPUTE SHADER_READ to subsequent MEMORY_READ/WRITE; TRANSFER_WRITE to SHADER_READ and HOST_WRITE to SHADER_READ/WRITE; splitting an active rendering instance also uses its normal full barrier; these perturb ordering","errors":s.errors,"complete":s.comparisons>0&&s.presented_flip.is_some()&&s.skipped==0&&s.late_ranges==0&&s.errors.is_empty(),"scope":"actual PreCopy buffer bindings only; read sampled immediately before reader recording path, not an instrumented shader load"});
             let dir = crate::run_dir().ok_or("no run directory")?;
             let path = dir.join("bytecompare.json");
             std::fs::write(
@@ -392,7 +394,9 @@ thread_local! {
 pub fn diagnostic_split<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
-        fn drop(&mut self) { DIAGNOSTIC_SPLIT.with(|v| v.set(self.0)); }
+        fn drop(&mut self) {
+            DIAGNOSTIC_SPLIT.with(|v| v.set(self.0));
+        }
     }
     let _restore = Restore(DIAGNOSTIC_SPLIT.with(|v| v.replace(true)));
     f()
@@ -554,8 +558,7 @@ pub fn skip(n: usize) {
         s.reserved = s.reserved.saturating_sub(n as u64);
     }
 }
-/// Records both transfers at the consumer boundary in its original command buffer.
-/// No wait/one-shot/CPU read occurs on the recording thread.
+/// Last non-diagnostic full barrier in this command buffer.
 pub fn last_barrier(cmd: hal::CmdBuffer) -> u64 {
     STATE
         .lock()
@@ -563,6 +566,39 @@ pub fn last_barrier(cmd: hal::CmdBuffer) -> u64 {
         .and_then(|s| s.barriers.get(&cmd.as_raw()).copied())
         .unwrap_or(0)
 }
+/// Diagnostic observations carry no guest CP effect. Their owner must hand them
+/// to the batch fence, or explicitly invalidate them when discarding the batch.
+pub struct Observation {
+    action: Option<super::exec::Action>,
+}
+impl Observation {
+    fn new(action: super::exec::Action) -> Self {
+        Self {
+            action: Some(action),
+        }
+    }
+    pub fn run(mut self) {
+        if let Some(action) = self.action.take() {
+            action();
+        }
+    }
+    pub fn into_action(self) -> super::exec::Action {
+        Box::new(move || self.run())
+    }
+}
+impl Drop for Observation {
+    fn drop(&mut self) {
+        if self.action.is_some() {
+            if let Some(s) = STATE.lock().as_mut() {
+                s.pending = s.pending.saturating_sub(1);
+                s.skipped += 1;
+                s.discarded += 1;
+            }
+        }
+    }
+}
+/// Compare on the GPU at the consumer boundary, then harvest after its batch fence.
+/// No wait or CPU buffer read occurs on the recording thread.
 pub fn record(
     cmd: hal::CmdBuffer,
     batch: u64,
@@ -571,7 +607,7 @@ pub fn record(
     split: bool,
     before_barrier: u64,
     set: hal::DescSet,
-) -> Option<super::exec::Action> {
+) -> Option<Observation> {
     let mut g = STATE.lock();
     let s = g.as_mut()?;
     s.reserved = s.reserved.saturating_sub(1);
@@ -710,7 +746,7 @@ pub fn record(
     c.barrier(hal::Stages::COMPUTE, hal::Stages::ALL, &[war], &[]);
     let mb = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::HOST_READ);
     c.barrier(hal::Stages::COMPUTE, hal::Stages::HOST, &[mb], &[]);
-    Some(Box::new(move || {
+    Some(Observation::new(Box::new(move || {
         let _keep = results;
         let words = unsafe { std::slice::from_raw_parts(ptr as *const u32, kernel::RESULT_WORDS) };
         let count = words[0] as u64;
@@ -761,7 +797,7 @@ pub fn record(
             s.rows.push(json!({"base":format!("{:#x}",r.base),"size":r.size,"reader":{"program":format!("{:#x}",r.program),"code_hash":format!("{:#x}",r.code),"resource_index":r.binding,"descriptor_binding":r.descriptor,"stage":r.stage,"queue":queue,"batch":batch},"differing_bytes":count,"sampled_differing_words":sampled_words,"difference_examples_truncated":(sampled_words as u32)<differing_words,"total_differing_words":differing_words,"first_differing_byte":first_difference,"sampled_differences":examples,"source_buffer":source.as_raw(),"source_offset":source_offset+r.bias,"original_copy_source_buffer":(r.copy.seq!=0).then(||r.copy.source.as_raw()),"source_mapping_changed_since_copy":(r.copy.seq!=0).then(||r.copy.source!=source||r.copy.source_offset!=source_offset),"copied_buffer":r.copy.dest.as_raw(),"copied_offset":r.copy.offset+r.bias,"last_gpu_writer_recorded":writer.map(|w|json!({"program":format!("{:#x}",w.program),"code_hash":format!("{:#x}",w.code),"queue":w.queue,"command_buffer":w.cmd,"batch":w.batch,"base":format!("{:#x}",w.base),"size":w.size,"recorded_order":w.seq,"recorded_after_copy_declaration":(r.copy.seq!=0).then_some(w.seq>r.copy.seq)})),"recorded_order":reader_order,"binding_recorded_order":r.record,"original_full_barrier_after_same_command_writer":covered,"split_rendering_instance":split,"cpu_faults_between_calibrated_copy_start_and_read_end":between,"cpu_fault_samples_truncated":cpu_truncated,"gpu_copy_ticks":timing.then_some(ct),"gpu_read_ticks":timing.then_some(times),"calibration_available":cal.is_some(),"cpu_timing_limit":"calibration deviation is not supplied; faults precede actual stores; absence is unknown"}));
         }
         drop(g);
-    }))
+    })))
 }
 fn record_pair(
     cmd: hal::CmdBuffer,
@@ -959,7 +995,11 @@ mod tests {
                     barrier(cmd);
                     diagnostic_split(|| barrier(cmd));
                 });
-                assert_eq!(last_barrier(cmd), original_barrier, "diagnostic splits are not original barriers");
+                assert_eq!(
+                    last_barrier(cmd),
+                    original_barrier,
+                    "diagnostic splits are not original barriers"
+                );
                 let mut r = binding(0x900000, 64, copy, 0, 0, 0x800, 1, 2, 5, 1).unwrap();
                 current_source(&mut r, src, 0);
                 SERIAL.with(|s| s.set(true));
@@ -991,14 +1031,16 @@ mod tests {
                     SERIAL.with(|s| s.set(serial));
                     let mut r = binding(0x900003, 509, copy, 0, 3, 0x800, 1, 2, 5, 1).unwrap();
                     current_source(&mut r, src, 0);
-                    actions.push(record(cmd, 7, "test", r, false, last_barrier(cmd), sets[slot]).unwrap());
+                    actions.push(
+                        record(cmd, 7, "test", r, false, last_barrier(cmd), sets[slot]).unwrap(),
+                    );
                     slot += 1;
                 }
                 SERIAL.with(|s| s.set(false));
             })
         });
         for action in actions {
-            action();
+            action.run();
         }
         frame_ticket("gpu-gfx", 900);
         flip("gpu-gfx", 1001);
@@ -1064,17 +1106,31 @@ mod tests {
         super::super::vk::init().unwrap();
         command("arm").unwrap();
         flip("gpu-gfx", 1000);
-        let (src, sm, sp) = hal::host_buffer(64, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
-        let (copy, cm, _) = hal::host_buffer(64, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST).unwrap();
-        unsafe { std::slice::from_raw_parts_mut(sp, 64).fill(0x11); }
-        let region = hal::BufferCopy { src_offset: 0, dst_offset: 0, size: 64 };
+        let (src, sm, sp) = hal::host_buffer(
+            64,
+            hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST,
+        )
+        .unwrap();
+        let (copy, cm, _) =
+            hal::host_buffer(64, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST).unwrap();
+        unsafe {
+            std::slice::from_raw_parts_mut(sp, 64).fill(0x11);
+        }
+        let region = hal::BufferCopy {
+            src_offset: 0,
+            dst_offset: 0,
+            size: 64,
+        };
         new_copy(0x900000, src, copy, region);
         super::super::exec::bytecompare_test_deferred(|cmd, set| {
             let c = hal::Cmd::raw(cmd);
             copy_stamp(cmd, copy, 0, false);
             c.copy_buffer(src, copy, &[region]);
             copy_stamp(cmd, copy, 0, true);
-            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+            let mb = hal::MemoryBarrier::new(
+                hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE,
+                hal::Access::TRANSFER_WRITE,
+            );
             c.barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             c.fill_buffer(src, 0, 64, 0x22222222);
             writer(cmd, 1, "late-writer", 0x700, 0x77, &[(0x900000, 64)]);
@@ -1082,9 +1138,22 @@ mod tests {
             current_source(&mut r, src, 0);
             record(cmd, 1, "probe-deferred", r, false, 0, set)
         });
+        super::super::exec::bytecompare_test_cancelled(|cmd, set| {
+            let mut r = binding(0x900000, 64, copy, 0, 0, 0x800, 1, 2, 5, 1).unwrap();
+            current_source(&mut r, src, 0);
+            record(cmd, 2, "probe-cancelled", r, false, 0, set)
+        });
         let mut g = STATE.lock();
         let s = g.as_ref().unwrap();
-        assert_eq!(s.pending, 0, "RED: deferred batch dropped its diagnostic readback");
+        assert_eq!(
+            s.pending, 0,
+            "RED: deferred batch dropped its diagnostic readback"
+        );
+        assert_eq!(
+            s.discarded, 1,
+            "a cancelled batch is unmeasured, not permanently pending"
+        );
+        assert_eq!(s.skipped, 1);
         assert_eq!(s.rows.len(), 1);
         assert_eq!(s.rows[0]["differing_bytes"], 64);
         assert_eq!(s.rows[0]["reader"]["program"], "0x800");
@@ -1098,5 +1167,4 @@ mod tests {
         hal::free_buffer(src, sm);
         hal::free_buffer(copy, cm);
     }
-
 }
