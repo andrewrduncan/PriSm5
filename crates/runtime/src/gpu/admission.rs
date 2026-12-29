@@ -38,10 +38,11 @@ pub(super) fn test_mode(mode: u8) {
     TEST_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The eight 1,007,298–1,037,362-word calibration processes peaked below this bound,
-/// including setup and translation. Unknown drivers retain the older larger slope and cap.
+/// Native incremental bound: whole-process HWM minus the lowest pre-native RSS sample
+/// in eight calibrated1,007,298–1,037,362-word modules. Setup is already in MemAvailable;
+/// it must not be reserved for every compiler. Unknown drivers retain the older bound.
 fn need(words: usize, measured: bool) -> u64 {
-    BASE.saturating_add((words as u64).saturating_mul(if measured { 480 } else { 512 }))
+    BASE.saturating_add((words as u64).saturating_mul(if measured { 320 } else { 512 }))
 }
 
 #[derive(Default)]
@@ -244,27 +245,27 @@ mod tests {
     #[test]
     fn calibrated_native_peaks_fit_the_size_model() {
         for (words, peak_kib) in [
-            (1_037_362, 474_128),
-            (1_034_803, 477_232),
-            (1_028_941, 476_772),
-            (1_034_499, 481_988),
-            (1_034_946, 475_748),
-            (1_035_165, 479_512),
-            (1_016_246, 450_508),
-            (1_007_298, 450_160),
+            (1037362, 285200),
+            (1034803, 287012),
+            (1028941, 285844),
+            (1034499, 291180),
+            (1034946, 284180),
+            (1035165, 287928),
+            (1016246, 259960),
+            (1007298, 260764)
         ] {
             assert!(need(words, true) >= peak_kib * 1024);
         }
     }
     #[test]
     fn observed_size_classes_fill_sixteen_slots_at_live_free_memory() {
-        // W-GTA16:51: median186k, p90731k, max884663 SPIR-V words. These are reported
-        // size classes. Sixteen copies of the largest observed module bound every sixteen-job mix;
-        // this is not a claim to an exact simultaneously live job list.
+        // W-GTA16:51:10.7GiBfree, old maximum884663words. Sixteen copies of the
+        // still-larger calibrated1,037,362-word module bound all known live-size mixes.
+        // This does not invent an exact simultaneously live job list.
         let mut b = Budget::default();
-        for words in [884_663; 16] {
+        for words in [1_037_362; 16] {
             let n = need(words, true);
-            assert!(b.fits(n, Some(11 << 30)));
+            assert!(b.fits(n, Some((10 << 30) + (716 << 20))));
             b.add(n);
         }
     }
