@@ -23,6 +23,7 @@ pub(crate) struct ExportReport {
     pub compute: usize,
     pub graphics: usize,
     pub prepared_only: usize,
+    pub unproven_use: usize,
     pub missing_code: usize,
     pub incompatible: usize,
     pub malformed: usize,
@@ -503,7 +504,21 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
         let mut usage_path = specs.as_os_str().to_os_string();
         usage_path.push(".used");
         let used = uses(Path::new(&usage_path));
-        for (rank, line) in String::from_utf8_lossy(&text).lines().enumerate() {
+        let source_text=String::from_utf8_lossy(&text);
+        let mut rows:Vec<(&str,bool)>=source_text.lines().map(|l|(l,false)).collect();
+        let evidence=match read_file(&specs.parent().unwrap_or(Path::new(".")).join("shader-used.txt"),wire::MAX_FILE_BYTES as u64) {
+            Ok(bytes)=>bytes,Err(e)if e.kind()==io::ErrorKind::NotFound=>Vec::new(),Err(e)=>return Err(e)
+        };
+        let evidence=String::from_utf8_lossy(&evidence);
+        for line in evidence.lines() {
+            if line.len()>wire::MAX_LINE_BYTES {report.malformed+=1;continue;}
+            let Some((sum,body))=line.strip_prefix("U ").and_then(|s|s.split_once(' ')) else {report.malformed+=1;continue;};
+            if sum.len()!=16 || u64::from_str_radix(sum,16).ok()!=Some(fnv64(body.as_bytes())) || !(body.starts_with("K ")||body.starts_with("G ")) {
+                report.malformed+=1;continue;
+            }
+            rows.push((body,true));
+        }
+        for (rank,(line,executed)) in rows.into_iter().enumerate() {
             report.source_rows += 1;
             if line.len() > wire::MAX_LINE_BYTES {
                 report.malformed += 1;
@@ -518,10 +533,13 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
                 if s.stage != rdna::translate::Stage::Compute {
                     continue;
                 }
-                let (modes, witnesses) = key_modes(h, sh, &s, &used);
-                if witnesses.is_empty() {
+                let (mut modes, witnesses) = key_modes(h, sh, &s, &used);
+                if !executed && witnesses.is_empty() {
                     report.prepared_only += 1;
                     continue;
+                }
+                if modes.is_empty() {
+                    modes=vec![(GpuLoads::Cpu,true),(GpuLoads::Data,true),(GpuLoads::Data,false),(GpuLoads::Vsharps,true),(GpuLoads::Vsharps,false)];
                 }
                 let Some(words) = codes.get(&h) else {
                     report.missing_code += 1;
@@ -538,12 +556,13 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
                     &mut collected,
                     record,
                     witnesses.into_iter(),
-                    false,
+                    executed,
                     report.stores,
                 ) {
                     report.incompatible += 1;
                 }
             } else if let Some(rest) = line.strip_prefix("G ") {
+                if !executed {report.prepared_only+=1;report.unproven_use+=1;continue;}
                 let Some(r) = parse_gfx(rest) else {
                     report.malformed += 1;
                     continue;
@@ -553,8 +572,8 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
                     *report.omissions.entry(format!("graphics:{}",graphics_omission(&r,&codes))).or_default()+=1;
                     continue;
                 };
-                // G rows are written by a real graphics-pipeline use. Old rows
-                // lack the complete profile/key needed to recover every run.
+                // Only the actual-use stream proves this exact pair and state.
+                // The general G list also contains pipeline creation paths.
                 if !gather(
                     &mut collected,
                     record,
@@ -564,52 +583,11 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
                 ) {
                     report.incompatible += 1;
                 }
-            } else if let Some((h, s)) = parse(line) {
-                let Some(words) = codes.get(&h) else {
-                    report.missing_code += 1;
-                    continue;
-                };
-                if !s.local.iter().all(|&n| (1..=1024).contains(&n))
-                    || s.local
-                        .iter()
-                        .try_fold(1u64, |a, &n| a.checked_mul(n as u64))
-                        .is_none_or(|n| n > 1024)
-                {
-                    report.malformed += 1;
-                    continue;
-                }
-                let spec = Spec {
-                    cs_rsrc2: s.rsrc2,
-                    wave64: s.wave64,
-                    resources: s.resources,
-                    batched: s.batched,
-                    user_sgprs: ((s.rsrc2 >> 1) & 31).min(16) as u16,
-                    ..Spec::compute(s.local)
-                };
-                let modes = [
-                    (GpuLoads::Cpu, true),
-                    (GpuLoads::Data, true),
-                    (GpuLoads::Data, false),
-                ];
-                let Some(mut record) = compute_record(h, &spec, words, &modes, rank) else {
-                    let why=rdna::decode_program(words).ok().map(|code|project_bindings_checked(&code,spec.user_sgprs,0,&spec.resources,&modes).err().unwrap_or("compute_fields")).unwrap_or("program_decode");
-                    *report.omissions.entry(format!("compute:{why}")).or_default()+=1;
-                    report.incompatible += 1;
-                    continue;
-                };
-                // Legacy C rows prove use but omit dispatch tail information.
-                if let wire::Recipe::Compute(c) = &mut record.recipe {
-                    c.partial = None;
-                }
-                if !gather(
-                    &mut collected,
-                    record,
-                    std::iter::empty(),
-                    true,
-                    report.stores,
-                ) {
-                    report.incompatible += 1;
-                }
+            } else if parse(line).is_some() {
+                // A learned/wanted spec may name the specialization queued
+                // beside a run-time fallback, not the version that ran.
+                report.prepared_only+=1;
+                report.unproven_use+=1;
             }
             if collected.len() > wire::MAX_RECORDS {
                 return Err(io::Error::new(
@@ -697,7 +675,7 @@ pub(crate) fn cli() -> Option<i32> {
             Ok(r) => {
                 println!(
                     "{}",
-                    serde_json::json!({"stores":r.stores,"source_rows":r.source_rows,"code_programs":r.code_programs,"compute":r.compute,"graphics":r.graphics,"prepared_only_omitted":r.prepared_only,"missing_code":r.missing_code,"incompatible":r.incompatible,"malformed":r.malformed,"bytes":r.bytes,"omissions":r.omissions})
+                    serde_json::json!({"stores":r.stores,"source_rows":r.source_rows,"code_programs":r.code_programs,"compute":r.compute,"graphics":r.graphics,"prepared_only_omitted":r.prepared_only,"unproven_use_omitted":r.unproven_use,"missing_code":r.missing_code,"incompatible":r.incompatible,"malformed":r.malformed,"bytes":r.bytes,"omissions":r.omissions})
                 );
                 0
             }
@@ -818,6 +796,32 @@ mod tests {
         assert_eq!(r.prepared_only, 1);
         assert_eq!(r.compute, 0);
         assert_eq!(std::fs::read(out).unwrap(), b"");
+    }
+    #[test]
+    fn a_legacy_learned_variant_is_not_an_execution_witness() {
+        let t=Temp::new();let h=source(&t.0,true);
+        let legacy=Seen{rsrc2:4,local:[2,1,1],wave64:false,resources:Vec::new(),batched:false,learn:Learn::No,partial:Some(false)};
+        let mut text=std::fs::read_to_string(t.0.join("shader-specs.txt")).unwrap();
+        text.push_str(&format_line(h,&legacy));
+        std::fs::write(t.0.join("shader-specs.txt"),text).unwrap();
+        let out=t.0.join("recipes.jsonl");
+        let report=export(&[t.0.clone()],&out).unwrap();
+        assert_eq!(report.compute,1,"only the exact key with a real-use witness is exported");
+        assert_eq!(report.unproven_use,1);
+    }
+    #[test]
+    fn an_explicit_used_row_carries_exact_tail_without_a_usage_sidecar() {
+        let t=Temp::new();source(&t.0,false);
+        let line=std::fs::read_to_string(t.0.join("shader-specs.txt")).unwrap();
+        let line=line.trim_end();
+        std::fs::write(t.0.join("shader-used.txt"),format!("U {:016x} {line}\n",fnv64(line.as_bytes()))).unwrap();
+        let out=t.0.join("recipes.jsonl");
+        let report=export(&[t.0.clone()],&out).unwrap();
+        assert_eq!(report.compute,1);
+        let (book,_)=wire::read(std::fs::read(out).unwrap().as_slice()).unwrap();
+        let wire::Recipe::Compute(c)=&book.records()[0].recipe else {panic!("compute")};
+        assert_eq!(c.partial,Some(false));
+        assert_eq!(book.records()[0].runs,1,"explicit use is a verified lower bound");
     }
     #[test]
     fn independent_sources_are_counted_without_counting_visits_twice() {
