@@ -10063,24 +10063,63 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
     compute_spec(addr, code_hash, rsrc2, local, wave64, resources, batchable(addr))
 }
 
+/// Textures compute programs read as cubes, by what was bound: [a cube, a cube array]. A title's
+/// engine makes its views one way: of four titles' 890 such slots 877 were as most before them.
+static CUBES: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
+/// Counts what a dispatch's cubes were bound as (`CUBES`).
+pub(crate) fn note_cubes(insts: &[rdna::Inst], plan: &Plan, bound: &Spec) {
+    let mut seen = std::collections::HashSet::new();
+    for i in insts.iter().filter(|i| i.enc == rdna::Enc::Mimg && i.mimg_dim() == 3) {
+        let Some(&(r, _)) = plan.inst_res.get(&i.pc) else { continue };
+        if !seen.insert(r) || !plan.resources.get(r).is_some_and(|x| x.kind == ResKind::Image && !x.written) {
+            continue;
+        }
+        if let Some(ResSpec::Image { dim: d @ (ImageDim::Cube | ImageDim::CubeArray), .. }) = bound.resources.get(r) {
+            CUBES[(*d == ImageDim::CubeArray) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// The builds made ahead for a guess. Its compared images as colour views first, which most are bound
+/// as (of the first specs of four titles' programs 245 of 279 images), then as depth views. Its cubes
+/// as most of the title's so far; both ways while none was met.
+pub(crate) fn guess_views(guess: Spec) -> Vec<Spec> {
+    guess_views_as(guess, CUBES.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+fn guess_views_as(guess: Spec, [cubes, arrays]: [u32; 2]) -> Vec<Spec> {
+    let with = |g: &Spec, colour: bool, array: bool| {
+        let mut g = g.clone();
+        for r in &mut g.resources {
+            if let ResSpec::Image { dim, depth, .. } = r {
+                *depth &= !colour;
+                if array && *dim == ImageDim::Cube {
+                    *dim = ImageDim::CubeArray;
+                }
+            }
+        }
+        g
+    };
+    let mut views = Vec::new();
+    for colour in [true, false] {
+        for array in [false, true] {
+            let v = with(&guess, colour, array);
+            if (array && arrays < cubes || !array && arrays > cubes) && guess.resources.iter().any(|r| matches!(r, ResSpec::Image { dim: ImageDim::Cube, .. })) || views.contains(&v) {
+                continue;
+            }
+            views.push(v);
+        }
+    }
+    views
+}
+
 /// The preparation's other guesses of an engine program's spec (`compbench::precompile_all`):
 /// image dimensions and depth views its instructions do not settle, which the descriptor decides
 /// at run time (the guess report of 2026-11-13: the engine's cube instructions on cube arrays in
 /// 341 learned specs, its 2D-array instructions on 2D textures in 309, compared images bound
 /// with colour textures). The guess with every cube image as a cube array, with every 2D array as
 /// 2D, and with both; each of those and the guess also with every depth view a colour view.
-/// The builds made ahead for a guess: its compared images as colour views first, which most are bound
-/// as (of the first specs of four titles' programs 245 of 279 images), then as depth views.
-pub(crate) fn guess_views(guess: Spec) -> Vec<Spec> {
-    let mut colour = guess.clone();
-    for r in &mut colour.resources {
-        if let ResSpec::Image { depth, .. } = r {
-            *depth = false;
-        }
-    }
-    if colour == guess { vec![guess] } else { vec![colour, guess] }
-}
-
 pub(crate) fn guess_dim_variants(guess: &Spec, keyed2d: u64) -> Vec<Spec> {
     // (2D arrays the dispatches key by their instructions, `keyed2d`, are not flipped.)
     let flippable = |i: usize| i >= 64 || keyed2d & (1 << i) == 0;
@@ -10478,6 +10517,18 @@ pub(super) struct Use {
     pub class: NumClass,
 }
 
+/// The class of an image by its use, unless earlier runs built its program for Float alone there
+/// (`built`: bit 0 Float, bit 1 integers): stores made before 2026-12-29 have empty slots so, and
+/// their builds would all be made again in the first run after an update.
+fn class_as_built(used: NumClass, built: u8) -> NumClass {
+    if built == 1 { NumClass::Float } else { used }
+}
+
+/// The programs a compute plan's key (`plan_mode`) can be of: (code hash, user SGPRs).
+pub(crate) fn plan_key_codes(plan_key: u64) -> impl Iterator<Item = (u64, u16)> {
+    [GpuLoads::Cpu, GpuLoads::Data, GpuLoads::Vsharps].into_iter().flat_map(move |m| (0..=16u16).map(move |n| (plan_key ^ (n as u64) << 48 ^ salt_of(m), n)))
+}
+
 /// Each resource's `Use`, once a plan (every thread; the preparations keep it with theirs).
 pub(super) fn uses(plan_key: u64, insts: &[rdna::Inst], plan: &Plan) -> Arc<Vec<Use>> {
     static USES: [parking_lot::Mutex<Option<super::fx::Map<u64, Arc<Vec<Use>>>>>; 16] = [const { parking_lot::Mutex::new(None) }; 16];
@@ -10492,9 +10543,10 @@ pub(super) fn uses(plan_key: u64, insts: &[rdna::Inst], plan: &Plan) -> Arc<Vec<
                 if let Some(v) = shard.lock().as_ref().and_then(|m| m.get(&plan_key).cloned()) {
                     return v;
                 }
+                let built = super::precompile::built_classes(plan_key);
                 let v: Arc<Vec<Use>> = Arc::new((0..plan.resources.len()).map(|r| match plan.resources[r].kind {
                     ResKind::Buffer => Use { format: single_use_format(insts, plan, r), class: NumClass::Float },
-                    ResKind::Image => Use { format: None, class: guess_image_class(insts, plan, r) },
+                    ResKind::Image => Use { format: None, class: class_as_built(guess_image_class(insts, plan, r), built.get(r).copied().unwrap_or(0)) },
                     _ => Use { format: None, class: NumClass::Float },
                 }).collect());
                 shard.lock().get_or_insert_with(Default::default).insert(plan_key, v.clone());
@@ -12625,4 +12677,30 @@ fn the_use_of_loaded_and_stored_words_names_an_images_class() {
     // Overwritten before it is read: no vote.
     let over = 0x7e00_0200u32 | 1 << 17 | 0x80;
     assert_eq!(votes(&[0xbf80_0000, over, 0x25 << 25 | 3 << 17 | 1 << 9 | 0x101]).0, (0, 0));
+}
+
+#[test]
+fn a_guess_is_built_for_cubes_as_the_title_binds_them() {
+    let image = |dim, depth| ResSpec::Image { dim, class: NumClass::Float, depth, order: 0 };
+    let guess = compute_spec(0, 1, 0, [8, 8, 1], false, vec![image(ImageDim::Cube, true), image(ImageDim::D2, false)], false);
+    let dims = |n| guess_views_as(guess.clone(), n).iter().map(|s| match s.resources[0] { ResSpec::Image { dim, depth, .. } => (dim, depth), _ => unreachable!() }).collect::<Vec<_>>();
+    use ImageDim::*;
+    assert_eq!(dims([0, 0]), [(Cube, false), (CubeArray, false), (Cube, true), (CubeArray, true)]);
+    assert_eq!(dims([5, 1]), [(Cube, false), (Cube, true)]);
+    assert_eq!(dims([1, 5]), [(CubeArray, false), (CubeArray, true)]);
+    let flat = compute_spec(0, 1, 0, [8, 8, 1], false, vec![image(ImageDim::D2, false)], false);
+    for n in [[0, 0], [1, 5], [5, 1]] {
+        assert_eq!(guess_views_as(flat.clone(), n), [flat.clone()], "nothing to choose: one build");
+    }
+}
+
+#[test]
+fn an_empty_slot_built_as_float_before_stays_float() {
+    use NumClass::*;
+    assert_eq!((class_as_built(Uint, 0), class_as_built(Uint, 1), class_as_built(Uint, 2), class_as_built(Uint, 3)), (Uint, Float, Uint, Uint));
+    assert_eq!(class_as_built(Float, 2), Float);
+    let code = 0x1234_5678_9abc_def0u64;
+    for m in [GpuLoads::Cpu, GpuLoads::Data, GpuLoads::Vsharps] {
+        assert!(plan_key_codes(code ^ 13 << 48 ^ salt_of(m)).any(|c| c == (code, 13)));
+    }
 }

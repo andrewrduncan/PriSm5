@@ -1061,6 +1061,25 @@ fn learned<R>(f: impl FnOnce(&mut HashMap<u64, (u32, Vec<Seen>)>) -> R) -> R {
     f(g.get_or_insert_with(HashMap::new))
 }
 
+/// The number classes the images of a compute plan's program were built for by the learned specs, by
+/// resource: bit 0 Float, bit 1 integers (`shaders::uses`).
+pub(crate) fn built_classes(plan_key: u64) -> Vec<u8> {
+    learned(|m| {
+        let mut out = Vec::new();
+        for (code, sgprs) in super::shaders::plan_key_codes(plan_key) {
+            for s in m.get(&code).into_iter().flat_map(|e| &e.1).filter(|s| ((s.rsrc2 >> 1) & 0x1F).min(16) as u16 == sgprs) {
+                out.resize(out.len().max(s.resources.len()), 0u8);
+                for (o, r) in out.iter_mut().zip(&s.resources) {
+                    if let ResSpec::Image { class, .. } = r {
+                        *o |= if *class == rdna::translate::NumClass::Float { 1 } else { 2 };
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
 /// The learned graphics pipelines.
 fn gfx_learned<R>(f: impl FnOnce(&mut GfxLearned) -> R) -> R {
     load();
@@ -1930,6 +1949,7 @@ pub fn first_translation(addr: u64, insts: &[rdna::Inst], plan: &rdna::analysis:
     let guess = super::shaders::dispatch_variants(guess.clone()).into_iter().find(|g| g.lod_stats == actual.lod_stats).unwrap_or(guess);
     let actual = &super::shaders::run_time_key(actual, insts, plan);
     let guess = super::shaders::guess_views(guess.clone()).into_iter().find(|g| g == actual).unwrap_or(guess);
+    super::shaders::note_cubes(insts, plan, actual);
     if guess == *actual {
         STATS[EQUAL].fetch_add(1, Ordering::Relaxed);
         return;
