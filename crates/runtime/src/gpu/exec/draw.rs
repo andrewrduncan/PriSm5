@@ -884,7 +884,7 @@ impl super::Exec {
                 // (The counts, and the record's, by the batch's prologue.)
                 use rdna::kernels::{ARGS_RECORD, ARGS_TRIS, ARGS_TRIS_INDEXED};
                 let (kind, indices) = if size == 0 { (ARGS_TRIS, 0) } else { (ARGS_TRIS_INDEXED, a.count) };
-                let (buf, at, _) = self.args_record(args, kind, cp.args_flags(), group, indices, (size | ((prim == 4) as u32) << 8, va))?;
+                let (buf, at, _) = self.args_record(args, kind, cp.args_flags(), group, indices, (size | ((prim == 4) as u32) << 8, va), None)?;
                 hal::Cmd::raw(cmd).draw_mesh_tasks_indirect(buf, at, 1, 4 * ARGS_RECORD);
             }
             None => hal::Cmd::raw(cmd).draw_mesh_tasks(tris.div_ceil(group), a.instances, 1),
@@ -3042,6 +3042,7 @@ fn gfx_pipe_once(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push
     if !mine {
         let t = std::time::Instant::now();
         flight.waited();
+        let _waits = super::super::shaderpause::recording_waits();
         let r = {
             let mut d = flight.done.lock();
             while d.is_none() {
@@ -4363,6 +4364,10 @@ impl Exec {
         let fused = shaders::draws_fused(cp);
         let tri_mesh = !fused && matches!(prim, 4..=6) && shaders::culls_primitives(vs_addr);
         let mesh_draw = tri_mesh || mesh_draws(prim, fused, a.index.is_some(), a.gpu.is_some());
+        let buffer_source = if let Some(at) = a.gpu.filter(|&at| self.buffer_args_for(at)) {
+            if a.index.is_some() || mesh_draw || fg_composite { return Err(NEEDS_CPU_ARGS.into()); }
+            Some(self.buffer_args_source(at).ok_or(NEEDS_CPU_ARGS)?)
+        } else { None };
         if cfg!(gpu_metal) && mesh_draw && !tri_mesh && a.base_inst.is_some() {
             // (The start instance in its register: only a subgroup of triangles is given it.)
             shaders::note_cpu_args_program(vs_addr);
@@ -4436,6 +4441,9 @@ impl Exec {
         let of_tris = vs.tr.spec.ngg_mesh.then(|| vs.tr.spec.cs_local_size[0] == rdna::translate::mesh::NGG_TRI_THREADS);
         if of_tris.map_or(tri_mesh || fused && mesh_draw, |t| !mesh_draw || t != tri_mesh) {
             vs = prep_vs(cp)?;
+        }
+        if buffer_source.is_some() && vs.tr.spec.ngg_mesh {
+            return Err(NEEDS_CPU_ARGS.into());
         }
         if vs.tr.spec.ngg_mesh {
             note_mesh_most(cp, vs.addr);
@@ -5341,9 +5349,9 @@ impl Exec {
         let gpu_args = match a.gpu {
             // (With the draw's record: `draw_triangle_subgroups`.)
             Some(_) if tri_mesh => None,
-            Some(at) if vs.tr.spec.ngg_mesh => Some(self.args_record(at, rdna::kernels::ARGS_MESH, cp.args_flags(), mesh_group, 0, (0, 0))?),
-            Some(at) if a.index.is_some() => Some(self.args_record(at, rdna::kernels::ARGS_INDEXED, cp.args_flags(), 0, a.count, (0, 0))?),
-            Some(at) => Some(self.args_record(at, rdna::kernels::ARGS_PLAIN, cp.args_flags(), 0, 0, (0, 0))?),
+            Some(at) if vs.tr.spec.ngg_mesh => Some(self.args_record(at, rdna::kernels::ARGS_MESH, cp.args_flags(), mesh_group, 0, (0, 0), None)?),
+            Some(at) if a.index.is_some() => Some(self.args_record(at, rdna::kernels::ARGS_INDEXED, cp.args_flags(), 0, a.count, (0, 0), None)?),
+            Some(at) => Some(self.args_record(at, rdna::kernels::ARGS_PLAIN, cp.args_flags(), 0, 0, (0, 0), buffer_source)?),
             None => None,
         };
         // Indices in guest memory that a resident shadow holds newer data for.

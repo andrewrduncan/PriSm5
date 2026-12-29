@@ -8624,6 +8624,7 @@ mod flight_tests {
 /// same program and spec: the recording threads and the compile workers came for one program at
 /// once and each translated it (12 of the 82 slow ones of a new track's first lap, 2026-12-17).
 fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: &Spec, key_spec: Spec) -> Result<Arc<Translated>, String> {
+    let _waits = super::shaderpause::recording_waits();
     static FLIGHTS: Flights = Mutex::new(None);
     /// Why a translation failed: it goes by the program and its spec alone, so it fails again. Made
     /// anew at every draw, one unsupported vertex program took the graphics thread 0.5-1 s of each
@@ -11123,6 +11124,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         None => {
             let p = plan_once(plan_key, || {
                 let t0 = std::time::Instant::now();
+                let _waits = super::shaderpause::recording_waits();
                 let p = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), gpu_lengths());
                 let ms = t0.elapsed().as_millis();
                 if ms >= 100 {

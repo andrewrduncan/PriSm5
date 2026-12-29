@@ -45,7 +45,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 313] = [
+    static ALL: [Tunable; 315] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -333,10 +333,11 @@ pub mod tune {
         Tunable { name: "flip_raise", env: "DS_FLIP_RAISE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_user_fx", env: "DS_NGS2_USER_FX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_ramp", env: "DS_NGS2_RAMP", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "image_keep_mib", env: "DS_IMAGE_KEEP_MIB", default: 0, value: AtomicU64::new(UNSET) },
+        // (1: want of memory drops no import window programs read through the page table.)
+        Tunable { name: "keep_read", env: "DS_KEEP_READ", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "share_groups", env: "DS_SHARE_GROUPS", default: 4, value: AtomicU64::new(UNSET) },
         Tunable { name: "retire_moved", env: "DS_RETIRE_MOVED", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "image_keep_mib", env: "DS_IMAGE_KEEP_MIB", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "lfe_fold", env: "DS_LFE_FOLD", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
@@ -367,6 +368,8 @@ pub mod tune {
         Tunable { name: "msaa_real", env: "DS_MSAA_REAL", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "metal_stages", env: "DS_METAL_STAGES", default: 7, value: AtomicU64::new(UNSET) },
         Tunable { name: "metal_quiet", env: "DS_METAL_QUIET", default: 31, value: AtomicU64::new(UNSET) },
+        Tunable { name: "free_keeps_pool", env: "DS_FREE_KEEPS_POOL", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -429,6 +432,12 @@ pub mod tune {
     #[inline]
     pub fn draw_args_gpu() -> bool {
         get(DRAW_ARGS_GPU) != 0
+    }
+
+    /// Plain indirect records outside the mirror are read from their producer's published buffer
+    /// (`Exec::args_pending`; 0: the CPU waits for the producer and reads them).
+    pub fn draw_args_buffer() -> bool {
+        get(314) != 0
     }
 
     /// Textures stored into while GPU work still writes their memory get its bytes in the command
@@ -509,6 +518,13 @@ pub mod tune {
     /// no GPU work still writes it (`Exec::open_written`); 0: up to all that is bound.
     pub fn open_lengths() -> bool {
         get(OPEN_LENGTHS) != 0
+    }
+
+    /// Import windows that programs read through the page table stay while memory is short, but for
+    /// the last of it (`exec::keeps_read`).
+    #[inline]
+    pub fn keep_read() -> bool {
+        get(KEEP_READ) != 0
     }
 
     /// Programs whose waits for GPU writes never changed a word they read do without (`still`).
@@ -1005,6 +1021,7 @@ pub mod tune {
     const LEARN_TABLES: usize = 207;
     const OPEN_LENGTHS: usize = 208;
     const STILL_READS: usize = 209;
+    const KEEP_READ: usize = 279;
     const SHARE_OUTSIDE: usize = 210;
     const GPU_CLOCK: usize = 211;
     const RT_HW: usize = 212;
@@ -1077,7 +1094,7 @@ pub mod tune {
     const CLEAR_OUTSIDE: usize = 266;
     const IMPORT_EXACT: usize = 275;
     const FLIP_RAISE: usize = 276;
-    const IMAGE_KEEP_MIB: usize = 279;
+    const IMAGE_KEEP_MIB: usize = 282;
     const SHARE_GROUPS: usize = 280;
     const RETIRE_MOVED: usize = 281;
     const LEAN_WAYS: usize = 267;
@@ -1374,6 +1391,15 @@ pub mod tune {
     }
 
     const METAL_QUIET: usize = 312;
+
+    /// The free of an import window clears no page table entries where the window lay in direct
+    /// memory imported once (`dmempool`), which is never freed (`pagetable::clear_leading`). 0:
+    /// cleared there as well, as before. Live.
+    pub fn free_keeps_pool() -> bool {
+        get(FREE_KEEPS_POOL) != 0
+    }
+
+    const FREE_KEEPS_POOL: usize = 313;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1939,6 +1965,7 @@ pub mod tune {
         assert_eq!(ALL[DEPTH_LAYERS].name, "depth_layers");
         assert_eq!(ALL[DEPTH_FIRST_CONTENTS].name, "depth_first_contents");
         assert_eq!(ALL[APPLIED_FILLS].name, "applied_fills");
+        assert_eq!(ALL[FREE_KEEPS_POOL].name, "free_keeps_pool");
         assert_eq!(ALL[ADOPT_WRITTEN].name, "adopt_written");
         assert_eq!(ALL[FORWARD_CP].name, "forward_cp");
         assert_eq!(ALL[CLEARED_READS].name, "cleared_reads");
@@ -1954,6 +1981,7 @@ pub mod tune {
         assert_eq!(ALL[LEARN_TABLES].name, "learn_tables");
         assert_eq!(ALL[OPEN_LENGTHS].name, "open_lengths");
         assert_eq!(ALL[STILL_READS].name, "still_reads");
+        assert_eq!(ALL[KEEP_READ].name, "keep_read");
         assert_eq!(ALL[SHARE_OUTSIDE].name, "share_outside");
         assert_eq!(ALL[GPU_CLOCK].name, "gpu_clock");
         assert_eq!(ALL[RT_HW].name, "rt_hw");
@@ -5607,3 +5635,6 @@ pub mod framegen;
 #[cfg(gpu_metal)]
 #[path = "hal/metal/framegen.rs"]
 pub mod framegen;
+
+#[cfg(all(test, gpu_vulkan))]
+mod indirect_buffer_tests;

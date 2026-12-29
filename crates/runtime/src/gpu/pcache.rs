@@ -1591,6 +1591,7 @@ fn create_pipeline_now(
         }
         let counter: &'static AtomicU64 = if QUIET.with(|q| q.get()) { &SOURCE_QUIET } else { &SOURCE_ACTIVE };
         let active = Active(source.then_some(counter));
+        let _waits = source.then(super::shaderpause::recording_waits);
         if source {
             counter.fetch_add(1, Ordering::SeqCst);
             SOURCE_STARTED.fetch_add(1, Ordering::SeqCst);
