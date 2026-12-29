@@ -102,10 +102,9 @@ fn opt8(v: &Value, max: u64) -> Option<Option<u8>> {
     }
 }
 fn selectors(v: &Value) -> Option<u16> {
-    let x = n(v, 4095)? as u16;
-    (0..4)
-        .all(|k| !matches!((x >> (3 * k)) & 7, 2 | 3))
-        .then_some(x)
+    // This is a packed descriptor field, not an enum. Preserve every bounded
+    // bit, including selectors ordinary raw/typed instructions may ignore.
+    Some(n(v, 4095)? as u16)
 }
 
 fn bindings(v: &Value) -> Option<Vec<Binding>> {
