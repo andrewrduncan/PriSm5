@@ -33,8 +33,9 @@ fn codes(p:&Path)->io::Result<Codes>{
 fn translation(b:&[u8],name:&str)->Option<(u64,u64,u64)>{
     if b.len()<56||b.get(..8)?!=b"DSTRANS4"{return None;}
     let len=b.len();if fnv(&b[..len-8])!=u64at(b,len-8)?{return None;}
+    // Match trcache::keys_of: capability suffixes follow the two identity keys.
     let mut keys=name.strip_suffix(".tr")?.split('-');
-    if u64at(b,8)?!=u64::from_str_radix(keys.next()?,16).ok()?||u64at(b,16)?!=u64::from_str_radix(keys.next()?,16).ok()?||keys.next().is_some(){return None;}
+    if u64at(b,8)?!=u64::from_str_radix(keys.next()?,16).ok()?||u64at(b,16)?!=u64::from_str_radix(keys.next()?,16).ok()?{return None;}
     let n=u32at(b,24)? as usize;
     if n<5||n>16_000_000||28+4*n>len-8||u32at(b,28)?!=0x07230203{return None;}
     Some(((4*n) as u64,(len-36-4*n) as u64,n as u64))
@@ -79,7 +80,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         if let Some((set,_))=sets{known.push((name.to_owned(),game.to_owned(),set));}
         let roots:Vec<PathBuf>=v["translations"].as_array().map(|a|a.iter().filter_map(|x|x.as_str().map(PathBuf::from)).collect()).unwrap_or_else(||vec![root.join("translations")]);
         let t=translations(&roots);
-        if let Some(expected)=v["expected_translation_counts"].as_object(){for(k,want)in expected{if t.get(k)!=Some(want){return Err(format!("independent translation-count control failed: {name} {k}").into());}}}
+        if let Some(expected)=v["expected_translation_counts"].as_object(){for(k,want)in expected{if t.get(k)!=Some(want){return Err(format!("independent translation-count control failed: {name} {k}: observed={} expected={want}",t[k]).into());}}}
         eprintln!("snapshot {name}: {retained} retained code fingerprints, {} translation frames checked",t["framing_valid"]);
         reports.push(json!({"name":name,"game":game,"root":root,"provenance":v["provenance"],"translation_scope":v["translation_scope"],"metadata_bytes":metadata(&root),"codes":code,"translations":t}));
     }
