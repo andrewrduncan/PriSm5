@@ -45,7 +45,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 314] = [
+    static ALL: [Tunable; 315] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -369,6 +369,7 @@ pub mod tune {
         Tunable { name: "metal_stages", env: "DS_METAL_STAGES", default: 7, value: AtomicU64::new(UNSET) },
         Tunable { name: "metal_quiet", env: "DS_METAL_QUIET", default: 31, value: AtomicU64::new(UNSET) },
         Tunable { name: "free_keeps_pool", env: "DS_FREE_KEEPS_POOL", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -431,6 +432,11 @@ pub mod tune {
     #[inline]
     pub fn draw_args_gpu() -> bool {
         get(DRAW_ARGS_GPU) != 0
+    }
+
+    /// Plain indirect records outside the mirror may use their producer's published buffer.
+    pub fn draw_args_buffer() -> bool {
+        get(314) != 0
     }
 
     /// Textures stored into while GPU work still writes their memory get its bytes in the command
@@ -5578,3 +5584,6 @@ pub mod framegen;
 #[cfg(gpu_metal)]
 #[path = "hal/metal/framegen.rs"]
 pub mod framegen;
+
+#[cfg(all(test, gpu_vulkan))]
+mod indirect_buffer_tests;

@@ -1,0 +1,144 @@
+//! The real command processor: one shader writes a record outside the mirror, the next draw uses it.
+use super::*;
+use crate::{hle::libs::agc_cmd as agc, mem};
+use rdna::asm::{Asm, Mods, Src::*};
+use std::sync::atomic::Ordering::Relaxed;
+
+const SIDE: usize = 16;
+fn packet(cb: &mut Vec<u32>, op: u32, words: &[u32]) {
+    cb.push(0xc000_0000 | ((words.len() as u32 - 1) << 16) | op << 8);
+    cb.extend_from_slice(words);
+}
+fn export(a: &mut Asm, target: u32, pixel: bool) {
+    a.raw(&[0xf800_000f | target << 4 | 1 << 11 | (pixel as u32) << 12, 0x0302_0100]);
+}
+fn copy(words: &[u32], name: &str) -> u64 {
+    let at = rundispatch::guest(4 * words.len() as u64, name).unwrap();
+    // SAFETY: fresh mapped guest allocation of this size.
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), platform::guestspace::host(at) as *mut u32, words.len()) };
+    at
+}
+fn put(at: u64, words: &[u32]) {
+    // SAFETY: every caller uses its allocation, after the previous request completed.
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), platform::guestspace::host(at) as *mut u32, words.len()) };
+}
+fn programs() -> (u64, u64, u64) {
+    let mut v = Asm::new();
+    v.vop2("v_lshlrev_b32", 0, I(1), 5);
+    v.vop2("v_and_b32", 0, I(2), 0);
+    v.vop2("v_and_b32", 1, I(2), 5);
+    for r in [0, 1] {
+        v.vop1("v_cvt_f32_u32", r, V(r));
+        v.vop2("v_mul_f32", r, L(2f32.to_bits()), r);
+        v.vop2("v_add_f32", r, L((-1f32).to_bits()), r);
+    }
+    v.vop1("v_mov_b32", 2, L(0.5f32.to_bits()));
+    v.vop1("v_mov_b32", 3, L(1f32.to_bits()));
+    export(&mut v, 12, false);
+    v.end();
+    let vs = copy(&v.words(), "indirect fixture vertex program");
+    let mut p = Asm::new();
+    p.vop1("v_cvt_u32_f32", 4, V(0));
+    p.vop1("v_cvt_u32_f32", 5, V(1));
+    p.vop3("v_mad_u32_u24", 5, &[V(5), I(SIDE as i32), V(4)], Mods::default());
+    p.vop2("v_lshlrev_b32", 6, I(2), 5);
+    p.vop1("v_mov_b32", 0, I(1));
+    p.mubuf("buffer_atomic_add", 0, 6, 0, I(0), 0, true, false);
+    for r in 0..4 { p.vop1("v_mov_b32", r, L(1f32.to_bits())); }
+    export(&mut p, 0, true);
+    p.end();
+    let ps = copy(&p.words(), "indirect fixture pixel program");
+    let mut c = Asm::new();
+    c.vop1("v_mov_b32", 0, I(3));
+    for r in 1..4 { c.vop1("v_mov_b32", r, I(0)); }
+    c.mubuf("buffer_store_dwordx4", 0, 0, 0, I(0), 0, false, false);
+    c.sopp("s_waitcnt", 0);
+    c.vop1("v_mov_b32", 0, S(4));
+    c.mubuf("buffer_atomic_add", 0, 0, 0, I(0), 4, false, false);
+    c.end();
+    (copy(&c.words(), "indirect fixture record writer"), vs, ps)
+}
+fn draw(writer: u64, vs: u64, ps: u64, args: u64, instances: u32) -> Vec<u32> {
+    put(args, &[0xdead_beef; 4]);
+    let out = copy(&vec![0; SIDE * SIDE], "indirect fixture pixel counts");
+    let target = rundispatch::guest(1 << 20, "indirect fixture target").unwrap();
+    let label = copy(&[0], "indirect fixture completion");
+    let mut cb = Vec::new();
+    let sh = |cb: &mut Vec<u32>, at, words: &[u32]| packet(cb, 0x76, &[&[at], words].concat());
+    sh(&mut cb, 0x207, &[1, 1, 1]);
+    sh(&mut cb, 0x20c, &[(writer >> 8) as u32, (writer >> 40) as u32]);
+    sh(&mut cb, 0x212, &[rundispatch::RSRC1_TITLE, 5 << 1]);
+    let mut user = rdna::conformance::raw_buffer(args, 16).to_vec();
+    user.push(instances);
+    sh(&mut cb, 0x240, &user);
+    packet(&mut cb, 0x15, &[1, 1, 1, 0x41]);
+    let half = (SIDE as f32 / 2.0).to_bits();
+    let whole = (SIDE as u32) << 16 | SIDE as u32;
+    for (at, value) in [
+        (0x28c60, (target >> 8) as u32), (0x28e40, (target >> 40) as u32),
+        (0x28c6c, 0), (0x28c70, 10 << 2), (0x28c74, 0),
+        (0x28ec0, (SIDE as u32 - 1) << 14 | (SIDE as u32 - 1)), (0x28ee0, 1 << 24),
+        (0x28238, 15), (0x2823c, 15), (0x28808, 0xcc0010), (0x28780, 0),
+        (0x28800, 0), (0x2880c, 0), (0x28040, 0), (0x28044, 0),
+        (0x28714, 9), (0x286cc, 0x300), (0x286d0, 0x300), (0x286d8, 0),
+        (0x28b54, 0x2002000), (0x28818, 0x43f), (0x28810, 1 << 19), (0x28814, 0),
+        (0x28408, 0), (0x2843c, half), (0x28440, half),
+        (0x28444, half | 0x80000000), (0x28448, half), (0x2844c, 1f32.to_bits()), (0x28450, 0),
+        (0x28030, 0), (0x28034, whole), (0x28204, 1 << 31), (0x28208, whole),
+        (0x28240, 1 << 31), (0x28244, whole), (0x28250, 1 << 31), (0x28254, whole),
+        (0x282d0, 0), (0x282d4, 1f32.to_bits()),
+    ] { packet(&mut cb, 0x69, &[(at - 0x28000) / 4, value]); }
+    sh(&mut cb, 0xc8, &[(vs >> 8) as u32, (vs >> 40) as u32]);
+    sh(&mut cb, 0x88, &[0, 0, rundispatch::RSRC1_TITLE, 0]);
+    sh(&mut cb, 0x08, &[(ps >> 8) as u32, (ps >> 40) as u32, rundispatch::RSRC1_TITLE, 4 << 1]);
+    sh(&mut cb, 0x0c, &rdna::conformance::raw_buffer(out, (SIDE * SIDE * 4) as u32));
+    packet(&mut cb, 0x79, &[0x242, 4]);
+    packet(&mut cb, 0x2f, &[1]);
+    packet(&mut cb, 0x11, &[1, args as u32, (args >> 32) as u32]);
+    packet(&mut cb, 0x24, &[0, 0, 0, 2]);
+    let used = cb.len();
+    let memory = rundispatch::guest(65536, "indirect fixture command buffer").unwrap();
+    put(memory, &cb);
+    let mut state = [memory, memory + 65536, memory + 4 * used as u64, memory + 65536, 0, 0, 0, 0];
+    let st = state.as_mut_ptr() as u64;
+    assert_ne!(unsafe { agc::sceAgcCbReleaseMem(st, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) }, 0);
+    let words = ((state[2] - memory) / 4) as u32;
+    submit(GFX, vec![(memory, words)]);
+    enqueue(GFX, Vec::new(), Some(Ctl::Finish));
+    rundispatch::wait_label(label, memory, words).unwrap();
+    // SAFETY: completion includes the shader's write-back into this allocation.
+    unsafe { std::slice::from_raw_parts(platform::guestspace::host(out) as *const u32, SIDE * SIDE) }.to_vec()
+}
+
+#[test]
+#[ignore = "requires Vulkan, DS_SECTIONS=1 and DS_TRACK=1; run alone under the GPU turn"]
+fn a_plain_record_outside_the_mirror_draws_the_producers_output() {
+    unsafe { for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_TRACK", "1"), ("DS_GPU_CHECKPOINTS", "1")] { std::env::set_var(k, v); } }
+    mem::reserve_guest_range().unwrap();
+    assert!(crate::sections::on());
+    assert!(tune::set("par", 0));
+    assert!(tune::set("draw_args_gpu", 1));
+    let args = {
+        let mut m = mem::MEM.lock();
+        let from = resident::MIRROR_END + mem::PAGE;
+        let at = m.find_free(from, mem::PAGE, mem::PAGE, rdna::translate::PT_SPACE).unwrap();
+        let prot = mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
+        m.map(at, mem::PAGE, mem::VmaKind::Internal, prot, 0, 0, "indirect fixture record").unwrap();
+        at
+    };
+    assert!(!fe2::in_span(args, 16));
+    let (writer, vs, ps) = programs();
+    let mut hits = 0;
+    for instances in [1, 0, 3] {
+        assert!(tune::set("draw_args_buffer", 0));
+        let baseline = draw(writer, vs, ps, args, instances);
+        assert_eq!(baseline, vec![instances; SIDE * SIDE], "CPU path, instances {instances}");
+        let before = exec::ARGS_BUFFER_RECORDS.load(Relaxed);
+        assert!(tune::set("draw_args_buffer", 1));
+        let fast = draw(writer, vs, ps, args, instances);
+        assert_eq!(fast, baseline, "complete raster output, instances {instances}");
+        hits += exec::ARGS_BUFFER_RECORDS.load(Relaxed) - before;
+        eprintln!("INDIRECT_OUTPUT_EQUAL instances={instances} bytes={}", 4 * fast.len());
+    }
+    assert_eq!(hits, 3, "all switched-on draws must use the actual buffer argument path");
+}
