@@ -3,7 +3,7 @@
 //! as another form that never came to be needed. A list for other players must hold only these.
 //!
 //! One line a version, once for all sessions, `U <hash of the rest> <line>`: the line as
-//! `shader-specs.txt` has it (`K` of a compute version, `G` of a graphics pipeline), so whole or
+//! `shader-specs.txt` has it (`K` or `W` of a compute version, `G` of a graphics pipeline), so whole or
 //! partial groups, one format or any, batched or not are all said. The first use of a pipeline in a
 //! session only leaves references here (`pipeuse::note_with`); the text is made by the thread that
 //! writes the uses, every 10 s, and at the session's end.
@@ -54,8 +54,8 @@ pub(crate) fn graphics(key: u64, vs: (&Tr, u64), ps: Option<&Tr>, state: crate::
 fn text(u: &Use) -> Result<String, &'static str> {
     match u {
         Use::Compute(tr) => {
-            let (h, sh) = kept_compute(tr)?;
-            Ok(exact_line(h, sh, &tr.spec))
+            let (h, sh, waits) = kept_compute(tr)?;
+            Ok(exact_line(h, sh, waits, &tr.spec))
         }
         Use::Graphics { vs, vs_addr, ps, state } => gfx_recipe((vs, *vs_addr), ps.as_deref(), state).map(|(r, _)| format_gfx(&r)),
     }

@@ -327,6 +327,7 @@ pub(crate) fn supplied(h: u64, code: Arc<Vec<u32>>) {
     if code.len() > 1 << 18 || crate::gpu::shaders::hash_words(&code) != h {
         return;
     }
+    let waits;
     let candidates = {
         let mut locked = SUPPLIED.lock();
         let state = locked.get_or_insert_with(Supplied::default);
@@ -337,6 +338,7 @@ pub(crate) fn supplied(h: u64, code: Arc<Vec<u32>>) {
             return;
         };
         state.fingerprints.insert(h, fp);
+        waits = catalog.compute.get(&fp).is_some_and(|v| v.iter().any(|(_, c)| c.waits));
         if !catalog.needs(fp) || state.words.saturating_add(code.len()) > (64 << 20) / 4 {
             return;
         }
@@ -349,6 +351,10 @@ pub(crate) fn supplied(h: u64, code: Arc<Vec<u32>>) {
             .unwrap_or_default()
     };
     super::super::load();
+    // (Before its first dispatch; the player's own records win, as in `compute`.)
+    if waits && !super::super::recorded(h) {
+        crate::gpu::shaders::know_waiters([h]);
+    }
     CODES.lock().get_or_insert_with(HashMap::new).insert(h,code);
     for i in candidates {
         install_graphics(catalog, i);
@@ -368,13 +374,19 @@ pub(crate) fn compute(h: u64, code: &[u32], addr: u64, modifier: u32) -> Vec<Spe
     let Ok(fp) = wire::Fingerprint::of_words(code) else {
         return Vec::new();
     };
-    let rows: Vec<&wire::Compute> = catalog
+    let mut rows: Vec<&wire::Compute> = catalog
         .compute
         .get(&fp)
         .into_iter()
         .flatten()
         .map(|(_, c)| c)
         .collect();
+    // A program with a version that waits for data runs in that form from its first use.
+    let waits = crate::gpu::shaders::known_waiters() && rows.iter().any(|c| c.waits);
+    if waits {
+        crate::gpu::shaders::know_waiters([h]);
+    }
+    rows.retain(|c| c.waits == waits);
     if rows.is_empty() {
         return Vec::new();
     }
@@ -763,6 +775,7 @@ mod tests {
                 batched: false,
                 partial: Some(false),
                 learned: Some(wire::Learned::No),
+                waits: false,
                 bindings: Vec::new(),
             }),
             runs: 1,
@@ -851,7 +864,7 @@ mod tests {
         let mut ordinary =
             crate::gpu::shaders::compute_spec(0, h, 8, [1, 1, 1], true, resources, false);
         crate::gpu::shaders::key_learned_spec(h, &insts, &plan, &mut ordinary);
-        let record = compute_record(h, &ordinary, &words, &[(mode, lengths)], 0).unwrap();
+        let record = compute_record(h, &ordinary, &words, &[(mode, lengths)], 0, false).unwrap();
         let bytes = wire::encode_line(&record).unwrap();
         let wire::Recipe::Compute(c) = wire::decode_line(&bytes).unwrap().recipe else {
             panic!("compute");
@@ -876,7 +889,7 @@ mod tests {
         // How the version bound its tables is part of its key and comes back.
         for learn in [Learn::Tables(0), Learn::Pools(0), Learn::Pools(1)] {
             let ran = Spec { learn, ..expected_of(&ordinary_again) };
-            let r = compute_record(h, &ran, &words, &[(mode, lengths)], 0).unwrap();
+            let r = compute_record(h, &ran, &words, &[(mode, lengths)], 0, false).unwrap();
             let wire::Recipe::Compute(c) = wire::decode_line(&wire::encode_line(&r).unwrap()).unwrap().recipe else { panic!("compute") };
             assert_eq!(compute_spec(&c, &words, h, 0).unwrap()[0], ran);
         }
@@ -909,7 +922,29 @@ mod tests {
             compute_spec(&wrong, &words, h, 0).is_none(),
             "fingerprint mismatch must use the ordinary fallback"
         );
+        // A program known to wait for data: its entry gives the other plan's key, from the first use.
+        let words = [0xc000_0100, 0xfa00_0000, 0xe030_0000, 0x8001_0001, 0xbf81_0000];
+        let h = crate::gpu::shaders::hash_words(&words);
+        let insts = rdna::decode_program(&words).unwrap();
+        crate::gpu::shaders::note_program(&words, &insts, h);
+        let plain = compute_key(h);
+        crate::gpu::shaders::know_waiters([h]);
+        assert_eq!(crate::gpu::shaders::gpu_loads(h), GpuLoads::Data);
+        assert_ne!(compute_key(h), plain);
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, GpuLoads::Data, true);
+        let resources = plan.resources.iter().map(|r| if r.kind == ResKind::Buffer { ResSpec::Buffer { format: 0, dst_sel: 0 } } else { ResSpec::Global }).collect();
+        let mut ran = crate::gpu::shaders::compute_spec(0, h, 16, [1, 1, 1], true, resources, false);
+        crate::gpu::shaders::key_learned_spec(h, &insts, &plan, &mut ran);
+        let ran = crate::gpu::shaders::variants_ahead(ran).remove(0);
+        let r = compute_record(h, &ran, &words, &[(GpuLoads::Data, true)], 0, true).unwrap();
+        let wire::Recipe::Compute(c) = wire::decode_line(&wire::encode_line(&r).unwrap()).unwrap().recipe else { panic!("compute") };
+        assert!(c.waits);
+        assert_eq!(compute_spec(&c, &words, h, 0).unwrap()[0], ran);
     }
+    fn compute_key(h: u64) -> u64 {
+        crate::gpu::shaders::plan_mode(h)
+    }
+
     /// Every version a session ran (`shader-used.txt`, or the K lines of an older store) is among
     /// those the list made of them builds, all rows of its program together. Local data:
     /// `PRISM_RECIPE_SOURCE`, a store.
@@ -933,13 +968,17 @@ mod tests {
         });
         for line in text.lines() {
             let line = line.strip_prefix("U ").and_then(|l| l.split_once(' ')).map_or(line, |(_, l)| l);
-            let Some((h, _, ran)) = line.strip_prefix("K ").and_then(exact_portable) else { continue };
+            let waits = line.starts_with("W ");
+            let Some((h, _, ran)) = line.strip_prefix("K ").or_else(|| line.strip_prefix("W ")).and_then(exact_portable) else { continue };
+            if waits {
+                crate::gpu::shaders::know_waiters([h]);
+            }
             if h % parts != part { continue }
             let Some(code) = codes.get(&h) else {
                 no_code += 1;
                 continue;
             };
-            let row = compute_record(h, &ran, code, &modes, 0).map(|r| {
+            let row = compute_record(h, &ran, code, if waits { &modes[1..2] } else { &modes[..1] }, 0, waits).map(|r| {
                 let r = wire::decode_line(&wire::encode_line(&r).unwrap()).unwrap();
                 let wire::Recipe::Compute(c) = r.recipe else { unreachable!() };
                 c
@@ -950,6 +989,9 @@ mod tests {
         let said = |s: &Spec| (s.cs_rsrc2, s.cs_local_size, s.wave64, s.resources.clone(), s.partial, s.batched, s.learn);
         let (mut right, mut unsaid, mut wrong, mut built) = (0, 0, Vec::new(), 0);
         for (h, versions) in &programs {
+            // (As `compute` takes them: of a program that waits, that form alone.)
+            let waits = versions.iter().any(|v| v.1.as_ref().is_some_and(|c| c.waits));
+            let versions: Vec<_> = versions.iter().filter(|v| v.1.as_ref().is_none_or(|c| c.waits == waits)).collect();
             let rows: Vec<_> = versions.iter().filter_map(|v| v.1.as_ref()).collect();
             let specs = compute_rows(&rows, &codes[h], *h, 0, 0);
             built += specs.len();

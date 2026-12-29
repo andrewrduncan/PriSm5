@@ -162,6 +162,11 @@ struct Seen {
 }
 
 impl Seen {
+    /// What a version says of itself.
+    fn told(spec: &Spec) -> Seen {
+        Seen { rsrc2: spec.cs_rsrc2, local: spec.cs_local_size, wave64: spec.wave64, resources: spec.resources.clone(), batched: spec.batched, learn: spec.learn, partial: Some(spec.partial) }
+    }
+
     fn key_resources(&mut self, code: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan) {
         let mut spec = self.spec(0, code);
         super::shaders::key_learned_spec(code, insts, plan, &mut spec);
@@ -605,6 +610,7 @@ fn load() {
         let mut m: HashMap<u64, (u32, Vec<Seen>)> = HashMap::new();
         let mut g = GfxLearned::default();
         let mut exact: HashMap<(u64, u64), Spec> = HashMap::new();
+        let mut waiting: std::collections::BTreeMap<u64, (u32, Vec<Spec>)> = BTreeMap::new();
         // (Read as text even with bytes that are not: a write cut by a power loss; such lines are
         // passed, the rest read.)
         if let Some(text) = STORE.get().and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()) {
@@ -626,6 +632,13 @@ fn load() {
                     } else if g.set.insert(r.clone()) {
                         add_recipe(&mut g, rank, r);
                         STATS[LOADED].fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if let Some(rest) = line.strip_prefix("W ") {
+                    // (As a K line, of a program that waits for data: `exact_line`.)
+                    if let Some(Ok((h, _, spec))) = parse_exact(rest) {
+                        if super::shaders::known_waiters() && super::tablelearn::serves_here(spec.learn) && local_ok(spec.cs_local_size) {
+                            waiting.entry(h).or_insert_with(|| (rank, Vec::new())).1.push(spec);
+                        }
                     }
                 } else if let Some(rest) = line.strip_prefix("K ") {
                     // (A compute pipeline's exact key spec, `note_compute_pipeline`: taken whole only
@@ -660,6 +673,21 @@ fn load() {
                     }
                 }
                 LINES.store(k as u64 + 1, Ordering::Relaxed);
+            }
+        }
+        // A program known to wait runs in that form alone: its older lines name the other one.
+        super::shaders::know_waiters(waiting.keys().copied());
+        exact.retain(|(h, _), _| !waiting.contains_key(h));
+        for (h, (rank, specs)) in waiting {
+            m.insert(h, (rank, Vec::new()));
+            for spec in specs {
+                let s = Seen::told(&spec);
+                let v = &mut m.get_mut(&h).unwrap().1;
+                if !v.contains(&s) {
+                    v.push(s);
+                    STATS[LOADED].fetch_add(1, Ordering::Relaxed);
+                }
+                exact.insert((h, exact_id(spec_hash_of(&spec), true)), spec);
             }
         }
         let mut codes: HashMap<u64, std::sync::Arc<Vec<u32>>> = HashMap::new();
@@ -707,10 +735,16 @@ fn parse_exact(rest: &str) -> Option<Result<(u64, u64, Spec), ()>> {
     Some(Ok((h, sh, Spec::from_words(w.next()?)?)))
 }
 
-/// A `K` line for `parse_exact`.
-fn exact_line(h: u64, sh: u64, spec: &Spec) -> String {
+/// A spec's place in `EXACT`: its hash, another one for the form that reads its data on the GPU.
+fn exact_id(sh: u64, waits: bool) -> u64 {
+    sh ^ if waits { 0x5741_4954 } else { 0 }
+}
+
+/// A `K` line for `parse_exact`; `W` when the version reads its data on the GPU
+/// (`shaders::know_waiters`): its plan, so its resources too, are not those of a `K`.
+fn exact_line(h: u64, sh: u64, waits: bool, spec: &Spec) -> String {
     let body = format!("{h:016x} {sh:016x} r{} {}", super::compbench::PREPARATION_RULES, spec.to_words());
-    format!("K {body} {:016x}\n", fnv64(body.as_bytes()))
+    format!("{} {body} {:016x}\n", if waits { "W" } else { "K" }, fnv64(body.as_bytes()))
 }
 
 /// A spec's hash as pipeline keys take it.
@@ -741,25 +775,26 @@ pub(crate) fn note_compute_pipeline(addr: u64, tr: &super::shaders::Translated) 
     if addr == 0 {
         return;
     }
-    let Ok((h, sh)) = kept_compute(tr) else { return };
+    let Ok((h, sh, waits)) = kept_compute(tr) else { return };
     load();
     {
         let mut g = EXACT.lock();
         let m = g.get_or_insert_with(HashMap::new);
-        if m.contains_key(&(h, sh)) {
+        if m.contains_key(&(h, exact_id(sh, waits))) {
             return;
         }
-        m.insert((h, sh), tr.spec.clone());
+        m.insert((h, exact_id(sh, waits)), tr.spec.clone());
     }
-    EXACT_JOBS.lock().push_back((addr, h, sh, tr.spec.clone()));
+    EXACT_JOBS.lock().push_back((addr, h, sh, waits, tr.spec.clone()));
     if !EXACT_WRITER.swap(true, Ordering::Relaxed) {
         let _ = std::thread::Builder::new().name("exact-specs".into()).spawn(exact_writer);
     }
     EXACT_CV.notify_one();
 }
 
-/// The code hash and spec hash a compute version is kept under; else why it is not kept.
-fn kept_compute(tr: &super::shaders::Translated) -> Result<(u64, u64), &'static str> {
+/// The code hash and spec hash a compute version is kept under, and whether it reads its data on
+/// the GPU; else why it is not kept.
+fn kept_compute(tr: &super::shaders::Translated) -> Result<(u64, u64, bool), &'static str> {
     if tr.spec.stage != rdna::translate::Stage::Compute || !local_ok(tr.spec.cs_local_size) {
         return Err("not a compute program with a workgroup size of the console's");
     }
@@ -772,14 +807,16 @@ fn kept_compute(tr: &super::shaders::Translated) -> Result<(u64, u64), &'static 
     let sh = spec_hash_of(&tr.spec);
     let plan_key = tr.key ^ sh.rotate_left(1);
     let h = crate::gpu::shaders::unsalted(plan_key ^ (tr.spec.user_sgprs as u64) << 48 ^ (tr.spec.user_base as u64) << 56);
-    if crate::gpu::shaders::data_waiter(h) {
-        return Err("its program was found waiting for data, so its form is this session's own");
+    // (By the translation itself: one made before its program was found waiting is the other form.)
+    match crate::gpu::shaders::captured_plan_mode(tr, h) {
+        Some(0) => Ok((h, sh, false)),
+        Some(1) if crate::gpu::shaders::known_waiters() => Ok((h, sh, true)),
+        _ => Err("its program was found waiting for data, so its form is this session's own"),
     }
-    Ok((h, sh))
 }
 
 /// The exact specs waiting for their code and line (`note_compute_pipeline`).
-static EXACT_JOBS: Mutex<std::collections::VecDeque<(u64, u64, u64, Spec)>> = Mutex::new(std::collections::VecDeque::new());
+static EXACT_JOBS: Mutex<std::collections::VecDeque<(u64, u64, u64, bool, Spec)>> = Mutex::new(std::collections::VecDeque::new());
 static EXACT_CV: Condvar = Condvar::new();
 static EXACT_WRITER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -814,15 +851,15 @@ static EXACT_BUSY: Mutex<()> = Mutex::new(());
 /// The queued specs' code kept and their lines written. A spec whose code could not be kept (its
 /// program unmapped or replaced meanwhile) leaves the map, so that its next creation queues it
 /// again (the review of 2026-11-21).
-fn exact_write(jobs: Vec<(u64, u64, u64, Spec)>) {
+fn exact_write(jobs: Vec<(u64, u64, u64, bool, Spec)>) {
     let mut lines = String::new();
-    for (addr, h, sh, spec) in jobs {
+    for (addr, h, sh, waits, spec) in jobs {
         keep_code(addr, h);
         if CODES.lock().as_ref().is_some_and(|c| c.contains_key(&h)) {
             EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
-            lines.push_str(&exact_line(h, sh, &spec));
+            lines.push_str(&exact_line(h, sh, waits, &spec));
         } else if let Some(m) = EXACT.lock().as_mut() {
-            m.remove(&(h, sh));
+            m.remove(&(h, exact_id(sh, waits)));
         }
     }
     if !lines.is_empty() {
@@ -835,7 +872,7 @@ fn exact_write(jobs: Vec<(u64, u64, u64, Spec)>) {
 pub(crate) fn exact_flush() {
     super::pipeuse::flush();
     if let Some(_busy) = EXACT_BUSY.try_lock_for(std::time::Duration::from_secs(2)) {
-        let jobs: Vec<(u64, u64, u64, Spec)> = EXACT_JOBS.lock().drain(..).collect();
+        let jobs: Vec<(u64, u64, u64, bool, Spec)> = EXACT_JOBS.lock().drain(..).collect();
         if !jobs.is_empty() {
             exact_write(jobs);
         }
@@ -3245,7 +3282,7 @@ mod tests {
         let words = "s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4";
         let spec = Spec::from_words(words).expect("words read");
         let (h, sh) = (0x6825_ea61_efbc_0222u64, 0x475a_b4e0_6b9f_07cfu64);
-        let line = exact_line(h, sh, &spec);
+        let line = exact_line(h, sh, false, &spec);
         assert!(line.ends_with('\n'));
         let rest = line.trim_end().strip_prefix("K ").unwrap();
         let (h2, sh2, back) = parse_exact(rest).unwrap().unwrap();
@@ -3257,6 +3294,12 @@ mod tests {
         // (Whole, but of other preparation rules.)
         let body = format!("{:016x} {:016x} r{} {words}", 1u64, 2u64, crate::gpu::compbench::PREPARATION_RULES + 1);
         assert!(matches!(parse_exact(&format!("{body} {:016x}", fnv64(body.as_bytes()))), Some(Err(()))));
+        // The form that reads its data on the GPU: another line, which older versions pass by, and
+        // another place.
+        let w = exact_line(h, sh, true, &spec);
+        assert!(w.starts_with("W ") && parse(&w).is_none());
+        assert_eq!(parse_exact(w.trim_end().strip_prefix("W ").unwrap()), Some(Ok((h, sh, spec.clone()))));
+        assert_ne!(exact_id(sh, true), exact_id(sh, false));
     }
 
     #[test]

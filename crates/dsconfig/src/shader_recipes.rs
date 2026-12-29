@@ -114,6 +114,10 @@ pub struct Compute {
     pub partial: Option<bool>,
     /// None: the record is from before lists said it (never the same as a known `No`).
     pub learned: Option<Learned>,
+    /// The version reads its plain data on the GPU, its program being one that waits for GPU work
+    /// that writes it: made from another plan than one that does not, so its bindings are too. A
+    /// program with such a version runs in that form alone.
+    pub waits: bool,
     pub bindings: Vec<Binding>,
 }
 
