@@ -4102,6 +4102,9 @@ pub mod tiling;
 pub mod upscale;
 #[cfg_attr(gpu_metal, path = "hal/metal/upmerge.rs")]
 pub mod upmerge;
+#[cfg(gpu_metal)]
+#[path = "hal/metal/tsr.rs"]
+pub mod tsr;
 #[cfg_attr(gpu_metal, path = "hal/metal/upcomp.rs")]
 pub mod upcomp;
 pub mod passmap;

@@ -32736,6 +32736,75 @@ impl Exec {
         super::upscale::framegen::scene(cmd, j.frame, depth, velocity, (tc.width, tc.height), (j.x, j.y));
     }
 
+    /// A step of Unreal's upscaler with MetalFX in its place (`gpu::tsr`). True: the step's own
+    /// work is left out.
+    #[cfg(gpu_metal)]
+    fn tsr_step(&mut self, p: &Prepared) -> bool {
+        use super::tsr::{self, Act, Step};
+        let Some(step) = tsr::step(p.code_hash) else { return false };
+        let image = |i: usize| match p.resources.get(i) {
+            Some(Resolved::Image(t)) => Some(t.clone()),
+            _ => None,
+        };
+        // (The images by their place among the programs' resources, the constants by theirs in
+        // the first buffer: the hashes name the exact programs.)
+        let constants = |at: u64| match p.resources.first() {
+            Some(Resolved::Buffer(v)) if super::cp::guest_readable(v.base + at, 8) => {
+                let a = ::platform::guestspace::host(v.base + at) as *const f32;
+                // SAFETY: the range was checked, constants are aligned to their size.
+                Some(unsafe { (a.read_volatile(), a.add(1).read_volatile()) })
+            }
+            _ => None,
+        };
+        let frame = super::FRAMES.load(Ordering::Relaxed);
+        if step == Step::Dilate {
+            tsr::begin(image(2));
+        }
+        if step == Step::Decimate {
+            tsr::motion(image(5));
+        }
+        let made = match tsr::act(step) {
+            Act::Run => return false,
+            Act::Skip => return true,
+            Act::Blend(from) => (|| {
+                let (scene, layer) = image(2).zip(image(4)).ok_or("its images are not where expected")?;
+                let (size, jitter) = constants(0x30).zip(constants(0x100)).ok_or("its constants are not readable")?;
+                let size = (size.0 as u32, size.1 as u32);
+                if size.0 == 0 || size.1 == 0 || size.0 > scene.width || size.1 > scene.height || !(jitter.0.abs() <= 1.0 && jitter.1.abs() <= 1.0) {
+                    return Err(format!("constants out of range: {size:?}, offset {jitter:?}"));
+                }
+                let t = super::images::with(|im| -> Result<_, String> {
+                    Ok([im.upscale_tex(&scene, false, frame)?, im.upscale_tex(&layer, false, frame)?, im.upscale_tex(&from.0, false, frame)?, im.upscale_tex(&from.1, false, frame)?])
+                })?;
+                let cmd = self.cmd();
+                tsr::blend(cmd, [&t[0], &t[1], &t[2], &t[3]], size, jitter, frame)
+            })()
+            .map(|()| true),
+            Act::Upscale => (|| {
+                let full = image(11).ok_or("its images are not where expected")?;
+                let (to, half) = super::images::with(|im| -> Result<_, String> {
+                    let half = image(13).map(|t| im.view(&t, true, frame)).transpose()?;
+                    Ok((im.upscale_tex(&full, true, frame)?, half.map(|h| h.0)))
+                })?;
+                let cmd = self.cmd();
+                tsr::upscale(cmd, to, half, (full.width, full.height), frame)
+            })()
+            .map(|()| false),
+        };
+        if let Err(e) = &made {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::warn!("upscaler: MetalFX in TSR's place: {e} (the title's own runs)");
+            }
+        }
+        match made {
+            Ok(true) => tsr::blended(true),
+            Ok(false) => tsr::upscaled(true),
+            Err(_) if step == Step::Reject => tsr::blended(false),
+            Err(_) => tsr::upscaled(false),
+        }
+    }
+
     /// The chosen upscaler after the title's TAA dispatch (`gpu::upscale`): the TAA's colour,
     /// depth and motion vectors in, the frame's jitter from the title's jitter function
     /// (`crate::jitter`), its own output image out, whose colour then replaces the TAA output's
@@ -34689,7 +34758,16 @@ impl Exec {
                 }
             }
         }
-        if appended {
+        // Unreal's upscaler with MetalFX in its place (`gpu::tsr`): bound and noted as ever, its
+        // work left out.
+        #[cfg(gpu_metal)]
+        let swapped = !appended && indirect.is_none() && self.tsr_step(&p);
+        #[cfg(not(gpu_metal))]
+        let swapped = false;
+        if swapped {
+            // (Pipelines and tables of other work were bound in between.)
+            self.dyncache = Default::default();
+        } else if appended {
             BATCHED[0].fetch_add(1, Ordering::Relaxed);
             if let Some(r) = self.cs_run.as_ref() {
                 if let Some(f) = r.first.as_ref() {
@@ -34843,7 +34921,7 @@ impl Exec {
                 }
             }
         }
-        if !batched {
+        if !batched && !swapped {
         {
             let cmd = self.cmd();
             let rebound = !super::tune::lean_cmd() || self.dyncache.cs_pipeline != pipeline;
@@ -35558,7 +35636,13 @@ fn disasm_once(p: &super::shaders::Prepared, groups: [u32; 3]) {
             let n = { let mut g = N.lock(); let n = g.get_or_insert_with(HashMap::new).entry(p.addr).or_default(); *n += 1; *n };
             if n <= 6 {
                 let saved = (n == 1).then(|| super::capture::save_program(p.addr)).flatten().map(|f| f.display().to_string()).unwrap_or_default();
-                crate::info!("program {:#x} hash {:#x}: {} instructions, groups {groups:?}, user {:x?} {saved}", p.addr, p.code_hash, p.insts.len(), p.user);
+                // (Its images too: size, layers, format and type, guest base.)
+                let image = |t: &super::desc::Tsharp| format!("{}x{}x{} f{} t{} mip{} {:#x}", t.width, t.height, t.depth, t.format, t.ty, t.base_level, t.base);
+                let images: Vec<String> = p.resources.iter().enumerate().filter_map(|(i, r)| match r {
+                    super::shaders::Resolved::Image(t) => Some(format!("#{i} {}", image(t))),
+                    _ => None,
+                }).collect();
+                crate::info!("program {:#x} hash {:#x}: {} instructions, groups {groups:?}, user {:x?} {saved}; images [{}]", p.addr, p.code_hash, p.insts.len(), p.user, images.join(", "));
             }
         }
         return;

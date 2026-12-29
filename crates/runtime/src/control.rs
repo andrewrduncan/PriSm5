@@ -92,7 +92,7 @@ pub const COMMANDS: &[&str] = &[
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "treecheck", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
-    "findsize", "setsize", "frametimes", "gputimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
+    "findsize", "setsize", "frametimes", "gputimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "tsrswap", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "memscan", "panel", "fds", "peek", "quit",
 ];
@@ -1182,6 +1182,12 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // `mfxsharpen <amount>`: MetalFX's own sharpening (`upmerge::SHARPEN`).
                 let v = parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.35);
                 gpu::upmerge::SHARPEN.store(v.to_bits() as u64, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            #[cfg(gpu_metal)]
+            "tsrswap" => {
+                // `tsrswap 0|1`: the title's own TSR, or MetalFX in its place (`gpu::tsr`).
+                gpu::tsr::set(parts.next() != Some("0"));
                 Ok(())
             }
             #[cfg(gpu_metal)]
