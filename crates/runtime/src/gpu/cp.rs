@@ -11204,6 +11204,8 @@ impl Cp {
             }
             match r {
                 Ok(ticket) => {
+                    #[cfg(gpu_vulkan)]
+                    super::bytecompare::frame_ticket(&self.name,ticket);
                     let shown = super::retire::sink().item(gpu_backend::QueueId(self.eop_source), super::retire::Effect::Flip { ticket });
                     self.effect(true, None, Box::new(move || shown.reached()));
                 }
@@ -11214,6 +11216,8 @@ impl Cp {
             if super::capture::needs_boundary_sync(n) { self.sync(); }
             note_flip_clock();
             super::capture::on_flip(n);
+            #[cfg(gpu_vulkan)]
+            super::bytecompare::flip(&self.name,n);
             if !self.compute {
                 super::note_run_ahead();
                 if super::frameprobe::on() && self.name == "gpu-gfx" {
@@ -11249,6 +11253,8 @@ impl Cp {
             let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
             note_flip_clock();
             super::capture::on_flip(n);
+            #[cfg(gpu_vulkan)]
+            super::bytecompare::flip(&self.name,n);
         }
     }
 

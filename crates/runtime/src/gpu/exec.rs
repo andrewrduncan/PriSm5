@@ -8086,7 +8086,11 @@ fn record_copies(cmd: hal::CmdBuffer, copies: &mut Vec<(hal::Buffer, hal::Buffer
             i += 1;
         }
         PRE_CALLS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(gpu_vulkan)]
+        for r in &regions { super::bytecompare::copy_stamp(cmd,dst,r.dst_offset,false); }
         hal::Cmd::raw(cmd).copy_buffer(src, dst, &regions);
+        #[cfg(gpu_vulkan)]
+        for r in &regions { super::bytecompare::copy_stamp(cmd,dst,r.dst_offset,true); }
     }
     // (`DS_WB_SAME=2`: the uploaded pages' kept hashes cleared.)
     super::fe2::hash_clear_uploads(cmd, copies);
@@ -9254,6 +9258,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
 
 #[track_caller]
 fn global_barrier(cmd: hal::CmdBuffer) {
+    #[cfg(gpu_vulkan)]
+    super::bytecompare::barrier(cmd);
     note_vk(VK_BARRIERS);
     if profiling() {
         let l = std::panic::Location::caller();
@@ -10373,6 +10379,8 @@ fn floor_samplers(out: &rdna::translate::Output, resources: &[super::shaders::Re
 /// Descriptor writes of one shader stage.
 #[derive(Default)]
 struct Bound {
+    #[cfg(gpu_vulkan)]
+    byte_comparisons: Vec<super::bytecompare::Range>,
     bufs: Vec<(u32, hal::BufferRange)>,
     imgs: Vec<(u32, hal::DescKind, hal::ImageBinding)>,
     /// Image arrays: image tables (sampled), storage images bound per mip
@@ -25584,6 +25592,8 @@ impl Exec {
         // in the prologue on the main queue, after all earlier work. (Not in
         // a parallel chunk: earlier chunks of its run, not submitted yet, may
         // write the range.)
+        #[cfg(gpu_vulkan)]
+        super::bytecompare::new_copy(al,src,buf,region);
         let on_copy = self.slots[self.cur].xpre != hal::CmdBuffer::default() && !self.deferred && super::tune::copy_queue() && INFLIGHT.latest(&r).is_none();
         if on_copy {
             self.xcopies.push((src, buf, region));
@@ -25642,6 +25652,8 @@ impl Exec {
 
     /// Returns a command's binding for reuse, cleared.
     fn recycle(&mut self, mut b: Bound) {
+        #[cfg(gpu_vulkan)]
+        { if !b.byte_comparisons.is_empty() { super::bytecompare::skip(b.byte_comparisons.len()); b.byte_comparisons.clear(); } }
         if self.bound_pool.len() >= 8 {
             return;
         }
@@ -28821,6 +28833,8 @@ impl Exec {
     /// A guest range the batch being recorded writes.
     #[track_caller]
     pub(super) fn note_write(&mut self, a: u64, n: u64) {
+        #[cfg(gpu_vulkan)]
+        super::bytecompare::writer(self.slots[self.cur].cmd, self.batch_count, &self.name, 0, 0, &[(a,n)]);
         // DS_TRACE_NOTE=<hex address>[-<hex end>]: the first 400 notes
         // covering it or overlapping the range (diagnosis: who writes a word
         // stage preparations wait for, or a region; `DS_TRACE_NOTE_FROM`).
@@ -31293,6 +31307,29 @@ impl Exec {
 
     /// Buffer, image and sampler bindings of a stage; fills the resource
     /// info blocks of its SGPR data.
+    #[cfg(gpu_vulkan)]
+    pub(super) fn compare_bound_bytes(&mut self, bounds: &mut [Bound]) {
+        if bounds.iter().all(|b| b.byte_comparisons.is_empty()) { return; }
+        let split = self.rendering.is_some();
+        let before_barrier = super::bytecompare::last_barrier(self.cmd());
+        // Normal end_rendering inserts a full barrier. Disclosed in every range;
+        // no claim of an unchanged ordering experiment is made.
+        self.end_rendering();
+        for b in bounds {
+            for mut r in b.byte_comparisons.drain(..) {
+                let (base,size)=super::bytecompare::source_location(&r);
+                let Some((source,start,_))=span(base,size) else{super::bytecompare::skip(1);continue;};
+                // B is what a direct import of this guest range holds NOW. Old
+                // shared-copy provenance remains separate; no CPU/mirror fallback.
+                super::bytecompare::current_source(&mut r,source,base-start);
+                let set=match super::bytecompare::set_layout().and_then(|l|self.alloc_set(l)){Ok(v)=>v,Err(_)=>{super::bytecompare::skip(1);continue}};
+                if let Some(action) = super::bytecompare::record(self.cmd(), self.batch_count, &self.name, r, split, before_barrier,set) { self.actions.push(action); }
+                // The diagnostic bound a compute pipeline/set. Its next title dispatch must rebind.
+                self.dyncache.cs_pipeline=hal::Pipeline::default();
+            }
+        }
+    }
+
     fn bind_stage(&mut self, p: &mut Prepared, allow_shadow: bool) -> Result<Bound, String> {
         self.bind_stage_cached(p, allow_shadow, #[cfg(gpu_metal)] None)
     }
@@ -31310,7 +31347,11 @@ impl Exec {
         let _source = super::fe2::StageSource::set(p.ahead);
         self.bind_note = None;
         let reuse = self.bind_reuse.take();
+        #[cfg(gpu_vulkan)]
+        let reuse = if super::bytecompare::active() { None } else { reuse };
         let only = self.bind_only.take();
+        #[cfg(gpu_vulkan)]
+        let only = if super::bytecompare::active() { None } else { only };
         let items = if only.is_some() { std::mem::take(&mut self.bind_items) } else { Vec::new() };
         // What the preparation found (its own block, shared with its cache
         // entry), apart from the SGPR data written below.
@@ -31678,6 +31719,10 @@ impl Exec {
                         let pre = if read_only && snap.is_none() && mirrored.is_none() && home.is_none() && (!allow_shadow || super::tune::pre_cs()) { self.pre_copy(base, size) } else { None };
                         if pre.is_some() {
                             placement = Placement::PreCopy;
+                        }
+                        #[cfg(gpu_vulkan)]
+                        if let Some((buf,off,bias)) = pre {
+                            if let Some(r) = super::bytecompare::binding(base,size,buf,off,bias,p.addr,p.code_hash,i as u32,b.binding,p.stage as u8) { bound.byte_comparisons.push(r); }
                         }
                         BindClock::mark(&mut clk, 5);
                         // Diagnosis: ranges read when the batch executes.
@@ -33002,6 +33047,8 @@ impl Exec {
     /// command's preparation (`JoinRun::proto`), whose SGPR data then is this command's
     /// block (left in `join_block`). None: `dispatch_inner` prepares the command in full.
     fn join_fast(&mut self, r: &mut CsRun, cp: &Cp, groups: [u32; 3], initiator: u32) -> Result<Option<Bound>, String> {
+        #[cfg(gpu_vulkan)]
+        if super::bytecompare::active() { return Ok(None); }
         let (batch, uses, run_groups) = (r.batch, r.uses, r.groups);
         let Some(j) = r.join.as_mut() else { return Ok(None) };
         if j.proto.has_resident_tables() { return Ok(None); }
@@ -33153,6 +33200,8 @@ impl Exec {
     /// data is left in `join_block`: the run's first block with this command's user words
     /// and loads and those resources' entries. None: the full path records it.
     fn join_try(&mut self, r: &CsRun, p: &mut Prepared, groups: [u32; 3], initiator: u32, start_zero: bool) -> Result<Option<Bound>, String> {
+        #[cfg(gpu_vulkan)]
+        if super::bytecompare::active() { return Ok(None); }
         if p.has_resident_tables() { return Ok(None); }
         let Some(j) = r.join.as_ref() else { return Ok(None) };
         if !std::sync::Arc::ptr_eq(&p.found.tr, &j.found.tr) {
@@ -33347,6 +33396,8 @@ impl Exec {
     /// it reads apart from the run's resources the shader resolves). False:
     /// the full path records it.
     fn gpu_append(&mut self, cp: &Cp, groups: [u32; 3], initiator: u32) -> bool {
+        #[cfg(gpu_vulkan)]
+        if super::bytecompare::active(){return false;}
         let Some(mut run) = self.cs_run.take() else { return false };
         let ok = self.gpu_append_to(&mut run, cp, groups, initiator);
         self.cs_run = Some(run);
@@ -34645,9 +34696,13 @@ impl Exec {
         // dispatch when nothing was recorded since it and its descriptors
         // match, else recorded as a new one (a direct 1-D dispatch) or on
         // its own.
+        #[cfg(gpu_vulkan)]
+        self.compare_bound_bytes(std::slice::from_mut(&mut bound));
         let simple = batched && indirect.is_none() && start == [0, 0, 0] && set.is_none() && groups[1] == 1 && groups[2] == 1 && groups[0] <= BATCH_MAX_GROUPS;
         // SGPR data offsets are relative to the uniform window, if any.
         let mut item = ((at - bound.window.unwrap_or(0)) / 4) as u32;
+        #[cfg(gpu_vulkan)]
+        let simple = simple && !super::bytecompare::active();
         let appended = simple
             && match self.cs_run.as_mut() {
                 Some(r) if r.batch == self.batch_count && r.uses == self.cmd_uses.get() && r.pipeline == pipeline && r.groups + groups[0] <= BATCH_MAX_GROUPS && same_descs(&bound, &r.descs) => {
@@ -35078,6 +35133,8 @@ impl Exec {
             crate::info!("gpu[{}]: dispatch of cs {:#x} took {} ms{phases}", self.name, p.addr, total.as_millis());
         }
         // The write lists go back for the next binding (their capacity).
+        #[cfg(gpu_vulkan)]
+        super::bytecompare::writer(self.slots[self.cur].cmd, self.batch_count, &self.name, p.addr, p.code_hash, &writes_here);
         bound.writes = writes_here;
         bound.sized_writes = sized_here;
         bound.marked_writes = marked_here;

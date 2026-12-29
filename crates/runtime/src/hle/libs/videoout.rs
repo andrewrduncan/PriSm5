@@ -516,6 +516,8 @@ fn vblank_thread() {
                 crate::gpu::FRAMES.store(p.flips(), std::sync::atomic::Ordering::Relaxed);
                 crate::gpu::pacing::note_flip(p.flips(), p.process_time);
                 latency::shown();
+                #[cfg(gpu_vulkan)]
+                crate::gpu::bytecompare::shown(f.ticket,p.flips());
                 flipped = Some(p.flips());
                 FLIP_CV.notify_all();
             }
@@ -1261,6 +1263,8 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
         let lines = crate::gpu::images::with(|im| im.nan_census());
         crate::warn!("flip {flip}: {}", lines.join("\n    "));
     }
+    #[cfg(gpu_vulkan)]
+    if let Some(name)=crate::gpu::bytecompare::picture(flip){*SHOT_REQUEST.lock()=Some(name);}
     let (mut requested, pending) = {
         let mut request = SHOT_REQUEST.lock();
         let taken = request.take();

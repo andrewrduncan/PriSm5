@@ -699,6 +699,8 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
         if error & (16 | 32 | 64) == 0
             && crate::hosted::linux_fault(at, error & 2 != 0, unsafe { crate::platform::sys::gregs(uc)[crate::platform::sys::REG_RIP] } as u64)
         {
+            #[cfg(gpu_vulkan)]
+            if error & 2 != 0 { crate::gpu::bytecompare::cpu_fault(at); }
             unsafe {
                 *errno = saved_errno;
             }
