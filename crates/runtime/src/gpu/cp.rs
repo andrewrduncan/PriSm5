@@ -6903,6 +6903,7 @@ impl Cp {
     fn scan_commands(&self, f: &Fetched, from: u64, end: u64, whole: Option<&dyn Fn(u64, u64) -> bool>, want_gfx: bool) -> (Vec<AheadCmd>, usize, u64) {
         use super::ahead::{END_ARGS, END_BUFFER, END_HEADER, END_INVALID, END_MAX, END_PREDICATED};
         const WAIT_SCAN_MAX: usize = 1024;
+        let scan_max = if whole.is_some() && super::compile::all_cpus() { 8 * WAIT_SCAN_MAX } else { WAIT_SCAN_MAX };
         let t0 = Instant::now();
         let goes_on = whole.filter(|_| super::compile::scan_goes_on());
         let whole = whole.is_some();
@@ -6954,7 +6955,7 @@ impl Cp {
                     }
                 }
             }
-            if cmds.len() >= WAIT_SCAN_MAX {
+            if cmds.len() >= scan_max {
                 why = END_MAX;
                 break;
             }
@@ -7029,6 +7030,9 @@ impl Cp {
                 // (A copy by the command processor and its wait for the ones before change no
                 // state the scan keeps.)
                 Op::Sync(IrSync::PfpSyncMe) | Op::Memory(Memory::Dma(_)) if whole => sync = true,
+                // (What follows a REWIND is there once its valid bit is set, as the command processor
+                // has it, `walk`. Before that it may be anything: the scan ends.)
+                Op::Control(Control::Rewind { valid: true }) if whole => sync = true,
                 // (So does its copy of a word, but to a register: a title's timestamps ended one scan
                 // in four at a cold start.)
                 Op::Memory(Memory::Copy { destination, .. }) if whole && destination != 0 => sync = true,

@@ -150,6 +150,7 @@ pub fn tick(since_frame: Duration) {
         Some(Turn::Stop) => {
             crate::hle::kernel::time::stop_clock(crate::hle::kernel::time::Stop::Shaders);
             PAUSED.store(true, Ordering::Release);
+            super::compile::pause_began();
         }
         Some(Turn::Go(d, hit)) => {
             crate::hle::kernel::time::run_clock(crate::hle::kernel::time::Stop::Shaders);
