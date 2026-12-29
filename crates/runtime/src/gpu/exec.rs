@@ -16007,41 +16007,25 @@ fn reload_log_uses(stages: &[&Prepared], v: &[super::images::ImageKey], extra: u
     }
 }
 
+/// The T#s a stage's resources name, in order, each with whether the program writes it.
+fn stage_textures(p: &Prepared) -> impl Iterator<Item = (&super::desc::Tsharp, bool)> + Clone {
+    p.resources.iter().enumerate().flat_map(|(i, r)| {
+        let (one, table) = match r {
+            Resolved::Image(t) => (Some(t), None),
+            Resolved::ImageTable(e) => (None, Some(e)),
+            _ => (None, None),
+        };
+        let storage = (one.is_some() || table.is_some()) && p.tr.plan.resources.get(i).is_some_and(|x| x.written);
+        one.into_iter().chain(table.into_iter().flat_map(|e| e.iter().flatten())).map(move |t| (t, storage))
+    })
+}
+
 fn image_hazards_inner(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey>) -> bool {
     // This thread's memos first (no lock); the cache's lock only on a miss
     // or when a fast clear or overwrite is pending somewhere. `v` holds the
     // attachments' keys (kept); the stages' images are added.
     let extra = v.len();
-    let mut missed = false;
-    'stages: for p in stages {
-        for (i, r) in p.resources.iter().enumerate() {
-            match r {
-                Resolved::Image(t) => {
-                    let storage = p.tr.plan.resources.get(i).is_some_and(|x| x.written);
-                    match super::images::key_hit(t, storage) {
-                        Some(k) => v.extend(k),
-                        None => {
-                            missed = true;
-                            break 'stages;
-                        }
-                    }
-                }
-                Resolved::ImageTable(e) => {
-                    let storage = p.tr.plan.resources.get(i).is_some_and(|x| x.written);
-                    for t in e.iter().flatten() {
-                        match super::images::key_hit(t, storage) {
-                            Some(k) => v.extend(k),
-                            None => {
-                                missed = true;
-                                break 'stages;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    let missed = !stages.iter().all(|p| super::images::stage_keys(stage_textures(p), v));
     if !missed {
         let pending = if super::tune::pending_set() {
             super::images::pending_hit(&v)

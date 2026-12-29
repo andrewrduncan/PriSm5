@@ -45,7 +45,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 317] = [
+    static ALL: [Tunable; 318] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -372,6 +372,7 @@ pub mod tune {
         Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "live_memo", env: "DS_LIVE_MEMO", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "bind_split", env: "DS_BIND_SPLIT", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1625,6 +1626,16 @@ pub mod tune {
 
     const BIND_SPLIT: usize = 316;
 
+    /// The image keys of a stage's textures are taken as a whole where this thread has met the same
+    /// list (`images::stage_keys`); 0: one look-up a texture. 2: both, compared (`profile report`
+    /// counts differences). Live. Off until measured.
+    #[inline]
+    pub fn key_lists() -> u64 {
+        get(KEY_LISTS)
+    }
+
+    const KEY_LISTS: usize = 317;
+
     /// COND_EXEC waits for the work that writes its word (`Exec::flush_if_writes`); 0: for all
     /// of its queue's work. Off until measured.
     #[inline]
@@ -1987,6 +1998,7 @@ pub mod tune {
         assert_eq!(ALL[OWN_NARROW].name, "own_narrow");
         assert_eq!(ALL[LIVE_MEMO].name, "live_memo");
         assert_eq!(ALL[BIND_SPLIT].name, "bind_split");
+        assert_eq!(ALL[KEY_LISTS].name, "key_lists");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -5267,6 +5279,8 @@ pub fn profile_report() -> String {
     s.push_str(&exec::locked_binds_line());
     s.push('\n');
     s.push_str(&exec::bind_split_line());
+    s.push('\n');
+    s.push_str(&images::key_lists_line());
     s.push_str(&exec::pre_window_line());
     if !exec::profiling_on() {
         // (With DS_PROFILE_GPU=1 the shader profile has them.)
