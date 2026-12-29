@@ -9248,6 +9248,7 @@ fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: 
 }
 
 fn stored_plan(code: &[u32], code_hash: u64, plan_key: u64, key_spec: &Spec) -> Result<(Vec<rdna::Inst>, Plan), String> {
+    let _trace = super::buildtrace::begin("analysis", 't', code_hash, code.len());
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
@@ -9319,6 +9320,7 @@ fn preparation_write_warning(error: String) {
 }
 
 fn keep_prepared_output(plan: u64, hash: u64, out: &Output) {
+    let _trace = super::buildtrace::begin("translation-write", 't', plan ^ hash.rotate_left(1), 0);
     if super::trcache::written(plan, hash).is_none() { return; }
     if out.runtime_heaps != 0 {
         PREPARATION_NOT_KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9339,7 +9341,10 @@ pub(crate) fn translate_code_prepared(input: PreparedCode<'_>) -> Result<Transla
     let out = match (!has_runtime_heaps(&plan, &spec)).then(|| super::trcache::load(plan_key, spec_hash)).flatten() {
         Some(out) => out,
         None => {
-            let out = translate::translate(&insts, &plan, &spec).map_err(|e| format!("{:?} shader program {plan_key:#x}: {e}", spec.stage))?;
+            let out = {
+                let _trace = super::buildtrace::begin("translation", 't', code_hash, code.len());
+                translate::translate(&insts, &plan, &spec).map_err(|e| format!("{:?} shader program {plan_key:#x}: {e}", spec.stage))?
+            };
             PREPARATION_TRANSLATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             keep_prepared_output(plan_key, spec_hash, &out);
             out

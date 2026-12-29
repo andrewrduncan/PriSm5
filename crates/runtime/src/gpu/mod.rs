@@ -22,6 +22,7 @@ pub mod labelhold;
 pub mod pace;
 pub mod shaderpause;
 pub mod buildfirst;
+mod buildtrace;
 pub mod desc;
 pub mod emucheck;
 pub mod drawring;
