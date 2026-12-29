@@ -75,10 +75,21 @@ static CATALOG: OnceLock<Catalog> = OnceLock::new();
 
 // Package labels choose what is read first. An older list can still prepare
 // unchanged programs: the supplied code's fingerprint is the authority.
-fn selected_lists<'a>(entries:&[(&str,&str,&'a str)],game:&str,version:&str)->Vec<&'a str> {
-    entries.iter().filter(|(id,v,_)|*id==game&&*v==version)
-        .chain(entries.iter().filter(|(id,v,_)|*id==game&&*v!=version))
-        .map(|(_,_,text)|*text).collect()
+fn selected_lists<'a>(
+    entries: &[(&str, &str, &'a str)],
+    game: &str,
+    version: &str,
+) -> Vec<&'a str> {
+    entries
+        .iter()
+        .filter(|(id, v, _)| *id == game && *v == version)
+        .chain(
+            entries
+                .iter()
+                .filter(|(id, v, _)| *id == game && *v != version),
+        )
+        .map(|(_, _, text)| *text)
+        .collect()
 }
 
 /// Called for both normal execution and the app's preparation, before workers.
@@ -99,7 +110,9 @@ pub(crate) fn configure(game_code: &str, content_version: &str) {
                 }
             }
         };
-        for text in selected_lists(SHIPPED,game_code,content_version) {merge(text.as_bytes());}
+        for text in selected_lists(SHIPPED, game_code, content_version) {
+            merge(text.as_bytes());
+        }
         if let Some(path) = std::env::var_os("DS_SHADER_RECIPES") {
             match read_file(Path::new(&path), wire::MAX_FILE_BYTES as u64) {
                 Ok(bytes) => merge(&bytes),
@@ -642,10 +655,10 @@ mod tests {
     use super::*;
     #[test]
     fn package_version_orders_lists_without_discarding_unchanged_code() {
-        let entries=[("A","1","old"),("B","2","other"),("A","2","new")];
-        assert_eq!(selected_lists(&entries,"A","2"),["new","old"]);
-        assert_eq!(selected_lists(&entries,"A","3"),["old","new"]);
-        assert!(selected_lists(&entries,"C","1").is_empty());
+        let entries = [("A", "1", "old"), ("B", "2", "other"), ("A", "2", "new")];
+        assert_eq!(selected_lists(&entries, "A", "2"), ["new", "old"]);
+        assert_eq!(selected_lists(&entries, "A", "3"), ["old", "new"]);
+        assert!(selected_lists(&entries, "C", "1").is_empty());
     }
 
     #[test]
