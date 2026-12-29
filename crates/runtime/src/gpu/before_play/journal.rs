@@ -66,7 +66,13 @@ pub(in crate::gpu) fn append(path: &Path, rows: &str, durable: bool) -> io::Resu
     if std::fs::metadata(path).is_ok_and(|m| m.len() > COMPACT) { compact(path)?; }
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(rows.as_bytes())?;
-    if durable { file.sync_data()?; }
+    if durable {
+        file.sync_data()?;
+        // The first attempt can create this journal. Its directory entry must reach
+        // disk too before the translator is allowed to see the entry.
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() { std::fs::File::open(parent)?.sync_all()?; }
+    }
     Ok(())
 }
 
