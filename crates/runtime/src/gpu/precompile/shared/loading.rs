@@ -20,10 +20,18 @@ impl Catalog {
             // The queue reserves the high bit for its own startup flag.
             r.first_use = r.first_use.min(super::super::STARTUP - 1);
             match r.recipe.clone() {
-                wire::Recipe::Compute(c) => out.compute.entry(c.code).or_default().push((r.first_use, c)),
+                wire::Recipe::Compute(c) => out
+                    .compute
+                    .entry(c.code)
+                    .or_default()
+                    .push((r.first_use, c)),
                 wire::Recipe::Graphics { vertex, pixel, .. } => {
                     let i = out.graphics.len();
-                    for fp in [Some(vertex.code), pixel.map(|s| s.code)].into_iter().flatten().collect::<BTreeSet<_>>() {
+                    for fp in [Some(vertex.code), pixel.map(|s| s.code)]
+                        .into_iter()
+                        .flatten()
+                        .collect::<BTreeSet<_>>()
+                    {
                         out.graphics_by_code.entry(fp).or_default().push(i);
                     }
                     out.graphics.push(r);
@@ -45,15 +53,27 @@ pub(crate) fn configure(game_code: &str) {
         let mut book = wire::Book::default();
         let mut merge = |bytes: &[u8]| {
             if let Ok((loaded, report)) = wire::read(bytes) {
-                crate::info!("shared recipes: {} accepted, {} skipped, limited={}", report.accepted, report.skipped, report.limited);
-                for row in loaded.records() { book.insert(row); }
+                crate::info!(
+                    "shared recipes: {} accepted, {} skipped, limited={}",
+                    report.accepted,
+                    report.skipped,
+                    report.limited
+                );
+                for row in loaded.records() {
+                    book.insert(row);
+                }
             }
         };
-        if let Some((_, text)) = SHIPPED.iter().find(|(id, _)| *id == game_code) { merge(text.as_bytes()); }
+        if let Some((_, text)) = SHIPPED.iter().find(|(id, _)| *id == game_code) {
+            merge(text.as_bytes());
+        }
         if let Some(path) = std::env::var_os("DS_SHADER_RECIPES") {
             match read_file(Path::new(&path), wire::MAX_FILE_BYTES as u64) {
                 Ok(bytes) => merge(&bytes),
-                Err(e) => crate::warn!("shared recipes: diagnostic list unavailable ({:?})", e.kind()),
+                Err(e) => crate::warn!(
+                    "shared recipes: diagnostic list unavailable ({:?})",
+                    e.kind()
+                ),
             }
         }
         Catalog::from_book(book)
@@ -61,65 +81,130 @@ pub(crate) fn configure(game_code: &str) {
 }
 
 fn image_dim(n: u8) -> Option<ImageDim> {
-    Some(match n { 0=>ImageDim::D1, 1=>ImageDim::D2, 2=>ImageDim::D3, 3=>ImageDim::Cube,
-        4=>ImageDim::D1Array, 5=>ImageDim::D2Array, 6=>ImageDim::D2Msaa, 7=>ImageDim::D2MsaaArray,
-        8=>ImageDim::CubeArray, 9=>ImageDim::D3OrD2, _=>return None })
+    Some(match n {
+        0 => ImageDim::D1,
+        1 => ImageDim::D2,
+        2 => ImageDim::D3,
+        3 => ImageDim::Cube,
+        4 => ImageDim::D1Array,
+        5 => ImageDim::D2Array,
+        6 => ImageDim::D2Msaa,
+        7 => ImageDim::D2MsaaArray,
+        8 => ImageDim::CubeArray,
+        9 => ImageDim::D3OrD2,
+        _ => return None,
+    })
 }
 fn number_class(n: u8) -> Option<NumClass> {
-    Some(match n { 0=>NumClass::Float, 1=>NumClass::Sint, 2=>NumClass::Uint, _=>return None })
+    Some(match n {
+        0 => NumClass::Float,
+        1 => NumClass::Sint,
+        2 => NumClass::Uint,
+        _ => return None,
+    })
 }
 fn native_resource(r: &wire::Resource, kind: ResKind) -> Option<ResSpec> {
     Some(match r {
-        wire::Resource::Buffer { format, selectors } if kind == ResKind::Buffer => ResSpec::Buffer {
-            format: match format { wire::BufferFormat::Runtime=>rdna::translate::FORMAT_RT, wire::BufferFormat::Fixed(n)=>*n }, dst_sel:*selectors },
-        wire::Resource::Image { dimension, class, depth, order } => {
-            let (dim, class) = (image_dim(*dimension)?, number_class(*class)?);
-            match kind {
-                ResKind::Image | ResKind::ImageTable | ResKind::RuntimeImage => ResSpec::Image { dim, class, depth:*depth, order:*order },
-                _=>return None,
+        wire::Resource::Buffer { format, selectors } if kind == ResKind::Buffer => {
+            ResSpec::Buffer {
+                format: match format {
+                    wire::BufferFormat::Runtime => rdna::translate::FORMAT_RT,
+                    wire::BufferFormat::Fixed(n) => *n,
+                },
+                dst_sel: *selectors,
             }
         }
-        wire::Resource::Sampler { unnormalized } if kind == ResKind::Sampler => if *unnormalized { ResSpec::TexelSampler } else { ResSpec::Sampler },
+        wire::Resource::Image {
+            dimension,
+            class,
+            depth,
+            order,
+        } => {
+            let (dim, class) = (image_dim(*dimension)?, number_class(*class)?);
+            match kind {
+                ResKind::Image | ResKind::ImageTable | ResKind::RuntimeImage => ResSpec::Image {
+                    dim,
+                    class,
+                    depth: *depth,
+                    order: *order,
+                },
+                _ => return None,
+            }
+        }
+        wire::Resource::Sampler { unnormalized } if kind == ResKind::Sampler => {
+            if *unnormalized {
+                ResSpec::TexelSampler
+            } else {
+                ResSpec::Sampler
+            }
+        }
         wire::Resource::Global if kind == ResKind::Global => ResSpec::Global,
-        _=>return None,
+        _ => return None,
     })
 }
 
 /// Rebind by instruction site, allowing the current analysis to split or join
 /// resource ordinals. Every saved site and every current binding must agree.
 fn rebind(plan: &Plan, bindings: &[wire::Binding]) -> Option<Vec<ResSpec>> {
-    if !plan.errors.is_empty() || plan.resources.len() > wire::MAX_SITES { return None; }
+    if !plan.errors.is_empty() || plan.resources.len() > wire::MAX_SITES {
+        return None;
+    }
     let mut supplied = BTreeMap::new();
     for b in bindings {
         for &site in &b.sites {
-            if supplied.insert(site, &b.resource).is_some_and(|old| old != &b.resource) { return None; }
+            if supplied
+                .insert(site, &b.resource)
+                .is_some_and(|old| old != &b.resource)
+            {
+                return None;
+            }
         }
     }
     let mut resources = vec![None; plan.resources.len()];
     let mut matched = BTreeSet::new();
     for (&pc, &(r, sampler)) in &plan.inst_res {
-        for (index, is_sampler) in [Some((r, false)), sampler.map(|s| (s, true))].into_iter().flatten() {
-            let site = wire::Site { pc, sampler:is_sampler };
+        for (index, is_sampler) in [Some((r, false)), sampler.map(|s| (s, true))]
+            .into_iter()
+            .flatten()
+        {
+            let site = wire::Site {
+                pc,
+                sampler: is_sampler,
+            };
             let property = supplied.get(&site)?;
             let value = native_resource(property, plan.resources.get(index)?.kind)?;
             let slot = resources.get_mut(index)?;
-            if slot.as_ref().is_some_and(|old| old != &value) { return None; }
+            if slot.as_ref().is_some_and(|old| old != &value) {
+                return None;
+            }
             *slot = Some(value);
             matched.insert(site);
         }
     }
-    if matched.len() != supplied.len() { return None; }
+    if matched.len() != supplied.len() {
+        return None;
+    }
     resources.into_iter().collect()
 }
 
 fn compute_spec(c: &wire::Compute, code: &[u32], h: u64, addr: u64) -> Option<Vec<Spec>> {
-    if wire::Fingerprint::of_words(code).ok()? != c.code { return None; }
+    if wire::Fingerprint::of_words(code).ok()? != c.code {
+        return None;
+    }
     let insts = rdna::decode_program(code).ok()?;
     let users = ((c.rsrc2 >> 1) & 31).min(16) as u16;
-    let plan = rdna::analysis::analyze_opts(&insts, users, 0, crate::gpu::shaders::gpu_loads(h), crate::gpu::shaders::gpu_lengths());
+    let plan = rdna::analysis::analyze_opts(
+        &insts,
+        users,
+        0,
+        crate::gpu::shaders::gpu_loads(h),
+        crate::gpu::shaders::gpu_lengths(),
+    );
     let resources = rebind(&plan, &c.bindings)?;
     crate::gpu::shaders::note_program(code, &insts, h);
-    let mut spec = crate::gpu::shaders::compute_spec(addr, h, c.rsrc2, c.local, c.wave64, resources, c.batched);
+    let mut spec = crate::gpu::shaders::compute_spec(
+        addr, h, c.rsrc2, c.local, c.wave64, resources, c.batched,
+    );
     crate::gpu::shaders::key_learned_spec(h, &insts, &plan, &mut spec);
     Some(crate::gpu::shaders::dispatch_variants(spec))
 }
@@ -136,128 +221,288 @@ static SUPPLIED: Mutex<Option<Supplied>> = Mutex::new(None);
 /// Bounded retained code, exclusively programs actually supplied by the player.
 /// Unknown programs retain only a fingerprint, never a second copy of their code.
 pub(crate) fn supplied(h: u64, code: Arc<Vec<u32>>) {
-    let Some(catalog) = CATALOG.get().filter(|c| !c.compute.is_empty() || !c.graphics.is_empty()) else { return };
-    if code.len() > 1<<18 || crate::gpu::shaders::hash_words(&code) != h { return; }
+    let Some(catalog) = CATALOG
+        .get()
+        .filter(|c| !c.compute.is_empty() || !c.graphics.is_empty())
+    else {
+        return;
+    };
+    if code.len() > 1 << 18 || crate::gpu::shaders::hash_words(&code) != h {
+        return;
+    }
     let candidates = {
         let mut locked = SUPPLIED.lock();
         let state = locked.get_or_insert_with(Supplied::default);
-        if state.fingerprints.contains_key(&h) || state.fingerprints.len() >= wire::MAX_RECORDS { return; }
-        let Ok(fp) = wire::Fingerprint::of_words(&code) else { return };
+        if state.fingerprints.contains_key(&h) || state.fingerprints.len() >= wire::MAX_RECORDS {
+            return;
+        }
+        let Ok(fp) = wire::Fingerprint::of_words(&code) else {
+            return;
+        };
         state.fingerprints.insert(h, fp);
-        if !catalog.needs(fp) || state.words.saturating_add(code.len()) > (64<<20)/4 { return; }
+        if !catalog.needs(fp) || state.words.saturating_add(code.len()) > (64 << 20) / 4 {
+            return;
+        }
         state.words += code.len();
         state.code.insert(fp, (h, code));
-        catalog.graphics_by_code.get(&fp).cloned().unwrap_or_default()
+        catalog
+            .graphics_by_code
+            .get(&fp)
+            .cloned()
+            .unwrap_or_default()
     };
-    for i in candidates { install_graphics(catalog, i); }
+    for i in candidates {
+        install_graphics(catalog, i);
+    }
 }
 
 pub(crate) fn compute(h: u64, code: &[u32], addr: u64) -> Vec<Spec> {
-    let Some(catalog) = CATALOG.get() else { return Vec::new() };
-    if catalog.compute.is_empty() || code.len() > 1<<18 || crate::gpu::shaders::hash_words(code) != h { return Vec::new(); }
-    let Ok(fp) = wire::Fingerprint::of_words(code) else { return Vec::new() };
+    let Some(catalog) = CATALOG.get() else {
+        return Vec::new();
+    };
+    if catalog.compute.is_empty()
+        || code.len() > 1 << 18
+        || crate::gpu::shaders::hash_words(code) != h
+    {
+        return Vec::new();
+    }
+    let Ok(fp) = wire::Fingerprint::of_words(code) else {
+        return Vec::new();
+    };
     let mut specs = Vec::new();
     for (_, c) in catalog.compute.get(&fp).into_iter().flatten() {
         if let Some(found) = compute_spec(c, code, h, addr) {
-            for spec in found { if !specs.contains(&spec) { specs.push(spec); } }
+            for spec in found {
+                if !specs.contains(&spec) {
+                    specs.push(spec);
+                }
+            }
         }
     }
     specs
 }
 
 pub(crate) fn active() -> bool {
-    CATALOG.get().is_some_and(|c| !c.compute.is_empty() || !c.graphics.is_empty())
+    CATALOG
+        .get()
+        .is_some_and(|c| !c.compute.is_empty() || !c.graphics.is_empty())
 }
 
 pub(crate) fn has_graphics() -> bool {
     CATALOG.get().is_some_and(|c| !c.graphics.is_empty())
 }
 
-pub(crate) fn priority(h:u64) -> Option<u32> {
+pub(crate) fn priority(h: u64) -> Option<u32> {
     let state = SUPPLIED.lock();
     let fp = state.as_ref()?.fingerprints.get(&h)?;
-    let c=CATALOG.get()?;
-    c.compute.get(fp).into_iter().flatten().map(|(r,_)|*r)
-      .chain(c.graphics_by_code.get(fp).into_iter().flatten().map(|&i|c.graphics[i].first_use)).min()
+    let c = CATALOG.get()?;
+    c.compute
+        .get(fp)
+        .into_iter()
+        .flatten()
+        .map(|(r, _)| *r)
+        .chain(
+            c.graphics_by_code
+                .get(fp)
+                .into_iter()
+                .flatten()
+                .map(|&i| c.graphics[i].first_use),
+        )
+        .min()
 }
 
 pub(crate) fn rank(h: u64) -> Option<u32> {
     let state = SUPPLIED.lock();
     let fp = state.as_ref()?.fingerprints.get(&h)?;
-    CATALOG.get()?.compute.get(fp)?.iter().map(|(rank,_)| *rank).min()
+    CATALOG
+        .get()?
+        .compute
+        .get(fp)?
+        .iter()
+        .map(|(rank, _)| *rank)
+        .min()
 }
 
 fn valid_state(s: &wire::GraphicsState) -> Option<crate::gpu::exec::GfxState> {
-    let valid = |raw:u32, depth:bool| {
-        raw == 0 || i32::try_from(raw).ok().is_some_and(|v| {
-            let f = crate::gpu::hal::Format::from_raw(v);
-            f.name().is_some() && f.is_depth() == depth && f.texel_bytes() > 0
-        })
+    let valid = |raw: u32, depth: bool| {
+        raw == 0
+            || i32::try_from(raw).ok().is_some_and(|v| {
+                let f = crate::gpu::hal::Format::from_raw(v);
+                f.name().is_some() && f.is_depth() == depth && f.texel_bytes() > 0
+            })
     };
-    if !s.colors.iter().all(|&f| valid(f,false)) || !valid(s.depth,true) { return None; }
-    Some(crate::gpu::exec::GfxState { rect:s.rectangle, colors:s.colors.map(|f|f as i32), blend:s.blend,
-        masks:s.masks, depth:s.depth as i32, topology_class:s.topology, depth_clamp:s.depth_clamp, fill:s.fill })
+    if !s.colors.iter().all(|&f| valid(f, false)) || !valid(s.depth, true) {
+        return None;
+    }
+    Some(crate::gpu::exec::GfxState {
+        rect: s.rectangle,
+        colors: s.colors.map(|f| f as i32),
+        blend: s.blend,
+        masks: s.masks,
+        depth: s.depth as i32,
+        topology_class: s.topology,
+        depth_clamp: s.depth_clamp,
+        fill: s.fill,
+    })
 }
 
-fn stage_spec(s: &wire::Stage, words: &[u32], h:u64, vertex:bool, blend:u32) -> Option<StageSeen> {
+fn stage_spec(
+    s: &wire::Stage,
+    words: &[u32],
+    h: u64,
+    vertex: bool,
+    blend: u32,
+) -> Option<StageSeen> {
     // Unsupported linking/mesh inputs are not guessed from incomplete metadata.
-    if s.batched || s.fused.is_some() || s.tessellation != 0 || wire::Fingerprint::of_words(words).ok()? != s.code { return None; }
+    if s.batched
+        || s.fused.is_some()
+        || s.tessellation != 0
+        || wire::Fingerprint::of_words(words).ok()? != s.code
+    {
+        return None;
+    }
     let insts = rdna::decode_program(words).ok()?;
-    let plan = rdna::analysis::analyze_opts(&insts, s.users as u16, if vertex {8}else{0}, crate::gpu::shaders::gpu_loads(h), crate::gpu::shaders::gpu_lengths());
+    let plan = rdna::analysis::analyze_opts(
+        &insts,
+        s.users as u16,
+        if vertex { 8 } else { 0 },
+        crate::gpu::shaders::gpu_loads(h),
+        crate::gpu::shaders::gpu_lengths(),
+    );
     let resources = rebind(&plan, &s.bindings)?;
     crate::gpu::shaders::note_program(words, &insts, h);
     let mut spec = if vertex {
-        crate::gpu::shaders::vertex_spec(0,s.users as u16,s.wave64,s.base_instance.map(u16::from),resources,s.position)?
+        crate::gpu::shaders::vertex_spec(
+            0,
+            s.users as u16,
+            s.wave64,
+            s.base_instance.map(u16::from),
+            resources,
+            s.position,
+        )?
     } else {
-        let mut mrt = [MrtSpec::default();8];
-        for (i,t) in s.targets.iter().enumerate() {
-            mrt[i] = MrtSpec { export_format:t.export, class:t.class, swizzle:MrtSpec::pack_perm(t.permutation) }.with_target(i as u8,t.target);
+        let mut mrt = [MrtSpec::default(); 8];
+        for (i, t) in s.targets.iter().enumerate() {
+            mrt[i] = MrtSpec {
+                export_format: t.export,
+                class: t.class,
+                swizzle: MrtSpec::pack_perm(t.permutation),
+            }
+            .with_target(i as u8, t.target);
         }
-        if crate::gpu::shaders::dual_source_on() && s.targets[0].target == Some(0) { MrtSpec::apply_dual_source(&mut mrt,blend); }
-        let inputs = s.inputs.iter().map(|p|PsInput{param:p.parameter,flat:p.flat,default:p.default,custom:p.custom}).collect();
-        let side = match s.depth_side {0=>rdna::translate::DepthSide::Any,1=>rdna::translate::DepthSide::Less,2=>rdna::translate::DepthSide::Greater,_=>return None};
-        crate::gpu::shaders::pixel_spec(0,s.users as u16,s.wave64,s.ps_input_addr,inputs,mrt,s.early_tests,s.early_ok,side,resources,false)
+        if crate::gpu::shaders::dual_source_on() && s.targets[0].target == Some(0) {
+            MrtSpec::apply_dual_source(&mut mrt, blend);
+        }
+        let inputs = s
+            .inputs
+            .iter()
+            .map(|p| PsInput {
+                param: p.parameter,
+                flat: p.flat,
+                default: p.default,
+                custom: p.custom,
+            })
+            .collect();
+        let side = match s.depth_side {
+            0 => rdna::translate::DepthSide::Any,
+            1 => rdna::translate::DepthSide::Less,
+            2 => rdna::translate::DepthSide::Greater,
+            _ => return None,
+        };
+        crate::gpu::shaders::pixel_spec(
+            0,
+            s.users as u16,
+            s.wave64,
+            s.ps_input_addr,
+            inputs,
+            mrt,
+            s.early_tests,
+            s.early_ok,
+            side,
+            resources,
+            false,
+        )
     };
     // Ordinary graphics do not take compute's apply_modes or buffer-format
     // normalization. Their typed formats remain specialized; pixel interlock
     // follows the current device, as ps_spec does on an ordinary draw.
-    if !vertex { spec.pops_interlock = crate::gpu::hal::translation().pixel_interlock; }
+    if !vertex {
+        spec.pops_interlock = crate::gpu::hal::translation().pixel_interlock;
+    }
     crate::gpu::shaders::table_policy_spec(&mut spec);
     let mut seen = StageSeen::of(&spec);
     seen.exact = Some(spec.to_words());
     Some(seen)
 }
 
-fn install_graphics(catalog:&Catalog,i:usize) {
-    let wire::Recipe::Graphics {vertex,pixel,state} = &catalog.graphics[i].recipe else{return};
-    let (vs,ps) = {
-        let state = SUPPLIED.lock();
-        let Some(s) = state.as_ref() else{return};
-        if s.installed.contains(&i) {return;}
-        let Some(vs) = s.code.get(&vertex.code).cloned() else{return};
-        let ps = match pixel {Some(p)=>match s.code.get(&p.code).cloned(){Some(p)=>Some(p),None=>return},None=>None};
-        (vs,ps)
+fn install_graphics(catalog: &Catalog, i: usize) {
+    let wire::Recipe::Graphics {
+        vertex,
+        pixel,
+        state,
+    } = &catalog.graphics[i].recipe
+    else {
+        return;
     };
-    let Some(native) = valid_state(state) else{return};
-    let Some(vs_seen) = stage_spec(vertex,&vs.1,vs.0,true,state.blend[0]) else{return};
-    let ps_seen = match (pixel,ps.as_ref()) {(Some(s),Some((h,c)))=>match stage_spec(s,c,*h,false,state.blend[0]){Some(s)=>Some(s),None=>return},(None,None)=>None,_=>return};
-    let recipe = GfxRecipe {vs:vs.0,vs_seen,ps:ps.as_ref().map_or(0,|p|p.0),ps_seen,state:native};
+    let (vs, ps) = {
+        let state = SUPPLIED.lock();
+        let Some(s) = state.as_ref() else { return };
+        if s.installed.contains(&i) {
+            return;
+        }
+        let Some(vs) = s.code.get(&vertex.code).cloned() else {
+            return;
+        };
+        let ps = match pixel {
+            Some(p) => match s.code.get(&p.code).cloned() {
+                Some(p) => Some(p),
+                None => return,
+            },
+            None => None,
+        };
+        (vs, ps)
+    };
+    let Some(native) = valid_state(state) else {
+        return;
+    };
+    let Some(vs_seen) = stage_spec(vertex, &vs.1, vs.0, true, state.blend[0]) else {
+        return;
+    };
+    let ps_seen = match (pixel, ps.as_ref()) {
+        (Some(s), Some((h, c))) => match stage_spec(s, c, *h, false, state.blend[0]) {
+            Some(s) => Some(s),
+            None => return,
+        },
+        (None, None) => None,
+        _ => return,
+    };
+    let recipe = GfxRecipe {
+        vs: vs.0,
+        vs_seen,
+        ps: ps.as_ref().map_or(0, |p| p.0),
+        ps_seen,
+        state: native,
+    };
     let mut supplied = SUPPLIED.lock();
-    if !supplied.as_mut().is_some_and(|s|s.installed.insert(i)){return;}
+    if !supplied.as_mut().is_some_and(|s| s.installed.insert(i)) {
+        return;
+    }
     drop(supplied);
     super::super::load();
     {
         let mut codes = CODES.lock();
         let codes = codes.get_or_insert_with(HashMap::new);
-        codes.insert(vs.0,vs.1);
-        if let Some((h,code)) = ps {codes.insert(h,code);}
+        codes.insert(vs.0, vs.1);
+        if let Some((h, code)) = ps {
+            codes.insert(h, code);
+        }
     }
     // Do not insert into the learned set: a later real use must still be
     // recorded, rather than mistaken for a previous player's observation.
     let mut g = GFX.lock();
     let g = g.get_or_insert_with(GfxLearned::default);
-    if !g.recipes.iter().any(|(_,r)| *r == recipe) {
-        super::super::add_recipe(g,catalog.graphics[i].first_use,recipe);
+    if !g.recipes.iter().any(|(_, r)| *r == recipe) {
+        super::super::add_recipe(g, catalog.graphics[i].first_use, recipe);
     }
 }
 
@@ -267,20 +512,44 @@ mod tests {
     #[test]
     fn current_resource_ordinals_can_change_but_sites_cannot() {
         // Two buffer reads with distinct descriptor SGPRs.
-        let words=[0xe030_0000,0x8000_0001,0xe030_0000,0x8001_0002,0xbf81_0000];
-        let code=rdna::decode_program(&words).unwrap();
-        let mut plan=rdna::analysis::analyze_opts(&code,8,0,false,false);
-        assert!(plan.errors.is_empty(),"{:?}",plan.errors);
-        assert_eq!(plan.resources.len(),2);
-        let expected=vec![ResSpec::Buffer{format:4,dst_sel:0xfac},ResSpec::Buffer{format:7,dst_sel:0xfac}];
-        let bindings=anchored(&plan,&expected).unwrap();
-        assert_eq!(rebind(&plan,&bindings),Some(expected.clone()));
-        plan.resources.swap(0,1);
-        for (r,s) in plan.inst_res.values_mut(){*r=1-*r;assert!(s.is_none());}
-        assert_eq!(rebind(&plan,&bindings),Some(vec![expected[1].clone(),expected[0].clone()]));
-        let first_pc=*plan.inst_res.keys().next().unwrap();
+        let words = [
+            0xe030_0000,
+            0x8000_0001,
+            0xe030_0000,
+            0x8001_0002,
+            0xbf81_0000,
+        ];
+        let code = rdna::decode_program(&words).unwrap();
+        let mut plan = rdna::analysis::analyze_opts(&code, 8, 0, false, false);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.resources.len(), 2);
+        let expected = vec![
+            ResSpec::Buffer {
+                format: 4,
+                dst_sel: 0xfac,
+            },
+            ResSpec::Buffer {
+                format: 7,
+                dst_sel: 0xfac,
+            },
+        ];
+        let bindings = anchored(&plan, &expected).unwrap();
+        assert_eq!(rebind(&plan, &bindings), Some(expected.clone()));
+        plan.resources.swap(0, 1);
+        for (r, s) in plan.inst_res.values_mut() {
+            *r = 1 - *r;
+            assert!(s.is_none());
+        }
+        assert_eq!(
+            rebind(&plan, &bindings),
+            Some(vec![expected[1].clone(), expected[0].clone()])
+        );
+        let first_pc = *plan.inst_res.keys().next().unwrap();
         plan.inst_res.remove(&first_pc);
-        assert!(rebind(&plan,&bindings).is_none(),"lost site must fall back");
+        assert!(
+            rebind(&plan, &bindings).is_none(),
+            "lost site must fall back"
+        );
     }
     #[cfg(gpu_vulkan)]
     #[test]
@@ -288,48 +557,86 @@ mod tests {
     fn reconstructed_compute_matches_the_ordinary_key_and_spirv() {
         crate::hle::kernel::time::init();
         crate::gpu::vk::init().unwrap();
-        let words=[0xe030_0000,0x8000_0001,0xbf81_0000];
-        let h=crate::gpu::shaders::hash_words(&words);
-        let insts=rdna::decode_program(&words).unwrap();
-        crate::gpu::shaders::note_program(&words,&insts,h);
-        let mode=crate::gpu::shaders::gpu_loads(h);
-        let lengths=crate::gpu::shaders::gpu_lengths();
-        let plan=rdna::analysis::analyze_opts(&insts,4,0,mode,lengths);
-        assert_eq!(plan.resources.len(),1);
-        let resources=vec![ResSpec::Buffer{format:0,dst_sel:0}];
-        let mut ordinary=crate::gpu::shaders::compute_spec(0,h,8,[1,1,1],true,resources,false);
-        crate::gpu::shaders::key_learned_spec(h,&insts,&plan,&mut ordinary);
-        let record=compute_record(h,&ordinary,&words,&[(mode,lengths)],0).unwrap();
-        let bytes=wire::encode_line(&record).unwrap();
-        let wire::Recipe::Compute(c)=wire::decode_line(&bytes).unwrap().recipe else{panic!("compute");};
-        let reconstructed=compute_spec(&c,&words,h,0).unwrap();
-        let expected=crate::gpu::shaders::dispatch_variants(ordinary);
-        assert_eq!(reconstructed,expected,"current settings and resource ABI must agree");
-        for (a,b) in reconstructed.into_iter().zip(expected) {
-            let actual=crate::gpu::shaders::translate_code_for_spec(&words,h,a).unwrap();
-            let unchanged=rdna::translate::translate(&insts,&plan,&b).unwrap();
-            assert_eq!(&*actual.spirv(),&unchanged.spirv,"same shader, byte-identical module");
+        let words = [0xe030_0000, 0x8000_0001, 0xbf81_0000];
+        let h = crate::gpu::shaders::hash_words(&words);
+        let insts = rdna::decode_program(&words).unwrap();
+        crate::gpu::shaders::note_program(&words, &insts, h);
+        let mode = crate::gpu::shaders::gpu_loads(h);
+        let lengths = crate::gpu::shaders::gpu_lengths();
+        let plan = rdna::analysis::analyze_opts(&insts, 4, 0, mode, lengths);
+        assert_eq!(plan.resources.len(), 1);
+        let resources = vec![ResSpec::Buffer {
+            format: 0,
+            dst_sel: 0,
+        }];
+        let mut ordinary =
+            crate::gpu::shaders::compute_spec(0, h, 8, [1, 1, 1], true, resources, false);
+        crate::gpu::shaders::key_learned_spec(h, &insts, &plan, &mut ordinary);
+        let record = compute_record(h, &ordinary, &words, &[(mode, lengths)], 0).unwrap();
+        let bytes = wire::encode_line(&record).unwrap();
+        let wire::Recipe::Compute(c) = wire::decode_line(&bytes).unwrap().recipe else {
+            panic!("compute");
+        };
+        let reconstructed = compute_spec(&c, &words, h, 0).unwrap();
+        let expected = crate::gpu::shaders::dispatch_variants(ordinary);
+        assert_eq!(
+            reconstructed, expected,
+            "current settings and resource ABI must agree"
+        );
+        for (a, b) in reconstructed.into_iter().zip(expected) {
+            let actual = crate::gpu::shaders::translate_code_for_spec(&words, h, a).unwrap();
+            let unchanged = rdna::translate::translate(&insts, &plan, &b).unwrap();
+            assert_eq!(
+                &*actual.spirv(),
+                &unchanged.spirv,
+                "same shader, byte-identical module"
+            );
         }
-        let mut wrong=c;wrong.code=wire::Fingerprint::of_words(&[0xbf810000]).unwrap();
-        assert!(compute_spec(&wrong,&words,h,0).is_none(),"fingerprint mismatch must use the ordinary fallback");
+        let mut wrong = c;
+        wrong.code = wire::Fingerprint::of_words(&[0xbf810000]).unwrap();
+        assert!(
+            compute_spec(&wrong, &words, h, 0).is_none(),
+            "fingerprint mismatch must use the ordinary fallback"
+        );
     }
     #[test]
     fn approved_assets_have_only_known_fields() {
-        for (_,text) in SHIPPED {
-            let (_,r)=wire::read(text.as_bytes()).unwrap();
-            assert_eq!(r.skipped,0); assert!(!r.limited);
+        for (_, text) in SHIPPED {
+            let (_, r) = wire::read(text.as_bytes()).unwrap();
+            assert_eq!(r.skipped, 0);
+            assert!(!r.limited);
         }
     }
     #[test]
     fn empty_plan_rejects_claimed_sites_and_bad_formats() {
-        let code=rdna::decode_program(&[0xbf810000]).unwrap();
-        let plan=rdna::analysis::analyze_opts(&code,0,0,false,false);
-        assert_eq!(rebind(&plan,&[]),Some(Vec::new()));
-        let bindings=[wire::Binding{sites:vec![wire::Site{pc:0,sampler:false}],resource:wire::Resource::Global}];
-        assert!(rebind(&plan,&bindings).is_none());
-        let mut s=wire::GraphicsState{rectangle:false,colors:[0;8],blend:[0;8],masks:[0;8],depth:0,topology:2,depth_clamp:0,fill:0};
-        assert!(valid_state(&s).is_some()); s.colors[0]=u32::MAX; assert!(valid_state(&s).is_none());
-        s.colors[0]=crate::gpu::hal::Format::D32_SFLOAT.as_raw() as u32; assert!(valid_state(&s).is_none());
-        s.colors[0]=0;s.depth=crate::gpu::hal::Format::R8G8B8A8_UNORM.as_raw() as u32;assert!(valid_state(&s).is_none());
+        let code = rdna::decode_program(&[0xbf810000]).unwrap();
+        let plan = rdna::analysis::analyze_opts(&code, 0, 0, false, false);
+        assert_eq!(rebind(&plan, &[]), Some(Vec::new()));
+        let bindings = [wire::Binding {
+            sites: vec![wire::Site {
+                pc: 0,
+                sampler: false,
+            }],
+            resource: wire::Resource::Global,
+        }];
+        assert!(rebind(&plan, &bindings).is_none());
+        let mut s = wire::GraphicsState {
+            rectangle: false,
+            colors: [0; 8],
+            blend: [0; 8],
+            masks: [0; 8],
+            depth: 0,
+            topology: 2,
+            depth_clamp: 0,
+            fill: 0,
+        };
+        assert!(valid_state(&s).is_some());
+        s.colors[0] = u32::MAX;
+        assert!(valid_state(&s).is_none());
+        s.colors[0] = crate::gpu::hal::Format::D32_SFLOAT.as_raw() as u32;
+        assert!(valid_state(&s).is_none());
+        s.colors[0] = 0;
+        s.depth = crate::gpu::hal::Format::R8G8B8A8_UNORM.as_raw() as u32;
+        assert!(valid_state(&s).is_none());
     }
 }

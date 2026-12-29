@@ -734,7 +734,10 @@ mod tests {
         assert_eq!(check.skipped, 0);
         let rows = book.records();
         assert_eq!(rows[0].runs, 2);
-        assert!(!rows[0].runs_exact, "a local history may have been compacted");
+        assert!(
+            !rows[0].runs_exact,
+            "a local history may have been compacted"
+        );
         let wire::Recipe::Compute(c) = &rows[0].recipe else {
             panic!("compute")
         };
