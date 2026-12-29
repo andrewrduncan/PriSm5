@@ -94,6 +94,7 @@ pub fn progress() -> Option<(u64, u64)> {
 
 fn release_clock() {
     if HELD.swap(false, Ordering::AcqRel) {
+        super::precompile::build_pause(false);
         crate::hle::kernel::time::run_clock(crate::hle::kernel::time::Stop::BuildFirst);
         let seconds = SINCE.lock().take().map_or(0.0, |t| t.elapsed().as_secs_f64());
         crate::info!("build before play: pause ended after {seconds:.6} s");
@@ -181,6 +182,7 @@ fn coordinate() {
                     b.skipped = false;
                     b.paused = true;
                     if !held() {
+                        super::precompile::build_pause(true);
                         crate::hle::kernel::time::stop_clock(crate::hle::kernel::time::Stop::BuildFirst);
                         *SINCE.lock() = Some(std::time::Instant::now());
                         HELD.store(true, Ordering::Release);
@@ -219,7 +221,10 @@ fn worker(work: &Work, threads: usize) {
                 work.1.wait_for(&mut b, POLL);
             }
         };
+        let (kind, key) = job.fingerprint();
+        let trace = super::buildtrace::begin(if job.second { "job-secondary" } else { "job-primary" }, kind, key, job.words);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::before_play::build(&job)));
+        drop(trace);
         let mut b = work.0.lock();
         match outcome {
             Ok((outcome, mut more)) => {

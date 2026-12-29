@@ -107,7 +107,7 @@ pub static SHADER_PROGRESS: Setting = Setting {
 pub static BUILD_SHADERS_FIRST: Setting = Setting {
     id: "build_shaders_first",
     name: "Build shaders before playing",
-    about: "On: The game waits at the start until its shaders are built. The first start takes some minutes longer and then stutters less. Off: The game starts at once and builds shaders as they are needed.",
+    about: "On: The game waits at the start until its shaders are built. The first start takes some minutes longer and then stutters less. This also applies when a level brings new shaders. Off: The game starts at once and builds shaders as they are needed.",
     choices: &[Choice { key: "on", label: "On" }, Choice { key: "off", label: "Off" }],
     automatic: "on",
     systems: &["windows", "linux", "macos"],

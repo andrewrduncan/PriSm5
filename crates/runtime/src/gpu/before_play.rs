@@ -105,7 +105,10 @@ fn record_path() -> Option<std::path::PathBuf> {
 
 /// What the record holds for: another translator, device or driver begins it anew.
 fn record_head() -> String {
+    #[cfg(gpu_vulkan)]
     let device = super::pcache::preparation_identity(None).unwrap_or_default();
+    #[cfg(not(gpu_vulkan))]
+    let device = String::new();
     format!("# programs built before play; {} r{}; {device}", rdna::SOURCE_HASH, super::compbench::PREPARATION_RULES)
 }
 
