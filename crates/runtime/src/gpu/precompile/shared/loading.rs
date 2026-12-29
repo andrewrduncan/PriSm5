@@ -216,9 +216,11 @@ fn stage_spec(s: &wire::Stage, words: &[u32], h:u64, vertex:bool, blend:u32) -> 
         let side = match s.depth_side {0=>rdna::translate::DepthSide::Any,1=>rdna::translate::DepthSide::Less,2=>rdna::translate::DepthSide::Greater,_=>return None};
         crate::gpu::shaders::pixel_spec(0,s.users as u16,s.wave64,s.ps_input_addr,inputs,mrt,s.early_tests,s.early_ok,side,resources,false)
     };
-    // Batching is selected by the current ordinary builder, not donor policy.
-    crate::gpu::shaders::apply_modes(&mut spec,h);
-    crate::gpu::shaders::key_learned_spec(h,&insts,&plan,&mut spec);
+    // Ordinary graphics do not take compute's apply_modes or buffer-format
+    // normalization. Their typed formats remain specialized; pixel interlock
+    // follows the current device, as ps_spec does on an ordinary draw.
+    if !vertex { spec.pops_interlock = crate::gpu::hal::translation().pixel_interlock; }
+    crate::gpu::shaders::table_policy_spec(&mut spec);
     let mut seen = StageSeen::of(&spec);
     seen.exact = Some(spec.to_words());
     Some(seen)

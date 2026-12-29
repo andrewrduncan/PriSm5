@@ -593,7 +593,7 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
         };
         let engine = f.starts_with(engine_dir);
         for p in v {
-            if !seen.insert(p.hash) || p.hash % sample != 0 { continue; }
+            if !seen.insert((p.stage,p.hash)) || p.hash % sample != 0 { continue; }
             let code = std::sync::Arc::new(p.code);
             super::precompile::shared::loading::supplied(p.hash, code.clone());
             if p.stage != 0 { continue; }
