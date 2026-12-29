@@ -12358,6 +12358,8 @@ fn reloads_in_stream() -> bool {
     super::tune::image_reload_gpu() != 0 && (super::fe2::on() || cfg!(gpu_metal)) && !super::homes::any()
 }
 
+pub(super) static ARGS_BUFFER_RECORDS: AtomicU64 = AtomicU64::new(0);
+
 fn args_on_gpu() -> bool {
     super::tune::draw_args_gpu() && (args_in_place() || super::fe2::on() && super::resident::mirror_address() != 0) && !verify::enabled() && !sync_mode() && !DEVICE_LOST.load(Ordering::Relaxed)
 }
