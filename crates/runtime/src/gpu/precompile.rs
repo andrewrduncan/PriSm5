@@ -1844,7 +1844,7 @@ fn run(addr: u64) {
     // again; 2026-11-19: made through the store and let go, the face encoder was compiled
     // twice at once and its dispatch still waited 2.3 s.)
     let mut keep_alive: Option<Spec> = None;
-    let mut specs=if shared::loading::active() {super::shaders::program_code(addr).ok().map_or_else(Vec::new,|(words,_)|shared::loading::compute(code_hash,&words,addr))}else{Vec::new()};
+    let mut specs=if shared::loading::active() {super::shaders::program_code(addr).ok().map_or_else(Vec::new,|(words,_)|shared::loading::compute(code_hash,&words,addr,c.modifier))}else{Vec::new()};
     let shared_known=!specs.is_empty();
     for mut s in seen {
         // (Keyed as a preparation keys them now.)
@@ -1867,7 +1867,7 @@ fn run(addr: u64) {
     // alone was the measuring variant: the face encoder cs 0x8026f4100 waited 2.8 s at a new
     // player's first load for its plain one, compiled by a scan 280 ms before its dispatch,
     // its object made 6.9 s before; 2026-11-19).
-    if !shared_known && (super::tune::precompile() >= 3 || module_guess) {
+    if !shared_known && !GUESSES_ELSEWHERE.load(Ordering::Relaxed) && (super::tune::precompile() >= 3 || module_guess) {
         let user_sgprs = ((c.rsrc2 >> 1) & 0x1F).min(16) as u16;
         if let Ok((insts, plan, _)) = super::shaders::stage_plan(addr, user_sgprs, 0) {
             let builds = super::shaders::object_builds(addr, &insts, &plan, code_hash, c.rsrc2, c.local, c.modifier);
@@ -1951,7 +1951,7 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32], modifier: u32) -> Vec<Sp
     super::shaders::note_program(code, &insts, h);
     let mut plans: Vec<(u16, rdna::analysis::Plan)> = Vec::new();
     super::shaders::seed_formats(h, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
-    let mut done=shared::loading::compute(h,code,0);
+    let mut done=shared::loading::compute(h,code,0,modifier);
     for mut s in seen {
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
         let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {

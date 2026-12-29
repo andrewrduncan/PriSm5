@@ -246,3 +246,6 @@ impl Book {
 
 mod format;
 pub use format::{canonical_bindings, decode_line, encode_line, read, write};
+
+mod packed;
+pub use packed::{read_asset, compress_asset, MAX_PACKED_BYTES};

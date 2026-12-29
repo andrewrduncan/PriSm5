@@ -3,9 +3,11 @@
 use super::*;
 use std::sync::{Arc, OnceLock};
 
-// Actual lists require review before inclusion. The registry is deliberately
-// empty until that review; diagnostic files use the same bounded decoder.
-const SHIPPED: &[(&str, &str, &str)] = &[];
+// Reviewed declarative inputs only; the bounded reader verifies their transport.
+const SHIPPED: &[(&str, &str, &[u8])] = &[(
+    "PPSA38500", "01.002.001",
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA38500/01.002.001.jsonl.zst")),
+)];
 
 #[derive(Default)]
 struct Catalog {
@@ -75,11 +77,11 @@ static CATALOG: OnceLock<Catalog> = OnceLock::new();
 
 // Package labels choose what is read first. An older list can still prepare
 // unchanged programs: the supplied code's fingerprint is the authority.
-fn selected_lists<'a>(
-    entries: &[(&str, &str, &'a str)],
+fn selected_lists<T: Copy>(
+    entries: &[(&str, &str, T)],
     game: &str,
     version: &str,
-) -> Vec<&'a str> {
+) -> Vec<T> {
     entries
         .iter()
         .filter(|(id, v, _)| *id == game && *v == version)
@@ -98,7 +100,7 @@ pub(crate) fn configure(game_code: &str, content_version: &str) {
     CATALOG.get_or_init(|| {
         let mut book = wire::Book::default();
         let mut merge = |bytes: &[u8]| {
-            if let Ok((loaded, report)) = wire::read(bytes) {
+            if let Ok((loaded, report)) = wire::read_asset(bytes) {
                 crate::info!(
                     "shared recipes: {} accepted, {} skipped, limited={}",
                     report.accepted,
@@ -111,10 +113,10 @@ pub(crate) fn configure(game_code: &str, content_version: &str) {
             }
         };
         for text in selected_lists(SHIPPED, game_code, content_version) {
-            merge(text.as_bytes());
+            merge(text);
         }
         if let Some(path) = std::env::var_os("DS_SHADER_RECIPES") {
-            match read_file(Path::new(&path), wire::MAX_FILE_BYTES as u64) {
+            match read_file(Path::new(&path), wire::MAX_PACKED_BYTES as u64) {
                 Ok(bytes) => merge(&bytes),
                 Err(e) => crate::warn!(
                     "shared recipes: diagnostic list unavailable ({:?})",
@@ -233,7 +235,7 @@ fn rebind(plan: &Plan, bindings: &[wire::Binding]) -> Option<Vec<ResSpec>> {
     resources.into_iter().collect()
 }
 
-fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64) -> Vec<Spec> {
+fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifier: u32) -> Vec<Spec> {
     if code.len() > 1 << 18 || crate::gpu::shaders::hash_words(code) != h {
         return Vec::new();
     }
@@ -274,14 +276,13 @@ fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64) -> Vec
             addr, h, c.rsrc2, c.local, c.wave64, resources, c.batched,
         );
         if c.partial == Some(true) {
-            spec.partial = true;
-            spec.sg_waves = false;
-            spec.sg_appends = false;
-            spec.batched = false;
-            spec.addresses = false;
+            crate::gpu::shaders::make_partial(&mut spec);
         }
         crate::gpu::shaders::key_learned_spec(h, &insts, &plans[&users], &mut spec);
-        for spec in crate::gpu::shaders::dispatch_variants(spec) {
+        let builds=if c.partial.is_none() {
+            crate::gpu::shaders::with_partial(vec![spec],modifier)
+        } else {vec![spec]};
+        for spec in builds.into_iter().flat_map(crate::gpu::shaders::variants_ahead) {
             if !out.contains(&spec) {
                 out.push(spec);
             }
@@ -291,7 +292,7 @@ fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64) -> Vec
 }
 #[cfg(test)]
 fn compute_spec(c: &wire::Compute, code: &[u32], h: u64, addr: u64) -> Option<Vec<Spec>> {
-    let specs = compute_rows(&[c], code, h, addr);
+    let specs = compute_rows(&[c], code, h, addr, 0);
     (!specs.is_empty()).then_some(specs)
 }
 
@@ -343,7 +344,7 @@ pub(crate) fn supplied(h: u64, code: Arc<Vec<u32>>) {
     }
 }
 
-pub(crate) fn compute(h: u64, code: &[u32], addr: u64) -> Vec<Spec> {
+pub(crate) fn compute(h: u64, code: &[u32], addr: u64, modifier: u32) -> Vec<Spec> {
     if code.len() > 1 << 18 {
         return Vec::new();
     }
@@ -363,7 +364,7 @@ pub(crate) fn compute(h: u64, code: &[u32], addr: u64) -> Vec<Spec> {
     if rows.is_empty() {
         return Vec::new();
     }
-    compute_rows(&rows, code, h, addr)
+    compute_rows(&rows, code, h, addr, modifier)
 }
 
 pub(crate) fn active() -> bool {
@@ -796,7 +797,7 @@ mod tests {
             panic!("compute");
         };
         let reconstructed = compute_spec(&c, &words, h, 0).unwrap();
-        let expected = crate::gpu::shaders::dispatch_variants(ordinary);
+        let expected = crate::gpu::shaders::variants_ahead(ordinary);
         assert_eq!(
             reconstructed, expected,
             "current settings and resource ABI must agree"
@@ -810,7 +811,21 @@ mod tests {
                 "same shader, byte-identical module"
             );
         }
-        let mut wrong = c;
+        // Unknown history follows the same object-modifier rule as old local
+        // records. Known whole/partial records must stay exact.
+        let mut unknown = c.clone();
+        unknown.partial = None;
+        let whole = compute_rows(&[&c], &words, h, 0, 0);
+        let both = whole.clone().into_iter().flat_map(|s| crate::gpu::shaders::with_partial(vec![s], 1 << 5)).collect::<Vec<_>>();
+        assert_eq!(compute_rows(&[&unknown], &words, h, 0, 1 << 5), both);
+        assert_eq!(compute_rows(&[&unknown], &words, h, 0, 0), whole);
+        assert_eq!(compute_rows(&[&c], &words, h, 0, 1 << 5), whole);
+        let mut partial=c.clone();
+        partial.partial=Some(true);
+        let mut expected=whole[0].clone();
+        crate::gpu::shaders::make_partial(&mut expected);
+        assert_eq!(compute_rows(&[&partial], &words, h, 0, 1 << 5), [expected]);
+        let mut wrong = c.clone();
         wrong.code = wire::Fingerprint::of_words(&[0xbf810000]).unwrap();
         assert!(
             compute_spec(&wrong, &words, h, 0).is_none(),
@@ -950,7 +965,7 @@ mod tests {
     #[test]
     fn approved_assets_have_only_known_fields() {
         for (_, _, text) in SHIPPED {
-            let (_, r) = wire::read(text.as_bytes()).unwrap();
+            let (_, r) = wire::read_asset(text).unwrap();
             assert_eq!(r.skipped, 0);
             assert!(!r.limited);
         }

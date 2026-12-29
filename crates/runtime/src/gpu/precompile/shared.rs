@@ -716,7 +716,7 @@ pub(crate) fn cli() -> Option<i32> {
         let mut skipped = 0;
         let mut unique = 0;
         for path in paths {
-            match std::fs::File::open(path).and_then(|f| wire::read(std::io::BufReader::new(f))) {
+            match read_file(&path,wire::MAX_PACKED_BYTES as u64).and_then(|bytes|wire::read_asset(&bytes)) {
                 Ok((book, r)) => {
                     accepted += r.accepted;
                     skipped += r.skipped;
