@@ -6749,6 +6749,10 @@ pub(super) fn compute_key_prepared(key: u64) -> bool {
     super::pcache::stored_for_precompile('c', push_key(key, true)) || super::pcache::stored_for_precompile('c', push_key(key, false))
 }
 
+pub(super) fn compute_store_keys(key: u64) -> [u64; 2] {
+    [push_key(key, true), push_key(key, false)]
+}
+
 /// Whether a recent session used translation key `key`'s compute pipeline, in either push mode
 /// (`pipeuse::recent`).
 pub(super) fn compute_key_recent(key: u64) -> bool {
