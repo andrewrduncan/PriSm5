@@ -1279,6 +1279,20 @@ fn big_status() -> String {
 #[cfg(test)]
 mod compile_limit_tests {
     use super::*;
+    /// Separate fresh processes, forced driver misses; whole-process VmHWM includes translation
+    /// and device setup. The measured-size model must include the largest calibrated modules.
+    #[cfg(all(gpu_vulkan, target_os = "linux"))]
+    #[test]
+    fn calibrated_large_programs_use_the_measured_memory_model() {
+        let samples = [(1_037_362usize, 474_128u64), (1_034_803, 477_232),
+            (1_028_941, 476_772), (1_034_499, 481_988), (1_034_946, 475_748),
+            (1_035_165, 479_512), (1_016_246, 450_508), (1_007_298, 450_160)];
+        for (words, peak_kib) in samples {
+            assert!((words as u64) * BIG_BYTES_PER_WORD >= peak_kib * 1024);
+            assert!(by_memory(words, true), "{words} words were measured, not an unknown-size two-job fallback");
+        }
+    }
+
     #[test]
     fn standalone_preparation_uses_the_cpus_that_play_leaves_free() {
         assert_eq!(big_cpu_limit(16, false), 8);
