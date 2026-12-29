@@ -7720,7 +7720,9 @@ pub(crate) fn sg64_cover(spec: &Spec, code: &[Inst], ops: &[u32]) -> Sg64Cover {
 /// read, in the result's block.
 fn result_scc_ok(code: &[Inst], s: &crate::wavered::Section) -> bool {
     let r = &code[s.result];
-    if !crate::uniform::writes_scc(r) || matches!(r.base_name(), Some("s_or_b32" | "s_and_b32" | "s_xor_b32")) {
+    if !crate::uniform::writes_scc(r)
+        || matches!(r.base_name(), Some("s_or_b32" | "s_and_b32" | "s_xor_b32"))
+    {
         return true;
     }
     let starts = block_starts(code);
@@ -7729,7 +7731,24 @@ fn result_scc_ok(code: &[Inst], s: &crate::wavered::Section) -> bool {
             return false;
         }
         let n = i.base_name().unwrap_or("");
-        let reads = n.starts_with("s_cbranch_scc") || n.starts_with("s_cselect") || n.starts_with("s_cmov") || matches!(n, "s_addc_u32" | "s_subb_u32");
+        // Scheduling hints/waits preserve SCC. FP MODE writes do too: every RedOp here
+        // is integer, and the original instructions remain in their original order.
+        if matches!(
+            n,
+            "s_waitcnt"
+                | "s_nop"
+                | "s_inst_prefetch"
+                | "s_clause"
+                | "s_waitcnt_depctr"
+                | "s_round_mode"
+                | "s_denorm_mode"
+        ) {
+            continue;
+        }
+        let reads = n.starts_with("s_cbranch_scc")
+            || n.starts_with("s_cselect")
+            || n.starts_with("s_cmov")
+            || matches!(n, "s_addc_u32" | "s_subb_u32");
         if reads || i.enc == Enc::Sopp {
             return false;
         }
@@ -15874,6 +15893,99 @@ pub(crate) mod tests {
             i += ((out.spirv[i] >> 16) as usize).max(1);
         }
         assert_eq!(mins, 1, "{:?}", out.warnings);
+    }
+
+    #[test]
+    fn wave32_pixel_reduction_waits_preserve_dead_scc_proof() {
+        use crate::asm::{Asm, Src::*};
+        let source = crate::wavered::tests::MIN32;
+        // The last two instructions overwrite SCC, then finish. Put waits before that write.
+        let split = source.len() - 2;
+        let count = |words: &[u32]| {
+            let code = crate::decode_program(words).unwrap();
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let spec = Spec {
+                wave64: false,
+                ..ps_spec(&[])
+            };
+            let out = translate(&code, &plan, &spec).unwrap();
+            let mut at = 5;
+            let mut reductions = 0;
+            while at < out.spirv.len() {
+                reductions +=
+                    ((out.spirv[at] & 0xffff) == spirv::Op::GroupNonUniformUMin as u32) as u32;
+                at += (out.spirv[at] >> 16) as usize;
+            }
+            reductions
+        };
+        let mut gap = Asm::new();
+        gap.sopp("s_waitcnt", 0);
+        gap.sopp("s_nop", 0);
+        let mut words = source[..split].to_vec();
+        words.extend(gap.words());
+        words.extend_from_slice(&source[split..]);
+        assert_eq!(
+            count(&words),
+            1,
+            "a wait before SCC is overwritten must not lose the reduction"
+        );
+        let mut branch = Asm::new();
+        branch.sopp("s_waitcnt", 0);
+        branch.sopp("s_cbranch_scc0", 1);
+        let mut words = source[..split].to_vec();
+        words.extend(branch.words());
+        words.extend_from_slice(&source[split..]);
+        assert_eq!(
+            count(&words),
+            0,
+            "a real read of the minimum's SCC must still refuse replacement"
+        );
+    }
+
+    fn reduction_scc_gap(name: &str, immediate: u16) -> bool {
+        use crate::asm::{Asm, Src::*};
+        let source = crate::wavered::tests::MIN32;
+        let split = source.len() - 2;
+        let mut gap = Asm::new();
+        gap.sopp(name, immediate);
+        if name == "s_clause" {
+            // A valid two-instruction VMEM clause, with destinations outside the reduction.
+            gap.mubuf("buffer_load_dword", 120, 0, 16, I(0), 0, false, false);
+            gap.mubuf("buffer_load_dword", 121, 0, 16, I(0), 4, false, false);
+        }
+        let mut words = source[..split].to_vec();
+        words.extend(gap.words());
+        words.extend_from_slice(&source[split..]);
+        let code = crate::decode_program(&words).unwrap();
+        let section = crate::wavered::find(&code, false)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(section.op, crate::wavered::RedOp::MinU);
+        let hint = &code[section.result + 1];
+        assert_eq!(hint.base_name(), Some(name));
+        assert!(!crate::uniform::writes_scc(hint));
+        result_scc_ok(&code, &section)
+    }
+    #[test]
+    fn reduction_scc_scan_crosses_instruction_prefetch() {
+        assert!(reduction_scc_gap("s_inst_prefetch", 0));
+    }
+    #[test]
+    fn reduction_scc_scan_crosses_memory_clause() {
+        assert!(reduction_scc_gap("s_clause", 1));
+    }
+    #[test]
+    fn reduction_scc_scan_crosses_dependency_wait() {
+        assert!(reduction_scc_gap("s_waitcnt_depctr", 0xffff));
+    }
+    #[test]
+    fn integer_reduction_scc_scan_crosses_round_mode() {
+        assert!(reduction_scc_gap("s_round_mode", 0));
+    }
+    #[test]
+    fn integer_reduction_scc_scan_crosses_denorm_mode() {
+        assert!(reduction_scc_gap("s_denorm_mode", 0));
     }
 
     /// A wave64 pixel program reading lane 63 of a lane-dependent VGPR (v_readlane_b32 s4, v0, 63;
