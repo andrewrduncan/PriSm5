@@ -315,7 +315,7 @@ pub fn command(arg: &str) -> Result<(), String> {
                 ));
             }
             CPU_ON.store(false, Ordering::Release);
-            let result = json!({"recording_flip":s.target,"flip_ticket":s.flip_ticket,"presented_flip":s.presented_flip,"comparisons":s.comparisons,"equal_ranges":s.equal,"differing_ranges":s.rows,"paired_bytes_scanned":s.bytes,"result_capacity_bytes":s.results.stride*MAX as u64,"late_ranges":s.late_ranges,"unrecorded_bindings":s.reserved,"reused_copy_origins_without_timestamp":s.unknown_origins,"skipped_ranges":s.skipped,"gpu_writer_history_drops":s.writer_drops,"gpu_writer_scope":"recorded storage-write notes; zero program/code means a generic writer without shader identity; not an execution timeline","cpu_fault_observations":CPU_COUNT.load(Ordering::Acquire),"cpu_fault_overflow":CPU_COUNT.load(Ordering::Acquire).saturating_sub(CPU_MAX as u64),"cpu_write_coverage":"fault observations only; unarmed/repeated writes are not all observed; no-fault does not mean no CPU write","split_rendering_instances":s.split_passes,"report_sample_limits":{"differing_words_per_range":64,"differing_words_per_frame":4096,"cpu_events_per_range":32,"cpu_events_per_frame":4096},"diagnostic_added_barrier":"COMPUTE SHADER_READ to subsequent MEMORY_READ/WRITE; TRANSFER_WRITE to SHADER_READ and HOST_WRITE to SHADER_READ/WRITE; splitting an active rendering instance also uses its normal full barrier; these perturb ordering","errors":s.errors,"complete":s.comparisons>0&&s.presented_flip.is_some()&&s.skipped==0&&s.late_ranges==0&&s.errors.is_empty(),"scope":"actual PreCopy buffer bindings only; read sampled immediately before reader recording path, not an instrumented shader load"});
+            let result = json!({"recording_flip":s.target,"flip_ticket":s.flip_ticket,"presented_flip":s.presented_flip,"comparisons":s.comparisons,"equal_ranges":s.equal,"differing_ranges":s.rows,"paired_bytes_scanned":s.bytes,"result_capacity_bytes":s.results.stride*MAX as u64,"late_ranges":s.late_ranges,"unrecorded_bindings":s.reserved,"reused_copy_origins_without_timestamp":s.unknown_origins,"skipped_ranges":s.skipped,"gpu_writer_history_drops":s.writer_drops,"barrier_scope":"non-diagnostic full barriers in this run; disabling command shortcuts also changes ordering","gpu_writer_scope":"recorded storage-write notes; zero program/code means a generic writer without shader identity; not an execution timeline","cpu_fault_observations":CPU_COUNT.load(Ordering::Acquire),"cpu_fault_overflow":CPU_COUNT.load(Ordering::Acquire).saturating_sub(CPU_MAX as u64),"cpu_write_coverage":"fault observations only; unarmed/repeated writes are not all observed; no-fault does not mean no CPU write","split_rendering_instances":s.split_passes,"report_sample_limits":{"differing_words_per_range":64,"differing_words_per_frame":4096,"cpu_events_per_range":32,"cpu_events_per_frame":4096},"diagnostic_added_barrier":"COMPUTE SHADER_READ to subsequent MEMORY_READ/WRITE; TRANSFER_WRITE to SHADER_READ and HOST_WRITE to SHADER_READ/WRITE; splitting an active rendering instance also uses its normal full barrier; these perturb ordering","errors":s.errors,"complete":s.comparisons>0&&s.presented_flip.is_some()&&s.skipped==0&&s.late_ranges==0&&s.errors.is_empty(),"scope":"actual PreCopy buffer bindings only; read sampled immediately before reader recording path, not an instrumented shader load"});
             let dir = crate::run_dir().ok_or("no run directory")?;
             let path = dir.join("bytecompare.json");
             std::fs::write(
@@ -384,8 +384,21 @@ pub fn picture(flip: u64) -> Option<String> {
         None
     }
 }
+thread_local! {
+    static DIAGNOSTIC_SPLIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Splitting rendering for this observer must not make a later range claim
+/// that an original barrier covered its writer. Preserve nesting on this CP.
+pub fn diagnostic_split<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { DIAGNOSTIC_SPLIT.with(|v| v.set(self.0)); }
+    }
+    let _restore = Restore(DIAGNOSTIC_SPLIT.with(|v| v.replace(true)));
+    f()
+}
 pub fn barrier(cmd: hal::CmdBuffer) {
-    if active() {
+    if active() && !DIAGNOSTIC_SPLIT.with(|v| v.get()) {
         if let Some(s) = STATE.lock().as_mut() {
             s.barriers.insert(cmd.as_raw(), next());
         }
@@ -940,6 +953,13 @@ mod tests {
                 );
                 c.barrier(hal::Stages::ALL, hal::Stages::ALL, &[mb], &[]);
                 barrier(cmd);
+                let original_barrier = last_barrier(cmd);
+                diagnostic_split(|| {
+                    c.barrier(hal::Stages::ALL, hal::Stages::ALL, &[mb], &[]);
+                    barrier(cmd);
+                    diagnostic_split(|| barrier(cmd));
+                });
+                assert_eq!(last_barrier(cmd), original_barrier, "diagnostic splits are not original barriers");
                 let mut r = binding(0x900000, 64, copy, 0, 0, 0x800, 1, 2, 5, 1).unwrap();
                 current_source(&mut r, src, 0);
                 SERIAL.with(|s| s.set(true));
