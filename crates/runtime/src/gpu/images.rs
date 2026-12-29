@@ -141,10 +141,12 @@ fn depth_written_last(depth: Option<u64>, color: Option<u64>, same_format: bool)
 /// address (`base_gen`), the GPU-written images (`gpu_gen`) and the image's own tracked region
 /// (`region`, None for images without one: GPU-written) keep their generations, and in its frame
 /// unless textures are scrubbed. `stale`: made when the image's region was not known before its
-/// lookup (a new image): good for that call only.
+/// lookup (a new image): good for that call only. `this_frame`: of a texture the CPU writes again
+/// and again (`Rewrites::live`), whose first use in each frame looks for writes: good until then.
 #[derive(Clone, Copy)]
 struct ViewMemo {
     frame: u64,
+    this_frame: bool,
     gpu_gen: u64,
     base_gen: u32,
     region: Option<&'static std::sync::atomic::AtomicU32>,
@@ -203,6 +205,7 @@ fn a_memo_for_one_call_misses_apart_from_generation_moves() {
     let t = Tsharp { base: 0x7_7000_0000, ..Tsharp::decode(&[0; 8]) };
     let m = ViewMemo {
         frame: 5,
+        this_frame: false,
         gpu_gen: GPU_IMAGES_GEN.load(Acquire),
         base_gen: base_gen(t.base).load(Acquire),
         region: None,
@@ -216,6 +219,32 @@ fn a_memo_for_one_call_misses_apart_from_generation_moves() {
     assert_eq!(ViewMemo { stale: true, ..m }.miss(&t, 5, false), 8);
     assert_eq!(ViewMemo { gpu_gen: m.gpu_gen.wrapping_sub(1), ..m }.miss(&t, 5, false), 3);
     assert_eq!(m.miss(&t, 6, false), 2);
+}
+
+/// The memo of a texture the CPU keeps writing holds for its frame, scrubbed or not, and not once a
+/// write marked its region.
+#[test]
+fn a_memo_of_a_live_texture_holds_for_its_frame() {
+    use std::sync::atomic::{AtomicU32, Ordering::*};
+    static REGION: AtomicU32 = AtomicU32::new(7);
+    let t = Tsharp { base: 0x7_7100_0000, ..Tsharp::decode(&[0; 8]) };
+    let m = ViewMemo {
+        frame: 5,
+        this_frame: true,
+        gpu_gen: GPU_IMAGES_GEN.load(Acquire),
+        base_gen: base_gen(t.base).load(Acquire),
+        region: Some(&REGION),
+        region_gen: 7,
+        stale: false,
+        view: hal::ImageView::default(),
+        image: hal::Image::default(),
+        used: UseStamp::new(5),
+    };
+    assert_eq!((m.miss(&t, 5, true), m.miss(&t, 5, false)), (0, 0));
+    assert_eq!((m.miss(&t, 6, true), m.miss(&t, 6, false)), (2, 2), "the next frame looks for writes");
+    assert_eq!(ViewMemo { this_frame: false, ..m }.miss(&t, 6, true), 0, "others hold on while scrubbed");
+    REGION.store(8, Release);
+    assert_eq!(m.miss(&t, 5, true), 4, "a write in the frame");
 }
 
 /// Memos of views onto a GPU-written image at the T#'s address under another key hold like the
@@ -250,7 +279,7 @@ impl ViewMemo {
     /// address changed, 4 its region changed).
     fn miss(&self, t: &Tsharp, frame: u64, any_frame: bool) -> usize {
         use std::sync::atomic::Ordering::Acquire;
-        if !(any_frame || self.frame == frame) {
+        if !(any_frame && !self.this_frame || self.frame == frame) {
             2
         } else if self.stale {
             8
@@ -24453,8 +24482,13 @@ impl Images {
         }
         // (Nor while a background worker uploads it: a dispatch waits for that, `waits_for`, which a
         // memo a draw left would pass by.)
-        let stale = live || (found.is_none() && !gpu_alias) || region_moved || self.upload_in_background(r.1);
-        let m = ViewMemo { frame, gpu_gen, base_gen: bgen, region, region_gen: rgen, stale, view: r.0, image: r.1, used: r.2 };
+        // (`live`: this lookup took the frame's look for writes, `refresh`. Its other uses in the frame
+        // find no more by asking again than the region's generation tells: `tune live_memo`.)
+        // (Not while a write waits to be taken, as of a file still being read into it: the next one need
+        // not move the generation.)
+        let for_frame = live && super::tune::live_memo() && found.and_then(|i| i.source).and_then(super::track::settled_gen).is_some_and(|g| g == rgen);
+        let stale = live && !for_frame || (found.is_none() && !gpu_alias) || region_moved || self.upload_in_background(r.1);
+        let m = ViewMemo { frame, this_frame: for_frame, gpu_gen, base_gen: bgen, region, region_gen: rgen, stale, view: r.0, image: r.1, used: r.2 };
         if self.view_memo.len() >= MEMO_CAP {
             self.view_memo.clear();
         }

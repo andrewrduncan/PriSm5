@@ -45,7 +45,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 315] = [
+    static ALL: [Tunable; 316] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -370,6 +370,7 @@ pub mod tune {
         Tunable { name: "metal_quiet", env: "DS_METAL_QUIET", default: 31, value: AtomicU64::new(UNSET) },
         Tunable { name: "free_keeps_pool", env: "DS_FREE_KEEPS_POOL", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "live_memo", env: "DS_LIVE_MEMO", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1603,6 +1604,16 @@ pub mod tune {
         get(OWN_NARROW) != 0
     }
 
+    /// A view of a texture the CPU writes again and again is remembered for the frame whose first use
+    /// looked for writes to it (`images::ViewMemo`); 0: each use looks the image up in full, under
+    /// the image cache's lock (GTA VI on the boat: 3,200 a frame). Live. Off until measured.
+    #[inline]
+    pub fn live_memo() -> bool {
+        get(LIVE_MEMO) != 0
+    }
+
+    const LIVE_MEMO: usize = 315;
+
     /// COND_EXEC waits for the work that writes its word (`Exec::flush_if_writes`); 0: for all
     /// of its queue's work. Off until measured.
     #[inline]
@@ -1963,6 +1974,7 @@ pub mod tune {
         assert_eq!(ALL[EVICT_SHORT].name, "evict_short");
         assert_eq!(ALL[EVICT_BY_TIME].name, "evict_by_time");
         assert_eq!(ALL[OWN_NARROW].name, "own_narrow");
+        assert_eq!(ALL[LIVE_MEMO].name, "live_memo");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
