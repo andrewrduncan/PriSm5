@@ -10085,6 +10085,20 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
 /// engine makes its views one way: of four titles' 890 such slots 877 were as most before them.
 static CUBES: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
 
+/// The wave size of a compute object's dispatches, by its header's dispatch modifier: bit 15 is their
+/// initiator's CS_W32_EN (2026-12-29: of ten titles' first translations none against it in starts
+/// without a store). None: the header has none.
+pub(crate) fn object_wave64(modifier: u32) -> Option<bool> {
+    (modifier != 0).then_some(modifier & (1 << 15) == 0)
+}
+
+/// The builds a compute program's shader object asks for, the likeliest first, before any dispatch
+/// was seen: the one rule for the objects a running title creates (`precompile::run`) and those the
+/// launcher's preparation finds in its files (`compbench::precompile_all`).
+pub(crate) fn object_builds(addr: u64, insts: &[rdna::Inst], plan: &Plan, code_hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> Vec<Spec> {
+    guess_views(guess_compute_spec(addr, insts, plan, code_hash, rsrc2, local, object_wave64(modifier)))
+}
+
 /// Counts what a dispatch's cubes were bound as (`CUBES`).
 pub(crate) fn note_cubes(insts: &[rdna::Inst], plan: &Plan, bound: &Spec) {
     let mut seen = std::collections::HashSet::new();
@@ -12728,4 +12742,9 @@ fn a_guess_takes_the_learned_lists_its_tables_need() {
     // A program without tables: nothing learned, whatever the switch says.
     let insts = rdna::decode_program(&[0xbf81_0000]).unwrap();
     assert_eq!(guess_learn(&rdna::analysis::analyze(&insts, 0, 0)), translate::Learn::No);
+}
+
+#[test]
+fn a_header_without_a_dispatch_modifier_leaves_the_wave_size_open() {
+    assert_eq!((object_wave64(0), object_wave64(0x8001), object_wave64(0x0001)), (None, Some(false), Some(true)));
 }

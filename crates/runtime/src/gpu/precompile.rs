@@ -53,14 +53,6 @@ struct Created {
     modifier: u32,
 }
 
-impl Created {
-    /// Its dispatches' wave size: the modifier's bit 15 is their initiator's CS_W32_EN (2026-12-29:
-    /// of ten titles' first translations none against it in starts without a store).
-    fn wave64(&self) -> bool {
-        self.modifier & (1 << 15) == 0
-    }
-}
-
 /// Compute programs by address, as their shader objects describe them.
 static CREATED: Mutex<Option<HashMap<u64, Created>>> = Mutex::new(None);
 /// Programs whose first translation was compared (addresses).
@@ -1735,22 +1727,22 @@ fn run(addr: u64) {
     if super::tune::precompile() >= 3 || module_guess {
         let user_sgprs = ((c.rsrc2 >> 1) & 0x1F).min(16) as u16;
         if let Ok((insts, plan, _)) = super::shaders::stage_plan(addr, user_sgprs, 0) {
-            let g = super::shaders::guess_compute_spec(addr, &insts, &plan, code_hash, c.rsrc2, c.local, Some(c.wave64()));
+            let builds = super::shaders::object_builds(addr, &insts, &plan, code_hash, c.rsrc2, c.local, c.modifier);
             // (A module's guess with a multisampled image is left out: its translation declares
             // multisampled storage images, which spirv-val refuses without the
             // StorageImageMultisample capability (8 such modules under the validation layer,
             // 2026-11-19); no dispatch of such a program was seen.)
-            let ms = g.resources.iter().any(|r| matches!(r, ResSpec::Image { dim: rdna::translate::ImageDim::D2Msaa | rdna::translate::ImageDim::D2MsaaArray, .. }));
+            let ms = builds.iter().flat_map(|g| &g.resources).any(|r| matches!(r, ResSpec::Image { dim: rdna::translate::ImageDim::D2Msaa | rdna::translate::ImageDim::D2MsaaArray, .. }));
             // (A module's guess: its first variant only, the one its first dispatches use; both
             // cost 15 compiles and 44 s of these threads at a first session's start, 2026-11-19.)
             let variants = if module_guess && super::tune::precompile() < 3 {
                 if ms {
                     Vec::new()
                 } else {
-                    super::shaders::guess_views(g).into_iter().flat_map(super::shaders::dispatch_variants).take(1).collect()
+                    builds.into_iter().flat_map(super::shaders::dispatch_variants).take(1).collect()
                 }
             } else {
-                super::shaders::guess_views(g).into_iter().flat_map(super::shaders::dispatch_variants).collect()
+                builds.into_iter().flat_map(super::shaders::dispatch_variants).collect()
             };
             if module_guess && !variants.is_empty() {
                 MODULE_GUESSES.fetch_add(1, Ordering::Relaxed);
@@ -1942,13 +1934,19 @@ pub fn first_translation(addr: u64, insts: &[rdna::Inst], plan: &rdna::analysis:
     STATS[WITH_OBJECT].fetch_add(1, Ordering::Relaxed);
     let k = if c.modifier & (1 << 15) != 0 { 0 } else { 2 } + if actual.wave64 { 0 } else { 1 };
     MODIFIER[k].fetch_add(1, Ordering::Relaxed);
-    let guess = super::shaders::guess_compute_spec(addr, insts, plan, code_hash, c.rsrc2, c.local, Some(c.wave64()));
+    let builds = super::shaders::object_builds(addr, insts, plan, code_hash, c.rsrc2, c.local, c.modifier);
     // (As its dispatch would find it: the variant with or without LOD statistics, and formatted
     // buffers read by their V#s, `shaders::fmt_run_time`. Compared as they are, 27 of 1,058 of GTA
     // VI's guesses counted as equal, for differences the dispatch does not make; 2026-12-29.)
-    let guess = super::shaders::dispatch_variants(guess.clone()).into_iter().find(|g| g.lod_stats == actual.lod_stats).unwrap_or(guess);
     let actual = &super::shaders::run_time_key(actual, insts, plan);
-    let guess = super::shaders::guess_views(guess.clone()).into_iter().find(|g| g == actual).unwrap_or(guess);
+    // (The build that is equal, else the one with the fewest differences.)
+    let Some(guess) = builds
+        .into_iter()
+        .map(|g| super::shaders::dispatch_variants(g.clone()).into_iter().find(|v| v.lod_stats == actual.lod_stats).unwrap_or(g))
+        .min_by_key(|g| if g == actual { 0 } else { 1 + g.resources.iter().zip(&actual.resources).filter(|(a, b)| a != b).count() })
+    else {
+        return;
+    };
     super::shaders::note_cubes(insts, plan, actual);
     if guess == *actual {
         STATS[EQUAL].fetch_add(1, Ordering::Relaxed);
