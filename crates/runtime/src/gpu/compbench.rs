@@ -1414,7 +1414,7 @@ fn memtest(n: usize) -> i32 {
     // The translations first (their memory apart from the pipelines').
     let mut trs = Vec::new();
     'progs: for (h, code, _) in super::precompile::learned_compute() {
-        for spec in super::precompile::keyed_learned_specs(h, &code) {
+        for spec in super::precompile::keyed_learned_specs(h, &code, 0) {
             match super::shaders::translate_code_for_spec(&code, h, spec) {
                 Ok(tr) => trs.push(tr),
                 Err(_) => continue,
