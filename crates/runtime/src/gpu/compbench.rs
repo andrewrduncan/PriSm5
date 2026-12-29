@@ -608,6 +608,9 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
             let modifier=object_regs(&p.object).map_or(0,|(_,_,m)|m);
             let shared=super::precompile::keyed_learned_specs(p.hash,&code,modifier);
             if !shared.is_empty(){out.push((p.hash,code,shared));continue;}
+            // The game can learn unlisted programs later; a manual preparation
+            // must not turn a short proven list back into thousands of guesses.
+            if super::precompile::shared::loading::has_list(){continue;}
             let Some((rsrc2, local, modifier)) = object_regs(&p.object) else {
                 no_object += 1;
                 continue;

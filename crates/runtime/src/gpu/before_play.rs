@@ -43,6 +43,8 @@ pub(crate) enum Why {
     Guess,
     /// Another its code leaves open.
     Second,
+    /// One unlisted program's most likely version, outside the held set.
+    BackgroundGuess,
 }
 
 /// One build to make.
@@ -58,6 +60,8 @@ impl Ahead {
     pub(crate) fn is_guess(&self) -> bool {
         self.why != Why::Recorded
     }
+
+    pub(crate) fn background_only(&self)->bool { self.why==Why::BackgroundGuess }
 
     /// The order to build in: the surest first, and of those the largest, which set the end.
     pub(crate) fn order(&self) -> (Why, std::cmp::Reverse<usize>) {
@@ -249,7 +253,7 @@ pub(crate) fn build_list() -> Vec<Ahead> {
         for (n,spec) in specs.into_iter().enumerate() {
             let key=super::shaders::key_for_spec(hash,&spec);
             let id=reconcile::compute_id(key);
-            let why=if known{Why::Recorded}else if n==0{Why::Guess}else{Why::Second};
+            let why=if known{Why::Recorded}else if super::precompile::shared::loading::has_list(){Why::BackgroundGuess}else if n==0{Why::Guess}else{Why::Second};
             let work=Ahead{words:code.len(),why,what:What::Build{hash,code:code.clone(),spec:Box::new(spec),id}};
             wanted.push(Work{id,pipeline:Some(('c',key)),value:work});
         }
@@ -290,8 +294,8 @@ pub(crate) fn build(a:&Ahead,_further:impl FnOnce(Vec<Ahead>))->PreparationOutco
 /// what its object says (`shaders::object_builds`).
 fn wanted_builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> (Vec<Spec>,bool) {
     let mut specs = super::precompile::keyed_learned_specs(hash, code, modifier);
-    let known=!specs.is_empty();
-    if specs.is_empty() {
+    let known=!specs.is_empty() || super::precompile::recorded(hash) || super::precompile::shared::loading::knows_compute(code);
+    if !known {
         let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
         let plan = rdna::analysis::analyze_opts(insts, user_sgprs, 0, super::shaders::gpu_loads(hash), super::shaders::gpu_lengths());
         specs = super::shaders::object_builds(addr, insts, &plan, hash, rsrc2, local, modifier);
@@ -305,6 +309,7 @@ fn wanted_builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2
             out.push(s);
         }
     }
+    if !known && super::precompile::shared::loading::has_list(){out.truncate(1);}
     (out,known)
 }
 

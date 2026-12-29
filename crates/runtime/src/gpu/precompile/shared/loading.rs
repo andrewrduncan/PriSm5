@@ -380,6 +380,15 @@ pub(crate) fn compute(h: u64, code: &[u32], addr: u64, modifier: u32) -> Vec<Spe
     compute_rows(&rows, code, h, addr, modifier)
 }
 
+/// A valid nonempty game list remains a list even if this card cannot use a row.
+pub(crate) fn has_list() -> bool { revision()!=0 }
+
+pub(crate) fn knows_compute(code:&[u32])->bool {
+    let Some(c)=CATALOG.get() else{return false};
+    let Ok(fp)=wire::Fingerprint::of_words(code) else{return false};
+    c.compute.contains_key(&fp)
+}
+
 pub(crate) fn active() -> bool {
     CATALOG
         .get()
