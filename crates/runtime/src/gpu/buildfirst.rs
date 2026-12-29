@@ -9,10 +9,13 @@ use std::time::Duration;
 
 const SPARE: u64 = 4 << 30;
 const POLL: Duration = Duration::from_millis(50);
-const QUIET: Duration = Duration::from_millis(250);
+// Two seconds joins the two boot waves in the traced object handoffs and the stepped level
+// handoff (OBJECT-SETS desk study, 2026-12-29); short isolated arrivals remain background work.
+const QUIET: Duration = Duration::from_secs(2);
+const SET_MIN: usize = 32;
 static STARTED: AtomicBool = AtomicBool::new(false);
 static HELD: AtomicBool = AtomicBool::new(false);
-static SKIPPED: AtomicBool = AtomicBool::new(false);
+static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 fn setting(env: Option<&str>, chosen: Option<&str>) -> bool {
     match env.map(str::trim) {
@@ -52,17 +55,18 @@ struct Batch<T> {
     total: usize,
     failed: usize,
     skipped: bool,
+    paused: bool,
 }
 
 impl<T> Batch<T> {
     fn new(jobs: impl IntoIterator<Item = (T, u64)>) -> Self {
         let jobs: VecDeque<_> = jobs.into_iter().collect();
-        Self { total: jobs.len(), jobs, active: 0, reserved: 0, done: 0, failed: 0, skipped: false }
+        Self { total: jobs.len(), jobs, active: 0, reserved: 0, done: 0, failed: 0, skipped: false, paused: false }
     }
     fn take(&mut self, free: Option<u64>, threads: usize, demanded: bool) -> Option<(T, u64)> {
         if demanded { return None; }
         let need = self.jobs.front()?.1;
-        if !admits(self.active, self.reserved, need, free, if self.skipped { 1 } else { threads }) { return None; }
+        if !admits(self.active, self.reserved, need, free, if self.paused && !self.skipped { threads } else { 1 }) { return None; }
         let item = self.jobs.pop_front()?;
         self.active += 1;
         self.reserved += need;
@@ -91,6 +95,8 @@ pub fn progress() -> Option<(u64, u64)> {
 fn release_clock() {
     if HELD.swap(false, Ordering::AcqRel) {
         crate::hle::kernel::time::run_clock(crate::hle::kernel::time::Stop::BuildFirst);
+        let seconds = SINCE.lock().take().map_or(0.0, |t| t.elapsed().as_secs_f64());
+        crate::info!("build before play: pause ended after {seconds:.6} s");
     }
 }
 
@@ -102,7 +108,7 @@ pub fn continue_now() -> bool {
     let mut batch = work.0.lock();
     if !held() { return false; }
     batch.skipped = true;
-    SKIPPED.store(true, Ordering::Release);
+    batch.paused = false;
     release_clock();
     work.1.notify_all();
     crate::info!("build before play: player continued at {} / {}; in-flight builds finish safely", batch.done, batch.total);
@@ -125,6 +131,7 @@ pub fn tick() {
         crate::log::set_thread_name("shader-build-first");
         crate::exception::arm_watch_current_thread(false);
         if std::panic::catch_unwind(coordinate).is_err() {
+            if let Some(work) = CURRENT.lock().as_ref() { work.0.lock().paused = false; }
             release_clock();
             crate::warn!("build before play: coordinator failed; the game goes on");
         }
@@ -134,80 +141,72 @@ pub fn tick() {
     }
 }
 
-struct Hold;
-impl Drop for Hold { fn drop(&mut self) { release_clock(); } }
+/// Missing work decides the pause, never the number of objects on a fully prepared start.
+fn is_set(objects: usize, missing: usize) -> bool { objects >= SET_MIN && missing >= SET_MIN }
 
 fn coordinate() {
-    let mut seen = 0;
-    while !super::shutting_down() && !SKIPPED.load(Ordering::Acquire) {
-        let (objects, quiet) = super::before_play::handed_over();
-        if objects == seen || !quiet.is_some_and(|q| q >= QUIET) || !super::hal::ready() || !super::fixedva::settled() {
-            std::thread::sleep(POLL);
-            continue;
-        }
-        seen = objects;
-        // Kept variants are omitted by the inventory: no clock hold on a fully prepared start.
-        let jobs = super::before_play::build_list();
-        if jobs.is_empty() { continue; }
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(1).max(1).min(64);
-        let work = std::sync::Arc::new((Mutex::new(Batch::new(jobs.into_iter().map(|a| { let n = reservation(a.words); (a, n) }))), Condvar::new()));
-        {
-            let mut current = CURRENT.lock();
-            *current = Some(work.clone());
-            crate::hle::kernel::time::stop_clock(crate::hle::kernel::time::Stop::BuildFirst);
-            HELD.store(true, Ordering::Release);
-        }
-        let hold = Hold;
-        let began = std::time::Instant::now();
-        crate::info!("build before play: pause, {} programs, up to {threads} workers, 4 GiB reserve", work.0.lock().total);
-        super::compile::pause_began();
-        loop {
-            run_workers(&work, threads);
-            let (objects, _) = super::before_play::handed_over();
-            if super::shutting_down() || SKIPPED.load(Ordering::Acquire) || objects == seen { break; }
-            seen = objects;
-            let jobs = super::before_play::build_list();
-            if jobs.is_empty() { break; }
-            let mut b = work.0.lock();
-            b.total += jobs.len();
-            b.jobs.extend(jobs.into_iter().map(|a| { let n = reservation(a.words); (a, n) }));
-            // Keep the same clock hold while late arrivals are listed and built.
-        }
-        let b = work.0.lock();
-        crate::info!("build before play: {} / {} attempts, {} failed; {:.3} s elapsed{}", b.done, b.total, b.failed, began.elapsed().as_secs_f64(), if b.skipped { ", player continued" } else { "" });
-        drop(b);
-        drop(hold);
-        *CURRENT.lock() = None;
-        // The next look includes objects handed over during this batch. Failed attempts are not
-        // re-listed in a loop: only a genuinely new object inventory requests another batch.
-    }
-}
-
-fn run_workers(work: &std::sync::Arc<Work>, threads: usize) {
-    let workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 64);
+    let work = std::sync::Arc::new((Mutex::new(Batch::new([])), Condvar::new()));
+    *CURRENT.lock() = Some(work.clone());
+    let mut workers = 0;
     for n in 0..threads {
         let w = work.clone();
-        let live = workers.clone();
         let name = format!("gpu-prep-first{n}");
-        live.fetch_add(1, Ordering::AcqRel);
         if let Err(e) = crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || {
             crate::log::set_thread_name(&name);
             crate::exception::arm_watch_current_thread(false);
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(&w, threads))).is_err() {
                 crate::warn!("build before play: a worker failed");
             }
-            live.fetch_sub(1, Ordering::AcqRel);
-            w.1.notify_all();
         })) {
-            workers.fetch_sub(1, Ordering::AcqRel);
             crate::warn!("build before play: no worker ({e})");
+        } else { workers += 1; }
+    }
+    if workers == 0 { return; }
+    while !super::shutting_down() {
+        let (objects, quiet) = super::before_play::handed_over();
+        if objects > 0 && quiet.is_some_and(|q| q >= QUIET) && super::hal::ready() && super::fixedva::settled() {
+            // This takes just the newly handed-over objects, including graphics pairs whose
+            // other stage arrived earlier. Inventory analysis never runs on the vblank thread.
+            let jobs = super::before_play::build_list();
+            if !jobs.is_empty() {
+                let pause = is_set(objects, jobs.len());
+                let mut b = work.0.lock();
+                if b.drained() { b.done = 0; b.total = 0; b.failed = 0; }
+                b.total += jobs.len();
+                b.jobs.extend(jobs.into_iter().map(|a| { let n = reservation(a.words); (a, n) }));
+                // Primary work already pending is sorted with the new set, largest first.
+                b.jobs.make_contiguous().sort_by_key(|(a, _)| (a.second, std::cmp::Reverse(a.words)));
+                if pause {
+                    b.skipped = false;
+                    b.paused = true;
+                    if !held() {
+                        crate::hle::kernel::time::stop_clock(crate::hle::kernel::time::Stop::BuildFirst);
+                        *SINCE.lock() = Some(std::time::Instant::now());
+                        HELD.store(true, Ordering::Release);
+                        crate::info!("build before play: pause, {} builds, {objects} new objects, up to {workers} normal-priority workers, 4 GiB reserve", b.total);
+                    }
+                }
+                drop(b);
+                work.1.notify_all();
+                if pause { super::compile::pause_began(); }
+            }
         }
+        {
+            let mut b = work.0.lock();
+            // Keep the same hold for objects still being handed over, until the whole set is
+            // quiet and listed. An explicit Go on now bypasses this immediately.
+            if b.paused && b.drained() && super::before_play::handed_over().0 == 0 {
+                b.paused = false;
+                release_clock();
+                crate::info!("build before play: set finished, {} / {} attempts, {} failed", b.done, b.total, b.failed);
+            }
+        }
+        std::thread::sleep(POLL);
     }
-    let mut b = work.0.lock();
-    while workers.load(Ordering::Acquire) > 0 && !super::shutting_down() {
-        work.1.wait_for(&mut b, POLL);
-    }
-    drop(b);
+    work.0.lock().paused = false;
+    release_clock();
+    work.1.notify_all();
 }
 
 fn worker(work: &Work, threads: usize) {
@@ -215,7 +214,7 @@ fn worker(work: &Work, threads: usize) {
         let (job, need) = {
             let mut b = work.0.lock();
             loop {
-                if b.drained() || super::shutting_down() { return; }
+                if super::shutting_down() { return; }
                 if let Some(j) = b.take(super::compile::available_memory(), threads, super::shaderpause::recording_demand()) { break j; }
                 work.1.wait_for(&mut b, POLL);
             }
@@ -253,6 +252,7 @@ mod tests {
     fn admission_keeps_four_gib_and_accounts_in_flight_reservations() {
         let need = reservation(1000);
         let mut b = Batch::new([(1, need), (2, need)]);
+        b.paused = true;
         assert!(b.take(None, 16, false).is_none());
         assert!(b.take(Some(SPARE + need - 1), 16, false).is_none());
         assert_eq!(b.take(Some(SPARE + need), 16, false), Some((1, need)));
@@ -267,6 +267,7 @@ mod tests {
     #[test]
     fn skip_stops_new_parallel_admission_and_foreground_demand_stops_background() {
         let mut b = Batch::new([(1, 100), (2, 100), (3, 100)]);
+        b.paused = true;
         assert_eq!(b.take(Some(u64::MAX), 16, false).unwrap().0, 1);
         b.skipped = true;
         assert!(b.take(Some(u64::MAX), 16, false).is_none(), "in-flight finishes first");
@@ -275,6 +276,22 @@ mod tests {
         assert_eq!(b.take(Some(u64::MAX), 16, false).unwrap().0, 2);
         assert!(b.take(Some(u64::MAX), 16, false).is_none(), "only one background job");
     }
+    #[test]
+    fn isolated_and_kept_work_does_not_pause_but_later_sets_do() {
+        assert!(!is_set(3800, 0), "a kept start");
+        assert!(!is_set(1, 1), "a sneaky program");
+        assert!(!is_set(3, 80), "many recipes for a few new stages");
+        assert!(!is_set(3800, 1), "only one build missing");
+        assert!(is_set(32, 32));
+        assert!(is_set(1451, 1451), "a later level, no startup-only state");
+        let mut b = Batch::new([(1, 100), (2, 100)]);
+        assert!(b.take(Some(u64::MAX), 32, false).is_some());
+        assert!(b.take(Some(u64::MAX), 32, false).is_none(), "single worker in background");
+        b.finish(100, false);
+        b.paused = true;
+        assert!(b.take(Some(u64::MAX), 32, false).is_some(), "a later set can take the whole machine");
+    }
+
     #[test]
     fn needed_pipeline_takes_precedence_even_during_the_startup_pause() {
         let mut b = Batch::new([(1, 100)]);
