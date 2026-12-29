@@ -121,7 +121,7 @@ impl State {
             .iter()
             .filter(|w| self.active < if full { w.cap } else { 1 })
             .filter(|w| self.budget.fits(w.bytes, free))
-            .min_by_key(|w| (std::cmp::Reverse(w.rank), w.id))
+            .min_by_key(|w| (std::cmp::Reverse(w.rank), std::cmp::Reverse(w.words), w.id))
             .map(|w| w.id)
     }
 }
@@ -315,4 +315,15 @@ mod tests {
             "the older large job keeps its turn"
         );
     }
+    #[test]
+    fn largest_fitting_native_work_goes_first_and_caps_do_not_block_other_work() {
+        let mut s = State::default();
+        s.waiting.push(Waiting { id: 0, bytes: 64 << 20, words: 100, rank: 0, cap: 16, name: String::new() });
+        s.waiting.push(Waiting { id: 1, bytes: 128 << 20, words: 1000, rank: 0, cap: 16, name: String::new() });
+        assert_eq!(s.first_fit(Some(20 << 30), true), Some(1));
+        assert_eq!(s.first_fit(Some(START_FREE + (64 << 20)), true), Some(0));
+        s.active = 2; s.waiting[1].cap = 2;
+        assert_eq!(s.first_fit(Some(20 << 30), true), Some(0));
+    }
+
 }

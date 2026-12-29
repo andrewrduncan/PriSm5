@@ -1262,7 +1262,7 @@ fn big_room(words: usize) -> Option<u64> {
 /// during play (all CPUs for Vulkan's standalone preparation, and while the title's time stands still).
 /// `DS_BIG_COMPILES=<n>`: n at a time, whatever the memory.
 pub fn big_permit(words: usize) -> BigPermit<'static> {
-    if super::admission::held() {
+    if super::admission::held() && big_fixed().is_none() {
         let measured = by_memory(words, BIG_MEASURED.load(Ordering::Relaxed));
         let cap = if measured { cpus() } else { cpus().min(2) };
         return BigPermit(None, Some(super::admission::enter(words, cap, Rank::of(&crate::log::thread_name()) as usize, measured)));
