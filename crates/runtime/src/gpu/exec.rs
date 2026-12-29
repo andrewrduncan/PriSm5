@@ -34234,7 +34234,8 @@ impl Exec {
             return Err(STOPPED.into());
         }
         if hal::labels_on() {
-            let l = format!("{} cs {:#x}{}", self.name, p.addr, if indirect.is_some() { " indirect" } else { "" });
+            // (The code's hash names the program in every run and on every device; the address does not.)
+            let l = format!("{} cs {:016x} {:#x}{}", self.name, p.code_hash, p.addr, if indirect.is_some() { " indirect" } else { "" });
             self.label(&l);
         }
         lap.mark(5);

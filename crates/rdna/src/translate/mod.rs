@@ -3293,7 +3293,19 @@ impl<'a> T<'a> {
         let act = self.active()?;
         let c = e(self.b.logical_and(self.t.bool_, None, c, act))?;
         match self.own_bit {
-            // (Pair waves: every mask whole, so that both halves branch alike: `T::pair`.)
+            // (Pair waves: a mask only its lanes read needs no exchange with the other half, a
+            // barrier of the whole workgroup: this half's ballot in its place. Those that a branch,
+            // EXEC or a scalar reads are whole, so that both halves branch alike.)
+            Some(_) if self.pair && !pair_masks_whole() && !self.complete.contains(&pc) => {
+                self.b.capability(Capability::GroupNonUniformBallot);
+                let sg = self.u(spirv::Scope::Subgroup as u32);
+                let m = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, c))?;
+                let mine = e(self.b.composite_extract(u, None, m, [0]))?;
+                let upper = self.pair_upper()?;
+                let lo = e(self.b.select(u, None, upper, z, mine))?;
+                let hi = e(self.b.select(u, None, upper, mine, z))?;
+                Ok((lo, hi))
+            }
             Some(_) if self.complete.contains(&pc) || self.pair || self.sg_waves && native_masks_part(1) => {
                 if self.sg_waves {
                     self.subgroup_ballot(c)
@@ -6468,7 +6480,13 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         native_group: !one_wave,
         wave_red: HashMap::default(),
         wave_firsts: wave_plan.as_ref().map(|p| p.firsts.clone()).unwrap_or_default(),
-        complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
+        complete: if pair {
+            crate::wavemask::complete_masks_exec(code, spec.wave64)
+        } else if wave_masks {
+            crate::wavemask::complete_masks(code, spec.wave64)
+        } else {
+            Default::default()
+        },
         own_bit: None,
         pops_passed: pops.0,
         pops_adds: pops.1,
@@ -7581,6 +7599,13 @@ pub const PAIR_SLOT: u32 = 8;
 fn pair_waves_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_PAIR_WAVES").ok().as_deref() != Some("0"))
+}
+
+/// `DS_PAIR_MASKS=whole`: pair waves exchange every lane mask between their halves, also those only
+/// the lanes themselves read (before 2026-12-29, always; `T::lane_mask`).
+fn pair_masks_whole() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PAIR_MASKS").ok().as_deref() == Some("whole"))
 }
 
 /// `DS_REAL_WAVES=0` (diagnosis; also `rdnadis`): programs that need lockstep keep the portable
@@ -11286,6 +11311,22 @@ pub(crate) mod tests {
         let scopes = barrier_scopes(&pairs.spirv);
         assert!(scopes.len() > 2 && scopes.iter().all(|&s| s == spirv::Scope::Workgroup as u32), "{scopes:?}");
         spirv_val(&pairs.spirv).unwrap();
+        // A compare whose mask only its lanes read (v_cndmask) takes no round of the pair; one whose
+        // mask a scalar counts takes one.
+        let rounds = |more: &[u32]| {
+            let mut c = words.to_vec();
+            let end = c.pop().unwrap();
+            c.extend(more);
+            c.push(end);
+            let c = crate::decode_program(&c).unwrap();
+            let t = translate(&c, &crate::analysis::analyze(&c, 12, 0), &spec).unwrap();
+            assert!(t.pair_waves, "{:?}", t.warnings);
+            spirv_val(&t.spirv).unwrap();
+            barrier_scopes(&t.spirv).len()
+        };
+        // v_cmp_lt_f32 vcc, v0, v1 ; v_cndmask_b32 v2, v0, v1, vcc ; s_bcnt1_i32_b64 s5, vcc
+        assert_eq!(rounds(&[0x7C02_0300, 0x0204_0300]), rounds(&[]));
+        assert_eq!(rounds(&[0x7C02_0300, 0x0204_0300, 0xBE85_106A]), rounds(&[]) + 1);
         // Not where a wave would be cut: a workgroup of 96 keeps the masks of one bit, reported.
         let mut odd = spec.clone();
         odd.cs_local_size = [96, 1, 1];

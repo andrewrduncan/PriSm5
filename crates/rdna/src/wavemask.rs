@@ -692,6 +692,12 @@ pub fn complete_masks(code: &[Inst], wave64: bool) -> HashSet<u32> {
     analyze(code, wave64, false, exec_partial())
 }
 
+/// [`complete_masks`] with EXEC complete whatever `DS_EXEC_PARTIAL` says: for pair waves, whose
+/// halves must take the same branches (they wait for each other at the same places).
+pub fn complete_masks_exec(code: &[Inst], wave64: bool) -> HashSet<u32> {
+    analyze(code, wave64, false, false)
+}
+
 /// Whether a VALU mask write may be read as a value: copied into a VGPR or
 /// memory, counted or searched (s_bcnt, s_ff), used in scalar arithmetic.
 /// Outside wave-mask mode such reads come out wrong (a ballot that one lane
