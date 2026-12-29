@@ -10454,6 +10454,12 @@ fn computes_in(n: &str, result: bool) -> Option<bool> {
     (t.contains(&false) || ["cube", "interp", "mad_mix", "fma"].iter().any(|f| n.contains(f))).then_some(false)
 }
 
+/// The first source an SDWA word names, as the other forms number theirs: a VGPR, or with its S0 bit
+/// a scalar or a constant.
+fn sdwa_source(w: u32) -> u32 {
+    if w & 1 << 23 != 0 { w & 0xFF } else { 256 + (w & 0xFF) }
+}
+
 /// The VGPRs of a VALU instruction's sources (with the word after it in SDWA and DPP forms).
 fn vgpr_sources(i: &rdna::Inst) -> [Option<u32>; 3] {
     let n = match i.enc {
@@ -10467,7 +10473,8 @@ fn vgpr_sources(i: &rdna::Inst) -> [Option<u32>; 3] {
             return None;
         }
         match i.src(k) as u32 {
-            233 | 234 | 249 | 250 if k == 0 && n < 3 => Some(i.w1 & 0xFF),
+            249 if k == 0 && n < 3 => sdwa_source(i.w1).checked_sub(256),
+            233 | 234 | 250 if k == 0 && n < 3 => Some(i.w1 & 0xFF),
             s => s.checked_sub(256),
         }
     })
@@ -10494,7 +10501,7 @@ fn loaded_words(n: &str) -> u32 {
 /// Whether an instruction asks if a word is all zeros or all ones: whether it was ever written, in
 /// any format. (GTA VI's float textures compared so were taken for integers in 70 programs.)
 fn asks_if_cleared(i: &rdna::Inst, n: &str) -> bool {
-    n.starts_with("v_cmp") && ["_eq_u32", "_ne_u32", "_lg_u32", "_eq_i32", "_ne_i32", "_lg_i32"].iter().any(|c| n.contains(c)) && (0..2).any(|k| matches!(i.src(k) as u32, 128 | 193))
+    n.starts_with("v_cmp") && ["_eq_u32", "_ne_u32", "_lg_u32", "_eq_i32", "_ne_i32", "_lg_i32"].iter().any(|c| n.contains(c)) && (0..2).any(|k| matches!(if k == 0 && i.src(0) == 249 { sdwa_source(i.w1) } else { i.src(k) as u32 }, 128 | 193))
 }
 
 /// The VGPRs an image or buffer load writes.
@@ -12810,6 +12817,10 @@ fn a_test_for_cleared_words_says_nothing_of_their_class() {
     assert!(asks(&insts(193)), "{:?}", insts(193)[0].name());
     assert!(asks(&insts(128)));
     assert!(!asks(&insts(135)));
+    // The same in SDWA form: S0 makes 193 the constant, without it it is a register.
+    let sdwa = |w: u32| rdna::decode_program(&[0x7c00_0000 | 0xc5 << 17 | 1 << 9 | 249, w, 0xbf81_0000]).unwrap();
+    assert!(asks(&sdwa(193 | 1 << 23)) && !asks(&sdwa(193)));
+    assert_eq!((vgpr_sources(&sdwa(193 | 1 << 23)[0])[0], vgpr_sources(&sdwa(193)[0])[0]), (None, Some(193)));
 }
 
 #[test]
