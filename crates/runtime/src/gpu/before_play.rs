@@ -217,8 +217,9 @@ pub(crate) fn build_list() -> Vec<Ahead> {
         if !done(id) {
             let (vs, ps) = super::precompile::recipe_codes(index);
             // (One of an earlier set counts nothing: its size is not at hand.)
-            let size = |h: u64| words.get(&h).copied().unwrap_or(0);
-            list.push(Ahead { words: size(vs) + size(ps), why: Why::Recorded, what: What::Recipe { index, id } });
+            let size = |h: u64| words.get(&h).copied().or_else(||super::precompile::shared::loading::known_words(h)).unwrap_or(0);
+            let why=if super::precompile::shared::loading::is_secondary(index){Why::Second}else{Why::Recorded};
+            list.push(Ahead { words: size(vs) + size(ps), why, what: What::Recipe { index, id } });
         }
     }
     list.sort_by_key(Ahead::order);

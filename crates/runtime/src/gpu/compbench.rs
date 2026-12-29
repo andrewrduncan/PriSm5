@@ -585,7 +585,8 @@ static FP_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 
 /// `bundle_compute`, one program in `sample` by code hash.
 fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<rdna::translate::Spec>)> {
-    let files = shader_bundle_files_with_graphics(src, super::precompile::shared::loading::has_graphics());
+    let shared_graphics=super::precompile::shared::loading::has_graphics();
+    let files = shader_bundle_files_with_graphics(src, shared_graphics);
     let mut seen = std::collections::HashSet::new();
     let (mut programs, mut no_object) = (0u64, 0u64);
     let mut out = Vec::new();
@@ -599,6 +600,7 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
         };
         let engine = f.starts_with(engine_dir);
         for p in v {
+            if p.stage!=0 && !shared_graphics {continue;}
             if !seen.insert((p.stage,p.hash)) || p.hash % sample != 0 { continue; }
             let code = std::sync::Arc::new(p.code);
             super::precompile::shared::loading::supplied(p.hash, code.clone());
@@ -606,7 +608,8 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
             programs += 1;
             let shared = super::precompile::shared::loading::compute(p.hash, &code, 0);
             if !shared.is_empty() {
-                out.push((p.hash, code, shared));
+                let modifier=object_regs(&p.object).map_or(0,|(_,_,m)|m);
+                out.push((p.hash, code, super::shaders::with_partial(shared,modifier)));
                 continue;
             }
             let Some((rsrc2, local, modifier)) = object_regs(&p.object) else {
@@ -1390,13 +1393,14 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
     // Shared recipes precede guesses. Keep the measured largest-first order
     // inside each group, so one long build does not strand the other workers.
     order.sort_by_key(|&i| {
+        if i>=progs.len() && super::precompile::shared::loading::is_secondary(recipes[i-progs.len()].0) {return 2;}
         let known = if i < progs.len() {
             super::precompile::shared::loading::priority(progs[i].0).is_some()
         } else {
             let (vs,ps)=super::precompile::recipe_codes(recipes[i-progs.len()].0);
             super::precompile::shared::loading::priority(vs).is_some() || super::precompile::shared::loading::priority(ps).is_some()
         };
-        !known
+        if known {0}else{1}
     });
     let known = times.iter().filter(|&&t| t > 0).count();
     if known > 0 {

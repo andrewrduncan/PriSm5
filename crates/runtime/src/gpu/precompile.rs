@@ -1510,6 +1510,7 @@ fn classify(addr: u64) {
         }
         v
     });
+    let jobs:Vec<_>=jobs.into_iter().filter(|(_,i)|!GUESSES_ELSEWHERE.load(Ordering::Relaxed)||!shared::loading::is_secondary(*i)).collect();
     if !jobs.is_empty() {
         let mut q = QUEUE.lock();
         for (r, i) in jobs {
@@ -1819,6 +1820,7 @@ fn run(addr: u64) {
         super::shaders::program_code(addr).ok().map_or_else(Vec::new, |(code, _)| shared::loading::compute(code_hash, &code, addr))
     } else { Vec::new() };
     let shared_known = !specs.is_empty();
+    specs=super::shaders::with_partial(specs,c.modifier);
     for mut s in seen {
         // (Keyed as a preparation keys them now.)
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
