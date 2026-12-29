@@ -74,7 +74,7 @@ fn member_name(s: &str) -> bool {
     if s.len() < 17 || !matches!(s.as_bytes()[0], b'c' | b'g') || !hex16(&s[1..17]) { return false; }
     let rest = &s[17..];
     let (variant, contract) = rest.split_once(".x").map_or((rest, None), |(a,b)| (a, Some(b)));
-    (variant.is_empty() || variant.strip_prefix('-').is_some_and(hex16)) && contract.is_none_or(hex16)
+    (variant.is_empty() || variant.strip_prefix('.').is_some_and(hex16)) && contract.is_none_or(hex16)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -316,6 +316,16 @@ mod tests {
         assert_ne!(signature(&a).unwrap(), signature(&[a[0].clone(),program_fingerprint(&[4,6]).unwrap()]).unwrap());
         assert_eq!(program_fingerprint(&[0x04030201]).unwrap(), hash(&[1,2,3,4]).unwrap());
         assert!(signature(&["not a fingerprint".into()]).is_err());
+    }
+
+    #[test]
+    fn native_names_include_dot_separated_collision_variants() {
+        for name in [
+            "binaries/c0123456789abcdef.0123456789abcdef.pb",
+            "binaries/g0123456789abcdef.0123456789abcdef.xfedcba9876543210.pb",
+            "binaries/c0123456789abcdef.xfedcba9876543210.pb",
+        ] { assert!(member_name(name), "{name}"); }
+        assert!(!member_name("binaries/c0123456789abcdef.bad.pb"));
     }
 
     #[test]
