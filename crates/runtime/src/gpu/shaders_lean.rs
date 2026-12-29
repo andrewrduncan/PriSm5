@@ -270,6 +270,8 @@ pub(super) struct LeanPlan {
     /// `super::formats_at_run_time`.
     many: bool,
     fmt_wide: u64,
+    /// `super::uses`; empty for other stages than compute.
+    uses: std::sync::Arc<Vec<super::Use>>,
     dim3: u64,
     dim2: (u64, u64),
     cmp: u64,
@@ -761,6 +763,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         fmt_mask,
         many: compute && super::formats_at_run_time(plan.resources.len(), super::odd_null()),
         fmt_wide,
+        uses: if compute { super::uses(key, insts, &plan) } else { Default::default() },
         dim3,
         dim2,
         cmp,
@@ -1328,7 +1331,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 let (format, dst_sel) = if let Some(formatted) = r.runtime {
                     // (As the full path: its V# is in the program's registers, format included.)
                     if formatted { (translate::FORMAT_RT, 0) } else { (0, 0) }
-                } else if lp.fmt_mask & (1 << i.min(63)) == 0 {
+                } else if !super::reads_format(lp.fmt_mask, &lp.plan, i) {
                     (0, 0)
                 } else if lp.many && super::decodes_at_run_time(v.format) {
                     (translate::FORMAT_RT, 0)
@@ -1346,16 +1349,14 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                         }
                     };
                     if single {
-                        if i < 64 {
-                            specialized |= 1 << i;
-                        }
+                        specialized |= 1 << i.min(63);
                         (v.format, v.dst_sel)
                     } else {
                         (translate::FORMAT_RT, 0)
                     }
-                } else if let Some((format, dst_sel)) = compute.then(|| super::null_format(code_hash, i, &v, lp.fmt_wide)).flatten() {
-                    if format != translate::FORMAT_RT && i < 64 {
-                        specialized |= 1 << i;
+                } else if let Some((format, dst_sel)) = compute.then(|| super::null_format(code_hash, i, &v, lp.fmt_wide, || lp.uses[i].format)).flatten() {
+                    if format != translate::FORMAT_RT {
+                        specialized |= 1 << i.min(63);
                     }
                     (format, dst_sel)
                 } else {
@@ -1396,7 +1397,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                         fail(resources, res_addrs);
                         return None;
                     };
-                    let (dim, class) = if r.written { (dim, translate::NumClass::Float) } else { super::image_null_shape(lp.key, i, dim, dim_key) };
+                    let used = super::null_class_of(lp.uses.get(i));
+                    let (dim, class) = if r.written { (dim, used) } else { super::image_null_shape(lp.key, i, dim, dim_key, used) };
                     specs.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                     resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
                     continue;
