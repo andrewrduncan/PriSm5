@@ -177,6 +177,24 @@ fn graphics_omission(r:&GfxRecipe,codes:&HashMap<u64,std::sync::Arc<Vec<u32>>>)-
     "graphics_state"
 }
 
+/// `Spec::learn` for a list, and back as this renderer's settings allow it.
+fn learned_wire(l: Learn) -> wire::Learned {
+    match l {
+        Learn::No => wire::Learned::No,
+        Learn::Tables(g) => wire::Learned::Tables(g),
+        Learn::Pools(g) => wire::Learned::Pools(g),
+    }
+}
+fn learned_native(l: Option<wire::Learned>, plan: &Plan) -> Learn {
+    match l {
+        // (Not said: as for a program without a record.)
+        None => super::super::shaders::guess_learn(plan),
+        Some(wire::Learned::Tables(g)) if super::super::tune::learn_tables() > 0 => Learn::Tables(g),
+        Some(wire::Learned::Pools(g)) if super::super::tune::learn_tables() > 1 => Learn::Pools(g),
+        Some(_) => Learn::No,
+    }
+}
+
 fn compute_record(
     hash: u64,
     s: &Spec,
@@ -207,6 +225,7 @@ fn compute_record(
             wave64: s.wave64,
             batched: s.batched,
             partial: Some(s.partial),
+            learned: Some(learned_wire(s.learn)),
             bindings,
         }),
         runs: 0,
@@ -301,6 +320,7 @@ fn stage_record(hash: u64, s: &StageSeen, words: &[u32], vertex: bool) -> Option
             rdna::translate::DepthSide::Greater => 2,
         },
         tessellation: 0,
+        learned: Some(learned_wire(s.learn)),
         fused: None,
         primitive,
         bindings,

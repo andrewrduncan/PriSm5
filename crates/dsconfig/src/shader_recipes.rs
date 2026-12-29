@@ -87,6 +87,20 @@ pub struct Binding {
     pub resource: Resource,
 }
 
+/// How a version that ran bound its large image tables: whole, or only the entries the program was
+/// seen to read (`rdna::translate::Learn`). What the game's tables hold at a dispatch decides it, not
+/// the program alone, so a list must say it: without it GTA VI's list built 449 of 1,248 programs in a
+/// form no dispatch asks for (2026-12-29). The number: how often the tables had grown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Learned {
+    No,
+    Tables(u8),
+    Pools(u8),
+}
+impl Learned {
+    pub const MOST: u8 = 2;
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Compute {
     pub code: Fingerprint,
@@ -98,6 +112,8 @@ pub struct Compute {
     /// Observed thread-sized dispatch variant, never expanded into an unused one.
     /// None means the legacy use record did not retain whole/partial.
     pub partial: Option<bool>,
+    /// None: the record is from before lists said it (never the same as a known `No`).
+    pub learned: Option<Learned>,
     pub bindings: Vec<Binding>,
 }
 
@@ -159,6 +175,8 @@ pub struct Stage {
     pub tessellation: u32,
     pub fused: Option<Fused>,
     pub primitive: Option<Primitive>,
+    /// None: the record is from before lists said it (never the same as a known `No`).
+    pub learned: Option<Learned>,
     pub bindings: Vec<Binding>,
 }
 

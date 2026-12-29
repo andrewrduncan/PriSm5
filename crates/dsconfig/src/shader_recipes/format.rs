@@ -79,6 +79,27 @@ fn u(v: &Value) -> Option<u32> {
 fn b(v: &Value) -> Option<bool> {
     v.as_bool()
 }
+/// Absent: unknown, as in lists from before it.
+fn learned(v: Option<&Value>) -> Option<Option<Learned>> {
+    let Some(v) = v else { return Some(None) };
+    let m = obj(v, &["kind", "growth"])?;
+    let growth = n(m.get("growth")?, Learned::MOST as u64)? as u8;
+    Some(Some(match (m.get("kind")?.as_str()?, growth) {
+        ("no", 0) => Learned::No,
+        ("tables", g) => Learned::Tables(g),
+        ("pools", g) => Learned::Pools(g),
+        _ => return None,
+    }))
+}
+fn put_learned(v: &mut Value, l: Option<Learned>) {
+    let (kind, growth) = match l {
+        None => return,
+        Some(Learned::No) => ("no", 0),
+        Some(Learned::Tables(g)) => ("tables", g),
+        Some(Learned::Pools(g)) => ("pools", g),
+    };
+    v["learned"] = json!({"kind":kind,"growth":growth});
+}
 fn fp(v: &Value) -> Option<Fingerprint> {
     Fingerprint::from_hex(v.as_str()?)
 }
@@ -233,6 +254,7 @@ fn stage(v: &Value) -> Option<Stage> {
             "fused",
             "bindings",
             "primitive",
+            "learned",
         ],
     )?;
     let ins = m.get("inputs")?.as_array()?;
@@ -269,6 +291,7 @@ fn stage(v: &Value) -> Option<Stage> {
         depth_side: n(m.get("depth_side")?, 2)? as u8,
         tessellation: u(m.get("tessellation")?)?,
         fused,
+        learned: learned(m.get("learned"))?,
         primitive: match m.get("primitive") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -339,7 +362,7 @@ pub fn decode_line(line: &[u8]) -> Option<Record> {
             let c = obj(
                 c,
                 &[
-                    "code", "rsrc2", "local", "wave64", "batched", "partial", "bindings",
+                    "code", "rsrc2", "local", "wave64", "batched", "partial", "learned", "bindings",
                 ],
             )?;
             let local = fixed::<u32, 3>(c.get("local")?, |v| {
@@ -361,6 +384,7 @@ pub fn decode_line(line: &[u8]) -> Option<Record> {
                     None | Some(Value::Null) => None,
                     Some(v) => Some(b(v)?),
                 },
+                learned: learned(c.get("learned"))?,
                 bindings: bindings(c.get("bindings")?)?,
             })
         }
@@ -506,17 +530,20 @@ fn binding_value(row: &Binding) -> Value {
     v
 }
 fn stage_value(s: &Stage) -> Value {
-    json!({"code":fingerprint(s.code),"users":s.users,"wave64":s.wave64,"batched":s.batched,"base_instance":s.base_instance,"position":s.position,"input_mask":s.ps_input_addr,
+    let mut v = json!({"code":fingerprint(s.code),"users":s.users,"wave64":s.wave64,"batched":s.batched,"base_instance":s.base_instance,"position":s.position,"input_mask":s.ps_input_addr,
         "inputs":s.inputs.iter().map(|p|json!({"parameter":p.parameter,"flat":p.flat,"default":p.default,"custom":p.custom})).collect::<Vec<_>>(),
         "targets":s.targets.iter().map(|m|json!({"export":m.export,"class":m.class,"target":m.target,"permutation":m.permutation})).collect::<Vec<_>>(),
         "early_tests":s.early_tests,"early_ok":s.early_ok,"depth_side":s.depth_side,"tessellation":s.tessellation,
-        "fused":s.fused.map(|f|json!({"front":fingerprint(f.front),"back":fingerprint(f.back),"offset":f.offset})),"primitive":s.primitive.map(|p|json!({"lds_bytes":p.lds_bytes,"triangles":p.triangles})),"bindings":s.bindings.iter().map(binding_value).collect::<Vec<_>>()})
+        "fused":s.fused.map(|f|json!({"front":fingerprint(f.front),"back":fingerprint(f.back),"offset":f.offset})),"primitive":s.primitive.map(|p|json!({"lds_bytes":p.lds_bytes,"triangles":p.triangles})),"bindings":s.bindings.iter().map(binding_value).collect::<Vec<_>>()});
+    put_learned(&mut v, s.learned);
+    v
 }
 fn record_value(r: &Record) -> Value {
     let mut v = json!({"version":VERSION,"runs":r.runs,"runs_exact":r.runs_exact,"first_use":r.first_use,"source_count":r.source_count});
     match &r.recipe {
         Recipe::Compute(c) => {
-            v["compute"] = json!({"code":fingerprint(c.code),"rsrc2":c.rsrc2,"local":c.local,"wave64":c.wave64,"batched":c.batched,"partial":c.partial,"bindings":c.bindings.iter().map(binding_value).collect::<Vec<_>>()})
+            v["compute"] = json!({"code":fingerprint(c.code),"rsrc2":c.rsrc2,"local":c.local,"wave64":c.wave64,"batched":c.batched,"partial":c.partial,"bindings":c.bindings.iter().map(binding_value).collect::<Vec<_>>()});
+            put_learned(&mut v["compute"], c.learned);
         }
         Recipe::Graphics {
             vertex,
@@ -570,6 +597,7 @@ mod tests {
                 wave64: true,
                 batched: false,
                 partial: Some(false),
+                learned: Some(Learned::No),
                 bindings: vec![Binding {
                     sites: vec![Site {
                         pc: 8,
@@ -612,6 +640,27 @@ mod tests {
             unreachable!()
         };
         assert_eq!(c.partial, None);
+    }
+
+    #[test]
+    fn how_a_version_bound_its_tables_survives_and_is_a_version_of_its_own() {
+        let mut book = Book::default();
+        for l in [None, Some(Learned::No), Some(Learned::Tables(0)), Some(Learned::Pools(0)), Some(Learned::Pools(2))] {
+            let mut r = compute();
+            let Recipe::Compute(ref mut c) = r.recipe else { unreachable!() };
+            c.learned = l;
+            assert_eq!(decode_line(&encode_line(&r).unwrap()), Some(r.clone()));
+            assert_eq!(book.insert(r), Insertion::Added);
+        }
+        let mut old = value();
+        old["compute"].as_object_mut().unwrap().remove("learned");
+        let Recipe::Compute(old) = row(&old).unwrap().recipe else { unreachable!() };
+        assert_eq!(old.learned, None, "a list from before it says nothing, not `No`");
+        for bad in [json!({"kind":"pools","growth":3}), json!({"kind":"no","growth":1}), json!({"kind":"x","growth":0}), json!({"kind":"pools"}), json!(true)] {
+            let mut v = value();
+            v["compute"]["learned"] = bad;
+            assert!(row(&v).is_none());
+        }
     }
 
     #[test]
@@ -812,6 +861,7 @@ mod tests {
             early_ok: false,
             depth_side: 0,
             tessellation: 0,
+            learned: Some(Learned::No),
             fused: Some(Fused {
                 front,
                 back,
@@ -839,6 +889,7 @@ mod tests {
             early_ok: false,
             depth_side: 1,
             tessellation: 0,
+            learned: Some(Learned::No),
             fused: None,
             primitive: None,
             bindings: Vec::new(),

@@ -282,6 +282,7 @@ fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifi
         let mut spec = crate::gpu::shaders::compute_spec(
             addr, h, c.rsrc2, c.local, c.wave64, resources, c.batched,
         );
+        spec.learn = super::learned_native(c.learned, &plans[&users]);
         if c.partial == Some(true) {
             crate::gpu::shaders::make_partial(&mut spec);
         }
@@ -561,6 +562,7 @@ fn stage_spec(
     if !vertex {
         spec.pops_interlock = crate::gpu::hal::translation().pixel_interlock;
     }
+    spec.learn = super::learned_native(s.learned, &plan);
     crate::gpu::shaders::table_policy_spec(&mut spec);
     let mut seen = StageSeen::of(&spec);
     seen.exact = Some(spec.to_words());
@@ -733,6 +735,7 @@ mod tests {
                 wave64: true,
                 batched: false,
                 partial: Some(false),
+                learned: Some(wire::Learned::No),
                 bindings: Vec::new(),
             }),
             runs: 1,
@@ -827,6 +830,8 @@ mod tests {
             panic!("compute");
         };
         let reconstructed = compute_spec(&c, &words, h, 0).unwrap();
+        let ordinary_again = ordinary.clone();
+        let expected_of = |s: &Spec| crate::gpu::shaders::variants_ahead(s.clone()).remove(0);
         let expected = crate::gpu::shaders::variants_ahead(ordinary);
         assert_eq!(
             reconstructed, expected,
@@ -840,6 +845,13 @@ mod tests {
                 &unchanged.spirv,
                 "same shader, byte-identical module"
             );
+        }
+        // How the version bound its tables is part of its key and comes back.
+        for learn in [Learn::Tables(0), Learn::Pools(0), Learn::Pools(1)] {
+            let ran = Spec { learn, ..expected_of(&ordinary_again) };
+            let r = compute_record(h, &ran, &words, &[(mode, lengths)], 0).unwrap();
+            let wire::Recipe::Compute(c) = wire::decode_line(&wire::encode_line(&r).unwrap()).unwrap().recipe else { panic!("compute") };
+            assert_eq!(compute_spec(&c, &words, h, 0).unwrap()[0], ran);
         }
         // Unknown history follows the same object-modifier rule as old local
         // records. Known whole/partial records must stay exact.
@@ -871,6 +883,65 @@ mod tests {
             "fingerprint mismatch must use the ordinary fallback"
         );
     }
+    /// Every version a session ran (`shader-used.txt`, or the K lines of an older store) is among
+    /// those the list made of them builds, all rows of its program together. Local data:
+    /// `PRISM_RECIPE_SOURCE`, a store.
+    #[test]
+    #[ignore]
+    fn the_list_of_a_session_builds_the_versions_it_ran() {
+        crate::hle::kernel::time::init();
+        crate::gpu::fe2::specs_as_hosted();
+        crate::gpu::vk::init().unwrap();
+        let root = std::path::PathBuf::from(std::env::var_os("PRISM_RECIPE_SOURCE").expect("explicit local source"));
+        let (codes, _, _) = parse_codes(&read_file(&root.join("shader-specs.code"), MAX_CODE_FILE).unwrap());
+        let used = root.join("shader-used.txt");
+        let text = std::fs::read_to_string(if used.exists() { used } else { root.join("shader-specs.txt") }).unwrap();
+        let modes = [(GpuLoads::Cpu, true), (GpuLoads::Data, true), (GpuLoads::Data, false), (GpuLoads::Vsharps, true), (GpuLoads::Vsharps, false)];
+        let mut programs = BTreeMap::<u64, Vec<(Spec, Option<wire::Compute>)>>::new();
+        let mut no_code = 0;
+        // (`PRISM_RECIPE_PART`=i/n: the i-th of n parts, for running them side by side.)
+        let (part, parts) = std::env::var("PRISM_RECIPE_PART").ok().map_or((0, 1), |v| {
+            let (i, n) = v.split_once('/').expect("i/n");
+            (i.parse::<u64>().unwrap(), n.parse::<u64>().unwrap())
+        });
+        for line in text.lines() {
+            let line = line.strip_prefix("U ").and_then(|l| l.split_once(' ')).map_or(line, |(_, l)| l);
+            let Some((h, _, ran)) = line.strip_prefix("K ").and_then(exact_portable) else { continue };
+            if h % parts != part { continue }
+            let Some(code) = codes.get(&h) else {
+                no_code += 1;
+                continue;
+            };
+            let row = compute_record(h, &ran, code, &modes, 0).map(|r| {
+                let r = wire::decode_line(&wire::encode_line(&r).unwrap()).unwrap();
+                let wire::Recipe::Compute(c) = r.recipe else { unreachable!() };
+                c
+            });
+            programs.entry(h).or_default().push((ran, row));
+        }
+        // (What the list says; the rest of a spec is this card's and this renderer's.)
+        let said = |s: &Spec| (s.cs_rsrc2, s.cs_local_size, s.wave64, s.resources.clone(), s.partial, s.batched, s.learn);
+        let (mut right, mut unsaid, mut wrong, mut built) = (0, 0, Vec::new(), 0);
+        for (h, versions) in &programs {
+            let rows: Vec<_> = versions.iter().filter_map(|v| v.1.as_ref()).collect();
+            let specs = compute_rows(&rows, &codes[h], *h, 0, 0);
+            built += specs.len();
+            for (ran, row) in versions {
+                if row.is_none() {
+                    unsaid += 1;
+                } else if specs.iter().any(|s| said(s) == said(ran)) {
+                    right += 1;
+                } else {
+                    let near = specs.iter().find(|s| s.resources == ran.resources).map(|s| (s.partial, s.batched, s.learn));
+                    wrong.push(format!("{h:016x} ran partial {} batched {} learn {:?}; same resources built as {near:?}", ran.partial, ran.batched, ran.learn));
+                }
+            }
+        }
+        println!("LIST AGAINST RAN: {} programs, {right} versions built as they ran, {} not, {unsaid} the list cannot say, {no_code} without their code; {built} builds", programs.len(), wrong.len());
+        wrong.iter().take(40).for_each(|w| println!("LIST WRONG {w}"));
+        assert!(right > 0 && wrong.is_empty(), "{} versions that ran are not among the list's builds", wrong.len());
+    }
+
     #[cfg(gpu_vulkan)]
     #[test]
     #[ignore = "explicit local shader store and GPU lock required"]
@@ -928,10 +999,8 @@ mod tests {
             let donor_vertex = old.vs_seen.exact.as_deref().and_then(Spec::from_words);
             let mut ordinary = old.clone();
             ordinary.vs_seen.exact = None;
-            ordinary.vs_seen.learn = rdna::translate::Learn::No;
             if let Some(ps) = ordinary.ps_seen.as_mut() {
                 ps.exact = None;
-                ps.learn = rdna::translate::Learn::No;
             }
             let (mut expected_vs, mut expected_ps) =
                 super::super::super::gfx_specs(&ordinary, 0, 0).unwrap();

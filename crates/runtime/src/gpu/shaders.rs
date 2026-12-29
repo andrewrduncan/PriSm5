@@ -10050,7 +10050,7 @@ fn wave64_by_code(insts: &[rdna::Inst]) -> bool {
 /// program shows: a table whose entry comes from any of a buffer's records is learned as soon as
 /// that has more than are looked at (`prepare`), as 310 of 380 of GTA VI's such programs had. (Not
 /// `Learn::Tables`: 90 of Yōtei's programs with a table nothing lists had all of it bound.)
-fn guess_learn(plan: &Plan) -> translate::Learn {
+pub(super) fn guess_learn(plan: &Plan) -> translate::Learn {
     use translate::Learn;
     let pool = |i: usize| {
         let res = &plan.resources[i];
