@@ -894,6 +894,7 @@ version = "0.1.7"
 dependencies = [
  "ps5pkg",
  "rayon",
+ "serde",
  "serde_json",
  "sha2",
  "windows-sys 0.61.2",

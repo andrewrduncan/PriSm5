@@ -487,13 +487,18 @@ pub fn translation_fingerprint(src: &dsconfig::zar::Source) -> Result<String, St
     let fp = if crate::gpu::hal::translation().max_reconvergence { (fp ^ 0x4d52_4331).wrapping_mul(0x100_0000_01b3) } else { fp };
     // (So are modules declaring NaN, infinity and signed-zero preservation, `vk::nan_preserve`.)
     let fp = if crate::gpu::hal::translation().nan_preserve() { (fp ^ 0x4e50_5631 ^ crate::gpu::hal::translation().nan_preserve_widths as u64).wrapping_mul(0x100_0000_01b3) } else { fp };
-    Ok(format!("{fp:016x}-{}-r{PREPARATION_RULES}", items.len()))
+    let rev=super::precompile::shared::loading::revision();
+    let suffix=if rev==0{String::new()}else{format!("-s{rev:016x}")};
+    Ok(format!("{fp:016x}-{}-r{PREPARATION_RULES}{suffix}", items.len()))
 }
 
 /// The game's shader bundle files the compute programs come from, in the order they are read:
 /// the particles' bundles, then the engine's tree before the materials' (a stack), so that a
 /// program in both is the engine's and gets its image variants.
 fn shader_bundle_files(src: &dsconfig::zar::Source) -> Vec<(String, dsconfig::zar::DirEntry)> {
+    shader_bundle_files_with_graphics(src,false)
+}
+fn shader_bundle_files_with_graphics(src:&dsconfig::zar::Source,include_graphics:bool)->Vec<(String,dsconfig::zar::DirEntry)> {
     let mut files: Vec<(String, dsconfig::zar::DirEntry)> = Vec::new();
     let pdir = super::particles::PARTICLE_SHADERS;
     files.extend(src.list(pdir).unwrap_or_default().into_iter().map(|e| (format!("{pdir}/{}", e.name), e)));
@@ -508,7 +513,7 @@ fn shader_bundle_files(src: &dsconfig::zar::Source) -> Vec<(String, dsconfig::za
             let p = format!("{d}/{}", e.name);
             if e.dir {
                 stack.push(p);
-            } else if !(in_materials && std::path::Path::new(&e.name).file_stem().is_some_and(|s| s.to_string_lossy().ends_with("_trinity"))) {
+            } else if include_graphics || !(in_materials && std::path::Path::new(&e.name).file_stem().is_some_and(|s| s.to_string_lossy().ends_with("_trinity"))) {
                 files.push((p, e));
             }
         }
@@ -543,7 +548,9 @@ pub fn translation_fingerprint_cached(src: &dsconfig::zar::Source, dir: Option<&
     // when it is on, the keys without it as they were.)
     let mr = if crate::gpu::hal::translation().max_reconvergence { " mr" } else { "" };
     let np = if crate::gpu::hal::translation().nan_preserve() { " np" } else { "" };
-    let key = format!("{build} {} {driver} r{PREPARATION_RULES} {h:016x}{mr}{np}", id.name);
+    let rev=super::precompile::shared::loading::revision();
+    let suffix=if rev==0{String::new()}else{format!(" s{rev:016x}")};
+    let key = format!("{build} {} {driver} r{PREPARATION_RULES} {h:016x}{mr}{np}{suffix}", id.name);
     let file = dir.map(|d| d.join("fingerprint.txt"));
     if let Some(t) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
         let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
@@ -575,7 +582,8 @@ static FP_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 
 /// `bundle_compute`, one program in `sample` by code hash.
 fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<rdna::translate::Spec>)> {
-    let files = shader_bundle_files(src);
+    let graphics=super::precompile::shared::loading::has_graphics();
+    let files = shader_bundle_files_with_graphics(src,graphics);
     let mut seen = std::collections::HashSet::new();
     let (mut programs, mut no_object) = (0u64, 0u64);
     let mut out = Vec::new();
@@ -588,18 +596,22 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
             continue;
         };
         let engine = f.starts_with(engine_dir);
-        for p in v.into_iter().filter(|p| p.stage == 0) {
-            if !seen.insert(p.hash) || p.hash % sample != 0 {
-                continue;
-            }
+        for p in v {
+            if p.stage!=0 && !graphics {continue;}
+            if !seen.insert((p.stage,p.hash)) || p.hash % sample != 0 {continue;}
+            let code=std::sync::Arc::new(p.code);
+            super::precompile::shared::loading::supplied(p.hash,code.clone());
+            if p.stage!=0 {continue;}
             programs += 1;
+            let shared=super::precompile::shared::loading::compute(p.hash,&code,0);
+            if !shared.is_empty(){out.push((p.hash,code,shared));continue;}
             let Some((rsrc2, local)) = object_regs(&p.object) else {
                 no_object += 1;
                 continue;
             };
-            let Ok(insts) = rdna::decode_program(&p.code) else { continue };
+            let Ok(insts) = rdna::decode_program(&code) else { continue };
             // (Its special translation modes noted first, as the title's load would.)
-            super::shaders::note_program(&p.code, &insts, p.hash);
+            super::shaders::note_program(&code, &insts, p.hash);
             let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
             let plan = rdna::analysis::analyze_opts(&insts, user_sgprs, 0, false, false);
             let spec = super::shaders::guess_compute_spec(0, &insts, &plan, p.hash, rsrc2, local);
@@ -626,7 +638,7 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
                 specs.push(v);
                 d3_variants += 1;
             }
-            out.push((p.hash, std::sync::Arc::new(p.code), specs));
+            out.push((p.hash, code, specs));
         }
     }
     crate::info!("compile bench: {programs} compute programs in the game's shader files (every {sample}th by code hash): {} guessed, {variants} engine image-dimension variants, {d3_variants} written 3D images as 2D, {no_object} without an object read", out.len());
@@ -1361,7 +1373,12 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         let (vs, ps) = super::precompile::recipe_codes(r.0);
         super::ctimes::gfx_ms(vs, ps)
     })).collect();
-    let order = super::ctimes::order(&times);
+    let mut order = super::ctimes::order(&times);
+    order.sort_by_key(|&i| {
+        if i>=progs.len()&&super::precompile::shared::loading::is_secondary(recipes[i-progs.len()].0){return 2;}
+        let known=if i<progs.len(){super::precompile::shared::loading::priority(progs[i].0).is_some()}else{let(v,p)=super::precompile::recipe_codes(recipes[i-progs.len()].0);super::precompile::shared::loading::priority(v).is_some()||super::precompile::shared::loading::priority(p).is_some()};
+        if known{0}else{1}
+    });
     let known = times.iter().filter(|&&t| t > 0).count();
     if known > 0 {
         crate::info!("precompile all: {known} of {} items have a time from earlier sessions: made first, the longest first ({} s in all, the longest {} ms)", times.len(), times.iter().map(|&t| t as u64).sum::<u64>() / 1000, times.iter().max().unwrap_or(&0));

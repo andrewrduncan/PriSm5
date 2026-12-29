@@ -38,6 +38,8 @@
 //! compute pipelines take ~330 s of compiles, more than the boot leaves if
 //! they start only when the objects are created.
 
+pub(crate) mod shared;
+
 use parking_lot::{Condvar, Mutex};
 use rdna::translate::{ImageDim, Learn, MrtSpec, NumClass, PsInput, ResSpec, Spec};
 use std::collections::HashMap;
@@ -1325,6 +1327,9 @@ fn classify(addr: u64) {
         return;
     };
     HASH_ADDR.lock().get_or_insert_with(HashMap::new).insert(code_hash, addr);
+    if shared::loading::active() {
+        if let Ok((code,h))=super::shaders::program_code(addr) {shared::loading::supplied(h,std::sync::Arc::new(code));}
+    }
     let compute = CREATED.lock().as_ref().is_some_and(|m| m.contains_key(&addr));
     if compute {
         // (A program in a loaded module's image without learned specs: its guess, first.)
@@ -1651,7 +1656,7 @@ pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&sup
 /// learned rank, after all of them with `precompile` 3; None: nothing to
 /// make.
 fn rank(code_hash: u64) -> Option<u32> {
-    match learned(|m| m.get(&code_hash).map(|e| e.0)) {
+    match shared::loading::rank(code_hash).or_else(||learned(|m| m.get(&code_hash).map(|e| e.0))) {
         Some(r) => Some(r),
         None if super::tune::precompile() >= 3 => Some(u32::MAX),
         None => None,
@@ -1683,7 +1688,8 @@ fn run(addr: u64) {
     // again; 2026-11-19: made through the store and let go, the face encoder was compiled
     // twice at once and its dispatch still waited 2.3 s.)
     let mut keep_alive: Option<Spec> = None;
-    let mut specs: Vec<Spec> = Vec::new();
+    let mut specs=if shared::loading::active() {super::shaders::program_code(addr).ok().map_or_else(Vec::new,|(words,_)|shared::loading::compute(code_hash,&words,addr))}else{Vec::new()};
+    let shared_known=!specs.is_empty();
     for mut s in seen {
         // (Keyed as a preparation keys them now.)
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
@@ -1705,7 +1711,7 @@ fn run(addr: u64) {
     // alone was the measuring variant: the face encoder cs 0x8026f4100 waited 2.8 s at a new
     // player's first load for its plain one, compiled by a scan 280 ms before its dispatch,
     // its object made 6.9 s before; 2026-11-19).
-    if super::tune::precompile() >= 3 || module_guess {
+    if !shared_known && (super::tune::precompile() >= 3 || module_guess) {
         let user_sgprs = ((c.rsrc2 >> 1) & 0x1F).min(16) as u16;
         if let Ok((insts, plan, _)) = super::shaders::stage_plan(addr, user_sgprs, 0) {
             let g = super::shaders::guess_compute_spec(addr, &insts, &plan, code_hash, c.rsrc2, c.local);
@@ -1771,7 +1777,7 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32]) -> Vec<Spec> {
     super::shaders::note_program(code, &insts, h);
     let mut plans: Vec<(u16, rdna::analysis::Plan)> = Vec::new();
     super::shaders::seed_formats(h, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
-    let mut done: Vec<Spec> = Vec::new();
+    let mut done=shared::loading::compute(h,code,0);
     for mut s in seen {
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
         let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {

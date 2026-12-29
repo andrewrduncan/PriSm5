@@ -779,6 +779,7 @@ pub fn shutdown(code: i32) -> ! {
 
 
 fn main() {
+    if let Some(code) = gpu::precompile::shared::cli() { std::process::exit(code); }
     // Until the native engine is installed, auto and Vulkan preserve the existing path.
     // An explicit native request must fail before any guest initialization.
     if let Err(e) = gpu_backend::select(std::env::var("DS_BACKEND").ok().as_deref(), None) {
@@ -949,6 +950,7 @@ This happens when other software takes that range. Restart the PC and try again.
         dsconfig::zar::set_threads(n);
     }
     game::set(cfg.source.clone());
+    gpu::precompile::shared::loading::configure(&hle::libs::savedata::title_id(), hle::libs::app::param_json().get("contentVersion").and_then(|v|v.as_str()).unwrap_or(""));
     prepplay::start();
     exception::install();
     heapsites::start();

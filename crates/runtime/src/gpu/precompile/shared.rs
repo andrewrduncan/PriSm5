@@ -1,0 +1,802 @@
+//! Shared recipes contain declarative build inputs only. All code comes from this
+//! player's supplied shader files, created objects, or authorized local code store.
+pub(crate) mod loading;
+use super::*;
+use dsconfig::shader_recipes as wire;
+use rdna::analysis::{GpuLoads, Plan, ResKind};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Read},
+    path::Path,
+};
+
+const MAX_CODE_FILE: u64 = 256 << 20;
+const MAX_STORES: usize = 32;
+
+#[derive(Default, Debug)]
+pub(crate) struct ExportReport {
+    pub stores: usize,
+    pub source_rows: usize,
+    pub code_programs: usize,
+    pub compute: usize,
+    pub graphics: usize,
+    pub prepared_only: usize,
+    pub missing_code: usize,
+    pub incompatible: usize,
+    pub malformed: usize,
+    pub bytes: usize,
+}
+
+fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "shader input size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn dimension(d: ImageDim) -> u8 {
+    match d {
+        ImageDim::D1 => 0,
+        ImageDim::D2 => 1,
+        ImageDim::D3 => 2,
+        ImageDim::Cube => 3,
+        ImageDim::D1Array => 4,
+        ImageDim::D2Array => 5,
+        ImageDim::D2Msaa => 6,
+        ImageDim::D2MsaaArray => 7,
+        ImageDim::CubeArray => 8,
+        ImageDim::D3OrD2 => 9,
+    }
+}
+fn class(c: NumClass) -> u8 {
+    match c {
+        NumClass::Float => 0,
+        NumClass::Sint => 1,
+        NumClass::Uint => 2,
+    }
+}
+fn resource(r: &ResSpec, kind: ResKind) -> Option<wire::Resource> {
+    Some(match r {
+        ResSpec::Buffer { format, dst_sel } if kind == ResKind::Buffer => wire::Resource::Buffer {
+            format: if *format == rdna::translate::FORMAT_RT {
+                wire::BufferFormat::Runtime
+            } else {
+                wire::BufferFormat::Fixed(*format)
+            },
+            selectors: *dst_sel,
+        },
+        ResSpec::Image {
+            dim,
+            class: c,
+            depth,
+            order,
+        } if matches!(
+            kind,
+            ResKind::Image | ResKind::ImageTable | ResKind::RuntimeImage
+        ) =>
+        {
+            wire::Resource::Image {
+                dimension: dimension(*dim),
+                class: class(*c),
+                depth: *depth,
+                order: *order,
+            }
+        }
+        // A resident table has a different shader ABI from an ordinary image
+        // table. Version one's image metadata cannot distinguish that ABI.
+        // Count it as incompatible instead of exporting an ambiguous recipe.
+        ResSpec::Sampler | ResSpec::TexelSampler if kind == ResKind::Sampler => {
+            wire::Resource::Sampler {
+                unnormalized: matches!(r, ResSpec::TexelSampler),
+            }
+        }
+        ResSpec::Global if kind == ResKind::Global => wire::Resource::Global,
+        _ => return None,
+    })
+}
+
+fn anchored(plan: &Plan, resources: &[ResSpec]) -> Option<Vec<wire::Binding>> {
+    if !plan.errors.is_empty() || plan.resources.len() != resources.len() {
+        return None;
+    }
+    let mut sites = vec![Vec::new(); resources.len()];
+    for (&pc, &(r, s)) in &plan.inst_res {
+        sites.get_mut(r)?.push(wire::Site { pc, sampler: false });
+        if let Some(s) = s {
+            sites.get_mut(s)?.push(wire::Site { pc, sampler: true });
+        }
+    }
+    resources
+        .iter()
+        .zip(&plan.resources)
+        .zip(sites)
+        .map(|((r, p), mut sites)| {
+            if sites.is_empty() {
+                return None;
+            }
+            sites.sort_unstable();
+            sites.dedup();
+            Some(wire::Binding {
+                sites,
+                resource: resource(r, p.kind)?,
+            })
+        })
+        .collect()
+}
+
+fn project_bindings(
+    code: &[rdna::Inst],
+    users: u16,
+    base: u16,
+    resources: &[ResSpec],
+    modes: &[(GpuLoads, bool)],
+) -> Option<Vec<wire::Binding>> {
+    // An old key can alias a different load mode's push-layout key. Export only
+    // an unambiguous instruction-to-setting association, never an ordinal guess.
+    let mut choices = Vec::new();
+    for &(mode, lengths) in modes {
+        let plan = rdna::analysis::analyze_opts(code, users, base, mode, lengths);
+        if let Some(bindings) = anchored(&plan, resources).and_then(wire::canonical_bindings) {
+            if !choices.contains(&bindings) {
+                choices.push(bindings);
+            }
+        }
+    }
+    (choices.len() == 1).then(|| choices.remove(0))
+}
+
+fn compute_record(
+    hash: u64,
+    s: &Spec,
+    words: &[u32],
+    modes: &[(GpuLoads, bool)],
+    rank: u32,
+) -> Option<wire::Record> {
+    if s.stage != rdna::translate::Stage::Compute
+        || s.user_base != 0
+        || !s.cs_local_size.iter().all(|&n| (1..=1024).contains(&n))
+        || s.cs_local_size
+            .iter()
+            .try_fold(1u64, |a, &n| a.checked_mul(n as u64))
+            .is_none_or(|n| n > 1024)
+    {
+        return None;
+    }
+    if super::super::shaders::hash_words(words) != hash {
+        return None;
+    }
+    let code = rdna::decode_program(words).ok()?;
+    let bindings = project_bindings(&code, s.user_sgprs, 0, &s.resources, modes)?;
+    Some(wire::Record {
+        recipe: wire::Recipe::Compute(wire::Compute {
+            code: wire::Fingerprint::of_words(words).ok()?,
+            rsrc2: s.cs_rsrc2,
+            local: s.cs_local_size,
+            wave64: s.wave64,
+            batched: s.batched,
+            partial: s.partial,
+            bindings,
+        }),
+        runs: 0,
+        runs_exact: false,
+        first_use: rank,
+        source_count: 1,
+    })
+}
+
+fn stage_record(hash: u64, s: &StageSeen, words: &[u32], vertex: bool) -> Option<wire::Stage> {
+    if s.fused.is_some() || super::super::shaders::hash_words(words) != hash {
+        return None;
+    }
+    let exact = s.exact.as_deref().and_then(Spec::from_words);
+    // Mesh and tessellation records require their guest register inputs; do not
+    // silently turn an incomplete old recipe into an ordinary vertex pipeline.
+    if exact
+        .as_ref()
+        .is_some_and(|p| p.tess != 0 || p.gpu_res != 0)
+    {
+        return None;
+    }
+    let primitive = if let Some(p) = exact.as_ref().filter(|p| p.ngg_mesh) {
+        if !vertex || p.cs_rsrc2 & !(255 << 15) != 0 {
+            return None;
+        }
+        let triangles = match p.cs_local_size {
+            [rdna::translate::mesh::NGG_THREADS, 1, 1] => false,
+            [rdna::translate::mesh::NGG_TRI_THREADS, 1, 1] => true,
+            _ => return None,
+        };
+        Some(wire::Primitive {
+            lds_bytes: ((p.cs_rsrc2 >> 15) & 255) * 512,
+            triangles,
+        })
+    } else {
+        None
+    };
+    let code = rdna::decode_program(words).ok()?;
+    let modes: Vec<_> = match s.mode {
+        Some(0) => vec![(GpuLoads::Cpu, true)],
+        Some(1) => vec![(GpuLoads::Data, true), (GpuLoads::Data, false)],
+        Some(2) => vec![(GpuLoads::Vsharps, true), (GpuLoads::Vsharps, false)],
+        _ => vec![
+            (GpuLoads::Cpu, true),
+            (GpuLoads::Data, true),
+            (GpuLoads::Data, false),
+        ],
+    };
+    let resources = exact
+        .as_ref()
+        .map_or(s.resources.as_slice(), |p| p.resources.as_slice());
+    let bindings = project_bindings(
+        &code,
+        s.user_sgprs,
+        if vertex { 8 } else { 0 },
+        resources,
+        &modes,
+    )?;
+    Some(wire::Stage {
+        code: wire::Fingerprint::of_words(words).ok()?,
+        users: u8::try_from(s.user_sgprs).ok()?,
+        wave64: s.wave64,
+        batched: exact.as_ref().is_some_and(|p| p.batched),
+        base_instance: s.base_instance.and_then(|n| u8::try_from(n).ok()),
+        position: s.pos_xform,
+        ps_input_addr: s.ps_input_addr,
+        inputs: s
+            .ps_inputs
+            .iter()
+            .map(|p| wire::Input {
+                parameter: p.param,
+                flat: p.flat,
+                default: p.default,
+                custom: p.custom,
+            })
+            .collect(),
+        targets: std::array::from_fn(|i| {
+            let m = s.mrt[i];
+            wire::Target {
+                export: m.export_format,
+                class: m.num_class(),
+                target: m.target(i as u8),
+                permutation: m.perm(),
+            }
+        }),
+        early_tests: s.early_tests,
+        early_ok: s.early_ok,
+        depth_side: match s.depth_side {
+            rdna::translate::DepthSide::Any => 0,
+            rdna::translate::DepthSide::Less => 1,
+            rdna::translate::DepthSide::Greater => 2,
+        },
+        tessellation: 0,
+        fused: None,
+        primitive,
+        bindings,
+    })
+}
+
+fn graphics_record(
+    r: &GfxRecipe,
+    codes: &HashMap<u64, std::sync::Arc<Vec<u32>>>,
+    rank: u32,
+) -> Option<wire::Record> {
+    let vertex = stage_record(r.vs, &r.vs_seen, codes.get(&r.vs)?, true)?;
+    let pixel = if r.ps == 0 {
+        None
+    } else {
+        Some(stage_record(
+            r.ps,
+            r.ps_seen.as_ref()?,
+            codes.get(&r.ps)?,
+            false,
+        )?)
+    };
+    let s = r.state;
+    Some(wire::Record {
+        recipe: wire::Recipe::Graphics {
+            vertex,
+            pixel,
+            state: wire::GraphicsState {
+                rectangle: s.rect,
+                colors: s.colors.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+                blend: s.blend,
+                masks: s.masks,
+                depth: u32::try_from(s.depth).ok()?,
+                topology: s.topology_class,
+                depth_clamp: s.depth_clamp,
+                fill: s.fill,
+            },
+        },
+        runs: 1,
+        runs_exact: false,
+        first_use: rank,
+        source_count: 1,
+    })
+}
+
+fn exact_portable(rest: &str) -> Option<(u64, u64, Spec)> {
+    let (body, sum) = rest.rsplit_once(' ')?;
+    if fnv64(body.as_bytes()) != u64::from_str_radix(sum, 16).ok()? {
+        return None;
+    }
+    let mut h = body.splitn(4, ' ');
+    let code = u64::from_str_radix(h.next()?, 16).ok()?;
+    let old_key = u64::from_str_radix(h.next()?, 16).ok()?;
+    let rules = h.next()?.strip_prefix('r')?;
+    if rules.is_empty() || !rules.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let s = Spec::from_words(h.next()?)?;
+    Some((code, old_key, s))
+}
+
+#[derive(Default)]
+struct Uses {
+    by_key: BTreeMap<u64, BTreeMap<u64, u32>>,
+}
+fn uses(path: &Path) -> Uses {
+    let Ok(bytes) = read_file(path, wire::MAX_FILE_BYTES as u64) else {
+        return Uses::default();
+    };
+    let mut out = Uses::default();
+    let mut ranks = BTreeMap::<u64, u32>::new();
+    let mut seen = BTreeSet::new();
+    for line in bytes.split(|&b| b == b'\n') {
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let mut f = line.split_ascii_whitespace();
+        let Some(session) = f.next().and_then(|x| x.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(key) = f.next().and_then(|x| u64::from_str_radix(x, 16).ok()) else {
+            continue;
+        };
+        if !seen.insert((session, key)) {
+            continue;
+        }
+        let rank = ranks.entry(session).or_default();
+        out.by_key.entry(key).or_default().insert(session, *rank);
+        *rank = rank.saturating_add(1);
+    }
+    out
+}
+fn key_modes(
+    code: u64,
+    sh: u64,
+    s: &Spec,
+    used: &Uses,
+) -> (Vec<(GpuLoads, bool)>, BTreeMap<u64, u32>) {
+    let mut modes = Vec::new();
+    let mut witnesses = BTreeMap::<u64, u32>::new();
+    let salts = [
+        (GpuLoads::Cpu, true, 0u64),
+        (GpuLoads::Data, true, 0xd6e8_feb8_6659_fd93),
+        (GpuLoads::Data, false, 0x9e37_79b9_7f4a_7c15),
+        (
+            GpuLoads::Vsharps,
+            true,
+            0xd6e8_feb8_6659_fd93u64.rotate_left(17),
+        ),
+        (
+            GpuLoads::Vsharps,
+            false,
+            0x9e37_79b9_7f4a_7c15u64.rotate_left(17),
+        ),
+    ];
+    for (mode, lengths, salt) in salts {
+        let key = code
+            ^ (s.user_sgprs as u64) << 48
+            ^ (s.user_base as u64) << 56
+            ^ salt
+            ^ sh.rotate_left(1);
+        for push in [0, 0x9e37_79b9_7f4a_7c15] {
+            if let Some(runs) = used.by_key.get(&(key ^ push)) {
+                if !modes.contains(&(mode, lengths)) {
+                    modes.push((mode, lengths));
+                }
+                for (&run, &rank) in runs {
+                    witnesses
+                        .entry(run)
+                        .and_modify(|v| *v = (*v).min(rank))
+                        .or_insert(rank);
+                }
+            }
+        }
+    }
+    (modes, witnesses)
+}
+#[derive(Default)]
+struct Gather {
+    runs: BTreeSet<u64>,
+    lower_bound: bool,
+    first: u32,
+    sources: BTreeSet<usize>,
+}
+fn gather(
+    into: &mut BTreeMap<wire::Recipe, Gather>,
+    record: wire::Record,
+    witnesses: impl Iterator<Item = (u64, u32)>,
+    lower_bound: bool,
+    source: usize,
+) -> bool {
+    let Some(bytes) = wire::encode_line(&record) else {
+        return false;
+    };
+    let Some(record) = wire::decode_line(&bytes) else {
+        return false;
+    };
+    let e = into.entry(record.recipe).or_insert_with(|| Gather {
+        first: record.first_use,
+        ..Default::default()
+    });
+    e.first = e.first.min(record.first_use);
+    e.lower_bound |= lower_bound;
+    e.sources.insert(source);
+    for (run, rank) in witnesses {
+        e.runs.insert(run);
+        e.first = e.first.min(rank);
+    }
+    true
+}
+
+/// Explicit local stores only. Run/session identifiers are used for counting here
+/// and never serialized. Legacy rows without reconstructible witnesses carry a
+/// lower bound, rather than claiming that every stored preparation was played.
+pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result<ExportReport> {
+    if stores.is_empty() || stores.len() > MAX_STORES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "supply one to thirty-two local stores",
+        ));
+    }
+    let mut report = ExportReport::default();
+    let mut collected = BTreeMap::<wire::Recipe, Gather>::new();
+    let mut distinct = BTreeSet::new();
+    for input in stores {
+        let specs = if input.is_dir() {
+            input.join("shader-specs.txt")
+        } else {
+            input.clone()
+        };
+        let text = read_file(&specs, wire::MAX_FILE_BYTES as u64)?;
+        // Deduplicate the same supplied store, not its recipe text: two stores
+        // can contain identical preparations and different actual-use histories.
+        if !distinct.insert(std::fs::canonicalize(&specs)?) {
+            continue;
+        }
+        report.stores += 1;
+        let code_bytes = read_file(&specs.with_extension("code"), MAX_CODE_FILE)?;
+        let (codes, _, _) = parse_codes(&code_bytes);
+        report.code_programs += codes.len();
+        let mut usage_path = specs.as_os_str().to_os_string();
+        usage_path.push(".used");
+        let used = uses(Path::new(&usage_path));
+        for (rank, line) in String::from_utf8_lossy(&text).lines().enumerate() {
+            report.source_rows += 1;
+            if line.len() > wire::MAX_LINE_BYTES {
+                report.malformed += 1;
+                continue;
+            }
+            let rank = u32::try_from(rank).unwrap_or(u32::MAX);
+            if let Some(rest) = line.strip_prefix("K ") {
+                let Some((h, sh, s)) = exact_portable(rest) else {
+                    report.malformed += 1;
+                    continue;
+                };
+                if s.stage != rdna::translate::Stage::Compute {
+                    continue;
+                }
+                let (modes, witnesses) = key_modes(h, sh, &s, &used);
+                if witnesses.is_empty() {
+                    report.prepared_only += 1;
+                    continue;
+                }
+                let Some(words) = codes.get(&h) else {
+                    report.missing_code += 1;
+                    continue;
+                };
+                let first = witnesses.values().copied().min().unwrap_or(rank);
+                let Some(record) = compute_record(h, &s, words, &modes, first) else {
+                    report.incompatible += 1;
+                    continue;
+                };
+                if !gather(
+                    &mut collected,
+                    record,
+                    witnesses.into_iter(),
+                    false,
+                    report.stores,
+                ) {
+                    report.incompatible += 1;
+                }
+            } else if let Some(rest) = line.strip_prefix("G ") {
+                let Some(r) = parse_gfx(rest) else {
+                    report.malformed += 1;
+                    continue;
+                };
+                let Some(record) = graphics_record(&r, &codes, rank) else {
+                    report.incompatible += 1;
+                    continue;
+                };
+                // G rows are written by a real graphics-pipeline use. Old rows
+                // lack the complete profile/key needed to recover every run.
+                if !gather(
+                    &mut collected,
+                    record,
+                    std::iter::empty(),
+                    true,
+                    report.stores,
+                ) {
+                    report.incompatible += 1;
+                }
+            } else if let Some((h, s)) = parse(line) {
+                let Some(words) = codes.get(&h) else {
+                    report.missing_code += 1;
+                    continue;
+                };
+                if !s.local.iter().all(|&n| (1..=1024).contains(&n))
+                    || s.local
+                        .iter()
+                        .try_fold(1u64, |a, &n| a.checked_mul(n as u64))
+                        .is_none_or(|n| n > 1024)
+                {
+                    report.malformed += 1;
+                    continue;
+                }
+                let spec = Spec {
+                    cs_rsrc2: s.rsrc2,
+                    wave64: s.wave64,
+                    resources: s.resources,
+                    batched: s.batched,
+                    user_sgprs: ((s.rsrc2 >> 1) & 31).min(16) as u16,
+                    ..Spec::compute(s.local)
+                };
+                let modes = [
+                    (GpuLoads::Cpu, true),
+                    (GpuLoads::Data, true),
+                    (GpuLoads::Data, false),
+                ];
+                let Some(record) = compute_record(h, &spec, words, &modes, rank) else {
+                    report.incompatible += 1;
+                    continue;
+                };
+                if !gather(
+                    &mut collected,
+                    record,
+                    std::iter::empty(),
+                    true,
+                    report.stores,
+                ) {
+                    report.incompatible += 1;
+                }
+            }
+            if collected.len() > wire::MAX_RECORDS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "shared recipe record limit",
+                ));
+            }
+        }
+    }
+    let mut book = wire::Book::default();
+    for (recipe, g) in collected {
+        let runs = u32::try_from(g.runs.len())
+            .unwrap_or(u32::MAX)
+            .max(g.lower_bound as u32);
+        let record = wire::Record {
+            recipe,
+            runs,
+            // .used compaction retains only last visits, even in one store.
+            // Witness counts are verified lower bounds, never lifetime totals.
+            runs_exact: false,
+            first_use: g.first,
+            source_count: g.sources.len() as u32,
+        };
+        match &record.recipe {
+            wire::Recipe::Compute(_) => report.compute += 1,
+            wire::Recipe::Graphics { .. } => report.graphics += 1,
+        };
+        if book.insert(record) == wire::Insertion::Full {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shared recipe record limit",
+            ));
+        }
+    }
+    let mut bytes = Vec::new();
+    report.bytes = wire::write(&book, &mut bytes)?;
+    let (_, check) = wire::read(bytes.as_slice())?;
+    if check.skipped != 0 || check.limited {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "shared export did not revalidate",
+        ));
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut temporary = output.as_os_str().to_os_string();
+    temporary.push(format!(
+        ".p5-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temporary = std::path::PathBuf::from(temporary);
+    if let Some(p) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(p)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    use std::io::Write;
+    let result = file.write_all(&bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&temporary, output) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(e);
+    }
+    Ok(report)
+}
+
+/// Runs before game/backend initialization on every host. Metadata export never
+/// opens a graphics device, loads a title, or reads a user's settings/save home.
+pub(crate) fn cli() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    let flag = args.next()?;
+    if flag == "--export-shader-recipes" {
+        let Some(output) = args.next() else {
+            eprintln!("usage: --export-shader-recipes OUTPUT STORE...");
+            return Some(2);
+        };
+        let stores: Vec<_> = args.map(std::path::PathBuf::from).collect();
+        return Some(match export(&stores, Path::new(&output)) {
+            Ok(r) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"stores":r.stores,"source_rows":r.source_rows,"code_programs":r.code_programs,"compute":r.compute,"graphics":r.graphics,"prepared_only_omitted":r.prepared_only,"missing_code":r.missing_code,"incompatible":r.incompatible,"malformed":r.malformed,"bytes":r.bytes})
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("shader recipe export failed ({:?})", e.kind());
+                2
+            }
+        });
+    }
+    if flag == "--validate-shader-recipes" {
+        let paths: Vec<_> = args.map(std::path::PathBuf::from).collect();
+        if paths.is_empty() {
+            eprintln!("usage: --validate-shader-recipes FILE...");
+            return Some(2);
+        }
+        let mut ok = true;
+        let mut accepted = 0;
+        let mut skipped = 0;
+        let mut unique = 0;
+        for path in paths {
+            match std::fs::File::open(path).and_then(|f| wire::read(std::io::BufReader::new(f))) {
+                Ok((book, r)) => {
+                    accepted += r.accepted;
+                    skipped += r.skipped;
+                    unique += book.len();
+                    ok &= r.skipped == 0 && !r.limited;
+                }
+                Err(_) => ok = false,
+            }
+        }
+        println!(
+            "{}",
+            serde_json::json!({"valid":ok,"accepted":accepted,"skipped":skipped,"recipes":unique})
+        );
+        return Some(if ok { 0 } else { 2 });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Temp(std::path::PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "p5-shared-test-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn source(root: &Path, played: bool) -> u64 {
+        let words = [0xbf810000u32];
+        let code = crate::gpu::shaders::hash_words(&words);
+        let mut spec = Spec::compute([1, 1, 1]);
+        spec.cs_rsrc2 = 4;
+        let sh = spec_hash_of(&spec);
+        let body = format!(
+            "{code:016x} {sh:016x} r{} {}",
+            super::super::super::compbench::PREPARATION_RULES,
+            spec.to_words()
+        );
+        let text = format!("K {body} {:016x}\n", fnv64(body.as_bytes()));
+        std::fs::write(root.join("shader-specs.txt"), text).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend(code.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(words[0].to_le_bytes());
+        std::fs::write(root.join("shader-specs.code"), bytes).unwrap();
+        if played {
+            let key = code ^ (spec.user_sgprs as u64) << 48 ^ sh.rotate_left(1);
+            std::fs::write(
+                root.join("shader-specs.txt.used"),
+                format!("1 {key:016x}\n1 {key:016x}\n2 {key:016x}\n"),
+            )
+            .unwrap();
+        }
+        code
+    }
+    #[test]
+    fn export_requires_real_use_for_exact_prepared_rows() {
+        let t = Temp::new();
+        source(&t.0, false);
+        let out = t.0.join("recipes.jsonl");
+        let r = export(&[t.0.clone()], &out).unwrap();
+        assert_eq!(r.prepared_only, 1);
+        assert_eq!(r.compute, 0);
+        assert_eq!(std::fs::read(out).unwrap(), b"");
+    }
+    #[test]
+    fn code_stays_local_and_repeated_visits_do_not_inflate_runs() {
+        let t = Temp::new();
+        source(&t.0, true);
+        let out = t.0.join("recipes.jsonl");
+        let r = export(&[t.0.clone(), t.0.clone()], &out).unwrap();
+        assert_eq!(r.stores, 1);
+        assert_eq!(r.compute, 1, "{r:?}");
+        let bytes = std::fs::read(out).unwrap();
+        let (book, check) = wire::read(bytes.as_slice()).unwrap();
+        assert_eq!(check.skipped, 0);
+        let rows = book.records();
+        assert_eq!(rows[0].runs, 2);
+        assert_eq!(rows[0].source_count, 1);
+        assert!(
+            !rows[0].runs_exact,
+            "a local history may have been compacted"
+        );
+        let wire::Recipe::Compute(c) = &rows[0].recipe else {
+            panic!("compute")
+        };
+        assert_eq!(c.code, wire::Fingerprint::of_words(&[0xbf810000]).unwrap());
+        assert_eq!(c.local, [1, 1, 1]);
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for bad in [
+            "bf810000",
+            ".code",
+            "code_base",
+            "translation",
+            "driver",
+            "path",
+            t.0.to_str().unwrap(),
+        ] {
+            assert!(!text.contains(bad));
+        }
+    }
+}
