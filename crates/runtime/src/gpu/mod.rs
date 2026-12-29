@@ -45,7 +45,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 313] = [
+    static ALL: [Tunable; 314] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -368,6 +368,7 @@ pub mod tune {
         Tunable { name: "msaa_real", env: "DS_MSAA_REAL", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "metal_stages", env: "DS_METAL_STAGES", default: 7, value: AtomicU64::new(UNSET) },
         Tunable { name: "metal_quiet", env: "DS_METAL_QUIET", default: 31, value: AtomicU64::new(UNSET) },
+        Tunable { name: "free_keeps_pool", env: "DS_FREE_KEEPS_POOL", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1342,6 +1343,15 @@ pub mod tune {
 
     const METAL_QUIET: usize = 312;
 
+    /// The free of an import window clears no page table entries where the window lay in direct
+    /// memory imported once (`dmempool`), which is never freed (`pagetable::clear_leading`). 0:
+    /// cleared there as well, as before. Live.
+    pub fn free_keeps_pool() -> bool {
+        get(FREE_KEEPS_POOL) != 0
+    }
+
+    const FREE_KEEPS_POOL: usize = 313;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1906,6 +1916,7 @@ pub mod tune {
         assert_eq!(ALL[DEPTH_LAYERS].name, "depth_layers");
         assert_eq!(ALL[DEPTH_FIRST_CONTENTS].name, "depth_first_contents");
         assert_eq!(ALL[APPLIED_FILLS].name, "applied_fills");
+        assert_eq!(ALL[FREE_KEEPS_POOL].name, "free_keeps_pool");
         assert_eq!(ALL[ADOPT_WRITTEN].name, "adopt_written");
         assert_eq!(ALL[FORWARD_CP].name, "forward_cp");
         assert_eq!(ALL[CLEARED_READS].name, "cleared_reads");

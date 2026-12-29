@@ -1811,10 +1811,11 @@ pub(crate) fn leading_at_free_status() -> String {
     let (ranges, longest, looks, ms) = super::pagetable::leads_kept();
     let v: Vec<u64> = LEADING_AT_FREE.iter().map(|x| x.load(Ordering::Relaxed)).collect();
     format!(
-        "imports with entries leading into them at their free: {} times, {} pages cleared; ranges listed for the table {ranges} (the longest {} MiB: every look starts that far below), looks {looks} in {ms} ms",
+        "imports with entries leading into them at their free: {} times, {} pages cleared; ranges listed for the table {ranges} (the longest {} MiB: every look starts that far below), looks {looks} in {ms} ms; imports freed in direct memory imported once, whose entries stay: {}",
         v[0],
         v[1],
-        longest >> 20
+        longest >> 20,
+        super::pagetable::frees_in_pool()
     )
 }
 

@@ -861,8 +861,18 @@ pub(crate) fn leading_ranges_with(leads: &Leads, va: u64, len: u64, on_purpose: 
 /// queue's stamp once their clears are in it (`taken`). Lock order: `exec::SPANS`, `LEADS`, the
 /// leaves, `PENDING`; map, unmap and repoint take the same from `LEADS` on, some of them with
 /// `exec::SPANS` held.
+///
+/// None are cleared where direct memory imported once holds the range (`dmempool::holds`): that
+/// memory stays, and the entries are the pool's own, which nothing would write again. (GTA VI,
+/// 2026-12-29: hundreds of thousands of pages a start were cleared so once the window that had
+/// shared their address was freed, and programs read zeros there, 60 million times and more in two
+/// minutes; with the entries left alone, none were cleared and hardly a read missed.)
 pub(crate) fn clear_leading(va: u64, len: u64) -> (Vec<(u64, u64)>, u64) {
     if !made() || va == 0 || len == 0 {
+        return (Vec::new(), 0);
+    }
+    if pool_keeps(va, len) {
+        FREES_IN_POOL.fetch_add(1, Ordering::Relaxed);
         return (Vec::new(), 0);
     }
     super::exec::with_windows(|window| {
@@ -874,6 +884,19 @@ pub(crate) fn clear_leading(va: u64, len: u64) -> (Vec<(u64, u64)>, u64) {
         LOOKS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         (ranges, PUSHES.load(Ordering::Acquire))
     })
+}
+
+/// Whether entries leading into device [va, va+len) stay at an import's free: the pool holds that
+/// memory (`tune free_keeps_pool`).
+fn pool_keeps(va: u64, len: u64) -> bool {
+    super::tune::free_keeps_pool() && super::dmempool::holds(va, len)
+}
+
+/// Imports freed whose memory the pool holds, their entries left alone (`clear_leading`).
+static FREES_IN_POOL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn frees_in_pool() -> u64 {
+    FREES_IN_POOL.load(Ordering::Relaxed)
 }
 
 /// The ranges leading into device [va, va+len) (`leading_ranges_with`), each cleared by `clear` on
@@ -1086,6 +1109,9 @@ pub fn leading_into(guest: u64, end: u64, va: u64, len: u64) -> AtFree {
 /// `leading_into` at the free of the import of guest [guest, end) at device [va, va + len):
 /// counted, and the first ones said.
 pub fn check_at_free(guest: u64, end: u64, va: u64, len: u64) {
+    if pool_keeps(va, len) {
+        return;
+    }
     let r = leading_into(guest, end, va, len);
     if r.stale + r.queued + r.unfinished == 0 {
         return;

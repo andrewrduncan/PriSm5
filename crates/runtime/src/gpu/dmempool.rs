@@ -369,6 +369,51 @@ pub(super) fn phys_of(d: u64) -> Option<u64> {
     })
 }
 
+/// Whether device [va, va+len) lies in a chunk imported here. Its memory is never freed, so entries
+/// leading there never lead into freed memory, whichever window had the same address: a window over
+/// one piece of direct memory is bound into the chunk's own memory (`vk::hostmem::dmabuf`) and has
+/// the address the pool's entries lead to.
+pub(super) fn holds(va: u64, len: u64) -> bool {
+    in_a_chunk(CHUNKS.iter().map(|c| c.load(Ordering::Acquire)), va, len)
+}
+
+fn in_a_chunk(mut chunks: impl Iterator<Item = u64>, va: u64, len: u64) -> bool {
+    chunks.any(|dev| dev > FAILED && va >= dev && va.saturating_add(len) <= dev + CHUNK)
+}
+
+#[cfg(test)]
+#[test]
+fn a_range_is_held_by_the_chunk_it_lies_in_whole() {
+    let dev = 0xffff_8010_0000_0000u64;
+    // (One not imported, one whose import failed, one that is there.)
+    let held = |va, len| in_a_chunk([0, FAILED, dev].into_iter(), va, len);
+    assert!(held(dev, CHUNK) && held(dev + CHUNK - PAGE, PAGE));
+    assert!(!held(dev - PAGE, 2 * PAGE) && !held(dev + CHUNK - PAGE, 2 * PAGE), "past an end of it");
+    assert!(!held(dev + CHUNK, PAGE) && !held(0, PAGE) && !held(FAILED, PAGE), "in none");
+}
+
+/// GTA VI, 2026-12-29: a window over one piece of direct memory has the address of the pool's chunk;
+/// a wider one of its own address replaces it and the pool's entries are written again. At the first
+/// one's free they look as if they led into it, and the window listed there is no excuse for them.
+/// The chunk is; a window of memory of its own keeps being cleared.
+#[cfg(test)]
+#[test]
+fn the_pools_entries_outlive_a_window_at_the_same_address() {
+    use super::pagetable::{leading_ranges_with, Leads};
+    let (guest, len, chunk) = (0x404_45f0_0000u64, 0x10_0000u64, 0xffff_8010_0000_0000u64);
+    let old = chunk + 0xed_0000;
+    let wider = |a: u64| (guest..guest + len + 0x2_0000).contains(&a).then_some((guest, guest + len + 0x2_0000, 0xffff_801e_e664_0000));
+    let held = |va| in_a_chunk([chunk].into_iter(), va, len);
+    let mut leads = Leads::new();
+    leads.set(guest, guest + len, old);
+    assert_eq!(leading_ranges_with(&leads, old, len, wider), [(guest, guest + len)], "all of them would be cleared");
+    assert!(held(old), "but the pool holds that memory");
+    let own = 0xffff_8020_0000_0000u64;
+    leads.set(guest, guest + len, own);
+    assert_eq!(leading_ranges_with(&leads, own, len, wider), [(guest, guest + len)]);
+    assert!(!held(own), "freed with its window: cleared as before");
+}
+
 /// `DS_POOL_AUDIT=<s>` (diagnosis): the whole table against the mappings every that many
 /// seconds (`exec::pt_audit`).
 pub(super) fn audit_start() {
