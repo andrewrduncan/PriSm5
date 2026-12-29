@@ -81,10 +81,10 @@ mod tests {
         for mixed in [false,true]{for waves in [false,true]{
             let mut spec=base.clone();spec.tr_set=bit::GIVEN|bit::TABLE_DIM_KEYS
                 |if mixed{bit::RELATIVE_MIXED}else{bit::RELATIVE_ARRAYS}
-                |if waves{0}else{bit::NO_WHOLE_WAVES};
+                |if waves{bit::NATIVE_WAVES|bit::NATIVE_MASKS}else{bit::NO_WHOLE_WAVES};
             let out=rdna::translate::translate(&insts,&plan,&spec).unwrap();
             assert!(compute(&out.spirv).unwrap_err().contains("graphics output"));
-            eprintln!("EXPORT_STAGE_MATRIX mixed={mixed} whole_waves={waves} words={} output_in_compute=true",out.spirv.len());
+            eprintln!("EXPORT_STAGE_MATRIX mixed={mixed} native_waves_masks_and_whole_waves={waves} words={} output_in_compute=true",out.spirv.len());
         }}
     }
     #[test]
