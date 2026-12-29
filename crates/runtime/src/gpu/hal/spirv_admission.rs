@@ -40,7 +40,7 @@ mod tests {
         b.capability(Capability::Shader);
         b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
         let void=b.type_void(); let function=b.type_function(void,[]);
-        let f=b.type_float(32); let vector=b.type_vector(f,4);
+        let f=b.type_float(32, None); let vector=b.type_vector(f,4);
         let pointer=b.type_pointer(None,StorageClass::Output,vector);
         let output=b.variable(pointer,None,StorageClass::Output,None);
         b.decorate(output,Decoration::BuiltIn,[rspirv::dr::Operand::BuiltIn(BuiltIn::Position)]);
