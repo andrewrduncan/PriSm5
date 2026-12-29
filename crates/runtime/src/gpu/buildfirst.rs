@@ -63,8 +63,12 @@ impl<T> Batch<T> {
         let jobs: VecDeque<_> = jobs.into_iter().collect();
         Self { total: jobs.len(), jobs, active: 0, reserved: 0, done: 0, failed: 0, skipped: false, paused: false }
     }
+    #[cfg(test)]
     fn take(&mut self, free: Option<u64>, threads: usize, demanded: bool) -> Option<(T, u64)> {
-        if demanded { return None; }
+        self.take_eligible(free, threads, demanded, |_| true)
+    }
+    fn take_eligible(&mut self, free: Option<u64>, threads: usize, demanded: bool, eligible: impl Fn(&T) -> bool) -> Option<(T, u64)> {
+        if demanded || !eligible(&self.jobs.front()?.0) { return None; }
         let need = self.jobs.front()?.1;
         if !admits(self.active, self.reserved, need, free, if self.paused && !self.skipped { threads } else { 1 }) { return None; }
         let item = self.jobs.pop_front()?;
@@ -194,7 +198,7 @@ fn coordinate() {
                 b.total += jobs.len();
                 b.jobs.extend(jobs.into_iter().map(|a| { let n = reservation(a.words); (a, n) }));
                 // Primary work already pending is sorted with the new set, largest first.
-                b.jobs.make_contiguous().sort_by_key(|(a, _)| (a.second, std::cmp::Reverse(a.words)));
+                b.jobs.make_contiguous().sort_by_key(|(a, _)| a.order());
                 if pause {
                     b.skipped = false;
                     b.paused = true;
@@ -262,22 +266,25 @@ fn worker(work: &Work, threads: usize) {
             let mut b = work.0.lock();
             loop {
                 if super::shutting_down() { return; }
-                if let Some(j) = b.take(super::compile::available_memory(), threads, super::shaderpause::recording_demand()) { break j; }
+                let allow_guesses = b.paused && !b.skipped;
+                if let Some(j) = b.take_eligible(super::compile::available_memory(), threads, super::shaderpause::recording_demand(), |a| allow_guesses || a.why == super::before_play::Why::Recorded) { break j; }
                 work.1.wait_for(&mut b, POLL);
             }
         };
         let (kind, key) = job.fingerprint();
-        let trace = super::buildtrace::begin(if job.second { "job-secondary" } else { "job-primary" }, kind, key, job.words);
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::before_play::build(&job)));
+        let trace = super::buildtrace::begin(if job.why == super::before_play::Why::Second { "job-secondary" } else { "job-primary" }, kind, key, job.words);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::before_play::build(&job, |more| {
+            let mut b = work.0.lock();
+            b.total += more.len();
+            b.jobs.extend(more.into_iter().map(|a| { let n = reservation(a.words); (a, n) }));
+            b.jobs.make_contiguous().sort_by_key(|(a, _)| a.order());
+            drop(b);
+            work.1.notify_all();
+        })));
         drop(trace);
         let mut b = work.0.lock();
         match outcome {
-            Ok((outcome, mut more)) => {
-                more.sort_by_key(|a| (a.second, std::cmp::Reverse(a.words)));
-                b.total += more.len();
-                b.jobs.extend(more.into_iter().map(|a| { let n = reservation(a.words); (a, n) }));
-                b.finish(need, outcome == super::compbench::PreparationOutcome::Failed);
-            }
+            Ok(outcome) => b.finish(need, outcome == super::compbench::PreparationOutcome::Failed),
             Err(_) => b.finish(need, true),
         }
         let skipped = b.skipped;
@@ -354,6 +361,18 @@ mod tests {
         assert_eq!(a.step(false, false, 1), (false, true), "no confirm leaks into a dialog after resuming");
         assert_eq!(a.step(false, false, 0), (false, false));
         assert_eq!(a.step(false, false, 1), (false, false), "normal input after release");
+    }
+
+    #[test]
+    fn speculative_jobs_wait_for_a_pause_while_recorded_singles_can_run() {
+        let mut b = Batch::new([(false, 100)]);
+        assert!(b.take_eligible(Some(u64::MAX), 32, false, |recorded| *recorded).is_none());
+        b.paused = true;
+        assert_eq!(b.take_eligible(Some(u64::MAX), 32, false, |_| true), Some((false, 100)));
+        b.finish(100, false);
+        b.paused = false;
+        b.jobs.push_back((true, 100));
+        assert_eq!(b.take_eligible(Some(u64::MAX), 32, false, |recorded| *recorded), Some((true, 100)));
     }
 
     #[test]
