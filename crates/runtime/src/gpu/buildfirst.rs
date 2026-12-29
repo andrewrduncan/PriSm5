@@ -181,20 +181,6 @@ fn coordinate() {
     let work = std::sync::Arc::new((Mutex::new(Batch::new([])), Condvar::new()));
     *CURRENT.lock() = Some(work.clone());
     let mut workers = 0;
-    for n in 0..threads {
-        let w = work.clone();
-        let name = format!("gpu-prep-first{n}");
-        if let Err(e) = crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || {
-            crate::log::set_thread_name(&name);
-            crate::exception::arm_watch_current_thread(false);
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(&w, threads))).is_err() {
-                crate::warn!("build before play: a worker failed");
-            }
-        })) {
-            crate::warn!("build before play: no worker ({e})");
-        } else { workers += 1; }
-    }
-    if workers == 0 { return; }
     while !super::shutting_down() {
         let (objects, quiet) = super::before_play::handed_over();
         if objects > 0 && quiet.is_some_and(|q| q >= QUIET) && super::hal::ready() && super::fixedva::settled() {
@@ -218,10 +204,22 @@ fn coordinate() {
                         *SINCE.lock() = Some(std::time::Instant::now());
                         HELD.store(true, Ordering::Release);
                         super::buildtrace::guests();
-                        crate::info!("build before play: pause, {} builds, {objects} new objects, up to {workers} normal-priority workers, 4 GiB reserve", b.total);
+                        crate::info!("build before play: pause, {} builds, {objects} new objects, up to {threads} normal-priority workers, 4 GiB reserve", b.total);
                     }
                 }
                 drop(b);
+                // A fully kept start creates no builder workers. Small arrivals need only one;
+                // a later full set expands that pool while the clock is held.
+                let want = if pause { threads } else { 1 };
+                for n in workers..want {
+                    if spawn_worker(&work, threads, n) { workers += 1; } else { break; }
+                }
+                if workers == 0 {
+                    work.0.lock().paused = false;
+                    release_clock();
+                    crate::warn!("build before play: no workers; the existing just-in-time path remains active");
+                    return;
+                }
                 work.1.notify_all();
                 if pause { super::compile::pause_began(); }
             }
@@ -241,6 +239,21 @@ fn coordinate() {
     work.0.lock().paused = false;
     release_clock();
     work.1.notify_all();
+}
+
+fn spawn_worker(work: &std::sync::Arc<Work>, threads: usize, n: usize) -> bool {
+    let w = work.clone();
+    let name = format!("gpu-prep-first{n}");
+    match crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || {
+        crate::log::set_thread_name(&name);
+        crate::exception::arm_watch_current_thread(false);
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(&w, threads))).is_err() {
+            crate::warn!("build before play: a worker failed");
+        }
+    })) {
+        Ok(()) => true,
+        Err(e) => { crate::warn!("build before play: no worker ({e})"); false }
+    }
 }
 
 fn worker(work: &Work, threads: usize) {
