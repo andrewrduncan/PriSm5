@@ -10,7 +10,7 @@ fn words(path: &Path) -> Vec<u32> {
         .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
         .collect()
 }
-fn kind(k: K) -> hal::DescKind {
+pub(super) fn kind(k: K) -> hal::DescKind {
     match k {
         K::SgprUniform => hal::DescKind::UniformBuffer,
         K::Image(_)

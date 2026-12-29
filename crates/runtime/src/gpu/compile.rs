@@ -1180,11 +1180,11 @@ impl BigGate {
         }
         *a = (a.0 + 1, a.1 + need, a.2 + now as usize);
         self.stats[0].fetch_max(a.0 as u64, Ordering::Relaxed);
-        BigPermit(Some((self, need, now)))
+        BigPermit(Some((self, need, now)), None)
     }
 }
 
-pub struct BigPermit<'a>(Option<(&'a BigGate, u64, bool)>);
+pub struct BigPermit<'a>(Option<(&'a BigGate, u64, bool)>, Option<super::admission::Permit>);
 impl Drop for BigPermit<'_> {
     fn drop(&mut self) {
         if let Some((gate, need, now)) = self.0 {
@@ -1262,8 +1262,13 @@ fn big_room(words: usize) -> Option<u64> {
 /// during play (all CPUs for Vulkan's standalone preparation, and while the title's time stands still).
 /// `DS_BIG_COMPILES=<n>`: n at a time, whatever the memory.
 pub fn big_permit(words: usize) -> BigPermit<'static> {
+    if super::admission::held() {
+        let measured = by_memory(words, BIG_MEASURED.load(Ordering::Relaxed));
+        let cap = if measured { cpus() } else { cpus().min(2) };
+        return BigPermit(None, Some(super::admission::enter(words, cap, Rank::of(&crate::log::thread_name()) as usize, measured)));
+    }
     if words < BIG_COMPILE_WORDS {
-        return BigPermit(None);
+        return BigPermit(None, None);
     }
     // (Read at every look: a pause can begin while one waits.)
     let most = || big_cpu_limit(cpus(), PREPARING_ONLY.load(Ordering::Relaxed) || all_cpus());

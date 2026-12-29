@@ -44,7 +44,7 @@ pub fn held() -> bool { HELD.load(Ordering::Acquire) }
 /// A reservation includes translation and the driver's expansion; native SPIR-V permits still
 /// apply. Code words are only a conservative scheduling estimate, never part of a shader key.
 fn reservation(words: usize) -> u64 {
-    (512u64 << 20).saturating_add((words as u64).saturating_mul(32 << 10))
+    if super::admission::enabled() { 0 } else { (512u64 << 20).saturating_add((words as u64).saturating_mul(32 << 10)) }
 }
 
 fn admits(active: usize, reserved: u64, need: u64, free: Option<u64>, threads: usize) -> bool {
@@ -76,10 +76,12 @@ impl<T> Batch<T> {
         self.take_eligible(free, threads, |_| !demanded)
     }
     fn take_eligible(&mut self, free: Option<u64>, threads: usize, eligible: impl Fn(&T) -> bool) -> Option<(T, u64)> {
-        if !eligible(&self.jobs.front()?.0) { return None; }
-        let need = self.jobs.front()?.1;
-        if !admits(self.active, self.reserved, need, free, if self.paused && !self.skipped { threads } else { 1 }) { return None; }
-        let item = self.jobs.pop_front()?;
+        let cap = if self.paused && !self.skipped { threads } else { 1 };
+        let fits = |(job, need): &(T, u64)| eligible(job) && admits(self.active, self.reserved, *need, free, cap);
+        let at = if super::admission::enabled() { self.jobs.iter().position(fits)? }
+            else { if !fits(self.jobs.front()?) { return None; } 0 };
+        let need = self.jobs[at].1;
+        let item = self.jobs.remove(at)?;
         self.active += 1;
         self.reserved += need;
         Some(item)
@@ -197,6 +199,7 @@ fn coordinate() {
     let work = std::sync::Arc::new((Mutex::new(Batch::new([])), Condvar::new()));
     *CURRENT.lock() = Some(work.clone());
     let mut workers = 0;
+    let mut traced = std::time::Instant::now();
     while !super::shutting_down() {
         let (objects, quiet) = super::before_play::handed_over();
         if objects > 0 && quiet.is_some_and(|q| q >= QUIET) && super::hal::ready() && super::fixedva::settled() {
@@ -242,6 +245,20 @@ fn coordinate() {
         }
         {
             let mut b = work.0.lock();
+            // Bounded translation look-ahead: a native-memory waiter must not prevent the next
+            // smaller program from being translated. Actual native compiles remain CPU-limited.
+            if super::admission::enabled() && b.paused && !b.jobs.is_empty()
+                && b.active >= workers && super::admission::waiting() > 0 && workers < threads * 2
+                && super::compile::available_memory().is_some_and(|f| f >= super::admission::START_FREE)
+            {
+                drop(b);
+                if spawn_worker(&work, threads, workers) { workers += 1; }
+                b = work.0.lock();
+            }
+            if held() && traced.elapsed() >= Duration::from_secs(1) {
+                crate::info!("build admission: workers={} jobs_active={} queue={} queue_idle={}; {}", workers, b.active, b.jobs.len(), workers.saturating_sub(b.active), super::admission::trace());
+                traced = std::time::Instant::now();
+            }
             // Keep the same hold for objects still being handed over, until the whole set is
             // quiet and listed. An explicit Go on now bypasses this immediately.
             if b.paused && b.drained() && super::before_play::handed_over().0 == 0 {
@@ -263,7 +280,7 @@ fn spawn_worker(work: &std::sync::Arc<Work>, threads: usize, n: usize) -> bool {
     match crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || {
         crate::log::set_thread_name(&name);
         crate::exception::arm_watch_current_thread(false);
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(&w, threads))).is_err() {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(&w, threads, n))).is_err() {
             crate::warn!("build before play: a worker failed");
         }
     })) {
@@ -278,7 +295,8 @@ fn runnable(guess: bool, paused: bool, demanded: bool) -> bool {
     if guess { paused && !demanded } else { paused || !demanded }
 }
 
-fn worker(work: &Work, threads: usize) {
+fn worker(work: &Work, threads: usize, number: usize) {
+    let limit = if super::admission::enabled() { threads * 2 } else { threads };
     loop {
         let (job, need) = {
             let mut b = work.0.lock();
@@ -286,7 +304,18 @@ fn worker(work: &Work, threads: usize) {
                 if super::shutting_down() { return; }
                 let paused = b.paused && !b.skipped;
                 let demand = super::shaderpause::recording_demand();
-                if let Some(j) = b.take_eligible(super::compile::available_memory(), threads, |a| runnable(a.is_guess(), paused, demand)) { break j; }
+                if super::admission::enabled() && !super::compile::available_memory().is_some_and(|f| f >= super::admission::START_FREE) {
+                    super::admission::idle(number, Some("free-below-5GiB-or-unknown"));
+                    work.1.wait_for(&mut b, POLL);
+                    continue;
+                }
+                if let Some(j) = b.take_eligible(super::compile::available_memory(), limit, |a| runnable(a.is_guess(), paused, demand)) {
+                    super::admission::idle(number, None);
+                    break j;
+                }
+                super::admission::idle(number, Some(if b.jobs.is_empty() { "queue-empty" }
+                    else if demand { "recording-demand-or-background-limit" }
+                    else if !paused { "background-limit-or-speculation-deferred" } else { "admission-limit" }));
                 work.1.wait_for(&mut b, POLL);
             }
         };
@@ -313,6 +342,38 @@ fn worker(work: &Work, threads: usize) {
     }
 }
 
+/// The card oracle drives the actual queue with the same bounded availability input in both
+/// modes. No guest is started. Each call to run owns its independent native pipeline.
+#[cfg(test)]
+pub(super) fn test_jobs(words: &[usize], free: u64, threads: usize, run: impl Fn(usize) + Sync) {
+    let batch = Mutex::new(Batch::new(words.iter().enumerate().map(|(i, &n)| (i, reservation(n)))));
+    batch.lock().paused = true;
+    let wake = Condvar::new();
+    std::thread::scope(|scope| {
+        for worker in 0..threads {
+            let (batch, wake, run) = (&batch, &wake, &run);
+            scope.spawn(move || {
+                crate::log::set_thread_name(&format!("gpu-prep-oracle{worker}"));
+                loop {
+                    let (job, need) = {
+                        let mut b = batch.lock();
+                        loop {
+                            if b.drained() { return; }
+                            let available = super::compile::available_memory().map(|f| f.min(free));
+                            if let Some(j) = b.take(available, threads, false) { break j; }
+                            wake.wait_for(&mut b, POLL);
+                        }
+                    };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job)));
+                    batch.lock().finish(need, if result.is_ok() { Outcome::Built } else { Outcome::Failed });
+                    wake.notify_all();
+                    if let Err(e) = result { std::panic::resume_unwind(e); }
+                }
+            });
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,7 +382,7 @@ mod tests {
         // Live report 29 Dec: 16 workers, 10.7–11 GiB available, only five running.
         // Source-word sizes from the measured largest corpus; native SPIR-V admission is
         // separate, after translation knows its actual size.
-        let jobs = (0..16).map(|i| (i, reservation(if i < 8 { 18_407 } else { 10_000 })));
+        let jobs = (0..16).map(|i| (i, reservation(if i < 8 { 26_258 } else { 10_000 })));
         let mut b = Batch::new(jobs);
         b.paused = true;
         let mut admitted = 0;
@@ -366,7 +427,7 @@ mod tests {
     }
     #[test]
     fn admission_keeps_four_gib_and_accounts_in_flight_reservations() {
-        let need = reservation(1000);
+        let need = 1000;
         let mut b = Batch::new([(1, need), (2, need)]);
         b.paused = true;
         assert!(b.take(None, 16, false).is_none());
@@ -467,6 +528,6 @@ mod tests {
     fn empty_or_kept_list_needs_no_hold_and_overflow_cannot_admit() {
         assert!(Batch::<u8>::new([]).drained());
         assert!(!admits(0, u64::MAX, 1, Some(u64::MAX), 16));
-        assert!(!admits(0, 0, reservation(usize::MAX), Some(u64::MAX), 16));
+        assert!(!admits(0, 0, u64::MAX, Some(u64::MAX), 16));
     }
 }
