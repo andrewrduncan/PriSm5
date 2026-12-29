@@ -409,4 +409,37 @@ mod tests {
         assert_eq!((keys.len(),missing,opens),(20_000,0,0));
         assert!(elapsed<std::time::Duration::from_secs(1));
     }
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="one real synthetic dispatch and pipeline receipt, exclusive Vulkan turn"]
+    fn a_real_dispatch_records_and_reconciles_its_persisted_pipeline() {
+        unsafe {
+            for (k,v) in [("DS_GPU","1"),("DS_FE2","1"),("DS_TRACK","1"),("DS_GPU_CHECKPOINTS","1")] {
+                std::env::set_var(k,v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        let f=fixture();
+        crate::gpu::precompile::set_store(f.root.join("shader-specs.txt"));
+        super::super::set_dir(f.c.cache.clone());
+        crate::gpu::trcache::set_dir(f.root.join("translations"));
+        crate::gpu::hal::init().unwrap();
+        assert!(crate::gpu::tune::set("par",0));
+        let case=rdna::conformance::relative_mixed_case(false,250,3,2,0);
+        let expected:Vec<u8>=case.expect.iter().flat_map(|w|w.to_le_bytes()).collect();
+        assert_eq!(crate::gpu::relative_register_tests::execute(&case),expected);
+        let keys=crate::gpu::before_play::pipeline_snapshot().expect("native store index");
+        let native=keys.iter().find(|(kind,_)|*kind=='c').copied().expect("actual captured compute pipeline");
+        assert!(crate::gpu::before_play::note_prepared(42,native));
+        assert_eq!(crate::gpu::before_play::present_many(&[42,43]),[true,false]);
+        let c=config().unwrap();
+        let files=load(&c);
+        assert!(files.keys().any(|n|n.key()==Some(native)),"native receipt persisted in same journal");
+        assert!(std::fs::read_to_string(&c.journal).unwrap().contains("000000000000002a c"));
+        let name=files.keys().find(|n|n.key()==Some(native)).unwrap();
+        std::fs::remove_file(c.path(name)).unwrap();
+        assert!(!crate::gpu::before_play::prepared_many(&[native])[0]);
+        eprintln!("PRESENCE_REAL output_bytes={} receipt=true missing_after_delete=true",expected.len());
+    }
 }
