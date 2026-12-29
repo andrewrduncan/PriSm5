@@ -494,24 +494,38 @@ fn stage_spec(
     Some(seen)
 }
 
-fn stage_variants(s:&wire::Stage,words:&[u32],h:u64,vertex:bool,blend:u32)->Vec<StageSeen> {
-    let mut out=Vec::new();
-    for measure in [false,true] {
-        if vertex && measure {continue;}
-        if let Some(spec)=stage_spec(s,words,h,vertex,blend,measure) {
-            if !out.contains(&spec) {out.push(spec);}
+fn stage_variants(
+    s: &wire::Stage,
+    words: &[u32],
+    h: u64,
+    vertex: bool,
+    blend: u32,
+) -> Vec<StageSeen> {
+    let mut out = Vec::new();
+    for measure in [false, true] {
+        if vertex && measure {
+            continue;
+        }
+        if let Some(spec) = stage_spec(s, words, h, vertex, blend, measure) {
+            if !out.contains(&spec) {
+                out.push(spec);
+            }
         }
     }
     out
 }
 /// Instrumentation variants follow guesses, rather than changing a donor's
 /// renderer policy or being admitted beside a running title.
-pub(crate) fn is_secondary(index:usize)->bool {
-    SUPPLIED.lock().as_ref().is_some_and(|s|s.secondary.contains(&index))
+pub(crate) fn is_secondary(index: usize) -> bool {
+    SUPPLIED
+        .lock()
+        .as_ref()
+        .is_some_and(|s| s.secondary.contains(&index))
 }
-pub(crate) fn known_words(hash:u64)->Option<usize> {
-    let s=SUPPLIED.lock();let s=s.as_ref()?;
-    let fp=s.fingerprints.get(&hash)?;
+pub(crate) fn known_words(hash: u64) -> Option<usize> {
+    let s = SUPPLIED.lock();
+    let s = s.as_ref()?;
+    let fp = s.fingerprints.get(&hash)?;
     Some(s.code.get(fp)?.1.len())
 }
 
@@ -548,15 +562,33 @@ fn install_graphics(catalog: &Catalog, i: usize) {
     let Some(vs_seen) = stage_spec(vertex, &vs.1, vs.0, true, state.blend[0], false) else {
         return;
     };
-    let choices:Vec<(Option<StageSeen>,bool)>=match (pixel,ps.as_ref()) {
-        (Some(s),Some((h,c)))=>stage_variants(s,c,*h,false,state.blend[0]).into_iter().enumerate().map(|(k,s)|(Some(s),k!=0)).collect(),
-        (None,None)=>vec![(None,false)],
-        _=>return,
+    let choices: Vec<(Option<StageSeen>, bool)> = match (pixel, ps.as_ref()) {
+        (Some(s), Some((h, c))) => stage_variants(s, c, *h, false, state.blend[0])
+            .into_iter()
+            .enumerate()
+            .map(|(k, s)| (Some(s), k != 0))
+            .collect(),
+        (None, None) => vec![(None, false)],
+        _ => return,
     };
-    if choices.is_empty(){return;}
-    let recipes:Vec<_>=choices.into_iter().map(|(ps_seen,secondary)|(
-        GfxRecipe{vs:vs.0,vs_seen:vs_seen.clone(),ps:ps.as_ref().map_or(0,|p|p.0),ps_seen,state:native},secondary
-    )).collect();
+    if choices.is_empty() {
+        return;
+    }
+    let recipes: Vec<_> = choices
+        .into_iter()
+        .map(|(ps_seen, secondary)| {
+            (
+                GfxRecipe {
+                    vs: vs.0,
+                    vs_seen: vs_seen.clone(),
+                    ps: ps.as_ref().map_or(0, |p| p.0),
+                    ps_seen,
+                    state: native,
+                },
+                secondary,
+            )
+        })
+        .collect();
     let mut supplied = SUPPLIED.lock();
     if !supplied.as_mut().is_some_and(|s| s.installed.insert(i)) {
         return;
@@ -575,18 +607,27 @@ fn install_graphics(catalog: &Catalog, i: usize) {
     // recorded, rather than mistaken for a previous player's observation.
     // Readers inspect secondary status after releasing GFX. Holding SUPPLIED
     // here makes the recipe and its admission class visible together.
-    let mut supplied=SUPPLIED.lock();
-    let Some(supplied)=supplied.as_mut() else{return};
+    let mut supplied = SUPPLIED.lock();
+    let Some(supplied) = supplied.as_mut() else {
+        return;
+    };
     let mut g = GFX.lock();
     let g = g.get_or_insert_with(GfxLearned::default);
-    let rank=catalog.graphics[i].first_use;
-    for (recipe,secondary) in recipes {
-        let (index,new)=match g.recipes.iter().position(|(_,r)|*r==recipe) {
-            Some(i)=>(i,false),
-            None=>{let i=g.recipes.len();super::super::add_recipe(g,rank,recipe);(i,true)},
+    let rank = catalog.graphics[i].first_use;
+    for (recipe, secondary) in recipes {
+        let (index, new) = match g.recipes.iter().position(|(_, r)| *r == recipe) {
+            Some(i) => (i, false),
+            None => {
+                let i = g.recipes.len();
+                super::super::add_recipe(g, rank, recipe);
+                (i, true)
+            }
         };
-        if !secondary {supplied.secondary.remove(&index);}
-        else if new || supplied.secondary.contains(&index) {supplied.secondary.insert(index);}
+        if !secondary {
+            supplied.secondary.remove(&index);
+        } else if new || supplied.secondary.contains(&index) {
+            supplied.secondary.insert(index);
+        }
     }
 }
 
@@ -756,13 +797,21 @@ mod tests {
             if let Some(ps) = expected_ps.as_mut() {
                 ps.pops_interlock = crate::gpu::hal::translation().pixel_interlock;
             }
-            let actual_vs = stage_spec(&vertex, &codes[&old.vs], old.vs, true, state.blend[0], false)
-                .and_then(|s| s.exact.and_then(|w| Spec::from_words(&w)));
-            let actual_ps=match pixel.as_ref() {
-                Some(p)=>stage_variants(p,&codes[&old.ps],old.ps,false,state.blend[0]).into_iter()
-                    .filter_map(|s|s.exact.and_then(|w|Spec::from_words(&w)))
-                    .find(|s|Some(s)==expected_ps.as_ref()),
-                None=>None,
+            let actual_vs = stage_spec(
+                &vertex,
+                &codes[&old.vs],
+                old.vs,
+                true,
+                state.blend[0],
+                false,
+            )
+            .and_then(|s| s.exact.and_then(|w| Spec::from_words(&w)));
+            let actual_ps = match pixel.as_ref() {
+                Some(p) => stage_variants(p, &codes[&old.ps], old.ps, false, state.blend[0])
+                    .into_iter()
+                    .filter_map(|s| s.exact.and_then(|w| Spec::from_words(&w)))
+                    .find(|s| Some(s) == expected_ps.as_ref()),
+                None => None,
             };
             if actual_vs.as_ref() != Some(&expected_vs) || actual_ps != expected_ps {
                 different += 1;
