@@ -8484,7 +8484,7 @@ fn scalar_write(i: &Inst, r: u16, neighbour: bool) -> bool {
     let wide = |n: &str| if n.ends_with("_b64") || n.ends_with("_u64") || n.ends_with("_i64") || n == "s_bitreplicate_b64_b32" { 2 } else { 1 };
     match i.enc {
         Enc::Sop1 if name.starts_with("s_movreld") => true,
-        Enc::Sop1 | Enc::Sop2 | Enc::Sopk => hits(i.sdst(), wide(name)) || name.contains("saveexec") && r >= crate::OP_EXEC_LO,
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk => hits(i.sdst(), wide(name)) || (name.contains("saveexec") || name.contains("wrexec")) && r >= crate::OP_EXEC_LO,
         Enc::Smem => {
             let n = if matches!(name, "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup") { 2 } else { [("x16", 16), ("x8", 8), ("x4", 4), ("x2", 2)].iter().find(|(s, _)| name.ends_with(s)).map_or(1, |x| x.1) };
             (name.starts_with("s_load") || name.starts_with("s_buffer_load") || name.starts_with("s_mem") || name == "s_get_waveid_in_workgroup") && hits(i.sdst(), n)

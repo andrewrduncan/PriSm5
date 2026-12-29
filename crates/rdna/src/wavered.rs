@@ -1336,6 +1336,18 @@ pub(crate) mod tests {
         assert!(find(&crate::decode_program(&words).unwrap(), false).is_empty());
     }
 
+    /// `s_andn2_wrexec_b32 s62, s61` writes EXEC as well as s62: the mask made before it may hold
+    /// lanes EXEC has lost since.
+    #[test]
+    fn a_wrexec_after_the_mask_ends_the_proof() {
+        use crate::asm::Src::*;
+        let code = minimum_with_gap(|a| {
+            a.sop1("s_andn2_wrexec_b32", 62, S(61));
+        });
+        assert!(code.iter().any(|i| i.base_name() == Some("s_andn2_wrexec_b32")));
+        assert!(find(&code, false).is_empty());
+    }
+
     #[test]
     fn only_a_whole_word_sdwa_overwrite_kills_a_reduction_partial() {
         use crate::asm::{Asm, Src::*};
