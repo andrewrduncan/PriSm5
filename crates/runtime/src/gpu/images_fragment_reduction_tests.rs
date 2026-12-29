@@ -333,14 +333,6 @@ fn card(shape: Shape) {
             height: W,
         },
     }];
-    let viewport = [vk::Viewport {
-        x: 0.,
-        y: 0.,
-        width: W as f32,
-        height: W as f32,
-        min_depth: 0.,
-        max_depth: 1.,
-    }];
     let blend = [vk::PipelineColorBlendAttachmentState::default()
         .color_write_mask(vk::ColorComponentFlags::R)];
     let pipes: Vec<_> = [(vs[0], W), (vs[1], W), (vs[1], 8), (vs[1], 4)]

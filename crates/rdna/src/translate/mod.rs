@@ -15897,7 +15897,7 @@ pub(crate) mod tests {
 
     #[test]
     fn wave32_pixel_reduction_waits_preserve_dead_scc_proof() {
-        use crate::asm::{Asm, Src::*};
+        use crate::asm::Asm;
         let source = crate::wavered::tests::MIN32;
         // The last two instructions overwrite SCC, then finish. Put waits before that write.
         let split = source.len() - 2;
