@@ -1,0 +1,171 @@
+//! One journal for logical completion, indexed native files and entry attempts. Entry
+//! beginnings are durable before code translation; a cut record is never a state transition.
+use super::*;
+use std::io::{self, BufRead, Read, Write};
+use std::path::Path;
+
+const LIMIT: u64 = 64 << 20;
+const COMPACT: u64 = 16 << 20;
+static WRITER: Mutex<()> = Mutex::new(());
+
+pub(super) fn read(path: &Path) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT { return Err(io::Error::other("build journal exceeds its size limit")); }
+    String::from_utf8(bytes).map_err(|_| io::Error::other("build journal is not UTF-8"))
+}
+
+fn compact_key(line: &str) -> Option<String> {
+    let body = line.strip_suffix(" .")?;
+    if let Some(j) = body.strip_prefix("F1 ") {
+        let v: serde_json::Value = serde_json::from_str(j).ok()?;
+        return Some(format!("F:{}:{}:{}", v.get("scope")?.as_str()?, v.pointer("/file/binary")?.as_bool()?, v.pointer("/file/name")?.as_str()?));
+    }
+    let words: Vec<_> = body.split_whitespace().collect();
+    if words.first() == Some(&"E1") && words.len() == 4
+        && words[1].len() == 64 && words[1].bytes().all(|b| b.is_ascii_hexdigit())
+        && words[2].len() == 16 && u64::from_str_radix(words[2],16).is_ok()
+        && matches!(words[3], "B" | "D" | "F") {
+        return Some(format!("E:{}:{}", words[1], words[2]));
+    }
+    let id = *words.first()?;
+    (id.len() == 16 && u64::from_str_radix(id, 16).is_ok()).then(|| format!("P:{id}"))
+}
+
+fn compact(path: &Path) -> io::Result<()> {
+    let text = read(path)?;
+    let mut lines = text.lines();
+    let head = lines.next().ok_or_else(|| io::Error::other("build journal has no identity"))?;
+    let mut latest = std::collections::BTreeMap::new();
+    let mut other = std::collections::BTreeSet::new();
+    for line in lines {
+        if line.len() > 16_384 { continue; }
+        if let Some(key) = compact_key(line) { latest.insert(key, line); }
+        else if line.starts_with('#') { other.insert(line); }
+        // Unknown or cut rows grant no completion and are not kept by compaction.
+    }
+    let mut bytes = format!("{head}\n");
+    for line in other.into_iter().chain(latest.into_values()) { bytes.push_str(line); bytes.push('\n'); }
+    let tmp = path.with_extension(format!("{}-journal.tmp", std::process::id()));
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(bytes.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() { std::fs::File::open(parent)?.sync_all()?; }
+    Ok(())
+}
+
+pub(in crate::gpu) fn append(path: &Path, rows: &str, durable: bool) -> io::Result<()> {
+    if !rows.ends_with(" .\n") || rows.len() as u64 > LIMIT { return Err(io::Error::other("invalid build journal row")); }
+    let _writer = WRITER.lock();
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > COMPACT) { compact(path)?; }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(rows.as_bytes())?;
+    if durable { file.sync_data()?; }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryState { Begun, Done, Failed }
+
+fn scope(head: &str) -> io::Result<String> {
+    let mut hash = dsconfig::sha::Sha256::new()?;
+    hash.update(head.as_bytes())?;
+    Ok(dsconfig::sha::hex(&hash.finish()?))
+}
+
+fn header(path: &Path) -> io::Result<String> {
+    let mut s = String::new();
+    io::BufReader::new(std::fs::File::open(path)?.take(8192)).read_line(&mut s)?;
+    if !s.ends_with('\n') { return Err(io::Error::other("build journal header is incomplete")); }
+    Ok(s.trim_end_matches(['\r','\n']).to_owned())
+}
+
+pub(crate) fn note_entry(id: u64, state: EntryState) -> io::Result<()> {
+    super::ensure_record();
+    let path = super::record_path().ok_or_else(|| io::Error::other("build journal unavailable"))?;
+    let head = super::record_head();
+    if header(&path)? != head { return Err(io::Error::other("build journal identity unavailable")); }
+    let token = match state { EntryState::Begun => 'B', EntryState::Done => 'D', EntryState::Failed => 'F' };
+    let row = format!("E1 {} {id:016x} {token} .\n", scope(&head)?);
+    append(&path, &row, true)
+}
+
+fn states(text: &str, head: &str) -> io::Result<HashMap<u64, EntryState>> {
+    let mut lines = text.lines();
+    if lines.next() != Some(head) { return Ok(HashMap::new()); }
+    let wanted = scope(head)?;
+    let mut out = HashMap::new();
+    for line in lines {
+        let Some(body) = line.strip_prefix("E1 ").and_then(|l| l.strip_suffix(" .")) else { continue };
+        let mut w = body.split_whitespace();
+        if w.next() != Some(wanted.as_str()) { continue; }
+        let Some(id) = w.next().filter(|s| s.len() == 16).and_then(|s| u64::from_str_radix(s, 16).ok()) else { continue };
+        let state = match w.next() { Some("B") => EntryState::Begun, Some("D") => EntryState::Done, Some("F") => EntryState::Failed, _ => continue };
+        if w.next().is_none() { out.insert(id, state); }
+    }
+    Ok(out)
+}
+
+pub(crate) fn entry_states() -> io::Result<HashMap<u64, EntryState>> {
+    super::ensure_record();
+    let path = super::record_path().ok_or_else(|| io::Error::other("build journal unavailable"))?;
+    states(&read(&path)?, &super::record_head())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct Temp(PathBuf);
+    impl Drop for Temp { fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); } }
+    fn temp() -> Temp {
+        let base=std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let p=base.join(format!("entry-journal-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+        std::fs::create_dir_all(&p).unwrap();Temp(p)
+    }
+    fn row(head:&str,id:u64,tag:char)->String {format!("E1 {} {id:016x} {tag} .\n",scope(head).unwrap())}
+    #[test]
+    fn begun_done_failed_and_cut_rows_are_scoped() {
+        let head="# translator-a driver-a";
+        let text=format!("{head}\n{}{}{}{}E1 cut",row(head,1,'B'),row(head,2,'B'),row(head,2,'D'),row(head,3,'F'));
+        assert_eq!(states(&text,head).unwrap(),HashMap::from([(1,EntryState::Begun),(2,EntryState::Done),(3,EntryState::Failed)]));
+        assert!(states(&text,"# translator-b driver-a").unwrap().is_empty());
+        assert!(states(&text,"# translator-a driver-b").unwrap().is_empty());
+    }
+    #[test]
+    fn compaction_keeps_the_last_real_transition_and_unknown_rows_grant_nothing() {
+        let t=temp();let p=t.0.join("built-ahead.txt");let head="# head";
+        let mut text=format!("{head}\n# native receipts only\n{}{}{}",row(head,1,'B'),row(head,2,'B'),row(head,2,'D'));
+        text.push_str(&row(head,1,'X'));text.push_str("E1 cut\n");
+        std::fs::write(&p,text).unwrap();compact(&p).unwrap();
+        let text=read(&p).unwrap();
+        assert!(text.contains("# native receipts only"));
+        assert_eq!(states(&text,head).unwrap(),HashMap::from([(1,EntryState::Begun),(2,EntryState::Done)]));
+    }
+    #[test]
+    fn an_unwritable_begin_is_an_error_before_the_caller_can_translate() {
+        let t=temp();
+        assert!(append(&t.0,&row("# head",1,'B'),true).is_err());
+    }
+    #[test]
+    #[ignore="child of durable_begin_survives_process_death; no game or GPU"]
+    fn process_dies_after_durable_begin() {
+        let p=PathBuf::from(std::env::var_os("PRISM_ENTRY_CRASH_JOURNAL").expect("child journal"));
+        append(&p,&row("# child scope",42,'B'),true).unwrap();
+        std::process::exit(87);
+    }
+    #[test]
+    fn durable_begin_survives_process_death() {
+        let t=temp();let p=t.0.join("built-ahead.txt");let head="# child scope";
+        std::fs::write(&p,format!("{head}\n")).unwrap();
+        let status=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","gpu::before_play::journal::tests::process_dies_after_durable_begin","--test-threads=1"])
+            .env("PRISM_ENTRY_CRASH_JOURNAL",&p).status().unwrap();
+        assert_eq!(status.code(),Some(87));
+        assert_eq!(states(&read(&p).unwrap(),head).unwrap(),HashMap::from([(42,EntryState::Begun)]));
+        append(&p,&row(head,42,'D'),true).unwrap();
+        assert_eq!(states(&read(&p).unwrap(),head).unwrap(),HashMap::from([(42,EntryState::Done)]));
+    }
+}

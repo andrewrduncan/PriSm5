@@ -24,6 +24,9 @@ use rdna::translate::{ImageDim, ResSpec, Spec};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+mod journal;
+pub(crate) use journal::{EntryState, entry_states, note_entry};
+pub(super) use journal::append as append_record;
 
 /// Programs of every stage handed over since `build_list` last took them, and how long ago the last
 /// (None: none). Many may be built already: whether a set is worth a pause is `build_list`'s to say.
@@ -119,17 +122,21 @@ type Key = (char, u64);
 type Done = HashMap<u64, Vec<Key>>;
 static DONE: Mutex<Option<Done>> = Mutex::new(None);
 
-fn record_path() -> Option<std::path::PathBuf> {
+pub(super) fn record_path() -> Option<std::path::PathBuf> {
     super::precompile::store_dir().map(|d| d.join("built-ahead.txt"))
 }
 
 /// What the record holds for: another translator, device or driver begins it anew.
-fn record_head() -> String {
+pub(super) fn record_head() -> String {
     #[cfg(gpu_vulkan)]
     let device = super::pcache::preparation_identity(None).unwrap_or_default();
     #[cfg(not(gpu_vulkan))]
     let device = String::new();
-    format!("# programs built before play; {} r{}; {device}", rdna::SOURCE_HASH, super::compbench::PREPARATION_RULES)
+    #[cfg(gpu_vulkan)]
+    let contract = super::pcache::presence_scope();
+    #[cfg(not(gpu_vulkan))]
+    let contract = String::new();
+    format!("# programs built before play; {} r{}; {device}; {contract}", rdna::SOURCE_HASH, super::compbench::PREPARATION_RULES)
 }
 
 fn record_line(id: u64, keys: &[Key]) -> String {
@@ -138,7 +145,7 @@ fn record_line(id: u64, keys: &[Key]) -> String {
     line + " .\n"
 }
 
-fn parse_record(text: &str, head: &str) -> Done {
+pub(super) fn parse_record(text: &str, head: &str) -> Done {
     let mut lines = text.lines();
     if lines.next() != Some(head) {
         return Done::new();
@@ -158,21 +165,97 @@ fn with_done<R>(f: impl FnOnce(&mut Done) -> R) -> R {
     let mut g = DONE.lock();
     f(g.get_or_insert_with(|| {
         let (Some(p), head) = (record_path(), record_head()) else { return Done::new() };
-        let had = std::fs::read_to_string(&p).map(|t| parse_record(&t, &head)).unwrap_or_default();
-        if had.is_empty() {
-            let _ = std::fs::write(&p, format!("{head}\n"));
+        let text = match journal::read(&p) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return Done::new(),
+        };
+        let had = parse_record(&text, &head);
+        // File receipts share this journal. A valid header with no whole-program row
+        // must not erase pipelines completed by a draw, dispatch or interrupted set.
+        if text.lines().next() != Some(head.as_str()) {
+            // Native filenames alone do not identify a translator. An old translator's
+            // unindexed files must not be adopted merely because their driver still matches.
+            let same_translator = text.lines().next().is_some_and(|h| h.contains(&format!("; {} r", rdna::SOURCE_HASH)));
+            let strict = if same_translator { "" } else { "# native receipts only\n" };
+            let _ = std::fs::write(&p, format!("{head}\n{strict}"));
         }
         had
     }))
+}
+
+pub(super) fn ensure_record() {
+    with_done(|_| ());
+}
+
+pub(super) fn record_text() -> std::io::Result<String> {
+    journal::read(&record_path().ok_or_else(|| std::io::Error::other("build journal unavailable"))?)
+}
+
+/// Actual native pipeline keys, once for the complete wanted-list comparison. None means
+/// unavailable: callers retain ordinary store checks rather than treating it as an empty store.
+pub(crate) fn pipeline_snapshot() -> Option<HashSet<(char, u64)>> {
+    #[cfg(gpu_vulkan)]
+    { super::pcache::presence_snapshot() }
+    #[cfg(not(gpu_vulkan))]
+    { None }
+}
+
+/// Existing compute translation keys can name either native push-descriptor mode.
+pub(crate) fn compute_store_keys(key: u64) -> [u64; 2] {
+    #[cfg(gpu_vulkan)]
+    { super::exec::compute_store_keys(key) }
+    #[cfg(not(gpu_vulkan))]
+    { [key, key] }
+}
+
+/// One lookup of the native index for the complete caller list. Compute keys here are
+/// translation keys, just as existing whole-program receipts record them.
+pub(crate) fn prepared_many(keys: &[(char, u64)]) -> Vec<bool> {
+    let native = pipeline_snapshot();
+    keys.iter().map(|&(kind, key)| match &native {
+        Some(s) if kind == 'c' => compute_store_keys(key).iter().any(|k| s.contains(&('c', *k))),
+        Some(s) => kind == 'g' && s.contains(&(kind, key)),
+        None if kind == 'c' => super::exec::compute_key_prepared(key),
+        None => kind == 'g' && super::exec::gfx_key_prepared(key),
+    }).collect()
+}
+
+pub(crate) fn present_many(ids: &[u64]) -> Vec<bool> {
+    let entries = with_done(|d| ids.iter().map(|id| d.get(id).cloned()).collect::<Vec<_>>());
+    let keys: Vec<_> = entries.iter().flatten().flatten().copied().collect();
+    let present = prepared_many(&keys);
+    let mut at = 0;
+    entries.iter().map(|entry| match entry {
+        None => false,
+        Some(k) => { let yes = present[at..at+k.len()].iter().all(|p| *p); at += k.len(); yes },
+    }).collect()
+}
+
+/// Per wanted variant, not only at the last variant of an object. The native receipt and
+/// logical mapping are committed together, after the backing file exists and is compatible.
+pub(crate) fn note_prepared(id: u64, key: (char, u64)) -> bool {
+    ensure_record();
+    let Some(path) = record_path() else { return false };
+    #[cfg(gpu_vulkan)]
+    let Some(mut rows) = super::pcache::prepared_receipt_rows(key) else { return false };
+    #[cfg(not(gpu_vulkan))]
+    let mut rows = {
+        if !prepared_many(&[key])[0] { return false; }
+        String::new()
+    };
+    rows.push_str(&record_line(id, &[key]));
+    if append_record(&path, &rows, true).is_err() { return false; }
+    with_done(|d| { d.insert(id, vec![key]); });
+    true
 }
 
 fn note_done(id: u64, keys: Vec<Key>) {
     let line = record_line(id, &keys);
     with_done(|d| d.insert(id, keys));
     super::aside::later(move || {
-        use std::io::Write;
         if let Some(p) = record_path() {
-            let _ = std::fs::OpenOptions::new().append(true).open(p).and_then(|mut f| f.write_all(line.as_bytes()));
+            let _ = append_record(&p, &line, false);
         }
     });
 }
