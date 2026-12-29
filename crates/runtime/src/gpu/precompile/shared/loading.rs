@@ -110,9 +110,11 @@ pub(crate) fn configure(game_code: &str, content_version: &str) {
                     report.skipped,
                     report.limited
                 );
+                let mut excess=0;
                 for row in loaded.records() {
-                    book.insert(row.clone());
+                    if matches!(book.insert(row.clone()),wire::Insertion::Full|wire::Insertion::ShaderFull){excess+=1;}
                 }
+                if excess>0 {crate::warn!("shared recipes: {excess} entries exceeded the merged game or shader limit; skipped");}
             }
         };
         for text in selected_lists(SHIPPED, game_code, content_version) {
@@ -338,13 +340,15 @@ pub(crate) fn supplied(h: u64, code: Arc<Vec<u32>>) {
             return;
         }
         state.words += code.len();
-        state.code.insert(fp, (h, code));
+        state.code.insert(fp, (h, code.clone()));
         catalog
             .graphics_by_code
             .get(&fp)
             .cloned()
             .unwrap_or_default()
     };
+    super::super::load();
+    CODES.lock().get_or_insert_with(HashMap::new).insert(h,code);
     for i in candidates {
         install_graphics(catalog, i);
     }

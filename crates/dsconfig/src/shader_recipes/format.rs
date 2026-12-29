@@ -721,7 +721,7 @@ mod tests {
             let mut r=compute();
             let Recipe::Compute(c)=&mut r.recipe else {unreachable!()};
             c.rsrc2=n as u32;
-            text.extend(encode_line(&r).unwrap());
+            text.extend(encode_line(&r).unwrap());text.push(b'\n');
         }
         let mut other=compute();
         let Recipe::Compute(c)=&mut other.recipe else {unreachable!()};

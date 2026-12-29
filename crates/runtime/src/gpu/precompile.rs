@@ -3219,6 +3219,20 @@ mod tests {
     }
 
     #[test]
+    fn actual_graphics_observations_supersede_shared_settings_for_the_pair() {
+        let mut spec=Spec::compute([1,1,1]);spec.stage=rdna::translate::Stage::Vertex;
+        let shared=GfxRecipe{vs:11,vs_seen:StageSeen::of(&spec),ps:0,ps_seen:None,
+            state:super::super::exec::GfxState{rect:false,colors:[0;8],blend:[0;8],masks:[0;8],depth:0,topology_class:0,depth_clamp:0,fill:0}};
+        let mut own=shared.clone();own.state.depth=126;
+        let mut other=shared.clone();other.vs=22;
+        let mut learned=GfxLearned::default();learned.set.insert(own.clone());
+        let observed=observed_pairs(&learned);
+        assert!(!wanted_graphics(&learned,&shared,&observed));
+        assert!(wanted_graphics(&learned,&own,&observed));
+        assert!(wanted_graphics(&learned,&other,&observed));
+    }
+
+    #[test]
     fn a_recipe_marked_dead_is_passed_until_it_is_written_again() {
         let r = |h: u64| GfxRecipe {
             vs: h,
