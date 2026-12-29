@@ -4022,7 +4022,12 @@ fn single_format(code: u64, res: usize, format: u8, dst_sel: u16) -> bool {
 /// the format, but for a component the swizzle makes 1: then (and with no format known) None, and
 /// the null V# keys its own. GTA VI's deferred programs: 106 of 569 versions, 15 s each on Metal
 /// (2026-12-27). `DS_NULL_FMT=0`: off.
-fn null_format(code: u64, res: usize, v: &Vsharp, loads: u64) -> Option<(u8, u16)> {
+///
+/// With no format known (`use_format`): the one its program's use of the value names. A first
+/// start's first dispatches find the slots empty, so each program was made for them and again once
+/// they were bound: 166 of GTA VI's, 193 of the 640 s its pipelines took (2026-12-29). A guess that
+/// the bound V# doesn't bear out costs what no guess did. `DS_NULL_FMT=1`: known ones only.
+fn null_format(code: u64, res: usize, v: &Vsharp, loads: u64, use_format: impl Fn() -> Option<(u8, u16)>) -> Option<(u8, u16)> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if v.format != 0 || v.byte_size() != Some(0) || !*ON.get_or_init(|| std::env::var("DS_NULL_FMT").ok().as_deref() != Some("0")) {
         return None;
@@ -4031,7 +4036,11 @@ fn null_format(code: u64, res: usize, v: &Vsharp, loads: u64) -> Option<(u8, u16
         return Some((translate::FORMAT_RT, 0));
     }
     let key = (code, res);
-    let seen = FMT_LOCAL.with(|l| l.borrow().get(&key).copied()).or_else(|| FMT_SEEN.read().as_ref().and_then(|m| m.get(&key).copied()))?;
+    let seen = FMT_LOCAL.with(|l| l.borrow().get(&key).copied()).or_else(|| FMT_SEEN.read().as_ref().and_then(|m| m.get(&key).copied()));
+    let Some(seen) = seen else {
+        static GUESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return if *GUESS.get_or_init(|| std::env::var("DS_NULL_FMT").ok().as_deref() != Some("1")) { use_format() } else { None };
+    };
     if seen == FMT_MULTI {
         return Some((translate::FORMAT_RT, 0));
     }
@@ -4056,15 +4065,34 @@ fn wide_formats(insts: &[rdna::Inst], plan: &Plan) -> u64 {
 fn a_null_buffer_takes_its_slots_format() {
     let code = 0x5CA4_0002;
     let null = Vsharp::decode(&[0; 4]);
-    assert_eq!(null_format(code, 3, &null, 0), None, "no format known");
+    assert_eq!(null_format(code, 3, &null, 0, || None), None, "no format known");
+    assert_eq!(null_format(code, 3, &null, 0, || Some((13, 516))), Some((13, 516)), "what the program's use of it names");
     assert!(single_format(code, 3, 20, 516));
-    assert_eq!(null_format(code, 3, &null, 0), Some((20, 516)));
-    assert_eq!(null_format(code, 3, &null, 1 << 3), None, "its fourth component, the constant 1, is read");
+    assert_eq!(null_format(code, 3, &null, 0, || None), Some((20, 516)));
+    assert_eq!(null_format(code, 3, &null, 0, || Some((13, 516))), Some((20, 516)), "the known one counts");
+    assert_eq!(null_format(code, 3, &null, 1 << 3, || None), None, "its fourth component, the constant 1, is read");
     let mut bound = null;
     bound.num_records = 1;
-    assert_eq!(null_format(code, 3, &bound, 0), None, "not null");
+    assert_eq!(null_format(code, 3, &bound, 0, || None), None, "not null");
     assert!(!single_format(code, 3, 13, 516));
-    assert_eq!(null_format(code, 3, &null, 0), Some((translate::FORMAT_RT, 0)), "several formats: read at run time");
+    assert_eq!(null_format(code, 3, &null, 0, || None), Some((translate::FORMAT_RT, 0)), "several formats: read at run time");
+}
+
+#[test]
+fn a_single_components_use_names_its_format() {
+    // `buffer_load_format_x v1` of the V# at s0 and what reads it: an integer or a float addition,
+    // or nothing; then all four components.
+    let format = |load: u32, then: Option<u32>| {
+        let words: Vec<u32> = [load, 0x8000_0100].into_iter().chain(then).chain([0xbf81_0000]).collect();
+        let insts = rdna::decode_program(&words).unwrap();
+        single_use_format(&insts, &rdna::analysis::analyze(&insts, 8, 0), 0)
+    };
+    // (v_add_nc_u32 v2, v1, v1; v_add_f32 v2, v1, v1.)
+    let (int, float) = (0x25 << 25 | 2 << 17 | 1 << 9 | 0x101, 0x03 << 25 | 2 << 17 | 1 << 9 | 0x101);
+    assert_eq!(format(0xe000_2000, Some(int)), Some((20, 516)));
+    assert_eq!(format(0xe000_2000, Some(float)), Some((13, 516)));
+    assert_eq!(format(0xe000_2000, None), Some((20, 516)));
+    assert_eq!(format(0xe00c_2000, Some(float)), None, "four components");
 }
 
 /// Specialized compute keys whose translation and pipeline are being made
@@ -7531,6 +7559,8 @@ thread_local! {
     static LOCAL_FORMATS: std::cell::RefCell<super::fx::Map<u64, u64>> = std::cell::RefCell::new(super::fx::Map::default());
     /// `wide_formats` by plan key.
     static LOCAL_WIDE: std::cell::RefCell<super::fx::Map<u64, u64>> = std::cell::RefCell::new(super::fx::Map::default());
+    /// `single_use_format` by plan key and resource.
+    static LOCAL_USE: std::cell::RefCell<HashMap<(u64, usize), Option<(u8, u16)>>> = std::cell::RefCell::new(HashMap::new());
     /// `d3_resources` per plan.
     static LOCAL_DIM3: std::cell::RefCell<super::fx::Map<u64, u64>> = std::cell::RefCell::new(super::fx::Map::default());
     /// `d2_resources` per plan.
@@ -10108,6 +10138,70 @@ fn passed_on_votes(insts: &[rdna::Inst], at: usize, j: &rdna::Inst, depth: u32) 
     (iv, fv)
 }
 
+/// How the first instructions after the load at `insts[k]` that read one of the `count` VGPRs it
+/// loads from `first` on compute: (integer, float) votes.
+fn loaded_votes(insts: &[rdna::Inst], k: usize, first: u32, count: u32) -> (u32, u32) {
+    let (mut int_votes, mut float_votes) = (0u32, 0u32);
+    // (The class an instruction computes in, by its name: integer, float, or neither.)
+    let class_of = |n: &str| -> (bool, bool) {
+        let int = n.contains("_u32") || n.contains("_i32") || n.contains("_b32") || n.contains("_u16") || n.contains("_i16") || n.contains("bfe") || n.contains("bfi") || n.contains("lshl") || n.contains("lshr") || n.contains("ashr") || n.contains("and_") || n.contains("or_") || n.contains("xor") || n.contains("perm") || n.starts_with("v_cvt_f32_u") || n.starts_with("v_cvt_f32_i") || n.starts_with("v_cvt_f32_ubyte");
+        let float = !int && (n.contains("_f32") || n.contains("_f16") || n.contains("_f64"));
+        (int, float)
+    };
+    let reads = |j: &rdna::Inst| -> bool {
+        let srcs: &[usize] = match j.enc {
+            rdna::Enc::Vop1 => &[0],
+            rdna::Enc::Vop2 | rdna::Enc::Vopc => &[0, 1],
+            rdna::Enc::Vop3 | rdna::Enc::Vop3p => &[0, 1, 2],
+            _ => &[],
+        };
+        srcs.iter().any(|&s| {
+            let o = j.src(s) as u32;
+            o >= 256 && (o - 256) >= first && (o - 256) < first + count
+        })
+    };
+    let mut seen = 0;
+    for j in insts[k + 1..].iter().take(64) {
+        if !reads(j) {
+            continue;
+        }
+        let Some(n) = j.name() else { break };
+        let (int, float) = class_of(n);
+        if int {
+            int_votes += 1;
+        } else if float {
+            float_votes += 1;
+        }
+        seen += 1;
+        if seen >= 3 {
+            break;
+        }
+    }
+    (int_votes, float_votes)
+}
+
+/// The format and swizzle a formatted buffer that is only loaded, one component at a time, has by
+/// what its program does with the value: one 32-bit integer or one 16-bit float. None for others.
+pub(crate) fn single_use_format(insts: &[rdna::Inst], plan: &Plan, r: usize) -> Option<(u8, u16)> {
+    let (mut int, mut float) = (0, 0);
+    let mut loads = 0;
+    for (k, i) in insts.iter().enumerate().filter(|(_, i)| plan.inst_res.get(&i.pc).is_some_and(|x| x.0 == r)) {
+        let n = i.name()?;
+        let n = n.strip_prefix('t').unwrap_or(n);
+        if !n.contains("_format_") {
+            continue;
+        }
+        if n != "buffer_load_format_x" {
+            return None;
+        }
+        loads += 1;
+        let v = loaded_votes(insts, k, i.vdst() as u32, 1);
+        int += v.0;
+        float += v.1;
+    }
+    (loads > 0).then_some(if float > int { (13, 0o1004) } else { (20, 0o1004) })
+}
+
 /// An image's number class as its program uses it (`guess_compute_spec`; the class itself comes
 /// from the descriptor's format at run time): an image the program only loads from or stores to,
 /// whose loaded words feed integer operations first, or whose stored words integer operations
@@ -10123,12 +10217,6 @@ fn guess_image_class(insts: &[rdna::Inst], plan: &Plan, r: usize) -> NumClass {
     let (mut int_votes, mut float_votes) = (0u32, 0u32);
     // (What stored words' moves and selects pass on: decides only when nothing else voted.)
     let (mut passed_int, mut passed_float) = (0u32, 0u32);
-    // (The class an instruction computes in, by its name: integer, float, or neither.)
-    let class_of = |n: &str| -> (bool, bool) {
-        let int = n.contains("_u32") || n.contains("_i32") || n.contains("_b32") || n.contains("_u16") || n.contains("_i16") || n.contains("bfe") || n.contains("bfi") || n.contains("lshl") || n.contains("lshr") || n.contains("ashr") || n.contains("and_") || n.contains("or_") || n.contains("xor") || n.contains("perm") || n.starts_with("v_cvt_f32_u") || n.starts_with("v_cvt_f32_i") || n.starts_with("v_cvt_f32_ubyte");
-        let float = !int && (n.contains("_f32") || n.contains("_f16") || n.contains("_f64"));
-        (int, float)
-    };
     for (k, i) in insts.iter().enumerate().filter(|(_, i)| on_r(i)) {
         let Some(name) = i.name() else { return NumClass::Float };
         if !name.starts_with("image_load") || name.contains("d16") {
@@ -10174,38 +10262,9 @@ fn guess_image_class(insts: &[rdna::Inst], plan: &Plan, r: usize) -> NumClass {
             }
             continue;
         }
-        // The loaded VGPRs and the first instructions after the load that read one of them.
-        let first = i.vdst() as u32;
-        let count = i.mimg_dmask().count_ones().max(1);
-        let reads = |j: &rdna::Inst| -> bool {
-            let srcs: &[usize] = match j.enc {
-                rdna::Enc::Vop1 => &[0],
-                rdna::Enc::Vop2 | rdna::Enc::Vopc => &[0, 1],
-                rdna::Enc::Vop3 | rdna::Enc::Vop3p => &[0, 1, 2],
-                _ => &[],
-            };
-            srcs.iter().any(|&s| {
-                let o = j.src(s) as u32;
-                o >= 256 && (o - 256) >= first && (o - 256) < first + count
-            })
-        };
-        let mut seen = 0;
-        for j in insts[k + 1..].iter().take(64) {
-            if !reads(j) {
-                continue;
-            }
-            let Some(n) = j.name() else { break };
-            let (int, float) = class_of(n);
-            if int {
-                int_votes += 1;
-            } else if float {
-                float_votes += 1;
-            }
-            seen += 1;
-            if seen >= 3 {
-                break;
-            }
-        }
+        let (int, float) = loaded_votes(insts, k, i.vdst() as u32, i.mimg_dmask().count_ones().max(1));
+        int_votes += int;
+        float_votes += float;
     }
     if int_votes == 0 && float_votes == 0 {
         (int_votes, float_votes) = (passed_int, passed_float);
@@ -11305,7 +11364,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     } else {
                         (translate::FORMAT_RT, 0)
                     }
-                } else if let Some((format, dst_sel)) = (spec.stage == Stage::Compute).then(|| null_format(code_hash, i, &v, fmt_wide)).flatten() {
+                } else if let Some((format, dst_sel)) = (spec.stage == Stage::Compute).then(|| null_format(code_hash, i, &v, fmt_wide, || LOCAL_USE.with(|c| *c.borrow_mut().entry((plan_key, i)).or_insert_with(|| single_use_format(&insts, &plan, i))))).flatten() {
                     if format != translate::FORMAT_RT && i < 64 {
                         specialized |= 1 << i;
                     }
