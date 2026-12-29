@@ -153,8 +153,8 @@ pub fn tick(since_frame: Duration) {
             super::compile::pause_began();
         }
         Some(Turn::Go(d, hit)) => {
+            super::compile::end_pause(|| PAUSED.store(false, Ordering::Release));
             crate::hle::kernel::time::run_clock(crate::hle::kernel::time::Stop::Shaders);
-            PAUSED.store(false, Ordering::Release);
             let mut t = TOTAL.lock();
             *t = (t.0 + 1, t.1 + d);
             if d >= Duration::from_secs(1) || hit || t.0 % 100 == 0 {

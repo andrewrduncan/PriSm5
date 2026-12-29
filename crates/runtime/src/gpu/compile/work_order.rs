@@ -9,12 +9,20 @@ pub(super) struct Hint {
     pub words: usize,
 }
 
-pub(super) fn pop<T>(jobs: &mut VecDeque<T>, _boosted: bool, _hint: impl Fn(&T) -> Hint) -> Option<T> {
-    jobs.pop_front()
+pub(super) fn pop<T>(jobs: &mut VecDeque<T>, boosted: bool, hint: impl Fn(&T) -> Hint) -> Option<T> {
+    if !boosted { return jobs.pop_front(); }
+    let need = jobs.iter().map(|j| hint(j).need).min()?;
+    let mut best = None;
+    for (i, j) in jobs.iter().enumerate().filter(|(_, j)| hint(j).need == need).take(16) {
+        let h = hint(j);
+        let cost = (h.measured_ms, h.words);
+        if best.is_none_or(|(_, c)| cost > c) { best = Some((i, cost)); }
+    }
+    jobs.remove(best?.0)
 }
 
-pub(super) fn rewind(whole: bool, valid: bool, _boosted: bool) -> bool {
-    whole && valid
+pub(super) fn rewind(whole: bool, valid: bool, boosted: bool) -> bool {
+    whole && valid && boosted
 }
 
 #[cfg(test)]

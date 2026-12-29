@@ -21,6 +21,7 @@ pub mod ircheck;
 pub mod labelhold;
 pub mod pace;
 pub mod shaderpause;
+pub mod buildfirst;
 pub mod desc;
 pub mod emucheck;
 pub mod drawring;

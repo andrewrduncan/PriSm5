@@ -6903,7 +6903,6 @@ impl Cp {
     fn scan_commands(&self, f: &Fetched, from: u64, end: u64, whole: Option<&dyn Fn(u64, u64) -> bool>, want_gfx: bool) -> (Vec<AheadCmd>, usize, u64) {
         use super::ahead::{END_ARGS, END_BUFFER, END_HEADER, END_INVALID, END_MAX, END_PREDICATED};
         const WAIT_SCAN_MAX: usize = 1024;
-        let scan_max = if whole.is_some() && super::compile::all_cpus() { 8 * WAIT_SCAN_MAX } else { WAIT_SCAN_MAX };
         let t0 = Instant::now();
         let goes_on = whole.filter(|_| super::compile::scan_goes_on());
         let whole = whole.is_some();
@@ -6955,7 +6954,7 @@ impl Cp {
                     }
                 }
             }
-            if cmds.len() >= scan_max {
+            if cmds.len() >= if whole && super::compile::all_cpus() { 8 * WAIT_SCAN_MAX } else { WAIT_SCAN_MAX } {
                 why = END_MAX;
                 break;
             }

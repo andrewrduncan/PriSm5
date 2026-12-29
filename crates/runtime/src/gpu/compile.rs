@@ -80,7 +80,7 @@ static WORKERS: AtomicUsize = AtomicUsize::new(0);
 /// stood still for 93 s with 5 to 8 of 16 threads building, 775 programs queued for the 5 workers
 /// and 609 more over the scans' limit. So helpers take from the queue then, up to one thread a
 /// CPU, as far as memory goes (`helper_room`), and scans hand over all they find. In play they
-/// sleep; those with a program under way as it goes on finish that at a low priority.
+/// sleep; an in-flight job keeps normal priority because recording may wait for it.
 fn pause_all_cpus() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_PAUSE_ALL_CPUS").ok().as_deref() != Some("0"))
@@ -89,6 +89,12 @@ fn pause_all_cpus() -> bool {
 /// Whether the whole machine makes shaders now.
 pub fn all_cpus() -> bool {
     super::shaderpause::paused() && pause_all_cpus()
+}
+
+/// Serialize the phase change with helper dequeue: no new job starts after this returns.
+pub(super) fn end_pause(release: impl FnOnce()) {
+    let _q = POOL.jobs.lock();
+    release();
 }
 
 /// The title's time stands still from now on (`shaderpause::tick`).
@@ -144,7 +150,6 @@ fn ensure_helpers() {
                 crate::log::set_thread_name(&name);
                 crate::exception::arm_watch_current_thread(false);
                 super::profile_this_thread("compile");
-                // (What it is at when the title goes on must not take the title's processor time.)
                 helper_priority();
                 helper();
             }),
@@ -183,8 +188,8 @@ fn helper() {
 }
 
 fn helper_priority() {
-    #[cfg(target_os = "linux")]
-    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10); }
+    // Keep the spawning thread's priority: recording can wait on this exact pipeline.
+    // Linux cannot undo nice 10 without privilege, and the Win32 shim cannot boost it.
 }
 
 pub(super) fn scan_rewind_allowed(whole: bool) -> bool {

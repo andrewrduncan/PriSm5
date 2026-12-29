@@ -51,7 +51,7 @@ const HDR_KEY: &str = "hdr:";
 /// The keys of the rows of other advanced settings the game reads as it runs (`ADVANCED`).
 const ADV_KEY: &str = "adv:";
 /// Advanced settings (advanced.txt, as PriSm5 OS lists them) shown as panel rows.
-const ADVANCED: [&dsconfig::advanced::Setting; 3] = [&dsconfig::advanced::SHADER_PROGRESS, &dsconfig::advanced::PAUSE_PANEL, &dsconfig::advanced::PAUSE_FOCUS];
+const ADVANCED: [&dsconfig::advanced::Setting; 4] = [&dsconfig::advanced::SHADER_PROGRESS, &dsconfig::advanced::BUILD_SHADERS_FIRST, &dsconfig::advanced::PAUSE_PANEL, &dsconfig::advanced::PAUSE_FOCUS];
 /// The row that opens the HDR calibration (`crate::hdr`).
 const CALIBRATE_KEY: &str = "action:hdr-calibrate";
 
