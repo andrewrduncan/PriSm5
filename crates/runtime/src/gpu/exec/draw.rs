@@ -2845,7 +2845,7 @@ fn inline_helper() {
             }
         };
         let created = std::cell::Cell::new(false);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gfx_pipe_with(&job.key, job.hkey, (&*job.vs.0, job.vs.1), job.ps.as_ref().map(|p| (&*p.0, p.1)), job.push_mode, &created))).unwrap_or_else(|_| Err("pipeline creation panicked".to_string()));
+        let r = super::super::precompile::shared::guard::graphics(job.hkey,||gfx_pipe_with(&job.key, job.hkey, (&*job.vs.0, job.vs.1), job.ps.as_ref().map(|p| (&*p.0, p.1)), job.push_mode, &created));
         let mut g = ASYNC_GFX.lock();
         let mut st = slot.state.lock();
         if st.1 {
@@ -2982,7 +2982,7 @@ fn async_gfx_worker() {
         let t = std::time::Instant::now();
         let created = std::cell::Cell::new(false);
         // A panic must not leave the key pending (its draws left out forever).
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gfx_pipe_with(&job.key, job.hkey, (&*job.vs.0, job.vs.1), job.ps.as_ref().map(|p| (&*p.0, p.1)), job.push_mode, &created))).unwrap_or_else(|_| Err("pipeline creation panicked".to_string()));
+        let r = super::super::precompile::shared::guard::graphics(job.hkey,||gfx_pipe_with(&job.key, job.hkey, (&*job.vs.0, job.vs.1), job.ps.as_ref().map(|p| (&*p.0, p.1)), job.push_mode, &created));
         let mut g = ASYNC_GFX.lock();
         let st = g.get_or_insert_with(AsyncGfx::default);
         st.pending.remove(&job.hkey);

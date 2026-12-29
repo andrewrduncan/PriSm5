@@ -4357,7 +4357,7 @@ fn fmt_worker(name: String) {
         fmt_wait_turn();
         let t = std::time::Instant::now();
         let key=j.plan_key ^ j.spec_hash.rotate_left(1);
-        let r = super::precompile::shared::guard::compute(key,||translate_kept(j.addr, &j.insts, &j.plan, j.plan_key, j.spec_hash, &j.spec, j.key_spec).and_then(|tr| super::exec::precompile_translation(&tr, j.addr).ok_or_else(|| "pipeline creation failed".to_string())));
+        let r = super::precompile::shared::guard::build(key,||translate_kept(j.addr, &j.insts, &j.plan, j.plan_key, j.spec_hash, &j.spec, j.key_spec).and_then(|tr| super::exec::precompile_translation(&tr, j.addr).ok_or_else(|| "pipeline creation failed".to_string())));
         match r {
             Ok(_) => {
                 FMT_STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -8711,11 +8711,14 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
             FAILED.lock().as_ref().and_then(|m| m.get(&key)).map(|e| Err(e.to_string()))
         },
         || {
-            translate_now(addr, insts, plan, plan_key, spec_hash, spec, key_spec).inspect_err(|e| {
+            let translate=||translate_now(addr, insts, plan, plan_key, spec_hash, spec, key_spec).inspect_err(|e| {
                 // (Saved to be looked at: what it draws is missing.)
                 let _ = super::capture::save_program(addr);
                 FAILED.lock().get_or_insert_with(HashMap::new).insert(key, e.as_str().into());
-            })
+            });
+            if super::precompile::shared::guard::is_speculating() {
+                super::precompile::shared::guard::build(plan_key ^ spec_hash.rotate_left(1),translate)
+            } else {translate()}
         },
     )
 }

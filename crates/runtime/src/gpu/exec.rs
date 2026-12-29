@@ -6802,7 +6802,7 @@ pub fn precompile(p: &Prepared) -> Option<bool> {
         return Some(false);
     }
     let created = std::cell::Cell::new(false);
-    let r = compute_pipe_with(&p.tr.0, p.addr, &created, false);
+    let r = super::precompile::shared::guard::build(p.tr.key,||compute_pipe_with(&p.tr.0, p.addr, &created, false));
     if compile_trace() && created.get() {
         let key = push_key(p.tr.key, push_fits(&[p]));
         AHEAD_KEYS.lock().get_or_insert_with(HashSet::new).insert(key);

@@ -534,7 +534,7 @@ fn live_code(h: u64) {
         super::trcache::wait_backlog(32);
         let t = std::time::Instant::now();
         let key=super::shaders::key_for_spec(h,&spec);
-        let made = shared::guard::compute(key,||super::shaders::translate_code_for_spec(&code, h, spec).map(|tr| {
+        let made = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).map(|tr| {
             let made = super::exec::compute_live_ahead(&tr);
             if !super::exec::compute_pipe_ready(&tr) {
                 super::shaders::release_unused(tr);
@@ -1962,7 +1962,7 @@ fn run(addr: u64) {
             if result.is_ok(){super::before_play::note_prepared(id,('c',key));}
             result
         });
-        let r=shared::guard::compute(translation_key,compile);
+        let r=shared::guard::build(translation_key,compile);
         match r {
             Ok(true) => {
                 DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -2083,7 +2083,7 @@ fn run_code(h: u64) {
             if TR_ONLY.load(Ordering::Relaxed) {
                 super::trcache::wait_backlog(32);
                 let key=super::shaders::key_for_spec(h,&spec);
-                if let Ok(tr) = shared::guard::compute(key,||super::shaders::translate_code_for_spec(&code, h, spec)) {
+                if let Ok(tr) = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec)) {
                     super::shaders::release_unused(tr);
                     TR_AHEAD[0].fetch_add(1, Ordering::Relaxed);
                     TR_AHEAD[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2091,7 +2091,7 @@ fn run_code(h: u64) {
                 continue;
             }
             let key=super::shaders::key_for_spec(h,&spec);
-            let r = shared::guard::compute(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string())));
+            let r = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string())));
             match r {
                 Ok(true) => {
                     DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -2509,7 +2509,7 @@ fn rebuild_cs(h: u64) -> Option<bool> {
     for spec in specs {
         super::trcache::wait_backlog(32);
         let key=super::shaders::key_for_spec(h,&spec);
-        if let Ok(m) = shared::guard::compute(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(||"pipeline creation failed".to_string()))) {
+        if let Ok(m) = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(||"pipeline creation failed".to_string()))) {
             made = Some(made.unwrap_or(false) | m);
         }
     }

@@ -344,7 +344,7 @@ fn worker() {
 /// Does a job counted in `RUNNING`.
 fn take(job: Job) {
     // A panic must not end the worker (its jobs would wait forever).
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::precompile::shared::guard::speculating(|| match job {
         Job::Regs(slot) => run(&slot),
         Job::Prepared(p, _) => {
             compile(&p);
@@ -352,7 +352,7 @@ fn take(job: Job) {
         }
         Job::Batched(slot) => run_batched(&slot),
         Job::Draw(d) => super::holes::scanned(|| run_draw(&d.0, d.1.as_deref(), &d.2)),
-    }));
+    })));
     FINISHED.fetch_add(1, Ordering::Relaxed);
     RUNNING.fetch_sub(1, Ordering::Relaxed);
 }
@@ -619,7 +619,7 @@ fn run_batched(slot: &Arc<Slot>) {
 fn run_batched_rt(addr: u64, code_hash: u64, spec: rdna::translate::Spec) {
     let t = std::time::Instant::now();
     let key=shaders::key_for_spec(code_hash,&spec);
-    let made=super::precompile::shared::guard::compute(key,|| {
+    let made=super::precompile::shared::guard::build(key,|| {
         let tr=shaders::translate_code_at(addr,code_hash,spec)?;
         super::exec::precompile_translation(&tr,addr).ok_or_else(||"pipeline creation failed".to_string())
     });

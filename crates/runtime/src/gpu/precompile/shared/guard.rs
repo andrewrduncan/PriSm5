@@ -70,6 +70,16 @@ impl Journal for RuntimeJournal {
         })
     }
 }
+thread_local! {static SPECULATIVE:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};}
+fn with_speculation<T>(on:bool,work:impl FnOnce()->T)->T {
+    struct Restore(bool);
+    impl Drop for Restore {fn drop(&mut self){SPECULATIVE.with(|s|s.set(self.0));}}
+    let _restore=Restore(SPECULATIVE.with(|s|s.replace(on)));
+    work()
+}
+pub(crate) fn speculating<T>(work:impl FnOnce()->T)->T {with_speculation(true,work)}
+pub(crate) fn is_speculating()->bool {SPECULATIVE.with(|s|s.get())}
+
 static ACTIVE:parking_lot::Mutex<Option<std::sync::Arc<Guard<RuntimeJournal>>>>=parking_lot::Mutex::new(None);
 fn active()->io::Result<std::sync::Arc<Guard<RuntimeJournal>>> {
     let mut g=ACTIVE.lock();
@@ -85,7 +95,7 @@ pub(crate) fn runtime_allows(id:u64)->bool {
 }
 pub(crate) fn run_runtime<T>(id:u64,work:impl FnOnce()->T,success:impl FnOnce(&T)->bool)->Result<T,Error> {
     let g=active().map_err(Error::Journal)?;
-    let result=g.run(id,work,success);
+    let result=g.run(id,||with_speculation(false,work),success);
     if let Err(e)=&result {
         match e {
             Error::Journal(e)=>crate::warn!("shader preparation: entry {id:016x} has no durable attempt record ({:?}); not compiled",e.kind()),
@@ -97,11 +107,19 @@ pub(crate) fn run_runtime<T>(id:u64,work:impl FnOnce()->T,success:impl FnOnce(&T
     result
 }
 
-/// Every speculative compute build, regardless of where its settings came
+/// Every speculative shader build, regardless of where its settings came
 /// from, has the same durable guard. Ordinary dispatch does not call this.
-pub(crate) fn compute<T>(translation_key:u64,work:impl FnOnce()->Result<T,String>)->Result<T,String> {
+pub(crate) fn build<T>(translation_key:u64,work:impl FnOnce()->Result<T,String>)->Result<T,String> {
     let id=super::reconcile::compute_id(translation_key);
     run_runtime(id,work,|r|r.is_ok()).unwrap_or_else(|e|Err(format!("preparation guard: {e:?}")))
+}
+
+/// The full native graphics key includes both stages and fixed-function state.
+pub(crate) fn graphics<T>(key:u64,work:impl FnOnce()->Result<T,String>)->Result<T,String> {
+    use std::hash::{Hash,Hasher};
+    let mut h=std::collections::hash_map::DefaultHasher::new();
+    [0x67524543,key as u32,(key>>32)as u32].as_slice().hash(&mut h);
+    run_runtime(h.finish(),work,|r|r.is_ok()).unwrap_or_else(|e|Err(format!("preparation guard: {e:?}")))
 }
 
 #[cfg(test)]
@@ -143,21 +161,33 @@ mod tests {
     }
     impl Drop for Temp {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
     #[test]
+    fn speculative_scope_restores_nested_and_panicked_work() {
+        assert!(!is_speculating());
+        speculating(|| {
+            assert!(is_speculating());
+            with_speculation(false,||assert!(!is_speculating()));
+            assert!(is_speculating());
+        });
+        assert!(!is_speculating());
+        let _=std::panic::catch_unwind(||speculating(||panic!("scope test")));
+        assert!(!is_speculating(),"ordinary dispatch must never inherit speculative policy");
+    }
+    #[test]
     #[ignore="child of unlisted_compute_death_is_not_retried; no game or GPU"]
     fn unlisted_compute_child() {
         let path=PathBuf::from(std::env::var_os("PRISM_UNLISTED_STORE").expect("child store"));
         crate::gpu::precompile::set_store(path.join("shader-specs.txt"));
         assert!(!crate::gpu::precompile::shared::loading::has_list());
         if std::env::var("PRISM_UNLISTED_PHASE").as_deref()==Ok("crash") {
-            let _:Result<(),String>=compute(0x1234,||std::process::exit(86));
+            let _:Result<(),String>=build(0x1234,||std::process::exit(86));
             panic!("first unlisted build must enter the work");
         }
         let journal=path.join("built-ahead.txt");
         let before=std::fs::read(&journal).unwrap();
-        let retry:Result<(),String>=compute(0x1234,||std::process::exit(89));
+        let retry:Result<(),String>=build(0x1234,||std::process::exit(89));
         assert!(retry.as_ref().is_err_and(|e|e.contains("Quarantined")));
         assert_eq!(std::fs::read(&journal).unwrap(),before);
-        assert_eq!(compute(0x1235,||Ok(true)),Ok(true),"another version must remain buildable");
+        assert_eq!(build(0x1235,||Ok(true)),Ok(true),"another version must remain buildable");
     }
     #[test]
     fn unlisted_compute_death_is_not_retried() {
