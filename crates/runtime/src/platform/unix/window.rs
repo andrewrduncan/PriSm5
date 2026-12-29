@@ -236,6 +236,10 @@ impl State {
                     let ctrl = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
                     let alt = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD);
                     let vk = virtual_key(k).unwrap_or(0);
+                    if !alt && crate::gpu::buildfirst::key_down(vk, repeat) {
+                        self.swallowed.insert(k);
+                        continue;
+                    }
                     if crate::hle::libs::ime_dialog::key_down(vk, repeat, ctrl, k as u16) {
                         if !crate::hle::libs::ime_dialog::active() {
                             self.swallowed.insert(k);

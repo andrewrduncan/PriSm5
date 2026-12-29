@@ -116,6 +116,37 @@ pub fn continue_now() -> bool {
     true
 }
 
+pub fn key_down(vk: u8, repeat: bool) -> bool {
+    !crate::panel::active() && vk == 0x0d && !repeat && continue_now()
+}
+
+#[derive(Default)]
+struct PadAction { previous: u32, swallowed: u32 }
+impl PadAction {
+    fn step(&mut self, held: bool, panel: bool, buttons: u32) -> (bool, bool) {
+        let pressed = buttons & !self.previous;
+        self.previous = buttons;
+        self.swallowed &= buttons;
+        if self.swallowed != 0 { return (false, true); }
+        if held && !panel && pressed & 1 != 0 {
+            self.swallowed = buttons;
+            return (true, true);
+        }
+        (false, false)
+    }
+}
+
+/// Confirm is consumed before the title's dialogs see it, until every held button is released.
+pub fn pad_input(buttons: u32) -> bool {
+    static ACTION: Mutex<PadAction> = Mutex::new(PadAction { previous: 0, swallowed: 0 });
+    let (skip, taken) = ACTION.lock().step(held(), crate::panel::active(), buttons);
+    if skip {
+        crate::input::swallow_pad(buttons);
+        continue_now();
+    }
+    taken
+}
+
 /// A title thread stops at a frame boundary. The vblank and input threads remain free to draw
 /// progress and accept Go on now; other title threads can still hand over more objects.
 pub fn boundary() {
@@ -299,8 +330,23 @@ mod tests {
     }
 
     #[test]
+    fn confirm_requires_a_fresh_press_and_is_kept_until_release() {
+        let mut a = PadAction::default();
+        assert_eq!(a.step(false, false, 1), (false, false));
+        assert_eq!(a.step(true, false, 1), (false, false), "held before pause");
+        assert_eq!(a.step(true, false, 0), (false, false));
+        assert_eq!(a.step(true, true, 1), (false, false), "panel has priority");
+        a.step(true, false, 0);
+        assert_eq!(a.step(true, false, 1), (true, true));
+        assert_eq!(a.step(false, false, 1), (false, true), "no confirm leaks into a dialog after resuming");
+        assert_eq!(a.step(false, false, 0), (false, false));
+        assert_eq!(a.step(false, false, 1), (false, false), "normal input after release");
+    }
+
+    #[test]
     fn needed_pipeline_takes_precedence_even_during_the_startup_pause() {
         let mut b = Batch::new([(1, 100)]);
+        b.paused = true;
         assert!(b.take(Some(u64::MAX), 16, true).is_none());
         assert_eq!(b.take(Some(u64::MAX), 16, false), Some((1, 100)));
     }

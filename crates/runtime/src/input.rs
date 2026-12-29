@@ -1372,6 +1372,10 @@ pub fn pad_state() -> PadState {
     static SCRIPT_KEPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     // (Both see every poll: each keeps the buttons held from before it opened from being a
     // press. The save list: Load Game's characters, `hle::libs::savedata`.)
+    if crate::gpu::buildfirst::pad_input(phys | script_bits) {
+        SCRIPT_KEPT.store(script_bits, Relaxed);
+        return PadState::default();
+    }
     let ime = crate::hle::libs::ime_dialog::pad_input(phys | script_bits, lx, ly);
     let list = crate::hle::libs::savedata::list_pad_input(phys | script_bits, lx, ly);
     // (The port's Advanced Settings panel likewise while it is open: `panel`. It also sees the

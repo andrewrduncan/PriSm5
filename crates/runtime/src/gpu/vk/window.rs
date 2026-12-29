@@ -417,6 +417,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if repeat && IME_SWALLOW.load(Ordering::Relaxed) == wp as u32 {
                     return 0;
                 }
+                if crate::gpu::buildfirst::key_down(wp as u8, repeat) {
+                    IME_SWALLOW.store(wp as u32, Ordering::Relaxed);
+                    return 0;
+                }
                 let ctrl = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
                 if crate::hle::libs::ime_dialog::key_down(wp as u8, repeat, ctrl, ((lp >> 16) & 0x1FF) as u16) {
                     crate::input::note_device(crate::input::DEVICE_KBM);
