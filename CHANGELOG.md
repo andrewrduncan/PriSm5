@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.2.10
+
+Grand Theft Auto VI runs faster and draws its opening films much closer to the PS5, and the shader notice now tells you what is really being built.
+
+The first start of each game after this update takes longer, because its shaders are prepared again once.
+
+### Grand Theft Auto VI
+
+- The film in the parole office runs at about 18 to 19 frames a second on an RX 9070 XT, up from about 10. The scenes after it are
+  still slow (5 to 14), and so is play.
+- In some starts the prison cell ran at half speed, about 6 frames a second instead of 11. Game memory was given back while
+  ray tracing was still reading it. That is fixed.
+- The light in the parole office and the water are right again.
+- Heads, hands or clothes could be missing for a whole film. A likely cause is repaired, but we have not proven the cure yet
+  ([#94](https://github.com/andrewrduncan/PriSm5/issues/94)).
+- Known problem, not new: now and then the game loads its world too late. People have no faces and places are empty. Quitting and
+  starting again usually helps.
+
+### Shaders
+
+- The shader notice shows how many shaders are to be built, counts only those, and closes when the last one is done.
+- **Shader progress** in the settings has three choices: **Building only**, **Loading and building**, or **Off**.
+- Preparing a game's shaders before play now builds the graphics shaders too, and large shaders are built side by side.
+
+### Pause
+
+- A game now stops, sound included, while PriSm5's settings are open over it. Turn off **Pause while this panel is open** for online play.
+- **Pause when another app is in front** does the same when you switch away from the game. It is off unless you turn it on.
+
+### Sound
+
+- Deep bass from a game's surround mix is no longer lost on stereo output.
+
+### Mac
+
+- Gran Turismo 7 reaches about 22 frames a second while driving (from about 7) and NBA 2K27 about 23 in a match (from about 12), on an M4 Max.
+
 ## 0.2.9
 
 Starting a second game no longer takes away the first game's saves. If that happened to you, update before you play on.
