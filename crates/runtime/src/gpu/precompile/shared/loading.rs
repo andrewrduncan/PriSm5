@@ -431,6 +431,12 @@ pub(crate) fn rank(h: u64) -> Option<u32> {
         .min()
 }
 
+// Mode 2 was selected for the sender's viewport-clamp capability. Match the
+// ordinary draw path on the recipient; mode 1 is guest-requested no clipping.
+fn local_depth_clamp(recorded: u8, viewport_clamp: bool) -> u8 {
+    if recorded == 2 && !viewport_clamp {0} else {recorded}
+}
+
 fn valid_state(s: &wire::GraphicsState) -> Option<crate::gpu::exec::GfxState> {
     let valid = |raw: u32, depth: bool| {
         raw == 0
@@ -449,7 +455,7 @@ fn valid_state(s: &wire::GraphicsState) -> Option<crate::gpu::exec::GfxState> {
         masks: s.masks,
         depth: s.depth as i32,
         topology_class: s.topology,
-        depth_clamp: s.depth_clamp,
+        depth_clamp: local_depth_clamp(s.depth_clamp, crate::gpu::hal::caps().viewport_clamp),
         fill: s.fill,
     })
 }
@@ -717,6 +723,24 @@ fn install_graphics(catalog: &Catalog, i: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recipient_depth_clamp_matches_ordinary_draws() {
+        for clip in [0,1 << 16,1 << 26,1 << 27] {
+            for over in [0,1 << 16] {
+                for sender in [false,true] {
+                    for recipient in [false,true] {
+                        let recorded=crate::gpu::exec::draw::depth_mode_of(clip,over,sender);
+                        // An incapable sender cannot record the absent guest
+                        // clamp bit. The reverse direction is fully known.
+                        if sender || !recipient {
+                            assert_eq!(local_depth_clamp(recorded,recipient),
+                                crate::gpu::exec::draw::depth_mode_of(clip,over,recipient));
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn package_version_orders_lists_without_discarding_unchanged_code() {
         let entries = [("A", "1", "old"), ("B", "2", "other"), ("A", "2", "new")];
