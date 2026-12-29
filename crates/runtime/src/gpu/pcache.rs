@@ -145,13 +145,41 @@ static STATS_VARIANT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 // Ahead memory, file reads, and missing/failed reads. Each row is calls, bytes and ns.
 static PB_READS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
 
+/// Follow a validated archive receipt when present. A new native write publishes a loose
+/// receipt; otherwise a missing loose file can recover from its current scoped bundle.
+fn read_native(path: &Path) -> std::io::Result<Vec<u8>> {
+    if let Some(result)=presence::preferred_bundle_read(path){return result;}
+    match std::fs::read(path) {
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => presence::bundle_read(path).unwrap_or(Err(e)),
+        result=>result,
+    }
+}
+fn native_prefix(path: &Path, count: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    if let Some(result)=presence::preferred_bundle_prefix(path,count){return result;}
+    match std::fs::File::open(path) {
+        Ok(mut file)=>{let mut bytes=vec![0u8;count];file.read_exact(&mut bytes)?;Ok(bytes)},
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>presence::bundle_prefix(path,count).unwrap_or(Err(e)),
+        Err(e)=>Err(e),
+    }
+}
+fn native_present(path: &Path) -> bool {
+    path.exists() || presence::bundle_prefix(path,0).is_some_and(|r|r.is_ok())
+}
+
+fn native_origin(path: &Path) -> std::io::Result<(Vec<u8>,bool)> {
+    if let Some(result)=presence::preferred_bundle_read(path){return result.map(|b|(b,false));}
+    super::trcache::read_file_origin(path).or_else(|e| {
+        if e.kind()==std::io::ErrorKind::NotFound {presence::bundle_read(path).map(|r|r.map(|b|(b,false))).unwrap_or(Err(e))} else {Err(e)}
+    })
+}
 fn pb_read(path: &Path) -> std::io::Result<Vec<u8>> {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("DS_PIPELINE_READ_TIMING").as_deref() == Ok("1")) {
-        return super::trcache::read_file(path);
+        return native_origin(path).map(|(bytes,_)|bytes);
     }
     let began = std::time::Instant::now();
-    let result = super::trcache::read_file_origin(path);
+    let result = native_origin(path);
     let (class, len) = match &result {
         Ok((bytes, true)) => (0, bytes.len()),
         Ok((bytes, false)) => (1, bytes.len()),
@@ -164,7 +192,7 @@ fn pb_read(path: &Path) -> std::io::Result<Vec<u8>> {
     if wall.as_millis() >= 10 {
         crate::info!("pipeline binary read: {} {len} bytes {:.2} ms ({})",
             path.file_name().unwrap_or_default().to_string_lossy(), wall.as_secs_f64() * 1000.0,
-            ["ahead", "file", "failed"][class]);
+            ["ahead", "store", "failed"][class]);
     }
     result.map(|(bytes, _)| bytes)
 }
@@ -195,9 +223,8 @@ fn contract_path(p: &Path, global: &[u8]) -> PathBuf {
 
 /// `p`, or its `contract_path` where `p` is another feature set's.
 fn own_path(p: PathBuf, global: &[u8]) -> PathBuf {
-    let mut head = vec![0u8; 12 + global.len()];
-    let read = std::fs::File::open(&p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
-    if read.is_ok() && other_contract(&head, global) { contract_path(&p, global) } else { p }
+    let head = native_prefix(&p,12+global.len());
+    if head.is_ok_and(|head|other_contract(&head,global)) { contract_path(&p, global) } else { p }
 }
 
 thread_local! {
@@ -335,7 +362,7 @@ fn block(h: u64) -> Option<Arc<Vec<u8>>> {
     if let Some((_, b)) = BLOCKS.lock().iter().find(|(k, _)| *k == h) {
         return Some(b.clone());
     }
-    let data = std::fs::read(block_path(DIR.get()?, h)).ok()?;
+    let data = read_native(&block_path(DIR.get()?, h)).ok()?;
     if hash64(&data) != h {
         return None;
     }
@@ -735,7 +762,7 @@ fn with_cache_mode<T>(kind: char, key: u64, probe: bool, create: impl FnOnce(vk:
     let mut t = t;
     LAPS[7].fetch_add(1, Ordering::Relaxed);
     let path = DIR.get().map(|dir| dir.join(format!("{kind}{key:016x}.bin")));
-    let file = path.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    let file = path.as_ref().and_then(|p| read_native(p).ok()).unwrap_or_default();
     lap(6, &mut t);
     let whole = !file.starts_with(MAGIC);
     // (Taken out of the thread's slot while in use: `create` may make
@@ -831,10 +858,10 @@ pub fn stored_cheap(kind: char, key: u64) -> bool {
     if let Some(pb) = &ctx().pbin {
         BIN_DIR.get().is_some_and(|dir| {
             let p = own_path(dir.join(format!("{kind}{key:016x}.pb")), &pb.global);
-            std::fs::File::open(p).is_ok_and(|file| compatible_pb_header(file, &pb.global))
+            native_prefix(&p,12+pb.global.len()).is_ok_and(|bytes| compatible_pb_header(std::io::Cursor::new(bytes),&pb.global))
         })
     } else {
-        DIR.get().is_some_and(|dir| dir.join(format!("{kind}{key:016x}.bin")).exists())
+        DIR.get().is_some_and(|dir| native_present(&dir.join(format!("{kind}{key:016x}.bin"))))
     }
 }
 
@@ -1668,7 +1695,7 @@ fn create_pipeline_now(
     };
     let mut path = BIN_DIR.get().map(|dir| dir.join(format!("{kind}{key:016x}.pb")));
     // The cheaper live form first, for a pipeline the store holds (`cheap_first`).
-    if cheap_first() && !NO_CHEAP.load(Ordering::Relaxed) && path.as_ref().is_some_and(|p| p.exists()) && !sim_refuse() {
+    if cheap_first() && !NO_CHEAP.load(Ordering::Relaxed) && path.as_ref().is_some_and(|p| native_present(p)) && !sim_refuse() {
         let t = std::time::Instant::now();
         CREATING.fetch_add(1, Ordering::Relaxed);
         let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None, fail_on_compile: true });
@@ -2026,7 +2053,7 @@ fn shared_to_remove(files: &[(String, std::time::SystemTime)], now: std::time::S
     out
 }
 fn load_shared_at(path: &Path) -> Option<Vec<u8>> {
-    let mut b = std::fs::read(path).ok()?;
+    let mut b = read_native(path).ok()?;
     if b.len() < 8 {
         return None;
     }

@@ -49,7 +49,11 @@ fn stamp(path: &Path) -> Option<Stamp> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Receipt { scope: String, file: Name, stamp: Stamp, dependencies: Vec<Name> }
+struct Receipt {
+    scope: String, file: Name, stamp: Stamp, dependencies: Vec<Name>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    bundle: Option<dsconfig::shader_waves::Location>,
+}
 
 #[derive(Clone)]
 struct Config {
@@ -81,7 +85,7 @@ impl Config {
         let scope = dsconfig::sha::hex(&digest.finish().ok()?);
         let c = ctx();
         let p = unsafe { c.instance.get_physical_device_properties(c.pdev) };
-        Some(Self { cache, binaries, journal, head, scope, global: c.pbin.as_ref().map(|p| p.global.clone()), vendor: p.vendor_id, device: p.device_id, uuid: p.pipeline_cache_uuid, migrate, bundles: None })
+        Some(Self { cache, binaries, journal, head, scope, global: c.pbin.as_ref().map(|p| p.global.clone()), vendor: p.vendor_id, device: p.device_id, uuid: p.pipeline_cache_uuid, migrate, bundles: current_bundles() })
     }
     fn path(&self, n: &Name) -> PathBuf { (if n.binary { &self.binaries } else { &self.cache }).join(&n.name) }
     fn name(&self, p: &Path) -> Option<Name> {
@@ -89,6 +93,89 @@ impl Config {
         let n = Name { binary, name: p.file_name()?.to_str()?.to_owned() };
         n.valid().then_some(n)
     }
+    fn member(&self, n: &Name) -> String { format!("{}/{}",if n.binary {"binaries"} else {"pipelines"},n.name) }
+    fn bundled(&self, n: &Name) -> Option<dsconfig::shader_waves::Location> {
+        self.bundles.as_ref()?.location(&self.scope,&self.member(n)).cloned()
+    }
+    fn source_stamp(&self, n: &Name, bundle: Option<&dsconfig::shader_waves::Location>, stats: &mut HashMap<PathBuf,Option<Stamp>>) -> Option<Stamp> {
+        let path = if let Some(l)=bundle {
+            if self.bundled(n).as_ref()!=Some(l) { return None; }
+            self.bundles.as_ref()?.archive_path(l).ok()?
+        } else { self.path(n) };
+        *stats.entry(path.clone()).or_insert_with(||stamp(&path))
+    }
+    fn receipt_current(&self, r: &Receipt, stats: &mut HashMap<PathBuf,Option<Stamp>>) -> bool {
+        r.scope==self.scope && self.source_stamp(&r.file,r.bundle.as_ref(),stats)==Some(r.stamp)
+    }
+    fn backing(&self, n: &Name) -> Option<(Stamp,Option<dsconfig::shader_waves::Location>)> {
+        match std::fs::symlink_metadata(self.path(n)) {
+            Ok(_) => Some((stamp(&self.path(n))?,None)),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound => {
+                let l=self.bundled(n)?;
+                let st=self.source_stamp(n,Some(&l),&mut HashMap::new())?;
+                Some((st,Some(l)))
+            },
+            Err(_)=>None,
+        }
+    }
+    fn payload_size(&self, n: &Name) -> Option<u64> {
+        let(st,bundle)=self.backing(n)?; Some(bundle.map_or(st.bytes,|l|l.bytes))
+    }
+    fn receipt(&self, n: Name, dependencies: Vec<Name>) -> Option<Receipt> {
+        let (stamp,bundle)=self.backing(&n)?;
+        Some(Receipt{scope:self.scope.clone(),file:n,stamp,dependencies,bundle})
+    }
+    fn read_name(&self, n: &Name) -> Option<Vec<u8>> {
+        let (_,bundle)=self.backing(n)?;
+        match bundle {
+            Some(l)=>self.bundles.as_ref()?.read_location(&l).ok(),
+            None=>read(&self.path(n)),
+        }
+    }
+    fn shared(&self, n: &Name) -> Option<Vec<u8>> {
+        let mut bytes=self.read_name(n)?;
+        let end=bytes.len().checked_sub(8)?;
+        if fnv64(&bytes[..end])!=u64::from_le_bytes(bytes[end..].try_into().ok()?) {return None;}
+        bytes.truncate(end); Some(bytes)
+    }
+
+}
+
+fn current_bundles() -> Option<Arc<dsconfig::shader_waves::Store>> {
+    if std::env::var("DS_SHADER_WAVES").ok().as_deref()==Some("0") {return None;}
+    let root=crate::gpu::precompile::store_dir()?;
+    let (title,version)=dsconfig::game::param_from(crate::game::source()).ok()?;
+    match dsconfig::shader_waves::Store::open(&root,&title,&version) {
+        Ok(store)=>Some(Arc::new(store)),
+        Err(e)=>{crate::warn!("shader wave index unavailable ({e}); using individual files");None},
+    }
+}
+
+/// Used only after an ordinary native-file read reports NotFound. Replay still checks its
+/// own driver, native creation fingerprint and checksum after the archive's content hash.
+pub(super) fn bundle_read(path: &Path) -> Option<std::io::Result<Vec<u8>>> {
+    let c=config()?;let n=c.name(path)?;let store=c.bundles.as_ref()?;
+    let l=store.location(&c.scope,&c.member(&n))?;
+    Some(store.read_location(l))
+}
+pub(super) fn bundle_prefix(path: &Path, count: usize) -> Option<std::io::Result<Vec<u8>>> {
+    let c=config()?;let n=c.name(path)?;let store=c.bundles.as_ref()?;
+    store.location(&c.scope,&c.member(&n))?;
+    Some(store.read_prefix(&c.scope,&c.member(&n),count))
+}
+
+fn preferred_bundle(path: &Path) -> Option<(Config,dsconfig::shader_waves::Location)> {
+    let c=config()?;let name=c.name(path)?;
+    let r=INDEX.lock().as_ref()?.files.get(&name)?.clone();
+    if !c.receipt_current(&r,&mut HashMap::new()){return None;}
+    let l=r.bundle?;Some((c,l))
+}
+pub(super) fn preferred_bundle_read(path: &Path) -> Option<std::io::Result<Vec<u8>>> {
+    let(c,l)=preferred_bundle(path)?;Some(c.bundles.as_ref()?.read_location(&l))
+}
+pub(super) fn preferred_bundle_prefix(path: &Path, count: usize) -> Option<std::io::Result<Vec<u8>>> {
+    let(c,_)=preferred_bundle(path)?;let n=c.name(path)?;
+    Some(c.bundles.as_ref()?.read_prefix(&c.scope,&c.member(&n),count))
 }
 
 /// The complete native creation contract belongs in the same journal header as the
@@ -169,12 +256,11 @@ fn validate(c: &Config, name: &Name, bytes: &[u8], known: impl Fn(&Name) -> Opti
                 super::super::vk::pbin::Part::Own(_, data) if !data.is_empty() => {},
                 super::super::vk::pbin::Part::Shared(key, hash) => {
                     let dep = Name { binary: true, name: shared_name(global, &key, hash) };
-                    let path = c.path(&dep);
-                    let st = stamp(&path)?;
-                    if !known(&dep).is_some_and(|r| r.scope == c.scope && r.stamp == st) {
-                        let d = load_shared_at(&path)?;
+                    let (st,bundle) = c.backing(&dep)?;
+                    if !known(&dep).is_some_and(|r| r.scope == c.scope && r.stamp == st && r.bundle == bundle) {
+                        let d = c.shared(&dep)?;
                         if hash.is_some_and(|h| fnv64(&d) != h) { return None; }
-                        extra.push(Receipt { scope: c.scope.clone(), file: dep.clone(), stamp: st, dependencies: Vec::new() });
+                        extra.push(Receipt { scope: c.scope.clone(), file: dep.clone(), stamp: st, dependencies: Vec::new(), bundle: bundle.clone() });
                     }
                     dependencies.push(dep);
                 },
@@ -190,12 +276,12 @@ fn validate(c: &Config, name: &Name, bytes: &[u8], known: impl Fn(&Name) -> Opti
             let n = u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) as usize;
             let h = u64::from_le_bytes(bytes.get(16..24)?.try_into().ok()?);
             let dep = Name { binary: false, name: format!("{h:016x}.blk") };
-            let st = stamp(&c.path(&dep))?;
+            let (st,bundle) = c.backing(&dep)?;
             let rest = bytes.get(HEADER..)?;
-            if o > rest.len() || st.bytes != n as u64 { return None; }
-            let trusted = known(&dep).is_some_and(|r| r.scope == c.scope && r.stamp == st);
+            if o > rest.len() || c.payload_size(&dep)? != n as u64 { return None; }
+            let trusted = known(&dep).is_some_and(|r| r.scope == c.scope && r.stamp == st && r.bundle == bundle);
             let block = if !trusted || o < 32 {
-                let b = read(&c.path(&dep))?;
+                let b = c.read_name(&dep)?;
                 if b.len() != n || hash64(&b) != h { return None; }
                 Some(b)
             } else { None };
@@ -206,7 +292,7 @@ fn validate(c: &Config, name: &Name, bytes: &[u8], known: impl Fn(&Name) -> Opti
                 prefix.copy_from_slice(first.get(..32)?);
             }
             total = rest.len().checked_add(n)?;
-            if !trusted { extra.push(Receipt { scope: c.scope.clone(), file: dep.clone(), stamp: st, dependencies: Vec::new() }); }
+            if !trusted { extra.push(Receipt { scope: c.scope.clone(), file: dep.clone(), stamp: st, dependencies: Vec::new(), bundle: bundle.clone() }); }
             dependencies.push(dep);
         } else { prefix.copy_from_slice(bytes.get(..32)?); total = bytes.len(); }
         let word = |at| Some(u32::from_le_bytes(prefix.get(at..at+4)?.try_into().ok()?));
@@ -214,7 +300,7 @@ fn validate(c: &Config, name: &Name, bytes: &[u8], known: impl Fn(&Name) -> Opti
             || word(4)? != 1 || word(8)? != c.vendor || word(12)? != c.device
             || prefix.get(16..32)? != c.uuid { return None; }
     }
-    extra.push(Receipt { scope: c.scope.clone(), file: name.clone(), stamp: stamp(&c.path(name))?, dependencies });
+    extra.push(c.receipt(name.clone(),dependencies)?);
     Some(extra)
 }
 
@@ -236,41 +322,44 @@ pub(super) fn touched(path: &Path) {
     let Some(name) = c.name(path) else { return };
     let r = INDEX.lock().as_ref().and_then(|s| s.files.get(&name).cloned());
     if let (Some(mut r), Some(st)) = (r, stamp(path)) {
-        if st.bytes == r.stamp.bytes { r.stamp = st; publish(&c, r); }
+        if r.bundle.is_none() && st.bytes == r.stamp.bytes { r.stamp = st; publish(&c, r); }
     }
 }
 
 fn scan(c: &Config, known: &HashMap<Name, Receipt>) -> Option<(HashSet<(char,u64)>, Vec<Receipt>, usize)> {
     let dir = if c.global.is_some() { &c.binaries } else { &c.cache };
-    let entries = match std::fs::read_dir(dir) {
-        Ok(r) => r,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some((HashSet::new(), Vec::new(), 0)),
-        Err(_) => return None,
-    };
-    let mut present = HashSet::new();
-    let mut learned = Vec::new();
-    let mut opens = 0;
-    let mut stats = HashMap::<Name, Option<Stamp>>::new();
-    for e in entries.take(MAX_ROWS * 2) {
-        let e = e.ok()?;
-        let Some(name) = c.name(&e.path()).filter(|n| n.key().is_some()) else { continue };
-        let Some(st) = stamp(&e.path()) else { continue };
-        stats.insert(name.clone(), Some(st));
-        let reusable = known.get(&name).is_some_and(|r| r.scope == c.scope && r.stamp == st
-            && r.dependencies.iter().all(|n| {
-                let now = *stats.entry(n.clone()).or_insert_with(|| stamp(&c.path(n)));
-                known.get(n).is_some_and(|r| r.scope == c.scope && Some(r.stamp) == now)
-            }));
-        if reusable { present.insert(name.key()?); continue; }
-        if !c.migrate { continue; }
-        opens += 1;
-        let Some(bytes) = read(&e.path()) else { continue };
-        if let Some(rows) = validate(c, &name, &bytes, |n| known.get(n).cloned()) {
-            present.insert(name.key()?);
-            learned.extend(rows);
+    let mut names=HashSet::new();
+    match std::fs::read_dir(dir) {
+        Ok(entries)=>for e in entries.take(MAX_ROWS*2) {
+            if let Some(n)=c.name(&e.ok()?.path()).filter(|n|n.key().is_some()){names.insert(n);}
+        },
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        Err(_)=>return None,
+    }
+    if let Some(store)=&c.bundles {
+        for (member,_) in store.members(&c.scope) {
+            let (dir,name)=member.split_once('/')?;
+            let n=Name{binary:dir=="binaries",name:name.into()};
+            if n.valid() && n.key().is_some() && n.binary==c.global.is_some(){names.insert(n);}
+            if names.len()>MAX_ROWS {return None;}
         }
     }
-    Some((present, learned, opens))
+    let mut present=HashSet::new();let mut learned=Vec::new();let mut opens=0;
+    let mut stats=HashMap::<PathBuf,Option<Stamp>>::new();
+    for name in names {
+        let reusable=known.get(&name).is_some_and(|r| c.receipt_current(r,&mut stats)
+            && r.dependencies.iter().all(|n|known.get(n).is_some_and(|r|c.receipt_current(r,&mut stats))));
+        if reusable {present.insert(name.key()?);continue;}
+        // The archive index carries an explicit current scope. Unscoped loose files retain
+        // their existing migration policy; a bundle can recover an interrupted receipt.
+        if !c.migrate && c.bundled(&name).is_none() {continue;}
+        opens+=1;
+        let Some(bytes)=c.read_name(&name)else{continue};
+        if let Some(rows)=validate(c,&name,&bytes,|n|known.get(n).cloned()){
+            present.insert(name.key()?);learned.extend(rows);
+        }
+    }
+    Some((present,learned,opens))
 }
 
 pub(crate) fn snapshot() -> Option<HashSet<(char,u64)>> {
@@ -292,7 +381,7 @@ pub(crate) fn prepared_rows(key: (char,u64)) -> Option<String> {
         let base = if c.global.is_some() { c.binaries.join(format!("{kind}{key:016x}.pb")) } else { c.cache.join(format!("{kind}{key:016x}.bin")) };
         let path = if let Some(global) = &c.global { own_path(base, global) } else { base };
         let Some(name) = c.name(&path) else { continue };
-        let Some(bytes) = read(&path) else { continue };
+        let Some(bytes) = c.read_name(&name) else { continue };
         if let Some(rows) = validate(&c, &name, &bytes, |n| INDEX.lock().as_ref().and_then(|s| s.files.get(n).cloned())) {
             let text = rows.iter().map(line).collect();
             for r in rows { publish(&c, r); }
@@ -389,6 +478,57 @@ mod tests {
         let (keys,_,opens)=scan(&f.c,&known).unwrap();
         assert_eq!((keys.len(),opens),(2,0));
         assert_eq!(f.c.bundles.as_ref().unwrap().read(&f.c.scope,&format!("binaries/{}",a.name)).unwrap(),bytes);
+    }
+
+    fn archive_fixture(f: &mut Fixture, names: &[Name]) {
+        f.c.scope=dsconfig::shader_waves::build_scope(&f.c.head).unwrap();
+        let mut store=dsconfig::shader_waves::Store::open(&f.root,"TEST00001","1").unwrap();
+        let files=names.iter().map(|n|(f.c.member(n),f.c.path(n))).collect::<Vec<_>>();
+        store.pack(&[dsconfig::shader_waves::program_fingerprint(&[7,8,9]).unwrap()],&f.c.scope,&files).unwrap();
+        f.c.bundles=Some(Arc::new(store));
+        for n in names {std::fs::remove_file(f.c.path(n)).unwrap();}
+    }
+    #[test]
+    fn archived_shared_dependencies_and_receipts_survive_restart() {
+        let mut f=fixture();let global=f.c.global.as_ref().unwrap();
+        let data=vec![3u8;SHARED_MIN];let h=fnv64(&data);let key=vec![4u8;8];
+        let dep=Name{binary:true,name:shared_name(global,&key,Some(h))};
+        let mut shared=data.clone();shared.extend_from_slice(&h.to_le_bytes());
+        std::fs::write(f.c.path(&dep),shared).unwrap();
+        let a=Name{binary:true,name:"g0000000000000001.pb".into()};
+        std::fs::write(f.c.path(&a),encode_pb_with(global,1,&[(key,data.clone())],|_,_|true).unwrap()).unwrap();
+        archive_fixture(&mut f,&[a.clone(),dep.clone()]);
+        let (keys,rows,opens)=scan(&f.c,&HashMap::new()).unwrap();
+        assert_eq!((keys.len(),rows.len(),opens),(1,2,1));
+        assert!(rows.iter().all(|r|r.bundle.is_some()));
+        let known=rows.into_iter().map(|r|(r.file.clone(),r)).collect();write_book(&f.c,&known);
+        let loaded=load(&f.c);assert_eq!(loaded.len(),2);
+        assert_eq!(scan(&f.c,&loaded).unwrap().2,0);
+        assert_eq!(f.c.shared(&dep).unwrap(),data);
+        let l=f.c.bundled(&dep).unwrap();let path=f.c.bundles.as_ref().unwrap().archive_path(&l).unwrap();
+        std::fs::write(path,b"broken").unwrap();
+        assert!(scan(&f.c,&loaded).unwrap().0.is_empty());
+    }
+    #[test]
+    fn archived_split_cache_uses_block_payload_length_not_archive_length() {
+        let mut f=fixture();f.c.global=None;
+        let block=vec![17u8;4096];let h=hash64(&block);
+        let dep=Name{binary:false,name:format!("{h:016x}.blk")};
+        std::fs::write(f.c.path(&dep),&block).unwrap();
+        let mut header=Vec::new();
+        for word in [32u32,1,f.c.vendor,f.c.device]{header.extend_from_slice(&word.to_le_bytes());}
+        header.extend_from_slice(&f.c.uuid);header.extend_from_slice(&[5;16]);
+        let mut file=MAGIC.to_vec();file.extend_from_slice(&32u32.to_le_bytes());file.extend_from_slice(&(block.len() as u32).to_le_bytes());file.extend_from_slice(&h.to_le_bytes());file.extend_from_slice(&header);
+        let a=Name{binary:false,name:"c0000000000000001.bin".into()};
+        std::fs::write(f.c.path(&a),&file).unwrap();
+        archive_fixture(&mut f,&[a.clone(),dep.clone()]);
+        let(keys,rows,opens)=scan(&f.c,&HashMap::new()).unwrap();
+        assert_eq!((keys,rows.len(),opens),(HashSet::from([('c',1)]),2,1));
+        let known=rows.into_iter().map(|r|(r.file.clone(),r)).collect();
+        assert_eq!(scan(&f.c,&known).unwrap().2,0);
+        assert_eq!(f.c.read_name(&a).unwrap(),file);assert_eq!(f.c.read_name(&dep).unwrap(),block);
+        let mut other=f.c.clone();other.scope=dsconfig::shader_waves::build_scope("another driver/translator").unwrap();
+        assert!(scan(&other,&known).unwrap().0.is_empty());
     }
 
     #[test]
