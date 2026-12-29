@@ -178,16 +178,17 @@ mod tests {
         let path=PathBuf::from(std::env::var_os("PRISM_UNLISTED_STORE").expect("child store"));
         crate::gpu::precompile::set_store(path.join("shader-specs.txt"));
         assert!(!crate::gpu::precompile::shared::loading::has_list());
+        let key=std::env::var("PRISM_UNLISTED_KEY").ok().map(|v|u64::from_str_radix(&v,16).unwrap()).unwrap_or(0x1234);
         if std::env::var("PRISM_UNLISTED_PHASE").as_deref()==Ok("crash") {
-            let _:Result<(),String>=build(0x1234,||std::process::exit(86));
+            let _:Result<(),String>=build(key,||std::process::exit(86));
             panic!("first unlisted build must enter the work");
         }
         let journal=path.join("built-ahead.txt");
         let before=std::fs::read(&journal).unwrap();
-        let retry:Result<(),String>=build(0x1234,||std::process::exit(89));
+        let retry:Result<(),String>=build(key,||std::process::exit(89));
         assert!(retry.as_ref().is_err_and(|e|e.contains("Quarantined")));
         assert_eq!(std::fs::read(&journal).unwrap(),before);
-        assert_eq!(build(0x1235,||Ok(true)),Ok(true),"another version must remain buildable");
+        assert_eq!(build(key ^ 1,||Ok(true)),Ok(true),"another version must remain buildable");
     }
     #[test]
     fn unlisted_compute_death_is_not_retried() {
@@ -199,6 +200,8 @@ mod tests {
                 .output().unwrap();
             assert_eq!(output.status.code(),Some(expected),"{phase}: {}",String::from_utf8_lossy(&output.stderr));
         }
+        let key=std::env::var("PRISM_UNLISTED_KEY").ok().map(|v|u64::from_str_radix(&v,16).unwrap()).unwrap_or(0x1234);
+        eprintln!("unlisted child: translation {key:016x}, guarded entry {:016x}, first death86, retry skipped, neighbor admitted",super::super::reconcile::compute_id(key));
     }
     #[test]
     fn child_dies_inside_guarded_entry() {
