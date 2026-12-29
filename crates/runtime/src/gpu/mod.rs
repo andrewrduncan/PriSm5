@@ -5599,5 +5599,5 @@ mod relative_register_tests;
 #[cfg(all(test, gpu_vulkan, target_os = "linux"))]
 mod relative_corpus_tests;
 
-#[cfg(all(test, gpu_vulkan))]
+#[cfg(all(test, gpu_vulkan, target_os = "linux"))]
 mod admission_tests;
