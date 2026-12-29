@@ -687,8 +687,19 @@ mod tests {
         r["compute"]["bindings"][0]["sites"] = json!([[7, 0]]);
         assert!(row(&r).is_none());
         let mut r = value();
-        r["compute"]["bindings"][0]["selectors"] = json!(2);
+        r["compute"]["bindings"][0]["selectors"] = json!(4096);
         assert!(row(&r).is_none());
+    }
+    #[test]
+    fn packed_selector_bits_preserve_the_ordinary_key() {
+        // Packed descriptor bits remain part of the ordinary Spec even where
+        // the instruction ignores a lane's selector or uses its pass-through.
+        for bits in [2, 3, 16, 251, 1028] {
+            let mut v=value();
+            v["compute"]["bindings"][0]["selectors"]=json!(bits);
+            let r=row(&v).expect("bounded packed selector bits are recorded facts");
+            assert_eq!(decode_line(&encode_line(&r).unwrap()),Some(r));
+        }
     }
     #[test]
     fn oversized_lines_do_not_swallow_a_following_valid_line() {
