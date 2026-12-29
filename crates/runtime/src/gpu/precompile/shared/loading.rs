@@ -520,7 +520,9 @@ fn stage_spec(
             if p.triangles {
                 rdna::translate::mesh::NGG_TRI_THREADS
             } else {
-                rdna::translate::mesh::NGG_THREADS
+                // Ordinary draws keep the vertex default in their key. The
+                // mesh translator chooses its workgroup width independently.
+                1
             },
             1,
             1,
@@ -862,10 +864,31 @@ mod tests {
             else {
                 panic!("graphics")
             };
+            if vertex.primitive.is_some() && !crate::gpu::hal::caps().mesh_shader {
+                continue;
+            }
             represented += 1;
             assert_eq!(valid_state(&state).unwrap(), old.state);
-            let (expected_vs, mut expected_ps) =
-                super::super::super::gfx_specs(&old, 0, 0).unwrap();
+            // Exact donor records contain donor capability bits. The ordinary
+            // current constructors provide the reference after an update.
+            let donor_vertex = old.vs_seen.exact.as_deref().and_then(Spec::from_words);
+            let mut ordinary = old.clone();
+            ordinary.vs_seen.exact = None;
+            ordinary.vs_seen.learn = rdna::translate::Learn::No;
+            if let Some(ps) = ordinary.ps_seen.as_mut() {
+                ps.exact = None;
+                ps.learn = rdna::translate::Learn::No;
+            }
+            let (mut expected_vs, mut expected_ps) =
+                super::super::super::gfx_specs(&ordinary, 0, 0).unwrap();
+            if let Some(vs) = donor_vertex.filter(|s| s.ngg_mesh) {
+                expected_vs.ngg_mesh = true;
+                expected_vs.cs_local_size = vs.cs_local_size;
+                expected_vs.cs_rsrc2 = vs.cs_rsrc2;
+                expected_vs.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
+                expected_vs.batched = false;
+                expected_vs.addresses = false;
+            }
             // The draw's ps_spec sets this from current device capabilities;
             // legacy preparation's pixel_spec helper predates that repair.
             if let Some(ps) = expected_ps.as_mut() {
@@ -889,6 +912,9 @@ mod tests {
             };
             if actual_vs.as_ref() != Some(&expected_vs) || actual_ps != expected_ps {
                 different += 1;
+                if different <= 3 {
+                    eprintln!("portable mismatch row {row}: vs expected {expected_vs:?} actual {actual_vs:?}; ps expected {expected_ps:?} actual {actual_ps:?}");
+                }
                 continue;
             }
             same += 1;

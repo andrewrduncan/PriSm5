@@ -25,6 +25,7 @@ pub(crate) struct ExportReport {
     pub incompatible: usize,
     pub malformed: usize,
     pub bytes: usize,
+    pub omissions: BTreeMap<String,usize>,
 }
 
 fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
@@ -102,54 +103,75 @@ fn resource(r: &ResSpec, kind: ResKind) -> Option<wire::Resource> {
     })
 }
 
-fn anchored(plan: &Plan, resources: &[ResSpec]) -> Option<Vec<wire::Binding>> {
-    if !plan.errors.is_empty() || plan.resources.len() != resources.len() {
-        return None;
-    }
+fn anchored_checked(plan: &Plan, resources: &[ResSpec]) -> Result<Vec<wire::Binding>, &'static str> {
+    if !plan.errors.is_empty() { return Err("analysis_errors"); }
+    if plan.resources.len() != resources.len() { return Err("resource_count"); }
     let mut sites = vec![Vec::new(); resources.len()];
-    for (&pc, &(r, s)) in &plan.inst_res {
-        sites.get_mut(r)?.push(wire::Site { pc, sampler: false });
-        if let Some(s) = s {
-            sites.get_mut(s)?.push(wire::Site { pc, sampler: true });
+    for (&pc, &(r, sampler)) in &plan.inst_res {
+        sites.get_mut(r).ok_or("resource_index")?.push(wire::Site { pc, sampler: false });
+        if let Some(r) = sampler {
+            sites.get_mut(r).ok_or("sampler_index")?.push(wire::Site { pc, sampler: true });
         }
     }
-    resources
-        .iter()
-        .zip(&plan.resources)
-        .zip(sites)
-        .map(|((r, p), mut sites)| {
-            if sites.is_empty() {
-                return None;
-            }
-            sites.sort_unstable();
-            sites.dedup();
-            Some(wire::Binding {
-                sites,
-                resource: resource(r, p.kind)?,
-            })
-        })
-        .collect()
+    resources.iter().zip(&plan.resources).zip(sites).map(|((r, p), mut sites)| {
+        if sites.is_empty() { return Err("resource_without_instruction_site"); }
+        sites.sort_unstable(); sites.dedup();
+        Ok(wire::Binding { sites, resource: resource(r,p.kind).ok_or("resource_kind_or_abi")? })
+    }).collect()
 }
 
-fn project_bindings(
-    code: &[rdna::Inst],
-    users: u16,
-    base: u16,
-    resources: &[ResSpec],
-    modes: &[(GpuLoads, bool)],
-) -> Option<Vec<wire::Binding>> {
-    // An old key can alias a different load mode's push-layout key. Export only
-    // an unambiguous instruction-to-setting association, never an ordinal guess.
+fn project_bindings_checked(code: &[rdna::Inst], users: u16, base: u16, resources: &[ResSpec], modes: &[(GpuLoads,bool)]) -> Result<Vec<wire::Binding>, &'static str> {
     let mut choices = Vec::new();
-    for &(mode, lengths) in modes {
-        let plan = rdna::analysis::analyze_opts(code, users, base, mode, lengths);
-        if let Some(bindings) = anchored(&plan, resources).and_then(wire::canonical_bindings) {
-            if !choices.contains(&bindings) {
-                choices.push(bindings);
-            }
+    let mut last = "no_analysis_mode";
+    for &(mode,lengths) in modes {
+        let plan = rdna::analysis::analyze_opts(code,users,base,mode,lengths);
+        match anchored_checked(&plan,resources).and_then(|b|wire::canonical_bindings(b).ok_or("conflicting_instruction_sites")) {
+            Ok(bindings) => if !choices.contains(&bindings) { choices.push(bindings); },
+            Err(why) => last=why,
         }
     }
-    (choices.len() == 1).then(|| choices.remove(0))
+    match choices.len() {
+        1 => Ok(choices.remove(0)),
+        0 => Err(last),
+        _ => Err("ambiguous_analysis_modes"),
+    }
+}
+fn project_bindings(code: &[rdna::Inst], users: u16, base: u16, resources: &[ResSpec], modes: &[(GpuLoads,bool)]) -> Option<Vec<wire::Binding>> {
+    project_bindings_checked(code,users,base,resources,modes).ok()
+}
+
+fn stage_omission(hash:u64,s:&StageSeen,words:&[u32],vertex:bool)-> &'static str {
+    if s.fused.is_some() { return "fused_stage"; }
+    if super::super::shaders::hash_words(words)!=hash { return "code_hash_mismatch"; }
+    let exact=s.exact.as_deref().and_then(Spec::from_words);
+    if let Some(p)=exact.as_ref() {
+        if p.tess!=0 { return "tessellation"; }
+        if p.gpu_res!=0 { return "guest_address_resource_mask"; }
+        if p.ngg_mesh {
+            if !vertex { return "primitive_on_pixel_stage"; }
+            if p.cs_rsrc2 & !(255<<15)!=0 { return "primitive_register_bits"; }
+            if p.cs_local_size!=[1,1,1] && p.cs_local_size!=[rdna::translate::mesh::NGG_TRI_THREADS,1,1] { return "primitive_local_marker"; }
+        }
+    }
+    let Ok(code)=rdna::decode_program(words) else { return "program_decode"; };
+    let modes=match s.mode {
+        Some(0)=>vec![(GpuLoads::Cpu,true)],
+        Some(1)=>vec![(GpuLoads::Data,true),(GpuLoads::Data,false)],
+        Some(2)=>vec![(GpuLoads::Vsharps,true),(GpuLoads::Vsharps,false)],
+        _=>vec![(GpuLoads::Cpu,true),(GpuLoads::Data,true),(GpuLoads::Data,false)],
+    };
+    let resources=exact.as_ref().map_or(s.resources.as_slice(),|p|p.resources.as_slice());
+    project_bindings_checked(&code,s.user_sgprs,if vertex {8}else{0},resources,&modes).err().unwrap_or("stage_fields")
+}
+fn graphics_omission(r:&GfxRecipe,codes:&HashMap<u64,std::sync::Arc<Vec<u32>>>)-> &'static str {
+    let Some(words)=codes.get(&r.vs) else { return "missing_vertex_code"; };
+    if stage_record(r.vs,&r.vs_seen,words,true).is_none() { return stage_omission(r.vs,&r.vs_seen,words,true); }
+    if r.ps!=0 {
+        let Some(words)=codes.get(&r.ps) else {return "missing_pixel_code";};
+        let Some(s)=r.ps_seen.as_ref() else {return "missing_pixel_settings";};
+        if stage_record(r.ps,s,words,false).is_none() {return stage_omission(r.ps,s,words,false);}
+    }
+    "graphics_state"
 }
 
 fn compute_record(
@@ -209,7 +231,7 @@ fn stage_record(hash: u64, s: &StageSeen, words: &[u32], vertex: bool) -> Option
             return None;
         }
         let triangles = match p.cs_local_size {
-            [rdna::translate::mesh::NGG_THREADS, 1, 1] => false,
+            [1, 1, 1] => false,
             [rdna::translate::mesh::NGG_TRI_THREADS, 1, 1] => true,
             _ => return None,
         };
@@ -505,6 +527,8 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
                 };
                 let first = witnesses.values().copied().min().unwrap_or(rank);
                 let Some(record) = compute_record(h, &s, words, &modes, first) else {
+                    let why=rdna::decode_program(words).ok().map(|code|project_bindings_checked(&code,s.user_sgprs,0,&s.resources,&modes).err().unwrap_or("compute_fields")).unwrap_or("program_decode");
+                    *report.omissions.entry(format!("compute:{why}")).or_default()+=1;
                     report.incompatible += 1;
                     continue;
                 };
@@ -524,6 +548,7 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
                 };
                 let Some(record) = graphics_record(&r, &codes, rank) else {
                     report.incompatible += 1;
+                    *report.omissions.entry(format!("graphics:{}",graphics_omission(&r,&codes))).or_default()+=1;
                     continue;
                 };
                 // G rows are written by a real graphics-pipeline use. Old rows
@@ -565,6 +590,8 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
                     (GpuLoads::Data, false),
                 ];
                 let Some(mut record) = compute_record(h, &spec, words, &modes, rank) else {
+                    let why=rdna::decode_program(words).ok().map(|code|project_bindings_checked(&code,spec.user_sgprs,0,&spec.resources,&modes).err().unwrap_or("compute_fields")).unwrap_or("program_decode");
+                    *report.omissions.entry(format!("compute:{why}")).or_default()+=1;
                     report.incompatible += 1;
                     continue;
                 };
@@ -668,7 +695,7 @@ pub(crate) fn cli() -> Option<i32> {
             Ok(r) => {
                 println!(
                     "{}",
-                    serde_json::json!({"stores":r.stores,"source_rows":r.source_rows,"code_programs":r.code_programs,"compute":r.compute,"graphics":r.graphics,"prepared_only_omitted":r.prepared_only,"missing_code":r.missing_code,"incompatible":r.incompatible,"malformed":r.malformed,"bytes":r.bytes})
+                    serde_json::json!({"stores":r.stores,"source_rows":r.source_rows,"code_programs":r.code_programs,"compute":r.compute,"graphics":r.graphics,"prepared_only_omitted":r.prepared_only,"missing_code":r.missing_code,"incompatible":r.incompatible,"malformed":r.malformed,"bytes":r.bytes,"omissions":r.omissions})
                 );
                 0
             }
