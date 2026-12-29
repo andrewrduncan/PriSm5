@@ -51,6 +51,11 @@ pub(crate) struct Ahead {
 }
 
 impl Ahead {
+    /// Whether nothing recorded speaks for it: not to be begun beside a running title.
+    pub(crate) fn is_guess(&self) -> bool {
+        self.why != Why::Recorded
+    }
+
     /// The order to build in: the surest first, and of those the largest, which set the end.
     pub(crate) fn order(&self) -> (Why, std::cmp::Reverse<usize>) {
         (self.why, std::cmp::Reverse(self.words))

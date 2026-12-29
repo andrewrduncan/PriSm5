@@ -1308,6 +1308,16 @@ fn lower() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
 }
 
+/// These workers make no guess (`guesses_in_pauses`).
+static GUESSES_ELSEWHERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Programs nothing was recorded of are built from `before_play`'s list only, while the title's time
+/// stands still: these workers leave out the guesses they make for loaded modules' programs, which
+/// would run beside builds the title waits for. Set before the title creates its first object.
+pub(crate) fn guesses_in_pauses(on: bool) {
+    GUESSES_ELSEWHERE.store(on, Ordering::Relaxed);
+}
+
 /// The workers take no job (`build_pause`).
 static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1440,7 +1450,7 @@ fn classify(addr: u64) {
     if compute {
         // (A program in a loaded module's image without learned specs: its guess, first.)
         let learned_rank = rank(code_hash);
-        match learned_rank.or_else(|| in_module(addr).then_some(0)) {
+        match learned_rank.or_else(|| (in_module(addr) && !GUESSES_ELSEWHERE.load(Ordering::Relaxed)).then_some(0)) {
             Some(r) => {
                 // Learned: its code kept for the next session's start.
                 if learned_rank.is_some() {
