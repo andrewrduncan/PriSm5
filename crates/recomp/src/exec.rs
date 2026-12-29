@@ -466,6 +466,72 @@ mod tests {
         }
     }
 
+    /// SHA-1's instructions against Intel's definitions of them, in plain arithmetic (Rosetta
+    /// has none to compare with).
+    #[test]
+    fn sha1_instructions() {
+        // Lanes, the lowest first.
+        fn rounds(x: [u32; 4], w: [u32; 4], k: usize) -> [u32; 4] {
+            let [mut d, mut c, mut b, mut a] = x;
+            let mut e = 0u32;
+            for r in 0..4 {
+                let f = match k {
+                    0 => (b & c) ^ (!b & d),
+                    2 => (b & c) ^ (b & d) ^ (c & d),
+                    _ => b ^ c ^ d,
+                };
+                let t = f.wrapping_add(a.rotate_left(5)).wrapping_add(w[3 - r]).wrapping_add(e).wrapping_add([0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c1d6][k]);
+                (e, d, c, b, a) = (d, c, b.rotate_left(30), a, t);
+            }
+            [d, c, b, a]
+        }
+        let nexte = |x: [u32; 4], y: [u32; 4]| [y[0], y[1], y[2], y[3].wrapping_add(x[3].rotate_left(30))];
+        let msg1 = |x: [u32; 4], y: [u32; 4]| [y[2] ^ x[0], y[3] ^ x[1], x[0] ^ x[2], x[1] ^ x[3]];
+        let msg2 = |x: [u32; 4], y: [u32; 4]| {
+            let w16 = (x[3] ^ y[2]).rotate_left(1);
+            [(x[0] ^ w16).rotate_left(1), (x[1] ^ y[0]).rotate_left(1), (x[2] ^ y[1]).rotate_left(1), w16]
+        };
+        let pack = |v: [u32; 4]| [v[0] as u64 | (v[1] as u64) << 32, v[2] as u64 | (v[3] as u64) << 32];
+        let vals = [[0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476], [0x8000_0001, 0xffff_ffff, 0, 0x7fff_fffe], [0xc3d2_e1f0, 0x6162_6380, 0x18, 0xdead_beef]];
+        // op xmm1, xmm2 and op xmm3, xmm3 (one register twice).
+        for (tail, d, s) in [(&[0xcau8][..], 1usize, 2usize), (&[0xdb][..], 3, 3)] {
+            for op in 0..7usize {
+                let mut bytes = match op {
+                    0..4 => vec![0x0f, 0x3a, 0xcc],
+                    _ => vec![0x0f, 0x38, [0xc8, 0xc9, 0xca][op - 4]],
+                };
+                bytes.extend_from_slice(tail);
+                if op < 4 {
+                    bytes.push(op as u8);
+                }
+                let ins = iced_x86::Decoder::with_ip(64, &bytes, crate::state::TEST_RIP, iced_x86::DecoderOptions::NONE).decode();
+                let mut a = Asm::new();
+                crate::lift::Lifter::new(&mut a, 0).lift(&ins).unwrap();
+                a.ret();
+                a.finish().unwrap();
+                let body = Code::new(&a.code);
+                for x in vals {
+                    for y in vals {
+                        let y = if d == s { x } else { y };
+                        let mut c = Cpu::default();
+                        c.xmm[s] = pack(y);
+                        c.xmm[d] = pack(x);
+                        c.ymm_hi[d] = [5, 6];
+                        run(&mut c, &body).unwrap();
+                        let want = match op {
+                            0..4 => rounds(x, y, op),
+                            4 => nexte(x, y),
+                            5 => msg1(x, y),
+                            _ => msg2(x, y),
+                        };
+                        assert_eq!(c.xmm[d], pack(want), "{ins}: {x:x?} {y:x?}");
+                        assert_eq!(c.ymm_hi[d], [5, 6], "{ins}: the upper half stays");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn trap_is_caught() {
         let mut a = Asm::new();

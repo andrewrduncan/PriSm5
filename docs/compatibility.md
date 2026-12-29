@@ -38,8 +38,8 @@ The screenshots are captures of PriSm5's own game window.
 | Game | Title ID | Version | Status | Last check | Machine | Best fps |
 |---|---|---|---|---|---|---|
 | [Demon's Souls](#demons-souls) | PPSA01341, PPSA01342 | 01.007.000 | **Playable** | 2026-12-27 | Radeon 8060S, RX 9070 XT, M4 Max | 88 with the limit off, 60 with it on (RX 9070 XT) |
-| [God of War Sons of Sparta](#god-of-war-sons-of-sparta) | PPSA28997 | 01.008.001 | **Playable** | 2026-12-17 | RX 9070 XT, Radeon 8060S | 60, the game's limit (RX 9070 XT, Radeon 8060S) |
-| [STAR WARS: Galactic Racer](#star-wars-galactic-racer) | PPSA28416 | 01.003.001 | **Playable** | 2026-12-26 | RX 9070 XT, Radeon 8060S | About 48 to 55 in a race; 60, the game's limit, in quiet places (RX 9070 XT) |
+| [God of War Sons of Sparta](#god-of-war-sons-of-sparta) | PPSA28997 | 01.008.001 | **Playable** | 2026-12-28 | RX 9070 XT, Radeon 8060S, M4 Max | 60, the game's limit (all three) |
+| [STAR WARS: Galactic Racer](#star-wars-galactic-racer) | PPSA28416 | 01.003.001 | **Playable** | 2026-12-28 | RX 9070 XT, Radeon 8060S, M4 Max | About 48 to 55 in a race; 60, the game's limit, in quiet places (RX 9070 XT) |
 | [Astro Bot](#astro-bot) | PPSA21567 | 01.019.000 | **Playable** | 2026-12-26 | RX 9070 XT, M4 Max | 60, opening scenes; about 36 in Sky Garden (RX 9070 XT) |
 | [Madden NFL 27](#madden-nfl-27) | PPSA32904 | 01.007.000 | **Playable** | 2026-12-26 | RX 9070 XT, Radeon 8060S | 40 to 50 in a match (RX 9070 XT, Windows) |
 | [NBA 2K27](#nba-2k27) | PPSA35889 | 01.007.000 | **Playable** | 2026-12-26 | RX 9070 XT, Radeon 8060S | About 27 to 42 in a match (RX 9070 XT) |
@@ -75,7 +75,7 @@ Any other PS5 game can be chosen, but it is untested.
 <img src="images/games/god-of-war-sons-of-sparta-1.jpg" alt="God of War Sons of Sparta: the fight with the Cyclops" width="400"> <img src="images/games/god-of-war-sons-of-sparta-2.jpg" alt="God of War Sons of Sparta: the title screen" width="400">
 
 - **How far it gets:** from boot through the logos, title, save and difficulty menus and the opening scene to the fight with the Cyclops. Scripted button presses drove the runs. Nothing after that fight has been tested.
-- **Frame rate:** a steady 60 fps from boot to the fight on the RX 9070 XT (2026-12-16), and 60 fps in the fight on the Radeon 8060S (2026-12-17).
+- **Frame rate:** a steady 60 fps from boot to the fight on the RX 9070 XT (2026-12-16), and 60 fps in the fight on the Radeon 8060S (2026-12-17). 60 from the title to the fight on the M4 Max; about 104 in the fight with the limit off (2026-12-28).
 - **Known problems:** the log reports graphics command buffers running out of space. No damage was seen in the screenshots, and the cause has not been looked into.
 - **Builds:** `5e5bdd99` (RX 9070 XT), `de726066` (Radeon 8060S).
 
@@ -84,7 +84,7 @@ Any other PS5 game can be chosen, but it is untested.
 <img src="images/games/galactic-racer-1.jpg" alt="Galactic Racer: a speeder bike in an Arcade time trial" width="400"> <img src="images/games/galactic-racer-2.jpg" alt="Galactic Racer: an Arcade time trial on Jakku" width="400">
 
 - **How far it gets:** the opening movies, the menus and races, which can be driven with a controller. Most tests drive the first lap of one track; every track open in Arcade was driven by hand on 2026-12-17, with a newer development build.
-- **Frame rate:** on the RX 9070 XT, about 48 to 55 fps in a race on Linux and Windows, and 48 to 52 standing at the start line (2026-12-26). It reaches the game's own limit of 60 in the menus and in quiet places. About 20 fps parked on the Radeon 8060S (2026-12-16, not measured since). The game picks its own render size: the race was drawn at 1280x720 and scaled to 4K by the game.
+- **Frame rate:** on the RX 9070 XT, about 48 to 55 fps in a race on Linux and Windows, and 48 to 52 standing at the start line (2026-12-26). It reaches the game's own limit of 60 in the menus and in quiet places. About 20 fps parked on the Radeon 8060S (2026-12-16, not measured since). 18 to 20 standing at the start line on the M4 Max (2026-12-28; first runs there, not driven yet). The game picks its own render size: the race was drawn at 1280x720 and scaled to 4K by the game.
 - **Memory:** a simulated 8 GB graphics memory and 8,000 MiB host graphics memory limit produced black frames and broken races (2026-12-19). A fix is still being worked on.
 - **Known problems:** short freezes, in some runs over a second, where the view cuts: a crash, and the start of a race; up to three seconds while a race loads or ends. A track driven for the first time stutters through its first lap while its shaders are translated (13 fps over the worst half minute, 2026-12-17), and less after it. The game now takes itself as fully installed, so the campaign is open in its menu (2026-12-17); it has not been played yet. In a few runs the picture turns white at the start of the race and stays so; the cause is not known. After a crash the car shows as a coarse grid of dots instead of a smooth fade. Digits of the speed display are missing at times. The flicker of shadows and lights seen until 2026-12-16 is mostly gone.
 - **Builds:** `82eb611c` and a development build on top of `ff4d293c` (RX 9070 XT), `132ca7c2` (Radeon 8060S).
