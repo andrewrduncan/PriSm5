@@ -273,18 +273,20 @@ fn push_while(id: usize, grain: Vec<f32>, channels: usize, depth: usize, stands:
     // without room the oldest grain is let go unheard, and from then on one a grain's own time,
     // so the title keeps its pace; the device taking sound again ends it.)
     let own = std::time::Duration::from_micros((grain.len() / channels.max(1)) as u64 * 1_000_000 / RATE as u64).max(std::time::Duration::from_millis(1));
+    // (While the title's time stands still, and the sound with it, its mixing thread waits too, and
+    // the half second counts from its end. It went on unheard: 71 s of GTA VI's sound were lost in
+    // the 103 s that its first start stood still for shaders, 2026-12-29.)
+    let mut since = std::time::Instant::now();
     while s[id].grains.len() >= depth.max(1) {
         let patience = if DEVICE_STALLED.load(Ordering::Relaxed) { own } else { std::time::Duration::from_millis(500) };
-        if !m.cv.wait_for(&mut s, patience).timed_out() {
+        let left = patience.saturating_sub(since.elapsed()).clamp(std::time::Duration::from_millis(1), std::time::Duration::from_millis(20));
+        if !m.cv.wait_for(&mut s, left).timed_out() {
             DEVICE_STALLED.store(false, Ordering::Relaxed);
-        } else if s[id].grains.len() >= depth.max(1) {
-            // (The title's time stands still, and the sound with it: its mixing thread waits too.
-            // It went on unheard: 71 s of GTA VI's sound were lost in the 103 s that its first
-            // start stood still for shaders, 2026-12-29.)
-            if stands() {
-                DEVICE_STALLED.store(false, Ordering::Relaxed);
-                continue;
-            }
+            since = std::time::Instant::now();
+        } else if stands() {
+            DEVICE_STALLED.store(false, Ordering::Relaxed);
+            since = std::time::Instant::now();
+        } else if since.elapsed() >= patience && s[id].grains.len() >= depth.max(1) {
             if !DEVICE_STALLED.swap(true, Ordering::Relaxed) {
                 crate::warn!("audio: the output device took no sound for {} ms: stream {id}'s grains are let go unheard until it does", patience.as_millis());
             }
@@ -292,6 +294,7 @@ fn push_while(id: usize, grain: Vec<f32>, channels: usize, depth: usize, stands:
             // (What the device had taken of it belongs to it, not to the grain behind.)
             s[id].offset = 0;
             UNHEARD_GRAINS.fetch_add(1, Ordering::Relaxed);
+            since = std::time::Instant::now();
         }
     }
     s[id].pushed += (grain.len() / channels.max(1)) as u64;
