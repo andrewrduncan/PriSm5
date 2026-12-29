@@ -16,7 +16,7 @@ struct Catalog {
 impl Catalog {
     fn from_book(book: wire::Book) -> Self {
         let mut out = Self::default();
-        for mut r in book.records() {
+        for mut r in book.records().into_iter().cloned() {
             // The queue reserves the high bit for its own startup flag.
             r.first_use = r.first_use.min(super::super::STARTUP - 1);
             match r.recipe.clone() {
@@ -60,7 +60,7 @@ pub(crate) fn configure(game_code: &str) {
                     report.limited
                 );
                 for row in loaded.records() {
-                    book.insert(row);
+                    book.insert(row.clone());
                 }
             }
         };
