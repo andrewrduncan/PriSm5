@@ -72,6 +72,14 @@ pub(super) fn created_matches(addr:u64, rsrc2:u32, local:[u32;3], modifier:u32) 
     current_created(addr).is_some_and(|c|c.rsrc2==rsrc2 && c.local==local && c.modifier==modifier)
 }
 
+/// Exports to raster outputs identify graphics code even if a freed shader address still
+/// has an older compute object's registers. Keep it on the graphics recipe path.
+pub(super) fn graphics_program(addr:u64, code:&[rdna::Inst]) -> bool {
+    let graphics=code.iter().any(|i|i.name()==Some("exp") && matches!(i.exp_target(),0..=8|12..=15|32..=63));
+    if graphics {remember_created(addr,None);}
+    graphics
+}
+
 /// Shader objects the title created since `take_objects` last took them, by address, and when the
 /// last came.
 static NEW_OBJECTS: Mutex<(Option<std::collections::HashSet<u64>>, Option<std::time::Instant>)> = Mutex::new((None, None));
@@ -1521,14 +1529,13 @@ fn worker() {
 /// with learned specs queued by its rank, graphics pipelines it completes
 /// queued by theirs.
 fn classify(addr: u64) {
-    let Ok(code_hash) = super::shaders::program_hash_uncached(addr) else {
+    let Ok((code,insts,code_hash)) = super::shaders::program_copy(addr) else {
         DONE[4].fetch_add(1, Ordering::Relaxed);
         return;
     };
+    graphics_program(addr,&insts);
     HASH_ADDR.lock().get_or_insert_with(HashMap::new).insert(code_hash, addr);
-    if shared::loading::active() {
-        if let Ok((code,h))=super::shaders::program_code(addr) {shared::loading::supplied(h,std::sync::Arc::new(code));}
-    }
+    if shared::loading::active() {shared::loading::supplied(code_hash,std::sync::Arc::new(code));}
     let compute = current_created(addr).is_some();
     if compute {
         // (A program in a loaded module's image without learned specs: its guess, first.)
@@ -1894,10 +1901,12 @@ fn in_module(addr: u64) -> bool {
 /// program in a loaded module's image without learned specs: `in_module`).
 fn run(addr: u64) {
     let Some(c) = current_created(addr) else { return };
-    let Ok(code_hash) = super::shaders::program_hash(addr) else {
+    let Ok((_,insts,code_hash)) = super::shaders::program_copy(addr) else {
         DONE[4].fetch_add(1, Ordering::Relaxed);
         return;
     };
+    if c.registration!=guest_gpu::shader_metadata::shader_registration(addr){return;}
+    if graphics_program(addr,&insts){classify(addr);return;}
     let seen = recipes(code_hash);
     super::shaders::seed_formats(code_hash, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
     let module_guess = seen.is_empty() && in_module(addr);
@@ -3769,6 +3778,16 @@ mod corpus_tests {
 #[cfg(test)]
 mod creation_stage_tests {
     use super::*;
+    #[test]
+    fn exported_program_reenters_graphics_preparation_instead_of_compute_guessing() {
+        let addr=0x7fff_1001_0000;
+        remember_created(addr,Some(Created{rsrc2:0x9c,local:[64,1,1],modifier:0x8001,registration:None}));
+        let code=rdna::decode_program(&[0xf800_00cf,0x0302_0100,0xbf81_0000]).unwrap();
+        assert!(graphics_program(addr,&code));
+        assert!(current_created(addr).is_none());
+        let null=rdna::decode_program(&[0xf800_0890,0,0xbf81_0000]).unwrap();
+        assert!(!graphics_program(addr,&null));
+    }
     #[test]
     fn graphics_registration_replaces_old_compute_registers() {
         let addr=0x7fff_1000_0000;

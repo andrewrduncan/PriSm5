@@ -57,6 +57,8 @@ mod tests {
     fn rejects_vector_graphics_exports_before_compute_driver_admission() {
         let words=output_module(ExecutionModel::GLCompute);
         assert!(compute(&words).unwrap_err().contains("graphics output"));
+        let build=super::super::ComputeBuild{spirv:&words,bindings:&[],push_mode:false,push_constants:&[],cache_key:None,program_hash:None,temporary:None};
+        assert!(super::super::build_compute(&build).err().unwrap().contains("graphics output"),"must reject before asking for a Vulkan context");
         assert!(compute(&output_module(ExecutionModel::Vertex)).is_err());
     }
     #[test]
