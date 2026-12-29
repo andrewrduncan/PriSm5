@@ -1,5 +1,6 @@
 //! Shared recipes contain declarative build inputs only. All code comes from this
 //! player's supplied shader files, created objects, or authorized local code store.
+pub(crate) mod loading;
 use super::*;
 use dsconfig::shader_recipes as wire;
 use rdna::analysis::{GpuLoads, Plan, ResKind};
