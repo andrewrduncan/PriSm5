@@ -950,6 +950,7 @@ This happens when other software takes that range. Restart the PC and try again.
         dsconfig::zar::set_threads(n);
     }
     game::set(cfg.source.clone());
+    gpu::precompile::shared::loading::configure(&hle::libs::savedata::title_id());
     prepplay::start();
     exception::install();
     heapsites::start();
@@ -1087,7 +1088,6 @@ This happens when other software takes that range. Restart the PC and try again.
     if !cfg.headless {
         display::apply_test_mode();
     }
-    gpu::precompile::shared::loading::configure(&hle::libs::savedata::title_id());
     pcsettings::init(cfg.paths.settings_file(), cfg.safe_mode);
     // The saves: the PC tab's Save Folder (the port's own by default), a PS5 import asked for
     // (a game session's: the shader preparation leaves them as they are).
