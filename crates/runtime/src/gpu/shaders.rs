@@ -10480,7 +10480,7 @@ fn vgpr_result(i: &rdna::Inst, n: &str) -> Option<u32> {
 
 /// The VGPRs a load that is no image's writes, by its name.
 fn loaded_words(n: &str) -> u32 {
-    let wide = if n.contains("64") { 2 } else { 1 };
+    let wide: u32 = if n.contains("64") { 2 } else { 1 };
     let words = match n.rsplit('_').next().unwrap_or("") {
         "dwordx2" | "xy" => 2,
         "dwordx3" | "xyz" => 3,
