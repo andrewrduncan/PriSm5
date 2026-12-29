@@ -558,6 +558,15 @@ fn vblank_thread() {
             stage(3);
             present_buffer(&b);
         }
+        // The preparation may precede the first title frame. Its progress and Go on now must
+        // still be visible: use the presenter's ordinary pixel path on a tiny neutral backdrop.
+        if tick && crate::gpu::buildfirst::held() && show.is_none() && current.is_none()
+            && crate::gpu::present::ready() && crate::gpu::present::active()
+            && now.saturating_duration_since(last_again) >= Duration::from_millis(250)
+        {
+            last_again = now;
+            crate::gpu::present::pixels([0, 0, 0, 255].repeat(16 * 9), 16, 9);
+        }
         if let Some(b) = show {
             let present_mark = crate::gpu::timeline::mark();
             let (n, attr) = PORT.lock().as_ref().map(|p| (p.flips(), p.sets.get(b.set as usize).copied().flatten())).unwrap_or((0, None));
