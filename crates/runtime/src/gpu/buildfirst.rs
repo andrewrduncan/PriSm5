@@ -186,6 +186,7 @@ fn coordinate() {
                         crate::hle::kernel::time::stop_clock(crate::hle::kernel::time::Stop::BuildFirst);
                         *SINCE.lock() = Some(std::time::Instant::now());
                         HELD.store(true, Ordering::Release);
+                        super::buildtrace::guests();
                         crate::info!("build before play: pause, {} builds, {objects} new objects, up to {workers} normal-priority workers, 4 GiB reserve", b.total);
                     }
                 }

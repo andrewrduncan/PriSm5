@@ -29,6 +29,7 @@ fn cpu_ns() -> Option<u64> {
 
 pub(super) struct Span {
     phase: &'static str,
+    tid: u32,
     kind: char,
     key: u64,
     words: usize,
@@ -40,14 +41,26 @@ pub(super) struct Span {
 /// Native keys join `.used` exactly; translation stages use a program/spec fingerprint and a
 /// different phase. Nested spans are reported separately and MUST NOT be summed together.
 pub(super) fn begin(phase: &'static str, kind: char, key: u64, words: usize) -> Option<Span> {
-    enabled().then(|| Span { phase, kind, key, words, began: Instant::now(), cpu: cpu_ns(), paused: super::buildfirst::held() || super::shaderpause::paused() })
+    enabled().then(|| Span { phase, tid: unsafe { crate::platform::os::Win32::System::Threading::GetCurrentThreadId() }, kind, key, words, began: Instant::now(), cpu: cpu_ns(), paused: super::buildfirst::held() || super::shaderpause::paused() })
 }
 
 impl Drop for Span {
     fn drop(&mut self) {
         let cpu = self.cpu.zip(cpu_ns()).map(|(a, b)| b.saturating_sub(a).to_string()).unwrap_or_else(|| "unknown".into());
-        crate::info!("build trace: phase={} kind={} key={:016x} words={} wall_us={} cpu_ns={} paused={}", self.phase, self.kind, self.key, self.words, self.began.elapsed().as_micros(), cpu, self.paused);
+        crate::info!("build trace: phase={} tid={} kind={} key={:016x} words={} wall_us={} cpu_ns={} paused={}", self.phase, self.tid, self.kind, self.key, self.words, self.began.elapsed().as_micros(), cpu, self.paused);
     }
+}
+
+/// Explicit guest membership lets the external CPU sampler distinguish spinning title threads
+/// from native driver threads. Never wait for the registry while the scheduler owns its lock.
+pub(super) fn guests() {
+    if !enabled() { return; }
+    let Some(threads) = crate::thread::THREADS.try_lock() else {
+        crate::info!("build trace: guest_tids=unknown (registry busy)");
+        return;
+    };
+    let tids: Vec<_> = threads.iter().map(|t| t.host_tid.load(std::sync::atomic::Ordering::Relaxed)).filter(|&tid| tid != 0).collect();
+    crate::info!("build trace: guest_tids={tids:?}");
 }
 
 #[cfg(test)]
