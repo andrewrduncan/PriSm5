@@ -370,8 +370,8 @@ pub mod tune {
         Tunable { name: "metal_quiet", env: "DS_METAL_QUIET", default: 31, value: AtomicU64::new(UNSET) },
         Tunable { name: "free_keeps_pool", env: "DS_FREE_KEEPS_POOL", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "live_memo", env: "DS_LIVE_MEMO", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "bind_split", env: "DS_BIND_SPLIT", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "live_memo", env: "DS_LIVE_MEMO", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "bind_split", env: "DS_BIND_SPLIT", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1607,7 +1607,7 @@ pub mod tune {
 
     /// A view of a texture the CPU writes again and again is remembered for the frame whose first use
     /// looked for writes to it (`images::ViewMemo`); 0: each use looks the image up in full, under
-    /// the image cache's lock (GTA VI on the boat: 3,200 a frame). Live. Off until measured.
+    /// the image cache's lock (GTA VI on the boat: 3,200 a frame). Live.
     #[inline]
     pub fn live_memo() -> bool {
         get(LIVE_MEMO) != 0
@@ -1616,8 +1616,8 @@ pub mod tune {
     const LIVE_MEMO: usize = 315;
     /// A stage with an image its thread's memos miss takes that one alone from the image cache, under
     /// its lock, and the rest from the memos as they were found before it (`Exec::bind_stage`); 0:
-    /// the whole stage under the lock. 2: both, compared (the status counts differences). Live. Off
-    /// until measured.
+    /// the whole stage under the lock. 2: both, compared (`profile report` counts differences). Live.
+    /// With `live_memo` on the boat of GTA VI: 101.2 to 96.8 ms a frame over five pairs, 2026-12-29.
     #[inline]
     pub fn bind_split() -> u64 {
         get(BIND_SPLIT)
