@@ -10,27 +10,30 @@ pub(crate) trait Journal: Send+Sync {
 #[derive(Debug)]
 pub(crate) enum Error { Quarantined, Busy, Journal(io::Error), Panicked }
 struct State { blocked:HashSet<u64>, active:HashSet<u64> }
-pub(crate) struct Guard<J> { journal:J,state:Mutex<State> }
+pub(crate) struct Guard<J> { journal:J,state:Mutex<State>, finished:std::sync::Condvar }
 impl<J:Journal> Guard<J> {
     pub(crate) fn new(journal:J)->io::Result<Self> {
         let blocked=journal.states()?.into_iter().filter_map(|(id,s)|matches!(s,Attempt::Begun|Attempt::Failed).then_some(id)).collect();
-        Ok(Self {journal,state:Mutex::new(State{blocked,active:HashSet::new()})})
+        Ok(Self {journal,state:Mutex::new(State{blocked,active:HashSet::new()}),finished:std::sync::Condvar::new()})
     }
     pub(crate) fn blocked(&self)->Vec<u64> {
         let mut ids:Vec<_>=self.state.lock().unwrap().blocked.iter().copied().collect();ids.sort_unstable();ids
     }
     pub(crate) fn allows(&self,id:u64)->bool {
-        let s=self.state.lock().unwrap();!s.blocked.contains(&id)&&!s.active.contains(&id)
+        let s=self.state.lock().unwrap();!s.blocked.contains(&id)
     }
     pub(crate) fn run<T>(&self,id:u64,work:impl FnOnce()->T,success:impl FnOnce(&T)->bool)->Result<T,Error> {
         {
             let mut s=self.state.lock().unwrap();
+            // Another preparation worker owns this entry, not a past crash.
+            // Keep it in the missing count and wait for that attempt to finish.
+            while s.active.contains(&id){s=self.finished.wait(s).unwrap();}
             if s.blocked.contains(&id){return Err(Error::Quarantined);}
-            if !s.active.insert(id){return Err(Error::Busy);}
+            s.active.insert(id);
         }
         // A failed write must not hand anything to the translator or driver.
         if let Err(e)=self.journal.note(id,Attempt::Begun) {
-            self.state.lock().unwrap().active.remove(&id);return Err(Error::Journal(e));
+            self.state.lock().unwrap().active.remove(&id);self.finished.notify_all();return Err(Error::Journal(e));
         }
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
         let okay=result.as_ref().is_ok_and(success);
@@ -40,6 +43,7 @@ impl<J:Journal> Guard<J> {
             let mut s=self.state.lock().unwrap();s.active.remove(&id);
             if !okay||persisted.is_err(){s.blocked.insert(id);}
         }
+        self.finished.notify_all();
         persisted.map_err(Error::Journal)?;
         result.map_err(|_|Error::Panicked)
     }
@@ -162,6 +166,21 @@ mod tests {
         assert!(!next.allows(2));assert!(next.allows(3));
         let other=Guard::new(FileJournal{scope:"translator-b driver-a".into(),..j}).unwrap();
         assert!(other.allows(2));
+    }
+    #[test]
+    fn concurrent_attempt_waits_for_the_owner_and_observes_its_failure() {
+        let t=Temp::new();let guard=std::sync::Arc::new(Guard::new(t.journal()).unwrap());
+        let (started,entered)=std::sync::mpsc::channel();
+        let (release,wait)=std::sync::mpsc::channel();
+        let a=guard.clone();let owner=std::thread::spawn(move||a.run(9,||{started.send(()).unwrap();wait.recv().unwrap();false},|x|*x));
+        entered.recv().unwrap();assert!(guard.allows(9),"active is missing, not quarantined");
+        let (result,ready)=std::sync::mpsc::channel();
+        let b=guard.clone();let follower=std::thread::spawn(move||{
+            let r=b.run(9,||panic!("failed owner must not be repeated"),|_:&()|true);result.send(matches!(r,Err(Error::Quarantined))).unwrap();
+        });
+        assert!(ready.recv_timeout(std::time::Duration::from_millis(20)).is_err(),"must wait, not skip active work");
+        release.send(()).unwrap();assert!(!owner.join().unwrap().unwrap());
+        assert!(ready.recv().unwrap());follower.join().unwrap();
     }
     #[test]
     fn deliberate_skip_stays_missing_without_quarantining_the_entry() {
