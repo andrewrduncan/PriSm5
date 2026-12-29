@@ -1,8 +1,11 @@
-//! What a running title's compute programs need built before play: the list of those it has handed
-//! over (`sceAgcCreateShader`), and the build of one. A title gives its whole set at its start (GTA
-//! VI 3,854 programs, in 41 starts of up to 14 minutes never one more), so all of them can be built
-//! while its time stands still, once; who pauses, on which threads and in how much memory is the
-//! caller's.
+//! What a running title's programs need built before play: the list of those it has handed over
+//! (`sceAgcCreateShader`), and the build of one. Titles hand them over in sets, at their start and as
+//! a level loads (GTA VI 3,854 compute programs at once and never one more, Yōtei's in four), so a
+//! set can be built whole while the title's time stands still. When, on which threads and in how much
+//! memory is the caller's.
+//!
+//! A compute program is built alone; vertex and pixel programs only as the pairs draws were recorded
+//! with, once both are there: nothing in the two says which targets and states they are drawn with.
 //!
 //! The builds are those the launcher's preparation makes of the same objects
 //! (`shaders::object_builds`, `compbench::prepare_compute`): kept in the stores, not in memory, and
@@ -22,9 +25,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Compute programs handed over so far, and how long ago the last (None: none yet).
+/// Programs of every stage handed over since `build_list` last took them, and how long ago the last
+/// (None: none). Many may be built already: whether a set is worth a pause is `build_list`'s to say.
 pub(crate) fn handed_over() -> (usize, Option<std::time::Duration>) {
-    super::precompile::objects()
+    super::precompile::new_objects()
 }
 
 /// One build to make.
@@ -37,6 +41,8 @@ pub(crate) struct Ahead {
 }
 
 enum What {
+    /// A recorded graphics pipeline, by its index and the number that names it.
+    Recipe { index: usize, id: u64 },
     Object { addr: u64, hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32 },
     Build { hash: u64, code: Arc<Vec<u32>>, spec: Box<Spec>, of: Arc<Program> },
 }
@@ -47,13 +53,13 @@ struct Program {
     left: AtomicUsize,
     /// A build failed for a reason that is not the program's: the next start tries again.
     again: AtomicBool,
-    keys: Mutex<Vec<u64>>,
+    keys: Mutex<Vec<Key>>,
 }
 
 impl Program {
     fn ended(&self, made: Made) {
         match made {
-            Made::Kept(key) => self.keys.lock().push(key),
+            Made::Kept(key) => self.keys.lock().push(('c', key)),
             Made::Never => {}
             Made::Again => self.again.store(true, Ordering::Relaxed),
         }
@@ -75,8 +81,11 @@ fn object_id(hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> u64 {
     super::shaders::hash_words(&[hash as u32, (hash >> 32) as u32, rsrc2, local[0], local[1], local[2], modifier])
 }
 
-/// The programs done and their pipelines' keys, read once.
-type Done = HashMap<u64, Vec<u64>>;
+/// A pipeline of the store: 'c' compute or 'g' graphics, and its key.
+type Key = (char, u64);
+
+/// The programs done and their pipelines, read once.
+type Done = HashMap<u64, Vec<Key>>;
 static DONE: Mutex<Option<Done>> = Mutex::new(None);
 
 fn record_path() -> Option<std::path::PathBuf> {
@@ -89,9 +98,9 @@ fn record_head() -> String {
     format!("# programs built before play; {} r{}; {device}", rdna::SOURCE_HASH, super::compbench::PREPARATION_RULES)
 }
 
-fn record_line(id: u64, keys: &[u64]) -> String {
+fn record_line(id: u64, keys: &[Key]) -> String {
     let mut line = format!("{id:016x}");
-    keys.iter().for_each(|k| line.push_str(&format!(" {k:016x}")));
+    keys.iter().for_each(|(kind, k)| line.push_str(&format!(" {kind}{k:016x}")));
     line + " .\n"
 }
 
@@ -103,8 +112,10 @@ fn parse_record(text: &str, head: &str) -> Done {
     // (Every line ends in a full stop: one cut short by a power loss is left out.)
     lines
         .filter_map(|l| {
-            let mut w = l.strip_suffix(" .")?.split(' ').map(|w| u64::from_str_radix(w, 16).ok());
-            Some((w.next()??, w.collect::<Option<Vec<u64>>>()?))
+            let hex = |w: &str| u64::from_str_radix(w, 16).ok();
+            let mut w = l.strip_suffix(" .")?.split(' ');
+            let key = |w: &str| ["c", "g"].iter().find_map(|k| Some((k.chars().next()?, hex(w.strip_prefix(k)?)?)));
+            Some((hex(w.next()?)?, w.map(key).collect::<Option<Vec<Key>>>()?))
         })
         .collect()
 }
@@ -121,7 +132,7 @@ fn with_done<R>(f: impl FnOnce(&mut Done) -> R) -> R {
     }))
 }
 
-fn note_done(id: u64, keys: Vec<u64>) {
+fn note_done(id: u64, keys: Vec<Key>) {
     let line = record_line(id, &keys);
     with_done(|d| d.insert(id, keys));
     super::aside::later(move || {
@@ -135,19 +146,35 @@ fn note_done(id: u64, keys: Vec<u64>) {
 /// Whether a program is done and the store still has all it was built for.
 fn done(id: u64) -> bool {
     let keys = with_done(|d| d.get(&id).cloned());
-    keys.is_some_and(|k| k.into_iter().all(super::exec::compute_key_prepared))
+    keys.is_some_and(|k| k.into_iter().all(|(kind, k)| if kind == 'g' { super::exec::gfx_key_prepared(k) } else { super::exec::compute_key_prepared(k) }))
 }
 
-/// The programs handed over and not built yet, the largest first: they set the end.
+/// What the programs handed over since the last call still need built, the largest first: they set
+/// the end. Reads every new program once: not for a thread the title waits on.
 pub(crate) fn build_list() -> Vec<Ahead> {
     let mut listed = HashSet::new();
     let mut list = Vec::new();
-    for (addr, rsrc2, local, modifier) in super::precompile::object_list() {
+    let mut words = HashMap::new();
+    let mut drawn = Vec::new();
+    for (addr, object) in super::precompile::take_objects() {
         // (A program its title has unmapped again is left out.)
         let Ok((code, _, hash)) = super::shaders::program_copy(addr) else { continue };
+        let Some((rsrc2, local, modifier)) = object else {
+            words.insert(hash, code.len());
+            drawn.push((hash, addr));
+            continue;
+        };
         let id = object_id(hash, rsrc2, local, modifier);
         if listed.insert(id) && !done(id) {
             list.push(Ahead { words: code.len(), second: false, what: What::Object { addr, hash, rsrc2, local, modifier } });
+        }
+    }
+    for (index, id) in super::precompile::recipes_with(&drawn) {
+        if !done(id) {
+            let (vs, ps) = super::precompile::recipe_codes(index);
+            // (One of an earlier set counts nothing: its size is not at hand.)
+            let size = |h: u64| words.get(&h).copied().unwrap_or(0);
+            list.push(Ahead { words: size(vs) + size(ps), second: false, what: What::Recipe { index, id } });
         }
     }
     list.sort_by_key(|a| std::cmp::Reverse(a.words));
@@ -159,6 +186,16 @@ pub(crate) fn build_list() -> Vec<Ahead> {
 /// (`fixedva::settled`).
 pub(crate) fn build(a: &Ahead) -> (PreparationOutcome, Vec<Ahead>) {
     match &a.what {
+        What::Recipe { index, id } => {
+            let (outcome, key) = super::exec::with_ahead_key(|| super::precompile::prepare_gfx_outcome(*index));
+            match (outcome, key) {
+                (PreparationOutcome::Built | PreparationOutcome::Hit, Some(k)) => note_done(*id, vec![('g', k)]),
+                // (Left out for good, `run_gfx_result`; a failed one is tried again at the next start.)
+                (PreparationOutcome::Skipped, _) => note_done(*id, Vec::new()),
+                _ => {}
+            }
+            (outcome, Vec::new())
+        }
         What::Build { hash, code, spec, of } => {
             let (outcome, made) = make(code, *hash, spec);
             of.ended(made);
@@ -230,8 +267,8 @@ mod tests {
     #[test]
     fn a_record_holds_for_its_own_translator_and_driver() {
         let (a, b) = (0x0123_4567_89ab_cdefu64, 7u64);
-        let text = format!("# head\n{}{}{:016x} 00000000000000", record_line(a, &[1, 2]), record_line(b, &[]), 9);
-        assert_eq!(parse_record(&text, "# head"), Done::from([(a, vec![1, 2]), (b, vec![])]), "the cut line is no program");
+        let text = format!("# head\n{}{}{:016x} 00000000000000", record_line(a, &[('c', 1), ('g', 2)]), record_line(b, &[]), 9);
+        assert_eq!(parse_record(&text, "# head"), Done::from([(a, vec![('c', 1), ('g', 2)]), (b, vec![])]), "the cut line is no program");
         assert!(parse_record(&text, "# another driver").is_empty());
         assert!(parse_record("", "# head").is_empty());
     }
@@ -244,7 +281,7 @@ mod tests {
         p.ended(Made::Kept(5));
         assert_eq!(noted(p.id), None, "one build is still to come");
         p.ended(Made::Never);
-        assert_eq!(noted(p.id), Some(vec![5]));
+        assert_eq!(noted(p.id), Some(vec![('c', 5)]));
         let p = program(0xfeed_0002);
         p.ended(Made::Again);
         p.ended(Made::Kept(6));

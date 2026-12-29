@@ -55,18 +55,58 @@ struct Created {
 
 /// Compute programs by address, as their shader objects describe them.
 static CREATED: Mutex<Option<HashMap<u64, Created>>> = Mutex::new(None);
-/// When the title created its last compute object (`before_play::handed_over`).
-static LAST_OBJECT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// Shader objects the title created since `take_objects` last took them, by address, and when the
+/// last came.
+static NEW_OBJECTS: Mutex<(Option<std::collections::HashSet<u64>>, Option<std::time::Instant>)> = Mutex::new((None, None));
 
-/// How many compute programs the title has handed over, and how long ago the last.
-pub(super) fn objects() -> (usize, Option<std::time::Duration>) {
-    (CREATED.lock().as_ref().map_or(0, |m| m.len()), LAST_OBJECT.lock().map(|t| t.elapsed()))
+fn note_object(addr: u64) {
+    let mut n = NEW_OBJECTS.lock();
+    n.0.get_or_insert_with(Default::default).insert(addr);
+    n.1 = Some(std::time::Instant::now());
 }
 
-/// The compute programs the title has handed over: (address, RSRC2, thread-group size, dispatch
-/// modifier).
-pub(super) fn object_list() -> Vec<(u64, u32, [u32; 3], u32)> {
-    CREATED.lock().as_ref().map_or_else(Vec::new, |m| m.iter().map(|(&a, c)| (a, c.rsrc2, c.local, c.modifier)).collect())
+/// How many programs the title has handed over since `take_objects`, and how long ago the last.
+pub(super) fn new_objects() -> (usize, Option<std::time::Duration>) {
+    let n = NEW_OBJECTS.lock();
+    match n.0.as_ref().map_or(0, |s| s.len()) {
+        0 => (0, None),
+        k => (k, n.1.map(|t| t.elapsed())),
+    }
+}
+
+/// The programs handed over since the last call: a compute one's RSRC2, thread-group size and
+/// dispatch modifier beside its address, None for a vertex or pixel program.
+pub(super) fn take_objects() -> Vec<(u64, Option<(u32, [u32; 3], u32)>)> {
+    let new = NEW_OBJECTS.lock().0.take().unwrap_or_default();
+    let created = CREATED.lock();
+    let of = |a: u64| created.as_ref().and_then(|m| m.get(&a)).map(|c| (c.rsrc2, c.local, c.modifier));
+    new.into_iter().map(|a| (a, of(a))).collect()
+}
+
+/// The recorded graphics pipelines whose programs are all there now that those of the code hashes
+/// `new` (with their addresses) are: (index, a number that names the recipe).
+pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
+    use std::hash::{Hash, Hasher};
+    // (Lock order as in `classify`: the learned pipelines, then the addresses.)
+    gfx_learned(|g| {
+        let mut present = HASH_ADDR.lock();
+        let present = present.get_or_insert_with(HashMap::new);
+        present.extend(new.iter().copied());
+        let mut ids: Vec<usize> = new.iter().filter_map(|(h, _)| g.by_hash.get(h)).flatten().copied().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .filter(|&i| {
+                let r = &g.recipes[i].1;
+                (present.contains_key(&r.vs) || r.vs_seen.exact.is_some()) && (r.ps == 0 || present.contains_key(&r.ps) || r.ps_seen.as_ref().is_some_and(|s| s.exact.is_some()))
+            })
+            .map(|i| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                g.recipes[i].1.hash(&mut h);
+                (i, h.finish())
+            })
+            .collect()
+    })
 }
 
 /// The folder of the shader lists.
@@ -1166,7 +1206,7 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
         crate::info!("compile trace: compute object created for cs {addr:#x} at flip {}", super::FRAMES.load(Ordering::Relaxed));
     }
     CREATED.lock().get_or_insert_with(HashMap::new).insert(addr, Created { rsrc2, local, modifier });
-    *LAST_OBJECT.lock() = Some(std::time::Instant::now());
+    note_object(addr);
     if super::tune::precompile() >= 2 {
         // (A program in a loaded module's image first: its guess is made at once, `run`; the
         // title creates ~6,600 objects at its start, looked at in ~4 s.)
@@ -1185,6 +1225,7 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
 /// other stage's program has an object too.
 pub fn created_graphics(addr: u64, pixel: bool) {
     GFX_OBJECTS[pixel as usize].fetch_add(1, Ordering::Relaxed);
+    note_object(addr);
     if super::exec::compile_trace_on() {
         crate::info!("compile trace: {} object created for {addr:#x} at flip {}", if pixel { "pixel" } else { "vertex" }, super::FRAMES.load(Ordering::Relaxed));
     }
