@@ -352,6 +352,25 @@ mod tests {
         (img, funcs)
     }
 
+    /// Functions no function list has are translated ahead where their address is taken or they
+    /// are called, and can be entered from outside: code translated at run time calls them too.
+    #[test]
+    fn unlisted_functions_are_entry_points() {
+        let mut bytes = vec![0xcc; 0x800];
+        let mut put = |at: usize, b: &[u8]| bytes[at..at + b.len()].copy_from_slice(b);
+        // The one listed function takes the address of the one at 0x100, which calls 0x200's.
+        let first = [0x48, 0x8d, 0x05, 0xf9, 0, 0, 0, 0xc3]; // lea rax, [rip + 0xf9]; ret
+        let n = first.len();
+        put(0, &first);
+        put(0x100, &[0xe8, 0xfb, 0, 0, 0, 0xc3]); // call +0xfb; ret
+        put(0x200, &[0xc3]);
+        let img = Image { bytes, code: (0, 0x800), entry: 0, eh_frame_hdr: None, writable: Vec::new(), relocs: Vec::new(), symbols: Vec::new(), init: Vec::new(), function_list: Some(vec![(0, n as u64)]) };
+        let tr = crate::translate::translate(&img).unwrap();
+        for at in [0, 0x100, 0x200] {
+            assert!(tr.entries.iter().any(|e| e.0 == at), "{at:#x} is not an entry point: {:x?}", tr.entries);
+        }
+    }
+
     #[test]
     fn guest_and_host_call_each_other() {
         let (img, _) = module();
