@@ -35,7 +35,7 @@ mod compile_journal;
 #[path = "one_maker.rs"]
 mod one_maker;
 mod presence;
-pub(super) use presence::{presence_scope, snapshot as presence_snapshot, prepared_rows as prepared_receipt_rows};
+pub(super) use presence::{presence_scope, snapshot as presence_snapshot, prepared_rows as prepared_receipt_rows, archive_finished_wave, ArchivedWave};
 
 use super::vk::ctx;
 use ash::vk;
@@ -45,6 +45,8 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::Mutex;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
+/// Only cache-file publication/touch/retirement, never rendering or driver work.
+static FILES: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 /// The pipeline binaries' directory (`create_with`).
 static BIN_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// The binaries' own budget (pruned as the cache files are).
@@ -490,6 +492,7 @@ fn touch_later(p: &Path) {
             // (Taken first: a guard in the loop's head would be held through it.)
             let due = std::mem::take(&mut *TOUCH.lock());
             for p in due {
+                let _files=FILES.read();
                 if let Ok(f) = std::fs::File::options().write(true).open(&p) {
                     if f.set_modified(std::time::SystemTime::now()).is_ok() {
                         presence::touched(&p);
@@ -507,6 +510,7 @@ pub static WRITE_FAILS: AtomicU64 = AtomicU64::new(0);
 /// Writes a pipeline file (temporary name first: two threads may make the
 /// same pipeline).
 fn write_file(p: &Path, bytes: &[u8]) -> bool {
+    let _files=FILES.read();
     // (The launcher's probe writes nothing: a refused pipeline it makes again must stay refused in
     // the store, or the next probe would find the store sound while the rest of it is not.)
     if READ_ONLY.load(Ordering::Relaxed) {

@@ -47,7 +47,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
     Some(Stamp { bytes: m.len(), modified_ns: m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos().try_into().ok()? })
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
     scope: String, file: Name, stamp: Stamp, dependencies: Vec<Name>,
@@ -118,26 +118,34 @@ impl Config {
             Err(_)=>None,
         }
     }
-    fn payload_size(&self, n: &Name) -> Option<u64> {
-        let(st,bundle)=self.backing(n)?; Some(bundle.map_or(st.bytes,|l|l.bytes))
+    fn selected_backing(&self, n: &Name, known: Option<&Receipt>) -> Option<(Stamp,Option<dsconfig::shader_waves::Location>)> {
+        if let Some(r)=known.filter(|r|self.receipt_current(r,&mut HashMap::new())) {
+            return Some((r.stamp,r.bundle.clone()));
+        }
+        if let Some(l)=self.bundled(n) {
+            if let Some(st)=self.source_stamp(n,Some(&l),&mut HashMap::new()){return Some((st,Some(l)));}
+        }
+        self.backing(n)
     }
-    fn receipt(&self, n: Name, dependencies: Vec<Name>) -> Option<Receipt> {
-        let (stamp,bundle)=self.backing(&n)?;
-        Some(Receipt{scope:self.scope.clone(),file:n,stamp,dependencies,bundle})
-    }
-    fn read_name(&self, n: &Name) -> Option<Vec<u8>> {
-        let (_,bundle)=self.backing(n)?;
-        match bundle {
-            Some(l)=>self.bundles.as_ref()?.read_location(&l).ok(),
+    fn read_backing(&self, n: &Name, backing: &(Stamp,Option<dsconfig::shader_waves::Location>)) -> Option<Vec<u8>> {
+        match &backing.1 {
+            Some(l)=>self.bundles.as_ref()?.read_location(l).ok(),
             None=>read(&self.path(n)),
         }
     }
-    fn shared(&self, n: &Name) -> Option<Vec<u8>> {
-        let mut bytes=self.read_name(n)?;
+    fn read_selected(&self, n: &Name, known: Option<&Receipt>) -> Option<(Vec<u8>,(Stamp,Option<dsconfig::shader_waves::Location>))> {
+        let source=self.selected_backing(n,known)?;
+        Some((self.read_backing(n,&source)?,source))
+    }
+    fn read_name(&self, n: &Name) -> Option<Vec<u8>> {self.read_selected(n,None).map(|(bytes,_)|bytes)}
+    fn shared_at(&self, n: &Name, source: &(Stamp,Option<dsconfig::shader_waves::Location>)) -> Option<Vec<u8>> {
+        let mut bytes=self.read_backing(n,source)?;
         let end=bytes.len().checked_sub(8)?;
         if fnv64(&bytes[..end])!=u64::from_le_bytes(bytes[end..].try_into().ok()?) {return None;}
         bytes.truncate(end); Some(bytes)
     }
+    #[cfg(test)]
+    fn shared(&self, n: &Name) -> Option<Vec<u8>> {self.shared_at(n,&self.selected_backing(n,None)?)}
 
 }
 
@@ -166,9 +174,9 @@ pub(super) fn bundle_prefix(path: &Path, count: usize) -> Option<std::io::Result
 
 fn preferred_bundle(path: &Path) -> Option<(Config,dsconfig::shader_waves::Location)> {
     let c=config()?;let name=c.name(path)?;
-    let r=INDEX.lock().as_ref()?.files.get(&name)?.clone();
-    if !c.receipt_current(&r,&mut HashMap::new()){return None;}
-    let l=r.bundle?;Some((c,l))
+    let r=INDEX.lock().as_ref()?.files.get(&name).cloned();
+    let (_,bundle)=c.selected_backing(&name,r.as_ref())?;
+    Some((c,bundle?))
 }
 pub(super) fn preferred_bundle_read(path: &Path) -> Option<std::io::Result<Vec<u8>>> {
     let(c,l)=preferred_bundle(path)?;Some(c.bundles.as_ref()?.read_location(&l))
@@ -188,7 +196,7 @@ pub(crate) fn presence_scope() -> String {
     format!("{:08x}:{:08x} driver {:08x}; {mode}",p.vendor_id,p.device_id,p.driver_version)
 }
 
-struct State { config: Config, files: HashMap<Name, Receipt> }
+struct State { config: Config, files: HashMap<Name, Receipt>, retiring: bool }
 static INDEX: Mutex<Option<State>> = Mutex::new(None);
 
 fn load(config: &Config) -> HashMap<Name, Receipt> {
@@ -216,7 +224,7 @@ fn config() -> Option<Config> {
     if state.is_none() {
         let c = Config::current()?;
         let files = load(&c);
-        *state = Some(State { config: c, files });
+        *state = Some(State { config: c, files, retiring: false });
     }
     Some(state.as_ref()?.config.clone())
 }
@@ -225,12 +233,15 @@ fn publish(c: &Config, r: Receipt) {
     {
         let mut state = INDEX.lock();
         let Some(s) = state.as_mut().filter(|s| s.config.scope == c.scope) else { return };
+        if s.retiring || !s.config.receipt_current(&r,&mut HashMap::new()) { return; }
         if s.files.len() >= MAX_ROWS && !s.files.contains_key(&r.file) { return; }
         s.files.insert(r.file.clone(), r.clone());
     }
     let path = c.journal.clone();
     let row = line(&r);
     crate::gpu::aside::later(move || {
+        let latest=INDEX.lock().as_ref().is_some_and(|s|s.files.get(&r.file)==Some(&r));
+        if !latest {return;}
         let _ = crate::gpu::before_play::append_record(&path, &row, false);
     });
 }
@@ -243,6 +254,9 @@ fn read(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn validate(c: &Config, name: &Name, bytes: &[u8], known: impl Fn(&Name) -> Option<Receipt>) -> Option<Vec<Receipt>> {
+    validate_from(c,name,bytes,c.backing(name)?,known)
+}
+fn validate_from(c: &Config, name: &Name, bytes: &[u8], source: (Stamp,Option<dsconfig::shader_waves::Location>), known: impl Fn(&Name) -> Option<Receipt>) -> Option<Vec<Receipt>> {
     let mut dependencies = Vec::new();
     let mut extra = Vec::new();
     if name.key().is_none() { return None; }
@@ -256,9 +270,9 @@ fn validate(c: &Config, name: &Name, bytes: &[u8], known: impl Fn(&Name) -> Opti
                 super::super::vk::pbin::Part::Own(_, data) if !data.is_empty() => {},
                 super::super::vk::pbin::Part::Shared(key, hash) => {
                     let dep = Name { binary: true, name: shared_name(global, &key, hash) };
-                    let (st,bundle) = c.backing(&dep)?;
+                    let (st,bundle) = c.selected_backing(&dep,known(&dep).as_ref())?;
                     if !known(&dep).is_some_and(|r| r.scope == c.scope && r.stamp == st && r.bundle == bundle) {
-                        let d = c.shared(&dep)?;
+                        let d = c.shared_at(&dep,&(st,bundle.clone()))?;
                         if hash.is_some_and(|h| fnv64(&d) != h) { return None; }
                         extra.push(Receipt { scope: c.scope.clone(), file: dep.clone(), stamp: st, dependencies: Vec::new(), bundle: bundle.clone() });
                     }
@@ -276,12 +290,12 @@ fn validate(c: &Config, name: &Name, bytes: &[u8], known: impl Fn(&Name) -> Opti
             let n = u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) as usize;
             let h = u64::from_le_bytes(bytes.get(16..24)?.try_into().ok()?);
             let dep = Name { binary: false, name: format!("{h:016x}.blk") };
-            let (st,bundle) = c.backing(&dep)?;
+            let (st,bundle) = c.selected_backing(&dep,known(&dep).as_ref())?;
             let rest = bytes.get(HEADER..)?;
-            if o > rest.len() || c.payload_size(&dep)? != n as u64 { return None; }
+            if o > rest.len() || bundle.as_ref().map_or(st.bytes,|l|l.bytes) != n as u64 { return None; }
             let trusted = known(&dep).is_some_and(|r| r.scope == c.scope && r.stamp == st && r.bundle == bundle);
             let block = if !trusted || o < 32 {
-                let b = c.read_name(&dep)?;
+                let b = c.read_backing(&dep,&(st,bundle.clone()))?;
                 if b.len() != n || hash64(&b) != h { return None; }
                 Some(b)
             } else { None };
@@ -300,7 +314,7 @@ fn validate(c: &Config, name: &Name, bytes: &[u8], known: impl Fn(&Name) -> Opti
             || word(4)? != 1 || word(8)? != c.vendor || word(12)? != c.device
             || prefix.get(16..32)? != c.uuid { return None; }
     }
-    extra.push(c.receipt(name.clone(),dependencies)?);
+    extra.push(Receipt{scope:c.scope.clone(),file:name.clone(),stamp:source.0,dependencies,bundle:source.1});
     Some(extra)
 }
 
@@ -354,8 +368,8 @@ fn scan(c: &Config, known: &HashMap<Name, Receipt>) -> Option<(HashSet<(char,u64
         // their existing migration policy; a bundle can recover an interrupted receipt.
         if !c.migrate && c.bundled(&name).is_none() {continue;}
         opens+=1;
-        let Some(bytes)=c.read_name(&name)else{continue};
-        if let Some(rows)=validate(c,&name,&bytes,|n|known.get(n).cloned()){
+        let Some((bytes,source))=c.read_selected(&name,known.get(&name))else{continue};
+        if let Some(rows)=validate_from(c,&name,&bytes,source,|n|known.get(n).cloned()){
             present.insert(name.key()?);learned.extend(rows);
         }
     }
@@ -381,14 +395,98 @@ pub(crate) fn prepared_rows(key: (char,u64)) -> Option<String> {
         let base = if c.global.is_some() { c.binaries.join(format!("{kind}{key:016x}.pb")) } else { c.cache.join(format!("{kind}{key:016x}.bin")) };
         let path = if let Some(global) = &c.global { own_path(base, global) } else { base };
         let Some(name) = c.name(&path) else { continue };
-        let Some(bytes) = c.read_name(&name) else { continue };
-        if let Some(rows) = validate(&c, &name, &bytes, |n| INDEX.lock().as_ref().and_then(|s| s.files.get(n).cloned())) {
+        let remembered=INDEX.lock().as_ref().and_then(|s|s.files.get(&name).cloned());
+        let Some((bytes,source)) = c.read_selected(&name,remembered.as_ref()) else { continue };
+        if let Some(rows) = validate_from(&c, &name, &bytes, source, |n| INDEX.lock().as_ref().and_then(|s| s.files.get(n).cloned())) {
             let text = rows.iter().map(line).collect();
             for r in rows { publish(&c, r); }
             return Some(text);
         }
     }
     None
+}
+
+#[derive(Debug,Default)]
+pub(crate) struct ArchivedWave { pub archive_bytes: u64, pub retired_bytes: u64, pub native_files: usize }
+
+struct Retiring { journal: PathBuf }
+impl Retiring {
+    fn new(c: &Config) -> Self {
+        if let Some(s)=INDEX.lock().as_mut().filter(|s|s.config.journal==c.journal){s.retiring=true;}
+        Self{journal:c.journal.clone()}
+    }
+}
+impl Drop for Retiring {
+    fn drop(&mut self){if let Some(s)=INDEX.lock().as_mut().filter(|s|s.config.journal==self.journal){s.retiring=false;}}
+}
+fn archive_config(c: &Config, known: &HashMap<Name,Receipt>, programs: &[String], wanted: &[(char,u64)], retire: bool) -> std::io::Result<(Config,Vec<Receipt>,ArchivedWave)> {
+    let fail=|s|std::io::Error::other(s);
+    let mut eligible=HashSet::new();
+    let mut stats=HashMap::new();
+    for &(kind,key) in wanted {
+        let candidates=if kind=='c' {crate::gpu::before_play::compute_store_keys(key).to_vec()} else if kind=='g' {vec![key]} else {return Err(fail("invalid native wave kind"));};
+        let mut found=false;
+        for r in known.values().filter(|r|r.file.key().is_some_and(|(k,key)|k==kind && candidates.contains(&key))) {
+            if !c.receipt_current(r,&mut stats) {continue;}
+            if !r.dependencies.iter().all(|n|known.get(n).is_some_and(|r|c.receipt_current(r,&mut stats))){continue;}
+            found=true;eligible.insert(r.file.clone());eligible.extend(r.dependencies.iter().cloned());
+        }
+        if !found{return Err(fail("wave has an unfinished native build"));}
+    }
+    let mut store=c.bundles.as_ref().ok_or_else(||fail("wave store unavailable"))?.reopen()?;
+    let mut files=Vec::new();let mut refs=Vec::new();let mut selected=Vec::new();
+    for n in eligible {
+        let r=known.get(&n).ok_or_else(||fail("native dependency has no receipt"))?;
+        if r.bundle.is_some(){refs.push(c.member(&n));} else {files.push((c.member(&n),c.path(&n)));}
+        selected.push(r.clone());
+    }
+    let bytes=store.pack_with_refs(programs,&c.scope,&files,&refs)?;
+    let mut next=c.clone();next.bundles=Some(Arc::new(store));
+    // No native writer/touch can change a single between this validation and retirement.
+    let _files=FILES.write();
+    let _retiring=Retiring::new(c);
+    if !crate::gpu::aside::flush(std::time::Duration::from_secs(2)){return Err(fail("native journal still has pending writes"));}
+    let mut now=HashMap::new();
+    if selected.iter().any(|r|!c.receipt_current(r,&mut now)){return Err(fail("native files changed while packing; originals retained"));}
+    let head={
+        use std::io::{BufRead,Read};
+        let mut head=String::new();
+        std::io::BufReader::new(std::fs::File::open(&c.journal)?.take(8192)).read_line(&mut head)?;
+        if !head.ends_with('\n'){return Err(fail("incomplete native journal identity"));}
+        head.trim_end_matches(['\r','\n']).to_owned()
+    };
+    if head!=c.head {return Err(fail("native journal identity changed while packing"));}
+    let mut rows=Vec::new();
+    for r in &selected {
+        let l=next.bundled(&r.file).ok_or_else(||fail("packed native member missing"))?;
+        let st=next.source_stamp(&r.file,Some(&l),&mut HashMap::new()).ok_or_else(||fail("packed native archive missing"))?;
+        rows.push(Receipt{scope:c.scope.clone(),file:r.file.clone(),stamp:st,dependencies:r.dependencies.clone(),bundle:Some(l)});
+    }
+    if !rows.is_empty(){crate::gpu::before_play::append_record(&c.journal,&rows.iter().map(line).collect::<String>(),true)?;}
+    if let Some(s)=INDEX.lock().as_mut().filter(|s|s.config.journal==c.journal && s.config.scope==c.scope) {
+        s.config=next.clone();for r in &rows{s.files.insert(r.file.clone(),r.clone());}
+    }
+    let mut report=ArchivedWave{archive_bytes:bytes,retired_bytes:0,native_files:rows.len()};
+    if retire {
+        for r in &selected {
+            if r.bundle.is_none() && stamp(&c.path(&r.file))==Some(r.stamp) && std::fs::remove_file(c.path(&r.file)).is_ok(){report.retired_bytes+=r.stamp.bytes;}
+        }
+        #[cfg(unix)]
+        for dir in [&c.cache,&c.binaries]{if dir.exists(){std::fs::File::open(dir)?.sync_all()?;}}
+    }
+    Ok((next,rows,report))
+}
+
+/// A completed, quiescent wave only. Never called by a parallel renderer worker or during
+/// the build pause. The caller supplies code fingerprints and wanted native receipt keys.
+pub(crate) fn archive_finished_wave(programs: &[String], wanted: &[(char,u64)], retire: bool) -> std::io::Result<ArchivedWave> {
+    if READ_ONLY.load(Ordering::Relaxed) || crate::gpu::buildfirst::held() || CREATING.load(Ordering::Relaxed)!=0 {
+        return Err(std::io::Error::other("native store is not quiescent"));
+    }
+    let _=snapshot().ok_or_else(||std::io::Error::other("native store index unavailable"))?;
+    let c=config().ok_or_else(||std::io::Error::other("native store unavailable"))?;
+    let known=INDEX.lock().as_ref().ok_or_else(||std::io::Error::other("native store index unavailable"))?.files.clone();
+    archive_config(&c,&known,programs,wanted,retire).map(|(_,_,report)|report)
 }
 
 #[cfg(test)]
@@ -509,6 +607,56 @@ mod tests {
         std::fs::write(path,b"broken").unwrap();
         assert!(scan(&f.c,&loaded).unwrap().0.is_empty());
     }
+    #[test]
+    fn a_scoped_bundle_beats_an_unscoped_single_from_another_driver() {
+        let mut f=fixture();let a=pipeline(&f.c,1);let correct=std::fs::read(f.c.path(&a)).unwrap();
+        archive_fixture(&mut f,&[a.clone()]);
+        let other=encode_pb_with(&[8;36],1,&[(vec![1;8],vec![9;64])],|_,_|true).unwrap();
+        std::fs::write(f.c.path(&a),other).unwrap();
+        f.c.migrate=false;
+        let(keys,rows,opens)=scan(&f.c,&HashMap::new()).unwrap();
+        assert_eq!((keys.len(),rows.len(),opens),(1,1,1));assert!(rows[0].bundle.is_some());
+        assert_eq!(f.c.read_name(&a).unwrap(),correct);
+        let known=rows.into_iter().map(|r|(r.file.clone(),r)).collect();
+        assert_eq!(scan(&f.c,&known).unwrap().2,0);
+    }
+
+    #[test]
+    fn archive_publication_keeps_one_journal_and_retires_only_selected_native_files() {
+        let mut f=fixture();f.c.scope=dsconfig::shader_waves::build_scope(&f.c.head).unwrap();
+        f.c.bundles=Some(Arc::new(dsconfig::shader_waves::Store::open(&f.root,"TEST00001","1").unwrap()));
+        let a=pipeline(&f.c,1);let b=pipeline(&f.c,2);
+        let original=std::fs::read(f.c.path(&a)).unwrap();
+        let known=indexed(&f.c);write_book(&f.c,&known);
+        let kept="000000000000002a g0000000000000001 .\n";
+        crate::gpu::before_play::append_record(&f.c.journal,kept,true).unwrap();
+        let unknown=f.c.binaries.join("unknown.keep");std::fs::write(&unknown,b"keep").unwrap();
+        let programs=[dsconfig::shader_waves::program_fingerprint(&[1,2,3]).unwrap()];
+        let(next,rows,report)=archive_config(&f.c,&known,&programs,&[('g',1),('g',2)],true).unwrap();
+        assert_eq!(report.native_files,2);assert!(report.archive_bytes>0 && report.retired_bytes>0);
+        assert!(!f.c.path(&a).exists() && !f.c.path(&b).exists());
+        assert_eq!(std::fs::read(unknown).unwrap(),b"keep");
+        assert!(std::fs::read_to_string(&f.c.journal).unwrap().contains(kept));
+        assert!(rows.iter().all(|r|r.bundle.is_some()));
+        let loaded=load(&next);assert_eq!(scan(&next,&loaded).unwrap().2,0);
+        assert_eq!(next.read_selected(&a,loaded.get(&a)).unwrap().0,original);
+    }
+    #[test]
+    fn a_new_validated_single_supersedes_its_archived_receipt() {
+        let mut f=fixture();f.c.scope=dsconfig::shader_waves::build_scope(&f.c.head).unwrap();
+        f.c.bundles=Some(Arc::new(dsconfig::shader_waves::Store::open(&f.root,"TEST00001","1").unwrap()));
+        let a=pipeline(&f.c,1);let known=indexed(&f.c);write_book(&f.c,&known);
+        let programs=[dsconfig::shader_waves::program_fingerprint(&[1,2,3]).unwrap()];
+        let(next,_,_)=archive_config(&f.c,&known,&programs,&[('g',1)],false).unwrap();
+        let mut loaded=load(&next);assert!(loaded[&a].bundle.is_some());
+        let newer=encode_pb_with(next.global.as_ref().unwrap(),1,&[(vec![1;8],vec![8;64])],|_,_|true).unwrap();
+        std::fs::write(next.path(&a),&newer).unwrap();
+        for r in validate(&next,&a,&newer,|n|loaded.get(n).cloned()).unwrap(){loaded.insert(r.file.clone(),r);}
+        assert!(loaded[&a].bundle.is_none());
+        assert_eq!(next.read_selected(&a,loaded.get(&a)).unwrap().0,newer);
+        assert_eq!(scan(&next,&loaded).unwrap().2,0);
+    }
+
     #[test]
     fn archived_split_cache_uses_block_payload_length_not_archive_length() {
         let mut f=fixture();f.c.global=None;

@@ -160,6 +160,7 @@ impl Store {
         Ok(lease)
     }
     fn dir(&self) -> PathBuf { self.root.join(&self.index.title).join(&self.index.version) }
+    pub fn reopen(&self) -> io::Result<Self> { Self::open(&self.root,&self.index.title,&self.index.version) }
     pub fn waves(&self) -> &[Wave] { &self.index.waves }
     pub fn location(&self, scope: &str, member: &str) -> Option<&Location> {
         self.index.locations.get(&format!("{scope}/{member}"))
@@ -248,12 +249,22 @@ impl Store {
     /// and keep building/playing out of this operation. Singles are retained: removal belongs
     /// after the renderer has published archive-backed completion receipts too.
     pub fn pack(&mut self, programs: &[String], scope: &str, files: &[(String, PathBuf)]) -> io::Result<u64> {
-        if !digest(scope) || files.len() > MAX_MEMBERS || programs.len() > MAX_MEMBERS { return Err(invalid("wave limits")); }
+        self.pack_with_refs(programs,scope,files,&[])
+    }
+    /// Existing scoped members are referenced without extracting and storing another copy.
+    pub fn pack_with_refs(&mut self, programs: &[String], scope: &str, files: &[(String, PathBuf)], references: &[String]) -> io::Result<u64> {
+        if !digest(scope) || files.len().saturating_add(references.len()) > MAX_MEMBERS || programs.len() > MAX_MEMBERS { return Err(invalid("wave limits")); }
         let signature = signature(programs)?;
         let _lease = self.writer()?;
         let mut names = BTreeSet::new();
         let mut payloads = BTreeMap::new();
         let mut members = Vec::new();
+        for name in references {
+            if !member_name(name) || !names.insert(name.clone()) { return Err(invalid("invalid/duplicate native reference")); }
+            let l=self.location(scope,name).ok_or_else(|| invalid("native reference missing"))?.clone();
+            self.read_location(&l)?;
+            members.push((name.clone(),l.sha256.clone(),l.bytes,Some(l)));
+        }
         for (name, path) in files {
             if !member_name(name) || !names.insert(name.clone()) { return Err(invalid("invalid/duplicate native member")); }
             let md = fs::symlink_metadata(path)?;
