@@ -38,6 +38,8 @@
 //! compute pipelines take ~330 s of compiles, more than the boot leaves if
 //! they start only when the objects are created.
 
+pub(crate) mod shared;
+
 use parking_lot::{Condvar, Mutex};
 use rdna::translate::{ImageDim, Learn, MrtSpec, NumClass, PsInput, ResSpec, Spec};
 use std::collections::HashMap;

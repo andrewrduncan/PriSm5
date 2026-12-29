@@ -141,6 +141,7 @@ unsafe impl std::alloc::GlobalAlloc for Counted {
 static ALLOCATOR: Counted = Counted;
 
 fn main() {
+    if let Some(code) = gpu::precompile::shared::cli() { std::process::exit(code); }
     // DS_BACKEND: checked here, before any guest initialization; the native backend is opened
     // once the Vulkan device exists (`gpu::backend::native::select`), before the title's GPU work.
     #[cfg(all(target_os = "macos", feature = "metal-native"))]

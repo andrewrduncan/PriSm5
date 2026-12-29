@@ -779,6 +779,7 @@ pub fn shutdown(code: i32) -> ! {
 
 
 fn main() {
+    if let Some(code) = gpu::precompile::shared::cli() { std::process::exit(code); }
     // Until the native engine is installed, auto and Vulkan preserve the existing path.
     // An explicit native request must fail before any guest initialization.
     if let Err(e) = gpu_backend::select(std::env::var("DS_BACKEND").ok().as_deref(), None) {
