@@ -239,6 +239,25 @@ impl Book {
             old.source_count = old.source_count.max(record.source_count);
             return Insertion::Duplicate;
         }
+        // Missing tail information is not an additional observed version.
+        // Prefer a known value only when every other input is identical. Do
+        // not transfer unknown evidence/counts to either of two known tails.
+        let mut superseded=false;
+        if let Recipe::Compute(c)=&record.recipe {
+            let mut base=c.clone();base.partial=None;
+            let unknown=Recipe::Compute(base.clone());
+            if c.partial.is_none() {
+                for partial in [false,true] {
+                    base.partial=Some(partial);
+                    if self.records.contains_key(&Recipe::Compute(base.clone())) {
+                        return Insertion::Duplicate;
+                    }
+                }
+            } else if self.records.remove(&unknown).is_some() {
+                superseded=true;
+                if let Some(n)=self.variants.get_mut(&(c.code,None,false)){*n=n.saturating_sub(1);}
+            }
+        }
         if self.records.len() >= MAX_RECORDS {
             return Insertion::Full;
         }
@@ -250,7 +269,7 @@ impl Book {
         if *count>=MAX_VARIANTS_PER_SHADER {return Insertion::ShaderFull;}
         *count+=1;
         self.records.insert(record.recipe.clone(), record);
-        Insertion::Added
+        if superseded {Insertion::Duplicate}else{Insertion::Added}
     }
 }
 
