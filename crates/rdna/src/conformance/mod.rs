@@ -19,6 +19,7 @@ mod cases;
 pub mod doubles;
 pub mod masks;
 mod partial_wave;
+mod relative;
 pub mod rays;
 pub mod valu;
 pub mod valu16;
@@ -96,6 +97,17 @@ impl Case {
 pub fn raw_buffer(base: u64, bytes: u32) -> [u32; 4] {
     let dst_sel = 4 | 5 << 3 | 6 << 6 | 7 << 9;
     [base as u32, (base >> 32) as u32 & 0xFFFF, bytes, dst_sel | 22 << 12 | 1 << 24 | 3 << 28]
+}
+
+/// A bounded-destination / unknown-source fixture, with reference integer outputs.
+pub fn relative_mixed_case(wave64: bool, base: u16, bound: u32, index: u32, offset: u32) -> Case {
+    relative::case(wave64, base, bound, index, offset, false)
+}
+
+/// The same register mechanism on a grid: enable TGID_X_EN and repeat the expected
+/// per-workgroup output for each workgroup. Different groups store to disjoint ranges.
+pub fn relative_mixed_race_case() -> Case {
+    relative::case(false, 250, 3, 2, 0, true)
 }
 
 /// Every case.

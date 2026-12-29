@@ -6573,6 +6573,13 @@ static PIPE_FLIGHTS: Mutex<Option<HashMap<u64, std::sync::Arc<PipeFlight>>>> = M
 /// Waits for a pipeline in flight: count, nanoseconds; compiles avoided.
 static PIPE_FLIGHT_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Whether a pipeline is being created now that no one-format worker (`shaders::fmt_worker`) makes: the
+/// game may need it, where theirs only replace versions that already run.
+pub(crate) fn needed_pipe_in_flight() -> bool {
+    let needed = |m: &Option<HashMap<u64, std::sync::Arc<PipeFlight>>>| m.as_ref().is_some_and(|m| m.values().any(|f| !super::shaders::is_fmt_worker(&f.creator)));
+    needed(&PIPE_FLIGHTS.lock()) || needed(&draw::GFX_FLIGHTS.lock())
+}
+
 /// (waits for a pipeline in flight, their nanoseconds, compiles avoided).
 pub fn inflight_stats() -> (u64, u64, u64) {
     (PIPE_FLIGHT_WAITS[0].load(Ordering::Relaxed), PIPE_FLIGHT_WAITS[1].load(Ordering::Relaxed), PIPE_FLIGHT_WAITS[2].load(Ordering::Relaxed))
@@ -6780,7 +6787,7 @@ pub(crate) fn compute_pipe_in_flight(tr: &super::shaders::Translated) -> bool {
 }
 
 /// The graphics pipeline of a draw scanned ahead of its use (`draw`).
-pub(crate) use draw::{gfx_ahead_rank, gfx_live_ahead, precompile_gfx_translations, queue_gfx_ahead, GfxRegs, GfxState};
+pub(crate) use draw::{gfx_key_prepared, with_ahead_key, gfx_ahead_rank, gfx_live_ahead, precompile_gfx_translations, queue_gfx_ahead, GfxRegs, GfxState};
 
 /// Creates the compute pipeline of a stage prepared ahead of its use
 /// (`gpu::compile` workers): Some(true) when it was created here,

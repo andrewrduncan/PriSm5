@@ -384,6 +384,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
+        WM_LBUTTONDOWN if !crate::panel::active() && crate::shaderprog::click((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32) => {
+            crate::input::note_device(crate::input::DEVICE_KBM);
+            0
+        }
         // The save list (Load Game's characters, `savedata`): the wheel chooses, a left click
         // loads, a right click goes back.
         WM_LBUTTONDOWN | WM_RBUTTONDOWN if crate::hle::libs::savedata::list_active() => {
@@ -411,6 +415,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let repeat = (lp >> 30) & 1 != 0;
             if msg == WM_KEYDOWN {
                 if repeat && IME_SWALLOW.load(Ordering::Relaxed) == wp as u32 {
+                    return 0;
+                }
+                if crate::gpu::buildfirst::key_down(wp as u8, repeat) {
+                    IME_SWALLOW.store(wp as u32, Ordering::Relaxed);
                     return 0;
                 }
                 let ctrl = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;

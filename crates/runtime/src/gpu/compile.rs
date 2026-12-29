@@ -34,6 +34,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+mod work_order;
+
 /// A stage to prepare from scanned registers, one prepared already, or a
 /// program's batched form to prepare and make (`submit_batched`).
 enum Job {
@@ -48,12 +50,154 @@ enum Job {
 struct Pool {
     jobs: Mutex<VecDeque<Job>>,
     cv: Condvar,
+    /// The helpers' own (`helper`): one woken in play goes back to sleep, and would take a
+    /// worker's `notify_one` with it.
+    help: Condvar,
 }
 
-static POOL: Pool = Pool { jobs: Mutex::new(VecDeque::new()), cv: Condvar::new() };
+impl Pool {
+    fn wake(&self, all: bool) {
+        if all {
+            self.cv.notify_all();
+        } else {
+            self.cv.notify_one();
+        }
+        if all_cpus() {
+            self.help.notify_all();
+        }
+    }
+}
+
+static POOL: Pool = Pool { jobs: Mutex::new(VecDeque::new()), cv: Condvar::new(), help: Condvar::new() };
 /// Translations of the prepared stages queued (`submit_prepared`).
 static QUEUED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// `DS_PAUSE_ALL_CPUS=0`: while the title's time stands still for its shaders (`shaderpause`) they
+/// are made with the threads and limits of play, as before 2026-12-29 (for a comparison).
+///
+/// The title does nothing meanwhile, and a third of the CPUs made its shaders: GTA VI's first start
+/// stood still for 93 s with 5 to 8 of 16 threads building, 775 programs queued for the 5 workers
+/// and 609 more over the scans' limit. So helpers take from the queue then, up to one thread a
+/// CPU, as far as memory goes (`helper_room`), and scans hand over all they find. In play they
+/// sleep; an in-flight job keeps normal priority because recording may wait for it.
+fn pause_all_cpus() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PAUSE_ALL_CPUS").ok().as_deref() != Some("0"))
+}
+
+/// Whether the whole machine makes shaders now.
+pub fn all_cpus() -> bool {
+    (super::shaderpause::paused() || super::buildfirst::held()) && pause_all_cpus()
+}
+
+/// Serialize the phase change with helper dequeue: no new job starts after this returns.
+pub(super) fn end_pause(release: impl FnOnce()) {
+    let _q = POOL.jobs.lock();
+    release();
+}
+
+/// A UI continuation changes the gate even when no compiler is completing to wake it.
+pub(super) fn build_pause_changed() { BIG_GATE.look_again(); }
+
+/// The title's time stands still from now on (`shaderpause::tick`).
+pub fn pause_began() {
+    if !enabled() || !pause_all_cpus() {
+        return;
+    }
+    ensure_workers();
+    ensure_helpers();
+    // (Under their locks: none misses it between its look and its sleep.)
+    drop(POOL.jobs.lock());
+    POOL.help.notify_all();
+    BIG_GATE.look_again();
+}
+
+static HELPERS: AtomicUsize = AtomicUsize::new(0);
+/// Helpers at a job now.
+static HELPING: AtomicUsize = AtomicUsize::new(0);
+/// [jobs helpers took, most at once, times one left a job for want of memory].
+static HELPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn cpus() -> usize {
+    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CPUS.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+}
+
+/// Helpers beside `workers`: one thread a CPU in all, but for one: a recording thread makes the
+/// program it is at.
+fn helpers_wanted(cpus: usize, workers: usize) -> usize {
+    cpus.saturating_sub(workers + 1).min(32)
+}
+
+/// Memory one helper's job is taken to need: a program below `BIG_COMPILE_WORDS`, its translation
+/// included. (Larger ones wait for memory of their own, `big_permit`.)
+const HELPER_BYTES: u64 = 512 << 20;
+
+/// Whether one more helper may start a job beside `helping`, with `free` bytes free (None: not
+/// known, and none does).
+fn helper_room(helping: usize, free: Option<u64>) -> bool {
+    free.is_some_and(|f| f >= BIG_SPARE + (helping as u64 + 1) * HELPER_BYTES)
+}
+
+fn ensure_helpers() {
+    let want = helpers_wanted(cpus(), super::tune::compile_ahead().min(16) as usize);
+    // (Called by the vblank thread alone.)
+    for n in HELPERS.load(Ordering::Acquire)..want {
+        // (Named as the workers are: `Rank::of` and others go by it.)
+        let name = format!("gpu-compile-help{n}");
+        let r = crate::thread::spawn_host(
+            &name.clone(),
+            8 << 20,
+            Box::new(move || {
+                crate::log::set_thread_name(&name);
+                crate::exception::arm_watch_current_thread(false);
+                super::profile_this_thread("compile");
+                helper_priority();
+                helper();
+            }),
+        );
+        if let Err(e) = r {
+            crate::warn!("gpu: no compile helper ({e})");
+            break;
+        }
+        HELPERS.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn helper() {
+    loop {
+        let job = {
+            let mut q = POOL.jobs.lock();
+            loop {
+                if all_cpus() && !super::buildfirst::held() && !q.is_empty() {
+                    if helper_room(HELPING.load(Ordering::Relaxed), free_memory()) {
+                        break;
+                    }
+                    HELPED[2].fetch_add(1, Ordering::Relaxed);
+                    POOL.help.wait_for(&mut q, std::time::Duration::from_millis(100));
+                    continue;
+                }
+                POOL.help.wait(&mut q);
+            }
+            HELPED[1].fetch_max(HELPING.fetch_add(1, Ordering::Relaxed) as u64 + 1, Ordering::Relaxed);
+            RUNNING.fetch_add(1, Ordering::Relaxed);
+            work_order::pop(&mut q, all_cpus(), |_| work_order::Hint::default()).expect("not empty, under its lock")
+        };
+        HELPED[0].fetch_add(1, Ordering::Relaxed);
+        take(job);
+        HELPING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn helper_priority() {
+    // Keep the spawning thread's priority: recording can wait on this exact pipeline.
+    // Linux cannot undo nice 10 without privilege, and the Win32 shim cannot boost it.
+}
+
+pub(super) fn scan_rewind_allowed(whole: bool) -> bool {
+    work_order::rewind(whole, true, all_cpus())
+}
 
 /// Statistics: indices into STATS.
 const SCANS: usize = 0;
@@ -193,19 +337,24 @@ fn worker() {
                 POOL.cv.wait(&mut q);
             }
         };
-        // A panic must not end the worker (its jobs would wait forever).
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
-            Job::Regs(slot) => run(&slot),
-            Job::Prepared(p, _) => {
-                compile(&p);
-                QUEUED.lock().retain(|&k| k != p.tr.key);
-            }
-            Job::Batched(slot) => run_batched(&slot),
-            Job::Draw(d) => super::holes::scanned(|| run_draw(&d.0, d.1.as_deref(), &d.2)),
-        }));
-        FINISHED.fetch_add(1, Ordering::Relaxed);
-        RUNNING.fetch_sub(1, Ordering::Relaxed);
+        take(job);
     }
+}
+
+/// Does a job counted in `RUNNING`.
+fn take(job: Job) {
+    // A panic must not end the worker (its jobs would wait forever).
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+        Job::Regs(slot) => run(&slot),
+        Job::Prepared(p, _) => {
+            compile(&p);
+            QUEUED.lock().retain(|&k| k != p.tr.key);
+        }
+        Job::Batched(slot) => run_batched(&slot),
+        Job::Draw(d) => super::holes::scanned(|| run_draw(&d.0, d.1.as_deref(), &d.2)),
+    }));
+    FINISHED.fetch_add(1, Ordering::Relaxed);
+    RUNNING.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// Whether a draw that waits for its missing pipeline scans the draws after it
@@ -329,7 +478,7 @@ pub fn submit_draws(draws: Vec<(Arc<Slot>, Option<Arc<Slot>>, super::exec::GfxRe
             }
         })
         .collect();
-    let (picked, over) = DRAWS_SEEN.lock().get_or_insert_with(Default::default).pick(&keys, MAX_DRAW_JOBS);
+    let (picked, over) = DRAWS_SEEN.lock().get_or_insert_with(Default::default).pick(&keys, if all_cpus() { usize::MAX } else { MAX_DRAW_JOBS });
     GFX[8].fetch_add(over as u64, Ordering::Relaxed);
     let mut draws: Vec<_> = draws.into_iter().map(Some).collect();
     let jobs: Vec<Job> = picked.into_iter().filter_map(|i| draws[i].take()).map(|d| Job::Draw(Box::new(d))).collect();
@@ -339,7 +488,7 @@ pub fn submit_draws(draws: Vec<(Arc<Slot>, Option<Arc<Slot>>, super::exec::GfxRe
     GFX[2].fetch_add(jobs.len() as u64, Ordering::Relaxed);
     ensure_workers();
     POOL.jobs.lock().extend(jobs);
-    POOL.cv.notify_all();
+    POOL.wake(true);
 }
 
 /// A scanned draw: its stages prepared from the registers the scan saw, then its pipeline
@@ -546,7 +695,7 @@ pub fn submit_batched(regs: shaders::StageRegs, wave64: bool) {
     ensure_workers();
     STATS[BATCHED].fetch_add(1, Ordering::Relaxed);
     POOL.jobs.lock().push_front(Job::Batched(Slot::new(regs, wave64)));
-    POOL.cv.notify_one();
+    POOL.wake(false);
 }
 
 fn run(slot: &Slot) {
@@ -620,6 +769,7 @@ fn again_wanted() -> bool {
 pub fn submit(slots: Vec<Arc<Slot>>, ns: u64) {
     STATS[SCANS].fetch_add(1, Ordering::Relaxed);
     STATS[SCAN_NS].fetch_add(ns, Ordering::Relaxed);
+    let max = if all_cpus() { usize::MAX } else { MAX_JOBS };
     let known = KNOWN.lock().clone().unwrap_or_default();
     let mut seen: Vec<(u64, bool)> = Vec::new();
     let mut jobs = Vec::new();
@@ -648,13 +798,13 @@ pub fn submit(slots: Vec<Arc<Slot>>, ns: u64) {
             again.push(s);
             continue;
         }
-        if jobs.len() >= MAX_JOBS {
+        if jobs.len() >= max {
             STATS[DROPPED].fetch_add(1, Ordering::Relaxed);
             continue;
         }
         jobs.push(s);
     }
-    let room = MAX_JOBS.saturating_sub(jobs.len());
+    let room = max.saturating_sub(jobs.len());
     STATS[AGAIN].fetch_add(again.len().min(room) as u64, Ordering::Relaxed);
     jobs.extend(again.into_iter().take(room));
     if jobs.is_empty() || mode() & 4 != 0 {
@@ -663,7 +813,7 @@ pub fn submit(slots: Vec<Arc<Slot>>, ns: u64) {
     ensure_workers();
     STATS[JOBS].fetch_add(jobs.len() as u64, Ordering::Relaxed);
     POOL.jobs.lock().extend(jobs.into_iter().map(Job::Regs));
-    POOL.cv.notify_all();
+    POOL.wake(true);
 }
 
 /// Hands a compute stage prepared while its command processor waited on a
@@ -682,7 +832,7 @@ pub fn submit_prepared(p: Prepared) {
     STATS[AT_WAITS].fetch_add(1, Ordering::Relaxed);
     let build = builds(&p);
     POOL.jobs.lock().push_front(Job::Prepared(Box::new(p), build));
-    POOL.cv.notify_one();
+    POOL.wake(false);
 }
 
 /// Hands an optional compute stage whose pipeline is missing to the workers, after the work
@@ -704,7 +854,7 @@ pub fn submit_optional(p: Prepared) -> bool {
     STATS[OPTIONAL].fetch_add(1, Ordering::Relaxed);
     let build = builds(&p);
     POOL.jobs.lock().push_back(Job::Prepared(Box::new(p), build));
-    POOL.cv.notify_one();
+    POOL.wake(false);
     true
 }
 
@@ -820,7 +970,16 @@ pub fn status() -> String {
         s[BATCHED_MADE],
         s[BATCHED],
         s[BATCHED_RT]
-    ) + &gfx
+    ) + &helped() + &gfx
+}
+
+/// One status line ("" before any help).
+fn helped() -> String {
+    let [jobs, most, no_room] = [0, 1, 2].map(|k| HELPED[k].load(Ordering::Relaxed));
+    if jobs + no_room == 0 {
+        return String::new();
+    }
+    format!("    while the title's time stood still (`DS_PAUSE_ALL_CPUS`): {jobs} jobs taken by {} helpers, at most {most} at once; {no_room} looks found too little memory\n", HELPERS.load(Ordering::Relaxed))
 }
 
 /// Optional aggregate limit for driver shader compiles, shared by foreground, compute,
@@ -881,7 +1040,9 @@ const BIG_BYTES_PER_WORD: u64 = if cfg!(gpu_metal) { 1024 } else { 512 };
 // RADV 26.3.1 custom ray driver, 2026-12-28: one 1,004,123-word module, a forced driver miss, peaked at
 // 449,464 KiB for the entire process (458 bytes/word). Keep the other
 // drivers' measured limits.
-const BIG_MEASURED_WORDS: usize = if cfg!(all(gpu_vulkan, target_os = "linux")) { 1_004_123 } else if cfg!(gpu_metal) { 1_000_000 } else { 862_000 };
+// Eight fresh-process forced misses on RADV26.2.4, 2026-12-29: up to1,037,362 translated words (1,037,391 after backend declarations),
+// whole-process peaks439.61–470.69MiB (at most477.10bytes/word).512bytes/word covers all.
+const BIG_MEASURED_WORDS: usize = if cfg!(all(gpu_vulkan, target_os = "linux")) { 1_037_391 } else if cfg!(gpu_metal) { 1_000_000 } else { 862_000 };
 
 /// A standalone preparation has no game sharing its CPUs. Set before its workers start.
 static PREPARING_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -960,6 +1121,12 @@ fn beside_room(held: u64, need: u64, free: Option<u64>) -> bool {
     matches!((free, required), (Some(free), Some(required)) if free >= required)
 }
 
+/// A preparation hold has a live UI, so its first compile need not bypass the reserve for
+/// foreground progress. Both active reservations and the next job must fit, even at count0.
+fn pause_admits(count: usize, held: u64, need: u64, free: Option<u64>, most: usize) -> bool {
+    count < most && beside_room(held, need, free)
+}
+
 impl BigGate {
     const fn new() -> Self {
         BigGate { active: Mutex::new((0, 0, 0)), waiting: [const { AtomicUsize::new(0) }; 3], wake: Condvar::new(), stats: [const { AtomicU64::new(0) }; 3] }
@@ -968,14 +1135,29 @@ impl BigGate {
         self.enter_with_vulkan_beside(need, most, rank, false, room)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn enter_with_vulkan_beside(&self, need: u64, most: usize, rank: Rank, beside: bool, room: impl Fn() -> Option<u64>) -> BigPermit<'_> {
+        self.enter_when(need, || most, rank, beside, room)
+    }
+
+    /// Lets those waiting look again: more may run at once now.
+    fn look_again(&self) {
+        drop(self.active.lock());
+        self.wake.notify_all();
+    }
+
+    fn enter_when(&self, need: u64, most: impl Fn() -> usize, rank: Rank, beside: bool, room: impl Fn() -> Option<u64>) -> BigPermit<'_> {
         let mut a = self.active.lock();
         let first = || self.waiting[rank as usize + 1..].iter().all(|w| w.load(Ordering::Relaxed) == 0);
         let now = rank == Rank::Now;
         let admits = |a: &(usize, u64, usize)| {
+            if super::buildfirst::held() {
+                let cap = if room().is_some() { most() } else { most().min(2) };
+                return pause_admits(a.0, a.1, need, available_memory(), cap);
+            }
             NOW_BESIDE && now && a.2 == 0 || {
                 let free = room();
-                big_admits(a.0, a.1, need, free, most)
+                big_admits(a.0, a.1, need, free, most())
                     || cfg!(gpu_vulkan) && beside && now && a.2 == 0 && beside_room(a.1, need, free)
             }
         };
@@ -985,7 +1167,11 @@ impl BigGate {
             // (One is under way, or a higher one waits for one that is: an end wakes this, and so
             // does a higher one that got its turn.)
             while !first() || !admits(&a) {
-                self.wake.wait(&mut a);
+                if super::buildfirst::held() {
+                    self.wake.wait_for(&mut a, std::time::Duration::from_millis(100));
+                } else {
+                    self.wake.wait(&mut a);
+                }
             }
             self.waiting[rank as usize].fetch_sub(1, Ordering::Relaxed);
             self.wake.notify_all();
@@ -994,11 +1180,11 @@ impl BigGate {
         }
         *a = (a.0 + 1, a.1 + need, a.2 + now as usize);
         self.stats[0].fetch_max(a.0 as u64, Ordering::Relaxed);
-        BigPermit(Some((self, need, now)))
+        BigPermit(Some((self, need, now)), None)
     }
 }
 
-pub struct BigPermit<'a>(Option<(&'a BigGate, u64, bool)>);
+pub struct BigPermit<'a>(Option<(&'a BigGate, u64, bool)>, Option<super::admission::Permit>);
 impl Drop for BigPermit<'_> {
     fn drop(&mut self) {
         if let Some((gate, need, now)) = self.0 {
@@ -1014,7 +1200,7 @@ static BIG_GATE: BigGate = BigGate::new();
 
 /// Whether a compile of `words` words goes by the free memory: its need is known, by its size and
 /// the driver (`measured`). Others go two at a time.
-fn by_memory(words: usize, measured: bool) -> bool {
+pub(super) fn by_memory(words: usize, measured: bool) -> bool {
     measured && words <= BIG_MEASURED_WORDS
 }
 
@@ -1024,6 +1210,29 @@ fn memory_pressure() -> bool {
     let (mut level, mut len) = (1i32, std::mem::size_of::<i32>());
     let r = unsafe { libc::sysctlbyname(c"kern.memorystatus_vm_pressure_level".as_ptr(), (&mut level as *mut i32).cast(), &mut len, std::ptr::null_mut(), 0) };
     r == 0 && level > 1
+}
+
+/// The memory free now, for the helpers.
+pub(super) fn available_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return Some(crate::sections::memory_room().1);
+    #[cfg(target_os = "macos")]
+    return ::platform::sys::physical_memory().map(|m| m.1);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        return (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| m.ullAvailPhys.min(m.ullAvailPageFile));
+    }
+}
+
+fn free_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return Some(crate::sections::memory_room().1);
+    // (Those of its size whose need was measured go by the same.)
+    #[cfg(not(target_os = "linux"))]
+    return big_room(0);
 }
 
 /// The memory free now, for a compile that goes by it (`by_memory`).
@@ -1050,19 +1259,24 @@ fn big_room(words: usize) -> Option<u64> {
 
 /// A permit for a driver compile of `words` SPIR-V words: none below [`BIG_COMPILE_WORDS`];
 /// above it, as many at a time as the free memory allows, and at most half the CPUs
-/// during play (all CPUs for Vulkan's standalone preparation).
+/// during play (all CPUs for Vulkan's standalone preparation, and while the title's time stands still).
 /// `DS_BIG_COMPILES=<n>`: n at a time, whatever the memory.
 pub fn big_permit(words: usize) -> BigPermit<'static> {
-    if words < BIG_COMPILE_WORDS {
-        return BigPermit(None);
+    if super::admission::held() && big_fixed().is_none() {
+        let measured = by_memory(words, BIG_MEASURED.load(Ordering::Relaxed));
+        let cap = if measured { cpus() } else { cpus().min(2) };
+        return BigPermit(None, Some(super::admission::enter(words, cap, Rank::of(&crate::log::thread_name()) as usize, measured)));
     }
-    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let most = big_cpu_limit(*CPUS.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get())), PREPARING_ONLY.load(Ordering::Relaxed));
+    if words < BIG_COMPILE_WORDS {
+        return BigPermit(None, None);
+    }
+    // (Read at every look: a pause can begin while one waits.)
+    let most = || big_cpu_limit(cpus(), PREPARING_ONLY.load(Ordering::Relaxed) || all_cpus());
     let need = words as u64 * BIG_BYTES_PER_WORD;
     let rank = Rank::of(&crate::log::thread_name());
     match big_fixed() {
         Some(n) => BIG_GATE.enter(need, n, rank, || Some(u64::MAX)),
-        None => BIG_GATE.enter_with_vulkan_beside(need, most, rank, true, || big_room(words)),
+        None => BIG_GATE.enter_when(need, most, rank, true, || big_room(words)),
     }
 }
 
@@ -1089,6 +1303,30 @@ fn big_status() -> String {
 #[cfg(test)]
 mod compile_limit_tests {
     use super::*;
+    /// Separate fresh processes, forced driver misses; whole-process VmHWM includes translation
+    /// and device setup. The measured-size model must include the largest calibrated modules.
+    #[cfg(all(gpu_vulkan, target_os = "linux"))]
+    #[test]
+    fn calibrated_large_programs_use_the_measured_memory_model() {
+        let samples = [(1_037_362usize, 474_128u64), (1_034_803, 477_232),
+            (1_028_941, 476_772), (1_034_499, 481_988), (1_034_946, 475_748),
+            (1_035_165, 479_512), (1_016_246, 450_508), (1_007_298, 450_160)];
+        for (words, peak_kib) in samples {
+            assert!((words as u64) * BIG_BYTES_PER_WORD >= peak_kib * 1024);
+            assert!(by_memory(words, true), "{words} words were measured, not an unknown-size two-job fallback");
+        }
+    }
+
+    #[test]
+    fn the_full_set_pause_does_not_bypass_the_reserve_for_its_first_job() {
+        let need = 512 << 20;
+        assert!(!pause_admits(0, 0, need, None, 32));
+        assert!(!pause_admits(0, 0, need, Some(BIG_SPARE + need - 1), 32));
+        assert!(pause_admits(0, 0, need, Some(BIG_SPARE + need), 32));
+        assert!(!pause_admits(1, need, need, Some(BIG_SPARE + need), 32));
+        assert!(pause_admits(7, 7 * need, need, Some(BIG_SPARE + 16 * need), 32));
+    }
+
     #[test]
     fn standalone_preparation_uses_the_cpus_that_play_leaves_free() {
         assert_eq!(big_cpu_limit(16, false), 8);
@@ -1102,7 +1340,9 @@ mod compile_limit_tests {
         assert!(big_admits(7, 7 * need, need, Some(BIG_SPARE + 16 * need), most));
         if cfg!(all(gpu_vulkan, target_os = "linux")) {
             assert!(by_memory(1_004_123, true));
-            assert!(!by_memory(1_004_124, true));
+            assert!(by_memory(1_037_362, true));
+            assert!(by_memory(1_037_391, true));
+            assert!(!by_memory(1_037_392, true));
         }
     }
     /// New programs first, then new state, whatever the limit; then other descriptors up to it.
@@ -1248,5 +1488,58 @@ mod compile_limit_tests {
         });
         assert!((1..=2).contains(&peak.load(Ordering::SeqCst)));
         assert_eq!(*gate.active.lock(), 0);
+    }
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+
+    #[test]
+    fn helpers_fill_the_machine_but_for_the_recording_thread() {
+        assert_eq!((helpers_wanted(16, 5), helpers_wanted(4, 2), helpers_wanted(2, 2)), (10, 1, 0));
+    }
+
+    /// 4 GiB stay free on Linux and Windows whatever the helpers do, and unknown room lets none in.
+    #[test]
+    fn helpers_leave_the_reserve_alone() {
+        assert!(helper_room(0, Some(BIG_SPARE + HELPER_BYTES)) && !helper_room(1, Some(BIG_SPARE + HELPER_BYTES)));
+        assert!(!helper_room(0, Some(BIG_SPARE)) && !helper_room(0, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a normal-priority process; native scheduler oracle, run alone"]
+    fn a_helper_keeps_the_priority_of_the_recording_workers() {
+        let inherited = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        assert_eq!(inherited, 0, "this oracle needs a normal-priority test process");
+        let after = std::thread::spawn(|| {
+            helper_priority();
+            unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
+        }).join().unwrap();
+        assert_eq!(after, inherited, "a recording thread can wait for the helper's in-flight pipeline");
+    }
+
+    /// One that waits for its turn is let in when the limit rises, though none ended.
+    #[test]
+    fn a_higher_limit_lets_those_waiting_in() {
+        let (gate, most, got) = (BigGate::new(), AtomicUsize::new(1), std::sync::atomic::AtomicBool::new(false));
+        let first = gate.enter(1, 1, Rank::Scan, || Some(u64::MAX / 2));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _p = gate.enter_when(1, || most.load(Ordering::Relaxed), Rank::Scan, false, || Some(u64::MAX / 2));
+                got.store(true, Ordering::Release);
+            });
+            while gate.waiting[Rank::Scan as usize].load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            assert!(!got.load(Ordering::Acquire));
+            most.store(2, Ordering::Relaxed);
+            gate.look_again();
+            while !got.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        });
+        drop(first);
     }
 }

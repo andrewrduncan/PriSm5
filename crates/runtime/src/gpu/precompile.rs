@@ -57,6 +57,70 @@ struct Created {
 
 /// Compute programs by address, as their shader objects describe them.
 static CREATED: Mutex<Option<HashMap<u64, Created>>> = Mutex::new(None);
+/// Shader objects the title created since `take_objects` last took them, by address, and when the
+/// last came.
+static NEW_OBJECTS: Mutex<(Option<std::collections::HashSet<u64>>, Option<std::time::Instant>)> = Mutex::new((None, None));
+
+fn note_object(addr: u64) {
+    let mut n = NEW_OBJECTS.lock();
+    n.0.get_or_insert_with(Default::default).insert(addr);
+    n.1 = Some(std::time::Instant::now());
+}
+
+/// How many programs the title has handed over since `take_objects`, and how long ago the last.
+pub(super) fn new_objects() -> (usize, Option<std::time::Duration>) {
+    let n = NEW_OBJECTS.lock();
+    match n.0.as_ref().map_or(0, |s| s.len()) {
+        0 => (0, None),
+        k => (k, n.1.map(|t| t.elapsed())),
+    }
+}
+
+/// The programs handed over since the last call: a compute one's RSRC2, thread-group size and
+/// dispatch modifier beside its address, None for a vertex or pixel program.
+pub(super) fn take_objects() -> Vec<(u64, Option<(u32, [u32; 3], u32)>)> {
+    let new = NEW_OBJECTS.lock().0.take().unwrap_or_default();
+    let created = CREATED.lock();
+    let of = |a: u64| created.as_ref().and_then(|m| m.get(&a)).map(|c| (c.rsrc2, c.local, c.modifier));
+    new.into_iter().map(|a| (a, of(a))).collect()
+}
+
+/// Whether dispatches of the program `code_hash` were recorded.
+pub(super) fn recorded(code_hash: u64) -> bool {
+    learned(|m| m.contains_key(&code_hash))
+}
+
+/// The recorded graphics pipelines whose programs are all there now that those of the code hashes
+/// `new` (with their addresses) are: (index, a number that names the recipe).
+pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
+    use std::hash::{Hash, Hasher};
+    // (Lock order as in `classify`: the learned pipelines, then the addresses.)
+    gfx_learned(|g| {
+        let mut present = HASH_ADDR.lock();
+        let present = present.get_or_insert_with(HashMap::new);
+        present.extend(new.iter().copied());
+        let mut ids: Vec<usize> = new.iter().filter_map(|(h, _)| g.by_hash.get(h)).flatten().copied().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .filter(|&i| {
+                let r = &g.recipes[i].1;
+                (present.contains_key(&r.vs) || r.vs_seen.exact.is_some()) && (r.ps == 0 || present.contains_key(&r.ps) || r.ps_seen.as_ref().is_some_and(|s| s.exact.is_some()))
+            })
+            .map(|i| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                g.recipes[i].1.hash(&mut h);
+                (i, h.finish())
+            })
+            .collect()
+    })
+}
+
+/// The folder of the shader lists.
+pub(super) fn store_dir() -> Option<std::path::PathBuf> {
+    STORE.get().and_then(|p| p.parent()).map(|p| p.to_path_buf())
+}
+
 /// Programs whose first translation was compared (addresses).
 static COMPARED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
 
@@ -72,6 +136,8 @@ struct Seen {
     batched: bool,
     /// `Spec::learn` (token `L<n>`, written only when set).
     learn: Learn,
+    /// `Spec::partial` (token `P0` or `P1`); None: a line from before 2026-12-29, which does not say.
+    partial: Option<bool>,
 }
 
 impl Seen {
@@ -84,7 +150,36 @@ impl Seen {
     /// The spec it stands for, of the program `code_hash` at `addr`.
     fn spec(&self, addr: u64, code_hash: u64) -> Spec {
         let s = super::shaders::compute_spec(addr, code_hash, self.rsrc2, self.local, self.wave64, self.resources.clone(), self.batched);
-        Spec { learn: self.learn, ..s }
+        let mut spec = Spec { learn: self.learn, ..s };
+        if self.partial == Some(true) {
+            super::shaders::make_partial(&mut spec);
+        }
+        spec
+    }
+
+    /// The forms a program recorded as this one runs in before it, too: unbatched until its batched
+    /// form is ready, and with whole groups until a dispatch's size ends inside one. Which of them a
+    /// start records is chance (a second start of GTA VI on one store used 9 programs unbatched that
+    /// the first had recorded batched only, and 9 whole recorded partial only; 2026-12-29). Not the
+    /// other way round: a batched form is made beside the game and nothing waits for it, and most
+    /// programs never have a partial dispatch.
+    fn simpler(&self) -> Vec<Seen> {
+        let mut out = Vec::new();
+        let partials: &[Option<bool>] = if self.partial == Some(true) { &[Some(false), Some(true)] } else { &[self.partial] };
+        for &partial in partials {
+            for batched in [false, true] {
+                let s = Seen { batched, partial, ..self.clone() };
+                if s != *self && (self.batched || !batched) {
+                    out.push(s);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `other`, which says whether its groups were whole, is this line saying more.
+    fn told_by(&self, other: &Seen) -> bool {
+        self.partial.is_none() && other.partial.is_some() && Seen { partial: None, ..other.clone() } == *self
     }
 }
 
@@ -203,6 +298,9 @@ const LOADED: usize = 17;
 const CODES_LOADED: usize = 18;
 const CODES_KEPT: usize = 19;
 const EARLY: usize = 20;
+/// Dispatch modifier bit 5 (the initiator's USE_THREAD_DIMENSIONS) against `Spec::partial` of first
+/// translations: [set and partial, set and whole, clear and partial, clear and whole].
+static BY_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Dispatch modifier bit 15 against the wave64 of first translations:
 /// [set and wave64, set and wave32] (the rest: clear).
 static MODIFIER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -1055,6 +1153,25 @@ fn learned<R>(f: impl FnOnce(&mut HashMap<u64, (u32, Vec<Seen>)>) -> R) -> R {
     f(g.get_or_insert_with(HashMap::new))
 }
 
+/// The number classes the images of a compute plan's program were built for by the learned specs, by
+/// resource: bit 0 Float, bit 1 integers (`shaders::uses`).
+pub(crate) fn built_classes(plan_key: u64) -> Vec<u8> {
+    learned(|m| {
+        let mut out = Vec::new();
+        for (code, sgprs) in super::shaders::plan_key_codes(plan_key) {
+            for s in m.get(&code).into_iter().flat_map(|e| &e.1).filter(|s| ((s.rsrc2 >> 1) & 0x1F).min(16) as u16 == sgprs) {
+                out.resize(out.len().max(s.resources.len()), 0u8);
+                for (o, r) in out.iter_mut().zip(&s.resources) {
+                    if let ResSpec::Image { class, .. } = r {
+                        *o |= if *class == rdna::translate::NumClass::Float { 1 } else { 2 };
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
 /// The learned graphics pipelines.
 fn gfx_learned<R>(f: impl FnOnce(&mut GfxLearned) -> R) -> R {
     load();
@@ -1127,6 +1244,7 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
         crate::info!("compile trace: compute object created for cs {addr:#x} at flip {}", super::FRAMES.load(Ordering::Relaxed));
     }
     CREATED.lock().get_or_insert_with(HashMap::new).insert(addr, Created { rsrc2, local, modifier });
+    note_object(addr);
     if super::tune::precompile() >= 2 {
         // (A program in a loaded module's image first: its guess is made at once, `run`; the
         // title creates ~6,600 objects at its start, looked at in ~4 s.)
@@ -1143,7 +1261,12 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
 /// The title created a vertex (NGG) or pixel shader object for the program
 /// at `addr`: learned graphics pipelines of its program are made once the
 /// other stage's program has an object too.
-pub fn created_graphics(addr: u64) {
+pub fn created_graphics(addr: u64, pixel: bool) {
+    GFX_OBJECTS[pixel as usize].fetch_add(1, Ordering::Relaxed);
+    note_object(addr);
+    if super::exec::compile_trace_on() {
+        crate::info!("compile trace: {} object created for {addr:#x} at flip {}", if pixel { "pixel" } else { "vertex" }, super::FRAMES.load(Ordering::Relaxed));
+    }
     if super::tune::precompile() >= 2 {
         QUEUE.lock().fresh.push_back(addr);
         CV.notify_one();
@@ -1218,6 +1341,31 @@ fn lower() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
 }
 
+/// These workers make no guess (`guesses_in_pauses`).
+static GUESSES_ELSEWHERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Programs nothing was recorded of are built from `before_play`'s list only, while the title's time
+/// stands still: these workers leave out the guesses they make for loaded modules' programs, which
+/// would run beside builds the title waits for. Set before the title creates its first object.
+pub(crate) fn guesses_in_pauses(on: bool) {
+    GUESSES_ELSEWHERE.store(on, Ordering::Relaxed);
+}
+
+/// The workers take no job (`build_pause`).
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While a set of programs is built with the title's time standing still (`before_play`), these
+/// workers take no new job: they would make the same graphics pairs, and in the same memory. The
+/// jobs in hand end as ever; those queued stay queued until `false`.
+pub(crate) fn build_pause(on: bool) {
+    // (Under the queue's lock: a worker between its look at the flag and its wait would sleep on.)
+    let _q = QUEUE.lock();
+    HELD.store(on, Ordering::Release);
+    if !on {
+        CV.notify_all();
+    }
+}
+
 fn ensure_workers() {
     let want = super::tune::precompile_workers().min(16) as usize;
     while WORKERS.load(Ordering::Acquire) < want {
@@ -1274,6 +1422,10 @@ fn worker() {
         let (fresh, job) = {
             let mut q = QUEUE.lock();
             loop {
+                if HELD.load(Ordering::Acquire) {
+                    CV.wait(&mut q);
+                    continue;
+                }
                 // (A job of rank 0 first: a module's guess, `classify`.)
                 if matches!(q.ready.peek(), Some(std::cmp::Reverse((0, _)))) {
                     if let Some(std::cmp::Reverse((r, j))) = q.ready.pop() {
@@ -1334,7 +1486,7 @@ fn classify(addr: u64) {
     if compute {
         // (A program in a loaded module's image without learned specs: its guess, first.)
         let learned_rank = rank(code_hash);
-        match learned_rank.or_else(|| in_module(addr).then_some(0)) {
+        match learned_rank.or_else(|| (in_module(addr) && !GUESSES_ELSEWHERE.load(Ordering::Relaxed)).then_some(0)) {
             Some(r) => {
                 // Learned: its code kept for the next session's start.
                 if learned_rank.is_some() {
@@ -1556,7 +1708,7 @@ pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>)>
         .into_iter()
         .filter_map(|h| {
             let code = codes.get(&h)?.clone();
-            let specs = keyed_learned_specs(h, &code);
+            let specs = keyed_learned_specs(h, &code, 0);
             (!specs.is_empty()).then_some((h, code, specs))
         })
         .collect();
@@ -1595,6 +1747,9 @@ pub(crate) fn prepare_gfx_outcome(i: usize) -> super::compbench::PreparationOutc
 /// in rotation].
 static GFX_DONE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// Vertex (NGG) and pixel shader objects the title created.
+static GFX_OBJECTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Recipes learned now, and rejected captures: missing fused source, Spec round-trip,
 /// unknown plan mode. Count failures even with DS_PRECOMPILE=0 and in store-only starts.
 static GFX_RECORDED: AtomicU64 = AtomicU64::new(0);
@@ -1602,7 +1757,8 @@ static GFX_NOT_RECORDED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn gfx_record_line() -> String {
     let [source, spec, mode] = GFX_NOT_RECORDED.each_ref().map(|n| n.load(Ordering::Relaxed));
-    format!("    graphics recipes: {} recorded; not recorded: {source} missing fused source, {spec} stage Specs not round-tripping, {mode} unknown plan modes; recording {}; store-loaded draw pipelines are recorded while learning (already-live pipelines are not revisited)\n",
+    let [vertex, pixel] = GFX_OBJECTS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    format!("    graphics recipes: {vertex} vertex and {pixel} pixel objects created; {} recorded; not recorded: {source} missing fused source, {spec} stage Specs not round-tripping, {mode} unknown plan modes; recording {}; store-loaded draw pipelines are recorded while learning (already-live pipelines are not revisited)\n",
         GFX_RECORDED.load(Ordering::Relaxed), if learning() { "on" } else { "off" })
 }
 
@@ -1680,7 +1836,7 @@ fn run(addr: u64) {
         DONE[4].fetch_add(1, Ordering::Relaxed);
         return;
     };
-    let seen = learned(|m| m.get(&code_hash).map(|e| e.1.clone())).unwrap_or_default();
+    let seen = recipes(code_hash);
     super::shaders::seed_formats(code_hash, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
     let module_guess = seen.is_empty() && in_module(addr);
     // (A module guess's first variant, the one its dispatches use: kept alive, so that a
@@ -1701,7 +1857,7 @@ fn run(addr: u64) {
             }
         }
         let spec = s.spec(addr, code_hash);
-        for spec in super::shaders::dispatch_variants(spec) {
+        for spec in super::shaders::variants_ahead(spec) {
             if !specs.contains(&spec) {
                 specs.push(spec);
             }
@@ -1714,22 +1870,22 @@ fn run(addr: u64) {
     if !shared_known && (super::tune::precompile() >= 3 || module_guess) {
         let user_sgprs = ((c.rsrc2 >> 1) & 0x1F).min(16) as u16;
         if let Ok((insts, plan, _)) = super::shaders::stage_plan(addr, user_sgprs, 0) {
-            let g = super::shaders::guess_compute_spec(addr, &insts, &plan, code_hash, c.rsrc2, c.local);
+            let builds = super::shaders::object_builds(addr, &insts, &plan, code_hash, c.rsrc2, c.local, c.modifier);
             // (A module's guess with a multisampled image is left out: its translation declares
             // multisampled storage images, which spirv-val refuses without the
             // StorageImageMultisample capability (8 such modules under the validation layer,
             // 2026-11-19); no dispatch of such a program was seen.)
-            let ms = g.resources.iter().any(|r| matches!(r, ResSpec::Image { dim: rdna::translate::ImageDim::D2Msaa | rdna::translate::ImageDim::D2MsaaArray, .. }));
+            let ms = builds.iter().flat_map(|g| &g.resources).any(|r| matches!(r, ResSpec::Image { dim: rdna::translate::ImageDim::D2Msaa | rdna::translate::ImageDim::D2MsaaArray, .. }));
             // (A module's guess: its first variant only, the one its first dispatches use; both
             // cost 15 compiles and 44 s of these threads at a first session's start, 2026-11-19.)
             let variants = if module_guess && super::tune::precompile() < 3 {
                 if ms {
                     Vec::new()
                 } else {
-                    super::shaders::dispatch_variants(g).into_iter().take(1).collect()
+                    builds.into_iter().flat_map(super::shaders::variants_ahead).take(1).collect()
                 }
             } else {
-                super::shaders::dispatch_variants(g)
+                builds.into_iter().flat_map(super::shaders::variants_ahead).collect()
             };
             if module_guess && !variants.is_empty() {
                 MODULE_GUESSES.fetch_add(1, Ordering::Relaxed);
@@ -1769,10 +1925,28 @@ fn run(addr: u64) {
     }
 }
 
+/// The recipes of program `h` that everything building ahead starts from, the pause before play and
+/// the background preparation alike: those recorded, without lines another one says more than, then
+/// the simpler forms they imply (`Seen::simpler`).
+fn recipes(h: u64) -> Vec<Seen> {
+    with_simpler(learned(|m| m.get(&h).map(|e| e.1.clone())).unwrap_or_default())
+}
+
+fn with_simpler(seen: Vec<Seen>) -> Vec<Seen> {
+    let mut out: Vec<Seen> = seen.iter().filter(|s| !seen.iter().any(|t| s.told_by(t))).cloned().collect();
+    for s in out.clone().iter().flat_map(Seen::simpler) {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// A program's learned compute specs keyed as `run_code` keys them
-/// (`--compile-bench` with `DS_CB_MEMTEST`).
-pub(crate) fn keyed_learned_specs(h: u64, code: &[u32]) -> Vec<Spec> {
-    let seen = learned(|m| m.get(&h).map(|e| e.1.clone())).unwrap_or_default();
+/// (`--compile-bench` with `DS_CB_MEMTEST`). `modifier`: its object's (0: not known); of a program
+/// sized in threads both builds, unless its lines say which were used.
+pub(crate) fn keyed_learned_specs(h: u64, code: &[u32], modifier: u32) -> Vec<Spec> {
+    let seen = recipes(h);
     let Ok(insts) = rdna::decode_program(code) else { return Vec::new() };
     super::shaders::note_program(code, &insts, h);
     let mut plans: Vec<(u16, rdna::analysis::Plan)> = Vec::new();
@@ -1788,8 +1962,10 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32]) -> Vec<Spec> {
             }
         };
         s.key_resources(h, &insts, &plans[k].1);
-        let spec = s.spec(0, h);
-        for spec in super::shaders::dispatch_variants(spec) {
+        let specs = vec![s.spec(0, h)];
+        // (A line that says how its groups were dispatched stands for that build alone.)
+        let specs = if s.partial.is_none() { super::shaders::with_partial(specs, modifier) } else { specs };
+        for spec in specs.into_iter().flat_map(super::shaders::variants_ahead) {
             if !done.contains(&spec) {
                 done.push(spec);
             }
@@ -1810,7 +1986,7 @@ fn fits(code_hash: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, s: &S
 /// Makes the learned compute pipelines of a program from its kept code.
 fn run_code(h: u64) {
     let Some(code) = code_of(h) else { return };
-    let seen = learned(|m| m.get(&h).map(|e| e.1.clone())).unwrap_or_default();
+    let seen = recipes(h);
     let insts = rdna::decode_program(&code).ok();
     if let Some(i) = &insts {
         super::shaders::note_program(&code, i, h);
@@ -1837,7 +2013,7 @@ fn run_code(h: u64) {
             }
         }
         let spec = s.spec(0, h);
-        for spec in super::shaders::dispatch_variants(spec) {
+        for spec in super::shaders::variants_ahead(spec) {
             if done.contains(&spec) {
                 continue;
             }
@@ -1921,7 +2097,24 @@ pub fn first_translation(addr: u64, insts: &[rdna::Inst], plan: &rdna::analysis:
     STATS[WITH_OBJECT].fetch_add(1, Ordering::Relaxed);
     let k = if c.modifier & (1 << 15) != 0 { 0 } else { 2 } + if actual.wave64 { 0 } else { 1 };
     MODIFIER[k].fetch_add(1, Ordering::Relaxed);
-    let guess = super::shaders::guess_compute_spec(addr, insts, plan, code_hash, c.rsrc2, c.local);
+    BY_THREADS[if c.modifier & (1 << 5) != 0 { 0 } else { 2 } + if actual.partial { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+    let builds = super::shaders::object_builds(addr, insts, plan, code_hash, c.rsrc2, c.local, c.modifier);
+    // (As its dispatch would find it: the variant with or without LOD statistics, and formatted
+    // buffers read by their V#s, `shaders::fmt_run_time`. Compared as they are, 27 of 1,058 of GTA
+    // VI's guesses counted as equal, for differences the dispatch does not make; 2026-12-29.)
+    let actual = &super::shaders::run_time_key(actual, insts, plan);
+    // (The build that is equal, else the one with the fewest differences.)
+    let Some(guess) = builds
+        .into_iter()
+        .map(|g| super::shaders::dispatch_variants(g.clone()).into_iter().find(|v| v.lod_stats == actual.lod_stats).unwrap_or(g))
+        .min_by_key(|g| if g == actual { 0 } else { 1 + g.resources.iter().zip(&actual.resources).filter(|(a, b)| a != b).count() })
+    else {
+        return;
+    };
+    super::shaders::note_cubes(insts, plan, actual);
+    if super::exec::compile_trace_on() {
+        crate::info!("compile trace: cs {addr:#x} first translated, code {code_hash:#018x}, {} instructions, guess {}", insts.len(), if guess == *actual { "equal" } else { "different" });
+    }
     if guess == *actual {
         STATS[EQUAL].fetch_add(1, Ordering::Relaxed);
         return;
@@ -1963,7 +2156,7 @@ fn learn(code_hash: u64, spec: &Spec) {
     if !local_ok(spec.cs_local_size) {
         return;
     }
-    let s = Seen { rsrc2: spec.cs_rsrc2, local: spec.cs_local_size, wave64: spec.wave64, resources: spec.resources.clone(), batched: spec.batched, learn: spec.learn };
+    let s = Seen { rsrc2: spec.cs_rsrc2, local: spec.cs_local_size, wave64: spec.wave64, resources: spec.resources.clone(), batched: spec.batched, learn: spec.learn, partial: Some(spec.partial) };
     let new = learned(|m| {
         let rank = LINES.load(Ordering::Relaxed) as u32;
         let v = &mut m.entry(code_hash).or_insert_with(|| (rank, Vec::new())).1;
@@ -2310,8 +2503,8 @@ fn kept_shapes_are_read_back() {
 /// resources (`b<format>/<dst_sel>`, `g`, `s`, `i<dim>/<class>/<depth>`).
 fn format_line(code_hash: u64, s: &Seen) -> String {
     let res = res_tokens(&s.resources);
-    // (A final `B`: batched; `L<n>`: `learn_token`.)
-    format!("{code_hash:016x} {:x} {} {} {} {} {}{}{}\n", s.rsrc2, s.local[0], s.local[1], s.local[2], s.wave64 as u8, res.join(" "), if s.batched { " B" } else { "" }, learn_token(s.learn).map_or(String::new(), |t| format!(" {t}")))
+    // (A final `B`: batched; `L<n>`: `learn_token`; `P<n>`: `Seen::partial`.)
+    format!("{code_hash:016x} {:x} {} {} {} {} {}{}{}{}\n", s.rsrc2, s.local[0], s.local[1], s.local[2], s.wave64 as u8, res.join(" "), if s.batched { " B" } else { "" }, learn_token(s.learn).map_or(String::new(), |t| format!(" {t}")), s.partial.map_or("", |p| if p { " P1" } else { " P0" }))
 }
 
 fn parse(line: &str) -> Option<(u64, Seen)> {
@@ -2325,8 +2518,12 @@ fn parse(line: &str) -> Option<(u64, Seen)> {
         _ => return None,
     };
     let mut resources = Vec::new();
-    let (mut batched, mut learn) = (false, Learn::No);
+    let (mut batched, mut learn, mut partial) = (false, Learn::No, None);
     for t in it {
+        if t == "P0" || t == "P1" {
+            partial = Some(t == "P1");
+            continue;
+        }
         if t == "B" {
             batched = true;
             continue;
@@ -2337,7 +2534,7 @@ fn parse(line: &str) -> Option<(u64, Seen)> {
         }
         resources.push(res_token(t)?);
     }
-    Some((h, Seen { rsrc2, local, wave64, resources, batched, learn }))
+    Some((h, Seen { rsrc2, local, wave64, resources, batched, learn, partial }))
 }
 
 /// An image's token: dimension, class and depth, then the channel order when it has one (tokens
@@ -2746,6 +2943,7 @@ pub fn status() -> String {
     }
     let diffs: Vec<String> = DIFF_NAMES.iter().enumerate().filter(|(k, _)| s[DIFF + k] > 0).map(|(k, n)| format!("{n} {}", s[DIFF + k])).collect();
     let m: Vec<u64> = MODIFIER.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let t = BY_THREADS.each_ref().map(|c| c.load(Ordering::Relaxed));
     let d: Vec<u64> = DONE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let made = if super::tune::precompile() >= 2 {
         format!(
@@ -2806,7 +3004,7 @@ pub fn status() -> String {
     f.sort_by(|a, b| b.1.cmp(&a.1));
     let f: Vec<String> = f.iter().take(12).map(|((fm, ds), n)| format!("{fm}/{ds:#x} {n}")).collect();
     format!(
-        "    compute shader objects (`precompile`): {} created; specs {} loaded, {} learned; translated at their dispatch with specs learned {} ({} of them with a learned spec giving the same key spec, {} with none); programs' code {} loaded, {} kept; exact key specs {} loaded ({} under another hash, {} of other preparation rules, {} lines not read), {} kept; {} jobs queued at the start; {} programs translated first ({} later translations with another spec), {} of them from an object: guess equal {}, equal but for format-accessed buffers {} ({}), different {} ({}); dispatch modifier bit 15 set: wave64 {}, wave32 {}; clear: wave64 {}, wave32 {}{made}\n",
+        "    compute shader objects (`precompile`): {} created; specs {} loaded, {} learned; translated at their dispatch with specs learned {} ({} of them with a learned spec giving the same key spec, {} with none); programs' code {} loaded, {} kept; exact key specs {} loaded ({} under another hash, {} of other preparation rules, {} lines not read), {} kept; {} jobs queued at the start; {} programs translated first ({} later translations with another spec), {} of them from an object: guess equal {}, equal but for format-accessed buffers {} ({}), different {} ({}); dispatch modifier bit 15 set: wave64 {}, wave32 {}; clear: wave64 {}, wave32 {}; bit 5 set: partial {}, whole {}; clear: partial {}, whole {}{made}\n",
         s[OBJECTS],
         s[LOADED],
         s[LEARNT],
@@ -2832,7 +3030,11 @@ pub fn status() -> String {
         m[0],
         m[1],
         m[2],
-        m[3]
+        m[3],
+        t[0],
+        t[1],
+        t[2],
+        t[3]
     ) + &gfx_record_line()
 }
 
@@ -2929,6 +3131,7 @@ mod tests {
             ],
             batched: true,
             learn: Learn::No,
+            partial: None,
         };
         let line = format_line(0x1234_5678_9abc_def0, &s);
         let (h, t) = parse(line.trim_end()).unwrap();
@@ -2939,9 +3142,38 @@ mod tests {
             let (_, t) = parse(format_line(1, &s).trim_end()).unwrap();
             assert!(t == s && t.learn == learn);
         }
-        assert!(!line.contains('L'), "a line as before: {line}");
+        assert!(!line.contains('L') && !line.contains('P'), "a line as before: {line}");
+        for partial in [Some(false), Some(true)] {
+            let t = Seen { partial, batched: false, ..s.clone() };
+            assert!(parse(format_line(1, &t).trim_end()).unwrap().1 == t);
+            assert_eq!(t.spec(0, 1).partial, partial == Some(true));
+        }
         assert!(parse("zz 1 2 3 4 1").is_none());
         assert!(parse("12 84 64 1 1 1 q7").is_none());
+    }
+
+    #[test]
+    fn a_line_that_says_whole_or_partial_replaces_one_that_does_not() {
+        let old = Seen { rsrc2: 0x84, local: [8, 8, 1], wave64: false, resources: vec![ResSpec::Global], batched: false, learn: Learn::No, partial: None };
+        let (whole, partial) = (Seen { partial: Some(false), ..old.clone() }, Seen { partial: Some(true), ..old.clone() });
+        assert!(old.told_by(&whole) && old.told_by(&partial));
+        assert!(!whole.told_by(&partial) && !partial.told_by(&whole) && !old.told_by(&old), "both were used, or nothing is known");
+        assert!(!old.told_by(&Seen { wave64: true, ..whole }), "another build's line");
+    }
+
+    #[test]
+    fn a_recipe_implies_the_forms_that_run_before_it() {
+        let plain = Seen { rsrc2: 0x84, local: [8, 8, 1], wave64: false, resources: vec![ResSpec::Global], batched: false, learn: Learn::No, partial: Some(false) };
+        let form = |batched, partial| Seen { batched, partial, ..plain.clone() };
+        let all = |s: Seen| with_simpler(vec![s]);
+        assert!(all(plain.clone()) == [plain.clone()], "whole and unbatched implies nothing");
+        assert!(all(form(false, None)) == [form(false, None)], "an old line stays as it is");
+        assert!(all(form(true, Some(false))) == [form(true, Some(false)), plain.clone()]);
+        assert!(all(form(false, Some(true))) == [form(false, Some(true)), plain.clone()]);
+        let both = all(form(true, Some(true)));
+        assert!(both.len() == 4 && both[0] == form(true, Some(true)) && both.contains(&plain), "each form once, the recorded one first");
+        assert!(with_simpler(vec![plain.clone(), form(true, Some(false))]).len() == 2, "a recorded form is not made twice");
+        assert!(with_simpler(vec![form(false, None), plain.clone()]) == [plain.clone()], "the line that says more stands alone");
     }
 
     #[test]
@@ -3275,7 +3507,7 @@ pub(crate) fn translation_corpus(out: &std::path::Path) -> i32 {
             batch.push(CorpusJob::Ready(format!("c {h:016x} - ERR:no_code")));
             continue;
         };
-        let specs = keyed_learned_specs(h, &code);
+        let specs = keyed_learned_specs(h, &code, 0);
         if specs.is_empty() {
             batch.push(CorpusJob::Ready(format!("c {h:016x} - ERR:no_spec")));
         }

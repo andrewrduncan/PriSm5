@@ -2149,6 +2149,24 @@ pub(crate) struct GfxState {
     pub fill: u8,
 }
 
+thread_local! {
+    /// The key of this thread's last pipeline made ahead (`precompile_gfx_translations`).
+    static AHEAD_KEY: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`, which makes a graphics pipeline ahead, and the key it has in the store (None: it came
+/// to no pipeline).
+pub(crate) fn with_ahead_key<R>(f: impl FnOnce() -> R) -> (R, Option<u64>) {
+    AHEAD_KEY.with(|k| k.set(None));
+    let r = f();
+    (r, AHEAD_KEY.with(|k| k.take()))
+}
+
+/// Whether the store holds the graphics pipeline of key `hkey`.
+pub(crate) fn gfx_key_prepared(hkey: u64) -> bool {
+    crate::gpu::pcache::stored_for_precompile('g', hkey)
+}
+
 /// Creates the graphics pipeline of translations made ahead from shader
 /// objects (`gpu::precompile`) with `state`, under the key its draws look
 /// up: Some(true) when created here, Some(false) when it existed or was in
@@ -2170,6 +2188,7 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
     let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| b.count).sum();
     let push_mode = super::super::tune::push_desc() && bindings <= hal::caps().max_push_bindings;
     let hkey = super::push_key(hash_gfx_key(&key), push_mode);
+    AHEAD_KEY.with(|k| k.set(Some(hkey)));
     if gfx_known(hkey) {
         alive.set(true);
         return Some(false);
@@ -2270,7 +2289,7 @@ fn hash_gfx_key(key: &GfxKey) -> u64 {
 
 /// Graphics pipelines being created, by cache hash: a thread that needs
 /// one waits for it instead of compiling it again (compiles ahead of use).
-static GFX_FLIGHTS: parking_lot::Mutex<Option<HashMap<u64, std::sync::Arc<PipeFlight>>>> = parking_lot::Mutex::new(None);
+pub(super) static GFX_FLIGHTS: parking_lot::Mutex<Option<HashMap<u64, std::sync::Arc<PipeFlight>>>> = parking_lot::Mutex::new(None);
 /// Draws that waited for a pipeline in flight: count, nanoseconds, and
 /// compiles that saved.
 pub static GFX_FLIGHT_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];

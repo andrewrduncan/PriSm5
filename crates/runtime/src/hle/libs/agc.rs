@@ -678,7 +678,7 @@ sysv! {
                         return ERR_INVALID_SHADER_PROGRAM;
                     }
                     if matches!(stage, 1 | 2) && crate::platform::graphics::precompile() > 0 {
-                        crate::platform::graphics::created_graphics(addr);
+                        crate::platform::graphics::created_graphics(addr, stage == 1);
                     }
                     if stage == 0 && crate::platform::graphics::precompile() > 0 {
                         // The registers a compute dispatch takes from it
