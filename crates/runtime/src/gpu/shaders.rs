@@ -10934,6 +10934,34 @@ pub(crate) fn dispatch_variants(spec: Spec) -> Vec<Spec> {
     }
 }
 
+/// Those of `dispatch_variants` made ahead of use, by every way that builds ahead (the pause before
+/// play and the background preparation): the one every first use has. The measuring one a dispatch
+/// asks for itself, in the background, and runs the plain one until then. The background preparation
+/// made both of every recipe: a second start of GTA VI on a full store built 1,213 pipelines (1,086 s
+/// of threads) beside the game that no dispatch had asked for (2026-12-29). `DS_LOD_CS_WAIT=1`: both,
+/// since dispatches wait for the measuring one then.
+pub(crate) fn variants_ahead(spec: Spec) -> Vec<Spec> {
+    ahead_of(dispatch_variants(spec), lod_cs_wait())
+}
+
+fn ahead_of(mut variants: Vec<Spec>, all: bool) -> Vec<Spec> {
+    if !all {
+        variants.truncate(1);
+    }
+    variants
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_first_uses_variant_is_made_ahead() {
+    let measuring = Spec { lod_stats: true, ..Spec::compute([8, 8, 1]) };
+    let plain = Spec { lod_stats: false, ..measuring.clone() };
+    let both = vec![plain.clone(), measuring];
+    assert_eq!(ahead_of(both.clone(), true), both, "dispatches wait for the measuring one");
+    assert_eq!(ahead_of(both, false), [plain.clone()], "the plain one, which comes first");
+    assert_eq!(ahead_of(vec![plain.clone()], false), [plain]);
+}
+
 /// Its last workgroup may be partial. (Lanes off from the start: not the modes that take a subgroup's
 /// lanes as all on, nor batches, whose later commands' data is copied without the size. Waves that
 /// are subgroups, `Spec::wave_sg64`, stay: there EXEC starts as a ballot of the lanes inside.)

@@ -276,8 +276,7 @@ fn builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2: u32, 
     // capability of their own, `precompile::run`.)
     let ms = |s: &Spec| s.resources.iter().any(|r| matches!(r, ResSpec::Image { dim: ImageDim::D2Msaa | ImageDim::D2MsaaArray, .. }));
     let mut out: Vec<Spec> = Vec::new();
-    // (Of each the variant every first use has; the measuring one is made beside play.)
-    for s in specs.into_iter().filter_map(|g| super::shaders::dispatch_variants(g).into_iter().next()).filter(|s| !ms(s)) {
+    for s in specs.into_iter().flat_map(super::shaders::variants_ahead).filter(|s| !ms(s)) {
         if !out.contains(&s) {
             out.push(s);
         }

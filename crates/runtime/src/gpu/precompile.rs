@@ -1831,7 +1831,7 @@ fn run(addr: u64) {
             }
         }
         let spec = s.spec(addr, code_hash);
-        for spec in super::shaders::dispatch_variants(spec) {
+        for spec in super::shaders::variants_ahead(spec) {
             if !specs.contains(&spec) {
                 specs.push(spec);
             }
@@ -1856,10 +1856,10 @@ fn run(addr: u64) {
                 if ms {
                     Vec::new()
                 } else {
-                    builds.into_iter().flat_map(super::shaders::dispatch_variants).take(1).collect()
+                    builds.into_iter().flat_map(super::shaders::variants_ahead).take(1).collect()
                 }
             } else {
-                builds.into_iter().flat_map(super::shaders::dispatch_variants).collect()
+                builds.into_iter().flat_map(super::shaders::variants_ahead).collect()
             };
             if module_guess && !variants.is_empty() {
                 MODULE_GUESSES.fetch_add(1, Ordering::Relaxed);
@@ -1926,7 +1926,7 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32], modifier: u32) -> Vec<Sp
         let specs = vec![s.spec(0, h)];
         // (A line that says how its groups were dispatched stands for that build alone.)
         let specs = if s.partial.is_none() { super::shaders::with_partial(specs, modifier) } else { specs };
-        for spec in specs.into_iter().flat_map(super::shaders::dispatch_variants) {
+        for spec in specs.into_iter().flat_map(super::shaders::variants_ahead) {
             if !done.contains(&spec) {
                 done.push(spec);
             }
@@ -1974,7 +1974,7 @@ fn run_code(h: u64) {
             }
         }
         let spec = s.spec(0, h);
-        for spec in super::shaders::dispatch_variants(spec) {
+        for spec in super::shaders::variants_ahead(spec) {
             if done.contains(&spec) {
                 continue;
             }
