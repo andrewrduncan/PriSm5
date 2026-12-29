@@ -134,6 +134,8 @@ struct Seen {
     batched: bool,
     /// `Spec::learn` (token `L<n>`, written only when set).
     learn: Learn,
+    /// `Spec::partial` (token `P0` or `P1`); None: a line from before 2026-12-29, which does not say.
+    partial: Option<bool>,
 }
 
 impl Seen {
@@ -146,7 +148,16 @@ impl Seen {
     /// The spec it stands for, of the program `code_hash` at `addr`.
     fn spec(&self, addr: u64, code_hash: u64) -> Spec {
         let s = super::shaders::compute_spec(addr, code_hash, self.rsrc2, self.local, self.wave64, self.resources.clone(), self.batched);
-        Spec { learn: self.learn, ..s }
+        let mut spec = Spec { learn: self.learn, ..s };
+        if self.partial == Some(true) {
+            super::shaders::make_partial(&mut spec);
+        }
+        spec
+    }
+
+    /// Whether `other`, which says whether its groups were whole, is this line saying more.
+    fn told_by(&self, other: &Seen) -> bool {
+        self.partial.is_none() && other.partial.is_some() && Seen { partial: None, ..other.clone() } == *self
     }
 }
 
@@ -1672,7 +1683,7 @@ pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>)>
         .into_iter()
         .filter_map(|h| {
             let code = codes.get(&h)?.clone();
-            let specs = keyed_learned_specs(h, &code);
+            let specs = keyed_learned_specs(h, &code, 0);
             (!specs.is_empty()).then_some((h, code, specs))
         })
         .collect();
@@ -1889,15 +1900,20 @@ fn run(addr: u64) {
 }
 
 /// A program's learned compute specs keyed as `run_code` keys them
-/// (`--compile-bench` with `DS_CB_MEMTEST`).
-pub(crate) fn keyed_learned_specs(h: u64, code: &[u32]) -> Vec<Spec> {
+/// (`--compile-bench` with `DS_CB_MEMTEST`). `modifier`: its object's (0: not known); of a program
+/// sized in threads both builds, unless its lines say which were used.
+pub(crate) fn keyed_learned_specs(h: u64, code: &[u32], modifier: u32) -> Vec<Spec> {
     let seen = learned(|m| m.get(&h).map(|e| e.1.clone())).unwrap_or_default();
     let Ok(insts) = rdna::decode_program(code) else { return Vec::new() };
     super::shaders::note_program(code, &insts, h);
     let mut plans: Vec<(u16, rdna::analysis::Plan)> = Vec::new();
     super::shaders::seed_formats(h, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
     let mut done: Vec<Spec> = Vec::new();
+    let told = seen.clone();
     for mut s in seen {
+        if told.iter().any(|t| s.told_by(t)) {
+            continue;
+        }
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
         let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {
             Some(k) => k,
@@ -1907,8 +1923,10 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32]) -> Vec<Spec> {
             }
         };
         s.key_resources(h, &insts, &plans[k].1);
-        let spec = s.spec(0, h);
-        for spec in super::shaders::dispatch_variants(spec) {
+        let specs = vec![s.spec(0, h)];
+        // (A line that says how its groups were dispatched stands for that build alone.)
+        let specs = if s.partial.is_none() { super::shaders::with_partial(specs, modifier) } else { specs };
+        for spec in specs.into_iter().flat_map(super::shaders::dispatch_variants) {
             if !done.contains(&spec) {
                 done.push(spec);
             }
@@ -2099,7 +2117,7 @@ fn learn(code_hash: u64, spec: &Spec) {
     if !local_ok(spec.cs_local_size) {
         return;
     }
-    let s = Seen { rsrc2: spec.cs_rsrc2, local: spec.cs_local_size, wave64: spec.wave64, resources: spec.resources.clone(), batched: spec.batched, learn: spec.learn };
+    let s = Seen { rsrc2: spec.cs_rsrc2, local: spec.cs_local_size, wave64: spec.wave64, resources: spec.resources.clone(), batched: spec.batched, learn: spec.learn, partial: Some(spec.partial) };
     let new = learned(|m| {
         let rank = LINES.load(Ordering::Relaxed) as u32;
         let v = &mut m.entry(code_hash).or_insert_with(|| (rank, Vec::new())).1;
@@ -2446,8 +2464,8 @@ fn kept_shapes_are_read_back() {
 /// resources (`b<format>/<dst_sel>`, `g`, `s`, `i<dim>/<class>/<depth>`).
 fn format_line(code_hash: u64, s: &Seen) -> String {
     let res = res_tokens(&s.resources);
-    // (A final `B`: batched; `L<n>`: `learn_token`.)
-    format!("{code_hash:016x} {:x} {} {} {} {} {}{}{}\n", s.rsrc2, s.local[0], s.local[1], s.local[2], s.wave64 as u8, res.join(" "), if s.batched { " B" } else { "" }, learn_token(s.learn).map_or(String::new(), |t| format!(" {t}")))
+    // (A final `B`: batched; `L<n>`: `learn_token`; `P<n>`: `Seen::partial`.)
+    format!("{code_hash:016x} {:x} {} {} {} {} {}{}{}{}\n", s.rsrc2, s.local[0], s.local[1], s.local[2], s.wave64 as u8, res.join(" "), if s.batched { " B" } else { "" }, learn_token(s.learn).map_or(String::new(), |t| format!(" {t}")), s.partial.map_or("", |p| if p { " P1" } else { " P0" }))
 }
 
 fn parse(line: &str) -> Option<(u64, Seen)> {
@@ -2461,8 +2479,12 @@ fn parse(line: &str) -> Option<(u64, Seen)> {
         _ => return None,
     };
     let mut resources = Vec::new();
-    let (mut batched, mut learn) = (false, Learn::No);
+    let (mut batched, mut learn, mut partial) = (false, Learn::No, None);
     for t in it {
+        if t == "P0" || t == "P1" {
+            partial = Some(t == "P1");
+            continue;
+        }
         if t == "B" {
             batched = true;
             continue;
@@ -2473,7 +2495,7 @@ fn parse(line: &str) -> Option<(u64, Seen)> {
         }
         resources.push(res_token(t)?);
     }
-    Some((h, Seen { rsrc2, local, wave64, resources, batched, learn }))
+    Some((h, Seen { rsrc2, local, wave64, resources, batched, learn, partial }))
 }
 
 /// An image's token: dimension, class and depth, then the channel order when it has one (tokens
@@ -3070,6 +3092,7 @@ mod tests {
             ],
             batched: true,
             learn: Learn::No,
+            partial: None,
         };
         let line = format_line(0x1234_5678_9abc_def0, &s);
         let (h, t) = parse(line.trim_end()).unwrap();
@@ -3080,9 +3103,23 @@ mod tests {
             let (_, t) = parse(format_line(1, &s).trim_end()).unwrap();
             assert!(t == s && t.learn == learn);
         }
-        assert!(!line.contains('L'), "a line as before: {line}");
+        assert!(!line.contains('L') && !line.contains('P'), "a line as before: {line}");
+        for partial in [Some(false), Some(true)] {
+            let t = Seen { partial, batched: false, ..s.clone() };
+            assert!(parse(format_line(1, &t).trim_end()).unwrap().1 == t);
+            assert_eq!(t.spec(0, 1).partial, partial == Some(true));
+        }
         assert!(parse("zz 1 2 3 4 1").is_none());
         assert!(parse("12 84 64 1 1 1 q7").is_none());
+    }
+
+    #[test]
+    fn a_line_that_says_whole_or_partial_replaces_one_that_does_not() {
+        let old = Seen { rsrc2: 0x84, local: [8, 8, 1], wave64: false, resources: vec![ResSpec::Global], batched: false, learn: Learn::No, partial: None };
+        let (whole, partial) = (Seen { partial: Some(false), ..old.clone() }, Seen { partial: Some(true), ..old.clone() });
+        assert!(old.told_by(&whole) && old.told_by(&partial));
+        assert!(!whole.told_by(&partial) && !partial.told_by(&whole) && !old.told_by(&old), "both were used, or nothing is known");
+        assert!(!old.told_by(&Seen { wave64: true, ..whole }), "another build's line");
     }
 
     #[test]
@@ -3416,7 +3453,7 @@ pub(crate) fn translation_corpus(out: &std::path::Path) -> i32 {
             batch.push(CorpusJob::Ready(format!("c {h:016x} - ERR:no_code")));
             continue;
         };
-        let specs = keyed_learned_specs(h, &code);
+        let specs = keyed_learned_specs(h, &code, 0);
         if specs.is_empty() {
             batch.push(CorpusJob::Ready(format!("c {h:016x} - ERR:no_spec")));
         }

@@ -10903,7 +10903,7 @@ pub(crate) fn dispatch_variants(spec: Spec) -> Vec<Spec> {
 /// Its last workgroup may be partial. (Lanes off from the start: not the modes that take a subgroup's
 /// lanes as all on, nor batches, whose later commands' data is copied without the size. Waves that
 /// are subgroups, `Spec::wave_sg64`, stay: there EXEC starts as a ballot of the lanes inside.)
-fn make_partial(spec: &mut Spec) {
+pub(super) fn make_partial(spec: &mut Spec) {
     spec.partial = true;
     spec.sg_waves = false;
     spec.sg_appends = false;
