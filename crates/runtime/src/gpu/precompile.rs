@@ -90,6 +90,17 @@ pub(super) fn recorded(code_hash: u64) -> bool {
     learned(|m| m.contains_key(&code_hash))
 }
 
+/// Actual observations remain distinct from shared recipes inserted for preparation.
+pub(super) fn has_observed_pair(vs:u64,ps:u64)->bool {
+    gfx_learned(|g|g.set.iter().any(|r|r.vs==vs&&r.ps==ps))
+}
+fn observed_pairs(g:&GfxLearned)->std::collections::HashSet<(u64,u64)> {
+    g.set.iter().map(|r|(r.vs,r.ps)).collect()
+}
+fn wanted_graphics(g:&GfxLearned,r:&GfxRecipe,owned:&std::collections::HashSet<(u64,u64)>)->bool {
+    !owned.contains(&(r.vs,r.ps))||g.set.contains(r)
+}
+
 /// The recorded graphics pipelines whose programs are all there now that those of the code hashes
 /// `new` (with their addresses) are: (index, a number that names the recipe).
 pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
@@ -102,10 +113,11 @@ pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
         let mut ids: Vec<usize> = new.iter().filter_map(|(h, _)| g.by_hash.get(h)).flatten().copied().collect();
         ids.sort_unstable();
         ids.dedup();
+        let owned=observed_pairs(g);
         ids.into_iter()
             .filter(|&i| {
                 let r = &g.recipes[i].1;
-                (present.contains_key(&r.vs) || r.vs_seen.exact.is_some()) && (r.ps == 0 || present.contains_key(&r.ps) || r.ps_seen.as_ref().is_some_and(|s| s.exact.is_some()))
+                wanted_graphics(g,r,&owned) && (present.contains_key(&r.vs) || r.vs_seen.exact.is_some()) && (r.ps == 0 || present.contains_key(&r.ps) || r.ps_seen.as_ref().is_some_and(|s| s.exact.is_some()))
             })
             .map(|i| {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1713,10 +1725,12 @@ pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>)>
         })
         .collect();
     let gfx = gfx_learned(|g| {
+        let owned=observed_pairs(g);
         g.recipes
             .iter()
             .enumerate()
             .filter_map(|(i, (_, r))| {
+                if !wanted_graphics(g,r,&owned) {return None;}
                 let vs = stage_code_words(r.vs, &r.vs_seen, &codes)?;
                 let ps = if r.ps == 0 { 0 } else { stage_code_words(r.ps, r.ps_seen.as_ref()?, &codes)? };
                 Some((i, vs + ps))

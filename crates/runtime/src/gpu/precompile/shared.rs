@@ -1,6 +1,8 @@
 //! Shared recipes contain declarative build inputs only. All code comes from this
 //! player's supplied shader files, created objects, or authorized local code store.
 pub(crate) mod loading;
+pub(crate) mod reconcile;
+pub(crate) mod guard;
 use super::*;
 use dsconfig::shader_recipes as wire;
 use rdna::analysis::{GpuLoads, Plan, ResKind};
@@ -635,7 +637,7 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
             wire::Recipe::Compute(_) => report.compute += 1,
             wire::Recipe::Graphics { .. } => report.graphics += 1,
         };
-        if book.insert(record) == wire::Insertion::Full {
+        if matches!(book.insert(record),wire::Insertion::Full|wire::Insertion::ShaderFull) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "shared recipe record limit",

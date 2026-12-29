@@ -1,0 +1,170 @@
+//! Durable attempt guard for preparation only. Actual replay keeps its own key lookup.
+use std::{collections::{HashMap,HashSet},io,sync::Mutex};
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum Attempt { Begun, Done, Failed }
+pub(crate) trait Journal: Send+Sync {
+    fn states(&self)->io::Result<HashMap<u64,Attempt>>;
+    fn note(&self,id:u64,state:Attempt)->io::Result<()>;
+}
+#[derive(Debug)]
+pub(crate) enum Error { Quarantined, Busy, Journal(io::Error), Panicked }
+struct State { blocked:HashSet<u64>, active:HashSet<u64> }
+pub(crate) struct Guard<J> { journal:J,state:Mutex<State> }
+impl<J:Journal> Guard<J> {
+    pub(crate) fn new(journal:J)->io::Result<Self> {
+        let blocked=journal.states()?.into_iter().filter_map(|(id,s)|matches!(s,Attempt::Begun|Attempt::Failed).then_some(id)).collect();
+        Ok(Self {journal,state:Mutex::new(State{blocked,active:HashSet::new()})})
+    }
+    pub(crate) fn blocked(&self)->Vec<u64> {
+        let mut ids:Vec<_>=self.state.lock().unwrap().blocked.iter().copied().collect();ids.sort_unstable();ids
+    }
+    pub(crate) fn allows(&self,id:u64)->bool {
+        let s=self.state.lock().unwrap();!s.blocked.contains(&id)&&!s.active.contains(&id)
+    }
+    pub(crate) fn run<T>(&self,id:u64,work:impl FnOnce()->T,success:impl FnOnce(&T)->bool)->Result<T,Error> {
+        {
+            let mut s=self.state.lock().unwrap();
+            if s.blocked.contains(&id){return Err(Error::Quarantined);}
+            if !s.active.insert(id){return Err(Error::Busy);}
+        }
+        // A failed write must not hand anything to the translator or driver.
+        if let Err(e)=self.journal.note(id,Attempt::Begun) {
+            self.state.lock().unwrap().active.remove(&id);return Err(Error::Journal(e));
+        }
+        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        let okay=result.as_ref().is_ok_and(success);
+        let state=if okay{Attempt::Done}else{Attempt::Failed};
+        let persisted=self.journal.note(id,state);
+        {
+            let mut s=self.state.lock().unwrap();s.active.remove(&id);
+            if !okay||persisted.is_err(){s.blocked.insert(id);}
+        }
+        persisted.map_err(Error::Journal)?;
+        result.map_err(|_|Error::Panicked)
+    }
+}
+
+struct RuntimeJournal;
+impl Journal for RuntimeJournal {
+    fn states(&self)->io::Result<HashMap<u64,Attempt>> {
+        use crate::gpu::before_play::EntryState;
+        Ok(crate::gpu::before_play::entry_states()?.into_iter().map(|(id,s)|(id,match s {
+            EntryState::Begun=>Attempt::Begun,EntryState::Done=>Attempt::Done,EntryState::Failed=>Attempt::Failed
+        })).collect())
+    }
+    fn note(&self,id:u64,s:Attempt)->io::Result<()> {
+        use crate::gpu::before_play::EntryState;
+        crate::gpu::before_play::note_entry(id,match s {
+            Attempt::Begun=>EntryState::Begun,Attempt::Done=>EntryState::Done,Attempt::Failed=>EntryState::Failed
+        })
+    }
+}
+static ACTIVE:parking_lot::Mutex<Option<std::sync::Arc<Guard<RuntimeJournal>>>>=parking_lot::Mutex::new(None);
+fn active()->io::Result<std::sync::Arc<Guard<RuntimeJournal>>> {
+    let mut g=ACTIVE.lock();
+    if let Some(g)=g.as_ref(){return Ok(g.clone());}
+    let next=std::sync::Arc::new(Guard::new(RuntimeJournal)?);
+    for id in next.blocked(){crate::warn!("shader preparation: entry {id:016x} was unfinished or failed for this driver/translator; skipped");}
+    *g=Some(next.clone());Ok(next)
+}
+pub(crate) fn runtime_allows(id:u64)->bool {
+    // An unavailable journal is retried at admission, where failure is fatal to
+    // preparation of this entry, never to the game's ordinary replay path.
+    active().map_or(true,|g|g.allows(id))
+}
+pub(crate) fn run_runtime<T>(id:u64,work:impl FnOnce()->T,success:impl FnOnce(&T)->bool)->Result<T,Error> {
+    let g=active().map_err(Error::Journal)?;
+    let result=g.run(id,work,success);
+    if let Err(e)=&result {
+        match e {
+            Error::Journal(e)=>crate::warn!("shader preparation: entry {id:016x} has no durable attempt record ({:?}); not compiled",e.kind()),
+            Error::Quarantined=>crate::warn!("shader preparation: quarantined entry {id:016x} skipped"),
+            Error::Panicked=>crate::warn!("shader preparation: entry {id:016x} panicked and is quarantined"),
+            Error::Busy=>{},
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Write,path::PathBuf};
+    #[derive(Clone)]
+    struct FileJournal {path:PathBuf,scope:String}
+    impl Journal for FileJournal {
+        fn states(&self)->io::Result<HashMap<u64,Attempt>> {
+            let text=match std::fs::read_to_string(&self.path){Ok(t)=>t,Err(e)if e.kind()==io::ErrorKind::NotFound=>return Ok(HashMap::new()),Err(e)=>return Err(e)};
+            let mut lines=text.lines();
+            if lines.next()!=Some(self.scope.as_str()){return Ok(HashMap::new());}
+            Ok(lines.filter_map(|l|{
+                let l=l.strip_suffix(" .")?;let mut w=l.split_whitespace();
+                let id=u64::from_str_radix(w.next()?,16).ok()?;
+                let state=match w.next()?{"b"=>Attempt::Begun,"d"=>Attempt::Done,"f"=>Attempt::Failed,_=>return None};
+                Some((id,state))
+            }).collect())
+        }
+        fn note(&self,id:u64,state:Attempt)->io::Result<()> {
+            let had=std::fs::read_to_string(&self.path).unwrap_or_default();
+            if had.lines().next()!=Some(self.scope.as_str()) {
+                let mut f=std::fs::File::create(&self.path)?;writeln!(f,"{}",self.scope)?;f.sync_all()?;
+            }
+            let mut f=std::fs::OpenOptions::new().append(true).open(&self.path)?;
+            let s=match state{Attempt::Begun=>"b",Attempt::Done=>"d",Attempt::Failed=>"f"};
+            writeln!(f,"{id:016x} {s} .")?;f.sync_data()
+        }
+    }
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new()->Self {
+            static N:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+            let p=std::env::temp_dir().join(format!("p5-entry-guard-{}-{}",std::process::id(),N.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
+            std::fs::create_dir_all(&p).unwrap();Self(p)
+        }
+        fn journal(&self)->FileJournal {FileJournal{path:self.0.join("built-ahead.txt"),scope:"translator-a driver-a".into()}}
+    }
+    impl Drop for Temp {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    #[test]
+    fn child_dies_inside_guarded_entry() {
+        let Some(path)=std::env::var_os("PRISM_GUARD_CHILD") else{return};
+        let j=FileJournal{path:path.into(),scope:"translator-a driver-a".into()};
+        let g=Guard::new(j).unwrap();
+        let _=g.run(0x1234,||std::process::exit(86),|_:&()|true);
+        panic!("child work must terminate the process");
+    }
+    #[test]
+    fn process_death_is_skipped_on_the_next_start() {
+        let t=Temp::new();let j=t.journal();
+        let status=std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact").arg("gpu::precompile::shared::guard::tests::child_dies_inside_guarded_entry")
+            .env("PRISM_GUARD_CHILD",&j.path)
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap();
+        assert_eq!(status.code(),Some(86));
+        assert_eq!(j.states().unwrap().get(&0x1234),Some(&Attempt::Begun));
+        let next=Guard::new(j).unwrap();
+        assert_eq!(next.blocked(),[0x1234]);
+        assert!(matches!(next.run(0x1234,||panic!("must not re-enter bad work"),|_:&()|true),Err(Error::Quarantined)));
+    }
+    #[test]
+    fn completion_and_failure_are_scoped_and_unstarted_work_resumes() {
+        let t=Temp::new();let j=t.journal();let first=Guard::new(j.clone()).unwrap();
+        assert!(first.run(1,||true,|x|*x).unwrap());
+        assert!(!first.run(2,||false,|x|*x).unwrap());
+        let next=Guard::new(j.clone()).unwrap();
+        assert!(next.allows(1)); // native presence, not guard state, decides completed work.
+        assert!(!next.allows(2));assert!(next.allows(3));
+        let other=Guard::new(FileJournal{scope:"translator-b driver-a".into(),..j}).unwrap();
+        assert!(other.allows(2));
+    }
+    #[test]
+    fn failed_begun_write_never_calls_the_work() {
+        struct NoWrite;
+        impl Journal for NoWrite {
+            fn states(&self)->io::Result<HashMap<u64,Attempt>>{Ok(HashMap::new())}
+            fn note(&self,_:u64,_:Attempt)->io::Result<()>{Err(io::Error::new(io::ErrorKind::PermissionDenied,"test"))}
+        }
+        let g=Guard::new(NoWrite).unwrap();
+        assert!(matches!(g.run(1,||panic!("no durable begun"),|_:&()|true),Err(Error::Journal(_))));
+    }
+}

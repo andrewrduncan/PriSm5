@@ -343,12 +343,12 @@ pub fn decode_line(line: &[u8]) -> Option<Record> {
                 ],
             )?;
             let local = fixed::<u32, 3>(c.get("local")?, |v| {
-                u(v).filter(|n| (1..=65535).contains(n))
+                u(v).filter(|n| (1..=1024).contains(n))
             })?;
             let product = local
                 .iter()
                 .try_fold(1u64, |a, &b| a.checked_mul(b as u64))?;
-            if product > 1 << 20 {
+            if product > 1024 {
                 return None;
             }
             Recipe::Compute(Compute {
@@ -439,6 +439,7 @@ pub fn read(mut input: impl BufRead) -> io::Result<(Book, ReadReport)> {
                     match book.insert(row) {
                         Insertion::Added => {}
                         Insertion::Duplicate => report.duplicates += 1,
+                        Insertion::ShaderFull => { report.accepted-=1; report.skipped+=1; }
                         Insertion::Full => {
                             report.accepted -= 1;
                             report.limited = true;
@@ -464,6 +465,7 @@ pub fn read(mut input: impl BufRead) -> io::Result<(Book, ReadReport)> {
             match book.insert(row) {
                 Insertion::Added => {}
                 Insertion::Duplicate => report.duplicates += 1,
+                        Insertion::ShaderFull => { report.accepted-=1; report.skipped+=1; }
                 Insertion::Full => {
                     report.accepted -= 1;
                     report.limited = true;
@@ -699,6 +701,27 @@ mod tests {
             let r=row(&v).expect("bounded packed selector bits are recorded facts");
             assert_eq!(decode_line(&encode_line(&r).unwrap()),Some(r));
         }
+    }
+    #[test]
+    fn per_shader_version_limit_skips_only_the_excess_and_continues() {
+        let mut text=Vec::new();
+        for n in 0..MAX_VARIANTS_PER_SHADER+1 {
+            let mut r=compute();
+            let Recipe::Compute(c)=&mut r.recipe else {unreachable!()};
+            c.rsrc2=n as u32;
+            text.extend(encode_line(&r).unwrap());
+        }
+        let mut other=compute();
+        let Recipe::Compute(c)=&mut other.recipe else {unreachable!()};
+        c.code=Fingerprint::of_words(&[7]).unwrap();
+        text.extend(encode_line(&other).unwrap());
+        let (book,report)=read(text.as_slice()).unwrap();
+        assert_eq!(book.len(),MAX_VARIANTS_PER_SHADER+1);
+        assert_eq!(report.skipped,1);
+        assert!(!report.limited);
+        let mut bad=record_value(&compute());
+        bad["compute"]["local"]=json!([1025,1,1]);
+        assert!(decode_line(&serde_json::to_vec(&bad).unwrap()).is_none());
     }
     #[test]
     fn oversized_lines_do_not_swallow_a_following_valid_line() {

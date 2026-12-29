@@ -6,6 +6,7 @@ pub const VERSION: u32 = 1;
 pub const MAX_FILE_BYTES: usize = 64 << 20;
 pub const MAX_LINE_BYTES: usize = 1 << 20;
 pub const MAX_RECORDS: usize = 65_536;
+pub const MAX_VARIANTS_PER_SHADER: usize = 256;
 pub const MAX_BINDINGS: usize = 256;
 pub const MAX_SITES: usize = 4096;
 
@@ -206,11 +207,13 @@ pub enum Insertion {
     Added,
     Duplicate,
     Full,
+    ShaderFull,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Book {
     records: BTreeMap<Recipe, Record>,
+    variants: BTreeMap<(Fingerprint, Option<Fingerprint>, bool),usize>,
 }
 
 impl Book {
@@ -239,6 +242,13 @@ impl Book {
         if self.records.len() >= MAX_RECORDS {
             return Insertion::Full;
         }
+        let group=match &record.recipe {
+            Recipe::Compute(c)=>(c.code,None,false),
+            Recipe::Graphics{vertex,pixel,..}=>(vertex.code,pixel.as_ref().map(|p|p.code),true),
+        };
+        let count=self.variants.entry(group).or_default();
+        if *count>=MAX_VARIANTS_PER_SHADER {return Insertion::ShaderFull;}
+        *count+=1;
         self.records.insert(record.recipe.clone(), record);
         Insertion::Added
     }

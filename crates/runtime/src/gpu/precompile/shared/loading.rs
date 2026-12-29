@@ -28,6 +28,7 @@ impl Catalog {
             revision,
             ..Self::default()
         };
+        let mut invalid_states=0;
         for mut r in book.records().into_iter().cloned() {
             // The queue reserves the high bit for its own startup flag.
             r.first_use = r.first_use.min(super::super::STARTUP - 1);
@@ -37,7 +38,8 @@ impl Catalog {
                     .entry(c.code)
                     .or_default()
                     .push((r.first_use, c)),
-                wire::Recipe::Graphics { vertex, pixel, .. } => {
+                wire::Recipe::Graphics { vertex, pixel, ref state } => {
+                    if valid_state(state).is_none() {invalid_states+=1;continue;}
                     let i = out.graphics.len();
                     for fp in [Some(vertex.code), pixel.map(|s| s.code)]
                         .into_iter()
@@ -50,6 +52,7 @@ impl Catalog {
                 }
             }
         }
+        if invalid_states!=0 {crate::warn!("shared recipes: {invalid_states} unsupported graphics states skipped");}
         out
     }
     fn needs(&self, fp: wire::Fingerprint) -> bool {
@@ -283,7 +286,7 @@ fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifi
             crate::gpu::shaders::with_partial(vec![spec],modifier)
         } else {vec![spec]};
         for spec in builds.into_iter().flat_map(crate::gpu::shaders::variants_ahead) {
-            if !out.contains(&spec) {
+            if !out.contains(&spec) && out.len()<wire::MAX_VARIANTS_PER_SHADER {
                 out.push(spec);
             }
         }
@@ -345,6 +348,9 @@ pub(crate) fn supplied(h: u64, code: Arc<Vec<u32>>) {
 }
 
 pub(crate) fn compute(h: u64, code: &[u32], addr: u64, modifier: u32) -> Vec<Spec> {
+    // A player's actual observed set supersedes a contributed set. Both
+    // callers use keyed_learned_specs, which retains those local versions.
+    if super::super::recorded(h) { return Vec::new(); }
     if code.len() > 1 << 18 {
         return Vec::new();
     }
@@ -589,6 +595,14 @@ fn install_graphics(catalog: &Catalog, i: usize) {
     else {
         return;
     };
+    let hashes = {
+        let state=SUPPLIED.lock();
+        let Some(s)=state.as_ref() else {return};
+        let Some(v)=s.code.get(&vertex.code) else {return};
+        let p=match pixel {Some(p)=>match s.code.get(&p.code){Some(p)=>p.0,None=>return},None=>0};
+        (v.0,p)
+    };
+    if super::super::has_observed_pair(hashes.0,hashes.1) {return;}
     let (vs, ps) = {
         let state = SUPPLIED.lock();
         let Some(s) = state.as_ref() else { return };

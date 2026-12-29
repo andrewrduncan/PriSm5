@@ -606,7 +606,7 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
             if p.stage!=0 {continue;}
             programs += 1;
             let modifier=object_regs(&p.object).map_or(0,|(_,_,m)|m);
-            let shared=super::precompile::shared::loading::compute(p.hash,&code,0,modifier);
+            let shared=super::precompile::keyed_learned_specs(p.hash,&code,modifier);
             if !shared.is_empty(){out.push((p.hash,code,shared));continue;}
             let Some((rsrc2, local, modifier)) = object_regs(&p.object) else {
                 no_object += 1;

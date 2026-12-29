@@ -1,0 +1,165 @@
+//! Plan the difference once, before either preparation caller admits builds.
+//! The store owns version/driver checks and its single completion record.
+use std::collections::HashSet;
+use std::hash::Hash;
+
+pub(crate) struct Entry<K, S, V> {
+    /// Identity covers the program code and all settings, never list position.
+    pub key: K,
+    pub shader: S,
+    pub value: V,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Present {
+    Ready,
+    /// A failure remembered in the store's current translator/driver scope.
+    Failed,
+    Missing,
+}
+
+pub(crate) struct Difference<V> {
+    pub missing: Vec<V>,
+    pub ready: usize,
+    pub failed: usize,
+    pub duplicates: usize,
+}
+
+/// Observed settings supersede donated settings for that shader. Other shared
+/// shaders remain available; equal complete entries occur once. This does not
+/// remove a player's recipe or delete any finished build.
+pub(crate) fn prefer_observed<K: Eq + Hash + Clone, S: Eq + Hash + Clone, V>(
+    shared: Vec<Entry<K, S, V>>,
+    observed: Vec<Entry<K, S, V>>,
+) -> Vec<Entry<K, S, V>> {
+    let owned: HashSet<S> = observed.iter().map(|e| e.shader.clone()).collect();
+    let mut seen = HashSet::new();
+    observed.into_iter().chain(shared.into_iter().filter(|e| !owned.contains(&e.shader)))
+        .filter(|e| seen.insert(e.key.clone())).collect()
+}
+
+/// `lookup` is a snapshot/index lookup, not a filesystem probe or a build. The
+/// same pure planner serves the app and the in-game pause. Its missing length
+/// is the displayed work count; zero means no pause or progress box.
+pub(crate) fn difference<K: Eq + Hash, S, V>(
+    wanted: Vec<Entry<K, S, V>>,
+    mut lookup: impl FnMut(&K) -> Present,
+) -> Difference<V> {
+    let mut out = Difference { missing: Vec::new(), ready: 0, failed: 0, duplicates: 0 };
+    let mut seen = HashSet::new();
+    for e in wanted {
+        if seen.contains(&e.key) {
+            out.duplicates += 1;
+            continue;
+        }
+        // Retrieve the complete identity rather than a position or a count.
+        let present=lookup(&e.key);
+        seen.insert(e.key);
+        match present {
+            Present::Ready => out.ready += 1,
+            Present::Failed => out.failed += 1,
+            Present::Missing => out.missing.push(e.value),
+        }
+    }
+    out
+}
+
+/// One normalized build, with a current native key where it is known before
+/// translation. Rectangle graphics retain their existing logical receipt.
+pub(crate) struct Work<V> {pub id:u64,pub pipeline:Option<(char,u64)>,pub value:V}
+pub(crate) fn compute_id(translation_key:u64)->u64 {
+    crate::gpu::shaders::hash_words(&[0x63524543,translation_key as u32,(translation_key>>32)as u32])
+}
+pub(crate) fn missing<V>(wanted:Vec<Work<V>>)->Vec<V> {
+    let start=std::time::Instant::now();
+    let ids:Vec<_>=wanted.iter().map(|w|w.id).collect();
+    let logical=crate::gpu::before_play::present_many(&ids);
+    let native=crate::gpu::before_play::pipeline_snapshot();
+    let check_keys:Vec<_>=wanted.iter().filter_map(|w|w.pipeline).collect();
+    let fallback=if native.is_none(){Some(crate::gpu::before_play::prepared_many(&check_keys))}else{None};
+    let mut next_fallback=0;
+    let mut ready=std::collections::HashMap::new();
+    for (i,w) in wanted.iter().enumerate() {
+        let native_ready=if let Some((kind,key))=w.pipeline {
+            if let Some(index)=native.as_ref() {
+                if kind=='c' {crate::gpu::before_play::compute_store_keys(key).iter().any(|&k|index.contains(&('c',k)))}else{index.contains(&(kind,key))}
+            }else{
+                let found=fallback.as_ref().and_then(|a|a.get(next_fallback)).copied().unwrap_or(false);next_fallback+=1;found
+            }
+        }else{false};
+        let state=if native_ready||logical.get(i).copied().unwrap_or(false){Present::Ready}
+            else if !super::guard::runtime_allows(w.id){Present::Failed}else{Present::Missing};
+        ready.insert(w.id,state);
+    }
+    let entries=wanted.into_iter().map(|w|Entry{key:w.id,shader:(),value:w.value}).collect();
+    let plan=difference(entries,|id|ready.get(id).copied().unwrap_or(Present::Missing));
+    crate::info!("shader reconcile: {} missing, {} present, {} quarantined, {} duplicate entries; comparison {:.3} ms",plan.missing.len(),plan.ready,plan.failed,plan.duplicates,start.elapsed().as_secs_f64()*1000.0);
+    plan.missing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsconfig::shader_recipes::Fingerprint;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    struct Id { code: Fingerprint, settings: Fingerprint }
+    fn id(code:u32,settings:u32)->Id {
+        Id { code: Fingerprint::of_words(&[code]).unwrap(), settings: Fingerprint::of_words(&[settings]).unwrap() }
+    }
+    fn entry(code:u32,settings:u32)->Entry<Id,Fingerprint,Id> {
+        let key=id(code,settings);
+        Entry { key,shader:key.code,value:key }
+    }
+    fn wanted()->Vec<Entry<Id,Fingerprint,Id>> {
+        (0..3800).map(|n|entry(n,0))
+            .chain((3800..4000).map(|n|entry(n,1)))
+            .chain((4000..5200).map(|n|entry(n,0))).collect()
+    }
+    #[test]
+    fn changed_list_builds_exactly_the_difference_from_the_existing_index() {
+        let mut index:HashSet<Id>=(0..4000).map(|n|id(n,0)).collect();
+        let plan=difference(wanted(),|k|if index.contains(k){Present::Ready}else{Present::Missing});
+        assert_eq!((plan.ready,plan.missing.len()),(3800,1400));
+        assert_eq!(index.len(),4000,"the 200 old-only builds are retained");
+        let owned:Vec<_>=plan.missing.iter().take(300).map(|&k|Entry{key:k,shader:k.code,value:k}).collect();
+        index.extend(owned.iter().map(|e|e.key));
+        let merged=prefer_observed(wanted(),owned);
+        let plan=difference(merged,|k|if index.contains(k){Present::Ready}else{Present::Missing});
+        assert_eq!((plan.ready,plan.missing.len()),(4100,1100));
+    }
+    #[test]
+    fn interruption_resumes_each_finished_entry_without_a_second_record() {
+        let mut index:HashSet<Id>=(0..4000).map(|n|id(n,0)).collect();
+        let first=difference(wanted(),|k|if index.contains(k){Present::Ready}else{Present::Missing});
+        index.extend(first.missing.into_iter().take(600));
+        let resumed=difference(wanted(),|k|if index.contains(k){Present::Ready}else{Present::Missing});
+        assert_eq!(resumed.missing.len(),800);
+        index.extend(resumed.missing);
+        assert!(difference(wanted(),|k|if index.contains(k){Present::Ready}else{Present::Missing}).missing.is_empty());
+    }
+    #[test]
+    fn own_observation_wins_without_removing_other_shaders_or_old_builds() {
+        let shared=vec![entry(1,0),entry(1,1),entry(2,0)];
+        let own=vec![entry(1,2),entry(1,2)];
+        let merged=prefer_observed(shared,own);
+        assert_eq!(merged.iter().map(|e|e.key).collect::<HashSet<_>>(),HashSet::from([id(1,2),id(2,0)]));
+    }
+    #[test]
+    fn same_twenty_thousand_entries_are_index_only_and_under_one_second() {
+        let entries:Vec<_>=(0..20000).map(|n|entry(n,0)).collect();
+        let index:HashSet<Id>=entries.iter().map(|e|e.key).collect();
+        let mut lookups=0;
+        let start=std::time::Instant::now();
+        let plan=difference(entries,|k|{lookups+=1;if index.contains(k){Present::Ready}else{Present::Missing}});
+        let elapsed=start.elapsed();
+        assert_eq!(lookups,20000);
+        assert_eq!((plan.missing.len(),plan.ready),(0,20000));
+        assert!(elapsed<std::time::Duration::from_secs(1),"{elapsed:?}");
+        eprintln!("reconcile: 20000 entries, zero builds, zero per-entry file opens, {elapsed:?}");
+    }
+    #[test]
+    fn failure_scope_is_supplied_by_the_store_and_duplicates_are_once() {
+        let plan=difference(vec![entry(1,0),entry(1,0),entry(2,0)],|k|if *k==id(1,0){Present::Failed}else{Present::Missing});
+        assert_eq!((plan.failed,plan.missing.len(),plan.duplicates),(1,1,1));
+    }
+}
