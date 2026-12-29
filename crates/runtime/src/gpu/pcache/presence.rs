@@ -31,7 +31,7 @@ impl Name {
         if !hex16(key) { return None; }
         let rest = stem.get(17..)?;
         let (variant, contract) = rest.split_once(".x").map_or((rest, None), |(a,b)| (a, Some(b)));
-        if !variant.is_empty() && !variant.strip_prefix('-').is_some_and(hex16) { return None; }
+        if !variant.is_empty() && !variant.strip_prefix('.').is_some_and(hex16) { return None; }
         if contract.is_some_and(|s| !hex16(s)) || !self.binary && !rest.is_empty() { return None; }
         Some((kind, u64::from_str_radix(key, 16).ok()?))
     }
