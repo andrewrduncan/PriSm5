@@ -21,18 +21,14 @@ fn unpack(bytes: &[u8], limit: usize) -> io::Result<Vec<u8>> {
 }
 
 /// Reads either the original text or the checked zstd transport. Compressed
-/// assets must finish decoding and pass strict row validation before any entry
-/// is published, so truncation cannot silently publish a partial list.
+/// assets must finish decoding before any entry is published, so truncation
+/// cannot publish a partial list. Normal per-row forward compatibility remains.
 pub fn read_asset(bytes: &[u8]) -> io::Result<(Book, ReadReport)> {
     if !bytes.starts_with(MAGIC) {
         return read(bytes);
     }
     let text = unpack(bytes, MAX_FILE_BYTES)?;
-    let (book, report) = read(text.as_slice())?;
-    if report.skipped != 0 || report.limited {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid compressed recipe entries"));
-    }
-    Ok((book, report))
+    read(text.as_slice())
 }
 
 /// The checksum is part of the frame; the reader verifies it through EOF.
@@ -59,7 +55,9 @@ mod tests {
         encoder.include_checksum(true).unwrap();
         encoder.write_all(b"{}\n").unwrap();
         let bytes = encoder.finish().unwrap();
-        assert!(read_asset(&bytes).is_err(), "unknown entries must not become an empty success");
+        let (book, report) = read_asset(&bytes).unwrap();
+        assert!(book.is_empty());
+        assert_eq!(report.skipped, 1, "unknown rows retain ordinary skip semantics");
         assert!(unpack(&bytes, 2).is_err(), "expanded size is independently bounded");
         assert_eq!(unpack(&bytes, 3).unwrap(), b"{}\n");
         assert!(unpack(&bytes[..bytes.len()-1], 3).is_err(), "truncated checksum");
