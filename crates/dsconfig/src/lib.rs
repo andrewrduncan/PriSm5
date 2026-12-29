@@ -20,6 +20,7 @@ pub mod paths;
 pub mod saves;
 pub mod self_file;
 pub mod sha;
+pub mod shader_waves;
 pub mod zar;
 
 // (The release version is each program's own: the launcher's package version, the runtime's
