@@ -10004,6 +10004,24 @@ fn wave64_by_code(insts: &[rdna::Inst]) -> bool {
     !insts.iter().any(|i| i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")))
 }
 
+/// The learned lists a program's dispatches most likely key it with (`Spec::learn`), by what the
+/// program shows: a table whose entry comes from any of a buffer's records is learned as soon as
+/// that has more than are looked at (`prepare`), one nothing lists as soon as it is longer than what
+/// is bound; both are what such tables are for.
+fn guess_learn(plan: &Plan) -> translate::Learn {
+    use translate::Learn;
+    let on = super::tune::learn_tables();
+    let any = |f: &dyn Fn(usize) -> bool| (0..plan.resources.len()).any(|i| plan.resources[i].kind == ResKind::ImageTable && f(i));
+    let pick = |i: usize| plan.resources[i].table.and_then(|pc| plan.table_picks.get(&pc));
+    if on > 1 && any(&|i| translate::learned_table(plan, i, Learn::Pools(0)) && pick(i).is_some_and(|l| !l.by_branch())) {
+        Learn::Pools(0)
+    } else if on > 0 && any(&|i| translate::learned_table(plan, i, Learn::Tables(0))) {
+        Learn::Tables(0)
+    } else {
+        Learn::No
+    }
+}
+
 /// The translation spec of a compute program at `addr` guessed from its
 /// shader object (`gpu::precompile`): the user-data count, RSRC2 and thread
 /// group size it carries, and its wave size (`wave64`; None: by the code);
@@ -10060,7 +10078,7 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
             }
         })
         .collect();
-    compute_spec(addr, code_hash, rsrc2, local, wave64, resources, batchable(addr))
+    Spec { learn: guess_learn(plan), ..compute_spec(addr, code_hash, rsrc2, local, wave64, resources, batchable(addr)) }
 }
 
 /// Textures compute programs read as cubes, by what was bound: [a cube, a cube array]. A title's
@@ -12703,4 +12721,11 @@ fn an_empty_slot_built_as_float_before_stays_float() {
     for m in [GpuLoads::Cpu, GpuLoads::Data, GpuLoads::Vsharps] {
         assert!(plan_key_codes(code ^ 13 << 48 ^ salt_of(m)).any(|c| c == (code, 13)));
     }
+}
+
+#[test]
+fn a_guess_takes_the_learned_lists_its_tables_need() {
+    // A program without tables: nothing learned, whatever the switch says.
+    let insts = rdna::decode_program(&[0xbf81_0000]).unwrap();
+    assert_eq!(guess_learn(&rdna::analysis::analyze(&insts, 0, 0)), translate::Learn::No);
 }
