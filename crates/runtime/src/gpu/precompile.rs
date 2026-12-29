@@ -155,6 +155,26 @@ impl Seen {
         spec
     }
 
+    /// The forms a program recorded as this one runs in before it, too: unbatched until its batched
+    /// form is ready, and with whole groups until a dispatch's size ends inside one. Which of them a
+    /// start records is chance (a second start of GTA VI on one store used 9 programs unbatched that
+    /// the first had recorded batched only, and 9 whole recorded partial only; 2026-12-29). Not the
+    /// other way round: a batched form is made beside the game and nothing waits for it, and most
+    /// programs never have a partial dispatch.
+    fn simpler(&self) -> Vec<Seen> {
+        let mut out = Vec::new();
+        let partials: &[Option<bool>] = if self.partial == Some(true) { &[Some(false), Some(true)] } else { &[self.partial] };
+        for &partial in partials {
+            for batched in [false, true] {
+                let s = Seen { batched, partial, ..self.clone() };
+                if s != *self && (self.batched || !batched) {
+                    out.push(s);
+                }
+            }
+        }
+        out
+    }
+
     /// Whether `other`, which says whether its groups were whole, is this line saying more.
     fn told_by(&self, other: &Seen) -> bool {
         self.partial.is_none() && other.partial.is_some() && Seen { partial: None, ..other.clone() } == *self
@@ -1811,7 +1831,7 @@ fn run(addr: u64) {
         DONE[4].fetch_add(1, Ordering::Relaxed);
         return;
     };
-    let seen = learned(|m| m.get(&code_hash).map(|e| e.1.clone())).unwrap_or_default();
+    let seen = recipes(code_hash);
     super::shaders::seed_formats(code_hash, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
     let module_guess = seen.is_empty() && in_module(addr);
     // (A module guess's first variant, the one its dispatches use: kept alive, so that a
@@ -1899,21 +1919,34 @@ fn run(addr: u64) {
     }
 }
 
+/// The recipes of program `h` that everything building ahead starts from, the pause before play and
+/// the background preparation alike: those recorded, without lines another one says more than, then
+/// the simpler forms they imply (`Seen::simpler`).
+fn recipes(h: u64) -> Vec<Seen> {
+    with_simpler(learned(|m| m.get(&h).map(|e| e.1.clone())).unwrap_or_default())
+}
+
+fn with_simpler(seen: Vec<Seen>) -> Vec<Seen> {
+    let mut out: Vec<Seen> = seen.iter().filter(|s| !seen.iter().any(|t| s.told_by(t))).cloned().collect();
+    for s in out.clone().iter().flat_map(Seen::simpler) {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// A program's learned compute specs keyed as `run_code` keys them
 /// (`--compile-bench` with `DS_CB_MEMTEST`). `modifier`: its object's (0: not known); of a program
 /// sized in threads both builds, unless its lines say which were used.
 pub(crate) fn keyed_learned_specs(h: u64, code: &[u32], modifier: u32) -> Vec<Spec> {
-    let seen = learned(|m| m.get(&h).map(|e| e.1.clone())).unwrap_or_default();
+    let seen = recipes(h);
     let Ok(insts) = rdna::decode_program(code) else { return Vec::new() };
     super::shaders::note_program(code, &insts, h);
     let mut plans: Vec<(u16, rdna::analysis::Plan)> = Vec::new();
     super::shaders::seed_formats(h, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
     let mut done: Vec<Spec> = Vec::new();
-    let told = seen.clone();
     for mut s in seen {
-        if told.iter().any(|t| s.told_by(t)) {
-            continue;
-        }
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
         let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {
             Some(k) => k,
@@ -1947,7 +1980,7 @@ fn fits(code_hash: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, s: &S
 /// Makes the learned compute pipelines of a program from its kept code.
 fn run_code(h: u64) {
     let Some(code) = code_of(h) else { return };
-    let seen = learned(|m| m.get(&h).map(|e| e.1.clone())).unwrap_or_default();
+    let seen = recipes(h);
     let insts = rdna::decode_program(&code).ok();
     if let Some(i) = &insts {
         super::shaders::note_program(&code, i, h);
@@ -3120,6 +3153,21 @@ mod tests {
         assert!(old.told_by(&whole) && old.told_by(&partial));
         assert!(!whole.told_by(&partial) && !partial.told_by(&whole) && !old.told_by(&old), "both were used, or nothing is known");
         assert!(!old.told_by(&Seen { wave64: true, ..whole }), "another build's line");
+    }
+
+    #[test]
+    fn a_recipe_implies_the_forms_that_run_before_it() {
+        let plain = Seen { rsrc2: 0x84, local: [8, 8, 1], wave64: false, resources: vec![ResSpec::Global], batched: false, learn: Learn::No, partial: Some(false) };
+        let form = |batched, partial| Seen { batched, partial, ..plain.clone() };
+        let all = |s: Seen| with_simpler(vec![s]);
+        assert!(all(plain.clone()) == [plain.clone()], "whole and unbatched implies nothing");
+        assert!(all(form(false, None)) == [form(false, None)], "an old line stays as it is");
+        assert!(all(form(true, Some(false))) == [form(true, Some(false)), plain.clone()]);
+        assert!(all(form(false, Some(true))) == [form(false, Some(true)), plain.clone()]);
+        let both = all(form(true, Some(true)));
+        assert!(both.len() == 4 && both[0] == form(true, Some(true)) && both.contains(&plain), "each form once, the recorded one first");
+        assert!(with_simpler(vec![plain.clone(), form(true, Some(false))]).len() == 2, "a recorded form is not made twice");
+        assert!(with_simpler(vec![form(false, None), plain.clone()]) == [plain.clone()], "the line that says more stands alone");
     }
 
     #[test]
