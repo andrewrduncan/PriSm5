@@ -2,21 +2,24 @@
 
 ## 0.2.10
 
-Grand Theft Auto VI runs faster and draws its opening films much closer to the PS5, and the shader notice now tells you what is really being built.
+The shader notice now tells you what is really being built, and Grand Theft Auto VI draws its opening films much closer to the PS5. GTA VI is still experimental.
 
 The first start of each game after this update takes longer, because its shaders are prepared again once.
 
 ### Grand Theft Auto VI
 
-- The film in the parole office runs at about 18 to 19 frames a second on an RX 9070 XT, up from about 10. The scenes after it are
-  still slow (5 to 14), and so is play.
+- It still needs `DS_GTA_SLOT_FIX=1` in the environment. Without it this version crashed near the start screen in both of our
+  starts. We are working on making it start without that.
+- With our test settings, a patched graphics driver and its shaders already built, the film in the parole office runs at about 18 to
+  19 frames a second on an RX 9070 XT, up from about 10. The scenes after it are still slow (5 to 14), and so is play. Expect
+  less, and a first start that stutters for minutes while shaders are built.
 - In some starts the prison cell ran at half speed, about 6 frames a second instead of 11. Game memory was given back while
   ray tracing was still reading it. That is fixed.
 - The light in the parole office and the water are right again.
 - Heads, hands or clothes could be missing for a whole film. A likely cause is repaired, but we have not proven the cure yet
   ([#94](https://github.com/andrewrduncan/PriSm5/issues/94)).
-- Known problem, not new: now and then the game loads its world too late. People have no faces and places are empty. Quitting and
-  starting again usually helps.
+- If people have no faces and places are empty, the game's files are being read too slowly. We saw it when our test machine's SSD
+  dropped to about 50 MB/s. Give the drive a few minutes and start again.
 
 ### Shaders
 
