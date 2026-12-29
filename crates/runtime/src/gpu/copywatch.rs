@@ -9,6 +9,7 @@ const FRAME_KEEP: usize = 4;
 const READ_MAX: usize = 32768;
 const WRITER_MAX: usize = 16384;
 const CPU_SLOTS: usize = 8192;
+const MAX_TARGETS: usize = 4096;
 static ON: AtomicBool = AtomicBool::new(false);
 static FORCING: AtomicBool = AtomicBool::new(false);
 static SESSION: AtomicU64 = AtomicU64::new(0);
@@ -40,7 +41,7 @@ impl Filter {
                 let b: u32 = b.parse().map_err(|_| "invalid decimal binding")?;
                 if p == 0 { return Err("zero program".into()); }
                 bindings.push((p, b));
-                if bindings.len() > 512 { return Err("at most512 binding targets".into()); }
+                if bindings.len() > MAX_TARGETS { return Err("at most4096 binding targets".into()); }
             }
             bindings.sort_unstable(); bindings.dedup();
             return Ok(Self { kind, ids, bindings });
@@ -49,7 +50,7 @@ impl Filter {
             let n = u64::from_str_radix(word.trim_start_matches("0x"), 16).map_err(|_| "invalid hexadecimal force target")?;
             if n == 0 { return Err("zero is not a force target".into()); }
             ids.push(n);
-            if ids.len() > 512 { return Err("at most512 force targets".into()); }
+            if ids.len() > MAX_TARGETS { return Err("at most4096 force targets".into()); }
         }
         ids.sort_unstable(); ids.dedup();
         Ok(Self { kind, ids, bindings })
@@ -194,11 +195,11 @@ pub fn command_watch(text: &str) -> Result<(), String> {
 pub fn command_force(text: &str) -> Result<(), String> {
     let f = Filter::parse(text)?;
     if f.kind != 0 && super::tune::pre_max() != 0 { return Err("set pre_max0 before selecting copy forces".into()); }
-    let kind = f.kind; let ids = f.ids.clone(); let bindings = f.bindings.clone();
+    let kind = f.kind; let count = f.ids.len() + f.bindings.len();
     FORCING.store(false, Ordering::Release); *FILTER.write() = f; FORCING.store(kind != 0, Ordering::Release);
     // Rebind cached resources, without changing any shader or pipeline key.
     super::tune::set("pre_max", super::tune::pre_max());
-    crate::info!("copyforce kind {kind} targets {ids:x?} bindings {bindings:x?}; pre_max {}; existing pending/open/inflight/raw-write refusals still apply",super::tune::pre_max());
+    crate::info!("copyforce kind {kind} applied {count} targets; pre_max {}; existing pending/open/inflight/raw-write refusals still apply",super::tune::pre_max());
     Ok(())
 }
 
@@ -220,6 +221,16 @@ mod tests {
         assert!(!Filter::parse("none").unwrap().matches(0x1000,0x3000,3));
         for bad in ["", "base", "base 0", "base 1,", "program xyz", "none extra", "all"] { assert!(Filter::parse(bad).is_err(),"{bad}"); }
     }
+    #[test]
+    fn large_binding_groups_fit_a_single_force_update() {
+        let targets: Vec<String> = (0..1422u32).map(|i| format!("{:x}:{}", 0x10000 + (i / 32) * 256, i % 32)).collect();
+        let filter = Filter::parse(&format!("binding {}", targets.join(","))).expect("a full observed-size group must fit before the picture search starts");
+        assert_eq!(filter.bindings.len(), 1422);
+        assert!(filter.matches(0x9999, 0x10000, 0));
+        let last = 1421u32;
+        assert!(filter.matches(0x9999, 0x10000 + (last / 32) as u64 * 256, last % 32));
+    }
+
     #[test]
     fn recording_frames_count_memo_uses_and_bound_memory_without_contents() {
         let mut s = State::new(1); let key=Key { base:0x1000,size:8192,reader:Reader{program:0x88,code:7,binding:3,descriptor_binding:7,stage:0},queue:0 };
