@@ -19,6 +19,7 @@ pub mod theme;
 pub mod paths;
 pub mod saves;
 pub mod self_file;
+pub mod shader_recipes;
 pub mod sha;
 pub mod zar;
 

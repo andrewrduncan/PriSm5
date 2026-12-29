@@ -13,6 +13,7 @@ rust-version.workspace = true
 ps5pkg = { path = "../ps5pkg" }
 rayon = "1.10"
 serde_json = "1"
+serde = "1"
 # The game archive uses independently compressed zstd blocks.
 zstd = { version = "0.13", default-features = false }
 

@@ -1,0 +1,201 @@
+//! Portable shader build inputs. Lists contain fingerprints and bounded declarative
+//! settings only; executable code, addresses and local rendering policy stay outside.
+use std::collections::BTreeMap;
+
+pub const VERSION: u32 = 1;
+pub const MAX_FILE_BYTES: usize = 64 << 20;
+pub const MAX_LINE_BYTES: usize = 1 << 20;
+pub const MAX_RECORDS: usize = 65_536;
+pub const MAX_BINDINGS: usize = 256;
+pub const MAX_SITES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Fingerprint(pub [u8;32]);
+impl Fingerprint {
+    pub fn from_hex(s:&str)->Option<Self>{
+        if s.len()!=64||!s.bytes().all(|b|b.is_ascii_hexdigit()){return None;}let mut out=[0u8;32];for(k,c)in s.as_bytes().chunks_exact(2).enumerate(){out[k]=u8::from_str_radix(std::str::from_utf8(c).ok()?,16).ok()?;}Some(Self(out))
+    }
+    /// Stable across Rust hashers, translators and drivers. Words are little endian.
+    pub fn of_words(words:&[u32])->std::io::Result<Self>{
+        let mut h=crate::sha::Sha256::new()?;h.update(b"P5SHADER1\0")?;h.update(&(words.len()as u64).to_le_bytes())?;let mut bytes=[0u8;4096];
+        for chunk in words.chunks(1024){for(k,w)in chunk.iter().enumerate(){bytes[k*4..k*4+4].copy_from_slice(&w.to_le_bytes());}h.update(&bytes[..chunk.len()*4])?;}Ok(Self(h.finish()?))
+    }
+    pub fn fused(front:Self,back:Self,offset:u32)->std::io::Result<Self>{let mut h=crate::sha::Sha256::new()?;h.update(b"P5FUSED1\0")?;h.update(&front.0)?;h.update(&back.0)?;h.update(&offset.to_le_bytes())?;Ok(Self(h.finish()?))}
+    pub fn hex(self)->String{crate::sha::hex(&self.0)}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Site {
+    pub pc: u32,
+    pub sampler: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BufferFormat {
+    Fixed(u8),
+    Runtime,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Resource {
+    Buffer {
+        format: BufferFormat,
+        selectors: u16,
+    },
+    Image {
+        dimension: u8,
+        class: u8,
+        depth: bool,
+        order: u16,
+    },
+    Sampler {
+        unnormalized: bool,
+    },
+    Global,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Binding {
+    /// Instruction offsets and roles identify the binding across analysis reorderings.
+    pub sites: Vec<Site>,
+    pub resource: Resource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Compute {
+    pub code: Fingerprint,
+    pub rsrc2: u32,
+    pub local: [u32; 3],
+    pub wave64: bool,
+    /// Observed execution variant; the loader applies the current batching policy.
+    pub batched: bool,
+    pub bindings: Vec<Binding>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Input {
+    pub parameter: u8,
+    pub flat: bool,
+    pub default: Option<u8>,
+    pub custom: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Target {
+    pub export: u8,
+    pub class: u8,
+    pub target: Option<u8>,
+    pub permutation: [u8;4],
+}
+impl Default for Target {fn default()->Self{Self{export:0,class:0,target:None,permutation:[0,1,2,3]}}}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Fused {
+    pub front: Fingerprint,
+    pub back: Fingerprint,
+    /// Relative byte offset, never a process address.
+    pub offset: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Stage {
+    pub code: Fingerprint,
+    pub users: u8,
+    pub wave64: bool,
+    pub batched: bool,
+    pub base_instance: Option<u8>,
+    pub position: u32,
+    pub ps_input_addr: u32,
+    pub inputs: Vec<Input>,
+    pub targets: [Target; 8],
+    pub early_tests: bool,
+    pub early_ok: bool,
+    pub depth_side: u8,
+    pub tessellation: u32,
+    pub fused: Option<Fused>,
+    pub bindings: Vec<Binding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GraphicsState {
+    pub rectangle: bool,
+    pub colors: [u32; 8],
+    pub blend: [u32; 8],
+    pub masks: [u8; 8],
+    pub depth: u32,
+    pub topology: u8,
+    pub depth_clamp: u8,
+    pub fill: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Recipe {
+    Compute(Compute),
+    Graphics {
+        vertex: Stage,
+        pixel: Option<Stage>,
+        state: GraphicsState,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub recipe: Recipe,
+    pub runs: u32,
+    /// False means the count is a verified lower bound, not an invented total.
+    pub runs_exact: bool,
+    pub first_use: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadReport {
+    pub accepted: usize,
+    pub skipped: usize,
+    pub duplicates: usize,
+    pub limited: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Insertion {
+    Added,
+    Duplicate,
+    Full,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Book {
+    records: BTreeMap<Recipe, Record>,
+}
+
+impl Book {
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+    pub fn records(&self) -> Vec<&Record> {
+        let mut rows: Vec<_> = self.records.values().collect();
+        rows.sort_by_key(|r| (r.first_use, std::cmp::Reverse(r.runs), &r.recipe));
+        rows
+    }
+
+    /// Anonymous aggregate counts cannot safely be added: two lists may share runs.
+    /// An exporter that still has local witnesses merges those before encoding.
+    pub fn insert(&mut self, record: Record) -> Insertion {
+        if let Some(old) = self.records.get_mut(&record.recipe) {
+            old.first_use = old.first_use.min(record.first_use);
+            old.runs_exact = false;
+            old.runs = old.runs.max(record.runs);
+            return Insertion::Duplicate;
+        }
+        if self.records.len() >= MAX_RECORDS {
+            return Insertion::Full;
+        }
+        self.records.insert(record.recipe.clone(), record);
+        Insertion::Added
+    }
+}
+
+mod format;
+pub use format::{decode_line, encode_line, read, write};
