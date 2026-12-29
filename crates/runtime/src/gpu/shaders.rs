@@ -4942,14 +4942,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64,
     spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);
     if thread_sized(addr) {
-        // (Lanes off from the start: not the modes that take a subgroup's lanes as all on, nor
-        // batches, whose later commands' data is copied without the size. Waves that are
-        // subgroups (`Spec::wave_sg64`) stay: there EXEC starts as a ballot of the lanes inside.)
-        spec.partial = true;
-        spec.sg_waves = false;
-        spec.sg_appends = false;
-        spec.batched = false;
-        spec.addresses = false;
+        make_partial(&mut spec);
     }
     if lockstep_hashes_log() {
         static SEEN: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
@@ -10093,7 +10086,13 @@ pub(crate) fn object_wave64(modifier: u32) -> Option<bool> {
 /// was seen: the one rule for the objects a running title creates (`precompile::run`) and those the
 /// launcher's preparation finds in its files (`compbench::precompile_all`).
 pub(crate) fn object_builds(addr: u64, insts: &[rdna::Inst], plan: &Plan, code_hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> Vec<Spec> {
-    guess_views(guess_compute_spec(addr, insts, plan, code_hash, rsrc2, local, object_wave64(modifier)))
+    let mut guess = guess_compute_spec(addr, insts, plan, code_hash, rsrc2, local, object_wave64(modifier));
+    // (Bit 5 is the initiator's USE_THREAD_DIMENSIONS: of 947 programs of GTA VI's start 40 of the 47
+    // with it ran partial, none without it.)
+    if modifier & (1 << 5) != 0 && !thread_sized(addr) {
+        make_partial(&mut guess);
+    }
+    guess_views(guess)
 }
 
 /// Counts what a dispatch's cubes were bound as (`CUBES`).
@@ -10821,6 +10820,17 @@ pub(crate) fn dispatch_variants(spec: Spec) -> Vec<Spec> {
     } else {
         vec![spec]
     }
+}
+
+/// Its last workgroup may be partial. (Lanes off from the start: not the modes that take a subgroup's
+/// lanes as all on, nor batches, whose later commands' data is copied without the size. Waves that
+/// are subgroups, `Spec::wave_sg64`, stay: there EXEC starts as a ballot of the lanes inside.)
+fn make_partial(spec: &mut Spec) {
+    spec.partial = true;
+    spec.sg_waves = false;
+    spec.sg_appends = false;
+    spec.batched = false;
+    spec.addresses = false;
 }
 
 pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3], wave64: bool, resources: Vec<ResSpec>, batched: bool) -> Spec {

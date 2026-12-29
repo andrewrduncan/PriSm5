@@ -1163,7 +1163,11 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
 /// The title created a vertex (NGG) or pixel shader object for the program
 /// at `addr`: learned graphics pipelines of its program are made once the
 /// other stage's program has an object too.
-pub fn created_graphics(addr: u64) {
+pub fn created_graphics(addr: u64, pixel: bool) {
+    GFX_OBJECTS[pixel as usize].fetch_add(1, Ordering::Relaxed);
+    if super::exec::compile_trace_on() {
+        crate::info!("compile trace: {} object created for {addr:#x} at flip {}", if pixel { "pixel" } else { "vertex" }, super::FRAMES.load(Ordering::Relaxed));
+    }
     if super::tune::precompile() >= 2 {
         QUEUE.lock().fresh.push_back(addr);
         CV.notify_one();
@@ -1612,6 +1616,9 @@ pub(crate) fn prepare_gfx_outcome(i: usize) -> super::compbench::PreparationOutc
 /// in rotation].
 static GFX_DONE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// Vertex (NGG) and pixel shader objects the title created.
+static GFX_OBJECTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Recipes learned now, and rejected captures: missing fused source, Spec round-trip,
 /// unknown plan mode. Count failures even with DS_PRECOMPILE=0 and in store-only starts.
 static GFX_RECORDED: AtomicU64 = AtomicU64::new(0);
@@ -1619,7 +1626,8 @@ static GFX_NOT_RECORDED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn gfx_record_line() -> String {
     let [source, spec, mode] = GFX_NOT_RECORDED.each_ref().map(|n| n.load(Ordering::Relaxed));
-    format!("    graphics recipes: {} recorded; not recorded: {source} missing fused source, {spec} stage Specs not round-tripping, {mode} unknown plan modes; recording {}; store-loaded draw pipelines are recorded while learning (already-live pipelines are not revisited)\n",
+    let [vertex, pixel] = GFX_OBJECTS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    format!("    graphics recipes: {vertex} vertex and {pixel} pixel objects created; {} recorded; not recorded: {source} missing fused source, {spec} stage Specs not round-tripping, {mode} unknown plan modes; recording {}; store-loaded draw pipelines are recorded while learning (already-live pipelines are not revisited)\n",
         GFX_RECORDED.load(Ordering::Relaxed), if learning() { "on" } else { "off" })
 }
 
@@ -1952,6 +1960,9 @@ pub fn first_translation(addr: u64, insts: &[rdna::Inst], plan: &rdna::analysis:
         return;
     };
     super::shaders::note_cubes(insts, plan, actual);
+    if super::exec::compile_trace_on() {
+        crate::info!("compile trace: cs {addr:#x} first translated, code {code_hash:#018x}, {} instructions, guess {}", insts.len(), if guess == *actual { "equal" } else { "different" });
+    }
     if guess == *actual {
         STATS[EQUAL].fetch_add(1, Ordering::Relaxed);
         return;
