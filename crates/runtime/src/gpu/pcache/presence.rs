@@ -423,10 +423,12 @@ fn archive_config(c: &Config, known: &HashMap<Name,Receipt>, programs: &[String]
     let fail=|s|std::io::Error::other(s);
     let mut eligible=HashSet::new();
     let mut stats=HashMap::new();
+    let mut by_key=HashMap::<(char,u64),Vec<&Receipt>>::new();
+    for r in known.values(){if let Some(key)=r.file.key(){by_key.entry(key).or_default().push(r);}}
     for &(kind,key) in wanted {
         let candidates=if kind=='c' {crate::gpu::before_play::compute_store_keys(key).to_vec()} else if kind=='g' {vec![key]} else {return Err(fail("invalid native wave kind"));};
         let mut found=false;
-        for r in known.values().filter(|r|r.file.key().is_some_and(|(k,key)|k==kind && candidates.contains(&key))) {
+        for r in candidates.iter().flat_map(|key|by_key.get(&(kind,*key)).into_iter().flatten()).copied() {
             if !c.receipt_current(r,&mut stats) {continue;}
             if !r.dependencies.iter().all(|n|known.get(n).is_some_and(|r|c.receipt_current(r,&mut stats))){continue;}
             found=true;eligible.insert(r.file.clone());eligible.extend(r.dependencies.iter().cloned());
@@ -735,6 +737,59 @@ mod tests {
         eprintln!("PRESENCE_20000 wanted=20000 present={} builds={missing} payload_opens={opens} comparison_ms={:.3}",keys.len(),elapsed.as_secs_f64()*1000.0);
         assert_eq!((keys.len(),missing,opens),(20_000,0,0));
         assert!(elapsed<std::time::Duration::from_secs(1));
+    }
+    #[test]
+    #[ignore="20,000 archived native receipts; exclusive CPU turn"]
+    fn twenty_thousand_archived_keys_compare_without_payload_opens() {
+        let mut f=fixture();f.c.scope=dsconfig::shader_waves::build_scope(&f.c.head).unwrap();
+        f.c.bundles=Some(Arc::new(dsconfig::shader_waves::Store::open(&f.root,"TEST00001","1").unwrap()));
+        for key in 0..20_000{pipeline(&f.c,key);}
+        let known=indexed(&f.c);write_book(&f.c,&known);
+        let wanted=(0..20_000).map(|key|('g',key)).collect::<Vec<_>>();
+        let programs=[dsconfig::shader_waves::program_fingerprint(&[1,2,3]).unwrap()];
+        let(next,_,report)=archive_config(&f.c,&known,&programs,&wanted,true).unwrap();
+        assert_eq!(report.native_files,20_000);
+        let began=std::time::Instant::now();
+        let loaded=load(&next);let(keys,_,opens)=scan(&next,&loaded).unwrap();
+        let wall=began.elapsed();
+        eprintln!("ARCHIVE_PRESENCE_20000 keys={} payload_opens={opens} comparison_ms={:.3}",keys.len(),wall.as_secs_f64()*1000.0);
+        assert_eq!((keys.len(),opens),(20_000,0));assert!(wall<std::time::Duration::from_secs(1));
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="two fresh processes: capture/archive then restore/dispatch; exclusive Vulkan turn"]
+    fn archived_native_pipeline_restores_in_a_fresh_process() {
+        let root=PathBuf::from(std::env::var_os("PRISM_WAVE_CARD_ROOT").expect("own proof root"));
+        let phase=std::env::var("PRISM_WAVE_CARD_PHASE").expect("build/read phase");
+        assert!(matches!(phase.as_str(),"build"|"read"));
+        unsafe{for(k,v)in[("DS_GPU","1"),("DS_FE2","1"),("DS_TRACK","1"),("DS_GPU_CHECKPOINTS","1"),("DS_PB_WARM_MIB","0"),("DS_COMPUTE_FASTPIPE","0")]{std::env::set_var(k,v);}}
+        std::fs::create_dir_all(root.join("app/sce_sys")).unwrap();
+        std::fs::write(root.join("app/sce_sys/param.json"),r#"{"titleId":"TEST00001","contentVersion":"01.000.000"}"#).unwrap();
+        crate::game::set(dsconfig::zar::Source::Dir(root.join("app")));
+        crate::mem::reserve_guest_range().unwrap();assert!(crate::sections::on());
+        crate::gpu::precompile::set_store(root.join("shader-specs.txt"));
+        super::super::set_dir(root.join("pipelines"));crate::gpu::trcache::set_dir(root.join("translations"));
+        crate::gpu::hal::init().unwrap();assert!(ctx().pbin.is_some(),"pipeline binary backend required");
+        assert!(crate::gpu::tune::set("par",0));NO_CHEAP.store(true,Ordering::Relaxed);
+        let before=binary_counts();let compiled=source_builds();
+        let case=rdna::conformance::relative_mixed_case(false,250,3,2,0);
+        let expected=case.expect.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>();
+        let output=crate::gpu::relative_register_tests::execute(&case);assert_eq!(output,expected);
+        if phase=="build" {
+            let keys=snapshot().unwrap().into_iter().filter(|(kind,_)|*kind=='c').collect::<Vec<_>>();assert_eq!(keys.len(),1);
+            let programs=[dsconfig::shader_waves::program_fingerprint(&case.code).unwrap()];
+            let report=archive_finished_wave(&programs,&keys,true).unwrap();
+            assert!(report.retired_bytes>0 && report.archive_bytes>0);
+            assert!(std::fs::read_dir(root.join("pipelines/binaries")).unwrap().flatten().all(|e|e.path().extension().is_none_or(|x|x!="pb")));
+            std::fs::write(root.join("reference-output.bin"),&output).unwrap();
+            eprintln!("ARCHIVE_CARD build native_files={} retired_bytes={} archive_bytes={} output_bytes={}",report.native_files,report.retired_bytes,report.archive_bytes,output.len());
+        } else {
+            assert_eq!(output,std::fs::read(root.join("reference-output.bin")).unwrap());
+            assert!(binary_counts().0>before.0,"driver must restore actual pipeline binaries, not a live pipe");
+            assert_eq!(source_builds(),compiled,"archive restore must not fall back to source compilation");
+            let c=config().unwrap();let loaded=load(&c);let(keys,_,opens)=scan(&c,&loaded).unwrap();assert_eq!(opens,0);
+            eprintln!("ARCHIVE_CARD read from_bins={} source_builds={} ready={} payload_opens={opens} output_bytes={}",binary_counts().0-before.0,source_builds()-compiled,keys.len(),output.len());
+        }
     }
     #[cfg(target_os="linux")]
     #[test]
