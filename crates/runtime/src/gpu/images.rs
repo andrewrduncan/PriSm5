@@ -649,7 +649,12 @@ fn htile_takes_whole_blocks_of_1024x512_pixels() {
 /// The HTILE blocks [base, base + len), by depth image, whose clear was applied to the image and
 /// that were neither drawn over nor written since: they still hold the title's clear code.
 #[derive(Default)]
-struct ClearedHtile(super::fx::Map<ImageKey, Vec<(u64, u64)>>, [u32; HTILE_SLOTS]);
+struct ClearedHtile {
+    blocks: super::fx::Map<ImageKey, Vec<(u64, u64)>>,
+    published: [u32; HTILE_SLOTS],
+    /// Known fill ranges. Surface dimensions cannot prove the end of a metadata fill.
+    filled: super::fx::Map<u64, u64>,
+}
 
 /// Whether any block waits to be marked (`ClearedHtile`): a draw asks this without the lock.
 static HTILE_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -712,23 +717,65 @@ pub fn lockfree_due_line() -> String {
     )
 }
 
+/// Keep expansion within the metadata bound to this surface now.
+fn bounded_htile_blocks(mut blocks: Vec<(u64, u64)>, key: &ImageKey, bound: Option<u64>) -> Vec<(u64, u64)> {
+    if let Some(meta) = bound {
+        let layer = meta_layer_bytes(key).unwrap_or_else(|| htile_bytes(key.width, key.height));
+        let end = meta + layer * key.layers.max(1) as u64;
+        blocks.retain(|b| b.0 >= meta && b.0 < end);
+        for block in &mut blocks {
+            block.1 = block.1.min(end - block.0);
+        }
+    }
+    blocks
+}
+
+#[test]
+fn htile_bounds_regression_requires_a_known_fill() {
+    let key = ImageKey { base: 0x7654_0000, format: hal::Format::D32_SFLOAT, width: 32, height: 8, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
+    let mut c = ClearedHtile::default();
+    c.applied(key, 0x1000, 0x10000);
+    assert!(c.take(&key).is_empty(), "no fill proves that any metadata bytes may be marked");
+}
+
+#[test]
+fn htile_bounds_regression_never_widens_a_fill() {
+    let key = ImageKey { base: 0x7655_0000, format: hal::Format::D32_SFLOAT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
+    assert_eq!(bounded_htile_blocks(vec![(0x1000, 0x40)], &key, Some(0x1000)), [(0x1000, 0x40)], "a surface size cannot prove a larger fill");
+}
+
 impl ClearedHtile {
+    fn filled(&mut self, base: u64, len: u64) {
+        let end = base.saturating_add(len);
+        self.filled.retain(|&b, &mut e| b >= end || e <= base);
+        if end > base {
+            self.filled.insert(base, end);
+        }
+    }
+
+    fn covered(&self, base: u64, len: u64) -> u64 {
+        self.filled.iter().filter(|&(&b, &e)| b <= base && base < e)
+            .map(|(_, &e)| (e - base).min(len)).max().unwrap_or(0)
+    }
+
     fn applied(&mut self, key: ImageKey, base: u64, len: u64) {
-        let blocks = self.0.entry(key).or_default();
+        let len = self.covered(base, len);
+        if len == 0 { return; }
+        let blocks = self.blocks.entry(key).or_default();
         blocks.retain(|b| b.0 != base);
         blocks.push((base, len));
         self.publish();
     }
 
     /// `HTILE_KEYS` from the images held: each slot moved by its count's change since the last
-    /// time (`self.1`), so a slot that holds an image before and after never reads 0 between,
+    /// time (`self.published`), so a slot that holds an image before and after never reads 0 between,
     /// and the caches of tests running beside each other add up.
     fn publish(&mut self) {
         let mut n = [0u32; HTILE_SLOTS];
-        for k in self.0.keys() {
+        for k in self.blocks.keys() {
             n[htile_slot(k)] += 1;
         }
-        for ((slot, was), now) in HTILE_KEYS.iter().zip(&mut self.1).zip(n) {
+        for ((slot, was), now) in HTILE_KEYS.iter().zip(&mut self.published).zip(n) {
             if now > *was {
                 slot.fetch_add(now - *was, std::sync::atomic::Ordering::Release);
             } else if now < *was {
@@ -741,12 +788,13 @@ impl ClearedHtile {
     /// Other data in [base, base + len): a block that begins there holds what the title put there.
     fn written_over(&mut self, base: u64, len: u64) {
         let end = base.saturating_add(len);
-        let before = self.0.len();
-        self.0.retain(|_, blocks| {
-            blocks.retain(|b| !(b.0 >= base && b.0 < end));
+        self.filled.retain(|&b, &mut e| b >= end || e <= base);
+        let before = self.blocks.len();
+        self.blocks.retain(|_, blocks| {
+            blocks.retain(|b| !(b.0 < end && base < b.0.saturating_add(b.1)));
             !blocks.is_empty()
         });
-        if self.0.len() != before {
+        if self.blocks.len() != before {
             self.publish();
         }
     }
@@ -756,8 +804,8 @@ impl ClearedHtile {
     /// the lock-free check while the image cache is locked.
     fn moved(&mut self, old: ImageKey, new: ImageKey) {
         if old == new { return; }
-        let Some(blocks) = self.0.remove(&old) else { return };
-        let dst = self.0.entry(new).or_default();
+        let Some(blocks) = self.blocks.remove(&old) else { return };
+        let dst = self.blocks.entry(new).or_default();
         for (meta, len) in blocks {
             if let Some(block) = dst.iter_mut().find(|b| b.0 == meta) {
                 block.1 = block.1.max(len);
@@ -769,7 +817,7 @@ impl ClearedHtile {
     }
 
     fn take(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
-        let blocks = self.0.remove(key).unwrap_or_default();
+        let blocks = self.blocks.remove(key).unwrap_or_default();
         if !blocks.is_empty() {
             self.publish();
         }
@@ -784,6 +832,14 @@ fn a_cleared_htile_is_marked_once_after_its_clear() {
     assert_eq!(htile_clears(HTILE_EXPANDED, false), (false, false));
     assert_eq!(htile_clears(HTILE_EXPANDED, true), (false, false));
     let mut c = ClearedHtile::default();
+    c.filled(0x1000, 0x2080);
+    c.applied(key(3), 0x3000, 0x100);
+    assert_eq!(c.take(&key(3)), [(0x3000, 0x80)]);
+    c.filled(0x3000, 0x40);
+    c.applied(key(3), 0x3000, 0x100);
+    assert_eq!(c.take(&key(3)), [(0x3000, 0x40)]);
+    c.filled(0x1000, 0x1000);
+    c.filled(0x3000, 0x100);
     // Applied twice (a frame each): one mark at the next draw, none at the one after.
     c.applied(key(1), 0x1000, 0x100);
     c.applied(key(1), 0x1000, 0x100);
@@ -792,9 +848,9 @@ fn a_cleared_htile_is_marked_once_after_its_clear() {
     assert!(c.take(&key(1)).is_empty());
     // The title's own write comes first: nothing of ours over it.
     c.written_over(0x2000, 0x1000);
-    assert_eq!(c.0.len(), 1);
+    assert_eq!(c.blocks.len(), 1);
     c.written_over(0x2000, 0x1001);
-    assert!(c.0.is_empty());
+    assert!(c.blocks.is_empty());
 }
 
 /// The lock-free answer for a depth target (`htile_waits_for`, `tune lockfree_due`): waiting from
@@ -809,6 +865,8 @@ fn a_targets_htile_wait_is_seen_without_the_lock() {
     let count = |k: &ImageKey| HTILE_KEYS[htile_slot(k)].load(std::sync::atomic::Ordering::Acquire);
     let (a0, b0) = (count(&a), count(&b));
     let mut c = ClearedHtile::default();
+    c.filled(0x7a51_0000, 0x200);
+    c.filled(0x7a52_0000, 0x100);
     c.applied(a, 0x7a51_0000, 0x100);
     assert!(htile_waits_for(&a));
     assert_eq!(count(&a), a0 + 1);
@@ -19413,6 +19471,9 @@ impl Images {
             }
             self.native_dcc_unknown.remove(&meta);
             merge_clear(&mut self.pending_clears, key, meta, Some(v), layers);
+            if is_depth(key.format) {
+                self.htile_cleared.filled(base, len);
+            }
             self.first_clears.remove(&key);
             stamp_clear(&mut self.clear_stamps, key);
             // Published for the draws' check without the lock (`pending_hit`). A fill's entry
@@ -19529,26 +19590,14 @@ impl Images {
             _ => htile_bytes(key.width, key.height) * key.layers.max(1) as u64,
         };
         self.htile_cleared.applied(key, meta, len);
-        HTILE_WAITS.store(true, std::sync::atomic::Ordering::Relaxed);
+        HTILE_WAITS.store(!self.htile_cleared.blocks.is_empty(), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The HTILE blocks of depth target `key` to mark expanded now (once after each clear).
     pub fn htile_to_expand(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
         let mut blocks = self.htile_cleared.take(key);
-        // (Of the HTILE bound with it now: another's memory may hold anything since.)
-        if let Some(meta) = self.meta_bound(*key) {
-            let layer = meta_layer_bytes(key).unwrap_or_else(|| htile_bytes(key.width, key.height));
-            let end = meta + layer * key.layers.max(1) as u64;
-            blocks.retain(|b| b.0 >= meta && b.0 < end);
-            // A whole-surface block takes the length the surface has now, not the one it had at
-            // its clear: `tune htile_block` switched between the two marks the whole of it at once.
-            for b in &mut blocks {
-                if b.0 == meta && meta_layer_bytes(key).is_none() {
-                    b.1 = end - meta;
-                }
-            }
-        }
-        HTILE_WAITS.store(!self.htile_cleared.0.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        blocks = bounded_htile_blocks(blocks, key, self.meta_bound(*key));
+        HTILE_WAITS.store(!self.htile_cleared.blocks.is_empty(), std::sync::atomic::Ordering::Relaxed);
         blocks
     }
 
@@ -19559,7 +19608,7 @@ impl Images {
     /// marking done once, every later frame's layer read as empty and was never composited (the
     /// EA intro movie, drawn there, never shown). (`DS_CMASK_REARM=0`: off.)
     fn cmask_written_over(&mut self, base: u64, len: u64) {
-        if !self.htile_cleared.0.is_empty() {
+        if !self.htile_cleared.blocks.is_empty() || !self.htile_cleared.filled.is_empty() {
             self.htile_cleared.written_over(base, len);
         }
         if self.cmask_expanded.is_empty() || !cmask_rearm() {
@@ -22934,6 +22983,9 @@ impl Images {
             && meta_layer_bytes(&k).is_none()
         {
             merge_clear(&mut self.pending_clears, k, s.meta, Some(f.word), 0);
+            if is_depth(k.format) && !f.doubted {
+                self.htile_cleared.filled(s.meta, f.len);
+            }
             self.first_clears.insert(k);
             stamp_clear(&mut self.clear_stamps, k);
             if f.doubted {

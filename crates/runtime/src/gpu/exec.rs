@@ -26783,7 +26783,10 @@ impl Exec {
                     if aspects.contains(hal::Aspects::DEPTH) {
                         im.depth_written(&k, first, if run.is_some() { count } else { k.layers });
                     }
-                    im.htile_applied(k, c.meta, run.map(|r| r.1));
+                    // Readback alone proves no filled extent that may later be marked expanded.
+                    if c.known.is_some() {
+                        im.htile_applied(k, c.meta, run.map(|r| r.1));
+                    }
                     if aspects.contains(hal::Aspects::STENCIL) {
                         im.stencil_cleared(&k, true);
                         im.stencil_written(&k);

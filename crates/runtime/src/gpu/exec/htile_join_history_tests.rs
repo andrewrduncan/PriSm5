@@ -28,7 +28,10 @@ fn copied_depth_keeps_its_htile_expansion_before_a_later_gate() {
         let plain = surface(hal::Format::D32_SFLOAT, 0);
         let old = images::target(&plain).unwrap();
         assert_eq!(old.key.format, hal::Format::D32_SFLOAT);
-        images::with(|im| im.htile_applied(old.key, meta, None));
+        images::with(|im| {
+            im.note_meta_fill(meta, len, 0);
+            im.htile_applied(old.key, meta, None);
+        });
         // A transfer restores real depth contents after a clear. The next draw still owes
         // the hardware's HTILE expansion; a format copy must preserve that obligation.
         let n = (w * h) as usize;
