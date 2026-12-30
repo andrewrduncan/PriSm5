@@ -271,7 +271,7 @@ impl Looking {
         let unlisted = self.inventory.take_unlisted();
         crate::info!("build before play: inventory of {} objects in {:.1} s: {} missing, {} programs outside the list left for later",
             self.inventory.objects(), self.since.elapsed().as_secs_f64(), self.set.missing, unlisted.len());
-        if !unlisted.is_empty() {
+        if !super::precompile::shared::loading::has_list() && !unlisted.is_empty() {
             guess_later(unlisted);
         }
     }
@@ -426,7 +426,12 @@ fn coordinate() {
 /// The builds that hold the title, and those without a proof that they are needed: for the
 /// background lane, however many (`before_play::Ahead::is_guess`).
 pub(super) fn split_inventory(jobs:Vec<super::before_play::Ahead>)->(Vec<super::before_play::Ahead>,Vec<super::before_play::Ahead>) {
-    jobs.into_iter().partition(|a|!a.is_guess())
+    split_inventory_for(jobs,super::precompile::shared::loading::has_list())
+}
+
+pub(super) fn split_inventory_for(jobs:Vec<super::before_play::Ahead>,listed:bool)->(Vec<super::before_play::Ahead>,Vec<super::before_play::Ahead>) {
+    let (recorded, guesses): (Vec<_>,Vec<_>)=jobs.into_iter().partition(|a|!a.is_guess());
+    (recorded,if listed {Vec::new()} else {guesses})
 }
 
 struct Later {
@@ -446,7 +451,12 @@ pub(super) fn low_priority()->bool {
     }
 }
 
+fn background_allowed(pressure:bool,held:bool,recording:bool)->bool {
+    !pressure && !held && !recording
+}
+
 fn defer_unlisted(jobs:Vec<super::before_play::Ahead>) {
+    if super::precompile::shared::loading::has_list(){return;}
     let queue=LATER.get_or_init(|| {
         let queue=std::sync::Arc::new(Later{jobs:Mutex::new(VecDeque::new()),wake:Condvar::new(),disabled:AtomicBool::new(false)});
         let worker=queue.clone();
@@ -464,7 +474,7 @@ fn defer_unlisted(jobs:Vec<super::before_play::Ahead>) {
                     loop {
                         if super::shutting_down(){return;}
                         let free=super::compile::available_memory();
-                        let eligible=!super::admission::pressure() && !held() && !super::shaderpause::recording_demand();
+                        let eligible=background_allowed(super::admission::pressure(),held(),super::shaderpause::recording_demand());
                         let at=eligible.then(||jobs.iter().position(|a|admits(0,0,reservation(a.words),free,1))).flatten();
                         if let Some(at)=at {break jobs.remove(at).unwrap();}
                         worker.wake.wait_for(&mut jobs,POLL);
@@ -598,6 +608,14 @@ pub(super) fn test_jobs(words: &[usize], free: u64, threads: usize, run: impl Fn
 mod tests {
     use super::*;
     #[cfg(gpu_vulkan)]
+    #[test]
+    fn the_single_background_lane_yields_to_a_recording_wait_and_pause() {
+        assert!(background_allowed(false,false,false));
+        for (pressure,held,recording) in [(true,false,false),(false,true,false),(false,false,true),(true,true,true)] {
+            assert!(!background_allowed(pressure,held,recording));
+        }
+    }
+
     #[test]
     fn live_pause_can_admit_sixteen_translators_with_eleven_gib_free() {
         // Live report 29 Dec: 16 workers, 10.7–11 GiB available, only five running.
