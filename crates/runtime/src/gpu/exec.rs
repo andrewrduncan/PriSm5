@@ -429,6 +429,8 @@ fn note_gens() -> [u64; 4] {
 /// Fast clears resolved without waiting for the GPU (metadata value known
 /// from the fill that wrote it).
 pub static FAST_CLEARS_KNOWN: AtomicU64 = AtomicU64::new(0);
+/// Known-fill depth clears awaiting expansion, unproven clears, recorded marks, bytes, failed marks.
+static HTILE_MARKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// `DS_CLEAR_CHECK=1` (diagnosis, 2026-11-21): known fast clears' layers checked against their
 /// metadata read after the GPU work, and those that differed.
 pub static FAST_CLEARS_CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -25868,8 +25870,19 @@ impl Exec {
         for (meta, len) in blocks {
             // (After the title's own fill of it, before whatever reads it: as `expand_cmasks`.)
             self.barrier_wanted = true;
-            match self.fill_in_place(meta, len, super::images::HTILE_EXPANDED) {
+            let marked = self.fill_in_place(meta, len, super::images::HTILE_EXPANDED);
+            if !matches!(marked, Ok(true)) {
+                HTILE_MARKS[4].fetch_add(1, Ordering::Relaxed);
+                // A missing backing range will not improve at every draw. Retry only when
+                // recording could not begin, and revalidate its fill proof under the cache lock.
+                if !self.recording {
+                    super::images::with(|im| im.htile_not_marked(key, (meta, len)));
+                }
+            }
+            match marked {
                 Ok(true) => {
+                    HTILE_MARKS[2].fetch_add(1, Ordering::Relaxed);
+                    HTILE_MARKS[3].fetch_add(len, Ordering::Relaxed);
                     self.note_write(meta, len);
                     self.barrier_wanted = true;
                 }
@@ -26381,8 +26394,8 @@ impl Exec {
             .iter()
             .map(|g| {
                 if super::images::is_depth(g.key.format) {
-                    // (`images::htile_clears`.)
-                    let mut v = vec![(0xF, 0, ClearAttachment::Depth(f32::from_bits(g.clear[0])))];
+                    let depth = f32::from_bits(g.clear[0]);
+                    let mut v: Vec<_> = super::images::htile_clear_words(g.clear[1] >> 31 != 0, depth, g.kept).into_iter().map(|(m, w)| (m, w, ClearAttachment::Depth(depth))).collect();
                     if g.clear[1] >> 31 == 0 && super::images::has_stencil(g.key.format) {
                         v.push((u32::MAX, 0, ClearAttachment::Stencil(g.clear[1] & 0xFF)));
                     }
@@ -26723,6 +26736,17 @@ impl Exec {
                 }
             };
             let k = c.key;
+            // A word read back from a depth's metadata, not known from a fill, that is neither a
+            // clear's nor an uncompressed block's: the title's other data lies there by now. The
+            // depth stays as it is, and so does a reload that writes over its memory asked for.
+            if super::images::is_depth(k.format)
+                && c.known.is_none()
+                && v & 0xF != 0xF
+                && !super::images::htile_clear_words(c.clear[1] >> 31 != 0, f32::from_bits(c.clear[0]), c.kept).iter().any(|&(m, w)| v & m == w)
+            {
+                self.report(format!("images: HTILE value {v:#x} of {:#x} (metadata {:#x}) is no clear's: other data in the block", k.base, c.meta));
+                continue;
+            }
             // A clear of the whole surface replaces what buffer writes left in its memory: the
             // hardware's cleared tiles read as the clear colour whatever the bytes are, and the
             // eliminate pass stores it over them. The reload such writes asked for
@@ -26736,7 +26760,7 @@ impl Exec {
                 super::images::with(|im| im.clear_supersedes_overwrite(&k));
             }
             if super::images::trace_clears() {
-                crate::info!("trace clears: {:#x} ({:?} {}x{}) applied, metadata {:#x} = {v:#x}{} clear words {:08x?} layers {:#x} (for flip {}, [{}] before programs {:#x}/{:#x}; held {}, via {})", k.base, k.format, k.width, k.height, c.meta, if c.known.is_some() { " (from the fill)" } else { " (read)" }, c.clear, c.layers, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name, self.sync_readers[0], self.sync_readers[1], self.held, CLEAR_VIA.with(|v| v.get()));
+                crate::info!("trace clears: {:#x} ({:?} {}x{}) {}, metadata {:#x} = {v:#x}{} clear words {:08x?} layers {:#x} (for flip {}, [{}] before programs {:#x}/{:#x}; held {}, via {})", k.base, k.format, k.width, k.height, if super::images::is_depth(k.format) && !super::images::htile_clears(v, c.clear[1] >> 31 != 0).0 { "looked at, no clear" } else { "applied" }, c.meta, if c.known.is_some() { " (from the fill)" } else { " (read)" }, c.clear, c.layers, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name, self.sync_readers[0], self.sync_readers[1], self.held, CLEAR_VIA.with(|v| v.get()));
             }
             let (first, count) = run.unwrap_or((0, hal::Subresources::REMAINING));
             if run.is_some() {
@@ -26772,7 +26796,11 @@ impl Exec {
                     if aspects.contains(hal::Aspects::DEPTH) {
                         im.depth_written(&k, first, if run.is_some() { count } else { k.layers });
                     }
-                    im.htile_applied(k, c.meta, run.map(|r| r.1));
+                    // Readback alone proves no filled extent that may later be marked expanded.
+                    if super::tune::htile_marks() {
+                        let waits = c.known.is_some() && im.htile_applied(k, c.meta, run.map(|r| r.1));
+                        HTILE_MARKS[if waits { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+                    }
                     if aspects.contains(hal::Aspects::STENCIL) {
                         im.stencil_cleared(&k, true);
                         im.stencil_written(&k);
@@ -34593,7 +34621,7 @@ impl Exec {
         let writes_here = std::mem::take(&mut bound.writes);
         let sized_here = std::mem::take(&mut bound.sized_writes);
         let marked_here = std::mem::take(&mut bound.marked_writes);
-        let fill = verify::fill_value(&p);
+        let fill = verify::whole_fill_value(&p, plain, threads_x);
         // The same writes as this executor's last dispatch, with nothing
         // changed since in the structures they were noted in. The notes
         // themselves move none of these generations: read before them, a
@@ -35468,6 +35496,12 @@ fn note_clear_resolve(rendering: bool) {
     }
 }
 
+fn htile_line() -> String {
+    let n = |i: usize| HTILE_MARKS[i].load(Ordering::Relaxed);
+    format!("    depth clears by HTILE: {} to be marked expanded, {} without a known fill (not marked); {} marks made ({} KiB), {} not recorded; {} fills with their word in a user register\n",
+        n(0), n(1), n(2), n(3) >> 10, n(4), verify::REGISTER_FILLS.load(Ordering::Relaxed))
+}
+
 fn clear_pass_line() -> String {
     format!(
         "    fast-clear resolutions: {}, {} of them ending a rendering instance; clears noted while the image's earlier one was decided, left pending {}; clears announced to the other queues {}, taken by a recorder {}, their batch ended before {}\n",
@@ -35593,6 +35627,7 @@ pub fn status() -> String {
         + &slot_mem_line()
         + &format!("    batch slots' {}\n", seg_pool_part())
         + &clear_pass_line()
+        + &htile_line()
         + &super::images::pressure_line()
         + &clock_line()
         + &super::upmerge::status_line()
@@ -36145,6 +36180,10 @@ pub(super) fn test_command_counts() -> (u64, u64) { (EXECUTED.load(Ordering::Rel
 #[cfg(all(test, gpu_vulkan, target_os = "linux"))]
 #[path = "exec/htile_join_history_tests.rs"]
 mod htile_join_history_tests;
+
+#[cfg(all(test, gpu_vulkan, target_os = "linux"))]
+#[path = "exec/htile_readback_tests.rs"]
+mod htile_readback_tests;
 
 #[cfg(test)]
 mod buffer_args_tests {

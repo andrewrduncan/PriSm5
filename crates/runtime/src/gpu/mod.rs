@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 325] = [
+    static ALL: [Tunable; 326] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -383,6 +383,7 @@ pub mod tune {
         Tunable { name: "place_out_mib", env: "DS_PLACE_OUT_MIB", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "room_moves", env: "DS_ROOM_MOVES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "room_textures", env: "DS_ROOM_TEXTURES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "htile_marks", env: "DS_HTILE_MARKS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1754,6 +1755,12 @@ pub mod tune {
     }
 
     const SHOW_REGISTERED: usize = 321;
+    const HTILE_MARKS: usize = 325;
+
+    /// Expand only proven HTILE fill bytes at the next draw; 0 leaves the metadata unchanged.
+    #[inline]
+    pub fn htile_marks() -> bool { get(HTILE_MARKS) != 0 }
+
 
     /// COND_EXEC waits for the work that writes its word (`Exec::flush_if_writes`); 0: for all
     /// of its queue's work. Off until measured.
@@ -2122,6 +2129,7 @@ pub mod tune {
         assert_eq!(ALL[TABLE_AHEAD].name, "table_ahead");
         assert_eq!(ALL[LIST_MEMO].name, "list_memo");
         assert_eq!(ALL[SHOW_REGISTERED].name, "show_registered");
+        assert_eq!(ALL[HTILE_MARKS].name, "htile_marks");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

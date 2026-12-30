@@ -222,6 +222,9 @@ fn fill_refusal(value: &[u32]) -> &'static str {
 /// been in stayed in it, and whatever moved away from the camera failed the depth test).
 const CONST_FILL: &[&str] = &["v_lshl_add_u32", "v_mov_b32", "buffer_store_format_x", "s_endpgm"];
 
+/// Constant fills recognized with their word in a user register.
+pub static REGISTER_FILLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The constant fill kernel's word and destination (`CONST_FILL`), through a V# of one 32-bit
 /// component a 4-byte element that stores X unswizzled: every word of the range is the
 /// constant.
@@ -230,6 +233,9 @@ fn const_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
         return None;
     }
     let v = const_fill_word(&p.insts, &p.user, (p.tr.spec.cs_rsrc2 >> 1) & 0x1F)?;
+    if (4..=31).contains(&p.insts[1].src(0)) {
+        REGISTER_FILLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let d = Vsharp::decode(&p.user[0..4]);
     (dword_components(d.format) == Some(1) && d.stride == 4 && d.dst_sel & 7 == 4).then_some(((d.base, d.num_records as u64 * 4), v))
 }
@@ -491,6 +497,16 @@ pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
         return converted();
     }
     Some(((d.base, d.num_records as u64 * d.stride.max(1) as u64), v))
+}
+
+/// A whole-buffer constant is known only if a direct, unstarted dispatch reaches every record.
+/// A shorter dispatch leaves some records unchanged, so its metadata must remain ordinary writes.
+pub fn whole_fill_value(p: &Prepared, plain: bool, threads_x: u64) -> Option<((u64, u64), u32)> {
+    fill_value(p).filter(|_| reaches_all(plain, threads_x, Vsharp::decode(&p.user[0..4]).num_records))
+}
+
+fn reaches_all(plain: bool, threads_x: u64, records: u32) -> bool {
+    plain && threads_x >= records as u64
 }
 
 /// The bytes `buffer_store_format_xyzw` writes for one element of the unified format `fmt` from the
@@ -1059,6 +1075,42 @@ mod tests {
 
     /// v1 = (s5 << 6) + v0; v2 = s4; s[0:3][v1] = v2 (assembled here).
     const REG_FILL_CODE: [u32; 6] = [0xd746_0001, 0x0401_0c05, 0x7e04_0204, 0xe010_2000, 0x8000_0201, 0xbf81_0000];
+
+    #[test]
+    fn dispatch_bounds_regression_short_fill_leaves_metadata_unknown() {
+        use crate::gpu::shaders::{self, Found, Local, UserData};
+        use std::sync::Arc;
+        let hash = shaders::hash_words(&REG_FILL_CODE);
+        let mut spec = rdna::translate::Spec::compute([64, 1, 1]);
+        spec.user_sgprs = 5;
+        spec.cs_rsrc2 = (5 << 1) | (1 << 7);
+        spec.resources = vec![rdna::translate::ResSpec::Buffer { format: 20, dst_sel: 4 }];
+        let tr = shaders::translate_code_unkept(&REG_FILL_CODE, hash, spec).unwrap();
+        let prepared = Prepared {
+            stage: rdna::translate::Stage::Compute, addr: 0, code_hash: hash,
+            found: Arc::new(Found {
+                insts: Arc::new(Local(Arc::new(decode(&REG_FILL_CODE)))), tr: Arc::new(Local(Arc::new(tr))),
+                resources: Vec::new(), res_addrs: Vec::new(), reads: Vec::new(), words: Vec::new(),
+                unread: Vec::new(), data_loads: Vec::new(), dim_checks: Vec::new(),
+            }),
+            sgpr_data: Vec::new(), user: UserData::new(&[0x1000, 4 << 16, 1024, 4 | (20 << 12), 0x1234_5678]),
+            map_gen: 0, images_gen: 0, cmp_images: 0, cmp_depth: 0, ahead: 0,
+        };
+        let value = fill_value(&prepared).expect("the synthetic constant-fill program is recognized");
+        assert_eq!(value, ((0x1000, 4096), 0x1234_5678));
+        assert_eq!(whole_fill_value(&prepared, true, 1024), Some(value));
+        assert_eq!(whole_fill_value(&prepared, true, 1023), None, "the untouched last record is not a constant");
+        assert_eq!(whole_fill_value(&prepared, false, 1024), None, "indirect, started or partial groups have no whole-dispatch proof");
+    }
+
+    #[test]
+    fn only_a_proven_whole_dispatch_has_a_constant_buffer_value() {
+        assert!(reaches_all(true, 64 * 16, 1024));
+        assert!(reaches_all(true, 64 * 16, 1000));
+        assert!(!reaches_all(true, 64 * 16, 1025));
+        assert!(!reaches_all(true, 4000 * 64, 983_040));
+        assert!(!reaches_all(false, 64 * 16, 1024));
+    }
 
     #[test]
     fn the_fill_with_its_word_in_a_user_register_is_known() {
