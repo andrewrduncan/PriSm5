@@ -2295,6 +2295,50 @@ mod bench {
                 assert_eq!(a.sgpr_data, b.sgpr_data);
             }
             println!("equal,{ps:016x},{}", draws.len());
+            // Exact same-loop results, including the order of reads and words, before speed.
+            for d in &draws {
+                set(d);
+                let two = [false, true].map(|on| {
+                    super::super::DIRECT_READER.with(|c| c.set(on));
+                    prep(d).unwrap()
+                });
+                assert!(differences(&two[0], &two[1]).is_empty());
+                assert_eq!(two[0].reads, two[1].reads);
+                assert_eq!(two[0].words, two[1].words);
+                assert_eq!(two[0].data_loads, two[1].data_loads);
+                assert_eq!(two[0].sgpr_data, two[1].sgpr_data);
+                assert_eq!((two[0].addr, two[0].code_hash, two[0].map_gen, two[0].images_gen),
+                           (two[1].addr, two[1].code_hash, two[1].map_gen, two[1].images_gen));
+            }
+            println!("reader_equal,{ps:016x},{}", draws.len());
+            println!("race,program,pair,cold,old_ns,new_ns,count");
+            for cold in [false, true] {
+                for pair in 0..8 {
+                    let mut total = [0u128; 2];
+                    let mut counts = [0u64; 2];
+                    for on in if pair % 2 == 0 { [0, 1] } else { [1, 0] } {
+                        super::super::DIRECT_READER.with(|c| c.set(on != 0));
+                        for d in draws.iter().step_by(if cold { 4 } else { 1 }) {
+                            set(d);
+                            prep(d).unwrap();
+                            if cold { evict(&mut cache); }
+                            let before = STATS[0].load(Ordering::Relaxed);
+                            let t0 = std::time::Instant::now();
+                            for _ in 0..if cold { 1 } else { 8 } {
+                                std::hint::black_box(prep(d).unwrap());
+                                counts[on] += 1;
+                            }
+                            total[on] += t0.elapsed().as_nanos();
+                            assert_eq!(STATS[0].load(Ordering::Relaxed) - before, if cold { 1 } else { 8 }, "not served by lean lane");
+                        }
+                    }
+                    assert_eq!(counts[0], counts[1]);
+                    println!("race,{ps:016x},{pair},{},{:.2},{:.2},{}", cold as u8,
+                        total[0] as f64/counts[0] as f64, total[1] as f64/counts[1] as f64, counts[0]);
+                }
+            }
+            // Keep the unchanged path as the phase-profile baseline.
+            super::super::DIRECT_READER.with(|c| c.set(false));
             println!("parts,program,pair,cold,outer,plan_reader,resources,depth_translation,scalar,result,total_ns,count");
             for pair in 0..8 {
                 for cold in if pair % 2 == 0 { [false,true] } else { [true,false] } {

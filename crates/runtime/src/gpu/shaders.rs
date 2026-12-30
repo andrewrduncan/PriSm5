@@ -1364,6 +1364,17 @@ fn next_tmpl_id() -> u64 {
 /// The most records looked at for a draw's table (`Reader::record_picks`).
 const RECORDS: u32 = 1024;
 
+// The recorded-draw race keeps the unchanged address-conversion loop available.
+#[cfg(test)]
+thread_local! { pub(super) static DIRECT_READER: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
+
+#[inline]
+fn reader_uses_host_addresses() -> bool {
+    #[cfg(test)]
+    if !DIRECT_READER.with(|c| c.get()) { return false; }
+    ::platform::guestspace::table() == 0
+}
+
 impl<'a> Reader<'a> {
     pub fn new(code_base: u64) -> Reader<'a> {
         Self::with_sizes(code_base, [0; 3])
@@ -1555,8 +1566,16 @@ impl<'a> Reader<'a> {
             Some(r) if r.0 + r.1 == addr => r.1 += n,
             _ => self.reads.push((addr, n)),
         }
-        for (k, o) in out.iter_mut().enumerate() {
-            *o = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((addr + 4 * k as u64)) as u64) as *const u32) };
+        // On hosts without guest relocation, test the table once per block rather than
+        // loading its atomic address for every dword. Relocated hosts keep per-word lookup.
+        if reader_uses_host_addresses() {
+            for (k, o) in out.iter_mut().enumerate() {
+                *o = unsafe { std::ptr::read_volatile((addr + 4 * k as u64) as *const u32) };
+            }
+        } else {
+            for (k, o) in out.iter_mut().enumerate() {
+                *o = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((addr + 4 * k as u64)) as u64) as *const u32) };
+            }
         }
         if super::tune::fast_read() != 0 {
             super::forward::overlay_memo(&mut self.fwd, addr, out);
