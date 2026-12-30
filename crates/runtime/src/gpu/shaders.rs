@@ -1804,6 +1804,8 @@ impl<'a> Reader<'a> {
     /// What decides the picks of all of a stage's tables beside the records' words (`PickGroup`):
     /// its leaves' values. None: one cannot be read.
     fn group_key(&mut self, g: &'a PickGroup, plan_key: u64, user: &[u32]) -> Option<Vec<u64>> {
+        #[cfg(test)]
+        let _key_part = lean::resource_part(13);
         let unread = self.unread.len();
         let mut k = Vec::with_capacity(g.leaves.len() + 1);
         k.push(plan_key);
@@ -1827,7 +1829,11 @@ impl<'a> Reader<'a> {
     fn group_known(&mut self, key: &Vec<u64>, hash: u64) -> Option<Arc<GroupPicks>> {
         use std::sync::atomic::Ordering::Relaxed;
         group_note(0);
+        #[cfg(test)]
+        let lookup_part = lean::resource_part(14);
         let m = GROUP_PICKS[(hash >> 60) as usize].lock().map.get(&hash).cloned()?;
+        #[cfg(test)]
+        drop(lookup_part);
         if m.read.key != *key {
             return None;
         }
@@ -1835,6 +1841,8 @@ impl<'a> Reader<'a> {
             GROUP_STATS[2].fetch_add(1, Relaxed);
             return None;
         }
+        #[cfg(test)]
+        let _replay_part = lean::resource_part(15);
         self.reads.extend_from_slice(&m.read.reads);
         self.words.extend_from_slice(&m.read.words);
         // (Written once a frame and entry: the line is shared.)
@@ -1850,6 +1858,8 @@ impl<'a> Reader<'a> {
     /// looked up once (`tune picks_span`): draws of GTA VI name their textures in ~150 words
     /// apart from each other, and asking for each was a sixth of its graphics thread.
     fn picks_unchanged(&mut self, m: &RecordPicks) -> bool {
+        #[cfg(test)]
+        let _validation_part = lean::resource_part(16);
         if !super::tune::picks_span() || super::tune::fast_read() != 1 {
             return self.unchanged(&m.reads, &m.words);
         }
@@ -1858,7 +1868,11 @@ impl<'a> Reader<'a> {
             let reads = &m.reads[at..r.end];
             at = r.end;
             let n: usize = reads.iter().map(|r| (r.1 / 4) as usize).sum();
+            #[cfg(test)]
+            let mapping_part = lean::resource_part(17);
             let clear = self.readable(r.lo, r.hi - r.lo) && self.fwd.clear_of(r.lo, r.hi);
+            #[cfg(test)]
+            drop(mapping_part);
             let same = clear.then(|| same_words(reads, words));
             // (A copy recorded meanwhile: asked word by word.)
             match same {
@@ -2066,13 +2080,31 @@ fn read_runs(reads: &[(u64, u64)]) -> Vec<ReadRun> {
 }
 
 /// Whether guest memory holds `words` at `reads` (all of it readable); the words left over.
+#[cfg(test)]
+thread_local! { pub(super) static DIRECT_PICKS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
+
 fn same_words<'w>(reads: &[(u64, u64)], words: &'w [u32]) -> Option<&'w [u32]> {
+    #[cfg(test)]
+    let _words_part = lean::resource_part(18);
+    #[cfg(test)]
+    if !DIRECT_PICKS.with(|c| c.get()) { return same_words_loop::<false>(reads, words); }
+    // The comparison changes no guest state. When relocation is off, every address is
+    // already a host address: one table check covers the whole proof, not one per word.
+    if ::platform::guestspace::table() == 0 {
+        same_words_loop::<true>(reads, words)
+    } else {
+        same_words_loop::<false>(reads, words)
+    }
+}
+
+#[inline]
+fn same_words_loop<'w, const DIRECT: bool>(reads: &[(u64, u64)], words: &'w [u32]) -> Option<&'w [u32]> {
     let mut rest = words;
     for &(a, n) in reads {
         let (want, after) = rest.split_at_checked((n / 4) as usize)?;
         for (j, &w) in want.iter().enumerate() {
             // SAFETY: readable, as the caller checked.
-            if unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * j as u64)) as u64) as *const u32) } != w {
+            if unsafe { std::ptr::read_volatile((if DIRECT { a + 4 * j as u64 } else { ::platform::guestspace::host(a + 4 * j as u64) }) as *const u32) } != w {
                 return None;
             }
         }
@@ -11276,6 +11308,8 @@ fn r128_table_keeps_the_final_sixteen_byte_descriptor() {
 /// none, and the dimension and format that lead it. `res_dim`: `Resource::dim`; `stop`: as
 /// `TableShape::stop`.
 fn table_picks_of(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, stop: bool) -> (Vec<Option<Tsharp>>, Option<(ImageDim, u16)>) {
+    #[cfg(test)]
+    let _filter_part = lean::resource_part(12);
     let ImageFacts { keyed, sampled, dim: inst, mixed } = facts;
     let want_class = sampled.then_some(rdna::translate::NumClass::Float);
     // `mixed`: a table read in several dimensions (lights' projected textures, cubes and
@@ -11363,6 +11397,8 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
     if let Some(p) = picked.filter(|_| super::tune::table_ahead()) {
         ask_ahead(tbase + res.layout.first() as u64, p);
     }
+    #[cfg(test)]
+    let table_read_part = lean::resource_part(11);
     let mut read = Vec::with_capacity(n as usize);
     let mut null = true;
     // (Keyed by its instructions where they address it only as 2D or only as a 2D
@@ -11396,6 +11432,8 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
     if keyed == Some(ImageDim::D2) && inst == ImageDim::D1 {
         note_dim0_table(&read, i, addr);
     }
+    #[cfg(test)]
+    drop(table_read_part);
     let (mut entries, first) = table_picks_of(read, res.dim, facts, stop);
     // An index past the bound entries reads 0 and not the last one's texture. (GTA VI's
     // people, with entry 63 of its array a depth image of two channels, had yellow
@@ -11819,6 +11857,8 @@ impl<'a> StageTables<'a> {
     /// Table `i`, whose V# or pointer is `w`: its entries, dimension and class. `tl0`: when it
     /// began (`TABLE_LAPS`; 0: not timed).
     pub(super) fn table(&mut self, rd: &mut Reader<'a>, i: usize, w: &[u32; 8], shape: TableShape, tl0: u64, facts: ImageFacts) -> Result<(Vec<Option<Tsharp>>, ImageDim, rdna::translate::NumClass), String> {
+        #[cfg(test)]
+        let group_part = lean::resource_part(6);
         let (plan, user) = (self.plan, self.user);
         let res = &plan.resources[i];
         let TableShape { mut tbase, n, stop, cut } = shape;
@@ -11847,6 +11887,10 @@ impl<'a> StageTables<'a> {
             rd.walked = (k.is_some() && self.group_had.is_none()).then(Default::default);
             self.group_key = Some(k);
         }
+        #[cfg(test)]
+        drop(group_part);
+        #[cfg(test)]
+        let picks_part = lean::resource_part(7);
         let tl1 = if tl0 != 0 { crate::hostarch::cycles() } else { 0 };
         let had = self.group_had.as_ref().and_then(|g| g.table(load));
         // (Of more records than are looked at: those the program was seen to read.)
@@ -11913,7 +11957,15 @@ impl<'a> StageTables<'a> {
         if picked.is_some() {
             tbase = Vsharp::decode(w).base;
         }
+        #[cfg(test)]
+        drop(picks_part);
+        #[cfg(test)]
+        let entries_part = lean::resource_part(8);
         let (entries, dim, class) = table_entries(rd, res, i, tbase, tstride, n, stop, cut, picked.as_deref(), facts, self.addr, self.stage)?;
+        #[cfg(test)]
+        drop(entries_part);
+        #[cfg(test)]
+        let _tail_part = lean::resource_part(9);
         if tl0 != 0 {
             use std::sync::atomic::Ordering::Relaxed;
             let tl3 = crate::hostarch::cycles();
