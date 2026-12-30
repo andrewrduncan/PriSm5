@@ -1675,8 +1675,9 @@ impl Spec {
         if self.wave_sg64 {
             0x5347_3634u32.hash(state);
         }
-        // (Only wave64 compute programs can translate otherwise with it: others keep their keys.)
-        if self.pair_waves && self.wave64 && self.stage == Stage::Compute {
+        // (Only wave64 compute programs, and mesh stages made as such, can translate otherwise with
+        // it: others keep their keys.)
+        if self.pair_waves && self.wave64 && (self.stage == Stage::Compute || self.ngg_mesh) {
             0x5041_4952u32.hash(state);
         }
         if self.partial {
@@ -5952,8 +5953,8 @@ fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         // review C34. GTA VI's face programs read lanes 31 and 63 of a wave of vertices: one
         // eyelid, half a mouth moved.)
         // (A fused pair keeps it: its geometry half counts its output with ballots, right only in
-        // real waves, `masked_waves`.)
-        let sg64 = if s.fused_back != 0 { false } else { std::mem::take(&mut s.wave_sg64) };
+        // real waves, `masked_waves`. So does any program that counts its lanes.)
+        let sg64 = if s.fused_back != 0 || mesh::counts_lanes(code, s.wave64) { false } else { std::mem::take(&mut s.wave_sg64) };
         let mut out = translate(code, plan, &s)?;
         let wrapped = out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"));
         // (Subgroups of 64, each lane for itself: `FORCE_WAVE_SG` 2.)
@@ -6284,10 +6285,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let exact_waves = ranked.is_some();
     let sg = ranked.unwrap_or(sg);
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
+    // A mesh stage's program that needs its waves whole: a joined pair, or one counting its lanes.
+    let mesh_waves = spec.ngg_mesh && (spec.fused_back != 0 || mesh::counts_lanes(code, spec.wave64));
     // A single wave in subgroups of 64 whose cross-lane operations they cover: no lockstep.
     let native_partial = spec.stage == Stage::Compute && native_waves() && partial_wave::needs_lanes(code, spec.wave64, spec.cs_local_size);
     let subgroup_exact = spec.wave_sg64 || native_partial && !spec.wave64 && spec.tr_set & tr_set::EXACT_WAVE32 != 0;
-    let wave_plan = if (lockstep || native_partial) && (one_wave || native_waves()) && subgroup_exact && !spec.partial && !(spec.ngg_mesh && spec.fused_back != 0) { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
+    let wave_plan = if (lockstep || native_partial) && (one_wave || native_waves()) && subgroup_exact && !spec.partial && !mesh_waves { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
     let lockstep = lockstep && wave_plan.is_none();
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
@@ -6316,7 +6319,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // (And a single wave of 64 started with lanes off that would run in lockstep, as real waves do
     // below: counts of its EXEC took in one lane alone.)
     let parted_pair = one_wave && lockstep && spec.partial && spec.wave64 && !spec.wave_sg64 && pair_waves_refusal(spec, code, structured, one_wave).is_none();
-    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || (spec.wave_sg64 || spec.pair_waves) && spec.fused_back != 0) && !exact_waves && (parted_pair || !one_wave && (needs_masks() || parted_reads()));
+    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || (spec.wave_sg64 || spec.pair_waves) && mesh_waves) && !exact_waves && (parted_pair || !one_wave && (needs_masks() || parted_reads()));
     let masked_waves_why = if masked_waves { real_waves_refusal(spec, code, structured, one_wave) } else { None };
     // Without subgroups of 64: each wave a pair of subgroups of 32, where it can be.
     let (pair, pair_why) = match masked_waves_why {
@@ -14221,9 +14224,22 @@ pub(crate) mod tests {
         spirv_val(&out.spirv).unwrap();
         assert!(out.pair_waves && !asks_wave_subgroups(&out.spirv));
         spec.pair_waves = false;
-        // A mesh stage that is no joined pair keeps its mode where subgroups of 64 are given.
-        spec.wave_sg64 = true;
+        // A mesh stage that is no joined pair and counts its lanes: the same.
         spec.fused_back = 0;
+        assert!(mesh::counts_lanes(&code, true));
+        spec.pair_waves = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(out.pair_waves && !asks_wave_subgroups(&out.spirv));
+        spec.pair_waves = false;
+        spec.wave_sg64 = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(asks_wave_subgroups(&out.spirv));
+        // One that counts none keeps its mode where subgroups of 64 are given.
+        let code = crate::decode_program(&words[2..]).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        assert!(!mesh::counts_lanes(&code, true));
         let out = translate(&code, &plan, &spec).unwrap();
         assert!(!asks_wave_subgroups(&out.spirv));
     }

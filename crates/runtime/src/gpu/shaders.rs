@@ -5311,6 +5311,12 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);
 }
 
+/// `Spec::pair_waves` for a mesh stage whose program needs its waves whole.
+pub(crate) fn mesh_pair_waves() -> bool {
+    let t = crate::gpu::hal::translation();
+    pair_waves_here(t.compute_subgroups32, t.wave64_compute)
+}
+
 /// `Spec::pair_waves` on a device whose compute subgroups can be exactly 32 lanes
 /// (`hal::Translation::compute_subgroups32`; our AMD cards too), as `pair_waves_wanted` decides.
 /// Off on Vulkan by default even where compute has 64-lane subgroups (`wave64_compute`), where the
@@ -7032,9 +7038,10 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         // (A geometry stage alone: other programs keep what their RSRC2 asks for.)
         if merged || rdna::pcflow::joined(insts) {
             spec.cs_rsrc2 = rdna::translate::mesh::ngg_lds_rsrc2(rsrc2, insts);
-            // (One that counts its output with ballots, where there are no subgroups of 64.)
-            let t = crate::gpu::hal::translation();
-            spec.pair_waves = pair_waves_here(t.compute_subgroups32, t.wave64_compute);
+        }
+        // (One that counts its output with ballots, where there are no subgroups of 64.)
+        if merged || rdna::pcflow::joined(insts) || rdna::translate::mesh::counts_lanes(insts, spec.wave64) {
+            spec.pair_waves = mesh_pair_waves();
         }
         spec.batched = false;
         spec.addresses = false;

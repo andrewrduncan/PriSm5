@@ -611,6 +611,10 @@ fn stage_spec(
         ];
         spec.cs_rsrc2 = (p.lds_bytes / 512) << 15;
         spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
+        // (As the draw's own preparation chooses, `shaders::ngg_spec`.)
+        if program.back.is_some() || rdna::translate::mesh::counts_lanes(&insts, spec.wave64) {
+            spec.pair_waves = crate::gpu::shaders::mesh_pair_waves();
+        }
         spec.batched = false;
         spec.addresses = false;
     }
