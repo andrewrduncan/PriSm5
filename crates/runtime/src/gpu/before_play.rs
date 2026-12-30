@@ -425,7 +425,7 @@ fn compute_work(addr: u64, code: &Arc<Vec<u32>>, insts: &[rdna::Inst], hash: u64
     specs.into_iter().map(work).collect()
 }
 
-fn guess_work(addr: u64, hash: u64) -> Vec<super::precompile::shared::reconcile::Work<Ahead>> {
+pub(crate) fn guess_work(addr: u64, hash: u64) -> Vec<super::precompile::shared::reconcile::Work<Ahead>> {
     let Some((rsrc2, local, modifier)) = super::precompile::object_of(addr) else { return Vec::new() };
     let Ok((code, insts, now)) = super::shaders::program_copy(addr) else { return Vec::new() };
     if now != hash {

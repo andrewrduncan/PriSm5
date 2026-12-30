@@ -1211,73 +1211,7 @@ const EARLY_MAX: usize = 2500;
 
 /// Queues the learned pipelines whose programs' code is kept, by rank, up
 /// to EARLY_MAX (once, when the workers start).
-fn early_without_list() {
-    load();
-    if LIVE_ONLY.load(Ordering::Relaxed) {
-        let t = std::time::Instant::now();
-        let jobs = live_jobs();
-        LIVE[10].store(jobs.len() as u64, Ordering::Relaxed);
-        let _ = LIVE_BEGAN.set(std::time::Instant::now());
-        crate::info!(
-            "gpu: pipelines ahead: {} programs' and recipes' pipelines of the last sessions queued for {} workers at the lowest priority, from the stores ({} ms to list; DS_PIPE_AHEAD=0: not)",
-            jobs.len(),
-            WORKERS.load(Ordering::Relaxed),
-            t.elapsed().as_millis()
-        );
-        let mut q = QUEUE.lock();
-        for (r, j) in jobs {
-            q.ready.push(std::cmp::Reverse((r | STARTUP, j)));
-        }
-        CV.notify_all();
-        return;
-    }
-    let codes: std::collections::HashSet<u64> = CODES.lock().as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default();
-    let mut jobs: Vec<(u32, Job)> = Vec::new();
-    learned(|m| {
-        for (h, (rank, _)) in m.iter() {
-            if codes.contains(h) {
-                jobs.push((*rank, Job::Code(*h)));
-            }
-        }
-    });
-    gfx_learned(|g| {
-        for (i, (rank, r)) in g.recipes.iter().enumerate() {
-            if codes.contains(&r.vs) && (r.ps == 0 || codes.contains(&r.ps)) {
-                jobs.push((*rank, Job::Gfx(i)));
-            }
-        }
-    });
-    // The earliest used first; the rest (later areas, a growing store) when
-    // their objects are created, so a session holds at most EARLY_MAX
-    // pipelines it may not need.
-    jobs.sort_unstable();
-    jobs.truncate(EARLY_MAX);
-    {
-        let mut q = QUEUED_HASHES.lock();
-        let q = q.get_or_insert_with(Default::default);
-        jobs.retain(|(_, j)| match j {
-            Job::Code(h) => q.insert(*h),
-            _ => true,
-        });
-    }
-    gfx_learned(|g| {
-        jobs.retain(|(_, j)| match j {
-            Job::Gfx(i) => g.queued.insert(*i),
-            _ => true,
-        })
-    });
-    STATS[EARLY].fetch_add(jobs.len() as u64, Ordering::Relaxed);
-    // (After every job of an object the title created, which a level being
-    // loaded is about to use: FINDINGS.md 2026-11-06 late morning.)
-    let mut q = QUEUE.lock();
-    for (r, j) in jobs {
-        q.ready.push(std::cmp::Reverse((r | STARTUP, j)));
-    }
-    CV.notify_all();
-}
-
 fn early() {
-    if !shared::loading::has_list(){return early_without_list();}
     load();
     if LIVE_ONLY.load(Ordering::Relaxed) {
         let t = std::time::Instant::now();
@@ -1301,7 +1235,7 @@ fn early() {
     let mut jobs: Vec<(u32, Job)> = Vec::new();
     learned(|m| {
         for (h, (rank, _)) in m.iter() {
-            if codes.contains(h) && used_compute(*h) {
+            if codes.contains(h) && (!shared::loading::has_list() || used_compute(*h)) {
                 jobs.push((*rank, Job::Code(*h)));
             }
         }
