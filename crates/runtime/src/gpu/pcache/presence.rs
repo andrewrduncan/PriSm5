@@ -549,6 +549,11 @@ pub(crate) fn cleanup_old_versions() -> std::io::Result<dsconfig::shader_waves::
     if let Some(s)=INDEX.lock().as_mut(){s.config.bundles=Some(Arc::new(store));}
     Ok(report)
 }
+pub(crate) fn cleanup_wave_intermediates()->std::io::Result<u64>{
+    if READ_ONLY.load(Ordering::Relaxed) || crate::gpu::buildfirst::held() || CREATING.load(Ordering::Relaxed)!=0{return Err(std::io::Error::other("native store is not quiescent"));}
+    let Some(c)=config() else{return Ok(0)};
+    c.bundles.as_ref().map_or(Ok(0),|s|s.clean_intermediate_archives())
+}
 
 #[cfg(test)]
 mod tests {

@@ -118,6 +118,10 @@ pub(crate) fn finished_start(code:i32){
     }
     if code==0 && !ACTIVE.load(Ordering::Acquire) && clean_intermediate(){
         if let Err(e)=super::trcache::notes::retire(&[]){crate::warn!("intermediate shader files kept: {e}");}
+        match super::pcache::cleanup_wave_intermediates(){
+            Ok(n)=>crate::info!("stale wave transaction files: {n} bytes removed"),
+            Err(e)=>crate::warn!("wave transaction files kept: {e}"),
+        }
     }
     if code!=0 || super::FRAMES.load(Ordering::Relaxed)<120 || !enabled() || !clean_old_versions() || ACTIVE.load(Ordering::Acquire){return;}
     let p=PENDING.lock();

@@ -15,6 +15,36 @@ pub struct Version {
 pub struct Cleanup {pub removed_bytes:u64,pub copied_bytes:u64,pub removed_versions:usize}
 
 impl Store {
+    /// Reclaim abandoned transactions and complete, unreferenced native archives. The
+    /// same title/version leases used by writers prove that these files are not active.
+    pub fn clean_intermediate_archives(&self)->io::Result<u64>{
+        if !self.dir().is_dir(){return Ok(0);}
+        let title=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.root.join(&self.index.title).join(".wave-cleanup.lock"))?;
+        title.lock()?;
+        let version=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.dir().join(".wave-store.lock"))?;
+        version.lock()?;
+        let referenced=self.versions()?.iter().flat_map(|s|s.index.locations.values().map(move|l|s.archive_path(l))).collect::<io::Result<BTreeSet<_>>>()?;
+        let mut removed=0;
+        for e in fs::read_dir(self.dir())?.take(MAX_MEMBERS){
+            let e=e?;let Some(name)=e.file_name().to_str().map(str::to_owned) else{continue};let m=fs::symlink_metadata(e.path())?;
+            if m.is_dir() && stage_name(&name){
+                for child in fs::read_dir(e.path())?.take(MAX_MEMBERS){
+                    let child=child?;let n=child.file_name();let m=fs::symlink_metadata(child.path())?;
+                    if m.is_file() && m.len()<=MAX_PAYLOAD && n.to_str().is_some_and(payload_name){fs::remove_file(child.path())?;removed+=m.len();}
+                }
+                let _=fs::remove_dir(e.path());
+            }else if m.is_file() && pending_name(&name,m.len()){
+                fs::remove_file(e.path())?;removed+=m.len();
+            }else if m.is_file() && archive_name(&name) && !referenced.contains(&e.path()){
+                let Ok(a)=zar::Archive::open(&e.path()) else{continue};
+                let names=a.files_under(0);
+                if a.is_pkg() || names.is_empty() || !names.iter().all(|s|payload_name(s)){continue;}
+                let Ok((stored,actual))=zar::check_hash(&e.path()) else{continue};if stored!=actual{continue;}
+                drop(a);fs::remove_file(e.path())?;removed+=m.len();
+            }
+        }
+        sync_dir(&self.dir())?;Ok(removed)
+    }
     /// Only versions with an index owned by this store. An unreadable index stops removal.
     fn versions(&self)->io::Result<Vec<Store>> {
         let mut stores=Vec::new();
@@ -140,6 +170,17 @@ impl Store {
     }
 }
 
+fn positive(s:&str)->bool{s.parse::<u32>().is_ok_and(|n|n>0)}
+fn payload_name(s:&str)->bool{s.strip_prefix("p-").is_some_and(digest)}
+fn stage_name(s:&str)->bool{
+    s.strip_prefix(".wave-stage-").and_then(|s|s.split_once('-')).is_some_and(|(pid,n)|positive(pid)&&positive(n))
+        || s.strip_prefix(".wave-cleanup-").is_some_and(positive)
+}
+fn pending_name(s:&str,bytes:u64)->bool{
+    s.strip_prefix(".wave-index-").and_then(|s|s.strip_suffix(".pending")).is_some_and(|pid|positive(pid)&&bytes<=MAX_INDEX)
+        || s.strip_prefix('.').and_then(|s|s.strip_suffix(".pending")).is_some_and(archive_name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +242,33 @@ mod tests {
         let worker=std::thread::spawn(move||{started_s.send(()).unwrap();store.describe_scope(&scope,"driver").unwrap();done_s.send(()).unwrap();});
         started_r.recv().unwrap();assert!(done_r.recv_timeout(std::time::Duration::from_millis(30)).is_err());
         drop(lease);done_r.recv_timeout(std::time::Duration::from_secs(3)).unwrap();worker.join().unwrap();
+    }
+    #[test]
+    fn abandoned_wave_transactions_go_but_cross_version_references_and_unknown_files_stay(){
+        let f=Fixture::new();let scope=build_scope("driver").unwrap();let fp=program_fingerprint(&[1]).unwrap();let name="binaries/c0000000000000001.pb".to_owned();
+        let payload=f.0.join("payload");fs::write(&payload,b"native").unwrap();
+        let mut store=Store::open(&f.0,"TEST","1").unwrap();store.pack(&[fp.clone()],&scope,&[(name.clone(),payload)]).unwrap();
+        let live=store.archive_path(store.location(&scope,&name).unwrap()).unwrap();
+        let mut other=Store::open(&f.0,"TEST","2").unwrap();other.inherit(&store,&scope,&[name.clone()]).unwrap();
+        let orphan=store.dir().join(format!("wave-99-{}.zar",signature(&[fp.clone()]).unwrap()));fs::copy(&live,&orphan).unwrap();
+        let mut next=store.index.clone();next.locations.clear();next.waves.clear();next.visits.clear();store.publish(next).unwrap();
+        let stage=store.dir().join(".wave-stage-123-4");fs::create_dir(&stage).unwrap();let staged=stage.join(format!("p-{}",fp));fs::write(&staged,b"partial").unwrap();fs::write(stage.join("keep.txt"),b"unknown").unwrap();
+        let pending=store.dir().join(".wave-index-123.pending");fs::write(&pending,b"partial").unwrap();
+        let user_stage=f.0.join("user-archive");fs::create_dir(&user_stage).unwrap();fs::write(user_stage.join("notes.txt"),b"keep").unwrap();
+        let unknown=store.dir().join(format!("wave-100-{}.zar",fp));zar::write_folder(&user_stage,&unknown,1,1,&|_,_|true).unwrap();
+        assert!(store.clean_intermediate_archives().unwrap()>0);
+        assert!(!staged.exists() && !pending.exists() && !orphan.exists());assert!(live.exists() && unknown.exists());
+        assert_eq!(fs::read(stage.join("keep.txt")).unwrap(),b"unknown");assert_eq!(other.read(&scope,&name).unwrap(),b"native");
+    }
+    #[test]
+    fn active_wave_writer_keeps_its_pending_file_until_the_lease_ends(){
+        use std::sync::mpsc;
+        let f=Fixture::new();let store=Store::open(&f.0,"TEST","1").unwrap();fs::create_dir_all(store.dir()).unwrap();
+        let lease=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(f.0.join("TEST/.wave-cleanup.lock")).unwrap();lease.lock_shared().unwrap();
+        let pending=store.dir().join(".wave-index-123.pending");fs::write(&pending,b"active").unwrap();
+        let (started_s,started_r)=mpsc::channel();let(done_s,done_r)=mpsc::channel();
+        let worker=std::thread::spawn(move||{started_s.send(()).unwrap();done_s.send(store.clean_intermediate_archives()).unwrap();});
+        started_r.recv().unwrap();assert!(done_r.recv_timeout(std::time::Duration::from_millis(30)).is_err());assert!(pending.exists());
+        drop(lease);assert_eq!(done_r.recv_timeout(std::time::Duration::from_secs(3)).unwrap().unwrap(),6);worker.join().unwrap();assert!(!pending.exists());
     }
 }
