@@ -24952,8 +24952,13 @@ impl Images {
         Ok((to_rgba8(key.format, &raw).ok_or("format")?, key.width, key.height, float_stats(key.format, &raw)))
     }
 
-    /// Which cached image a T# resolves to now (frame captures).
+    /// Which cached image a T# resolves to now, and what the guest's memory holds there.
     pub fn describe(&self, t: &Tsharp) -> String {
+        self.describe_cached(t) + &self.describe_guest(t)
+    }
+
+    /// Which cached image a T# resolves to now (frame captures).
+    pub fn describe_cached(&self, t: &Tsharp) -> String {
         let Some(key) = Self::key_of(t) else { return "unsupported format".into() };
         let all: Vec<String> = self
             .map
@@ -24966,6 +24971,13 @@ impl Images {
             Some((k, how)) => format!("{how} {:#x} {:?} l{} m{}", k.base, k.format, k.layers, k.levels),
             None => "new upload".into(),
         };
+        format!("{pick}; images at base: [{}]", all.join(", "))
+    }
+
+    /// What the guest's memory holds where a T#'s texels lie: a walk over its mips and a hash of all
+    /// its bytes, up to milliseconds for a large texture (frame captures do it once a frame).
+    pub fn describe_guest(&self, t: &Tsharp) -> String {
+        let Some(key) = Self::key_of(t) else { return String::new() };
         // Share of zero bytes in the first 64 KiB of the guest data (texture
         // data not loaded yet reads as zeros).
         let n = 64u64 << 10;
@@ -25012,7 +25024,7 @@ impl Images {
                 per_mip.push_str(&format!("; hashed slices changed since upload {changed}/{SLICES} (checked frame {})", img.checked_frame));
             }
         }
-        format!("{pick}; images at base: [{}]{zeros}{per_mip}", all.join(", "))
+        format!("{zeros}{per_mip}")
     }
 
     /// View of a T# (format, type, levels/layers, swizzle) for sampling or storage.
