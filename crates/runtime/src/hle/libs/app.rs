@@ -97,9 +97,12 @@ const PG_BAD_SPEED: i32 = 0x80B2_000Du32 as i32;
 const PG_BAD_LOCUS: i32 = 0x80B2_0010u32 as i32;
 
 /// The chunks of the package: all installed (the whole tree is supplied), so all report as local.
-/// Sorted ids, from `playgo-chunkdefs.xml` (a packaging file some trees keep) or the package's own
-/// `playgo-chunk.dat`. A title told that a chunk of its is undefined takes it as not installed yet
-/// (STAR WARS Galactic Racer, 15 chunks, 2026-12-17).
+/// Sorted ids, from `playgo-chunkdefs.xml` (a packaging file some trees keep), the package's own
+/// `playgo-chunk.dat`, or the `playgo_stub.dat` a tree without that table may carry in its place, or the
+/// numbers its archives are named by. Worked out from the game's files at each start.
+/// A title told that a chunk of its is undefined takes it as not installed yet (STAR WARS Galactic
+/// Racer, 15 chunks, 2026-12-17; Street Fighter 6, 2 chunks: its second archive was never opened
+/// and its fights had no fighters or stage, 2026-12-29).
 fn playgo_chunks() -> &'static [u16] {
     PLAYGO_CHUNKS.get_or_init(|| {
         let read = crate::hle::kernel::fs::read_file;
@@ -111,12 +114,22 @@ fn playgo_chunks() -> &'static [u16] {
             })
             .unwrap_or_default();
         if ids.is_empty() {
-            let n = read("/app0/sce_sys/playgo-chunk.dat").ok().and_then(|b| chunk_dat_count(&b));
+            let n = read("/app0/sce_sys/playgo-chunk.dat")
+                .ok()
+                .and_then(|b| chunk_dat_count(&b))
+                .or_else(|| read("/app0/playgo_stub.dat").ok().and_then(|b| chunk_stub_count(&b)));
             ids.extend(0..n.unwrap_or(0));
         }
         ids.sort_unstable();
         ids.dedup();
         if ids.is_empty() {
+            ids = archive_chunks(crate::game::source().files_under("").iter().map(String::as_str));
+            if !ids.is_empty() {
+                crate::info!("PlayGo: no chunk table in the game's files: its chunks taken from its archives' numbers");
+            }
+        }
+        if ids.is_empty() {
+            crate::warn!("PlayGo: the game's files do not say how many chunks it has: taken as one. A game with more takes the others as not installed");
             ids.push(0);
         }
         crate::info!("PlayGo: {} chunk definition(s) (ids {}..={}), all reported installed (local)", ids.len(), ids[0], ids[ids.len() - 1]);
@@ -137,6 +150,54 @@ fn chunk_dat_count(b: &[u8]) -> Option<u16> {
     (size == n as usize * 0x20 && at.checked_add(size)? <= b.len()).then_some(n)
 }
 
+/// The number of chunks a `playgo_stub.dat` gives: text, the chunk count on its first line and the
+/// scenario count on its second.
+fn chunk_stub_count(b: &[u8]) -> Option<u16> {
+    let n = std::str::from_utf8(b).ok()?.lines().next()?.trim().parse::<u16>().ok()?;
+    (1..=1000).contains(&n).then_some(n)
+}
+
+/// The chunks a tree's archives are numbered by (`re_chunk_001.pak`, `pakchunk12-ps5.pak`), and the
+/// first, which every package has. Empty when none is numbered. Only `.pak` files: other files
+/// with a chunk's number are parts of a level.
+fn archive_chunks<'a>(files: impl Iterator<Item = &'a str>) -> Vec<u16> {
+    let mut ids: Vec<u16> = files
+        .filter_map(|f| {
+            let name = f.rsplit('/').next()?.to_ascii_lowercase();
+            if name.starts_with("._") || !name.ends_with(".pak") {
+                return None;
+            }
+            let rest = name.split_once("chunk")?.1.trim_start_matches(['_', '-']);
+            let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            rest[..digits].parse::<u16>().ok().filter(|n| *n < 1000)
+        })
+        .collect();
+    if !ids.is_empty() {
+        ids.push(0);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+#[test]
+fn chunks_are_told_by_the_archives_numbers() {
+    let of = |l: &[&str]| archive_chunks(l.iter().copied());
+    assert_eq!(of(&["re_chunk_000.pak", "re_chunk_001.pak", "._re_chunk_002.pak", "eboot.bin"]), [0, 1]);
+    assert_eq!(of(&["g/paks/pakchunk0-ps5.pak", "g/paks/pakchunk0-ps5.ucas", "g/paks/pakchunk12-ps5.pak"]), [0, 12]);
+    assert_eq!(of(&["re_chunk_000.pak.patch_001.pak", "re_chunk_003.pak"]), [0, 3]);
+    assert!(of(&["world/chunk_12.mesh", "data.pak", "chunk.pak"]).is_empty());
+}
+
+#[test]
+fn the_stub_of_a_chunk_table_is_counted() {
+    assert_eq!(chunk_stub_count(b"2\n1\n"), Some(2));
+    assert_eq!(chunk_stub_count(b"15\r\n1\r\n"), Some(15));
+    for other in [&b""[..], b"0\n1\n", b"plgx", b"65535\n", b"\xff\n"] {
+        assert_eq!(chunk_stub_count(other), None);
+    }
+}
+
 #[test]
 fn the_package_chunk_table_is_counted() {
     let mut b = vec![0u8; 0x100 + 15 * 0x20];
@@ -152,7 +213,15 @@ fn the_package_chunk_table_is_counted() {
 }
 
 fn chunk_defined(id: u16) -> bool {
-    playgo_chunks().binary_search(&id).is_ok()
+    let defined = playgo_chunks().binary_search(&id).is_ok();
+    // (Each id once, the first 32: a title may probe every id there could be.)
+    static ASKED: parking_lot::Mutex<Vec<u16>> = parking_lot::Mutex::new(Vec::new());
+    let mut asked = ASKED.lock();
+    if asked.len() < 32 && !asked.contains(&id) {
+        asked.push(id);
+        crate::info!("PlayGo: the game asks for chunk {id}: {}", if defined { "installed" } else { "not one of its chunks" });
+    }
+    defined
 }
 
 static PLAYGO_SPEED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1); // TRICKLE
