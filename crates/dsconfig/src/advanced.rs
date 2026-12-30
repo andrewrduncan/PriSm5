@@ -140,14 +140,25 @@ pub static PAUSE_FOCUS: Setting = Setting {
 pub static TOUCHPAD_STICKS: Setting = Setting {
     id: "touchpad_sticks",
     name: "Touch pad with sticks",
-    about: "Hold View (Create on a PlayStation controller) to use the sticks as the touch pad: they move two fingers, L2 and R2 touch with them. Automatic turns it on only for a controller without a touch pad.",
+    about: "Hold View (Create on a PlayStation controller) to use the sticks as the touch pad: they move two fingers on it. Automatic turns it on only for a controller without a touch pad.",
     choices: &[Choice { key: "auto", label: "Automatic" }, Choice { key: "on", label: "On" }, Choice { key: "off", label: "Off" }],
     automatic: "auto",
     systems: &["windows", "linux", "macos"],
 };
 
+/// Touch mode's fingers touch by themselves while their stick is pushed (the runtime's
+/// `touchsticks`), instead of only while L2 or R2 is held.
+pub static TOUCHPAD_AUTO: Setting = Setting {
+    id: "touchpad_auto",
+    name: "Auto touch",
+    about: "In touch mode, pushing a stick puts its finger on the touch pad and letting go lifts it, without L2 or R2. Turn it off to place a finger first and touch with L2 or R2.",
+    choices: &[Choice { key: "on", label: "On" }, Choice { key: "off", label: "Off" }],
+    automatic: "on",
+    systems: &["windows", "linux", "macos"],
+};
+
 /// Every advanced setting, in the app's order.
-pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX, &SHADER_PROGRESS, &BUILD_SHADERS_FIRST, &PAUSE_PANEL, &PAUSE_FOCUS, &TOUCHPAD_STICKS, &crate::hdr::HDR, &crate::hdr::RANGE, &crate::hdr::PEAK, &crate::hdr::FULL_SCREEN, &crate::hdr::BLACK];
+pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX, &SHADER_PROGRESS, &BUILD_SHADERS_FIRST, &PAUSE_PANEL, &PAUSE_FOCUS, &TOUCHPAD_STICKS, &TOUCHPAD_AUTO, &crate::hdr::HDR, &crate::hdr::RANGE, &crate::hdr::PEAK, &crate::hdr::FULL_SCREEN, &crate::hdr::BLACK];
 
 /// The settings this system's runtime reads: the app's list.
 pub fn here() -> impl Iterator<Item = &'static Setting> {

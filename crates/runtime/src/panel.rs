@@ -52,7 +52,7 @@ const HDR_KEY: &str = "hdr:";
 /// The keys of the rows of other advanced settings the game reads as it runs (`ADVANCED`).
 const ADV_KEY: &str = "adv:";
 /// Advanced settings (advanced.txt, as PriSm5 OS lists them) shown as panel rows.
-const ADVANCED: [&dsconfig::advanced::Setting; 5] = [&dsconfig::advanced::SHADER_PROGRESS, &dsconfig::advanced::BUILD_SHADERS_FIRST, &dsconfig::advanced::PAUSE_PANEL, &dsconfig::advanced::PAUSE_FOCUS, &dsconfig::advanced::TOUCHPAD_STICKS];
+const ADVANCED: [&dsconfig::advanced::Setting; 6] = [&dsconfig::advanced::SHADER_PROGRESS, &dsconfig::advanced::BUILD_SHADERS_FIRST, &dsconfig::advanced::PAUSE_PANEL, &dsconfig::advanced::PAUSE_FOCUS, &dsconfig::advanced::TOUCHPAD_STICKS, &dsconfig::advanced::TOUCHPAD_AUTO];
 /// The row that opens the HDR calibration (`crate::hdr`).
 const CALIBRATE_KEY: &str = "action:hdr-calibrate";
 
@@ -1412,6 +1412,7 @@ mod tests {
             ("adv:pause_panel", "Pause while this panel is open", "On".to_string()),
             ("adv:pause_focus", "Pause when another app is in front", "Off".to_string()),
             ("adv:touchpad_sticks", "Touch pad with sticks", "Automatic".to_string()),
+            ("adv:touchpad_auto", "Auto touch", "On".to_string()),
         ]);
         assert_eq!(value_now("adv:shader_progress"), Some(0));
         assert_eq!(value_now("adv:build_shaders_first"), Some(0));

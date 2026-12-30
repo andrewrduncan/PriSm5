@@ -67,9 +67,10 @@ struct Words {
     hints: [String; 2],
 }
 
-fn words(playstation: bool, combo: dsconfig::combo::Combo) -> Words {
+fn words(playstation: bool, combo: dsconfig::combo::Combo, auto: bool) -> Words {
     let (triggers, click) = if playstation { ("L2 / R2", "Cross") } else { ("LT / RT", "A") };
-    Words { close: format!("Let go of {} to close", combo.label(playstation)), hints: ["Left stick  Finger 1      Right stick  Finger 2".into(), format!("{triggers}  Touch      D-pad  Swipe      {click}  Click")] }
+    let touch = if auto { "Push to touch".to_string() } else { format!("{triggers}  Touch") };
+    Words { close: format!("Let go of {} to close", combo.label(playstation)), hints: ["Left stick  Finger 1      Right stick  Finger 2".into(), format!("{touch}      D-pad  Swipe      {click}  Click")] }
 }
 
 /// The combo that opens touch mode (PriSm5 OS's choice, `dsconfig::combo::Role::Touch`), read once.
@@ -103,7 +104,7 @@ pub fn picture(frame_h: u32, hdr: bool) -> Option<Arc<Picture>> {
     if !s.open {
         return None;
     }
-    let words = words(crate::input::pad_is_playstation(), touch_combo());
+    let words = words(crate::input::pad_is_playstation(), touch_combo(), crate::touchsticks::auto_touch());
     let mut b = BASE.lock();
     let base_gen = match b.as_ref() {
         Some(x) if x.frame_h == frame_h && x.words == words => GENERATION.load(Relaxed),
@@ -357,7 +358,7 @@ mod tests {
     /// is a ring with the pad showing inside it; each at its place on the pad.
     #[test]
     fn touching_and_hovering_fingers_differ() {
-        let b = base(1080, words(true, dsconfig::combo::Role::Touch.default_combo()));
+        let b = base(1080, words(true, dsconfig::combo::Role::Touch.default_combo(), false));
         assert_eq!((b.w, b.h), (W as u32, H as u32));
         let s = State { open: true, fingers: [(0.2, 0.5, false), (0.8, 0.5, true)] };
         let mut px = b.px.clone();
@@ -381,13 +382,14 @@ mod tests {
     /// The words name the controller's buttons.
     #[test]
     fn hints_name_the_controllers_buttons() {
-        let ps = words(true, dsconfig::combo::Role::Touch.default_combo());
+        let ps = words(true, dsconfig::combo::Role::Touch.default_combo(), false);
         assert_eq!(ps.close, "Let go of Create to close");
         assert!(ps.hints[1].contains("L2 / R2") && ps.hints[1].contains("Cross  Click"));
-        let xb = words(false, dsconfig::combo::Role::Touch.default_combo());
+        let xb = words(false, dsconfig::combo::Role::Touch.default_combo(), false);
         assert_eq!(xb.close, "Let go of View to close");
         assert!(xb.hints[1].contains("LT / RT") && xb.hints[1].contains("A  Click"));
-        assert_eq!(words(false, dsconfig::combo::Combo::of(&["l1", "r1"])).close, "Let go of LB + RB to close");
+        assert_eq!(words(false, dsconfig::combo::Role::Touch.default_combo(), true).hints[1], "Push to touch      D-pad  Swipe      A  Click");
+        assert_eq!(words(false, dsconfig::combo::Combo::of(&["l1", "r1"]), false).close, "Let go of LB + RB to close");
     }
 
     /// The picture to look at: `DS_TOUCH_VIEW_PPM=<file>` writes the card with a finger hovering
@@ -395,7 +397,7 @@ mod tests {
     #[test]
     fn write_the_card_when_asked() {
         let Ok(path) = std::env::var("DS_TOUCH_VIEW_PPM") else { return };
-        let b = base(1080, words(false, dsconfig::combo::Role::Touch.default_combo()));
+        let b = base(1080, words(false, dsconfig::combo::Role::Touch.default_combo(), false));
         let mut px = b.px.clone();
         fingers(&mut px, &b, &State { open: true, fingers: [(0.25, 0.45, false), (0.7, 0.6, true)] });
         let mut out = format!("P6 {} {} 255\n", b.w, b.h).into_bytes();
@@ -417,7 +419,7 @@ mod tests {
     fn write_the_demo_when_asked() {
         let Ok(dir) = std::env::var("DS_TOUCH_VIEW_FRAMES") else { return };
         std::fs::create_dir_all(&dir).unwrap();
-        let b = base(1080, words(false, dsconfig::combo::Role::Touch.default_combo()));
+        let b = base(1080, words(false, dsconfig::combo::Role::Touch.default_combo(), false));
         for i in 0..240 {
             let mut px = b.px.clone();
             fingers(&mut px, &b, &demo(i as f32 / 30.0));

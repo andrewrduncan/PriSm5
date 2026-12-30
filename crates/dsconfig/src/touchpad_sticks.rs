@@ -36,6 +36,9 @@ pub mod motion {
     pub const ASPECT: f32 = 1920.0 / 943.0;
     /// Each finger's place where touch mode opens.
     pub const START: [[f32; 2]; 2] = [[0.25, 0.5], [0.75, 0.5]];
+    /// Auto touch (`advanced::TOUCHPAD_AUTO`): how long a stick rests before its finger lifts, so
+    /// that a curve through the stick's middle stays one touch.
+    pub const LIFT: std::time::Duration = std::time::Duration::from_millis(120);
     /// A stick moves its finger from past this part of its travel.
     pub const DEAD: f32 = 8000.0 / 32767.0;
     /// How far a stick axis at `v` (-1 to 1) takes its finger in a second, in pad widths: a full

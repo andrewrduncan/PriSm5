@@ -534,6 +534,7 @@ fn vblank_thread() {
         // (And while the panel is open, or another app in front, as the settings say.)
         crate::userpause::tick();
         crate::gpu::buildfirst::tick();
+        crate::userpause::poll_pad();
         // (The title's time stands still while a frame waits for shaders, `DS_SHADER_PAUSE`.)
         crate::gpu::shaderpause::tick(if flipped.is_some() || show.is_some() { Duration::ZERO } else { now.saturating_duration_since(last_flip) });
         // No new frame, because one waits for a shader: the last one again, a few times a second,
