@@ -161,11 +161,11 @@ pub(super) fn record_text() -> std::io::Result<String> {
     journal::read(&record_path().ok_or_else(|| std::io::Error::other("build journal unavailable"))?)
 }
 
-/// Actual native pipeline keys, once for the complete wanted-list comparison. None means
-/// unavailable: callers retain ordinary store checks rather than treating it as an empty store.
 #[cfg(test)]
 thread_local! { pub(crate) static SNAPSHOT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+/// Actual native pipeline keys, once for the complete wanted-list comparison. None means
+/// unavailable: callers retain ordinary store checks rather than treating it as an empty store.
 pub(crate) fn pipeline_snapshot() -> Option<HashSet<(char, u64)>> {
     #[cfg(test)]
     SNAPSHOT_CALLS.with(|c| c.set(c.get() + 1));
