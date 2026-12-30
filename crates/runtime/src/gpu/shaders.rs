@@ -5698,7 +5698,7 @@ fn marks_held_wanted() -> bool {
 fn tr_set_in_force() -> u32 {
     use rdna::translate::tr_set as bit;
     let asked = super::tune::tr_set();
-    let set = table_policy_set(set_in_force(asked), table_dim_keys());
+    let set = ray_walk_set(table_policy_set(set_in_force(asked), table_dim_keys()), super::tune::ray_walk());
     if set == 0 {
         return 0;
     }
@@ -5712,7 +5712,7 @@ fn tr_set_in_force() -> u32 {
         } else {
             "the default native float parts"
         };
-        crate::info!("translation set: tr_set {asked} asked for, {set} in force ({floats}{})", if set != asked { "; bit 128 (once the fixed addresses) means nothing now" } else { "" });
+        crate::info!("translation set: tr_set {asked} asked for, {set} in force ({floats}{})", if asked & bit::RETIRED != 0 { "; bit 128 (once the fixed addresses) means nothing now" } else { "" });
     }
     set
 }
@@ -5726,12 +5726,27 @@ fn table_policy_set(set: u32, on: bool) -> u32 {
 /// bit and nothing else (scalar reads included).
 fn set_in_force(asked: u32) -> u32 {
     use rdna::translate::tr_set as bit;
-    if asked & bit::GIVEN == 0 { asked & (bit::WALK_PATHS | bit::WHOLE_NODES) } else { asked & !bit::RETIRED }
+    if asked & bit::GIVEN == 0 { 0 } else { asked & !bit::RETIRED }
+}
+
+/// `set` with the ray walk's two bits as `tune ray_walk` has them, whatever was asked for in them.
+fn ray_walk_set(set: u32, walk: u32) -> u32 {
+    use rdna::translate::tr_set as bit;
+    let on = |n: u32, b: u32| if walk & n != 0 { b } else { 0 };
+    set & !(bit::WALK_PATHS | bit::WHOLE_NODES) | on(1, bit::WALK_PATHS) | on(2, bit::WHOLE_NODES)
 }
 
 #[cfg(test)]
 mod set_in_force_tests {
     use rdna::translate::tr_set as bit;
+
+    #[test]
+    fn the_ray_walk_has_its_own_switch() {
+        use super::ray_walk_set as f;
+        let both = bit::WALK_PATHS | bit::WHOLE_NODES;
+        assert_eq!([0, 1, 2, 3].map(|w| f(0, w)), [0, bit::WALK_PATHS, bit::WHOLE_NODES, both]);
+        assert_eq!(f(bit::GIVEN | bit::SEVEN | both, 0), bit::GIVEN | bit::SEVEN, "the rest stays");
+    }
 
     /// The bit the fixed addresses had is taken out of every given set and nothing else is: the
     /// measured seven keep their scalar reads.
