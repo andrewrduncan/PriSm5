@@ -95,14 +95,7 @@ pub struct Gamepad {
     /// That finger whole: its contact id (7 bits, new with each touch), X and Y in the game's units
     /// (`input::TOUCH_SIZE`: 0-942 down; `touch_y`).
     pub touch: Option<(u8, u16, u16)>,
-}
-
-/// A finger's Y from the report (the DualSense's 0-1079 down, the DUALSHOCK 4's 0-942) in the game's
-/// units (`input::TOUCH_SIZE`: 943 down, as the information the game reads gives it).
-fn touch_y(model: Model, y: u16) -> u16 {
-    let h = crate::input::TOUCH_SIZE.1 as u32;
-    let own = if model == Model::DualShock4 { h } else { 1080 };
-    ((y as u32 * h / own) as u16).min(h as u16 - 1)
+    pub touches: [Option<(u8, u16, u16)>; 2],
 }
 
 /// A stick's X (0-255, 128 the centre) in XInput's range, so that the pad layer's scale (`v *
@@ -172,18 +165,20 @@ pub fn parse_report(model: Model, bluetooth: bool, r: &[u8]) -> Option<Gamepad> 
     // bytes 32-34, the DUALSHOCK 4's at 34-36 (its USB report and Bluetooth 0x11; the short
     // Bluetooth report carries none).
     let at = if full { 32 } else { 34 };
-    let touch_x = (d.len() > at + 2 && (full || model == Model::DualShock4) && d[at] & 0x80 == 0).then(|| d[at + 1] as u16 | ((d[at + 2] as u16 & 0x0F) << 8));
-    // (Y in the next 12 bits: the high half of that byte, then a byte; the contact's id in the
-    // contact byte's low 7 bits.)
-    let touch = touch_x.filter(|_| d.len() > at + 3).map(|x| (d[at] & 0x7F, x, touch_y(model, (d[at + 2] as u16 >> 4) | ((d[at + 3] as u16) << 4))));
-    Some(Gamepad { buttons: w, lt: l2, rt: r2, lx: axis_x(d[0]), ly: axis_y(d[1]), rx: axis_x(d[2]), ry: axis_y(d[3]), touch_x, touch })
+    let touches = crate::input::hid_touches(d, at, full || model == Model::DualShock4,
+        if model == Model::DualShock4 { crate::input::TOUCH_SIZE.1 } else { 1080 });
+    let touch = touches[0];
+    let touch_x = touches.into_iter().flatten().next().map(|(_, x, _)| x);
+    Some(Gamepad { buttons: w, lt: l2, rt: r2, lx: axis_x(d[0]), ly: axis_y(d[1]), rx: axis_x(d[2]), ry: axis_y(d[3]), touch_x, touch, touches })
 }
 
 /// A PlayStation controller's first finger on its touch pad (contact id, X, Y), the first active
 /// controller's with one: the game's touch data (`input::finger`).
-pub fn finger() -> Option<(u8, u16, u16)> {
-    states().into_iter().filter(|s| s.active).find_map(|s| s.pad.touch)
+pub fn fingers() -> [Option<(u8, u16, u16)>; 2] {
+    states().into_iter().filter(|s| s.active).find_map(|s| s.pad.touches.iter().any(Option::is_some).then_some(s.pad.touches)).unwrap_or([None; 2])
 }
+
+pub fn finger() -> Option<(u8, u16, u16)> { fingers().into_iter().flatten().next() }
 
 /// Whether a PlayStation controller's first finger is on the touch pad's right half (None: no
 /// finger on any, or none connected): a touch pad click is on that half (`input`).
@@ -785,6 +780,8 @@ mod tests {
         r[6] = r2;
         r[7] = 0x5A; // the counter
         r[8..11].copy_from_slice(&b);
+        r[33] = 0x80;
+        r[37] = 0x80;
         r
     }
 
