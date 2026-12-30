@@ -1005,7 +1005,7 @@ mod tests {
         let used = crate::gpu::precompile::used::told(&std::fs::read_to_string(root.join("shader-used.txt")).unwrap());
         let (codes, _, _) = parse_codes(&read_file(&root.join("shader-specs.code"), MAX_CODE_FILE).unwrap());
         let (mut made, mut stored, mut kept, mut lost, mut nocode) = (0, 0, 0, 0, 0);
-        for (h, seen) in &used {
+        for (h, (_, seen)) in &used {
             let Some(code) = codes.get(h) else { nocode += seen.len(); continue };
             let specs = crate::gpu::precompile::keyed_learned_specs(*h, code, 0);
             made += specs.len();
@@ -1018,6 +1018,7 @@ mod tests {
         println!("BEFORE PLAY: {} used programs, {stored} versions stored of them, {made} to make; used versions among those {kept}, not {lost}, without code {nocode}", used.len());
         assert_eq!(lost, 0);
         assert!(made < stored, "{made} of {stored}");
+        println!("BEFORE PLAY: beyond the used versions {}", made - kept);
     }
 
     fn compute_key(h: u64) -> u64 {

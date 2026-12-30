@@ -122,8 +122,9 @@ pub(super) fn recorded(code_hash: u64) -> bool {
 /// those name the form it no longer runs in, and are passed by for this session.
 fn forget_plain(h: u64) {
     learned(|m| m.remove(&h));
+    // (Versions used in the waiting form are of the form it runs in now: kept.)
     if let Some(m) = USED.lock().as_mut() {
-        m.remove(&h);
+        m.retain(|k, (waits, _)| *k != h || *waits);
     }
     if let Some(m) = EXACT.lock().as_mut() {
         m.retain(|(eh, _), _| *eh != h);
@@ -2087,8 +2088,9 @@ fn with_simpler(seen: Vec<Seen>) -> Vec<Seen> {
     out
 }
 
-/// The versions dispatches ran by code hash, where a session recorded any (`used::told`).
-static USED: Mutex<Option<HashMap<u64, Vec<Seen>>>> = Mutex::new(None);
+/// The versions dispatches ran by code hash, where a session recorded any, and whether in the form
+/// that waits for data (`used::told`).
+static USED: Mutex<Option<HashMap<u64, (bool, Vec<Seen>)>>> = Mutex::new(None);
 
 /// What to make before play of the versions `seen` of the program `h`: of a program whose uses were
 /// recorded those alone. The store holds every version made, also those a scan ahead read from
@@ -2099,9 +2101,15 @@ fn worth_a_pause(h: u64, seen: Vec<Seen>) -> Vec<Seen> {
     if !*ON.get_or_init(|| std::env::var("DS_BEFORE_PLAY_USED").ok().as_deref() != Some("0")) {
         return seen;
     }
-    match USED.lock().as_ref().and_then(|m| m.get(&h)) {
-        Some(used) => with_simpler(used.clone()),
-        None => seen,
+    used_or(USED.lock().as_ref().and_then(|m| m.get(&h)), super::shaders::gpu_loads(h) == rdna::analysis::GpuLoads::Data, seen)
+}
+
+/// The versions `used`, as they ran and no others (a batched one says nothing of an unbatched one:
+/// that has a line of its own if it ran), if they are of the form the program runs in now; else `seen`.
+fn used_or(used: Option<&(bool, Vec<Seen>)>, waits: bool, seen: Vec<Seen>) -> Vec<Seen> {
+    match used {
+        Some((form, used)) if *form == waits => used.clone(),
+        _ => seen,
     }
 }
 
