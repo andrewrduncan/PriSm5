@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 mod journal;
 pub(crate) use journal::{EntryState, entry_states, note_entry, attempt_append, attempt_rows};
 pub(super) use journal::append as append_record;
+pub(crate) use journal::SuccessBatch;
 
 /// Programs of every stage handed over since `build_list` last took them, and how long ago the last
 /// (None: none). Many may be built already: whether a set is worth a pause is `build_list`'s to say.
@@ -244,7 +245,7 @@ pub(crate) fn note_prepared(id: u64, key: (char, u64)) -> bool {
     let checking=false;
     if already&&!checking{return true;}
     if !already {rows.push_str(&record_line(id, &[key]));}
-    if append_record(&path, &rows, true).is_err() { return false; }
+    if journal::append_success(&path, &rows).is_err() { return false; }
     with_done(|d| { d.insert(id, vec![key]); });
     true
 }

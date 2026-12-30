@@ -7,6 +7,8 @@ use std::path::Path;
 const LIMIT: u64 = 64 << 20;
 const COMPACT: u64 = 16 << 20;
 static WRITER: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+thread_local! { static BARRIERS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)}; }
 
 pub(super) fn read(path: &Path) -> io::Result<String> {
     let mut bytes = Vec::new();
@@ -68,10 +70,65 @@ pub(in crate::gpu) fn append(path: &Path, rows: &str, durable: bool) -> io::Resu
     file.write_all(rows.as_bytes())?;
     if durable {
         file.sync_data()?;
+        #[cfg(test)]
+        BARRIERS.with(|n|n.set(n.get()+1));
         // The first attempt can create this journal. Its directory entry must reach
         // disk too before the translator is allowed to see the entry.
         #[cfg(unix)]
         if let Some(parent) = path.parent() { std::fs::File::open(parent)?.sync_all()?; }
+    }
+    Ok(())
+}
+
+// Rows reach the kernel immediately, so killing this process cannot leave a buffered
+// Done for work which never finished. Only the costly durability barriers are grouped.
+thread_local! {
+    static SUCCESS: std::cell::RefCell<Option<HashMap<std::path::PathBuf,(usize,std::time::Instant)>>> = const { std::cell::RefCell::new(None) };
+}
+pub(crate) struct SuccessBatch;
+impl SuccessBatch {
+    pub(crate) fn new() -> Self {
+        SUCCESS.with(|s| { assert!(s.borrow().is_none(), "nested journal batch"); *s.borrow_mut()=Some(HashMap::new()); });
+        Self
+    }
+    pub(crate) fn finish(self) -> io::Result<()> { flush_success() }
+}
+impl Drop for SuccessBatch {
+    fn drop(&mut self) {
+        if let Err(e)=flush_success() { crate::warn!("shader journal: final batch sync failed: {e}"); }
+    }
+}
+fn sync_path(path:&Path)->io::Result<()> {
+    let _writer=WRITER.lock();
+    std::fs::OpenOptions::new().append(true).open(path)?.sync_data()?;
+    #[cfg(test)]
+    BARRIERS.with(|n|n.set(n.get()+1));
+    #[cfg(unix)]
+    if let Some(parent)=path.parent() {std::fs::File::open(parent)?.sync_all()?;}
+    Ok(())
+}
+fn flush_success()->io::Result<()> {
+    let pending=SUCCESS.with(|s|s.borrow_mut().take());
+    let mut result=Ok(());
+    for path in pending.into_iter().flat_map(|p|p.into_keys()) {
+        if let Err(e)=sync_path(&path) {result=Err(e);}
+    }
+    result
+}
+/// Used only for finished receipts and Done. Begin and failure bypass this lane.
+pub(in crate::gpu) fn append_success(path:&Path,rows:&str)->io::Result<()> {
+    let batching=SUCCESS.with(|s|s.borrow().is_some());
+    if !batching || super::super::precompile::shared::guard::force_all() {return append(path,rows,true);}
+    append(path,rows,false)?;
+    let due=SUCCESS.with(|s| {
+        let mut s=s.borrow_mut();
+        let (count,start)=s.as_mut().unwrap().entry(path.to_owned()).or_insert((0,std::time::Instant::now()));
+        *count+=1;
+        *count>=256 || start.elapsed()>=std::time::Duration::from_secs(2)
+    });
+    if due {
+        sync_path(path)?;
+        SUCCESS.with(|s| {s.borrow_mut().as_mut().unwrap().remove(path);});
     }
     Ok(())
 }
@@ -100,7 +157,8 @@ pub(crate) fn note_entry(id: u64, state: EntryState, forced: bool) -> io::Result
     if header(&path)? != head { return Err(io::Error::other("build journal identity unavailable")); }
     let token = match state { EntryState::Begun => 'B', EntryState::Done => 'D', EntryState::Failed => 'F' };
     let row = format!("E1 {} {id:016x} {token} .\n", scope(&head)?);
-    append(&path, &row, forced)
+    if state==EntryState::Done && SUCCESS.with(|s|s.borrow().is_some()) {append_success(&path,&row)}
+    else {append(&path, &row, forced)}
 }
 
 fn states(text: &str, head: &str) -> io::Result<HashMap<u64, EntryState>> {
@@ -226,6 +284,74 @@ mod tests {
         assert_eq!(states(&read(&p).unwrap(),head).unwrap(),HashMap::from([(42,EntryState::Begun)]));
         append(&p,&row(head,42,'D'),true).unwrap();
         assert_eq!(states(&read(&p).unwrap(),head).unwrap(),HashMap::from([(42,EntryState::Done)]));
+    }
+    #[test]
+    fn renewal_keeps_first_beginnings_durable_without_three_barriers_per_entry() {
+        let t=temp();let p=t.0.join("built-ahead.txt");let head="# renewal scope";
+        std::fs::write(&p,format!("{head}\n")).unwrap();
+        let batch=SuccessBatch::new();BARRIERS.with(|n|n.set(0));
+        for id in 0..3181 {
+            let before=BARRIERS.with(|n|n.get());
+            append(&p,&row(head,id,'B'),true).unwrap();
+            assert_eq!(BARRIERS.with(|n|n.get()),before+1,"first Begin must be durable before work");
+            append_success(&p,"# verified native receipt .\n").unwrap();
+            append_success(&p,&row(head,id,'D')).unwrap();
+        }
+        batch.finish().unwrap();
+        assert_eq!(BARRIERS.with(|n|n.get()),3181+25);
+        assert!(states(&read(&p).unwrap(),head).unwrap().values().all(|s|*s==EntryState::Done));
+    }
+    #[test]
+    fn successful_rows_flush_at_the_bound_and_at_the_end() {
+        let t=temp();let p=t.0.join("built-ahead.txt");let head="# batch scope";
+        std::fs::write(&p,format!("{head}\n")).unwrap();
+        let batch=SuccessBatch::new();
+        for id in 0..255 {append_success(&p,&row(head,id,'D')).unwrap();}
+        assert_eq!(SUCCESS.with(|s|s.borrow().as_ref().unwrap()[&p].0),255);
+        append_success(&p,&row(head,255,'D')).unwrap();
+        assert!(SUCCESS.with(|s|s.borrow().as_ref().unwrap().is_empty()));
+        append_success(&p,&row(head,256,'D')).unwrap();
+        // Exercise the time bound without making the test sleep.
+        SUCCESS.with(|s|s.borrow_mut().as_mut().unwrap().get_mut(&p).unwrap().1=std::time::Instant::now()-std::time::Duration::from_secs(3));
+        append_success(&p,&row(head,257,'D')).unwrap();
+        assert!(SUCCESS.with(|s|s.borrow().as_ref().unwrap().is_empty()));
+        append_success(&p,&row(head,258,'D')).unwrap();
+        batch.finish().unwrap();
+        assert!(SUCCESS.with(|s|s.borrow().is_none()));
+        assert_eq!(states(&read(&p).unwrap(),head).unwrap().len(),259);
+    }
+    #[test]
+    #[ignore="child of killing_a_batch_keeps_only_completed_rows; no game or GPU"]
+    fn batch_kill_child() {
+        let p=std::path::PathBuf::from(std::env::var_os("PRISM_BATCH_KILL_PATH").unwrap());
+        let head="# kill scope";
+        let _batch=SuccessBatch::new();
+        append(&p,&row(head,1,'B'),true).unwrap();
+        append_success(&p,&row(head,1,'D')).unwrap();
+        append(&p,&row(head,2,'B'),true).unwrap();
+        // A receipt alone is not a Done for entry 2; entry 3 never started.
+        append_success(&p,"# receipt before interrupted work .\n").unwrap();
+        std::fs::write(p.with_extension("ready"),b"ready").unwrap();
+        loop {std::thread::park();}
+    }
+    #[test]
+    fn killing_a_batch_keeps_only_completed_rows() {
+        let t=temp();let p=t.0.join("built-ahead.txt");let head="# kill scope";
+        std::fs::write(&p,format!("{head}\n")).unwrap();
+        let mut child=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","gpu::before_play::journal::tests::batch_kill_child","--test-threads=1"])
+            .env("PRISM_BATCH_KILL_PATH",&p).spawn().unwrap();
+        let end=std::time::Instant::now()+std::time::Duration::from_secs(10);
+        while !p.with_extension("ready").exists() && std::time::Instant::now()<end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let ready=p.with_extension("ready").exists();
+        child.kill().unwrap();assert!(!child.wait().unwrap().success());assert!(ready,"child did not reach kill point");
+        assert_eq!(states(&read(&p).unwrap(),head).unwrap(),HashMap::from([(1,EntryState::Done),(2,EntryState::Begun)]));
+        // A cut completion cannot turn interrupted work into Done.
+        let mut file=std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        write!(file,"E1 {} 0000000000000002 D",scope(head).unwrap()).unwrap();drop(file);
+        assert_eq!(states(&read(&p).unwrap(),head).unwrap()[&2],EntryState::Begun);
     }
     #[test]
     fn loader_attempts_keep_process_sessions_cancel_and_scope() {
