@@ -601,6 +601,26 @@ fn posix_sem(addr: u64) -> Option<&'static GSema> {
     unsafe { sema_from(h) }
 }
 
+/// Sony's semaphores (`scePthreadSem...`): the title's variable is a handle, as a mutex's is, and
+/// works wherever the title copies it. The handles given out and not destroyed.
+static PTHREAD_SEMS: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+
+/// The semaphore of the handle at `slot`.
+fn pthread_sem(slot: *const u64) -> Option<&'static GSema> {
+    if slot.is_null() {
+        return None;
+    }
+    let h = unsafe { *(::platform::guestspace::host(slot as u64) as *const u64) };
+    let s = if PTHREAD_SEMS.lock().as_ref().is_some_and(|m| m.contains(&h)) { unsafe { sema_from(h) } } else { None };
+    if s.is_none() {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::warn!("a pthread semaphore at {:#x} holds no handle ({h:#x})", slot as u64);
+        }
+    }
+    s
+}
+
 /// A POSIX semaphore operation's result: 0, or -1 with `errno` set.
 fn posix_ret(e: i32) -> i32 {
     if e == 0 {
@@ -611,7 +631,7 @@ fn posix_ret(e: i32) -> i32 {
 }
 
 // (The operations, each an errno or 0, for the POSIX names and Sony's (`scePthreadSem...`), which
-// are the same semaphores with an error code for a result.)
+// say the error in their result.)
 
 fn psem_init(sem: u64, value: u32, name: String) -> i32 {
     if sem == 0 || value > i32::MAX as u32 {
@@ -627,8 +647,8 @@ fn psem_destroy(sem: u64) -> i32 {
 }
 
 /// Waits for one count until `deadline` (`None`: no limit).
-fn psem_wait(addr: u64, deadline: Option<Instant>) -> i32 {
-    let Some(s) = posix_sem(addr) else { return EINVAL };
+fn psem_wait(s: Option<&'static GSema>, deadline: Option<Instant>) -> i32 {
+    let Some(s) = s else { return EINVAL };
     let _c = crate::hle::waitcensus::scope(|| "posix sem".into(), 0);
     let mut c = s.count.lock();
     let _w = if *c < 1 { Some(crate::thread::waiting("posix sem", s as *const GSema as u64, Some(sema_detail))) } else { None };
@@ -646,8 +666,8 @@ fn psem_wait(addr: u64, deadline: Option<Instant>) -> i32 {
     0
 }
 
-fn psem_trywait(sem: u64) -> i32 {
-    let Some(s) = posix_sem(sem) else { return EINVAL };
+fn psem_trywait(s: Option<&'static GSema>) -> i32 {
+    let Some(s) = s else { return EINVAL };
     let mut c = s.count.lock();
     if *c < 1 {
         return EAGAIN;
@@ -656,8 +676,8 @@ fn psem_trywait(sem: u64) -> i32 {
     0
 }
 
-fn psem_post(sem: u64) -> i32 {
-    let Some(s) = posix_sem(sem) else { return EINVAL };
+fn psem_post(s: Option<&'static GSema>) -> i32 {
+    let Some(s) = s else { return EINVAL };
     let mut c = s.count.lock();
     if *c == i32::MAX {
         return EOVERFLOW;
@@ -668,8 +688,8 @@ fn psem_post(sem: u64) -> i32 {
 }
 
 /// The count now.
-fn psem_value(sem: u64) -> Option<i32> {
-    posix_sem(sem).map(|s| *s.count.lock())
+fn psem_value(s: Option<&'static GSema>) -> Option<i32> {
+    s.map(|s| *s.count.lock())
 }
 
 // ---------------------------------------------------------------------------
@@ -938,30 +958,38 @@ sysv! {
 
     fn sem_init(sem: u64, pshared: i32, value: u32) -> i32 { posix_ret(psem_init(sem, value, format!("posix sem {sem:#x}"))) }
     fn sem_destroy(sem: u64) -> i32 { posix_ret(psem_destroy(sem)) }
-    fn sem_wait(sem: u64) -> i32 { posix_ret(psem_wait(sem, None)) }
+    fn sem_wait(sem: u64) -> i32 { posix_ret(psem_wait(posix_sem(sem), None)) }
     fn sem_timedwait(sem: u64, ts: *const i64) -> i32 {
         if ts.is_null() { return posix_ret(EINVAL); }
-        posix_ret(psem_wait(sem, deadline_abs(ts)))
+        posix_ret(psem_wait(posix_sem(sem), deadline_abs(ts)))
     }
-    fn sem_trywait(sem: u64) -> i32 { posix_ret(psem_trywait(sem)) }
-    fn sem_post(sem: u64) -> i32 { posix_ret(psem_post(sem)) }
+    fn sem_trywait(sem: u64) -> i32 { posix_ret(psem_trywait(posix_sem(sem))) }
+    fn sem_post(sem: u64) -> i32 { posix_ret(psem_post(posix_sem(sem))) }
     fn sem_getvalue(sem: u64, out: *mut i32) -> i32 {
-        match psem_value(sem) { Some(n) if !out.is_null() => { *out = n; 0 } _ => posix_ret(EINVAL) }
+        match psem_value(posix_sem(sem)) { Some(n) if !out.is_null() => { *out = n; 0 } _ => posix_ret(EINVAL) }
     }
 
     /// {semaphore, flags (0 alone), count, name}
-    fn scePthreadSemInit(sem: u64, flag: i32, value: u32, name: *const u8) -> i32 {
-        if flag != 0 { return sce(EINVAL); }
-        let name = if name.is_null() { format!("pthread sem {sem:#x}") } else { cstr(name).to_string() };
-        sce_ret(psem_init(sem, value, name))
+    fn scePthreadSemInit(sem: *mut u64, flag: i32, value: u32, name: *const u8) -> i32 {
+        if sem.is_null() || flag != 0 || value > i32::MAX as u32 { return sce(EINVAL); }
+        let name = if name.is_null() { format!("pthread sem {:#x}", sem as u64) } else { cstr(name).to_string() };
+        let h = Box::leak(Box::new(GSema::new(name, value as i32, i32::MAX))) as *const GSema as u64;
+        PTHREAD_SEMS.lock().get_or_insert_with(Default::default).insert(h);
+        *sem = h;
+        0
     }
-    fn scePthreadSemDestroy(sem: u64) -> i32 { sce_ret(psem_destroy(sem)) }
-    fn scePthreadSemWait(sem: u64) -> i32 { sce_ret(psem_wait(sem, None)) }
-    fn scePthreadSemTimedwait(sem: u64, usec: u32) -> i32 { sce_ret(psem_wait(sem, Some(deadline_us(usec as u64)))) }
-    fn scePthreadSemTrywait(sem: u64) -> i32 { sce_ret(psem_trywait(sem)) }
-    fn scePthreadSemPost(sem: u64) -> i32 { sce_ret(psem_post(sem)) }
-    fn scePthreadSemGetvalue(sem: u64, out: *mut i32) -> i32 {
-        match psem_value(sem) { Some(n) if !out.is_null() => { *out = n; 0 } _ => sce(EINVAL) }
+    fn scePthreadSemDestroy(sem: *mut u64) -> i32 {
+        if pthread_sem(sem).is_none() { return sce(EINVAL); }
+        let h = std::mem::replace(&mut *sem, 0);
+        if let Some(m) = PTHREAD_SEMS.lock().as_mut() { m.remove(&h); }
+        0
+    }
+    fn scePthreadSemWait(sem: *mut u64) -> i32 { sce_ret(psem_wait(pthread_sem(sem), None)) }
+    fn scePthreadSemTimedwait(sem: *mut u64, usec: u32) -> i32 { sce_ret(psem_wait(pthread_sem(sem), Some(deadline_us(usec as u64)))) }
+    fn scePthreadSemTrywait(sem: *mut u64) -> i32 { sce_ret(psem_trywait(pthread_sem(sem))) }
+    fn scePthreadSemPost(sem: *mut u64) -> i32 { sce_ret(psem_post(pthread_sem(sem))) }
+    fn scePthreadSemGetvalue(sem: *mut u64, out: *mut i32) -> i32 {
+        match psem_value(pthread_sem(sem)) { Some(n) if !out.is_null() => { *out = n; 0 } _ => sce(EINVAL) }
     }
 
     // Event flags
@@ -1189,7 +1217,7 @@ mod title_words_tests {
     #[test]
     fn pthread_semaphores_count() {
         let mut word = 0u64;
-        let sem = &raw mut word as u64;
+        let sem = &raw mut word;
         let mut n = -1;
         unsafe {
             assert_eq!(scePthreadSemWait(sem), sce(EINVAL), "not made yet");
@@ -1201,8 +1229,13 @@ mod title_words_tests {
             assert_eq!(scePthreadSemPost(sem), 0);
             assert_eq!(scePthreadSemGetvalue(sem, &mut n), 0);
             assert_eq!(n, 1);
+            // (A handle: a copy is the same semaphore.)
+            let mut copy = *sem;
+            assert_eq!(scePthreadSemWait(&mut copy), 0);
+            assert_eq!(scePthreadSemTrywait(sem), sce(EAGAIN));
             assert_eq!(scePthreadSemDestroy(sem), 0);
             assert_eq!(scePthreadSemPost(sem), sce(EINVAL));
+            assert_eq!(scePthreadSemPost(&mut copy), sce(EINVAL), "destroyed");
         }
     }
     #[test]
