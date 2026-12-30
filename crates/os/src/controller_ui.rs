@@ -22,6 +22,7 @@ use dsconfig::advanced::TOUCHPAD_STICKS;
 use dsconfig::combo::{clash, Combo, Recording, Role};
 use dsconfig::panel_button::PanelButton;
 use dsconfig::theme;
+use dsconfig::touchpad_sticks::motion;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Stroke};
 use std::time::{Duration, Instant};
 
@@ -62,12 +63,8 @@ impl Default for Test {
 }
 
 /// The fingers where touch mode opens: each over its half of the pad.
-const START: [(f32, f32, bool); 2] = [(0.3, 0.5, false), (0.7, 0.5, false)];
-/// A stick pushed all the way moves its finger across the pad in this many seconds.
-const ACROSS: f32 = 1.1;
-/// A stick moves its finger from past this.
-const DEAD: f32 = 0.15;
-const SWIPE: Duration = Duration::from_millis(250);
+const START: [(f32, f32, bool); 2] = [(motion::START[0][0], motion::START[0][1], false), (motion::START[1][0], motion::START[1][1], false)];
+const SWIPE: Duration = Duration::from_millis(300);
 const CLICK: Duration = Duration::from_millis(180);
 
 const UP: u32 = 1 << 12;
@@ -371,9 +368,8 @@ fn step(t: &mut Test, live: Option<&Live>, touch: Combo, menu: Combo, now: Insta
     }
     for (i, (x, y)) in [l.left, l.right].into_iter().enumerate() {
         let f = &mut t.fingers[i];
-        let m = |v: f32| if v.abs() < DEAD { 0.0 } else { (v - DEAD * v.signum()) / (1.0 - DEAD) };
-        f.0 = (f.0 + m(x) * dt / ACROSS).clamp(0.0, 1.0);
-        f.1 = (f.1 + m(y) * dt / ACROSS * 2.0).clamp(0.0, 1.0);
+        f.0 = (f.0 + motion::speed(x) * dt).clamp(0.0, 1.0);
+        f.1 = (f.1 + motion::speed(y) * motion::ASPECT * dt).clamp(0.0, 1.0);
     }
     t.fingers[0].2 = l.l2 > 0.3;
     t.fingers[1].2 = l.r2 > 0.3;

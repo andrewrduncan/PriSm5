@@ -30,6 +30,22 @@ impl Mode {
 /// The setting, as the app and the panel list it.
 pub use crate::advanced::TOUCHPAD_STICKS as SETTING;
 
+/// How the sticks move the fingers: the game's touch mode and PriSm5 OS's Try touch mode share it.
+pub mod motion {
+    /// The pad's width over its height (1920 x 943 units).
+    pub const ASPECT: f32 = 1920.0 / 943.0;
+    /// Each finger's place where touch mode opens.
+    pub const START: [[f32; 2]; 2] = [[0.25, 0.5], [0.75, 0.5]];
+    /// A stick moves its finger from past this part of its travel.
+    pub const DEAD: f32 = 8000.0 / 32767.0;
+    /// How far a stick axis at `v` (-1 to 1) takes its finger in a second, in pad widths: a full
+    /// push crosses the pad in one. The same distance up as across (`ASPECT` for the height), so a
+    /// diagonal push draws a diagonal.
+    pub fn speed(v: f32) -> f32 {
+        ((v.abs() - DEAD).max(0.0) / (1.0 - DEAD)).min(1.0) * v.signum()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

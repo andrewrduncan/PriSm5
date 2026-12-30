@@ -39,6 +39,7 @@ static ENGINE: Mutex<Engine> = Mutex::new(Engine::new());
 /// The overlay shows it while open. Reading never changes contacts or their ids.
 pub fn state() -> State { ENGINE.lock().view }
 
+use dsconfig::touchpad_sticks::motion;
 use std::time::{Duration, Instant};
 
 /// Physical PAD_BUTTONS indices of touch mode's controls. The combo that opens it and the one of
@@ -91,7 +92,7 @@ struct Engine {
 
 impl Engine {
     const fn new() -> Self {
-        Self { hold: VIEW, menu: VIEW_MENU, view: State::CLOSED, positions: [[0.25, 0.5], [0.75, 0.5]],
+        Self { hold: VIEW, menu: VIEW_MENU, view: State::CLOSED, positions: motion::START,
             contacts: [None; 2], manual: [None; 2], next: 0, held_since: None, cancelled: false,
             last: None, was: 0, kept: 0, stick_kept: [false; 2], swipe: None }
     }
@@ -142,7 +143,7 @@ impl Engine {
             if !self.cancelled {
                 let since = *self.held_since.get_or_insert(now);
                 if !self.view.open && now.saturating_duration_since(since) >= HOLD_TIME {
-                    self.positions = [[0.25, 0.5], [0.75, 0.5]];
+                    self.positions = motion::START;
                     self.view.open = true;
                 }
             }
@@ -155,14 +156,10 @@ impl Engine {
         if self.view.open {
             self.kept |= phys & self.taken();
             self.stick_kept = [true; 2];
-            let velocity = |v: i16| {
-                let v = v as i32;
-                let speed = ((v.abs() - DEADZONE).max(0) as f32 / (32767 - DEADZONE) as f32).min(1.0);
-                speed * v.signum() as f32
-            };
+            let velocity = |v: i16| motion::speed(v as f32 / 32767.0);
             for i in 0..2 {
                 self.positions[i][0] = (self.positions[i][0] + velocity(sticks[i][0]) * dt).clamp(0.0, 1.0);
-                self.positions[i][1] = (self.positions[i][1] - velocity(sticks[i][1]) * dt).clamp(0.0, 1.0);
+                self.positions[i][1] = (self.positions[i][1] - velocity(sticks[i][1]) * motion::ASPECT * dt).clamp(0.0, 1.0);
                 let down = phys & bit(BINDINGS.touch[i]) != 0;
                 if down && self.manual[i].is_none() { self.manual[i] = Some(self.contact()); }
                 if !down { self.manual[i] = None; }
@@ -297,6 +294,15 @@ mod tests {
         for i in 1..=5 { slow.step(t + HOLD_TIME + Duration::from_millis(200 * i), VIEW, sticks, true, true); }
         assert!((fast.view.fingers[0].x - slow.view.fingers[0].x).abs() < 0.00001);
         assert!((fast.view.fingers[1].y - slow.view.fingers[1].y).abs() < 0.00001);
+    }
+
+    #[test]
+    fn a_diagonal_push_draws_a_diagonal() {
+        let t = Instant::now(); let mut e = Engine::new(); open(&mut e, t, 0);
+        let from = e.view.fingers[0];
+        e.step(t + HOLD_TIME + Duration::from_millis(200), VIEW, [[24000, -24000], [0, 0]], true, true);
+        let (x, y) = (e.view.fingers[0].x - from.x, e.view.fingers[0].y - from.y);
+        assert!(x > 0.05 && (x * 1920.0 - y * 943.0).abs() < 0.5, "{x} {y}");
     }
 
     #[test]
