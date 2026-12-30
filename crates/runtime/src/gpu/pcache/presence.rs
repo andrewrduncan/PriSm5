@@ -497,7 +497,7 @@ pub(crate) fn archive_finished_wave(programs: &[String], wanted: &[(char,u64)], 
     let c=config().ok_or_else(||std::io::Error::other("native store unavailable"))?;
     let known=INDEX.lock().as_ref().ok_or_else(||std::io::Error::other("native store index unavailable"))?.files.clone();
     let (_,_,mut report)=archive_config(&c,&known,programs,wanted,retire)?;
-    if retire {
+    if retire && c.global.is_some() {
         match crate::gpu::trcache::notes::retire(wanted){
             Ok(bytes)=>report.retired_bytes+=bytes,
             Err(e)=>crate::warn!("intermediate translation files kept: {e}"),

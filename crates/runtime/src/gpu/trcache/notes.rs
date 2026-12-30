@@ -44,8 +44,9 @@ fn describe(words:&[u32],plan:u64,spec:u64)->Option<Info>{
         if words[at]&0xffff==15{if n<4{return None;}let next=words[at+1];if model.is_some_and(|m|m!=next){return None;}model=Some(next);}
         at+=n;
     }
+    let model=model?;if model!=5{return None;}
     let code=crate::gpu::exec::module_code(words);
-    Some(Info{words:words.len(),model:model?,runtime:rdna::translate::uses_runtime_set(words),wave64:rdna::translate::asks_wave_subgroups(words),module_hash:crate::gpu::shaders::hash_words(&code),compute_fingerprint:crate::gpu::pcache::translated_fingerprint(&[&code]),plan,spec})
+    Some(Info{words:words.len(),model,runtime:rdna::translate::uses_runtime_set(words),wave64:rdna::translate::asks_wave_subgroups(words),module_hash:crate::gpu::shaders::hash_words(&code),compute_fingerprint:crate::gpu::pcache::translated_fingerprint(&[&code]),plan,spec})
 }
 fn marker(i:Info,scope:[u32;8])->Vec<u32>{
     let mut words=vec![0x0723_0203,TAG,1,i.words as u32,i.model|((i.runtime as u32)<<16)|((i.wave64 as u32)<<17)];
@@ -91,7 +92,7 @@ pub(super) fn load(plan:u64,spec:u64)->Option<Output>{
     let m=std::fs::symlink_metadata(&p).ok()?;if !m.is_file() || m.len()>16<<20{return None;}
     let mut bytes=Vec::new();std::fs::File::open(p).ok()?.take((16<<20)+1).read_to_end(&mut bytes).ok()?;if bytes.len()>16<<20{return None;}
     let out=decode(&bytes,plan,spec)?;let i=info(&out.spirv)?;
-    if i.plan!=plan || i.spec!=spec{return None;}LOADED.fetch_add(1,Ordering::Relaxed);Some(out)
+    if i.plan!=plan || i.spec!=spec || i.model!=5{return None;}LOADED.fetch_add(1,Ordering::Relaxed);Some(out)
 }
 
 /// Register only code/spec supplied by our current game's translator. Notes cannot supply code.
