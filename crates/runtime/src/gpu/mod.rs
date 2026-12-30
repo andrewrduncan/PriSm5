@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 327] = [
+    static ALL: [Tunable; 328] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -385,6 +385,7 @@ pub mod tune {
         Tunable { name: "room_textures", env: "DS_ROOM_TEXTURES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "htile_marks", env: "DS_HTILE_MARKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "order_stamps", env: "DS_ORDER_STAMPS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "whole_runs", env: "DS_WHOLE_RUNS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1767,6 +1768,16 @@ pub mod tune {
         get(ORDER_STAMPS)
     }
 
+    const WHOLE_RUNS: usize = 327;
+
+    /// Each thread remembers which ranges it found mapped without a hole (`exec::mapped_short`)
+    /// until a mapping change touches them; 2: also compared with the table. 0: the table is walked
+    /// under its lock each time, as before. Live.
+    #[inline]
+    pub fn whole_runs() -> u64 {
+        get(WHOLE_RUNS)
+    }
+
     /// Expand only proven HTILE fill bytes at the next draw; 0 leaves the metadata unchanged.
     #[inline]
     pub fn htile_marks() -> bool { get(HTILE_MARKS) != 0 }
@@ -2141,6 +2152,7 @@ pub mod tune {
         assert_eq!(ALL[SHOW_REGISTERED].name, "show_registered");
         assert_eq!(ALL[HTILE_MARKS].name, "htile_marks");
         assert_eq!(ALL[ORDER_STAMPS].name, "order_stamps");
+        assert_eq!(ALL[WHOLE_RUNS].name, "whole_runs");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
