@@ -37,7 +37,8 @@ const FAILED: u64 = 1;
 /// dropped windows repointed, ns repoints waited for `MEM`, the title's updates].
 static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
-fn wanted() -> bool {
+/// Whether the title asks for it (`on`: whether it is in use).
+pub(super) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| cfg!(unix) && std::env::var("DS_IMPORT_ONCE").is_ok_and(|v| v == "1"))
 }
