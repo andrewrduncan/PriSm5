@@ -12600,7 +12600,7 @@ pub(super) static ARGS_BUFFER_RECORDS: AtomicU64 = AtomicU64::new(0);
 /// Records outside the mirror the CPU had to wait for with `tune draw_args_buffer` 2, by why: not
 /// written by this queue's own open or running work, no import holds them, a shadow does not vouch
 /// for them, a CPU write is to come, the imports changed meanwhile.
-static ARGS_BUFFER_REFUSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+pub(super) static ARGS_BUFFER_REFUSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Whether shadow `s` leaves the record at [a, a + n) in `at`, the import the draw would read it
 /// from: one that holds it whole and untainted, merged into that very buffer, or none of it.

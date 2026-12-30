@@ -5,6 +5,12 @@ use rdna::asm::{Asm, Mods, Src::*};
 use std::sync::atomic::Ordering::Relaxed;
 
 const SIDE: usize = 16;
+/// Of 64 atomic adds to one word each, in `busy_dispatches()` dispatches: the producer's batch has
+/// to outlast the recording of a draw whose pipelines may still have to be made.
+const BUSY_GROUPS: u32 = 60_000;
+fn busy_dispatches() -> u32 {
+    std::env::var("DS_TEST_BUSY").ok().and_then(|v| v.parse().ok()).unwrap_or(60)
+}
 fn packet(cb: &mut Vec<u32>, op: u32, words: &[u32]) {
     cb.push(0xc000_0000 | ((words.len() as u32 - 1) << 16) | op << 8);
     cb.extend_from_slice(words);
@@ -22,7 +28,7 @@ fn put(at: u64, words: &[u32]) {
     // SAFETY: every caller uses its allocation, after the previous request completed.
     unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), platform::guestspace::host(at) as *mut u32, words.len()) };
 }
-fn programs() -> (u64, u64, u64) {
+fn programs() -> ((u64, u64), u64, u64) {
     let mut v = Asm::new();
     v.vop2("v_lshlrev_b32", 0, I(1), 5);
     v.vop2("v_and_b32", 0, I(2), 0);
@@ -66,11 +72,16 @@ fn programs() -> (u64, u64, u64) {
     c.vop1("v_mov_b32", 5, S(4));
     c.mubuf("buffer_atomic_add", 5, 0, 0, I(0), 24, false, false);
     c.end();
-    (copy(&c.words(), "indirect fixture record writer"), vs, ps)
+    let mut b = Asm::new();
+    b.vop1("v_mov_b32", 0, I(1));
+    b.mubuf("buffer_atomic_add", 0, 0, 0, I(0), 0, false, false);
+    b.end();
+    ((copy(&c.words(), "indirect fixture record writer"), copy(&b.words(), "indirect fixture busy program")), vs, ps)
 }
 /// `indexed`: two indexed records behind the plain one's place, both from the same dispatch (each
-/// `instances`; the second draw finds its producer handed over by the first).
-fn draw(writer: u64, vs: u64, ps: u64, args: u64, instances: u32, indexed: bool) -> Vec<u32> {
+/// `instances`; the second draw finds its producer handed over by the first, and still running:
+/// `busy` counts long after the records are written, in the same batch).
+fn draw((writer, busy): (u64, u64), vs: u64, ps: u64, args: u64, instances: u32, indexed: bool) -> Vec<u32> {
     put(args, &[0xdead_beef; 10]);
     let indices = copy(&[0, 1, 2, 0], "indirect fixture indices");
     let out = copy(&vec![0; SIDE * SIDE], "indirect fixture pixel counts");
@@ -78,13 +89,26 @@ fn draw(writer: u64, vs: u64, ps: u64, args: u64, instances: u32, indexed: bool)
     let label = copy(&[0], "indirect fixture completion");
     let mut cb = Vec::new();
     let sh = |cb: &mut Vec<u32>, at, words: &[u32]| packet(cb, 0x76, &[&[at], words].concat());
-    sh(&mut cb, 0x207, &[1, 1, 1]);
-    sh(&mut cb, 0x20c, &[(writer >> 8) as u32, (writer >> 40) as u32]);
-    sh(&mut cb, 0x212, &[rundispatch::RSRC1_TITLE, 5 << 1]);
+    let mut make = Vec::new();
+    sh(&mut make, 0x207, &[1, 1, 1]);
+    sh(&mut make, 0x20c, &[(writer >> 8) as u32, (writer >> 40) as u32]);
+    sh(&mut make, 0x212, &[rundispatch::RSRC1_TITLE, 5 << 1]);
     let mut user = rdna::conformance::raw_buffer(args, 40).to_vec();
     user.push(instances);
-    sh(&mut cb, 0x240, &user);
-    packet(&mut cb, 0x15, &[1, 1, 1, 0x41]);
+    sh(&mut make, 0x240, &user);
+    packet(&mut make, 0x15, &[1, 1, 1, 0x41]);
+    let count = copy(&[0], "indirect fixture count");
+    if indexed {
+        sh(&mut make, 0x207, &[64, 1, 1]);
+        sh(&mut make, 0x20c, &[(busy >> 8) as u32, (busy >> 40) as u32]);
+        sh(&mut make, 0x240, &rdna::conformance::raw_buffer(count, 4));
+        for _ in 0..busy_dispatches() {
+            packet(&mut make, 0x15, &[BUSY_GROUPS, 1, 1, 0x41]);
+        }
+    }
+    if !indexed {
+        cb.append(&mut make);
+    }
     let half = (SIDE as f32 / 2.0).to_bits();
     let whole = (SIDE as u32) << 16 | SIDE as u32;
     for (at, value) in [
@@ -107,6 +131,12 @@ fn draw(writer: u64, vs: u64, ps: u64, args: u64, instances: u32, indexed: bool)
     sh(&mut cb, 0x0c, &rdna::conformance::raw_buffer(out, (SIDE * SIDE * 4) as u32));
     packet(&mut cb, 0x79, &[0x242, 4]);
     packet(&mut cb, 0x2f, &[1]);
+    if indexed {
+        // (One direct draw before the producer: a new target is loaded at its first use, and that
+        // waits for the open batch. The producer's batch must not be that one.)
+        packet(&mut cb, 0x2d, &[3, 2]);
+        cb.append(&mut make);
+    }
     packet(&mut cb, 0x11, &[1, args as u32, (args >> 32) as u32]);
     if indexed {
         packet(&mut cb, 0x79, &[0x243, 1]);
@@ -127,6 +157,9 @@ fn draw(writer: u64, vs: u64, ps: u64, args: u64, instances: u32, indexed: bool)
     submit(GFX, vec![(memory, words)]);
     enqueue(GFX, Vec::new(), Some(Ctl::Finish));
     rundispatch::wait_label(label, memory, words).unwrap();
+    // SAFETY: as below.
+    let counted = unsafe { std::ptr::read_volatile(platform::guestspace::host(count) as *const u32) };
+    assert_eq!(counted, if indexed { (64 * BUSY_GROUPS).wrapping_mul(busy_dispatches()) } else { 0 }, "the work that keeps the producer's batch running");
     // SAFETY: completion includes the shader's write-back into this allocation.
     unsafe { std::slice::from_raw_parts(platform::guestspace::host(out) as *const u32, SIDE * SIDE) }.to_vec()
 }
@@ -165,12 +198,18 @@ fn a_plain_record_outside_the_mirror_draws_the_producers_output() {
     assert_eq!(hits, 3, "all switched-on draws must use the actual buffer argument path");
     for instances in [1, 0, 3] {
         let mut taken = [0; 3];
+        let refused = || exec::ARGS_BUFFER_REFUSED.each_ref().map(|c| c.load(Relaxed));
+        let refused_before = refused();
         for (way, t) in taken.iter_mut().enumerate() {
             assert!(tune::set("draw_args_buffer", way as u64));
             let before = exec::ARGS_BUFFER_RECORDS.load(Relaxed);
-            assert_eq!(draw(writer, vs, ps, args, instances, true), vec![2 * instances; SIDE * SIDE], "two indexed records, instances {instances}, way {way}");
+            let at = std::time::Instant::now();
+            assert_eq!(draw(writer, vs, ps, args, instances, true), vec![1 + 2 * instances; SIDE * SIDE], "two indexed records, instances {instances}, way {way}");
             *t = exec::ARGS_BUFFER_RECORDS.load(Relaxed) - before;
+            let cpu = |c: &[[std::sync::atomic::AtomicU64; 2]]| c.iter().map(|c| [c[0].load(Relaxed), c[1].load(Relaxed)]).collect::<Vec<_>>();
+            eprintln!("INDEXED way={way} instances={instances} taken={t} in {:.2} ms; so far refused {:?}, read by the CPU after a wait [count, us], by why {:?} and {:?}", at.elapsed().as_secs_f64() * 1e3, refused(), cpu(&exec::ARGS_REFUSED), cpu(&exec::ARGS_REFUSED_BY));
         }
+        assert_eq!(refused(), refused_before, "no record refused, instances {instances}");
         assert_eq!(taken, [0, 0, 2], "both records from the producer's buffer with 2 alone, instances {instances}");
         eprintln!("INDEXED_OUTPUT_EQUAL instances={instances}");
     }
