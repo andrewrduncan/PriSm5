@@ -951,6 +951,7 @@ mod tests {
     /// Every version a session ran (`shader-used.txt`, or the K lines of an older store) is among
     /// those the list made of them builds, all rows of its program together. Local data:
     /// `PRISM_RECIPE_SOURCE`, a store.
+    #[cfg(gpu_vulkan)]
     #[test]
     #[ignore]
     fn the_list_of_a_session_builds_the_versions_it_ran() {
