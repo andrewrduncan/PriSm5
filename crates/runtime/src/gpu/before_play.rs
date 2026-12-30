@@ -37,13 +37,12 @@ pub(crate) fn handed_over() -> (usize, Option<std::time::Duration>) {
 /// What speaks for a build, the surest first: the order to make them in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Why {
-    /// Draws or dispatches were recorded with it, here or in a list.
+    /// Proven: the title's list names it, or a draw or dispatch is on record as having run it here.
     Recorded,
-    /// The likeliest by its program's object and code.
-    Guess,
-    /// Another its code leaves open.
+    /// Another form of one the list names.
     Second,
-    /// One unlisted program's most likely version, outside the held set.
+    /// Made once without a record that it ran, or the most likely version of a program nothing is
+    /// known of: never holds the title.
     BackgroundGuess,
 }
 
@@ -326,9 +325,9 @@ impl Inventory {
         }
         let mut found = Vec::new();
         if let Some((rsrc2, local, modifier)) = object {
-            // (A program the list does not name is a guess for the time after the pause: its
-            // analysis waits until then too.)
-            if loading::has_list() && !super::precompile::recorded(hash) && !loading::knows_compute(&code) {
+            // (A program neither the list nor a session names is a guess for the time after the pause:
+            // its analysis waits until then too.)
+            if !super::precompile::recorded(hash) && !loading::knows_compute(&code) {
                 self.unlisted.lock().push((addr, hash));
                 return;
             }
@@ -338,10 +337,16 @@ impl Inventory {
             // (Each program is entered before its pairs are looked up: of two helpers with the two
             // programs of a pair, the later finds it.)
             for (index, id) in super::precompile::recipes_with(&[(hash, addr)]) {
+                let proven = loading::is_listed(index) || super::precompile::recipe_used(index);
                 let (vs, ps) = super::precompile::recipe_codes(index);
                 let words = self.words.lock();
                 let size = |h| words.get(&h).copied().or_else(|| loading::known_words(h)).unwrap_or(0);
-                let why = if loading::is_secondary(index) { Why::Second } else { Why::Recorded };
+                let why = match proven {
+                    false => Why::BackgroundGuess,
+                    // (One of the list's other forms that ran here is proven by that.)
+                    true if loading::is_secondary(index) && !super::precompile::recipe_used(index) => Why::Second,
+                    true => Why::Recorded,
+                };
                 found.push(reconcile::Work { id, pipeline: None, value: Ahead { words: size(vs) + size(ps), why, what: What::Recipe { index, id } } });
             }
         }
@@ -379,19 +384,14 @@ impl Inventory {
 /// The builds of a compute program as work to compare with the stores.
 fn compute_work(addr: u64, code: &Arc<Vec<u32>>, insts: &[rdna::Inst], hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> Vec<super::precompile::shared::reconcile::Work<Ahead>> {
     use super::precompile::shared::{loading, reconcile};
-    let (specs, known) = wanted_builds(addr, code, insts, hash, rsrc2, local, modifier);
-    let work = |(n, spec): (usize, Spec)| {
+    let specs = wanted_builds(addr, code, insts, hash, rsrc2, local, modifier);
+    let work = |(spec, proven): (Spec, bool)| {
         let key = super::shaders::key_for_spec(hash, &spec);
         let id = reconcile::compute_id(key);
-        let why = match n {
-            _ if known => Why::Recorded,
-            _ if loading::has_list() => Why::BackgroundGuess,
-            0 => Why::Guess,
-            _ => Why::Second,
-        };
+        let why = if proven { Why::Recorded } else { Why::BackgroundGuess };
         reconcile::Work { id, pipeline: Some(('c', key)), value: Ahead { words: code.len(), why, what: What::Build { hash, code: code.clone(), spec: Box::new(spec), id } } }
     };
-    specs.into_iter().enumerate().map(work).collect()
+    specs.into_iter().map(work).collect()
 }
 
 /// The missing builds of a compute program no list names, for the background lane; none if another
@@ -409,8 +409,9 @@ pub(crate) fn guesses_of(addr: u64, hash: u64) -> Vec<Ahead> {
 /// number of builds still missing. Each successful variant has its own receipt.
 pub(crate) fn build(a:&Ahead,_further:impl FnOnce(Vec<Ahead>))->PreparationOutcome {
     use super::precompile::shared::guard;
+    if super::admission::pressure() { return PreparationOutcome::Skipped; }
     let id=match &a.what{What::Recipe{id,..}|What::Build{id,..}=>*id};
-    guard::run_runtime(id,||match &a.what {
+    guard::run_runtime(id,||super::admission::preparing(a.is_guess(), ||match &a.what {
         What::Recipe{index,..}=>{
             let(outcome,key)=super::exec::with_ahead_key(||super::precompile::prepare_gfx_outcome(*index));
             if outcome.ready() {if let Some(key)=key {note_prepared(id,('g',key));}}
@@ -421,37 +422,47 @@ pub(crate) fn build(a:&Ahead,_further:impl FnOnce(Vec<Ahead>))->PreparationOutco
             if outcome.ready(){if let Some(key)=key{note_prepared(id,('c',key));}}
             outcome
         }
-    },guard::completed).unwrap_or_else(|e|match e {
+    }),guard::completed).unwrap_or_else(|e|match e {
         guard::Error::Quarantined|guard::Error::Busy=>PreparationOutcome::Skipped,
         _=>PreparationOutcome::Failed,
     })
 }
 
-/// The builds a program needs, the likeliest first: those its dispatches were recorded with,
-/// keyed as dispatches are now, else
-/// what its object says (`shaders::object_builds`).
-fn wanted_builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> (Vec<Spec>,bool) {
-    let mut specs = super::precompile::keyed_learned_specs(hash, code, modifier);
-    let known=!specs.is_empty() || super::precompile::recorded(hash) || super::precompile::shared::loading::knows_compute(code);
+/// The builds a program needs, the likeliest first, each with whether it is proven
+/// (`precompile::keyed_specs`): those its dispatches were recorded with, keyed as dispatches are now,
+/// else the most likely one by what its object says (`shaders::object_builds`).
+fn wanted_builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> Vec<(Spec, bool)> {
+    let mut specs = super::precompile::keyed_specs(hash, code, modifier);
+    let known = !specs.is_empty() || super::precompile::recorded(hash) || super::precompile::shared::loading::knows_compute(code);
     if !known {
         let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
         let plan = rdna::analysis::analyze_opts(insts, user_sgprs, 0, super::shaders::gpu_loads(hash), super::shaders::gpu_lengths());
-        specs = super::shaders::object_builds(addr, insts, &plan, hash, rsrc2, local, modifier);
+        specs = super::shaders::object_builds(addr, insts, &plan, hash, rsrc2, local, modifier).into_iter().map(|s| (s, false)).collect();
     }
     // (Multisampled storage images: no dispatch of such a program was seen, and their modules need a
     // capability of their own, `precompile::run`.)
     let ms = |s: &Spec| s.resources.iter().any(|r| matches!(r, ResSpec::Image { dim: ImageDim::D2Msaa | ImageDim::D2MsaaArray, .. }));
-    let mut out: Vec<Spec> = Vec::new();
-    for s in specs.into_iter().flat_map(super::shaders::variants_ahead).filter(|s| !ms(s)) {
-        if !out.contains(&s) {
-            out.push(s);
-        }
-    }
-    (limit_unlisted(out,known,super::precompile::shared::loading::has_list()),known)
+    let out = merged(specs.into_iter().flat_map(|(s, p)| super::shaders::variants_ahead(s).into_iter().map(move |s| (s, p))).filter(|(s, _)| !ms(s)));
+    limit_unknown(out, known)
 }
 
-fn limit_unlisted(mut specs:Vec<Spec>,known:bool,has_list:bool)->Vec<Spec> {
-    if !known && has_list {specs.truncate(1);}
+/// Each once, proven if one of the same is.
+fn merged(specs: impl Iterator<Item = (Spec, bool)>) -> Vec<(Spec, bool)> {
+    let mut out: Vec<(Spec, bool)> = Vec::new();
+    for (s, proven) in specs {
+        match out.iter_mut().find(|(o, _)| *o == s) {
+            Some(o) => o.1 |= proven,
+            None => out.push((s, proven)),
+        }
+    }
+    out
+}
+
+/// Of a program nothing is known of the most likely version alone.
+fn limit_unknown(mut specs: Vec<(Spec, bool)>, known: bool) -> Vec<(Spec, bool)> {
+    if !known {
+        specs.truncate(1);
+    }
     specs
 }
 
@@ -462,7 +473,7 @@ fn make(code: &[u32], hash: u64, spec: &Spec) -> (PreparationOutcome, Option<u64
         Err(e) => {
             crate::info!("build before play: program {hash:#018x}: {e}");
             // (A card or a memory that failed says nothing about the program.)
-            (PreparationOutcome::Failed,None)
+            (if e.contains(super::admission::DEFERRED) { PreparationOutcome::Skipped } else { PreparationOutcome::Failed },None)
         }
     }
 }
@@ -483,7 +494,7 @@ mod tests {
     #[test]
     fn recorded_builds_come_first_then_the_largest() {
         let a = |words, why| Ahead { words, why, what: What::Recipe { index: 0, id: 0 } };
-        let mut list = [a(9, Why::Second), a(5, Why::Guess), a(1, Why::Recorded), a(7, Why::Guess), a(3, Why::Recorded)];
+        let mut list = [a(9, Why::BackgroundGuess), a(5, Why::Second), a(1, Why::Recorded), a(7, Why::Second), a(3, Why::Recorded)];
         list.sort_by_key(Ahead::order);
         assert_eq!(list.map(|a| a.words), [3, 1, 7, 5, 9]);
     }
@@ -498,9 +509,12 @@ mod tests {
         let (paused,_)=super::super::buildfirst::split_inventory(vec![a(Why::BackgroundGuess)]);
         assert!(paused.is_empty(),"a set of unlisted objects must not stop the clock");
         let variants=vec![Spec::compute([1,1,1]),Spec::compute([2,1,1])];
-        assert_eq!(limit_unlisted(variants.clone(),false,true),[variants[0].clone()]);
-        assert_eq!(limit_unlisted(variants.clone(),true,true),variants,"all and only known entries remain");
-        assert_eq!(limit_unlisted(variants.clone(),false,false),variants,"games without lists retain full preparation");
+        let both=|proven|variants.iter().map(|s|(s.clone(),proven)).collect::<Vec<_>>();
+        assert_eq!(limit_unknown(both(false),false),both(false)[..1],"the most likely one alone");
+        assert_eq!(limit_unknown(both(true),true),both(true),"all known entries remain");
+        // The proof goes with the version, not with its program.
+        let mixed=merged([(variants[0].clone(),false),(variants[1].clone(),false),(variants[0].clone(),true)].into_iter());
+        assert_eq!(mixed,[(variants[0].clone(),true),(variants[1].clone(),false)]);
     }
 
     #[test]

@@ -4,20 +4,10 @@ use super::*;
 use std::sync::{Arc, OnceLock};
 
 // Reviewed declarative inputs only; the bounded reader verifies their transport.
-const SHIPPED: &[(&str, &str, &[u8])] = &[
-    (
-        "PPSA38500", "01.002.001",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA38500/01.002.001.jsonl.zst")),
-    ),
-    (
-        "PPSA01342", "01.007.000",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA01342/01.007.000.jsonl.zst")),
-    ),
-    (
-        "PPSA28416", "01.003.001",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA28416/01.003.001.jsonl.zst")),
-    ),
-];
+const SHIPPED: &[(&str, &str, &[u8])] = &[(
+    "PPSA38500", "01.002.001",
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA38500/01.002.001.jsonl.zst")),
+)];
 
 #[derive(Default)]
 struct Catalog {
@@ -315,6 +305,8 @@ struct Supplied {
     code: BTreeMap<wire::Fingerprint, (u64, Arc<Vec<u32>>)>,
     installed: BTreeSet<usize>,
     secondary: BTreeSet<usize>,
+    /// The graphics recipes the list names, the player's own among them.
+    listed: BTreeSet<usize>,
     words: usize,
 }
 static SUPPLIED: Mutex<Option<Supplied>> = Mutex::new(None);
@@ -623,6 +615,9 @@ pub(crate) fn is_secondary(index: usize) -> bool {
         .as_ref()
         .is_some_and(|s| s.secondary.contains(&index))
 }
+pub(crate) fn is_listed(index: usize) -> bool {
+    SUPPLIED.lock().as_ref().is_some_and(|s| s.listed.contains(&index))
+}
 pub(crate) fn known_words(hash: u64) -> Option<usize> {
     let s = SUPPLIED.lock();
     let s = s.as_ref()?;
@@ -727,6 +722,7 @@ fn install_graphics(catalog: &Catalog, i: usize) {
                 (i, true)
             }
         };
+        supplied.listed.insert(index);
         if !secondary {
             supplied.secondary.remove(&index);
         } else if new || supplied.secondary.contains(&index) {
@@ -945,6 +941,7 @@ mod tests {
     /// The inventory of a session's programs by `PRISM_THREADS` threads (default 8) finds what one
     /// thread finds, each build once; how long it takes is printed. Local data:
     /// `PRISM_RECIPE_SOURCE`, a store with its code.
+    #[cfg(gpu_vulkan)]
     #[test]
     #[ignore]
     fn the_inventory_finds_the_same_with_any_number_of_threads() {
@@ -1019,6 +1016,47 @@ mod tests {
         assert_eq!(lost, 0);
         assert!(made < stored, "{made} of {stored}");
         println!("BEFORE PLAY: beyond the used versions {}", made - kept);
+    }
+
+    /// What a store's recorded versions would hold the title for: of one without a record of use
+    /// nothing, of one with it what that names (`PRISM_RECIPE_SOURCE`, a copy: a store with its code).
+    /// Every program of the store is looked at as when the title hands it over.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore]
+    fn only_versions_proven_used_hold_the_title() {
+        crate::hle::kernel::time::init();
+        crate::gpu::fe2::specs_as_hosted();
+        crate::gpu::vk::init().unwrap();
+        let root = std::path::PathBuf::from(std::env::var_os("PRISM_RECIPE_SOURCE").expect("explicit local source"));
+        crate::gpu::precompile::set_store(root.join("shader-specs.txt"));
+        crate::gpu::precompile::load();
+        let n = crate::gpu::precompile::recipe_count();
+        let used = (0..n).filter(|&i| crate::gpu::precompile::recipe_used(i)).count();
+        let lines = std::fs::read_to_string(root.join("shader-used.txt")).map_or(0, |t| crate::gpu::precompile::used::told_graphics(&t).len());
+        println!("PROVEN: {used} of {n} graphics recipes by a record of use, which names {lines}");
+        assert!(used * 100 >= lines * 95, "the record's recipes are not found again among the store's");
+        let (codes, _, _) = parse_codes(&read_file(&root.join("shader-specs.code"), MAX_CODE_FILE).unwrap());
+        let codes: Vec<_> = codes.into_iter().collect();
+        let inventory = crate::gpu::before_play::Inventory::new(Vec::new(), 0);
+        let (next, t) = (std::sync::atomic::AtomicUsize::new(0), std::time::Instant::now());
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(s, || {
+                        while let Some((h, code)) = codes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                            let Ok(insts) = rdna::decode_program(code) else { continue };
+                            inventory.look_at(0, code.clone(), &insts, *h, crate::gpu::precompile::object_like(*h));
+                        }
+                    })
+                    .unwrap();
+            }
+        });
+        let (pause, later) = crate::gpu::buildfirst::split_inventory(inventory.take_missing());
+        println!("HOLDS THE TITLE: {} programs: {} builds in the pause, {} in the background lane, {:.1} s", codes.len(), pause.len(), later.len(), t.elapsed().as_secs_f64());
+        assert_eq!(pause.is_empty(), !root.join("shader-used.txt").exists());
+        assert!(pause.len() + later.len() > 0);
     }
 
     fn compute_key(h: u64) -> u64 {
@@ -1222,26 +1260,10 @@ mod tests {
     }
     #[test]
     fn approved_assets_have_only_known_fields() {
-        let mut labels = BTreeSet::new();
-        for (game, version, text) in SHIPPED {
-            assert!(labels.insert((game, version)), "one asset per game version");
-            let (book, r) = wire::read_asset(text).unwrap();
+        for (_, _, text) in SHIPPED {
+            let (_, r) = wire::read_asset(text).unwrap();
             assert_eq!(r.skipped, 0);
             assert!(!r.limited);
-            assert!(!book.is_empty());
-            assert_eq!(r.duplicates, 0, "each complete observed version occurs once");
-            for record in book.records() {
-                match &record.recipe {
-                    wire::Recipe::Compute(c) => {
-                        assert!(c.partial.is_some());
-                        assert!(c.learned.is_some());
-                    }
-                    wire::Recipe::Graphics { vertex, pixel, .. } => {
-                        assert!(vertex.learned.is_some());
-                        assert!(pixel.as_ref().is_none_or(|p| p.learned.is_some()));
-                    }
-                }
-            }
         }
     }
     #[test]

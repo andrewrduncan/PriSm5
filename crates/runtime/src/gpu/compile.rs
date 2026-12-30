@@ -1300,6 +1300,19 @@ fn big_room(words: usize) -> Option<u64> {
 /// above it, as many at a time as the free memory allows, and at most half the CPUs
 /// during play (all CPUs for Vulkan's standalone preparation, and while the title's time stands still).
 /// `DS_BIG_COMPILES=<n>`: n at a time, whatever the memory.
+/// Fallible Vulkan admission. Memory deferral is an unsupported preparation, not a
+/// failed shader; binary restore/probes bypass this at the caller.
+#[cfg(gpu_vulkan)]
+pub fn native_permit(words: usize) -> Result<BigPermit<'static>, String> {
+    #[cfg(test)]
+    if super::admission::calibration() { return Ok(big_permit(words)); }
+    let known_driver = BIG_MEASURED.load(Ordering::Relaxed);
+    let measured = by_memory(words, known_driver) || (cfg!(target_os="linux") && known_driver);
+    let cap = if words > super::admission::SAFE_WORDS { 1 } else { big_fixed().unwrap_or_else(|| if all_cpus() { cpus() } else { (cpus()/2).max(1) }) };
+    super::admission::enter_checked(words, cap, Rank::of(&crate::log::thread_name()) as usize, measured)
+        .map(|p| BigPermit(None, Some(p)))
+}
+
 pub fn big_permit(words: usize) -> BigPermit<'static> {
     if super::admission::held() && big_fixed().is_none() {
         let measured = by_memory(words, BIG_MEASURED.load(Ordering::Relaxed));

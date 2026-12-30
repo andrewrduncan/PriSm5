@@ -175,6 +175,11 @@ pub fn boundary() {
 
 /// Vblank starts a single coordinator, never doing inventory analysis or building on vblank.
 pub fn tick() {
+    // Keep the reserve watch alive even while the coordinator is analysing a new inventory.
+    if held() && super::compile::available_memory().is_some_and(|f| f < SPARE) {
+        super::admission::memory_short();
+        if continue_now() { crate::warn!("build before play: memory reserve reached; the game goes on"); }
+    }
     if STARTED.load(Ordering::Acquire) || !enabled() || super::before_play::handed_over().0 == 0 { return; }
     if STARTED.swap(true, Ordering::AcqRel) { return; }
     if let Err(e) = crate::thread::spawn_host("shader-build-first", 8 << 20, Box::new(|| {
@@ -333,6 +338,7 @@ fn coordinate() {
                     b.skipped = false;
                     b.paused = true;
                     if !held() {
+                        super::admission::new_set();
                         super::precompile::build_pause(true);
                         crate::hle::kernel::time::stop_clock(crate::hle::kernel::time::Stop::BuildFirst);
                         *SINCE.lock() = Some(std::time::Instant::now());
@@ -365,6 +371,14 @@ fn coordinate() {
         }
         {
             let mut b = work.0.lock();
+            if super::compile::available_memory().is_some_and(|f| f < SPARE) { super::admission::memory_short(); }
+            if super::admission::pressure() && b.paused {
+                b.skipped = true;
+                b.paused = false;
+                release_clock();
+                work.1.notify_all();
+                crate::warn!("build before play: memory reserve reached; remaining work left to first use");
+            }
             // Bounded translation look-ahead: a native-memory waiter must not prevent the next
             // smaller program from being translated. Actual native compiles remain CPU-limited.
             if super::admission::enabled() && b.paused && !b.jobs.is_empty()
@@ -394,6 +408,8 @@ fn coordinate() {
     work.1.notify_all();
 }
 
+/// The builds that hold the title, and those without a proof that they are needed: for the
+/// background lane, however many (`before_play::Why::BackgroundGuess`).
 pub(super) fn split_inventory(jobs:Vec<super::before_play::Ahead>)->(Vec<super::before_play::Ahead>,Vec<super::before_play::Ahead>) {
     jobs.into_iter().partition(|a|!a.background_only())
 }
@@ -433,7 +449,7 @@ fn defer_unlisted(jobs:Vec<super::before_play::Ahead>) {
                     loop {
                         if super::shutting_down(){return;}
                         let free=super::compile::available_memory();
-                        let eligible=!held() && !super::shaderpause::recording_demand();
+                        let eligible=!super::admission::pressure() && !held() && !super::shaderpause::recording_demand();
                         let at=eligible.then(||jobs.iter().position(|a|admits(0,0,reservation(a.words),free,1))).flatten();
                         if let Some(at)=at {break jobs.remove(at).unwrap();}
                         worker.wake.wait_for(&mut jobs,POLL);
@@ -485,6 +501,7 @@ fn worker(work: &Work, threads: usize, number: usize) {
             let mut b = work.0.lock();
             loop {
                 if super::shutting_down() { return; }
+                if super::admission::pressure() { work.1.wait_for(&mut b, POLL); continue; }
                 let paused = b.paused && !b.skipped;
                 let demand = super::shaderpause::recording_demand();
                 if super::admission::enabled() && !super::compile::available_memory().is_some_and(|f| f >= super::admission::START_FREE) {
@@ -505,7 +522,7 @@ fn worker(work: &Work, threads: usize, number: usize) {
         let (kind, key) = job.fingerprint();
         let phase=match job.why {
             super::before_play::Why::Recorded=>"job-recorded",
-            super::before_play::Why::Guess|super::before_play::Why::BackgroundGuess=>"job-guess",
+            super::before_play::Why::BackgroundGuess=>"job-guess",
             super::before_play::Why::Second=>"job-secondary",
         };
         let trace = super::buildtrace::begin(phase, kind, key, job.words);
