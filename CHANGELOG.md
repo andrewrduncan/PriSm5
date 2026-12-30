@@ -11,7 +11,7 @@ The first start of each game after this update takes longer, because its shaders
 - When a game hands over its shaders, PriSm5 stops the game, builds them on all processor cores and then goes on. You can go on at once from the progress window, or turn this off with **Build shaders before playing** in the settings.
 - PriSm5 now comes with lists of the shaders that nine games really use, so those are built up front: Demon's Souls, Galactic Racer, Ghost of Yōtei, GTA VI, Jak and Daxter, NBA 2K27, Resident Evil Requiem, SILENT HILL and Street Fighter 6. The lists hold only fingerprints and settings, no game code.
 - PriSm5 remembers the shaders you use beyond those lists and builds them ahead at the next start. New places can still stutter the first time.
-- Starting a game writes much less to your drive. A warm start of GTA VI wrote over 4 GB before.
+- Starting a game writes much less to your drive. A repeated start of GTA VI wrote 0.6 GB instead of 4.3.
 
 ### Controller
 
@@ -21,7 +21,7 @@ The first start of each game after this update takes longer, because its shaders
 ### Grand Theft Auto VI
 
 - It no longer needs `DS_GTA_SLOT_FIX=1`: about 30 starts without it on our Linux test machine all went through. If yours crashes near the start screen, set it and tell us.
-- It is still slow: about 10 to 14 frames a second in the opening films and about 9 on the boat on an RX 9070 XT.
+- It is still slow: about 10 to 11 frames a second in the opening films and about 9 on the boat on an RX 9070 XT.
 - Stops of about two seconds that came up again and again are fixed. Some shorter ones are left.
 - If the picture turns white or people have no faces, the game's files are being read too slowly. We still see that when our test machine's SSD drops to about 50 MB/s for some minutes.
 
