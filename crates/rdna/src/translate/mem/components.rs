@@ -237,6 +237,59 @@ fn pack_unorm(tr: &mut T, v: Word, power_of_two: Word) -> R<Word> {
     e(tr.b.i_sub(u, None, rounded, down))
 }
 
+/// An f32's bits as an unsigned small float: 5 exponent bits and `mantissa` more (6 in an
+/// 11-bit component, 5 in a 10-bit one). Rounded to nearest even; negative values are 0, a
+/// finite value past the range is the largest one (as `f_to_half_sat`), infinity and NaN stay.
+/// In integers but for the denormals, so that no fast-math rule touches NaN or infinity.
+/// `emu::f32_to_small_float` is the same rule.
+fn pack_small_float(tr: &mut T, v: Word, mantissa: Word) -> R<Word> {
+    let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
+    let (zero, one, k23, k31) = (tr.u(0), tr.u(1), tr.u(23), tr.u(31));
+    let magnitude = tr.u(0x7FFF_FFFF);
+    let infinity = tr.u(0x7F80_0000);
+    let a = e(tr.b.bitwise_and(u, None, v, magnitude))?;
+    // The largest value: exponent 30, all mantissa bits set.
+    let drop = e(tr.b.i_sub(u, None, k23, mantissa))?;
+    let past = tr.u(0x4780_0000);
+    let unit = e(tr.b.shift_left_logical(u, None, one, drop))?;
+    let largest = e(tr.b.i_sub(u, None, past, unit))?;
+    let c = tr.glsl2(u, GLOp::UMin, a, largest)?;
+    // Normal values: rebias the exponent (127 to 15), round the dropped bits.
+    let bias = tr.u(112 << 23);
+    let n = e(tr.b.i_sub(u, None, c, bias))?;
+    let odd = e(tr.b.shift_right_logical(u, None, n, drop))?;
+    let odd = e(tr.b.bitwise_and(u, None, odd, one))?;
+    let half = e(tr.b.shift_right_logical(u, None, unit, one))?;
+    let below = e(tr.b.i_sub(u, None, half, one))?;
+    let n = e(tr.b.i_add(u, None, n, below))?;
+    let n = e(tr.b.i_add(u, None, n, odd))?;
+    let n = e(tr.b.shift_right_logical(u, None, n, drop))?;
+    // Denormals: a whole number of 2^-(14 + mantissa); rounding up to 2^mantissa gives the
+    // smallest normal value's bits.
+    let scale = tr.u(127 + 14);
+    let scale = e(tr.b.i_add(u, None, scale, mantissa))?;
+    let scale = e(tr.b.shift_left_logical(u, None, scale, k23))?;
+    let scale = tr.to_f(scale)?;
+    let x = tr.to_f(c)?;
+    let d = e(tr.b.f_mul(f, None, x, scale))?;
+    let d = tr.glsl1(f, GLOp::RoundEven, d)?;
+    let d = e(tr.b.convert_f_to_u(u, None, d))?;
+    let smallest = tr.u(113 << 23);
+    let denormal = e(tr.b.u_less_than(bt, None, c, smallest))?;
+    let r = e(tr.b.select(u, None, denormal, d, n))?;
+    let inf = e(tr.b.shift_left_logical(u, None, k31, mantissa))?;
+    let is_inf = e(tr.b.i_equal(bt, None, a, infinity))?;
+    let r = e(tr.b.select(u, None, is_inf, inf, r))?;
+    let negative = e(tr.b.shift_right_logical(u, None, v, k31))?;
+    let negative = e(tr.b.i_not_equal(bt, None, negative, zero))?;
+    let r = e(tr.b.select(u, None, negative, zero, r))?;
+    let quiet = e(tr.b.shift_left_logical(u, None, one, mantissa))?;
+    let quiet = e(tr.b.shift_right_logical(u, None, quiet, one))?;
+    let nan = e(tr.b.bitwise_or(u, None, inf, quiet))?;
+    let is_nan = e(tr.b.u_greater_than(bt, None, a, infinity))?;
+    e(tr.b.select(u, None, is_nan, nan, r))
+}
+
 /// Converts a register value to a raw component (`bits` wide).
 pub(super) fn pack_component(tr: &mut T, v: Word, bits_: u32, num: Num) -> R<Word> {
     let u = tr.t.u32;
@@ -291,6 +344,10 @@ pub(super) fn pack_component(tr: &mut T, v: Word, bits_: u32, num: Num) -> R<Wor
             16 => {
                 let x = tr.to_f(v)?;
                 crate::translate::alu::f_to_half_sat(tr, x)?
+            }
+            11 | 10 => {
+                let mantissa = tr.u(bits_ - 5);
+                pack_small_float(tr, v, mantissa)?
             }
             _ => {
                 tr.warn(format!("float buffer store component of {bits_} bits unsupported"));
@@ -394,6 +451,15 @@ pub(super) fn store_formatted_rt(tr: &mut T, var: Word, addr: Word, vals: &[Word
         let h = crate::translate::alu::f_to_half_sat(tr, x)?;
         let is16 = e(tr.b.i_equal(bt, None, wk, k16))?;
         let fl = e(tr.b.select(u, None, is16, h, v))?;
+        // (10 and 11 bits: the unsigned small floats. The mantissa's width is clamped for the
+        // other widths, whose value is not taken.)
+        let (k5m, k6m, k10, k11) = (tr.u(5), tr.u(6), tr.u(10), tr.u(11));
+        let is11 = e(tr.b.i_equal(bt, None, wk, k11))?;
+        let is10 = e(tr.b.i_equal(bt, None, wk, k10))?;
+        let mantissa = e(tr.b.select(u, None, is11, k6m, k5m))?;
+        let small = pack_small_float(tr, v, mantissa)?;
+        let is_small = e(tr.b.logical_or(bt, None, is11, is10))?;
+        let fl = e(tr.b.select(u, None, is_small, small, fl))?;
         // By the class (0 UNORM, 1 SNORM, 2 USCALED, 3 SSCALED, 4 UINT, 5
         // SINT, 6 FLOAT).
         let mut raw = v;

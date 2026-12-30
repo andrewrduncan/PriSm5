@@ -356,10 +356,32 @@ fn to_component(v: u32, w: u32, num: Num) -> u32 {
         Num::Float => match w {
             32 => v,
             16 => f32_to_half(f(v)) as u32,
+            11 | 10 => f32_to_small_float(v, w - 5),
             _ => v,
         },
     };
     r & mask
+}
+
+/// An f32's bits as an unsigned small float with `mantissa` mantissa bits: the translator's
+/// `pack_small_float`.
+fn f32_to_small_float(v: u32, mantissa: u32) -> u32 {
+    let x = f(v);
+    if x.is_nan() {
+        return 31 << mantissa | 1 << (mantissa - 1);
+    }
+    if v >> 31 != 0 {
+        return 0;
+    }
+    if x.is_infinite() {
+        return 31 << mantissa;
+    }
+    // The largest finite value, then the nearest multiple of the value's last place.
+    let one = (1u64 << mantissa) as f64;
+    let x = (x as f64).min(32768.0 * (2.0 - 1.0 / one));
+    let exponent = if x < 2f64.powi(-14) { -14 } else { x.log2().floor() as i32 };
+    let steps = (x / 2f64.powi(exponent) * one).round_ties_even() as u32;
+    ((exponent + 14) as u32) * (1 << mantissa) + steps
 }
 
 /// Splits a raw element (dwords) into register values per format: (values,
@@ -3805,6 +3827,27 @@ mod volume_tests {
         assert_eq!(to_component(0.5f32.to_bits(), 10, Num::Unorm), 512);
         assert_eq!(to_component(0.5f32.to_bits(), 8, Num::Unorm), 128);
         assert_eq!(to_component(f32::NAN.to_bits(), 10, Num::Unorm), 0);
+    }
+
+    /// 11- and 10-bit float components: every value goes back to its own bits, halfway values
+    /// round to even, and values outside the range follow the rule.
+    #[test]
+    fn small_float_components_round_and_saturate() {
+        for (w, mantissa) in [(11u32, 6u32), (10, 5)] {
+            for raw in 0..31u32 << mantissa {
+                assert_eq!(to_component(from_component(raw, w, Num::Float), w, Num::Float), raw, "{w} bits, {raw:#x}");
+            }
+            let largest = (31 << mantissa) - 1;
+            let last = 1.0 / (1u32 << mantissa) as f32;
+            for (x, want) in [
+                (0.0, 0), (-0.0, 0), (-1.0, 0), (f32::NEG_INFINITY, 0), (1e9, largest), (f32::MAX, largest),
+                (f32::INFINITY, 31 << mantissa), (1.0, 15 << mantissa),
+                (1.0 + last / 2.0, 15 << mantissa), (1.0 + last * 1.5, (15 << mantissa) + 2),
+            ] {
+                assert_eq!(to_component(x.to_bits(), w, Num::Float), want, "{w} bits, {x}");
+            }
+            assert!(f(from_component(to_component(f32::NAN.to_bits(), w, Num::Float), w, Num::Float)).is_nan());
+        }
     }
 
     /// Formatted-store components: integers saturate to the width, scaled formats store as
