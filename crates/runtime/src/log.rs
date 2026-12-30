@@ -253,6 +253,27 @@ pub fn try_flush() {
     put(f, spare);
 }
 
+/// The waiting lines to the file from a signal handler that ends the process: takes and frees no
+/// memory (the thread may have been in the allocator), and gives up after 50 ms on a lock that is
+/// held (it may be this thread's). Without it the last quarter second is lost, which is what led to
+/// the crash.
+#[cfg(unix)]
+pub fn flush_at_crash() {
+    for _ in 0..50 {
+        if let Some(mut sink) = SINK.try_lock()
+            && let Some(mut waiting) = PENDING.try_lock()
+        {
+            if let (Some((f, _)), Some(lines)) = (sink.as_mut(), waiting.as_mut()) {
+                let _ = f.write_all(lines);
+                lines.clear();
+            }
+            return;
+        }
+        let t = libc::timespec { tv_sec: 0, tv_nsec: 1_000_000 };
+        unsafe { libc::nanosleep(&t, std::ptr::null_mut()) };
+    }
+}
+
 /// `lines` to `f`, emptied for its next use (one that grew far is given back).
 fn put(f: &mut impl Write, lines: &mut Vec<u8>) {
     if !lines.is_empty() {
