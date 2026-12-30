@@ -25,8 +25,8 @@ can make, so this is done by hand, once.
   ```
 
   Python 3 (`python3`, macOS's own) writes the notices.
-- A build takes about 3 GB of disk space while it runs (it is removed afterwards) and up to
-  six compiles at a time.
+- A build takes several GB of disk space while it runs (it is removed afterwards) and up to six
+  compiles at a time. The job stops with a message when less than 15 GB are free.
 
 ## Register
 
@@ -48,6 +48,16 @@ can make, so this is done by hand, once.
    ```sh
    ./svc.sh install
    ./svc.sh start
+   ```
+
+   The service starts at login but not again after a crash. To have macOS restart it, stop it, add
+   this to `~/Library/LaunchAgents/actions.runner.andrewrduncan-PriSm5.mac-mini.plist` and start it:
+
+   ```xml
+   <key>KeepAlive</key>
+   <dict><key>SuccessfulExit</key><false/></dict>
+   <key>ThrottleInterval</key>
+   <integer>60</integer>
    ```
 
 4. Check: Settings > Actions > Runners shows `mac-mini` as Idle. Then Actions > Release packages
