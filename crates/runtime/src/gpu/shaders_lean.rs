@@ -2255,10 +2255,10 @@ mod bench {
     fn bench_cold_stage_parts() {
         crate::mem::reserve_guest_range().unwrap();
         // Block edges, relocation-window edges, alignment refusal and unmapped tails.
-        let edge = 0x7d00_0000 + ::platform::guestspace::WINDOW - 16;
+        let edge = crate::mem::GUEST_BASE + 0x7d00_0000 + ::platform::guestspace::WINDOW - 16;
         let values: Vec<u32> = (0..513).map(|i| i * 17 + 3).collect();
         put(edge, &values);
-        let hole = 0x7f00_0000u64;
+        let hole = crate::mem::GUEST_BASE + 0x7f00_0000;
         put(hole, &[17]);
         for (addr, n) in [(edge, 0), (edge, 1), (edge, 4), (edge, 8), (edge, 33), (edge, 513),
                           (edge + 1, 4), (hole + crate::mem::PAGE - 4, 2), (hole + crate::mem::PAGE, 4)] {
