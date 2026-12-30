@@ -98,22 +98,57 @@ fn note_read(i: u64, stored: usize) {
     }
 }
 
-/// `DS_ZAR_READ_AHEAD` (1; a startup switch): 0 tells the system to read only what is asked for of an
-/// archive. It reads ahead of every read otherwise, on btrfs up to 4 MiB, though the loader knows the
-/// pieces it needs: GTA VI asked for 11.8 GiB on the way to the boat and the drive delivered 26.5, on
-/// a drive that gave 50 MiB/s then.
-fn reads_ahead() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_ZAR_READ_AHEAD").ok().as_deref() != Some("0"))
+/// `DS_ZAR_READ_AHEAD` (1; a startup switch): how far the system may read ahead in an archive. 1: at
+/// every read, as it does by itself, on btrfs up to 4 MiB; 0: never; 2: from the fourth read of a row
+/// on, each beginning where the last one of its thread ended. The loader knows the pieces it needs: GTA
+/// VI asked for 11.8 GiB on the way to the boat and the drive delivered 26.5, on a drive that gave
+/// 50 MiB/s then. Without any reading ahead long rows take twice as long.
+fn read_ahead() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| read_ahead_mode(std::env::var("DS_ZAR_READ_AHEAD").ok().as_deref()))
 }
 
-/// A handle for the archive's pieces.
-fn open_for_pieces(path: &Path) -> io::Result<File> {
-    let f = File::open(path)?;
-    if !reads_ahead() {
-        only_what_is_asked(&f);
+fn read_ahead_mode(v: Option<&str>) -> u8 {
+    match v {
+        Some("0") => 0,
+        Some("2") => 2,
+        _ => 1,
     }
-    Ok(f)
+}
+
+/// A row this long goes through a handle that reads ahead (mode 2).
+const ROW: u32 = 3;
+
+/// Reads of a thread one after the other: where the last ended, and how many before the next one began
+/// where the one before them ended.
+#[derive(Clone, Copy, Default)]
+struct Row {
+    end: u64,
+    before: u32,
+}
+
+impl Row {
+    /// Notes a read of `len` bytes at `at`; whether it goes on a row of `ROW` reads.
+    fn goes_on(&mut self, at: u64, len: usize) -> bool {
+        self.before = if at == self.end { self.before.saturating_add(1) } else { 0 };
+        self.end = at + len as u64;
+        self.before >= ROW
+    }
+}
+
+/// Whether the read of `len` bytes at `at` takes a handle that reads ahead.
+fn ahead_for(at: u64, len: usize) -> bool {
+    thread_local!(static ROW_OF: std::cell::Cell<Row> = const { std::cell::Cell::new(Row { end: 0, before: 0 }) });
+    match read_ahead() {
+        0 => false,
+        2 => ROW_OF.with(|c| {
+            let mut r = c.get();
+            let on = r.goes_on(at, len);
+            c.set(r);
+            on
+        }),
+        _ => true,
+    }
 }
 
 /// The system reads nothing ahead through this handle (a hint, Linux only: refused, it goes on as before).
@@ -312,7 +347,7 @@ pub struct ZarArchive {
     size: u64,
     /// The archive file's write time (its entries' own: the format keeps none).
     modified: Option<std::time::SystemTime>,
-    handles: Mutex<Vec<File>>,
+    handles: [Mutex<Vec<File>>; 2],
     data_off: u64,
     data_size: u64,
     records: Vec<OffsetRecord>,
@@ -549,8 +584,7 @@ impl ZarArchive {
             path: path.to_path_buf(),
             size,
             modified: md.modified().ok(),
-            // (Not this one: it read the headers without the hint `open_for_pieces` gives.)
-            handles: Mutex::new(vec![]),
+            handles: [Mutex::new(vec![]), Mutex::new(vec![f])],
             data_off: sec[0].0,
             data_size: sec[0].1,
             records,
@@ -621,16 +655,24 @@ impl ZarArchive {
         out
     }
 
-    fn with_handle<T>(&self, bytes: usize, f: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
-        let h = self.handles.lock().unwrap().pop();
+    fn with_handle<T>(&self, at: u64, bytes: usize, f: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
+        let ahead = ahead_for(at, bytes);
+        let handles = &self.handles[ahead as usize];
+        let h = handles.lock().unwrap().pop();
         let h = match h {
             Some(h) => h,
-            None => open_for_pieces(&self.path)?,
+            None => {
+                let h = File::open(&self.path)?;
+                if !ahead {
+                    only_what_is_asked(&h);
+                }
+                h
+            }
         };
         let started = std::time::Instant::now();
         let r = f(&h);
         cost(0, started, if r.is_ok() { bytes } else { 0 });
-        let mut pool = self.handles.lock().unwrap();
+        let mut pool = handles.lock().unwrap();
         if pool.len() < HANDLES {
             pool.push(h);
         }
@@ -655,10 +697,10 @@ impl ZarArchive {
         let at = self.data_off + off;
         note_read(i, stored);
         if codec == STORED_CODEC && stored == BLOCK {
-            return self.with_handle(BLOCK, |h| { note_order(at, out.len()); SeekReadExact::seek_read_exact(h, out, at) });
+            return self.with_handle(at, BLOCK, |h| { note_order(at, out.len()); SeekReadExact::seek_read_exact(h, out, at) });
         }
         let mut src = vec![0u8; stored];
-        self.with_handle(stored, |h| { note_order(at, stored); SeekReadExact::seek_read_exact(h, &mut src, at) })?;
+        self.with_handle(at, stored, |h| { note_order(at, stored); SeekReadExact::seek_read_exact(h, &mut src, at) })?;
         decode(&src, codec, out)
     }
 
@@ -685,7 +727,7 @@ impl ZarArchive {
         STORED.with(|b| -> io::Result<()> {
             let mut src = b.borrow_mut();
             src.resize(len, 0);
-            self.with_handle(len, |h| { note_order(self.data_off + start, len); SeekReadExact::seek_read_exact(h, &mut src[..len], self.data_off + start) })?;
+            self.with_handle(self.data_off + start, len, |h| { note_order(self.data_off + start, len); SeekReadExact::seek_read_exact(h, &mut src[..len], self.data_off + start) })?;
             let src = &src[..len];
             if let Some(gpu) = gpu.filter(|_| spans.iter().any(|s| s.2 == GDEFLATE_CODEC)) {
                 let mut i = 0;
@@ -2021,6 +2063,15 @@ mod order_tests {
             assert!(out == data[at..at + len], "{at}+{len}");
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn only_the_fourth_read_of_a_row_reads_ahead() {
+        let mut r = Row::default();
+        let reads = [(100, 10), (110, 5), (115, 5), (120, 5), (125, 5), (131, 5), (136, 1), (100, 10)];
+        let told: Vec<bool> = reads.into_iter().map(|(at, len)| r.goes_on(at, len)).collect();
+        assert_eq!(told, [false, false, false, true, true, false, false, false]);
+        assert_eq!([None, Some("0"), Some("1"), Some("2"), Some("x")].map(read_ahead_mode), [1, 0, 1, 2, 1]);
     }
 
     #[test]
