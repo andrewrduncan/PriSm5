@@ -30,7 +30,7 @@ impl Store {
     pub fn inventory(&self)->io::Result<Vec<Version>> {
         let mut out=Vec::new();
         for s in self.versions()? {
-            let archives=s.index.locations.values().map(move |l|s.archive_path(l)).collect::<io::Result<BTreeSet<_>>>()?;
+            let archives=s.index.locations.values().map(|l|s.archive_path(l)).collect::<io::Result<BTreeSet<_>>>()?;
             let mut bytes=0u64;let mut modified_ns=0u64;
             for p in archives {
                 let m=fs::symlink_metadata(p)?;
