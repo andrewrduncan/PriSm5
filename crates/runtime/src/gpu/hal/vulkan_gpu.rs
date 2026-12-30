@@ -720,6 +720,9 @@ impl GpuBackend for Vulkan {
         use crate::gpu::vk::limit::Class;
         mem.fits_video(size, if texture { Class::Texture } else { Class::Frame })
     }
+    fn image_fits_free_room(mem: &Self::ImageMemory, size: u64) -> bool {
+        mem.fits_free_room(size)
+    }
     fn refusal_answered() -> bool {
         crate::gpu::slab::refusal_answered()
     }

@@ -26895,14 +26895,19 @@ impl Exec {
         if self.held || self.deferred || self.stopped {
             return;
         }
-        let out = super::images::wants_move_out();
-        let key = if out { None } else { super::images::written_to_promote() };
-        if !out && key.is_none() {
+        let test = super::images::place_test_next();
+        // (The two rules rest while the measurement holds images: the move back brought one home at
+        // every flip the measurement had nothing to move, and it went out again at the next.)
+        let measuring = test.is_some() || super::tune::place_out_mib() != 0;
+        let out = !measuring && super::images::wants_move_out();
+        let key = if out || measuring { None } else { super::images::written_to_promote() };
+        let room = !out && key.is_none() && !measuring && super::images::wants_room_moves();
+        if !out && key.is_none() && test.is_none() && !room {
             return;
         }
         // (Another recorder's batch is open: not worth the wait for our own.)
         if EXEC_GENS.lock().iter().any(|g| !std::sync::Arc::ptr_eq(g, &self.open_gen.shared) && g.load(Ordering::SeqCst) != u64::MAX) {
-            if !out {
+            if key.is_some() {
                 super::images::promote_put_off();
             }
             return;
@@ -26911,6 +26916,15 @@ impl Exec {
         self.flush_for(if out { "images to system memory" } else { "image to video memory" });
         if self.stopped {
             return;
+        }
+        if let Some((key, away)) = test {
+            if let Err(e) = super::images::with(|im| im.place_test_move(key, away)) {
+                self.report(format!("images: moving image {:#x} for `place_out_mib`: {e}", key.base));
+            }
+            return;
+        }
+        if room {
+            return super::images::move_into_room();
         }
         let Some(key) = key else { return super::images::move_out_written() };
         if let Err(e) = super::images::with(|im| im.promote_image(key)) {
