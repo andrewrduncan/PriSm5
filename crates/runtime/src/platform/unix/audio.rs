@@ -14,9 +14,9 @@ static READY: AtomicBool = AtomicBool::new(false);
 static SERVER: AtomicBool = AtomicBool::new(false);
 
 /// Whether the sound server is asked: not when `SDL_AUDIO_DRIVER` names something else for the
-/// sound (`dummy`: a silent run) or with `DS_SOUND_SERVER=0` (SDL, as before).
+/// sound (`dummy`: a silent run; the first of a list counts) or with `DS_SOUND_SERVER=0` (SDL, as before).
 fn wants_server(driver: Option<&str>, switch: Option<&str>) -> bool {
-    switch != Some("0") && matches!(driver, None | Some("" | "pipewire" | "pulseaudio"))
+    switch != Some("0") && matches!(driver.and_then(|d| d.split(',').next()), None | Some("" | "pipewire" | "pulseaudio"))
 }
 
 /// Called once on the main thread. SDL audio stays initialized until process exit because
@@ -361,6 +361,7 @@ mod tests {
     #[test]
     fn a_run_told_to_be_silent_does_not_ask_the_sound_server() {
         assert!(wants_server(None, None) && wants_server(Some("pipewire"), Some("1")));
+        assert!(wants_server(Some("pipewire,pulseaudio"), None) && !wants_server(Some("alsa,pulseaudio"), None));
         assert!(!wants_server(Some("dummy"), None) && !wants_server(Some("alsa"), None) && !wants_server(None, Some("0")));
     }
 
