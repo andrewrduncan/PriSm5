@@ -30,8 +30,8 @@ impl Store {
     pub fn inventory(&self)->io::Result<Vec<Version>> {
         let mut out=Vec::new();
         for s in self.versions()? {
-            let archives=s.index.locations.values().map(|l|s.archive_path(l)).collect::<io::Result<BTreeSet<_>>>()?;
-            let mut bytes=0u64;let mut modified_ns=0;
+            let archives=s.index.locations.values().map(move |l|s.archive_path(l)).collect::<io::Result<BTreeSet<_>>>()?;
+            let mut bytes=0u64;let mut modified_ns=0u64;
             for p in archives {
                 let m=fs::symlink_metadata(p)?;
                 if !m.is_file(){return Err(invalid("shader archive is not a regular file"));}
@@ -67,7 +67,7 @@ impl Store {
         let lease=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.root.join(&self.index.title).join(".wave-cleanup.lock"))?;
         lease.lock()?;
         let stores=self.versions()?;
-        let previous=stores.iter().flat_map(|s|s.index.locations.values().map(|l|s.archive_path(l))).collect::<io::Result<BTreeSet<_>>>()?;
+        let previous=stores.iter().flat_map(|s|s.index.locations.values().map(move |l|s.archive_path(l))).collect::<io::Result<BTreeSet<_>>>()?;
         self.index=self.reopen()?.index;
         let keep_waves=self.index.waves.iter().filter(|w|w.scope==scope).cloned().collect::<Vec<_>>();
         let stage=self.dir().join(format!(".wave-cleanup-{}",std::process::id()));
