@@ -22,6 +22,7 @@ pub(crate) const PREPARATION_ENV: &[&str] = &[
     "DS_WAIT_IDLE", "DS_PIXEL_INTERLOCK",
     "DS_BATCH_CS",
     "DS_BVH_MISS",
+    "DS_CUBE_TABLES",
     "DS_DEPTH_SIDE",
     "DS_DUAL_SOURCE",
     "DS_GPU_DATA_LOADS",

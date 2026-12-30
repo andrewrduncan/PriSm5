@@ -4811,6 +4811,9 @@ pub fn prep_parts_line() -> String {
     let mut s = lean::status() + &tmpl_census_line();
     s.push_str(&table_laps_line());
     s.push_str(&dim0_table_line());
+    if cube_tables() {
+        s.push_str(&format!("    cube tables: {} preparations held textures and no cube\n", CUBE_TABLES_FLAT.load(std::sync::atomic::Ordering::Relaxed)));
+    }
     for (k, name) in ["vertex", "pixel", "compute", "compute, indirect dispatches", "pixel with image tables (from the plan on)"].iter().enumerate() {
         let v: Vec<u64> = PREP_PARTS[k].iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
         let n = v[PREP_PARTS_N];
@@ -7980,6 +7983,17 @@ fn key_table_spec(key: u64, insts: &[rdna::Inst], plan: &Plan, spec: &mut Spec) 
             }
         }
     }
+    // (Versions learned from a table without a cube are led to the cubes' one.)
+    if cube_tables() {
+        for (r, resource) in spec.resources.iter_mut().enumerate() {
+            if let ResSpec::Image { dim, .. } = resource
+                && !matches!(dim, ImageDim::Cube | ImageDim::CubeArray)
+                && plan.resources.get(r).is_some_and(|x| x.kind == ResKind::ImageTable && !x.written)
+                && table_keyed(key, insts, plan, r).0 == Some(ImageDim::Cube) {
+                *dim = ImageDim::Cube;
+            }
+        }
+    }
 }
 
 /// `key_learned`; `many`: `formats_at_run_time`. Specs learned without it held whatever lay in the
@@ -8692,7 +8706,8 @@ fn table_keyed(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> (O
     }
     let resource = &plan.resources[r];
     let d1 = table_dim_keys() && resource.kind == ResKind::ImageTable && !resource.written && !mixed_image_table(plan, r);
-    let k = (table_keyed_dim(mask, d1), any && sampled);
+    let cube = cube_tables() && any && sampled && resource.kind == ResKind::ImageTable && !resource.written && cubes_alone(mask);
+    let k = (if cube { Some(ImageDim::Cube) } else { table_keyed_dim(mask, d1) }, any && sampled);
     KEYED.with(|m| m.borrow_mut().insert((plan_key, r), k));
     k
 }
@@ -8702,6 +8717,47 @@ fn table_keyed(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> (O
 fn table_dim_keys() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_TABLE_DIM_KEYS").ok().as_deref() != Some("0"))
+}
+
+/// A table its program samples as cubes alone is keyed as cubes, and what is no cube in it is none
+/// there, as it already is beside one cube (`DS_CUBE_TABLES=0`: the first other texture leads a
+/// table without a cube, as before 2026-12-30). Each kind of texture was a translation of its own:
+/// GTA VI's lighting program of 24,916 words (two such tables) was made 39 times in play in 30
+/// starts, 2.1 s each, with everything behind it waiting. One pair of starts, 150 s of its boat:
+/// seven such builds and five stops of 2.3 to 2.8 s without this, none with it, pictures alike.
+/// A table without a cube reads 0 (`note_cube_table` names them). No bit in the key: the
+/// dimension is the key's own.
+fn cube_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CUBE_TABLES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether instructions of these DIM fields (a bit each) are cubes' alone.
+fn cubes_alone(mask: u8) -> bool {
+    mask == 1 << 3
+}
+
+/// The dimension of a keyed table's view, led by an entry of dimension `first`: the key, but a
+/// table of cube arrays keeps theirs (a cube instruction picks their slice).
+fn keyed_table_view(key: ImageDim, first: ImageDim) -> ImageDim {
+    if key == ImageDim::Cube { first } else { key }
+}
+
+/// Preparations of tables keyed as cubes that held textures and no cube.
+static CUBE_TABLES_FLAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts such a table, and names the first 16 of a program and slot.
+fn note_cube_table(read: &[Option<Tsharp>], resource: usize, program: u64) {
+    if read.iter().flatten().any(|t| matches!(t.dim(), Some(ImageDim::Cube | ImageDim::CubeArray))) { return; }
+    let Some((entry, t)) = read.iter().enumerate().find_map(|(i, t)| t.as_ref().map(|t| (i, t))) else { return };
+    CUBE_TABLES_FLAT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static SEEN: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock();
+    if seen.len() < 16 && !seen.contains(&(program, resource)) {
+        seen.push((program, resource));
+        crate::info!("cube table without a cube: program {program:#x}, resource {resource}, {} entries, entry {entry} at {:#x}, {}x{}x{}, format {}, type {}: none there",
+            read.len(), t.base, t.width, t.height, t.depth, t.format, t.ty);
+    }
 }
 
 fn table_keyed_dim(mask: u8, d1: bool) -> Option<ImageDim> {
@@ -8753,6 +8809,7 @@ fn keyed_table_fits(key: ImageDim, bound: Option<ImageDim>, inst: ImageDim) -> b
     match key {
         ImageDim::D1 => matches!(bound, Some(ImageDim::D1 | ImageDim::D1Array)),
         ImageDim::D2 | ImageDim::D2Array => matches!(bound, Some(ImageDim::D2 | ImageDim::D2Array)),
+        ImageDim::Cube => matches!(bound, Some(ImageDim::Cube | ImageDim::CubeArray)),
         _ => false,
     }
 }
@@ -11579,7 +11636,7 @@ fn table_picks_of(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, sto
     for t in read {
         let usable = t.as_ref().is_some_and(|t| {
             let Some((fd, ff)) = first else { return false };
-            fits(t) && (keyed.is_some() || t.dim() == Some(fd)) && num_class(t.format) == want_class.unwrap_or(num_class(ff))
+            fits(t) && (keyed.is_some_and(|k| k != ImageDim::Cube) || t.dim() == Some(fd)) && num_class(t.format) == want_class.unwrap_or(num_class(ff))
         });
         if !usable && stop && !(mixed && t.is_some()) {
             break;
@@ -11619,7 +11676,7 @@ fn descriptor_choices(raw: Vec<[u32; 8]>, res_dim: u8, facts: ImageFacts) -> Res
     if entries.iter().zip(&raw).any(|(e, d)| e.is_none() && *d != [0; 8]) {
         return Err("descriptor choice has an incompatible dimension or number class".into());
     }
-    let dim = facts.keyed.or(first.map(|x| x.0)).unwrap_or(facts.dim);
+    let dim = facts.keyed.map(|k| first.map_or(k, |f| keyed_table_view(k, f.0))).or(first.map(|x| x.0)).unwrap_or(facts.dim);
     let class = if facts.sampled { rdna::translate::NumClass::Float } else { first.map_or(rdna::translate::NumClass::Float, |x| num_class(x.1)) };
     Ok((entries, dim, class, order.unwrap_or(0)))
 }
@@ -11675,6 +11732,9 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
     if keyed == Some(ImageDim::D2) && inst == ImageDim::D1 {
         note_dim0_table(&read, i, addr);
     }
+    if keyed == Some(ImageDim::Cube) {
+        note_cube_table(&read, i, addr);
+    }
     #[cfg(test)]
     drop(table_read_part);
     let (mut entries, first) = table_picks_of(read, res.dim, facts, stop);
@@ -11687,7 +11747,7 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
         }
     }
     let (dim, class) = match (keyed, first) {
-        (Some(k), Some((_, format))) => (k, want_class.unwrap_or(num_class(format))),
+        (Some(k), Some((dim, format))) => (keyed_table_view(k, dim), want_class.unwrap_or(num_class(format))),
         (Some(k), None) => (k, want_class.unwrap_or(rdna::translate::NumClass::Float)),
         (None, Some((dim, format))) => (dim, num_class(format)),
         // Nothing but null T#s, which read 0 (records without a texture, such as
@@ -13279,6 +13339,30 @@ mod table_shape_tests {
                 eprintln!("captured table key: {hash:016x} slot{r} gpu_loads{gpu_loads}, D1/D2 variants identical");
             }
         }
+    }
+
+    #[test]
+    fn a_table_sampled_as_cubes_alone_binds_cubes_alone() {
+        let texture = |ty: u32| Tsharp::decode(&[0x2214_c000, 0x0380_0000, 0, (ty << 28) | 0x0090_0fac, 0, 0x0070_0000, 0, 0]);
+        let (one, flat, cube) = (texture(8), texture(9), texture(11));
+        assert!(cubes_alone(8) && ![0, 1, 2, 9, 10, 40].iter().any(|&m| cubes_alone(m)), "one other instruction keeps the old rule");
+        let run = |keyed, read: &[Option<Tsharp>], stop| {
+            let facts = ImageFacts { keyed, sampled: true, dim: ImageDim::Cube, mixed: false };
+            let (e, first) = table_picks_of(read.to_vec(), 3, facts, stop);
+            (e.iter().map(Option::is_some).collect::<Vec<_>>(), first.map(|f| f.0))
+        };
+        let key = Some(ImageDim::Cube);
+        // Without a cube: the first texture led and named the version; keyed, all are none.
+        assert_eq!(run(None, &[Some(one), None], false), (vec![true, false], Some(ImageDim::D1)));
+        assert_eq!(run(None, &[Some(flat), None], false), (vec![true, false], Some(ImageDim::D2)));
+        assert_eq!(run(key, &[Some(one), Some(flat), None], false), (vec![false; 3], None));
+        // With one: the same as before, in both ways of ending.
+        for stop in [false, true] {
+            for read in [vec![Some(flat), Some(cube), None], vec![Some(cube), Some(one), Some(cube)], vec![Some(cube); 3]] {
+                assert_eq!(run(key, &read, stop), run(None, &read, stop), "{stop}");
+            }
+        }
+        assert_eq!((keyed_table_view(ImageDim::Cube, ImageDim::CubeArray), keyed_table_view(ImageDim::D2, ImageDim::D1)), (ImageDim::CubeArray, ImageDim::D2));
     }
 
     #[test]
