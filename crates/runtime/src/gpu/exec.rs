@@ -9393,9 +9393,29 @@ static BAR_RING_BYTES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// slot's video-memory ring had no room left (`tune ring_vram`).
 static RING_FALLBACK: AtomicU64 = AtomicU64::new(0);
 
-/// The size of ring `which` (0 system memory, 1 video memory).
-fn ring_seg(which: usize) -> u64 {
-    if which == 1 { RING_VRAM_SEG } else { RING_SEG }
+/// Kept free in a small ring (`tune ring_stock`) when a command's room is looked at: what it puts
+/// there besides its stages' data (a mesh draw's record, a draw run of one with its table), which
+/// has no way out when the ring is full (`Exec::reserve` starts the next batch before).
+const SMALL_RING_KEEP: u64 = 4 << 10;
+
+/// Whether a system-memory ring of `size` bytes with `used` taken has room for a command's `need`.
+fn ring_fits(used: u64, align: u64, need: u64, size: u64) -> bool {
+    let keep = if size < RING_SEG { SMALL_RING_KEEP } else { 0 };
+    used.next_multiple_of(align) + need + keep <= size
+}
+
+#[cfg(test)]
+#[test]
+fn a_small_ring_keeps_room_for_what_follows_a_commands_data() {
+    let small = super::segreserve::SMALL_RING;
+    assert!(ring_fits(0, 256, small - SMALL_RING_KEEP, small));
+    assert!(!ring_fits(0, 256, small - SMALL_RING_KEEP + 1, small));
+    assert!(!ring_fits(1, 256, small - SMALL_RING_KEEP, small));
+    // A draw run of one draw with its table, and a mesh draw's record, fit in what is kept.
+    let run = 16 + 4 * (5 + rdna::translate::BATCH_DRAW_ENTRY_DWORDS as u64);
+    assert!(2 * (run + 256) + 4 * rdna::translate::mesh::NGG_TRI_RECORD as u64 + 256 <= SMALL_RING_KEEP);
+    // As before with a ring of the usual size.
+    assert!(ring_fits(0, 256, RING_SEG, RING_SEG) && !ring_fits(1, 256, RING_SEG, RING_SEG));
 }
 /// Descriptor pool of a slot: sets, then descriptors of each POOL_TYPES type.
 const POOL_LIMITS: [u32; 6] = [4096, 32768, 8192, 2048, 8192, 4096];
@@ -16375,6 +16395,8 @@ struct Slot {
     /// The SGPR data rings (RING_SEG each): system memory and video memory
     /// (allocated when `tune ring_vram` first chooses it).
     rings: [Option<(hal::Buffer, *mut u8)>; 2],
+    /// Bytes of the one in system memory (`segreserve::take_ring`).
+    ring_bytes: u64,
     /// Front end 2's write-back counters copied before and after each of
     /// the batch's write-backs (`seg_stamps`; WB_COUNTS records, made on
     /// first use).
@@ -16822,11 +16844,11 @@ impl Slot {
             };
             // SGPR data in system memory: a copy in video memory, read by
             // every invocation, made no measurable difference (`tune ring_vram`).
-            let (ring, _mem, ring_ptr) = super::segreserve::take(super::segreserve::RINGS)?;
+            let (ring, ring_ptr, ring_bytes) = super::segreserve::take_ring()?;
             SLOT_MEM[0].fetch_add(1, Ordering::Relaxed);
-            SLOT_MEM[5].fetch_add(RING_SEG, Ordering::Relaxed);
+            SLOT_MEM[5].fetch_add(ring_bytes, Ordering::Relaxed);
             if ringcheck::fill() {
-                for k in 0..RING_SEG / 8 {
+                for k in 0..ring_bytes / 8 {
                     unsafe { (::platform::guestspace::host(ring_ptr as u64) as *mut u64).add(k as usize).write(ringcheck::FILL + 8 * k) };
                 }
             }
@@ -16856,6 +16878,7 @@ impl Slot {
                     hal::QueryPool::default()
                 },
                 rings: [Some((ring, ring_ptr)), None],
+                ring_bytes,
                 wb_counts: None,
                 snap: None,
                 snap_full: Vec::new(),
@@ -22761,7 +22784,7 @@ impl Exec {
         if ringcheck::on() && self.ring_used == [0; 2] {
             for (k, r) in self.slots[self.cur].rings.iter().enumerate() {
                 if let Some((_, ptr)) = *r {
-                    ringcheck::begin(ptr, ring_seg(k));
+                    ringcheck::begin(ptr, self.ring_seg(k));
                 }
             }
         }
@@ -30190,6 +30213,11 @@ impl Exec {
         Some((buf, at, bias))
     }
 
+    /// The size of the recording slot's ring `which` (0 system memory, 1 video memory).
+    fn ring_seg(&self, which: usize) -> u64 {
+        if which == 1 { RING_VRAM_SEG } else { self.slots[self.cur].ring_bytes }
+    }
+
     /// Allocates SGPR data space in the current slot's ring segment.
     fn ring_alloc(&mut self, which: usize, bytes: u64) -> Option<u64> {
         self.ring_alloc_at(which, bytes, self.ring_align)
@@ -30197,7 +30225,7 @@ impl Exec {
 
     /// `ring_alloc` at a multiple of `align`.
     fn ring_alloc_at(&mut self, which: usize, bytes: u64, align: u64) -> Option<u64> {
-        let seg = ring_seg(which);
+        let seg = self.ring_seg(which);
         let off = self.ring_used[which].next_multiple_of(align);
         if off + bytes > seg {
             return None;
@@ -30264,7 +30292,7 @@ impl Exec {
         }
         // (The system-memory ring decides: a command goes there when the
         // video-memory one has no room left, `bind_sgpr`.)
-        let others = self.ring_used[0].next_multiple_of(self.ring_align) + ring <= RING_SEG
+        let others = ring_fits(self.ring_used[0], self.ring_align, ring, self.slots[self.cur].ring_bytes)
             && (shadow == 0 || self.shadow_used + shadow <= self.slots[self.cur].shadow_cap || self.shadow_room(self.shadow_used + shadow));
         let pool = (0..6).all(|k| self.pool_use[k] + need[k] <= POOL_LIMITS[k]);
         // (Only the descriptor pool is full: the batch goes on in a further one of its slot.)
@@ -30274,6 +30302,15 @@ impl Exec {
             self.begin();
             if !self.recording {
                 return;
+            }
+            // (The new batch's ring is small and this command alone needs more: a large one, from here
+            // on this slot's. Nothing of the batch names the small one yet.)
+            let s = &mut self.slots[self.cur];
+            if self.ring_used[0] == 0 && s.ring_bytes < RING_SEG && !ring_fits(0, self.ring_align, ring, s.ring_bytes) {
+                if let Some(Ok((b, p, bytes))) = s.rings[0].map(super::segreserve::large_ring) {
+                    SLOT_MEM[5].fetch_add(bytes - s.ring_bytes, Ordering::Relaxed);
+                    (s.rings[0], s.ring_bytes) = (Some((b, p)), bytes);
+                }
             }
         }
         for k in 0..6 {
@@ -32904,7 +32941,7 @@ impl Exec {
         }
         // With `Spec::sgpr_pc` the whole ring, the stage adding its offset
         // (the binding then stays the same for the batch).
-        let (at, range) = if pc.is_some() { (0, ring_seg(which)) } else { (off, len) };
+        let (at, range) = if pc.is_some() { (0, self.ring_seg(which)) } else { (off, len) };
         // The open batched run's window when this command's data lies inside
         // it (its descriptors then match the run's), else one from here on.
         let wb = match &self.cs_run {
@@ -32932,7 +32969,7 @@ impl Exec {
     /// from `off` down to the uniform alignment, inside the ring segment.
     fn window_at(&self, which: usize, off: u64) -> u64 {
         let a = self.ubo_align;
-        (off / a * a).min((ring_seg(which) - SGPR_WINDOW_BYTES) / a * a)
+        (off / a * a).min((self.ring_seg(which) - SGPR_WINDOW_BYTES) / a * a)
     }
 
     /// Moves a command's uniform window (`Bound::window`) to `wb`.
