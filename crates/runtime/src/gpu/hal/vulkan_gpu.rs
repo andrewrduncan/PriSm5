@@ -883,7 +883,7 @@ fn build_compute(b: &ComputeBuild) -> Result<Built<vk::Pipeline, vk::PipelineLay
             // milliseconds, and waited for compiles of seconds.)
             let loads = via.binaries.is_some() || via.fail_on_compile || mode == CreateMode::Probe;
             let _source_trace = (!loads).then(|| crate::gpu::buildtrace::begin("native-with-gates", 'c', cache_key.unwrap_or(0), code.len()));
-            let _big = if loads { None } else { Some(crate::gpu::compile::native_permit(code.len())?) };
+            let _big = if loads { None } else { Some(crate::gpu::compile::native_permit(code.len(), program_hash.or(cache_key).unwrap_or(0))?) };
             let _permit = crate::gpu::compile::driver_permit();
             let _driver_trace = (!loads).then(|| crate::gpu::buildtrace::begin("driver", 'c', cache_key.unwrap_or(0), code.len()));
             match c.device.create_compute_pipelines(via.cache, &[ci], None) {
@@ -1169,7 +1169,7 @@ fn build_graphics_checked(
             let loads = via.binaries.is_some() || via.fail_on_compile;
             let words = b.stages.iter().map(|st| st.spirv.len()).sum();
             let _source_trace = (!loads).then(|| crate::gpu::buildtrace::begin("native-with-gates", 'g', hkey, words));
-            let _big = if loads { None } else { Some(crate::gpu::compile::native_permit(words)?) };
+            let _big = if loads { None } else { Some(crate::gpu::compile::native_permit(words, b.code_fingerprint)?) };
             let _permit = crate::gpu::compile::driver_permit();
             let _driver_trace = (!loads).then(|| crate::gpu::buildtrace::begin("driver", 'g', hkey, words));
             match c.device.create_graphics_pipelines(via.cache, &[gpci], None) {

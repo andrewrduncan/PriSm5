@@ -73,7 +73,13 @@ fn preparation() -> Option<bool> {
 }
 pub(super) fn pressure() -> bool { PRESSURE.load(std::sync::atomic::Ordering::Acquire) }
 pub(super) fn memory_short() { PRESSURE.store(true, std::sync::atomic::Ordering::Release); WAKE.notify_all(); }
-pub(super) fn new_set() { PRESSURE.store(false, std::sync::atomic::Ordering::Release); }
+pub(super) fn new_set() {
+    let s = STATE.lock();
+    // A new inventory cannot restart preparation beside a live large compiler or its waiter.
+    if !s.exclusive && !s.waiting.iter().any(|w| w.live_floor.is_some()) {
+        PRESSURE.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 pub(super) fn deferred(words: usize) -> bool {
     let ahead = preparation();
     ahead.is_some_and(|guess| (guess && words > SAFE_WORDS) || pressure())
@@ -95,6 +101,15 @@ fn need(words: usize, measured: bool) -> u64 {
     } else {
         BASE.saturating_add((words as u64).saturating_mul(if measured { 320 } else { 512 }))
     }
+}
+
+/// Live work is required for a picture. Use the observed whole-child peak plus one GiB;
+/// an unmeasured driver/size has no defensible peak and keeps the four-GiB start floor.
+fn live_floor(words: usize, measured: bool) -> u64 {
+    let peak = if cfg!(target_os="linux") && measured && words <= 2_069_912 {
+        Some(if words <= 1_572_441 { 2_109_153_280u64 } else { 8_227_745_792 })
+    } else { None };
+    peak.map_or(HARD_FREE, |p| (p + (1 << 30)).max(HARD_FREE))
 }
 
 #[derive(Default)]
@@ -161,6 +176,7 @@ struct Waiting {
     rank: usize,
     cap: usize,
     name: String,
+    live_floor: Option<u64>,
 }
 #[derive(Default)]
 struct State {
@@ -172,11 +188,16 @@ struct State {
 }
 impl State {
     fn first_fit(&self, free: Option<u64>, full: bool) -> Option<u64> {
+        let live_waits = self.waiting.iter().any(|w| w.live_floor.is_some());
         self.waiting
             .iter()
+            .filter(|w| !live_waits || w.live_floor.is_some())
             .filter(|w| !self.exclusive && (w.words <= SAFE_WORDS || self.active == 0))
             .filter(|w| self.active < if full { w.cap } else { 1 })
-            .filter(|w| self.budget.fits(w.bytes, free))
+            .filter(|w| match w.live_floor {
+                Some(floor) => self.active == 0 && free.is_some_and(|f| f >= floor),
+                None => self.budget.fits(w.bytes, free),
+            })
             .min_by_key(|w| (std::cmp::Reverse(w.rank), std::cmp::Reverse(w.words), w.id))
             .map(|w| w.id)
     }
@@ -222,6 +243,10 @@ pub(super) fn enter(words: usize, cap: usize, rank: usize, measured: bool) -> Pe
     enter_checked(words, cap, rank, measured).expect("legacy compiler admission")
 }
 pub(super) fn enter_checked(words: usize, cap: usize, rank: usize, measured: bool) -> Result<Permit, String> {
+    enter_named(words, cap, rank, measured, 0)
+}
+pub(super) fn enter_named(words: usize, cap: usize, rank: usize, measured: bool, program: u64) -> Result<Permit, String> {
+    let live_floor = (words > SAFE_WORDS && preparation().is_none()).then(|| live_floor(words, measured));
     if deferred(words) { return Err(defer()); }
     let bytes = need(words, measured);
     let mut s = STATE.lock();
@@ -234,13 +259,22 @@ pub(super) fn enter_checked(words: usize, cap: usize, rank: usize, measured: boo
         rank,
         cap,
         name: crate::log::thread_name(),
+        live_floor,
     });
+    if live_floor.is_some() { memory_short(); }
+    let mut warned = false;
     let began = Instant::now();
     loop {
         s.budget.observe(resident());
-        let free = super::compile::available_memory();
+        let free = available_memory();
         if free.is_some_and(|f| f < HARD_FREE) { memory_short(); }
-        if super::shutting_down() || deferred(words) || ((preparation().is_some() || words > SAFE_WORDS) && s.active == 0 && !s.budget.fits(bytes, free)) {
+        if let Some(floor) = live_floor {
+            if !warned && !free.is_some_and(|f| f >= floor) {
+                crate::warn!("live native build: program {program:#018x}, {words} native words deferred for memory (available {} MiB, need {} MiB); retained and retried", free.unwrap_or(0) >> 20, floor >> 20);
+                warned = true;
+            }
+        }
+        if super::shutting_down() || deferred(words) || (preparation().is_some() && s.active == 0 && !s.budget.fits(bytes, free)) {
             s.waiting.retain(|w| w.id != id);
             WAKE.notify_all();
             return Err(defer());
@@ -257,7 +291,7 @@ pub(super) fn enter_checked(words: usize, cap: usize, rank: usize, measured: boo
     s.budget.add(bytes);
     if began.elapsed() >= Duration::from_millis(100) {
         crate::info!(
-            "build admission: {} native words, {} MiB peak, waited {} ms; {} active",
+            "build admission: {} native words, {} MiB budget, waited {} ms; {} active",
             words,
             bytes >> 20,
             began.elapsed().as_millis(),
@@ -267,6 +301,16 @@ pub(super) fn enter_checked(words: usize, cap: usize, rank: usize, measured: boo
     WAKE.notify_all();
     Ok(Permit { bytes, exclusive })
 }
+fn available_memory() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(free) = TEST_FREE.with(|f| f.borrow().clone()) {
+        return Some(free.load(std::sync::atomic::Ordering::Acquire));
+    }
+    super::compile::available_memory()
+}
+#[cfg(test)]
+thread_local! { static TEST_FREE: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicU64>>> = const { std::cell::RefCell::new(None) }; }
+
 pub(super) fn waiting() -> usize {
     STATE.lock().waiting.len()
 }
@@ -287,6 +331,10 @@ pub(super) fn trace() -> String {
                 w.bytes >> 20,
                 if free.is_none() {
                     "memory-unknown"
+                } else if w.live_floor.is_some_and(|floor| free.unwrap() < floor) {
+                    "live-memory-floor-retry"
+                } else if w.live_floor.is_some() {
+                    "live-waiting-to-run-alone"
                 } else if free.unwrap() < START_FREE {
                     "free-below-5GiB"
                 } else if !s.budget.fits(w.bytes, free) {
@@ -313,6 +361,48 @@ mod tests {
     use super::*;
     static POLICY_TEST: Mutex<()> = Mutex::new(());
     #[test]
+    fn live_required_builds_admit_and_retry_without_losing_the_waiter() {
+        let _lock = POLICY_TEST.lock();
+        for (measured, initial, later) in [(true, 13u64 << 30, None), (false, 12 << 30, None), (true, 3 << 30, Some(13 << 30)), (false, 3 << 30, Some(12 << 30))] {
+            let free = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(initial));
+            let input = free.clone();
+            let (sent, result) = std::sync::mpsc::channel();
+            let child = std::thread::spawn(move || {
+                TEST_FREE.with(|f| *f.borrow_mut() = Some(input));
+                let permit = enter_named(2_069_912, 1, 4, measured, 0x1234);
+                assert!(permit.is_ok(), "required work is never discarded for transient memory pressure");
+                assert!(pressure());
+                drop(permit);
+                sent.send(()).unwrap();
+                TEST_FREE.with(|f| *f.borrow_mut() = None);
+            });
+            if let Some(later) = later {
+                assert!(result.recv_timeout(Duration::from_millis(100)).is_err(), "3 GiB defers without dropping the live request");
+                assert!(STATE.lock().waiting.iter().any(|w| w.live_floor.is_some()));
+                new_set();
+                assert!(pressure(), "a new wave must not restart preparation while live work waits");
+                free.store(later, std::sync::atomic::Ordering::Release);
+                WAKE.notify_all();
+            }
+            result.recv_timeout(Duration::from_secs(2)).expect("the same required build resumes when memory fits");
+            child.join().unwrap();
+            assert_eq!(STATE.lock().active, 0);
+            assert!(STATE.lock().waiting.is_empty());
+            new_set();
+        }
+    }
+    #[test]
+    fn live_large_waiter_stops_preparation_and_runs_alone() {
+        let mut s = State::default();
+        s.waiting.push(Waiting { id: 1, bytes: 10 << 30, words: 2_069_912, rank: 4, cap: 1, name: String::new(), live_floor: Some(live_floor(2_069_912, true)) });
+        s.waiting.push(Waiting { id: 2, bytes: 64 << 20, words: 100, rank: 4, cap: 16, name: String::new(), live_floor: None });
+        s.active = 1;
+        assert_eq!(s.first_fit(Some(13 << 30), true), None, "in-flight compilers finish, no further preparation starts");
+        s.active = 0;
+        assert_eq!(s.first_fit(Some(3 << 30), true), None);
+        assert_eq!(s.first_fit(Some(13 << 30), true), Some(1));
+    }
+    #[test]
     fn newly_measured_large_classes_keep_four_gib_with_a_sixteen_gib_budget() {
         if !cfg!(target_os = "linux") { return; }
         for (words, observed) in [(1_572_441, 2_109_153_280u64), (2_069_912, 8_222_023_680), (2_069_532, 8_227_745_792)] {
@@ -331,13 +421,13 @@ mod tests {
         let n = need(2_069_912, false);
         assert!(n >= 16 << 30, "old 512 B/word bound is disproven");
         let mut s = State::default();
-        s.waiting.push(Waiting { id: 7, bytes: n, words: 2_069_912, rank: 0, cap: 16, name: String::new() });
+        s.waiting.push(Waiting { id: 7, bytes: n, words: 2_069_912, rank: 0, cap: 16, name: String::new(), live_floor: None });
         s.active = 1;
         assert_eq!(s.first_fit(Some(64 << 30), true), None, "large must wait for every native call");
         s.active = 0;
         assert_eq!(s.first_fit(Some(64 << 30), true), Some(7));
         s.exclusive = true;
-        s.waiting.push(Waiting { id: 8, bytes: 64 << 20, words: 100, rank: 4, cap: 16, name: String::new() });
+        s.waiting.push(Waiting { id: 8, bytes: 64 << 20, words: 100, rank: 4, cap: 16, name: String::new(), live_floor: None });
         assert_eq!(s.first_fit(Some(64 << 30), true), None, "no small call goes beside a large call");
         assert!(!s.budget.fits(n, Some(16 << 30)), "a 16 GiB machine retains the 4 GiB reserve");
     }
@@ -434,7 +524,7 @@ mod tests {
                 words: 0,
                 rank: 0,
                 cap: 16,
-                name: String::new(),
+                name: String::new(), live_floor: None,
             });
         }
         assert_eq!(s.first_fit(Some(START_FREE + (64 << 20)), true), Some(1));
@@ -447,8 +537,8 @@ mod tests {
     #[test]
     fn largest_fitting_native_work_goes_first_and_caps_do_not_block_other_work() {
         let mut s = State::default();
-        s.waiting.push(Waiting { id: 0, bytes: 64 << 20, words: 100, rank: 0, cap: 16, name: String::new() });
-        s.waiting.push(Waiting { id: 1, bytes: 2 << 30, words: 1000, rank: 0, cap: 16, name: String::new() });
+        s.waiting.push(Waiting { id: 0, bytes: 64 << 20, words: 100, rank: 0, cap: 16, name: String::new(), live_floor: None });
+        s.waiting.push(Waiting { id: 1, bytes: 2 << 30, words: 1000, rank: 0, cap: 16, name: String::new(), live_floor: None });
         assert_eq!(s.first_fit(Some(20 << 30), true), Some(1));
         assert_eq!(s.first_fit(Some(START_FREE), true), Some(0));
         s.active = 2; s.waiting[1].cap = 2;
