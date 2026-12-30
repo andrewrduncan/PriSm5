@@ -558,7 +558,7 @@ pub fn linux_write_fault(addr: u64) -> bool {
     let mut ok = false;
     if cur & (ST_ARMED | ST_BUSY) == ST_ARMED && s.compare_exchange(cur, cur | ST_BUSY, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         let page = addr & !(PAGE - 1);
-        if unsafe { crate::platform::sys::mprotect( page, PAGE, libc::PROT_READ | libc::PROT_WRITE) } == 0 {
+        if crate::hosted::answering(page, || unsafe { crate::platform::sys::mprotect( page, PAGE, libc::PROT_READ | libc::PROT_WRITE) } == 0) == Some(true) {
             let frame = super::FRAMES.load(Ordering::Relaxed) as u32 + 1;
             let volatile = note_write_fault(c, i, frame);
             // Publish dirty state before attention, as on_fault does. A take can clear
