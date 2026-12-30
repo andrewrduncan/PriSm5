@@ -817,7 +817,7 @@ pub mod tune {
         get(SINGLE_CLEARS)
     }
 
-    const SINGLE_TARGETS: usize = 330;
+    const SINGLE_TARGETS: usize = 331;
     /// A drawn image cleared by DCC keys 0x10 ("the block's colour is its first texel") takes the
     /// colour that a recognised pass stored at its blocks' starts (`exec::block_pass_colour`).
     /// 0: the clear registers' colour, as before. Live (from the image's next clear on).
