@@ -66,7 +66,10 @@ fn class(c: NumClass) -> u8 {
         NumClass::Uint => 2,
     }
 }
-fn resource(r: &ResSpec, kind: ResKind) -> Option<wire::Resource> {
+fn resource(r: &ResSpec, kind: ResKind, paged: bool) -> Option<wire::Resource> {
+    if paged && kind != ResKind::Buffer {
+        return None;
+    }
     Some(match r {
         ResSpec::Buffer { format, dst_sel } if kind == ResKind::Buffer => wire::Resource::Buffer {
             format: if *format == rdna::translate::FORMAT_RT {
@@ -75,6 +78,7 @@ fn resource(r: &ResSpec, kind: ResKind) -> Option<wire::Resource> {
                 wire::BufferFormat::Fixed(*format)
             },
             selectors: *dst_sel,
+            paged,
         },
         ResSpec::Image {
             dim,
@@ -106,9 +110,17 @@ fn resource(r: &ResSpec, kind: ResKind) -> Option<wire::Resource> {
     })
 }
 
-fn anchored_checked(plan: &Plan, resources: &[ResSpec]) -> Result<Vec<wire::Binding>, &'static str> {
+/// `Spec::gpu_res` where only holes in the title's memory set it (`gpu::holes`). None: the version
+/// also reads on the GPU what this machine's own settings chose (batched draws, chains of loads),
+/// which a list can't say.
+fn paged_by_holes(s: &Spec) -> Option<u64> {
+    (s.gpu_loads == 0 && !s.pt_linear && !(s.batched && s.gpu_res != 0)).then_some(s.gpu_res)
+}
+
+fn anchored_checked(plan: &Plan, resources: &[ResSpec], paged: u64) -> Result<Vec<wire::Binding>, &'static str> {
     if !plan.errors.is_empty() { return Err("analysis_errors"); }
     if plan.resources.len() != resources.len() { return Err("resource_count"); }
+    if paged & !crate::gpu::holes::fitting(plan.resources.iter().map(crate::gpu::holes::fits)) != 0 { return Err("paged_resource"); }
     let mut sites = vec![Vec::new(); resources.len()];
     for (&pc, &(r, sampler)) in &plan.inst_res {
         sites.get_mut(r).ok_or("resource_index")?.push(wire::Site { pc, sampler: false });
@@ -116,19 +128,19 @@ fn anchored_checked(plan: &Plan, resources: &[ResSpec]) -> Result<Vec<wire::Bind
             sites.get_mut(r).ok_or("sampler_index")?.push(wire::Site { pc, sampler: true });
         }
     }
-    resources.iter().zip(&plan.resources).zip(sites).map(|((r, p), mut sites)| {
+    resources.iter().zip(&plan.resources).zip(sites).enumerate().map(|(i, ((r, p), mut sites))| {
         if sites.is_empty() { return Err("resource_without_instruction_site"); }
         sites.sort_unstable(); sites.dedup();
-        Ok(wire::Binding { sites, resource: resource(r,p.kind).ok_or("resource_kind_or_abi")? })
+        Ok(wire::Binding { sites, resource: resource(r,p.kind,i<64&&paged>>i&1==1).ok_or("resource_kind_or_abi")? })
     }).collect()
 }
 
-fn project_bindings_checked(code: &[rdna::Inst], users: u16, base: u16, resources: &[ResSpec], modes: &[(GpuLoads,bool)]) -> Result<Vec<wire::Binding>, &'static str> {
+fn project_bindings_checked(code: &[rdna::Inst], users: u16, base: u16, resources: &[ResSpec], paged: u64, modes: &[(GpuLoads,bool)]) -> Result<Vec<wire::Binding>, &'static str> {
     let mut choices = Vec::new();
     let mut last = "no_analysis_mode";
     for &(mode,lengths) in modes {
         let plan = rdna::analysis::analyze_opts(code,users,base,mode,lengths);
-        match anchored_checked(&plan,resources).and_then(|b|wire::canonical_bindings(b).ok_or("conflicting_instruction_sites")) {
+        match anchored_checked(&plan,resources,paged).and_then(|b|wire::canonical_bindings(b).ok_or("conflicting_instruction_sites")) {
             Ok(bindings) => if !choices.contains(&bindings) { choices.push(bindings); },
             Err(why) => last=why,
         }
@@ -139,8 +151,8 @@ fn project_bindings_checked(code: &[rdna::Inst], users: u16, base: u16, resource
         _ => Err("ambiguous_analysis_modes"),
     }
 }
-fn project_bindings(code: &[rdna::Inst], users: u16, base: u16, resources: &[ResSpec], modes: &[(GpuLoads,bool)]) -> Option<Vec<wire::Binding>> {
-    project_bindings_checked(code,users,base,resources,modes).ok()
+fn project_bindings(code: &[rdna::Inst], users: u16, base: u16, resources: &[ResSpec], paged: u64, modes: &[(GpuLoads,bool)]) -> Option<Vec<wire::Binding>> {
+    project_bindings_checked(code,users,base,resources,paged,modes).ok()
 }
 
 fn stage_omission(hash:u64,s:&StageSeen,words:&[u32],vertex:bool)-> &'static str {
@@ -149,7 +161,7 @@ fn stage_omission(hash:u64,s:&StageSeen,words:&[u32],vertex:bool)-> &'static str
     let exact=s.exact.as_deref().and_then(Spec::from_words);
     if let Some(p)=exact.as_ref() {
         if p.tess!=0 { return "tessellation"; }
-        if p.gpu_res!=0 { return "guest_address_resource_mask"; }
+        if paged_by_holes(p).is_none() { return "guest_loads"; }
         if p.ngg_mesh {
             if !vertex { return "primitive_on_pixel_stage"; }
             if p.cs_rsrc2 & !(255<<15)!=0 { return "primitive_register_bits"; }
@@ -164,7 +176,7 @@ fn stage_omission(hash:u64,s:&StageSeen,words:&[u32],vertex:bool)-> &'static str
         _=>vec![(GpuLoads::Cpu,true),(GpuLoads::Data,true),(GpuLoads::Data,false)],
     };
     let resources=exact.as_ref().map_or(s.resources.as_slice(),|p|p.resources.as_slice());
-    project_bindings_checked(&code,s.user_sgprs,if vertex {8}else{0},resources,&modes).err().unwrap_or("stage_fields")
+    project_bindings_checked(&code,s.user_sgprs,if vertex {8}else{0},resources,exact.as_ref().and_then(paged_by_holes).unwrap_or(0),&modes).err().unwrap_or("stage_fields")
 }
 fn graphics_omission(r:&GfxRecipe,codes:&HashMap<u64,std::sync::Arc<Vec<u32>>>)-> &'static str {
     let Some(words)=codes.get(&r.vs) else { return "missing_vertex_code"; };
@@ -217,7 +229,7 @@ fn compute_record(
         return None;
     }
     let code = rdna::decode_program(words).ok()?;
-    let bindings = project_bindings(&code, s.user_sgprs, 0, &s.resources, modes)?;
+    let bindings = project_bindings(&code, s.user_sgprs, 0, &s.resources, paged_by_holes(s)?, modes)?;
     Some(wire::Record {
         recipe: wire::Recipe::Compute(wire::Compute {
             code: wire::Fingerprint::of_words(words).ok()?,
@@ -246,7 +258,7 @@ fn stage_record(hash: u64, s: &StageSeen, words: &[u32], vertex: bool) -> Option
     // silently turn an incomplete old recipe into an ordinary vertex pipeline.
     if exact
         .as_ref()
-        .is_some_and(|p| p.tess != 0 || p.gpu_res != 0)
+        .is_some_and(|p| p.tess != 0 || paged_by_holes(p).is_none())
     {
         return None;
     }
@@ -285,6 +297,7 @@ fn stage_record(hash: u64, s: &StageSeen, words: &[u32], vertex: bool) -> Option
         s.user_sgprs,
         if vertex { 8 } else { 0 },
         resources,
+        exact.as_ref().and_then(paged_by_holes).unwrap_or(0),
         &modes,
     )?;
     Some(wire::Stage {
@@ -574,7 +587,7 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
                 };
                 let first = witnesses.values().copied().min().unwrap_or(rank);
                 let Some(record) = compute_record(h, &s, words, &modes, first, waits) else {
-                    let why=rdna::decode_program(words).ok().map(|code|project_bindings_checked(&code,s.user_sgprs,0,&s.resources,&modes).err().unwrap_or("compute_fields")).unwrap_or("program_decode");
+                    let why=rdna::decode_program(words).ok().map(|code|paged_by_holes(&s).map_or(Some("guest_loads"),|paged|project_bindings_checked(&code,s.user_sgprs,0,&s.resources,paged,&modes).err()).unwrap_or("compute_fields")).unwrap_or("program_decode");
                     *report.omissions.entry(format!("compute:{why}")).or_default()+=1;
                     report.incompatible += 1;
                     continue;

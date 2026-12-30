@@ -161,7 +161,7 @@ fn number_class(n: u8) -> Option<NumClass> {
 }
 fn native_resource(r: &wire::Resource, kind: ResKind) -> Option<ResSpec> {
     Some(match r {
-        wire::Resource::Buffer { format, selectors } if kind == ResKind::Buffer => {
+        wire::Resource::Buffer { format, selectors, .. } if kind == ResKind::Buffer => {
             ResSpec::Buffer {
                 format: match format {
                     wire::BufferFormat::Runtime => rdna::translate::FORMAT_RT,
@@ -200,8 +200,9 @@ fn native_resource(r: &wire::Resource, kind: ResKind) -> Option<ResSpec> {
 }
 
 /// Rebind by instruction site, allowing the current analysis to split or join
-/// resource ordinals. Every saved site and every current binding must agree.
-fn rebind(plan: &Plan, bindings: &[wire::Binding]) -> Option<Vec<ResSpec>> {
+/// resource ordinals. Every saved site and every current binding must agree. With the resources
+/// those read page by page (`Spec::gpu_res`).
+fn rebind(plan: &Plan, bindings: &[wire::Binding]) -> Option<(Vec<ResSpec>, u64)> {
     if !plan.errors.is_empty() || plan.resources.len() > wire::MAX_SITES {
         return None;
     }
@@ -228,7 +229,11 @@ fn rebind(plan: &Plan, bindings: &[wire::Binding]) -> Option<Vec<ResSpec>> {
                 sampler: is_sampler,
             };
             let property = supplied.get(&site)?;
-            let value = native_resource(property, plan.resources.get(index)?.kind)?;
+            let paged = matches!(property, wire::Resource::Buffer { paged: true, .. });
+            if paged && !(index < 64 && crate::gpu::holes::fits(plan.resources.get(index)?)) {
+                return None;
+            }
+            let value = (native_resource(property, plan.resources.get(index)?.kind)?, paged);
             let slot = resources.get_mut(index)?;
             if slot.as_ref().is_some_and(|old| old != &value) {
                 return None;
@@ -240,7 +245,17 @@ fn rebind(plan: &Plan, bindings: &[wire::Binding]) -> Option<Vec<ResSpec>> {
     if matched.len() != supplied.len() {
         return None;
     }
-    resources.into_iter().collect()
+    let resources: Vec<(ResSpec, bool)> = resources.into_iter().collect::<Option<_>>()?;
+    let paged = resources.iter().enumerate().fold(0, |m, (i, r)| if r.1 { m | 1 << i } else { m });
+    Some((resources.into_iter().map(|r| r.0).collect(), paged))
+}
+
+/// The version reads these buffers page by page, as `shaders` sets it for a hole it met.
+fn read_paged(spec: &mut Spec, paged: u64) {
+    if paged != 0 {
+        spec.gpu_res |= paged;
+        spec.pt_linear = false;
+    }
 }
 
 fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifier: u32, own: &[&[ResSpec]]) -> Vec<Spec> {
@@ -265,17 +280,17 @@ fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifi
         let plan = plans.entry(users).or_insert_with(|| {
             crate::gpu::shaders::kept_plan(&insts, h, users, 0)
         });
-        if let Some(resources) = rebind(plan, &c.bindings) {
-            ready.push((c, users, resources));
+        if let Some((resources, paged)) = rebind(plan, &c.bindings) {
+            ready.push((c, users, resources, paged));
         }
     }
     // As for the player's learned records: seed the whole set together. Seeding
     // one row at a time would incorrectly call a format single-valued.
-    let resources: Vec<&[ResSpec]> = ready.iter().map(|(_, _, r)| r.as_slice()).chain(own.iter().copied()).collect();
+    let resources: Vec<&[ResSpec]> = ready.iter().map(|(_, _, r, _)| r.as_slice()).chain(own.iter().copied()).collect();
     crate::gpu::shaders::seed_formats(h, &resources);
     let mut out = Vec::new();
     let mut excess=0usize;
-    for (c, users, resources) in ready {
+    for (c, users, resources, paged) in ready {
         let mut spec = crate::gpu::shaders::compute_spec(
             addr, h, c.rsrc2, c.local, c.wave64, resources, c.batched,
         );
@@ -284,6 +299,7 @@ fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifi
             crate::gpu::shaders::make_partial(&mut spec);
         }
         crate::gpu::shaders::key_learned_spec(h, &insts, &plans[&users], &mut spec);
+        read_paged(&mut spec, paged);
         let builds=if c.partial.is_none() {
             crate::gpu::shaders::with_partial(vec![spec],modifier)
         } else {vec![spec]};
@@ -500,7 +516,7 @@ fn stage_spec(
     let insts = rdna::decode_program(words).ok()?;
     crate::gpu::shaders::note_program(words, &insts, h);
     let plan = crate::gpu::shaders::kept_plan(&insts, h, s.users as u16, if vertex { 8 } else { 0 });
-    let resources = rebind(&plan, &s.bindings)?;
+    let (resources, paged) = rebind(&plan, &s.bindings)?;
     let mut spec = if vertex {
         crate::gpu::shaders::vertex_spec(
             0,
@@ -585,6 +601,7 @@ fn stage_spec(
     }
     spec.learn = super::learned_native(s.learned, &plan);
     crate::gpu::shaders::table_policy_spec(&mut spec);
+    read_paged(&mut spec, paged);
     let mut seen = StageSeen::of(&spec);
     seen.exact = Some(spec.to_words());
     Some(seen)
@@ -823,8 +840,10 @@ mod tests {
                 dst_sel: 0xfac,
             },
         ];
-        let bindings = anchored_checked(&plan, &expected).unwrap();
-        assert_eq!(rebind(&plan, &bindings), Some(expected.clone()));
+        // (The second one read page by page: the mark goes with its sites too.)
+        let bindings = anchored_checked(&plan, &expected, 2).unwrap();
+        assert_eq!(rebind(&plan, &bindings), Some((expected.clone(), 2)));
+        assert!(anchored_checked(&plan, &expected, 4).is_err(), "no such resource");
         plan.resources.swap(0, 1);
         for (r, s) in plan.inst_res.values_mut() {
             *r = 1 - *r;
@@ -832,8 +851,11 @@ mod tests {
         }
         assert_eq!(
             rebind(&plan, &bindings),
-            Some(vec![expected[1].clone(), expected[0].clone()])
+            Some((vec![expected[1].clone(), expected[0].clone()], 1))
         );
+        plan.resources[0].written = true;
+        assert!(rebind(&plan, &bindings).is_none(), "a buffer the program writes is never read so");
+        plan.resources[0].written = false;
         let first_pc = *plan.inst_res.keys().next().unwrap();
         plan.inst_res.remove(&first_pc);
         assert!(
@@ -1108,7 +1130,7 @@ mod tests {
             programs.entry(h).or_default().push((ran, row));
         }
         // (What the list says; the rest of a spec is this card's and this renderer's.)
-        let said = |s: &Spec| (s.cs_rsrc2, s.cs_local_size, s.wave64, s.resources.clone(), s.partial, s.batched, s.learn);
+        let said = |s: &Spec| (s.cs_rsrc2, s.cs_local_size, s.wave64, s.resources.clone(), s.partial, s.batched, s.learn, s.gpu_res);
         let (mut right, mut unsaid, mut wrong, mut built) = (0, 0, Vec::new(), 0);
         for (h, versions) in &programs {
             // (As `compute` takes them: of a program that waits, that form alone.)
@@ -1123,14 +1145,54 @@ mod tests {
                 } else if specs.iter().any(|s| said(s) == said(ran)) {
                     right += 1;
                 } else {
-                    let near = specs.iter().find(|s| s.resources == ran.resources).map(|s| (s.partial, s.batched, s.learn));
-                    wrong.push(format!("{h:016x} ran partial {} batched {} learn {:?}; same resources built as {near:?}", ran.partial, ran.batched, ran.learn));
+                    let near = specs.iter().find(|s| s.resources == ran.resources).map(|s| (s.partial, s.batched, s.learn, s.gpu_res));
+                    wrong.push(format!("{h:016x} ran partial {} batched {} learn {:?} paged {:x}; same resources built as {near:?}", ran.partial, ran.batched, ran.learn, ran.gpu_res));
                 }
             }
         }
         println!("LIST AGAINST RAN: {} programs, {right} versions built as they ran, {} not, {unsaid} the list cannot say, {no_code} without their code; {built} builds", programs.len(), wrong.len());
         wrong.iter().take(40).for_each(|w| println!("LIST WRONG {w}"));
         assert!(right > 0 && wrong.is_empty(), "{} versions that ran are not among the list's builds", wrong.len());
+    }
+
+    /// The same for the pairs a session's draws used: what the list says of a stage is what ran.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "explicit local shader store and GPU lock required"]
+    fn the_list_of_a_session_builds_the_draws_it_ran() {
+        crate::hle::kernel::time::init();
+        crate::gpu::fe2::specs_as_hosted();
+        crate::gpu::vk::init().unwrap();
+        let root = std::path::PathBuf::from(std::env::var_os("PRISM_RECIPE_SOURCE").expect("explicit local source"));
+        let (codes, _, _) = parse_codes(&read_file(&root.join("shader-specs.code"), MAX_CODE_FILE).unwrap());
+        let text = std::fs::read_to_string(root.join("shader-used.txt")).unwrap();
+        let said = |s: &Spec| (s.user_sgprs, s.wave64, s.resources.clone(), s.gpu_res, s.ps_inputs.clone(), s.mrt, s.learn, s.pos_xform, s.ngg_mesh);
+        let (mut right, mut paged, mut wrong, mut unsaid) = (0, 0, Vec::new(), BTreeMap::<&str, usize>::new());
+        for line in text.lines() {
+            let line = line.strip_prefix("U ").and_then(|l| l.split_once(' ')).map_or(line, |(_, l)| l);
+            let Some(ran) = line.strip_prefix("G ").and_then(parse_gfx) else { continue };
+            let Some(record) = graphics_record(&ran, &codes, 0) else {
+                *unsaid.entry(graphics_omission(&ran, &codes)).or_default() += 1;
+                continue;
+            };
+            let wire::Recipe::Graphics { vertex, pixel, state } = wire::decode_line(&wire::encode_line(&record).unwrap()).unwrap().recipe else { unreachable!() };
+            let exact = |s: &StageSeen| s.exact.as_deref().and_then(Spec::from_words);
+            let mut same = true;
+            for (row, seen, h, is_vs) in [(Some(&vertex), Some(&ran.vs_seen), ran.vs, true), (pixel.as_ref(), ran.ps_seen.as_ref(), ran.ps, false)] {
+                let (Some(row), Some(was)) = (row, seen.and_then(exact)) else { continue };
+                paged += (was.gpu_res != 0) as usize;
+                let made: Vec<_> = stage_variants(row, &codes[&h], h, is_vs, state.blend[0]).iter().filter_map(exact).collect();
+                if !made.iter().any(|m| said(m) == said(&was)) {
+                    same = false;
+                    let m = made.first();
+                    wrong.push(format!("{h:016x} vertex {is_vs}: ran paged {:x} learn {:?} mesh {}; built {:?}, resources alike {}", was.gpu_res, was.learn, was.ngg_mesh, m.map(|m| (m.gpu_res, m.learn, m.ngg_mesh)), m.is_some_and(|m| m.resources == was.resources)));
+                }
+            }
+            right += same as usize;
+        }
+        println!("DRAWS AGAINST RAN: {right} pairs built as they ran, {} stages not, {paged} stages read page by page; the list cannot say {unsaid:?}", wrong.len());
+        wrong.iter().take(40).for_each(|w| println!("DRAW WRONG {w}"));
+        assert!(right > 0 && wrong.is_empty(), "{} stages that ran are not among the list's builds", wrong.len());
     }
 
     #[cfg(gpu_vulkan)]
@@ -1273,7 +1335,7 @@ mod tests {
     fn empty_plan_rejects_claimed_sites_and_bad_formats() {
         let code = rdna::decode_program(&[0xbf810000]).unwrap();
         let plan = rdna::analysis::analyze_opts(&code, 0, 0, false, false);
-        assert_eq!(rebind(&plan, &[]), Some(Vec::new()));
+        assert_eq!(rebind(&plan, &[]), Some((Vec::new(), 0)));
         let bindings = [wire::Binding {
             sites: vec![wire::Site {
                 pc: 0,

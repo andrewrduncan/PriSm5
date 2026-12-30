@@ -67,6 +67,10 @@ pub enum Resource {
     Buffer {
         format: BufferFormat,
         selectors: u16,
+        /// Read page by page: the title's range goes on past a hole in its memory, which a binding
+        /// can't span. Said by the title's own layout of memory, not by an address; without it the
+        /// version is another one (966 of 1,258 graphics versions of an NBA 2K27 match, 2026-12-30).
+        paged: bool,
     },
     Image {
         dimension: u8,

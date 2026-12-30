@@ -138,6 +138,7 @@ fn bindings(v: &Value) -> Option<Vec<Binding>> {
     for v in a {
         let kind = v.get("kind")?.as_str()?;
         let keys: &[&str] = match kind {
+            "buffer" if v.get("paged").is_some() => &["kind", "sites", "format", "selectors", "paged"],
             "buffer" => &["kind", "sites", "format", "selectors"],
             "image" => &["kind", "sites", "dimension", "class", "depth", "order"],
             "sampler" => &["kind", "sites", "unnormalized"],
@@ -153,6 +154,12 @@ fn bindings(v: &Value) -> Option<Vec<Binding>> {
                     BufferFormat::Fixed(n(m.get("format")?, 254)? as u8)
                 },
                 selectors: selectors(m.get("selectors")?)?,
+                // (Written only where it is so: lists from before it read and write the same.)
+                paged: match m.get("paged") {
+                    None => false,
+                    Some(v) if b(v)? => true,
+                    Some(_) => return None,
+                },
             },
             "image" => Resource::Image {
                 dimension: n(m.get("dimension")?, 9)? as u8,
@@ -509,8 +516,12 @@ fn fingerprint(f: Fingerprint) -> Value {
 }
 fn binding_value(row: &Binding) -> Value {
     let mut v = match &row.resource {
-        Resource::Buffer { format, selectors } => {
-            json!({"kind":"buffer","format":match format{BufferFormat::Fixed(f)=>json!(f),BufferFormat::Runtime=>json!("runtime")},"selectors":selectors})
+        Resource::Buffer { format, selectors, paged } => {
+            let mut v = json!({"kind":"buffer","format":match format{BufferFormat::Fixed(f)=>json!(f),BufferFormat::Runtime=>json!("runtime")},"selectors":selectors});
+            if *paged {
+                v["paged"] = json!(true);
+            }
+            v
         }
         Resource::Image {
             dimension,
@@ -612,6 +623,7 @@ mod tests {
                     resource: Resource::Buffer {
                         format: BufferFormat::Runtime,
                         selectors: 0,
+                        paged: false,
                     },
                 }],
             }),
@@ -740,6 +752,31 @@ mod tests {
         let duplicate = s.replace("\"rsrc2\":4", "\"rsrc2\":4,\"rsrc2\":4");
         assert_ne!(s, duplicate);
         assert!(decode_line(duplicate.as_bytes()).is_none());
+    }
+    #[test]
+    fn a_buffer_read_page_by_page_is_another_version_and_older_lists_keep_their_bytes() {
+        let plain = value();
+        assert!(plain["compute"]["bindings"][0].get("paged").is_none(), "said only where it is so");
+        let mut v = plain.clone();
+        v["compute"]["bindings"][0]["paged"] = json!(true);
+        let paged = row(&v).unwrap();
+        assert_ne!(paged.recipe, compute().recipe);
+        assert_eq!(record_value(&paged), v, "it comes back as it went out");
+        let mut book = Book::default();
+        assert_eq!((book.insert(compute()), book.insert(paged)), (Insertion::Added, Insertion::Added));
+        for bad in [json!(false), json!(1), json!(null)] {
+            v["compute"]["bindings"][0]["paged"] = bad;
+            assert!(row(&v).is_none());
+        }
+        // One place can't be read both ways, and only a buffer can be read so.
+        v = plain.clone();
+        let mut other = v["compute"]["bindings"][0].clone();
+        other["paged"] = json!(true);
+        v["compute"]["bindings"].as_array_mut().unwrap().push(other);
+        assert!(row(&v).is_none());
+        v = plain;
+        v["compute"]["bindings"][0] = json!({"kind":"global","sites":[[8,0]],"paged":true});
+        assert!(row(&v).is_none());
     }
     #[test]
     fn binding_order_and_repeated_equal_sites_have_one_canonical_form() {
