@@ -2838,7 +2838,7 @@ mod tests {
         // (User word 2 is 40: below 41, not below 40.)
         let when = |n: u32, other: Option<Shared<Expr>>| Expr::When(CmpOp::Lt, leaf(Prov::User(2)), c(n), hi.clone(), other);
         let buf = |records: u32| BufLoad { base: Ptr::User(0), word1: Prov::Const(16 << 16), records: Prov::Const(records), at: 0x1000, reg: Expr::Leaf(Prov::User(2)) };
-        let record = RecordWord { base: Ptr::User(0), word1: Prov::Const(16 << 16), records: Prov::Const(0x200), at: 4, step: 0, from: Prov::Const(0), first: Prov::Const(0x101) };
+        let record = RecordWord { base: Ptr::User(0), word1: Prov::Const(16 << 16), records: Prov::Const(0x200), at: 4, step: 0, from: Prov::Const(0), first: Prov::Const(0x101), most: rdna::analysis::LIST };
         let word = |x: Expr| Prov::Expr(e(x));
         let mut all: Vec<Prov> = (0..60u32).map(|i| Prov::Mem(at(16 * i), 4)).collect();
         all.extend([

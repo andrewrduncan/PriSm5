@@ -2515,7 +2515,7 @@ fn records_name_their_textures_as_read_one_by_one() {
     let mut mem: Vec<u32> = (0..400u32).map(|i| if i % 4 == 1 { i * 7 % 45 } else { 0xFFFF_FFFF }).collect();
     let base = mem.as_ptr() as u64;
     let user = [base as u32, (base >> 32) as u32, 16 << 16, 100];
-    let number = Prov::Record(rdna::analysis::Shared::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 4, step: 0, from: Prov::Const(0), first: Prov::Const(0) }));
+    let number = Prov::Record(rdna::analysis::Shared::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 4, step: 0, from: Prov::Const(0), first: Prov::Const(0), most: rdna::analysis::LIST }));
     let l = BufLoad {
         base: Ptr::User(0),
         word1: Prov::Const(32 << 16),
@@ -2577,7 +2577,7 @@ fn a_ring_base_and_bounded_records_name_their_textures() {
     let base = mem.as_ptr() as u64;
     let list = base + 256;
     let user = [base as u32, (base >> 32) as u32, 16 << 16, 8, list as u32, (list >> 32) as u32];
-    let record = Expr::Leaf(Prov::Record(Shared::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 0, step: 0, from: Prov::Const(0), first: Prov::Const(0) })));
+    let record = Expr::Leaf(Prov::Record(Shared::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 0, step: 0, from: Prov::Const(0), first: Prov::Const(0), most: rdna::analysis::LIST })));
     let k = |v: u32| Shared::new(Expr::Leaf(Prov::Const(v)));
     let x = Shared::new(Expr::Bin(BinOp::Shr, Shared::new(record), k(22)));
     let n = Shared::new(Expr::Leaf(Prov::Mem(Ptr::User(4), 0x10)));
@@ -2614,7 +2614,7 @@ fn a_stages_tables_are_answered_together() {
     let base = mem.as_mut_ptr();
     let user = [base as u64 as u32, (base as u64 >> 32) as u32, 16 << 16, 50];
     let load = |at: u32| {
-        let w = Prov::Record(Shared::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at, step: 0, from: Prov::Const(0), first: Prov::Const(0) }));
+        let w = Prov::Record(Shared::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at, step: 0, from: Prov::Const(0), first: Prov::Const(0), most: rdna::analysis::LIST }));
         BufLoad { base: Ptr::User(0), word1: Prov::Const(32 << 16), records: Prov::Const(40), at: 0, reg: Expr::Bin(BinOp::Shl, Shared::new(Expr::Leaf(w)), Shared::new(Expr::Leaf(Prov::Const(5)))) }
     };
     let loads = [load(4), load(8)];
