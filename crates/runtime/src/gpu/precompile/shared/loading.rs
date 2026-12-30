@@ -1257,6 +1257,53 @@ mod tests {
         assert_eq!(different, 0);
         assert!(samples > 0);
     }
+    /// Recipient-side acceptance, using only explicit local code stores. No native compile.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "explicit local metadata/code corpus and GPU lock required"]
+    fn portable_list_recipient_acceptance() {
+        crate::hle::kernel::time::init();
+        crate::gpu::fe2::specs_as_hosted();
+        crate::gpu::vk::init().unwrap();
+        let list = std::env::var_os("PRISM_RECIPE_LIST").expect("explicit portable list");
+        let (book, report) = wire::read_asset(&std::fs::read(list).unwrap()).unwrap();
+        assert_eq!(report.skipped, 0);
+        assert!(!report.limited);
+        let sources = std::env::var_os("PRISM_RECIPE_SOURCES").expect("explicit local code stores");
+        let mut codes = BTreeMap::new();
+        for root in std::env::split_paths(&sources) {
+            let (local, _, bad) = parse_codes(&read_file(&root.join("shader-specs.code"), MAX_CODE_FILE).unwrap());
+            assert_eq!(bad, 0);
+            for (h, words) in local {
+                let fp = wire::Fingerprint::of_words(&words).unwrap();
+                codes.entry(fp).or_insert((h, words));
+            }
+        }
+        let (mut accepted, mut missing, mut unsupported) = (0, 0, 0);
+        for row in book.records() {
+            let ok = match &row.recipe {
+                wire::Recipe::Compute(c) => {
+                    let Some((h, words)) = codes.get(&c.code) else { missing += 1; continue };
+                    compute_spec(c, words, *h, 0).is_some()
+                }
+                wire::Recipe::Graphics {vertex, pixel, state} => {
+                    let Some((h, words)) = codes.get(&vertex.code) else { missing += 1; continue };
+                    let ps = if let Some(p) = pixel {
+                        let Some((h, words)) = codes.get(&p.code) else { missing += 1; continue };
+                        Some((p, h, words))
+                    } else { None };
+                    valid_state(state).is_some()
+                        && stage_spec(vertex, words, *h, true, state.blend[0], false).is_some()
+                        && ps.is_none_or(|(p,h,words)| !stage_variants(p, words, *h, false, state.blend[0]).is_empty())
+                }
+            };
+            if ok { accepted += 1; } else { unsupported += 1; }
+        }
+        println!("RECIPIENT: total={} accepted={accepted} missing_code={missing} unsupported={unsupported}", book.len());
+        assert_eq!(accepted + missing + unsupported, book.len());
+        assert!(accepted > 0, "no portable recipe exercised on this recipient");
+    }
+
     #[test]
     fn approved_assets_have_only_known_fields() {
         for (_, _, text) in SHIPPED {
