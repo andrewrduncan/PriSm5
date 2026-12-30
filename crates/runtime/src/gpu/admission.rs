@@ -235,7 +235,7 @@ pub(super) fn enter_checked(words: usize, cap: usize, rank: usize, measured: boo
         s.budget.observe(resident());
         let free = super::compile::available_memory();
         if free.is_some_and(|f| f < HARD_FREE) { memory_short(); }
-        if super::shutting_down() || deferred(words) || (preparation().is_some() && s.active == 0 && !s.budget.fits(bytes, free)) {
+        if super::shutting_down() || deferred(words) || ((preparation().is_some() || words > SAFE_WORDS) && s.active == 0 && !s.budget.fits(bytes, free)) {
             s.waiting.retain(|w| w.id != id);
             WAKE.notify_all();
             return Err(defer());
