@@ -2254,6 +2254,24 @@ mod bench {
     #[ignore = "recorded inputs only; no GPU or game; controlled CPU timing"]
     fn bench_cold_stage_parts() {
         crate::mem::reserve_guest_range().unwrap();
+        // Block edges, relocation-window edges, alignment refusal and unmapped tails.
+        let edge = 0x7d00_0000 + ::platform::guestspace::WINDOW - 16;
+        let values: Vec<u32> = (0..513).map(|i| i * 17 + 3).collect();
+        put(edge, &values);
+        let hole = 0x7f00_0000u64;
+        put(hole, &[17]);
+        for (addr, n) in [(edge, 0), (edge, 1), (edge, 4), (edge, 8), (edge, 33), (edge, 513),
+                          (edge + 1, 4), (hole + crate::mem::PAGE - 4, 2), (hole + crate::mem::PAGE, 4)] {
+            let snapshots = [false, true].map(|on| {
+                super::super::DIRECT_READER.with(|c| c.set(on));
+                let mut reader = super::super::Reader::new(0);
+                let mut out = vec![0xdead_beef; n];
+                let ok = reader.read_into(addr, &mut out);
+                (ok, out, reader.reads, reader.words, reader.unread)
+            });
+            assert_eq!(snapshots[0], snapshots[1], "reader block at {addr:#x}, {n} dwords");
+        }
+        println!("reader_edges,9,equal");
         let mut cache = vec![0u64; 64 * 1024 * 1024 / 8];
         for path in std::env::var("DS_BENCH_DRAWS").expect("DS_BENCH_DRAWS").split(',') {
             let b = std::fs::read(path).unwrap();
@@ -2298,10 +2316,14 @@ mod bench {
             // Exact same-loop results, including the order of reads and words, before speed.
             for d in &draws {
                 set(d);
+                prep(d).unwrap();
+                prep(d).unwrap();
+                let before = STATS[0].load(Ordering::Relaxed);
                 let two = [false, true].map(|on| {
                     super::super::DIRECT_READER.with(|c| c.set(on));
                     prep(d).unwrap()
                 });
+                assert_eq!(STATS[0].load(Ordering::Relaxed) - before, 2, "equality needs the same lean route");
                 assert!(differences(&two[0], &two[1]).is_empty());
                 assert_eq!(two[0].reads, two[1].reads);
                 assert_eq!(two[0].words, two[1].words);
