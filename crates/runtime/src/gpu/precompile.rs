@@ -3413,6 +3413,40 @@ mod tests {
     }
 
     #[test]
+    fn preparation_rehydrates_the_used_native_key_without_legacy_siblings() {
+        const NAME:&str="gpu::precompile::tests::preparation_rehydrates_the_used_native_key_without_legacy_siblings";
+        const CHILD:&str="PRISM_USED_BUILDER_CHILD";
+        let Some(path)=std::env::var_os(CHILD) else {
+            let base=std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+            let root=base.join(format!("used-builder-{}",std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let status=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact",NAME,"--nocapture","--test-threads=1"]).env(CHILD,&root).status().unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(status.success(),"full used-native-key reconstruction failed");return;
+        };
+        let root=std::path::PathBuf::from(path);
+        let code=[0xBF80_0042,0xBF81_0000];
+        let h=super::super::shaders::hash_words(&code);
+        let mut actual=Spec {user_sgprs:8,cs_rsrc2:16,lod_stats:true,lod_lean:true,..Spec::compute([32,1,1])};
+        super::super::shaders::apply_modes(&mut actual,h);
+        let legacy=Seen::told(&actual);
+        let sibling=Seen {partial:Some(true),..legacy.clone()};
+        std::fs::write(root.join("shader-specs.txt"),format_line(h,&legacy)+&format_line(h,&sibling)).unwrap();
+        std::fs::write(root.join("shader-specs.code"),code_record(&code)).unwrap();
+        let line=exact_line(h,spec_hash_of(&actual),false,&actual);
+        let line=line.trim_end();
+        std::fs::write(root.join("shader-used.txt"),format!("U {:016x} {line}\n",fnv64(line.as_bytes()))).unwrap();
+        set_store(root.join("shader-specs.txt"));
+        let prepared=keyed_specs(h,&code,0);
+        assert_eq!(prepared,[(actual.clone(),true)],"keep every actual native-key field, not a Seen projection or an unused sibling");
+        let prepared_key=super::super::shaders::key_for_spec(h,&prepared[0].0);
+        assert_eq!(prepared_key,super::super::shaders::key_for_spec(h,&actual));
+        let direct=super::super::shaders::translate_code_unkept(&code,h,actual).unwrap();
+        let restored=super::super::shaders::translate_code_unkept(&code,h,prepared[0].0.clone()).unwrap();
+        assert_eq!(direct.spirv().as_ref(),restored.spirv().as_ref());
+    }
+    #[test]
     fn no_use_record_means_no_background_versions() {
         let seen=Seen {rsrc2:0x84,local:[8,8,1],wave64:false,resources:vec![ResSpec::Global],batched:false,learn:Learn::No,partial:Some(false)};
         assert!(used_or(None,false,vec![seen.clone()]).0.is_empty(),"made once is not proof of use");
