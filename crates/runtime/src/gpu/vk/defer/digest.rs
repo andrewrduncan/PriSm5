@@ -272,7 +272,9 @@ pub(crate) fn register_view(handle: vk::ImageView, image: vk::Image, v: &crate::
     ids.views.insert(handle, d.finish());
 }
 
-pub(crate) fn register_sampler(handle: vk::Sampler, s: &crate::gpu::hal::SamplerDesc) {
+/// `reduction`: what it makes of the texels under its filter (0 their blend, 1 the least, 2 the
+/// greatest).
+pub(crate) fn register_sampler(handle: vk::Sampler, s: &crate::gpu::hal::SamplerDesc, reduction: u32) {
     if !crate::gpu::replay::digest_enabled() { return; }
     let mut d = Digest::new();
     d.bytes(b"sampler-v1");
@@ -288,6 +290,7 @@ pub(crate) fn register_sampler(handle: vk::Sampler, s: &crate::gpu::hal::Sampler
     d.u32(u32::from(s.compare.is_some()));
     if let Some(value) = s.compare { d.u32(value as u32); }
     d.u32(s.border as u32);
+    if reduction != 0 { d.u32(reduction); }
     IDENTITIES.lock().get_or_insert_with(Identities::default).samplers.insert(handle, d.finish());
 }
 

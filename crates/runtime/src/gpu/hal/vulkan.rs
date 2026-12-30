@@ -629,7 +629,9 @@ pub fn create_sampler(d: &SamplerDesc) -> Result<Sampler, String> {
 /// A sampler that gives the least of the texels under its filter, or the greatest (`max`), instead
 /// of their blend (needs `vk::filter_minmax`; not for comparing samplers).
 pub fn create_sampler_minmax(d: &SamplerDesc, max: bool) -> Result<Sampler, String> {
-    create_sampler_as(d, if max { vk::SamplerReductionMode::MAX } else { vk::SamplerReductionMode::MIN })
+    let sampler = create_sampler_as(d, if max { vk::SamplerReductionMode::MAX } else { vk::SamplerReductionMode::MIN })?;
+    crate::gpu::vk::defer::digest::register_sampler(sampler, d, 1 + max as u32);
+    Ok(sampler)
 }
 
 fn create_sampler_as(d: &SamplerDesc, reduction: vk::SamplerReductionMode) -> Result<Sampler, String> {
@@ -874,7 +876,7 @@ impl super::Backend for Vulkan {
 
     fn create_sampler(d: &SamplerDesc) -> Result<vk::Sampler, String> {
         let sampler = create_sampler(d)?;
-        crate::gpu::vk::defer::digest::register_sampler(sampler, d);
+        crate::gpu::vk::defer::digest::register_sampler(sampler, d, 0);
         Ok(sampler)
     }
 

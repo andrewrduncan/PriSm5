@@ -1352,7 +1352,6 @@ fn init_inner() -> Result<(), String> {
         // was a crash in vulkan-1.dll instead: the user's log of 2026-12-01.)
         let f12 = vk::PhysicalDeviceVulkan12Features::default()
             .sampler_mirror_clamp_to_edge(mirror_clamp)
-            .sampler_filter_minmax(filter_minmax)
             .buffer_device_address(device_addresses)
             .host_query_reset(host_query_reset)
             .draw_indirect_count(draw_indirect_count)
@@ -1486,6 +1485,10 @@ fn init_inner() -> Result<(), String> {
         let binary_features = if sampled_export_size != 0 { binary_features + "|descriptor_buffer_export" } else { binary_features };
         let binary_compatibility = format!("contract2|{binary_extensions:?}|{binary_features}");
         crate::info!("Vulkan pipeline compatibility: {binary_compatibility}");
+        // Samplers of the least or greatest texel (`filter_minmax`): enabled after the pipelines'
+        // compatibility identity on purpose. A sampler's own mode, nothing a pipeline or shader is
+        // made from: with it in, every binary stored before was refused.
+        f12 = f12.sampler_filter_minmax(filter_minmax);
         // Image views clamped to the T#'s MIN_LOD (`images`): the title's streaming sets it to
         // its finest resident mip, and the mips below stay unmapped (zero-filled here, black).
         // Enabled after the pipelines' compatibility identity on purpose: a view's own clamp,
