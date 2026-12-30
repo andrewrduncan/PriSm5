@@ -3476,6 +3476,7 @@ fn revalidate_spans() {
     // changes are outside imports, and a writer waiting made every lookup
     // wait behind it.
     if !spans_read().iter().any(|s| s.valid && changed.iter().any(|&(a, b)| a < s.end && s.start < b)) {
+        import_mapped_again(&changed);
         return;
     }
     let mut g = SPANS.write();
@@ -3565,6 +3566,62 @@ fn revalidate_spans() {
         return;
     }
     reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, true);
+    import_mapped_again(&changed);
+}
+
+/// `DS_IMPORT_MAPPED_AGAIN=0`: memory programs read through the guest page table is imported after
+/// a remap only once a read of it has missed, as before 2026-12-30.
+fn import_mapped_again_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_IMPORT_MAPPED_AGAIN").ok().as_deref() != Some("0"))
+}
+
+/// Imports what the title has mapped of `changed` where programs read through the guest page table.
+/// A title that frees a block and maps it again a moment later had its window dropped at the free,
+/// with nothing left to import; at the map no window was met, and every read gave 0 until one had
+/// missed and the next flip imported it. Black Flag does so with 4 MiB of per-frame data several
+/// times a second. (Direct memory imported once: the title's thread points its pages there.)
+fn import_mapped_again(changed: &[(u64, u64)]) {
+    if !import_mapped_again_on() || !super::pagetable::made() || super::dmempool::on() || DEVICE_LOST.load(Ordering::Relaxed) {
+        return;
+    }
+    for (a, b) in parts_read(changed, rdna::translate::PT_REGION_SHIFT, read_through_table) {
+        let (made, failed) = import_mappings(a, b, &mut Vec::new(), false);
+        MAPPED_AGAIN[0].fetch_add(made, Ordering::Relaxed);
+        MAPPED_AGAIN[1].fetch_add(failed, Ordering::Relaxed);
+    }
+}
+
+/// Windows made or found for memory mapped again (`import_mapped_again`), and failed (status).
+pub static MAPPED_AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The parts of `ranges` in regions of `1 << shift` bytes that `read` holds for, joined where they
+/// touch.
+fn parts_read(ranges: &[(u64, u64)], shift: u32, read: impl Fn(u64, u64) -> bool) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for &(start, end) in ranges {
+        let mut a = start;
+        while a < end {
+            let b = (((a >> shift) + 1) << shift).min(end);
+            if read(a, b) {
+                match out.last_mut() {
+                    Some(l) if l.1 == a => l.1 = b,
+                    _ => out.push((a, b)),
+                }
+            }
+            a = b;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_parts_programs_read_are_imported_when_mapped_again() {
+    let read = |a: u64, b: u64| a < 0x3000 && 0x1000 < b;
+    assert_eq!(parts_read(&[(0, 0x5000)], 12, read), [(0x1000, 0x3000)], "joined, and nothing around them");
+    assert_eq!(parts_read(&[(0x1800, 0x1900), (0x2800, 0x4000)], 12, read), [(0x1800, 0x1900), (0x2800, 0x3000)], "within what changed");
+    assert_eq!(parts_read(&[(0x3000, 0x5000), (0x1000, 0x1000)], 12, read), []);
 }
 
 /// A dropped window to import again (`reimport_dropped`): its range, its
