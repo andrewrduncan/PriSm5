@@ -126,6 +126,8 @@ fn forget_plain(h: u64) {
     if let Some(m) = USED.lock().as_mut() {
         m.retain(|k, (waits, _)| *k != h || *waits);
     }
+    if let Some(m)=USED_SPECS.lock().as_mut() {m.retain(|k,(waits,_)|*k!=h||*waits);}
+    if let Some(m)=EXACT.lock().as_mut() {m.retain(|(code,id),s|*code!=h||*id==exact_id(spec_hash_of(s),true));}
     if let Some(m) = EXACT.lock().as_mut() {
         m.retain(|(eh, _), _| *eh != h);
     }
@@ -746,6 +748,7 @@ fn load() {
         let uses = STORE.get().and_then(|p| std::fs::read(p.with_file_name("shader-used.txt")).ok()).map(|b| String::from_utf8_lossy(&b).into_owned());
         let used_specs=uses.as_deref().map(used::told_specs);
         for (&h,(waits,specs)) in used_specs.iter().flatten() {
+            if !*waits && super::shaders::gpu_loads(h)==rdna::analysis::GpuLoads::Data {continue;}
             if *waits {
                 super::shaders::know_waiters(std::iter::once(h));
                 exact.retain(|(code,_),_|*code!=h);
@@ -2109,9 +2112,12 @@ pub(crate) fn keyed_specs(h: u64, code: &[u32], modifier: u32) -> Vec<(Spec, boo
     let Ok(insts)=rdna::decode_program(code) else {return Vec::new()};
     super::shaders::note_program(code,&insts,h);
     let observed=USED_SPECS.lock().as_ref().and_then(|m|m.get(&h).cloned());
+    let own_resources=observed.as_ref().into_iter().flat_map(|(_,specs)|specs.iter().map(|s|s.resources.as_slice())).collect::<Vec<_>>();
+    let shared=shared::loading::compute(h,code,0,modifier,&own_resources);
+    // Supplying the shared row can discover a waiting program and retire its
+    // plain records. Select the player's form after that transition, as at use.
     let waits=super::shaders::gpu_loads(h)==rdna::analysis::GpuLoads::Data;
     let own=observed.filter(|(mode,_)|*mode==waits).map_or_else(Vec::new,|(_,s)|s);
-    let shared=shared::loading::compute(h,code,0,modifier,&own.iter().map(|s|s.resources.as_slice()).collect::<Vec<_>>());
     super::shaders::seed_formats(h,&own.iter().map(|s|s.resources.as_slice()).collect::<Vec<_>>());
     let mut done=Vec::new();
     for mut spec in own {

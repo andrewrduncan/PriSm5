@@ -261,6 +261,7 @@ mod tests {
         assert!(used_or(None, false, made.clone()) == (Vec::new(), false), "made is not used");
         load();
         USED.lock().get_or_insert_with(Default::default).extend(used);
+        USED_SPECS.lock().get_or_insert_with(Default::default).extend(told_specs(&(line(w,false)+&line(w,true)+&line(k,false))));
         // Made-only siblings are not background work, including an unknown program.
         let both = [made_too(&spec), Seen::told(&spec)];
         assert!(used_first(k, both.to_vec()) == vec![(both[1].clone(), true)]);
@@ -270,7 +271,9 @@ mod tests {
         forget_plain(k);
         let left = USED.lock().as_ref().map(|m| (m.contains_key(&w), m.contains_key(&k)));
         assert_eq!(left, Some((true, false)));
+        assert_eq!(USED_SPECS.lock().as_ref().map(|m|(m.contains_key(&w),m.contains_key(&k))),Some((true,false)));
         USED.lock().as_mut().unwrap().remove(&w);
+        USED_SPECS.lock().as_mut().unwrap().remove(&w);
     }
 
     /// A version is known as used by exactly what it is; its neighbour of another form, or a cut line, is not.
