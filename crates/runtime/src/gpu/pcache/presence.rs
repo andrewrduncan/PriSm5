@@ -833,6 +833,7 @@ mod tests {
             if crate::gpu::wave_store::clean_intermediate(){assert_eq!(crate::gpu::trcache::notes::counts(),(1,0),"native notes restore without translation");}
             assert!(binary_counts().0>before.0,"driver must restore actual pipeline binaries, not a live pipe");
             assert_eq!(source_builds(),compiled,"archive restore must not fall back to source compilation");
+            let _=snapshot().unwrap();
             assert!(crate::gpu::aside::flush(std::time::Duration::from_secs(2)));
             let c=config().unwrap();let loaded=load(&c);let(keys,_,opens)=scan(&c,&loaded).unwrap();assert_eq!(opens,0);
             eprintln!("ARCHIVE_CARD read from_bins={} source_builds={} ready={} payload_opens={opens} output_bytes={} notes={:?} binary_ms={:.6}",binary_counts().0-before.0,source_builds()-compiled,keys.len(),output.len(),crate::gpu::trcache::notes::counts(),PB[1].load(Ordering::Relaxed)as f64/1e6);
