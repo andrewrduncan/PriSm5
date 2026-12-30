@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 328] = [
+    static ALL: [Tunable; 329] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -386,6 +386,7 @@ pub mod tune {
         Tunable { name: "htile_marks", env: "DS_HTILE_MARKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "order_stamps", env: "DS_ORDER_STAMPS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "whole_runs", env: "DS_WHOLE_RUNS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "ray_walk", env: "DS_RAY_WALK", default: 3, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1815,6 +1816,17 @@ pub mod tune {
         get(TR_SET) as u32
     }
 
+    const RAY_WALK: usize = 328;
+    /// How programs that test rays in arithmetic look memory up, a sum. 1: as those with the card's
+    /// instruction do (`tr_set::WALK_PATHS`); 2: a whole box node by one look-up
+    /// (`tr_set::WHOLE_NODES`). The bytes read are the same. Live: each program is translated the
+    /// first time it is used under a value. One ray dispatch of GTA VI, recorded and played alone
+    /// (2026-12-30, RX 9070 XT, 30 pairs): 1.25 ms at 0, 1.07 at 3, the same bytes written.
+    #[inline]
+    pub fn ray_walk() -> u32 {
+        get(RAY_WALK) as u32
+    }
+
     /// Textures in system memory that every flip uses are copied back to video memory on the card
     /// once it has room (1; `Images::swap_texture`): the way of the others, dropped and made again,
     /// takes none that is in use. 2, to compare the two in one place: those it brought back go to
@@ -2153,6 +2165,7 @@ pub mod tune {
         assert_eq!(ALL[HTILE_MARKS].name, "htile_marks");
         assert_eq!(ALL[ORDER_STAMPS].name, "order_stamps");
         assert_eq!(ALL[WHOLE_RUNS].name, "whole_runs");
+        assert_eq!(ALL[RAY_WALK].name, "ray_walk");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

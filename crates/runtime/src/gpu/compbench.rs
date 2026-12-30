@@ -53,6 +53,7 @@ pub(crate) const PREPARATION_ENV: &[&str] = &[
     "DS_BATCH_CS_SKIP",
     "DS_RT_HW",
     "DS_TR_SET",
+    "DS_RAY_WALK",
     "DS_SGPR_PC",
     "DS_SGPR_UBO",
     "DS_LEARN_TABLES",

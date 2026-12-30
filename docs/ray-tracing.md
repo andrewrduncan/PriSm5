@@ -11,6 +11,9 @@ PriSm5 translates it in one of two ways (`crates/rdna/src/translate/bvh.rs`):
 
 The log says which one runs (`ray tests: ...`).
 
+With the arithmetic, a walk reads its nodes and its stack with fewer look-ups in the guest page
+table. `DS_RAY_WALK=0` (or `tune ray_walk 0`) turns that off.
+
 ## The card's instruction on the title's memory
 
 A node's address goes through the guest page table, like any address a program computes. The

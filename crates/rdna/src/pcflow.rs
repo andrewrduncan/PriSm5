@@ -116,7 +116,7 @@ impl PcFlow {
     /// other computed jumps, writes to either half and entries without a matching call retain
     /// the ordinary conservative successors.
     fn find_returns(&mut self, code: &[Inst]) {
-        let bounds: Vec<usize> = code.iter().enumerate().filter(|(_, i)| self.regions.binary_search(&i.pc).is_ok()).map(|(k, _)| k).chain([code.len()]).collect();
+        let bounds: Vec<usize> = code.iter().enumerate().skip(1).filter(|(_, i)| self.regions.binary_search(&i.pc).is_ok()).map(|(k, _)| k).chain([code.len()]).collect();
         for w in bounds.windows(2) {
             let body = &code[w[0]..w[1]];
             // A preceding region that falls through supplies no call's return-address proof.
