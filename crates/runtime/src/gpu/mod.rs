@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 320] = [
+    static ALL: [Tunable; 321] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -378,6 +378,7 @@ pub mod tune {
         Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_learned", env: "DS_LEAN_LEARNED", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_ahead", env: "DS_TABLE_AHEAD", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "list_memo", env: "DS_LIST_MEMO", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1706,6 +1707,17 @@ pub mod tune {
 
     const TABLE_AHEAD: usize = 319;
 
+    /// A recording thread keeps a learned table's list until the table changes
+    /// (`tablelearn::list`), instead of taking the lock all threads share and copying it from
+    /// there for every table. Raced (500 tables' lists of 20, 8 pairs): 8 threads with other work
+    /// in between 632 against 44 ns a list, one thread alone 44 against 42. 0: as before. Live.
+    #[inline]
+    pub fn list_memo() -> bool {
+        get(LIST_MEMO) != 0
+    }
+
+    const LIST_MEMO: usize = 320;
+
     /// COND_EXEC waits for the work that writes its word (`Exec::flush_if_writes`); 0: for all
     /// of its queue's work. Off until measured.
     #[inline]
@@ -2071,6 +2083,7 @@ pub mod tune {
         assert_eq!(ALL[KEY_LISTS].name, "key_lists");
         assert_eq!(ALL[LEAN_LEARNED].name, "lean_learned");
         assert_eq!(ALL[TABLE_AHEAD].name, "table_ahead");
+        assert_eq!(ALL[LIST_MEMO].name, "list_memo");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

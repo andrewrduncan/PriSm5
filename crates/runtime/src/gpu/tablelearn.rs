@@ -13,6 +13,7 @@
 
 use rdna::translate::{missed_slot, Learn, IMAGE_TABLE_LEN, MISSED_DWORDS, MISSED_SLOTS};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Entries learned per table that has not grown (the last one bound stays empty: the misses').
@@ -45,6 +46,8 @@ struct Table {
     /// A table whose entries the draw's records name (`watch`): the address of its program,
     /// whose misses are counted, never learned. 0: learned.
     watched: u64,
+    /// Goes up with every change of what `list` answers, under the lock (`Kept`).
+    stamp: Arc<AtomicU64>,
 }
 
 impl Table {
@@ -82,6 +85,7 @@ impl Table {
         }
         let k = self.at.partition_point(|e| e.0 < off);
         self.at.insert(k, (off, Some(now)));
+        self.stamp.fetch_add(1, Ordering::Release);
         true
     }
 }
@@ -115,20 +119,62 @@ pub fn set_notes(p: *mut u32) {
 /// entries the table has, and the offset of the k-th (none: before offset 0). `most`: how often it
 /// may grow; with the rest, how often it has.
 pub fn list(id: (u64, u32), base: u64, room: u64, of: (u64, impl Fn(u64) -> Option<u32>), most: u8) -> (u32, Vec<u32>, u8) {
+    let keep = super::tune::list_memo();
+    if keep {
+        let known = KEPT_LISTS.with_borrow(|m| {
+            m.get(&id).filter(|k| (k.base, k.room) == (base, room) && k.stamp.load(Ordering::Acquire) == k.seen).map(|k| (k.number, k.at.clone(), k.growth))
+        });
+        if let Some(k) = known {
+            return k;
+        }
+    }
     let mut g = TABLES.lock();
     let t = g.get_or_insert_with(Tables::default);
     let n = match t.by.get(&id) {
         Some(&n) => n,
         None => {
-            t.all.push(Table { base, room, at: seeds(room, of.0, of.1), growth: 0, most, given: 0, turn: Instant::now(), watched: 0 });
+            t.all.push(Table { base, room, at: seeds(room, of.0, of.1), growth: 0, most, given: 0, stamp: Default::default(), turn: Instant::now(), watched: 0 });
             let n = t.all.len() as u32;
             t.by.insert(id, n);
             n
         }
     };
     let e = &mut t.all[n as usize - 1];
-    (e.base, e.room) = (base, room);
-    (n, e.at.iter().map(|x| x.0).collect(), e.growth)
+    if (e.base, e.room) != (base, room) {
+        (e.base, e.room) = (base, room);
+        e.stamp.fetch_add(1, Ordering::Release);
+    }
+    let (at, growth): (Vec<u32>, u8) = (e.at.iter().map(|x| x.0).collect(), e.growth);
+    if keep {
+        let k = Kept { stamp: e.stamp.clone(), seen: e.stamp.load(Ordering::Acquire), base, room, number: n, at: at.clone(), growth };
+        drop(g);
+        KEPT_LISTS.with_borrow_mut(|m| {
+            if m.len() >= LISTS_KEPT {
+                m.clear();
+            }
+            m.insert(id, k);
+        });
+    }
+    (n, at, growth)
+}
+
+/// What `list` answered a thread (`tune list_memo`): it stands while the table's stamp does,
+/// which also changes when another thread asks for the table at another place.
+struct Kept {
+    stamp: Arc<AtomicU64>,
+    seen: u64,
+    base: u64,
+    room: u64,
+    number: u32,
+    at: Vec<u32>,
+    growth: u8,
+}
+
+/// Lists a thread keeps at most (GTA VI has some 4,000 tables in all).
+const LISTS_KEPT: usize = 8192;
+
+thread_local! {
+    static KEPT_LISTS: std::cell::RefCell<super::fx::Map<(u64, u32), Kept>> = std::cell::RefCell::new(Default::default());
 }
 
 /// Whether full tables grow. Off unless `DS_LEARN_GROW=1`, which a title's pack sets where a
@@ -182,7 +228,7 @@ pub fn watch(id: (u64, u32), program: u64) -> u32 {
     if let Some(&n) = t.by.get(&id) {
         return n;
     }
-    t.all.push(Table { base: 0, room: 0, at: Vec::new(), growth: 0, most: 0, given: 0, turn: Instant::now(), watched: program.max(1) });
+    t.all.push(Table { base: 0, room: 0, at: Vec::new(), growth: 0, most: 0, given: 0, stamp: Default::default(), turn: Instant::now(), watched: program.max(1) });
     let n = t.all.len() as u32;
     t.by.insert(id, n);
     n
@@ -306,7 +352,7 @@ mod tests {
     #[test]
     fn a_full_table_turns_over_slowly() {
         let t0 = Instant::now();
-        let mut t = Table { base: 0, room: 1 << 20, at: Vec::new(), growth: 0, most: 0, given: 0, turn: t0, watched: 0 };
+        let mut t = Table { base: 0, room: 1 << 20, at: Vec::new(), growth: 0, most: 0, given: 0, stamp: Default::default(), turn: t0, watched: 0 };
         for k in (0..KEPT as u32).rev() {
             assert!(t.add(k * 32, t0 + Duration::from_millis((KEPT as u32 - k) as u64)));
         }
@@ -336,11 +382,11 @@ mod tests {
     #[test]
     fn a_full_table_grows() {
         let t0 = Instant::now();
-        let mut t = Table { base: 0, room: 1 << 20, at: Vec::new(), growth: 0, most: 1, given: 0, turn: t0, watched: 0 };
+        let mut t = Table { base: 0, room: 1 << 20, at: Vec::new(), growth: 0, most: 1, given: 0, stamp: Default::default(), turn: t0, watched: 0 };
         assert!((0..255).all(|k| t.add(k * 32, t0)));
         assert_eq!((t.growth, t.at.len(), t.spare()), (1, 255, false));
         assert!(!t.add(9000 * 32, t0));
-        let mut t = Table { base: 0, room: 1 << 20, at: seeds(1 << 20, 200, |k| Some(k as u32 * 32)), growth: 0, most: 1, given: 0, turn: t0, watched: 0 };
+        let mut t = Table { base: 0, room: 1 << 20, at: seeds(1 << 20, 200, |k| Some(k as u32 * 32)), growth: 0, most: 1, given: 0, stamp: Default::default(), turn: t0, watched: 0 };
         assert!((100..163).all(|k| t.add(k * 32, t0)));
         assert_eq!((t.growth, t.at.len()), (0, KEPT));
         assert!(t.add(163 * 32, t0) && t.growth == 1);
@@ -354,7 +400,7 @@ mod tests {
         assert!(seeds(1 << 20, SEEDED + 1, at).is_empty());
         assert_eq!(seeds(100, 200, at).iter().map(|e| e.0).collect::<Vec<_>>(), [0, 32, 64]);
         let t0 = Instant::now();
-        let mut t = Table { base: 0, room: 200 * 32, at: seeds(200 * 32, 200, at), growth: 0, most: 0, given: 0, turn: t0, watched: 0 };
+        let mut t = Table { base: 0, room: 200 * 32, at: seeds(200 * 32, 200, at), growth: 0, most: 0, given: 0, stamp: Default::default(), turn: t0, watched: 0 };
         assert!(t.at.len() == KEPT && t.add(32, t0) && t.at[1].1.is_none());
         // (More than `TURN` of them, with no wait.)
         assert!((100..120).all(|k| t.add(k * 32, t0)));
@@ -396,5 +442,78 @@ mod tests {
     #[test]
     fn slots_are_in_range() {
         assert!((0..50_000u32).all(|k| missed_slot(k % 700 + 1, k * 32) < MISSED_SLOTS));
+    }
+
+    /// A thread's kept list never outlives a change of its table: an entry learned, another place.
+    #[test]
+    fn a_kept_list_follows_its_table() {
+        let id = (0x7E57_0001, 3);
+        let ask = |base| list(id, base, 1 << 20, (4, |k| Some(k as u32 * 32)), 0);
+        let both = |base| {
+            let one = [0, 1, 1].map(|on| {
+                assert!(super::super::tune::set("list_memo", on));
+                ask(base)
+            });
+            assert!(one[0] == one[1] && one[1] == one[2], "{one:?}");
+            one[0].clone()
+        };
+        let (n, at, _) = both(0x1000);
+        assert_eq!(at, [0, 32, 64, 96]);
+        let learn = |off| TABLES.lock().as_mut().unwrap().all[n as usize - 1].add(off, Instant::now());
+        assert!(learn(4096));
+        assert_eq!(ask(0x1000).1, [0, 32, 64, 96, 4096]);
+        // Another thread asks at another place: this one's next answer writes its own again.
+        std::thread::spawn(move || list(id, 0x2000, 1 << 20, (4, |k| Some(k as u32 * 32)), 0)).join().unwrap();
+        ask(0x1000);
+        assert_eq!(TABLES.lock().as_ref().unwrap().all[n as usize - 1].base, 0x1000);
+        assert!(learn(64) && learn(8192));
+        assert_eq!(ask(0x1000).1, [0, 32, 64, 96, 4096, 8192]);
+    }
+
+    /// Race of `tune list_memo` alone: threads ask for 500 tables' lists of 20, with about as much
+    /// other work between two as a stage's preparation has.
+    #[test]
+    #[ignore = "a race; run alone"]
+    fn race_kept_lists() {
+        println!("threads, work between | off, ns a list | on | pairs won");
+        for (threads, work) in [(1u64, 0u32), (8, 0), (8, 3000)] {
+            let race = |on: u64| -> f64 {
+                assert!(super::super::tune::set("list_memo", on));
+                let sum = AtomicU64::new(0);
+                std::thread::scope(|s| {
+                    for n in 0..threads {
+                        let sum = &sum;
+                        s.spawn(move || {
+                            let rounds = if work > 0 { 60_000 } else { 400_000u64 };
+                            let (mut x, mut ns) = (n * 0x1234_5678_9ABC + 0xF00D, 0);
+                            for r in 0..rounds + 5_000 {
+                                (x ^= x << 13, x ^= x >> 7, x ^= x << 17);
+                                let id = (0x7ACE_0000 + (x >> 20) % 500, 1);
+                                let t = Instant::now();
+                                std::hint::black_box(list(id, 0x1000, 1 << 20, (20, |k| Some(k as u32 * 32)), 0));
+                                // (The first ones fill the thread's own.)
+                                ns += if r < 5_000 { 0 } else { t.elapsed().as_nanos() as u64 };
+                                for _ in 0..work {
+                                    std::hint::black_box(x);
+                                }
+                            }
+                            sum.fetch_add(ns * 1000 / rounds / threads, Ordering::Relaxed);
+                        });
+                    }
+                });
+                sum.into_inner() as f64 / 1000.0
+            };
+            race(1);
+            let (mut v, mut won) = ([0.0; 2], 0);
+            for p in 0..8 {
+                let mut r = [0.0; 2];
+                for on in if p % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    r[on] = race(on as u64);
+                    v[on] += r[on] / 8.0;
+                }
+                won += (r[1] < r[0]) as u32;
+            }
+            println!("{threads}, {work} | {:.0} | {:.0} | {won} of 8", v[0], v[1]);
+        }
     }
 }
