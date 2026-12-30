@@ -24,11 +24,13 @@ fn htile_expansion_preserves_the_fill_end_and_an_unrecorded_retry() {
         planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0, 1 << 31], samples: 1,
     };
     let target = images::target(&surface).unwrap();
+    // Finish import/mapping notifications before the title's fill is noted.
+    assert!(matches!(import_missed(meta).0, Missed::Imported | Missed::Window));
     images::with(|im| {
         im.note_meta_fill(meta, 64, 0);
-        im.htile_applied(target.key, meta, None);
+        assert!(im.htile_applied(target.key, meta, None), "the known fill must queue an expansion");
     });
-    assert!(matches!(import_missed(meta).0, Missed::Imported | Missed::Window));
+    assert!(images::htile_waits_for(&target.key));
     let mut exec = Exec::new("htile-expansion-oracle").unwrap();
     exec.stopped = true;
     exec.expand_htile(target.key);

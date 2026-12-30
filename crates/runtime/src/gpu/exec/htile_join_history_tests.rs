@@ -20,6 +20,7 @@ fn copied_depth_keeps_its_htile_expansion_before_a_later_gate() {
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         MEM.lock().map(meta, len, VmaKind::Direct, prot, phys, 0, "HTILE copy history card").unwrap();
         unsafe { std::ptr::write_bytes(::platform::guestspace::host(meta as u64) as *mut u8, 0, len as usize) };
+        assert!(matches!(import_missed(meta).0, Missed::Imported | Missed::Window));
         let surface = |format, stencil_base| Surface {
             base: 0x77B0_0000 + case * 0x10_0000, format, width: w, height: h, layers: 1, levels: 1,
             ty3d: false, mip: 0, slice: 0, stencil_base, planes: [None, None], meta, meta_extent: None,
