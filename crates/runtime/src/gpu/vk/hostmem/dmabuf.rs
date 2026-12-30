@@ -145,14 +145,15 @@ fn create(ptr: u64, size: u64) -> Result<OwnedFd, String> {
 /// use in each: Demon's Souls pinned 9.2 GB for 2.3 GB of windows used in the last ten seconds.
 /// With 32 and unused ones aged out (`exec::import_trim_flips`) 3.9 GB in ~120 chunks, the GTT
 /// 11.1 -> 5.2 GB, fps within the noise of one run each (Radeon 8060S); one imported again costs at most 2.6 ms.
-/// 256 there too since 2026-12-30 when direct memory is imported once (`dmempool`): it stays
-/// imported to the end, so small chunks give nothing back, and each costs every submission about
-/// 0.2 us (RX 9070 XT, no title: 336 imports 69 us a call, 42 imports 10 us, none 3 us).
+/// When direct memory is imported once (`dmempool`) 256 there cost each submission less (RX 9070 XT,
+/// no title: 336 imports 69 us a call, 42 imports 10 us, none 3 us), but it is not the default: in
+/// one start of GTA VI in about fifteen with 256 the skin of both faces was missing for a whole
+/// film, cause open, and in none of 40 with 32 (2026-12-30).
 /// Never over the kernel's limit on one dma-buf (`size_limit`): every chunk would be refused.
 pub fn chunk_bytes() -> u64 {
     static C: OnceLock<u64> = OnceLock::new();
     *C.get_or_init(|| {
-        let mib = std::env::var("DS_DMABUF_CHUNK_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_else(|| default_mib(crate::sections::ahead::meminfo("MemTotal:"), crate::gpu::dmempool::wanted()));
+        let mib = std::env::var("DS_DMABUF_CHUNK_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_else(|| default_mib(crate::sections::ahead::meminfo("MemTotal:")));
         if mib == 0 || !mib.is_power_of_two() || !(4..=1024).contains(&mib) {
             if mib != 0 {
                 crate::warn!("gpu: DS_DMABUF_CHUNK_MIB={mib} is not a power of two of 4-1024: one dma-buf per import window");
@@ -164,10 +165,9 @@ pub fn chunk_bytes() -> u64 {
     })
 }
 
-/// The chunk size in MiB when none is set: by the machine's memory, and whether direct memory is
-/// imported once.
-fn default_mib(ram: u64, import_once: bool) -> u64 {
-    if ram < 40 << 30 && !import_once { 32 } else { 256 }
+/// The chunk size in MiB when none is set: by the machine's memory.
+fn default_mib(ram: u64) -> u64 {
+    if ram < 40 << 30 { 32 } else { 256 }
 }
 
 /// The largest power of two of at most `want` (itself one) within `limit`; 0 under 4 MiB.
@@ -811,12 +811,10 @@ mod chunk_tests {
     use super::{chunk_within, default_mib};
 
     #[test]
-    fn small_chunks_only_where_memory_is_short_and_given_back() {
+    fn small_chunks_where_memory_is_short() {
         const G: u64 = 1 << 30;
-        assert_eq!(default_mib(32 * G, false), 32);
-        assert_eq!(default_mib(32 * G, true), 256);
-        assert_eq!(default_mib(64 * G, false), 256);
-        assert_eq!(default_mib(64 * G, true), 256);
+        assert_eq!(default_mib(32 * G), 32);
+        assert_eq!(default_mib(64 * G), 256);
     }
 
     #[test]
