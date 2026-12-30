@@ -372,7 +372,7 @@ pub mod tune {
         Tunable { name: "metal_stages", env: "DS_METAL_STAGES", default: 7, value: AtomicU64::new(UNSET) },
         Tunable { name: "metal_quiet", env: "DS_METAL_QUIET", default: 31, value: AtomicU64::new(UNSET) },
         Tunable { name: "free_keeps_pool", env: "DS_FREE_KEEPS_POOL", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "live_memo", env: "DS_LIVE_MEMO", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "bind_split", env: "DS_BIND_SPLIT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 1, value: AtomicU64::new(UNSET) },
@@ -452,10 +452,11 @@ pub mod tune {
         get(DRAW_ARGS_GPU) != 0
     }
 
-    /// Plain indirect records outside the mirror are read from their producer's published buffer
-    /// (`Exec::args_pending`; 0: the CPU waits for the producer and reads them). 2: indexed records
-    /// too, and those of a producer handed over before and still running (Ghost of Yotei's film: 6
-    /// to 10 indexed records a flip, 40 % of the main recorder's time waiting for them).
+    /// Indirect records outside the mirror are read from their producer's published buffer
+    /// (`Exec::args_pending`; 0: the CPU waits for the producer and reads them). 1: plain records
+    /// alone; 2: indexed ones too, and those of a producer handed over before and still running
+    /// (Ghost of Yotei, walking at the home base, 2026-12-30, turns of 1 and 2: 6.1 against 0.2 ms
+    /// a frame of waiting for them).
     pub fn draw_args_buffer() -> u64 {
         get(314)
     }
