@@ -1001,9 +1001,9 @@ struct State {
     /// SGPRs not otherwise known that hold a known value plus a multiple of a number: a list's
     /// start in a pool plus an index times its entries' size.
     sums: Vec<(u16, Prov, u32)>,
-    /// By first SGPR: the s_buffer_load of eight dwords that last filled them, or after a join
-    /// those of its paths, in rising order.
-    loaded: Vec<(u16, Vec<u32>)>,
+    /// By first SGPR and number: the s_buffer_load of as many dwords that last filled them, or
+    /// after a join those of its paths, in rising order (`holds_tsharps`).
+    loaded: Vec<(u16, u16, Vec<u32>)>,
     /// The thorough run (`analyze_opts`): values that differ where the two sides of a branch
     /// join become a select (`Joins`), masked pointers are followed, and values the lanes share
     /// through VGPRs.
@@ -1027,7 +1027,7 @@ struct State {
     /// What those hold: one constant or, over it, one noted word, `tested_default`.
     defaults: Vec<Defaulted>,
     /// T#s half copied to other SGPRs, as `loaded`, with a bit per dword that is there.
-    copies: Vec<(u16, Vec<u32>, u8)>,
+    copies: Vec<(u16, u16, Vec<u32>, u16)>,
     /// EXEC, and the SGPR pairs known to hold a part of it or a saved copy, for a run that follows.
     exec: Lanes,
     masks: Vec<(u16, Lanes)>,
@@ -1360,12 +1360,12 @@ impl State {
         self.sums.retain(|v| o.sums.contains(v));
         changed |= self.sums.len() != sums;
         let loaded = self.loaded.len();
-        self.loaded.retain_mut(|v| match o.loaded.iter().find(|x| x.0 == v.0) {
+        self.loaded.retain_mut(|v| match o.loaded.iter().find(|x| (x.0, x.1) == (v.0, v.1)) {
             Some(x) => {
-                let n = v.1.len();
-                v.1.extend(x.1.iter().filter(|pc| !v.1.contains(pc)).copied().collect::<Vec<_>>());
-                v.1.sort_unstable();
-                changed |= v.1.len() != n;
+                let n = v.2.len();
+                v.2.extend(x.2.iter().filter(|pc| !v.2.contains(pc)).copied().collect::<Vec<_>>());
+                v.2.sort_unstable();
+                changed |= v.2.len() != n;
                 true
             }
             None => false,
@@ -1519,11 +1519,11 @@ impl State {
                 self.sums.retain(|m| m.0 != r);
             }
             if !self.loaded.is_empty() {
-                self.loaded.retain(|l| !(l.0..l.0 + 8).contains(&r));
+                self.loaded.retain(|l| !(l.0..l.0 + l.1).contains(&r));
             }
             if !self.copies.is_empty() {
-                self.copies.iter_mut().filter(|c| (c.0..c.0 + 8).contains(&r)).for_each(|c| c.2 &= !(1 << (r - c.0)));
-                self.copies.retain(|c| c.2 != 0);
+                self.copies.iter_mut().filter(|c| (c.0..c.0 + c.1).contains(&r)).for_each(|c| c.3 &= !(1 << (r - c.0)));
+                self.copies.retain(|c| c.3 != 0);
             }
         }
     }
@@ -2530,15 +2530,15 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
         }
         st.masks.extend(mask.map(|(r, l)| (r, fresh(l))));
     }
-    if let Some((base, loads, bits)) = copied {
-        let i = st.copies.iter().position(|c| c.0 == base && c.1 == loads).unwrap_or_else(|| {
-            st.copies.push((base, loads, 0));
+    if let Some((base, len, loads, bits)) = copied {
+        let i = st.copies.iter().position(|c| (c.0, c.1) == (base, len) && c.2 == loads).unwrap_or_else(|| {
+            st.copies.push((base, len, loads, 0));
             st.copies.len() - 1
         });
-        st.copies[i].2 |= bits;
-        if st.copies[i].2 == 0xFF {
-            let (base, loads, _) = st.copies.remove(i);
-            st.loaded.push((base, loads));
+        st.copies[i].3 |= bits;
+        if st.copies[i].3 == ((1u32 << len) - 1) as u16 {
+            let (base, len, loads, _) = st.copies.remove(i);
+            st.loaded.push((base, len, loads));
         }
     }
     if let Some(v) = record {
@@ -2568,18 +2568,59 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
     st.image_choices.begin();
 }
 
-/// The dwords of a loaded T# (`State::loaded`) that a move copies: the first SGPR of the copy, the
-/// loads, and a bit for each of them.
-fn copied_load(st: &State, ins: &Inst) -> Option<(u16, Vec<u32>, u8)> {
+thread_local! {
+    /// Tests: `record_textures` as given, whatever the environment says.
+    static RECORD_TEXTURES_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// T#s that the records of a buffer name are a table's entries whatever the width of the load that
+/// reads them: a 128-bit one from a load of four dwords, or one of several from a load of eight or
+/// sixteen (a decal's record with a dozen textures, read a few at a time). `DS_RECORD_TEXTURES=0`:
+/// only those at the start of a load of eight dwords; the others are bound as one image, that of
+/// one record, for the lanes of all (among the translator's switches, `trcache::TRANSLATOR_ENV`).
+fn record_textures() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    RECORD_TEXTURES_TEST.with(|c| c.get()).unwrap_or_else(|| *ON.get_or_init(|| std::env::var("DS_RECORD_TEXTURES").ok().as_deref() != Some("0")))
+}
+
+/// Whether an s_buffer_load of `n` dwords may hold T#s that records name (`record_textures`).
+fn holds_tsharps(n: usize) -> bool {
+    n == 8 || matches!(n, 4 | 16) && record_textures()
+}
+
+/// The load of the table entry that an image instruction reads in the SGPRs from `base` on, and the
+/// dword of the load the T# begins at: `t`, the T#'s words (four with R128), as `Plan::buffer_words`
+/// has them. Of several loads of the same words the first, so that they share a table. `loaded`:
+/// what filled the SGPRs, where that is known; its loads have the T# at the same dword.
+fn record_load(words: &HashMap<u32, Vec<Prov>>, loaded: &[(u16, u16, Vec<u32>)], base: u16, t: &[Prov]) -> Option<(u32, usize)> {
+    let n = t.len();
+    if !record_textures() {
+        return words.iter().filter(|(_, w)| w.len() == 8 && w[..n] == *t).map(|(&pc, _)| (pc, 0)).min();
+    }
+    let has = |w: &[Prov], first: usize| w.get(first..first + n).is_some_and(|w| w == t);
+    if let Some(l) = loaded.iter().find(|l| l.0 <= base && base as usize + n <= (l.0 + l.1) as usize) {
+        let first = (base - l.0) as usize;
+        let own = words.iter().filter(|(_, w)| w.len() == l.1 as usize && has(w, first)).map(|(&pc, _)| (pc, first)).min();
+        if own.is_some() {
+            return own;
+        }
+    }
+    let any = |(&pc, w): (&u32, &Vec<Prov>)| (0..w.len()).step_by(4).find(|&first| holds_tsharps(w.len()) && has(w, first)).map(|first| (w.len() != 8, pc, first));
+    words.iter().filter_map(any).min().map(|(_, pc, first)| (pc, first))
+}
+
+/// The dwords of a loaded T# (`State::loaded`) that a move copies: the first SGPR of the copy and
+/// the number of the load's dwords, the loads, and a bit for each dword copied.
+fn copied_load(st: &State, ins: &Inst) -> Option<(u16, u16, Vec<u32>, u16)> {
     let n = match ins.base_name() {
         Some("s_mov_b32") if ins.enc == Enc::Sop1 => 1,
         Some("s_mov_b64") if ins.enc == Enc::Sop1 => 2,
         _ => return None,
     };
     let (from, to) = (ins.ssrc0(), ins.sdst());
-    let (base, loads) = st.loaded.iter().find(|l| l.0 <= from && from + n <= l.0 + 8)?;
+    let (base, len, loads) = st.loaded.iter().find(|l| l.0 <= from && from + n <= l.0 + l.1)?;
     let at = from - base;
-    Some((to.checked_sub(at)?, loads.clone(), ((1u16 << n) - 1 << at) as u8))
+    Some((to.checked_sub(at)?, *len, loads.clone(), (1u16 << n) - 1 << at))
 }
 
 /// Whether a scalar ALU instruction leaves SCC as it was: the moves and selects, and (in a
@@ -3310,8 +3351,8 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 for k in 0..n {
                     st.set(d + k as u16, followed.as_ref().map_or(Prov::Table(ins.pc, k as u8), |w| w[k as usize].clone()));
                 }
-                if n == 8 && followed.is_some() {
-                    st.loaded.push((d, vec![ins.pc]));
+                if holds_tsharps(n as usize) && followed.is_some() {
+                    st.loaded.push((d, n as u16, vec![ins.pc]));
                 }
             } else {
                 for k in 0..n {
@@ -3346,20 +3387,20 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             if let Prov::Table(pc, _) = dwords[0] {
                 plan.table_picks.remove(&pc);
             } else if of_record(&dwords[0]) {
-                // (With R128 its first four words: an 8-dword load still names it, as before.)
-                let r128 = ins.mimg_r128();
-                let load = plan.buffer_words.iter().filter(|(_, w)| w.len() == 8 && (**w == dwords || r128 && w[..4] == dwords[..4])).map(|(&pc, _)| pc).min();
+                // (With R128 its first four words.)
+                let load = record_load(&plan.buffer_words, &st.loaded, base, &dwords[..if ins.mimg_r128() { 4 } else { 8 }]);
                 // (A T# an s_load read where a branch bounds a record's word, `State::bound_by`:
                 // no table to bind it from. Refused, and the run that made it with it.)
                 if load.is_none() && dwords.iter().any(guarded_load) {
                     plan.errors.push(format!("{:#x}: T# loaded through a pointer at a record's offset", ins.pc));
                 }
-                if let (Some(pc), Prov::Expr(e)) = (load, &dwords[0]) {
-                    if let Expr::Buf(l) = &**e {
+                // (The pick is of the load's own offset; where in it the T# lies, the layout says.)
+                if let Some((pc, first, Prov::Expr(e))) = load.and_then(|(pc, first)| Some((pc, first, plan.buffer_words.get(&pc)?.first()?.clone()))) {
+                    if let Expr::Buf(l) = &*e {
                         plan.table_picks.insert(pc, (**l).clone());
                         // (Loads of the same list share a table, not their index into it: a
                         // terrain's layers, one after another.)
-                        match st.loaded.iter().find(|x| x.0 == base).map(|x| &x.1[..]) {
+                        match st.loaded.iter().find(|x| x.0 + first as u16 == base).map(|x| &x.2[..]) {
                             Some(&[own]) if own != pc => {
                                 plan.inst_tables.insert(ins.pc, own);
                             }
@@ -3369,7 +3410,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                             }
                             _ => {}
                         }
-                        dwords = (0..8).map(|k| Prov::Table(pc, k)).collect();
+                        dwords = (0..8).map(|k| Prov::Table(pc, first as u8 + k)).collect();
                     }
                 }
             }
@@ -3931,6 +3972,55 @@ mod tests {
         let loads: Vec<u32> = code.iter().filter(|i| i.base_name() == Some("s_buffer_load_dwordx8")).map(|i| i.pc).collect();
         let images: Vec<u32> = code.iter().filter(|i| i.enc == Enc::Mimg).map(|i| i.pc).collect();
         assert_eq!((plan.inst_tables.get(&images[0]), plan.inst_tables.get(&images[1])), (None, Some(&loads[1])));
+    }
+
+    /// A decal's record of 1,016 bytes with several 128-bit T#s: one read by a load of four dwords,
+    /// two by one of sixteen. Each is a table of its own with the records' entries, at the T#'s
+    /// place in its load; without `record_textures` each is one image.
+    #[test]
+    fn textures_of_a_record_are_tables_whatever_their_load() {
+        // buffer_load_dword v8, v14, s[0:3], 0 offset:8 idxen; v_readfirstlane_b32 s12, v8; s_mul_i32 s12, s12, 0x3f8;
+        // s_buffer_load_dwordx16 s[20:35], s[4:7], 0x40 + s12; s_buffer_load_dwordx4 s[40:43], s[4:7], 0x128 + s12;
+        // image_load v30, [v38], s[24:27] r128; image_load v30, [v38], s[28:31] r128; image_load v30, [v38], s[40:43] r128
+        let words = [
+            0xe030_2008, 0x8000_080e, 0x7e18_0508, sop2("s_mul_i32", 12, 12, 255), 0x3f8, 0xf430_0502, 0x1800_0040, 0xf428_0a02, 0x1800_0128, 0xf000_8708, 0x0006_1e26, 0xf000_8708, 0x0007_1e26,
+            0xf000_8708, 0x000a_1e26, 0xbf81_0000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().filter_map(|i| i.name()).collect();
+        assert_eq!(names[3..6], ["s_buffer_load_dwordx16", "s_buffer_load_dwordx4", "image_load"]);
+        let images = |plan: &Plan, kind| plan.resources.iter().filter(|r| r.kind == kind).count();
+        let plan = analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!((images(&plan, ResKind::ImageTable), images(&plan, ResKind::Image)), (3, 0));
+        let tables: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).map(|r| (r.table.unwrap(), r.layout.first(), r.layout.stride, r.layout.r128)).collect();
+        assert_eq!(tables, [(code[3].pc, 16, 0x3f8, true), (code[3].pc, 32, 0x3f8, true), (code[4].pc, 0, 0x3f8, true)]);
+        // The picks are of the loads' own offsets.
+        assert_eq!((plan.table_picks[&code[3].pc].at, plan.table_picks[&code[4].pc].at), (0x40, 0x128));
+        RECORD_TEXTURES_TEST.with(|c| c.set(Some(false)));
+        let plan = analyze(&code, 8, 0);
+        RECORD_TEXTURES_TEST.with(|c| c.set(None));
+        assert_eq!((images(&plan, ResKind::ImageTable), images(&plan, ResKind::Image)), (0, 3));
+    }
+
+    /// `loads_of_one_list_keep_their_indices` for 128-bit T#s in loads of four dwords, the second
+    /// also copied to other registers.
+    #[test]
+    fn short_loads_of_one_list_keep_their_indices() {
+        for copied in [false, true] {
+            let mut words = vec![0xe030_2008, 0x8000_080e, 0x7e18_0508, 0x8f0c_850c, 0xf428_0502, 0x1800_0000, 0xe030_2008, 0x8000_080f, 0x7e18_0508, 0x8f0c_850c, 0xf428_0702, 0x1800_0000];
+            if copied {
+                words.extend((0..2).map(|k| sop1("s_mov_b64", 40 + 2 * k, 28 + 2 * k)));
+            }
+            words.extend([0xf000_8708, 0x0005_1e26, 0xf000_8708, if copied { 0x000a_1e26 } else { 0x0007_1e26 }, 0xbf81_0000]);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = analyze(&code, 8, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            let loads: Vec<u32> = code.iter().filter(|i| i.base_name() == Some("s_buffer_load_dwordx4")).map(|i| i.pc).collect();
+            let images: Vec<u32> = code.iter().filter(|i| i.enc == Enc::Mimg).map(|i| i.pc).collect();
+            assert_eq!(plan.resources.iter().filter_map(|r| r.table).collect::<Vec<_>>(), [loads[0]]);
+            assert_eq!((plan.inst_tables.get(&images[0]), plan.inst_tables.get(&images[1])), (None, Some(&loads[1])));
+        }
     }
 
     /// The T# of one list loaded on both sides of a branch, each at an index of its own: the image
