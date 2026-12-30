@@ -32521,5 +32521,5 @@ fn race_order_stamps() {
         println!("    pairs won by 1 of 6: processor time {}, time of the notes {}", won[0], won[1]);
     }
     assert_eq!(ORDER_STAMPS[3].load(Relaxed), 0);
-    super::tune::set("order_stamps", 0);
+    super::tune::set("order_stamps", 1);
 }
