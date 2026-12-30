@@ -95,7 +95,8 @@ pub(crate) fn runtime_allows(id:u64)->bool {
 }
 pub(crate) fn run_runtime<T>(id:u64,work:impl FnOnce()->T,success:impl FnOnce(&T)->bool)->Result<T,Error> {
     let g=active().map_err(Error::Journal)?;
-    let result=g.run(id,||with_speculation(false,work),success);
+    let result=g.run(id,||with_speculation(false,||crate::gpu::admission::track_deferral(work)),
+        |(value,deferred)| *deferred || success(value)).map(|(value,_)|value);
     if let Err(e)=&result {
         match e {
             Error::Journal(e)=>crate::warn!("shader preparation: entry {id:016x} has no durable attempt record ({:?}); not compiled",e.kind()),
@@ -249,6 +250,17 @@ mod tests {
         assert!(ready.recv_timeout(std::time::Duration::from_millis(20)).is_err(),"must wait, not skip active work");
         release.send(()).unwrap();assert!(!owner.join().unwrap().unwrap());
         assert!(ready.recv().unwrap());follower.join().unwrap();
+    }
+    #[test]
+    fn native_memory_deferral_is_retryable_and_not_a_failed_shader() {
+        let t=Temp::new(); let j=t.journal(); let g=Guard::new(j.clone()).unwrap();
+        let result=g.run(71, || crate::gpu::admission::track_deferral(||
+            crate::gpu::admission::preparing(true, || crate::gpu::admission::enter_checked(
+                crate::gpu::admission::SAFE_WORDS+1, 1, 0, false).map(|_| ()))),
+            |(r,deferred)| *deferred || r.is_ok());
+        assert!(result.unwrap().0.is_err());
+        assert!(g.allows(71));
+        assert!(Guard::new(j).unwrap().allows(71), "no quarantine after a normal resource skip");
     }
     #[test]
     fn deliberate_skip_stays_missing_without_quarantining_the_entry() {

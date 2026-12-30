@@ -45,7 +45,18 @@ pub(super) fn test_mode(mode: u8) {
 pub(super) const SAFE_WORDS: usize = 1_037_391;
 pub(super) const DEFERRED: &str = "native build deferred for memory or unproven large variant";
 static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! { static DEFERRAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 thread_local! { static PREPARATION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
+
+/// A deliberate resource deferral is not a bad shader and must not poison the crash guard.
+pub(super) fn track_deferral<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    struct Reset(bool);
+    impl Drop for Reset { fn drop(&mut self) { DEFERRAL.with(|c| c.set(c.get() || self.0)); } }
+    let _reset = Reset(DEFERRAL.with(|c| c.replace(false)));
+    let value = f();
+    (value, DEFERRAL.with(|c| c.get()))
+}
+fn defer() -> String { DEFERRAL.with(|c| c.set(true)); DEFERRED.into() }
 
 /// Provenance belongs to a version, not to the presence of any recipe for its program.
 pub(super) fn preparing<T>(guess: bool, f: impl FnOnce() -> T) -> T {
@@ -203,7 +214,7 @@ pub(super) fn enter(words: usize, cap: usize, rank: usize, measured: bool) -> Pe
     enter_checked(words, cap, rank, measured).expect("legacy compiler admission")
 }
 pub(super) fn enter_checked(words: usize, cap: usize, rank: usize, measured: bool) -> Result<Permit, String> {
-    if deferred(words) { return Err(DEFERRED.into()); }
+    if deferred(words) { return Err(defer()); }
     let bytes = need(words, measured);
     let mut s = STATE.lock();
     let id = s.next;
@@ -224,7 +235,7 @@ pub(super) fn enter_checked(words: usize, cap: usize, rank: usize, measured: boo
         if super::shutting_down() || deferred(words) || (preparation().is_some() && s.active == 0 && !s.budget.fits(bytes, free)) {
             s.waiting.retain(|w| w.id != id);
             WAKE.notify_all();
-            return Err(DEFERRED.into());
+            return Err(defer());
         }
         if s.first_fit(free, held() || preparation().is_none()) == Some(id) {
             break;
