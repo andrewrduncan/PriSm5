@@ -869,6 +869,22 @@ mod tests {
         let fresh = crate::input::pad_state();
         assert_eq!((fresh.lx, fresh.rx, fresh.l2, fresh.r2), (255, 0, 255, 255));
         assert_ne!(fresh.buttons & crate::input::BTN_CROSS, 0);
+        publish(&Input::default(), true);
+        crate::input::pad_state();
+        // The title held under the panel polls no pad: the vblank thread's own pass must let the
+        // pad close the panel again (Ghost of Yotei, 2026-12-30).
+        crate::panel::open("test");
+        crate::userpause::tick();
+        assert!(crate::userpause::held() && crate::panel::active());
+        crate::userpause::poll_pad();
+        let mut circle = Input::default();
+        circle.pad_buttons.insert(Button::East);
+        publish(&circle, true);
+        assert!(crate::panel::active(), "nothing read the pad yet");
+        crate::userpause::poll_pad();
+        assert!(!crate::panel::active(), "the pad closes the panel while the title is held");
+        crate::userpause::tick();
+        assert!(!crate::userpause::held());
         publish(&Input::default(), false);
         crate::input::pad_state();
     }
