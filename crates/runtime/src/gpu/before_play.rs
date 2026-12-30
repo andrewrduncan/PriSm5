@@ -11,8 +11,8 @@
 //! (`shaders::object_builds`, `compbench::prepare_compute`): kept in the stores, not in memory, and
 //! never what decides a dispatch, whose own key is looked up as ever.
 //!
-//! A program whose dispatches were recorded, here or in a list, is built as they were; the guess
-//! from its object is for the others.
+//! A program whose dispatches were recorded, here or in a list, is built as they were.
+//! Unlisted programs stay on the ordinary first-use path.
 //!
 //! Programs done are named in `built-ahead.txt` beside the shader lists, for this translator, device
 //! and driver, each with the pipelines it has: one whose pipelines are gone from the store is listed
@@ -20,7 +20,7 @@
 
 use super::compbench::PreparationOutcome;
 use parking_lot::Mutex;
-use rdna::translate::{ResSpec, Spec};
+use rdna::translate::Spec;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -475,8 +475,7 @@ pub(crate) fn build(a:&Ahead,_further:impl FnOnce(Vec<Ahead>))->PreparationOutco
 }
 
 /// The builds a program needs, the likeliest first, each with whether it is proven
-/// (`precompile::keyed_specs`): those its dispatches were recorded with, keyed as dispatches are now,
-/// else the most likely one by what its object says (`shaders::object_builds`).
+/// (`precompile::keyed_specs`): those its dispatches were recorded with, keyed as dispatches are now.
 fn wanted_builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> Vec<(Spec, bool)> {
     let specs=super::precompile::keyed_specs(hash,code,modifier);
     // The complete version is witnessed by a use or a shared-list row. An unknown
