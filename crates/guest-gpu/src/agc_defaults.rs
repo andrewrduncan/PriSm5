@@ -33,6 +33,43 @@ impl Def {
     }
 }
 
+/// The registers of a depth target (DB_Z_INFO and what goes with it).
+pub const DEPTH_TARGET: u32 = 0x67096014;
+
+impl Def {
+    /// The run in the order a title of library version `version` indexes it. The table is version
+    /// 11's, which 13 shares. In version 10 a depth target's size (0x007) comes before its HTILE
+    /// surface word (0x2af), not after: Street Fighter 6 (version 10) wrote 0x086f077f, 1920x2160,
+    /// to the entry the later versions have 0x2af in, and nothing to the one after it. Its depth
+    /// targets were 1x1, and what they hid or its occlusion boxes missed was not drawn (2026-12-29).
+    pub fn regs_for(&self, version: u32) -> Vec<(u32, u32)> {
+        let mut regs = self.regs.to_vec();
+        if self.id == DEPTH_TARGET && version <= 10 {
+            let at = |r: u32| self.regs.iter().position(|x| x.0 == r);
+            if let (Some(a), Some(b)) = (at(0x007), at(0x2af)) {
+                regs.swap(a, b);
+            }
+        }
+        regs
+    }
+}
+
+#[test]
+fn a_depth_targets_size_is_where_its_version_has_it() {
+    let d = PUBLIC.iter().find(|d| d.id == DEPTH_TARGET).unwrap();
+    assert_eq!(d.regs_for(13), d.regs, "the table's own order");
+    assert_eq!(d.regs_for(11), d.regs);
+    let old = d.regs_for(10);
+    assert_eq!((old[13], old[14]), ((0x007, 0), (0x2af, 0x0004_0000)));
+    let (mut a, mut b) = (old.clone(), d.regs.to_vec());
+    a.sort();
+    b.sort();
+    assert_eq!(a, b, "the same registers and values");
+    for d in PUBLIC.iter().chain(INTERNAL).filter(|d| d.id != DEPTH_TARGET) {
+        assert_eq!(d.regs_for(10), d.regs);
+    }
+}
+
 pub const PUBLIC: &[Def] = &[
     Def { id: 0xA00D0C8D, loc: 0x000404b4, regs: &[(0x205, 0x00000240)] }, // PA_SU_SC_MODE_CNTL
     Def { id: 0xA14657C5, loc: 0x000404c0, regs: &[(0x0db, 0x00000000)] }, // CONTEXT_RESERVED_REG0
