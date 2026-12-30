@@ -122,6 +122,8 @@ pub fn decode_pool_status() -> (usize, usize, usize) {
 /// ns, stored bytes, decode/copy ns, decoded/copied bytes. The aggregate
 /// matches the existing file-I/O window used by the GTA profiling tools.
 pub static COSTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// The longest single read of an archive's stored bytes since the status last took it, ns.
+pub static LONGEST_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Opt-in per-thread timing (DS_IO_DETAIL=1). Slots are read ns/bytes,
 /// zstd decode, stored-block copy, GDeflate CPU decode and GDeflate GPU batch
@@ -174,6 +176,9 @@ fn cost(kind: usize, started: std::time::Instant, bytes: usize) {
     let ns = started.elapsed().as_nanos() as u64;
     let aggregate = kind.min(2);
     COSTS[aggregate].fetch_add(ns, Relaxed);
+    if kind == 0 {
+        LONGEST_READ.fetch_max(ns, Relaxed);
+    }
     COSTS[aggregate + 1].fetch_add(bytes as u64, Relaxed);
     if detail_enabled() {
         THREAD_COST.with(|thread| {
