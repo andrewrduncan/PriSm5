@@ -565,13 +565,13 @@ mod tests {
     }
 
     #[test]
-    fn unlisted_programs_are_one_later_job_and_never_enlarge_the_pause() {
+    fn unlisted_programs_are_not_background_jobs_or_pause_work() {
         let a=|why|Ahead{words:100,why,what:What::Recipe{index:0,id:0}};
         let mut jobs=(0..32).map(|_|a(Why::Recorded)).chain((0..3000).map(|_|a(Why::BackgroundGuess))).chain((0..9).map(|_|a(Why::Second))).collect::<Vec<_>>();
         jobs.sort_by_key(Ahead::order);
         let (paused,later)=super::super::buildfirst::split_inventory(jobs);
-        assert_eq!((paused.len(),later.len()),(32,3009));
-        assert!(later[..9].iter().all(|a|a.why==Why::Second),"the list's other forms are the likelier ones");
+        assert_eq!((paused.len(),later.len()),(32,0));
+        assert!(later.is_empty(),"neither guessed programs nor unused sibling formats are built");
         assert!(paused.iter().all(|a|a.why==Why::Recorded));
         let (paused,_)=super::super::buildfirst::split_inventory(vec![a(Why::BackgroundGuess)]);
         assert!(paused.is_empty(),"a set of unlisted objects must not stop the clock");

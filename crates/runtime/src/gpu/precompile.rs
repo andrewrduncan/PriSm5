@@ -3413,6 +3413,22 @@ mod tests {
     }
 
     #[test]
+    fn no_use_record_means_no_background_versions() {
+        let seen=Seen {rsrc2:0x84,local:[8,8,1],wave64:false,resources:vec![ResSpec::Global],batched:false,learn:Learn::No,partial:Some(false)};
+        assert!(used_or(None,false,vec![seen.clone()]).0.is_empty(),"made once is not proof of use");
+        assert!(used_or(Some(&(true,vec![seen.clone()])),false,vec![seen]).0.is_empty(),"a record in the other data mode is not this version");
+    }
+    #[test]
+    fn used_versions_do_not_drag_unused_siblings_into_background_work() {
+        let h=0x5eed_0b5e_7e57_0001;
+        let used=Seen {rsrc2:0x84,local:[8,8,1],wave64:false,resources:vec![ResSpec::Global],batched:false,learn:Learn::No,partial:Some(false)};
+        let unused=Seen {partial:Some(true),..used.clone()};
+        USED.lock().get_or_insert_with(HashMap::new).insert(h,(false,vec![used.clone()]));
+        let actual=used_first(h,vec![used.clone(),unused]);
+        USED.lock().as_mut().unwrap().remove(&h);
+        assert!(actual==[(used,true)],"the unused sibling must never be built in spare time");
+    }
+    #[test]
     fn a_recipe_implies_the_forms_that_run_before_it() {
         let plain = Seen { rsrc2: 0x84, local: [8, 8, 1], wave64: false, resources: vec![ResSpec::Global], batched: false, learn: Learn::No, partial: Some(false) };
         let form = |batched, partial| Seen { batched, partial, ..plain.clone() };
