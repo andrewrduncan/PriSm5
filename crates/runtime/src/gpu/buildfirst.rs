@@ -436,9 +436,9 @@ struct Later {
 }
 static LATER:std::sync::OnceLock<std::sync::Arc<Later>>=std::sync::OnceLock::new();
 
-fn low_priority()->bool {
+pub(super) fn low_priority()->bool {
     #[cfg(target_os="linux")]
-    { unsafe {libc::setpriority(libc::PRIO_PROCESS,0,10)==0} }
+    { unsafe {libc::getpriority(libc::PRIO_PROCESS,0)>=10 || libc::setpriority(libc::PRIO_PROCESS,0,10)==0} }
     #[cfg(not(target_os="linux"))]
     {
         use crate::platform::os::Win32::System::Threading::{GetCurrentThread,SetThreadPriority,THREAD_PRIORITY_LOWEST};
