@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 321] = [
+    static ALL: [Tunable; 322] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -379,6 +379,7 @@ pub mod tune {
         Tunable { name: "lean_learned", env: "DS_LEAN_LEARNED", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_ahead", env: "DS_TABLE_AHEAD", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "list_memo", env: "DS_LIST_MEMO", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "show_registered", env: "DS_SHOW_REGISTERED", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1718,6 +1719,15 @@ pub mod tune {
 
     const LIST_MEMO: usize = 320;
 
+    /// A display buffer is shown in the format it was last drawn in, or for an image of integers in
+    /// the registered one (`present::shown_format`). 0: in that of the image, whatever made it. Live.
+    #[inline]
+    pub fn show_registered() -> bool {
+        get(SHOW_REGISTERED) != 0
+    }
+
+    const SHOW_REGISTERED: usize = 321;
+
     /// COND_EXEC waits for the work that writes its word (`Exec::flush_if_writes`); 0: for all
     /// of its queue's work. Off until measured.
     #[inline]
@@ -2084,6 +2094,7 @@ pub mod tune {
         assert_eq!(ALL[LEAN_LEARNED].name, "lean_learned");
         assert_eq!(ALL[TABLE_AHEAD].name, "table_ahead");
         assert_eq!(ALL[LIST_MEMO].name, "list_memo");
+        assert_eq!(ALL[SHOW_REGISTERED].name, "show_registered");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
