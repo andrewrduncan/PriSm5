@@ -10,6 +10,7 @@ The first start of each game after this update takes longer, because its shaders
 
 - When a game hands over its shaders, PriSm5 stops the game, builds them on all processor cores and then goes on. You can go on at once from the progress window, or turn this off with **Build shaders before playing** in the settings.
 - PriSm5 now comes with lists of the shaders that nine games really use, so those are built up front: Demon's Souls, Galactic Racer, Ghost of Yōtei, GTA VI, Jak and Daxter, NBA 2K27, Resident Evil Requiem, SILENT HILL and Street Fighter 6. The lists hold only fingerprints and settings, no game code.
+- In a game with a list, PriSm5 no longer builds guesses in the background.
 - PriSm5 remembers the shaders you use beyond those lists and builds them ahead at the next start. New places can still stutter the first time.
 - Starting a game writes much less to your drive. A repeated start of GTA VI wrote 0.6 GB instead of 4.3.
 
@@ -24,14 +25,21 @@ The first start of each game after this update takes longer, because its shaders
 
 - It no longer needs `DS_GTA_SLOT_FIX=1`: about 30 starts without it on our Linux test machine all went through. If yours crashes near the start screen, set it and tell us.
 - It is still slow: about 10 to 11 frames a second in the opening films and about 9 on the boat on an RX 9070 XT.
-- Stops of about two seconds that came up again and again are fixed. Some shorter ones are left.
+- Two causes of stops of about two seconds on the boat are gone: large lighting shaders were built again in play whenever other textures lay in their tables, and handing work to the graphics card could wait for memory. Some stops are left.
+- Ray tracing costs the graphics card less: about 10 ms a frame on the boat in our first measurement.
 - If the picture turns white or people have no faces, the game's files are being read too slowly. We still see that when our test machine's SSD drops to about 50 MB/s for some minutes.
+
+### Ghost of Yōtei
+
+- With little free memory the picture could stand still for minutes while small shaders waited to be built. It no longer waits.
+- Its shader list has grown from 2,881 to 6,237 entries.
+- Known: buildings can vanish or leave trails in motion, flames show strips, and in Performance mode white blocks can appear.
 
 ### Films and sound
 
 - More game films are decoded by the graphics card on Linux, and no picture is shown twice or left out to catch up.
 - Sound is steadier, and it comes back by itself when the output device stops.
-- Linux: a game no longer hangs when the TV or receiver drops its HDMI connection for a moment. The sound now goes straight to the system's sound server; `DS_SOUND_SERVER=0` brings the old way back.
+- Linux: a repair for games that hung when the TV or receiver dropped its HDMI connection for a moment. We have not been able to try it with a real receiver yet; tell us if it still happens. The sound now goes straight to the system's sound server; `DS_SOUND_SERVER=0` brings the old way back.
 
 ### Mac
 
