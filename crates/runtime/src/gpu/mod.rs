@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 322] = [
+    static ALL: [Tunable; 326] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -380,6 +380,10 @@ pub mod tune {
         Tunable { name: "table_ahead", env: "DS_TABLE_AHEAD", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "list_memo", env: "DS_LIST_MEMO", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "show_registered", env: "DS_SHOW_REGISTERED", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "place_out_mib", env: "DS_PLACE_OUT_MIB", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "room_moves", env: "DS_ROOM_MOVES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "room_textures", env: "DS_ROOM_TEXTURES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "htile_marks", env: "DS_HTILE_MARKS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1123,6 +1127,30 @@ pub mod tune {
     }
 
     const EMPTY_VIEWS: usize = 274;
+    const ROOM_TEXTURES: usize = 324;
+
+    /// Textures every frame uses from system memory are copied into the free room of the slabs,
+    /// which is video memory held already, also under pressure (0: `textures_back` alone, which
+    /// rests then): at most this many a round, every 100 ms.
+    pub fn room_textures() -> u64 {
+        get(ROOM_TEXTURES)
+    }
+    const ROOM_MOVES: usize = 323;
+
+    /// Images the GPU writes that every frame uses from system memory move into the free room of
+    /// the slabs, which is video memory held already, also under pressure (0: only while there is
+    /// none and room under the mark, one at a time): at most this many a round.
+    pub fn room_moves() -> u64 {
+        get(ROOM_MOVES)
+    }
+    const PLACE_OUT_MIB: usize = 322;
+
+    /// A measurement (0: off): this many MiB of the images the GPU writes and every frame uses are
+    /// kept in system memory, the largest first, though video memory has room; back at 0. Live, so
+    /// that one scene shows what a frame costs with them there (`images::place_test_next`).
+    pub fn place_out_mib() -> u64 {
+        get(PLACE_OUT_MIB)
+    }
 
     // (275-282: numbers given to other branches, held by placeholders until they come in.)
 
@@ -1727,6 +1755,12 @@ pub mod tune {
     }
 
     const SHOW_REGISTERED: usize = 321;
+    const HTILE_MARKS: usize = 325;
+
+    /// Expand only proven HTILE fill bytes at the next draw; 0 leaves the metadata unchanged.
+    #[inline]
+    pub fn htile_marks() -> bool { get(HTILE_MARKS) != 0 }
+
 
     /// COND_EXEC waits for the work that writes its word (`Exec::flush_if_writes`); 0: for all
     /// of its queue's work. Off until measured.
@@ -2095,6 +2129,7 @@ pub mod tune {
         assert_eq!(ALL[TABLE_AHEAD].name, "table_ahead");
         assert_eq!(ALL[LIST_MEMO].name, "list_memo");
         assert_eq!(ALL[SHOW_REGISTERED].name, "show_registered");
+        assert_eq!(ALL[HTILE_MARKS].name, "htile_marks");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -2140,6 +2175,9 @@ pub mod tune {
         assert_eq!(ALL[FILL_INDEX].name, "fill_index");
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
         assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
+        assert_eq!(ALL[PLACE_OUT_MIB].name, "place_out_mib");
+        assert_eq!(ALL[ROOM_MOVES].name, "room_moves");
+        assert_eq!(ALL[ROOM_TEXTURES].name, "room_textures");
         assert_eq!(ALL[NGS2_MIX].name, "ngs2_mix");
         assert_eq!(ALL[HOLE_REBUILD].name, "hole_rebuild");
         assert_eq!(ALL[NGS2_USER_FX].name, "ngs2_user_fx");

@@ -110,6 +110,15 @@ fn resource(r: &ResSpec, kind: ResKind, paged: bool) -> Option<wire::Resource> {
     })
 }
 
+/// What a version holds for a resource nothing is bound for.
+const NOTHING_BOUND: ResSpec = ResSpec::Buffer { format: 0, dst_sel: 0 };
+/// A base the program computes itself: its accesses take the guest page table, no instruction names
+/// the resource and nothing is bound for it (`rdna::analysis`). Any analysis of the program finds it
+/// by itself, so a list leaves it out.
+fn placeholder(r: &rdna::analysis::Resource) -> bool {
+    r.kind == ResKind::Buffer && r.runtime && !r.written
+}
+
 /// `Spec::gpu_res` where only holes in the title's memory set it (`gpu::holes`). None: the version
 /// also reads on the GPU what this machine's own settings chose (batched draws, chains of loads),
 /// which a list can't say.
@@ -128,7 +137,9 @@ fn anchored_checked(plan: &Plan, resources: &[ResSpec], paged: u64) -> Result<Ve
             sites.get_mut(r).ok_or("sampler_index")?.push(wire::Site { pc, sampler: true });
         }
     }
-    resources.iter().zip(&plan.resources).zip(sites).enumerate().map(|(i, ((r, p), mut sites))| {
+    resources.iter().zip(&plan.resources).zip(sites).enumerate()
+        .filter(|(i, ((r, p), sites))| !(sites.is_empty() && placeholder(p) && **r == NOTHING_BOUND && (*i >= 64 || paged >> i & 1 == 0)))
+        .map(|(i, ((r, p), mut sites))| {
         if sites.is_empty() { return Err("resource_without_instruction_site"); }
         sites.sort_unstable(); sites.dedup();
         Ok(wire::Binding { sites, resource: resource(r,p.kind,i<64&&paged>>i&1==1).ok_or("resource_kind_or_abi")? })

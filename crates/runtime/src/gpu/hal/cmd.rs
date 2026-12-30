@@ -530,6 +530,9 @@ pub fn idle_image_bytes() -> u64 {
 pub fn image_fits(mem: &super::ImageMemory, size: u64, texture: bool) -> bool {
     G::image_fits(mem, size, texture)
 }
+pub fn image_fits_free_room(mem: &super::ImageMemory, size: u64) -> bool {
+    G::image_fits_free_room(mem, size)
+}
 pub fn refusal_answered() -> bool {
     G::refusal_answered()
 }

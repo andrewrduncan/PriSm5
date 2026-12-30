@@ -20,6 +20,7 @@ fn copied_depth_keeps_its_htile_expansion_before_a_later_gate() {
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         MEM.lock().map(meta, len, VmaKind::Direct, prot, phys, 0, "HTILE copy history card").unwrap();
         unsafe { std::ptr::write_bytes(::platform::guestspace::host(meta as u64) as *mut u8, 0, len as usize) };
+        assert!(span(meta, len).is_some());
         let surface = |format, stencil_base| Surface {
             base: 0x77B0_0000 + case * 0x10_0000, format, width: w, height: h, layers: 1, levels: 1,
             ty3d: false, mip: 0, slice: 0, stencil_base, planes: [None, None], meta, meta_extent: None,
@@ -28,7 +29,10 @@ fn copied_depth_keeps_its_htile_expansion_before_a_later_gate() {
         let plain = surface(hal::Format::D32_SFLOAT, 0);
         let old = images::target(&plain).unwrap();
         assert_eq!(old.key.format, hal::Format::D32_SFLOAT);
-        images::with(|im| im.htile_applied(old.key, meta, None));
+        images::with(|im| {
+            im.note_meta_fill(meta, len, 0);
+            im.htile_applied(old.key, meta, None);
+        });
         // A transfer restores real depth contents after a clear. The next draw still owes
         // the hardware's HTILE expansion; a format copy must preserve that obligation.
         let n = (w * h) as usize;

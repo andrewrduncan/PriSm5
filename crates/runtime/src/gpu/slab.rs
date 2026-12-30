@@ -755,6 +755,12 @@ pub fn note_refused(ty: u32, size: u64, class: super::vk::limit::Class) {
 }
 
 impl Mem {
+    /// Whether a slab has room for this image in system memory: video memory held already
+    /// (`free_room_only` takes it).
+    pub fn fits_free_room(&self, size: u64) -> bool {
+        on() && room_in(&STATE.lock().slabs, Some(self.ty), size)
+    }
+
     /// Whether an image in system memory would get video memory now (`takes`).
     pub fn fits_video(&self, size: u64, class: super::vk::limit::Class) -> bool {
         takes(self.ty, size, class)

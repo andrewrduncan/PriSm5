@@ -241,7 +241,10 @@ fn rebind(plan: &Plan, bindings: &[wire::Binding]) -> Option<(Vec<ResSpec>, u64)
     if matched.len() != supplied.len() {
         return None;
     }
-    let resources: Vec<(ResSpec, bool)> = resources.into_iter().collect::<Option<_>>()?;
+    // (One the list names no place for: only what this analysis too finds nothing is bound for.)
+    let resources: Vec<(ResSpec, bool)> = resources.into_iter().zip(&plan.resources)
+        .map(|(r, p)| r.or_else(|| placeholder(p).then_some((NOTHING_BOUND, false))))
+        .collect::<Option<_>>()?;
     let paged = resources.iter().enumerate().fold(0, |m, (i, r)| if r.1 { m | 1 << i } else { m });
     Some((resources.into_iter().map(|r| r.0).collect(), paged))
 }
@@ -852,6 +855,19 @@ mod tests {
         plan.resources[0].written = true;
         assert!(rebind(&plan, &bindings).is_none(), "a buffer the program writes is never read so");
         plan.resources[0].written = false;
+        // One nothing is bound for has no instruction: left out, and found again by the analysis.
+        let mut with = plan.resources[0].clone();
+        (with.runtime, with.written) = (true, false);
+        plan.resources.push(with);
+        let mut all = vec![expected[1].clone(), expected[0].clone(), NOTHING_BOUND];
+        let left_out = anchored_checked(&plan, &all, 1).unwrap();
+        assert_eq!(wire::canonical_bindings(left_out), wire::canonical_bindings(bindings.clone()));
+        assert_eq!(rebind(&plan, &bindings), Some((all.clone(), 1)));
+        all[2] = expected[0].clone();
+        assert!(anchored_checked(&plan, &all, 1).is_err(), "another setting there is not left out unseen");
+        plan.resources[2].runtime = false;
+        assert!(rebind(&plan, &bindings).is_none(), "a resource somebody binds must be named");
+        plan.resources.pop();
         let first_pc = *plan.inst_res.keys().next().unwrap();
         plan.inst_res.remove(&first_pc);
         assert!(
