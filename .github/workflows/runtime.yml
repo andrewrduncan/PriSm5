@@ -95,6 +95,8 @@ jobs:
           restore-keys: tests-${{ runner.os }}-
       - name: SDL3 (scripts/ci-sdl3-linux.sh)
         run: scripts/ci-sdl3-linux.sh
+      - name: Developer channel publishing (offline fake release)
+        run: python3 scripts/test_ci_publish_dev.py
       # (The translator's listing's AMD disassembler: libLLVM 22 or 21, loaded at run time.)
       - name: LLVM (scripts/ci-llvm-linux.sh)
         run: scripts/ci-llvm-linux.sh

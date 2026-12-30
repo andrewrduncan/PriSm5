@@ -14,7 +14,13 @@ if ! gh release view "$rel" --repo "$repo" >/dev/null 2>&1; then
     --title "PriSm5 developer build" --notes "The developer channel: filled in by the release workflow."
 fi
 rm -f previous.json
-gh release download "$rel" --repo "$repo" -p dev.json -O previous.json 2>/dev/null || true
+# Missing is valid only for the first publication. A failed read of an existing manifest
+# must not turn a late publisher into a fresh channel and discard newer platforms.
+gh release view "$rel" --repo "$repo" --json assets > assets-before.json
+has_manifest="$(python3 -c 'import json; print(any(a["name"] == "dev.json" for a in json.load(open("assets-before.json"))["assets"]))')"
+if [ "$has_manifest" = True ]; then
+  gh release download "$rel" --repo "$repo" -p dev.json -O previous.json
+fi
 
 # What changed since the build the channel has (its commit, when this repository has it).
 prev_commit="$( [ -f previous.json ] && python3 -c 'import json,sys; print(json.load(open("previous.json")).get("commit",""))' || true)"

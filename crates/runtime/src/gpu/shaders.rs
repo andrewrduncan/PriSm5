@@ -1713,7 +1713,7 @@ impl<'a> Reader<'a> {
         let n = self.record_count(l, user).min(RECORDS);
         let mut env = RecordReader { rd: self, user, record: 0, leaves: Vec::new(), records: Vec::new() };
         let key = env.same_for_all(l).map(|mut k| {
-            k.extend([id.0, id.1 as u64, n as u64]);
+            k.extend([id.0, id.1 as u64, size as u64, n as u64]);
             k
         });
         let hash = key.as_ref().map_or(0, |k| {
@@ -2500,8 +2500,10 @@ fn records_name_their_textures_as_read_one_by_one() {
     // The last entry's second half, the end of the table: a 128-bit T# lies in it, a whole one not.
     unsafe { std::ptr::write_volatile(mem.as_mut_ptr().add(1), 39) };
     let half = BufLoad { at: 16, ..l };
+    // One plan/load can name both T# sizes: neither cached answer may stand for the other.
     assert_eq!(reader().record_picks((1, 3), 16, &half, &user), [3 * 32 + 16, 39 * 32 + 16]);
-    assert_eq!(reader().record_picks((1, 4), 32, &half, &user), [3 * 32 + 16]);
+    assert_eq!(reader().record_picks((1, 3), 32, &half, &user), [3 * 32 + 16]);
+    assert_eq!(reader().record_picks((1, 3), 16, &half, &user), [3 * 32 + 16, 39 * 32 + 16]);
 }
 
 #[cfg(test)]
