@@ -760,7 +760,9 @@ fn load() {
         // A binary served from a shared list may never have added a legacy G row.
         // Its full used record is sufficient to prepare it next time.
         for r in USED_GFX.lock().as_ref().into_iter().flatten() {
-            if !g.recipes.iter().any(|(_,old)|old==r) {add_recipe(&mut g,0,r.clone());}
+            let exists=if r.vs==0 {g.recipes.iter().any(|(_,old)|old==r)}
+                else {g.by_hash.get(&r.vs).is_some_and(|ids|ids.iter().any(|&i|g.recipes[i].1==*r))};
+            if !exists {add_recipe(&mut g,0,r.clone());}
         }
         *USED_EXACT.lock() = uses.as_deref().map(used::told_exact);
         let mut codes: HashMap<u64, std::sync::Arc<Vec<u32>>> = HashMap::new();
