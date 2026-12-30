@@ -1819,6 +1819,9 @@ pub(crate) fn color_surface(cp: &Cp, n: u32) -> Result<Option<Surface>, String> 
     }))
 }
 
+/// Metadata-only targets first bound, resolutions requested, and fills whose value is unknown.
+pub(super) static ELIMINATES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// A draw's pass for the pass census (`exec::pass_note`): its depth target's base (0: none)
 /// and, packed, the depth target's size (bits 0-27), the first bound colour slot's size (bits
 /// 28-55) and the colour slots bound (from bit 56; a slot counts by its format, as
@@ -4269,6 +4272,39 @@ impl Exec {
         Ok(true)
     }
 
+    /// Metadata passes draw no geometry, but an otherwise unseen target must take the clear
+    /// left in its metadata. Resolving only that target's pending work preserves later output.
+    fn eliminate_fast_clears(&mut self, cp: &Cp) -> Result<(), String> {
+        let mask = ctx_reg(cp, 0x28238);
+        for i in (0..MAX_RT as u32).filter(|i| mask >> (4 * i) & 0xf != 0) {
+            let Ok(Some(surface)) = color_surface(cp, i) else { continue };
+            if surface.meta == 0 { continue; }
+            let key = match images::with(|im| im.bound_with(&surface)) {
+                Some(key) => key,
+                None => {
+                    ELIMINATES[0].fetch_add(1, Ordering::Relaxed);
+                    match images::target(&surface) {
+                        Ok(target) => target.key,
+                        Err(e) if self.stopped => return Err(e),
+                        Err(_) => continue,
+                    }
+                }
+            };
+            self.claim_meta(key, surface.meta, surface.clear);
+            if self.stopped { return Err(super::STOPPED.into()); }
+            let (pending, known) = images::with(|im| (im.clears_pending(&[key]), im.clears_known(&[key])));
+            let known = known && self.held_clears.get(&key).is_none_or(|p| p.1.is_some());
+            if self.held_hit(&[key]) || self.held_clears.contains_key(&key) || pending {
+                ELIMINATES[1].fetch_add(1, Ordering::Relaxed);
+                if !known { ELIMINATES[2].fetch_add(1, Ordering::Relaxed); }
+                super::RESOLVE_SITE.with(|s| s.set("eliminate"));
+                self.resolve_fast_clears(&[key]);
+            }
+            if self.stopped { return Err(super::STOPPED.into()); }
+        }
+        Ok(())
+    }
+
     fn draw_inner(&mut self, cp: &Cp, a: &DrawArgs, fg_hudless: bool) -> Result<bool, String> {
         let mut fg_done = false;
         let r = self.draw_prepare(cp, a, fg_hudless, &mut fg_done);
@@ -4327,7 +4363,7 @@ impl Exec {
         let reg = |r: u32| ctx_reg(cp, r);
         // CB_COLOR_CONTROL.MODE: 0 color disabled, 1 normal; others are
         // metadata passes (fast-clear eliminate, FMASK/DCC decompress, resolve)
-        // that have nothing to do on uncompressed single-sample images.
+        // that draw no geometry here; their targets' pending clears are still due.
         let cb_mode = (reg(0x28808) >> 4) & 7;
         if cb_mode > 1 {
             if cb_mode == 3 {
@@ -4335,6 +4371,7 @@ impl Exec {
             }
             #[cfg(unix)]
             if fg_hudless { crate::gpu::framegen::note("HUDless skip: metadata CB mode", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
+            self.eliminate_fast_clears(cp)?;
             return Ok(false);
         }
         let clip = reg(0x28810);
@@ -7511,5 +7548,101 @@ mod strip_restart_tests {
             assert!(!strip_restart(0, 0, prim, true) && !strip_restart(2, 0, prim, true) && !strip_restart(1, 1, prim, false));
         }
         assert!(!strip_restart(1, 1, 4, true) && !strip_restart(1, 1, 0x11, true));
+    }
+}
+
+#[cfg(all(test, gpu_vulkan))]
+mod metadata_pass_tests {
+    use super::*;
+    static RESOLVES: AtomicU64 = AtomicU64::new(0);
+    fn count_resolve(_: &Exec) { RESOLVES.fetch_add(1, Ordering::Relaxed); }
+
+    /// Bind only through metadata passes: clear once, then preserve intervening output.
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run alone through evo-turn and the GPU lock"]
+    fn metadata_only_pass_applies_its_clear_once() {
+        crate::hle::kernel::time::init();
+        crate::gpu::fe2::specs_as_hosted();
+        crate::gpu::vk::init().unwrap();
+        let mut cp = Cp::new("metadata-pass-test", false);
+        let mut exec = Exec::new("metadata-pass-test").unwrap();
+        let args = DrawArgs { count: 3, instances: 1, index: None, base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: None };
+        let full = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+        let fill = |target: &images::Target, rgba| images::with(|im| im.one_shot(|cmd| {
+            let barrier = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            let cmd = hal::Cmd::raw(cmd);
+            cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[barrier], &[]);
+            cmd.clear_color_image(target.image, hal::Layout::General, hal::ClearColor::Float(rgba), &[full]);
+            cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[barrier], &[]);
+        }));
+        let read = |target: &images::Target| images::with(|im| im.read_back(target.image, target.format, 16, 16)).unwrap();
+        let set = |cp: &mut Cp, addr: u32, value: u32| { assert!(cp.write_reg(Space::Ctx, (addr - 0x28000) / 4, value)); };
+        for (i, cmask) in [false, true].into_iter().enumerate() {
+            let base = 0x7bc0_0000 + i as u64 * 0x100000;
+            let meta = 0x7be0_0000 + i as u64 * 0x10000;
+            set(&mut cp, 0x28808, 2 << 4);
+            set(&mut cp, 0x28238, 0xf);
+            set(&mut cp, 0x28c60, (base >> 8) as u32);
+            set(&mut cp, 0x28e40, 0);
+            set(&mut cp, 0x28c70, (10 << 2) | if cmask { 1 << 13 } else { 1 << 28 });
+            set(&mut cp, 0x28c7c, (meta >> 8) as u32);
+            set(&mut cp, 0x28c94, (meta >> 8) as u32);
+            set(&mut cp, 0x28ec0, (15 << 14) | 15);
+            set(&mut cp, 0x28ee0, 0);
+            let surface = color_surface(&cp, 0).unwrap().unwrap();
+            assert_eq!((surface.meta, surface.cmask, surface.format), (meta, cmask, hal::Format::R8G8B8A8_UNORM));
+            // This image holds old output, but has NEVER been bound with its metadata.
+            let target = images::target(&Surface { meta: 0, cmask: false, ..surface }).unwrap();
+            fill(&target, [1.0, 0.0, 0.0, 1.0]);
+            assert!(read(&target).chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
+            images::with(|im| im.note_meta_fill(meta, 0x1000, 0));
+            assert_eq!(exec.draw_prepare(&cp, &args, false, &mut false), Ok(false));
+            exec.flush_for("metadata pass test");
+            // Read the original image directly: binding the target here would hide the bug.
+            let pixels = read(&target);
+            assert_eq!(pixels.len(), 16 * 16 * 4);
+            assert!(pixels.iter().all(|&b| b == 0), "metadata-only pass did not apply its pending clear (cmask={cmask}): {:?}", &pixels[..16]);
+            assert!(!images::with(|im| im.clears_pending(&[target.key])));
+            fill(&target, [0.0, 1.0, 0.0, 1.0]);
+            for mode in [5, 6] {
+                set(&mut cp, 0x28808, mode << 4);
+                assert_eq!(exec.draw_prepare(&cp, &args, false, &mut false), Ok(false));
+                exec.flush_for("metadata decompress test");
+                assert!(read(&target).chunks_exact(4).all(|p| p == [0, 255, 0, 255]), "decompression erased intervening output");
+            }
+            // A held batch clearing ANOTHER target is no reason to resolve this one.
+            let other = images::ImageKey { base: base + 0x40000, ..target.key };
+            exec.held = true;
+            exec.held_clears.insert(other, (meta + 0x4000, Some(0), None, 0));
+            RESOLVES.store(0, Ordering::Relaxed);
+            let old = super::super::CLEAR_PROBE.with(|p| p.replace(Some(count_resolve)));
+            let result = exec.draw_prepare(&cp, &args, false, &mut false);
+            super::super::CLEAR_PROBE.with(|p| p.set(old));
+            exec.held = false;
+            exec.held_clears.remove(&other);
+            exec.held_keys.clear();
+            assert_eq!(result, Ok(false));
+            assert_eq!(RESOLVES.load(Ordering::Relaxed), 0, "unrelated held work triggered a clear resolution");
+            assert!(read(&target).chunks_exact(4).all(|p| p == [0, 255, 0, 255]));
+        }
+        // A held fill of metadata not yet associated with an image must be replayed by
+        // its owner, never silently dropped or published from this speculative pass.
+        let (base, meta) = (0x7c10_0000u64, 0x7c30_0000u64);
+        set(&mut cp, 0x28808, 2 << 4);
+        set(&mut cp, 0x28c60, (base >> 8) as u32);
+        set(&mut cp, 0x28c70, (10 << 2) | (1 << 28));
+        set(&mut cp, 0x28c94, (meta >> 8) as u32);
+        let surface = color_surface(&cp, 0).unwrap().unwrap();
+        let target = images::target(&Surface { meta: 0, ..surface }).unwrap();
+        fill(&target, [1.0, 0.0, 0.0, 1.0]);
+        let mut held = Exec::new("held-metadata-pass-test").unwrap();
+        held.held = true;
+        held.held_note(&[(meta, 0x1000)], &[(meta, 0x1000)], Some(((meta, 0x1000), 0)));
+        assert_eq!(held.draw_prepare(&cp, &args, false, &mut false), Err(super::super::STOPPED.into()));
+        assert!(held.stopped);
+        assert!(!images::with(|im| im.clears_pending(&[target.key])));
+        assert!(read(&target).chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
+        held.held = false;
+        held.held_fills.clear();
     }
 }

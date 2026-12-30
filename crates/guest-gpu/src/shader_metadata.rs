@@ -130,15 +130,68 @@ pub fn shader_registration(addr: u64) -> Option<u64> {
 /// Publish a shader object and invalidate the recording threads’ memoized slots.
 pub fn register_shader(addr: u64, stage: u8, size: usize, slots: impl FnOnce() -> DrawSlots) {
     let slot = slots();
-    let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    #[cfg(test)]
+    tests::before_registry_lock();
     let mut shaders = SHADERS.lock();
+    // Assign and publish in registry order. A raw-generation reader must never
+    // accept an old address entry under the generation of a waiting writer.
+    let r = REGISTRATIONS.load(std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
     shaders.largest_extent = shaders.largest_extent.max(registered_shader_code_extent(size));
     shaders.programs.insert(addr, (stage, size, slot, r));
-    SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    // Keep the separate completion counter used by draw-slot/paired-counter readers.
+    SHADERS_GEN.store(r, std::sync::atomic::Ordering::Release);
+    REGISTRATIONS.store(r, std::sync::atomic::Ordering::Release);
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Pause this writer alone at the lock boundary; other tests keep their normal registration.
+    thread_local! {
+        static BEFORE_LOCK: std::cell::RefCell<Option<(std::sync::Arc<std::sync::Barrier>, std::sync::Arc<std::sync::Barrier>)>> = const { std::cell::RefCell::new(None) };
+    }
+    pub(super) fn before_registry_lock() {
+        BEFORE_LOCK.with(|p| {
+            if let Some((ready, resume)) = p.borrow().as_ref() {
+                ready.wait();
+                resume.wait();
+            }
+        });
+    }
+
+    #[test]
+    fn raw_generation_does_not_publish_a_waiting_registration() {
+        use std::sync::{Arc, Barrier};
+        let addr = 0x1234_7800;
+        register_shader(addr, 2, 32, DrawSlots::default);
+        let locked = SHADERS.lock();
+        let before = shader_registrations();
+        let completed = published_shader_registrations();
+        let ready = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        let (r, go) = (ready.clone(), resume.clone());
+        let writer = std::thread::spawn(move || {
+            BEFORE_LOCK.with(|p| *p.borrow_mut() = Some((r, go)));
+            register_shader(addr, 2, 64, || DrawSlots { base_vertex: Some(4), start_instance: Some(7), known: true });
+        });
+        ready.wait();
+        let while_waiting = shader_registrations();
+        let still_completed = published_shader_registrations();
+        let still_registered = locked.programs[&addr].3;
+        // Release and join before asserting, including on the old code's failure.
+        resume.wait();
+        drop(locked);
+        writer.join().unwrap();
+        assert_eq!(while_waiting, before, "a new raw generation cannot validate the old registry entry");
+        assert_eq!(still_completed, completed);
+        assert!(still_registered <= completed);
+        assert_eq!(shader_code_size(addr), Some(64));
+        assert_eq!(draw_slots(addr, || true).start_instance, Some(7));
+        let locked = SHADERS.lock();
+        let newest = locked.programs.values().map(|entry| entry.3).max().unwrap_or(0);
+        assert_eq!(shader_registrations(), newest);
+        assert_eq!(published_shader_registrations(), newest);
+    }
 
     #[test]
     fn native_write_overlap_checks_half_open_ranges_and_enclosing_code() {

@@ -1488,6 +1488,44 @@ fn surface_key(s: &Surface) -> SurfaceKey {
 /// hide a later rebind after another layout/image used the same metadata allocation.
 /// NOTE_GEN alone invalidates write notes, not those attachment lookups.
 pub(crate) static METADATA_REBINDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn bound_to(map: &std::collections::BTreeMap<u64, (ImageKey, [u32; 2])>, surface: &Surface) -> Option<ImageKey> {
+    let wanted = surface_image_key(surface);
+    map.get(&surface.meta).filter(|(key, clear)| {
+        *clear == surface.clear
+            && key.base == wanted.base && key.width == wanted.width && key.height == wanted.height
+            && key.layers >= wanted.layers && key.levels >= wanted.levels
+            && key.ty3d == wanted.ty3d && key.samples == wanted.samples
+            && surface.mip < key.levels && surface.slice < key.layers
+            && view_compatible(key.format, wanted.format)
+    }).map(|&(key, _)| key)
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_binding_follows_the_surface_layout_and_live_image() {
+    let surface = Surface { base: 0x7bf0_0000, format: hal::Format::R8G8B8A8_UNORM,
+        width: 16, height: 16, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0,
+        stencil_base: 0, planes: [None, None], meta: 0x7bf4_0000, meta_extent: None,
+        cmask: false, clear: [0, 0], samples: 1 };
+    let key = surface_image_key(&surface);
+    let mut bindings = std::collections::BTreeMap::from([(surface.meta, (key, surface.clear))]);
+    assert_eq!(bound_to(&bindings, &surface), Some(key));
+    for changed in [Surface { base: surface.base + 0x10000, ..surface },
+        Surface { width: 32, ..surface }, Surface { clear: [1, 0], ..surface },
+        Surface { samples: 4, ..surface }, Surface { mip: 1, ..surface }, Surface { slice: 1, ..surface }] {
+        assert!(bound_to(&bindings, &changed).is_none());
+    }
+    let ms = Surface { samples: 4, levels: 7, ..surface };
+    let ms_key = surface_image_key(&ms);
+    assert_eq!(ms_key.levels, 1);
+    bindings.insert(surface.meta, (ms_key, surface.clear));
+    assert_eq!(bound_to(&bindings, &ms), Some(ms_key));
+    assert!(bound_to(&bindings, &surface).is_none());
+    let mut images = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+    images.meta_of = bindings;
+    assert!(images.bound_with(&ms).is_none(), "an evicted image's binding does not stand for the next target");
+}
+
 fn bind_clear_metadata(map: &mut std::collections::BTreeMap<u64, (ImageKey, [u32; 2])>, meta: u64, binding: (ImageKey, [u32; 2])) -> bool {
     let previous = map.insert(meta, binding);
     if previous == Some(binding) { return false; }
@@ -19575,6 +19613,12 @@ impl Images {
             self.zero_clears.remove(&meta);
         }
         first
+    }
+
+    /// The existing image already bound to these clear words and this surface's metadata.
+    /// A removed image or a changed layout/sample count must be bound afresh through target().
+    pub fn bound_with(&self, surface: &Surface) -> Option<ImageKey> {
+        bound_to(&self.meta_of, surface).filter(|key| self.map.contains_key(key))
     }
 
     /// Whether every pending fast clear among `keys` has a known value.
