@@ -6127,7 +6127,10 @@ impl Exec {
                     }
                     None => [index_at[0], index_at[1], base_vertex as u32, a.count, a.first_instance, group | mode | form],
                 };
-                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let mut bytes = [0u8; 24];
+                for (b, w) in bytes.chunks_exact_mut(4).zip(words) {
+                    b.copy_from_slice(&w.to_le_bytes());
+                }
                 // (With pushed bases the shared range, and the bases kept, `super::push_translated_at`.)
                 super::push_translated_at(cmd, layout, hal::ShaderStages::MESH, rdna::translate::mesh::NGG_PUSH_OFFSET, &bytes);
                 match gpu_args {

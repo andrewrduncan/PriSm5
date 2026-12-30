@@ -2168,7 +2168,7 @@ impl Fetched {
 /// Last GPU write to each label-sized address: (queue, value, packet address)
 /// for wait diagnostics.
 /// (and the exact address written: two 4-byte labels share a slot).
-static LAST_WRITE: parking_lot::Mutex<Option<super::fx::Map<u64, (String, u64, u64, u64)>>> = parking_lot::Mutex::new(None);
+static LAST_WRITE: parking_lot::Mutex<Option<super::fx::Map<u64, (&'static str, u64, u64, u64)>>> = parking_lot::Mutex::new(None);
 
 /// Recent CP writes to each polled label (time, value), newest last: a
 /// queue that reaches a WAIT_REG_MEM late still sees the writes made after
@@ -2471,6 +2471,30 @@ pub fn cpw_since(addr: u64, after: u64) -> Option<(u64, u64, String, u64, u32)> 
     (e.0 > after).then(|| (e.0, e.1, e.2.to_string(), e.3, e.4))
 }
 
+/// The name `name` of a queue or a thread, kept once for the whole session, for the records that
+/// say who did something: a copy of the text for each of them was some 3,200 blocks of 7 bytes a
+/// frame in GTA VI. (A session has a few dozen names.)
+pub(super) fn kept_name(name: &str) -> &'static str {
+    thread_local! {
+        /// Those this thread asked for.
+        static MINE: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    static ALL: parking_lot::Mutex<Vec<&'static str>> = parking_lot::Mutex::new(Vec::new());
+    MINE.with_borrow_mut(|mine| {
+        if let Some(n) = mine.iter().find(|n| **n == name) {
+            return *n;
+        }
+        let mut all = ALL.lock();
+        let kept = all.iter().find(|n| **n == name).copied().unwrap_or_else(|| {
+            let n: &'static str = Box::leak(name.into());
+            all.push(n);
+            n
+        });
+        mine.push(kept);
+        kept
+    })
+}
+
 fn note_write(queue: &str, addr: u64, value: u64, at: u64) {
     super::homes::cpu_written(addr, 8);
     record_label_write(addr, value);
@@ -2481,7 +2505,7 @@ fn note_write(queue: &str, addr: u64, value: u64, at: u64) {
         if m.len() > 1 << 16 {
             m.clear();
         }
-        m.insert(addr & !7, (queue.to_string(), value, at, addr));
+        m.insert(addr & !7, (kept_name(queue), value, at, addr));
     }
     latch_waits(addr & !7, 8);
     audit_label(addr, || format!("{queue} CPU write note {value:#x} packet {at:#x}"));
@@ -2738,7 +2762,7 @@ pub(super) fn gpu_label_written(queue: &str, addr: u64, value: u64, bytes: u8) {
 /// (or by shader work).
 struct LabelEvent {
     us: u64,
-    queue: String,
+    queue: &'static str,
     /// W = CP write, I = wait satisfied at once, S = wait blocks, E = wait
     /// satisfied, L = wait satisfied by a latched CP write.
     kind: u8,
@@ -2999,7 +3023,7 @@ fn label_event(queue: &str, kind: u8, addr: u64, value: u64, reference: u64, pac
     if g.len() >= LABEL_LOG_CAP {
         g.pop_front();
     }
-    g.push_back(LabelEvent { us, queue: queue.to_string(), kind, addr: a, value, reference, packet, sub: CUR_SUB.with(|c| c.get()) });
+    g.push_back(LabelEvent { us, queue: kept_name(queue), kind, addr: a, value, reference, packet, sub: CUR_SUB.with(|c| c.get()) });
 }
 
 /// The last `n` events of the label log, oldest first (control `labels <n>`: the queues'
@@ -3775,11 +3799,11 @@ pub fn last_write_info(addr: u64) -> Option<String> {
 }
 
 fn last_write(addr: u64) -> Option<(String, u64, u64)> {
-    LAST_WRITE.lock().as_ref()?.get(&(addr & !7)).map(|(q, v, pk, _)| (q.clone(), *v, *pk))
+    LAST_WRITE.lock().as_ref()?.get(&(addr & !7)).map(|(q, v, pk, _)| (q.to_string(), *v, *pk))
 }
 
 /// `last_write` with the exact address written.
-fn last_write_at(addr: u64) -> Option<(String, u64, u64, u64)> {
+fn last_write_at(addr: u64) -> Option<(&'static str, u64, u64, u64)> {
     LAST_WRITE.lock().as_ref()?.get(&(addr & !7)).cloned()
 }
 
@@ -4584,7 +4608,7 @@ impl Cp {
         self.fence_pending = false;
         // (Its queue's write, as `gpu_cp_write` notes the main command
         // processor's.)
-        let queue = self.name.rsplit_once("-par").map_or(self.name.as_str(), |x| x.0).to_string();
+        let queue = kept_name(self.name.rsplit_once("-par").map_or(self.name.as_str(), |x| x.0));
         let mut g = LAST_WRITE.lock();
         let m = g.get_or_insert_with(Default::default);
         if m.len() > 1 << 16 {
@@ -7386,7 +7410,7 @@ impl Cp {
         if m.len() > 1 << 16 {
             m.clear();
         }
-        m.insert(a & !7, (self.name.clone(), label.map(|l| l.0).unwrap_or(first), self.cur_packet, a));
+        m.insert(a & !7, (kept_name(&self.name), label.map(|l| l.0).unwrap_or(first), self.cur_packet, a));
         true
     }
 
@@ -10643,7 +10667,7 @@ impl Cp {
         }
         super::replay::note_cp_write(a, bytes as u64);
         if self.held.is_none() {
-            let queue = self.name.rsplit_once("-par").map_or(self.name.as_str(), |x| x.0).to_string();
+            let queue = kept_name(self.name.rsplit_once("-par").map_or(self.name.as_str(), |x| x.0));
             LAST_WRITE.lock().get_or_insert_with(Default::default).insert(a & !7, (queue, v, self.cur_packet, a));
         }
         true
@@ -10687,13 +10711,14 @@ impl Cp {
             crate::error!("gpu[{}]: RELEASE_MEM to {a:#x} outside guest memory", self.name);
             return;
         }
-        let (name, at) = (self.name.clone(), self.cur_packet);
+        let (name, at) = (kept_name(&self.name), self.cur_packet);
         if matches!(data_sel, 1 | 2) && (int_sel == 0 || int_sel == 3) {
-            let (vals, label) = if data_sel == 1 { (vec![data as u32], (data & 0xFFFF_FFFF, 4u8)) } else { (vec![data as u32, (data >> 32) as u32], (data, 8u8)) };
+            let vals = [data as u32, (data >> 32) as u32];
+            let (vals, label) = if data_sel == 1 { (&vals[..1], (data & 0xFFFF_FFFF, 4u8)) } else { (&vals[..], (data, 8u8)) };
             if let Some(e) = self.exec.as_mut() {
                 e.label_for_cpu = r.writes_l2_back();
             }
-            let done = self.gpu_cp_write(a, &vals, Some(label), true);
+            let done = self.gpu_cp_write(a, vals, Some(label), true);
             if let Some(e) = self.exec.as_mut() {
                 e.label_for_cpu = false;
             }
@@ -10738,7 +10763,7 @@ impl Cp {
                             2 => unsafe { wr64(a, data) },
                             _ => unsafe { wr64(a, gpu_clock()) },
                         }
-                        note_write(&name, a, data, at);
+                        note_write(name, a, data, at);
                     }
                     if let Some(item) = raise {
                         item.reached();
@@ -11738,6 +11763,53 @@ mod dev_clock_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A name is kept once, whichever thread asks, and comes back as it was.
+    #[test]
+    fn a_queues_name_is_kept_once() {
+        let own = String::from("test-kept-acb0x40");
+        let a = super::kept_name(&own);
+        let b = std::thread::spawn(|| super::kept_name("test-kept-acb0x40")).join().unwrap();
+        assert_eq!(a, own);
+        assert!(std::ptr::eq(a, b) && std::ptr::eq(a, super::kept_name(&own)));
+        assert_ne!(super::kept_name("test-kept-acb0x4"), a);
+        assert_eq!(super::kept_name(""), "");
+    }
+
+    /// Race: a queue's name for a record, copied as before against kept once.
+    #[test]
+    #[ignore = "a race of two ways, for the numbers; no card, no game"]
+    fn race_of_copied_and_kept_names() {
+        const N: usize = 4096;
+        let names: Vec<String> = ["gpu-gfx", "gpu-acb0x30", "gpu-acb0x40", "gpu-gfx-par3"].map(String::from).to_vec();
+        // (A list of the last 4,096 records, as the label log is: each new one frees the oldest.)
+        let mut copied: std::collections::VecDeque<String> = (0..N).map(|i| names[i % 4].clone()).collect();
+        let mut kept: std::collections::VecDeque<&'static str> = (0..N).map(|i| super::kept_name(&names[i % 4])).collect();
+        let mut took = [Vec::new(), Vec::new()];
+        for round in 0..24 {
+            for way in if round % 4 == 0 || round % 4 == 3 { [0, 1] } else { [1, 0] } {
+                let t = std::time::Instant::now();
+                for i in 0..200_000 {
+                    // (Mostly one queue, as on its thread.)
+                    let n = std::hint::black_box(&names[if i % 16 == 0 { i / 16 % 4 } else { 0 }]);
+                    if way == 0 {
+                        copied.pop_front();
+                        copied.push_back(n.to_string());
+                    } else {
+                        kept.pop_front();
+                        kept.push_back(super::kept_name(n));
+                    }
+                }
+                took[way].push(t.elapsed().as_nanos() as f64 / 200_000.0);
+            }
+        }
+        assert!(copied.iter().map(String::as_str).eq(kept.iter().copied()), "the records differ");
+        let faster = took[0].iter().zip(&took[1]).filter(|(a, b)| b < a).count();
+        for t in &mut took {
+            t.sort_by(f64::total_cmp);
+        }
+        println!("a record's name: copied {:.1} ns ({:.1} to {:.1}), kept {:.1} ns ({:.1} to {:.1}); kept faster in {faster} of 24", took[0][12], took[0][0], took[0][23], took[1][12], took[1][0], took[1][23]);
+    }
+
     /// An emptied indexed indirect record (no index, its first index past the buffer: GTA's
     /// culling) is dropped at once, counted apart; one that draws inside the buffer is drawn.
     #[test]

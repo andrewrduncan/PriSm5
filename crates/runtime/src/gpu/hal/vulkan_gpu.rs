@@ -297,7 +297,13 @@ impl GpuBackend for Vulkan {
     }
     fn allocate_set(p: vk::DescriptorPool, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet, String> {
         let layouts = [layout];
-        unsafe { ctx().device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(p).set_layouts(&layouts)) }.map(|v| v[0]).map_err(|e| format!("descriptor set: {e}"))
+        // (By the device's function itself: the wrapper returns a list, a heap block for each set.)
+        let (d, mut set) = (&ctx().device, vk::DescriptorSet::null());
+        let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(p).set_layouts(&layouts);
+        match unsafe { (d.fp_v1_0().allocate_descriptor_sets)(d.handle(), &info, &mut set) } {
+            vk::Result::SUCCESS => Ok(set),
+            e => Err(format!("descriptor set: {e}")),
+        }
     }
     fn write_set(set: vk::DescriptorSet, buffers: &[(u32, DescKind, vk::DescriptorBufferInfo)], images: &[(u32, DescKind, &[vk::DescriptorImageInfo])]) {
         // (From the stack for up to 32 writes: no allocation per set.)
