@@ -33,6 +33,7 @@ The first start of each game after this update takes longer, because its shaders
 
 - With little free memory the picture could stand still for minutes while small shaders waited to be built. It no longer waits.
 - Its shader list has grown from 2,881 to 6,237 entries.
+- One shader of the opening needs about 9 GB of free memory to be built. With less, the opening film crawls; the next version cures that.
 - Known: buildings can vanish or leave trails in motion, flames show strips, and in Performance mode white blocks can appear.
 
 ### Films and sound
