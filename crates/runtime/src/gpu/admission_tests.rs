@@ -162,6 +162,7 @@ fn live_memory_queue_preserves_machine_code_and_dispatch_output() {
 #[ignore = "supplied native module; exclusive evo turn and external cgroup memory limit"]
 fn supplied_native_module_peak() {
     let path = PathBuf::from(std::env::var("NATIVE_PEAK_INPUT").expect("supplied translation"));
+    admission::test_mode(1); // external cgroup bounds this calibration, not the model being measured
     let out = trcache::oracle_output(&path);
     crate::mem::reserve_guest_range().unwrap();
     hal::init().unwrap();
@@ -179,5 +180,6 @@ fn supplied_native_module_peak() {
         cache_key: None, program_hash: None, temporary: None,
     }).unwrap();
     println!("NATIVE_PEAK_END words={words} seconds={:.6}", began.elapsed().as_secs_f64());
-    hal::destroy_pipeline(pipeline);
+    hal::destroy_pipeline(pipeline.pipeline);
+    hal::destroy_pipeline_layout(pipeline.layout);
 }

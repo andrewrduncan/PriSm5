@@ -1994,6 +1994,7 @@ fn run(addr: u64) {
     // alone was the measuring variant: the face encoder cs 0x8026f4100 waited 2.8 s at a new
     // player's first load for its plain one, compiled by a scan 280 ms before its dispatch,
     // its object made 6.9 s before; 2026-11-19).
+    let recorded_specs = specs.clone();
     if !shared_known && !GUESSES_ELSEWHERE.load(Ordering::Relaxed) && (super::tune::precompile() >= 3 || module_guess) {
         let user_sgprs = ((c.rsrc2 >> 1) & 0x1F).min(16) as u16;
         if let Ok((insts, plan, _)) = super::shaders::stage_plan(addr, user_sgprs, 0) {
@@ -2036,13 +2037,14 @@ fn run(addr: u64) {
         let alive = keep_alive.as_ref() == Some(&spec);
         let translation_key=super::shaders::key_for_spec(code_hash,&spec);
         let id=shared::reconcile::compute_id(translation_key);
+        let guess = !recorded_specs.contains(&spec);
         let compile=||super::shaders::translate_for_spec(addr,spec).and_then(|tr|{
             let key=tr.key;
             let result=if alive && !super::exec::compute_pipe_stored(&tr) {super::exec::precompile_translation(&tr,addr)}else{super::exec::precompile_or_warm_release(tr,addr,true)}.ok_or_else(||"pipeline creation failed".to_string());
             if result.is_ok(){super::before_play::note_prepared(id,('c',key));}
             result
         });
-        let r=shared::guard::build(translation_key,compile);
+        let r=super::admission::preparing(guess,||shared::guard::build(translation_key,compile));
         match r {
             Ok(true) => {
                 DONE[0].fetch_add(1, Ordering::Relaxed);

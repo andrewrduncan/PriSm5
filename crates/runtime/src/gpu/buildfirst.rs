@@ -218,6 +218,7 @@ fn coordinate() {
                     b.skipped = false;
                     b.paused = true;
                     if !held() {
+                        super::admission::new_set();
                         super::precompile::build_pause(true);
                         crate::hle::kernel::time::stop_clock(crate::hle::kernel::time::Stop::BuildFirst);
                         *SINCE.lock() = Some(std::time::Instant::now());
@@ -247,6 +248,14 @@ fn coordinate() {
         }
         {
             let mut b = work.0.lock();
+            if super::compile::available_memory().is_some_and(|f| f < SPARE) { super::admission::memory_short(); }
+            if super::admission::pressure() && b.paused {
+                b.skipped = true;
+                b.paused = false;
+                release_clock();
+                work.1.notify_all();
+                crate::warn!("build before play: memory reserve reached; remaining work left to first use");
+            }
             // Bounded translation look-ahead: a native-memory waiter must not prevent the next
             // smaller program from being translated. Actual native compiles remain CPU-limited.
             if super::admission::enabled() && b.paused && !b.jobs.is_empty()
@@ -367,6 +376,7 @@ fn worker(work: &Work, threads: usize, number: usize) {
             let mut b = work.0.lock();
             loop {
                 if super::shutting_down() { return; }
+                if super::admission::pressure() { work.1.wait_for(&mut b, POLL); continue; }
                 let paused = b.paused && !b.skipped;
                 let demand = super::shaderpause::recording_demand();
                 if super::admission::enabled() && !super::compile::available_memory().is_some_and(|f| f >= super::admission::START_FREE) {

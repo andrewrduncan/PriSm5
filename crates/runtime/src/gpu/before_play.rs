@@ -274,7 +274,7 @@ pub(crate) fn build_list() -> Vec<Ahead> {
 pub(crate) fn build(a:&Ahead,_further:impl FnOnce(Vec<Ahead>))->PreparationOutcome {
     use super::precompile::shared::guard;
     let id=match &a.what{What::Recipe{id,..}|What::Build{id,..}=>*id};
-    guard::run_runtime(id,||match &a.what {
+    guard::run_runtime(id,||super::admission::preparing(a.is_guess(), ||match &a.what {
         What::Recipe{index,..}=>{
             let(outcome,key)=super::exec::with_ahead_key(||super::precompile::prepare_gfx_outcome(*index));
             if outcome.ready() {if let Some(key)=key {note_prepared(id,('g',key));}}
@@ -285,7 +285,7 @@ pub(crate) fn build(a:&Ahead,_further:impl FnOnce(Vec<Ahead>))->PreparationOutco
             if outcome.ready(){if let Some(key)=key{note_prepared(id,('c',key));}}
             outcome
         }
-    },guard::completed).unwrap_or_else(|e|match e {
+    }),guard::completed).unwrap_or_else(|e|match e {
         guard::Error::Quarantined|guard::Error::Busy=>PreparationOutcome::Skipped,
         _=>PreparationOutcome::Failed,
     })
@@ -326,7 +326,7 @@ fn make(code: &[u32], hash: u64, spec: &Spec) -> (PreparationOutcome, Option<u64
         Err(e) => {
             crate::info!("build before play: program {hash:#018x}: {e}");
             // (A card or a memory that failed says nothing about the program.)
-            (PreparationOutcome::Failed,None)
+            (if e.contains(super::admission::DEFERRED) { PreparationOutcome::Skipped } else { PreparationOutcome::Failed },None)
         }
     }
 }
