@@ -1977,6 +1977,63 @@ impl Unmappable {
     }
 }
 
+/// One thread's ranges known to be mapped without a hole: from an address some buffer began at to
+/// where the walk of the mapping table ended (`mapped_short`). A buffer anywhere in one is mapped
+/// whole too: the walk from its base takes the same steps. Good until a mapping change touches the
+/// range walked, or a view change: the rule of `Unmappable`.
+#[derive(Default)]
+struct WholeRuns {
+    view_gen: u64,
+    /// (start, end, the mapping generation it was walked at or last found untouched at), the last
+    /// used first.
+    runs: Vec<(u64, u64, u64)>,
+}
+
+impl WholeRuns {
+    const LEN: usize = 32;
+
+    fn holds(&mut self, generation: (u64, u64), base: u64, end: u64) -> bool {
+        if self.view_gen != generation.1 {
+            return false;
+        }
+        let Some(i) = self.runs.iter().position(|r| r.0 <= base && base < r.1 && end <= r.1) else { return false };
+        let (start, to, seen) = self.runs[i];
+        if seen != generation.0 {
+            if !crate::mem::table_view_held_for(seen, start, to) {
+                self.runs.remove(i);
+                return false;
+            }
+            self.runs[i].2 = generation.0;
+        }
+        self.runs[..=i].rotate_right(1);
+        true
+    }
+
+    fn put(&mut self, generation: (u64, u64), base: u64, to: u64) {
+        if self.view_gen != generation.1 {
+            self.view_gen = generation.1;
+            self.runs.clear();
+        }
+        // (Those it covers are older or as old.)
+        self.runs.retain(|r| r.0 < base || to < r.1);
+        self.runs.insert(0, (base, to, generation.0));
+        self.runs.truncate(Self::LEN);
+    }
+}
+
+/// `tune whole_runs`: [answered from a thread's own runs, walks of the table that found the range
+/// whole, that did not, compared, different].
+static WHOLE_RUNS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Their status line ("" before one was met).
+pub(super) fn whole_runs_line() -> String {
+    let v = WHOLE_RUNS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if v == [0; 5] {
+        return String::new();
+    }
+    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4])
+}
+
 /// What the guest's mappings are told apart by: any change of them advances it.
 fn maps_generation() -> (u64, u64) {
     (crate::mem::MAP_GEN.load(Ordering::SeqCst), crate::mem::VIEW_GEN.load(Ordering::SeqCst))
@@ -2124,8 +2181,37 @@ fn mapped_short(base: u64, end: u64) -> Option<Option<u64>> {
     }
     let w = window_bytes();
     let asked = (base & !(w - 1), end.checked_next_multiple_of(w).unwrap_or(end));
-    let run_end = mapping_run(base, asked.0, asked.1).map(|r| r.1);
-    if run_end.is_some_and(|e| e >= end) {
+    // (A range mapped whole was walked anew at every call, up to 256 MiB of small mappings under the
+    // table's lock, and all recorders queued there: GTA VI's boat, 22 ms of a frame, card1
+    // 2026-12-30. The walk back from the base says nothing about where the run ends.)
+    let mode = super::tune::whole_runs();
+    if mode != 0 && WHOLE.with(|r| r.borrow_mut().holds(generation, base, end)) {
+        WHOLE_KNOWN.with(|c| {
+            c.set(c.get() + 1);
+            if c.get() == 64 {
+                WHOLE_RUNS[0].fetch_add(c.replace(0), Ordering::Relaxed);
+            }
+        });
+        if mode == 2 {
+            let whole = mapping_run(base, asked.0, asked.1).is_some_and(|r| r.1 >= end);
+            // (A mapping changed meanwhile: the two say nothing of each other.)
+            if maps_generation() == generation {
+                WHOLE_RUNS[3].fetch_add(1, Ordering::Relaxed);
+                if !whole && WHOLE_RUNS[4].fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::warn!("whole_runs: {base:#x}..{end:#x} was taken for mapped whole and is not");
+                }
+            }
+        }
+        return None;
+    }
+    let run_end = mapping_run(base, if mode != 0 { base } else { asked.0 }, asked.1).map(|r| r.1);
+    if mode != 0 {
+        WHOLE_RUNS[if run_end.is_some_and(|e| e >= end) { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(to) = run_end.filter(|&e| e >= end) {
+        if mode != 0 {
+            WHOLE.with(|r| r.borrow_mut().put(generation, base, to));
+        }
         return None;
     }
     UNMAPPABLE.with(|u| u.borrow_mut().put(generation, base, end, asked, run_end));
@@ -2137,6 +2223,9 @@ thread_local! {
     static SPAN_CACHE: std::cell::RefCell<SpanSlots> = const { std::cell::RefCell::new(SpanSlots::new()) };
     /// The ranges it asked for that none can cover.
     static UNMAPPABLE: std::cell::RefCell<Unmappable> = std::cell::RefCell::new(Unmappable::default());
+    /// The ranges it found mapped whole, and its answers from them not yet in `WHOLE_RUNS`.
+    static WHOLE: std::cell::RefCell<WholeRuns> = std::cell::RefCell::new(WholeRuns::default());
+    static WHOLE_KNOWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The code whose `span` lookup is importing now (hitch notes).
     static IMPORT_SITE: std::cell::Cell<Option<&'static std::panic::Location<'static>>> = const { std::cell::Cell::new(None) };
 }
@@ -36218,4 +36307,135 @@ mod buffer_args_tests {
         assert!(last.unwrap() > 9, "the producer fence alone does not retire the import");
         assert!(last.unwrap() <= 10, "the consumer fence retires it");
     }
+}
+
+/// `mapped_short` with `tune whole_runs` answers as the walk of the table does: buffers with and
+/// without a size over mappings in small pieces with holes, reservations and pieces without access,
+/// while pieces come, go and lose their access. Then the race: eight threads, a heap in 64 KiB
+/// pieces, a mapping elsewhere changing meanwhile.
+#[cfg(test)]
+#[test]
+fn ranges_mapped_whole_are_remembered_until_a_change_touches_them() {
+    use crate::mem::{MEM, Vma, VmaKind, bump_gen};
+    let a = 0x7F27_0000_0000u64;
+    const P: u64 = 0x1_0000;
+    let piece = |i: u64, kind: VmaKind, prot: u32| Vma { start: a + i * P, size: P, kind, prot, phys: 0, mtype: 0, name: "test".into(), slots: 0, off: 0, born: 0 };
+    let put = |i: u64, v: Option<Vma>| {
+        let mut st = MEM.lock();
+        match v {
+            Some(v) => drop(st.vmas.insert(a + i * P, v)),
+            None => drop(st.vmas.remove(&(a + i * P))),
+        }
+        bump_gen(a + i * P, a + (i + 1) * P);
+    };
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    let n = 1024u64;
+    (0..n).for_each(|i| put(i, Some(piece(i, VmaKind::Flexible, 3))));
+    // A change between two asks gives the new answer: a hole, a reservation, a piece without access,
+    // each at the start, inside and at the end of the range, and whole again once repaired. A change
+    // elsewhere leaves what is known.
+    assert!(super::tune::set("whole_runs", 1));
+    let known = |base: u64, end: u64| WHOLE.with(|w| w.borrow_mut().holds(maps_generation(), base, end));
+    let (base, end) = (a + 10 * P + 0x100, a + 200 * P);
+    for at in [10u64, 11, 100, 199] {
+        for broken in [None, Some(piece(at, VmaKind::Reserved, 3)), Some(piece(at, VmaKind::Flexible, 0))] {
+            assert_eq!(mapped_short(base, end), None);
+            assert!(known(base, end) && known(base + 5 * P, end - P), "asked once, known, and what lies in it");
+            bump_gen(a - 3 * P, a - 2 * P);
+            assert!(known(base, end), "a change elsewhere");
+            let no_access = broken.as_ref().is_some_and(|v| v.prot == 0);
+            put(at, broken);
+            assert!(!known(base, end), "a change in it");
+            // (The walk takes the piece the buffer begins in whatever its access.)
+            let want = if at > 10 { Some(Some(a + at * P)) } else if no_access { None } else { Some(None) };
+            assert_eq!(mapped_short(base, end), want, "piece {at} changed");
+            put(at, Some(piece(at, VmaKind::Flexible, 3)));
+            assert_eq!(mapped_short(base, end), None, "piece {at} repaired");
+        }
+    }
+    let (mut whole, mut short) = (0, 0);
+    for t in 0..30_000 {
+        if rnd(40) == 0 {
+            let i = rnd(n);
+            put(i, match rnd(12) {
+                0 => None,
+                1 => Some(piece(i, VmaKind::Reserved, 3)),
+                2 => Some(piece(i, VmaKind::Flexible, 0)),
+                _ => Some(piece(i, VmaKind::Flexible, 3)),
+            });
+        }
+        // (What was broken is repaired now and then, so that long runs come back.)
+        if t % 3000 == 0 {
+            (0..n).for_each(|i| put(i, Some(piece(i, VmaKind::Flexible, 3))));
+        }
+        let base = a + rnd(n * P);
+        let (base, end) = match rnd(5) {
+            // (Nothing, at a seam.)
+            0 => (base & !(P - 1), base & !(P - 1)),
+            k => (base, base + [16, 0x4000, 0x20_0000, 0x200_0000][k as usize - 1]),
+        };
+        assert!(super::tune::set("whole_runs", 1));
+        let new = mapped_short(base, end);
+        // (Asked of the table itself: the memo of ranges mapped in part is another's.)
+        let run = mapping_run(base, base, end).map(|r| r.1);
+        let old = if run.is_some_and(|e| e >= end) { None } else { Some(run) };
+        assert_eq!(new, old, "step {t}: {base:#x}..{end:#x}");
+        whole += new.is_none() as u32;
+        short += new.is_some() as u32;
+    }
+    assert!(whole > 3000 && short > 3000, "both kinds met: {whole}, {short}");
+
+    let m = 4096u64;
+    (0..m).for_each(|i| put(i, Some(piece(i, VmaKind::Flexible, 3))));
+    println!("bytes asked | threads | way 0 us a call | way 1 | pairs won by 1 of 6");
+    for (bytes, threads) in [(0x4000u64, 1u64), (0x4000, 8), (0x100_0000, 1), (0x100_0000, 8), (0x800_0000, 1), (0x800_0000, 8)] {
+        let calls = if bytes > 0x10_0000 { 400u64 } else { 4000 };
+        let (mut took, mut won) = ([0.0f64; 2], 0);
+        for p in 0..6u64 {
+            let mut one = [0.0f64; 2];
+            for way in [p % 2, 1 - p % 2] {
+                assert!(super::tune::set("whole_runs", way));
+                let stop = std::sync::atomic::AtomicBool::new(false);
+                std::thread::scope(|s| {
+                    // (GTA VI's streaming changes about 1,400 mappings a second.)
+                    let stop = &stop;
+                    s.spawn(move || {
+                        let mut i = 0;
+                        while !stop.load(Ordering::Relaxed) {
+                            bump_gen(a - (2 + i % 64) * P, a - (1 + i % 64) * P);
+                            i += 1;
+                            std::thread::sleep(std::time::Duration::from_micros(700));
+                        }
+                    });
+                    let t0 = std::time::Instant::now();
+                    let all: Vec<_> = (0..threads)
+                        .map(|t| {
+                            s.spawn(move || {
+                                let mut y = 0x1234_5677u64 + t * 0x9E37;
+                                for _ in 0..calls {
+                                    y = y.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                    let base = a + (y >> 33) % (m * P - bytes);
+                                    assert_eq!(mapped_short(base, base + bytes), None);
+                                }
+                            })
+                        })
+                        .collect();
+                    all.into_iter().for_each(|h| h.join().unwrap());
+                    one[way as usize] = t0.elapsed().as_secs_f64() * 1e6 / calls as f64;
+                    stop.store(true, Ordering::Relaxed);
+                });
+            }
+            won += (one[1] < one[0]) as u32;
+            (0..2).for_each(|w| took[w] += one[w] / 6.0);
+        }
+        println!("{bytes:#x} | {threads} | {:.2} | {:.2} | {won}", took[0], took[1]);
+    }
+    assert!(super::tune::set("whole_runs", 0));
+    (0..m).for_each(|i| put(i, None));
 }
