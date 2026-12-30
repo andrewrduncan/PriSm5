@@ -27,16 +27,15 @@ pub fn active() -> bool {
 
 /// Shows `image` (`format`, `width`x`height`, in the layout shaders use), the display buffer at
 /// guest `buffer`; `hdr`: PQ-encoded BT.2020.
-/// `swap_rb`: the display buffer holds red where the image's format has blue ([`swapped_order`]).
-pub fn image(image: hal::Image, format: hal::Format, width: u32, height: u32, hdr: bool, buffer: u64, swap_rb: bool) {
+/// `shown_as`: the format its bits are shown in, where that is another ([`shown_format`]).
+pub fn image(image: hal::Image, format: hal::Format, width: u32, height: u32, hdr: bool, buffer: u64, shown_as: Option<hal::Format>) {
     #[cfg(gpu_vulkan)]
     {
-        // (Asked for only where `swapped_order` has the other order for this format.)
-        let shown_as = if swap_rb { swapped_order(format, Some(true)).or_else(|| swapped_order(format, Some(false))).map(hal::vulkan::format) } else { None };
+        let shown_as = shown_as.map(hal::vulkan::format);
         super::vk::present::present(super::vk::present::Source::Image { image, format: hal::vulkan::format(format), shown_as, layout: ash::vk::ImageLayout::GENERAL, width, height, hdr, buffer });
     }
     #[cfg(gpu_metal)]
-    super::present_metal::image(image, format, width, height, hdr, buffer, swap_rb);
+    super::present_metal::image(image, format, width, height, hdr, buffer, shown_as.is_some() && swapped_order(format, Some(true)).or(swapped_order(format, Some(false))) == shown_as);
 }
 
 /// The format holding the image's bits in the display buffer's channel order, where that differs
@@ -59,6 +58,35 @@ pub fn swapped_order(format: hal::Format, red_high: Option<bool>) -> Option<hal:
     (red_high? != image_red_high).then_some(other)
 }
 
+/// The format a display buffer's bits are shown in, where that is not the image's own `format`:
+/// the one the title last drew it in (`drawn`, where another), in the channel order of the
+/// `registered` format. The image's own is only that of whatever used the memory first. Seen as
+/// integers first, and not drawn in a format that can be shown, the registered format holds
+/// (Silent Hill: one of its two display buffers was first bound as 2_10_10_10 UINT, and every other
+/// frame was shown through that, `tune show_registered`).
+pub fn shown_format(format: hal::Format, drawn: Option<hal::Format>, registered: Option<hal::Format>) -> Option<hal::Format> {
+    use hal::Format as F;
+    // (Only of 10 bits is the order taken from the registration: `videoout::display_format`.)
+    let red_high = match registered {
+        Some(F::A2B10G10R10_UNORM_PACK32) => Some(false),
+        Some(F::A2R10G10B10_UNORM_PACK32) => Some(true),
+        _ => None,
+    };
+    if !super::tune::show_registered() {
+        return swapped_order(format, red_high);
+    }
+    let integers = |f: hal::Format| matches!(super::images::clear_ones(f, false, false), hal::ClearColor::Uint(_) | hal::ClearColor::Sint(_));
+    let used = [drawn, Some(format), registered].into_iter().flatten().find(|&f| !integers(f) && super::images::view_compatible(format, f))?;
+    let shown = swapped_order(used, red_high).unwrap_or(used);
+    // (The presenter shows the stored values of an sRGB frame by itself.)
+    let stored = |f| match f {
+        F::R8G8B8A8_SRGB => F::R8G8B8A8_UNORM,
+        F::B8G8R8A8_SRGB => F::B8G8R8A8_UNORM,
+        f => f,
+    };
+    (stored(shown) != stored(format)).then_some(shown)
+}
+
 /// Shows 8-bit `data` (`width`x`height`; BGRA).
 pub fn pixels(data: Vec<u8>, width: u32, height: u32) {
     #[cfg(gpu_vulkan)]
@@ -70,13 +98,14 @@ pub fn pixels(data: Vec<u8>, width: u32, height: u32) {
 /// Resolves a guest display buffer in the backend, retaining the existing image-selection
 /// diagnostics and black fallback. Query the guest registration at the same points as before:
 /// the buffer's size before image lookup (or before the fallback), HDR only for a rendered image.
-pub fn guest_buffer(buffer: u64, registered_size: impl Fn() -> Option<(u32, u32)>, hdr: impl FnOnce() -> bool, red_high: impl FnOnce() -> Option<bool>) {
+pub fn guest_buffer(buffer: u64, registered_size: impl Fn() -> Option<(u32, u32)>, hdr: impl FnOnce() -> bool, registered: impl FnOnce() -> Option<hal::Format>) {
     if !ready() {
         return;
     }
     if super::exec::enabled() {
         let size = registered_size();
-        if let Some((image, format, width, height)) = super::images::with(|im| im.rendered_at(buffer, size)) {
+        if let Some(super::images::Rendered { image, format, drawn, width, height }) = super::images::with(|im| im.rendered_at(buffer, size)) {
+            let shown_as = shown_format(format, drawn, registered());
             static LAST: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
             let id = hal::AsRaw::as_raw(image);
             let changed = {
@@ -95,11 +124,9 @@ pub fn guest_buffer(buffer: u64, registered_size: impl Fn() -> Option<(u32, u32)
             };
             if changed {
                 let all = super::images::with(|im| im.at_base_report(buffer));
-                crate::info!("present: buffer {buffer:#x} shows {format:?} {width}x{height} (registered {size:?}); images there: {all}");
+                crate::info!("present: buffer {buffer:#x} shows {format:?} {width}x{height}{} (registered {size:?}); images there: {all}", shown_as.map_or(String::new(), |f| format!(" as {f:?}")));
             }
-            // (The display's channel order.)
-            let swap = swapped_order(format, red_high()).is_some();
-            self::image(image, format, width, height, hdr(), buffer, swap);
+            self::image(image, format, width, height, hdr(), buffer, shown_as);
             return;
         }
     }
@@ -132,16 +159,15 @@ impl DisplayReadback {
     }
 }
 
-pub(crate) fn read_guest_buffer(buffer: u64, registered_size: impl FnOnce() -> Option<(u32, u32)>, red_high: Option<bool>) -> Result<DisplayReadback, String> {
+pub(crate) fn read_guest_buffer(buffer: u64, registered_size: impl FnOnce() -> Option<(u32, u32)>, registered: Option<hal::Format>) -> Result<DisplayReadback, String> {
     if !ready() || !super::exec::enabled() {
         return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
     }
     super::images::with(|im| {
-        let (image, format, width, height) = im.rendered_at(buffer, registered_size()).ok_or("nothing was rendered to the buffer")?;
+        let super::images::Rendered { image, format, drawn, width, height } = im.rendered_at(buffer, registered_size()).ok_or("nothing was rendered to the buffer")?;
         let raw = im.read_back(image, format, width, height)?;
-        // (Converted as the display shows it: the image's bits in the display's channel order,
-        // as presented, `guest_buffer`.)
-        let format = swapped_order(format, red_high).unwrap_or(format);
+        // (Converted as the display shows it, `guest_buffer`.)
+        let format = shown_format(format, drawn, registered).unwrap_or(format);
         Ok(DisplayReadback { raw, format, width, height })
     })
 }
@@ -240,3 +266,24 @@ pub fn watch_line() -> String {
 
 /// The presenter's sharpening amount (PC tab Sharpness; 0: off), f32 bits.
 pub static SHARPEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+#[test]
+fn a_frame_is_shown_in_the_format_it_was_drawn_in() {
+    use hal::Format as F;
+    let (argb, abgr, ints) = (F::A2R10G10B10_UNORM_PACK32, F::A2B10G10R10_UNORM_PACK32, F::A2B10G10R10_UINT_PACK32);
+    // First seen as integers: drawn since, or written by programs only (the registration's).
+    assert_eq!(shown_format(ints, Some(argb), Some(argb)), Some(argb));
+    assert_eq!(shown_format(ints, None, Some(argb)), Some(argb));
+    assert_eq!(shown_format(ints, Some(F::R32_UINT), Some(abgr)), Some(abgr));
+    assert_eq!(shown_format(ints, None, Some(F::B8G8R8A8_UNORM)), Some(F::B8G8R8A8_UNORM));
+    // Nothing known of it, or of another texel size: as it is.
+    assert_eq!(shown_format(ints, None, None), None);
+    assert_eq!(shown_format(F::R16G16B16A16_UINT, None, Some(argb)), None);
+    // Everything else as before: its own format, the registered order of 10-bit buffers only.
+    assert_eq!(shown_format(argb, None, Some(argb)), None);
+    assert_eq!(shown_format(abgr, None, Some(argb)), Some(argb));
+    assert_eq!(shown_format(F::R16G16B16A16_SFLOAT, None, Some(argb)), None);
+    assert_eq!(shown_format(F::R8G8B8A8_UNORM, Some(F::R8G8B8A8_SRGB), Some(F::B8G8R8A8_UNORM)), None);
+    assert_eq!(shown_format(F::R8G8B8A8_SRGB, None, Some(argb)), Some(F::B8G8R8A8_SRGB));
+}
