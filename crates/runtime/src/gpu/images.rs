@@ -13395,6 +13395,83 @@ fn applied_slot(meta: u64) -> &'static [std::sync::atomic::AtomicU64; 3] {
     &APPLIED_AT[((meta >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize]
 }
 
+/// How many fills `Images::applied_fills` keeps.
+static APPLIED_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `tune order_stamps`: [images noted from a thread's memo, looked up in the cache, compared, different].
+static ORDER_STAMPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Their status line ("" before one was noted).
+fn order_stamps_line() -> String {
+    let v = ORDER_STAMPS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    if v == [0; 4] {
+        return String::new();
+    }
+    format!("    writes noted after their images' clears (tune order_stamps): {} images from the thread's own memo, {} looked up in the cache; compared {}, different {}\n", v[0], v[1], v[2], v[3])
+}
+
+thread_local! {
+    /// The use stamp of the image under a key (None: no such image), while no image came or went
+    /// at its address (`base_gen`): stamps are never freed.
+    static ORDER_MEMO: std::cell::RefCell<super::fx::Map<ImageKey, (u32, Option<UseStamp>)>> = std::cell::RefCell::new(Default::default());
+}
+
+/// `Images::written_after_clears`, with `tune order_stamps` without the cache's lock where this
+/// thread has met the images before: all it does is note their stamps.
+pub fn written_after_clears(keys: &[ImageKey]) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let mode = super::tune::order_stamps();
+    if mode == 0 {
+        return with(|im| im.written_after_clears(keys));
+    }
+    if APPLIED_KEPT.load(Acquire) == 0 {
+        return;
+    }
+    ORDER_MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        let mut missing: Vec<(ImageKey, u32)> = Vec::new();
+        for k in keys {
+            // (Read before the look-up: an image that comes or goes meanwhile ends the memo.)
+            let at_gen = base_gen(k.base).load(Acquire);
+            match m.get(k).filter(|x| x.0 == at_gen) {
+                Some(&(_, stamp)) => {
+                    ORDER_STAMPS[0].fetch_add(1, Relaxed);
+                    if mode == 2 {
+                        let now = with(|im| im.map.get(k).map(|i| i.used));
+                        // (One that came or went between the two looks says nothing.)
+                        if base_gen(k.base).load(Acquire) == at_gen {
+                            ORDER_STAMPS[2].fetch_add(1, Relaxed);
+                            if now.map(|s| s.0 as *const Stamps) != stamp.map(|s| s.0 as *const Stamps) && ORDER_STAMPS[3].fetch_add(1, Relaxed) < 8 {
+                                crate::warn!("order_stamps: another image under {k:?} than remembered");
+                            }
+                        }
+                    }
+                    if let Some(s) = stamp {
+                        s.note_order();
+                    }
+                }
+                None => missing.push((*k, at_gen)),
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        ORDER_STAMPS[1].fetch_add(missing.len() as u64, Relaxed);
+        if m.len() >= 4096 {
+            m.clear();
+        }
+        with(|im| {
+            for (k, at_gen) in missing {
+                let stamp = im.map.get(&k).map(|i| i.used);
+                if let Some(s) = stamp {
+                    s.note_order();
+                }
+                m.insert(k, (at_gen, stamp));
+            }
+        });
+    })
+}
+
 /// Whether metadata `meta` may have a fill kept that was applied to an image at another address
 /// than `base` (`Images::applied_fills`), in this frame or the last.
 pub(super) fn applied_elsewhere(meta: u64, base: u64) -> bool {
@@ -18340,6 +18417,7 @@ impl Images {
         }
         let fill = LooseFill { word, len: 4, frame: now, doubted: false };
         self.applied_fills.insert(meta, AppliedFill { fill, by, order: WRITE_ORDER.load(Relaxed) });
+        APPLIED_KEPT.store(self.applied_fills.len() as u64, Release);
         let s = applied_slot(meta);
         s[1].store(by.base, Relaxed);
         s[2].store(now, Relaxed);
@@ -18350,6 +18428,7 @@ impl Images {
     fn drop_applied(&mut self, meta: u64) {
         use std::sync::atomic::Ordering::{AcqRel, Relaxed};
         self.applied_fills.remove(&meta);
+        APPLIED_KEPT.store(self.applied_fills.len() as u64, std::sync::atomic::Ordering::Release);
         let _ = applied_slot(meta)[0].compare_exchange(meta, 0, AcqRel, Relaxed);
     }
 
@@ -25837,7 +25916,7 @@ impl Images {
             let c = [0, 1, 2, 3, 4].map(|i| ARRAY_COPIES[i].load(Relaxed));
             let t = [0, 1, 2].map(|i| ARRAY_GROW_NS[i].load(Relaxed) as f64 / 1e6);
             format!("    block copies out of arrays: {} ({} layers); {} of them missed {} layers newer in other views; arrays grown for a store {} ({:.1} ms, {:.1} of them waiting for the work before; the longest {:.2})\n", c[0], c[1], c[3], c[2], c[4], t[0], t[2], t[1])
-        } + &windows_made_line() + &large_later_line() + &self.maps_line() + &self.memory_line() + &self.textures_back_line() + &room_part() + &place_test_part(self) + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes); fills kept past their clear (`applied_fills`) {:?} (taken by a read, by a target, refused: written since, left to the command processor)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)), APPLIED_FILLS.each_ref().map(|c| c.load(Relaxed)))
+        } + &windows_made_line() + &order_stamps_line() + &large_later_line() + &self.maps_line() + &self.memory_line() + &self.textures_back_line() + &room_part() + &place_test_part(self) + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes); fills kept past their clear (`applied_fills`) {:?} (taken by a read, by a target, refused: written since, left to the command processor)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)), APPLIED_FILLS.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
@@ -32318,4 +32397,129 @@ fn race_key_lists() {
         let won = rows.chunks(2).filter(|c| if c[0].0 { c[0].1 < c[1].1 } else { c[1].1 < c[0].1 }).count();
         println!("    pairs with key_lists shorter: {won} of 6");
     }
+}
+
+/// `written_after_clears` with `tune order_stamps`: the image under the key now is noted, also after
+/// it was removed and made anew; none is without a kept fill. Then its race with the old way: 8
+/// threads note 3 of 64 images after some work, each look-up of the cache's lock against the
+/// others', an image removed and made anew every 2 ms; the ways in turns, every note checked.
+#[cfg(all(test, gpu_vulkan, target_os = "linux"))]
+#[test]
+#[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+fn race_order_stamps() {
+    use std::sync::atomic::Ordering::Relaxed;
+    unsafe { std::env::set_var("DS_TRACK", "0") };
+    crate::hle::kernel::time::init();
+    super::vk::init().unwrap();
+    crate::mem::reserve_guest_range().unwrap();
+    const N: usize = 64;
+    let base = crate::mem::GUEST_BASE + 0x0700_0000;
+    let key = |i: usize| ImageKey { base: base + i as u64 * 0x1_0000, format: hal::Format::R8G8B8A8_UNORM, width: 32, height: 32, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
+    let make = |im: &mut Images, i: usize| {
+        let s = Surface { base: key(i).base, format: key(i).format, width: 32, height: 32, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None; 2], meta: 0, meta_extent: None, cmask: false, clear: [0, 0], samples: 1 };
+        assert_eq!(im.surface_image(&s).unwrap(), key(i));
+    };
+    with(|im| (0..N).for_each(|i| make(im, i)));
+    let order = |i: usize| with(|im| im.map[&key(i)].used.order());
+    let stamp = |i: usize| with(|im| im.map[&key(i)].used.0 as *const Stamps as usize);
+    // No fill kept: nothing is noted, either way.
+    for way in 0..2 {
+        assert!(super::tune::set("order_stamps", way));
+        let before = order(0);
+        written_after_clears(&[key(0)]);
+        assert_eq!(order(0), before, "way {way}");
+    }
+    with(|im| im.keep_applied(0x1234_0000, 0, key(N - 1)));
+    for way in [0, 1, 2] {
+        assert!(super::tune::set("order_stamps", way));
+        for again in 0..3 {
+            let (before, other) = (order(1), order(2));
+            written_after_clears(&[key(1)]);
+            assert!(order(1) > before && order(2) == other, "way {way}, time {again}");
+        }
+        // The image gone: nothing to note, and nothing noted on the one made after it.
+        let old = stamp(1);
+        with(|im| drop(im.map_remove(&key(1))));
+        written_after_clears(&[key(1)]);
+        with(|im| make(im, 1));
+        assert_ne!(stamp(1), old);
+        let before = order(1);
+        written_after_clears(&[key(1)]);
+        assert!(order(1) > before, "way {way}: the new image");
+    }
+    assert_eq!(ORDER_STAMPS[3].load(Relaxed), 0);
+    let cpu = || {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        t.tv_sec as f64 * 1e6 + t.tv_nsec as f64 / 1e3
+    };
+    // [notes, processor us, us of the notes]
+    let race = |way: u64, out: u64| -> [f64; 3] {
+        super::tune::set("order_stamps", way);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let sum = parking_lot::Mutex::new([0.0; 3]);
+        std::thread::scope(|s| {
+            for n in 0..8usize {
+                let (stop, sum, key) = (&stop, &sum, &key);
+                s.spawn(move || {
+                    let (mut a, c0, mut x) = ([0.0f64; 3], cpu(), n as u64 | 1);
+                    while !stop.load(Relaxed) {
+                        for _ in 0..out {
+                            x = std::hint::black_box(x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (x >> 7));
+                        }
+                        let i = a[0] as usize * 7 + n * 11;
+                        let ks = [0, 1, 2].map(|j| key((i + j) % N));
+                        let t0 = std::time::Instant::now();
+                        written_after_clears(&ks);
+                        a[2] += t0.elapsed().as_secs_f64() * 1e6;
+                        a[0] += 1.0;
+                    }
+                    a[1] = cpu() - c0;
+                    let mut g = sum.lock();
+                    (0..3).for_each(|k| g[k] += a[k]);
+                });
+            }
+            let t0 = std::time::Instant::now();
+            let mut i = 0;
+            while t0.elapsed().as_millis() < 500 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                i = (i + 5) % (N - 1);
+                with(|im| {
+                    drop(im.map_remove(&key(i)));
+                    make(im, i);
+                });
+            }
+            stop.store(true, Relaxed);
+        });
+        // (After it: what each image has under its key now is what a note reaches.)
+        for i in 0..N {
+            let before = order(i);
+            written_after_clears(&[key(i)]);
+            assert!(order(i) > before, "way {way}: image {i}");
+        }
+        let s = *sum.lock();
+        s
+    };
+    println!("work between notes | way | processor us a round | us a note | rounds");
+    for (name, out) in [("none", 0u64), ("medium", 5_000), ("much", 50_000)] {
+        let (mut rows, mut won) = (vec![[0.0; 3]; 2], [0; 2]);
+        for p in 0..6u64 {
+            let mut one = [[0.0; 3]; 2];
+            for w in [p % 2, 1 - p % 2] {
+                one[w as usize] = race(w, out);
+            }
+            let per = |r: [f64; 3]| (r[1] / r[0], r[2] / r[0]);
+            won[0] += (per(one[1]).0 < per(one[0]).0) as u32;
+            won[1] += (per(one[1]).1 < per(one[0]).1) as u32;
+            for w in 0..2 {
+                (0..3).for_each(|k| rows[w][k] += one[w][k]);
+            }
+        }
+        for (w, r) in rows.iter().enumerate() {
+            println!("{name} | {w} | {:.3} | {:.3} | {:.0}", r[1] / r[0], r[2] / r[0], r[0]);
+        }
+        println!("    pairs won by 1 of 6: processor time {}, time of the notes {}", won[0], won[1]);
+    }
+    assert_eq!(ORDER_STAMPS[3].load(Relaxed), 0);
+    super::tune::set("order_stamps", 1);
 }
