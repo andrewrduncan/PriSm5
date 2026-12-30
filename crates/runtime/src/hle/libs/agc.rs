@@ -198,11 +198,12 @@ pub fn reg_index(addr: u32) -> u32 {
 /// plus run-shape bits (served verbatim).
 /// Pointer slots without a known entry are NULL (the title treats them as absent).
 fn build_defaults(defs: &[super::agc_defaults::Def], what: &str, version: u32) -> u64 {
+    let defs: Vec<_> = defs.iter().map(|d| d.for_version(version)).collect();
     let s = crate::mem::arena_alloc(0x40, 8);
     unsafe {
         std::ptr::write_bytes(::platform::guestspace::host(s as u64) as *mut u8, 0, 0x40);
         for table in 0..4u32 {
-            let ds: Vec<&super::agc_defaults::Def> = defs.iter().filter(|d| d.table() == table).collect();
+            let ds: Vec<&super::agc_defaults::Def> = defs.iter().copied().filter(|d| d.table() == table).collect();
             let slots = ds.iter().map(|d| d.index() + 1).max().unwrap_or(0);
             if slots == 0 {
                 continue;
