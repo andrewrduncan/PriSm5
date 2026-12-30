@@ -4,13 +4,9 @@ use super::*;
 use std::sync::{Arc, OnceLock};
 
 // Reviewed declarative inputs only; the bounded reader verifies their transport.
-const SHIPPED: &[(&str, &str, &[u8])] = &[
-    ("PPSA38500", "01.002.001", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA38500/01.002.001.jsonl.zst"))),
-    ("PPSA01342", "01.007.000", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA01342/01.007.000.jsonl.zst"))),
-    ("PPSA28416", "01.003.001", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA28416/01.003.001.jsonl.zst"))),
-    ("PPSA26344", "02.002.000", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA26344/02.002.000.jsonl.zst"))),
-    ("PPSA31246", "01.310.000", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA31246/01.310.000.jsonl.zst"))),
-];
+// (Every list in assets/shader-recipes, by the build script: a new one needs no line here.
+// `--update-shader-recipes` makes them.)
+const SHIPPED: &[(&str, &str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/shader_recipes.rs"));
 
 #[derive(Default)]
 struct Catalog {

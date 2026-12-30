@@ -43,14 +43,35 @@ pub fn alias_slots() -> usize {
     })
 }
 const ALIAS_BASE_DELTA: u64 = 0x900_0000_0000;
-// (No slot's aliases reach into the guest range or another slot's, and the last ends below the
-// 47-bit user address space's end.)
-const _: () = assert!(ALIAS_BASE_DELTA >= crate::guestmem::GUEST_END - crate::guestmem::GUEST_BASE
-    && ALIAS_BASE_DELTA * ALIAS_SLOTS_MAX as u64 + crate::guestmem::GUEST_END < 0x7000_0000_0000);
+/// Where macOS keeps a gap between the slots: the guest range's view for relocated windows
+/// (`guestspace::init`) lies at a power of two, and 64 TiB is the only one the slots leave.
+pub const RELOCATED_VIEW: u64 = 1 << 46;
+
+/// How far `slot`'s aliases lie above the guest addresses they mirror.
+const fn alias_delta(slot: u8) -> u64 {
+    let d = ALIAS_BASE_DELTA * (slot as u64 + 1);
+    if cfg!(target_os = "macos") && d + crate::guestmem::GUEST_END > RELOCATED_VIEW { d + 0x980_0000_0000 } else { d }
+}
+
+// (No slot's aliases reach into the guest range, another slot's or, on macOS, the relocated view,
+// and the last ends below the 47-bit user address space's end.)
+const _: () = {
+    let (lo, hi) = (crate::guestmem::GUEST_BASE, crate::guestmem::GUEST_END);
+    let mut end = hi;
+    let mut slot = 0;
+    while slot < ALIAS_SLOTS_MAX {
+        let d = alias_delta(slot as u8);
+        assert!(d + lo >= end);
+        assert!(!cfg!(target_os = "macos") || d + hi <= RELOCATED_VIEW || d + lo >= RELOCATED_VIEW + hi);
+        end = d + hi;
+        slot += 1;
+    }
+    assert!(end < 0x7000_0000_0000);
+};
 
 /// The address an alias of guest address `va` has in `slot`.
 pub fn alias_of(va: u64, slot: u8) -> u64 {
-    va + ALIAS_BASE_DELTA * (slot as u64 + 1)
+    va + alias_delta(slot)
 }
 
 /// Which section a view maps.
@@ -1491,7 +1512,8 @@ mod tests {
     #[test]
     fn views_follow_section_pages() {
         // (Its alias slots end below the 47-bit limit, and clear of the program at 0x55...)
-        let base = if cfg!(any(target_os = "linux", target_os = "macos")) { 0x3000_0000_0000u64 } else { 0x6000_0000_0000u64 };
+        // (macOS: the last alias slot lies 81.5 TiB above, below the 128 TiB there are.)
+        let base = if cfg!(target_os = "macos") { 0x2000_0000_0000u64 } else if cfg!(target_os = "linux") { 0x3000_0000_0000 } else { 0x6000_0000_0000 };
         #[cfg(unix)]
         assert!(section_view(Sec::Anon).is_err(), "not set up yet");
         reserve(base, 1 << 30, 64 << 20, 64 << 20, || false).expect("reserving the test range");

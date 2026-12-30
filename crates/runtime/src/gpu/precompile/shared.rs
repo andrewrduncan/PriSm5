@@ -687,6 +687,58 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
     Ok(report)
 }
 
+/// Adds what the local `stores` saw used of `game` to its shipped list under `assets`
+/// (`<title ID>/<content version>.jsonl.zst`), made if there is none: the union of the two, so a
+/// list only grows, session by session. The list's path, its recipes before and after, and the
+/// export's report. A file is written only where something was added.
+pub(crate) fn update(assets: &Path, game: &Path, stores: &[std::path::PathBuf]) -> io::Result<(std::path::PathBuf, usize, usize, ExportReport)> {
+    let (id, version) = dsconfig::game::check(game).map(|g| (g.id, g.version)).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;
+    let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') && !s.starts_with('.');
+    if !plain(&id) || !plain(&version) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the game's ID or version is no file name"));
+    }
+    let list = assets.join(&id).join(format!("{version}.jsonl.zst"));
+    let (before, after, report) = add_to_list(&list, stores)?;
+    Ok((list, before, after, report))
+}
+
+fn add_to_list(list: &Path, stores: &[std::path::PathBuf]) -> io::Result<(usize, usize, ExportReport)> {
+    let invalid = |why: &'static str| io::Error::new(io::ErrorKind::InvalidData, why);
+    // (An unreadable list is an error, not an empty one: it would be replaced by this session's.)
+    let mut book = match read_file(list, wire::MAX_PACKED_BYTES as u64) {
+        Ok(bytes) => {
+            let (book, r) = wire::read_asset(&bytes)?;
+            if r.skipped != 0 || r.limited {
+                return Err(invalid("the present list has entries this version cannot keep"));
+            }
+            book
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => wire::Book::default(),
+        Err(e) => return Err(e),
+    };
+    let before: BTreeSet<wire::Recipe> = book.records().into_iter().map(|r| r.recipe.clone()).collect();
+    if let Some(p) = list.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let part = list.with_extension(format!("{}.part", std::process::id()));
+    let made = export(stores, &part).and_then(|report| Ok((report, wire::read_asset(&std::fs::read(&part)?)?.0)));
+    let _ = std::fs::remove_file(&part);
+    let (report, new) = made?;
+    for r in new.records() {
+        if matches!(book.insert(r.clone()), wire::Insertion::Full | wire::Insertion::ShaderFull) {
+            return Err(invalid("shared recipe record limit"));
+        }
+    }
+    // (By the recipes, not their number: one may take the place of a less exact one.)
+    if book.records().into_iter().any(|r| !before.contains(&r.recipe)) {
+        let mut text = Vec::new();
+        wire::write(&book, &mut text)?;
+        std::fs::write(&part, wire::compress_asset(&text)?)?;
+        std::fs::rename(&part, list)?;
+    }
+    Ok((before.len(), book.len(), report))
+}
+
 /// Runs before game/backend initialization on every host. Metadata export never
 /// opens a graphics device, loads a title, or reads a user's settings/save home.
 pub(crate) fn cli() -> Option<i32> {
@@ -708,6 +760,23 @@ pub(crate) fn cli() -> Option<i32> {
             }
             Err(e) => {
                 eprintln!("shader recipe export failed ({:?})", e.kind());
+                2
+            }
+        });
+    }
+    if flag == "--update-shader-recipes" {
+        let paths: Vec<_> = args.map(std::path::PathBuf::from).collect();
+        let [assets, game, stores @ ..] = &paths[..] else {
+            eprintln!("usage: --update-shader-recipes ASSETS GAME STORE...");
+            return Some(2);
+        };
+        return Some(match update(assets, game, stores) {
+            Ok((list, before, after, r)) => {
+                println!("{}: {before} recipes before, {after} now ({} compute and {} graphics in these stores; {} left out: {:?})", list.display(), r.compute, r.graphics, r.incompatible + r.missing_code + r.malformed, r.omissions);
+                0
+            }
+            Err(e) => {
+                eprintln!("shader recipe update failed: {e}");
                 2
             }
         });
@@ -812,6 +881,32 @@ mod tests {
         let mut seen = StageSeen::of(&triangle);
         seen.exact = Some(triangle.to_words());
         assert!(stage_record(h, &seen, &words, true).unwrap().primitive.unwrap().triangles);
+    }
+
+    /// A list keeps what earlier sessions added, and is left alone where there is nothing new.
+    #[test]
+    fn a_list_grows_by_what_a_session_used() {
+        let t = Temp::new();
+        let (played, unplayed) = (t.0.join("a"), t.0.join("b"));
+        std::fs::create_dir_all(&played).unwrap();
+        std::fs::create_dir_all(&unplayed).unwrap();
+        source(&played, true);
+        source(&unplayed, false);
+        let list = t.0.join("lists/T/1.jsonl.zst");
+        let (before, after, _) = add_to_list(&list, &[played.clone()]).unwrap();
+        assert_eq!((before, after), (0, 1));
+        let bytes = std::fs::read(&list).unwrap();
+        assert_eq!(wire::read_asset(&bytes).unwrap().0.len(), 1);
+        for s in [&unplayed, &played] {
+            let (before, after, _) = add_to_list(&list, &[s.clone()]).unwrap();
+            assert_eq!((before, after), (1, 1));
+            assert_eq!(std::fs::read(&list).unwrap(), bytes);
+        }
+        // A damaged list is not replaced.
+        std::fs::write(&list, b"\x28\xb5\x2f\xfdnot a list").unwrap();
+        assert!(add_to_list(&list, &[played]).is_err());
+        assert!(std::fs::read(&list).unwrap().ends_with(b"not a list"));
+        assert_eq!(std::fs::read_dir(list.parent().unwrap()).unwrap().count(), 1);
     }
 
     #[test]

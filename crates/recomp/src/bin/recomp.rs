@@ -27,7 +27,7 @@ fn game_modules(src: &Path) -> Result<Vec<String>, String> {
     } else {
         std::fs::read_dir(src.join("sce_module")).map(|d| d.flatten().map(|e| format!("sce_module/{}", e.file_name().to_string_lossy())).collect()).unwrap_or_default()
     };
-    out.extend(libs.into_iter().filter(|f| f.ends_with(".prx") || f.ends_with(".sprx")));
+    out.extend(libs.into_iter().filter(|f| dsconfig::game::is_library(f.rsplit('/').next().unwrap_or(f))));
     out.sort();
     Ok(out)
 }

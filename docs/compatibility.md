@@ -51,6 +51,7 @@ The screenshots are captures of PriSm5's own game window.
 | [Marvel's Spider-Man 2](#marvels-spider-man-2) † | PPSA08338 | 01.005.001 | **In game** | 2026-12-23 | RX 9070 XT | About 18, street (RX 9070 XT) |
 | [Resident Evil Requiem](#resident-evil-requiem) | PPSA31246 | 01.310.000 | **In game** | 2026-12-27 | RX 9070 XT, M4 Max | About 14 to 17, city street (RX 9070 XT) |
 | [Call of Duty: Modern Warfare 4](#call-of-duty-modern-warfare-4) | PPSA01649 | 01.113.000 | **In game** | 2026-12-27 | Radeon 8060S, RX 9070 XT | About 6, first mission (RX 9070 XT) |
+| [Street Fighter 6](#street-fighter-6) † | PPSA02633 | 01.000.034 | **Menus** | 2026-12-29 | M4 Max | About 54, from the start to mode select (M4 Max) |
 | [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-27 | RX 9070 XT, Radeon 8060S | About 14, opening scenes (RX 9070 XT) |
 | [SAROS](#saros) † | PPSA07631 | 01.005.002 | **Menus** | 2026-12-23 | RX 9070 XT | 60, language screen (RX 9070 XT) |
 
@@ -200,6 +201,13 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 - **Known problems:** the shop's ceiling has black patches, its floor is too bright, and it is too slow to really be played yet ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)). On a first start it can stop once the mission has loaded; a second start runs. It has lost the graphics card in some test runs.
 - **What has improved:** the giant pieces that covered the picture are gone, so is the dark block at the lower right, and the products in the shop have their colours.
 - **Builds:** `71b44509` (2026-12-27).
+
+### Street Fighter 6
+
+- **How far it gets:** the opening, the title screen and mode select, offline. World Tour and Fighting Ground answer "Cannot play as the required add-on content was not found": the game loads add-ons from packages of their own, our copy came with none, and PriSm5 cannot open such packages yet.
+- **Frame rate:** about 54 fps on average from the start to mode select on the M4 Max (2026-12-29).
+- **Known problems:** the opening movie is choppy and has no sound.
+- **Linux and Windows:** not tried yet.
 
 ### Ghost of Yōtei
 

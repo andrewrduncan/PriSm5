@@ -2,6 +2,28 @@
 include!("../icon_res.rs");
 include!("../rdna/source_hash.rs");
 
+/// The shipped shader recipe lists (`gpu::precompile::shared::loading`): each
+/// `assets/shader-recipes/<title ID>/<content version>.jsonl.zst` there is.
+fn shader_recipe_lists() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/shader-recipes");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let names = |d: &std::path::Path| {
+        let mut v: Vec<_> = std::fs::read_dir(d).expect("shader recipe lists").map(|e| e.unwrap()).filter(|e| !e.file_name().to_string_lossy().starts_with('.')).map(|e| (e.file_name().into_string().unwrap(), e.path())).collect();
+        v.sort();
+        v
+    };
+    let mut rows = String::new();
+    for (id, d) in names(&dir).into_iter().filter(|d| d.1.is_dir()) {
+        for (file, path) in names(&d) {
+            if let Some(version) = file.strip_suffix(".jsonl.zst") {
+                rows += &format!("    ({id:?}, {version:?}, include_bytes!({:?})),\n", path.to_str().unwrap());
+            }
+        }
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("shader_recipes.rs");
+    std::fs::write(out, format!("&[\n{rows}]\n")).unwrap();
+}
+
 fn main() {
     use std::hash::{Hash, Hasher};
 
@@ -62,6 +84,8 @@ fn main() {
     }
     // The program icon, also the game window's (`gpu::vk::window`).
     link_icon(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/prism5.ico"));
+
+    shader_recipe_lists();
 
     // Audio decoders (third_party/, see THIRD_PARTY.md).
     let tp = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party");
