@@ -11819,6 +11819,8 @@ impl<'a> StageTables<'a> {
     /// Table `i`, whose V# or pointer is `w`: its entries, dimension and class. `tl0`: when it
     /// began (`TABLE_LAPS`; 0: not timed).
     pub(super) fn table(&mut self, rd: &mut Reader<'a>, i: usize, w: &[u32; 8], shape: TableShape, tl0: u64, facts: ImageFacts) -> Result<(Vec<Option<Tsharp>>, ImageDim, rdna::translate::NumClass), String> {
+        #[cfg(test)]
+        let group_part = lean::resource_part(6);
         let (plan, user) = (self.plan, self.user);
         let res = &plan.resources[i];
         let TableShape { mut tbase, n, stop, cut } = shape;
@@ -11847,6 +11849,10 @@ impl<'a> StageTables<'a> {
             rd.walked = (k.is_some() && self.group_had.is_none()).then(Default::default);
             self.group_key = Some(k);
         }
+        #[cfg(test)]
+        drop(group_part);
+        #[cfg(test)]
+        let picks_part = lean::resource_part(7);
         let tl1 = if tl0 != 0 { crate::hostarch::cycles() } else { 0 };
         let had = self.group_had.as_ref().and_then(|g| g.table(load));
         // (Of more records than are looked at: those the program was seen to read.)
@@ -11913,7 +11919,15 @@ impl<'a> StageTables<'a> {
         if picked.is_some() {
             tbase = Vsharp::decode(w).base;
         }
+        #[cfg(test)]
+        drop(picks_part);
+        #[cfg(test)]
+        let entries_part = lean::resource_part(8);
         let (entries, dim, class) = table_entries(rd, res, i, tbase, tstride, n, stop, cut, picked.as_deref(), facts, self.addr, self.stage)?;
+        #[cfg(test)]
+        drop(entries_part);
+        #[cfg(test)]
+        let _tail_part = lean::resource_part(9);
         if tl0 != 0 {
             use std::sync::atomic::Ordering::Relaxed;
             let tl3 = crate::hostarch::cycles();
