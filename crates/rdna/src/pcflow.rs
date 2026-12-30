@@ -53,7 +53,7 @@ pub fn bound_call(ins: &Inst) -> Option<u32> {
 
 /// Whether `i` writes SGPR `r`, a load of its own width (`crate::flat::writes_sgpr` takes each for
 /// the widest).
-fn writes_sgpr(i: &Inst, r: u16) -> bool {
+pub(crate) fn writes_sgpr(i: &Inst, r: u16) -> bool {
     let width = |n: &str| n.rsplit_once("dword").map_or(16, |(_, x)| x.trim_start_matches('x').parse().unwrap_or(1u16));
     crate::flat::writes_sgpr(i, r) && (i.enc != Enc::Smem || r < i.sdst() + i.base_name().map_or(16, width))
 }

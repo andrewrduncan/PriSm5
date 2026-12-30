@@ -46,10 +46,20 @@ impl Walk<'_> {
             return;
         }
         self.steps -= 1;
-        let writes = |i: &Inst| if vector { crate::analysis::written_vgprs(i).contains(&(r - OP_VGPR0)) } else { crate::flat::writes_sgpr(i, r) };
+        let writes = |i: &Inst| if vector { crate::analysis::written_vgprs(i).contains(&(r - OP_VGPR0)) } else { crate::pcflow::writes_sgpr(i, r) };
         let Some(d) = self.code[..at].iter().rposition(writes) else { return };
         let ins = &self.code[d];
         let name = ins.base_name().unwrap_or("");
+        // (A register the compiler kept in a lane of a VGPR for want of SGPRs: Black Flag's ground
+        // shading, a pass that reads its maps at one base.)
+        if name.starts_with("v_readlane_b32") {
+            let (from, lane) = (ins.src(0), ins.src(1));
+            let kept = |i: &Inst| i.base_name().is_some_and(|n| n.starts_with("v_writelane_b32")) && i.vdst() + OP_VGPR0 == from && i.src(1) == lane;
+            if let Some(w) = self.code[..d].iter().rposition(kept).filter(|_| from >= OP_VGPR0 && (128..=191).contains(&lane)) {
+                self.of(self.code[w].src(0), w, by);
+            }
+            return;
+        }
         if vector || name == "v_readfirstlane_b32" {
             if ins.ext != Ext::None || !matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3) {
                 return;
@@ -137,5 +147,24 @@ mod tests {
         assert!(matches!(&**by, Expr::Leaf(Prov::Const(5))));
         // (With v12 in the constant's place nothing is known.)
         assert!(of(&words(0x0435_110c)).table_bases.is_empty());
+    }
+
+    /// The way Black Flag's ground shading reads its maps: the base kept in a lane of a VGPR
+    /// between its load and its use.
+    #[test]
+    fn a_base_kept_in_a_lane_is_found() {
+        // s_buffer_load_dword s48, s[0:1], 0x10; v_writelane_b32 v33, s48, LANE; s_mov_b32 s48, 0;
+        // v_readlane_b32 s9, v33, 2; v_add3_u32 v14, s9, 8, v13; v_readfirstlane_b32 vcc_lo, v14;
+        // s_lshl_b32 vcc_lo, vcc_lo, 5; s_buffer_load_dwordx8 s[24:31], s[4:7], vcc_lo; image_load v8, [v38], s[24:31]; s_endpgm
+        let words = |lane: u32| [0xf420_0c00, 0xfa00_0010, 0xd761_0021, (128 + lane) << 9 | 48, 0xbeb0_0380, 0xd760_0009, 130 << 9 | 0x121, 0xd76d_000e, 0x0435_1009, 0x7ed4_050e, 0x8f6a_856a, 0xf42c_0602, 0xd400_0000, 0xf000_0708, 0x0006_0826, 0xbf81_0000];
+        let of = |w: &[u32]| {
+            let code = crate::decode_program(w).unwrap();
+            assert_eq!((code[1].base_name(), code[3].base_name()), (Some("v_writelane_b32"), Some("v_readlane_b32")));
+            crate::analysis::analyze(&code, 8, 0)
+        };
+        let plan = of(&words(2));
+        assert_eq!(plan.table_bases.len(), 1);
+        assert!(format!("{:?}", plan.table_bases).contains("Mem(Pair(0, 1, 0), 16)"), "{:?}", plan.table_bases);
+        assert!(of(&words(3)).table_bases.is_empty(), "another lane");
     }
 }
