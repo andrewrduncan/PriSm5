@@ -1234,6 +1234,8 @@ pub fn reset_cycles() {
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], stage: Stage, user_sgprs: u16, user_base: u16, tkey: u64, specs: &mut Vec<ResSpec>) -> Option<Result<Prepared, String>> {
+    #[cfg(test)]
+    bench::phase(0);
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ShaderPrepare);
     let phases = twice_on() && PHASE_FIRST.with(|c| c.get());
     let mut tp = if phases { crate::hostarch::cycles() } else { 0 };
@@ -1244,6 +1246,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             super::super::timeline::detail_lap(detail, NAMES[k]);
             detail = super::super::timeline::detail_mark();
         }
+        #[cfg(test)]
+        bench::phase(k + 1);
         if phases {
             let t = crate::hostarch::cycles();
             PHASE_LOCAL.with(|c| {
@@ -2221,6 +2225,166 @@ mod bench {
         for &(a, n) in &d.ranges {
             put(a, &d.words[at..at + n as usize / 4]);
             at += n as usize / 4;
+        }
+    }
+
+    thread_local! {
+        static PROFILE: RefCell<Option<(std::time::Instant, [u64; 6])>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn phase(k: usize) {
+        PROFILE.with(|p| {
+            if let Some((last, ns)) = p.borrow_mut().as_mut() {
+                let now = std::time::Instant::now();
+                ns[k] += now.duration_since(*last).as_nanos() as u64;
+                *last = now;
+            }
+        });
+    }
+
+    fn evict(cache: &mut [u64]) {
+        // Cache pressure only: retain every program, plan and translation memo.
+        for x in cache.iter_mut().step_by(8) {
+            *x = std::hint::black_box(x.wrapping_add(1));
+        }
+        std::hint::black_box(&cache);
+    }
+
+    #[test]
+    #[ignore = "recorded inputs only; no GPU or game; controlled CPU timing"]
+    fn bench_cold_stage_parts() {
+        crate::mem::reserve_guest_range().unwrap();
+        // Block edges, relocation-window edges, alignment refusal and unmapped tails.
+        let edge = crate::mem::GUEST_BASE + 0x7d00_0000 + ::platform::guestspace::WINDOW - 16;
+        let values: Vec<u32> = (0..513).map(|i| i * 17 + 3).collect();
+        put(edge, &values);
+        let hole = crate::mem::GUEST_BASE + 0x7f00_0000;
+        put(hole, &[17]);
+        for (addr, n) in [(edge, 0), (edge, 1), (edge, 4), (edge, 8), (edge, 33), (edge, 513),
+                          (edge + 1, 4), (hole + crate::mem::PAGE - 4, 2), (hole + crate::mem::PAGE, 4)] {
+            let snapshots = [false, true].map(|on| {
+                super::super::DIRECT_READER.with(|c| c.set(on));
+                let mut reader = super::super::Reader::new(0);
+                let mut out = vec![0xdead_beef; n];
+                let ok = reader.read_into(addr, &mut out);
+                (ok, out, reader.reads, reader.words, reader.unread)
+            });
+            assert_eq!(snapshots[0], snapshots[1], "reader block at {addr:#x}, {n} dwords");
+        }
+        println!("reader_edges,9,equal");
+        let mut cache = vec![0u64; 64 * 1024 * 1024 / 8];
+        for path in std::env::var("DS_BENCH_DRAWS").expect("DS_BENCH_DRAWS").split(',') {
+            let b = std::fs::read(path).unwrap();
+            let f: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let (ps, vs) = (f[2] as u64 | (f[3] as u64) << 32, f[4] as u64 | (f[5] as u64) << 32);
+            let (na, nb) = (f[6] as usize, f[7] as usize);
+            let mut i = 8;
+            for (a, n) in [(ps, na), (vs, nb)] {
+                for (k, w) in f[i..i + n].chunks(1024).enumerate() { put(a + 4096 * k as u64, w); }
+                i += n;
+            }
+            guest_gpu::shader_metadata::register_shader(ps, 1, 4 * na, Default::default);
+            let ctx = f[i..i + 1024].to_vec();
+            i += 1024;
+            let mut draws = Vec::new();
+            while i < f.len() {
+                let sh = f[i + 2..i + 258].to_vec();
+                let (nu, nr, nw) = (f[i + 258] as usize, f[i + 259] as usize, f[i + 260] as usize);
+                i += 261 + nu;
+                let ranges = (0..nr).map(|k| (f[i + 3*k] as u64 | (f[i + 3*k+1] as u64) << 32, f[i + 3*k+2])).collect();
+                i += 3 * nr;
+                draws.push(Draw { sh, ranges, words: f[i..i+nw].to_vec() });
+                i += nw;
+            }
+            let prep = |d: &Draw| super::super::prepare_ps(&Regs { sh: &d.sh, ctx: &ctx });
+            // Learn every recorded form before measuring hardware-cache pressure.
+            for lean in [0, 1] {
+                assert!(tune::set("lean", lean));
+                for d in &draws { set(d); prep(d).unwrap(); prep(d).unwrap(); }
+            }
+            for d in &draws {
+                set(d);
+                assert!(tune::set("lean", 0));
+                let a = prep(d).unwrap();
+                assert!(tune::set("lean", 1));
+                prep(d).unwrap();
+                let b = prep(d).unwrap();
+                assert!(differences(&a, &b).is_empty(), "{:?}", differences(&a, &b));
+                assert_eq!(a.sgpr_data, b.sgpr_data);
+            }
+            println!("equal,{ps:016x},{}", draws.len());
+            // Exact same-loop results, including the order of reads and words, before speed.
+            for d in &draws {
+                set(d);
+                prep(d).unwrap();
+                prep(d).unwrap();
+                let before = STATS[0].load(Ordering::Relaxed);
+                let two = [false, true].map(|on| {
+                    super::super::DIRECT_READER.with(|c| c.set(on));
+                    prep(d).unwrap()
+                });
+                assert_eq!(STATS[0].load(Ordering::Relaxed) - before, 2, "equality needs the same lean route");
+                assert!(differences(&two[0], &two[1]).is_empty());
+                assert_eq!(two[0].reads, two[1].reads);
+                assert_eq!(two[0].words, two[1].words);
+                assert_eq!(two[0].data_loads, two[1].data_loads);
+                assert_eq!(two[0].sgpr_data, two[1].sgpr_data);
+                assert_eq!((two[0].addr, two[0].code_hash, two[0].map_gen, two[0].images_gen),
+                           (two[1].addr, two[1].code_hash, two[1].map_gen, two[1].images_gen));
+            }
+            println!("reader_equal,{ps:016x},{}", draws.len());
+            println!("race,program,pair,cold,old_ns,new_ns,count");
+            for cold in [false, true] {
+                for pair in 0..8 {
+                    let mut total = [0u128; 2];
+                    let mut counts = [0u64; 2];
+                    for on in if pair % 2 == 0 { [0, 1] } else { [1, 0] } {
+                        super::super::DIRECT_READER.with(|c| c.set(on != 0));
+                        for d in draws.iter().step_by(if cold { 4 } else { 1 }) {
+                            set(d);
+                            prep(d).unwrap();
+                            if cold { evict(&mut cache); }
+                            let before = STATS[0].load(Ordering::Relaxed);
+                            let t0 = std::time::Instant::now();
+                            for _ in 0..if cold { 1 } else { 8 } {
+                                std::hint::black_box(prep(d).unwrap());
+                                counts[on] += 1;
+                            }
+                            total[on] += t0.elapsed().as_nanos();
+                            assert_eq!(STATS[0].load(Ordering::Relaxed) - before, if cold { 1 } else { 8 }, "not served by lean lane");
+                        }
+                    }
+                    assert_eq!(counts[0], counts[1]);
+                    println!("race,{ps:016x},{pair},{},{:.2},{:.2},{}", cold as u8,
+                        total[0] as f64/counts[0] as f64, total[1] as f64/counts[1] as f64, counts[0]);
+                }
+            }
+            // Keep the unchanged path as the phase-profile baseline.
+            super::super::DIRECT_READER.with(|c| c.set(false));
+            println!("parts,program,pair,cold,outer,plan_reader,resources,depth_translation,scalar,result,total_ns,count");
+            for pair in 0..8 {
+                for cold in if pair % 2 == 0 { [false,true] } else { [true,false] } {
+                    let mut sum = [0u64; 6];
+                    let mut elapsed = 0u128;
+                    let mut count = 0;
+                    for d in draws.iter().step_by(4) {
+                        set(d);
+                        prep(d).unwrap();
+                        if cold { evict(&mut cache); }
+                        PROFILE.with(|p| *p.borrow_mut() = Some((std::time::Instant::now(), [0; 6])));
+                        let start = std::time::Instant::now();
+                        let p = prep(d).unwrap();
+                        elapsed += start.elapsed().as_nanos();
+                        let row = PROFILE.with(|p| p.borrow_mut().take().unwrap().1);
+                        for (a, b) in sum.iter_mut().zip(row) { *a += b; }
+                        std::hint::black_box(p);
+                        count += 1;
+                    }
+                    println!("parts,{ps:016x},{pair},{},{},{},{},{},{},{},{},{}", cold as u8,
+                        sum[0]/count, sum[1]/count, sum[2]/count, sum[3]/count, sum[4]/count, sum[5]/count,
+                        elapsed/count as u128, count);
+                }
+            }
         }
     }
 
