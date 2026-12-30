@@ -35463,7 +35463,10 @@ fn clear_pass_line() -> String {
         CLEARS_TOLD[0].load(Ordering::Relaxed),
         CLEARS_TOLD[1].load(Ordering::Relaxed),
         CLEARS_TOLD[2].load(Ordering::Relaxed)
-    )
+    ) + &format!("    metadata-only passes: {} first metadata binds, {} pending-work resolutions ({} with unknown fills)\n",
+        draw::ELIMINATES[0].load(Ordering::Relaxed),
+        draw::ELIMINATES[1].load(Ordering::Relaxed),
+        draw::ELIMINATES[2].load(Ordering::Relaxed))
 }
 
 /// One status line for hang reports.
