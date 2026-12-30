@@ -484,7 +484,8 @@ fn run() -> Result<(), String> {
     achievements::init(&game.source, trophies, "en-GB");
     input::init(&paths.controls_file());
     display::init(paths.display_file());
-    if !headless && !offscreen && !load_only {
+    // (`DS_OFFSCREEN_SOUND=1`: a run without a window has sound too, to be recorded from the sound server.)
+    if !headless && !load_only && (!offscreen || std::env::var("DS_OFFSCREEN_SOUND").ok().as_deref() == Some("1")) {
         if let Err(e) = audio::initialize() { warn!("audio initialization: {e}; paced null output will be used"); }
     }
 
