@@ -243,7 +243,9 @@ mod tests {
         assert_eq!(loaded[&71],(false,vec![plain,measuring]));
         let cut=&both[..both.len()-9];
         assert_eq!(told_specs(cut)[&71].1.len(),1);
-        assert!(told_specs(&both.replacen("U ","U 0",1))[&71].1.len()==1);
+        let mut damaged=both.into_bytes();
+        damaged[2]=if damaged[2]==b'0' {b'1'} else {b'0'};
+        assert_eq!(told_specs(std::str::from_utf8(&damaged).unwrap())[&71].1.len(),1);
     }
     #[test]
     fn a_used_version_stands_for_itself_and_outlives_the_lists_waiting_form() {
