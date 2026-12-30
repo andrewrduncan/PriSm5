@@ -12734,7 +12734,7 @@ impl<'a> StageTables<'a> {
                     None => {
                         // (Where this draw's part of a ring of descriptors starts.)
                         let near = res.table.filter(|_| super::tune::table_base()).and_then(|pc| plan.table_bases.get(&pc)).and_then(|p| rd.eval(p, user));
-                        super::tablelearn::list((self.plan_key, i as u32), v.base + l.first() as u64, room, near, (entries, offset), super::tablelearn::most_growth(plan))
+                        super::tablelearn::list((self.plan_key, i as u32), v.base + l.first() as u64, room, near, (entries, offset), super::tablelearn::most_growth(plan, self.stage))
                     }
                 };
                 number = k;

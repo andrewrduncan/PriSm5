@@ -680,7 +680,7 @@ fn load() {
                 } else if let Some(r) = line.strip_prefix("G ").and_then(parse_gfx) {
                     if dead.contains(&recipe_digest(&r)) {
                         GFX_DEAD[1].fetch_add(1, Ordering::Relaxed);
-                    } else if !super::tablelearn::serves_here(r.vs_seen.learn) || r.ps_seen.as_ref().is_some_and(|p| !super::tablelearn::serves_here(p.learn)) {
+                    } else if !super::tablelearn::serves_here(r.vs_seen.learn, rdna::translate::Stage::Vertex) || r.ps_seen.as_ref().is_some_and(|p| !super::tablelearn::serves_here(p.learn, rdna::translate::Stage::Fragment)) {
                         // (Made ahead it would be a pipeline no draw asks for.)
                     } else if super::tune::odd_formats() == 1 && (super::shaders::odd_formats(&r.vs_seen.resources) || r.ps_seen.as_ref().is_some_and(|p| super::shaders::odd_formats(&p.resources))) {
                         // (Known, so that a draw making it does not write it again.)
@@ -693,7 +693,7 @@ fn load() {
                 } else if let Some(rest) = line.strip_prefix("W ") {
                     // (As a K line, of a program that waits for data: `exact_line`.)
                     if let Some(Ok((h, _, spec))) = parse_exact(rest) {
-                        if super::shaders::known_waiters() && super::tablelearn::serves_here(spec.learn) && local_ok(spec.cs_local_size) {
+                        if super::shaders::known_waiters() && super::tablelearn::serves_here(spec.learn, spec.stage) && local_ok(spec.cs_local_size) {
                             waiting.entry(h).or_insert_with(|| (rank, Vec::new())).1.push(spec);
                         }
                     }
@@ -705,7 +705,7 @@ fn load() {
                     // preparation is made again), kept under the hash its words give; one
                     // recorded under another counted, a sign that the hasher changed.)
                     match parse_exact(rest) {
-                        Some(Ok((_, _, spec))) if !super::tablelearn::serves_here(spec.learn) => {}
+                        Some(Ok((_, _, spec))) if !super::tablelearn::serves_here(spec.learn, spec.stage) => {}
                         Some(Ok((h, sh, spec))) => {
                             let got = spec_hash_of(&spec);
                             if got != sh {
@@ -722,7 +722,7 @@ fn load() {
                             EXACT_STATS[3].fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                } else if let Some((h, s)) = parse(line).filter(|(_, s)| local_ok(s.local) && super::tablelearn::serves_here(s.learn)) {
+                } else if let Some((h, s)) = parse(line).filter(|(_, s)| local_ok(s.local) && super::tablelearn::serves_here(s.learn, rdna::translate::Stage::Compute)) {
                     let v = &mut m.entry(h).or_insert_with(|| (rank, Vec::new())).1;
                     if !v.contains(&s) {
                         v.push(s);

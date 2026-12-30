@@ -21,7 +21,7 @@
 //! hold plus a small number (`Plan::table_bases`): such a table's entries are kept as what follows
 //! the base, and stand for every frame's.
 
-use rdna::translate::{missed_slot, Learn, IMAGE_TABLE_LEN, MISSED_DWORDS, MISSED_SLOTS};
+use rdna::translate::{missed_slot, Learn, Stage, IMAGE_TABLE_LEN, MISSED_DWORDS, MISSED_SLOTS};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -241,21 +241,48 @@ thread_local! {
     static KEPT_LISTS: std::cell::RefCell<super::fx::Map<(u64, u32), Kept>> = std::cell::RefCell::new(Default::default());
 }
 
-/// Whether full tables grow. Off unless `DS_LEARN_GROW=1`, which a title's pack sets where a
-/// material program needs more than 63 textures of a table (`title_packs`): each grown one binds
-/// up to 1023, and a title that did without lost a third of its frame rate to them.
-pub fn grows() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| grows_by(std::env::var("DS_LEARN_GROW").ok().as_deref()))
+/// Which programs' full tables grow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grows {
+    None,
+    /// Those of draws alone: what they miss is on the screen as it is. The dispatches with full
+    /// tables mostly shade what rays hit, seen in reflections and bounced light only, and are the
+    /// greater part of what growing costs.
+    Draws,
+    All,
 }
 
-fn grows_by(set: Option<&str>) -> bool {
-    set.is_some_and(|v| v != "0")
+impl Grows {
+    /// `DS_LEARN_GROW`: unset or 0 none, `draws`, else all.
+    fn by(set: Option<&str>) -> Grows {
+        match set {
+            None | Some("0") => Grows::None,
+            Some("draws") => Grows::Draws,
+            Some(_) => Grows::All,
+        }
+    }
+
+    fn within(self, stage: Stage) -> bool {
+        match self {
+            Grows::None => false,
+            Grows::Draws => stage != Stage::Compute,
+            Grows::All => true,
+        }
+    }
 }
 
-/// Whether a learned spec serves a session where tables grow or not (`grows`): one with grown
-/// tables is no draw's where they do not, but for the first step where small ones are bound whole
-/// (`wholes`). It stays in the store, for a session where they do.
+/// Whether full tables grow in programs of `stage`. Off unless `DS_LEARN_GROW` says so, which a
+/// title's pack sets where a material program needs more than 63 textures of a table
+/// (`title_packs`): each grown one binds up to 1023, and a title that did without lost a third of
+/// its frame rate to them.
+pub fn grows(stage: Stage) -> bool {
+    static SET: std::sync::OnceLock<Grows> = std::sync::OnceLock::new();
+    SET.get_or_init(|| Grows::by(std::env::var("DS_LEARN_GROW").ok().as_deref())).within(stage)
+}
+
+/// Whether a learned spec serves a session where its stage's tables grow or not (`grows`): one
+/// with grown tables is no draw's where they do not, but for the first step where small ones are
+/// bound whole (`wholes`). It stays in the store, for a session where they do.
 pub fn serves(learn: Learn, grows: bool, wholes: bool) -> bool {
     grows || learn.growth() <= wholes as u8
 }
@@ -264,8 +291,8 @@ pub fn serves(learn: Learn, grows: bool, wholes: bool) -> bool {
 pub static PASSED: AtomicU64 = AtomicU64::new(0);
 
 /// `serves` for this session; one that does not is counted.
-pub fn serves_here(learn: Learn) -> bool {
-    let yes = serves(learn, grows(), super::tune::learn_tables() > 2);
+pub fn serves_here(learn: Learn, stage: Stage) -> bool {
+    let yes = serves(learn, grows(stage), super::tune::learn_tables() > 2);
     if !yes {
         PASSED.fetch_add(1, Ordering::Relaxed);
     }
@@ -299,9 +326,9 @@ pub fn tables_of(plan: &rdna::analysis::Plan) -> u32 {
     of(Learn::Tables(0)).max(of(Learn::Pools(0)))
 }
 
-/// How often the learned tables of a program may grow (0 where they do not: `grows`).
-pub fn most_growth(plan: &rdna::analysis::Plan) -> u8 {
-    if !grows() {
+/// How often the learned tables of a program of `stage` may grow (0 where they do not: `grows`).
+pub fn most_growth(plan: &rdna::analysis::Plan, stage: Stage) -> u8 {
+    if !grows(stage) {
         return 0;
     }
     let tables = tables_of(plan);
@@ -479,7 +506,9 @@ mod tests {
     /// Tables grow only where asked, and specs learned with grown ones serve only there.
     #[test]
     fn tables_grow_only_where_asked() {
-        assert_eq!([None, Some("0"), Some("1")].map(grows_by), [false, false, true]);
+        let each = |set| [Stage::Vertex, Stage::Fragment, Stage::Compute].map(|s| Grows::by(set).within(s));
+        assert_eq!([None, Some("0"), Some("1")].map(each), [[false; 3], [false; 3], [true; 3]]);
+        assert_eq!(each(Some("draws")), [true, true, false]);
         for l in [Learn::No, Learn::Tables(0), Learn::Pools(0)] {
             assert!([false, true].iter().all(|&w| serves(l, false, w) && serves(l, true, w)));
         }

@@ -101,7 +101,7 @@ pub(super) fn told(text: &str) -> std::collections::HashMap<u64, (bool, Vec<Seen
         let waits = line.starts_with("W ");
         let Some(rest) = line.strip_prefix("K ").or_else(|| line.strip_prefix("W ")) else { continue };
         let Some(Ok((h, _, spec))) = parse_exact(rest) else { continue };
-        if !local_ok(spec.cs_local_size) || !crate::gpu::tablelearn::serves_here(spec.learn) || waits && !crate::gpu::shaders::known_waiters() {
+        if !local_ok(spec.cs_local_size) || !crate::gpu::tablelearn::serves_here(spec.learn, spec.stage) || waits && !crate::gpu::shaders::known_waiters() {
             continue;
         }
         let e = out.entry(h).or_default();
@@ -129,7 +129,7 @@ pub(super) fn told_specs(text:&str)->HashMap<u64,(bool,Vec<Spec>)> {
         let waits=body.starts_with("W ");
         let Some(rest)=body.strip_prefix("K ").or_else(||body.strip_prefix("W ")) else {continue};
         let Some(Ok((h,_,spec)))=parse_exact(rest) else {continue};
-        if spec.stage!=rdna::translate::Stage::Compute||!local_ok(spec.cs_local_size)||!crate::gpu::tablelearn::serves_here(spec.learn)||waits&&!crate::gpu::shaders::known_waiters(){continue;}
+        if spec.stage!=rdna::translate::Stage::Compute||!local_ok(spec.cs_local_size)||!crate::gpu::tablelearn::serves_here(spec.learn,spec.stage)||waits&&!crate::gpu::shaders::known_waiters(){continue;}
         let entry=out.entry(h).or_default();
         if waits!=entry.0 {
             if !waits {continue;}
