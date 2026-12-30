@@ -9,8 +9,8 @@
 //!   window (Esc on the keyboard cancels).
 //! - Try touch mode (`Screen::TouchTest`): the controller as it is now (each button lit while
 //!   held, the sticks, the triggers), and touch mode as a game shows it, opened by its combo held
-//!   for 0.3 s: the same card, the sticks moving the fingers, L2 and R2 touching, the d-pad
-//!   swiping, Cross clicking. While it is open the presses are touch mode's.
+//!   for 0.3 s: the same card, the sticks moving the fingers and touching (Auto touch), or L2
+//!   and R2 touching, the d-pad swiping, Cross clicking. While it is open the presses are touch mode's.
 //!
 //! The combos are kept in os.txt (`Config::set_combo`) and handed to the game it starts; Touch pad
 //! with sticks is the advanced setting (`dsconfig::advanced::TOUCHPAD_STICKS`).
@@ -18,7 +18,7 @@
 use crate::app::{rgb, App, Screen, ACCENT, DIM, WHITE};
 use crate::menu::{Page, Row};
 use crate::pad::{Action, Live};
-use dsconfig::advanced::TOUCHPAD_STICKS;
+use dsconfig::advanced::{TOUCHPAD_AUTO, TOUCHPAD_STICKS};
 use dsconfig::combo::{clash, Combo, Recording, Role};
 use dsconfig::panel_button::PanelButton;
 use dsconfig::theme;
@@ -54,11 +54,15 @@ struct Test {
     menu_held: bool,
     last: Option<Instant>,
     buttons: u32,
+    /// Auto touch is on: a pushed stick touches (`dsconfig::advanced::TOUCHPAD_AUTO`).
+    auto: bool,
+    /// When each stick was last pushed, while its finger is down for it.
+    drawn: [Option<Instant>; 2],
 }
 
 impl Default for Test {
     fn default() -> Test {
-        Test { held_since: None, open: false, fingers: START, swipe: None, click: None, menu_held: false, last: None, buttons: 0 }
+        Test { held_since: None, open: false, fingers: START, swipe: None, click: None, menu_held: false, last: None, buttons: 0, auto: false, drawn: [None; 2] }
     }
 }
 
@@ -83,6 +87,9 @@ impl App {
         let options = TOUCHPAD_STICKS.options();
         let at = options.iter().position(|(k, _)| *k == TOUCHPAD_STICKS.chosen(&self.paths)).unwrap_or(0);
         rows.push(Row::choice("touchpad-sticks", TOUCHPAD_STICKS.name, options.into_iter().map(|(_, l)| l).collect(), at));
+        let options = TOUCHPAD_AUTO.options();
+        let at = options.iter().position(|(k, _)| *k == TOUCHPAD_AUTO.chosen(&self.paths)).unwrap_or(0);
+        rows.push(Row::choice("touchpad-auto", TOUCHPAD_AUTO.name, options.into_iter().map(|(_, l)| l).collect(), at));
         let (labels, at) = self.combo_choices(Role::Touch, ps);
         rows.push(Row::choice("touch-combo", "Opens touch mode", labels, at));
         rows.push(Row::action("record-touch", "Record your own touch mode buttons"));
@@ -94,7 +101,7 @@ impl App {
         let (labels, at) = self.combo_choices(Role::Menu, ps);
         rows.push(Row::choice("menu-combo", "Button combo", labels, at));
         rows.push(Row::action("record-menu", "Record your own menu buttons"));
-        let note = format!("Touch mode lets a controller without a touch pad play the PS5's: hold its buttons, then the sticks move two fingers on the pad, L2 and R2 touch with them, the d-pad swipes and Cross clicks. The two combos can't be the same. {}", dsconfig::advanced::TAKES_EFFECT);
+        let note = format!("Touch mode lets a controller without a touch pad play the PS5's: hold its buttons, then the sticks move two fingers on the pad, the d-pad swipes and Cross clicks. With Auto touch, pushing a stick touches and letting go lifts the finger; without it, L2 and R2 touch. The two combos can't be the same. {}", dsconfig::advanced::TAKES_EFFECT);
         Page { title: "Controller".into(), note: Some(note), rows }
     }
 
@@ -130,10 +137,11 @@ impl App {
     /// A choice on the Controller page; false: not one of its rows.
     pub(crate) fn controller_choose(&mut self, id: &str, at: usize) -> bool {
         match id {
-            "touchpad-sticks" => {
-                let Some((key, _)) = TOUCHPAD_STICKS.options().get(at).cloned() else { return true };
-                if let Err(e) = TOUCHPAD_STICKS.choose(&self.paths, key) {
-                    self.toast(format!("Could not keep the choice for {}: {e}", TOUCHPAD_STICKS.name));
+            "touchpad-sticks" | "touchpad-auto" => {
+                let setting = if id == "touchpad-auto" { &TOUCHPAD_AUTO } else { &TOUCHPAD_STICKS };
+                let Some((key, _)) = setting.options().get(at).cloned() else { return true };
+                if let Err(e) = setting.choose(&self.paths, key) {
+                    self.toast(format!("Could not keep the choice for {}: {e}", setting.name));
                 }
             }
             "touch-combo" | "menu-combo" => {
@@ -274,6 +282,7 @@ impl App {
         let touch = self.cfg.combo(Role::Touch);
         let menu = self.cfg.combo(Role::Menu);
         let now = Instant::now();
+        self.ctl.test.auto = TOUCHPAD_AUTO.value(&self.paths) == "on";
         step(&mut self.ctl.test, live.as_ref(), touch, menu, now);
         let t = &self.ctl.test;
         p.rect_filled(r, 0.0, Color32::from_black_alpha(170));
@@ -284,6 +293,7 @@ impl App {
         let line = match live.as_ref() {
             None => "Connect a controller to try it.".to_string(),
             Some(_) if t.menu_held => format!("{} opens the PriSm5 menu in a game, which closes touch mode.", menu.label(ps)),
+            Some(_) if t.open && t.auto => "Push a stick to touch, let go to lift the finger; the d-pad swipes, Cross clicks. Let go of the buttons to close.".to_string(),
             Some(_) if t.open => "The sticks move the fingers, L2 and R2 touch, the d-pad swipes, Cross clicks. Let go to close.".to_string(),
             Some(l) => format!("{} to open it.{}", Role::Touch.usage(touch, ps), off_note(setting, l)),
         };
@@ -345,7 +355,7 @@ fn step(t: &mut Test, live: Option<&Live>, touch: Combo, menu: Combo, now: Insta
     let dt = t.last.map_or(0.0, |l| (now - l).as_secs_f32().min(0.1));
     t.last = Some(now);
     let Some(l) = live else {
-        *t = Test::default();
+        *t = Test { auto: t.auto, ..Test::default() };
         return;
     };
     let held = Combo::buttons(l.buttons);
@@ -357,6 +367,7 @@ fn step(t: &mut Test, live: Option<&Live>, touch: Combo, menu: Combo, now: Insta
         if !t.open && now - since >= Duration::from_millis(Role::Touch.hold_ms()) {
             t.open = true;
             t.fingers = START;
+            t.drawn = [None; 2];
         }
     } else {
         t.held_since = None;
@@ -366,13 +377,28 @@ fn step(t: &mut Test, live: Option<&Live>, touch: Combo, menu: Combo, now: Insta
         t.swipe = None;
         return;
     }
-    for (i, (x, y)) in [l.left, l.right].into_iter().enumerate() {
+    let sticks = [l.left, l.right];
+    let pushed = sticks.map(|(x, y)| x.abs().max(y.abs()) > motion::DEAD);
+    let triggers = [l.l2 > 0.3, l.r2 > 0.3];
+    for (i, (x, y)) in sticks.into_iter().enumerate() {
+        // Auto touch, as in a game (the runtime's `touchsticks`).
+        let mut dt = dt;
+        if t.auto && pushed[i] {
+            if t.drawn[i].is_none() && !triggers[i] {
+                let both = pushed[1 - i] || triggers[1 - i];
+                let (x, y) = if both { (START[i].0, START[i].1) } else { (0.5, 0.5) };
+                (t.fingers[i].0, t.fingers[i].1) = (x, y);
+                dt = 0.0;
+            }
+            t.drawn[i] = Some(now);
+        } else if !t.auto || t.drawn[i].is_some_and(|at| now - at >= motion::LIFT) {
+            t.drawn[i] = None;
+        }
         let f = &mut t.fingers[i];
         f.0 = (f.0 + motion::speed(x) * dt).clamp(0.0, 1.0);
         f.1 = (f.1 + motion::speed(y) * motion::ASPECT * dt).clamp(0.0, 1.0);
+        f.2 = triggers[i] || t.drawn[i].is_some();
     }
-    t.fingers[0].2 = l.l2 > 0.3;
-    t.fingers[1].2 = l.r2 > 0.3;
     for (bit, dir) in [(UP, (0.0, -1.0)), (DOWN, (0.0, 1.0)), (LEFT, (-1.0, 0.0)), (RIGHT, (1.0, 0.0))] {
         if pressed & bit != 0 {
             t.swipe = Some((dir, now));
@@ -453,9 +479,10 @@ fn touch_card(p: &egui::Painter, c: Pos2, k: f32, t: &Test, combo: Combo, ps: bo
     p.text(at(SIDE, 24.0), Align2::LEFT_CENTER, "Touch pad", FontId::proportional(20.0 * k), rgb(theme::TEXT));
     p.text(at(W - SIDE, 24.0), Align2::RIGHT_CENTER, format!("Let go of {} to close", combo.label(ps)), FontId::proportional(15.0 * k), rgb(theme::HINT));
     let (triggers, click) = if ps { ("L2 / R2", "Cross") } else { ("LT / RT", "A") };
+    let touch = if t.auto { "Push to touch".to_string() } else { format!("{triggers}  Touch") };
     let hint_top = 46.0 + pad_w * 943.0 / 1920.0 + 12.0;
     p.text(at(SIDE, hint_top + 12.0), Align2::LEFT_CENTER, "Left stick  Finger 1      Right stick  Finger 2", FontId::proportional(15.0 * k), rgb(theme::HINT));
-    p.text(at(SIDE, hint_top + 36.0), Align2::LEFT_CENTER, format!("{triggers}  Touch      D-pad  Swipe      {click}  Click"), FontId::proportional(15.0 * k), rgb(theme::HINT));
+    p.text(at(SIDE, hint_top + 36.0), Align2::LEFT_CENTER, format!("{touch}      D-pad  Swipe      {click}  Click"), FontId::proportional(15.0 * k), rgb(theme::HINT));
     // The fingers inside the pad (as `finger_at` there), a swipe moving finger 1 from the middle.
     let m = (FINGER + 3.0) * k;
     let place = |x: f32, y: f32| pos2(pad.left() + m + (pad.width() - 2.0 * m) * x, pad.top() + m + (pad.height() - 2.0 * m) * y);
@@ -508,6 +535,27 @@ mod tests {
         assert!(!t.open && t.menu_held);
         step(&mut t, Some(&pad(0, (0.0, 0.0), 0.0)), touch, menu_combo, at(500));
         assert!(!t.open && !t.menu_held);
+    }
+
+    /// With Auto touch a pushed stick touches from the pad's middle, and its finger lifts once the
+    /// stick has rested.
+    #[test]
+    fn auto_touch_draws_as_in_a_game() {
+        let view = 1 << 10;
+        let (touch, menu) = (Role::Touch.default_combo(), Role::Menu.default_combo());
+        let t0 = Instant::now();
+        let mut t = Test { auto: true, ..Test::default() };
+        let mut go = |ms: u64, x: f32| {
+            step(&mut t, Some(&pad(view, (x, 0.0), 0.0)), touch, menu, t0 + Duration::from_millis(ms));
+            t.fingers[0]
+        };
+        go(0, 0.0);
+        assert!(!go(320, 0.0).2);
+        assert_eq!(go(340, 1.0), (0.5, 0.5, true));
+        assert!(go(400, 1.0).0 > 0.5);
+        assert!(go(450, 0.0).2, "a short rest keeps the touch");
+        assert!(!go(530, 0.0).2);
+        assert_eq!(go(700, 1.0), (0.5, 0.5, true));
     }
 
     #[test]

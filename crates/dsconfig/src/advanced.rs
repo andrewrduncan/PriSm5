@@ -140,7 +140,7 @@ pub static PAUSE_FOCUS: Setting = Setting {
 pub static TOUCHPAD_STICKS: Setting = Setting {
     id: "touchpad_sticks",
     name: "Touch pad with sticks",
-    about: "Hold View (Create on a PlayStation controller) to use the sticks as the touch pad: they move two fingers, L2 and R2 touch with them. Automatic turns it on only for a controller without a touch pad.",
+    about: "Hold View (Create on a PlayStation controller) to use the sticks as the touch pad: they move two fingers on it. Automatic turns it on only for a controller without a touch pad.",
     choices: &[Choice { key: "auto", label: "Automatic" }, Choice { key: "on", label: "On" }, Choice { key: "off", label: "Off" }],
     automatic: "auto",
     systems: &["windows", "linux", "macos"],

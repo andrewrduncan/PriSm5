@@ -57,9 +57,7 @@ pub const HOLD_TIME: Duration = Duration::from_millis(dsconfig::combo::Role::Tou
 const VIEW: u32 = bit(crate::input::PAD_VIEW);
 const VIEW_MENU: u32 = VIEW | bit(11);
 const DEADZONE: i32 = 8000;
-/// Auto touch: how long a stick rests before its finger lifts. A curve drawn through the stick's
-/// middle stays one touch.
-const LIFT: Duration = Duration::from_millis(120);
+const LIFT: Duration = motion::LIFT;
 const CONTACTS: u32 = 1 << 30;
 const fn bit(i: usize) -> u32 { 1 << i }
 const fn controls() -> u32 {
