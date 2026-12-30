@@ -7056,8 +7056,21 @@ fn c4_wanted() -> bool {
 /// (`Spec::marks_held`) stay the ones the pipeline store holds (turned on with arming, every
 /// affected pipeline was made anew in play, 3,412 of them in a 2.5-minute session).
 fn hosted_c4() -> bool {
-    cfg!(windows) && crate::hosted::on()
+    (cfg!(windows) || c4_linux()) && crate::hosted::on()
 }
+
+/// Held pages with Linux' in-process arming (`DS_C4_LINUX=1`; off by default): what the GPU writes
+/// into direct memory goes back to guest memory only once the CPU touches it. Without C5: its
+/// translations would be others (`hosted_c4`).
+fn c4_linux() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(target_os = "linux") && std::env::var("DS_C4_LINUX").is_ok_and(|v| v == "1"))
+}
+
+/// Linux: where the GPU reaches each held page (`dmempool::place`), looked up when it is held: a
+/// release may not ask for the mappings (`mem::GUEST_READERS` is taken there, which a mapping
+/// change waits for under the lock that guards them).
+static C4_PLACES: Mutex<Option<std::collections::HashMap<u64, (hal::Buffer, u64)>>> = Mutex::new(None);
 
 /// This process only makes translations for the game's sessions (`--precompile-all`, the
 /// translation fingerprint, the compile bench), which run hosted (the default): its specs take
@@ -7076,7 +7089,7 @@ pub fn specs_as_hosted() {
 /// `DS_C5=0` off). Decided at start like C4 (translations are keyed by it).
 pub fn c5_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_C5").ok().as_deref() != Some("0")) && c4_wanted()
+    *ON.get_or_init(|| std::env::var("DS_C5").ok().as_deref() != Some("0") && !c4_linux()) && c4_wanted()
 }
 
 /// `c5 off` (in-run A/Bs): the GPU's held region kept zero, so every store
@@ -7692,7 +7705,12 @@ fn c4_quiet() -> u64 {
 /// frame allocations: held, the engine's frame allocation code wrote them
 /// and released them ~0.3 times a flip (the swamp -10% in boots,
 /// TRIED.md 2026-11-11).
+///
+/// Linux: every record; a page the CPU touches is not held again (`c4_no_hold`).
 fn c4_targets() -> [bool; 256] {
+    if c4_linux() {
+        return [true; 256];
+    }
     let mut t = [false; 256];
     for a in crate::engine::allocators() {
         if a.mtype == 2 && (a.name.starts_with("PageAllocator") || a.name.starts_with("HeapAllocator")) {
@@ -7882,14 +7900,27 @@ fn c4_hold_runs(runs: &[(u64, u64)]) {
 }
 
 fn c4_hold_parts(runs: &[(u64, u64)], c5_pages: &mut Vec<u64>) {
+    // (Linux: page by page, or one page without a place would leave its whole run out.)
+    let single: Vec<(u64, u64)> = if c4_linux() { runs.iter().flat_map(|&(p, q)| (p..q).step_by(PAGE as usize).map(|a| (a, a + PAGE))).collect() } else { Vec::new() };
+    let runs = if c4_linux() { &single[..] } else { runs };
     for part in runs.chunks(crate::hosted::HOLD_RUNS) {
+        // (The mappings before the readers, as a mapping change takes them.)
+        let st = c4_linux().then(crate::mem::mapping_read);
         let _readers = crate::mem::guest_readers_recursive();
+        let mut places: std::collections::HashMap<u64, (hal::Buffer, u64)> = Default::default();
+        if let Some(st) = st {
+            places.extend(part.iter().filter_map(|&(p, _)| Some((p, super::dmempool::place(&st, p)?))));
+        }
         let _arming = super::resident::arm_guard();
         let _lock = crate::hosted::arm_lock();
         if C4_OFF.load(Ordering::Acquire) {
             return;
         }
-        let want: Vec<(u64, u64)> = part.iter().copied().filter(|&(p, q)| !host_writing(p, q) && crate::hosted::all_armed(p, q - p)).collect();
+        let mut want: Vec<(u64, u64)> = part.iter().copied().filter(|&(p, q)| !host_writing(p, q) && crate::hosted::all_armed(p, q - p)).collect();
+        if c4_linux() {
+            want.retain(|r| places.contains_key(&r.0));
+            C4_PLACES.lock().get_or_insert_with(Default::default).extend(want.iter().map(|r| (r.0, places[&r.0])));
+        }
         if want.is_empty() {
             continue;
         }
@@ -8066,8 +8097,16 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     let c5_guard = c5_wanted().then(|| C5_LOCK.lock());
     // (The windows stay listed, none freed, until the release ends.)
     let spans = super::exec::spans_guard();
-    let wins: Vec<Option<(hal::Buffer, u64)>> = pages.iter().map(|&p| spans.window(p)).collect();
+    let wins: Vec<Option<(hal::Buffer, u64)>> = if c4_linux() {
+        let g = C4_PLACES.lock();
+        pages.iter().map(|p| g.as_ref().and_then(|m| m.get(p).copied())).collect()
+    } else {
+        pages.iter().map(|&p| spans.window(p)).collect()
+    };
     let cpu: Vec<usize> = (0..pages.len()).filter(|&i| wins[i].is_none()).collect();
+    if c4_linux() && !cpu.is_empty() {
+        return Err(format!("{} held pages without their place, the first {:#x} (they stay held)", cpu.len(), pages[cpu[0]]));
+    }
     let maps: Vec<hal::Buffer> = [false, true].iter().filter_map(|&on_c| super::resident::marks_for(on_c)).collect();
     let (mbuf, _) = super::resident::mirror_buffer().ok_or("no mirror")?;
     let staged = if cpu.is_empty() { None } else { Some(hal::host_buffer(cpu.len() as u64 * PAGE, hal::BufUsage::TRANSFER_DST)?) };
@@ -8147,8 +8186,15 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     // The pages with a window: their guest copy is current; read-write now.
     for (i, &p) in pages.iter().enumerate() {
         if wins[i].is_some() {
-            let _ = vm::protect(p, PAGE, PAGE_READWRITE);
-            crate::hosted::released_bits(p, PAGE);
+            #[cfg(target_os = "linux")]
+            if let Err(e) = crate::hosted::release(p, PAGE) {
+                crate::error!("fe2: C4: page {p:#x} not opened again: {e}");
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = vm::protect(p, PAGE, PAGE_READWRITE);
+                crate::hosted::released_bits(p, PAGE);
+            }
             unarm(i, p);
         }
     }
@@ -8182,6 +8228,12 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     C4X[X_ROUNDS].fetch_add(1, Ordering::Relaxed);
     C4X[X_RELEASED].fetch_add(pages.len() as u64, Ordering::Relaxed);
     C4X[X_NOW].fetch_sub(pages.len() as u64, Ordering::Relaxed);
+    if let Some(m) = C4_PLACES.lock().as_mut() {
+        // (Not those held again meanwhile.)
+        for p in pages.iter().filter(|&&p| !c4_held(p) && !crate::hosted::held(p)) {
+            m.remove(p);
+        }
+    }
     Ok(())
 }
 
