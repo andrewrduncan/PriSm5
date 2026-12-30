@@ -357,6 +357,7 @@ sysv! {
         if !rec.is_null() { *(::platform::guestspace::host(rec as u64) as *mut u32) = kind; }
         0
     }
+    fn sceSystemGestureRemoveTouchRecognizer(h: i32, rec: u64) -> i32 { 0 }
     fn sceSystemGestureUpdatePrimitiveTouchRecognizer(data: u64) -> i32 { 0 }
     fn sceSystemGestureUpdateTouchRecognizer(h: i32, rec: u64) -> i32 { 0 }
     fn sceSystemGestureGetTouchEventsCount(h: i32, rec: u64) -> i32 { 0 }
@@ -373,6 +374,12 @@ sysv! {
     }
     /// (RE Requiem.) The Razor CPU profiler's sync point: no profiler here.
     fn sceRazorCpuSync() -> i32 { 0 }
+    // (Marks for Sony's profiler, which is never attached. Jak and Daxter: The Lost Frontier makes
+    // them without a pause from a thread that only waits.)
+    fn sceRazorCpuNamedSync(name: u64) -> i32 { 0 }
+    fn sceRazorCpuPushMarkerStatic(name: u64, color: u32, flags: u32) -> i32 { 0 }
+    fn sceRazorCpuPopMarker() -> i32 { 0 }
+    fn sceRazorCpuPlotValue(name: u64, value: u64) -> i32 { 0 }
 
     // ---- Share (screenshots/video sharing): accepted, nothing is captured.
     fn sceShareInitialize() -> i32 { stub_log("sceShareInitialize (sharing features inactive)", 0); 0 }
@@ -717,12 +724,12 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceNpGameIntent", [sceNpGameIntentInitialize]);
     reg!(r, "libSceSystemGesture", [
         sceSystemGestureInitializePrimitiveTouchRecognizer, sceSystemGestureFinalizePrimitiveTouchRecognizer,
-        sceSystemGestureOpen, sceSystemGestureClose, sceSystemGestureCreateTouchRecognizer,
+        sceSystemGestureOpen, sceSystemGestureClose, sceSystemGestureCreateTouchRecognizer, sceSystemGestureRemoveTouchRecognizer,
         sceSystemGestureUpdatePrimitiveTouchRecognizer, sceSystemGestureUpdateTouchRecognizer,
         sceSystemGestureGetTouchEventsCount, sceSystemGestureGetTouchEventByIndex,
         sceSystemGestureGetTouchEvents, sceSystemGestureGetPrimitiveTouchEvents,
     ]);
-    reg!(r, "libSceRazorCpu", [sceRazorCpuSync]);
+    reg!(r, "libSceRazorCpu", [sceRazorCpuSync, sceRazorCpuNamedSync, sceRazorCpuPushMarkerStatic, sceRazorCpuPopMarker, sceRazorCpuPlotValue]);
     reg!(r, "libSceShare", [sceShareInitialize, sceShareSetContentParam]);
     r.func_nid("libSceShare", "Sygnk9dr5WQ", "Sygnk9dr5WQ (unnamed: registers a callback)", ds_share_register_callback as *const () as u64);
     r.func_nid("libSceContentExport", "0GnN4QCgIfs", "0GnN4QCgIfs (unnamed: init with allocator callbacks)", ds_content_export_init as *const () as u64);
