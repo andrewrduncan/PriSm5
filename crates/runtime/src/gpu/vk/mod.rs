@@ -396,6 +396,13 @@ static MIRROR_CLAMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// The device waits for presents (`DS_PRESENT_STATS=1`: VK_KHR_present_id and present_wait).
 pub static PRESENT_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static FILTER_MINMAX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether samplers may give the least or greatest texel under their filter (`Images::sampler`).
+pub fn filter_minmax() -> bool {
+    FILTER_MINMAX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether samplers may use `MIRROR_CLAMP_TO_EDGE` (`Images::sampler`).
 pub fn mirror_clamp() -> bool {
     MIRROR_CLAMP.load(std::sync::atomic::Ordering::Relaxed)
@@ -1335,6 +1342,8 @@ fn init_inner() -> Result<(), String> {
         // reported the samplers.)
         let mirror_clamp = f12_supported.sampler_mirror_clamp_to_edge != 0;
         MIRROR_CLAMP.store(mirror_clamp, std::sync::atomic::Ordering::Relaxed);
+        let filter_minmax = f12_supported.sampler_filter_minmax != 0;
+        FILTER_MINMAX.store(filter_minmax, std::sync::atomic::Ordering::Relaxed);
         // (shaderFloat16, the 8-bit storage features and shaderInt8: no program the port makes
         // uses them, and the upscalers ask for theirs; on where the device has them, as always,
         // and off where it has not: until 2026-12-01 they were asked for on every card, and a
@@ -1343,6 +1352,7 @@ fn init_inner() -> Result<(), String> {
         // was a crash in vulkan-1.dll instead: the user's log of 2026-12-01.)
         let f12 = vk::PhysicalDeviceVulkan12Features::default()
             .sampler_mirror_clamp_to_edge(mirror_clamp)
+            .sampler_filter_minmax(filter_minmax)
             .buffer_device_address(device_addresses)
             .host_query_reset(host_query_reset)
             .draw_indirect_count(draw_indirect_count)

@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 334] = [
+    static ALL: [Tunable; 335] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -392,6 +392,7 @@ pub mod tune {
         Tunable { name: "single_targets", env: "DS_SINGLE_TARGETS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "own_in_place", env: "DS_OWN_IN_PLACE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "seen_raw", env: "DS_SEEN_RAW", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "filter_minmax", env: "DS_FILTER_MINMAX", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1830,6 +1831,14 @@ pub mod tune {
     pub fn linear_memory() -> bool {
         get(LINEAR_MEMORY) != 0
     }
+    const FILTER_MINMAX: usize = 334;
+    /// Samplers whose S# asks for the least or the greatest of the texels they would blend
+    /// (FILTER_MODE) give it, on Vulkan devices that can (`images::filter_mode`). 0: the blend, as
+    /// before. Live (samplers bound from then on).
+    #[inline]
+    pub fn filter_minmax() -> bool {
+        get(FILTER_MINMAX) != 0
+    }
 
     const RING_STOCK: usize = 329;
 
@@ -2231,6 +2240,7 @@ pub mod tune {
         assert_eq!(ALL[RING_STOCK].name, "ring_stock");
         assert_eq!(ALL[LINEAR_MEMORY].name, "linear_memory");
         assert_eq!(ALL[SEEN_RAW].name, "seen_raw");
+        assert_eq!(ALL[FILTER_MINMAX].name, "filter_minmax");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
