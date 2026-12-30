@@ -5,16 +5,20 @@ use std::{collections::{HashMap,HashSet},io,sync::Mutex};
 pub(crate) enum Attempt { Begun, Done, Failed }
 pub(crate) trait Journal: Send+Sync {
     fn states(&self)->io::Result<HashMap<u64,Attempt>>;
-    fn note(&self,id:u64,state:Attempt)->io::Result<()>;
+    /// `forced`: on the drive before this returns. Not forced, the row outlives this process, not a
+    /// loss of power.
+    fn note(&self,id:u64,state:Attempt,forced:bool)->io::Result<()>;
 }
 #[derive(Debug)]
 pub(crate) enum Error { Quarantined, Busy, Journal(io::Error), Panicked }
-struct State { blocked:HashSet<u64>, active:HashSet<u64> }
+/// `done`: finished once by this translator and driver, in this session or an earlier one.
+struct State { blocked:HashSet<u64>, active:HashSet<u64>, done:HashSet<u64> }
 pub(crate) struct Guard<J> { journal:J,state:Mutex<State>, finished:std::sync::Condvar }
 impl<J:Journal> Guard<J> {
     pub(crate) fn new(journal:J)->io::Result<Self> {
-        let blocked=journal.states()?.into_iter().filter_map(|(id,s)|matches!(s,Attempt::Begun|Attempt::Failed).then_some(id)).collect();
-        Ok(Self {journal,state:Mutex::new(State{blocked,active:HashSet::new()}),finished:std::sync::Condvar::new()})
+        let (done,blocked):(Vec<_>,Vec<_>)=journal.states()?.into_iter().partition(|(_,s)|*s==Attempt::Done);
+        let ids=|v:Vec<(u64,Attempt)>|v.into_iter().map(|(id,_)|id).collect();
+        Ok(Self {journal,state:Mutex::new(State{blocked:ids(blocked),active:HashSet::new(),done:ids(done)}),finished:std::sync::Condvar::new()})
     }
     pub(crate) fn blocked(&self)->Vec<u64> {
         let mut ids:Vec<_>=self.state.lock().unwrap().blocked.iter().copied().collect();ids.sort_unstable();ids
@@ -23,30 +27,40 @@ impl<J:Journal> Guard<J> {
         let s=self.state.lock().unwrap();!s.blocked.contains(&id)
     }
     pub(crate) fn run<T>(&self,id:u64,work:impl FnOnce()->T,success:impl FnOnce(&T)->bool)->Result<T,Error> {
-        {
+        let forced={
             let mut s=self.state.lock().unwrap();
             // Another preparation worker owns this entry, not a past crash.
             // Keep it in the missing count and wait for that attempt to finish.
             while s.active.contains(&id){s=self.finished.wait(s).unwrap();}
             if s.blocked.contains(&id){return Err(Error::Quarantined);}
             s.active.insert(id);
-        }
+            // A forced row writes ~100 KiB on btrfs, and a warm start of GTA VI wrote 30,000 of them, 3 GiB,
+            // one after the other. What finished before is in the store: its rows need only outlive a
+            // crash of this process.
+            force_all()||!s.done.contains(&id)
+        };
         // A failed write must not hand anything to the translator or driver.
-        if let Err(e)=self.journal.note(id,Attempt::Begun) {
+        if let Err(e)=self.journal.note(id,Attempt::Begun,forced) {
             self.state.lock().unwrap().active.remove(&id);self.finished.notify_all();return Err(Error::Journal(e));
         }
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
         let okay=result.as_ref().is_ok_and(success);
         let state=if okay{Attempt::Done}else{Attempt::Failed};
-        let persisted=self.journal.note(id,state);
+        let persisted=self.journal.note(id,state,forced||!okay);
         {
             let mut s=self.state.lock().unwrap();s.active.remove(&id);
-            if !okay||persisted.is_err(){s.blocked.insert(id);}
+            if !okay||persisted.is_err(){s.blocked.insert(id);s.done.remove(&id);}else{s.done.insert(id);}
         }
         self.finished.notify_all();
         persisted.map_err(Error::Journal)?;
         result.map_err(|_|Error::Panicked)
     }
+}
+
+/// `DS_JOURNAL_FORCE=all`: every row is forced to the drive, as before 30 December.
+fn force_all()->bool {
+    static ALL:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ALL.get_or_init(||std::env::var("DS_JOURNAL_FORCE").ok().as_deref()==Some("all"))
 }
 
 /// A deliberate live-only/unsupported skip is not evidence of a bad entry.
@@ -63,11 +77,11 @@ impl Journal for RuntimeJournal {
             EntryState::Begun=>Attempt::Begun,EntryState::Done=>Attempt::Done,EntryState::Failed=>Attempt::Failed
         })).collect())
     }
-    fn note(&self,id:u64,s:Attempt)->io::Result<()> {
+    fn note(&self,id:u64,s:Attempt,forced:bool)->io::Result<()> {
         use crate::gpu::before_play::EntryState;
         crate::gpu::before_play::note_entry(id,match s {
             Attempt::Begun=>EntryState::Begun,Attempt::Done=>EntryState::Done,Attempt::Failed=>EntryState::Failed
-        })
+        },forced)
     }
 }
 thread_local! {static SPECULATIVE:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};}
@@ -141,7 +155,7 @@ mod tests {
                 Some((id,state))
             }).collect())
         }
-        fn note(&self,id:u64,state:Attempt)->io::Result<()> {
+        fn note(&self,id:u64,state:Attempt,_forced:bool)->io::Result<()> {
             let had=std::fs::read_to_string(&self.path).unwrap_or_default();
             if had.lines().next()!=Some(self.scope.as_str()) {
                 let mut f=std::fs::File::create(&self.path)?;writeln!(f,"{}",self.scope)?;f.sync_all()?;
@@ -272,12 +286,39 @@ mod tests {
         assert_eq!(next.run(7,||Outcome::Failed,completed).unwrap(),Outcome::Failed);
         assert!(!Guard::new(j).unwrap().allows(7),"real failures remain blocked");
     }
+    /// Forced: both rows of a first attempt, and every failure. Not: a repeat of what finished.
+    #[test]
+    fn only_what_never_finished_is_forced_to_the_drive() {
+        #[derive(Clone,Default)]
+        struct Rows(std::sync::Arc<Mutex<Vec<(u64,Attempt,bool)>>>);
+        impl Journal for Rows {
+            fn states(&self)->io::Result<HashMap<u64,Attempt>>{Ok(self.0.lock().unwrap().iter().map(|r|(r.0,r.1)).collect())}
+            fn note(&self,id:u64,s:Attempt,forced:bool)->io::Result<()>{self.0.lock().unwrap().push((id,s,forced));Ok(())}
+        }
+        let j=Rows::default(); let g=Guard::new(j.clone()).unwrap();
+        g.run(1,||(),|_|true).unwrap(); g.run(1,||(),|_|true).unwrap();
+        // The next session: 1 is known, 2 is not; then 1 fails.
+        let g=Guard::new(j.clone()).unwrap();
+        g.run(1,||(),|_|true).unwrap(); g.run(2,||(),|_|true).unwrap(); g.run(1,||(),|_|false).unwrap();
+        assert!(!g.allows(1)&&!Guard::new(j.clone()).unwrap().allows(1),"a failure blocks, whatever was before");
+        use Attempt::*;
+        assert_eq!(*j.0.lock().unwrap(),[(1,Begun,true),(1,Done,true),(1,Begun,false),(1,Done,false),
+            (1,Begun,false),(1,Done,false),(2,Begun,true),(2,Done,true),(1,Begun,false),(1,Failed,true)]);
+    }
+    /// The process dies in the work of an entry that finished before: its unforced row is there.
+    #[test]
+    fn a_begun_row_that_is_not_forced_still_blocks_the_next_session() {
+        let t=Temp::new(); let j=t.journal();
+        Guard::new(j.clone()).unwrap().run(5,||(),|_|true).unwrap();
+        j.note(5,Attempt::Begun,false).unwrap();
+        assert!(!Guard::new(j).unwrap().allows(5));
+    }
     #[test]
     fn failed_begun_write_never_calls_the_work() {
         struct NoWrite;
         impl Journal for NoWrite {
             fn states(&self)->io::Result<HashMap<u64,Attempt>>{Ok(HashMap::new())}
-            fn note(&self,_:u64,_:Attempt)->io::Result<()>{Err(io::Error::new(io::ErrorKind::PermissionDenied,"test"))}
+            fn note(&self,_:u64,_:Attempt,_:bool)->io::Result<()>{Err(io::Error::new(io::ErrorKind::PermissionDenied,"test"))}
         }
         let g=Guard::new(NoWrite).unwrap();
         assert!(matches!(g.run(1,||panic!("no durable begun"),|_:&()|true),Err(Error::Journal(_))));

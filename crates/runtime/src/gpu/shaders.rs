@@ -8875,7 +8875,7 @@ mod flight_tests {
             fn states(&self) -> std::io::Result<HashMap<u64, Attempt>> {
                 Ok(HashMap::new())
             }
-            fn note(&self, _: u64, _: Attempt) -> std::io::Result<()> {
+            fn note(&self, _: u64, _: Attempt, _: bool) -> std::io::Result<()> {
                 Ok(())
             }
         }

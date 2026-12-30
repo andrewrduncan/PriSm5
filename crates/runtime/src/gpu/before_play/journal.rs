@@ -92,14 +92,15 @@ fn header(path: &Path) -> io::Result<String> {
     Ok(s.trim_end_matches(['\r','\n']).to_owned())
 }
 
-pub(crate) fn note_entry(id: u64, state: EntryState) -> io::Result<()> {
+/// `forced`: on the drive before this returns.
+pub(crate) fn note_entry(id: u64, state: EntryState, forced: bool) -> io::Result<()> {
     super::ensure_record();
     let path = super::record_path().ok_or_else(|| io::Error::other("build journal unavailable"))?;
     let head = super::record_head();
     if header(&path)? != head { return Err(io::Error::other("build journal identity unavailable")); }
     let token = match state { EntryState::Begun => 'B', EntryState::Done => 'D', EntryState::Failed => 'F' };
     let row = format!("E1 {} {id:016x} {token} .\n", scope(&head)?);
-    append(&path, &row, true)
+    append(&path, &row, forced)
 }
 
 fn states(text: &str, head: &str) -> io::Result<HashMap<u64, EntryState>> {
