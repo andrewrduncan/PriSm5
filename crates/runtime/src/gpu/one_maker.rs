@@ -5,16 +5,17 @@
 //! that only stores a pipeline goes past it. Until 2026-12-23 two such threads met in the compile
 //! journal, which took the first one's marker for an unfinished compile and refused the second:
 //! 82 pipelines in a first launch of Marvel's Wolverine.
-use std::collections::HashSet;
+use crate::gpu::admission::{for_waiters, waited, wanted_here, Wanted};
+use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 /// A pipeline as the store and the journal tell them apart: kind, key and fingerprint.
 type Id = (char, u64, u64);
 
-static MAKING: Mutex<Option<HashSet<Id>>> = Mutex::new(None);
+static MAKING: Mutex<Option<HashMap<Id, Wanted>>> = Mutex::new(None);
 static ENDED: Condvar = Condvar::new();
 
-fn making() -> MutexGuard<'static, Option<HashSet<Id>>> {
+fn making() -> MutexGuard<'static, Option<HashMap<Id, Wanted>>> {
     MAKING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -31,15 +32,20 @@ impl Drop for Turn {
 
 /// Runs `make` (store lookup, compile, storing) once no other thread runs one for the same
 /// pipeline. The caller must hold no compile permit: the thread waited for may need one.
+/// Who waits lends the maker its rank at the compiler's door (`admission::Wanted`).
 pub fn in_turn<T>(kind: char, key: u64, fingerprint: u64, make: impl FnOnce() -> T) -> T {
     let id = (kind, key, fingerprint);
+    let wanted = wanted_here();
     let mut m = making();
-    while !m.get_or_insert_with(HashSet::new).insert(id) {
-        m = ENDED.wait(m).unwrap_or_else(|e| e.into_inner());
+    while let Some(maker) = m.get_or_insert_with(HashMap::new).get(&id) {
+        waited(maker, crate::gpu::compile::own_rank().max(wanted.load(std::sync::atomic::Ordering::Acquire)));
+        // (Looked at again in between: a thread of the title may come to wait for this one.)
+        m = ENDED.wait_timeout(m, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
+    m.get_or_insert_with(HashMap::new).insert(id, wanted.clone());
     drop(m);
     let _turn = Turn(id);
-    make()
+    for_waiters(&wanted, make)
 }
 
 #[cfg(test)]
@@ -94,5 +100,28 @@ mod tests {
         let panicked = std::panic::catch_unwind(|| in_turn('c', 0x6f6e_6502, 1, || panic!("a compile that panics")));
         assert!(panicked.is_err());
         in_turn('c', 0x6f6e_6502, 1, || ());
+    }
+
+    /// NBA 2K27, 2026-12-30: the picture waited 21 s for a small build that stood behind the
+    /// background's large ones. The waiter's rank reaches the maker, also through one in between.
+    #[test]
+    fn who_waits_lends_the_maker_its_rank() {
+        use crate::gpu::admission::{for_waiters, waited, wanted_here, Wanted};
+        let (begun, flight) = (Barrier::new(2), Wanted::default());
+        let rank = || wanted_here().load(SeqCst);
+        let until = |n| (0..200).any(|_| { std::thread::sleep(Duration::from_millis(10)); rank() == n });
+        std::thread::scope(|s| {
+            let maker = s.spawn(|| in_turn('c', 0x6f6e_6502, 1, || { let before = rank(); begun.wait(); (before, until(1), until(2)) }));
+            begun.wait();
+            waited(&flight, 1);
+            // (A preparer by its name, of the lowest rank itself: what it lends is its own waiter's.)
+            let preparer = std::thread::Builder::new().name("gpu-precompile9".into());
+            let between = preparer.spawn_scoped(s, || for_waiters(&flight, || in_turn('c', 0x6f6e_6502, 1, rank))).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            waited(&flight, 2);
+            assert_eq!(maker.join().unwrap(), (0, true, true));
+            assert_eq!(between.join().unwrap(), 2);
+        });
+        assert_eq!(rank(), 0, "the mark ends with the build");
     }
 }

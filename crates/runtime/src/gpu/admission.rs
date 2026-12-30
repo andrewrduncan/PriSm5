@@ -171,7 +171,49 @@ fn resident() -> Option<u64> {
     } != 0)
         .then_some(m.WorkingSetSize as u64)
 }
+/// The highest rank of the threads that wait for the pipeline a thread is making (`exec::PipeFlight`).
+/// Its build at the door counts as theirs: a preparer's small build otherwise stands behind every
+/// larger one of the background while the picture waits for it (NBA 2K27, 2026-12-30: three waits of
+/// 16 to 21 s, 59 s without a frame). `DS_BUILD_FOR_WAITER=0`: its own rank, as before.
+pub(super) type Wanted = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+thread_local! { static WANTED: std::cell::RefCell<Option<Wanted>> = const { std::cell::RefCell::new(None) }; }
+
+/// What the pipeline the calling thread is making is marked with (a new mark: none is).
+pub(super) fn wanted_here() -> Wanted {
+    WANTED.with(|w| w.borrow().clone()).unwrap_or_default()
+}
+
+/// Run `f`, whose builds are for the pipeline that `wanted` speaks of.
+pub(super) fn for_waiters<T>(wanted: &Wanted, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Wanted>);
+    impl Drop for Reset { fn drop(&mut self) { WANTED.with(|w| *w.borrow_mut() = self.0.take()); } }
+    let _reset = Reset(WANTED.with(|w| w.borrow_mut().replace(wanted.clone())));
+    f()
+}
+
+/// A thread of this rank is about to wait for that pipeline.
+pub(super) fn waited(wanted: &Wanted, rank: usize) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("DS_BUILD_FOR_WAITER").as_deref() != Ok("0")) {
+        wanted.fetch_max(rank, std::sync::atomic::Ordering::AcqRel);
+        WAKE.notify_all();
+    }
+}
+
+/// Whether a build may run beside others, up to its cap: all do while the title's time stands still.
+/// In play only a preparer of the background keeps to one at a time (rank 0): what the title's
+/// compile threads make ahead of a command that is already there is needed in a moment (rank 1 and
+/// up; they stood in one line for up to 13 s, NBA 2K27, 2026-12-30). `DS_SCAN_BESIDE=0`: any build
+/// made ahead of its use, as from 5438fcc12 on.
+fn beside_others(held: bool, ahead: bool, rank: usize) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let least = if *ON.get_or_init(|| std::env::var("DS_SCAN_BESIDE").as_deref() != Ok("0")) { 1 } else { 2 };
+    held || !ahead || rank >= least
+}
+
 struct Waiting {
+    /// (Read at every look: the wait can begin while the build stands here.)
+    wanted: Option<Wanted>,
     id: u64,
     bytes: u64,
     words: usize,
@@ -180,6 +222,14 @@ struct Waiting {
     name: String,
     live_floor: Option<u64>,
     ahead: bool,
+}
+impl Waiting {
+    fn wanted(&self) -> usize {
+        self.wanted.as_ref().map_or(0, |w| w.load(std::sync::atomic::Ordering::Acquire))
+    }
+    fn rank(&self) -> usize {
+        self.rank.max(self.wanted())
+    }
 }
 #[derive(Default)]
 struct State {
@@ -205,7 +255,7 @@ impl State {
                 None => self.budget.fits(w.bytes, free),
             });
         if live_ready { candidates.min_by_key(|w| w.id) }
-        else { candidates.min_by_key(|w| (std::cmp::Reverse(w.rank), std::cmp::Reverse(w.words), w.id)) }
+        else { candidates.min_by_key(|w| (std::cmp::Reverse(w.rank()), std::cmp::Reverse(w.words), w.id)) }
             .map(|w| w.id)
     }
 }
@@ -265,7 +315,9 @@ pub(super) fn enter_named(words: usize, cap: usize, rank: usize, measured: bool,
     let mut s = STATE.lock();
     let id = s.next;
     s.next += 1;
+    let wanted = WANTED.with(|w| w.borrow().clone());
     s.waiting.push(Waiting {
+        wanted: wanted.clone(),
         id,
         bytes,
         words,
@@ -293,7 +345,8 @@ pub(super) fn enter_named(words: usize, cap: usize, rank: usize, measured: bool,
             WAKE.notify_all();
             return Err(defer());
         }
-        if s.first_fit(free, held() || preparation().is_none()) == Some(id) {
+        let place = rank.max(wanted.as_ref().map_or(0, |w| w.load(std::sync::atomic::Ordering::Acquire)));
+        if s.first_fit(free, beside_others(held(), preparation().is_some(), place)) == Some(id) {
             break;
         }
         // This path is synchronous on a draw/dispatch command processor. Do not hold its
@@ -436,9 +489,9 @@ mod tests {
         let _lock = POLICY_TEST.lock();
         memory_short();
         let mut s = State::default();
-        s.waiting.push(Waiting { id: 1, bytes: 10 << 30, words: 2_069_912, rank: 4, cap: 1, name: String::new(), live_floor: Some(live_floor(2_069_912, true)), ahead: false });
-        s.waiting.push(Waiting { id: 2, bytes: 64 << 20, words: 100, rank: 4, cap: 16, name: String::new(), live_floor: None, ahead: false });
-        s.waiting.push(Waiting { id: 3, bytes: 64 << 20, words: 200, rank: 5, cap: 16, name: String::new(), live_floor: None, ahead: true });
+        s.waiting.push(Waiting { wanted: None, id: 1, bytes: 10 << 30, words: 2_069_912, rank: 4, cap: 1, name: String::new(), live_floor: Some(live_floor(2_069_912, true)), ahead: false });
+        s.waiting.push(Waiting { wanted: None, id: 2, bytes: 64 << 20, words: 100, rank: 4, cap: 16, name: String::new(), live_floor: None, ahead: false });
+        s.waiting.push(Waiting { wanted: None, id: 3, bytes: 64 << 20, words: 200, rank: 5, cap: 16, name: String::new(), live_floor: None, ahead: true });
         for _ in 0..20 { assert_eq!(s.first_fit(Some(7 << 30), true), Some(2)); }
         s.active = 1;
         assert_eq!(s.first_fit(Some(13 << 30), true), None, "ready large work bars new calls until alone");
@@ -465,13 +518,13 @@ mod tests {
         let n = need(2_069_912, false);
         assert!(n >= 16 << 30, "old 512 B/word bound is disproven");
         let mut s = State::default();
-        s.waiting.push(Waiting { id: 7, bytes: n, words: 2_069_912, rank: 0, cap: 16, name: String::new(), live_floor: None, ahead: false });
+        s.waiting.push(Waiting { wanted: None, id: 7, bytes: n, words: 2_069_912, rank: 0, cap: 16, name: String::new(), live_floor: None, ahead: false });
         s.active = 1;
         assert_eq!(s.first_fit(Some(64 << 30), true), None, "large must wait for every native call");
         s.active = 0;
         assert_eq!(s.first_fit(Some(64 << 30), true), Some(7));
         s.exclusive = true;
-        s.waiting.push(Waiting { id: 8, bytes: 64 << 20, words: 100, rank: 4, cap: 16, name: String::new(), live_floor: None, ahead: false });
+        s.waiting.push(Waiting { wanted: None, id: 8, bytes: 64 << 20, words: 100, rank: 4, cap: 16, name: String::new(), live_floor: None, ahead: false });
         assert_eq!(s.first_fit(Some(64 << 30), true), None, "no small call goes beside a large call");
         assert!(!s.budget.fits(n, Some(16 << 30)), "a 16 GiB machine retains the 4 GiB reserve");
     }
@@ -563,6 +616,7 @@ mod tests {
         let mut s = State::default();
         for (id, bytes) in [(0, 8 << 30), (1, 64 << 20), (2, 128 << 20)] {
             s.waiting.push(Waiting {
+                wanted: None,
                 id,
                 bytes,
                 words: 0,
@@ -581,12 +635,44 @@ mod tests {
     #[test]
     fn largest_fitting_native_work_goes_first_and_caps_do_not_block_other_work() {
         let mut s = State::default();
-        s.waiting.push(Waiting { id: 0, bytes: 64 << 20, words: 100, rank: 0, cap: 16, name: String::new(), live_floor: None, ahead: false });
-        s.waiting.push(Waiting { id: 1, bytes: 2 << 30, words: 1000, rank: 0, cap: 16, name: String::new(), live_floor: None, ahead: false });
+        s.waiting.push(Waiting { wanted: None, id: 0, bytes: 64 << 20, words: 100, rank: 0, cap: 16, name: String::new(), live_floor: None, ahead: false });
+        s.waiting.push(Waiting { wanted: None, id: 1, bytes: 2 << 30, words: 1000, rank: 0, cap: 16, name: String::new(), live_floor: None, ahead: false });
         assert_eq!(s.first_fit(Some(20 << 30), true), Some(1));
         assert_eq!(s.first_fit(Some(START_FREE), true), Some(0));
         s.active = 2; s.waiting[1].cap = 2;
         assert_eq!(s.first_fit(Some(20 << 30), true), Some(0));
     }
-
+    #[test]
+    fn a_build_the_title_waits_for_takes_the_waiters_place() {
+        let mut s = State::default();
+        let wanted = Wanted::default();
+        // (Not marked `ahead`: a test beside this one may set the shared mark of short memory.)
+        let w = |id, words, wanted| Waiting { wanted, id, bytes: 64 << 20, words, rank: 0, cap: 8, name: String::new(), live_floor: None, ahead: false };
+        s.waiting.push(w(0, 180_000, None));
+        s.waiting.push(w(1, 3_547, Some(wanted.clone())));
+        s.waiting.push(w(2, 190_000, None));
+        assert_eq!(s.first_fit(Some(20 << 30), false), Some(2), "nobody waits: the largest");
+        s.active = 1;
+        waited(&wanted, 2);
+        assert_eq!(s.first_fit(Some(20 << 30), false), None, "the background stays one at a time");
+        assert_eq!(s.first_fit(Some(20 << 30), true), Some(1), "the picture's build goes beside it");
+        assert_eq!(s.first_fit(Some(START_FREE - 1), true), None, "memory's limits stay");
+        // The mark is the pipeline's: it ends with it.
+        let seen = || WANTED.with(|w| w.borrow().as_ref().map(|w| w.load(std::sync::atomic::Ordering::Acquire)));
+        assert_eq!((for_waiters(&wanted, seen), seen()), (Some(2), None));
+    }
+    #[test]
+    fn only_the_background_keeps_to_one_build_at_a_time_in_play() {
+        assert!(!beside_others(false, true, 0), "a preparer in play");
+        assert!(beside_others(false, true, 1), "a compile thread of the title, for a command that is there");
+        assert!(beside_others(false, true, 2) && beside_others(false, false, 0) && beside_others(true, true, 0));
+        let mut s = State { active: 3, ..Default::default() };
+        // (Not marked `ahead`: a test beside this one may set the shared mark of short memory.)
+        let w = |id, rank, words| Waiting { wanted: None, id, bytes: 64 << 20, words, rank, cap: 4, name: String::new(), live_floor: None, ahead: false };
+        s.waiting.push(w(0, 0, 180_000));
+        s.waiting.push(w(1, 1, 90_000));
+        assert_eq!(s.first_fit(Some(20 << 30), beside_others(false, true, 1)), Some(1));
+        s.active = 4;
+        assert_eq!(s.first_fit(Some(20 << 30), beside_others(false, true, 1)), None, "its cap stays");
+    }
 }

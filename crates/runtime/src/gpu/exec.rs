@@ -6551,11 +6551,13 @@ struct PipeFlight {
     /// The creating thread's name and when it began (a wait of more than 3 s names them).
     creator: String,
     began: std::time::Instant,
+    /// Who waits for it, for its place at the compiler's door.
+    wanted: super::admission::Wanted,
 }
 
 impl PipeFlight {
     fn new() -> PipeFlight {
-        PipeFlight { done: Mutex::new(None), cv: parking_lot::Condvar::new(), owner: super::precompile::boostable_thread(), creator: crate::log::thread_name(), began: std::time::Instant::now() }
+        PipeFlight { done: Mutex::new(None), cv: parking_lot::Condvar::new(), owner: super::precompile::boostable_thread(), creator: crate::log::thread_name(), began: std::time::Instant::now(), wanted: Default::default() }
     }
 
     /// A thread is about to wait for this pipeline.
@@ -6563,6 +6565,7 @@ impl PipeFlight {
         if let Some(h) = self.owner {
             super::precompile::boost(h);
         }
+        super::admission::waited(&self.wanted, super::compile::own_rank());
     }
 }
 
@@ -7080,7 +7083,7 @@ fn compute_pipe_with(tr: &std::sync::Arc<super::shaders::Translated>, addr: u64,
     // A panic must not leave the threads waiting for it blocked.
     let r = match stored {
         Some(x) => Ok(x),
-        None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compute_pipe_create(tr, addr, push_mode, key, created, dispatch))).unwrap_or_else(|_| Err("pipeline creation panicked".to_string())),
+        None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::admission::for_waiters(&flight.wanted, || compute_pipe_create(tr, addr, push_mode, key, created, dispatch)))).unwrap_or_else(|_| Err("pipeline creation panicked".to_string())),
     };
     *flight.done.lock() = Some(r.clone());
     flight.cv.notify_all();
