@@ -200,6 +200,17 @@ pub(super) fn waited(wanted: &Wanted, rank: usize) {
     }
 }
 
+/// Whether a build may run beside others, up to its cap: all do while the title's time stands still.
+/// In play only a preparer of the background keeps to one at a time (rank 0): what the title's
+/// compile threads make ahead of a command that is already there is needed in a moment (rank 1 and
+/// up; they stood in one line for up to 13 s, NBA 2K27, 2026-12-30). `DS_SCAN_BESIDE=0`: any build
+/// made ahead of its use, as from 5438fcc12 on.
+fn beside_others(held: bool, ahead: bool, rank: usize) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let least = if *ON.get_or_init(|| std::env::var("DS_SCAN_BESIDE").as_deref() != Ok("0")) { 1 } else { 2 };
+    held || !ahead || rank >= least
+}
+
 struct Waiting {
     /// (Read at every look: the wait can begin while the build stands here.)
     wanted: Option<Wanted>,
@@ -334,9 +345,8 @@ pub(super) fn enter_named(words: usize, cap: usize, rank: usize, measured: bool,
             WAKE.notify_all();
             return Err(defer());
         }
-        // (One that a thread of the title waits for need not wait for the end of a background build.)
-        let for_title = wanted.as_ref().is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) > 0);
-        if s.first_fit(free, held() || preparation().is_none() || for_title) == Some(id) {
+        let place = rank.max(wanted.as_ref().map_or(0, |w| w.load(std::sync::atomic::Ordering::Acquire)));
+        if s.first_fit(free, beside_others(held(), preparation().is_some(), place)) == Some(id) {
             break;
         }
         // This path is synchronous on a draw/dispatch command processor. Do not hold its
@@ -636,7 +646,8 @@ mod tests {
     fn a_build_the_title_waits_for_takes_the_waiters_place() {
         let mut s = State::default();
         let wanted = Wanted::default();
-        let w = |id, words, wanted| Waiting { wanted, id, bytes: 64 << 20, words, rank: 0, cap: 8, name: String::new(), live_floor: None, ahead: true };
+        // (Not marked `ahead`: a test beside this one may set the shared mark of short memory.)
+        let w = |id, words, wanted| Waiting { wanted, id, bytes: 64 << 20, words, rank: 0, cap: 8, name: String::new(), live_floor: None, ahead: false };
         s.waiting.push(w(0, 180_000, None));
         s.waiting.push(w(1, 3_547, Some(wanted.clone())));
         s.waiting.push(w(2, 190_000, None));
@@ -649,5 +660,19 @@ mod tests {
         // The mark is the pipeline's: it ends with it.
         let seen = || WANTED.with(|w| w.borrow().as_ref().map(|w| w.load(std::sync::atomic::Ordering::Acquire)));
         assert_eq!((for_waiters(&wanted, seen), seen()), (Some(2), None));
+    }
+    #[test]
+    fn only_the_background_keeps_to_one_build_at_a_time_in_play() {
+        assert!(!beside_others(false, true, 0), "a preparer in play");
+        assert!(beside_others(false, true, 1), "a compile thread of the title, for a command that is there");
+        assert!(beside_others(false, true, 2) && beside_others(false, false, 0) && beside_others(true, true, 0));
+        let mut s = State { active: 3, ..Default::default() };
+        // (Not marked `ahead`: a test beside this one may set the shared mark of short memory.)
+        let w = |id, rank, words| Waiting { wanted: None, id, bytes: 64 << 20, words, rank, cap: 4, name: String::new(), live_floor: None, ahead: false };
+        s.waiting.push(w(0, 0, 180_000));
+        s.waiting.push(w(1, 1, 90_000));
+        assert_eq!(s.first_fit(Some(20 << 30), beside_others(false, true, 1)), Some(1));
+        s.active = 4;
+        assert_eq!(s.first_fit(Some(20 << 30), beside_others(false, true, 1)), None, "its cap stays");
     }
 }
