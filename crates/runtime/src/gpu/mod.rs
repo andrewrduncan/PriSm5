@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 330] = [
+    static ALL: [Tunable; 331] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -388,6 +388,7 @@ pub mod tune {
         Tunable { name: "whole_runs", env: "DS_WHOLE_RUNS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ray_walk", env: "DS_RAY_WALK", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "ring_stock", env: "DS_RING_STOCK", default: if cfg!(target_os = "linux") { 448 } else { 0 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "linear_memory", env: "DS_LINEAR_MEMORY", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1779,6 +1780,14 @@ pub mod tune {
     pub fn whole_runs() -> u64 {
         get(WHOLE_RUNS)
     }
+    const LINEAR_MEMORY: usize = 330;
+    /// A linear image is written back to guest memory after every batch storing to it when the CPU
+    /// was seen writing any part of that memory, whatever image lay there then
+    /// (`exec::CpuSide`). 0: only when it was seen for this very address and size, as before. Live.
+    #[inline]
+    pub fn linear_memory() -> bool {
+        get(LINEAR_MEMORY) != 0
+    }
 
     const RING_STOCK: usize = 329;
 
@@ -2178,6 +2187,7 @@ pub mod tune {
         assert_eq!(ALL[WHOLE_RUNS].name, "whole_runs");
         assert_eq!(ALL[RAY_WALK].name, "ray_walk");
         assert_eq!(ALL[RING_STOCK].name, "ring_stock");
+        assert_eq!(ALL[LINEAR_MEMORY].name, "linear_memory");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

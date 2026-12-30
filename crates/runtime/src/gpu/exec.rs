@@ -6037,19 +6037,41 @@ fn staged_readable(claim: &[u64], copy: &[u64]) -> bool {
 static CPU_SIDE: Mutex<Option<CpuSide>> = Mutex::new(None);
 
 /// By address and size: the memory's tracked region until a CPU write to it was seen, then None.
+/// Beside it the memory where one was seen, as ranges [from, to) in order that neither overlap nor
+/// touch: every store asks for it.
 #[derive(Default)]
-struct CpuSide(HashMap<(u64, u64), Option<u32>>);
+struct CpuSide(HashMap<(u64, u64), Option<u32>>, Vec<(u64, u64)>);
 
 impl CpuSide {
+    /// Whether a CPU write was seen to an image's memory that shares bytes with [a, a+n).
+    fn seen(&self, a: u64, n: u64) -> bool {
+        let next = self.1.partition_point(|r| r.1 <= a);
+        self.1.get(next).is_some_and(|r| r.0 < a + n)
+    }
+
+    /// A CPU write was seen to the memory of the image at [a, a+n).
+    fn see(&mut self, a: u64, n: u64) {
+        self.0.insert((a, n), None);
+        let from = self.1.partition_point(|r| r.1 < a);
+        let to = self.1.partition_point(|r| r.0 <= a + n);
+        let whole = self.1[from..to].iter().fold((a, a + n), |w, r| (w.0.min(r.0), w.1.max(r.1)));
+        self.1.splice(from..to, [whole]);
+    }
+
     /// A store to the image at [a, a+n): whether it is written back, and whether the CPU's writes
     /// to its memory were first seen now. The first store always is: the CPU may have prepared
     /// the memory before anything watched it, and then waits for this very store (Marvel's
     /// Wolverine and Ratchet & Clank do, for their occlusion depth's sentinel to go). Later the
     /// region tells: write marks go to whoever takes them first, but regions hear of all takes.
-    fn stored(&mut self, a: u64, n: u64) -> (bool, bool) {
+    /// `by_memory` (`tune linear_memory`): what was seen holds for the memory, not for one image
+    /// there. A title that changes its render size lays a depth pyramid of another size over the
+    /// same memory, which it writes no more: each level went back once, and the CPU read that one
+    /// for the rest of the session.
+    fn stored(&mut self, a: u64, n: u64, by_memory: bool) -> (bool, bool) {
         use super::track;
         match self.0.get(&(a, n)) {
             Some(None) => return (true, false),
+            _ if by_memory && self.seen(a, n) => return (true, false),
             Some(&Some(region)) => {
                 let _ = super::precache::take_written_for(a, n, &mut Vec::new(), None, 7);
                 let wrote = matches!(track::take_dirty(region), Some((track::Why::Written(_) | track::Why::Fault(_), _)));
@@ -6066,7 +6088,7 @@ impl CpuSide {
                 }
             }
         }
-        self.0.insert((a, n), None);
+        self.see(a, n);
         (true, true)
     }
 }
@@ -6076,13 +6098,69 @@ fn linear_images_the_cpu_writes_are_written_back() {
     // (No guest memory there: the marks come from another taker, `track::cpu_pages`.)
     let (a, b, n) = (0x7a10_0000, 0x7a20_0000, 8192);
     let mut c = CpuSide::default();
-    assert_eq!(c.stored(a, n), (true, false));
-    assert_eq!(c.stored(b, n), (true, false));
+    assert_eq!(c.stored(a, n, true), (true, false));
+    assert_eq!(c.stored(b, n, true), (true, false));
     super::track::cpu_pages(&[a + 4096], None);
-    assert_eq!(c.stored(a, n), (true, true));
-    assert_eq!(c.stored(a, n), (true, false));
+    assert_eq!(c.stored(a, n, true), (true, true));
+    assert_eq!(c.stored(a, n, true), (true, false));
     assert_eq!(c.0[&(a, n)], None);
 }
+
+/// An image of another size over memory the CPU was seen writing goes back every time and needs no
+/// watch of its own; beside that memory, or with the switch off, it is watched like any new one.
+#[test]
+fn a_linear_image_of_another_size_keeps_what_its_memory_is_for() {
+    // (No guest memory there, so no second store without a write: a take reports it all written.)
+    let (a, n) = (0x7a30_0000, 0x8000);
+    let mut c = CpuSide::default();
+    assert_eq!(c.stored(a, n, true), (true, false));
+    super::track::cpu_pages(&[a + 4096], None);
+    assert_eq!(c.stored(a, n, true), (true, true));
+    // (Smaller, inside it; larger, reaching past its end.)
+    for (b, m) in [(a + 0x1000, 0x2000), (a + 0x7000, 0x9000)] {
+        for _ in 0..3 {
+            assert_eq!(c.stored(b, m, true), (true, false));
+            assert!(!c.0.contains_key(&(b, m)));
+        }
+        assert_eq!(c.stored(b, m, false), (true, false));
+        assert!(c.0[&(b, m)].is_some());
+        // (Turned on again, the memory's answer goes before its own watch.)
+        assert_eq!(c.stored(b, m, true), (true, false));
+        assert!(c.0[&(b, m)].is_some());
+    }
+    // (Its neighbours, touching it at either end.)
+    for (b, m) in [(a - 0x3000, 0x3000), (a + 0x10000, 0x3000)] {
+        assert_eq!(c.stored(b, m, true), (true, false));
+        assert!(c.0[&(b, m)].is_some());
+    }
+    let mut c = CpuSide::default();
+    c.see(a, n);
+    assert_eq!(c.stored(a + n, 0x3000, true), (true, false));
+    assert!(c.0[&(a + n, 0x3000)].is_some());
+}
+
+/// The ranges answer as a walk over every image seen does, and stay in order and apart.
+#[test]
+fn memory_the_cpu_writes_is_kept_as_ranges_in_order() {
+    let (mut c, mut all, mut x) = (CpuSide::default(), Vec::new(), 1u64);
+    let mut next = |below: u64| {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (x >> 33) % below
+    };
+    for _ in 0..200 {
+        let (a, n) = (next(4000), 1 + next(24));
+        c.see(a, n);
+        all.push((a, n));
+        assert!(c.1.windows(2).all(|w| w[0].1 < w[1].0), "{:?}", c.1);
+        for _ in 0..50 {
+            let (b, m) = (next(4100), 1 + next(40));
+            assert_eq!(c.seen(b, m), all.iter().any(|&(a, n)| a < b + m && b < a + n), "{b} {m} {:?}", c.1);
+        }
+    }
+}
+
+/// Stores to linear images `CpuSide` was asked about.
+static LINEAR_ASKED: AtomicU64 = AtomicU64::new(0);
 
 /// Linear image write-backs (`Exec::linear_write_back`): count, bytes.
 pub static LINEAR_WRITE_BACKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -23859,7 +23937,8 @@ impl Exec {
             if ls.always {
                 return true;
             }
-            let (keep, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes);
+            LINEAR_ASKED.fetch_add(1, Ordering::Relaxed);
+            let (keep, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes, super::tune::linear_memory());
             if found {
                 crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}): the CPU writes its memory; written back to guest memory after the batches storing to it from now on", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch);
             }
@@ -35698,8 +35777,19 @@ fn own_lane_line() -> String {
     format!("    vertex-stage first-lane reads as the lane's own value: {n} sites translated (DS_VS_FIRST_LANE=subgroup: the subgroup's first lane)\n")
 }
 
+/// What `Exec::linear_write_back` was asked, what it keeps for its answer and what it copied.
+fn linear_line() -> String {
+    let asked = LINEAR_ASKED.load(Ordering::Relaxed);
+    if asked == 0 {
+        return String::new();
+    }
+    let (images, ranges) = CPU_SIDE.lock().as_ref().map_or((0, 0), |c| (c.0.len(), c.1.len()));
+    let [copies, bytes] = [0, 1].map(|i| LINEAR_WRITE_BACKS[i].load(Ordering::Relaxed));
+    format!("    linear images stored to: {asked} asked for the CPU's writes ({images} levels known, {ranges} ranges of memory the CPU writes); {copies} written back ({} MiB)\n", bytes >> 20)
+}
+
 pub fn status() -> String {
-    tess_line() + &super::shaders::odd_format_line() + &own_lane_line() + &heap_window_line() + &runtime_writes_line() + &format!(
+    linear_line() + &tess_line() + &super::shaders::odd_format_line() + &own_lane_line() + &heap_window_line() + &runtime_writes_line() + &format!(
         "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),
