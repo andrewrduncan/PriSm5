@@ -32,10 +32,19 @@ fn htile_expansion_preserves_the_fill_end_and_an_unrecorded_retry() {
     });
     assert!(images::htile_waits_for(&target.key));
     let mut exec = Exec::new("htile-expansion-oracle").unwrap();
-    exec.stopped = true;
+    // A recorder that has wrapped onto its own pending held batch cannot begin another one.
+    exec.past = true;
+    exec.past_grow = false;
+    exec.slots[exec.cur].seq = PENDING;
     exec.expand_htile(target.key);
-    assert!(images::htile_waits_for(&target.key), "a mark that could not start recording must survive for the next draw");
+    let recorded = exec.recording;
+    let retry = images::htile_waits_for(&target.key);
+    // Restore the synthetic occupied slot before either assertion can unwind the executor.
+    exec.past = false;
+    exec.slots[exec.cur].seq = 0;
     exec.stopped = false;
+    assert!(!recorded, "the occupied held slot must prevent recording");
+    assert!(retry, "a mark that could not start recording must survive for the next draw");
     exec.expand_htile(target.key);
     exec.submit_for("HTILE bounded expansion oracle");
     exec.wait_own();
