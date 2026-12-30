@@ -107,6 +107,43 @@ fn log_difference<V>(plan:&Difference<V>,start:std::time::Instant,cpu:Option<u64
     let cpu=cpu.zip(crate::gpu::buildtrace::cpu_ns()).map(|(a,b)|b.saturating_sub(a).to_string()).unwrap_or_else(||"unknown".into());
     crate::info!("shader reconcile: {} missing, {} present, {} quarantined, {} duplicate entries; comparison {:.3} ms; cpu_ns={cpu}",plan.missing.len(),plan.ready,plan.failed,plan.duplicates,start.elapsed().as_secs_f64()*1000.0);
 }
+/// In-game inventory can run before the pause or outlive Continue. Only the
+/// standalone preparer owns the whole machine; live checks use few low-priority threads.
+fn revalidation_workers(cpus:usize,free:Option<u64>,pending:usize,standalone:bool)->usize {
+    let budget=free.map_or(1,|bytes|(bytes.saturating_sub(4<<30)/(1536<<20)) as usize);
+    // A serial binary check is cheaper than falling back to rebuilding every
+    // pipeline on a small machine. Live work may instead wait for the pause.
+    let budget=if standalone{budget.max(1)}else{budget};
+    cpus.min(if standalone{64}else{2}).min(budget).min(pending)
+}
+
+fn check_parallel<V:Sync>(pending:&[&Work<V>],workers:usize,standalone:bool,check:impl Fn(&Work<V>)->bool+Sync)->Vec<u64> {
+    let next=std::sync::atomic::AtomicUsize::new(0);
+    let done=parking_lot::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for n in 0..workers {
+            let name=format!("gpu-revalidate-{n}");
+            if let Err(e)=std::thread::Builder::new().name(name.clone()).stack_size(8<<20).spawn_scoped(scope,|| {
+                if !standalone && !crate::gpu::buildfirst::low_priority(){
+                    crate::warn!("shader revalidation: low priority unavailable; left for preparation");return;
+                }
+                let batch=crate::gpu::before_play::SuccessBatch::new();
+                let mut adopted=Vec::new();
+                loop {
+                    let i=next.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                    let Some(w)=pending.get(i) else{break};
+                    if check(w){adopted.push(w.id);}
+                }
+                match batch.finish() {
+                    Ok(())=>done.lock().extend(adopted),
+                    Err(e)=>crate::warn!("shader revalidation: journal sync failed ({e}); left for preparation"),
+                }
+            }) {crate::warn!("shader revalidation: no worker ({e}); left for preparation");}
+        }
+    });
+    done.into_inner()
+}
+
 /// Current code/settings are supplied by the caller; no old receipt or filename can
 /// replace checking their actual native creation contract.
 pub(crate) fn plan_checked<V:Sync>(wanted:Vec<Work<V>>,check:impl Fn(&Work<V>)->bool+Sync)->Difference<V> {
@@ -119,22 +156,15 @@ pub(crate) fn plan_checked<V:Sync>(wanted:Vec<Work<V>>,check:impl Fn(&Work<V>)->
         let pending:Vec<_>=wanted.iter().filter(|w|ready.get(&w.id)==Some(&Present::Missing)&&seen.insert(w.id)).collect();
         let cpus=std::thread::available_parallelism().map_or(1,|n|n.get());
         let memory=crate::gpu::compile::available_memory();
-        let workers=cpus.min(64).min(memory.map_or(1,|bytes|(bytes.saturating_sub(4<<30)/(1536<<20)).max(1) as usize)).min(pending.len());
-        let next=std::sync::atomic::AtomicUsize::new(0);
-        let done=parking_lot::Mutex::new(Vec::new());
+        let standalone=crate::gpu::compile::is_preparing_only();
+        let workers=revalidation_workers(cpus,memory,pending.len(),standalone);
         let began=std::time::Instant::now();
-        std::thread::scope(|scope| {
-            for _ in 0..workers {scope.spawn(||loop {
-                let i=next.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                let Some(w)=pending.get(i) else{break};
-                // A process crash while translating/replaying must retain its begun
-                // note. A returned cache miss is a completed check, not a bad shader.
-                let checked=super::guard::run_runtime(w.id,||check(w),|_|true).unwrap_or(false);
-                if checked{done.lock().push(w.id);}
-            });}
+        let done=check_parallel(&pending,workers,standalone,|w| {
+            // A crash retains its begun note. A returned cache miss is a
+            // completed check, not a bad shader.
+            super::guard::run_runtime(w.id,||check(w),|_|true).unwrap_or(false)
         });
-        let done=done.into_inner();
-        crate::info!("shader revalidation: {} current contracts checked on {workers} workers, {} finished pipelines adopted, {:.3}s; source compilation forbidden",pending.len(),done.len(),began.elapsed().as_secs_f64());
+        crate::info!("shader revalidation: {} current contracts requested on {workers} workers, {} finished pipelines adopted, {:.3}s; source compilation forbidden",pending.len(),done.len(),began.elapsed().as_secs_f64());
         for id in done {ready.insert(id,Present::Ready);}
     }
     #[cfg(not(gpu_vulkan))]
@@ -162,6 +192,38 @@ mod tests {
             .chain((3800..4000).map(|n|entry(n,1)))
             .chain((4000..5200).map(|n|entry(n,0))).collect()
     }
+    #[test]
+    fn a_live_inventory_never_gets_the_standalone_thread_budget() {
+        assert_eq!(revalidation_workers(64,Some(128<<30),100,true),64);
+        assert_eq!(revalidation_workers(64,Some(128<<30),100,false),2);
+        assert_eq!(revalidation_workers(64,Some(5<<30),100,false),0);
+        assert_eq!(revalidation_workers(64,Some(8<<30),1,true),1);
+        assert_eq!(revalidation_workers(64,Some(128<<30),0,false),0);
+    }
+    #[test]
+    fn standalone_preparation_keeps_one_worker_at_four_and_five_gib() {
+        for free in [4<<30,5<<30] {
+            assert_eq!(revalidation_workers(64,Some(free),3181,true),1);
+            assert_eq!(revalidation_workers(64,Some(free),3181,false),0);
+            assert_eq!(revalidation_workers(64,Some(free),0,true),0);
+        }
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn live_checks_are_actually_low_priority_and_bounded() {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let jobs:Vec<_>=(0..64).map(|id|Work{id,pipeline:None,value:()}).collect();
+        let pending:Vec<_>=jobs.iter().collect();
+        let (active,peak)=(AtomicUsize::new(0),AtomicUsize::new(0));
+        let done=check_parallel(&pending,revalidation_workers(64,Some(128<<30),64,false),false,|_| {
+            assert!(unsafe{libc::getpriority(libc::PRIO_PROCESS,0)}>=10);
+            let now=active.fetch_add(1,Ordering::SeqCst)+1;peak.fetch_max(now,Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            active.fetch_sub(1,Ordering::SeqCst);true
+        });
+        assert_eq!(done.len(),64);assert_eq!(peak.load(Ordering::SeqCst),2);
+    }
+
     #[test]
     fn one_reconcile_uses_one_presence_snapshot() {
         let before = crate::gpu::before_play::SNAPSHOT_CALLS.with(|c| c.get());
