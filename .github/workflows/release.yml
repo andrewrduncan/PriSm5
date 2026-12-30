@@ -13,10 +13,10 @@
 #   version in Cargo.toml>) and the commit, branch or tag to build (default main). The tag is
 #   made on that commit only after all three packages built, then the same draft release.
 # - Channels (PriSm5 OS updates itself from them, docs/prism5-os.md "Updates"):
-#   - Developer: every push to main that passes the tests publishes its packages (all three
-#     systems) to the prerelease "dev" (tag dev, moved to the commit) with dev.json, the
-#     manifest PriSm5 OS reads. Versions are <Cargo.toml version>-dev.<run number>. When only
-#     the Mac's package fails, the others publish and dev.json keeps the last Mac build.
+#   - Developer: every push to main that passes the tests publishes Linux and Windows to the
+#     prerelease "dev" without waiting for the Mac mini. macOS joins when its package finishes;
+#     dev.json keeps the newest build per system. Versions are <Cargo.toml version>-dev.<run
+#     number>; a late older package never replaces a newer package for the same system.
 #   - Stable: a v* release (below) carries stable.json; once a person publishes the draft it is
 #     the latest release, where PriSm5 OS looks.
 # - Tests gate everything: CI (ci.yml) and the runtime check (runtime.yml) run inside this
@@ -307,11 +307,13 @@ jobs:
       always() && needs.prepare.outputs.publish-dev == 'true' &&
       needs.ci.result == 'success' && needs.runtime.result == 'success' &&
       needs.windows.result == 'success' && needs.linux.result == 'success'
-    needs: [prepare, ci, runtime, windows, linux, macos]
+    needs: [prepare, ci, runtime, windows, linux]
     runs-on: ubuntu-latest
     concurrency:
       group: publish-dev
       cancel-in-progress: false
+      # Both publishers must reach the manifest merger, even if they queue together.
+      queue: max
     permissions:
       contents: write
     steps:
@@ -322,8 +324,46 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
+          name: windows
           path: packages
-          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux
+          path: packages
+      - name: Publish to the developer channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD: ${{ needs.prepare.outputs.build }}
+        run: scripts/ci-publish-dev.sh
+
+  publish-dev-macos:
+    # A Mac mini that is offline holds only this publisher. The shared concurrency group
+    # serializes dev.json updates with Linux/Windows; the manifest merges by platform build.
+    if: >-
+      always() && needs.prepare.outputs.publish-dev == 'true' &&
+      needs.ci.result == 'success' && needs.runtime.result == 'success' &&
+      needs.macos.result == 'success'
+    needs: [prepare, ci, runtime, macos]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-dev
+      cancel-in-progress: false
+      # Both publishers must reach the manifest merger, even if they queue together.
+      queue: max
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos
+          path: packages
       - name: Publish to the developer channel
         env:
           GH_TOKEN: ${{ github.token }}
