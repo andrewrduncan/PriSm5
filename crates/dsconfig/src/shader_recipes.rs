@@ -151,6 +151,9 @@ impl Default for Target {
     }
 }
 
+/// Where the back half of a joined program may be linked, from the front half's start.
+pub const MAX_FUSED_OFFSET: u32 = 1 << 20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Fused {
     pub front: Fingerprint,

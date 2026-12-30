@@ -2991,8 +2991,8 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let d = ins.sdst();
             let s = ins.ssrc0();
             match name {
-                // A joined pair's jump writes no register (its SDST field is unused).
-                "s_setpc_b64" if plan.joined => {}
+                // These jumps have no SGPR destination, including in ordinary linked callees.
+                "s_setpc_b64" | "s_rfe_b64" => {}
                 "s_getpc_b64" => {
                     let pc = ins.pc as u64 + 4;
                     st.set(d, Prov::PtrLo(Ptr::Pc(pc), 0));

@@ -1059,6 +1059,19 @@ fn part_words<'a>(r: &Res, parts: &[u16; 8], conditional: bool, nodes: &'a Build
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) struct ResourcePart { k: usize, start: Option<std::time::Instant> }
+#[cfg(test)]
+impl Drop for ResourcePart {
+    fn drop(&mut self) {
+        if let Some(start) = self.start { bench::resource_note(self.k, start.elapsed().as_nanos() as u64); }
+    }
+}
+#[cfg(test)]
+pub(super) fn resource_part(k: usize) -> ResourcePart {
+    ResourcePart { k, start: bench::profiling().then(std::time::Instant::now) }
+}
+
 /// The lean preparation of a stage: its program, user data, stage kind and user-data layout,
 /// and its template's content key (`super::tmpl_key`): Some when this path made it, None for
 /// the full path.
@@ -1300,6 +1313,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         STATS[3].fetch_add(1, Ordering::Relaxed);
     };
     for (i, r) in lp.res.iter().enumerate() {
+        #[cfg(test)]
+        let descriptor_part = resource_part(0);
         let mut w = [0u32; 8];
         let src = match r.first {
             Some((root, off)) => match root_val(root, nodes, &mut vals, &mut rd, user, code_base) {
@@ -1340,6 +1355,13 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 }
             }
         }
+        #[cfg(test)]
+        drop(descriptor_part);
+        #[cfg(test)]
+        let _binding_part = resource_part(match r.kind {
+            ResKind::Buffer => 1, ResKind::Global => 2, ResKind::Image => 3,
+            ResKind::Sampler => 4, _ => 5,
+        });
         match r.kind {
             ResKind::Buffer => {
                 let mut v = Vsharp::decode(&w);
@@ -1502,6 +1524,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         }
     }
     if learned_tables {
+        #[cfg(test)]
+        let _finish_part = resource_part(10);
         tables.finish(&mut rd, &mut resources);
     }
     let learn = tables.learn;
@@ -2232,6 +2256,13 @@ mod bench {
         static PROFILE: RefCell<Option<(std::time::Instant, [u64; 6])>> = const { RefCell::new(None) };
     }
 
+    thread_local! {
+        static RESOURCE: Cell<[[u64; 2]; 19]> = const { Cell::new([[0; 2]; 19]) };
+    }
+    pub(super) fn profiling() -> bool { PROFILE.with(|p| p.borrow().is_some()) }
+    pub(super) fn resource_note(k: usize, ns: u64) {
+        RESOURCE.with(|c| { let mut v = c.get(); v[k][0] += ns; v[k][1] += 1; c.set(v); });
+    }
     pub(super) fn phase(k: usize) {
         PROFILE.with(|p| {
             if let Some((last, ns)) = p.borrow_mut().as_mut() {
@@ -2252,7 +2283,7 @@ mod bench {
 
     #[test]
     #[ignore = "recorded inputs only; no GPU or game; controlled CPU timing"]
-    fn bench_cold_stage_parts() {
+    fn bench_cold_resource_parts() {
         crate::mem::reserve_guest_range().unwrap();
         // Block edges, relocation-window edges, alignment refusal and unmapped tails.
         let edge = crate::mem::GUEST_BASE + 0x7d00_0000 + ::platform::guestspace::WINDOW - 16;
@@ -2272,6 +2303,40 @@ mod bench {
             assert_eq!(snapshots[0], snapshots[1], "reader block at {addr:#x}, {n} dwords");
         }
         println!("reader_edges,9,equal");
+        let comparison_base = crate::mem::GUEST_BASE + 0x6d00_0000;
+        let comparison_data: Vec<u32> = (0..32).map(|i| i * 31 + 5).collect();
+        put(comparison_base, &comparison_data);
+        let cases: Vec<Vec<(u64, u64)>> = vec![vec![], vec![(comparison_base, 0)],
+            vec![(comparison_base, 4)], vec![(comparison_base, 32)],
+            vec![(comparison_base, 4), (comparison_base + 28, 12)],
+            vec![(comparison_base + 16, 16), (comparison_base, 12), (comparison_base + 16, 4)]];
+        let mut checked = 0;
+        for reads in &cases {
+            let expected: Vec<u32> = reads.iter().flat_map(|&(a,n)| {
+                let i = ((a - comparison_base)/4) as usize;
+                comparison_data[i..i+(n/4) as usize].iter().copied()
+            }).collect();
+            for length in 0..=expected.len()+2 {
+                let mut wanted = expected.clone();
+                wanted.resize(length, 0xdead_beef);
+                for mismatch in [None, Some(0usize), expected.len().checked_sub(1)] {
+                    let mut words = wanted.clone();
+                    if let Some(i) = mismatch.filter(|&i| i < words.len()) { words[i] ^= 1; }
+                    let answers = [false,true].map(|on| {
+                        super::super::DIRECT_PICKS.with(|c| c.set(on));
+                        super::super::same_words(reads, &words)
+                    });
+                    assert_eq!(answers[0], answers[1], "comparison reads={reads:?} expected_len={length}");
+                    if mismatch.is_none() && length >= expected.len() {
+                        assert_eq!(answers[1], Some(&words[expected.len()..]));
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        super::super::DIRECT_PICKS.with(|c| c.set(true));
+        println!("comparison_cases,{checked},equal");
+
         let mut cache = vec![0u64; 64 * 1024 * 1024 / 8];
         for path in std::env::var("DS_BENCH_DRAWS").expect("DS_BENCH_DRAWS").split(',') {
             let b = std::fs::read(path).unwrap();
@@ -2320,7 +2385,7 @@ mod bench {
                 prep(d).unwrap();
                 let before = STATS[0].load(Ordering::Relaxed);
                 let two = [false, true].map(|on| {
-                    super::super::DIRECT_READER.with(|c| c.set(on));
+                    super::super::DIRECT_PICKS.with(|c| c.set(on));
                     prep(d).unwrap()
                 });
                 assert_eq!(STATS[0].load(Ordering::Relaxed) - before, 2, "equality needs the same lean route");
@@ -2332,14 +2397,14 @@ mod bench {
                 assert_eq!((two[0].addr, two[0].code_hash, two[0].map_gen, two[0].images_gen),
                            (two[1].addr, two[1].code_hash, two[1].map_gen, two[1].images_gen));
             }
-            println!("reader_equal,{ps:016x},{}", draws.len());
+            println!("picks_equal,{ps:016x},{}", draws.len());
             println!("race,program,pair,cold,old_ns,new_ns,count");
             for cold in [false, true] {
                 for pair in 0..8 {
                     let mut total = [0u128; 2];
                     let mut counts = [0u64; 2];
                     for on in if pair % 2 == 0 { [0, 1] } else { [1, 0] } {
-                        super::super::DIRECT_READER.with(|c| c.set(on != 0));
+                        super::super::DIRECT_PICKS.with(|c| c.set(on != 0));
                         for d in draws.iter().step_by(if cold { 4 } else { 1 }) {
                             set(d);
                             prep(d).unwrap();
@@ -2359,30 +2424,38 @@ mod bench {
                         total[0] as f64/counts[0] as f64, total[1] as f64/counts[1] as f64, counts[0]);
                 }
             }
-            // Keep the unchanged path as the phase-profile baseline.
-            super::super::DIRECT_READER.with(|c| c.set(false));
+            super::super::DIRECT_PICKS.with(|c| c.set(false));
+            // Accepted block reader remains enabled in both arms and in this baseline.
+            super::super::DIRECT_READER.with(|c| c.set(true));
             println!("parts,program,pair,cold,outer,plan_reader,resources,depth_translation,scalar,result,total_ns,count");
             for pair in 0..8 {
                 for cold in if pair % 2 == 0 { [false,true] } else { [true,false] } {
                     let mut sum = [0u64; 6];
+                    let mut detail = [[0u64; 2]; 19];
                     let mut elapsed = 0u128;
                     let mut count = 0;
                     for d in draws.iter().step_by(4) {
                         set(d);
                         prep(d).unwrap();
                         if cold { evict(&mut cache); }
+                        RESOURCE.with(|c| c.set([[0; 2]; 19]));
                         PROFILE.with(|p| *p.borrow_mut() = Some((std::time::Instant::now(), [0; 6])));
                         let start = std::time::Instant::now();
                         let p = prep(d).unwrap();
                         elapsed += start.elapsed().as_nanos();
                         let row = PROFILE.with(|p| p.borrow_mut().take().unwrap().1);
                         for (a, b) in sum.iter_mut().zip(row) { *a += b; }
+                        let sub = RESOURCE.with(|c| c.get());
+                        for (a, b) in detail.iter_mut().zip(sub) { a[0] += b[0]; a[1] += b[1]; }
                         std::hint::black_box(p);
                         count += 1;
                     }
                     println!("parts,{ps:016x},{pair},{},{},{},{},{},{},{},{},{}", cold as u8,
                         sum[0]/count, sum[1]/count, sum[2]/count, sum[3]/count, sum[4]/count, sum[5]/count,
                         elapsed/count as u128, count);
+                    for (k, d) in detail.iter().enumerate() {
+                        println!("resource,{ps:016x},{pair},{},{k},{},{}", cold as u8, d[0]/count, d[1]/count);
+                    }
                 }
             }
         }
