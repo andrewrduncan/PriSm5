@@ -33,7 +33,7 @@ pub fn apply_power_optout(_on: bool) {
 pub fn sampler_priority() {
     crate::warn!("Linux sampler priority elevation is not implemented");
 }
-pub use ::platform::thread::{short_sleep, sleep_or_wake, Waker};
+pub use ::platform::thread::{exact_sleep, short_sleep, sleep_or_wake, Waker};
 
 /// Starts a thread that runs guest code on a stack below 1 TiB, as on the console, where titles
 /// see their threads' stacks in their address space (ChakraCore indexes a bitmap covering the

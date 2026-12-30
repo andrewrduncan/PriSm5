@@ -37,14 +37,15 @@ impl Def {
 pub const DEPTH_TARGET: u32 = 0x67096014;
 
 impl Def {
-    /// The run in the order a title of library version `version` indexes it. The table is version
-    /// 11's, which 13 shares. In version 10 a depth target's size (0x007) comes before its HTILE
-    /// surface word (0x2af), not after: Street Fighter 6 (version 10) wrote 0x086f077f, 1920x2160,
+    /// The run in the order a title of library version `version` indexes it. The table is right for
+    /// version 13. Before it a depth target's size (0x007) comes before its HTILE surface word
+    /// (0x2af), not after (seen in titles of versions 10 and 12; 11 lies between them): Street Fighter 6 (version 10) wrote 0x086f077f, 1920x2160,
     /// to the entry the later versions have 0x2af in, and nothing to the one after it. Its depth
     /// targets were 1x1, and what they hid or its occlusion boxes missed was not drawn (2026-12-29).
+    /// Jak and Daxter: The Lost Frontier (version 12) wrote 0x043f077f there: no world at all.
     pub fn regs_for(&self, version: u32) -> Vec<(u32, u32)> {
         let mut regs = self.regs.to_vec();
-        if self.id == DEPTH_TARGET && version <= 10 {
+        if self.id == DEPTH_TARGET && version < 13 {
             let at = |r: u32| self.regs.iter().position(|x| x.0 == r);
             if let (Some(a), Some(b)) = (at(0x007), at(0x2af)) {
                 regs.swap(a, b);
@@ -58,8 +59,8 @@ impl Def {
 fn a_depth_targets_size_is_where_its_version_has_it() {
     let d = PUBLIC.iter().find(|d| d.id == DEPTH_TARGET).unwrap();
     assert_eq!(d.regs_for(13), d.regs, "the table's own order");
-    assert_eq!(d.regs_for(11), d.regs);
     let old = d.regs_for(10);
+    assert_eq!((d.regs_for(11), d.regs_for(12)), (old.clone(), old.clone()));
     assert_eq!((old[13], old[14]), ((0x007, 0), (0x2af, 0x0004_0000)));
     let (mut a, mut b) = (old.clone(), d.regs.to_vec());
     a.sort();

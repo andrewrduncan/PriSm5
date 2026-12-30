@@ -2747,6 +2747,7 @@ dependencies = [
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "openh264",
+ "openh264-sys2",
  "parking_lot",
  "platform",
  "prism-util",

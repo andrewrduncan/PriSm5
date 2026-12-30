@@ -92,7 +92,14 @@ pub struct Resolved {
     pub zar: Option<(Arc<Archive>, String)>,
 }
 
+/// Where a title's path leads; None if nowhere. The empty path leads nowhere (POSIX: ENOENT), not
+/// to the folder the title runs in: Jak and Daxter: The Lost Frontier reads the file whose name it
+/// has, none before its first save, and took the size of the error it got for reading a folder
+/// (2026-12-30).
 pub fn resolve(guest: &str) -> Option<Resolved> {
+    if guest.is_empty() {
+        return None;
+    }
     let abs = if guest.starts_with('/') { guest.to_string() } else { format!("/app0/{guest}") };
     let comps = normalize(&abs)?;
     let mounts = MOUNTS.read();
@@ -302,7 +309,35 @@ fn list_dir(cands: &[PathBuf]) -> Vec<(String, bool)> {
     }
     let mut v = vec![(".".to_string(), true), ("..".to_string(), true)];
     v.extend(seen);
+    hide_companions(&mut v);
     v
+}
+
+/// Leaves out of a folder's listing the `._name` beside each `name`: macOS keeps a file's extended
+/// attributes in such a companion on drives that have none (exFAT), and a game packed there has one
+/// for every file. A title that goes through a folder takes them for its own files (Jak and Daxter:
+/// The Lost Frontier read `._Modern.json` as a preset, 2026-12-30).
+fn hide_companions(entries: &mut Vec<(String, bool)>) {
+    if entries.iter().any(|e| e.0.starts_with("._")) {
+        let names: std::collections::HashSet<String> = entries.iter().map(|e| e.0.clone()).collect();
+        entries.retain(|e| !e.0.strip_prefix("._").is_some_and(|of| names.contains(of)));
+    }
+}
+
+#[test]
+fn the_empty_path_is_no_file() {
+    assert!(resolve("").is_none());
+    assert_eq!(vfs_open("", 0, 0), sce(ENOENT));
+    let mut st = Stat::default();
+    assert_eq!(stat_path("", &mut st), sce(ENOENT));
+}
+
+#[test]
+fn a_listing_leaves_out_macos_companions() {
+    let mut v: Vec<(String, bool)> = [".", "..", "._Modern.json", "._alone", "Modern.json", "._sub", "sub"].iter().map(|n| (n.to_string(), false)).collect();
+    hide_companions(&mut v);
+    let names: Vec<&str> = v.iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(names, [".", "..", "._alone", "Modern.json", "sub"]);
 }
 
 fn io_errno(e: &std::io::Error) -> i32 {
@@ -617,6 +652,7 @@ fn open_in_archive(path: &str, flags: i32, a: &Arc<Archive>, p: &str) -> i32 {
         names.sort();
         let mut entries = vec![(".".to_string(), true), ("..".to_string(), true)];
         entries.extend(names);
+        hide_companions(&mut entries);
         crate::debug!("opendir '{path}' ({} entries, archive)", entries.len());
         return alloc_fd(Fd { kind: Kind::Dir { entries }, pos: Mutex::new(0), path: path.to_string() });
     }
@@ -792,7 +828,10 @@ pub fn vfs_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
             *pos += n as u64;
             Ok(n)
         }
-        Kind::Dir { .. } => Err(EISDIR),
+        Kind::Dir { .. } => {
+            crate::info!("read of '{}': a folder", f.path);
+            Err(EISDIR)
+        }
         Kind::Console(_) => Ok(0),
     }
 }

@@ -107,6 +107,11 @@ thread_local! {
     static TESS_PARAMS: std::cell::Cell<[u32; 8]> = const { std::cell::Cell::new([0; 8]) };
     /// Vertex stages prepared inside `with_triangles`: a mesh stage of triangle subgroups.
     static TRI_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Vertex stages prepared inside `with_merged_lines`: a mesh stage of a geometry program that is
+    /// one piece (`translate::MERGED`).
+    static MERGED_LINES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `makes_primitives` by program, as `CULLS`.
+    static MAKES: std::cell::RefCell<HashMap<u64, (u64, bool)>> = std::cell::RefCell::new(HashMap::new());
     /// `culls_primitives` by program: its code's hash and the answer.
     static CULLS: std::cell::RefCell<HashMap<u64, (u64, bool)>> = std::cell::RefCell::new(HashMap::new());
     /// Draw stages prepared while a `BatchedDraw` guard is held: translated
@@ -217,6 +222,38 @@ pub fn with_triangles<T>(f: impl FnOnce() -> T) -> T {
     let r = f();
     TRI_MESH.with(|c| c.set(false));
     r
+}
+
+/// Runs `f` with the primitive shaders it prepares made mesh stages of a geometry stage in one
+/// program ([`merged_lines`]).
+pub fn with_merged_lines<T>(f: impl FnOnce() -> T) -> T {
+    MERGED_LINES.with(|c| c.set(true));
+    let r = f();
+    MERGED_LINES.with(|c| c.set(false));
+    r
+}
+
+/// Whether a draw of primitive type `prim` is a line list through a geometry stage whose halves
+/// are one program, which makes its own primitives of the lines. (Jak and Daxter: The Lost
+/// Frontier: a PSP's sprites, two corners each. As a vertex stage nothing of them was drawn.)
+/// Other topologies of such programs keep their routes (`draws_fused`, `culls_primitives`).
+pub fn merged_lines<R: RegRead + ?Sized>(cp: &R, prim: u32) -> bool {
+    if prim & 0x3F != 2 || !geometry_stage(cp.ctx(VGT_SHADER_STAGES_EN)) || cp.ctx(0x28B90) & 1 != 0 || fused_pair(cp).is_some() {
+        return false;
+    }
+    let addr = ngg_addr_of(cp);
+    let Ok((insts, hash)) = program_local(addr) else { return false };
+    MAKES.with(|c| {
+        let mut c = c.borrow_mut();
+        match c.get(&addr) {
+            Some(&(h, v)) if h == hash => v,
+            _ => {
+                let v = rdna::translate::mesh::makes_primitives(&insts);
+                c.insert(addr, (hash, v));
+                v
+            }
+        }
+    })
 }
 
 /// Whether triangle draws of the primitive shader at `addr` run as mesh stages: it culls its
@@ -6378,7 +6415,7 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 
 fn prepare_ngg_budget_inner<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     // (A fused pair takes the full path: its program is two halves.)
-    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() && tess_pass() == 0 {
+    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() && !MERGED_LINES.with(|c| c.get()) && tess_pass() == 0 {
         let addr = ngg_addr_of(cp);
         if super::capture::vs_dump_for(addr).is_none() {
             return prepare_ngg_r2(cp);
@@ -6398,8 +6435,10 @@ fn prepare_ngg_budget_inner<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, Str
     prep_lap(1);
     let pos_xform = vertex_xform(cp);
     let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform, holes_now(addr, code_hash));
-    spec.fused_back = back;
-    if back != 0 && spec.ngg_mesh && translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL)) != 0 {
+    if back != 0 {
+        spec.fused_back = back;
+    }
+    if spec.fused_back != 0 && spec.ngg_mesh && translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL)) != 0 {
         let layered = targets_layered(&|a| cp.ctx(a));
         note_layer_choice(addr, layered);
         if layered {
@@ -6928,8 +6967,12 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         // masked_waves.)
         spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
         spec.cs_rsrc2 = rdna::translate::mesh::ngg_rsrc2(rsrc2);
-        // (A joined pair alone: other programs keep what their RSRC2 asks for.)
-        if rdna::pcflow::joined(insts) {
+        let merged = MERGED_LINES.with(|c| c.get());
+        if merged {
+            spec.fused_back = translate::MERGED;
+        }
+        // (A geometry stage alone: other programs keep what their RSRC2 asks for.)
+        if merged || rdna::pcflow::joined(insts) {
             spec.cs_rsrc2 = rdna::translate::mesh::ngg_lds_rsrc2(rsrc2, insts);
             // (One that counts its output with ballots, where there are no subgroups of 64.)
             let t = crate::gpu::hal::translation();

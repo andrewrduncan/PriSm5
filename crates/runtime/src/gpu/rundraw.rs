@@ -45,7 +45,8 @@ enum Pix {
 
 struct Case {
     name: &'static str,
-    /// VGT_PRIMITIVE_TYPE: 4 triangle list, 6 strip.
+    /// VGT_PRIMITIVE_TYPE: 2 line list (both halves one program, `shaders::merged_lines`), 4
+    /// triangle list, 6 strip.
     prim: u32,
     vertices: Vertices,
     pix: Pix,
@@ -57,6 +58,7 @@ fn cases() -> Vec<Case> {
     vec![
         Case { name: "geometry stage: triangle list", prim: 4, vertices: Vertices::Count(21), pix: Pix::Store },
         Case { name: "geometry stage: triangle strip", prim: 6, vertices: Vertices::Count(9), pix: Pix::Store },
+        Case { name: "geometry stage in one program: line list", prim: 2, vertices: Vertices::Count(8), pix: Pix::Store },
         Case { name: "geometry stage: 16-bit indices", prim: 4, vertices: Vertices::Indexed(indices.clone(), 2), pix: Pix::Store },
         Case { name: "geometry stage: 32-bit indices", prim: 4, vertices: Vertices::Indexed(indices.iter().map(|i| i + 0x2_0000).collect(), 4), pix: Pix::Store },
         Case { name: "pixel stage: a select of two inline constants ORed into an exported integer word", prim: 4, vertices: Vertices::Count(21), pix: Pix::Word { mask: false } },
@@ -68,6 +70,7 @@ fn cases() -> Vec<Case> {
 fn primitives(case: &Case) -> Vec<[u32; 3]> {
     let raw: Vec<[u32; 3]> = match &case.vertices {
         Vertices::Count(n) if case.prim == 6 => (0..n - 2).map(|p| if p % 2 == 0 { [p, p + 1, p + 2] } else { [p, p + 2, p + 1] }).collect(),
+        Vertices::Count(n) if case.prim == 2 => (0..n / 2).map(|p| [2 * p, 2 * p + 1, 2 * p + 1]).collect(),
         Vertices::Count(n) => (0..n / 3).map(|p| [3 * p, 3 * p + 1, 3 * p + 2]).collect(),
         Vertices::Indexed(i, _) => i.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect(),
     };
@@ -115,47 +118,87 @@ fn exec_below(a: &mut Asm, at: u32) {
 
 fn front() -> Vec<u32> {
     let mut a = Asm::new();
-    exec_below(&mut a, 0);
-    lane(&mut a, 9);
-    a.vop2("v_lshlrev_b32", 9, I(2), 9);
-    a.ds("ds_write_b32", 0, 9, 5, 0, 0);
-    a.sop1("s_mov_b64", EXEC, I(-1));
+    vertex_part(&mut a);
     a.sop1("s_setpc_b64", 0, S(6));
     a.words()
 }
 
+fn vertex_part(a: &mut Asm) {
+    exec_below(a, 0);
+    lane(a, 9);
+    a.vop2("v_lshlrev_b32", 9, I(2), 9);
+    a.ds("ds_write_b32", 0, 9, 5, 0, 0);
+    a.sop1("s_mov_b64", EXEC, I(-1));
+}
+
 fn back() -> Vec<u32> {
     let mut a = Asm::new();
+    geometry_part(&mut a, false);
+    a.words()
+}
+
+/// Both halves as one program, a triangle of each line.
+fn merged() -> Vec<u32> {
+    let mut a = Asm::new();
+    vertex_part(&mut a);
+    geometry_part(&mut a, true);
+    a.words()
+}
+
+fn geometry_part(a: &mut Asm, lines: bool) {
     let m = Mods::default();
     a.sop1("s_mov_b64", EXEC, I(-1));
     a.sopp("s_barrier", 0);
-    lane(&mut a, 11);
-    // GS_ALLOC_REQ: as many vertices and primitives as came in.
+    lane(a, 11);
+    // GS_ALLOC_REQ: as many vertices and primitives as came in (three vertices a line).
     a.sop2("s_bfe_u32", 22, S(2), L(9 << 16 | 12));
     a.sop2("s_bfe_u32", 23, S(2), L(9 << 16 | 22));
+    if lines {
+        a.sop2("s_mul_i32", 22, S(23), I(3));
+    }
     a.sop2("s_lshl_b32", 23, S(23), I(12));
     a.sop2("s_or_b32", M0, S(22), S(23));
     a.sopp("s_sendmsg", 9);
-    // Primitives: the vertices v0 and v1 name (offsets of 4 per vertex).
-    exec_below(&mut a, 8);
+    // Primitives: the vertices v0 and v1 name (offsets of 4 per vertex); of a line, the lane's three.
+    exec_below(a, 8);
     a.vop3("v_bfe_u32", 12, &[V(0), I(2), I(14)], m);
     a.vop2("v_lshrrev_b32", 13, I(18), 0);
     a.vop2("v_lshlrev_b32", 13, I(10), 13);
     a.vop2("v_lshrrev_b32", 14, I(2), 1);
     a.vop2("v_lshlrev_b32", 14, I(20), 14);
+    if lines {
+        // (The line's own ends are at the offsets: a wrong one draws a wrong triangle.)
+        a.vop3("v_mul_lo_u32", 12, &[V(12), I(3)], m);
+        a.vop2("v_lshrrev_b32", 12, I(1), 12);
+        a.vop3("v_add3_u32", 13, &[V(12), I(1), I(0)], m);
+        a.vop3("v_add3_u32", 14, &[V(12), I(2), I(0)], m);
+        a.vop2("v_lshlrev_b32", 13, I(10), 13);
+        a.vop2("v_lshlrev_b32", 14, I(20), 14);
+    }
     a.vop3("v_or3_b32", 12, &[V(12), V(13), V(14)], m);
-    exp(&mut a, 20, 1, true, [12, 0, 0, 0]);
+    exp(a, 20, 1, true, [12, 0, 0, 0]);
     // Vertices: corner v17 of primitive v15.
-    exec_below(&mut a, 0);
+    if lines {
+        a.sop2("s_lshl_b32", 20, S(22), I(16));
+        a.sop2("s_bfe_u64", EXEC, I(-1), S(20));
+    } else {
+        exec_below(a, 0);
+    }
     a.vop2("v_mul_u32_u24", 15, L(0x5556), 11);
     a.vop2("v_lshrrev_b32", 15, I(16), 15);
     a.vop2("v_mul_u32_u24", 16, I(3), 15);
     a.vop2("v_sub_u32", 17, V(11), 16);
+    if lines {
+        a.vop2("v_lshlrev_b32", 16, I(1), 15);
+    }
     a.vop2("v_lshlrev_b32", 16, I(2), 16);
-    for k in 0..3 {
+    for k in 0..if lines { 2 } else { 3 } {
         a.ds("ds_read_b32", 20 + k, 16, 0, 0, 4 * k);
     }
     a.sopp("s_waitcnt", 0);
+    if lines {
+        a.vop1("v_mov_b32", 22, V(21));
+    }
     a.vop3("v_bfe_u32", 23, &[V(20), I(0), I(3)], m);
     a.vop1("v_mov_b32", 26, L(3.0f32.to_bits()));
     a.vop1("v_mov_b32", 27, I(0));
@@ -164,11 +207,10 @@ fn back() -> Vec<u32> {
         a.vopc("v_cmp_eq_u32", I(corner), 17);
         a.vop2("v_cndmask_b32", v, MINUS_ONE_F, 26);
     }
-    exp(&mut a, 12, 0xF, false, [24, 25, 27, 28]);
-    exp(&mut a, 13, 0x4, true, [27, 27, 23, 27]);
-    exp(&mut a, 32, 0xF, false, [20, 21, 22, 20]);
+    exp(a, 12, 0xF, false, [24, 25, 27, 28]);
+    exp(a, 13, 0x4, true, [27, 27, 23, 27]);
+    exp(a, 32, 0xF, false, [20, 21, 22, 20]);
     a.end();
-    a.words()
 }
 
 /// v0, v1 barycentrics, v2, v3 the pixel, v4 ancillary; s[0:3] the output's V#, s4 the primitive mask.
@@ -264,8 +306,9 @@ fn run_with(case: &Case, multi: Option<[u64; 2]>) -> Result<Vec<u32>, String> {
     pair.resize(pair.len().next_multiple_of(64), 0xBF80_0000);
     let back_at = pair.len() as u64 * 4;
     pair.extend(back());
-    let es = copy(&pair, "run-draw program")?;
-    let gs = es + back_at;
+    let one = case.prim == 2;
+    let es = copy(&if one { merged() } else { pair }, "run-draw program")?;
+    let gs = if one { es } else { es + back_at };
     let ps = copy(&match case.pix { Pix::Store => pixel(), Pix::Word { mask } => pixel_word(mask) }, "run-draw pixel program")?;
     let word = matches!(case.pix, Pix::Word { .. });
     let size = LAYERS * SIDE * SIDE * 4;
@@ -355,8 +398,8 @@ fn run_with(case: &Case, multi: Option<[u64; 2]>) -> Result<Vec<u32>, String> {
     for &(at, v) in shader {
         packet(&mut cb, 0x76, &[at, v]);
     }
-    // (Subgroups of 4 primitives, 64 vertices.)
-    for (at, v) in [(0x242, case.prim), (0x24A, 0), (0x25B, 4 | 64 << 9)] {
+    // (Subgroups of 4 primitives, 64 vertices; 4 vertices, two lines.)
+    for (at, v) in [(0x242, case.prim), (0x24A, 0), (0x25B, 4 | if one { 4 } else { 64 } << 9)] {
         packet(&mut cb, 0x79, &[at, v]);
     }
     packet(&mut cb, 0x2F, &[1]);
@@ -510,18 +553,20 @@ mod tests {
 
     #[test]
     fn programs_decode_and_layers_differ() {
-        for (words, last) in [(front(), "s_setpc_b64"), (back(), "s_endpgm"), (pixel(), "s_endpgm"), (pixel_word(false), "s_endpgm"), (pixel_word(true), "s_endpgm")] {
+        for (words, last) in [(front(), "s_setpc_b64"), (back(), "s_endpgm"), (merged(), "s_endpgm"), (pixel(), "s_endpgm"), (pixel_word(false), "s_endpgm"), (pixel_word(true), "s_endpgm")] {
             let code = rdna::decode_program(&words).unwrap();
             assert!(code.iter().all(|i| i.name().is_some()));
             assert_eq!(code.last().unwrap().name(), Some(last));
         }
         assert_eq!((super::word_of([8, 9, 10]), super::word_of([11, 12, 13])), (0x28, 0x3B));
         for case in cases() {
+            // (Lines start at every second vertex: four of them reach every layer they can.)
+            let count = if case.prim == 2 { 4 } else { 7 };
             let mut layers: Vec<u32> = primitives(&case).iter().map(|t| t[0] & 7).collect();
-            assert_eq!(layers.len(), 7, "{}", case.name);
+            assert_eq!(layers.len(), count, "{}", case.name);
             layers.sort();
             layers.dedup();
-            assert_eq!(layers.len(), 7, "{}", case.name);
+            assert_eq!(layers.len(), count, "{}", case.name);
         }
     }
 

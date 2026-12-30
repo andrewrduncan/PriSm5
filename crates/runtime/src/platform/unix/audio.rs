@@ -2,6 +2,8 @@
 //! mixer retains its bounded grain queues; this backend keeps two device buffers queued.
 use sdl3::sys::audio::*;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 static READY: AtomicBool = AtomicBool::new(false);
 
 /// Called once on the main thread. SDL audio stays initialized until process exit because
@@ -67,26 +69,62 @@ impl Output {
     }
 }
 
+/// Frames mixed at a time: the smallest grain titles hand over (5.3 ms).
+const CHUNK: usize = 256;
+
+/// When the queue is refilled. The device takes a whole buffer at a time (1024 frames, 21 ms),
+/// and a console a grain at a time: refilled at once, a title that waits for each of its grains
+/// to be taken runs in steps of the device's buffer. (Jak and Daxter: The Lost Frontier keeps a
+/// PSP's time by them: 19 of its movie's 30 frames a second were shown.) So the chunks are taken
+/// evenly, a little faster than they play.
+struct Refill {
+    target: usize,
+    device: usize,
+    /// The next chunk's time, from any fixed start.
+    due: Duration,
+}
+impl Refill {
+    /// How long to wait before the next chunk is mixed, with `queued` frames in the queue at
+    /// `now`; none: it is wanted now.
+    fn wait(&mut self, queued: usize, now: Duration) -> Option<Duration> {
+        if queued >= self.target {
+            return Some(Duration::from_millis(1));
+        }
+        // (Less than a device buffer below the target: there is time.)
+        if queued + self.device >= self.target && now < self.due {
+            return Some(self.due - now);
+        }
+        let step = Duration::from_secs_f64(CHUNK as f64 / super::RATE as f64 * 15.0 / 16.0);
+        self.due = self.due.max(now.saturating_sub(step / 4)) + step;
+        None
+    }
+}
+
 pub fn run() -> Result<(), String> {
     loop {
         let channels = (super::OUT_CHANNELS.load(Ordering::Relaxed) as usize).clamp(2, 8);
         let generation = super::DEVICE_GEN.load(Ordering::Relaxed);
         let output = Output::new(channels)?;
-        let frames = 480;
+        let frames = CHUNK;
         // Keep at least two device buffers queued: the device takes a whole buffer at a time
         // (PipeWire's 1024-frame quantum is 21 ms), and a queue shorter than that is padded
         // with silence on every pull, which sounds choppy and robotic.
         let device_frames = output.device_frames();
-        let target_frames = (device_frames * 2).max(frames * 4);
+        let target_frames = (device_frames * 2).max(1920);
         super::LEGACY_BUFFER_FRAMES.store(target_frames + frames, Ordering::Relaxed);
-        let target_bytes = target_frames * channels * std::mem::size_of::<f32>();
+        let frame_bytes = channels * std::mem::size_of::<f32>();
+        let mut refill = Refill { target: target_frames, device: device_frames, due: Duration::ZERO };
+        let start = std::time::Instant::now();
         crate::info!("audio: SDL3 output, 48000 Hz, {channels} channels, device buffer {device_frames} frames, {:.1} ms queued", target_frames as f64 * 1000.0 / 48000.0);
         let mut buffer = vec![0f32; frames * channels];
         while super::OUT_CHANNELS.load(Ordering::Relaxed) as usize == channels && super::DEVICE_GEN.load(Ordering::Relaxed) == generation {
-            if output.queued()? < target_bytes {
-                super::mix_into(&mut buffer, frames, channels);
-                output.push(&buffer)?;
-            } else { std::thread::sleep(std::time::Duration::from_millis(1)); }
+            match refill.wait(output.queued()? / frame_bytes, start.elapsed()) {
+                None => {
+                    super::mix_into(&mut buffer, frames, channels);
+                    output.push(&buffer)?;
+                }
+                Some(d) => crate::thread::exact_sleep(d),
+            }
         }
     }
 }
@@ -126,4 +164,40 @@ pub fn smoke_test() -> Result<(), String> {
     let consumed = submitted.saturating_sub(output.queued()?);
     println!("SDL audio check complete: driver={driver} elapsed={:.3}s consumed_bytes={consumed}; queue consumption is not proof of audibility", started.elapsed().as_secs_f64());
     if consumed == 0 { Err("audio queue did not drain".into()) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A device that takes 1024 frames every 21.3 ms: it always finds them, and the chunks come
+    /// a few milliseconds apart, none in a burst.
+    #[test]
+    fn a_device_that_takes_much_at_once_is_refilled_evenly() {
+        let device = 1024;
+        let mut r = Refill { target: 2 * device, device, due: Duration::ZERO };
+        let us = Duration::from_micros;
+        let period = us(device as u64 * 1_000_000 / 48000);
+        let (mut queued, mut now, mut pull) = (0usize, Duration::ZERO, us(5000));
+        let mut taken = Vec::new();
+        while now < Duration::from_secs(4) {
+            if now >= pull {
+                assert!(queued >= device, "{queued} frames at {now:?}");
+                queued -= device;
+                pull += period;
+            }
+            match r.wait(queued, now) {
+                None => {
+                    queued += CHUNK;
+                    taken.push(now);
+                }
+                Some(d) => now += d.min(us(100)),
+            }
+        }
+        let steady = &taken[taken.len() / 2..];
+        for w in steady.windows(2) {
+            let gap = w[1] - w[0];
+            assert!(gap > us(3000) && gap < us(8000), "{gap:?}");
+        }
+    }
 }

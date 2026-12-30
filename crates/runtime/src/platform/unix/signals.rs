@@ -894,6 +894,7 @@ unsafe fn fatal(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_v
             line.write(fd);
         }
         report::fatal(rip, g[crate::platform::sys::REG_RSI as usize] as u64, &words[..n.max(0) as usize / 8], fd);
+        crate::log::flush_at_crash();
         libc::_exit(128 + signal);
     }
 }

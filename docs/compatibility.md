@@ -51,6 +51,7 @@ The screenshots are captures of PriSm5's own game window.
 | [Marvel's Spider-Man 2](#marvels-spider-man-2) † | PPSA08338 | 01.005.001 | **In game** | 2026-12-23 | RX 9070 XT | About 18, street (RX 9070 XT) |
 | [Resident Evil Requiem](#resident-evil-requiem) | PPSA31246 | 01.310.000 | **In game** | 2026-12-27 | RX 9070 XT, M4 Max | About 14 to 17, city street (RX 9070 XT) |
 | [Call of Duty: Modern Warfare 4](#call-of-duty-modern-warfare-4) | PPSA01649 | 01.113.000 | **In game** | 2026-12-27 | Radeon 8060S, RX 9070 XT | About 6, first mission (RX 9070 XT) |
+| [Jak and Daxter: The Lost Frontier](#jak-and-daxter-the-lost-frontier) † | PPSA14325 | 01.000.002 | **In game** | 2026-12-29 | M4 Max | 30, the first area; the game's own rate (M4 Max) |
 | [Street Fighter 6](#street-fighter-6) † | PPSA02633 | 01.000.034 | **Menus** | 2026-12-29 | M4 Max | About 54, from the start to mode select (M4 Max) |
 | [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-27 | RX 9070 XT, Radeon 8060S | About 14, opening scenes (RX 9070 XT) |
 | [SAROS](#saros) † | PPSA07631 | 01.005.002 | **Menus** | 2026-12-23 | RX 9070 XT | 60, language screen (RX 9070 XT) |
@@ -201,6 +202,16 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 - **Known problems:** the shop's ceiling has black patches, its floor is too bright, and it is too slow to really be played yet ([#68](https://github.com/andrewrduncan/PriSm5/issues/68)). On a first start it can stop once the mission has loaded; a second start runs. It has lost the graphics card in some test runs.
 - **What has improved:** the giant pieces that covered the picture are gone, so is the dark block at the lower right, and the products in the shop have their colours.
 - **Builds:** `71b44509` (2026-12-27).
+
+### Jak and Daxter: The Lost Frontier
+
+<img src="images/games/jak-and-daxter-the-lost-frontier-1.jpg" alt="Jak and Daxter: The Lost Frontier: the first area" width="400"> <img src="images/games/jak-and-daxter-the-lost-frontier-2.jpg" alt="Jak and Daxter: The Lost Frontier: the scene before it" width="400">
+
+- **What it is:** a PS5 release that runs the 2009 PSP game in Sony's own PSP emulator, with the films replaced by HD ones.
+- **How far it gets:** the opening film, the title screen, the first scene and the first area. Moving, jumping, fighting and the camera work. Nothing after the first area was tried.
+- **Frame rate:** a steady 30 fps in the first area on the M4 Max, the PSP game's own rate (2026-12-29).
+- **Controls:** the left half of the touchpad is SELECT, the right half START. In a film, START pauses it and Triangle then skips it.
+- **Linux and Windows:** not tried yet.
 
 ### Street Fighter 6
 

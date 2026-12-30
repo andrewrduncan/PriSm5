@@ -712,7 +712,9 @@ sysv! {
             before: CLOSED_FLIPS.load(std::sync::atomic::Ordering::Relaxed),
             process_time: 0,
             tsc: 0,
-            flip_arg: 0,
+            // (No flip yet, as `current`: Jak and Daxter: The Lost Frontier waits for a flip event
+            // while the last flip is number 0, its first command buffer's, and never drew.)
+            flip_arg: -1,
             submit_tsc: 0,
             current: -1,
             last_flip_vblank: 0,
@@ -1405,7 +1407,7 @@ mod close_tests {
             before: 0,
             process_time: 0,
             tsc: 0,
-            flip_arg: 0,
+            flip_arg: -1,
             submit_tsc: 0,
             current: -1,
             last_flip_vblank: 0,
@@ -1414,6 +1416,10 @@ mod close_tests {
             vblank_tsc: 0,
             gamma: 1.0,
         });
+        // Before any flip, neither the last flip nor the buffer shown is number 0.
+        let mut status = [0u64; 16];
+        assert_eq!(unsafe { super::sceVideoOutGetFlipStatus(1, status.as_mut_ptr().cast()) }, 0);
+        assert_eq!((status[0], status[3] as i64, status[7] as i32), (0, -1, -1));
         assert_eq!(super::close_port(2), super::ERR_INVALID_HANDLE); // not our handle
         assert_eq!(super::close_port(1), 0);
         assert!(super::PORT.lock().is_none()); // the next open finds it free

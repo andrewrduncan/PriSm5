@@ -786,7 +786,7 @@ pub struct Spec {
     /// (sceAgcFuseShaderHalves: an export stage's front half and a geometry back half, its own
     /// code linked in at that offset); 0 none. The front half ends with `s_setpc_b64 s[6:7]`, the
     /// address the hardware gives merged stages (a text program), so s[6:7] start as the
-    /// back half's address.
+    /// back half's address. [`MERGED`]: a geometry stage whose halves are one program already.
     pub fused_back: u32,
     /// A pass of a tessellated draw ([`tess::Tess`] packed; 0: none): the merged LS-HS program
     /// as a compute stage or the domain program as a vertex stage, with the console's input
@@ -1698,6 +1698,10 @@ impl Spec {
         }
     }
 }
+
+/// [`Spec::fused_back`] of a geometry stage compiled as one program (no offset a back half can lie
+/// at): it takes its vertices and counts its output as a joined pair does, with nothing to join.
+pub const MERGED: u32 = 1;
 
 /// Spill slots of a stage without LDS (`T::spill_var`): one dword per
 /// 128 bytes of LDS address (a spill slot holds a dword per lane, 128 bytes
@@ -7190,7 +7194,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         };
         tr.set_sreg(spec.user_base as u32 + i, v)?;
     }
-    if spec.fused_back != 0 {
+    if spec.fused_back > MERGED {
         let (lo, hi) = pc_address(&mut tr, spec.fused_back)?;
         tr.set_sreg(6, lo)?;
         tr.set_sreg(7, hi)?;

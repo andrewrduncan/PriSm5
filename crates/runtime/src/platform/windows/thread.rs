@@ -104,6 +104,11 @@ pub fn short_sleep(d: std::time::Duration) {
     ::platform::thread::short_sleep(d, crate::gpu::tune::timer_sleep);
 }
 
+/// A title's sleep (`short_sleep` is on a high-resolution timer already).
+pub fn exact_sleep(d: std::time::Duration) {
+    short_sleep(d);
+}
+
 #[inline]
 pub fn sleep_or_wake(d: std::time::Duration, waker: &Waker) -> bool {
     ::platform::thread::sleep_or_wake(d, waker, crate::gpu::tune::timer_sleep)
