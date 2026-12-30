@@ -889,9 +889,13 @@ mod tests {
             rebind(&plan, &bindings),
             Some((vec![expected[1].clone(), expected[0].clone()], 1))
         );
+        // One the program writes goes by pages only where the backend takes such stores, and one it
+        // uses with atomics nowhere (`holes::fits`).
         plan.resources[0].written = true;
-        assert!(rebind(&plan, &bindings).is_none(), "a buffer the program writes is never read so");
-        plan.resources[0].written = false;
+        assert_eq!(rebind(&plan, &bindings).is_some(), crate::gpu::holes::written_too());
+        plan.resources[0].atomic = true;
+        assert!(rebind(&plan, &bindings).is_none(), "atomics are never made by pages");
+        (plan.resources[0].written, plan.resources[0].atomic) = (false, false);
         // One nothing is bound for has no instruction: left out, and found again by the analysis.
         let mut with = plan.resources[0].clone();
         (with.runtime, with.written) = (true, false);
