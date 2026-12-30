@@ -10617,11 +10617,13 @@ mod seen_views_tests {
 /// `BindingKind::CubeFacesArray`), its images added to `images` (once a command: `seen`); None
 /// when one is not there. An entry of other samples than the declaration stays the dummy, as in
 /// the locked lookup (`images::table_entry_bound`).
-fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, count: u32, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews) -> Option<Vec<hal::ImageBinding>> {
+fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, count: u32, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews, spare: &mut Vec<Vec<hal::ImageBinding>>) -> Option<Vec<hal::ImageBinding>> {
     let (dim, class) = spec_image(spec, i)?;
     let dim = if faces { rdna::translate::ImageDim::D2Array } else { dim };
     let none = hal::image_binding(super::images::dummy_hit((dim, class))?);
-    let mut infos = vec![none; count as usize];
+    let mut infos = spare.pop().unwrap_or_default();
+    infos.clear();
+    infos.resize(count as usize, none);
     for (info, t) in infos.iter_mut().zip(entries) {
         if let Some(t) = t.as_ref().filter(|t| super::images::table_entry_bound(t, dim)) {
             let want = table_view_dim(dim, t);
@@ -10629,7 +10631,11 @@ fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, count: u32, e
                 let (view, image) = super::images::view_hit(t, want, frame)?;
                 images.push(image);
                 Some(view)
-            })?;
+            });
+            let Some(view) = view else {
+                spare.push(infos);
+                return None;
+            };
             *info = hal::image_binding(view);
         }
     }
@@ -10719,6 +10725,9 @@ struct Bound {
     /// Image arrays: image tables (sampled), storage images bound per mip
     /// level.
     img_arrays: Vec<(u32, hal::DescKind, Vec<hal::ImageBinding>)>,
+    /// Lists of image arrays bound before, for the next ones (at most `SPARE_ARRAYS`): some 3,600
+    /// new ones a frame in GTA VI.
+    spare_arrays: Vec<Vec<hal::ImageBinding>>,
     /// Guest ranges the stage writes.
     writes: Vec<(u64, u64)>,
     /// Guest ranges its buffer bindings only read (unbounded pointers to
@@ -10808,6 +10817,57 @@ fn a_stage_bound_in_parts_keeps_the_order_of_its_bindings() {
         assert!(parts.image_keys() == whole.image_keys());
         parts.clear_images();
         assert!(parts.imgs.is_empty() && parts.img_arrays.is_empty());
+        // Its arrays' lists are kept for the next ones, no more than so many and none too long.
+        assert_eq!(parts.spare_arrays.len(), bindings.len().min(SPARE_ARRAYS));
+        for n in 0..2 * SPARE_ARRAYS {
+            parts.img_arrays.push((n as u32, hal::DescKind::SampledImage, vec![info(); 4]));
+        }
+        parts.clear_images();
+        assert_eq!(parts.spare_arrays.len(), SPARE_ARRAYS);
+        whole.clear_images();
+        whole.spare_arrays.clear();
+        whole.img_arrays.push((0, hal::DescKind::SampledImage, Vec::with_capacity(SPARE_LEN + 1)));
+        whole.clear_images();
+        assert!(whole.spare_arrays.is_empty() && whole.img_arrays.is_empty());
+    }
+
+    /// Race: the bindings of a stage's 16 tables in new lists and in those of the stage before.
+    #[test]
+    #[ignore = "a race of two ways, for the numbers; run alone"]
+    fn race_of_new_and_kept_binding_lists() {
+        let none = hal::image_binding(hal::ImageView::default());
+        let mut lot = 0x1232u64;
+        for len in [16usize, 64] {
+            let (mut faster, mut all) = (0, [Vec::new(), Vec::new()]);
+            for _ in 0..24 {
+                lot = lot.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+                let mut took = [0.0; 2];
+                for way in if lot >> 63 == 0 { [0, 1] } else { [1, 0] } {
+                    let mut b = Bound::default();
+                    let at = std::time::Instant::now();
+                    for _ in 0..20_000 {
+                        for n in 0..16 {
+                            let l = if way == 0 {
+                                vec![none; std::hint::black_box(len)]
+                            } else {
+                                let mut l = b.spare_arrays.pop().unwrap_or_default();
+                                l.clear();
+                                l.resize(std::hint::black_box(len), none);
+                                l
+                            };
+                            b.img_arrays.push((n, hal::DescKind::SampledImage, l));
+                        }
+                        std::hint::black_box(&b.img_arrays);
+                        if way == 0 { b.img_arrays.clear() } else { b.clear_arrays() }
+                    }
+                    took[way] = at.elapsed().as_nanos() as f64 / 320_000.0;
+                    all[way].push(took[way]);
+                }
+                faster += (took[1] < took[0]) as u32;
+            }
+            all.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+            println!("RACE bindings, {len} entries: new list {:.0} ns a table, kept {:.0} (medians), kept faster in {faster} of 24", all[0][12], all[1][12]);
+        }
     }
 }
 
@@ -10824,11 +10884,22 @@ pub fn bind_split_line() -> String {
 
 type ImageKeys = (Vec<(u32, hal::DescKind, [u64; 3])>, Vec<(u32, hal::DescKind, Vec<[u64; 3]>)>, [Vec<hal::Image>; 3], usize);
 
+/// Lists a `Bound` keeps for its next image arrays, and the longest one kept (a table that has not
+/// grown binds 64).
+const SPARE_ARRAYS: usize = 32;
+const SPARE_LEN: usize = 256;
+
 impl Bound {
+    /// Forgets its image arrays, whose lists serve the next ones.
+    fn clear_arrays(&mut self) {
+        let room = SPARE_ARRAYS.saturating_sub(self.spare_arrays.len());
+        self.spare_arrays.extend(self.img_arrays.drain(..).map(|e| e.2).filter(|l| l.capacity() <= SPARE_LEN).take(room));
+    }
+
     /// Forgets the images and samplers bound so far.
     fn clear_images(&mut self) {
         self.imgs.clear();
-        self.img_arrays.clear();
+        self.clear_arrays();
         self.images.clear();
         self.stored.clear();
         self.linear_stores.clear();
@@ -26212,7 +26283,7 @@ impl Exec {
         }
         b.bufs.clear();
         b.imgs.clear();
-        b.img_arrays.clear();
+        b.clear_arrays();
         b.writes.clear();
         b.reads.clear();
         b.gds = false;
@@ -32898,10 +32969,15 @@ impl Exec {
                         done_tables
                             .iter()
                             .find(|&&(j, f, at)| f == faces && bound.img_arrays[at].2.len() == b.count as usize && spec_image(&found.tr.spec, j) == spec_image(&found.tr.spec, i) && matches!(found.resources.get(j), Some(Resolved::ImageTable(e)) if e == entries))
-                            .map(|&(_, _, at)| bound.img_arrays[at].2.clone())
+                            .map(|&(_, _, at)| {
+                                let mut infos = bound.spare_arrays.pop().unwrap_or_default();
+                                infos.clear();
+                                infos.extend_from_slice(&bound.img_arrays[at].2);
+                                infos
+                            })
                             .or_else(|| {
                                 BindClock::mark(&mut clk, 13);
-                                let r = table_hits(&found.tr.spec, i, faces, b.count, entries, frame, &mut bound.images, &mut seen);
+                                let r = table_hits(&found.tr.spec, i, faces, b.count, entries, frame, &mut bound.images, &mut seen, &mut bound.spare_arrays);
                                 BindClock::mark(&mut clk, 14);
                                 r
                             })
@@ -33096,7 +33172,7 @@ impl Exec {
                             // (From this thread's memos when all its entries are there, as above; each
                             // entry's samples checked there as below.)
                             if memo_in_lock && !part && super::tune::table_views() {
-                                if let Some(infos) = b.kind_resource().and_then(|i| table_hits(&found.tr.spec, i, matches!(b.kind, BindingKind::CubeFacesArray(_)), b.count, entries, frame, &mut bound.images, &mut seen_in_lock)) {
+                                if let Some(infos) = b.kind_resource().and_then(|i| table_hits(&found.tr.spec, i, matches!(b.kind, BindingKind::CubeFacesArray(_)), b.count, entries, frame, &mut bound.images, &mut seen_in_lock, &mut bound.spare_arrays)) {
                                     if profiling_on() {
                                         LOCKED_MEMO_HITS[1].fetch_add(1, Ordering::Relaxed);
                                     }
