@@ -394,6 +394,8 @@ fn coordinate() {
     work.1.notify_all();
 }
 
+/// The builds that hold the title, and those without a proof that they are needed: for the
+/// background lane, however many (`before_play::Why::BackgroundGuess`).
 pub(super) fn split_inventory(jobs:Vec<super::before_play::Ahead>)->(Vec<super::before_play::Ahead>,Vec<super::before_play::Ahead>) {
     jobs.into_iter().partition(|a|!a.background_only())
 }
@@ -505,7 +507,7 @@ fn worker(work: &Work, threads: usize, number: usize) {
         let (kind, key) = job.fingerprint();
         let phase=match job.why {
             super::before_play::Why::Recorded=>"job-recorded",
-            super::before_play::Why::Guess|super::before_play::Why::BackgroundGuess=>"job-guess",
+            super::before_play::Why::BackgroundGuess=>"job-guess",
             super::before_play::Why::Second=>"job-secondary",
         };
         let trace = super::buildtrace::begin(phase, kind, key, job.words);

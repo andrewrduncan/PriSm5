@@ -108,6 +108,20 @@ pub(super) fn told(text: &str) -> std::collections::HashMap<u64, (bool, Vec<Seen
     out
 }
 
+/// The graphics pipelines `text`'s whole lines name, of this build's preparation rules.
+pub(super) fn told_graphics(text: &str) -> HashSet<GfxRecipe> {
+    text.lines()
+        .filter_map(|l| {
+            let (h, line) = l.strip_prefix("U ")?.split_once(' ')?;
+            let rest = line.strip_prefix("G ")?;
+            if u64::from_str_radix(h, 16).ok()? != fnv64(line.as_bytes()) || gfx_rules(line).is_some_and(|n| n != crate::gpu::compbench::PREPARATION_RULES) {
+                return None;
+            }
+            parse_gfx(rest)
+        })
+        .collect()
+}
+
 /// Appends the versions first used since the last call.
 pub(crate) fn flush() {
     if !on() {
@@ -181,11 +195,18 @@ mod tests {
         let used = told(&(line(w, false) + &line(w, true) + &line(k, false)));
         let one = vec![Seen::told(&spec)];
         assert!(used[&w] == (true, one.clone()) && used[&k] == (false, one.clone()));
-        assert!(used_or(used.get(&k), false, Vec::new()) == one, "not the unbatched and whole forms too");
-        assert!(used_or(used.get(&k), true, Vec::new()).is_empty(), "the other form's are not this one's");
-        // The list says that both wait: what was used in that form stays, the other goes.
+        assert!(used_or(used.get(&k), false, Vec::new()) == (one, true), "not the unbatched and whole forms too");
+        let made_too = |spec: &rdna::translate::Spec| Seen { rsrc2: 32, ..Seen::told(spec) };
+        let made = vec![made_too(&spec)];
+        assert!(used_or(used.get(&k), true, made.clone()) == (made.clone(), false), "the other form's are not this one's");
+        assert!(used_or(None, false, made.clone()) == (made, false), "made is not used");
         load();
         USED.lock().get_or_insert_with(Default::default).extend(used);
+        // Its made versions stay behind the used one, as guesses; without a record all are.
+        let both = [made_too(&spec), Seen::told(&spec)];
+        assert!(used_first(k, both.to_vec()) == vec![(both[1].clone(), true), (both[0].clone(), false)]);
+        assert!(used_first(k + 1, both.to_vec()).iter().all(|(_, proven)| !proven));
+        // The list says that both wait: what was used in that form stays, the other goes.
         forget_plain(w);
         forget_plain(k);
         let left = USED.lock().as_ref().map(|m| (m.contains_key(&w), m.contains_key(&k)));
