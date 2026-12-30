@@ -1859,6 +1859,12 @@ impl<'a> Reader<'a> {
     /// apart from each other, and asking for each was a sixth of its graphics thread.
     fn picks_unchanged(&mut self, m: &RecordPicks) -> bool {
         #[cfg(test)]
+        if !DEFER_PICK_COUNT.with(|c| c.get()) { return self.picks_unchanged_loop::<false>(m); }
+        self.picks_unchanged_loop::<true>(m)
+    }
+
+    fn picks_unchanged_loop<const DEFER: bool>(&mut self, m: &RecordPicks) -> bool {
+        #[cfg(test)]
         let _validation_part = lean::resource_part(16);
         if !super::tune::picks_span() || super::tune::fast_read() != 1 {
             return self.unchanged(&m.reads, &m.words);
@@ -1867,7 +1873,12 @@ impl<'a> Reader<'a> {
         for r in &m.runs {
             let reads = &m.reads[at..r.end];
             at = r.end;
-            let n: usize = reads.iter().map(|r| (r.1 / 4) as usize).sum();
+            // The clear fast proof does not need this count. Only forwarding fallback does.
+            let counted = if DEFER { None } else {
+                #[cfg(test)]
+                let _count_part = lean::resource_part(19);
+                Some(reads.iter().map(|r| (r.1 / 4) as usize).sum::<usize>())
+            };
             #[cfg(test)]
             let mapping_part = lean::resource_part(17);
             let clear = self.readable(r.lo, r.hi - r.lo) && self.fwd.clear_of(r.lo, r.hi);
@@ -1881,6 +1892,11 @@ impl<'a> Reader<'a> {
                     None => return false,
                 },
                 _ => {
+                    let n = counted.unwrap_or_else(|| {
+                        #[cfg(test)]
+                        let _count_part = lean::resource_part(19);
+                        reads.iter().map(|r| (r.1 / 4) as usize).sum()
+                    });
                     let Some((want, after)) = words.split_at_checked(n) else { return false };
                     if !self.unchanged(reads, want) {
                         return false;
@@ -2082,6 +2098,8 @@ fn read_runs(reads: &[(u64, u64)]) -> Vec<ReadRun> {
 /// Whether guest memory holds `words` at `reads` (all of it readable); the words left over.
 #[cfg(test)]
 thread_local! { pub(super) static DIRECT_PICKS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
+#[cfg(test)]
+thread_local! { pub(super) static DEFER_PICK_COUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
 
 fn same_words<'w>(reads: &[(u64, u64)], words: &'w [u32]) -> Option<&'w [u32]> {
     #[cfg(test)]
@@ -2123,6 +2141,41 @@ mod read_run_tests {
         let v = read_runs(&[(0x1000, 4), (0x1040, 4), (0x800, 8), (far, 4), (far + 64, 4)]);
         assert_eq!(v, [ReadRun { lo: 0x800, hi: 0x1044, end: 3 }, ReadRun { lo: far, hi: far + 68, end: 5 }]);
         assert!(read_runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn deferred_count_preserves_clear_and_fallback_proofs() {
+        let mem: Vec<u32> = (0..64).map(|i| i * 17 + 3).collect();
+        let base = mem.as_ptr() as u64;
+        let reads = vec![(base, 8), (base + 160, 12)];
+        let expected = vec![mem[0], mem[1], mem[40], mem[41], mem[42]];
+        for fallback in [false, true] {
+            for length in 0..=expected.len() + 1 {
+                for mismatch in [None, Some(0), Some(4)] {
+                    let mut words = expected.clone();
+                    words.resize(length, 99);
+                    if let Some(i) = mismatch.filter(|&i| i < words.len()) { words[i] ^= 1; }
+                    let mut proof = RecordPicks { key: Vec::new(), runs: read_runs(&reads), reads: reads.clone(), words, picks: Vec::new() };
+                    if fallback { proof.runs[0].lo = 0; }
+                    let answers = [false, true].map(|defer| {
+                        let mut rd = Reader::new(0);
+                        rd.spans[0] = (base, base + 172);
+                        if fallback {
+                            // A run's broad span need not be mapped although each read is.
+                            // Force that refusal without reading outside either live buffer range.
+                            rd.spans[0] = (base, base + 8);
+                            rd.spans[1] = (base + 160, base + 172);
+                            assert!(!rd.readable(proof.runs[0].lo, proof.runs[0].hi));
+                        }
+                        let result = if defer { rd.picks_unchanged_loop::<true>(&proof) }
+                                     else { rd.picks_unchanged_loop::<false>(&proof) };
+                        (result, rd.reads, rd.words, rd.unread)
+                    });
+                    assert_eq!(answers[0], answers[1], "fallback={fallback} length={length} mismatch={mismatch:?}");
+                    assert_eq!(answers[1].0, length >= expected.len() && mismatch.is_none());
+                }
+            }
+        }
     }
 
     #[test]
@@ -13317,4 +13370,20 @@ fn a_table_asked_for_ahead_answers_the_same() {
     let (off, on) = (answer(0), answer(1));
     assert_eq!(off, on);
     assert_eq!(on.0.iter().map(|t| t.map(|t| t[0])).collect::<Vec<_>>(), [Some(0x1_0028), Some(0x1_0003), Some(0x1_0011), None]);
+}
+
+#[cfg(test)]
+pub(super) fn profile_pick_shapes() -> [usize; 4] {
+    let mut out = [0; 4];
+    for shard in &GROUP_PICKS {
+        let g = shard.lock();
+        for entry in g.map.values() {
+            let reads = &entry.read.reads;
+            out[0] += 1;
+            out[1] += (!reads.is_empty() && reads.iter().all(|r| r.1 == 4)) as usize;
+            out[2] += reads.len();
+            out[3] += reads.iter().filter(|r| r.1 == 4).count();
+        }
+    }
+    out
 }
