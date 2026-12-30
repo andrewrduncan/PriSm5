@@ -7577,6 +7577,10 @@ fn user_deps(plan: &rdna::analysis::Plan) -> u32 {
     for l in &plan.loads {
         walk_ptr(&l.ptr, &mut m);
     }
+    // (Where a learned texture table's entries count from, read as the draw is recorded.)
+    for p in plan.table_bases.values() {
+        walk(p, &mut m);
+    }
     m
 }
 
