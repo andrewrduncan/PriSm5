@@ -9437,7 +9437,7 @@ pub fn atomic64_status() -> String {
 }
 
 /// The key a translation is kept under in `TRANSLATIONS` (what `translated` made its own from).
-fn kept_key(t: &Translated) -> (u64, u64) {
+pub(super) fn kept_key(t: &Translated) -> (u64, u64) {
     let plan_key = t.program_hash ^ (t.spec.user_sgprs as u64) << 48 ^ (t.spec.user_base as u64) << 56;
     (plan_key, (plan_key ^ t.key).rotate_right(1))
 }

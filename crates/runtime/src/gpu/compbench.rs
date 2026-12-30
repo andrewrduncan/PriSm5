@@ -1381,7 +1381,26 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         let key=super::shaders::key_for_spec(p.0,&p.2);
         Work{id:reconcile::compute_id(key),pipeline:Some(('c',key)),value:Item::Compute(p)}
     }).chain(recipes.drain(..).filter_map(|r|super::precompile::recipe_entry_id(r.0).map(|id|Work{id,pipeline:None,value:Item::Graphics(r)}))).collect();
-    let plan=reconcile::plan(wanted);
+    let plan=reconcile::plan_checked(wanted,|w| {
+        #[cfg(gpu_vulkan)]
+        { super::pcache::check_binaries(|| {
+            let (ok,key)=match &w.value {
+                Item::Compute((h,code,spec,_))=>{
+                    let Ok(input)=super::shaders::prepared_code(code,*h,spec.clone()) else{return false};
+                    let key=input.key();
+                    let Ok((_,o))=prepare_compute(code,*h,spec) else{return false};
+                    (o.ready(),Some(('c',key)))
+                },
+                Item::Graphics((i,_))=>{
+                    let (o,k)=super::exec::with_ahead_key(||super::precompile::prepare_gfx_outcome(*i));
+                    (o.ready(),k.map(|k|('g',k)))
+                }
+            };
+            ok&&key.is_some_and(|k|super::before_play::note_prepared(w.id,k))
+        }) }
+        #[cfg(not(gpu_vulkan))]
+        { let _=w;false }
+    });
     let (held,quarantined)=(plan.ready,plan.failed);
     for item in plan.missing {match item {Item::Compute(p)=>progs.push(p),Item::Graphics(r)=>recipes.push(r)}}
     // (`DS_PREPARE_RECENT=1`: only the compute pipelines recent sessions used (`pipeuse::recent`,

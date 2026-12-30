@@ -1783,6 +1783,10 @@ fn run_gfx_result(i: usize, keep_ok: bool, full: bool) -> super::compbench::Prep
         }
         Ok(made)
     })();
+    #[cfg(gpu_vulkan)]
+    if super::pcache::checking_binaries() {
+        return if matches!(made,Ok(Some(_)))&&!skipped.get(){Outcome::Hit}else{Outcome::Skipped};
+    }
     let outcome = match &made {
         Ok(Some(true)) => Outcome::Built,
         Ok(Some(false)) if !translations_only && !skipped.get() => Outcome::Hit,

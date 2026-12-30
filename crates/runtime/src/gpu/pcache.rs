@@ -37,6 +37,29 @@ mod one_maker;
 mod presence;
 pub(super) use presence::{presence_scope, snapshot as presence_snapshot, prepared_rows as prepared_receipt_rows};
 
+thread_local! {
+    static BINARY_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_CREATION: std::cell::Cell<Option<(char,u64,u64)>> = const { std::cell::Cell::new(None) };
+}
+/// Check the current create-info against explicit stored binaries, never a source compile.
+pub(super) fn checking_binaries() -> bool { BINARY_CHECK.with(|v| v.get()) }
+pub(super) fn check_binaries<T>(f: impl FnOnce()->T) -> T {
+    struct Reset(bool,Option<(char,u64,u64)>);
+    impl Drop for Reset { fn drop(&mut self) {
+        BINARY_CHECK.with(|v|v.set(self.0)); LAST_CREATION.with(|v|v.set(self.1));
+    }}
+    let _reset=Reset(BINARY_CHECK.with(|v|v.replace(true)),LAST_CREATION.with(|v|v.replace(None)));
+    f()
+}
+fn creation_for(key:(char,u64))->Option<u64> {
+    LAST_CREATION.with(|v|v.get()).filter(|&(k,n,_)|(k,n)==key).map(|(_,_,fp)|fp)
+}
+pub(super) fn binary_candidates() -> bool {
+    crate::gpu::hal::ready() && ctx().pbin.is_some() && BIN_DIR.get().is_some_and(|d|
+        std::fs::read_dir(d).is_ok_and(|mut r|r.any(|e|e.is_ok_and(|e|e.path().extension().is_some_and(|x|x=="pb")))))
+}
+
+
 use super::vk::ctx;
 use ash::vk;
 use std::path::{Path, PathBuf};
@@ -210,6 +233,8 @@ pub(super) fn preparation_activity() -> (u64, u64) {
 }
 
 fn reuse_record(kind: char, key: u64, fp: u64, outcome: &str, ms: f64) {
+    if matches!(outcome,"source"|"hit") { LAST_CREATION.with(|v|v.set(Some((kind,key,fp)))); }
+
     PREPARATION_ACTIVITY.with(|activity| {
         let (built, hits) = activity.get();
         activity.set((built + u64::from(outcome == "source"), hits + u64::from(outcome == "hit")));
@@ -838,10 +863,10 @@ pub fn stored_cheap(kind: char, key: u64) -> bool {
     }
 }
 
-/// Preparation skips what the store holds for this driver and contract (`stored_cheap`),
-/// and makes again binaries left by another.
+/// Preparation skips only a current producer or replay attestation; a compatible
+/// file header alone cannot certify today's shader output.
 pub(super) fn stored_for_precompile(kind: char, key: u64) -> bool {
-    stored_cheap(kind, key)
+    !checking_binaries() && presence::known_prepared((kind,key))
 }
 
 /// A preparation hint only. Replay still validates the fingerprint, checksum and binary parts.
@@ -1558,6 +1583,7 @@ fn create_pipeline(
     source_time: Option<&std::cell::Cell<std::time::Duration>>,
     create: impl Fn(Via) -> Result<vk::Pipeline, String>,
 ) -> Result<vk::Pipeline, String> {
+    let mode = if checking_binaries() { CreateMode::Probe } else { mode };
     // (A probe compiles nothing and must not wait for a compile.)
     if mode == CreateMode::Probe {
         return create_pipeline_now(kind, key, fp, mode, source_time, create);
@@ -1581,6 +1607,8 @@ fn create_pipeline_now(
     create: impl Fn(Via) -> Result<vk::Pipeline, String>,
 ) -> Result<vk::Pipeline, String> {
     let create = |via: Via<'_>| {
+        // Do not rely on cache-control support or a driver interpreting its fail flag.
+        if checking_binaries() && via.binaries.is_none() { return Err(COMPILE_REQUIRED.into()); }
         // (An ask of the driver's own cache, `fail_on_compile`, compiles nothing: its
         // PIPELINE_COMPILE_REQUIRED is no compile failure. Until the 0.1.10 merge's fix every
         // such miss was journaled as a failed compile, and the pipeline never made again.)
@@ -1674,7 +1702,7 @@ fn create_pipeline_now(
     };
     let mut path = BIN_DIR.get().map(|dir| dir.join(format!("{kind}{key:016x}.pb")));
     // The cheaper live form first, for a pipeline the store holds (`cheap_first`).
-    if cheap_first() && !NO_CHEAP.load(Ordering::Relaxed) && path.as_ref().is_some_and(|p| p.exists()) && !sim_refuse() {
+    if !checking_binaries() && super::admission::preparation().is_none() && cheap_first() && !NO_CHEAP.load(Ordering::Relaxed) && path.as_ref().is_some_and(|p| p.exists()) && !sim_refuse() {
         let t = std::time::Instant::now();
         CREATING.fetch_add(1, Ordering::Relaxed);
         let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None, fail_on_compile: true });
@@ -1793,7 +1821,10 @@ fn create_pipeline_now(
                     PB[0].fetch_add(1, Ordering::Relaxed);
                     PB[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     reuse_record(kind, key, fp, "hit", t.elapsed().as_secs_f64() * 1000.0);
-                    if let Some(u) = &used { touch_later(u); }
+                    if let Some(u) = &used {
+                        if checking_binaries() { presence::replayed(u,fp); }
+                        touch_later(u);
+                    }
                     return Ok(pipe);
                 }
                 Err(e) => {

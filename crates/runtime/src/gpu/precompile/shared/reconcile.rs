@@ -68,10 +68,8 @@ pub(crate) fn compute_id(translation_key:u64)->u64 {
     crate::gpu::shaders::hash_words(&[0x63524543,translation_key as u32,(translation_key>>32)as u32])
 }
 pub(crate) fn missing<V>(wanted:Vec<Work<V>>)->Vec<V> { plan(wanted).missing }
-pub(crate) fn plan<V>(wanted:Vec<Work<V>>)->Difference<V> {
-    if wanted.is_empty(){return Difference{missing:Vec::new(),ready:0,failed:0,duplicates:0};}
-    let start=std::time::Instant::now();
-    let cpu=crate::gpu::buildtrace::cpu_ns();
+fn states<V>(wanted:&[Work<V>])->std::collections::HashMap<u64,Present> {
+    if wanted.is_empty(){return std::collections::HashMap::new();}
     let ids:Vec<_>=wanted.iter().map(|w|w.id).collect();
     let native=crate::gpu::before_play::pipeline_snapshot();
     let logical=crate::gpu::before_play::present_many_in(&ids,native.as_ref());
@@ -91,10 +89,58 @@ pub(crate) fn plan<V>(wanted:Vec<Work<V>>)->Difference<V> {
             else if !super::guard::runtime_allows(w.id){Present::Failed}else{Present::Missing};
         ready.insert(w.id,state);
     }
+    ready
+}
+pub(crate) fn plan<V>(wanted:Vec<Work<V>>)->Difference<V> {
+    if wanted.is_empty(){return finish(wanted,std::collections::HashMap::new());}
+    let start=std::time::Instant::now();let cpu=crate::gpu::buildtrace::cpu_ns();
+    let ready=states(&wanted);
+    let plan=finish(wanted,ready);
+    log_difference(&plan,start,cpu);
+    plan
+}
+fn finish<V>(wanted:Vec<Work<V>>,ready:std::collections::HashMap<u64,Present>)->Difference<V> {
     let entries=wanted.into_iter().map(|w|Entry{key:w.id,shader:(),value:w.value}).collect();
-    let plan=difference(entries,|id|ready.get(id).copied().unwrap_or(Present::Missing));
+    difference(entries,|id|ready.get(id).copied().unwrap_or(Present::Missing))
+}
+fn log_difference<V>(plan:&Difference<V>,start:std::time::Instant,cpu:Option<u64>) {
     let cpu=cpu.zip(crate::gpu::buildtrace::cpu_ns()).map(|(a,b)|b.saturating_sub(a).to_string()).unwrap_or_else(||"unknown".into());
     crate::info!("shader reconcile: {} missing, {} present, {} quarantined, {} duplicate entries; comparison {:.3} ms; cpu_ns={cpu}",plan.missing.len(),plan.ready,plan.failed,plan.duplicates,start.elapsed().as_secs_f64()*1000.0);
+}
+/// Current code/settings are supplied by the caller; no old receipt or filename can
+/// replace checking their actual native creation contract.
+pub(crate) fn plan_checked<V:Sync>(wanted:Vec<Work<V>>,check:impl Fn(&Work<V>)->bool+Sync)->Difference<V> {
+    if wanted.is_empty(){return finish(wanted,std::collections::HashMap::new());}
+    let start=std::time::Instant::now();let cpu=crate::gpu::buildtrace::cpu_ns();
+    let mut ready=states(&wanted);
+    #[cfg(gpu_vulkan)]
+    if crate::gpu::pcache::binary_candidates() && std::env::var("DS_TRANSLATION_REUSE").as_deref()!=Ok("0") {
+        let mut seen=HashSet::new();
+        let pending:Vec<_>=wanted.iter().filter(|w|ready.get(&w.id)==Some(&Present::Missing)&&seen.insert(w.id)).collect();
+        let cpus=std::thread::available_parallelism().map_or(1,|n|n.get());
+        let memory=crate::gpu::compile::available_memory();
+        let workers=cpus.min(64).min(memory.map_or(1,|bytes|(bytes.saturating_sub(4<<30)/(1536<<20)).max(1) as usize)).min(pending.len());
+        let next=std::sync::atomic::AtomicUsize::new(0);
+        let done=parking_lot::Mutex::new(Vec::new());
+        let began=std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {scope.spawn(||loop {
+                let i=next.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                let Some(w)=pending.get(i) else{break};
+                // A process crash while translating/replaying must retain its begun
+                // note. A returned cache miss is a completed check, not a bad shader.
+                let checked=super::guard::run_runtime(w.id,||check(w),|_|true).unwrap_or(false);
+                if checked{done.lock().push(w.id);}
+            });}
+        });
+        let done=done.into_inner();
+        crate::info!("shader revalidation: {} current contracts checked on {workers} workers, {} finished pipelines adopted, {:.3}s; source compilation forbidden",pending.len(),done.len(),began.elapsed().as_secs_f64());
+        for id in done {ready.insert(id,Present::Ready);}
+    }
+    #[cfg(not(gpu_vulkan))]
+    let _=check;
+    let plan=finish(wanted,ready);
+    log_difference(&plan,start,cpu);
     plan
 }
 
