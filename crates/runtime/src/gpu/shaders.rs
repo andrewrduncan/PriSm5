@@ -11276,6 +11276,8 @@ fn r128_table_keeps_the_final_sixteen_byte_descriptor() {
 /// none, and the dimension and format that lead it. `res_dim`: `Resource::dim`; `stop`: as
 /// `TableShape::stop`.
 fn table_picks_of(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, stop: bool) -> (Vec<Option<Tsharp>>, Option<(ImageDim, u16)>) {
+    #[cfg(test)]
+    let _filter_part = lean::resource_part(12);
     let ImageFacts { keyed, sampled, dim: inst, mixed } = facts;
     let want_class = sampled.then_some(rdna::translate::NumClass::Float);
     // `mixed`: a table read in several dimensions (lights' projected textures, cubes and
@@ -11363,6 +11365,8 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
     if let Some(p) = picked.filter(|_| super::tune::table_ahead()) {
         ask_ahead(tbase + res.layout.first() as u64, p);
     }
+    #[cfg(test)]
+    let table_read_part = lean::resource_part(11);
     let mut read = Vec::with_capacity(n as usize);
     let mut null = true;
     // (Keyed by its instructions where they address it only as 2D or only as a 2D
@@ -11396,6 +11400,8 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
     if keyed == Some(ImageDim::D2) && inst == ImageDim::D1 {
         note_dim0_table(&read, i, addr);
     }
+    #[cfg(test)]
+    drop(table_read_part);
     let (mut entries, first) = table_picks_of(read, res.dim, facts, stop);
     // An index past the bound entries reads 0 and not the last one's texture. (GTA VI's
     // people, with entry 63 of its array a depth image of two channels, had yellow
