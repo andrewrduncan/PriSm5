@@ -3333,6 +3333,7 @@ mod tests {
     }
     #[test]
     fn used_versions_do_not_drag_unused_siblings_into_background_work() {
+        load();
         let h=0x5eed_0b5e_7e57_0001;
         let used=Seen {rsrc2:0x84,local:[8,8,1],wave64:false,resources:vec![ResSpec::Global],batched:false,learn:Learn::No,partial:Some(false)};
         let unused=Seen {partial:Some(true),..used.clone()};
