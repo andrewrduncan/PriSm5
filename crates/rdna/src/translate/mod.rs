@@ -1236,6 +1236,12 @@ pub mod tr_set {
     pub const RELATIVE_MIXED: u32 = 1 << 24;
     /// Reference path for relative registers, independent of GIVEN and the session default.
     pub const RELATIVE_ARRAYS: u32 = 1 << 25;
+    /// Programs that test rays in arithmetic take the walk paths of those with the device's
+    /// instruction ([`super::bvh::walk_paths`]), independent of GIVEN.
+    pub const WALK_PATHS: u32 = 1 << 26;
+    /// The ray test in arithmetic finds a box node's second half by the first one's look-up
+    /// ([`super::bvh::whole_nodes`]), independent of GIVEN.
+    pub const WHOLE_NODES: u32 = 1 << 27;
 }
 
 thread_local! {
@@ -1482,6 +1488,12 @@ impl Spec {
         }
         if self.tr_set & tr_set::TABLE_DIM_KEYS != 0 {
             0x5442_4c32_u32.hash(state);
+        }
+        if self.tr_set & tr_set::WALK_PATHS != 0 {
+            (0x5254_5041_u32, bvh::paths()).hash(state);
+        }
+        if self.tr_set & tr_set::WHOLE_NODES != 0 {
+            0x5254_4e4f_u32.hash(state);
         }
         if native_waves() {
             0x0a71_4e3a_u32.hash(state);
@@ -3081,6 +3093,8 @@ pub(crate) struct T<'a> {
     pub base: Option<Word>,
     /// The ray intersection function, once an instruction calls it (`bvh`).
     pub bvh_fn: Option<bvh::BvhFn>,
+    /// Whether the program tests rays ([`bvh::tests_rays`]).
+    pub tests_rays: bool,
     /// The f64 operations made of integers ([`softf64`]) this program calls.
     f64_fns: softf64::Functions,
     /// [`BVH_SET`]'s import, once an instruction uses it.
@@ -6546,6 +6560,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         zero_addr: None,
         base: None,
         bvh_fn: None,
+        tests_rays: bvh::tests_rays(code),
         f64_fns: Default::default(),
         bvh_set: None,
         bvh_lists: if bvh::list_end(spec) { bvh::list_reads(code) } else { Default::default() },
@@ -13025,6 +13040,50 @@ pub(crate) mod tests {
         let tests = module.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ExtInst && i.operands[0] == set);
         assert_eq!(tests.map(|i| i.operands.len()).collect::<Vec<_>>(), [2 + 6; 4]);
         assert_eq!(module.functions.len(), 2);
+    }
+
+    /// `tr_set::WALK_PATHS` and `WHOLE_NODES` in a program that tests rays in arithmetic: a FLAT access
+    /// skips the page table where every lane's address is in an aperture (as many branches as with
+    /// the card's test), each bit has its key, the modules are valid, and a program without rays is
+    /// translated as before.
+    #[test]
+    fn walk_paths_of_an_arithmetic_walk() {
+        // flat_load_dword v2, v[0:1]; scratch_load_dword v3, v0, off (scratch then has an
+        // aperture); image_bvh64_intersect_ray v[0:3], v[16:27], s[28:31]; s_endpgm.
+        let flat = [0x37 << 26 | (crate::asm::opcode(crate::tables::FLAT, "flat_load_dword") as u32) << 18, 2 << 24 | 0x7D << 16];
+        let scratch = [0x37 << 26 | (crate::asm::opcode(crate::tables::SCRATCH, "scratch_load_dword") as u32) << 18 | 1 << 14, 3 << 24 | 0x7D << 16];
+        let ray = [0x3C << 26 | (0xE7 & 0x7F) << 18 | 1 << 12 | 0xF << 8 | 1, 7 << 16 | 16];
+        let made = |parts: &[&[u32]], spec: &Spec| {
+            let mut words: Vec<u32> = parts.concat();
+            words.push(0xBF81_0000);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            translate(&code, &plan, spec).unwrap().spirv
+        };
+        let branches = |parts: &[&[u32]], spec: &Spec| {
+            let m = rspirv::dr::load_words(&made(parts, spec)).unwrap();
+            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::BranchConditional).count()
+        };
+        let with = |bits: u32| Spec { tr_set: bits, ..cs_spec([32, 1, 1]) };
+        let hw = Spec { bvh_hw: true, ..with(0) };
+        let adds = |spec: &Spec| branches(&[&flat, &scratch, &ray], spec) - branches(&[&scratch, &ray], spec);
+        let plain = branches(&[&flat, &scratch], &with(0)) - branches(&[&scratch], &with(0));
+        assert_eq!(adds(&with(0)), plain);
+        assert_eq!(adds(&with(tr_set::WALK_PATHS)), adds(&hw));
+        assert!(adds(&hw) > plain);
+        let key = |spec: &Spec| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            spec.hash(&mut h);
+            h.finish()
+        };
+        let both = tr_set::WALK_PATHS | tr_set::WHOLE_NODES;
+        let keys: std::collections::HashSet<u64> = [0, tr_set::WALK_PATHS, tr_set::WHOLE_NODES, both].map(|b| key(&with(b))).into();
+        assert_eq!(keys.len(), 4);
+        for bits in [tr_set::WALK_PATHS, tr_set::WHOLE_NODES, both] {
+            spirv_val(&made(&[&flat, &scratch, &ray], &with(bits))).unwrap();
+            assert_eq!(made(&[&flat, &scratch], &with(bits)), made(&[&flat, &scratch], &with(0)), "no rays: as before");
+        }
     }
 
     /// Reads of leaf lists are the 64-bit loads without an offset between a loop's start and end

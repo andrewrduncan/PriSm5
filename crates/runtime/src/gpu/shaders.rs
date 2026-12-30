@@ -5726,7 +5726,7 @@ fn table_policy_set(set: u32, on: bool) -> u32 {
 /// bit and nothing else (scalar reads included).
 fn set_in_force(asked: u32) -> u32 {
     use rdna::translate::tr_set as bit;
-    if asked & bit::GIVEN == 0 { 0 } else { asked & !bit::RETIRED }
+    if asked & bit::GIVEN == 0 { asked & (bit::WALK_PATHS | bit::WHOLE_NODES) } else { asked & !bit::RETIRED }
 }
 
 #[cfg(test)]

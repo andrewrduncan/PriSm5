@@ -53,6 +53,31 @@ pub(crate) fn paths() -> u32 {
     *PATHS.get_or_init(|| std::env::var("DS_RT_PATHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3))
 }
 
+/// [`paths`] as program `tr` takes them: with the device's instruction all of them; tested in
+/// arithmetic those of 1 and 2 where the spec asks for it (`tr_set::WALK_PATHS`; both ways read the
+/// same bytes, they look less up); 0 for programs that test no rays.
+pub(crate) fn walk_paths(tr: &super::T) -> u32 {
+    if tr.spec.bvh_hw {
+        paths()
+    } else if tr.tests_rays && tr.spec.tr_set & super::tr_set::WALK_PATHS != 0 {
+        paths() & 3
+    } else {
+        0
+    }
+}
+
+/// Whether the arithmetic test reads a box node of 128 bytes by one look-up in the page table: the
+/// table's entry of the node's page and the next one come in one load, which says whether the second
+/// half lies behind the first for the GPU too. Where it does not, it is looked up as before.
+fn whole_nodes(tr: &super::T) -> bool {
+    tr.spec.tr_set & super::tr_set::WHOLE_NODES != 0
+}
+
+/// Whether `code` tests rays (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`).
+pub(crate) fn tests_rays(code: &[Inst]) -> bool {
+    code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")))
+}
+
 /// Whether a leaf entry that is not there ends its list (`DS_BVH_LIST_END=1`). GTA VI's leaves are
 /// lists of 8 bytes an entry, a node pointer and a word whose top bit marks the last. A ray in a
 /// tree that is not mapped, or sent outside its own by a damaged child pointer, onto memory that
@@ -347,7 +372,20 @@ pub(super) fn emit_function(tr: &mut T) -> R<()> {
         // Every node kind's first 64 bytes; a page the guest does not map answers as a miss (and
         // is reported, so that it is mapped from then on).
         let mut mapped = tr.bool_c(true);
-        let head = load_rows(tr, addr, 4, &mut mapped)?;
+        let (head, behind) = if whole_nodes(tr) {
+            let (dev, there, on) = pt_translate_on(tr, addr)?;
+            let z = zero_page(tr)?;
+            let at = e(tr.b.select(u64t, None, there, dev, z))?;
+            mapped = there;
+            // (Only a node in a page's last 64 bytes reaches the next page.)
+            let (low, last) = (tr.u64c(0xFFF), tr.u64c(0xFC0));
+            let low = e(tr.b.bitwise_and(u64t, None, addr, low))?;
+            let inner = e(tr.b.i_not_equal(b, None, low, last))?;
+            let behind = e(tr.b.logical_or(b, None, inner, on))?;
+            (rows_at(tr, at, 0, 4)?, Some((at, behind)))
+        } else {
+            (load_rows(tr, addr, 4, &mut mapped)?, None)
+        };
         let absent = e(tr.b.logical_not(b, None, mapped))?;
         report_miss(tr, absent, addr)?;
         let tri = e(tr.b.u_less_than_equal(b, None, kind, k3))?;
@@ -364,7 +402,18 @@ pub(super) fn emit_function(tr: &mut T) -> R<()> {
                 if !half {
                     let k64 = tr.u64c(64);
                     let a = e(tr.b.i_add(u64t, None, addr, k64))?;
-                    rows.extend(load_rows(tr, a, 3, &mut all)?);
+                    if let Some((at, behind)) = behind {
+                        let next = e(tr.b.i_add(u64t, None, at, k64))?;
+                        let v = either(tr, behind, &[u64t, b], &mut |_| Ok(vec![next, mapped]), &mut |tr| {
+                            let v4u = tr.t.v4u;
+                            let (p, there) = guest_ptr(tr, a, v4u)?;
+                            Ok(vec![e(tr.b.convert_ptr_to_u(u64t, None, p))?, there])
+                        })?;
+                        all = v[1];
+                        rows.extend(rows_at(tr, v[0], 0, 3)?);
+                    } else {
+                        rows.extend(load_rows(tr, a, 3, &mut all)?);
+                    }
                 }
                 let r = boxes(tr, &rows, half, &ray, sorted, all)?;
                 ok(tr.b.store(result, r, None, []))
@@ -391,11 +440,17 @@ fn load_rows(tr: &mut T, addr: Word, n: u32, mapped: &mut Word) -> R<Vec<Word>> 
     let (u64t, v4u, b) = (tr.t.u64, tr.t.v4u, tr.t.bool_);
     let (first, ok_) = guest_ptr(tr, addr, v4u)?;
     *mapped = e(tr.b.logical_and(b, None, *mapped, ok_))?;
-    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, v4u);
     let at = e(tr.b.convert_ptr_to_u(u64t, None, first))?;
+    rows_at(tr, at, 0, n)
+}
+
+/// Rows `from`..`n` of four dwords at device address `at`.
+fn rows_at(tr: &mut T, at: Word, from: u32, n: u32) -> R<Vec<Word>> {
+    let (u64t, v4u) = (tr.t.u64, tr.t.v4u);
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, v4u);
     let (ma, ops) = aligned(16);
     let mut rows = Vec::new();
-    for k in 0..n {
+    for k in from..n {
         let q = tr.u64c(16 * k as u64);
         let a = e(tr.b.i_add(u64t, None, at, q))?;
         let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
