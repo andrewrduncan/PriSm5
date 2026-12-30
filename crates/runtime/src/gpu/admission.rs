@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub(super) const START_FREE: u64 = 5 << 30;
 const HARD_FREE: u64 = 4 << 30;
 const BASE: u64 = 32 << 20;
+const LIVE_MEMORY_WAIT: Duration = Duration::from_millis(100);
 
 pub(super) fn enabled() -> bool {
     #[cfg(test)]
@@ -178,6 +179,7 @@ struct Waiting {
     cap: usize,
     name: String,
     live_floor: Option<u64>,
+    ahead: bool,
 }
 #[derive(Default)]
 struct State {
@@ -189,17 +191,21 @@ struct State {
 }
 impl State {
     fn first_fit(&self, free: Option<u64>, full: bool) -> Option<u64> {
-        let live_waits = self.waiting.iter().any(|w| w.live_floor.is_some());
-        self.waiting
-            .iter()
-            .filter(|w| !live_waits || w.live_floor.is_some())
+        let ready_live = |w: &Waiting| w.live_floor.is_some_and(|floor| free.is_some_and(|f| f >= floor));
+        let live_ready = self.waiting.iter().any(ready_live);
+        let candidates = self.waiting.iter()
+            .filter(|w| !pressure() || !w.ahead)
+            // A memory-starved live request cannot prevent smaller live work. Once its
+            // floor is met, bar new compiles until it can run alone; oldest ready one first.
+            .filter(|w| !live_ready || ready_live(w))
             .filter(|w| !self.exclusive && (w.words <= SAFE_WORDS || self.active == 0))
             .filter(|w| self.active < if full { w.cap } else { 1 })
             .filter(|w| match w.live_floor {
                 Some(floor) => self.active == 0 && free.is_some_and(|f| f >= floor),
                 None => self.budget.fits(w.bytes, free),
-            })
-            .min_by_key(|w| (std::cmp::Reverse(w.rank), std::cmp::Reverse(w.words), w.id))
+            });
+        if live_ready { candidates.min_by_key(|w| w.id) }
+        else { candidates.min_by_key(|w| (std::cmp::Reverse(w.rank), std::cmp::Reverse(w.words), w.id)) }
             .map(|w| w.id)
     }
 }
@@ -236,7 +242,13 @@ impl Drop for Permit {
         s.budget.observe(resident());
         s.budget.finish(self.bytes);
         s.active -= 1;
-        if self.exclusive { s.exclusive = false; }
+        if self.exclusive {
+            s.exclusive = false;
+            if s.active == 0 && !s.waiting.iter().any(|w| w.live_floor.is_some())
+                && available_memory().is_some_and(|f| f > HARD_FREE) {
+                PRESSURE.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
         WAKE.notify_all();
     }
 }
@@ -261,6 +273,7 @@ pub(super) fn enter_named(words: usize, cap: usize, rank: usize, measured: bool,
         cap,
         name: crate::log::thread_name(),
         live_floor,
+        ahead: preparation().is_some(),
     });
     if live_floor.is_some() { memory_short(); }
     let mut warned = false;
@@ -271,7 +284,7 @@ pub(super) fn enter_named(words: usize, cap: usize, rank: usize, measured: bool,
         if free.is_some_and(|f| f < HARD_FREE) { memory_short(); }
         if let Some(floor) = live_floor {
             if !warned && !free.is_some_and(|f| f >= floor) {
-                crate::warn!("live native build: program {program:#018x}, {words} native words deferred for memory (available {} MiB, need {} MiB); retained and retried", free.unwrap_or(0) >> 20, floor >> 20);
+                crate::warn!("live native build: program {program:#018x}, {words} native words deferred for memory (available {} MiB, need {} MiB); bounded wait then retry at use", free.unwrap_or(0) >> 20, floor >> 20);
                 warned = true;
             }
         }
@@ -283,7 +296,15 @@ pub(super) fn enter_named(words: usize, cap: usize, rank: usize, measured: bool,
         if s.first_fit(free, held() || preparation().is_none()) == Some(id) {
             break;
         }
-        WAKE.wait_for(&mut s, Duration::from_millis(50));
+        // This path is synchronous on a draw/dispatch command processor. Do not hold its
+        // whole frame indefinitely for unavailable memory: the same version retries at use.
+        if live_floor.is_some_and(|floor| !free.is_some_and(|f| f >= floor))
+            && began.elapsed() >= LIVE_MEMORY_WAIT {
+            s.waiting.retain(|w| w.id != id);
+            WAKE.notify_all();
+            return Err(defer());
+        }
+        WAKE.wait_for(&mut s, Duration::from_millis(10));
     }
     s.waiting.retain(|w| w.id != id);
     s.active += 1;
@@ -362,46 +383,68 @@ mod tests {
     use super::*;
     static POLICY_TEST: Mutex<()> = Mutex::new(());
     #[test]
-    fn live_required_builds_admit_and_retry_without_losing_the_waiter() {
+    fn live_required_builds_admit_and_memory_deferral_retries_at_the_next_use() {
         let _lock = POLICY_TEST.lock();
         for (measured, initial, later) in [(true, 13u64 << 30, None), (false, 12 << 30, None), (true, 3 << 30, Some(13 << 30)), (false, 3 << 30, Some(12 << 30))] {
             let free = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(initial));
-            let input = free.clone();
-            let (sent, result) = std::sync::mpsc::channel();
-            let child = std::thread::spawn(move || {
-                TEST_FREE.with(|f| *f.borrow_mut() = Some(input));
-                let permit = enter_named(2_069_912, 1, 4, measured, 0x1234);
-                assert!(permit.is_ok(), "required work is never discarded for transient memory pressure");
-                assert!(pressure());
-                drop(permit);
-                sent.send(()).unwrap();
-                TEST_FREE.with(|f| *f.borrow_mut() = None);
-            });
+            TEST_FREE.with(|f| *f.borrow_mut() = Some(free.clone()));
+            let began = Instant::now();
+            let first = enter_named(2_069_912, 1, 4, measured, 0x1234);
             if let Some(later) = later {
-                assert!(result.recv_timeout(Duration::from_millis(100)).is_err(), "3 GiB defers without dropping the live request");
-                assert!(STATE.lock().waiting.iter().any(|w| w.live_floor.is_some()));
-                new_set();
-                assert!(pressure(), "a new wave must not restart preparation while live work waits");
+                assert!(first.as_ref().is_err_and(|e| is_deferred(e)));
+                assert!(began.elapsed() < Duration::from_secs(1), "drawing must return a retryable skip, not freeze on memory");
+                assert!(STATE.lock().waiting.is_empty());
                 free.store(later, std::sync::atomic::Ordering::Release);
-                WAKE.notify_all();
+                drop(enter_named(2_069_912, 1, 4, measured, 0x1234).expect("same version retries on memory recovery"));
+            } else {
+                drop(first.expect("required live build fits"));
             }
-            result.recv_timeout(Duration::from_secs(2)).expect("the same required build resumes when memory fits");
-            child.join().unwrap();
+            assert!(!pressure(), "completed large work returns memory pressure to normal");
             assert_eq!(STATE.lock().active, 0);
-            assert!(STATE.lock().waiting.is_empty());
-            new_set();
+            TEST_FREE.with(|f| *f.borrow_mut() = None);
         }
     }
     #[test]
-    fn live_large_waiter_stops_preparation_and_runs_alone() {
+    fn seven_gib_allows_twenty_small_live_calls_then_large_resumes_at_thirteen() {
+        let _lock = POLICY_TEST.lock();
+        let free = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(7 << 30));
+        TEST_FREE.with(|f| *f.borrow_mut() = Some(free.clone()));
+        let input = free.clone();
+        let large = std::thread::spawn(move || {
+            TEST_FREE.with(|f| *f.borrow_mut() = Some(input));
+            enter_named(2_069_912, 1, 4, true, 0x1234).map(drop)
+        });
+        let until = Instant::now() + Duration::from_secs(1);
+        while !STATE.lock().waiting.iter().any(|w| w.live_floor.is_some()) && !large.is_finished() {
+            assert!(Instant::now() < until, "large live request queued");
+            std::thread::yield_now();
+        }
+        for _ in 0..20 { drop(enter_named(100, 16, 4, true, 0x5678).expect("small live work must not wait for the large memory floor")); }
+        free.store(13 << 30, std::sync::atomic::Ordering::Release);
+        WAKE.notify_all();
+        let first = large.join().unwrap();
+        if let Err(e) = first {
+            assert!(is_deferred(&e), "only a bounded memory skip may return");
+            drop(enter_named(2_069_912, 1, 4, true, 0x1234).expect("large version retries at thirteen GiB"));
+        }
+        assert!(!pressure());
+        assert!(STATE.lock().waiting.is_empty());
+        TEST_FREE.with(|f| *f.borrow_mut() = None);
+    }
+    #[test]
+    fn live_large_waiter_blocks_new_calls_only_when_its_memory_floor_is_met() {
+        let _lock = POLICY_TEST.lock();
+        memory_short();
         let mut s = State::default();
-        s.waiting.push(Waiting { id: 1, bytes: 10 << 30, words: 2_069_912, rank: 4, cap: 1, name: String::new(), live_floor: Some(live_floor(2_069_912, true)) });
-        s.waiting.push(Waiting { id: 2, bytes: 64 << 20, words: 100, rank: 4, cap: 16, name: String::new(), live_floor: None });
+        s.waiting.push(Waiting { id: 1, bytes: 10 << 30, words: 2_069_912, rank: 4, cap: 1, name: String::new(), live_floor: Some(live_floor(2_069_912, true)), ahead: false });
+        s.waiting.push(Waiting { id: 2, bytes: 64 << 20, words: 100, rank: 4, cap: 16, name: String::new(), live_floor: None, ahead: false });
+        s.waiting.push(Waiting { id: 3, bytes: 64 << 20, words: 200, rank: 5, cap: 16, name: String::new(), live_floor: None, ahead: true });
+        for _ in 0..20 { assert_eq!(s.first_fit(Some(7 << 30), true), Some(2)); }
         s.active = 1;
-        assert_eq!(s.first_fit(Some(13 << 30), true), None, "in-flight compilers finish, no further preparation starts");
+        assert_eq!(s.first_fit(Some(13 << 30), true), None, "ready large work bars new calls until alone");
         s.active = 0;
-        assert_eq!(s.first_fit(Some(3 << 30), true), None);
-        assert_eq!(s.first_fit(Some(13 << 30), true), Some(1));
+        assert_eq!(s.first_fit(Some(13 << 30), true), Some(1), "ready large work goes next, no starvation");
+        new_set();
     }
     #[test]
     fn newly_measured_large_classes_keep_four_gib_with_a_sixteen_gib_budget() {
@@ -422,13 +465,13 @@ mod tests {
         let n = need(2_069_912, false);
         assert!(n >= 16 << 30, "old 512 B/word bound is disproven");
         let mut s = State::default();
-        s.waiting.push(Waiting { id: 7, bytes: n, words: 2_069_912, rank: 0, cap: 16, name: String::new(), live_floor: None });
+        s.waiting.push(Waiting { id: 7, bytes: n, words: 2_069_912, rank: 0, cap: 16, name: String::new(), live_floor: None, ahead: false });
         s.active = 1;
         assert_eq!(s.first_fit(Some(64 << 30), true), None, "large must wait for every native call");
         s.active = 0;
         assert_eq!(s.first_fit(Some(64 << 30), true), Some(7));
         s.exclusive = true;
-        s.waiting.push(Waiting { id: 8, bytes: 64 << 20, words: 100, rank: 4, cap: 16, name: String::new(), live_floor: None });
+        s.waiting.push(Waiting { id: 8, bytes: 64 << 20, words: 100, rank: 4, cap: 16, name: String::new(), live_floor: None, ahead: false });
         assert_eq!(s.first_fit(Some(64 << 30), true), None, "no small call goes beside a large call");
         assert!(!s.budget.fits(n, Some(16 << 30)), "a 16 GiB machine retains the 4 GiB reserve");
     }
@@ -525,7 +568,7 @@ mod tests {
                 words: 0,
                 rank: 0,
                 cap: 16,
-                name: String::new(), live_floor: None,
+                name: String::new(), live_floor: None, ahead: false,
             });
         }
         assert_eq!(s.first_fit(Some(START_FREE + (64 << 20)), true), Some(1));
@@ -538,8 +581,8 @@ mod tests {
     #[test]
     fn largest_fitting_native_work_goes_first_and_caps_do_not_block_other_work() {
         let mut s = State::default();
-        s.waiting.push(Waiting { id: 0, bytes: 64 << 20, words: 100, rank: 0, cap: 16, name: String::new(), live_floor: None });
-        s.waiting.push(Waiting { id: 1, bytes: 2 << 30, words: 1000, rank: 0, cap: 16, name: String::new(), live_floor: None });
+        s.waiting.push(Waiting { id: 0, bytes: 64 << 20, words: 100, rank: 0, cap: 16, name: String::new(), live_floor: None, ahead: false });
+        s.waiting.push(Waiting { id: 1, bytes: 2 << 30, words: 1000, rank: 0, cap: 16, name: String::new(), live_floor: None, ahead: false });
         assert_eq!(s.first_fit(Some(20 << 30), true), Some(1));
         assert_eq!(s.first_fit(Some(START_FREE), true), Some(0));
         s.active = 2; s.waiting[1].cap = 2;
