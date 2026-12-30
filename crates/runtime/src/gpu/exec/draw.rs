@@ -3094,7 +3094,7 @@ fn gfx_pipe_once(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push
     // A panic must not leave the threads waiting for it blocked.
     let r = match stored {
         Some(x) => Ok(x),
-        None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gfx_pipe_create(key, hkey, vs, ps, push_mode, created))).unwrap_or_else(|_| Err("pipeline creation panicked".to_string())),
+        None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::super::admission::for_waiters(&flight.wanted, || gfx_pipe_create(key, hkey, vs, ps, push_mode, created)))).unwrap_or_else(|_| Err("pipeline creation panicked".to_string())),
     };
     *flight.done.lock() = Some(r.clone());
     flight.cv.notify_all();

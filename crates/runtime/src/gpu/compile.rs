@@ -1153,6 +1153,11 @@ impl Rank {
     }
 }
 
+/// The calling thread's rank at the doors of the compiler.
+pub(super) fn own_rank() -> usize {
+    Rank::of(&crate::log::thread_name()) as usize
+}
+
 // Vulkan's extra urgent compile keeps the measured estimate and reserve, including the
 // conservative second accounting of compiles already under way. Unknown room cannot bypass.
 fn beside_room(held: u64, need: u64, free: Option<u64>) -> bool {
