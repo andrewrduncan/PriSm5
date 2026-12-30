@@ -36436,6 +36436,6 @@ fn ranges_mapped_whole_are_remembered_until_a_change_touches_them() {
         }
         println!("{bytes:#x} | {threads} | {:.2} | {:.2} | {won}", took[0], took[1]);
     }
-    assert!(super::tune::set("whole_runs", 0));
+    assert!(super::tune::set("whole_runs", 1));
     (0..m).for_each(|i| put(i, None));
 }

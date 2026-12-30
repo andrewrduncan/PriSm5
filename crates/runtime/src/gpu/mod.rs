@@ -385,7 +385,7 @@ pub mod tune {
         Tunable { name: "room_textures", env: "DS_ROOM_TEXTURES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "htile_marks", env: "DS_HTILE_MARKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "order_stamps", env: "DS_ORDER_STAMPS", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "whole_runs", env: "DS_WHOLE_RUNS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "whole_runs", env: "DS_WHOLE_RUNS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
