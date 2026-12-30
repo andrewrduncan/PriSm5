@@ -11270,11 +11270,22 @@ fn descriptor_choices(raw: Vec<[u32; 8]>, res_dim: u8, facts: ImageFacts) -> Res
     Ok((entries, dim, class, order.unwrap_or(0)))
 }
 
+/// Asks for the T#s at `offsets` from `first` ahead of their reads (`tune table_ahead`). A table's
+/// picks lie apart (GTA VI: 427 places read for a stage), so each read waited for memory by itself.
+fn ask_ahead(first: u64, offsets: &[u32]) {
+    for &o in offsets {
+        crate::hostarch::ask_line(::platform::guestspace::host(first + o as u64));
+    }
+}
+
 /// A read-only image table's entries, from `tbase` (`picked`: at those offsets, else `n` from
 /// `tstride` apart) as `prepare` binds them, and the dimension and number class of its view: one
 /// loop for the full path and the lean lane (the same reads in the same order).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: usize, tbase: u64, tstride: u64, n: u64, stop: bool, cut: bool, picked: Option<&[u32]>, facts: ImageFacts, addr: u64, stage: Stage) -> Result<(Vec<Option<Tsharp>>, ImageDim, rdna::translate::NumClass), String> {
+    if let Some(p) = picked.filter(|_| super::tune::table_ahead()) {
+        ask_ahead(tbase + res.layout.first() as u64, p);
+    }
     let mut read = Vec::with_capacity(n as usize);
     let mut null = true;
     // (Keyed by its instructions where they address it only as 2D or only as a 2D
@@ -13008,4 +13019,104 @@ fn a_guess_takes_the_learned_lists_its_tables_need() {
 #[test]
 fn a_header_without_a_dispatch_modifier_leaves_the_wave_size_open() {
     assert_eq!((object_wave64(0), object_wave64(0x8001), object_wave64(0x0001)), (None, Some(false), Some(true)));
+}
+
+/// Race of `tune table_ahead` alone: 8 threads make tables of 12 T#s picked from textures of three
+/// sizes in all, from ones the processor's caches hold to ones they do not; off and on in turns.
+/// Both must answer the same.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "a race; run alone"]
+fn race_table_ahead() {
+    use rdna::analysis::{Prov, Resource};
+    crate::hle::kernel::time::init();
+    crate::mem::reserve_guest_range().unwrap();
+    const MOST: u64 = 1 << 23;
+    let base = crate::mem::GUEST_BASE + 0x1000_0000;
+    let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ;
+    crate::mem::MEM.lock().map(base, MOST * 32, crate::mem::VmaKind::Internal, prot, 0, 0, "textures").unwrap();
+    for i in 0..MOST {
+        let at = ::platform::guestspace::host(base + i * 32) as *mut [u32; 8];
+        unsafe { at.write_volatile([0x1_0000 + i as u32, 56 << 20, 0, 9 << 28 | 0xFAC, 0, 0, 0, 0]) };
+    }
+    let res = Resource { kind: ResKind::ImageTable, dwords: vec![Prov::Const(0); 4], written: false, read: true, formatted: false, atomic: false, table: None,
+        extent: None, layout: Default::default(), dim: 1, runtime: false, open: false, picked: false };
+    let facts = ImageFacts { keyed: Some(ImageDim::D2), sampled: true, dim: ImageDim::D2, mixed: false };
+    let race = |on: bool, count: u64| -> f64 {
+        super::tune::set("table_ahead", on as u64);
+        let sum = parking_lot::Mutex::new(0.0);
+        std::thread::scope(|s| {
+            for n in 0..8u64 {
+                let (sum, res) = (&sum, &res);
+                s.spawn(move || {
+                    const ROUNDS: u64 = 30_000;
+                    let (mut x, mut ns) = (n * 0x1234_5678_9ABC + 0xF00D + count, 0u64);
+                    let mut rd = Reader::new(0);
+                    for r in 0..ROUNDS {
+                        if r % 8 == 0 {
+                            rd = Reader::new(0);
+                        }
+                        let list: [u32; 12] = std::array::from_fn(|_| {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            ((x >> 20) % count * 32) as u32
+                        });
+                        let t = std::time::Instant::now();
+                        let (e, ..) = table_entries(&mut rd, res, 0, base, 32, 12, false, true, Some(&list), facts, 0, Stage::Fragment).unwrap();
+                        ns += t.elapsed().as_nanos() as u64;
+                        assert!(e.iter().zip(&list).all(|(e, l)| e.is_some_and(|t| t.raw[0] == 0x1_0000 + l / 32)), "the same textures");
+                    }
+                    *sum.lock() += ns as f64 / ROUNDS as f64 / 8.0;
+                });
+            }
+        });
+        sum.into_inner()
+    };
+    println!("textures in all | off, ns a table of 12 | on | pairs won");
+    for count in [1u64 << 12, 1 << 17, 1 << 20, MOST] {
+        race(true, count);
+        let (mut v, mut won) = ([0.0; 2], 0);
+        for p in 0..6 {
+            let mut r = [0.0; 2];
+            for on in if p % 2 == 0 { [0, 1] } else { [1, 0] } {
+                r[on] = race(on == 1, count);
+                v[on] += r[on] / 6.0;
+            }
+            won += (r[1] < r[0]) as u32;
+        }
+        println!("{} KiB | {:.0} | {:.0} | {won} of 6", count * 32 / 1024, v[0], v[1]);
+    }
+    super::tune::set("table_ahead", 1);
+}
+
+/// Asking ahead changes no answer (`tune table_ahead`): the same entries and the same reads, also
+/// of a table that names memory nothing is mapped at, which is asked for without a fault.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_table_asked_for_ahead_answers_the_same() {
+    use rdna::analysis::{Prov, Resource};
+    crate::hle::kernel::time::init();
+    crate::mem::reserve_guest_range().unwrap();
+    let base = crate::mem::GUEST_BASE + 0x3000_0000;
+    let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ;
+    crate::mem::MEM.lock().map(base, crate::mem::PAGE, crate::mem::VmaKind::Internal, prot, 0, 0, "textures").unwrap();
+    for i in 0..64 {
+        let at = ::platform::guestspace::host(base + i * 32) as *mut [u32; 8];
+        unsafe { at.write_volatile([0x1_0000 + i as u32, 56 << 20, 0, 9 << 28 | 0xFAC, 0, 0, 0, 0]) };
+    }
+    let res = Resource { kind: ResKind::ImageTable, dwords: vec![Prov::Const(0); 4], written: false, read: true, formatted: false, atomic: false, table: None,
+        extent: None, layout: Default::default(), dim: 1, runtime: false, open: false, picked: false };
+    let facts = ImageFacts { keyed: Some(ImageDim::D2), sampled: true, dim: ImageDim::D2, mixed: false };
+    // (The last lies 512 MiB on, where nothing is.)
+    let offsets = [40 * 32, 3 * 32, 17 * 32, 0x2000_0000u32];
+    let answer = |on: u64| {
+        super::tune::set("table_ahead", on);
+        let mut rd = Reader::new(0);
+        let (e, ..) = table_entries(&mut rd, &res, 0, base, 32, 4, false, true, Some(&offsets), facts, 0, Stage::Fragment).unwrap();
+        (e.iter().map(|t| t.as_ref().map(|t| t.raw)).collect::<Vec<_>>(), rd.reads.clone(), rd.words.clone(), rd.unread.clone())
+    };
+    let (off, on) = (answer(0), answer(1));
+    assert_eq!(off, on);
+    assert_eq!(on.0.iter().map(|t| t.map(|t| t[0])).collect::<Vec<_>>(), [Some(0x1_0028), Some(0x1_0003), Some(0x1_0011), None]);
 }

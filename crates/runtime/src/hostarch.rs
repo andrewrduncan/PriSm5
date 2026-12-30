@@ -74,6 +74,20 @@ fn counter_ns(t: u64) -> u64 {
     ((t as u128 * k as u128) >> 32) as u64
 }
 
+/// Asks for the cache line at host address `a` ahead of its read. A hint: an address nothing is
+/// mapped at is no fault, and nothing depends on it.
+#[inline(always)]
+pub fn ask_line(a: u64) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(a as *const i8);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{}]", in(reg) a, options(nostack, preserves_flags, readonly));
+    }
+}
+
 /// `cycles`, not reordered with the work around it (lfence on x86-64, isb on ARM).
 #[inline(always)]
 pub fn cycles_ordered() -> u64 {

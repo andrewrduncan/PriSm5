@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 319] = [
+    static ALL: [Tunable; 320] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -377,6 +377,7 @@ pub mod tune {
         Tunable { name: "bind_split", env: "DS_BIND_SPLIT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_learned", env: "DS_LEAN_LEARNED", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "table_ahead", env: "DS_TABLE_AHEAD", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1693,6 +1694,18 @@ pub mod tune {
 
     const LEAN_LEARNED: usize = 318;
 
+    /// The T#s a draw's records name are asked for from memory all at once before they are read
+    /// one by one (`shaders::ask_ahead`): they lie apart, each a cache line of its own. A hint to
+    /// the processor, nothing a preparation answers depends on it. Raced
+    /// (8 threads, tables of 12, 6 pairs a size): T#s in the caches 482 against 485 ns, of 32 MiB in
+    /// all 726 against 492, of 256 MiB 1995 against 567. 0: as before. Live.
+    #[inline]
+    pub fn table_ahead() -> bool {
+        get(TABLE_AHEAD) != 0
+    }
+
+    const TABLE_AHEAD: usize = 319;
+
     /// COND_EXEC waits for the work that writes its word (`Exec::flush_if_writes`); 0: for all
     /// of its queue's work. Off until measured.
     #[inline]
@@ -2057,6 +2070,7 @@ pub mod tune {
         assert_eq!(ALL[BIND_SPLIT].name, "bind_split");
         assert_eq!(ALL[KEY_LISTS].name, "key_lists");
         assert_eq!(ALL[LEAN_LEARNED].name, "lean_learned");
+        assert_eq!(ALL[TABLE_AHEAD].name, "table_ahead");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
