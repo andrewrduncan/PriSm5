@@ -1565,6 +1565,12 @@ fn create_pipeline(
     one_maker::in_turn(kind, key, fp, || create_pipeline_now(kind, key, fp, mode, source_time, create))
 }
 
+/// A memory skip never entered the driver. Clear its intent so first use can retry.
+#[cfg(unix)]
+fn source_attempt_completed<T>(result: &Result<T, String>) -> bool {
+    result.is_ok() || result.as_ref().is_err_and(|e| super::admission::is_deferred(e))
+}
+
 /// `create_pipeline` for the one thread making this pipeline (`one_maker`).
 fn create_pipeline_now(
     kind: char,
@@ -1604,7 +1610,7 @@ fn create_pipeline_now(
         let result = create(via);
         #[cfg(unix)]
         if let Some(pending) = pending {
-            if let Err(e) = pending.finish(result.is_ok()) { crate::warn!("{e}"); }
+            if let Err(e) = pending.finish(source_attempt_completed(&result)) { crate::warn!("{e}"); }
         }
         if source {
             let elapsed = t.elapsed();

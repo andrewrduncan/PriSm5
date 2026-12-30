@@ -56,6 +56,7 @@ pub(super) fn track_deferral<T>(f: impl FnOnce() -> T) -> (T, bool) {
     let value = f();
     (value, DEFERRAL.with(|c| c.get()))
 }
+pub(super) fn is_deferred(error: &str) -> bool { error.contains(DEFERRED) }
 fn defer() -> String { DEFERRAL.with(|c| c.set(true)); DEFERRED.into() }
 
 /// Provenance belongs to a version, not to the presence of any recipe for its program.

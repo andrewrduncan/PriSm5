@@ -3023,19 +3023,32 @@ fn gfx_pipe_with(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push
         return Err(why.clone());
     }
     let r = gfx_pipe_once(key, hkey, vs, ps, push_mode, created);
-    let mut failed = GFX_FAILED.lock();
-    match &r {
-        Err(why) => {
+    remember_gfx_result(&mut GFX_FAILED.lock(), hkey, &r);
+    r
+}
+
+fn remember_gfx_result<T>(failed: &mut Option<HashMap<u64, (String, u32, std::time::Instant)>>, hkey: u64, result: &Result<T, String>) {
+    match result {
+        Err(why) if !super::super::admission::is_deferred(why) => {
             let e = failed.get_or_insert_with(HashMap::new).entry(hkey).or_insert_with(|| (String::new(), 0, std::time::Instant::now()));
             *e = (why.clone(), e.1 + 1, std::time::Instant::now() + failed_for(e.1 + 1));
         }
-        Ok(_) => {
-            if let Some(m) = failed.as_mut() {
-                m.remove(&hkey);
-            }
-        }
+        _ => { if let Some(m) = failed.as_mut() { m.remove(&hkey); } }
     }
-    r
+}
+
+#[test]
+fn memory_deferral_never_enters_the_graphics_failure_backoff() {
+    let mut failed = None;
+    let bad: Result<(), String> = Err("driver rejected source".into());
+    remember_gfx_result(&mut failed, 1, &bad);
+    remember_gfx_result(&mut failed, 2, &bad);
+    let deferred: Result<(), String> = Err(super::super::admission::DEFERRED.into());
+    remember_gfx_result(&mut failed, 1, &deferred);
+    assert!(!failed.as_ref().unwrap().contains_key(&1), "first use must retry this version now");
+    assert_eq!(failed.as_ref().unwrap()[&2].1, 1, "unrelated real failures keep their backoff");
+    remember_gfx_result(&mut failed, 1, &deferred);
+    assert!(!failed.as_ref().unwrap().contains_key(&1));
 }
 
 #[cfg(test)]

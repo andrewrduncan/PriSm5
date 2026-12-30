@@ -222,6 +222,21 @@ mod tests {
     }
 
     #[test]
+    fn native_memory_deferral_clears_intent_and_the_same_key_can_retry() {
+        let root = std::env::temp_dir().join(format!("prism5-journal-memory-retry-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let pending = super::Pending::begin(&root, "driver/source", 'c', 71, 3).unwrap();
+        let path = pending.0.clone();
+        let deferred: Result<(), String> = Err(crate::gpu::admission::DEFERRED.into());
+        pending.finish(super::super::source_attempt_completed(&deferred)).unwrap();
+        assert!(!path.exists(), "a skipped call is not a failed or interrupted compiler");
+        super::Pending::begin(&root, "driver/source", 'c', 71, 3).expect("same version must retry immediately").finish(true).unwrap();
+        let failed: Result<(), String> = Err("driver rejected source".into());
+        assert!(!super::super::source_attempt_completed(&failed));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn failed_or_interrupted_call_is_skipped_but_new_code_and_driver_can_retry() {
         let root = std::env::temp_dir().join(format!("prism5-compile-journal-{}",std::process::id()));
         std::fs::create_dir(&root).unwrap();
