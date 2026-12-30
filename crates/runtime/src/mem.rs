@@ -1082,7 +1082,13 @@ fn relocate_all_for_test() {
     #[cfg(unix)]
     {
         crate::info!("mem: {}", relocation_status());
-        if !env_is("DS_RELOCATE_ALL", "1") || !relocation_on() {
+        if !env_is("DS_RELOCATE_ALL", "1") {
+            return;
+        }
+        // (Without it the test would test nothing, and pass: it did from 2026-12-28 to 12-30, the
+        // alias slots where the view goes.)
+        assert!(relocation_on() || !cfg!(all(target_os = "macos", target_arch = "aarch64")), "DS_RELOCATE_ALL: {}", relocation_status());
+        if !relocation_on() {
             return;
         }
         let win = mixed_window();
@@ -3593,6 +3599,20 @@ mod tests {
             bump_gen(g, g + RG_GRAN);
         }
         assert_eq!(rg_page_readable(g, 256), Some(false), "gone");
+    }
+
+    /// A native Mac process gets relocation beside everything else the start reserves, the alias
+    /// slots too: without it a title that maps at an address macOS holds cannot start.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn relocation_has_its_view_on_a_mac() {
+        super::reserve_guest_range().unwrap();
+        assert!(super::relocation_on(), "{}", super::relocation_status());
+        let (lo, hi) = RELOCATION.get().unwrap().unwrap().view;
+        for slot in 0..crate::sections::alias_slots() as u8 {
+            let of = |a| crate::sections::alias_of(a, slot);
+            assert!(of(GUEST_END) <= lo || of(GUEST_BASE) >= hi, "slot {slot} reaches into the view {lo:#x}..{hi:#x}");
+        }
     }
 
     /// `vma_bounds` answers as the mapping table does, and a mapping change

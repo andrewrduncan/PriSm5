@@ -1,10 +1,12 @@
-//! STAR WARS: Galactic Racer's memory range where the host holds part of it.
+//! Unreal's memory range where the host holds part of it.
 //!
-//! Unreal places all the title's memory in one range of addresses built into its code,
+//! Unreal places all a title's memory in one range of addresses built into its code,
 //! [0x10_0000_0000, 0x8F_C000_0000). A native Apple silicon process holds the lower ~430 GiB of
-//! it, so each of the title's accesses went the long way (relocated, `platform::guestspace`),
-//! until the room for those ran out. The range's end is free: the title is given the range from
-//! where the host's part ends. Nothing is changed where the host holds none of it.
+//! it, so each of the title's accesses went the long way (relocated, `platform::guestspace`):
+//! over 660,000 of them in STAR WARS: Galactic Racer before a race began. The range's end is free:
+//! the title is given the range from where the host's part ends. The translator finds where a
+//! title loads the range by its two ends (`recomp::patches`), in any title. Nothing is changed
+//! where the host holds none of it.
 
 use crate::mem::{MemState, MEM};
 
@@ -22,9 +24,11 @@ fn start_past_host(st: &MemState, start: u64, end: u64) -> Option<u64> {
     (from.checked_add(LEAST)? <= end).then_some(from)
 }
 
-fn moved(regs: *const u64, start: usize, end: usize) {
-    let (s, e) = unsafe { (*regs.add(start), *regs.add(end)) };
-    if s >= e {
+/// The start of the range was just loaded in `reg` (`recomp::patches::unreal_ranges`), before the
+/// title makes an allocator with it or stores it: moved past what the host holds.
+pub fn start_loaded(reg: &mut u64) {
+    let (s, e) = recomp::patches::UNREAL;
+    if *reg != s {
         return;
     }
     let (from, held) = {
@@ -33,25 +37,10 @@ fn moved(regs: *const u64, start: usize, end: usize) {
     };
     if let Some(from) = from {
         crate::info!("Unreal's memory range: [{from:#x}, {e:#x}) instead of from {s:#x}: the host holds what lies below");
-        unsafe { (regs as *mut u64).add(start).write(from) };
+        *reg = from;
     } else if held {
-        crate::warn!("Unreal's memory range: [{s:#x}, {e:#x}) left as it is, too little of it lies above what the host holds: the title may fault");
+        crate::warn!("Unreal's memory range: [{s:#x}, {e:#x}) left as it is, too little of it lies above what the host holds: its accesses are relocated one by one");
     }
-}
-
-guest! {
-/// eboot+0x80866, the constructor of a range's page allocator: rsi its start, rdx its end.
-pub extern "sysv64" fn allocator_made(regs: *const u64, _arg: u32) {
-    moved(regs, 6, 2);
-}
-}
-
-guest! {
-/// eboot+0x131065a and +0x13106cf, before the range is stored in the platform's memory
-/// constants: rax its start, rcx its end.
-pub extern "sysv64" fn constants_stored(regs: *const u64, _arg: u32) {
-    moved(regs, 0, 1);
-}
 }
 
 #[test]

@@ -70,7 +70,7 @@ pub unsafe fn write_code(at: u64, words: &[u32]) {
 #[cfg(target_arch = "aarch64")]
 fn backpatch(pc: u64, w: u32, load: bool, off: i32) {
     const NOP: u32 = 0xd503_201f;
-    let in_blob = MODULES.try_read().is_ok_and(|mods| mods.iter().any(|m| pc >= m.code + 4 && pc + 8 <= m.code + m.code_len));
+    let in_blob = far_thunk(pc) || MODULES.try_read().is_ok_and(|mods| mods.iter().any(|m| pc >= m.code + 4 && pc + 8 <= m.code + m.code_len));
     if !in_blob {
         return;
     }
@@ -377,14 +377,87 @@ pub unsafe fn fix_unaligned(ctx: *mut libc::c_void) -> bool {
     ok
 }
 
-/// Thunk room found in a module's blob (`translate::thunk_words` after each island's stubs):
-/// (blob's address, [(next free word's address, room's end)]).
-static THUNK_ROOM: std::sync::Mutex<Vec<(u64, Vec<(u64, u64)>)>> = std::sync::Mutex::new(Vec::new());
+/// Words enough for any thunk: the longest is about 24.
+const MOST: u64 = 4 * 32;
+
+/// One room for thunks in a module's blob (`translate::thunk_words` after an island's stubs).
+struct Room {
+    /// The next free word's address.
+    next: u64,
+    end: u64,
+    /// From here on only jumps are placed, to thunks in [`FAR`] memory: 16 bytes for an access
+    /// instead of some 70. (The first quarter holds whole thunks, which need no second jump.)
+    jumps: u64,
+}
+
+/// Where thunks go: each blob's rooms (by the blob's address), and what is left of the memory
+/// last taken for those outside them (next free word's address, its end).
+struct Rooms {
+    blobs: Vec<(u64, Vec<Room>)>,
+    far: (u64, u64),
+}
+static ROOMS: std::sync::Mutex<Rooms> = std::sync::Mutex::new(Rooms { blobs: Vec::new(), far: (0, 0) });
+
+/// Each piece of memory taken for far thunks, for [`far_thunk`] (0: none yet).
+static FAR: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+const FAR_BYTES: u64 = 4 << 20;
+
+/// Whether `pc` is in a thunk outside every blob. (Takes no lock: called in signal handlers.)
+fn far_thunk(pc: u64) -> bool {
+    FAR.iter().map(|f| f.load(std::sync::atomic::Ordering::Acquire)).take_while(|&f| f != 0).any(|f| pc >= f && pc < f + FAR_BYTES)
+}
+
+/// Room for one thunk outside the blobs. None: the host gives no more memory.
+fn far_place(far: &mut (u64, u64)) -> Option<u64> {
+    if far.1 - far.0 < MOST {
+        let slot = FAR.iter().find(|f| f.load(std::sync::atomic::Ordering::Relaxed) == 0)?;
+        #[cfg(target_os = "macos")]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT;
+        #[cfg(not(target_os = "macos"))]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), FAR_BYTES as usize, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, flags, -1, 0) };
+        if p == libc::MAP_FAILED {
+            return None;
+        }
+        slot.store(p as u64, std::sync::atomic::Ordering::Release);
+        *far = (p as u64, p as u64 + FAR_BYTES);
+    }
+    Some(far.0)
+}
+
+/// Makes `acc`'s thunk, returning to `back`, where a branch at `pc` reaches: in the nearest of
+/// `list`, or in `far` memory behind a jump there. Its entry's address; None if no room is left.
+///
+/// # Safety
+/// The rooms are unused translated code ([`write_code`]).
+unsafe fn place_thunk(list: &mut [Room], far: &mut (u64, u64), acc: &crate::reloc::Access, pc: u64, back: u64) -> Option<u64> {
+    let (table, shift) = (platform::guestspace::table(), platform::guestspace::base_shift());
+    let reach = |a: u64| crate::reloc::branch(pc, a).is_some() && crate::reloc::branch(a + MOST, back).is_some();
+    if let Some(r) = list.iter_mut().filter(|r| r.next + MOST <= r.jumps && reach(r.next)).min_by_key(|r| r.next.abs_diff(pc)) {
+        let at = r.next;
+        let words = crate::reloc::thunk(acc, at, back, table, shift);
+        r.next += (4 * words.len() as u64).next_multiple_of(16);
+        unsafe { write_code(at, &words) };
+        return Some(at);
+    }
+    let r = list.iter_mut().filter(|r| r.next + 16 <= r.end && reach(r.next)).min_by_key(|r| r.next.abs_diff(pc))?;
+    let to = far_place(far)?;
+    let words = crate::reloc::thunk(acc, to, back, table, shift);
+    far.0 += (4 * words.len() as u64).next_multiple_of(16);
+    let at = r.next;
+    r.next += 16;
+    unsafe {
+        write_code(to, &words);
+        write_code(at, &crate::reloc::jump(to));
+    }
+    Some(at)
+}
+
 /// Accesses patched to reach relocated memory, and those that could not be.
 pub static RELOCATED_ACCESSES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The thunk rooms of the blob at `code` (`code_len` bytes): each island's, found by its marks.
-fn thunk_rooms(code: u64, code_len: u64) -> Vec<(u64, u64)> {
+fn thunk_rooms(code: u64, code_len: u64) -> Vec<Room> {
     use crate::translate::THUNK_MARK;
     let word = |a: u64| unsafe { std::ptr::read((a) as *const u32) };
     let end = code + code_len;
@@ -400,7 +473,7 @@ fn thunk_rooms(code: u64, code_len: u64) -> Vec<(u64, u64)> {
             at += 4;
         }
         if at > from {
-            out.push((from, at));
+            out.push(Room { next: from, end: at, jumps: from + (at - from) / 4 });
             // (Islands are `ISLAND_WORDS` apart at least: the next one's stubs come after that.)
             at = at.max(from + 4 * ((1u64 << 24) - 4096));
         }
@@ -461,28 +534,20 @@ pub unsafe fn relocate_fault(addr: u64, ctx: *mut libc::c_void) -> bool {
     };
     let (code, code_len) = (m.code, m.code_len);
     drop(mods);
-    let mut rooms = THUNK_ROOM.lock().unwrap();
-    if !rooms.iter().any(|r| r.0 == code) {
-        rooms.push((code, thunk_rooms(code, code_len)));
+    let mut rooms = ROOMS.lock().unwrap();
+    let Rooms { blobs, far } = &mut *rooms;
+    if !blobs.iter().any(|r| r.0 == code) {
+        blobs.push((code, thunk_rooms(code, code_len)));
     }
-    let list = &mut rooms.iter_mut().find(|r| r.0 == code).unwrap().1;
-    // (Words enough for any thunk: the longest is about 20.)
-    const MOST: u64 = 4 * 32;
-    let reach = |a: u64| crate::reloc::branch(pc, a).is_some() && crate::reloc::branch(a + MOST, pc + 4).is_some();
-    let Some(room) = list.iter_mut().filter(|r| r.1 - r.0 >= MOST && reach(r.0)).min_by_key(|r| r.0.abs_diff(pc)) else {
+    let list = &mut blobs.iter_mut().find(|r| r.0 == code).unwrap().1;
+    // (The thunk first: a thread that sees the branch finds it whole.)
+    let Some(at) = (unsafe { place_thunk(list, far, &acc, pc, pc + 4) }) else {
         RELOCATED_ACCESSES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let s = format!("recomp: no thunk room within reach of {pc:#x} for an access to relocated memory\n");
         unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
         return false;
     };
-    let at = room.0;
-    let words = crate::reloc::thunk(&acc, at, pc + 4, platform::guestspace::table(), platform::guestspace::base_shift());
-    room.0 += (4 * words.len() as u64).next_multiple_of(16);
-    unsafe {
-        // (The thunk first: a thread that sees the branch finds it whole.)
-        write_code(at, &words);
-        write_code(pc, &[crate::reloc::branch(pc, at).unwrap()]);
-    }
+    unsafe { write_code(pc, &[crate::reloc::branch(pc, at).unwrap()]) };
     let n = RELOCATED_ACCESSES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if n < 16 || n.is_power_of_two() {
         let g = guest_pc(pc).unwrap_or(0);
@@ -490,4 +555,44 @@ pub unsafe fn relocate_fault(addr: u64, ctx: *mut libc::c_void) -> bool {
         unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
     }
     true
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod room_tests {
+    use super::*;
+
+    /// A room of a few hundred bytes serves its share of whole thunks, then jumps to thunks
+    /// elsewhere, which do the access and come back as those do.
+    #[test]
+    fn a_full_room_goes_on_with_thunks_elsewhere() {
+        let len = 1 << 16;
+        let code = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT, -1, 0) } as u64;
+        // `fn(x0: address) -> value`: x23 kept, the access `ldr x1, [x0, #24]`, x1 returned.
+        let f = [0xf81f_0ff7u32, 0xf940_0c01, 0xf841_07f7, 0xaa01_03e0, 0xd65f_03c0];
+        let mut list = vec![Room { next: code + 0x8000, end: code + 0x8000 + 512, jumps: code + 0x8000 + 256 }];
+        let mut far = (0, 0);
+        // (No relocation here: a table of its own, no window relocated.)
+        let table = platform::guestspace::init(0x500_0000_0000, 0x500_4000_0000).map(|l| l.table);
+        assert!(table.is_ok());
+        let value = [0u64, 1, 2, 0x1122_3344_5566_7788];
+        let (mut whole, mut jumped) = (0, 0);
+        for k in 0.. {
+            let at = code + 32 * k;
+            let pc = at + 4;
+            unsafe { write_code(at, &f) };
+            let acc = crate::reloc::decode(f[1]).unwrap();
+            let Some(to) = (unsafe { place_thunk(&mut list, &mut far, &acc, pc, pc + 4) }) else { break };
+            if to < code + 0x8000 + 256 && unsafe { *(to as *const u32) } != crate::reloc::jump(0)[0] {
+                whole += 1;
+            } else {
+                jumped += 1;
+                let thunk = unsafe { std::ptr::read_unaligned((to + 8) as *const u64) };
+                assert!(far_thunk(thunk) && !far_thunk(to));
+            }
+            unsafe { write_code(pc, &[crate::reloc::branch(pc, to).unwrap()]) };
+            let run: extern "C" fn(*const u64) -> u64 = unsafe { std::mem::transmute(at as usize) };
+            assert_eq!(run(value.as_ptr()), value[3], "access {k}");
+        }
+        assert!(whole >= 2 && jumped >= 16, "{whole} whole, {jumped} jumped");
+    }
 }

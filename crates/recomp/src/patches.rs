@@ -66,6 +66,9 @@ pub mod event {
     pub const WORK: u64 = 2;
     /// A `hook`: the runtime calls the patch's handler.
     pub const HOOK: u64 = 3;
+    /// Unreal's memory range ([`super::UNREAL`]) was just loaded: its start is in the register
+    /// whose number is above this byte.
+    pub const UNREAL_RANGE: u64 = 4;
 }
 
 #[derive(Clone, Debug)]
@@ -202,7 +205,49 @@ pub struct Applied {
     points: HashMap<u64, u64>,
 }
 
+/// The range of addresses Unreal places a title's memory in, built into its code: its first
+/// address and its end.
+pub const UNREAL: (u64, u64) = (0x10_0000_0000, 0x8F_C000_0000);
+
+/// Where `code` loads both ends of [`UNREAL`], each as the 64-bit number itself (`mov r64, imm64`)
+/// and within a few instructions of each other: (the offset after its start is loaded, the
+/// register it is in).
+fn unreal_ranges(code: &[u8]) -> Vec<(usize, u8)> {
+    const NEAR: usize = 64;
+    let load = |at: usize, value: u64| -> Option<u8> {
+        let b = code.get(at..at + 10)?;
+        (b[0] & 0xfe == 0x48 && b[1] & 0xf8 == 0xb8 && b[2..] == value.to_le_bytes()).then(|| (b[0] & 1) << 3 | (b[1] & 7))
+    };
+    // (By the end's bytes, which are rare: every byte of the code is looked at once.)
+    let end = UNREAL.1.to_le_bytes();
+    let mut out = Vec::new();
+    for at in code.windows(8).enumerate().filter(|(k, w)| *k >= 2 && w[3] == end[3] && **w == end).map(|(k, _)| k - 2).filter(|&k| load(k, UNREAL.1).is_some()) {
+        let from = at.saturating_sub(NEAR);
+        if let Some(found) = (from..at + NEAR).filter_map(|k| Some((k + 10, load(k, UNREAL.0)?))).min_by_key(|f| (f.0 - 10).abs_diff(at)) {
+            if !out.contains(&found) {
+                out.push(found);
+            }
+        }
+    }
+    out
+}
+
 impl Applied {
+    /// A call wherever the module loads Unreal's memory range, whichever title it is of: the
+    /// host may hold part of it. A line for each, as [`Self::for_module`]'s.
+    pub fn find_unreal_ranges(&mut self, file: &str, img: &Image) -> Vec<String> {
+        let (s, e) = (img.code.0 as usize, (img.code.1 as usize).min(img.bytes.len()));
+        let mut report = Vec::new();
+        for (at, reg) in img.bytes.get(s..e).map(unreal_ranges).unwrap_or_default() {
+            let at = (s + at) as u64;
+            if let std::collections::hash_map::Entry::Vacant(v) = self.points.entry(at) {
+                v.insert(event::UNREAL_RANGE | (reg as u64) << 8);
+                report.push(format!("Unreal's memory range is loaded at {file}+{at:#x}"));
+            }
+        }
+        report
+    }
+
     /// `title`'s patches for the module `file` (its file name) whose bytes `img` has, and a
     /// line for each: applied, or why not.
     pub fn for_module(title: &Title, file: &str, img: &Image) -> (Applied, Vec<String>) {
@@ -262,6 +307,23 @@ impl Applied {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreals_range_is_found_by_its_two_ends() {
+        let mov = |rex: u8, op: u8, v: u64| [&[rex, op][..], &v.to_le_bytes()].concat();
+        let (start, end) = UNREAL;
+        // mov rsi, start; mov rdx, end (a page allocator's making)
+        let a = [vec![0x90; 5], mov(0x48, 0xbe, start), mov(0x48, 0xba, end), vec![0x90; 200]].concat();
+        assert_eq!(unreal_ranges(&a), [(15, 6)]);
+        // mov rcx, end; shr rax, 30; mov r8, start (its constants, the end first)
+        let b = [mov(0x48, 0xb9, end), vec![0x48, 0xc1, 0xe8, 0x1e], mov(0x49, 0xb8, start), vec![0x90; 200]].concat();
+        assert_eq!(unreal_ranges(&b), [(24, 8)]);
+        assert_eq!(unreal_ranges(&[a, b].concat()).len(), 2);
+        // Either alone, or far apart: something else's.
+        assert!(unreal_ranges(&mov(0x48, 0xbe, start)).is_empty());
+        assert!(unreal_ranges(&mov(0x48, 0xba, end)).is_empty());
+        assert!(unreal_ranges(&[mov(0x48, 0xbe, start), vec![0x90; 100], mov(0x48, 0xba, end)].concat()).is_empty());
+    }
 
     #[test]
     fn every_title_file_reads() {
