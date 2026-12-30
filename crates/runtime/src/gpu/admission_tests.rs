@@ -182,4 +182,5 @@ fn supplied_native_module_peak() {
     println!("NATIVE_PEAK_END words={words} seconds={:.6}", began.elapsed().as_secs_f64());
     hal::destroy_pipeline(pipeline.pipeline);
     hal::destroy_pipeline_layout(pipeline.layout);
+    hal::destroy_bind_layout(pipeline.set_layout);
 }

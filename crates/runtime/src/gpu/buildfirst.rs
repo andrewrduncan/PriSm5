@@ -175,6 +175,11 @@ pub fn boundary() {
 
 /// Vblank starts a single coordinator, never doing inventory analysis or building on vblank.
 pub fn tick() {
+    // Keep the reserve watch alive even while the coordinator is analysing a new inventory.
+    if held() && super::compile::available_memory().is_some_and(|f| f < SPARE) {
+        super::admission::memory_short();
+        if continue_now() { crate::warn!("build before play: memory reserve reached; the game goes on"); }
+    }
     if STARTED.load(Ordering::Acquire) || !enabled() || super::before_play::handed_over().0 == 0 { return; }
     if STARTED.swap(true, Ordering::AcqRel) { return; }
     if let Err(e) = crate::thread::spawn_host("shader-build-first", 8 << 20, Box::new(|| {
@@ -324,7 +329,7 @@ fn defer_unlisted(jobs:Vec<super::before_play::Ahead>) {
                     loop {
                         if super::shutting_down(){return;}
                         let free=super::compile::available_memory();
-                        let eligible=!held() && !super::shaderpause::recording_demand();
+                        let eligible=!super::admission::pressure() && !held() && !super::shaderpause::recording_demand();
                         let at=eligible.then(||jobs.iter().position(|a|admits(0,0,reservation(a.words),free,1))).flatten();
                         if let Some(at)=at {break jobs.remove(at).unwrap();}
                         worker.wake.wait_for(&mut jobs,POLL);

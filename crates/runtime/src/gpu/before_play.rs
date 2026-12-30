@@ -273,6 +273,7 @@ pub(crate) fn build_list() -> Vec<Ahead> {
 /// number of builds still missing. Each successful variant has its own receipt.
 pub(crate) fn build(a:&Ahead,_further:impl FnOnce(Vec<Ahead>))->PreparationOutcome {
     use super::precompile::shared::guard;
+    if super::admission::pressure() { return PreparationOutcome::Skipped; }
     let id=match &a.what{What::Recipe{id,..}|What::Build{id,..}=>*id};
     guard::run_runtime(id,||super::admission::preparing(a.is_guess(), ||match &a.what {
         What::Recipe{index,..}=>{

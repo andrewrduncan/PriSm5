@@ -84,8 +84,13 @@ pub(super) fn deferred(words: usize) -> bool {
 /// it must not be reserved for every compiler. Unknown drivers retain the older bound.
 fn need(words: usize, measured: bool) -> u64 {
     if words > SAFE_WORDS {
-        // Outside the measured class, the driver's expansion is not linear. Until a class
-        // is measured, require at least 16 GiB and eight KiB per native word, alone.
+        // Isolated supplied modules on RADV, 2026-12-30: 1,572,441 words ~2 GiB
+        // whole-child peak; 2,069,532/2,069,912 words ~7.7 GiB. Round UP with
+        // headroom; use the next larger measured class, never linear extrapolation.
+        if cfg!(target_os = "linux") && measured {
+            if words <= 1_572_441 { return 3 << 30; }
+            if words <= 2_069_912 { return 10 << 30; }
+        }
         (16u64 << 30).max((words as u64).saturating_mul(8192))
     } else {
         BASE.saturating_add((words as u64).saturating_mul(if measured { 320 } else { 512 }))
@@ -307,6 +312,20 @@ pub(super) fn trace() -> String {
 mod tests {
     use super::*;
     static POLICY_TEST: Mutex<()> = Mutex::new(());
+    #[test]
+    fn newly_measured_large_classes_keep_four_gib_with_a_sixteen_gib_budget() {
+        if !cfg!(target_os = "linux") { return; }
+        for (words, observed) in [(1_572_441, 2_109_153_280u64), (2_069_912, 8_222_023_680), (2_069_532, 8_227_745_792)] {
+            let bound = need(words, true);
+            assert!(bound > observed + (512 << 20));
+            let b = Budget::default();
+            assert!(b.fits(bound, Some(16 << 30)));
+            assert!((16u64 << 30) - observed >= HARD_FREE);
+        }
+        assert!(need(2_069_913, true) >= 16 << 30, "unmeasured upper sizes remain high");
+        assert!(need(1_572_442, true) >= 10 << 30, "unmeasured gap uses the larger class");
+        assert!(need(1_572_441, false) >= 16 << 30, "unmeasured drivers do not borrow RADV points");
+    }
     #[test]
     fn unmeasured_large_native_calls_are_exclusive_and_conservative() {
         let n = need(2_069_912, false);

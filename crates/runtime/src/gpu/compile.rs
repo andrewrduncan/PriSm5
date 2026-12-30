@@ -1271,8 +1271,9 @@ fn big_room(words: usize) -> Option<u64> {
 pub fn native_permit(words: usize) -> Result<BigPermit<'static>, String> {
     #[cfg(test)]
     if super::admission::calibration() { return Ok(big_permit(words)); }
-    let measured = by_memory(words, BIG_MEASURED.load(Ordering::Relaxed));
-    let cap = if words > super::admission::SAFE_WORDS { 1 } else if all_cpus() { cpus() } else { (cpus()/2).max(1) };
+    let known_driver = BIG_MEASURED.load(Ordering::Relaxed);
+    let measured = by_memory(words, known_driver) || (cfg!(target_os="linux") && known_driver);
+    let cap = if words > super::admission::SAFE_WORDS { 1 } else { big_fixed().unwrap_or_else(|| if all_cpus() { cpus() } else { (cpus()/2).max(1) }) };
     super::admission::enter_checked(words, cap, Rank::of(&crate::log::thread_name()) as usize, measured)
         .map(|p| BigPermit(None, Some(p)))
 }
