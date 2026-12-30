@@ -1788,7 +1788,7 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
         // keeps the formats the learned dispatches had instead of the
         // run-time decode, `FORMAT_RT`: what specializing them would save.)
         if let Ok(insts) = rdna::decode_program(code) {
-            spec.bvh_hw = !spec.bvh_miss && super::shaders::bvh_hw() && super::shaders::traces(*h, &insts);
+            super::shaders::ray_modes(&mut spec, super::shaders::traces(*h, &insts));
             let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false, false);
             let learned = spec.resources.clone();
             // (Their single formats noted first, as the title's load does.)
