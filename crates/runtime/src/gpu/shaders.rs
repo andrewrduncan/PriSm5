@@ -4134,6 +4134,8 @@ fn tmpl_key(spec: &Spec) -> u64 {
         0 => {}
         v => h.write_u32(0x5241_5900 | (v != 1) as u32),
     }
+    // (And `ray_walk`: `ray_modes`.)
+    h.write_u32(super::tune::ray_walk() & 3);
     h.finish() | 1
 }
 
@@ -5420,7 +5422,7 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
         | if exact32 { rdna::translate::tr_set::EXACT_WAVE32 } else { 0 };
     spec.pair_waves = spec.stage == rdna::translate::Stage::Compute && !spec.ngg_mesh && pair_waves_here(t.compute_subgroups32, t.wave64_compute);
     spec.pops_interlock = spec.stage == rdna::translate::Stage::Fragment && crate::gpu::hal::translation().pixel_interlock;
-    spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);
+    ray_modes(spec, known_to_trace(code_hash));
 }
 
 /// `Spec::pair_waves` on a device whose compute subgroups can be exactly 32 lanes
@@ -5757,7 +5759,7 @@ fn marks_held_wanted() -> bool {
 fn tr_set_in_force() -> u32 {
     use rdna::translate::tr_set as bit;
     let asked = super::tune::tr_set();
-    let set = ray_walk_set(table_policy_set(set_in_force(asked), table_dim_keys()), super::tune::ray_walk());
+    let set = ray_walk_set(table_policy_set(set_in_force(asked), table_dim_keys()), 0);
     if set == 0 {
         return 0;
     }
@@ -5788,7 +5790,21 @@ fn set_in_force(asked: u32) -> u32 {
     if asked & bit::GIVEN == 0 { 0 } else { asked & !bit::RETIRED }
 }
 
-/// `set` with the ray walk's two bits as `tune ray_walk` has them, whatever was asked for in them.
+/// How a program tests rays, for those that do (`tracing`): as the device's instruction, or in
+/// arithmetic with the walk of `tune ray_walk`. Every other program's spec stays without either, so
+/// its key and its stored translation do too. (For a day, 2026-12-30, the walk's bits were in
+/// every spec, and so every key was new for the sake of GTA VI's 14 programs that test rays.)
+pub(crate) fn ray_modes(spec: &mut rdna::translate::Spec, tracing: bool) {
+    ray_modes_as(spec, tracing, bvh_hw(), super::tune::ray_walk());
+}
+
+fn ray_modes_as(spec: &mut rdna::translate::Spec, tracing: bool, hw: bool, walk: u32) {
+    let tests = tracing && !spec.bvh_miss;
+    spec.bvh_hw = tests && hw;
+    spec.tr_set = ray_walk_set(spec.tr_set, if tests && !hw { walk } else { 0 });
+}
+
+/// `set` with the ray walk's two bits as `walk` has them, whatever was asked for in them.
 fn ray_walk_set(set: u32, walk: u32) -> u32 {
     use rdna::translate::tr_set as bit;
     let on = |n: u32, b: u32| if walk & n != 0 { b } else { 0 };
@@ -5805,6 +5821,37 @@ mod set_in_force_tests {
         let both = bit::WALK_PATHS | bit::WHOLE_NODES;
         assert_eq!([0, 1, 2, 3].map(|w| f(0, w)), [0, bit::WALK_PATHS, bit::WHOLE_NODES, both]);
         assert_eq!(f(bit::GIVEN | bit::SEVEN | both, 0), bit::GIVEN | bit::SEVEN, "the rest stays");
+    }
+
+    /// No program but those that test rays in arithmetic gets another key by the ray walk.
+    #[test]
+    fn the_ray_walk_renews_only_programs_that_test_rays_in_arithmetic() {
+        use std::hash::{Hash, Hasher};
+        let key = |s: &rdna::translate::Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        // (As the command processor makes a dispatch's.)
+        let base = super::cs_spec(0x1000, 0, [32, 1, 1], false, 1, 0);
+        assert_eq!(base.tr_set & (bit::WALK_PATHS | bit::WHOLE_NODES), 0, "no program known to trace: neither bit");
+        let made = |tracing, miss, hw, walk| {
+            let mut s = rdna::translate::Spec { bvh_miss: miss, ..base.clone() };
+            super::ray_modes_as(&mut s, tracing, hw, walk);
+            s
+        };
+        for walk in 0..4 {
+            for hw in [false, true] {
+                assert_eq!(key(&made(false, false, hw, walk)), key(&base), "tests no rays");
+                assert_eq!(key(&made(true, false, true, walk)), key(&made(true, false, true, 0)), "the device's instruction");
+                assert_eq!(key(&made(true, true, hw, walk)), key(&made(true, true, false, 0)), "nothing is hit");
+            }
+        }
+        let keys: std::collections::HashSet<u64> = (0..4).map(|w| key(&made(true, false, false, w))).collect();
+        assert_eq!(keys.len(), 4, "in arithmetic: each walk its own");
+        let mut s = made(true, false, false, 3);
+        super::ray_modes_as(&mut s, false, false, 3);
+        assert_eq!(key(&s), key(&base), "a spec made before for one that does: taken out again");
     }
 
     /// The bit the fixed addresses had is taken out of every given set and nothing else is: the
@@ -12229,7 +12276,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let tracing = traces(code_hash, &insts);
     // (`DS_BVH_MISS`: the answer is "nothing hit", whoever would have tested.)
     spec.bvh_miss = tracing && bvh_miss(addr);
-    spec.bvh_hw = tracing && !spec.bvh_miss && bvh_hw();
+    ray_modes(spec, tracing);
     if tracing {
         // (Named once each way: the profile's lines give programs by address.)
         static NAMED: Mutex<std::collections::BTreeSet<(u64, bool, bool)>> = Mutex::new(std::collections::BTreeSet::new());
