@@ -14409,8 +14409,16 @@ mod span_lookup_tests {
         assert_eq!(u.get((g0, 0), a + 0x1000, a + 0x3000), None);
         assert_eq!(u.get((g0, 1), a + 0x1000, a + 0x9000), None);
         // A mapping change elsewhere leaves them; one inside the range asked about does not.
-        let g1 = crate::mem::note_change_for_test(a + 0x4000_0000, a + 0x4001_0000);
-        assert_eq!(u.get((g1, 0), a + 0x1000, a + 0x9000), Some(Some(a + 0x3000)), "a change elsewhere");
+        // (Other tests note changes at the same time. More of them than the list keeps, and the range
+        // is forgotten, as it must be: asked again then. A get that never holds fails every time.)
+        let held = (0..200).any(|_| {
+            let g = crate::mem::MAP_GEN.load(Ordering::SeqCst);
+            u.put((g, 0), a + 0x1000, a + 0x9000, asked, Some(a + 0x3000));
+            let g1 = crate::mem::note_change_for_test(a + 0x4000_0000, a + 0x4001_0000);
+            assert_ne!(g, g1, "the change was noted");
+            u.get((g1, 0), a + 0x1000, a + 0x9000) == Some(Some(a + 0x3000))
+        });
+        assert!(held, "a change elsewhere");
         let g2 = crate::mem::note_change_for_test(a + 0x80_0000, a + 0x81_0000);
         assert_eq!(u.get((g2, 0), a + 0x1000, a + 0x9000), None, "a change in the range asked about");
         for i in 0..2 * Unmappable::LEN as u64 {
