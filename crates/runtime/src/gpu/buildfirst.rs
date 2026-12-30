@@ -192,7 +192,7 @@ pub fn tick() {
 }
 
 /// Missing work decides the pause, never the number of objects on a fully prepared start.
-fn is_set(objects: usize, missing: usize) -> bool { objects >= SET_MIN && missing >= SET_MIN }
+pub(super) fn is_set(objects: usize, missing: usize, _recorded: bool) -> bool { objects >= SET_MIN && missing >= SET_MIN }
 
 fn coordinate() {
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 64);
@@ -207,7 +207,7 @@ fn coordinate() {
             // other stage arrived earlier. Inventory analysis never runs on the vblank thread.
             let (jobs,later)=split_inventory(super::before_play::build_list());
             if !jobs.is_empty() {
-                let pause = is_set(objects, jobs.len());
+                let pause = is_set(objects, jobs.len(), jobs.iter().any(|a| a.why==super::before_play::Why::Recorded));
                 let mut b = work.0.lock();
                 if b.drained() { b.done = 0; b.total = 0; b.failed = 0; b.ready = 0; b.omitted = 0; }
                 b.total += jobs.len();
@@ -526,13 +526,23 @@ mod tests {
         assert!(b.take(Some(u64::MAX), 16, false).is_none(), "only one background job");
     }
     #[test]
+    fn every_missing_recorded_version_is_held_even_in_a_small_set() {
+        assert!(is_set(1,1,true),"one listed version must not run just in time while the game advances");
+        assert!(is_set(1663,1,true),"object count does not make a listed version optional");
+        assert!(is_set(3,80,true),"recorded graphics variants of a few new stages are required");
+        assert!(!is_set(18881,0,true),"all present or quarantined means no hold or progress box");
+        assert!(!is_set(1,1,false),"an isolated guess keeps the existing background policy");
+        assert!(!is_set(3,80,false),"a few speculative stages do not pause the title");
+        assert!(is_set(32,32,false),"games without a list still build whole sets");
+    }
+    #[test]
     fn isolated_and_kept_work_does_not_pause_but_later_sets_do() {
-        assert!(!is_set(3800, 0), "a kept start");
-        assert!(!is_set(1, 1), "a sneaky program");
-        assert!(!is_set(3, 80), "many recipes for a few new stages");
-        assert!(!is_set(3800, 1), "only one build missing");
-        assert!(is_set(32, 32));
-        assert!(is_set(1451, 1451), "a later level, no startup-only state");
+        assert!(!is_set(3800, 0, false), "a kept start");
+        assert!(!is_set(1, 1, false), "a sneaky program");
+        assert!(!is_set(3, 80, false), "many recipes for a few new stages");
+        assert!(!is_set(3800, 1, false), "only one build missing");
+        assert!(is_set(32, 32, false));
+        assert!(is_set(1451, 1451, false), "a later level, no startup-only state");
         let mut b = Batch::new([(1, 100), (2, 100)]);
         assert!(b.take(Some(u64::MAX), 32, false).is_some());
         assert!(b.take(Some(u64::MAX), 32, false).is_none(), "single worker in background");
