@@ -30,6 +30,9 @@ pub fn sample_thread(host_tid: u32, depth: usize) -> Option<String> {
     Some(s)
 }
 
+/// Whether `sample_frames` can read a running thread on this system.
+pub const SAMPLES_THREADS: bool = true;
+
 /// The host return addresses (innermost first, at most 24) and the first
 /// `depth` guest frames of a running thread (`sample_thread`).
 pub fn sample_frames(host_tid: u32, depth: usize) -> Option<(Vec<u64>, Vec<u64>)> {

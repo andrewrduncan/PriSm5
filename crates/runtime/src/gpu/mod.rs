@@ -5300,6 +5300,10 @@ pub fn start_profiler() {
     *PROFILE_LEAF.lock() = Some(Default::default());
     *PROFILE_ATOMIC.lock() = Some(Default::default());
     *PROFILE_ATOMIC_SITES.lock() = Some(Default::default());
+    // (Nothing to sample with: the report says so, `profile_summary`.)
+    if !crate::exception::SAMPLES_THREADS {
+        return;
+    }
     let _ = crate::thread::spawn_host(
         "gpu-profiler",
         1 << 20,
@@ -5562,9 +5566,25 @@ pub fn profile_report() -> String {
     s
 }
 
+/// What the report says in place of the function tables where threads cannot be sampled. (Until
+/// 2026-12-30 it printed them empty on Linux, each with "1 samples", and they were read as results.)
+fn no_samples_line(samples_threads: bool) -> Option<&'static str> {
+    (!samples_threads).then_some("    gpu profile: no samples on this system (threads are not sampled here; use perf for time by function)\n")
+}
+
+#[cfg(test)]
+#[test]
+fn the_profile_says_when_threads_cannot_be_sampled() {
+    assert_eq!(no_samples_line(true), None);
+    assert!(no_samples_line(false).is_some_and(|l| l.contains("no samples on this system") && l.ends_with('\n')));
+}
+
 fn profile_summary() -> String {
     let g = PROFILE.lock();
     let Some(m) = g.as_ref() else { return String::new() };
+    if let Some(line) = no_samples_line(crate::exception::SAMPLES_THREADS) {
+        return line.into();
+    }
     let mut v: Vec<(&String, &u64)> = m.iter().collect();
     v.sort_by(|a, b| b.1.cmp(a.1));
     let mut s = format!("    gpu profile ({} ms samples):\n", PROFILE_MS.load(Ordering::Relaxed));

@@ -60,6 +60,9 @@ pub fn sample_thread(tid: u32, depth: usize) -> Option<String> {
         None
     }
 }
+/// Whether `sample_frames` can read a running thread on this system: not here, so the profiles by
+/// function say that instead of printing empty tables.
+pub const SAMPLES_THREADS: bool = false;
 pub fn sample_frames(_tid: u32, _depth: usize) -> Option<(Vec<u64>, Vec<u64>)> {
     None
 }
