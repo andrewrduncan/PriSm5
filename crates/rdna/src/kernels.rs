@@ -2599,9 +2599,10 @@ pub const ARGS_NO_INSTANCE: u32 = 32;
 pub const ARGS_PC_WORDS: u32 = 10;
 pub const ARGS_RECORD: u32 = 8;
 pub const ARGS_MESH_AT: u32 = 4;
-/// Vertices one such draw may have (as `exec::draw` drops a draw of absurd size), and the mesh
+/// Most vertices one such draw may have (`exec::draw` drops a larger one whose arguments the CPU
+/// knows), and the mesh
 /// workgroups Vulkan guarantees per dimension and in all.
-pub const ARGS_MAX_VERTICES: u32 = 1 << 30;
+pub const ARGS_MAX_VERTICES: u32 = (1 << 28) - 1;
 const ARGS_MESH_DIM: u32 = 65535;
 const ARGS_MESH_GROUPS: u32 = 1 << 22;
 
