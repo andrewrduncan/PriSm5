@@ -683,6 +683,10 @@ pub trait GpuBackend: super::Backend {
     fn image_fits(_mem: &Self::ImageMemory, _size: u64, _texture: bool) -> bool {
         true
     }
+    /// Whether memory held already has room for an image in system memory (`GuestImageUse::Moved`).
+    fn image_fits_free_room(_mem: &Self::ImageMemory, _size: u64) -> bool {
+        false
+    }
     /// Whether what this process's budget refused lately would be granted now.
     fn refusal_answered() -> bool {
         false
