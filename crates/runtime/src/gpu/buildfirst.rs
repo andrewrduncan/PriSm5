@@ -294,6 +294,8 @@ fn guess_later(programs: Vec<(u64, u64)>) {
         }
         let _one = GUESS_SCAN.lock();
         for batch in programs.chunks(GUESS_CHUNK) {
+            let began = std::time::Instant::now();
+            let cpu = super::buildtrace::cpu_ns();
             let mut wanted = Vec::new();
             for &(addr, hash) in batch {
                 while (held() || super::shaderpause::recording_demand()) && !super::shutting_down() {
@@ -306,7 +308,8 @@ fn guess_later(programs: Vec<(u64, u64)>) {
             }
             let possible = wanted.len();
             let jobs = super::precompile::shared::reconcile::missing(wanted);
-            crate::info!("shader guess batch: {} objects, {possible} possible builds, {} missing variants", batch.len(), jobs.len());
+            let cpu = cpu.zip(super::buildtrace::cpu_ns()).map(|(a,b)| b.saturating_sub(a).to_string()).unwrap_or_else(|| "unknown".into());
+            crate::info!("shader guess batch: {} objects, {possible} possible builds, {} missing variants; wall_ms={:.3} cpu_ns={cpu} includes_reconcile=true", batch.len(), jobs.len(), began.elapsed().as_secs_f64() * 1000.0);
             if !jobs.is_empty() {
                 defer_unlisted(jobs);
             }

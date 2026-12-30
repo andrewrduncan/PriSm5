@@ -71,6 +71,7 @@ pub(crate) fn missing<V>(wanted:Vec<Work<V>>)->Vec<V> { plan(wanted).missing }
 pub(crate) fn plan<V>(wanted:Vec<Work<V>>)->Difference<V> {
     if wanted.is_empty(){return Difference{missing:Vec::new(),ready:0,failed:0,duplicates:0};}
     let start=std::time::Instant::now();
+    let cpu=crate::gpu::buildtrace::cpu_ns();
     let ids:Vec<_>=wanted.iter().map(|w|w.id).collect();
     let native=crate::gpu::before_play::pipeline_snapshot();
     let logical=crate::gpu::before_play::present_many_in(&ids,native.as_ref());
@@ -92,7 +93,8 @@ pub(crate) fn plan<V>(wanted:Vec<Work<V>>)->Difference<V> {
     }
     let entries=wanted.into_iter().map(|w|Entry{key:w.id,shader:(),value:w.value}).collect();
     let plan=difference(entries,|id|ready.get(id).copied().unwrap_or(Present::Missing));
-    crate::info!("shader reconcile: {} missing, {} present, {} quarantined, {} duplicate entries; comparison {:.3} ms",plan.missing.len(),plan.ready,plan.failed,plan.duplicates,start.elapsed().as_secs_f64()*1000.0);
+    let cpu=cpu.zip(crate::gpu::buildtrace::cpu_ns()).map(|(a,b)|b.saturating_sub(a).to_string()).unwrap_or_else(||"unknown".into());
+    crate::info!("shader reconcile: {} missing, {} present, {} quarantined, {} duplicate entries; comparison {:.3} ms; cpu_ns={cpu}",plan.missing.len(),plan.ready,plan.failed,plan.duplicates,start.elapsed().as_secs_f64()*1000.0);
     plan
 }
 
