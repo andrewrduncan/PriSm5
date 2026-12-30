@@ -187,12 +187,12 @@ fn window_status() -> String {
 
 /// How fast the game's archive was read over `secs`: the bytes per second, the bytes per second of
 /// time spent in reads (one thread's speed: the drive's, or the memory's where the file was still
-/// there), the longest read, the unpacked bytes. `costs` as `zar::COSTS`. None: nothing was read.
-fn read_speed(secs: f64, costs: [u64; 4], longest: u64) -> Option<String> {
+/// there), the longest read, the unpacked bytes, and how much of it was read before (`again`). `costs` as `zar::COSTS`. None: nothing was read.
+fn read_speed(secs: f64, costs: [u64; 4], longest: u64, again: u64) -> Option<String> {
     let mib = |b: u64, s: f64| b as f64 / (1u64 << 20) as f64 / s.max(1e-6);
     (costs[1] != 0).then(|| format!(
-        "{:.1} MiB/s from the archive, {:.0} MiB/s while reading, longest read {:.1} ms, {:.1} MiB/s unpacked",
-        mib(costs[1], secs), mib(costs[1], costs[0] as f64 / 1e9), longest as f64 / 1e6, mib(costs[3], secs)))
+        "{:.1} MiB/s from the archive, {:.0} MiB/s while reading, longest read {:.1} ms, {:.1} MiB/s unpacked, {:.0} of {:.0} MiB read before",
+        mib(costs[1], secs), mib(costs[1], costs[0] as f64 / 1e9), longest as f64 / 1e6, mib(costs[3], secs), mib(again, 1.0), mib(costs[1], 1.0)))
 }
 
 /// `read_speed` since the last call, for the heartbeat (counters of its own: the status window above
@@ -203,11 +203,12 @@ pub fn heartbeat() -> Option<String> {
     let mut last = LAST.lock();
     let now = (std::time::Instant::now(), dsconfig::zar::COSTS.each_ref().map(|c| c.load(Relaxed)));
     let longest = dsconfig::zar::LONGEST_READ.swap(0, Relaxed);
+    let again = dsconfig::zar::READ_AGAIN.swap(0, Relaxed);
     let (at, before) = last.replace(now).unwrap_or((now.0, [0; 4]));
     // (The first call has no span to divide by.)
     let secs = now.0.duration_since(at).as_secs_f64();
     if secs == 0.0 { return None; }
-    read_speed(secs, std::array::from_fn(|i| now.1[i].saturating_sub(before[i])), longest)
+    read_speed(secs, std::array::from_fn(|i| now.1[i].saturating_sub(before[i])), longest, again)
 }
 
 /// One line per API with its busiest extensions (by bytes, then opens).
@@ -245,9 +246,9 @@ mod tests {
     fn the_read_line_tells_the_drive_from_the_time_between_reads() {
         // 100 MiB in 5 s, 0.5 s of it in reads.
         let mib = 1u64 << 20;
-        let line = read_speed(5.0, [500_000_000, 100 * mib, 0, 250 * mib], 12_300_000).unwrap();
-        assert_eq!(line, "20.0 MiB/s from the archive, 200 MiB/s while reading, longest read 12.3 ms, 50.0 MiB/s unpacked");
-        assert_eq!(read_speed(5.0, [0; 4], 0), None, "no line where nothing was read");
+        let line = read_speed(5.0, [500_000_000, 100 * mib, 0, 250 * mib], 12_300_000, 7 * mib).unwrap();
+        assert_eq!(line, "20.0 MiB/s from the archive, 200 MiB/s while reading, longest read 12.3 ms, 50.0 MiB/s unpacked, 7 of 100 MiB read before");
+        assert_eq!(read_speed(5.0, [0; 4], 0, 0), None, "no line where nothing was read");
     }
 
     #[test]
