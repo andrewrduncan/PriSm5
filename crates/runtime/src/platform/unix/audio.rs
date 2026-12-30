@@ -125,6 +125,13 @@ pub fn run() -> Result<(), String> {
     drive::<Output>(|| false, super::mix_into)
 }
 
+/// Whether an output device that stops is opened again (`DS_AUDIO_REOPEN=0`: a silent one is waited
+/// for, and one that reports an error ends the output).
+fn reopens() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_AUDIO_REOPEN").ok().as_deref() != Some("0"))
+}
+
 /// Feeds the device. One that goes away or takes nothing (its display off for a moment, a cable, a
 /// sound server that starts again) is opened again until it takes sound, and the mix goes on in
 /// real time meanwhile, unheard: a title that asks how full its queue is hears "full" otherwise
@@ -160,18 +167,19 @@ fn drive<D: Device>(done: impl Fn() -> bool, mix: impl Fn(&mut [f32], usize, usi
                     if !same() { break None; }
                     let level = match d.queued_bytes() { Ok(n) => n, Err(e) => break Some(e) };
                     let still = watch.still(Instant::now(), level);
-                    if watch.stalled(still) { break Some(format!("it took no sound for {} ms", still.as_millis())); }
+                    if reopens() && watch.stalled(still) { break Some(format!("it took no sound for {} ms", still.as_millis())); }
                     if level < target_bytes {
                         mix(&mut buffer, FRAMES, channels);
                         if let Err(e) = d.put(&buffer) { break Some(e); }
                         watch.put(std::mem::size_of_val(&buffer[..]));
-                    } else if still >= patience {
+                    } else if reopens() && still >= patience {
                         // (Not to be heard: the title's sound keeps its pace.)
                         mix(&mut buffer, FRAMES, channels);
                         std::thread::sleep(Duration::from_secs_f64(FRAMES as f64 / super::RATE as f64));
                     } else { std::thread::sleep(Duration::from_millis(1)); }
                 };
                 let Some(why) = why else { break };
+                if !reopens() { return Err(why); }
                 if !lost || watch.proven {
                     crate::warn!("audio: the output device stopped ({why}); it is opened again, the title's sound goes on unheard until it takes some");
                 }
@@ -255,9 +263,10 @@ mod tests {
     /// Takes sound in real time; the first one stops after 100 ms, the second can't be opened.
     struct Fake { nth: usize, since: Instant, put: Mutex<usize> }
     impl Fake {
-        fn taken(&self) -> usize {
+        fn left(&self) -> usize {
+            let put = *self.put.lock().unwrap();
             let t = if self.nth == 0 { self.since.elapsed().min(Duration::from_millis(100)) } else { self.since.elapsed() };
-            ((t.as_secs_f64() * 48_000.0) as usize * 8).min(*self.put.lock().unwrap())
+            put.saturating_sub((t.as_secs_f64() * 48_000.0) as usize * 8)
         }
     }
     impl Device for Fake {
@@ -267,7 +276,7 @@ mod tests {
             Ok(Self { nth, since: Instant::now(), put: Mutex::new(0) })
         }
         fn quantum(&self) -> usize { 1024 }
-        fn queued_bytes(&self) -> Result<usize, String> { Ok(*self.put.lock().unwrap() - self.taken()) }
+        fn queued_bytes(&self) -> Result<usize, String> { Ok(self.left()) }
         fn put(&self, s: &[f32]) -> Result<(), String> {
             *self.put.lock().unwrap() += std::mem::size_of_val(s);
             if self.nth == 2 { HEARD.fetch_add(1, Ordering::SeqCst); }
