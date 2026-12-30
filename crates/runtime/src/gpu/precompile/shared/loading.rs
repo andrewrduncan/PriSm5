@@ -935,6 +935,7 @@ mod tests {
     /// The inventory of a session's programs by `PRISM_THREADS` threads (default 8) finds what one
     /// thread finds, each build once; how long it takes is printed. Local data:
     /// `PRISM_RECIPE_SOURCE`, a store with its code.
+    #[cfg(gpu_vulkan)]
     #[test]
     #[ignore]
     fn the_inventory_finds_the_same_with_any_number_of_threads() {
