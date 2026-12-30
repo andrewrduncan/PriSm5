@@ -2003,13 +2003,12 @@ fn in_module(addr:u64)->bool {crate::loader::module_at(addr).is_some()}
 /// Makes only the full versions witnessed by a use or by the shared recipe list.
 fn run(addr: u64) {
     let Some(c) = current_created(addr) else { return };
-    let Ok((_,insts,code_hash)) = super::shaders::program_copy(addr) else {
+    let Ok((code,insts,code_hash)) = super::shaders::program_copy(addr) else {
         DONE[4].fetch_add(1, Ordering::Relaxed);
         return;
     };
     if c.registration!=guest_gpu::shader_metadata::shader_registration(addr){return;}
     if graphics_program(addr,&insts){classify(addr);return;}
-    let Ok((code,_))=super::shaders::program_code(addr) else {return};
     let specs=keyed_specs(code_hash,&code,c.modifier);
     if specs.is_empty() {
         DONE[3].fetch_add(1, Ordering::Relaxed);
