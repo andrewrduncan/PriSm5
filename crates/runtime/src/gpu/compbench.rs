@@ -1393,6 +1393,7 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
     };
     // (`DS_PRECOMPILE_LIMIT=<n>`, a test: the list cut to its first n compute items and n
     // graphics ones, before those stored are left out: a whole preparation's flow in minutes.)
+    progs.retain(|(h,_,spec,_)|is_proven(super::shaders::key_for_spec(*h,spec)));
     let mut recipes = recipes;
     recipes.retain(|&(index,_)|super::precompile::ahead_graphics(index));
     if let Some(n) = std::env::var("DS_PRECOMPILE_LIMIT").ok().and_then(|v| v.parse::<usize>().ok()) {

@@ -176,8 +176,7 @@ pub(super) fn ahead_graphics(index:usize)->bool {
     recipe_used(index) || (shared::loading::is_listed(index) && !shared::loading::is_secondary(index))
 }
 fn used_compute(h:u64)->bool {
-    USED.lock().as_ref().is_some_and(|u|u.contains_key(&h))
-        || USED_EXACT.lock().as_ref().is_some_and(|u|u.iter().any(|&(code,_)|code==h))
+    USED_SPECS.lock().as_ref().is_some_and(|u|u.contains_key(&h))
 }
 
 /// The same full recipe identity used by before-play and the app.
