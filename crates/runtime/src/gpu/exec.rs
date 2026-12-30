@@ -10482,7 +10482,136 @@ fn table_view_dim(dim: rdna::translate::ImageDim, t: &super::desc::Tsharp) -> Op
 
 /// The views a command's image tables found so far (`table_hits`): GTA 6's long shading
 /// dispatches bind 15-34 tables of one buffer, ~330 entries naming ~120 images.
-type SeenViews = super::fx::Map<(super::desc::Tsharp, Option<hal::ViewDim>), hal::ImageView>;
+/// Keyed by the T#'s own eight words as the view memo behind it is (`images::view_key`), four
+/// 64-bit words to hash, and made with room for its first table's entries: the whole decoded T# was
+/// some twenty fields, hashed again at each growth from nothing (GTA VI, still boat, 2026-12-30:
+/// 1.1 ms a frame of the graphics thread). `tune seen_raw` 0: as before.
+#[derive(Default)]
+struct SeenViews {
+    raw: Option<super::fx::Map<[u64; 4], hal::ImageView>>,
+    whole: super::fx::Map<(super::desc::Tsharp, Option<hal::ViewDim>), hal::ImageView>,
+}
+
+impl SeenViews {
+    fn new() -> SeenViews {
+        SeenViews::of(super::tune::seen_raw())
+    }
+
+    fn of(raw: bool) -> SeenViews {
+        SeenViews { raw: raw.then(Default::default), whole: Default::default() }
+    }
+
+    /// Forgets all of them (their rooms stay).
+    fn clear(&mut self) {
+        if let Some(m) = self.raw.as_mut() {
+            m.clear();
+        }
+        self.whole.clear();
+    }
+
+    /// The view found before for `t` read as `want`, else what `find` gives, kept (None is not).
+    /// `room`: how many entries the table asking has.
+    #[inline]
+    fn view(&mut self, t: &super::desc::Tsharp, want: Option<hal::ViewDim>, room: usize, find: impl FnOnce() -> Option<hal::ImageView>) -> Option<hal::ImageView> {
+        let Some(m) = self.raw.as_mut() else {
+            if let Some(&v) = self.whole.get(&(*t, want)) {
+                return Some(v);
+            }
+            let v = find()?;
+            self.whole.insert((*t, want), v);
+            return Some(v);
+        };
+        let k = super::images::view_key(t, want);
+        let k: [u64; 4] = std::array::from_fn(|i| k[2 * i] as u64 | (k[2 * i + 1] as u64) << 32);
+        if let Some(&v) = m.get(&k) {
+            return Some(v);
+        }
+        let v = find()?;
+        if m.is_empty() {
+            m.reserve(room.clamp(8, 256));
+        }
+        m.insert(k, v);
+        Some(v)
+    }
+}
+
+#[cfg(all(test, gpu_vulkan))]
+mod seen_views_tests {
+    use super::super::desc::Tsharp;
+    use super::*;
+    use ash::vk::Handle;
+
+    /// `n` entries naming `images` textures, some of them read as a 2D array, some with other LOD
+    /// counter bits than before (the same view: `images::view_key`).
+    fn entries(n: usize, images: usize) -> Vec<(Tsharp, Option<hal::ViewDim>, u64)> {
+        let mut x = 0x2026_1230u64;
+        let mut next = || {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            x >> 33
+        };
+        (0..n)
+            .map(|k| {
+                let i = if k < images { k as u64 } else { next() % images as u64 };
+                let array = i % 7 == 0;
+                let t = Tsharp::decode(&[0x40_0000 + 0x100 * i as u32, 71 << 20 | 3 << 30, 0x1ff | 0x7ff << 14, 9 << 28 | 0xfac, 0, 11 << 4, (next() & 0xff) as u32, 0]);
+                (t, array.then_some(hal::ViewDim::D2Array), i + 1)
+            })
+            .collect()
+    }
+
+    fn walk(raw: bool, tables: &[Vec<(Tsharp, Option<hal::ViewDim>, u64)>]) -> (Vec<u64>, usize) {
+        let (mut seen, mut found, mut out) = (SeenViews::of(raw), 0, Vec::new());
+        for t in tables {
+            for (t2, want, id) in t {
+                out.push(seen.view(t2, *want, t.len(), || { found += 1; Some(hal::ImageView::from_raw(*id)) }).unwrap().as_raw());
+            }
+        }
+        (out, found)
+    }
+
+    #[test]
+    fn a_table_entry_finds_its_own_view_by_the_words_of_its_descriptor() {
+        let tables: Vec<_> = entries(330, 120).chunks(16).map(|c| c.to_vec()).collect();
+        let want: Vec<u64> = tables.iter().flatten().map(|e| e.2).collect();
+        let (whole, raw) = (walk(false, &tables), walk(true, &tables));
+        assert!(whole.0 == want && raw.0 == want);
+        assert_eq!(raw.1, 120, "each texture looked up once, whatever its LOD counter");
+        // Another dimension of the same texture is another view; a view not found is not kept.
+        let t = tables[0][1].0;
+        let mut seen = SeenViews::of(true);
+        assert_eq!(seen.view(&t, None, 1, || None), None);
+        assert_eq!(seen.view(&t, None, 1, || Some(hal::ImageView::from_raw(1))).unwrap().as_raw(), 1);
+        assert_eq!(seen.view(&t, Some(hal::ViewDim::D2Array), 1, || Some(hal::ImageView::from_raw(2))).unwrap().as_raw(), 2);
+        assert_eq!(seen.view(&t, None, 1, || None).unwrap().as_raw(), 1);
+    }
+
+    /// The two keys raced: a long dispatch's tables (330 entries, 120 textures), a draw's (40 of 40)
+    /// and one small table (4 of 4), 24 pairs each in drawn order.
+    #[test]
+    #[ignore = "a race: run alone"]
+    fn seen_views_race() {
+        let mut lot = 0x1230u64;
+        for (n, images, chunk, rounds) in [(330, 120, 16, 2_000), (40, 40, 40, 20_000), (4, 4, 4, 200_000)] {
+            let tables: Vec<_> = entries(n, images).chunks(chunk).map(|c| c.to_vec()).collect();
+            let (mut faster, mut all) = (0, [Vec::new(), Vec::new()]);
+            for _ in 0..24 {
+                lot = lot.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+                let mut t = [0.0; 2];
+                for k in if lot >> 63 == 0 { [0, 1] } else { [1, 0] } {
+                    let at = std::time::Instant::now();
+                    for _ in 0..rounds {
+                        std::hint::black_box(walk(k == 1, std::hint::black_box(&tables)));
+                    }
+                    t[k] = at.elapsed().as_secs_f64() * 1e9 / (rounds * n) as f64;
+                    all[k].push(t[k]);
+                }
+                faster += (t[1] < t[0]) as u32;
+            }
+            all.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+            eprintln!("SEEN {n} entries of {images} textures: whole {:.1} ns an entry, raw {:.1} (medians), raw faster in {faster} of 24", all[0][12], all[1][12]);
+        }
+    }
+}
 
 /// An image table's bindings from this thread's memos (`faces`: a table of cubes as 2D arrays,
 /// `BindingKind::CubeFacesArray`), its images added to `images` (once a command: `seen`); None
@@ -10496,15 +10625,11 @@ fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, count: u32, e
     for (info, t) in infos.iter_mut().zip(entries) {
         if let Some(t) = t.as_ref().filter(|t| super::images::table_entry_bound(t, dim)) {
             let want = table_view_dim(dim, t);
-            let view = match seen.get(&(*t, want)) {
-                Some(&v) => v,
-                None => {
-                    let (view, image) = super::images::view_hit(t, want, frame)?;
-                    images.push(image);
-                    seen.insert((*t, want), view);
-                    view
-                }
-            };
+            let view = seen.view(t, want, entries.len(), || {
+                let (view, image) = super::images::view_hit(t, want, frame)?;
+                images.push(image);
+                Some(view)
+            })?;
             *info = hal::image_binding(view);
         }
     }
@@ -32713,7 +32838,7 @@ impl Exec {
             let tables = super::tune::table_views();
             // (A command's tables: each T# looked up once, a table listing the same entries as one
             // before it takes that one's bindings.)
-            let mut seen = SeenViews::default();
+            let mut seen = SeenViews::new();
             let mut done_tables: Vec<(usize, bool, usize)> = Vec::new();
             for (at_b, b) in found.tr.out.bindings.iter().enumerate() {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
@@ -32850,7 +32975,7 @@ impl Exec {
         let memo_in_lock = memo_in_lock();
         // (This stage's own: a view another stage of the command also took is noted again, a
         // duplicate in `bound.images` and nothing else; review of 96d21e37.)
-        let mut seen_in_lock = SeenViews::default();
+        let mut seen_in_lock = SeenViews::new();
         super::images::defer_refreshes(p.stage == rdna::translate::Stage::Compute);
         let r: Result<(), String> = super::images::with(|im| {
             // (Run-time images: those learned, kept with the command; `rtimages`.)
