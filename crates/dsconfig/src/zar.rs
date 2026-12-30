@@ -77,6 +77,50 @@ pub fn lower_io_priority() {
     }
 }
 
+/// Bytes of an archive's stored blocks read more than once by this process.
+pub static READ_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Which blocks were read (a bit each: 512 GiB unpacked; one archive for a process, as a game has).
+struct Seen<const N: usize>([std::sync::atomic::AtomicU64; N]);
+static SEEN: Seen<{ 1 << 17 }> = Seen([const { std::sync::atomic::AtomicU64::new(0) }; 1 << 17]);
+
+impl<const N: usize> Seen<N> {
+    /// Notes block `i`; whether it was read before. (Past the bits: no.)
+    fn again(&self, i: u64) -> bool {
+        let bit = 1u64 << (i % 64);
+        self.0.get((i / 64) as usize).is_some_and(|w| w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit != 0)
+    }
+}
+
+fn note_read(i: u64, stored: usize) {
+    if SEEN.again(i) {
+        READ_AGAIN.fetch_add(stored as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `DS_ZAR_ORDER=<file>` (diagnosis): the order the archive is read in, for a race of ways of reading:
+/// 24 bytes a read, little endian: microseconds since the first, place in the file, length. Numbers
+/// only, nothing of what was read.
+fn note_order(at: u64, len: usize) {
+    type Log = (std::time::Instant, Mutex<std::io::BufWriter<File>>);
+    static LOG: std::sync::OnceLock<Option<Log>> = std::sync::OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        let f = File::create(std::env::var_os("DS_ZAR_ORDER")?).ok()?;
+        Some((std::time::Instant::now(), Mutex::new(std::io::BufWriter::with_capacity(24 << 7, f))))
+    });
+    if let Some((begun, f)) = log {
+        let _ = f.lock().unwrap().write_all(&order_line(begun.elapsed().as_micros() as u64, at, len));
+    }
+}
+
+fn order_line(us: u64, at: u64, len: usize) -> [u8; 24] {
+    let mut b = [0; 24];
+    for (to, v) in b.chunks_exact_mut(8).zip([us, at, len as u64]) {
+        to.copy_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
 /// Parallelize reads of at least 256 KiB in pipeline mode. The shared pool
 /// replaces per-read thread creation and retains one zstd context per worker.
 const PIPELINE_PAR_MIN: u64 = 4;
@@ -574,11 +618,12 @@ impl ZarArchive {
     fn load_block(&self, i: u64, out: &mut [u8]) -> io::Result<()> {
         let (off, stored, codec) = self.block_at(i)?;
         let at = self.data_off + off;
+        note_read(i, stored);
         if codec == STORED_CODEC && stored == BLOCK {
-            return self.with_handle(BLOCK, |h| SeekReadExact::seek_read_exact(h, out, at));
+            return self.with_handle(BLOCK, |h| { note_order(at, out.len()); SeekReadExact::seek_read_exact(h, out, at) });
         }
         let mut src = vec![0u8; stored];
-        self.with_handle(stored, |h| SeekReadExact::seek_read_exact(h, &mut src, at))?;
+        self.with_handle(stored, |h| { note_order(at, stored); SeekReadExact::seek_read_exact(h, &mut src, at) })?;
         decode(&src, codec, out)
     }
 
@@ -598,11 +643,14 @@ impl ZarArchive {
             }
             return Ok(());
         }
+        for (i, x) in spans.iter().enumerate() {
+            note_read(first + i as u64, x.1);
+        }
         let len = (spans[spans.len() - 1].0 + spans[spans.len() - 1].1 as u64 - start) as usize;
         STORED.with(|b| -> io::Result<()> {
             let mut src = b.borrow_mut();
             src.resize(len, 0);
-            self.with_handle(len, |h| SeekReadExact::seek_read_exact(h, &mut src[..len], self.data_off + start))?;
+            self.with_handle(len, |h| { note_order(self.data_off + start, len); SeekReadExact::seek_read_exact(h, &mut src[..len], self.data_off + start) })?;
             let src = &src[..len];
             if let Some(gpu) = gpu.filter(|_| spans.iter().any(|s| s.2 == GDEFLATE_CODEC)) {
                 let mut i = 0;
@@ -1910,5 +1958,24 @@ mod tests {
         assert_eq!(name_order("ab", "abc"), std::cmp::Ordering::Less);
         assert_eq!(name_order("B.bin", "a.bin"), std::cmp::Ordering::Greater);
         assert_eq!(name_order("_x", "a"), std::cmp::Ordering::Less);
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    #[test]
+    fn a_block_counts_as_read_again_from_its_second_time() {
+        let seen: Seen<2> = Seen([const { std::sync::atomic::AtomicU64::new(0) }; 2]);
+        let told: Vec<bool> = [0, 63, 64, 63, 127, 0, 128, 128].into_iter().map(|i| seen.again(i)).collect();
+        assert_eq!(told, [false, false, false, true, false, true, false, false], "128 is past the bits");
+    }
+
+    #[test]
+    fn a_read_in_the_order_is_three_numbers() {
+        let b = order_line(7, 1 << 33, 65_536);
+        let v: Vec<u64> = b.chunks_exact(8).map(|x| u64::from_le_bytes(x.try_into().unwrap())).collect();
+        assert_eq!(v, [7, 1 << 33, 65_536]);
     }
 }
