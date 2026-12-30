@@ -271,7 +271,7 @@ pub(super) fn take_ring() -> Option<(vk::Buffer, vk::DeviceMemory, usize)> {
 }
 
 fn few_rings(g: &State) -> bool {
-    g.begun && g.rings.len() < RINGS_LOW && g.denied.is_none_or(|t| t.elapsed() >= COOL)
+    g.begun && super::tune::ring_stock() == 0 && g.rings.len() < RINGS_LOW && g.denied.is_none_or(|t| t.elapsed() >= COOL)
 }
 
 fn short_staging(g: &State) -> bool {

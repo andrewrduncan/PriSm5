@@ -113,7 +113,8 @@ fn draw(writer: u64, vs: u64, ps: u64, args: u64, instances: u32) -> Vec<u32> {
 #[test]
 #[ignore = "requires Vulkan, DS_SECTIONS=1 and DS_TRACK=1; run alone under the GPU turn"]
 fn a_plain_record_outside_the_mirror_draws_the_producers_output() {
-    unsafe { for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_TRACK", "1"), ("DS_GPU_CHECKPOINTS", "1")] { std::env::set_var(k, v); } }
+    // (DS_FEED_GPU=0: an idle card gets the open batch early, and its record is then not the open one's.)
+    unsafe { for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_TRACK", "1"), ("DS_GPU_CHECKPOINTS", "1"), ("DS_FEED_GPU", "0")] { std::env::set_var(k, v); } }
     mem::reserve_guest_range().unwrap();
     assert!(crate::sections::on());
     assert!(tune::set("par", 0));

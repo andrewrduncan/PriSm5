@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 329] = [
+    static ALL: [Tunable; 330] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -387,6 +387,7 @@ pub mod tune {
         Tunable { name: "order_stamps", env: "DS_ORDER_STAMPS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "whole_runs", env: "DS_WHOLE_RUNS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ray_walk", env: "DS_RAY_WALK", default: 3, value: AtomicU64::new(UNSET) },
+        Tunable { name: "ring_stock", env: "DS_RING_STOCK", default: if cfg!(target_os = "linux") { 448 } else { 0 }, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1779,6 +1780,16 @@ pub mod tune {
         get(WHOLE_RUNS)
     }
 
+    const RING_STOCK: usize = 329;
+
+    /// How many data rings of 512 KiB are taken from the driver at the start for the batch slots to
+    /// come (`segreserve`); a slot made then has one of them and not 2 MiB asked for in play. 0 (the
+    /// default outside Linux): as before. Live: it counts for slots made from then on, each keeps the ring it has.
+    #[inline]
+    pub fn ring_stock() -> u64 {
+        get(RING_STOCK)
+    }
+
     /// Expand only proven HTILE fill bytes at the next draw; 0 leaves the metadata unchanged.
     #[inline]
     pub fn htile_marks() -> bool { get(HTILE_MARKS) != 0 }
@@ -2166,6 +2177,7 @@ pub mod tune {
         assert_eq!(ALL[ORDER_STAMPS].name, "order_stamps");
         assert_eq!(ALL[WHOLE_RUNS].name, "whole_runs");
         assert_eq!(ALL[RAY_WALK].name, "ray_walk");
+        assert_eq!(ALL[RING_STOCK].name, "ring_stock");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
