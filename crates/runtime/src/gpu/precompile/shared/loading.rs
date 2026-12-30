@@ -991,6 +991,34 @@ mod tests {
         println!("INVENTORY entries installed {} of {}", SUPPLIED.lock().as_ref().unwrap().installed.len(), catalog.graphics.len());
     }
 
+    /// What a prepared start's pause would make of a session's store, and that every compute version
+    /// the session used is among it (`PRISM_RECIPE_SOURCE`, a copy: a store with its code and uses).
+    #[test]
+    #[ignore]
+    fn before_play_makes_every_used_version_and_few_others() {
+        crate::hle::kernel::time::init();
+        crate::gpu::fe2::specs_as_hosted();
+        crate::gpu::vk::init().unwrap();
+        let root = std::path::PathBuf::from(std::env::var_os("PRISM_RECIPE_SOURCE").expect("explicit local source"));
+        crate::gpu::precompile::set_store(root.join("shader-specs.txt"));
+        let used = crate::gpu::precompile::used::told(&std::fs::read_to_string(root.join("shader-used.txt")).unwrap());
+        let (codes, _, _) = parse_codes(&read_file(&root.join("shader-specs.code"), MAX_CODE_FILE).unwrap());
+        let (mut made, mut stored, mut kept, mut lost, mut nocode) = (0, 0, 0, 0, 0);
+        for (h, seen) in &used {
+            let Some(code) = codes.get(h) else { nocode += seen.len(); continue };
+            let specs = crate::gpu::precompile::keyed_learned_specs(*h, code, 0);
+            made += specs.len();
+            stored += crate::gpu::precompile::recipes(*h).len();
+            for s in seen {
+                let want = crate::gpu::precompile::Seen::told(&s.spec(0, *h));
+                if specs.iter().any(|x| crate::gpu::precompile::Seen::told(x) == want) { kept += 1 } else { lost += 1; println!("LOST {h:016x}") }
+            }
+        }
+        println!("BEFORE PLAY: {} used programs, {stored} versions stored of them, {made} to make; used versions among those {kept}, not {lost}, without code {nocode}", used.len());
+        assert_eq!(lost, 0);
+        assert!(made < stored, "{made} of {stored}");
+    }
+
     fn compute_key(h: u64) -> u64 {
         crate::gpu::shaders::plan_mode(h)
     }

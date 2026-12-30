@@ -39,7 +39,8 @@ mod work_order;
 /// A stage to prepare from scanned registers, one prepared already, or a
 /// program's batched form to prepare and make (`submit_batched`).
 enum Job {
-    Regs(Arc<Slot>),
+    /// (With the flip it was found at, `still_ahead`.)
+    Regs(Arc<Slot>, u64),
     /// (With whether its pipeline was in no store when it was queued, `builds`.)
     Prepared(Box<Prepared>, bool),
     Batched(Arc<Slot>),
@@ -341,11 +342,43 @@ fn worker() {
     }
 }
 
+/// Scanned programs dropped because their dispatch had gone by (`still_ahead`).
+static PASSED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a program scanned at flip `found` is still ahead of its dispatch at flip `now`. A job
+/// reads its descriptors when a worker comes to it, and a few flips later the memory they lay in
+/// holds other data: with 3,000 to 4,000 jobs waiting all through GTA VI's opening (2026-12-30)
+/// that made 1,693 versions of junk buffer formats, 2 s each, none of which a dispatch used, and
+/// the workers never caught up. (While a dispatch waits for its pipeline no flip passes.)
+fn still_ahead(found: u64, now: u64, kept: u64) -> bool {
+    kept == 0 || now.saturating_sub(found) <= kept
+}
+
+/// `DS_AHEAD_KEEP`: for how many flips (default 2; 0: for ever, as before 2026-12-30).
+fn kept_flips() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_AHEAD_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
+}
+
+#[cfg(test)]
+#[test]
+fn a_scanned_program_is_dropped_once_its_dispatch_has_gone_by() {
+    assert!(still_ahead(10, 10, 2) && still_ahead(10, 12, 2));
+    assert!(!still_ahead(10, 13, 2));
+    assert!(still_ahead(10, 5000, 0), "the switch: kept for ever");
+}
+
 /// Does a job counted in `RUNNING`.
 fn take(job: Job) {
     // A panic must not end the worker (its jobs would wait forever).
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::precompile::shared::guard::speculating(|| match job {
-        Job::Regs(slot) => run(&slot),
+        Job::Regs(slot, found) => {
+            if still_ahead(found, super::FRAMES.load(Ordering::Relaxed), kept_flips()) {
+                run(&slot);
+            } else {
+                PASSED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         Job::Prepared(p, _) => {
             compile(&p);
             QUEUED.lock().retain(|&k| k != p.tr.key);
@@ -816,7 +849,8 @@ pub fn submit(slots: Vec<Arc<Slot>>, ns: u64) {
     }
     ensure_workers();
     STATS[JOBS].fetch_add(jobs.len() as u64, Ordering::Relaxed);
-    POOL.jobs.lock().extend(jobs.into_iter().map(Job::Regs));
+    let found = super::FRAMES.load(Ordering::Relaxed);
+    POOL.jobs.lock().extend(jobs.into_iter().map(|s| Job::Regs(s, found)));
     POOL.wake(true);
 }
 
@@ -952,7 +986,7 @@ pub fn status() -> String {
     }
     let (waits, wait_ns, dups) = super::exec::inflight_stats();
     format!(
-        "    pipelines compiled ahead: {} scans at first uses ({} ms; {}), {} programs handed to {} workers ({} of them with a pipeline already, for other specs; {} over the per-scan limit) and {} stages prepared at label waits, {} prepared, {} pipelines created ({} ms of compiles), {} present already, {} failed or not prepared, {} left out (tables not written yet); command processors waited {} times for a pipeline in flight ({} ms), {} compiles of one pipeline avoided, {} programs batchable from a run's first dispatch, {} batched forms made in the background ({} handed over; {} run-time variants beside them)\n",
+        "    pipelines compiled ahead: {} scans at first uses ({} ms; {}), {} programs handed to {} workers ({} of them with a pipeline already, for other specs; {} over the per-scan limit) and {} stages prepared at label waits, {} prepared, {} pipelines created ({} ms of compiles), {} present already, {} failed or not prepared, {} left out (tables not written yet), {} dropped (their dispatch gone by); command processors waited {} times for a pipeline in flight ({} ms), {} compiles of one pipeline avoided, {} programs batchable from a run's first dispatch, {} batched forms made in the background ({} handed over; {} run-time variants beside them)\n",
         s[SCANS],
         s[SCAN_NS] / 1_000_000,
         scan_ends(false),
@@ -967,6 +1001,7 @@ pub fn status() -> String {
         s[PRESENT],
         s[FAILED],
         s[UNWRITTEN],
+        PASSED.load(Ordering::Relaxed),
         waits,
         wait_ns / 1_000_000,
         dups,
