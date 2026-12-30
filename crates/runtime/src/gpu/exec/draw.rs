@@ -3375,6 +3375,11 @@ fn mesh_draws(prim: u32, fused: bool, indexed: bool, gpu: bool) -> bool {
     mesh_vpp(prim, fused).is_some() && (!indexed || fused && prim & 0x3F != 6 && !gpu)
 }
 
+// A joined line program follows the mesh path only when this draw can use it.
+fn merged_lines_for_draw(merged: bool, mesh_draw: bool) -> bool {
+    merged && mesh_draw
+}
+
 /// The mesh stage's index words: the form bits and the device address (low, high) of indices of
 /// `size` bytes at `at`. None: no address, or none the shader can read them at.
 fn mesh_index_words(at: u64, size: u32) -> Option<(u32, [u32; 2])> {
@@ -4409,7 +4414,8 @@ impl Exec {
         let merged_lines = shaders::merged_lines(cp, prim);
         let fused = merged_lines || shaders::draws_fused(cp);
         let tri_mesh = !fused && matches!(prim, 4..=6) && shaders::culls_primitives(vs_addr);
-        let mesh_draw = tri_mesh || mesh_draws(prim, fused, a.index.is_some(), a.gpu.is_some());
+        let mesh_draw = hal::caps().mesh_shader && (tri_mesh || mesh_draws(prim, fused, a.index.is_some(), a.gpu.is_some()));
+        let merged_lines = merged_lines_for_draw(merged_lines, mesh_draw);
         let buffer_source = if let Some(at) = a.gpu.filter(|&at| self.buffer_args_for(at)) {
             if a.index.is_some() || mesh_draw || fg_composite { return Err(NEEDS_CPU_ARGS.into()); }
             Some(self.buffer_args_source(at).ok_or(NEEDS_CPU_ARGS)?)
@@ -7400,7 +7406,19 @@ mod stencil_use_tests {
 
 #[cfg(test)]
 mod geometry_stage_tests {
-    use super::{mesh_draws, mesh_group, mesh_index_words, mesh_vpp, view_layers};
+    use super::{merged_lines_for_draw, mesh_draws, mesh_group, mesh_index_words, mesh_vpp, view_layers};
+
+    #[test]
+    fn merged_lines_require_a_supported_mesh_draw() {
+        let indexed_gpu_count = mesh_draws(2, true, true, true);
+        assert!(!indexed_gpu_count);
+        assert!(!merged_lines_for_draw(true, indexed_gpu_count));
+        let supported = mesh_draws(2, true, true, false);
+        assert!(supported && merged_lines_for_draw(true, supported));
+        let mesh_device = false;
+        assert!(!merged_lines_for_draw(true, mesh_device && supported));
+        assert!(!merged_lines_for_draw(false, supported));
+    }
 
     #[test]
     fn indexed_lists_take_a_joined_mesh_stage() {
