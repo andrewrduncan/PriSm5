@@ -58,7 +58,7 @@ impl<J:Journal> Guard<J> {
 }
 
 /// `DS_JOURNAL_FORCE=all`: every row is forced to the drive, as before 30 December.
-fn force_all()->bool {
+pub(crate) fn force_all()->bool {
     static ALL:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
     *ALL.get_or_init(||std::env::var("DS_JOURNAL_FORCE").ok().as_deref()==Some("all"))
 }

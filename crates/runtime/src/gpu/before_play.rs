@@ -111,6 +111,11 @@ fn record_line(id: u64, keys: &[Key]) -> String {
     line + " .\n"
 }
 
+/// Whether the record says exactly this of the entry already.
+fn recorded(done: &Done, id: u64, key: Key) -> bool {
+    done.get(&id).is_some_and(|had| *had == [key])
+}
+
 pub(super) fn parse_record(text: &str, head: &str) -> Done {
     let mut lines = text.lines();
     if lines.next() != Some(head) {
@@ -230,6 +235,9 @@ pub(crate) fn note_prepared(id: u64, key: (char, u64)) -> bool {
         if !prepared_many(&[key])[0] { return false; }
         String::new()
     };
+    // Recorded so before: every start prepares the whole list again, and a row forced to the drive
+    // writes ~100 KiB on btrfs. (Its receipts, should they have changed, are appended without.)
+    if !super::precompile::shared::guard::force_all() && with_done(|d| recorded(d, id, key)) { return true; }
     rows.push_str(&record_line(id, &[key]));
     if append_record(&path, &rows, true).is_err() { return false; }
     with_done(|d| { d.insert(id, vec![key]); });
@@ -498,6 +506,15 @@ fn make(code: &[u32], hash: u64, spec: &Spec) -> (PreparationOutcome, Option<u64
 mod tests {
     use super::*;
 
+    /// Only the very same row is left out: another pipeline, kind or a whole program's list is written.
+    #[test]
+    fn what_the_record_says_already_is_not_written_again() {
+        let done = parse_record(&format!("head\n{}{}", record_line(7, &[('g', 1)]), record_line(8, &[('c', 1), ('c', 2)])), "head");
+        assert!(recorded(&done, 7, ('g', 1)));
+        for (id, key) in [(7, ('g', 2)), (7, ('c', 1)), (8, ('c', 1)), (9, ('g', 1))] {
+            assert!(!recorded(&done, id, key), "{id} {key:?}");
+        }
+    }
     #[test]
     fn a_record_holds_for_its_own_translator_and_driver() {
         let (a, b) = (0x0123_4567_89ab_cdefu64, 7u64);
