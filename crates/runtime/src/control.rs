@@ -89,7 +89,7 @@ pub fn run_line(line: &str) -> Result<Vec<String>, (String, Vec<String>)> {
 pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "aliases", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
-    "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
+    "cam", "wshot", "window", "fscan", "find32", "scan32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "treecheck", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "findsize", "setsize", "frametimes", "gputimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "tsrswap", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
@@ -476,6 +476,53 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     _ => Err("usage: poke <hex 8-byte aligned address> <hex u64> [<hex mask>]".into()),
                 }
             }
+            #[cfg(unix)]
+            "scan32" => {
+                // Debug: `scan32 <word> [<word>...]`: guest memory holding that run of 32-bit words
+                // (hex, `?` any, `f<value>` a float) at a 4-byte aligned address (first 64 hits).
+                // Reads resident pages only, unlike `find32`: none is brought in (what was paged out is counted).
+                // (Protection 2 is the console's "read and write": a title's heap may have only that.)
+                let want: Option<Vec<Option<u32>>> = parts
+                    .by_ref()
+                    .map(|t| match t.strip_prefix('f').filter(|_| t.contains('.')) {
+                        Some(v) => v.parse::<f32>().ok().map(|v| Some(v.to_bits())),
+                        None if t == "?" => Some(None),
+                        None => u32::from_str_radix(t.trim_start_matches("0x"), 16).ok().map(Some),
+                    })
+                    .collect();
+                match want.filter(|w| w.first().is_some_and(|f| f.is_some())) {
+                    None => Err("usage: scan32 <hex | f<value with a point> | ?>... (the first not ?)".into()),
+                    Some(want) => {
+                        let spans: Vec<(u64, u64, String)> = mem::MEM.lock().vmas.values().filter(|m| m.kind != mem::VmaKind::Reserved && m.prot & 3 != 0).map(|m| (m.start, m.end(), m.name.clone())).collect();
+                        let (t0, page, first) = (Instant::now(), 16384u64, want[0].unwrap());
+                        let (mut hits, mut read, mut out) = (Vec::new(), 0u64, 0u64);
+                        let mut held = [0u8; 4];
+                        for (lo, hi, name) in &spans {
+                            let mut a = *lo & !(page - 1);
+                            while a < *hi && hits.len() < 64 {
+                                let p = ::platform::guestspace::host(a) as *const u8;
+                                let known = unsafe { libc::mincore(p as *mut libc::c_void, page as usize, held.as_mut_ptr() as *mut _) } == 0;
+                                if known && held[0] & 1 != 0 {
+                                    read += page;
+                                    let (from, to) = (a.max(*lo), (a + page).min(*hi));
+                                    // (A run that crosses into the next page is not looked for.)
+                                    let w = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(from) as *const u32, ((to - from) / 4) as usize) };
+                                    for (k, run) in w.windows(want.len()).enumerate() {
+                                        if run[0] == first && run.iter().zip(&want).all(|(x, y)| y.is_none_or(|y| y == *x)) {
+                                            hits.push(format!("{:#x} ({name})", from + 4 * k as u64));
+                                        }
+                                    }
+                                }
+                                // (macOS: MINCORE_PAGED_OUT.)
+                                out += if cfg!(target_os = "macos") && known && held[0] & 0x21 == 0x20 { page } else { 0 };
+                                a += page;
+                            }
+                        }
+                        info!("scan32: {} hit(s), {} MiB read, {} MiB paged out ({} ms): {}", hits.len(), read >> 20, out >> 20, t0.elapsed().as_millis(), hits.join(", "));
+                        Ok(())
+                    }
+                }
+            }
             "findstr" => {
                 // Debug: `findstr <text>`: readable guest memory holding the text, one or two
                 // bytes a letter (first 64 hits; the rest of the line is the text), each with
@@ -557,7 +604,27 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     crate::platform::signals::arm_watch_all(&addrs, on).map(|n| info!("control: watch: {n} watchpoint(s) armed on every thread"))
                 }
             }
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            "watch" => {
+                // Debug: `watch <hex address>[,<hex address>...] [=<hex value>]` (up to 4): the guest code that
+                // stores to them (that 32-bit value only), sampled; `watch off` ends it and logs each writer.
+                use crate::platform::signals::watch_macos;
+                let hex = |a: &str| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok();
+                match parts.next().unwrap_or("") {
+                    "off" => {
+                        let l = watch_macos::off();
+                        info!("control: watch: {} writer(s)", l.len());
+                        l.iter().for_each(|w| info!("control: watch: {w}"));
+                        Ok(())
+                    }
+                    list => {
+                        let addrs: Vec<u64> = list.split(',').filter_map(hex).collect();
+                        let only = parts.next().and_then(|v| hex(v.trim_start_matches('='))).map(|v| v as u32);
+                        watch_macos::arm(&addrs, only).map(|n| info!("control: watch: armed on {n} thread(s)"))
+                    }
+                }
+            }
+            #[cfg(not(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
             "watch" => Err("hardware watchpoints need Windows or Linux".into()),
             #[cfg(windows)]
             "watch" => {

@@ -7,6 +7,9 @@ use super::vm;
 mod report;
 #[path = "fault_report.rs"]
 mod fault_report;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "watch_macos.rs"]
+pub mod watch_macos;
 pub use report::{CompileMarker, CompileNote, compiler_crash_file, end_compiles, inflight_slot, inflight_table};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -673,6 +676,11 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
             unsafe { *errno = saved_errno };
             return;
         }
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if signal == libc::SIGTRAP && !context.is_null() && unsafe { watch_macos::hit(context) } {
+        unsafe { *errno = saved_errno };
+        return;
     }
     // Translated code (native arm64): an unaligned ordered access, done and fixed.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
