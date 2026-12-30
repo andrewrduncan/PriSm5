@@ -16317,11 +16317,12 @@ fn pending_for(keys: &[super::images::ImageKey]) -> bool {
 /// Clear color of a DCC fast-clear code (gfx10: 00 -> 0000, 40 -> 0001,
 /// 80 -> 1110, C0 -> 1111, RGBA; 20 -> the CLEAR_WORD registers; FF:
 /// uncompressed, nothing to clear). Codes from Mesa radeonsi si_clear.c and ac_descriptors.h.
-/// 10 is not a register clear there: GFX9_DCC_CLEAR_SINGLE, each block's colour its first texel
-/// (radv_meta_clear.c `radv_clear_dcc_comp_to_single`; radeonsi never uses it on gfx10). It is
-/// still taken from the registers here, which radv also sets to that colour, until a target's
-/// case is known: `single_register_check` counts where a recognised pass's colour differs; for
-/// textures `tune single_clears` takes the pass's colour (`Images::single_colour`).
+/// 10 is not a register clear there: GFX9_DCC_CLEAR_SINGLE, each 256-byte block's colour its own
+/// first texel, no register asked (radv_meta_clear.c `radv_clear_dcc_comp_to_single`, which leaves
+/// the registers alone; radeonsi never uses it on gfx10). For it `words` are the texel a
+/// recognised pass stored there (`block_pass_colour`), and the registers only where no such pass
+/// is known (Unreal sets them to that colour too); for textures `tune single_clears` takes the
+/// pass's colour (`Images::single_colour`).
 fn dcc_clear_color(code: u32, format: hal::Format, words: [u32; 2]) -> Result<Option<hal::ClearColor>, String> {
     let f = |rgb, alpha| Some(super::images::clear_ones(format, rgb, alpha));
     match code {
@@ -16330,10 +16331,10 @@ fn dcc_clear_color(code: u32, format: hal::Format, words: [u32; 2]) -> Result<Op
         0x80 => Ok(f(true, false)),
         0xC0 => Ok(f(true, true)),
         0xFF => Ok(None),
-        // 0x10: a clear to one colour whose first texel also lies in each block of the surface. The
-        // registers hold that colour, so it is taken from them as for 0x20. Unreal clears its decal
-        // targets so ("nothing painted" is no colour the other codes have); one left out keeps what
-        // its memory held before.
+        // 0x10: a clear to one colour, which lies in the first texel of each block of the surface;
+        // the caller gives it (`single_target_words`), or the registers. Unreal clears its decal
+        // targets so, with the registers at that colour too ("nothing painted" is no colour the
+        // other codes have); one left out keeps what its memory held before.
         0x10 | 0x20 => super::images::clear_word_color(format, words).map(Some).ok_or_else(|| format!("DCC clear-register code for {format:?} not supported")),
         c => Err(format!("DCC code {c:#x} not supported")),
     }
@@ -17224,6 +17225,8 @@ struct BlockPass {
     bytes: u64,
     element: Vec<u8>,
     program: u64,
+    /// The flip at which it last stored there.
+    flip: u64,
 }
 
 static BLOCK_PASSES: Mutex<Vec<BlockPass>> = Mutex::new(Vec::new());
@@ -17237,12 +17240,13 @@ fn block_pass_at(base: u64) -> bool {
 
 /// Notes a block-origin pass (diagnosis: once per program and range, logged).
 fn note_block_pass(name: &str, program: u64, base: u64, bytes: u64, element: Vec<u8>) {
+    let flip = super::FRAMES.load(Ordering::Relaxed);
     let mut g = BLOCK_PASSES.lock();
     let at = g.iter().position(|b| b.base == base);
     let new = match at {
         Some(i) => {
             let new = g[i].program != program || g[i].bytes != bytes;
-            g[i] = BlockPass { base, bytes, element: element.clone(), program };
+            g[i] = BlockPass { base, bytes, element: element.clone(), program, flip };
             new
         }
         None => {
@@ -17250,7 +17254,7 @@ fn note_block_pass(name: &str, program: u64, base: u64, bytes: u64, element: Vec
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let i = NEXT.fetch_add(1, Ordering::Relaxed) as usize % BLOCK_PASS_BASES.len();
             BLOCK_PASS_BASES[i].store(base, Ordering::Relaxed);
-            let b = BlockPass { base, bytes, element: element.clone(), program };
+            let b = BlockPass { base, bytes, element: element.clone(), program, flip };
             if i < g.len() {
                 g[i] = b;
             } else {
@@ -17302,13 +17306,100 @@ fn note_single_reads(textures: &[((u64, u64), super::desc::Tsharp)]) {
     }
 }
 
-/// A target's fast clear by key 0x10 (its colour from the registers, `dcc_clear_color`) against
-/// the colour a recognised pass stored at its block origins, where one did: counted, and named
-/// once per image where they differ.
+/// The clear words of a target `bytes` long at `base`, of `texel`-byte texels, whose keys all say
+/// 0x10: the texel that a recognised pass stored at the start of every block of it. None: no such
+/// pass, one that does not reach every block, or an element that is not one texel.
+fn block_pass_colour(passes: &[BlockPass], base: u64, bytes: u64, texel: u32) -> Option<([u32; 2], u64)> {
+    let p = passes.iter().find(|p| p.base == base && p.bytes >= bytes)?;
+    Some((super::images::single_texel(&p.element, texel)?, p.flip))
+}
+
+/// Target clears that took a pass's colour, by the pass's age in flips: [this flip's or the one
+/// before, up to 8, older], and the oldest. (An old one may stand for a store since then by a
+/// program not recognised: nothing goes by the age, it is only counted.)
+static SINGLE_AGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn note_single_age(age: u64) {
+    SINGLE_AGES[match age { 0..=1 => 0, 2..=8 => 1, _ => 2 }].fetch_add(1, Ordering::Relaxed);
+    SINGLE_AGES[3].fetch_max(age, Ordering::Relaxed);
+}
+
+/// The colour that key 0x10 means for target `k` (`tune single_targets`). Ghost of Yotei fills its
+/// motion image so with "not a number" (work the motion out from the camera) and leaves the
+/// registers at 0 (nothing moves): from the registers everything that stands still kept the
+/// picture before while the camera turned, torn posts and ghosts (2026-12-30).
+fn single_target_words(k: &super::images::ImageKey, words: [u32; 2]) -> [u32; 2] {
+    if !super::tune::single_targets() || k.layers != 1 || k.levels != 1 {
+        return words;
+    }
+    let texel = super::images::texel_bytes(k.format);
+    let bytes = k.width as u64 * k.height as u64 * k.samples.max(1) as u64 * texel as u64;
+    let found = block_pass_colour(&BLOCK_PASSES.lock(), k.base, bytes, texel);
+    let Some((colour, at)) = found else { return words };
+    note_single_age(super::FRAMES.load(Ordering::Relaxed).saturating_sub(at));
+    colour
+}
+
+#[cfg(test)]
+#[test]
+fn a_target_whose_keys_name_the_first_texel_takes_the_passes_colour() {
+    // A 1920x1080 motion image of two half floats, "not a number" at the start of every block.
+    let (base, bytes) = (0x50_59da_0000, 1920 * 1080 * 4);
+    let nan = vec![0, 0x7e, 0, 0x7e];
+    let pass = |base, bytes, element: &Vec<u8>| BlockPass { base, bytes, element: element.clone(), program: 1, flip: 0 };
+    let whole = [pass(base, 0x87_0000, &nan)];
+    assert_eq!(block_pass_colour(&whole, base, bytes, 4), Some(([0x7e00_7e00, 0], 0)));
+    let c = dcc_clear_color(0x10, hal::Format::R16G16_SFLOAT, [0x7e00_7e00, 0]).unwrap().unwrap();
+    assert!(matches!(c, hal::ClearColor::Float(f) if f[0].is_nan() && f[1].is_nan()));
+    // Another image, a pass over a part of it, another texel size, no pass: the registers.
+    assert_eq!(block_pass_colour(&whole, base + 0x1_0000, bytes, 4), None);
+    assert_eq!(block_pass_colour(&[pass(base, bytes - 256, &nan)], base, bytes, 4), None);
+    assert_eq!(block_pass_colour(&whole, base, bytes, 8), None);
+    assert_eq!(block_pass_colour(&[], base, bytes, 4), None);
+    // The element is bits, stored through whatever format the pass took (32_UINT here): the
+    // target's own format reads them.
+    let red = [pass(base, bytes, &vec![0xff, 0, 0, 0xff])];
+    let colour = |f: hal::Format| dcc_clear_color(0x10, f, block_pass_colour(&red, base, bytes, super::images::texel_bytes(f)).unwrap().0);
+    assert_eq!(colour(hal::Format::R8G8B8A8_UNORM), Ok(Some(hal::ClearColor::Float([1.0, 0.0, 0.0, 1.0]))));
+    assert_eq!(colour(hal::Format::B8G8R8A8_UNORM), Ok(Some(hal::ClearColor::Float([0.0, 0.0, 1.0, 1.0]))));
+    assert_eq!(colour(hal::Format::R32_UINT), Ok(Some(hal::ClearColor::Uint([0xff00_00ff, 0, 0, 0]))));
+}
+
+/// The choice for a target itself: the same however often it is asked (a draw, then the eliminate
+/// step, which clears through the same place), the registers for an image of several layers or
+/// levels and for one larger than what the pass stored over.
+#[cfg(test)]
+#[test]
+fn a_targets_first_texel_colour_is_chosen_the_same_at_every_clear() {
+    use super::images::ImageKey;
+    let base = 0x7b_1000_0000u64;
+    let k = ImageKey { base, format: hal::Format::R16G16_SFLOAT, width: 256, height: 128, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
+    let (regs, nan) = ([0u32, 0], [0x7e00_7e00u32, 0]);
+    assert_eq!(single_target_words(&k, regs), regs, "no pass seen");
+    note_block_pass("test", 1, base, 256 * 128 * 4, vec![0, 0x7e, 0, 0x7e]);
+    assert_eq!([single_target_words(&k, regs), single_target_words(&k, regs)], [nan, nan]);
+    for other in [ImageKey { layers: 2, ..k }, ImageKey { levels: 2, ..k }, ImageKey { height: 256, ..k }, ImageKey { samples: 4, ..k }, ImageKey { base: base + 0x1_0000, ..k }] {
+        assert_eq!(single_target_words(&other, regs), regs, "{other:?}");
+    }
+    // Another colour stored there later is the one that counts.
+    note_block_pass("test", 1, base, 256 * 128 * 4, vec![0, 0x3c, 0, 0]);
+    assert_eq!(single_target_words(&k, regs), [0x3c00, 0]);
+}
+
+/// A target's fast clear by key 0x10: the registers' colour against the one a recognised pass
+/// stored at its block origins, where one did: counted, and named once per image where they differ
+/// (the pass's is taken: `single_target_words`).
 fn single_register_check(k: &super::images::ImageKey, words: [u32; 2]) {
     let element = BLOCK_PASSES.lock().iter().find(|b| b.base == k.base).map(|b| b.element.clone());
     let Some(element) = element else {
         SINGLE_OTHER[2].fetch_add(1, Ordering::Relaxed);
+        static NAMED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        let mut s = NAMED.lock();
+        if s.len() < 32 && !s.contains(&k.base) {
+            s.push(k.base);
+            drop(s);
+            crate::info!("gpu: target {:#x} {}x{} {:?} cleared by DCC key 0x10 with no pass seen that stored its colour: the registers' {:?} taken", k.base, k.width, k.height, k.format, super::images::clear_word_color(k.format, words));
+        }
         return;
     };
     let pass = super::images::single_texel(&element, super::images::texel_bytes(k.format)).and_then(|t| super::images::clear_word_color(k.format, t));
@@ -17321,7 +17412,7 @@ fn single_register_check(k: &super::images::ImageKey, words: [u32; 2]) {
         if s.len() < 16 && !s.contains(&k.base) {
             s.push(k.base);
             drop(s);
-            crate::info!("gpu: target {:#x} {}x{} {:?} cleared by DCC key 0x10 to the registers' {regs:?}; its block origins hold {pass:?} (element {element:02x?})", k.base, k.width, k.height, k.format);
+            crate::info!("gpu: target {:#x} {}x{} {:?} cleared by DCC key 0x10: the registers hold {regs:?}, its block origins {pass:?} (element {element:02x?})", k.base, k.width, k.height, k.format);
         }
     }
 }
@@ -17344,8 +17435,8 @@ fn single_clears_line() -> String {
         return String::new();
     }
     format!(
-        "    single-colour DCC (`tune single_clears` {}): {} cleared (settled), {} cleared where the reload stood, {} reloaded as the colour no longer held, {} logged only, {} refused ({}), {} dropped with their held stretch, {} not settled (image replaced before the commit); {} images learned with single-colour keys; target clears by key 0x10 against a pass's colour: {} same, {} differ, {} with no pass\n",
-        super::tune::single_clears(), r[0], r[6], r[7], r[1], r[2], SINGLE_REFUSED.lock().iter().map(|(w, n)| format!("{n} {w}")).collect::<Vec<_>>().join(", "), r[4], r[5], r[3], o[0], o[1], o[2]
+        "    single-colour DCC (`tune single_clears` {}): {} cleared (settled), {} cleared where the reload stood, {} reloaded as the colour no longer held, {} logged only, {} refused ({}), {} dropped with their held stretch, {} not settled (image replaced before the commit); {} images learned with single-colour keys; target clears by key 0x10 against a pass's colour: {} same, {} differ, {} with no pass; the pass's taken {} times from the last flip, {} up to 8 old, {} older (oldest {})\n",
+        super::tune::single_clears(), r[0], r[6], r[7], r[1], r[2], SINGLE_REFUSED.lock().iter().map(|(w, n)| format!("{n} {w}")).collect::<Vec<_>>().join(", "), r[4], r[5], r[3], o[0], o[1], o[2], SINGLE_AGES[0].load(Ordering::Relaxed), SINGLE_AGES[1].load(Ordering::Relaxed), SINGLE_AGES[2].load(Ordering::Relaxed), SINGLE_AGES[3].load(Ordering::Relaxed)
     )
 }
 
@@ -26636,7 +26727,7 @@ impl Exec {
                         (true, false) => &[(0x00, 0x20)],
                         (false, _) => &[(0x00, 0x00), (0x40, 0x40), (0x80, 0x80), (0xC0, 0xC0), (0x10, 0x10), (0x20, 0x20)],
                     };
-                    codes.iter().filter_map(|&(c, dcc)| dcc_clear_color(dcc, g.key.format, g.clear).ok().flatten().map(|value| (0xFF, c, ClearAttachment::Color { index: 0, value }))).collect()
+                    codes.iter().filter_map(|&(c, dcc)| dcc_clear_color(dcc, g.key.format, if dcc == 0x10 { single_target_words(&g.key, g.clear) } else { g.clear }).ok().flatten().map(|value| (0xFF, c, ClearAttachment::Color { index: 0, value }))).collect()
                 }
             })
             .collect();
@@ -27060,10 +27151,12 @@ impl Exec {
                     }
                     (false, x) => x,
                 };
+                let mut words = c.clear;
                 if code == 0x10 {
                     single_register_check(&k, c.clear);
+                    words = single_target_words(&k, c.clear);
                 }
-                match dcc_clear_color(code, k.format, c.clear) {
+                match dcc_clear_color(code, k.format, words) {
                     Ok(Some(color)) => {
                         self.begin();
                         if !self.recording {

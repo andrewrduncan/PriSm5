@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 331] = [
+    static ALL: [Tunable; 332] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -389,6 +389,7 @@ pub mod tune {
         Tunable { name: "ray_walk", env: "DS_RAY_WALK", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "ring_stock", env: "DS_RING_STOCK", default: if cfg!(target_os = "linux") { 448 } else { 0 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "linear_memory", env: "DS_LINEAR_MEMORY", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "single_targets", env: "DS_SINGLE_TARGETS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -814,6 +815,15 @@ pub mod tune {
     #[inline]
     pub fn single_clears() -> u64 {
         get(SINGLE_CLEARS)
+    }
+
+    const SINGLE_TARGETS: usize = 330;
+    /// A drawn image cleared by DCC keys 0x10 ("the block's colour is its first texel") takes the
+    /// colour that a recognised pass stored at its blocks' starts (`exec::block_pass_colour`).
+    /// 0: the clear registers' colour, as before. Live (from the image's next clear on).
+    #[inline]
+    pub fn single_targets() -> bool {
+        get(SINGLE_TARGETS) != 0
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -2256,6 +2266,7 @@ pub mod tune {
         assert_eq!(ALL[ODD_FORMATS].name, "odd_formats");
         assert_eq!(ALL[RT_FIRST_CONTENTS].name, "rt_first_contents");
         assert_eq!(ALL[HTILE_BLOCK].name, "htile_block");
+        assert_eq!(ALL[SINGLE_TARGETS].name, "single_targets");
         assert_eq!(ALL[MSAA_REAL].name, "msaa_real");
     }
 
