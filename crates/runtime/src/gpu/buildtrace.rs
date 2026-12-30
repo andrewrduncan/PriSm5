@@ -8,7 +8,7 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_BUILD_TRACE").ok().as_deref() == Some("1"))
 }
 
-fn cpu_ns() -> Option<u64> {
+pub(super) fn cpu_ns() -> Option<u64> {
     #[cfg(unix)]
     {
         let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
