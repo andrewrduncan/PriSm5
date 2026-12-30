@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.2.11
+
+Games now build their shaders before you play instead of while you play, and a controller without a touch pad can play the PS5's touch pad.
+
+The first start of each game after this update takes longer, because its shaders are prepared again once.
+
+### Shaders
+
+- When a game hands over its shaders, PriSm5 stops the game, builds them on all processor cores and then goes on. You can go on at once from the progress window, or turn this off with **Build shaders before playing** in the settings.
+- PriSm5 now comes with lists of the shaders that nine games really use, so those are built up front: Demon's Souls, Galactic Racer, Ghost of Yōtei, GTA VI, Jak and Daxter, NBA 2K27, Resident Evil Requiem, SILENT HILL and Street Fighter 6. The lists hold only fingerprints and settings, no game code.
+- PriSm5 remembers the shaders you use beyond those lists and builds them ahead at the next start. New places can still stutter the first time.
+- Starting a game writes much less to your drive. A warm start of GTA VI wrote over 4 GB before.
+
+### Controller
+
+- **Touch pad with sticks:** hold View and the two sticks become two fingers on the touch pad. L2 and R2 touch with them, the d-pad swipes and Cross clicks. It is new, and we would like to hear how it works for you.
+- A new **Controller** page in PriSm5's settings: choose or record the buttons that open the menu and the touch pad, and try the touch pad there.
+
+### Grand Theft Auto VI
+
+- It no longer needs `DS_GTA_SLOT_FIX=1`: about 30 starts without it on our Linux test machine all went through. If yours crashes near the start screen, set it and tell us.
+- It is still slow: about 10 to 14 frames a second in the opening films and about 9 on the boat on an RX 9070 XT.
+- Stops of about two seconds that came up again and again are fixed. Some shorter ones are left.
+- If the picture turns white or people have no faces, the game's files are being read too slowly. We still see that when our test machine's SSD drops to about 50 MB/s for some minutes.
+
+### Films and sound
+
+- More game films are decoded by the graphics card on Linux, and no picture is shown twice or left out to catch up.
+- Sound is steadier, and it comes back by itself when the output device stops.
+- Known fault: if the TV or receiver drops its HDMI connection while a game runs, the game can hang. We are testing a repair.
+
+### Mac
+
+- New: STAR WARS: Galactic Racer, God of War Sons of Sparta, Jak and Daxter: The Lost Frontier and the menus of Street Fighter 6 run on Apple silicon.
+
 ## 0.2.10
 
 The shader notice now tells you what is really being built, and Grand Theft Auto VI draws its opening films much closer to the PS5. GTA VI is still experimental.
