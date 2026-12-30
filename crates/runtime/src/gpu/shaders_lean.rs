@@ -2257,7 +2257,7 @@ mod bench {
     }
 
     thread_local! {
-        static RESOURCE: Cell<[[u64; 2]; 20]> = const { Cell::new([[0; 2]; 20]) };
+        static RESOURCE: Cell<[[u64; 2]; 19]> = const { Cell::new([[0; 2]; 19]) };
     }
     pub(super) fn profiling() -> bool { PROFILE.with(|p| p.borrow().is_some()) }
     pub(super) fn resource_note(k: usize, ns: u64) {
@@ -2385,7 +2385,7 @@ mod bench {
                 prep(d).unwrap();
                 let before = STATS[0].load(Ordering::Relaxed);
                 let two = [false, true].map(|on| {
-                    super::super::DEFER_PICK_COUNT.with(|c| c.set(on));
+                    super::super::ONE_WORD_PICKS.with(|c| c.set(on));
                     prep(d).unwrap()
                 });
                 assert_eq!(STATS[0].load(Ordering::Relaxed) - before, 2, "equality needs the same lean route");
@@ -2397,7 +2397,7 @@ mod bench {
                 assert_eq!((two[0].addr, two[0].code_hash, two[0].map_gen, two[0].images_gen),
                            (two[1].addr, two[1].code_hash, two[1].map_gen, two[1].images_gen));
             }
-            println!("defer_equal,{ps:016x},{}", draws.len());
+            println!("scalar_equal,{ps:016x},{}", draws.len());
             println!("pick_shapes,{ps:016x},{:?}", super::super::profile_pick_shapes());
             if std::env::var_os("DS_BENCH_PROFILE_ONLY").is_none() {
             println!("race,program,pair,cold,old_ns,new_ns,count");
@@ -2406,7 +2406,7 @@ mod bench {
                     let mut total = [0u128; 2];
                     let mut counts = [0u64; 2];
                     for on in if pair % 2 == 0 { [0, 1] } else { [1, 0] } {
-                        super::super::DEFER_PICK_COUNT.with(|c| c.set(on != 0));
+                        super::super::ONE_WORD_PICKS.with(|c| c.set(on != 0));
                         for d in draws.iter().step_by(if cold { 4 } else { 1 }) {
                             set(d);
                             prep(d).unwrap();
@@ -2428,21 +2428,21 @@ mod bench {
             }
             }
             super::super::DIRECT_PICKS.with(|c| c.set(true));
-            super::super::DEFER_PICK_COUNT.with(|c| c.set(true));
+            super::super::ONE_WORD_PICKS.with(|c| c.set(true));
             // Both accepted direct readers remain enabled in both arms and in this baseline.
             super::super::DIRECT_READER.with(|c| c.set(true));
             println!("parts,program,pair,cold,outer,plan_reader,resources,depth_translation,scalar,result,total_ns,count");
             for pair in 0..8 {
                 for cold in if pair % 2 == 0 { [false,true] } else { [true,false] } {
                     let mut sum = [0u64; 6];
-                    let mut detail = [[0u64; 2]; 20];
+                    let mut detail = [[0u64; 2]; 19];
                     let mut elapsed = 0u128;
                     let mut count = 0;
                     for d in draws.iter().step_by(4) {
                         set(d);
                         prep(d).unwrap();
                         if cold { evict(&mut cache); }
-                        RESOURCE.with(|c| c.set([[0; 2]; 20]));
+                        RESOURCE.with(|c| c.set([[0; 2]; 19]));
                         PROFILE.with(|p| *p.borrow_mut() = Some((std::time::Instant::now(), [0; 6])));
                         let start = std::time::Instant::now();
                         let p = prep(d).unwrap();

@@ -1875,8 +1875,6 @@ impl<'a> Reader<'a> {
             at = r.end;
             // The clear fast proof does not need this count. Only forwarding fallback does.
             let counted = if DEFER { None } else {
-                #[cfg(test)]
-                let _count_part = lean::resource_part(19);
                 Some(reads.iter().map(|r| (r.1 / 4) as usize).sum::<usize>())
             };
             #[cfg(test)]
@@ -1884,7 +1882,7 @@ impl<'a> Reader<'a> {
             let clear = self.readable(r.lo, r.hi - r.lo) && self.fwd.clear_of(r.lo, r.hi);
             #[cfg(test)]
             drop(mapping_part);
-            let same = clear.then(|| same_words(reads, words));
+            let same = clear.then(|| same_words_shape(reads, words, r.one_word));
             // (A copy recorded meanwhile: asked word by word.)
             match same {
                 Some(rest) if self.fwd.clear_of(r.lo, r.hi) => match rest {
@@ -1893,8 +1891,6 @@ impl<'a> Reader<'a> {
                 },
                 _ => {
                     let n = counted.unwrap_or_else(|| {
-                        #[cfg(test)]
-                        let _count_part = lean::resource_part(19);
                         reads.iter().map(|r| (r.1 / 4) as usize).sum()
                     });
                     let Some((want, after)) = words.split_at_checked(n) else { return false };
@@ -2061,7 +2057,7 @@ struct RecordPicks {
 
 impl RecordPicks {
     fn bytes(&self) -> usize {
-        64 + self.key.capacity() * 8 + self.reads.capacity() * 16 + self.words.capacity() * 4 + self.picks.capacity() * 4
+        64 + self.key.capacity() * 8 + self.reads.capacity() * 16 + self.words.capacity() * 4 + self.picks.capacity() * 4 + self.runs.capacity() * 8
     }
 }
 
@@ -2076,6 +2072,8 @@ struct ReadRun {
     lo: u64,
     hi: u64,
     end: usize,
+    /// Every range in this run contains exactly one dword. Fixed when the proof is made.
+    one_word: bool,
 }
 
 /// `reads` as runs of ranges at most 64 KiB apart: whether a run may be read is asked once.
@@ -2088,8 +2086,9 @@ fn read_runs(reads: &[(u64, u64)]) -> Vec<ReadRun> {
                 r.lo = r.lo.min(a);
                 r.hi = r.hi.max(a + n);
                 r.end = i + 1;
+                r.one_word &= n == 4;
             }
-            _ => v.push(ReadRun { lo: a, hi: a + n, end: i + 1 }),
+            _ => v.push(ReadRun { lo: a, hi: a + n, end: i + 1, one_word: n == 4 }),
         }
     }
     v
@@ -2100,19 +2099,46 @@ fn read_runs(reads: &[(u64, u64)]) -> Vec<ReadRun> {
 thread_local! { pub(super) static DIRECT_PICKS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
 #[cfg(test)]
 thread_local! { pub(super) static DEFER_PICK_COUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
+#[cfg(test)]
+thread_local! { pub(super) static ONE_WORD_PICKS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
 
+#[cfg(test)]
 fn same_words<'w>(reads: &[(u64, u64)], words: &'w [u32]) -> Option<&'w [u32]> {
+    same_words_shape(reads, words, false)
+}
+
+fn same_words_shape<'w>(reads: &[(u64, u64)], words: &'w [u32], one_word: bool) -> Option<&'w [u32]> {
+    // The same timer surrounds both comparisons; no per-arm or per-word timing checks.
     #[cfg(test)]
     let _words_part = lean::resource_part(18);
     #[cfg(test)]
-    if !DIRECT_PICKS.with(|c| c.get()) { return same_words_loop::<false>(reads, words); }
-    // The comparison changes no guest state. When relocation is off, every address is
-    // already a host address: one table check covers the whole proof, not one per word.
-    if ::platform::guestspace::table() == 0 {
+    let one_word = one_word && ONE_WORD_PICKS.with(|c| c.get());
+    let direct = ::platform::guestspace::table() == 0;
+    #[cfg(test)]
+    let direct = direct && DIRECT_PICKS.with(|c| c.get());
+    if one_word {
+        if direct { same_one_word_loop::<true>(reads, words) } else { same_one_word_loop::<false>(reads, words) }
+    } else if direct {
         same_words_loop::<true>(reads, words)
     } else {
         same_words_loop::<false>(reads, words)
     }
+}
+
+#[inline]
+fn same_one_word_loop<'w, const DIRECT: bool>(reads: &[(u64, u64)], words: &'w [u32]) -> Option<&'w [u32]> {
+    let mut rest = words;
+    for &(a, _) in reads {
+        // Check one prefix word at a time, just as the general loop does. Even an
+        // incomplete proof reads its valid prefix in order before refusing its tail.
+        let (&want, after) = rest.split_first()?;
+        // SAFETY: the caller checked readability; the run's shape was fixed by read_runs.
+        if unsafe { std::ptr::read_volatile((if DIRECT { a } else { ::platform::guestspace::host(a) }) as *const u32) } != want {
+            return None;
+        }
+        rest = after;
+    }
+    Some(rest)
 }
 
 #[inline]
@@ -2139,8 +2165,41 @@ mod read_run_tests {
     fn ranges_near_each_other_are_one_run() {
         let far = 0x100_0000;
         let v = read_runs(&[(0x1000, 4), (0x1040, 4), (0x800, 8), (far, 4), (far + 64, 4)]);
-        assert_eq!(v, [ReadRun { lo: 0x800, hi: 0x1044, end: 3 }, ReadRun { lo: far, hi: far + 68, end: 5 }]);
+        assert_eq!(v, [ReadRun { lo: 0x800, hi: 0x1044, end: 3, one_word: false }, ReadRun { lo: far, hi: far + 68, end: 5, one_word: true }]);
         assert!(read_runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn one_word_runs_keep_prefixes_mismatches_and_suffixes() {
+        let mem: Vec<u32> = (0..64).map(|i| i * 19 + 7).collect();
+        let base = mem.as_ptr() as u64;
+        for direct in [false, true] {
+        DIRECT_PICKS.with(|c| c.set(direct));
+        for reads in [vec![], vec![(base, 0)], vec![(base, 4)],
+                      vec![(base, 4), (base + 160, 4), (base, 4)],
+                      vec![(base, 4), (base + 160, 8)],
+                      vec![(base, 0), (base + 160, 8)]] {
+            let runs = read_runs(&reads);
+            let mut at = 0;
+            for r in &runs {
+                assert_eq!(r.one_word, reads[at..r.end].iter().all(|r| r.1 == 4));
+                at = r.end;
+            }
+            let expected: Vec<u32> = reads.iter().flat_map(|&(a, n)| {
+                let i = ((a - base) / 4) as usize;
+                mem[i..i + (n / 4) as usize].iter().copied()
+            }).collect();
+            for length in 0..=expected.len() + 2 {
+                for mismatch in [None, Some(0), expected.len().checked_sub(1)] {
+                    let mut words = expected.clone(); words.resize(length, 99);
+                    if let Some(i) = mismatch.filter(|&i| i < words.len()) { words[i] ^= 1; }
+                    let one_word = reads.iter().all(|r| r.1 == 4);
+                    assert_eq!(same_words_shape(&reads, &words, one_word), same_words(&reads, &words));
+                }
+            }
+        }
+        }
+        DIRECT_PICKS.with(|c| c.set(true));
     }
 
     #[test]
@@ -2334,7 +2393,7 @@ impl GroupPicks {
     /// About what it takes of memory.
     fn bytes(&self) -> usize {
         let r = &self.read;
-        std::mem::size_of::<Self>() + 8 * r.key.len() + 16 * r.reads.len() + 4 * r.words.len() + 24 * r.runs.len() + self.tables.iter().map(|t| std::mem::size_of::<TablePicks>() + 4 * t.picks.len()).sum::<usize>()
+        std::mem::size_of::<Self>() + 8 * r.key.len() + 16 * r.reads.len() + 4 * r.words.len() + std::mem::size_of::<ReadRun>() * r.runs.len() + self.tables.iter().map(|t| std::mem::size_of::<TablePicks>() + 4 * t.picks.len()).sum::<usize>()
     }
 }
 
