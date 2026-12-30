@@ -818,6 +818,7 @@ mod tests {
         assert_eq!(crate::input::pad_state(), crate::input::PadState::default());
         input.pad_buttons.insert(Button::South);
         input.pad_buttons.insert(Button::Touchpad);
+        crate::platform::controller::set_touchpad(true);
         input.pad_axes.insert(Axis::LeftX, -32768);
         input.pad_axes.insert(Axis::TriggerRight, 32767);
         publish(&input, true);
@@ -830,6 +831,46 @@ mod tests {
         publish(&input, true);
         assert!(key_down(b'W') && key_down(0x10) && key_down(0x12));
         publish(&Input::default(), false);
+        crate::input::pad_state();
+        // A pad without a touch surface uses the same production input path. The release,
+        // not its first held poll, is the short Select click.
+        crate::platform::controller::set_touchpad(false);
+        let mut xbox = Input::default();
+        xbox.pad_buttons.insert(Button::Back);
+        publish(&xbox, true);
+        assert_eq!(crate::input::pad_state().buttons & crate::input::BTN_TOUCHPAD, 0);
+        xbox.pad_buttons.clear();
+        publish(&xbox, true);
+        assert_ne!(crate::input::pad_state().buttons & crate::input::BTN_TOUCHPAD, 0);
+        assert_eq!(crate::input::pad_state().buttons & crate::input::BTN_TOUCHPAD, 0);
+        xbox.pad_buttons.insert(Button::Back);
+        publish(&xbox, true);
+        crate::input::pad_state();
+        std::thread::sleep(crate::touchsticks::HOLD_TIME + std::time::Duration::from_millis(10));
+        xbox.pad_buttons.insert(Button::South);
+        xbox.pad_axes.extend([(Axis::LeftX, 32767), (Axis::RightX, -32768), (Axis::TriggerLeft, 32767), (Axis::TriggerRight, 32767)]);
+        publish(&xbox, true);
+        let held = crate::input::pad_state();
+        assert!(crate::touchsticks::state().open);
+        assert_eq!((held.lx, held.ly, held.rx, held.ry, held.l2, held.r2), (128, 128, 128, 128, 0, 0));
+        assert_eq!(held.buttons & (crate::input::BTN_CROSS | crate::input::BTN_L2 | crate::input::BTN_R2), 0);
+        assert_ne!(held.buttons & crate::input::BTN_TOUCHPAD, 0);
+        let fingers = crate::input::fingers();
+        assert!(fingers.iter().all(Option::is_some));
+        assert_ne!(fingers[0].unwrap().0, fingers[1].unwrap().0);
+        xbox.pad_buttons.remove(&Button::Back);
+        publish(&xbox, true);
+        assert_eq!(crate::input::pad_state(), crate::input::PadState::default(), "held controls stay out after closing");
+        assert!(!crate::touchsticks::state().open);
+        assert_eq!(crate::input::fingers(), [None; 2]);
+        publish(&Input::default(), true);
+        crate::input::pad_state();
+        publish(&xbox, true);
+        let fresh = crate::input::pad_state();
+        assert_eq!((fresh.lx, fresh.rx, fresh.l2, fresh.r2), (255, 0, 255, 255));
+        assert_ne!(fresh.buttons & crate::input::BTN_CROSS, 0);
+        publish(&Input::default(), false);
+        crate::input::pad_state();
     }
 }
 
