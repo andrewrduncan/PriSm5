@@ -191,8 +191,11 @@ pub fn tick() {
     }
 }
 
-/// Missing work decides the pause, never the number of objects on a fully prepared start.
-pub(super) fn is_set(objects: usize, missing: usize, _recorded: bool) -> bool { objects >= SET_MIN && missing >= SET_MIN }
+/// Required recorded versions are held even in a tiny handover. The set threshold
+/// is for guesses alone; a fully prepared start still has no pause or progress box.
+pub(super) fn is_set(objects: usize, missing: usize, recorded: bool) -> bool {
+    missing != 0 && (recorded || (objects >= SET_MIN && missing >= SET_MIN))
+}
 
 fn coordinate() {
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 64);
