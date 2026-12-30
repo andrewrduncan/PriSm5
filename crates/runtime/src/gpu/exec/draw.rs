@@ -2385,6 +2385,11 @@ impl GfxRegs {
         mesh_vpp(self.prim, self.prim & GEOMETRY_STAGE != 0).is_some()
     }
 
+    /// VGT_PRIMITIVE_TYPE.
+    pub(crate) fn prim(&self) -> u32 {
+        self.prim & 0x3F
+    }
+
     /// A triangle list, strip or fan (`shaders::culls_primitives`).
     pub(crate) fn triangles(&self) -> bool {
         matches!(self.prim & 0x3F, 4..=6)
@@ -3314,13 +3319,17 @@ fn a_source1_blend_is_left_out_while_untranslated() {
 }
 
 /// Input primitives of a mesh stage's subgroup: GE_CNTL's PRIM_GRP_SIZE ([8:0]), and no more
-/// triangles than have their own vertices within VERT_GRP_SIZE ([17:9]): none is shared, and the
+/// lines or triangles than have their own vertices within VERT_GRP_SIZE ([17:9]): none is shared, and the
 /// program's vertices lie in LDS up to that number.
 fn mesh_group(ge_cntl: u32, vpp: u32) -> u32 {
     let prims = (ge_cntl & 0x1FF).max(1);
     match (vpp, ge_cntl >> 9 & 0x1FF) {
         (3, 0) => prims.min(rdna::translate::mesh::NGG_THREADS / 3),
         (3, verts) => prims.min(verts.min(rdna::translate::mesh::NGG_THREADS) / 3).max(1),
+        // (Jak and Daxter: The Lost Frontier's 50 primitives and 50 vertices: 25 lines. The vertices
+        // of the others would lie where the program keeps its output.)
+        (2, 0) => prims.min(rdna::translate::mesh::NGG_THREADS / 2),
+        (2, verts) => prims.min(verts.min(rdna::translate::mesh::NGG_THREADS) / 2).max(1),
         _ => prims,
     }
 }
@@ -4384,7 +4393,8 @@ impl Exec {
         // geometry half makes); other draws of the program prepare it as a vertex stage, every
         // time it is prepared for this draw (prepared again as a mesh stage below, indexed
         // triangles ran as points and hung the GPU).
-        let fused = shaders::draws_fused(cp);
+        let merged_lines = shaders::merged_lines(cp, prim);
+        let fused = merged_lines || shaders::draws_fused(cp);
         let tri_mesh = !fused && matches!(prim, 4..=6) && shaders::culls_primitives(vs_addr);
         let mesh_draw = tri_mesh || mesh_draws(prim, fused, a.index.is_some(), a.gpu.is_some());
         let buffer_source = if let Some(at) = a.gpu.filter(|&at| self.buffer_args_for(at)) {
@@ -4420,7 +4430,7 @@ impl Exec {
                 Some(s) => shaders::with_base_instance(s, || shaders::prepare_ngg(cp)),
                 None => shaders::prepare_ngg(cp),
             };
-            if tri_mesh { shaders::with_triangles(prep) } else if mesh_draw { prep() } else { shaders::without_mesh(prep) }
+            if tri_mesh { shaders::with_triangles(prep) } else if merged_lines { shaders::with_merged_lines(prep) } else if mesh_draw { prep() } else { shaders::without_mesh(prep) }
         };
         let [pre_vs, pre_ps] = cp.take_ahead();
         // (Nor for a pass of a tessellated draw: its spec is the pass's, `shaders::with_tess_pass`.)
@@ -4438,7 +4448,7 @@ impl Exec {
                 && super::super::tune::buffer_delta() != 2 && !self.held && !super::super::replay::replaying()
         }).and_then(|keys| shaders::draw_cache_gens(vs_addr).map(|generations| (keys, generations))).map(|(keys, generations)| {
             [
-                StageCacheKey { registers: keys[0], generations, base_instance: base_slot, mesh: mesh_draw as u8 + tri_mesh as u8 },
+                StageCacheKey { registers: keys[0], generations, base_instance: base_slot, mesh: mesh_draw as u8 + tri_mesh as u8 + 2 * merged_lines as u8 },
                 StageCacheKey { registers: keys[1], generations, base_instance: None, mesh: 0 },
             ]
         });
@@ -4454,7 +4464,7 @@ impl Exec {
                     Some(slot) => shaders::with_base_instance(slot, || shaders::prepare_ngg(regs)),
                     None => shaders::prepare_ngg(regs),
                 };
-                if tri_mesh { shaders::with_triangles(prepare) } else if mesh_draw { prepare() } else { shaders::without_mesh(prepare) }
+                if tri_mesh { shaders::with_triangles(prepare) } else if merged_lines { shaders::with_merged_lines(prepare) } else if mesh_draw { prepare() } else { shaders::without_mesh(prepare) }
             }, prep_vs)?,
             None => prepare_vs(pre_vs)?,
         };
@@ -4462,7 +4472,7 @@ impl Exec {
         let mut vs = prepare_vs(pre_vs)?;
         // (One prepared ahead does not know the draw.)
         let of_tris = vs.tr.spec.ngg_mesh.then(|| vs.tr.spec.cs_local_size[0] == rdna::translate::mesh::NGG_TRI_THREADS);
-        if of_tris.map_or(tri_mesh || fused && mesh_draw, |t| !mesh_draw || t != tri_mesh) {
+        if of_tris.map_or(tri_mesh || fused && mesh_draw, |t| !mesh_draw || t != tri_mesh || merged_lines && vs.tr.spec.fused_back == 0) {
             vs = prep_vs(cp)?;
         }
         if buffer_source.is_some() && vs.tr.spec.ngg_mesh {
@@ -7413,6 +7423,7 @@ mod geometry_stage_tests {
         assert_eq!(mesh_group(256, 3), 85);
         // (Points and lines as before: PRIM_GRP_SIZE alone.)
         assert_eq!((mesh_group(64 | 64 << 9, 1), mesh_group(0, 2)), (64, 1));
+        assert_eq!((mesh_group(0x6432, 2), mesh_group(64, 2), mesh_group(8 | 64 << 9, 2)), (25, 64, 8));
     }
 
     #[test]

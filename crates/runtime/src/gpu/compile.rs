@@ -523,6 +523,8 @@ fn run_draw(vs: &Slot, ps: Option<&Slot>, g: &super::exec::GfxRegs) {
     // (Or triangles, of a program that culls them.)
     let v = if g.triangles() && shaders::culls_primitives(shaders::ngg_addr_of(vs.regs())) {
         shaders::with_triangles(vertex)
+    } else if shaders::merged_lines(vs.regs(), g.prim()) {
+        shaders::with_merged_lines(vertex)
     } else if g.points() {
         vertex()
     } else {

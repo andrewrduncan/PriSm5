@@ -1872,7 +1872,7 @@ fn gfx_recipe(vs: (&super::shaders::Translated, u64), ps: Option<&super::shaders
     let code = |t: &super::shaders::Translated| super::shaders::unsalted(t.program_hash);
     let (vs_hash, ps_hash) = (code(vs.0), ps.map_or(0, code));
     let source = super::shaders::fused_code(vs.1, vs_hash);
-    if vs.0.spec.fused_back != 0 && source.is_none() { GFX_NOT_RECORDED[0].fetch_add(1, Ordering::Relaxed); return Err("its joined vertex program's parts are not known"); }
+    if vs.0.spec.fused_back > rdna::translate::MERGED && source.is_none() { GFX_NOT_RECORDED[0].fetch_add(1, Ordering::Relaxed); return Err("its joined vertex program's parts are not known"); }
     let vs_seen = StageSeen::recorded(vs.0, vs_hash, source.map(|s| s.0)).ok_or("its vertex stage's settings do not come back from text")?;
     let ps_seen = match ps {
         Some(p) => Some(StageSeen::recorded(p, ps_hash, None).ok_or("its pixel stage's settings do not come back from text")?),
