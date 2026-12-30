@@ -597,6 +597,9 @@ const ISLAND_WORDS: usize = 1 << 24;
 pub fn thunk_words(code_bytes: u64) -> usize {
     (code_bytes as usize / 16 / 4).clamp(1 << 17, 1 << 20) & !3
 }
+/// Instructions between a conditional branch and its target that a short branch surely spans (1 MiB:
+/// 16 words for each).
+const NEAR_INSNS: usize = 1 << 14;
 /// `udf #0x5054`: a word of unused thunk room (no translation emits it otherwise).
 pub const THUNK_MARK: u32 = 0x0000_5054;
 
@@ -617,7 +620,7 @@ impl Emitter<'_> {
     }
 
     /// Branch to guest `t` on `c` (`None`: always), as a short branch when `near` (in the same
-    /// unit), else over an inverted one.
+    /// unit, at most [`NEAR_INSNS`] away), else over an inverted one.
     fn branch_if(&mut self, c: Option<Cond>, t: u64, near: bool) {
         let l = self.label(t);
         // (A conditional branch `near` stays in its unit; a `b` reaches as far as any.)
@@ -670,7 +673,9 @@ impl Emitter<'_> {
     fn unit(&mut self, u: &Analysed) {
         let local_ret_miss = self.a.label();
         let mut used_ret_miss = false;
-        let near = |t: u64| u.insns.binary_search_by_key(&t, |x| x.ip()).is_ok();
+        // (Within a conditional branch's reach too, 2^18 words: Street Fighter 6 has a function of
+        // more. An instruction comes to a few words, `NEAR_INSNS` of them to far fewer than that.)
+        let near = |k: usize, t: u64| u.insns.binary_search_by_key(&t, |x| x.ip()).is_ok_and(|to| to.abs_diff(k) < NEAR_INSNS);
         for (k, i) in u.insns.iter().enumerate() {
             if let Some(&l) = self.labels.get(&i.ip()) {
                 self.a.bind(l);
@@ -745,7 +750,7 @@ impl Emitter<'_> {
                 }
                 FlowControl::ConditionalBranch => {
                     let t = i.near_branch_target();
-                    let nr = near(t);
+                    let nr = near(k, t);
                     match i.mnemonic() {
                         Mnemonic::Jrcxz | Mnemonic::Jecxz => {
                             let skip = self.a.label();
@@ -1251,4 +1256,39 @@ pub fn translate_patched(img: &Image, patches: &crate::patches::Applied) -> Resu
         return Ok(Translation { code: a.code, blob_offset: blob, entries: out, stubs: stub, stats, pcmap });
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A function longer than a conditional branch reaches: its far branches, both ways, go over
+    /// an inverted one, and those near their target stay short.
+    #[test]
+    fn conditional_branches_reach_across_a_long_function() {
+        // jne end ; jne next ; next: add rax, rbx (many) ; jne start ; end: ret
+        const ADDS: usize = 300_000;
+        let mut bytes = vec![0x0f, 0x85, 0, 0, 0, 0, 0x75, 0x00];
+        for _ in 0..ADDS {
+            bytes.extend([0x48, 0x01, 0xd8]);
+        }
+        let back = bytes.len() as u64;
+        bytes.extend([0x0f, 0x85]);
+        bytes.extend((-(back as i32 + 6)).to_le_bytes());
+        let end = bytes.len() as u64;
+        bytes[2..6].copy_from_slice(&(end as u32 - 6).to_le_bytes());
+        bytes.push(0xc3);
+        let len = bytes.len() as u64;
+        let img = Image { bytes, code: (0, len), entry: 0, eh_frame_hdr: None, writable: Vec::new(), relocs: Vec::new(), symbols: Vec::new(), init: Vec::new(), function_list: Some(vec![(0, len)]) };
+        let t = translate(&img).unwrap();
+        let at = |g: u64| t.pcmap.iter().find(|x| x.1 as u64 == g).unwrap().0 as usize;
+        assert!(at(end) - at(0) > 1 << 18, "{} words", at(end) - at(0));
+        for (from, to) in [(0, end), (back, 0)] {
+            // b.eq over a b to the target.
+            let w = at(from);
+            assert_eq!(t.code[w], 0x5400_0000 | 2 << 5 | Cond::Eq as u32, "from {from:#x}");
+            assert_eq!(t.code[w + 1], 0x1400_0000 | (at(to) as i64 - (w as i64 + 1)) as u32 & 0x03ff_ffff, "from {from:#x}");
+        }
+        assert_eq!(t.code[at(6)], 0x5400_0000 | 1 << 5 | Cond::Ne as u32);
+    }
 }
