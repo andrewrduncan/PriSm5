@@ -7044,6 +7044,8 @@ fn compute_pipe(p: &Prepared) -> Result<Pipe, String> {
     if r.is_ok() {
         let key = push_key(p.tr.key, push_fits_tr(&p.tr));
         super::pipeuse::note_with(key, || super::precompile::used::compute(key, &p.tr.0));
+    } else if r.as_ref().is_err_and(|e| super::admission::is_deferred(e)) {
+        super::precompile::used::wanted(push_key(p.tr.key, push_fits_tr(&p.tr)), &p.tr.0);
     }
     r
 }

@@ -1,4 +1,4 @@
-//! The shader versions draws and dispatches really ran (`shader-used.txt` beside the shader
+//! The shader versions draws and dispatches really ran, or asked for without the memory to build them (`shader-used.txt` beside the shader
 //! lists). The lists' own lines name versions that were MADE: at a use, but also ahead of one or
 //! as another form that never came to be needed. A list for other players must hold only these.
 //!
@@ -39,6 +39,17 @@ fn on() -> bool {
 pub(crate) fn compute(key: u64, tr: &Tr) {
     if on() {
         USES.lock().push((key, Use::Compute(tr.clone())));
+    }
+}
+
+/// A dispatch asked for the pipeline `key` of `tr`, and its build was put off for want of memory: the
+/// next preparation, with more of it free, may make it (`compbench::note_proven`). Said once a session.
+/// (Without a line it was put off there too, as a guess too large to make: Ghost of Yotei, 2026-12-30.)
+#[cold]
+pub(crate) fn wanted(key: u64, tr: &Tr) {
+    static SAID: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+    if SAID.lock().get_or_insert_default().insert(key) {
+        compute(key, tr);
     }
 }
 
@@ -106,6 +117,21 @@ pub(super) fn told(text: &str) -> std::collections::HashMap<u64, (bool, Vec<Seen
         }
     }
     out
+}
+
+/// The compute versions `text`'s whole lines name, each as it ran: (code hash, `spec_hash_of`).
+pub(super) fn told_exact(text: &str) -> HashSet<(u64, u64)> {
+    text.lines()
+        .filter_map(|l| {
+            let (h, line) = l.strip_prefix("U ")?.split_once(' ')?;
+            let rest = line.strip_prefix("K ").or_else(|| line.strip_prefix("W "))?;
+            if u64::from_str_radix(h, 16).ok()? != fnv64(line.as_bytes()) {
+                return None;
+            }
+            let (h, _, spec) = parse_exact(rest)?.ok()?;
+            Some((h, spec_hash_of(&spec)))
+        })
+        .collect()
 }
 
 /// The graphics pipelines `text`'s whole lines name, of this build's preparation rules.
@@ -212,6 +238,18 @@ mod tests {
         let left = USED.lock().as_ref().map(|m| (m.contains_key(&w), m.contains_key(&k)));
         assert_eq!(left, Some((true, false)));
         USED.lock().as_mut().unwrap().remove(&w);
+    }
+
+    /// A version is known as used by exactly what it is; its neighbour of another form, or a cut line, is not.
+    #[test]
+    fn a_used_version_is_told_exactly() {
+        let spec = rdna::translate::Spec { batched: true, partial: true, cs_rsrc2: 16, ..rdna::translate::Spec::compute([8, 8, 1]) };
+        let other = rdna::translate::Spec { batched: false, ..spec.clone() };
+        let line = row(&exact_line(0x5eed_0000_0000_0003, spec_hash_of(&spec), false, &spec)).1;
+        let used = told_exact(&line);
+        assert!(used.contains(&(0x5eed_0000_0000_0003, spec_hash_of(&spec))));
+        assert!(!used.contains(&(0x5eed_0000_0000_0003, spec_hash_of(&other))));
+        assert!(told_exact(&line[..line.len() - 3]).is_empty());
     }
 
     #[test]

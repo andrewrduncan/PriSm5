@@ -122,12 +122,32 @@ fn threads(f: &mut std::fs::File) -> std::io::Result<()> {
     macos::threads(f, |out, tid| hle_waits(out, &guests, tid))
 }
 
+/// Whether the thread of this `/proc` status blocks `signal`. The graphics driver's own threads block
+/// all of them for good: their requests stayed pending, and every report after a session's first came
+/// without a sample (Ghost of Yotei, 2026-12-30: the first at loading, the freeze itself went unseen).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn blocks(status: &str, signal: i32) -> bool {
+    let mask = status.lines().find_map(|l| l.strip_prefix("SigBlk:")).and_then(|m| u64::from_str_radix(m.trim(), 16).ok());
+    mask.is_some_and(|m| m >> (signal - 1) & 1 != 0)
+}
+
+/// Whether a sample of this state stays unanswered for good: asked for or begun on a thread not `alive`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn unanswered(state: usize, alive: bool) -> bool {
+    matches!(state, 1 | 2) && !alive
+}
+
 #[cfg(not(target_os = "macos"))]
 fn threads(f: &mut std::fs::File) -> std::io::Result<()> {
     let mut tasks: Vec<_> = std::fs::read_dir("/proc/self/task")?.flatten().filter_map(|t| {
         Some((t.file_name().to_string_lossy().parse::<i32>().ok()?, t.path()))
     }).collect();
     tasks.sort_by_key(|t| t.0);
+    // A request to a thread that ended since goes with the thread: no answer comes.
+    for s in &SAMPLES {
+        let tid = s.tid.load(Acquire);
+        if unanswered(s.state.load(Acquire), tasks.iter().any(|t| t.0 == tid)) { s.state.store(3, Release); }
+    }
     let signal = if SAMPLES.iter().any(|s| matches!(s.state.load(Acquire), 1 | 2)) {
         Err(std::io::Error::other("previous stack sample still pending; new wait records only"))
     } else {
@@ -144,14 +164,20 @@ fn threads(f: &mut std::fs::File) -> std::io::Result<()> {
     let guests = crate::thread::THREADS.try_lock().map(|g| g.clone()).unwrap_or_default();
     for (i, (tid, path)) in tasks.iter().enumerate() {
         writeln!(f, "\ntid {tid}")?;
+        let mut blocked = false;
         for name in ["comm", "stat", "wchan", "syscall", "stack", "status"] {
             match std::fs::read_to_string(path.join(name)) {
-                Ok(v) => writeln!(f, "{name}: {}", v.trim_end())?,
+                Ok(v) => {
+                    blocked |= name == "status" && signal.as_ref().is_ok_and(|s| blocks(&v, *s));
+                    writeln!(f, "{name}: {}", v.trim_end())?
+                }
                 Err(e) => writeln!(f, "{name}: unavailable ({e})")?,
             }
         }
         hle_waits(f, &guests, *tid as u64)?;
-        if i < LIMIT {
+        if blocked {
+            writeln!(f, "no sample: the thread blocks the signal")?;
+        } else if i < LIMIT {
             if let Ok(signal) = signal {
                 let s = &SAMPLES[i];
                 s.tid.store(*tid, Release); s.state.store(1, Release);
@@ -165,6 +191,7 @@ fn threads(f: &mut std::fs::File) -> std::io::Result<()> {
     std::thread::sleep(std::time::Duration::from_millis(200));
     for s in SAMPLES.iter().take(if signal.is_ok() { tasks.len().min(LIMIT) } else { 0 }) {
         let tid = s.tid.load(Acquire);
+        if tid == 0 { continue; }
         if s.state.load(Acquire) != 3 { writeln!(f, "tid {tid}: sample unavailable (exited, signal blocked or not scheduled)")?; continue; }
         let regs = s.registers.each_ref().map(|a| a.load(Relaxed));
         writeln!(f, "tid {tid}: rip={:#x} rsp={:#x} rbp={:#x}", regs[0], regs[1], regs[2])?;
@@ -182,6 +209,21 @@ pub mod slow_chunk;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_driver_thread_that_blocks_signals_is_not_asked() {
+        let of = |mask: &str| format!("Name:\tx\nSigPnd:\t0\nSigBlk:\t{mask}\nSigIgn:\t0\n");
+        assert!(super::blocks(&of("fffffffe3ffbfaff"), 40));
+        assert!(!super::blocks(&of("0000000000000000"), 40) && !super::blocks(&of("0000004000000000"), 40));
+        assert!(super::blocks(&of("0000008000000000"), 40) && !super::blocks("Name:\tx\n", 40));
+    }
+
+    #[test]
+    fn only_an_ended_threads_request_is_given_up() {
+        assert!(super::unanswered(1, false) && super::unanswered(2, false));
+        assert!(!super::unanswered(1, true) && !super::unanswered(2, true));
+        assert!(!super::unanswered(0, false) && !super::unanswered(3, false));
+    }
+
     #[test]
     fn hang_report_samples_waiting_host_threads() {
         const NAME: &str = "platform::hang::tests::hang_report_samples_waiting_host_threads";

@@ -160,6 +160,9 @@ pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
 /// The graphics pipelines draws ran, where a session recorded any (`used::told_graphics`).
 static USED_GFX: Mutex<Option<std::collections::HashSet<GfxRecipe>>> = Mutex::new(None);
 
+/// The compute versions dispatches ran or asked for, each exactly (`used::told_exact`).
+static USED_EXACT: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+
 /// Whether a draw is on record as having run the graphics recipe: the store's own line says only that
 /// it was made. `DS_BEFORE_PLAY_USED=0`: every recorded one counts.
 pub(super) fn recipe_used(index: usize) -> bool {
@@ -489,7 +492,7 @@ pub(crate) fn learning() -> bool {
 /// them (their key needs the translations).
 fn live_jobs() -> Vec<(u32, Job)> {
     let mut by_hash: HashMap<u64, u32> = HashMap::new();
-    for (h, _, spec) in exact_work() {
+    for (h, _, spec, _) in exact_work() {
         if let Some(r) = super::exec::compute_ahead_rank(super::shaders::key_for_spec(h, &spec)) {
             let e = by_hash.entry(h).or_insert(r);
             *e = (*e).min(r);
@@ -734,6 +737,7 @@ fn load() {
         let uses = STORE.get().and_then(|p| std::fs::read(p.with_file_name("shader-used.txt")).ok()).map(|b| String::from_utf8_lossy(&b).into_owned());
         *USED.lock() = uses.as_deref().map(used::told);
         *USED_GFX.lock() = uses.as_deref().map(used::told_graphics);
+        *USED_EXACT.lock() = uses.as_deref().map(used::told_exact);
         let mut codes: HashMap<u64, std::sync::Arc<Vec<u32>>> = HashMap::new();
         if let Some(b) = code_path().and_then(|p| std::fs::read(p).ok()) {
             let (passed, bad);
@@ -924,11 +928,13 @@ pub(crate) fn exact_flush() {
     }
 }
 
-/// The exact key specs sessions made whose program's code is kept (`--precompile-all`'s list).
-pub(crate) fn exact_work() -> Vec<(u64, std::sync::Arc<Vec<u32>>, Spec)> {
+/// The exact key specs sessions made whose program's code is kept (`--precompile-all`'s list), each
+/// with whether a dispatch is on record as having run or asked for it.
+pub(crate) fn exact_work() -> Vec<(u64, std::sync::Arc<Vec<u32>>, Spec, bool)> {
     load();
     let codes = CODES.lock().clone().unwrap_or_default();
-    EXACT.lock().as_ref().map(|m| m.iter().filter_map(|((h, _), s)| Some((*h, codes.get(h)?.clone(), s.clone()))).collect()).unwrap_or_default()
+    let used = USED_EXACT.lock().clone().unwrap_or_default();
+    EXACT.lock().as_ref().map(|m| m.iter().filter_map(|((h, _), s)| Some((*h, codes.get(h)?.clone(), s.clone(), !by_use() || used.contains(&(*h, spec_hash_of(s)))))).collect()).unwrap_or_default()
 }
 
 /// Fill the disk store with each recorded compute variant that has kept code.
@@ -953,7 +959,7 @@ pub(crate) fn prebuild_translations(store: std::path::PathBuf, requested: usize)
     let mut work = exact_work();
     let records = EXACT.lock().as_ref().map_or(0, HashMap::len);
     let missing_code = records.saturating_sub(work.len());
-    work.sort_unstable_by_key(|(h, code, s)| (std::cmp::Reverse(code.len()), *h, spec_hash_of(s)));
+    work.sort_unstable_by_key(|(h, code, s, _)| (std::cmp::Reverse(code.len()), *h, spec_hash_of(s)));
     let workers = bounded_translation_workers(requested).min(work.len());
     crate::info!("translation prebuild: {records} recorded variants, {} with code, {workers} workers", work.len());
     let next = AtomicUsize::new(0);
@@ -966,7 +972,7 @@ pub(crate) fn prebuild_translations(store: std::path::PathBuf, requested: usize)
                     if error.lock().is_some() {
                         break;
                     }
-                    let Some((h, code, spec)) = work.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                    let Some((h, code, spec, _)) = work.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
                     match super::shaders::prebuild_translation(code, *h, spec) {
                         Ok(PrebuildTranslation::Existing) => { counts[0].fetch_add(1, Ordering::Relaxed); }
                         Ok(PrebuildTranslation::Written) => { counts[1].fetch_add(1, Ordering::Relaxed); }
@@ -1824,7 +1830,8 @@ fn run_gfx_result(i: usize, keep_ok: bool, full: bool) -> super::compbench::Prep
 /// keeps (indices for `prepare_gfx`, with their code words). After an update whose translations
 /// differ the store's pipelines no longer serve, but its specs and recipes still name what the
 /// player's sessions used: prepared again, a first session after the update finds them made.
-pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>)>, Vec<(usize, usize)>) {
+/// Of each spec, whether it is proven (`keyed_specs`).
+pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<(Spec, bool)>)>, Vec<(usize, usize)>) {
     load();
     let codes = CODES.lock().clone().unwrap_or_default();
     let hashes: Vec<u64> = learned(|m| m.keys().copied().collect());
@@ -1832,7 +1839,7 @@ pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>)>
         .into_iter()
         .filter_map(|h| {
             let code = codes.get(&h)?.clone();
-            let specs = keyed_learned_specs(h, &code, 0);
+            let specs = keyed_specs(h, &code, 0);
             (!specs.is_empty()).then_some((h, code, specs))
         })
         .collect();
