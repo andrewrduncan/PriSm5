@@ -2192,7 +2192,7 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
     let push_mode = super::super::tune::push_desc() && bindings <= hal::caps().max_push_bindings;
     let hkey = super::push_key(hash_gfx_key(&key), push_mode);
     AHEAD_KEY.with(|k| k.set(Some(hkey)));
-    if gfx_known(hkey) {
+    if !crate::gpu::pcache::checking_binaries() && gfx_known(hkey) {
         alive.set(true);
         return Some(false);
     }

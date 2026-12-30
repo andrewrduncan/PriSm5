@@ -70,7 +70,7 @@ pub(super) fn preparing<T>(guess: bool, f: impl FnOnce() -> T) -> T {
 pub(super) fn preparing_guard<T>(f: impl FnOnce() -> T) -> T {
     preparing(preparation().unwrap_or(true), f)
 }
-fn preparation() -> Option<bool> {
+pub(super) fn preparation() -> Option<bool> {
     PREPARATION.with(|c| c.get()).or_else(|| super::precompile::shared::guard::is_speculating().then_some(true))
 }
 pub(super) fn pressure() -> bool { PRESSURE.load(std::sync::atomic::Ordering::Acquire) }

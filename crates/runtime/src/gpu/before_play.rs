@@ -237,8 +237,13 @@ pub(crate) fn note_prepared(id: u64, key: (char, u64)) -> bool {
     };
     // Recorded so before: every start prepares the whole list again, and a row forced to the drive
     // writes ~100 KiB on btrfs. (Its receipts, should they have changed, are appended without.)
-    if !super::precompile::shared::guard::force_all() && with_done(|d| recorded(d, id, key)) { return true; }
-    rows.push_str(&record_line(id, &[key]));
+    let already=!super::precompile::shared::guard::force_all()&&with_done(|d|recorded(d,id,key));
+    #[cfg(gpu_vulkan)]
+    let checking=super::pcache::checking_binaries();
+    #[cfg(not(gpu_vulkan))]
+    let checking=false;
+    if already&&!checking{return true;}
+    if !already {rows.push_str(&record_line(id, &[key]));}
     if append_record(&path, &rows, true).is_err() { return false; }
     with_done(|d| { d.insert(id, vec![key]); });
     true
@@ -389,7 +394,7 @@ impl Inventory {
     /// (`Ahead::order`).
     pub(crate) fn take_missing(&self) -> Vec<Ahead> {
         let found = std::mem::take(&mut *self.found.lock());
-        let mut list = super::precompile::shared::reconcile::missing(found);
+        let mut list = super::precompile::shared::reconcile::plan_checked(found,|w|revalidate(&w.value)).missing;
         list.sort_by_key(Ahead::order);
         list
     }
@@ -427,6 +432,33 @@ pub(crate) fn guess_work(addr: u64, hash: u64) -> Vec<super::precompile::shared:
         return Vec::new();
     }
     compute_work(addr, &Arc::new(code), &insts, hash, rsrc2, local, modifier)
+}
+
+/// Rehydrate only a finished binary using the current translation and create-info.
+fn revalidate(a:&Ahead)->bool {
+    // Secondary and speculative variants remain background work; inspecting
+    // them must not lengthen the proven set's pause.
+    if a.why!=Why::Recorded{return false;}
+    #[cfg(gpu_vulkan)]
+    { super::pcache::check_binaries(|| {
+        let id=match &a.what{What::Recipe{id,..}|What::Build{id,..}=>*id};
+        let (outcome,key)=match &a.what {
+            What::Recipe{index,..}=>{
+                let (o,k)=super::exec::with_ahead_key(||super::precompile::prepare_gfx_outcome(*index));
+                (o,k.map(|k|('g',k)))
+            },
+            What::Build{hash,code,spec,..}=>{
+                let Ok(input)=super::shaders::prepared_code(code,*hash,(**spec).clone()) else{return false};
+                let key=input.key();
+                match super::compbench::prepare_compute(code,*hash,spec) {
+                    Ok((_,o))=>(o,Some(('c',key))), Err(_)=>return false,
+                }
+            }
+        };
+        outcome.ready()&&key.is_some_and(|k|note_prepared(id,k))
+    }) }
+    #[cfg(not(gpu_vulkan))]
+    { let _=a;false }
 }
 
 /// Work is already expanded and reconciled, so the initial count is the exact
@@ -558,4 +590,106 @@ mod tests {
         assert_eq!(compute_id(71),compute_id(71));
         assert_ne!(compute_id(71),compute_id(72));
     }
+    #[cfg(all(target_os="linux",gpu_vulkan))]
+    #[test]
+    #[ignore="two fresh-process phases, synthetic output and native source/replay counters; exclusive GPU turn"]
+    fn current_translation_reuses_equal_binaries_and_builds_changed_ones() {
+        use super::super::{shaders,trcache,pcache,hal,exec};
+        use rdna::conformance as c;
+        let root=std::path::PathBuf::from(std::env::var_os("PRISM_REUSE_CARD_ROOT").expect("owned fixture root"));
+        let phase=std::env::var("PRISM_REUSE_CARD_PHASE").unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        crate::mem::reserve_guest_range().unwrap();assert!(crate::sections::on());
+        super::super::precompile::set_store(root.join("shader-specs.txt"));
+        pcache::set_dir(root.join("pipelines"));trcache::set_dir(root.join("translations"));
+        hal::init().unwrap();super::super::fixedva::init();assert!(super::super::tune::set("par",0));
+        super::super::compile::preparing_only();
+        assert!(pcache::reuse_report()["binary_mode"].as_bool().unwrap(),"oracle requires explicit pipeline binaries");
+        let cases:Vec<_>=[(248,0),(249,0),(250,0),(249,1)].into_iter().map(|(b,o)|c::relative_mixed_case(false,b,3,1,o)).collect();
+        let expected=|case:&c::Case|case.expect.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>();
+        let stage=|case:&c::Case| {
+            let copy=|words:&[u32]|{
+                let at=super::super::rundispatch::guest(4*words.len() as u64,"shader cache oracle").unwrap();
+                unsafe{std::ptr::copy_nonoverlapping(words.as_ptr(),platform::guestspace::host(at) as *mut u32,words.len());}
+                at
+            };
+            let code=copy(&case.code);let input=copy(&case.input);let output=copy(&vec![c::UNWRITTEN;case.expect.len()]);
+            let mut cp=super::super::cp::Cp::new("shader cache oracle",false);
+            cp.regs.sh[0x207..0x20a].copy_from_slice(&[case.threads(),1,1]);
+            cp.regs.sh[0x20c..0x20e].copy_from_slice(&[(code>>8) as u32,(code>>40) as u32]);
+            cp.regs.sh[0x212..0x214].copy_from_slice(&[super::super::rundispatch::RSRC1_TITLE,case.rsrc2()]);
+            cp.regs.sh[0x240..0x248].copy_from_slice(&case.user_data(input,output));
+            shaders::prepare_compute(&cp,case.wave64).unwrap().tr.clone()
+        };
+        let manifest=root.join("oracle.json");
+        if phase=="write" {
+            let mut rows=Vec::new();
+            for case in &cases {
+                assert_eq!(super::super::relative_register_tests::execute(case),expected(case));
+                let tr=stage(case);let (plan,spec)=shaders::kept_key(&tr);
+                let hash=shaders::hash_words(&case.code);
+                assert_eq!(shaders::prepared_code(&case.code,hash,tr.spec.clone()).unwrap().key(),tr.key);
+                let native=exec::compute_store_keys(tr.key).into_iter().map(|k|root.join(format!("pipelines/binaries/c{k:016x}.pb"))).find(|p|p.exists()).expect("dispatch and saved spec use the same native key");
+                rows.push(serde_json::json!({"hash":hash,"key":tr.key,"plan":plan,"spec_hash":spec,"spec":tr.spec.to_words(),"native":native.file_name().unwrap().to_str().unwrap()}));
+            }
+            trcache::flush();super::super::aside::flush_at_end();
+            let donor=trcache::load(rows[1]["plan"].as_u64().unwrap(),rows[1]["spec_hash"].as_u64().unwrap()).unwrap();
+            // A changed old translation, plus a second entry with correct old translation
+            // but another program's valid native payload under its filename.
+            trcache::store_prebuilt(rows[2]["plan"].as_u64().unwrap(),rows[2]["spec_hash"].as_u64().unwrap(),&donor).unwrap();
+            let binaries=root.join("pipelines/binaries");
+            for i in [2,3] {std::fs::copy(binaries.join(rows[1]["native"].as_str().unwrap()),binaries.join(rows[i]["native"].as_str().unwrap())).unwrap();}
+            let current=root.join("translations").join(rdna::SOURCE_HASH);
+            let prior=root.join("translations/previous-output-oracle");std::fs::create_dir_all(&prior).unwrap();
+            for e in std::fs::read_dir(&current).unwrap().flatten(){if e.path().extension().is_some_and(|x|x=="tr"){std::fs::rename(e.path(),prior.join(e.file_name())).unwrap();}}
+            // Preserve auxiliary hole observations: only the translation epoch is simulated.
+            let head=record_head();std::fs::write(root.join("built-ahead.txt"),format!("# older translation epoch\n{head}\n")).unwrap();
+            std::fs::write(&manifest,serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
+            eprintln!("REUSE_CARD_WRITE four native programs; changed and mixed entries staged");return;
+        }
+        let rows:Vec<serde_json::Value>=serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        let wanted=|| {
+            let list=Inventory::new(Vec::new(),1);
+            for i in [0,2,3] {
+                let row=&rows[i];let hash=row["hash"].as_u64().unwrap();
+                let spec=Spec::from_words(row["spec"].as_str().unwrap()).unwrap();
+                let input=shaders::prepared_code(&cases[i].code,hash,spec.clone()).unwrap();
+                let key=input.key();assert_eq!(key,row["key"].as_u64().unwrap(),"fixture key must remain stable");
+                let id=super::super::precompile::shared::reconcile::compute_id(key);
+                list.found.lock().push(super::super::precompile::shared::reconcile::Work{id,pipeline:Some(('c',key)),value:Ahead{words:cases[i].code.len(),why:Why::Recorded,what:What::Build{hash,code:Arc::new(cases[i].code.clone()),spec:Box::new(spec),id}}});
+            }
+            list.take_missing()
+        };
+        if phase=="check" {
+            let before=pcache::reuse_report()["source_create_calls"].as_u64().unwrap();
+            let missing=wanted();assert_eq!(missing.len(),2,"equal native reused; changed and mixed stay missing");
+            assert_eq!(pcache::reuse_report()["source_create_calls"].as_u64().unwrap(),before,"inspection cannot compile");
+            // Warm only the driver's internal cache. Preparation must still publish
+            // the matching explicit variant, rather than certify its wrong base file.
+            for a in &missing {
+                if let What::Build{hash,code,spec,..}=&a.what {
+                    let input=shaders::prepared_code(code,*hash,(**spec).clone()).unwrap();
+                    let tr=shaders::translate_code_prepared(input).unwrap();
+                    exec::bench_compute_pipeline(&tr).unwrap();
+                }
+            }
+            for a in &missing {assert!(build(a,|_|{}).ready());}
+            assert_eq!(pcache::reuse_report()["source_create_calls"].as_u64().unwrap()-before,2,"changed programs are built before first use");
+            for i in [0,2,3] {assert_eq!(super::super::relative_register_tests::execute(&cases[i]),expected(&cases[i]),"every output byte of case {i}");}
+            assert_eq!(pcache::reuse_report()["source_create_calls"].as_u64().unwrap()-before,2,"first use does not compile late");
+            assert!(wanted().is_empty());
+            let row=&rows[3];let base=root.join("pipelines/binaries").join(row["native"].as_str().unwrap());
+            let old=std::fs::read(&base).unwrap();let global=u32::from_le_bytes(old[8..12].try_into().unwrap()) as usize;
+            let old_fp=u64::from_le_bytes(old[12+global..20+global].try_into().unwrap());
+            let native=rows[3]["native"].as_str().unwrap();let key=u64::from_str_radix(&native[1..17],16).unwrap();
+            let variants:Vec<_>=std::fs::read_dir(root.join("pipelines/binaries")).unwrap().flatten().filter(|e|e.file_name().to_string_lossy()!=native&&e.file_name().to_string_lossy().starts_with(&format!("c{key:016x}."))&&e.path().extension().is_some_and(|x|x=="pb")).collect();
+            assert!(!variants.is_empty(),"correct variant lives beside the wrong base");
+            for e in variants {std::fs::remove_file(e.path()).unwrap();}
+            assert_eq!(std::fs::read(&base).unwrap(),old,"wrong base must not be rewritten under a new fingerprint");
+            assert_eq!(wanted().len(),1,"deleting the matching variant cannot expose its wrong base as ready");
+            eprintln!("REUSE_CARD_PASS equal=1 changed=1 mixed=1 source_before_first_use=2 late_source=0 outputs=all_bytes old_base_fp={old_fp:016x} deletion_missing=1");
+        } else {panic!("unknown phase {phase}");}
+        super::super::aside::flush_at_end();trcache::flush();
+    }
+
 }

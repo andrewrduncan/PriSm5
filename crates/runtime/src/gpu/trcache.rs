@@ -832,8 +832,39 @@ fn writer() {
     }
 }
 
+/// Use an older packed result only after it equals the bytes encoded from the
+/// current translator's output, including its keys and checksum. The renderer
+/// keeps the freshly generated Output; no old output bypasses translation.
+fn previous_pack(p: &std::path::Path, fresh: &[u8]) -> Option<Vec<u8>> {
+    previous_pack_in(DIR.get()?, p, fresh)
+}
+
+fn previous_pack_in(own: &std::path::Path, p: &std::path::Path, fresh: &[u8]) -> Option<Vec<u8>> {
+    const MAX_PACKED: u64 = 16 << 20;
+    const MAX_OUTPUT: usize = 64 << 20;
+    if fresh.len() > MAX_OUTPUT { return None; }
+    if p.parent() != Some(own) { return None; }
+    let name = p.file_name()?;
+    let mut dirs: Vec<_> = std::fs::read_dir(own.parent()?).ok()?.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t|t.is_dir()) && e.path()!=own)
+        .map(|e|e.path()).collect();
+    dirs.sort_by_key(|d|std::cmp::Reverse(last_used(d)));
+    for dir in dirs {
+        let old = dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&old) else {continue};
+        if !meta.is_file() || meta.len()>MAX_PACKED {continue;}
+        let Ok(file)=std::fs::File::open(&old) else{continue};
+        let mut z=Vec::new();
+        if std::io::Read::read_to_end(&mut std::io::Read::take(file,MAX_PACKED+1),&mut z).is_err(){continue;}
+        if z.len() as u64>MAX_PACKED {continue;}
+        let Ok(decoded)=miniz_oxide::inflate::decompress_to_vec_with_limit(&z,fresh.len()) else{continue};
+        if decoded==fresh {return Some(z);}
+    }
+    None
+}
+
 fn write_entry(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let z = miniz_oxide::deflate::compress_to_vec(bytes, 1);
+    let z = previous_pack(p,bytes).unwrap_or_else(||miniz_oxide::deflate::compress_to_vec(bytes,1));
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let tmp = p.with_extension(format!("{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let result = std::fs::write(&tmp, &z).and_then(|_| std::fs::rename(&tmp, p));
@@ -1150,6 +1181,74 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_reuse_requires_every_fresh_byte_and_exact_variant() {
+        let root = std::env::temp_dir().join(format!("checked-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let current = root.join("current");
+        let old = root.join("old");
+        for dir in [&current, &old] { std::fs::create_dir_all(dir).unwrap(); }
+        let bytes = b"fresh keys, checksum, program and runtime notes";
+        let packed = miniz_oxide::deflate::compress_to_vec(bytes, 9);
+        let path = current.join("variant.tr");
+        std::fs::write(old.join("variant.tr"), &packed).unwrap();
+        assert_eq!(previous_pack_in(&current, &path, bytes), Some(packed));
+        let mut changed = bytes.to_vec(); changed[0] ^= 1;
+        assert!(previous_pack_in(&current, &path, &changed).is_none());
+        assert!(previous_pack_in(&current, &path, &bytes[..8]).is_none(), "bounded inflate");
+        assert!(previous_pack_in(&current, &current.join("other.tr"), bytes).is_none());
+        assert!(previous_pack_in(&current, &old.join("variant.tr"), bytes).is_none());
+        std::fs::write(old.join("variant.tr"), b"corrupt").unwrap();
+        assert!(previous_pack_in(&current, &path, bytes).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore="isolated six alternating pairs over supplied translation outputs; no GPU"]
+    fn checked_pack_race() {
+        use std::hint::black_box;
+        let root=std::path::PathBuf::from(std::env::var_os("PRISM_PACK_RACE_INPUT").unwrap());
+        let mut paths:Vec<_>=std::fs::read_dir(root).unwrap().flatten().map(|e|e.path()).filter(|p|p.extension().is_some_and(|x|x=="tr")).collect();
+        paths.sort();
+        // A fixed sample by full filename, with its actual stored compression.
+        let input:Vec<_>=paths.into_iter().take(64).map(|p| {
+            let z=std::fs::read(&p).unwrap();
+            let bytes=miniz_oxide::inflate::decompress_to_vec(&z).unwrap();
+            let plan=u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            let spec=u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+            assert!(decode(&bytes,plan,spec).is_some());
+            (p.file_name().unwrap().to_owned(),bytes,z)
+        }).collect();
+        assert!(input.len()>=32);
+        let fixture=std::path::PathBuf::from(std::env::var_os("PRISM_PACK_RACE_ROOT").unwrap());
+        assert!(!fixture.exists(),"owned race fixture must be new");
+        let current=fixture.join("current");let old=fixture.join("previous");
+        for dir in [&current,&old] {std::fs::create_dir_all(dir).unwrap();}
+        for (name,_,z) in &input {std::fs::write(old.join(name),z).unwrap();}
+        for pair in 0..6 {
+            let mut times=[0u128;2];
+            for mode in if pair%2==0 {[0,1]}else{[1,0]} {
+                let start=std::time::Instant::now();
+                for _ in 0..2 {for (name,fresh,_) in &input {
+                    let result=if mode==0 {miniz_oxide::deflate::compress_to_vec(black_box(fresh),1)}
+                    else {
+                        previous_pack_in(&current,&current.join(name),black_box(fresh)).unwrap()
+                    };
+                    black_box(result);
+                }}
+                times[mode]=start.elapsed().as_nanos();
+            }
+            // Outside both clocks, both paths must return every current output byte.
+            for (name,fresh,_) in &input {
+                let z=previous_pack_in(&current,&current.join(name),fresh).unwrap();
+                assert_eq!(miniz_oxide::inflate::decompress_to_vec(&miniz_oxide::deflate::compress_to_vec(fresh,1)).unwrap(),*fresh);
+                assert_eq!(miniz_oxide::inflate::decompress_to_vec_with_limit(&z,fresh.len()).unwrap(),*fresh);
+            }
+            eprintln!("PACK_RACE pair={pair} baseline_ns={} checked_ns={} outputs=equal entries={}",times[0],times[1],input.len());
+        }
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
 
     // Child processes isolate overrides from other tests and translator OnceLocks.
     #[test]
