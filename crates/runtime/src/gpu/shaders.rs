@@ -8788,9 +8788,73 @@ fn once_at_a_time<T>(flights: &Flights, key: (u64, u64), patience: std::time::Du
     have().unwrap_or_else(make)
 }
 
+/// `once_at_a_time` for a translation made ahead: `guard` (the preparation's, for the same program
+/// and spec) is taken before the flight, never within it. The other preparations hold their guard
+/// while they come for the translation: with the flight taken first, one waited for the guard
+/// inside its flight, the guard's holder for that flight, and the graphics thread with them, until
+/// `patience` ran out: the picture stood still for 2.0 s (2026-12-30, several games).
+fn kept_once<T>(
+    flights: &Flights,
+    key: (u64, u64),
+    patience: std::time::Duration,
+    guard: Option<impl FnOnce(&mut dyn FnMut() -> Result<T, String>) -> Result<T, String>>,
+    have: impl Fn() -> Option<Result<T, String>>,
+    make: impl Fn() -> Result<T, String>,
+) -> Result<T, String> {
+    match guard {
+        // (Nothing is noted for one that is there already.)
+        Some(guard) => have().unwrap_or_else(|| guard(&mut || once_at_a_time(flights, key, patience, &have, &make))),
+        None => once_at_a_time(flights, key, patience, have, make),
+    }
+}
+
 #[cfg(test)]
 mod flight_tests {
     use super::*;
+
+    /// A worker that made its guard's entry its own and comes for the translation, one that comes
+    /// for the translation and needs that guard, and the graphics thread: none waits for `patience`.
+    #[test]
+    fn a_guarded_translation_never_waits_for_its_guards_holder() {
+        use crate::gpu::precompile::shared::guard::{Attempt, Guard, Journal};
+        struct Nowhere;
+        impl Journal for Nowhere {
+            fn states(&self) -> std::io::Result<HashMap<u64, Attempt>> {
+                Ok(HashMap::new())
+            }
+            fn note(&self, _: u64, _: Attempt) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (guard, flights, kept, made) = (Guard::new(Nowhere).unwrap(), Flights::new(None), Mutex::new(None), AtomicU32::new(0));
+        let patience = Duration::from_secs(20);
+        let have = || kept.lock().map(Ok);
+        let make = || {
+            made.fetch_add(1, Ordering::Relaxed);
+            *kept.lock() = Some(7);
+            Ok(7)
+        };
+        let guarded = |work: &mut dyn FnMut() -> Result<u32, String>| guard.run(5, work, |r| r.is_ok()).unwrap();
+        let none = || None::<fn(&mut dyn FnMut() -> Result<u32, String>) -> Result<u32, String>>;
+        let (started, holds) = std::sync::mpsc::channel();
+        let t = std::time::Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut work = || {
+                    started.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(300));
+                    kept_once(&flights, (1, 2), patience, none(), have, make)
+                };
+                assert_eq!(guarded(&mut work), Ok(7));
+            });
+            holds.recv().unwrap();
+            s.spawn(|| assert_eq!(kept_once(&flights, (1, 2), patience, Some(guarded), have, make), Ok(7)));
+            std::thread::sleep(Duration::from_millis(100));
+            s.spawn(|| assert_eq!(kept_once(&flights, (1, 2), patience, none(), have, make), Ok(7)));
+        });
+        assert!(t.elapsed() < patience / 2, "{:?}", t.elapsed());
+        assert_eq!(made.load(Ordering::Relaxed), 1);
+    }
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
@@ -8836,10 +8900,12 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
     /// frame (Wolverine, 2026-12-17).
     static FAILED: Mutex<Option<HashMap<(u64, u64), Arc<str>>>> = Mutex::new(None);
     let key = (plan_key, spec_hash);
-    once_at_a_time(
+    let guard = super::precompile::shared::guard::is_speculating();
+    kept_once(
         &FLIGHTS,
         key,
         std::time::Duration::from_secs(2),
+        guard.then_some(|work: &mut dyn FnMut() -> Result<Arc<Translated>, String>| super::precompile::shared::guard::build(plan_key ^ spec_hash.rotate_left(1), work)),
         || {
             if let Some(t) = TRANSLATIONS.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
                 return Some(Ok(t));
@@ -8847,14 +8913,11 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
             FAILED.lock().as_ref().and_then(|m| m.get(&key)).map(|e| Err(e.to_string()))
         },
         || {
-            let translate=||translate_now(addr, insts, plan, plan_key, spec_hash, spec, key_spec).inspect_err(|e| {
+            translate_now(addr, insts, plan, plan_key, spec_hash, spec, key_spec.clone()).inspect_err(|e| {
                 // (Saved to be looked at: what it draws is missing.)
                 let _ = super::capture::save_program(addr);
                 FAILED.lock().get_or_insert_with(HashMap::new).insert(key, e.as_str().into());
-            });
-            if super::precompile::shared::guard::is_speculating() {
-                super::precompile::shared::guard::build(plan_key ^ spec_hash.rotate_left(1),translate)
-            } else {translate()}
+            })
         },
     )
 }
