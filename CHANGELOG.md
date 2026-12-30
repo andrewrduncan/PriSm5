@@ -15,8 +15,8 @@ The first start of each game after this update takes longer, because its shaders
 
 ### Controller
 
-- **Touch pad with sticks:** hold View and the two sticks become two fingers on the touch pad. L2 and R2 touch with them, the d-pad swipes and Cross clicks. It is new, and we would like to hear how it works for you.
-- **Auto touch**, a new setting for it (off at first): pushing a stick touches the pad by itself and letting go lifts the finger, so you can draw without L2 or R2.
+- **Touch pad with sticks:** hold View and the two sticks become two fingers on the touch pad. Pushing a stick touches the pad and letting go lifts the finger, the d-pad swipes and Cross clicks. It is new, and we would like to hear how it works for you.
+- Prefer to place a finger before it touches? Turn off **Auto touch** in the settings; L2 and R2 then touch.
 - The in-game menu takes the controller in every game: in Ghost of Yōtei it opened and then could not be used or closed.
 - A new **Controller** page in PriSm5's settings: choose or record the buttons that open the menu and the touch pad, and try the touch pad there.
 
