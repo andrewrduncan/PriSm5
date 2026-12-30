@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 pub(super) const START_FREE: u64 = 5 << 30;
 const HARD_FREE: u64 = 4 << 30;
 const BASE: u64 = 32 << 20;
+/// Kept free beside running builds when a small build of the picture's joins them.
+const LIVE_FREE: u64 = 1 << 30;
+/// The largest need of a version up to `SAFE_WORDS`, rounded up.
+const SMALL: u64 = 640 << 20;
 const LIVE_MEMORY_WAIT: Duration = Duration::from_millis(100);
 
 pub(super) fn enabled() -> bool {
@@ -211,6 +215,15 @@ fn beside_others(held: bool, ahead: bool, rank: usize) -> bool {
     held || !ahead || rank >= least
 }
 
+/// Whether a small build that a command stands on goes by the live rule: the start floor is there
+/// to hold back work made ahead, but the picture cannot go on without this one, and it needs some
+/// 40 to 400 MiB. Ghost of Yotei, 2026-12-30, 4.8 GiB free: builds of 38 MiB stood at the door for
+/// 76 s, and a scene whose memory stayed below the floor never came. `DS_LIVE_SMALL=0`: as before.
+fn live_small() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LIVE_SMALL").as_deref() != Ok("0"))
+}
+
 struct Waiting {
     /// (Read at every look: the wait can begin while the build stands here.)
     wanted: Option<Wanted>,
@@ -229,6 +242,11 @@ impl Waiting {
     }
     fn rank(&self) -> usize {
         self.rank.max(self.wanted())
+    }
+    /// Alone it always runs; beside others it leaves them their measured peaks.
+    fn fits_live(&self, active: usize, budget: &Budget, free: Option<u64>) -> bool {
+        !self.ahead && self.live_floor.is_none() && self.bytes <= SMALL
+            && (active == 0 || free.is_some_and(|f| f >= LIVE_FREE + budget.pending() + self.bytes))
     }
 }
 #[derive(Default)]
@@ -252,7 +270,7 @@ impl State {
             .filter(|w| self.active < if full { w.cap } else { 1 })
             .filter(|w| match w.live_floor {
                 Some(floor) => self.active == 0 && free.is_some_and(|f| f >= floor),
-                None => self.budget.fits(w.bytes, free),
+                None => self.budget.fits(w.bytes, free) || live_small() && w.fits_live(self.active, &self.budget, free),
             });
         if live_ready { candidates.min_by_key(|w| w.id) }
         else { candidates.min_by_key(|w| (std::cmp::Reverse(w.rank()), std::cmp::Reverse(w.words), w.id)) }
@@ -356,6 +374,11 @@ pub(super) fn enter_named(words: usize, cap: usize, rank: usize, measured: bool,
             s.waiting.retain(|w| w.id != id);
             WAKE.notify_all();
             return Err(defer());
+        }
+        // (The line at the end comes only once the wait is over: one that lasts must be seen too.)
+        if !warned && began.elapsed() >= Duration::from_secs(2) {
+            crate::warn!("build admission: a {} build, program {program:#018x}, {words} native words, has stood at the door for 2 s (available {} MiB, {} MiB budget, {} active, {} MiB of theirs still to come)", if preparation().is_some() { "prepared" } else { "live" }, free.unwrap_or(0) >> 20, bytes >> 20, s.active, s.budget.pending() >> 20);
+            warned = true;
         }
         WAKE.wait_for(&mut s, Duration::from_millis(10));
     }
@@ -624,6 +647,25 @@ mod tests {
         assert!(!b.fits(u64::MAX, Some(u64::MAX)));
     }
     #[test]
+    fn a_small_build_of_the_picture_does_not_wait_for_the_start_floor() {
+        let w = |id, bytes, ahead| Waiting { wanted: None, id, bytes, words: 22_016, rank: 4, cap: 8, name: String::new(), live_floor: None, ahead };
+        let mut s = State::default();
+        s.waiting.push(w(0, 38 << 20, false));
+        for free in [Some(START_FREE - 1), Some(64 << 20), None] { assert_eq!(s.first_fit(free, true), Some(0), "alone it always runs"); }
+        s.active = 1;
+        s.budget.add(400 << 20);
+        let least = LIVE_FREE + (438 << 20);
+        assert_eq!(s.first_fit(Some(least), true), Some(0));
+        assert_eq!(s.first_fit(Some(least - 1), true), None, "a running build keeps its peak");
+        assert_eq!(s.first_fit(None, true), None);
+        s.active = 0;
+        s.waiting = vec![w(1, 38 << 20, true)];
+        assert_eq!(s.first_fit(Some(START_FREE - 1), true), None, "work made ahead keeps the start floor");
+        s.waiting = vec![w(2, SMALL + 1, false)];
+        assert_eq!(s.first_fit(Some(START_FREE - 1), true), None);
+        assert!(need(SAFE_WORDS, false) <= SMALL && need(SAFE_WORDS, true) <= SMALL);
+    }
+    #[test]
     fn a_small_native_build_passes_a_large_one_that_cannot_fit() {
         let mut s = State::default();
         for (id, bytes) in [(0, 8 << 30), (1, 64 << 20), (2, 128 << 20)] {
@@ -668,7 +710,7 @@ mod tests {
         waited(&wanted, 2);
         assert_eq!(s.first_fit(Some(20 << 30), false), None, "the background stays one at a time");
         assert_eq!(s.first_fit(Some(20 << 30), true), Some(1), "the picture's build goes beside it");
-        assert_eq!(s.first_fit(Some(START_FREE - 1), true), None, "memory's limits stay");
+        assert_eq!(s.first_fit(Some(LIVE_FREE), true), None, "memory's limits stay");
         // The mark is the pipeline's: it ends with it.
         let seen = || WANTED.with(|w| w.borrow().as_ref().map(|w| w.load(std::sync::atomic::Ordering::Acquire)));
         assert_eq!((for_waiters(&wanted, seen), seen()), (Some(2), None));
