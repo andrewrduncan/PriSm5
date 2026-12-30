@@ -2832,6 +2832,36 @@ pub fn unmaps_covering(addr: u64) -> Vec<String> {
         .collect()
 }
 
+/// A mapping of direct memory made (`DS_WRITE_HIST=1`).
+struct PhysMap {
+    phys: u64,
+    size: u64,
+    addr: u64,
+    flip: u64,
+    thread: String,
+}
+
+static PHYS_MAPS: parking_lot::Mutex<Vec<PhysMap>> = parking_lot::Mutex::new(Vec::new());
+
+/// Every address the physical memory now at guest `at` has been mapped at, the newest first, each
+/// with how it was mapped: a write through an address the memory had before shows there and
+/// nowhere else (`DS_WRITE_HIST=1`).
+pub fn addresses_of_the_page(st: &::platform::guestmem::MappingTable, at: u64) -> Vec<(u64, String)> {
+    let Some(v) = st.find(at).filter(|v| v.kind == VmaKind::Direct) else { return Vec::new() };
+    let phys = v.phys + (at - v.start);
+    let maps = PHYS_MAPS.lock();
+    let held = |a: u64| st.find(a).is_some_and(|v| v.kind == VmaKind::Direct && v.phys + (a - v.start) == phys);
+    maps.iter()
+        .rev()
+        .filter(|m| (m.phys..m.phys + m.size).contains(&phys))
+        .take(12)
+        .map(|m| {
+            let a = m.addr + (phys - m.phys);
+            (a, format!("{a:#x} (phys {phys:#x}, {:#x}+{:#x} mapped at flip {} by {}{})", m.addr, m.size, m.flip, m.thread, if held(a) { ", mapped now" } else { "" }))
+        })
+        .collect()
+}
+
 /// `DS_TRACE_MAP=<hex lo>-<hex hi>`: logs every map, unmap and protection
 /// change that touches [lo, hi), with the calling thread's guest frames.
 fn trace_map(op: &str, start: u64, end: u64, detail: std::fmt::Arguments) {
@@ -3090,6 +3120,9 @@ impl GuestMemoryHooks for RuntimeMemoryHooks {
             MAP_ALIGN[k + if kind == VmaKind::Direct { 0 } else { 3 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if kind == VmaKind::Direct {
+            if crate::gpu::writehist::on() {
+                PHYS_MAPS.lock().push(PhysMap { phys, size, addr, flip: VM_OBSERVER.frame(), thread: crate::log::thread_name() });
+            }
             // Diagnostics: physical memory mapped without an allocation
             // (with sections it shows whatever those pages hold).
             let covered: u64 = table.dmem.range(..phys + size).filter(|(s, b)| **s + b.size > phys).map(|(s, b)| (s + b.size).min(phys + size) - (*s).max(phys)).sum();

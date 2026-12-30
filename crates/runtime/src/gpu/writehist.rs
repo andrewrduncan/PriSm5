@@ -58,6 +58,18 @@ pub fn near(a: u64, n: u64) -> String {
     lines(&LOG.lock(), a, n, now_ms())
 }
 
+/// Every range written that touches [a, a + n), a line each with its program, how often and the last
+/// time, in address order.
+pub fn within(a: u64, n: u64) -> Vec<String> {
+    let mut seen: std::collections::BTreeMap<(u64, u64, u64), (u32, u32, u32)> = Default::default();
+    for w in LOG.lock().iter().filter(|w| w.base < a.saturating_add(n) && a < w.base.saturating_add(w.size)) {
+        let e = seen.entry((w.base, w.size, w.program)).or_insert((0, 0, 0));
+        *e = (e.0 + 1, w.flip, w.ms);
+    }
+    let now = now_ms();
+    seen.into_iter().map(|((b, n, p), (k, flip, ms))| format!("gpu {b:#x}..{:#x} by {p:#x} at flip {flip}, {} ms ago ({k} times)", b.saturating_add(n), now.saturating_sub(ms))).collect()
+}
+
 fn lines(log: &VecDeque<Write>, a: u64, n: u64, now: u32) -> String {
     let mut seen: Vec<(Write, u32)> = Vec::new();
     for w in log.iter().rev().filter(|w| w.base < a.saturating_add(n) && a < w.base.saturating_add(w.size)) {

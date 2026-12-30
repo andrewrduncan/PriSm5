@@ -78,6 +78,19 @@ pub(super) fn written(fault: u64, pointers: [u64; 4], others: [u64; 12]) {
             continue;
         }
         crate::error!("fault words {name} {at:#x}: from {from:#x} {words:x?}; GPU writes over them {}", crate::gpu::writehist::near(from, 96));
+        let before = crate::mem::MEM.try_lock().map(|m| crate::mem::addresses_of_the_page(&m, from)).unwrap_or_default();
+        for (a, how) in before {
+            crate::error!("fault words {name}: the same memory at {how}: file reads {:?}; GPU writes there {}", crate::platform::file_hooks::read_history(a), crate::gpu::writehist::near(a, 96));
+        }
+    }
+    // (What lies around: an overwrite of many pages shows where it starts, and whose it is.)
+    let mut saved: Vec<u64> = Vec::new();
+    for at in pointers.into_iter().chain(others).filter(|a| (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(a)) {
+        let from = (at & !0xf_ffff).saturating_sub(8 << 20);
+        if saved.len() < 4 && !saved.iter().any(|&s| s.abs_diff(from) < 8 << 20) {
+            saved.push(from);
+            save_window(from, 16 << 20);
+        }
     }
     let read = |at: u64, words: &mut [u64]| (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&at) && read_words(::platform::guestspace::host(at), words);
     let roots: Vec<u64> = pointers.into_iter().chain(others).collect();
@@ -95,6 +108,30 @@ pub(super) fn written(fault: u64, pointers: [u64; 4], others: [u64; 12]) {
             crate::mem::unmaps_covering(at)
         );
     }
+}
+
+/// Writes guest [from, from + n) to the run's folder (`fault-<address>.bin`, zeros where nothing is
+/// mapped), with the mappings, GPU writes and file reads there (`fault-<address>.txt`).
+fn save_window(from: u64, n: u64) {
+    let Some(dir) = crate::run_dir() else { return };
+    const PIECE: u64 = 0x4000;
+    let mut bytes = Vec::with_capacity(n as usize);
+    let mut words = [0u64; PIECE as usize / 8];
+    for a in (from..from + n).step_by(PIECE as usize) {
+        if !read_words(::platform::guestspace::host(a), &mut words) {
+            words.fill(0);
+        }
+        bytes.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(m) = crate::mem::MEM.try_lock() {
+        lines.extend(m.vmas.values().filter(|v| v.start < from + n && from < v.end()).map(|v| format!("map {:#x}..{:#x} {:?} phys {:#x} prot {:#x} flip {} '{}'", v.start, v.end(), v.kind, v.phys, v.prot, v.born, v.name)));
+    }
+    lines.extend(crate::gpu::writehist::within(from, n));
+    lines.extend(crate::platform::file_hooks::reads_within(from, n));
+    let _ = std::fs::write(dir.join(format!("fault-{from:x}.bin")), bytes);
+    let _ = std::fs::write(dir.join(format!("fault-{from:x}.txt")), lines.join("\n"));
+    crate::error!("fault window {from:#x}+{n:#x} saved to fault-{from:x}.bin and .txt");
 }
 
 /// Where the faulting address came from: words that hold it, or one up to a page before it (the
