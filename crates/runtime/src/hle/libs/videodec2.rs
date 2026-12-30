@@ -2,7 +2,7 @@
 //! (Ghost of Yotei parses its own raw H.264 movies, `.bsf`, on a "MovieDecoder" thread and
 //! hands each access unit to `sceVideodec2Decode`). On hardware the decoder runs on a compute
 //! queue the title allocates and writes each picture into a frame buffer the title gives with
-//! the call. Here openh264 decodes on the calling thread and the picture is written as linear
+//! the call. Here the host decoder runs on the calling thread and the picture is written as linear
 //! NV12 (luma rows `pitch` bytes apart, the interleaved chroma after the aligned luma height).
 //!
 //! The structures are the PS4 library's; Ghost of Yotei's calls fit them (config and memory
@@ -10,6 +10,7 @@
 //! and 0x18). HEVC is not decoded: its decoder is refused at creation.
 
 use crate::hle::Registry;
+use crate::video_decode::{Decoder as H264Decoder, Layout as DecodeLayout, Picture as DecodedPicture};
 use crate::{reg, sysv};
 use parking_lot::Mutex;
 use std::collections::{HashSet, VecDeque};
@@ -142,7 +143,7 @@ const KEPT: usize = 64;
 
 struct Decoder {
     codec: u32,
-    h264: openh264::decoder::Decoder,
+    h264: H264Decoder,
     ready: VecDeque<Picture>,
     /// Access units whose pictures are still in the decoder, by their number.
     held: VecDeque<(u64, Unit)>,
@@ -154,9 +155,6 @@ struct Decoder {
     refused: u64,
 }
 
-// (openh264's decoder is used by one call at a time, under the decoder's lock.)
-unsafe impl Send for Decoder {}
-
 /// Decoders created and not deleted, by handle.
 static DECODERS: Mutex<Vec<(u64, std::sync::Arc<Mutex<Decoder>>)>> = Mutex::new(Vec::new());
 /// Compute queues handed out.
@@ -166,40 +164,6 @@ fn decoder(h: u64) -> Option<std::sync::Arc<Mutex<Decoder>>> {
     DECODERS.lock().iter().find(|(x, _)| h != 0 && *x == h).map(|(_, d)| d.clone())
 }
 
-/// An H.264 decoder that keeps pictures for reordering until their turn (no forced flush after
-/// each access unit: forcing pictures out early breaks streams with B-frame pyramids, as Ghost
-/// of Yotei's movies have, eight B-frames deep). `Flush` drains what is left at the end.
-fn new_h264() -> Result<openh264::decoder::Decoder, String> {
-    use openh264::decoder::{Decoder, DecoderConfig, Flush};
-    let config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
-    Decoder::with_api_config(openh264::OpenH264API::from_source(), config).map_err(|e| format!("{e}"))
-}
-
-/// The decoder's planes of one picture.
-struct Planes<'a> {
-    size: (usize, usize),
-    strides: (usize, usize),
-    planes: [&'a [u8]; 3],
-}
-
-impl openh264::formats::YUVSource for Planes<'_> {
-    fn dimensions(&self) -> (usize, usize) {
-        self.size
-    }
-    fn strides(&self) -> (usize, usize, usize) {
-        (self.strides.0, self.strides.1, self.strides.1)
-    }
-    fn y(&self) -> &[u8] {
-        self.planes[0]
-    }
-    fn u(&self) -> &[u8] {
-        self.planes[1]
-    }
-    fn v(&self) -> &[u8] {
-        self.planes[2]
-    }
-}
-
 /// Whether an access unit (Annex B) holds an IDR picture: the kind of its first slice.
 fn is_idr(au: &[u8]) -> bool {
     au.windows(4).filter(|w| w[..3] == [0, 0, 1]).map(|w| w[3] & 0x1f).find(|k| matches!(k, 1..=5)) == Some(5)
@@ -207,75 +171,32 @@ fn is_idr(au: &[u8]) -> bool {
 
 impl Decoder {
     fn new(codec: u32) -> Result<Decoder, String> {
-        let h264 = new_h264()?;
-        Ok(Decoder { codec, h264, ready: VecDeque::new(), held: VecDeque::new(), errors: 0, units: 0, decoded: 0, out: 0, refused: 0 })
+        Ok(Self::with_decoder(codec, H264Decoder::new(DecodeLayout::VideoDec2)?))
     }
 
-    /// Decodes one access unit. The decoder's own interface is called, not the crate's: it
-    /// carries a number with each access unit to the picture that comes out of it, however
-    /// much later, and the crate's wrapper does not pass that on.
+    fn with_decoder(codec: u32, h264: H264Decoder) -> Decoder {
+        Decoder { codec, h264, ready: VecDeque::new(), held: VecDeque::new(), errors: 0, units: 0, decoded: 0, out: 0, refused: 0 }
+    }
+
     fn decode(&mut self, au: &[u8], unit: Unit) -> Result<(), String> {
         self.units += 1;
         self.held.push_back((self.units, unit));
-        if self.held.len() > KEPT {
-            self.held.pop_front(); // (a unit that gave no picture)
-        }
-        let mut dst = [std::ptr::null_mut::<u8>(); 3];
-        let mut info = openh264_sys2::SBufferInfo { uiInBsTimeStamp: self.units, ..Default::default() };
-        // SAFETY: the access unit and both outputs live through the call.
-        let state = unsafe { self.h264.raw_api().decode_frame_no_delay(au.as_ptr(), au.len() as i32, dst.as_mut_ptr(), &mut info) };
-        if state != 0 {
-            return Err(format!("decoding state {state:#x}"));
-        }
-        self.take(&dst, &info);
+        if self.held.len() > KEPT { self.held.pop_front(); }
+        let pictures = self.h264.decode_tagged(au, self.units)?;
+        for picture in pictures { self.take(picture); }
         Ok(())
     }
 
-    /// Takes every picture the decoder still holds.
     fn drain(&mut self) {
-        let mut left: i32 = 0;
-        // SAFETY: the option is an i32.
-        unsafe {
-            self.h264.raw_api().get_option(openh264_sys2::DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER, (&raw mut left).cast());
-        }
-        for _ in 0..left {
-            let mut dst = [std::ptr::null_mut::<u8>(); 3];
-            let mut info = openh264_sys2::SBufferInfo::default();
-            // SAFETY: as in `decode`.
-            if unsafe { self.h264.raw_api().flush_frame(dst.as_mut_ptr(), &mut info) } != 0 {
-                break;
-            }
-            self.take(&dst, &info);
+        if let Ok(pictures) = self.h264.drain() {
+            for picture in pictures { self.take(picture); }
         }
     }
 
-    /// Queues the picture the decoder reports, if there is one.
-    fn take(&mut self, dst: &[*mut u8; 3], info: &openh264_sys2::SBufferInfo) {
-        if info.iBufferStatus == 0 || dst.iter().any(|p| p.is_null()) {
-            return;
-        }
-        // SAFETY: a picture is reported, so the system buffer is the union's live member and
-        // the planes hold `height` (chroma: half) rows of their strides until the next call.
-        let planes = unsafe {
-            let b = info.UsrData.sSystemBuffer;
-            let (h, ys, cs) = (b.iHeight as usize, b.iStride[0] as usize, b.iStride[1] as usize);
-            Planes {
-                size: (b.iWidth as usize, h),
-                strides: (ys, cs),
-                planes: [
-                    std::slice::from_raw_parts(dst[0], h * ys),
-                    std::slice::from_raw_parts(dst[1], h * cs / 2),
-                    std::slice::from_raw_parts(dst[2], h * cs / 2),
-                ],
-            }
-        };
-        let number = info.uiOutYuvTimeStamp;
-        let unit = self.held.iter().position(|(n, _)| *n == number).and_then(|i| self.held.remove(i)).map(|(_, u)| u).unwrap_or_default();
-        let (width, height) = (planes.size.0 as u32, planes.size.1 as u32);
-        let (pitch, rows, _) = layout(width, height);
-        let nv12 = super::avplayer::decode::nv12(&planes, width, pitch, rows);
+    fn take(&mut self, picture: DecodedPicture) {
+        let unit = self.held.iter().position(|(n, _)| *n == picture.tag).and_then(|i| self.held.remove(i)).map(|(_, u)| u).unwrap_or_default();
         self.decoded += 1;
-        self.ready.push_back(Picture { width, height, nv12, unit });
+        self.ready.push_back(Picture { width: picture.width, height: picture.height, nv12: picture.nv12, unit });
     }
 
     /// Hands the oldest picture out into the title's frame buffer.
@@ -432,7 +353,7 @@ sysv! {
         let mut g = d.lock();
         g.ready.clear();
         g.held.clear();
-        match new_h264() {
+        match H264Decoder::new(DecodeLayout::VideoDec2) {
             Ok(n) => {
                 g.h264 = n;
                 0
@@ -478,6 +399,30 @@ pub fn register(r: &mut Registry) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reordered_pictures_keep_their_times_and_attached_values() {
+        let units = crate::video_decode::fixture_units();
+        let mut reference = H264Decoder::software_for_test(DecodeLayout::VideoDec2).unwrap();
+        let mut expected = Vec::new();
+        let mut decoder = Decoder::with_decoder(CODEC_AVC, H264Decoder::software_for_test(DecodeLayout::VideoDec2).unwrap());
+        for (i, au) in units.iter().enumerate() {
+            let number = i as u64 + 1;
+            expected.extend(reference.decode_tagged(au, number).unwrap());
+            decoder.decode(au, Unit { pts: 1000 + number, dts: 500 + number, attached: 0xabc000 + number, idr: is_idr(au) }).unwrap();
+        }
+        expected.extend(reference.drain().unwrap());
+        decoder.drain();
+        assert_eq!(decoder.decoded, units.len() as u64);
+        assert_eq!(decoder.ready.len(), expected.len());
+        let tags: Vec<_> = expected.iter().map(|p| p.tag).collect();
+        assert_ne!(tags, (1..=units.len() as u64).collect::<Vec<_>>(), "the fixture must really reorder pictures");
+        for (actual, expected) in decoder.ready.iter().zip(expected) {
+            let n = expected.tag;
+            assert_eq!(actual.unit, Unit { pts: 1000 + n, dts: 500 + n, attached: 0xabc000 + n, idr: is_idr(&units[n as usize - 1]) });
+            assert_eq!(actual.nv12, expected.nv12);
+        }
+    }
+
     /// Each picture comes out with what was given with its own access unit, and the picture
     /// information of its output says so.
     #[test]
@@ -485,7 +430,7 @@ mod tests {
         use openh264::{encoder::Encoder, formats::YUVBuffer};
         const N: u64 = 6;
         let mut enc = Encoder::new().unwrap();
-        let mut d = Decoder::new(CODEC_AVC).unwrap();
+        let mut d = Decoder::with_decoder(CODEC_AVC, H264Decoder::software_for_test(DecodeLayout::VideoDec2).unwrap());
         for i in 0..N {
             let (w, h) = (64usize, 64usize);
             let yuv = YUVBuffer::from_vec(vec![40 + 20 * i as u8; w * h * 3 / 2], w, h);

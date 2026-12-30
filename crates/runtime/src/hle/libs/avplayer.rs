@@ -1493,7 +1493,7 @@ pub fn register(r: &mut Registry) {
 }
 
 // ---------------------------------------------------------------------------
-// H.264 decoding (OpenH264, compiled in)
+// H.264 decoding
 
 /// Where a source's bytes are, for the decoder's own thread (not the title's file callbacks,
 /// which run guest code).
@@ -1507,6 +1507,7 @@ pub enum Data {
 
 pub mod decode {
     use super::{mp4, Data};
+    use crate::video_decode::{Decoder, Layout};
     use std::collections::VecDeque;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Instant;
@@ -1675,52 +1676,6 @@ pub mod decode {
         }
     }
 
-    /// I420 planes into an NV12 frame of `pitch` x `height` luma rows (black past the picture),
-    /// in bands on a few threads (a 4K frame is 12 MiB: on one thread a good part of a 60 fps
-    /// frame's time).
-    pub(crate) fn nv12(yuv: &impl openh264::formats::YUVSource, width: u32, pitch: u32, height: u32) -> Vec<u8> {
-        let (pitch, height) = (pitch as usize, height as usize);
-        let mut out = vec![16u8; pitch * height];
-        out.resize(pitch * height * 3 / 2, 128);
-        let (w, h) = yuv.dimensions();
-        let (w, h) = (w.min(width as usize).min(pitch), h.min(height));
-        let (sy, su, sv) = yuv.strides();
-        let (y, u, v) = (yuv.y(), yuv.u(), yuv.v());
-        let (luma, chroma) = out.split_at_mut(pitch * height);
-        // Bands of luma rows (an even count, so each band's chroma rows are its own).
-        let bands = if w * h >= 1 << 20 { 4 } else { 1 };
-        let rows = h.div_ceil(bands).next_multiple_of(2).max(2);
-        std::thread::scope(|scope| {
-            for (b, (lb, cb)) in luma.chunks_mut(rows * pitch).zip(chroma.chunks_mut(rows / 2 * pitch)).enumerate() {
-                let r0 = b * rows;
-                if r0 >= h {
-                    break;
-                }
-                let mut work = move || {
-                    for r in r0..(r0 + rows).min(h) {
-                        let o = (r - r0) * pitch;
-                        lb[o..o + w].copy_from_slice(&y[r * sy..r * sy + w]);
-                    }
-                    for r in r0 / 2..((r0 + rows).min(h)).div_ceil(2) {
-                        let o = (r - r0 / 2) * pitch;
-                        let row = &mut cb[o..o + w.div_ceil(2) * 2];
-                        let (ur, vr) = (&u[r * su..], &v[r * sv..]);
-                        for (c, px) in row.chunks_exact_mut(2).enumerate() {
-                            px[0] = ur[c];
-                            px[1] = vr[c];
-                        }
-                    }
-                };
-                if bands == 1 {
-                    work();
-                } else {
-                    scope.spawn(work);
-                }
-            }
-        });
-        out
-    }
-
     /// A decoder slower than the video: a picture is handed out once, then there is nothing new
     /// until the next one is decoded, however late it is.
     #[test]
@@ -1755,14 +1710,8 @@ pub mod decode {
     fn run(q: &(Mutex<Q>, Condvar), data: &Data, avc: &mp4::Avc, width: u32, pitch: u32, height: u32) -> Result<(), String> {
         use std::sync::atomic::Ordering::Relaxed;
         let (m, cv) = q;
-        // No flush after each sample: with B-frames a picture comes out only once the later
-        // frames it is shown before have been decoded, and a forced flush took pictures out of
-        // order and broke the stream ("out of memory", then no parameter sets: every frame of a
-        // Main-profile movie lost).
-        let new_decoder = || -> Result<openh264::decoder::Decoder, String> {
-            use openh264::decoder::{Decoder, DecoderConfig, Flush};
-            let config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
-            let mut d = Decoder::with_api_config(openh264::OpenH264API::from_source(), config).map_err(|e| format!("decoder: {e}"))?;
+        let new_decoder = || -> Result<Decoder, String> {
+            let mut d = Decoder::new(Layout::AvPlayer { width, pitch, rows: height })?;
             let mut headers = avc.headers.clone();
             cap_level(&mut headers);
             d.decode(&headers).map_err(|e| format!("parameter sets: {e}"))?;
@@ -1803,23 +1752,22 @@ pub mod decode {
             annex_b(&sample, avc.nal_len as usize, &mut nal);
             cap_level(&mut nal);
             let t = Instant::now();
-            let mut frames = Vec::new();
-            match dec.decode(&nal) {
-                Ok(Some(yuv)) => frames.push(nv12(&yuv, width, pitch, height)),
-                Ok(None) => {}
+            let mut frames = match dec.decode(&nal) {
+                Ok(frames) => frames,
                 Err(e) => {
                     static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     if LOGGED.fetch_add(1, Relaxed) < 8 {
                         crate::warn!("avplayer: sample {pos}: {e}");
                     }
+                    Vec::new()
                 }
-            }
+            };
             let last = (pos + 1) % n == 0;
             if last {
                 // The loop's last sample: the pictures still held for reordering, then a fresh
                 // decoder for the next loop.
-                if let Ok(rest) = dec.flush_remaining() {
-                    frames.extend(rest.iter().map(|yuv| nv12(yuv, width, pitch, height)));
+                if let Ok(rest) = dec.drain() {
+                    frames.extend(rest);
                 }
             }
             STATS[0].fetch_add(frames.len() as u64, Relaxed);
@@ -1832,7 +1780,7 @@ pub mod decode {
                 continue;
             }
             for f in frames {
-                g.ready.push_back((shown, Arc::new(f)));
+                g.ready.push_back((shown, Arc::new(f.nv12)));
                 shown += 1;
             }
             pos += 1;
@@ -1964,6 +1912,46 @@ mod tests {
         assert_eq!(m.duration_us, 10_000_000);
     }
 
+    /// Run on PCI 1002:1586 or 1002:7550 with DS_TEST_MP4 pointing at the
+    /// local 2955-frame opening. Compare the first 100 NV12 hashes against
+    /// a second run with DS_VIDEO_DECODE=software. No media is bundled.
+    #[cfg(all(target_os = "linux", target_endian = "little"))]
+    #[test]
+    #[ignore = "requires the 4K High Profile opening and an affected Radeon render node"]
+    fn affected_radeon_opening_hashes() {
+        fn hash(bytes: &[u8]) -> u64 {
+            bytes.iter().fold(0xcbf29ce484222325, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            })
+        }
+
+        let path = std::env::var("DS_TEST_MP4").expect("DS_TEST_MP4");
+        let m = parse(&std::fs::read(&path).unwrap()).unwrap();
+        let v = m.video.unwrap();
+        let avc = v.avc.clone().unwrap();
+        let (pitch, _, h, _) = super::Player::layout(&v);
+        assert_eq!((pitch, h, avc.samples.len()), (3840, 2160, 2955));
+        let stream = super::decode::Stream::start(
+            path.clone(), super::Data::Host(path.into()), avc, v.width, pitch, h,
+        );
+        for k in 0..100 {
+            let since = std::time::Instant::now();
+            let frame = loop {
+                match stream.frame(k) {
+                    super::decode::Got::Picture(f) => break f,
+                    super::decode::Got::Later if since.elapsed().as_secs() < 5 => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    _ => panic!("frame {k} was not decoded"),
+                }
+            };
+            assert_eq!(frame.len(), 3840 * 2160 * 3 / 2);
+            eprintln!("NV12 {k} {:016x}", hash(&frame));
+            if k == 60 {
+                // OpenH264 luma. The faulty VA output hashed to e444b28b80a4832f.
+                assert_eq!(hash(&frame[..3840 * 2160]), 0x1a70066c723d4ca8);
+            }
+        }
+    }
+
     /// `DS_TEST_MP4=<file.mp4> [DS_TEST_MP4_SHOT=<out.pgm>] cargo test ... decodes_a_file -- --ignored`:
     /// decodes a real H.264 file through the player's decoder thread, as fast as it goes, and
     /// reports the rate; the shot is frame 60's luma (a PGM picture).
@@ -1981,7 +1969,9 @@ mod tests {
         let n = avc.samples.len() as u64;
         let mut got = 0;
         for k in 0..n {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let f = loop {
+                assert!(std::time::Instant::now() < deadline, "movie frame {k} was not decoded within five seconds");
                 match s.frame(k) {
                     super::decode::Got::Picture(f) => break Some(f),
                     super::decode::Got::Failed => break None,
