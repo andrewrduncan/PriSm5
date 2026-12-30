@@ -156,3 +156,28 @@ fn live_memory_queue_preserves_machine_code_and_dispatch_output() {
     )
     .unwrap();
 }
+
+/// Compile exactly one supplied translation in a memory-limited child. No title code is run.
+#[test]
+#[ignore = "supplied native module; exclusive evo turn and external cgroup memory limit"]
+fn supplied_native_module_peak() {
+    let path = PathBuf::from(std::env::var("NATIVE_PEAK_INPUT").expect("supplied translation"));
+    let out = trcache::oracle_output(&path);
+    crate::mem::reserve_guest_range().unwrap();
+    hal::init().unwrap();
+    exec::FORCE_NONCE.store(true, std::sync::atomic::Ordering::Relaxed);
+    let words = exec::module_code(&out.spirv).len();
+    let bindings: Vec<_> = exec::descriptor_bindings(&out).map(|b| hal::BindingDesc {
+        binding: b.binding, kind: relative_corpus_tests::kind(b.kind), count: b.count,
+        stages: hal::ShaderStages::COMPUTE,
+    }).collect();
+    println!("NATIVE_PEAK_BEGIN input={} words={words}", path.display());
+    let began = Instant::now();
+    let pipeline = hal::build_compute(&hal::ComputeBuild {
+        spirv: &out.spirv, bindings: &bindings, push_mode: false,
+        push_constants: &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 40 }],
+        cache_key: None, program_hash: None, temporary: None,
+    }).unwrap();
+    println!("NATIVE_PEAK_END words={words} seconds={:.6}", began.elapsed().as_secs_f64());
+    hal::destroy_pipeline(pipeline);
+}
