@@ -993,6 +993,7 @@ mod tests {
 
     /// What a prepared start's pause would make of a session's store, and that every compute version
     /// the session used is among it (`PRISM_RECIPE_SOURCE`, a copy: a store with its code and uses).
+    #[cfg(gpu_vulkan)]
     #[test]
     #[ignore]
     fn before_play_makes_every_used_version_and_few_others() {
