@@ -31,6 +31,7 @@ pub(crate) const PREPARATION_ENV: &[&str] = &[
     "DS_GPU_VSHARP",
     "DS_GPU_VSHARPS",
     "DS_IMAGE_DIM_KEYS",
+    "DS_KEEP_SEVERAL",
     "DS_TABLE_DIM_KEYS",
     "DS_LOCKSTEP_FREE",
     "DS_LOCKSTEP_HASHES",

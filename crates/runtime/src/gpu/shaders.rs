@@ -4139,10 +4139,26 @@ fn tmpl_key(spec: &Spec) -> u64 {
     h.finish() | 1
 }
 
+/// Whether a slot that has had two formats begins the next start as one of several
+/// (`DS_KEEP_SEVERAL=1`, `seed_formats`). Off, it begins with the one again, and each such slot
+/// that changes in play makes one more version: Yotei's cs 0x80001c0300 (519,000 SPIR-V words)
+/// had five, in 14 versions, and was built twice in one session's play, 6 s each (2026-12-30).
+fn keep_several() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_KEEP_SEVERAL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether a learned spec shows that slot `i` had several formats: decoded at run time there, and
+/// another slot not. (With all of them so it is a stand-in, `fmt_run_time`, and says nothing.)
+fn names_several(spec: &[ResSpec], i: usize) -> bool {
+    matches!(spec.get(i), Some(ResSpec::Buffer { format: translate::FORMAT_RT, .. }))
+        && spec.iter().any(|r| matches!(r, ResSpec::Buffer { format, .. } if *format != translate::FORMAT_RT && translate::rt_format_entry(*format as u16) != 0))
+}
+
 /// Seeds the formats a program's learned specs (`specs`, each a resource
 /// list) give its formatted buffers: one format and swizzle in all of them a
 /// single format, two different ones several (run-time); specs keyed with the
-/// run-time decode say nothing. Pairs already seen are left as they are.
+/// run-time decode say nothing, but for `keep_several`. Pairs already seen are left as they are.
 pub(crate) fn seed_formats(code: u64, specs: &[&[ResSpec]]) {
     // `DS_FMT_SEED=0` (diagnosis): nothing seeded, so precompiles key
     // format-loaded buffers run-time as specs learned before 2026-11-06 do,
@@ -4152,10 +4168,15 @@ pub(crate) fn seed_formats(code: u64, specs: &[&[ResSpec]]) {
     if !*SEED.get_or_init(|| std::env::var("DS_FMT_SEED").ok().as_deref() != Some("0")) {
         return;
     }
+    seed_formats_as(code, specs, keep_several());
+}
+
+/// `seed_formats`; `several`: `keep_several`.
+fn seed_formats_as(code: u64, specs: &[&[ResSpec]], several: bool) {
     let n = specs.iter().map(|s| s.len()).max().unwrap_or(0);
     for i in 0..n {
         let mut one: Option<u32> = None;
-        let mut multi = false;
+        let mut multi = several && specs.iter().any(|s| names_several(s, i));
         for s in specs {
             if let Some(ResSpec::Buffer { format, dst_sel }) = s.get(i) {
                 if translate::rt_format_entry(*format as u16) != 0 {
@@ -4313,6 +4334,24 @@ fn wide_formats(insts: &[rdna::Inst], plan: &Plan) -> u64 {
             _ => m,
         }
     })
+}
+
+#[test]
+fn a_slot_that_had_several_formats_keeps_them_in_the_next_start() {
+    let b = |format: u8| ResSpec::Buffer { format, dst_sel: if format == translate::FORMAT_RT { 0 } else { 516 } };
+    let rt = translate::FORMAT_RT;
+    // Slot 0 changed in one start, slot 1 in another; slot 2 never; the last is a stand-in.
+    let learned = [vec![b(5), b(5), b(5)], vec![b(rt), b(5), b(5)], vec![b(5), b(rt), b(5)], vec![b(rt); 3]];
+    let specs: Vec<&[ResSpec]> = learned.iter().map(|s| s.as_slice()).collect();
+    let single = |code| [0, 1, 2].map(|i| seeded_single(code, i, 5, 516));
+    seed_formats_as(0x5CA4_0101, &specs, false);
+    assert_eq!(single(0x5CA4_0101), [true; 3], "as before: each start begins with the one format");
+    seed_formats_as(0x5CA4_0102, &specs, true);
+    assert_eq!(single(0x5CA4_0102), [false, false, true]);
+    assert!(!single_format(0x5CA4_0102, 0, 5, 516) && single_format(0x5CA4_0102, 2, 5, 516), "the first dispatch asks for that version");
+    // A stand-in beside the plain version says nothing of any slot.
+    seed_formats_as(0x5CA4_0103, &[specs[0], specs[3]], true);
+    assert_eq!(single(0x5CA4_0103), [true; 3]);
 }
 
 #[test]
