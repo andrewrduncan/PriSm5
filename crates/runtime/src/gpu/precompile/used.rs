@@ -119,6 +119,27 @@ pub(super) fn told(text: &str) -> std::collections::HashMap<u64, (bool, Vec<Seen
     out
 }
 
+/// Full used compute specs by program and data mode, including memory-deferred requests.
+/// Reconstructing them from Seen loses native-key fields and admits unused siblings.
+pub(super) fn told_specs(text:&str)->HashMap<u64,(bool,Vec<Spec>)> {
+    let mut out:HashMap<u64,(bool,Vec<Spec>)>=HashMap::new();
+    for line in text.lines() {
+        let Some((sum,body))=line.strip_prefix("U ").and_then(|l|l.split_once(' ')) else {continue};
+        if u64::from_str_radix(sum,16).ok()!=Some(fnv64(body.as_bytes())) {continue;}
+        let waits=body.starts_with("W ");
+        let Some(rest)=body.strip_prefix("K ").or_else(||body.strip_prefix("W ")) else {continue};
+        let Some(Ok((h,_,spec)))=parse_exact(rest) else {continue};
+        if spec.stage!=rdna::translate::Stage::Compute||!local_ok(spec.cs_local_size)||!crate::gpu::tablelearn::serves_here(spec.learn)||waits&&!crate::gpu::shaders::known_waiters(){continue;}
+        let entry=out.entry(h).or_default();
+        if waits!=entry.0 {
+            if !waits {continue;}
+            *entry=(true,Vec::new());
+        }
+        if !entry.1.contains(&spec) {entry.1.push(spec);}
+    }
+    out
+}
+
 /// The compute versions `text`'s whole lines name, each as it ran: (code hash, `spec_hash_of`).
 pub(super) fn told_exact(text: &str) -> HashSet<(u64, u64)> {
     text.lines()
@@ -213,6 +234,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_used_specs_preserve_each_native_version_and_reject_cut_rows() {
+        let plain=Spec {batched:true,partial:true,cs_rsrc2:16,..Spec::compute([8,8,1])};
+        let measuring=Spec {lod_stats:true,..plain.clone()};
+        let line=|s:&Spec|row(&exact_line(71,spec_hash_of(s),false,s)).1;
+        let both=line(&plain)+&line(&measuring);
+        let loaded=told_specs(&both);
+        assert_eq!(loaded[&71],(false,vec![plain,measuring]));
+        let cut=&both[..both.len()-9];
+        assert_eq!(told_specs(cut)[&71].1.len(),1);
+        assert!(told_specs(&both.replacen("U ","U 0",1))[&71].1.len()==1);
+    }
+    #[test]
     fn a_used_version_stands_for_itself_and_outlives_the_lists_waiting_form() {
         let spec = rdna::translate::Spec { batched: true, partial: true, cs_rsrc2: 16, ..rdna::translate::Spec::compute([8, 8, 1]) };
         let line = |h: u64, waits: bool| row(&exact_line(h, spec_hash_of(&spec), waits, &spec)).1;
@@ -224,14 +257,14 @@ mod tests {
         assert!(used_or(used.get(&k), false, Vec::new()) == (one, true), "not the unbatched and whole forms too");
         let made_too = |spec: &rdna::translate::Spec| Seen { rsrc2: 32, ..Seen::told(spec) };
         let made = vec![made_too(&spec)];
-        assert!(used_or(used.get(&k), true, made.clone()) == (made.clone(), false), "the other form's are not this one's");
-        assert!(used_or(None, false, made.clone()) == (made, false), "made is not used");
+        assert!(used_or(used.get(&k), true, made.clone()) == (Vec::new(), false), "the other form's are not this one's");
+        assert!(used_or(None, false, made.clone()) == (Vec::new(), false), "made is not used");
         load();
         USED.lock().get_or_insert_with(Default::default).extend(used);
-        // Its made versions stay behind the used one, as guesses; without a record all are.
+        // Made-only siblings are not background work, including an unknown program.
         let both = [made_too(&spec), Seen::told(&spec)];
-        assert!(used_first(k, both.to_vec()) == vec![(both[1].clone(), true), (both[0].clone(), false)]);
-        assert!(used_first(k + 1, both.to_vec()).iter().all(|(_, proven)| !proven));
+        assert!(used_first(k, both.to_vec()) == vec![(both[1].clone(), true)]);
+        assert!(used_first(k + 1, both.to_vec()).is_empty());
         // The list says that both wait: what was used in that form stays, the other goes.
         forget_plain(w);
         forget_plain(k);

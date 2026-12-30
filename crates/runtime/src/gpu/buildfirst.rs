@@ -269,54 +269,9 @@ impl Looking {
 
     fn end(self) {
         let unlisted = self.inventory.take_unlisted();
-        crate::info!("build before play: inventory of {} objects in {:.1} s: {} missing, {} programs outside the list left for later",
+        crate::info!("build before play: inventory of {} objects in {:.1} s: {} missing, {} programs outside the list left to first use",
             self.inventory.objects(), self.since.elapsed().as_secs_f64(), self.set.missing, unlisted.len());
-        if !unlisted.is_empty() {
-            guess_later(unlisted);
-        }
-    }
-}
 
-/// Limit retained code/specs while amortizing the complete store comparison over objects.
-const GUESS_CHUNK: usize = 512;
-/// Inventory waves may overlap; only one guess analyser may walk programs and the store.
-static GUESS_SCAN: Mutex<()> = Mutex::new(());
-
-/// Unlisted programs are analysed in spare time, then compared as bounded groups.
-/// Native compilation keeps the existing single-worker background admission.
-fn guess_later(programs: Vec<(u64, u64)>) {
-    let r = crate::thread::spawn_host("gpu-prep-guess", 8 << 20, Box::new(move || {
-        crate::log::set_thread_name("gpu-prep-guess");
-        crate::exception::arm_watch_current_thread(false);
-        if !low_priority() {
-            crate::warn!("unlisted shader guesses: low priority unavailable; left to first use");
-            return;
-        }
-        let _one = GUESS_SCAN.lock();
-        for batch in programs.chunks(GUESS_CHUNK) {
-            let began = std::time::Instant::now();
-            let cpu = super::buildtrace::cpu_ns();
-            let mut wanted = Vec::new();
-            for &(addr, hash) in batch {
-                while (held() || super::shaderpause::recording_demand()) && !super::shutting_down() {
-                    std::thread::sleep(POLL);
-                }
-                if super::shutting_down() {
-                    return;
-                }
-                wanted.extend(std::panic::catch_unwind(|| super::before_play::guess_work(addr, hash)).unwrap_or_default());
-            }
-            let possible = wanted.len();
-            let jobs = super::precompile::shared::reconcile::missing(wanted);
-            let cpu = cpu.zip(super::buildtrace::cpu_ns()).map(|(a,b)| b.saturating_sub(a).to_string()).unwrap_or_else(|| "unknown".into());
-            crate::info!("shader guess batch: {} objects, {possible} possible builds, {} missing variants; wall_ms={:.3} cpu_ns={cpu} includes_reconcile=true", batch.len(), jobs.len(), began.elapsed().as_secs_f64() * 1000.0);
-            if !jobs.is_empty() {
-                defer_unlisted(jobs);
-            }
-        }
-    }));
-    if let Err(e) = r {
-        crate::warn!("unlisted shader guesses: no thread ({e}); left to first use");
     }
 }
 
@@ -426,7 +381,7 @@ fn coordinate() {
 /// The builds that hold the title, and those without a proof that they are needed: for the
 /// background lane, however many (`before_play::Ahead::is_guess`).
 pub(super) fn split_inventory(jobs:Vec<super::before_play::Ahead>)->(Vec<super::before_play::Ahead>,Vec<super::before_play::Ahead>) {
-    jobs.into_iter().partition(|a|!a.is_guess())
+    (jobs.into_iter().filter(|a|!a.is_guess()).collect(),Vec::new())
 }
 
 struct Later {

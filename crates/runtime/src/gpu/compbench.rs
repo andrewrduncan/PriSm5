@@ -1305,6 +1305,7 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         let n = code.len();
         // (The guess and, for the engine's programs, its image-dimension variants.)
         for (k, spec) in specs.into_iter().enumerate() {
+            if !is_proven(super::shaders::key_for_spec(h,&spec)) {continue;}
             let (f0, s0) = (first.len(), second.len());
             if spec.lod_stats && !spec.batched && super::shaders::cs_lod_rotation() {
                 let mut plain = spec.clone();
@@ -1370,6 +1371,7 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         let have: std::collections::HashSet<(u64, u64)> = progs.iter().map(|p| (p.0, spec_hash(&p.2))).collect();
         let mut extra: Vec<(u64, std::sync::Arc<Vec<u32>>, rdna::translate::Spec, usize)> = Vec::new();
         for (h, code, mut spec, proven) in super::precompile::exact_work() {
+            if !proven {continue;}
             // (Its translation modes as this device takes them now: a key spec kept under other
             // modes, as 0.1.0's on a card that now runs the portable translation, would make a
             // pipeline no dispatch looks up.)
@@ -1392,6 +1394,7 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
     // (`DS_PRECOMPILE_LIMIT=<n>`, a test: the list cut to its first n compute items and n
     // graphics ones, before those stored are left out: a whole preparation's flow in minutes.)
     let mut recipes = recipes;
+    recipes.retain(|&(index,_)|super::precompile::ahead_graphics(index));
     if let Some(n) = std::env::var("DS_PRECOMPILE_LIMIT").ok().and_then(|v| v.parse::<usize>().ok()) {
         progs.truncate(n);
         recipes.truncate(n);

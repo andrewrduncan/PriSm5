@@ -20,7 +20,7 @@
 
 use super::compbench::PreparationOutcome;
 use parking_lot::Mutex;
-use rdna::translate::{ImageDim, ResSpec, Spec};
+use rdna::translate::{ResSpec, Spec};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -375,6 +375,7 @@ impl Inventory {
                     true if loading::is_secondary(index) && !super::precompile::recipe_used(index) => Why::Second,
                     true => Why::Recorded,
                 };
+                if why!=Why::Recorded {continue;}
                 found.push(reconcile::Work { id, pipeline: None, value: Ahead { words: size(vs) + size(ps), why, what: What::Recipe { index, id } } });
             }
         }
@@ -422,18 +423,6 @@ fn compute_work(addr: u64, code: &Arc<Vec<u32>>, insts: &[rdna::Inst], hash: u64
     specs.into_iter().map(work).collect()
 }
 
-/// Possible builds of an unlisted compute program. The background caller reconciles
-/// a bounded group together; comparing the whole store for every object wastes cores.
-/// None if another program is at its address by now (that one is in a later set).
-pub(crate) fn guess_work(addr: u64, hash: u64) -> Vec<super::precompile::shared::reconcile::Work<Ahead>> {
-    let Some((rsrc2, local, modifier)) = super::precompile::object_of(addr) else { return Vec::new() };
-    let Ok((code, insts, now)) = super::shaders::program_copy(addr) else { return Vec::new() };
-    if now != hash {
-        return Vec::new();
-    }
-    compute_work(addr, &Arc::new(code), &insts, hash, rsrc2, local, modifier)
-}
-
 /// Rehydrate only a finished binary using the current translation and create-info.
 fn revalidate(a:&Ahead)->bool {
     // Secondary and speculative variants remain background work; inspecting
@@ -465,6 +454,7 @@ fn revalidate(a:&Ahead)->bool {
 /// number of builds still missing. Each successful variant has its own receipt.
 pub(crate) fn build(a:&Ahead,_further:impl FnOnce(Vec<Ahead>))->PreparationOutcome {
     use super::precompile::shared::guard;
+    if a.is_guess() {return PreparationOutcome::Skipped;}
     if super::admission::pressure() { return PreparationOutcome::Skipped; }
     let id=match &a.what{What::Recipe{id,..}|What::Build{id,..}=>*id};
     guard::run_runtime(id,||super::admission::preparing(a.is_guess(), ||match &a.what {
@@ -488,18 +478,11 @@ pub(crate) fn build(a:&Ahead,_further:impl FnOnce(Vec<Ahead>))->PreparationOutco
 /// (`precompile::keyed_specs`): those its dispatches were recorded with, keyed as dispatches are now,
 /// else the most likely one by what its object says (`shaders::object_builds`).
 fn wanted_builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> Vec<(Spec, bool)> {
-    let mut specs = super::precompile::keyed_specs(hash, code, modifier);
-    let known = !specs.is_empty() || super::precompile::recorded(hash) || super::precompile::shared::loading::knows_compute(code);
-    if !known {
-        let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
-        let plan = rdna::analysis::analyze_opts(insts, user_sgprs, 0, super::shaders::gpu_loads(hash), super::shaders::gpu_lengths());
-        specs = super::shaders::object_builds(addr, insts, &plan, hash, rsrc2, local, modifier).into_iter().map(|s| (s, false)).collect();
-    }
-    // (Multisampled storage images: no dispatch of such a program was seen, and their modules need a
-    // capability of their own, `precompile::run`.)
-    let ms = |s: &Spec| s.resources.iter().any(|r| matches!(r, ResSpec::Image { dim: ImageDim::D2Msaa | ImageDim::D2MsaaArray, .. }));
-    let out = merged(specs.into_iter().flat_map(|(s, p)| super::shaders::variants_ahead(s).into_iter().map(move |s| (s, p))).filter(|(s, _)| !ms(s)));
-    limit_unknown(out, known)
+    let specs=super::precompile::keyed_specs(hash,code,modifier);
+    // The complete version is witnessed by a use or a shared-list row. An unknown
+    // program stays on the ordinary first-use path, with no guessed native build.
+    let _=(addr,insts,rsrc2,local);
+    merged(specs.into_iter().filter(|(_,proven)|*proven))
 }
 
 /// Each once, proven if one of the same is.
@@ -515,12 +498,7 @@ fn merged(specs: impl Iterator<Item = (Spec, bool)>) -> Vec<(Spec, bool)> {
 }
 
 /// Of a program nothing is known of the most likely version alone.
-fn limit_unknown(mut specs: Vec<(Spec, bool)>, known: bool) -> Vec<(Spec, bool)> {
-    if !known {
-        specs.truncate(1);
-    }
-    specs
-}
+
 
 fn make(code: &[u32], hash: u64, spec: &Spec) -> (PreparationOutcome, Option<u64>) {
     let r = super::shaders::prepared_code(code, hash, spec.clone()).map(|p| p.key()).and_then(|key| Ok((key, super::compbench::prepare_compute(code, hash, spec)?.1)));
@@ -576,9 +554,6 @@ mod tests {
         let (paused,_)=super::super::buildfirst::split_inventory(vec![a(Why::BackgroundGuess)]);
         assert!(paused.is_empty(),"a set of unlisted objects must not stop the clock");
         let variants=vec![Spec::compute([1,1,1]),Spec::compute([2,1,1])];
-        let both=|proven|variants.iter().map(|s|(s.clone(),proven)).collect::<Vec<_>>();
-        assert_eq!(limit_unknown(both(false),false),both(false)[..1],"the most likely one alone");
-        assert_eq!(limit_unknown(both(true),true),both(true),"all known entries remain");
         // The proof goes with the version, not with its program.
         let mixed=merged([(variants[0].clone(),false),(variants[1].clone(),false),(variants[0].clone(),true)].into_iter());
         assert_eq!(mixed,[(variants[0].clone(),true),(variants[1].clone(),false)]);
