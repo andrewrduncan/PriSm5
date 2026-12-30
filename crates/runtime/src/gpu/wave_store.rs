@@ -14,6 +14,10 @@ static LAST:Mutex<Option<std::time::Instant>>=Mutex::new(None);
 static PREFETCH:Mutex<Option<Arc<dsconfig::shader_waves::Store>>>=Mutex::new(None);
 static EXPECTED:AtomicUsize=AtomicUsize::new(0);
 static USED:Mutex<BTreeSet<(char,u64)>>=Mutex::new(BTreeSet::new());
+#[cfg(test)]
+pub(super) fn idle()->bool{
+    let p=PENDING.lock();!ACTIVE.load(Ordering::Acquire) && p.current.programs.is_empty() && p.sealed.is_empty()
+}
 /// Called by the existing once-per-used-pipeline callbacks, never every draw/dispatch.
 pub(super) fn used_key(kind:char,key:u64){if enabled(){USED.lock().insert((kind,key));}}
 

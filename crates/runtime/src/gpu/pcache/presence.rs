@@ -868,7 +868,19 @@ mod tests {
             let keys=snapshot().unwrap().into_iter().filter(|(kind,_)|*kind=='c').collect::<Vec<_>>();assert_eq!(keys.len(),1);
             let programs=[dsconfig::shader_waves::program_fingerprint(&case.code).unwrap()];
             crate::gpu::trcache::flush();
-            let report=archive_finished_wave(&programs,&keys,true).unwrap();
+            let report=if std::env::var("PRISM_WAVE_CARD_COLLECTOR").ok().as_deref()==Some("1"){
+                let loose_bytes=std::fs::read_dir(root.join("pipelines/binaries")).unwrap().flatten().map(|e|e.metadata().unwrap().len()).sum::<u64>();
+                crate::gpu::wave_store::observe(programs.to_vec(),keys.iter().map(|&key|(123,Some(key))).collect());
+                crate::gpu::wave_store::seal();
+                let began=std::time::Instant::now();
+                while !crate::gpu::wave_store::idle() && began.elapsed()<std::time::Duration::from_secs(10){std::thread::sleep(std::time::Duration::from_millis(5));}
+                assert!(crate::gpu::wave_store::idle(),"actual collector/worker must finish a ready handover");
+                let store=dsconfig::shader_waves::Store::open(&root,"TEST00001","01.000.000").unwrap();
+                assert_eq!(store.waves().len(),1);assert_eq!(store.waves()[0].signature,dsconfig::shader_waves::signature(&programs).unwrap());
+                let archive_bytes=std::fs::read_dir(root.join("TEST00001/01.000.000")).unwrap().flatten().filter(|e|e.path().extension().is_some_and(|s|s=="zar")).map(|e|e.metadata().unwrap().len()).sum();
+                eprintln!("AUTO_WAVE ready=1 completed=1 programs=1 archives=1");
+                ArchivedWave{archive_bytes,retired_bytes:loose_bytes,native_files:keys.len()}
+            }else{archive_finished_wave(&programs,&keys,true).unwrap()};
             assert!(report.retired_bytes>0 && report.archive_bytes>0);
             assert!(std::fs::read_dir(root.join("pipelines/binaries")).unwrap().flatten().all(|e|e.path().extension().is_none_or(|x|x!="pb")));
             if crate::gpu::wave_store::clean_intermediate(){
