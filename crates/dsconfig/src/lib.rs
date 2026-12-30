@@ -16,6 +16,7 @@ pub mod hdr;
 pub mod owned;
 pub mod panel_button;
 pub mod theme;
+pub mod touchpad_sticks;
 pub mod paths;
 pub mod saves;
 pub mod self_file;

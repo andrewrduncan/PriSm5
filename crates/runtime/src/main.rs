@@ -36,6 +36,7 @@ mod placement;
 mod hostload;
 mod hle;
 mod input;
+pub mod touchsticks;
 mod loader;
 #[cfg(windows)]
 mod pspad;
