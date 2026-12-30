@@ -124,10 +124,16 @@ fn check_parallel<V:Sync>(pending:&[&Work<V>],workers:usize,standalone:bool,chec
                 if !standalone && !crate::gpu::buildfirst::low_priority(){
                     crate::warn!("shader revalidation: low priority unavailable; left for preparation");return;
                 }
+                let batch=crate::gpu::before_play::SuccessBatch::new();
+                let mut adopted=Vec::new();
                 loop {
                     let i=next.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                     let Some(w)=pending.get(i) else{break};
-                    if check(w){done.lock().push(w.id);}
+                    if check(w){adopted.push(w.id);}
+                }
+                match batch.finish() {
+                    Ok(())=>done.lock().extend(adopted),
+                    Err(e)=>crate::warn!("shader revalidation: journal sync failed ({e}); left for preparation"),
                 }
             }) {crate::warn!("shader revalidation: no worker ({e}); left for preparation");}
         }
@@ -155,7 +161,7 @@ pub(crate) fn plan_checked<V:Sync>(wanted:Vec<Work<V>>,check:impl Fn(&Work<V>)->
             // completed check, not a bad shader.
             super::guard::run_runtime(w.id,||check(w),|_|true).unwrap_or(false)
         });
-        crate::info!("shader revalidation: {} current contracts checked on {workers} workers, {} finished pipelines adopted, {:.3}s; source compilation forbidden",pending.len(),done.len(),began.elapsed().as_secs_f64());
+        crate::info!("shader revalidation: {} current contracts requested on {workers} workers, {} finished pipelines adopted, {:.3}s; source compilation forbidden",pending.len(),done.len(),began.elapsed().as_secs_f64());
         for id in done {ready.insert(id,Present::Ready);}
     }
     #[cfg(not(gpu_vulkan))]
