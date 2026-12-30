@@ -151,9 +151,9 @@ pub static TOUCHPAD_STICKS: Setting = Setting {
 pub static TOUCHPAD_AUTO: Setting = Setting {
     id: "touchpad_auto",
     name: "Auto touch",
-    about: "In touch mode, pushing a stick puts its finger on the touch pad and letting go lifts it, without L2 or R2. Good for games that ask you to draw or swipe.",
+    about: "In touch mode, pushing a stick puts its finger on the touch pad and letting go lifts it, without L2 or R2. Turn it off to place a finger first and touch with L2 or R2.",
     choices: &[Choice { key: "on", label: "On" }, Choice { key: "off", label: "Off" }],
-    automatic: "off",
+    automatic: "on",
     systems: &["windows", "linux", "macos"],
 };
 

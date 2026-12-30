@@ -1412,7 +1412,7 @@ mod tests {
             ("adv:pause_panel", "Pause while this panel is open", "On".to_string()),
             ("adv:pause_focus", "Pause when another app is in front", "Off".to_string()),
             ("adv:touchpad_sticks", "Touch pad with sticks", "Automatic".to_string()),
-            ("adv:touchpad_auto", "Auto touch", "Off".to_string()),
+            ("adv:touchpad_auto", "Auto touch", "On".to_string()),
         ]);
         assert_eq!(value_now("adv:shader_progress"), Some(0));
         assert_eq!(value_now("adv:build_shaders_first"), Some(0));
