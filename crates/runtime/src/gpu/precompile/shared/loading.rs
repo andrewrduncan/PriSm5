@@ -4,10 +4,20 @@ use super::*;
 use std::sync::{Arc, OnceLock};
 
 // Reviewed declarative inputs only; the bounded reader verifies their transport.
-const SHIPPED: &[(&str, &str, &[u8])] = &[(
-    "PPSA38500", "01.002.001",
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA38500/01.002.001.jsonl.zst")),
-)];
+const SHIPPED: &[(&str, &str, &[u8])] = &[
+    (
+        "PPSA38500", "01.002.001",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA38500/01.002.001.jsonl.zst")),
+    ),
+    (
+        "PPSA01342", "01.007.000",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA01342/01.007.000.jsonl.zst")),
+    ),
+    (
+        "PPSA28416", "01.003.001",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA28416/01.003.001.jsonl.zst")),
+    ),
+];
 
 #[derive(Default)]
 struct Catalog {
@@ -1145,10 +1155,26 @@ mod tests {
     }
     #[test]
     fn approved_assets_have_only_known_fields() {
-        for (_, _, text) in SHIPPED {
-            let (_, r) = wire::read_asset(text).unwrap();
+        let mut labels = BTreeSet::new();
+        for (game, version, text) in SHIPPED {
+            assert!(labels.insert((game, version)), "one asset per game version");
+            let (book, r) = wire::read_asset(text).unwrap();
             assert_eq!(r.skipped, 0);
             assert!(!r.limited);
+            assert!(!book.is_empty());
+            assert_eq!(r.duplicates, 0, "each complete observed version occurs once");
+            for record in book.records() {
+                match &record.recipe {
+                    wire::Recipe::Compute(c) => {
+                        assert!(c.partial.is_some());
+                        assert!(c.learned.is_some());
+                    }
+                    wire::Recipe::Graphics { vertex, pixel, .. } => {
+                        assert!(vertex.learned.is_some());
+                        assert!(pixel.as_ref().is_none_or(|p| p.learned.is_some()));
+                    }
+                }
+            }
         }
     }
     #[test]
