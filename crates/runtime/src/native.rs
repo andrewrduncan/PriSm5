@@ -263,14 +263,27 @@ pub fn bind_hle() {
         }
     }
     crate::info!("{n} host functions bound for translated code");
-    if crate::hle::LENIENT_IMPORTS.load(std::sync::atomic::Ordering::Relaxed) {
-        let stubs = crate::hle::UNRESOLVED_STUBS.read().clone();
-        // (Stubs and `UNRESOLVED` are pushed together: a stub's index is its import's.)
-        for (i, &a) in stubs.iter().enumerate() {
-            recomp::native::bind_host(a, crate::hle::lenient_for(i));
-        }
-        crate::info!("{} unresolved imports return 0 (`DS_LENIENT_IMPORTS`)", stubs.len());
+    bind_unresolved();
+}
+
+/// Binds the stubs of the unresolved imports linked since the last call, when lenient: after the
+/// first link, and after that of each module loaded while the title runs (without it, translated
+/// code that calls such a stub has nowhere to go and the run ends).
+pub fn bind_unresolved() {
+    static BOUND: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+    if !crate::hle::LENIENT_IMPORTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
     }
+    let mut bound = BOUND.lock().unwrap();
+    let stubs = crate::hle::UNRESOLVED_STUBS.read().clone();
+    // (Stubs and `UNRESOLVED` are pushed together: a stub's index is its import's.)
+    for (i, &a) in stubs.iter().enumerate().skip(*bound) {
+        recomp::native::bind_host(a, crate::hle::lenient_for(i));
+    }
+    if stubs.len() > *bound {
+        crate::info!("{} unresolved imports return 0 (`DS_LENIENT_IMPORTS`)", stubs.len() - *bound);
+    }
+    *bound = stubs.len();
 }
 
 /// A thread's state for running title code.
