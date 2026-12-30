@@ -52,6 +52,9 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool, safe_mod
     cmd.env("PRISM5_START_FULLSCREEN", if cfg.fullscreen { "1" } else { "0" });
     // (Which controller buttons open the game's panel: Settings' choice, `panel::buttons`.)
     cmd.env(dsconfig::panel_button::ENV, cfg.panel_button.key());
+    for role in dsconfig::combo::Role::BOTH {
+        cmd.env(role.env(), cfg.combo(role).key());
+    }
     // (The game's panel then offers Quit to PriSm5 OS: `panel::launched_by_os`.)
     if home_screen {
         cmd.env("PRISM5_LAUNCHED_BY", "prism5-os");

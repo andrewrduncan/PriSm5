@@ -1,6 +1,10 @@
 //! Controllers, read through SDL3 on a thread of their own (the same mappings the game uses), as
 //! the home screen's moves. While a game runs the controllers are let go (`Pad::pause`), so the
 //! game alone reads them and nothing here answers its presses.
+//!
+//! The controller last used is also kept as it is (`Live`: its buttons, sticks and triggers) for
+//! the Controller page's test and its combo recording; while that page watches (`Pad::watch`),
+//! every change repaints the window.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -23,8 +27,30 @@ pub enum Action {
     Menu,
 }
 
+/// The controller last used, as it is now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Live {
+    pub name: String,
+    /// A PlayStation controller (its buttons named as it names them).
+    pub playstation: bool,
+    /// It has a touch pad.
+    pub touchpad: bool,
+    /// The buttons held (bits of `dsconfig::combo::BUTTONS`; a trigger from 30 of 255).
+    pub buttons: u32,
+    /// The PS / Guide button held.
+    pub guide: bool,
+    /// The sticks, -1 to 1, y down; the triggers, 0 to 1.
+    pub left: (f32, f32),
+    pub right: (f32, f32),
+    pub l2: f32,
+    pub r2: f32,
+}
+
 pub struct Pad {
     pub rx: mpsc::Receiver<Action>,
+    /// The controller last used (None: none yet).
+    pub live: Arc<std::sync::Mutex<Option<Live>>>,
+    watching: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     /// Controllers connected (shown in the top bar).
     pub connected: Arc<std::sync::atomic::AtomicUsize>,
@@ -35,7 +61,20 @@ impl Pad {
     pub fn pause(&self, on: bool) {
         self.paused.store(on, Ordering::SeqCst);
     }
+
+    /// Every change of the controller repaints the window while `on` (the Controller page).
+    pub fn watch(&self, on: bool) {
+        self.watching.store(on, Ordering::Relaxed);
+    }
+
+    /// The controller last used, as it is now.
+    pub fn live(&self) -> Option<Live> {
+        self.live.lock().ok().and_then(|l| l.clone())
+    }
 }
+
+/// A trigger counts as held from this (of 32767: 30 of 255).
+const TRIGGER: i16 = 3855;
 
 /// A held direction repeats after this, then every `REPEAT`.
 const FIRST_REPEAT: Duration = Duration::from_millis(380);
@@ -48,15 +87,40 @@ pub fn start(wake: impl Fn() + Send + 'static) -> Pad {
     let (tx, rx) = mpsc::channel();
     let paused = Arc::new(AtomicBool::new(false));
     let connected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (p2, c2) = (paused.clone(), connected.clone());
+    let live = Arc::new(std::sync::Mutex::new(None));
+    let watching = Arc::new(AtomicBool::new(false));
+    let (p2, c2, l2, w2) = (paused.clone(), connected.clone(), live.clone(), watching.clone());
     std::thread::Builder::new()
         .name("pad".into())
-        .spawn(move || run(tx, p2, c2, wake))
+        .spawn(move || run(tx, p2, c2, l2, w2, wake))
         .expect("pad thread");
-    Pad { rx, paused, connected }
+    Pad { rx, live, watching, paused, connected }
 }
 
-fn run(tx: mpsc::Sender<Action>, paused: Arc<AtomicBool>, connected: Arc<std::sync::atomic::AtomicUsize>, wake: impl Fn()) {
+/// A button's bit in `dsconfig::combo::BUTTONS` (None: not one a combo can have).
+fn bit(b: sdl3::gamepad::Button) -> Option<u32> {
+    use sdl3::gamepad::Button::*;
+    let i = match b {
+        South => 0,
+        East => 1,
+        West => 2,
+        North => 3,
+        LeftShoulder => 4,
+        RightShoulder => 5,
+        LeftStick => 8,
+        RightStick => 9,
+        Back => 10,
+        Start => 11,
+        DPadUp => 12,
+        DPadDown => 13,
+        DPadLeft => 14,
+        DPadRight => 15,
+        _ => return None,
+    };
+    Some(1 << i)
+}
+
+fn run(tx: mpsc::Sender<Action>, paused: Arc<AtomicBool>, connected: Arc<std::sync::atomic::AtomicUsize>, live: Arc<std::sync::Mutex<Option<Live>>>, watching: Arc<AtomicBool>, wake: impl Fn()) {
     use sdl3::event::Event;
     use sdl3::gamepad::{Axis, Button};
     use std::collections::HashMap;
@@ -70,7 +134,7 @@ fn run(tx: mpsc::Sender<Action>, paused: Arc<AtomicBool>, connected: Arc<std::sy
         }
         let Ok(sdl) = sdl3::init() else { return };
         let (Ok(gamepads), Ok(mut pump)) = (sdl.gamepad(), sdl.event_pump()) else { return };
-        let mut pads = HashMap::new();
+        let mut pads: HashMap<_, sdl3::gamepad::Gamepad> = HashMap::new();
         // The direction held (from the d-pad or the left stick) and when it repeats next.
         let mut held: Option<(Action, Instant)> = None;
         let (mut sx, mut sy) = (0i16, 0i16);
@@ -83,6 +147,49 @@ fn run(tx: mpsc::Sender<Action>, paused: Arc<AtomicBool>, connected: Arc<std::sy
             // (One event a turn: a stick that never rests sends them without a pause, and a held
             // direction repeats all the same.)
             if let Some(ev) = pump.wait_event_timeout(Duration::from_millis(30)) {
+                // (The controller as it is now: the one this event is from.)
+                let from = match &ev {
+                    Event::GamepadButtonDown { which, .. } | Event::GamepadButtonUp { which, .. } | Event::GamepadAxisMotion { which, .. } => Some(*which),
+                    _ => None,
+                };
+                if let Some(which) = from {
+                    let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
+                    let was = l.clone();
+                    let mut now = l.take().filter(|x: &Live| pads.get(&which).is_some_and(|p| p.name().unwrap_or_default() == x.name)).unwrap_or_else(|| {
+                        let p = pads.get(&which);
+                        Live {
+                            name: p.and_then(|p| p.name()).unwrap_or_default(),
+                            playstation: p.is_some_and(|p| matches!(p.r#type(), sdl3::gamepad::GamepadType::PS3 | sdl3::gamepad::GamepadType::PS4 | sdl3::gamepad::GamepadType::PS5)),
+                            touchpad: p.is_some_and(|p| p.touchpads_count() > 0),
+                            ..Live::default()
+                        }
+                    });
+                    let f = |v: i16| (v as f32 / 32767.0).clamp(-1.0, 1.0);
+                    match &ev {
+                        Event::GamepadButtonDown { button: Button::Guide, .. } => now.guide = true,
+                        Event::GamepadButtonUp { button: Button::Guide, .. } => now.guide = false,
+                        Event::GamepadButtonDown { button, .. } => now.buttons |= bit(*button).unwrap_or(0),
+                        Event::GamepadButtonUp { button, .. } => now.buttons &= !bit(*button).unwrap_or(0),
+                        Event::GamepadAxisMotion { axis, value, .. } => match axis {
+                            Axis::LeftX => now.left.0 = f(*value),
+                            Axis::LeftY => now.left.1 = f(*value),
+                            Axis::RightX => now.right.0 = f(*value),
+                            Axis::RightY => now.right.1 = f(*value),
+                            Axis::TriggerLeft | Axis::TriggerRight => {
+                                let (t, b) = if *axis == Axis::TriggerLeft { (&mut now.l2, 1 << 6) } else { (&mut now.r2, 1 << 7) };
+                                *t = f(*value).max(0.0);
+                                if *value >= TRIGGER { now.buttons |= b } else { now.buttons &= !b }
+                            }
+                        },
+                        _ => {}
+                    }
+                    let changed = was.as_ref() != Some(&now);
+                    *l = Some(now);
+                    drop(l);
+                    if changed && watching.load(Ordering::Relaxed) {
+                        wake();
+                    }
+                }
                 let a = match ev {
                     Event::GamepadAdded { which, .. } => {
                         if let Ok(p) = gamepads.open(which) {
@@ -92,6 +199,9 @@ fn run(tx: mpsc::Sender<Action>, paused: Arc<AtomicBool>, connected: Arc<std::sy
                     }
                     Event::GamepadRemoved { which, .. } => {
                         pads.remove(&which);
+                        if pads.is_empty() {
+                            *live.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        }
                         None
                     }
                     Event::GamepadButtonDown { button, .. } => match button {

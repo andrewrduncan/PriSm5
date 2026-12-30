@@ -41,24 +41,25 @@ pub fn state() -> State { ENGINE.lock().view }
 
 use std::time::{Duration, Instant};
 
-/// Physical PAD_BUTTONS indices. All touch-mode bindings live here.
+/// Physical PAD_BUTTONS indices of touch mode's controls. The combo that opens it and the one of
+/// PriSm5's menu are the player's (`dsconfig::combo`), kept in `Engine`.
 pub struct Bindings {
-    pub hold: usize,
-    pub menu: usize,
     pub touch: [usize; 2],
     pub swipe: [usize; 4], // up, down, left, right
     pub click: usize,
 }
 pub const BINDINGS: Bindings = Bindings {
-    hold: crate::input::PAD_VIEW, menu: 11, touch: [crate::input::PAD_LT, crate::input::PAD_RT],
+    touch: [crate::input::PAD_LT, crate::input::PAD_RT],
     swipe: [12, 13, 14, 15], click: 0,
 };
-pub const HOLD_TIME: Duration = Duration::from_millis(300);
+pub const HOLD_TIME: Duration = Duration::from_millis(dsconfig::combo::Role::Touch.hold_ms());
+const VIEW: u32 = bit(crate::input::PAD_VIEW);
+const VIEW_MENU: u32 = VIEW | bit(11);
 const DEADZONE: i32 = 8000;
 const CONTACTS: u32 = 1 << 30;
 const fn bit(i: usize) -> u32 { 1 << i }
 const fn controls() -> u32 {
-    bit(BINDINGS.hold) | bit(BINDINGS.click) | bit(BINDINGS.touch[0]) | bit(BINDINGS.touch[1])
+    bit(BINDINGS.click) | bit(BINDINGS.touch[0]) | bit(BINDINGS.touch[1])
         | bit(BINDINGS.swipe[0]) | bit(BINDINGS.swipe[1]) | bit(BINDINGS.swipe[2]) | bit(BINDINGS.swipe[3])
 }
 
@@ -70,6 +71,10 @@ pub(crate) struct Filter {
 }
 
 struct Engine {
+    /// The buttons that open touch mode while all are held.
+    hold: u32,
+    /// The buttons that open PriSm5's menu: holding them too closes touch mode.
+    menu: u32,
     view: State,
     positions: [[f32; 2]; 2],
     contacts: [Option<u32>; 2],
@@ -86,10 +91,13 @@ struct Engine {
 
 impl Engine {
     const fn new() -> Self {
-        Self { view: State::CLOSED, positions: [[0.25, 0.5], [0.75, 0.5]],
+        Self { hold: VIEW, menu: VIEW_MENU, view: State::CLOSED, positions: [[0.25, 0.5], [0.75, 0.5]],
             contacts: [None; 2], manual: [None; 2], next: 0, held_since: None, cancelled: false,
             last: None, was: 0, kept: 0, stick_kept: [false; 2], swipe: None }
     }
+
+    /// What the game does not get while touch mode is open.
+    fn taken(&self) -> u32 { controls() | self.hold }
 
     fn contact(&mut self) -> u32 {
         self.next = self.next.wrapping_add(1) & (CONTACTS - 1);
@@ -112,22 +120,25 @@ impl Engine {
         for i in 0..2 { self.stick_kept[i] &= active(sticks[i]); }
         let pressed = phys & !self.was;
         self.was = phys;
-        let held = phys & bit(BINDINGS.hold) != 0;
-        let combo = held && phys & bit(BINDINGS.menu) != 0;
+        let held = phys & self.hold == self.hold;
+        let combo = held && phys & self.menu == self.menu;
+        // View alone clicks the touch pad when let go early, so it is kept back at once. Any
+        // other combo is the game's own buttons: they reach it until touch mode opens.
+        let view_alone = self.hold == VIEW;
         let mut click = false;
         if !connected {
             self.close(); self.held_since = None; self.cancelled = false;
             self.kept = 0; self.stick_kept = [false; 2]; self.was = 0;
         } else if !enabled {
-            if self.view.open || self.held_since.is_some() { self.kept |= phys & controls(); }
+            if self.view.open || self.held_since.is_some() { self.kept |= phys & self.taken(); }
             self.close(); self.held_since = None;
             // A disabled setting or system UI cannot reopen a hold already in progress.
             self.cancelled = held;
         } else if combo {
-            self.kept |= phys & (controls() | bit(BINDINGS.menu));
+            self.kept |= phys & (self.taken() | self.menu);
             self.close(); self.held_since = None; self.cancelled = true;
         } else if held {
-            self.kept |= bit(BINDINGS.hold);
+            if view_alone { self.kept |= self.hold; }
             if !self.cancelled {
                 let since = *self.held_since.get_or_insert(now);
                 if !self.view.open && now.saturating_duration_since(since) >= HOLD_TIME {
@@ -137,12 +148,12 @@ impl Engine {
             }
         } else {
             if let Some(since) = self.held_since.take() {
-                click = !self.view.open && !self.cancelled && now.saturating_duration_since(since) < HOLD_TIME;
+                click = view_alone && !self.view.open && !self.cancelled && now.saturating_duration_since(since) < HOLD_TIME;
             }
             self.close(); self.cancelled = false;
         }
         if self.view.open {
-            self.kept |= phys & controls();
+            self.kept |= phys & self.taken();
             self.stick_kept = [true; 2];
             let velocity = |v: i16| {
                 let v = v as i32;
@@ -182,7 +193,7 @@ impl Engine {
         }
         let mut output = sticks;
         for i in 0..2 { if self.stick_kept[i] { output[i] = [0, 0]; } }
-        Filter { suppress: self.kept | if self.view.open { controls() } else { 0 }, sticks: output, suppress_sticks: self.stick_kept, click }
+        Filter { suppress: self.kept | if self.view.open { self.taken() } else { 0 }, sticks: output, suppress_sticks: self.stick_kept, click }
     }
 
     fn fingers(&self) -> [Option<(u32, u16, u16)>; 2] {
@@ -205,8 +216,18 @@ fn mode() -> dsconfig::touchpad_sticks::Mode {
     value
 }
 
+/// The player's combos that open touch mode and the menu (PriSm5 OS's choice), read once.
+fn combos() -> (u32, u32) {
+    use dsconfig::combo::Role;
+    static COMBOS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *COMBOS.get_or_init(|| (Role::Touch.from_env().0, Role::Menu.from_env().0))
+}
+
 pub(crate) fn poll(phys: u32, sticks: [[i16; 2]; 2], connected: bool, has_touchpad: bool, system_ui: bool) -> Filter {
-    ENGINE.lock().step(Instant::now(), phys, sticks, mode().enabled(has_touchpad) && !system_ui, connected)
+    let (hold, menu) = combos();
+    let mut e = ENGINE.lock();
+    (e.hold, e.menu) = (hold, menu);
+    e.step(Instant::now(), phys, sticks, mode().enabled(has_touchpad) && !system_ui, connected)
 }
 
 pub(crate) fn fingers() -> Option<[Option<(u32, u16, u16)>; 2]> {
@@ -217,7 +238,7 @@ pub(crate) fn fingers() -> Option<[Option<(u32, u16, u16)>; 2]> {
 
 pub(crate) fn suspend() {
     let mut e = ENGINE.lock();
-    e.kept |= e.was & controls();
+    e.kept |= e.was & e.taken();
     e.cancelled = e.held_since.is_some() || e.view.open;
     e.held_since = None;
     e.close();
@@ -228,16 +249,16 @@ mod tests {
     use super::*;
     const ZERO: [[i16; 2]; 2] = [[0; 2]; 2];
     fn open(e: &mut Engine, t: Instant, extra: u32) {
-        e.step(t, bit(BINDINGS.hold), ZERO, true, true);
-        e.step(t + HOLD_TIME, bit(BINDINGS.hold) | extra, ZERO, true, true);
+        e.step(t, VIEW, ZERO, true, true);
+        e.step(t + HOLD_TIME, VIEW | extra, ZERO, true, true);
         assert!(e.view.open);
     }
 
     #[test]
     fn short_select_clicks_once_but_a_hold_opens_without_a_click() {
         let t = Instant::now(); let mut e = Engine::new();
-        let a = e.step(t, bit(BINDINGS.hold), ZERO, true, true);
-        assert!(!a.click && a.suppress & bit(BINDINGS.hold) != 0);
+        let a = e.step(t, VIEW, ZERO, true, true);
+        assert!(!a.click && a.suppress & VIEW != 0);
         let b = e.step(t + Duration::from_millis(299), 0, ZERO, true, true);
         assert!(b.click && !e.view.open);
         assert!(!e.step(t + HOLD_TIME, 0, ZERO, true, true).click);
@@ -255,14 +276,14 @@ mod tests {
         let first = e.fingers();
         assert_ne!(first[0].unwrap().0, first[1].unwrap().0);
         let t = t + HOLD_TIME;
-        e.step(t + Duration::from_millis(50), bit(BINDINGS.hold) | both, [[32767, 32767], [-32768, -32768]], true, true);
+        e.step(t + Duration::from_millis(50), VIEW | both, [[32767, 32767], [-32768, -32768]], true, true);
         let moved = e.view;
-        e.step(t + Duration::from_millis(100), bit(BINDINGS.hold) | both, ZERO, true, true);
+        e.step(t + Duration::from_millis(100), VIEW | both, ZERO, true, true);
         assert_eq!(e.view, moved, "released sticks hold positions");
         assert_eq!(e.fingers()[0].unwrap().0, first[0].unwrap().0);
-        e.step(t + Duration::from_millis(150), bit(BINDINGS.hold), ZERO, true, true);
+        e.step(t + Duration::from_millis(150), VIEW, ZERO, true, true);
         assert!(e.fingers().iter().all(Option::is_none));
-        e.step(t + Duration::from_millis(200), bit(BINDINGS.hold) | both, ZERO, true, true);
+        e.step(t + Duration::from_millis(200), VIEW | both, ZERO, true, true);
         assert_ne!(e.fingers()[0].unwrap().0, first[0].unwrap().0);
         assert_ne!(e.fingers()[1].unwrap().0, first[1].unwrap().0);
     }
@@ -272,8 +293,8 @@ mod tests {
         let t = Instant::now(); let mut fast = Engine::new(); let mut slow = Engine::new();
         open(&mut fast, t, 0); open(&mut slow, t, 0);
         let sticks = [[16000, 0], [0, 16000]];
-        for i in 1..=20 { fast.step(t + HOLD_TIME + Duration::from_millis(50 * i), bit(BINDINGS.hold), sticks, true, true); }
-        for i in 1..=5 { slow.step(t + HOLD_TIME + Duration::from_millis(200 * i), bit(BINDINGS.hold), sticks, true, true); }
+        for i in 1..=20 { fast.step(t + HOLD_TIME + Duration::from_millis(50 * i), VIEW, sticks, true, true); }
+        for i in 1..=5 { slow.step(t + HOLD_TIME + Duration::from_millis(200 * i), VIEW, sticks, true, true); }
         assert!((fast.view.fingers[0].x - slow.view.fingers[0].x).abs() < 0.00001);
         assert!((fast.view.fingers[1].y - slow.view.fingers[1].y).abs() < 0.00001);
     }
@@ -281,7 +302,7 @@ mod tests {
     #[test]
     fn fingers_clamp_to_all_four_edges() {
         let t = Instant::now(); let mut e = Engine::new(); open(&mut e, t, 0);
-        for i in 1..=20 { e.step(t + HOLD_TIME + Duration::from_millis(i * 100), bit(BINDINGS.hold), [[-32768, 32767], [32767, -32768]], true, true); }
+        for i in 1..=20 { e.step(t + HOLD_TIME + Duration::from_millis(i * 100), VIEW, [[-32768, 32767], [32767, -32768]], true, true); }
         assert_eq!((e.view.fingers[0].x, e.view.fingers[0].y), (0.0, 0.0));
         assert_eq!((e.view.fingers[1].x, e.view.fingers[1].y), (1.0, 1.0));
     }
@@ -289,9 +310,9 @@ mod tests {
     #[test]
     fn held_touch_buttons_and_sticks_stay_suppressed_until_release() {
         let t = Instant::now(); let mut e = Engine::new(); open(&mut e, t, 0);
-        let touch = controls() & !bit(BINDINGS.hold);
+        let touch = controls();
         let axes = [[16000, 0], [0, -20000]];
-        e.step(t + HOLD_TIME, bit(BINDINGS.hold) | touch, axes, true, true);
+        e.step(t + HOLD_TIME, VIEW | touch, axes, true, true);
         let closed = e.step(t + Duration::from_secs(1), touch, axes, true, true);
         assert!(!e.view.open && e.fingers() == [None; 2]);
         assert_eq!(closed.suppress & touch, touch);
@@ -307,10 +328,10 @@ mod tests {
     #[test]
     fn select_start_closes_immediately_and_does_not_reopen_until_select_is_released() {
         let t = Instant::now(); let mut e = Engine::new(); open(&mut e, t, bit(BINDINGS.touch[0]));
-        let combo = bit(BINDINGS.hold) | bit(BINDINGS.menu);
+        let combo = VIEW_MENU;
         e.step(t + Duration::from_millis(301), combo, ZERO, true, true);
         assert!(!e.view.open && e.fingers() == [None; 2]);
-        e.step(t + Duration::from_secs(2), bit(BINDINGS.hold), ZERO, true, true);
+        e.step(t + Duration::from_secs(2), VIEW, ZERO, true, true);
         assert!(!e.view.open);
         assert!(!e.step(t + Duration::from_secs(3), 0, ZERO, true, true).click);
         open(&mut e, t + Duration::from_secs(4), 0);
@@ -321,7 +342,7 @@ mod tests {
         let t = Instant::now();
         for dir in 0..4 {
             let mut e = Engine::new(); open(&mut e, t, 0);
-            let held = bit(BINDINGS.hold) | bit(BINDINGS.swipe[dir]);
+            let held = VIEW | bit(BINDINGS.swipe[dir]);
             e.step(t + HOLD_TIME, held, ZERO, true, true);
             let start = e.fingers()[0].unwrap();
             e.step(t + HOLD_TIME + Duration::from_millis(300), held, ZERO, true, true);
@@ -338,7 +359,7 @@ mod tests {
     #[test]
     fn click_becomes_touchpad_without_cross_and_unrelated_buttons_are_allowed() {
         let t = Instant::now(); let mut e = Engine::new(); open(&mut e, t, 0);
-        let phys = bit(BINDINGS.hold) | bit(BINDINGS.click) | bit(1);
+        let phys = VIEW | bit(BINDINGS.click) | bit(1);
         let f = e.step(t + HOLD_TIME, phys, ZERO, true, true);
         assert!(f.click);
         assert_eq!(phys & !f.suppress, bit(1));
@@ -347,11 +368,32 @@ mod tests {
     #[test]
     fn disabling_or_disconnecting_lifts_fingers_without_synthesizing_clicks() {
         let t = Instant::now(); let mut e = Engine::new(); open(&mut e, t, bit(BINDINGS.touch[1]));
-        assert!(!e.step(t + HOLD_TIME, bit(BINDINGS.hold), ZERO, false, true).click);
+        assert!(!e.step(t + HOLD_TIME, VIEW, ZERO, false, true).click);
         assert!(!e.view.open);
         assert!(!e.step(t + Duration::from_secs(1), 0, ZERO, true, true).click);
         open(&mut e, t + Duration::from_secs(2), 0);
         e.step(t + Duration::from_secs(3), 0, ZERO, true, false);
         assert!(!e.view.open && e.fingers() == [None; 2]);
+    }
+
+    #[test]
+    fn a_recorded_combo_reaches_the_game_until_it_opens_and_never_clicks() {
+        let combo = dsconfig::combo::Combo::of(&["l1", "r1"]).0;
+        let t = Instant::now(); let mut e = Engine::new(); e.hold = combo;
+        // View is the game's again, and one button of the combo does nothing.
+        assert_eq!(e.step(t, VIEW | bit(4), ZERO, true, true).suppress, 0);
+        let t = t + Duration::from_secs(1);
+        assert_eq!(e.step(t, combo, ZERO, true, true).suppress, 0);
+        let tap = e.step(t + Duration::from_millis(200), 0, ZERO, true, true);
+        assert!(!tap.click && !e.view.open);
+        let t = t + Duration::from_secs(1);
+        e.step(t, combo, ZERO, true, true);
+        let held = e.step(t + HOLD_TIME, combo, ZERO, true, true);
+        assert!(e.view.open && held.suppress & combo == combo);
+        // Letting go of one closes it; the other stays kept back until it is let go.
+        let one = e.step(t + Duration::from_secs(1), bit(4), ZERO, true, true);
+        assert!(!e.view.open && !one.click && one.suppress & bit(4) != 0);
+        e.step(t + Duration::from_secs(2), 0, ZERO, true, true);
+        assert_eq!(e.step(t + Duration::from_secs(3), bit(4), ZERO, true, true).suppress, 0);
     }
 }
