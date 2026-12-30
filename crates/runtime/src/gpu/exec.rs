@@ -11077,7 +11077,7 @@ fn own_waits_line(flips: u64) -> String {
 
 /// The status line for indirect draws' arguments (`ARGS_ON_GPU`, `ARGS_REFUSED`).
 pub fn draw_args_line() -> String {
-    format!("    indirect records read from producer buffers: {}\n", ARGS_BUFFER_RECORDS.load(Ordering::Relaxed)) + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}; for a CPU write to come, of an earlier batch / the recording one {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), ARGS_CPU_WRITE.each_ref().map(|c| c.load(Ordering::Relaxed)), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
+    format!("    indirect records read from producer buffers: {}; with `tune draw_args_buffer` 2 not, as another queue wrote them / no import / a shadow / a CPU write to come / imports changed: {:?}\n", ARGS_BUFFER_RECORDS.load(Ordering::Relaxed), ARGS_BUFFER_REFUSED.each_ref().map(|c| c.load(Ordering::Relaxed))) + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}; for a CPU write to come, of an earlier batch / the recording one {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), ARGS_CPU_WRITE.each_ref().map(|c| c.load(Ordering::Relaxed)), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
 }
 
 fn flush_for_line(flips: u64) -> String {
@@ -12597,6 +12597,18 @@ fn reloads_in_stream() -> bool {
 }
 
 pub(super) static ARGS_BUFFER_RECORDS: AtomicU64 = AtomicU64::new(0);
+/// Records outside the mirror the CPU had to wait for with `tune draw_args_buffer` 2, by why: not
+/// written by this queue's own open or running work, no import holds them, a shadow does not vouch
+/// for them, a CPU write is to come, the imports changed meanwhile.
+static ARGS_BUFFER_REFUSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether shadow `s` leaves the record at [a, a + n) in `at`, the import the draw would read it
+/// from: one that holds it whole and untainted, merged into that very buffer, or none of it.
+fn shadow_vouches(s: &Shadow, a: u64, n: u64, at: (hal::Buffer, u64)) -> bool {
+    a >= s.guest + s.range || s.guest >= a + n
+        || !s.tainted && s.guest + s.bias <= a && a + n <= s.guest + s.bias + s.size.min(s.range - s.bias)
+            && s.host == at.0 && s.host_off + a - s.guest == at.1
+}
 
 fn args_on_gpu() -> bool {
     super::tune::draw_args_gpu() && (args_in_place() || super::fe2::on() && super::resident::mirror_address() != 0) && !verify::enabled() && !sync_mode() && !DEVICE_LOST.load(Ordering::Relaxed)
@@ -12613,17 +12625,17 @@ fn args_reach(a: u64, n: u64) -> bool {
     a % 4 == 0 && !super::homes::overlaps(a, n) && if args_in_place() { span(a, n).is_some_and(|(_, s, e)| s <= a && a + n <= e) } else { super::fe2::in_span(a, n) }
 }
 
-/// Plain records wholly outside the mirror, with no wrap or partial overlap.
-fn buffer_args_range(a: u64, n: u64) -> bool {
-    n == 16 && a >= 1 << 16 && a % 4 == 0
+/// Records (plain; `indexed`: those too) wholly outside the mirror, with no wrap or partial overlap.
+fn buffer_args_range(a: u64, n: u64, indexed: bool) -> bool {
+    (n == 16 || indexed && n == 20) && a >= 1 << 16 && a % 4 == 0
         && a.checked_add(n).is_some_and(|end| end <= super::resident::MIRROR_BASE || a >= super::resident::MIRROR_END)
 }
 
 /// No import is created here: the producer must already have bound this exact range. The
 /// caller either only compares it, or holds OpenGen until its consumer batch has submitted.
-fn existing_args_import(a: u64) -> Option<(hal::Buffer, u64)> {
-    if super::homes::overlaps(a, 16) { return None; }
-    spans_read().iter().find(|s| s.valid && s.start <= a && a + 16 <= s.end).map(|s| (s.buffer, a - s.start))
+fn existing_args_import(a: u64, n: u64) -> Option<(hal::Buffer, u64)> {
+    if super::homes::overlaps(a, n) { return None; }
+    spans_read().iter().find(|s| s.valid && s.start <= a && a + n <= s.end).map(|s| (s.buffer, a - s.start))
 }
 
 /// The pipeline of `rdna::kernels::draw_args`.
@@ -20552,7 +20564,11 @@ pub struct Exec {
     /// Where those records are written (`ARGS_SLOTS` of them, used in turn) and its address.
     args_buf: Option<(hal::Buffer, u64)>,
     /// A producer-owned import candidate, rechecked inside the draw's OpenGen work scope.
-    buffer_args: Option<(u64, u64)>,
+    /// (Address, bytes, `SPAN_GEN`.)
+    buffer_args: Option<(u64, u64, u64)>,
+    /// The shadows of this queue's batches handed over and still running, by batch: what
+    /// `args_pending` asks of a producer that is no longer open.
+    shadows_left: Vec<(u64, Shadow)>,
     args_next: u64,
     /// Mirror mode: placements (page ranges) that deferred CP writes not yet
     /// performed write into: the batch is submitted after them, and their
@@ -22340,6 +22356,7 @@ impl Exec {
                 await_next: false,
                 args_buf: None,
                 buffer_args: None,
+                shadows_left: Vec::new(),
                 args_next: 0,
                 mm_cp: Vec::new(),
                 clamp_args: None,
@@ -22897,6 +22914,7 @@ impl Exec {
         if profiling() {
             *SUBMIT_WHY.lock().get_or_insert_with(HashMap::new).entry((self.name.clone(), why)).or_default() += 1;
         }
+        let left = if !self.deferred && !self.held && super::tune::draw_args_buffer() > 1 { self.resident.clone() } else { Vec::new() };
         if let Err(e) = self.flush_resident(None) {
             self.report(format!("shadow write-back: {e}"));
         }
@@ -23277,6 +23295,11 @@ impl Exec {
         super::precache::invalidate_ranges_except(&writes, &std::mem::take(&mut self.shared_kept));
         st.mark(9);
         self.inflight.insert_all(seq, &writes);
+        if !left.is_empty() || !self.shadows_left.is_empty() {
+            let done = done_seq();
+            self.shadows_left.retain(|s| s.0 > done);
+            self.shadows_left.extend(left.into_iter().map(|s| (seq, s)));
+        }
         st.mark(10);
         self.own_gen += 1;
         self.clean_evict(writes.iter());
@@ -27998,26 +28021,46 @@ impl Exec {
     /// GPU work, and the draw may take them on the GPU.
     pub fn args_pending(&mut self, a: u64, n: u64) -> bool {
         self.buffer_args = None;
-        // Only our open producer is admitted here. submit_for publishes its resident shadows
+        // Only our own producer is admitted here. submit_for publishes its resident shadows
         // into the same imported buffer, with the usual barrier and queue order; no CPU wait.
-        if cfg!(gpu_vulkan) && super::tune::draw_args_buffer() && args_on_gpu()
-            && buffer_args_range(a, n) && !self.held && !self.past_grow && !self.batch_c && !self.deferred
-            && self.pending.overlaps_any(&[(a, n)]) && !self.cpu_write_to_come_at(a, n).0
+        // (`wide`: also one handed over before that still runs, as the second record of the same
+        // batch finds it: the last work in flight that writes the record has to be this queue's.)
+        let wide = super::tune::draw_args_buffer() > 1;
+        if cfg!(gpu_vulkan) && super::tune::draw_args_buffer() != 0 && args_on_gpu()
+            && buffer_args_range(a, n, wide) && !self.held && !self.past_grow && !self.batch_c && !self.deferred
         {
-            revalidate_spans();
-            let generation = SPAN_GEN.load(Ordering::SeqCst);
-            if let Some((buf, off)) = existing_args_import(a) {
-                // A partially overlapping or tainted shadow cannot vouch for this record.
-                let publishes = self.resident.iter().filter(|s| a < s.guest + s.range && s.guest < a + n)
-                    .all(|s| !s.tainted && s.guest + s.bias <= a && a + n <= s.guest + s.bias + s.size.min(s.range - s.bias)
-                        && s.host == buf && s.host_off + a - s.guest == off);
-                if publishes {
-                    self.submit_for("draw arguments");
-                    if SPAN_GEN.load(Ordering::SeqCst) == generation && !self.cpu_write_to_come_at(a, n).0 {
-                        self.buffer_args = Some((a, generation));
-                        return true;
+            let r = [(a, n)];
+            let open = self.pending.overlaps_any(&r);
+            let latest = if wide { INFLIGHT.latest(&r) } else { None };
+            let ours = open || latest.is_some() && latest == self.inflight.latest(&r, done_seq());
+            // (Nothing writes it any more: the CPU reads it without a wait.)
+            let refused = if !ours && latest.is_none() {
+                None
+            } else if !ours {
+                Some(0)
+            } else if self.cpu_write_to_come_at(a, n).0 {
+                Some(3)
+            } else {
+                revalidate_spans();
+                let generation = SPAN_GEN.load(Ordering::SeqCst);
+                match existing_args_import(a, n) {
+                    None => Some(1),
+                    // A partially overlapping or tainted shadow cannot vouch for this record.
+                    Some(at) if !self.resident.iter().chain(self.shadows_left.iter().map(|s| &s.1)).all(|s| shadow_vouches(s, a, n, at)) => Some(2),
+                    Some(_) => {
+                        if open {
+                            self.submit_for("draw arguments");
+                        }
+                        if SPAN_GEN.load(Ordering::SeqCst) == generation && !self.cpu_write_to_come_at(a, n).0 {
+                            self.buffer_args = Some((a, n, generation));
+                            return true;
+                        }
+                        Some(4)
                     }
                 }
+            };
+            if let Some(k) = refused.filter(|_| wide) {
+                ARGS_BUFFER_REFUSED[k].fetch_add(1, Ordering::Relaxed);
             }
         }
         let r = [(a, n)];
@@ -28063,19 +28106,19 @@ impl Exec {
     }
 
     pub(super) fn buffer_args_for(&self, a: u64) -> bool {
-        self.buffer_args.is_some_and(|(at, _)| a == at)
+        self.buffer_args.is_some_and(|(at, ..)| a == at)
     }
 
     /// Look up only an existing producer import, while draw()'s work generation is published.
     /// Any later remap retires this buffer by the renderer's ordinary generation/fence path,
     /// including submissions inside draw preparation before the argument prologue is recorded.
     fn buffer_args_source(&self, a: u64) -> Option<(hal::Buffer, u64)> {
-        let (at, generation) = self.buffer_args?;
+        let (at, n, generation) = self.buffer_args?;
         revalidate_spans();
-        if at != a || generation != SPAN_GEN.load(Ordering::SeqCst) || self.cpu_write_to_come_at(a, 16).0 {
+        if at != a || generation != SPAN_GEN.load(Ordering::SeqCst) || self.cpu_write_to_come_at(a, n).0 {
             return None;
         }
-        let source = existing_args_import(a)?;
+        let source = existing_args_import(a, n)?;
         (generation == SPAN_GEN.load(Ordering::SeqCst)).then_some(source)
     }
 
@@ -28088,7 +28131,7 @@ impl Exec {
         let bytes = if matches!(kind, rdna::kernels::ARGS_INDEXED | rdna::kernels::ARGS_TRIS_INDEXED) { 20 } else { 16 };
         let unmapped = || format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)");
         let src = if let Some((buf, off)) = source {
-            debug_assert_eq!(kind, rdna::kernels::ARGS_PLAIN);
+            debug_assert!(matches!(kind, rdna::kernels::ARGS_PLAIN | rdna::kernels::ARGS_INDEXED));
             hal::buffer_address(buf) + off
         } else if args_in_place() {
             let (buf, start, _) = span(a, bytes).ok_or_else(unmapped)?;
@@ -36321,11 +36364,25 @@ mod buffer_args_tests {
     fn only_aligned_plain_records_wholly_outside_the_mirror_qualify() {
         let start = super::super::resident::MIRROR_BASE;
         let end = super::super::resident::MIRROR_END;
-        assert!(buffer_args_range(end, 16));
-        assert!(buffer_args_range(start - 16, 16));
+        assert!(buffer_args_range(end, 16, false));
+        assert!(buffer_args_range(start - 16, 16, false));
+        assert!(buffer_args_range(end, 20, true) && buffer_args_range(start - 20, 20, true) && buffer_args_range(end, 16, true));
+        assert!(!buffer_args_range(start - 16, 20, true) && !buffer_args_range(end, 24, true), "indexed records whole too");
         for (a, n) in [(0, 16), (end + 1, 16), (end, 0), (end, 12), (end, 20), (u64::MAX - 15, 16), (start - 4, 16), (start, 16), (end - 4, 16)] {
-            assert!(!buffer_args_range(a, n), "{a:#x}+{n}");
+            assert!(!buffer_args_range(a, n, false), "{a:#x}+{n}");
         }
+    }
+
+    #[test]
+    fn a_shadow_vouches_only_for_records_it_holds_whole() {
+        let host: hal::Buffer = Default::default();
+        let s = Shadow { host, guest: 0x1000, reused: false, host_off: 0x400, range: 0x100, shadow_off: 0, pristine_off: 0, bias: 0x10, size: 0x80, since: None, tainted: false, writer: 0, ordered: 0 };
+        let at = |a: u64| (host, 0x400 + a - 0x1000);
+        assert!(shadow_vouches(&s, 0x1010, 20, at(0x1010)) && shadow_vouches(&s, 0x107c, 20, at(0x107c)), "whole, up to its last byte");
+        assert!(!shadow_vouches(&s, 0x100c, 20, at(0x100c)) && !shadow_vouches(&s, 0x1080, 20, at(0x1080)), "partly the resource's");
+        assert!(!shadow_vouches(&s, 0x1010, 20, (host, 0)), "merged elsewhere than where the draw reads");
+        assert!(!shadow_vouches(&Shadow { tainted: true, ..s }, 0x1010, 20, at(0x1010)), "written in place meanwhile");
+        assert!(shadow_vouches(&Shadow { tainted: true, ..s }, 0x1100, 20, (host, 0)) && shadow_vouches(&s, 0xfec, 20, (host, 0)), "beside it: nothing to say");
     }
 
     #[test]

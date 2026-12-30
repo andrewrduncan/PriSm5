@@ -453,9 +453,11 @@ pub mod tune {
     }
 
     /// Plain indirect records outside the mirror are read from their producer's published buffer
-    /// (`Exec::args_pending`; 0: the CPU waits for the producer and reads them).
-    pub fn draw_args_buffer() -> bool {
-        get(314) != 0
+    /// (`Exec::args_pending`; 0: the CPU waits for the producer and reads them). 2: indexed records
+    /// too, and those of a producer handed over before and still running (Ghost of Yotei's film: 6
+    /// to 10 indexed records a flip, 40 % of the main recorder's time waiting for them).
+    pub fn draw_args_buffer() -> u64 {
+        get(314)
     }
 
     /// Textures stored into while GPU work still writes their memory get its bytes in the command

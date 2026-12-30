@@ -4454,7 +4454,7 @@ impl Exec {
         let mesh_draw = hal::caps().mesh_shader && (tri_mesh || mesh_draws(prim, fused, a.index.is_some(), a.gpu.is_some()));
         let merged_lines = merged_lines_for_draw(merged_lines, mesh_draw);
         let buffer_source = if let Some(at) = a.gpu.filter(|&at| self.buffer_args_for(at)) {
-            if a.index.is_some() || mesh_draw || fg_composite { return Err(NEEDS_CPU_ARGS.into()); }
+            if mesh_draw || fg_composite { return Err(NEEDS_CPU_ARGS.into()); }
             Some(self.buffer_args_source(at).ok_or(NEEDS_CPU_ARGS)?)
         } else { None };
         if cfg!(gpu_metal) && mesh_draw && !tri_mesh && a.base_inst.is_some() {
@@ -5439,7 +5439,7 @@ impl Exec {
             // (With the draw's record: `draw_triangle_subgroups`.)
             Some(_) if tri_mesh => None,
             Some(at) if vs.tr.spec.ngg_mesh => Some(self.args_record(at, rdna::kernels::ARGS_MESH, cp.args_flags(), mesh_group, 0, (0, 0), None)?),
-            Some(at) if a.index.is_some() => Some(self.args_record(at, rdna::kernels::ARGS_INDEXED, cp.args_flags(), 0, a.count, (0, 0), None)?),
+            Some(at) if a.index.is_some() => Some(self.args_record(at, rdna::kernels::ARGS_INDEXED, cp.args_flags(), 0, a.count, (0, 0), buffer_source)?),
             Some(at) => Some(self.args_record(at, rdna::kernels::ARGS_PLAIN, cp.args_flags(), 0, 0, (0, 0), buffer_source)?),
             None => None,
         };

@@ -55,11 +55,24 @@ fn programs() -> (u64, u64, u64) {
     c.sopp("s_waitcnt", 0);
     c.vop1("v_mov_b32", 0, S(4));
     c.mubuf("buffer_atomic_add", 0, 0, 0, I(0), 4, false, false);
+    // (Behind the plain record, unread by its draw: the rest of two indexed ones, 20 bytes each,
+    // whose first is the plain one with a zero more.)
+    for (at, r) in [(16, 1), (20, 4), (28, 1), (32, 1), (36, 1)] {
+        c.vop1("v_mov_b32", 4, I(3));
+        c.mubuf("buffer_store_dword", r, 0, 0, I(0), at, false, false);
+    }
+    c.mubuf("buffer_store_dword", 1, 0, 0, I(0), 24, false, false);
+    c.sopp("s_waitcnt", 0);
+    c.vop1("v_mov_b32", 5, S(4));
+    c.mubuf("buffer_atomic_add", 5, 0, 0, I(0), 24, false, false);
     c.end();
     (copy(&c.words(), "indirect fixture record writer"), vs, ps)
 }
-fn draw(writer: u64, vs: u64, ps: u64, args: u64, instances: u32) -> Vec<u32> {
-    put(args, &[0xdead_beef; 4]);
+/// `indexed`: two indexed records behind the plain one's place, both from the same dispatch (each
+/// `instances`; the second draw finds its producer handed over by the first).
+fn draw(writer: u64, vs: u64, ps: u64, args: u64, instances: u32, indexed: bool) -> Vec<u32> {
+    put(args, &[0xdead_beef; 10]);
+    let indices = copy(&[0, 1, 2, 0], "indirect fixture indices");
     let out = copy(&vec![0; SIDE * SIDE], "indirect fixture pixel counts");
     let target = rundispatch::guest(1 << 20, "indirect fixture target").unwrap();
     let label = copy(&[0], "indirect fixture completion");
@@ -68,7 +81,7 @@ fn draw(writer: u64, vs: u64, ps: u64, args: u64, instances: u32) -> Vec<u32> {
     sh(&mut cb, 0x207, &[1, 1, 1]);
     sh(&mut cb, 0x20c, &[(writer >> 8) as u32, (writer >> 40) as u32]);
     sh(&mut cb, 0x212, &[rundispatch::RSRC1_TITLE, 5 << 1]);
-    let mut user = rdna::conformance::raw_buffer(args, 16).to_vec();
+    let mut user = rdna::conformance::raw_buffer(args, 40).to_vec();
     user.push(instances);
     sh(&mut cb, 0x240, &user);
     packet(&mut cb, 0x15, &[1, 1, 1, 0x41]);
@@ -95,7 +108,15 @@ fn draw(writer: u64, vs: u64, ps: u64, args: u64, instances: u32) -> Vec<u32> {
     packet(&mut cb, 0x79, &[0x242, 4]);
     packet(&mut cb, 0x2f, &[1]);
     packet(&mut cb, 0x11, &[1, args as u32, (args >> 32) as u32]);
-    packet(&mut cb, 0x24, &[0, 0, 0, 2]);
+    if indexed {
+        packet(&mut cb, 0x79, &[0x243, 1]);
+        packet(&mut cb, 0x26, &[indices as u32, (indices >> 32) as u32]);
+        packet(&mut cb, 0x13, &[3]);
+        packet(&mut cb, 0x25, &[0, 0, 0, 0]);
+        packet(&mut cb, 0x25, &[20, 0, 0, 0]);
+    } else {
+        packet(&mut cb, 0x24, &[0, 0, 0, 2]);
+    }
     let used = cb.len();
     let memory = rundispatch::guest(65536, "indirect fixture command buffer").unwrap();
     put(memory, &cb);
@@ -132,14 +153,25 @@ fn a_plain_record_outside_the_mirror_draws_the_producers_output() {
     let mut hits = 0;
     for instances in [1, 0, 3] {
         assert!(tune::set("draw_args_buffer", 0));
-        let baseline = draw(writer, vs, ps, args, instances);
+        let baseline = draw(writer, vs, ps, args, instances, false);
         assert_eq!(baseline, vec![instances; SIDE * SIDE], "CPU path, instances {instances}");
         let before = exec::ARGS_BUFFER_RECORDS.load(Relaxed);
         assert!(tune::set("draw_args_buffer", 1));
-        let fast = draw(writer, vs, ps, args, instances);
+        let fast = draw(writer, vs, ps, args, instances, false);
         assert_eq!(fast, baseline, "complete raster output, instances {instances}");
         hits += exec::ARGS_BUFFER_RECORDS.load(Relaxed) - before;
         eprintln!("INDIRECT_OUTPUT_EQUAL instances={instances} bytes={}", 4 * fast.len());
     }
     assert_eq!(hits, 3, "all switched-on draws must use the actual buffer argument path");
+    for instances in [1, 0, 3] {
+        let mut taken = [0; 3];
+        for (way, t) in taken.iter_mut().enumerate() {
+            assert!(tune::set("draw_args_buffer", way as u64));
+            let before = exec::ARGS_BUFFER_RECORDS.load(Relaxed);
+            assert_eq!(draw(writer, vs, ps, args, instances, true), vec![2 * instances; SIDE * SIDE], "two indexed records, instances {instances}, way {way}");
+            *t = exec::ARGS_BUFFER_RECORDS.load(Relaxed) - before;
+        }
+        assert_eq!(taken, [0, 0, 2], "both records from the producer's buffer with 2 alone, instances {instances}");
+        eprintln!("INDEXED_OUTPUT_EQUAL instances={instances}");
+    }
 }
