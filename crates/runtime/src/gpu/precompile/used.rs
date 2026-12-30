@@ -37,6 +37,8 @@ fn on() -> bool {
 /// A dispatch ran the pipeline `key` of `tr`, for the first time this session.
 #[cold]
 pub(crate) fn compute(key: u64, tr: &Tr) {
+    #[cfg(gpu_vulkan)]
+    crate::gpu::wave_store::used_key('c',key);
     if on() {
         USES.lock().push((key, Use::Compute(tr.clone())));
     }
@@ -45,6 +47,8 @@ pub(crate) fn compute(key: u64, tr: &Tr) {
 /// A draw ran the pipeline `key` of these stages, for the first time this session.
 #[cold]
 pub(crate) fn graphics(key: u64, vs: (&Tr, u64), ps: Option<&Tr>, state: crate::gpu::exec::GfxState) {
+    #[cfg(gpu_vulkan)]
+    crate::gpu::wave_store::used_key('g',key);
     if on() {
         USES.lock().push((key, Use::Graphics { vs: vs.0.clone(), vs_addr: vs.1, ps: ps.cloned(), state: Box::new(state) }));
     }

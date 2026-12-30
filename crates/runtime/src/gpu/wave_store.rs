@@ -13,6 +13,9 @@ static ACTIVE:AtomicBool=AtomicBool::new(false);
 static LAST:Mutex<Option<std::time::Instant>>=Mutex::new(None);
 static PREFETCH:Mutex<Option<Arc<dsconfig::shader_waves::Store>>>=Mutex::new(None);
 static EXPECTED:AtomicUsize=AtomicUsize::new(0);
+static USED:Mutex<BTreeSet<(char,u64)>>=Mutex::new(BTreeSet::new());
+/// Called by the existing once-per-used-pipeline callbacks, never every draw/dispatch.
+pub(super) fn used_key(kind:char,key:u64){if enabled(){USED.lock().insert((kind,key));}}
 
 pub(super) fn start_read_ahead(){
     if !enabled(){return;}
@@ -37,7 +40,7 @@ fn advance(programs:&BTreeSet<String>){
     let mut expected=PREFETCH.lock();let Some(store)=expected.as_ref() else{return};
     let ordinal=EXPECTED.load(Ordering::Relaxed);
     let signature=dsconfig::shader_waves::signature(&programs.iter().cloned().collect::<Vec<_>>()).ok();
-    if store.waves().get(ordinal).is_none_or(|w|Some(&w.signature)!=signature.as_ref()){
+    if store.waves().get(ordinal).is_none_or(|w|w.late_singles || Some(&w.signature)!=signature.as_ref()){
         store.drop_hints();*expected=None;return;
     }
     EXPECTED.store(ordinal+1,Ordering::Relaxed);hint(store.clone(),ordinal+1);
@@ -104,6 +107,15 @@ pub(super) fn clean_old_versions()->bool {
 
 /// No cleanup after a crash, a short failed launch or an incomplete handover.
 pub(crate) fn finished_start(code:i32){
+    if code==0 && enabled() && !ACTIVE.load(Ordering::Acquire){
+        let keys=USED.lock().iter().copied().collect::<Vec<_>>();
+        if !keys.is_empty(){
+            match super::pcache::archive_late_singles(&keys,clean_intermediate()){
+                Ok(r)=>crate::info!("late shader singles archived: {} native files, {} archive bytes, {} intermediate bytes removed",r.native_files,r.archive_bytes,r.retired_bytes),
+                Err(e)=>crate::warn!("late shader singles kept: {e}"),
+            }
+        }
+    }
     if code==0 && !ACTIVE.load(Ordering::Acquire) && clean_intermediate(){
         if let Err(e)=super::trcache::notes::retire(&[]){crate::warn!("intermediate shader files kept: {e}");}
     }

@@ -83,7 +83,7 @@ impl Store {
         // older version. Carry its members as late singles, rather than assuming unused.
         let named=keep_waves.iter().flat_map(|w|w.members.iter().cloned()).collect::<BTreeSet<_>>();
         let extra=self.members(scope).map(|(n,_)|n.to_owned()).filter(|n|!named.contains(n)).collect::<Vec<_>>();
-        if !extra.is_empty(){keep_waves.push(Wave{signature:signature(&[])?,programs:Vec::new(),scope:scope.into(),members:extra});}
+        if !extra.is_empty(){keep_waves.push(Wave{signature:signature(&[])?,programs:Vec::new(),scope:scope.into(),members:extra,late_singles:true});}
         let stage=self.dir().join(format!(".wave-cleanup-{}",std::process::id()));
         fs::create_dir(&stage)?;
         let migrated=(||{
@@ -98,7 +98,7 @@ impl Store {
                     if !path.exists(){fs::write(&path,&bytes)?;}
                     files.push((name.clone(),path));
                 }
-                copied+=self.pack_inner(&wave.programs,scope,&files,&refs,true)?;
+                copied+=self.pack_inner(&wave.programs,scope,&files,&refs,true,wave.late_singles)?;
             }
             // All current locations are now independent of every version being removed.
             let _writer=self.writer()?;

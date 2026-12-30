@@ -107,6 +107,8 @@ pub struct Wave {
     pub programs: Vec<String>,
     pub scope: String,
     pub members: Vec<String>,
+    #[serde(default)]
+    pub late_singles:bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -291,9 +293,12 @@ impl Store {
     }
     /// Existing scoped members are referenced without extracting and storing another copy.
     pub fn pack_with_refs(&mut self, programs: &[String], scope: &str, files: &[(String, PathBuf)], references: &[String]) -> io::Result<u64> {
-        self.pack_inner(programs,scope,files,references,false)
+        self.pack_inner(programs,scope,files,references,false,false)
     }
-    fn pack_inner(&mut self, programs: &[String], scope: &str, files: &[(String, PathBuf)], references: &[String], local_only:bool) -> io::Result<u64> {
+    pub fn pack_singles(&mut self,scope:&str,files:&[(String,PathBuf)],references:&[String])->io::Result<u64>{
+        self.pack_inner(&[],scope,files,references,false,true)
+    }
+    fn pack_inner(&mut self, programs: &[String], scope: &str, files: &[(String, PathBuf)], references: &[String], local_only:bool,late_singles:bool) -> io::Result<u64> {
         if !digest(scope) || files.len().saturating_add(references.len()) > MAX_MEMBERS || programs.len() > MAX_MEMBERS { return Err(invalid("wave limits")); }
         let signature = signature(programs)?;
         let _lease = self.writer()?;
@@ -363,8 +368,8 @@ impl Store {
                 version: self.index.version.clone(), archive: archive.clone(), entry: format!("p-{fp}"), bytes, sha256: fp,
             }));
         }
-        let wave = Wave { signature, scope: scope.into(), programs: programs.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect(), members: names.into_iter().collect() };
-        if next.waves.last().is_none_or(|w| w.signature != wave.signature || w.scope != wave.scope || w.members != wave.members) { next.waves.push(wave); }
+        let wave = Wave { signature, scope: scope.into(), programs: programs.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect(), members: names.into_iter().collect(), late_singles };
+        if next.waves.last().is_none_or(|w| w.signature != wave.signature || w.scope != wave.scope || w.members != wave.members || w.late_singles!=wave.late_singles) { next.waves.push(wave); }
         self.publish(next)?;
         Ok(bytes_written)
     }

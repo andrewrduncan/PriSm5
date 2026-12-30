@@ -427,6 +427,9 @@ impl Drop for Retiring {
     fn drop(&mut self){if let Some(s)=INDEX.lock().as_mut().filter(|s|s.config.journal==self.journal){s.retiring=false;}}
 }
 fn archive_config(c: &Config, known: &HashMap<Name,Receipt>, programs: &[String], wanted: &[(char,u64)], retire: bool) -> std::io::Result<(Config,Vec<Receipt>,ArchivedWave)> {
+    archive_config_kind(c,known,programs,wanted,retire,false)
+}
+fn archive_config_kind(c: &Config, known: &HashMap<Name,Receipt>, programs: &[String], wanted: &[(char,u64)], retire: bool, singles:bool) -> std::io::Result<(Config,Vec<Receipt>,ArchivedWave)> {
     let fail=|s|std::io::Error::other(s);
     let mut eligible=HashSet::new();
     let mut stats=HashMap::new();
@@ -450,7 +453,17 @@ fn archive_config(c: &Config, known: &HashMap<Name,Receipt>, programs: &[String]
         if r.bundle.is_some(){refs.push(c.member(&n));} else {files.push((c.member(&n),c.path(&n)));}
         selected.push(r.clone());
     }
-    let bytes=store.pack_with_refs(programs,&c.scope,&files,&refs)?;
+    // Off keeps the loose file even after an archive receipt is published. If On is
+    // chosen later, remove that duplicate only after proving its bytes still match.
+    let mut retirement=Vec::new();
+    if retire {for r in &selected {
+        let path=c.path(&r.file);
+        if r.bundle.is_none(){retirement.push((path,r.stamp));}
+        else if let Some(st)=stamp(&path){
+            if read(&path).zip(c.read_name(&r.file)).is_some_and(|(loose,archived)|loose==archived){retirement.push((path,st));}
+        }
+    }}
+    let bytes=if singles{store.pack_singles(&c.scope,&files,&refs)?}else{store.pack_with_refs(programs,&c.scope,&files,&refs)?};
     let mut next=c.clone();next.bundles=Some(Arc::new(store));
     // No native writer/touch can change a single between this validation and retirement.
     if !crate::gpu::aside::flush(std::time::Duration::from_secs(2)){return Err(fail("native journal still has pending writes"));}
@@ -478,8 +491,8 @@ fn archive_config(c: &Config, known: &HashMap<Name,Receipt>, programs: &[String]
     }
     let mut report=ArchivedWave{archive_bytes:bytes,retired_bytes:0,native_files:rows.len()};
     if retire {
-        for r in &selected {
-            if r.bundle.is_none() && stamp(&c.path(&r.file))==Some(r.stamp) && std::fs::remove_file(c.path(&r.file)).is_ok(){report.retired_bytes+=r.stamp.bytes;}
+        for (path,st) in retirement {
+            if stamp(&path)==Some(st) && std::fs::remove_file(path).is_ok(){report.retired_bytes+=st.bytes;}
         }
         #[cfg(unix)]
         for dir in [&c.cache,&c.binaries]{if dir.exists(){std::fs::File::open(dir)?.sync_all()?;}}
@@ -503,6 +516,20 @@ pub(crate) fn archive_finished_wave(programs: &[String], wanted: &[(char,u64)], 
             Err(e)=>crate::warn!("intermediate translation files kept: {e}"),
         }
     }
+    Ok(report)
+}
+
+/// The session's really used pipeline keys only: the native directory can be shared by
+/// several titles. Late singles are marked separately from handed-over program sets.
+pub(crate) fn archive_late_singles(used:&[(char,u64)],retire:bool)->std::io::Result<ArchivedWave>{
+    if READ_ONLY.load(Ordering::Relaxed) || crate::gpu::buildfirst::held() || CREATING.load(Ordering::Relaxed)!=0{return Err(std::io::Error::other("native store is not quiescent"));}
+    let ready=snapshot().ok_or_else(||std::io::Error::other("native store index unavailable"))?;
+    let keys=used.iter().copied().filter(|k|ready.contains(k)).collect::<Vec<_>>();
+    if keys.is_empty(){return Ok(ArchivedWave::default());}
+    let c=config().ok_or_else(||std::io::Error::other("native store unavailable"))?;
+    let known=INDEX.lock().as_ref().ok_or_else(||std::io::Error::other("native store index unavailable"))?.files.clone();
+    let(_,_,mut report)=archive_config_kind(&c,&known,&[],&keys,retire,true)?;
+    if retire && c.global.is_some(){match crate::gpu::trcache::notes::retire(&keys){Ok(n)=>report.retired_bytes+=n,Err(e)=>crate::warn!("intermediate translation files kept: {e}"),}}
     Ok(report)
 }
 
@@ -610,6 +637,29 @@ mod tests {
         let (keys,_,opens)=scan(&f.c,&known).unwrap();
         assert_eq!((keys.len(),opens),(2,0));
         assert_eq!(f.c.bundles.as_ref().unwrap().read(&f.c.scope,&format!("binaries/{}",a.name)).unwrap(),bytes);
+    }
+    #[test]
+    fn switching_cleanup_from_off_to_on_retires_checked_duplicates_only(){
+        let mut f=fixture();f.c.scope=dsconfig::shader_waves::build_scope(&f.c.head).unwrap();
+        f.c.bundles=Some(Arc::new(dsconfig::shader_waves::Store::open(&f.root,"TEST00001","1").unwrap()));
+        let n=pipeline(&f.c,1);let bytes=std::fs::read(f.c.path(&n)).unwrap();let known=indexed(&f.c);write_book(&f.c,&known);
+        let programs=[dsconfig::shader_waves::program_fingerprint(&[1,2,3]).unwrap()];
+        let(next,rows,r)=archive_config(&f.c,&known,&programs,&[('g',1)],false).unwrap();
+        assert_eq!(r.retired_bytes,0);assert!(f.c.path(&n).exists());
+        let known=rows.into_iter().map(|r|(r.file.clone(),r)).collect();
+        let(next,rows,r)=archive_config(&next,&known,&programs,&[('g',1)],true).unwrap();
+        assert_eq!(r.retired_bytes,bytes.len()as u64);assert!(!f.c.path(&n).exists());
+        let known=rows.into_iter().map(|r|(r.file.clone(),r)).collect();
+        assert_eq!(scan(&next,&known).unwrap().0,HashSet::from([('g',1)]));
+    }
+    #[test]
+    fn late_singles_never_retire_another_titles_unused_native_key(){
+        let mut f=fixture();f.c.scope=dsconfig::shader_waves::build_scope(&f.c.head).unwrap();
+        f.c.bundles=Some(Arc::new(dsconfig::shader_waves::Store::open(&f.root,"TEST00001","1").unwrap()));
+        let a=pipeline(&f.c,1);let other=pipeline(&f.c,2);let known=indexed(&f.c);write_book(&f.c,&known);
+        let(next,_,report)=archive_config_kind(&f.c,&known,&[],&[('g',1)],true,true).unwrap();
+        assert_eq!(report.native_files,1);assert!(!f.c.path(&a).exists());assert!(f.c.path(&other).exists());
+        let wave=next.bundles.as_ref().unwrap().waves().last().unwrap();assert!(wave.late_singles);assert!(wave.programs.is_empty());
     }
 
     fn archive_fixture(f: &mut Fixture, names: &[Name]) {

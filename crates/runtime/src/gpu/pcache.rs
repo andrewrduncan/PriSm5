@@ -35,7 +35,7 @@ mod compile_journal;
 #[path = "one_maker.rs"]
 mod one_maker;
 mod presence;
-pub(super) use presence::{presence_scope, snapshot as presence_snapshot, prepared_rows as prepared_receipt_rows, archive_finished_wave, cleanup_old_versions, ArchivedWave};
+pub(super) use presence::{presence_scope, snapshot as presence_snapshot, prepared_rows as prepared_receipt_rows, archive_finished_wave, archive_late_singles, cleanup_old_versions, ArchivedWave};
 
 use super::vk::ctx;
 use ash::vk;
