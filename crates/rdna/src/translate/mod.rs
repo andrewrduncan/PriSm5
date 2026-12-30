@@ -6202,8 +6202,13 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if !spec.addresses && (spec.gpu_loads != 0 || spec.gpu_res != 0 && spec.pt_linear) {
         return Err("GPU-resolved chains need device addresses (`Spec::addresses`)".into());
     }
-    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].written || plan.resources[r].kind != ResKind::Buffer)) {
-        return Err(format!("GPU-resolved resource {r} is not a read-only buffer"));
+    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].atomic || plan.resources[r].kind != ResKind::Buffer)) {
+        return Err(format!("GPU-resolved resource {r} is not a buffer read or stored to without atomics"));
+    }
+    // (A stored one: each store looks its page up and is dropped where the table maps none, as
+    // those through a V# in registers are. Not with front end 2's mirror as the table.)
+    if spec.pt_linear && let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && plan.resources[r].written) {
+        return Err(format!("GPU-resolved resource {r} is written, which the mirror as page table does not take"));
     }
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -13177,6 +13182,32 @@ pub(crate) mod tests {
         assert!(paged.bindings.iter().all(|b| !matches!(b.kind, BindingKind::Buffer(0))), "{:?}", paged.bindings.iter().map(|b| b.kind).collect::<Vec<_>>());
         spec.pt_linear = true;
         assert!(translate(&code, &plan, &spec).is_err(), "front end 2's mirror needs addresses");
+    }
+
+    /// A buffer stored to goes through the page table the same way, a dropped store where the table
+    /// maps nothing (a pool with holes in the guest's mappings); one used with atomics does not.
+    #[test]
+    fn a_gpu_resolved_buffer_is_stored_to() {
+        // buffer_store_dword v1, v0, s[4:7], 0 idxen; s_endpgm
+        let code = crate::decode_program(&[0xe0702000, 0x80010100, 0xbf810000]).unwrap();
+        let mut plan = crate::analysis::analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty() && plan.resources.len() == 1 && plan.resources[0].written && !plan.resources[0].atomic, "{:?}", plan.resources);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.gpu_res = 1;
+        let paged = translate(&code, &plan, &spec).unwrap();
+        assert!(paged.warnings.is_empty(), "{:?}", paged.warnings);
+        assert!(paged.bindings.iter().all(|b| !matches!(b.kind, BindingKind::Buffer(0))));
+        spirv_val(&paged.spirv).unwrap();
+        // The store is made through a device pointer, inside a branch on the page being there.
+        let m = rspirv::dr::load_words(&paged.spirv).unwrap();
+        assert!(m.all_inst_iter().any(|i| i.class.opcode == spirv::Op::Store && i.operands.len() > 2), "no store through the table");
+        spec.pt_linear = true;
+        spec.addresses = true;
+        assert!(translate(&code, &plan, &spec).is_err(), "the mirror as page table");
+        (spec.pt_linear, spec.addresses) = (false, false);
+        plan.resources[0].atomic = true;
+        assert!(translate(&code, &plan, &spec).is_err(), "atomics");
     }
 
     /// An s_buffer_load through a V# built when the program runs (from a lane's value) gets no

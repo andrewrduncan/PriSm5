@@ -2101,9 +2101,12 @@ fn what_a_program_reads_beside_its_stores_counts() {
 
 /// Whether [base, base+size) goes on past a hole in the guest's mappings now (`holes`): bound, it
 /// would be cut at the first one with more of the guest's memory behind.
-pub(super) fn goes_past_a_hole(base: u64, size: u64) -> bool {
+/// `written`: also with nothing mapped at its base (stores behind such a hole were all lost).
+pub(super) fn goes_past_a_hole(base: u64, size: u64, written: bool) -> bool {
     let Some(end) = base.checked_add(size).filter(|_| base != 0 && size != 0) else { return false };
-    matches!(mapped_short(base, end), Some(Some(run)) if run > base && super::holes::guest_mapped_behind(run, end, maps_generation()))
+    let Some(run) = mapped_short(base, end) else { return false };
+    let run = run.unwrap_or(base);
+    (run > base || written) && super::holes::guest_mapped_behind(run, end, maps_generation())
 }
 
 /// Whether a read-only binding of [base, base+size) is one the mirror serves (`fe2_place`), in its
@@ -4926,6 +4929,45 @@ thread_local! {
     /// The buffers (base, size) in place and marked used, for the state they were asked in, and
     /// the sum of their runs.
     static RUNS_KEPT: std::cell::RefCell<(RunsFor, HashMap<(u64, u64), ()>, u64)> = std::cell::RefCell::new((((0, 0), 0, 0, 0), HashMap::new(), 0));
+}
+
+thread_local! {
+    /// `table_pieces_in_place`'s answers for the state they were asked in.
+    static PIECES_KEPT: std::cell::RefCell<(RunsFor, HashMap<(u64, u64), Vec<(u64, u64)>>)> = std::cell::RefCell::new((((0, 0), 0, 0, 0), HashMap::new()));
+}
+
+/// Imports every mapped piece of a buffer stored to through the page table, marks them used, and
+/// gives them (address, bytes).
+fn table_pieces_in_place(base: u64, size: u64) -> Vec<(u64, u64)> {
+    revalidate_spans();
+    let state = || -> RunsFor { (maps_generation(), CACHE_GEN.load(Ordering::Acquire), SPAN_GEN.load(Ordering::Acquire), super::FRAMES.load(Ordering::Relaxed)) };
+    let now = state();
+    if let Some(v) = PIECES_KEPT.with(|k| {
+        let k = k.borrow();
+        if k.0 == now { k.1.get(&(base, size)).cloned() } else { None }
+    }) {
+        return v;
+    }
+    let mut all = true;
+    let pieces: Vec<(u64, u64)> = super::holes::mapped_runs(base, size).into_iter().map(|(a, b)| (a, b - a)).collect();
+    for &(a, n) in &pieces {
+        let there = span(a, n).is_some();
+        TABLE_WINDOWS[!there as usize].fetch_add(1, Ordering::Relaxed);
+        all &= there;
+    }
+    // (Kept for the state after the imports made here; asked again where one failed or the
+    // title's mappings changed meanwhile.)
+    let after = state();
+    if all && after.0 == now.0 {
+        PIECES_KEPT.with(|k| {
+            let mut k = k.borrow_mut();
+            if k.0 != after || k.1.len() >= 1024 {
+                *k = (after, HashMap::new());
+            }
+            k.1.insert((base, size), pieces.clone());
+        });
+    }
+    pieces
 }
 
 /// Imports what the guest has mapped of a buffer read through the page table, from its base to the
@@ -14043,7 +14085,7 @@ mod span_lookup_tests {
         assert_ne!(super::super::holes::at(code + 0x400), 0, "the hole was not noted");
         assert_eq!(super::super::holes::AHEAD.load(Ordering::Relaxed), before + 1, "found by the binding, after the pipeline was made");
         // Only one no binding takes from the mirror: such a one is cut at the hole and never noted.
-        assert!(super::goes_past_a_hole(table, 1 << 35), "the hole is gone");
+        assert!(super::goes_past_a_hole(table, 1 << 35, false), "the hole is gone");
         assert!(!super::bound_from_mirror(table, 1 << 35), "a table of 32 GiB is not placed in the mirror");
         for a in [table, behind, code, out] {
             MEM.lock().unmap_range(a, a + len);
@@ -31697,7 +31739,25 @@ impl Exec {
                             let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
                             p.sgpr_data[ai..ai + 4].copy_from_slice(&v.raw);
                             let range = (v.base, size);
-                            bound.reads.push(range);
+                            let res = &found.tr.plan.resources[i];
+                            if res.read || !res.written {
+                                bound.reads.push(range);
+                            }
+                            // (One stored to past a hole, `holes::fits`: every mapped piece of it
+                            // imported before the command, which drops stores the table has no page
+                            // for, and each piece written as far as later work is concerned.)
+                            if res.written {
+                                for (a, n) in table_pieces_in_place(v.base, size) {
+                                    bound.writes.push((a, n));
+                                    bound.sized_writes.push((a, n));
+                                    if write_journal_on() {
+                                        journal_write(a, n, &self.name, p.addr, i as u32, "table", false);
+                                    }
+                                    if super::xwait::on() {
+                                        super::xwait::note_write(&self.name, a, n);
+                                    }
+                                }
+                            }
                             if let Some(s) = CP_WRITES.latest_kept(range) {
                                 self.submit_behind(s);
                             }
@@ -31953,6 +32013,17 @@ impl Exec {
                         let snap = snap.or(pre);
                         let mut span = if size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() { span(base, size) } else { None };
                         if span.is_none() && size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() {
+                            // (A buffer the program stores to, the same way as one it reads, below:
+                            // also with its first pages gone.)
+                            let res = &found.tr.plan.resources[i];
+                            if res.written && i < 64 && matches!(res_i, Resolved::Buffer(_)) && found.tr.spec.gpu_res & (1 << i) == 0
+                                && super::holes::fits(res) && !res.runtime && super::pagetable::address() != 0
+                                && !super::holes::known(p.addr, p.code_hash, i) && goes_past_a_hole(base, size, true)
+                            {
+                                super::holes::note(p.addr, p.code_hash, i, found.tr.out.guest_reads);
+                                let ts = &found.tr.spec;
+                                super::holes::keep(found.tr.program_hash ^ (ts.user_sgprs as u64) << 48 ^ (ts.user_base as u64) << 56, p.code_hash, i);
+                            }
                             // A descriptor reaching past the end of its mappings
                             // (generic sizes on ring allocations): the mapped part
                             // is bound, the rest reads 0.

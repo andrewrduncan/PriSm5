@@ -10063,7 +10063,8 @@ fn holes_ahead(spec: &mut Spec, plan_key: u64, code_hash: u64, addr: u64, plan: 
             // (One the mirror serves is placed there up to the hole by its binding, which notes
             // nothing. Noted here, a program read a buffer through the page table that no binding
             // had ever sent there.)
-            if v.byte_size().is_some_and(|n| super::exec::goes_past_a_hole(v.base, n) && {
+            let written = plan.resources[i].written;
+            if v.byte_size().is_some_and(|n| super::exec::goes_past_a_hole(v.base, n, written) && {
                 let mirror = super::exec::bound_from_mirror(v.base, n);
                 static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
@@ -10117,8 +10118,10 @@ fn stored_hole_bits_are_taken_only_where_they_fit_the_plan() {
         open: false,
         picked: false,
     };
-    let plan = Plan { resources: vec![res(ResKind::Buffer, false, false), res(ResKind::Buffer, true, false), res(ResKind::Image, false, false), res(ResKind::Buffer, false, true), res(ResKind::Buffer, false, false)], ..Plan::default() };
-    assert_eq!(stored_holes_bits(0, 0b11111 | 1 << 51, &plan, true), 0b10001, "a written buffer, an image, a run-time buffer or one the plan hasn't: read as bound");
+    let plan = Plan { resources: vec![res(ResKind::Buffer, false, false), res(ResKind::Buffer, true, false), res(ResKind::Image, false, false), res(ResKind::Buffer, false, true), res(ResKind::Buffer, false, false), rdna::analysis::Resource { atomic: true, ..res(ResKind::Buffer, true, false) }], ..Plan::default() };
+    // (A buffer the program stores to: where the backend's stores go past a hole, `holes::fits`.)
+    let written = if super::holes::written_too() { 0b10 } else { 0 };
+    assert_eq!(stored_holes_bits(0, 0b111111 | 1 << 51, &plan, true), 0b10001 | written, "an image, a run-time buffer, one used with atomics or one the plan hasn't: read as bound");
     assert_eq!(stored_holes_bits(0b1, 0b10001, &plan, true), 0b10000, "only what the mask lacks");
     assert_eq!(stored_holes_bits(0, 0b10001, &plan, false), 0, "no page table: none");
     assert_eq!(stored_holes_bits(0, 0, &plan, true), 0);
