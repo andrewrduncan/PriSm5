@@ -12164,7 +12164,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         // checkouts or DS_CAPTURE_CODE=1.)
         static SAVED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
         let saved = if SAVED.lock().get_or_insert_with(Default::default).insert(addr) { super::capture::save_program(addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default() } else { String::new() };
-        return Err(format!("{:?} shader {addr:#x}: {}{saved}", spec.stage, why));
+        return Err(format!("{:?} shader {addr:#x} (code {code_hash:#x}): {}{saved}", spec.stage, why));
     }
     // Bits past a hole the plan doesn't read as buffers it doesn't write (`holes`: the same code
     // under another user-data layout numbers its resources otherwise): read as bound.
