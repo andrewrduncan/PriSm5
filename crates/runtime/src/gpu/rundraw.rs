@@ -553,18 +553,20 @@ mod tests {
 
     #[test]
     fn programs_decode_and_layers_differ() {
-        for (words, last) in [(front(), "s_setpc_b64"), (back(), "s_endpgm"), (pixel(), "s_endpgm"), (pixel_word(false), "s_endpgm"), (pixel_word(true), "s_endpgm")] {
+        for (words, last) in [(front(), "s_setpc_b64"), (back(), "s_endpgm"), (merged(), "s_endpgm"), (pixel(), "s_endpgm"), (pixel_word(false), "s_endpgm"), (pixel_word(true), "s_endpgm")] {
             let code = rdna::decode_program(&words).unwrap();
             assert!(code.iter().all(|i| i.name().is_some()));
             assert_eq!(code.last().unwrap().name(), Some(last));
         }
         assert_eq!((super::word_of([8, 9, 10]), super::word_of([11, 12, 13])), (0x28, 0x3B));
         for case in cases() {
+            // (Lines start at every second vertex: four of them reach every layer they can.)
+            let count = if case.prim == 2 { 4 } else { 7 };
             let mut layers: Vec<u32> = primitives(&case).iter().map(|t| t[0] & 7).collect();
-            assert_eq!(layers.len(), 7, "{}", case.name);
+            assert_eq!(layers.len(), count, "{}", case.name);
             layers.sort();
             layers.dedup();
-            assert_eq!(layers.len(), 7, "{}", case.name);
+            assert_eq!(layers.len(), count, "{}", case.name);
         }
     }
 
