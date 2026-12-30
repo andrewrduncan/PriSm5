@@ -114,6 +114,10 @@ struct Index {
     format: u32,
     title: String,
     version: String,
+    #[serde(default)]
+    last_used_ns:u64,
+    #[serde(default)]
+    contracts:BTreeMap<String,String>,
     waves: Vec<Wave>,
     // scope/member -> location. Same payload can serve several waves and versions.
     locations: BTreeMap<String, Location>,
@@ -121,6 +125,7 @@ struct Index {
 impl Index {
     fn valid(&self, title: &str, version: &str) -> bool {
         self.format == 1 && self.title == title && self.version == version
+            && self.contracts.len()<=4096 && self.contracts.iter().all(|(scope,text)|text.len()<=16_384 && build_scope(text).ok().as_ref()==Some(scope))
             && self.waves.len() <= 4096 && self.locations.len() <= MAX_MEMBERS
             && self.locations.iter().all(|(k, l)| k.split_once('/').is_some_and(|(scope, name)| digest(scope) && member_name(name)) && l.valid())
             && self.waves.iter().all(|w| digest(&w.scope) && w.programs.len() <= MAX_MEMBERS
@@ -137,7 +142,8 @@ struct CachedArchive { stamp: ArchiveStamp, archive: Arc<zar::Archive>, used: u6
 #[derive(Default)]
 struct Handles { clock: u64, archives: BTreeMap<PathBuf, CachedArchive> }
 
-pub struct Store { root: PathBuf, index: Index, handles: Mutex<Handles> }
+pub struct Store { root: PathBuf, index: Index, handles: Arc<Mutex<Handles>>, cleaning:bool }
+struct Writer { _title:Option<fs::File>, _version:fs::File }
 impl Store {
     pub fn open(root: &Path, title: &str, version: &str) -> io::Result<Self> {
         if !component(title) || !component(version) { return Err(invalid("invalid title/version")); }
@@ -152,21 +158,48 @@ impl Store {
                 if !i.valid(title, version) { return Err(invalid("invalid wave index entries")); }
                 i
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Index { format: 1, title: title.into(), version: version.into(), waves: Vec::new(), locations: BTreeMap::new() },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Index { format: 1, title: title.into(), version: version.into(), last_used_ns:0, contracts:BTreeMap::new(), waves: Vec::new(), locations: BTreeMap::new() },
             Err(e) => return Err(e),
         };
-        Ok(Self { root: root.into(), index, handles: Mutex::new(Handles::default()) })
+        Ok(Self { root: root.into(), index, handles: Arc::new(Mutex::new(Handles::default())), cleaning:false })
     }
-    fn writer(&mut self) -> io::Result<fs::File> {
+    fn writer(&mut self) -> io::Result<Writer> {
         fs::create_dir_all(self.dir())?;
+        let title=if self.cleaning{None}else{
+            let f=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.root.join(&self.index.title).join(".wave-cleanup.lock"))?;
+            f.lock_shared()?;Some(f)
+        };
         let lease = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.dir().join(".wave-store.lock"))?;
         lease.lock()?;
         self.index = Self::open(&self.root, &self.index.title, &self.index.version)?.index;
-        Ok(lease)
+        Ok(Writer{_title:title,_version:lease})
     }
     fn dir(&self) -> PathBuf { self.root.join(&self.index.title).join(&self.index.version) }
-    pub fn reopen(&self) -> io::Result<Self> { Self::open(&self.root,&self.index.title,&self.index.version) }
+    pub fn reopen(&self) -> io::Result<Self> { let mut next=Self::open(&self.root,&self.index.title,&self.index.version)?;next.handles=self.handles.clone();Ok(next) }
     pub fn waves(&self) -> &[Wave] { &self.index.waves }
+    pub fn is_for(&self,root:&Path,title:&str,version:&str)->bool{self.root==root && self.index.title==title && self.index.version==version}
+    pub fn drop_hints(&self){if let Ok(mut h)=self.handles.lock(){h.archives.clear();}}
+    /// A bounded prediction only. Replay still reads and verifies the full native payload.
+    pub fn prefetch_wave(&self,ordinal:usize,budget:u64)->io::Result<u64>{
+        if budget>16<<20{return Err(invalid("shader wave prefetch budget"));}
+        let Some(wave)=self.index.waves.get(ordinal) else{return Ok(0)};
+        let mut charged=0;let mut visited=BTreeSet::new();let mut bytes=vec![0u8;zar::BLOCK];
+        for name in &wave.members{
+            if budget.saturating_sub(charged)<zar::BLOCK as u64{break;}
+            let l=self.location(&wave.scope,name).ok_or_else(||invalid("prefetch member missing"))?;
+            if !visited.insert((l.version.clone(),l.archive.clone(),l.entry.clone())){continue;}
+            let a=self.archive(l)?;let n=a.lookup(&l.entry).ok_or_else(||invalid("prefetch entry missing"))?;
+            a.read_at(n,0,&mut bytes[..(l.bytes as usize).min(zar::BLOCK)])?;
+            charged+=zar::BLOCK as u64;
+        }
+        Ok(charged)
+    }
+    pub fn describe_scope(&mut self,scope:&str,contract:&str)->io::Result<()>{
+        if build_scope(contract)?.as_str()!=scope{return Err(invalid("native scope description differs from its fingerprint"));}
+        let _writer=self.writer()?;
+        if self.index.contracts.get(scope).is_some_and(|s|s==contract){return Ok(());}
+        let mut next=self.index.clone();next.contracts.insert(scope.into(),contract.into());self.publish(next)
+    }
     pub fn location(&self, scope: &str, member: &str) -> Option<&Location> {
         self.index.locations.get(&format!("{scope}/{member}"))
     }
@@ -336,7 +369,8 @@ impl Store {
         Ok(bytes_written)
     }
 
-    fn publish(&mut self, next: Index) -> io::Result<()> {
+    fn publish(&mut self, mut next: Index) -> io::Result<()> {
+        next.last_used_ns=std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos().try_into().map_err(io::Error::other)?;
         let bytes = serde_json::to_vec(&next).map_err(io::Error::other)?;
         if bytes.len() as u64 > MAX_INDEX || !next.valid(&self.index.title, &self.index.version) { return Err(invalid("wave index limits")); }
         fs::create_dir_all(self.dir())?;
