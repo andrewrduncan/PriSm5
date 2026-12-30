@@ -107,6 +107,11 @@ pub(super) fn take_objects() -> Vec<(u64, Option<(u32, [u32; 3], u32)>)> {
     new.into_iter().map(|a| (a, of(a))).collect()
 }
 
+/// The compute object created last at `addr`: its RSRC2, thread-group size and dispatch modifier.
+pub(super) fn object_of(addr: u64) -> Option<(u32, [u32; 3], u32)> {
+    current_created(addr).map(|c| (c.rsrc2, c.local, c.modifier))
+}
+
 /// Whether dispatches of the program `code_hash` were recorded.
 pub(super) fn recorded(code_hash: u64) -> bool {
     learned(|m| m.contains_key(&code_hash))
@@ -2084,7 +2089,7 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32], modifier: u32) -> Vec<Sp
     let seen = recipes(h);
     let Ok(insts) = rdna::decode_program(code) else { return Vec::new() };
     super::shaders::note_program(code, &insts, h);
-    let mut plans: Vec<(u16, rdna::analysis::Plan)> = Vec::new();
+    let mut plans: Vec<(u16, std::sync::Arc<rdna::analysis::Plan>)> = Vec::new();
     // (The list's versions are added to the player's own, which come first: a program met once has
     // most of its versions still to come. Taken here, so that all formats are seeded before any key.)
     let shared = shared::loading::compute(h, code, 0, modifier, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
@@ -2098,7 +2103,7 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32], modifier: u32) -> Vec<Sp
         let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {
             Some(k) => k,
             None => {
-                plans.push((user_sgprs, rdna::analysis::analyze_opts(&insts, user_sgprs, 0, crate::gpu::shaders::gpu_loads(h), crate::gpu::shaders::gpu_lengths())));
+                plans.push((user_sgprs, crate::gpu::shaders::kept_plan(&insts, h, user_sgprs, 0)));
                 plans.len() - 1
             }
         };

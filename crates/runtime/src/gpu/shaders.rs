@@ -692,6 +692,14 @@ fn salted(plan_key: u64, code: u64, user_sgprs: u16, user_base: u16) -> GpuLoads
     }
 }
 
+/// The analysis of a program as its translations take it, made once and kept with theirs
+/// (`plan_once`): 29 ms on average in GTA VI, and the inventory before play made one per list entry
+/// (two per pixel program) and threw it away, for the build after it to make again.
+pub(crate) fn kept_plan(insts: &[rdna::Inst], code_hash: u64, user_sgprs: u16, user_base: u16) -> Arc<Plan> {
+    let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ plan_mode(code_hash);
+    plan_once(plan_key, || rdna::analysis::analyze_opts(insts, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base), gpu_lengths()))
+}
+
 /// The code hash in `k`, a plan key without its user-data bits: with or without the salt.
 pub(crate) fn unsalted(k: u64) -> u64 {
     [GpuLoads::Vsharps, GpuLoads::Data].into_iter().map(|how| (how, k ^ salt_of(how))).find(|&(how, code)| gpu_loads(code) == how).map_or(k, |x| x.1)

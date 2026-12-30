@@ -197,22 +197,134 @@ pub(super) fn is_set(objects: usize, missing: usize, recorded: bool) -> bool {
     missing != 0 && (recorded || (objects >= SET_MIN && missing >= SET_MIN))
 }
 
+/// The inventory in hand and what it said so far.
+struct Looking {
+    inventory: std::sync::Arc<super::before_play::Inventory>,
+    since: std::time::Instant,
+    taken: Option<std::time::Instant>,
+    set: SetSoFar,
+}
+
+/// Between two pieces of one inventory.
+const PIECES: Duration = Duration::from_millis(250);
+
+/// Whether a set pauses the title, decided piece by piece.
+#[derive(Default)]
+struct SetSoFar { objects: usize, missing: usize, recorded: bool, paused: bool }
+
+impl SetSoFar {
+    /// Whether the pause begins with this piece of `missing` builds. Once a set: a player who chose
+    /// to go on is not stopped again by its next piece.
+    fn pauses(&mut self, missing: usize, recorded: bool) -> bool {
+        self.missing += missing;
+        self.recorded |= recorded;
+        let begins = !self.paused && is_set(self.objects, self.missing, self.recorded);
+        self.paused |= begins;
+        begins
+    }
+}
+
+impl Looking {
+    /// Half the machine looks: the title still runs, and a fully prepared set never stops it.
+    fn begin(most: usize) -> Self {
+        let (inventory, helpers) = super::before_play::Inventory::of_new(most);
+        let inventory = std::sync::Arc::new(inventory);
+        for n in 0..helpers {
+            let i = inventory.clone();
+            let help = move || {
+                crate::log::set_thread_name(&format!("gpu-prep-look{n}"));
+                crate::exception::arm_watch_current_thread(false);
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| i.help())).is_err() {
+                    crate::warn!("build before play: a helper of the inventory failed; its program is left to its first use");
+                }
+            };
+            if let Err(e) = crate::thread::spawn_host(&format!("gpu-prep-look{n}"), 8 << 20, Box::new(help)) {
+                // (Its share is the others'; the last one that cannot start is this thread.)
+                crate::warn!("build before play: no helper for the inventory ({e})");
+                inventory.without_helper(n + 1 == helpers);
+            }
+        }
+        let set = SetSoFar { objects: inventory.objects(), ..Default::default() };
+        Self { inventory, since: std::time::Instant::now(), taken: None, set }
+    }
+
+    fn pauses(&mut self, missing: usize, recorded: bool) -> bool {
+        self.set.pauses(missing, recorded)
+    }
+
+    /// The missing builds found since the last piece, the set's size, and whether that was the last.
+    fn piece(&mut self) -> Option<(Vec<super::before_play::Ahead>, usize, bool)> {
+        let last = self.inventory.finished();
+        if !last && (self.taken.is_some_and(|t| t.elapsed() < PIECES) || !self.inventory.has_found()) {
+            return None;
+        }
+        self.taken = Some(std::time::Instant::now());
+        Some((self.inventory.take_missing(), self.inventory.objects(), last))
+    }
+
+    fn end(self) {
+        let unlisted = self.inventory.take_unlisted();
+        crate::info!("build before play: inventory of {} objects in {:.1} s: {} missing, {} programs outside the list left for later",
+            self.inventory.objects(), self.since.elapsed().as_secs_f64(), self.set.missing, unlisted.len());
+        if !unlisted.is_empty() {
+            guess_later(unlisted);
+        }
+    }
+}
+
+/// The compute programs a title's list does not name, analysed one at a time in spare time and
+/// handed to the background lane.
+fn guess_later(programs: Vec<(u64, u64)>) {
+    let r = crate::thread::spawn_host("gpu-prep-guess", 8 << 20, Box::new(move || {
+        crate::log::set_thread_name("gpu-prep-guess");
+        crate::exception::arm_watch_current_thread(false);
+        if !low_priority() {
+            crate::warn!("unlisted shader guesses: low priority unavailable; left to first use");
+            return;
+        }
+        for (addr, hash) in programs {
+            while (held() || super::shaderpause::recording_demand()) && !super::shutting_down() {
+                std::thread::sleep(POLL);
+            }
+            if super::shutting_down() {
+                return;
+            }
+            let jobs = std::panic::catch_unwind(|| super::before_play::guesses_of(addr, hash)).unwrap_or_default();
+            if !jobs.is_empty() {
+                defer_unlisted(jobs);
+            }
+        }
+    }));
+    if let Err(e) = r {
+        crate::warn!("unlisted shader guesses: no thread ({e}); left to first use");
+    }
+}
+
 fn coordinate() {
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 64);
     let work = std::sync::Arc::new((Mutex::new(Batch::new([])), Condvar::new()));
     *CURRENT.lock() = Some(work.clone());
     let mut workers = 0;
     let mut traced = std::time::Instant::now();
+    let mut looking: Option<Looking> = None;
     while !super::shutting_down() {
         let (objects, quiet) = super::before_play::handed_over();
-        if objects > 0 && quiet.is_some_and(|q| q >= QUIET) && super::hal::ready() && super::fixedva::settled() {
+        if looking.is_none() && objects > 0 && quiet.is_some_and(|q| q >= QUIET) && super::hal::ready() && super::fixedva::settled() {
             // This takes just the newly handed-over objects, including graphics pairs whose
             // other stage arrived earlier. Inventory analysis never runs on the vblank thread.
-            let (jobs,later)=split_inventory(super::before_play::build_list());
+            looking = Some(Looking::begin((threads / 2).max(1)));
+        }
+        // What the inventory found since the last look, at once the first time and then in larger
+        // pieces (each is compared with the stores as a whole).
+        let piece = looking.as_mut().and_then(|l| l.piece());
+        if let Some((found, objects, last)) = piece {
+            let (jobs,later)=split_inventory(found);
             if !jobs.is_empty() {
-                let pause = is_set(objects, jobs.len(), jobs.iter().any(|a| a.why==super::before_play::Why::Recorded));
+                let l = looking.as_mut().unwrap();
+                let pause = l.pauses(jobs.len(), jobs.iter().any(|a| a.why==super::before_play::Why::Recorded));
                 let mut b = work.0.lock();
-                if b.drained() { b.done = 0; b.total = 0; b.failed = 0; b.ready = 0; b.omitted = 0; }
+                // (Not within a pause: its next piece adds to what the player sees.)
+                if b.drained() && !b.paused { b.done = 0; b.total = 0; b.failed = 0; b.ready = 0; b.omitted = 0; }
                 b.total += jobs.len();
                 b.jobs.extend(jobs.into_iter().map(|a| { let n = reservation(a.words); (a, n) }));
                 // Primary work already pending is sorted with the new set, largest first.
@@ -226,7 +338,7 @@ fn coordinate() {
                         *SINCE.lock() = Some(std::time::Instant::now());
                         HELD.store(true, Ordering::Release);
                         super::buildtrace::guests();
-                        crate::info!("build before play: pause, {} builds, {objects} new objects, up to {threads} normal-priority workers, 4 GiB reserve", b.total);
+                        crate::info!("build before play: pause, {} builds so far, {objects} new objects, up to {threads} normal-priority workers, 4 GiB reserve", b.total);
                     }
                 }
                 drop(b);
@@ -247,6 +359,9 @@ fn coordinate() {
             }
             // Start the low-priority lane only after the held set is decided.
             if !later.is_empty(){defer_unlisted(later);}
+            if last {
+                looking.take().unwrap().end();
+            }
         }
         {
             let mut b = work.0.lock();
@@ -266,7 +381,7 @@ fn coordinate() {
             }
             // Keep the same hold for objects still being handed over, until the whole set is
             // quiet and listed. An explicit Go on now bypasses this immediately.
-            if b.paused && b.drained() && super::before_play::handed_over().0 == 0 {
+            if b.paused && b.drained() && looking.is_none() && super::before_play::handed_over().0 == 0 {
                 b.paused = false;
                 release_clock();
                 crate::info!("build before play: set finished, {} / {} ready, {} attempts, {} failed, {} unsupported", b.ready, b.total, b.done, b.failed, b.omitted);
@@ -528,6 +643,19 @@ mod tests {
         assert_eq!(b.take(Some(u64::MAX), 16, false).unwrap().0, 2);
         assert!(b.take(Some(u64::MAX), 16, false).is_none(), "only one background job");
     }
+    #[test]
+    fn a_set_found_in_pieces_pauses_once() {
+        let mut set = SetSoFar { objects: 18881, ..Default::default() };
+        assert!(!set.pauses(0, false), "all of this piece are in the stores");
+        assert!(set.pauses(1, true), "the first missing recorded build");
+        assert!(!set.pauses(400, true), "the player may have gone on meanwhile");
+        let mut guesses = SetSoFar { objects: 100, ..Default::default() };
+        assert!(!guesses.pauses(20, false));
+        assert!(guesses.pauses(12, false), "32 guesses, in two pieces");
+        let mut kept = SetSoFar { objects: 18881, ..Default::default() };
+        assert!((0..100).all(|_| !kept.pauses(0, false)));
+    }
+
     #[test]
     fn every_missing_recorded_version_is_held_even_in_a_small_set() {
         assert!(is_set(1,1,true),"one listed version must not run just in time while the game advances");

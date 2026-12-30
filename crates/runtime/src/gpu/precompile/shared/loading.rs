@@ -260,13 +260,7 @@ fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifi
         }
         let users = ((c.rsrc2 >> 1) & 31).min(16) as u16;
         let plan = plans.entry(users).or_insert_with(|| {
-            rdna::analysis::analyze_opts(
-                &insts,
-                users,
-                0,
-                crate::gpu::shaders::gpu_loads(h),
-                crate::gpu::shaders::gpu_lengths(),
-            )
+            crate::gpu::shaders::kept_plan(&insts, h, users, 0)
         });
         if let Some(resources) = rebind(plan, &c.bindings) {
             ready.push((c, users, resources));
@@ -500,13 +494,7 @@ fn stage_spec(
     }
     let insts = rdna::decode_program(words).ok()?;
     crate::gpu::shaders::note_program(words, &insts, h);
-    let plan = rdna::analysis::analyze_opts(
-        &insts,
-        s.users as u16,
-        if vertex { 8 } else { 0 },
-        crate::gpu::shaders::gpu_loads(h),
-        crate::gpu::shaders::gpu_lengths(),
-    );
+    let plan = crate::gpu::shaders::kept_plan(&insts, h, s.users as u16, if vertex { 8 } else { 0 });
     let resources = rebind(&plan, &s.bindings)?;
     let mut spec = if vertex {
         crate::gpu::shaders::vertex_spec(
@@ -944,6 +932,55 @@ mod tests {
         assert!(c.waits);
         assert_eq!(compute_spec(&c, &words, h, 0).unwrap()[0], ran);
     }
+    /// The inventory of a session's programs by `PRISM_THREADS` threads (default 8) finds what one
+    /// thread finds, each build once; how long it takes is printed. Local data:
+    /// `PRISM_RECIPE_SOURCE`, a store with its code.
+    #[test]
+    #[ignore]
+    fn the_inventory_finds_the_same_with_any_number_of_threads() {
+        crate::hle::kernel::time::init();
+        crate::gpu::fe2::specs_as_hosted();
+        crate::gpu::vk::init().unwrap();
+        configure("PPSA38500", "01.002.001");
+        let root = std::path::PathBuf::from(std::env::var_os("PRISM_RECIPE_SOURCE").expect("explicit local source"));
+        let (codes, _, _) = parse_codes(&read_file(&root.join("shader-specs.code"), MAX_CODE_FILE).unwrap());
+        let threads: usize = std::env::var("PRISM_THREADS").ok().map_or(8, |v| v.parse().unwrap());
+        let catalog = CATALOG.get().unwrap();
+        let programs: Vec<_> = codes
+            .into_iter()
+            .map(|(h, code)| {
+                let row = catalog.compute.get(&wire::Fingerprint::of_words(&code).unwrap()).map(|r| (r[0].1.rsrc2, r[0].1.local, 0));
+                (h, code, row)
+            })
+            .collect();
+        let look = |threads: usize| {
+            let inventory = crate::gpu::before_play::Inventory::new(Vec::new(), 0);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let t = std::time::Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    std::thread::Builder::new()
+                        .stack_size(8 << 20)
+                        .spawn_scoped(s, || {
+                            while let Some((h, code, row)) = programs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                                let Ok(insts) = rdna::decode_program(code) else { continue };
+                                inventory.look_at(0, code.clone(), &insts, *h, *row);
+                            }
+                        })
+                        .unwrap();
+                }
+            });
+            println!("INVENTORY of {} programs by {threads} threads: {:.2} s, {} builds", programs.len(), t.elapsed().as_secs_f64(), inventory.found_ids().len());
+            inventory.found_ids()
+        };
+        let many = look(threads);
+        let one = look(1);
+        assert!(many.len() > 2000);
+        assert_eq!(many, one);
+        // Every entry of the list whose programs are all here is among them.
+        println!("INVENTORY entries installed {} of {}", SUPPLIED.lock().as_ref().unwrap().installed.len(), catalog.graphics.len());
+    }
+
     fn compute_key(h: u64) -> u64 {
         crate::gpu::shaders::plan_mode(h)
     }

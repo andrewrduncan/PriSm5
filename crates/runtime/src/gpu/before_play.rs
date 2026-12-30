@@ -238,35 +238,171 @@ fn done(id: u64) -> bool {
     keys.is_some_and(|k| k.into_iter().all(|(kind, k)| if kind == 'g' { super::exec::gfx_key_prepared(k) } else { super::exec::compute_key_prepared(k) }))
 }
 
-/// What the programs handed over since the last call still need built, in the order to build it
-/// (`Ahead::order`). Reads every new program once: not for a thread the title waits on.
-pub(crate) fn build_list() -> Vec<Ahead> {
-    use super::precompile::shared::reconcile::{self,Work};
-    let mut wanted=Vec::new();
-    let mut words=HashMap::new();let mut drawn=Vec::new();
-    for (addr,object) in super::precompile::take_objects() {
-        let Ok((code,insts,hash))=super::shaders::program_copy(addr) else {continue};
-        let code=Arc::new(code);
-        if super::precompile::shared::loading::active(){super::precompile::shared::loading::supplied(hash,code.clone());}
-        let object=object.filter(|_|!super::precompile::graphics_program(addr,&insts));
-        let Some((rsrc2,local,modifier))=object else {words.insert(hash,code.len());drawn.push((hash,addr));continue};
-        if !super::precompile::created_matches(addr,rsrc2,local,modifier){continue;}
-        let (specs,known)=wanted_builds(addr,&code,&insts,hash,rsrc2,local,modifier);
-        for (n,spec) in specs.into_iter().enumerate() {
-            let key=super::shaders::key_for_spec(hash,&spec);
-            let id=reconcile::compute_id(key);
-            let why=if known{Why::Recorded}else if super::precompile::shared::loading::has_list(){Why::BackgroundGuess}else if n==0{Why::Guess}else{Why::Second};
-            let work=Ahead{words:code.len(),why,what:What::Build{hash,code:code.clone(),spec:Box::new(spec),id}};
-            wanted.push(Work{id,pipeline:Some(('c',key)),value:work});
+/// The inventory of a set of programs handed over: what they still need built, found by several
+/// threads (`help`) and taken in pieces while they look (`take_missing`), so that the pause begins
+/// with the first missing build. (Until 2026-12-30 one thread listed the whole set first: 85 to 115 s
+/// for GTA VI's 18,881 programs, in which the title ran on and waited for listed shaders one at a time.)
+pub(crate) struct Inventory {
+    objects: Vec<(u64, Option<(u32, [u32; 3], u32)>)>,
+    next: AtomicUsize,
+    helpers: AtomicUsize,
+    found: Mutex<Vec<super::precompile::shared::reconcile::Work<Ahead>>>,
+    /// Builds found so far: a program at two addresses, or a pair seen from both its programs, once.
+    seen: Mutex<HashSet<u64>>,
+    /// The sizes of the vertex and pixel programs met.
+    words: Mutex<HashMap<u64, usize>>,
+    /// Compute programs the title's list does not name (address, code hash): not analysed here.
+    unlisted: Mutex<Vec<(u64, u64)>>,
+}
+
+impl Inventory {
+    /// The programs handed over since the last inventory, and for how many threads: one for every 16
+    /// programs begun, at most `most`.
+    pub(crate) fn of_new(most: usize) -> (Self, usize) {
+        let objects = super::precompile::take_objects();
+        let helpers = objects.len().div_ceil(16).clamp(1, most);
+        (Self::new(objects, helpers), helpers)
+    }
+
+    pub(crate) fn new(objects: Vec<(u64, Option<(u32, [u32; 3], u32)>)>, helpers: usize) -> Self {
+        Self {
+            objects,
+            next: AtomicUsize::new(0),
+            helpers: AtomicUsize::new(helpers),
+            found: Mutex::default(),
+            seen: Mutex::default(),
+            words: Mutex::default(),
+            unlisted: Mutex::default(),
         }
     }
-    for (index,id) in super::precompile::recipes_with(&drawn) {
-        let(vs,ps)=super::precompile::recipe_codes(index);
-        let size=|h|words.get(&h).copied().or_else(||super::precompile::shared::loading::known_words(h)).unwrap_or(0);
-        let why=if super::precompile::shared::loading::is_secondary(index){Why::Second}else{Why::Recorded};
-        wanted.push(Work{id,pipeline:None,value:Ahead{words:size(vs)+size(ps),why,what:What::Recipe{index,id}}});
+
+    pub(crate) fn objects(&self) -> usize {
+        self.objects.len()
     }
-    let mut list=reconcile::missing(wanted);list.sort_by_key(Ahead::order);list
+
+    /// Whether every helper is through: what `take_missing` gives after this is the rest.
+    pub(crate) fn finished(&self) -> bool {
+        self.helpers.load(Ordering::Acquire) == 0
+    }
+
+    /// A helper that could not start: the others do its share, or this thread if it was the last and
+    /// none is left.
+    pub(crate) fn without_helper(&self, last: bool) {
+        if last && self.helpers.load(Ordering::Acquire) == 1 && self.next.load(Ordering::Relaxed) < self.objects.len() {
+            self.help();
+        } else {
+            self.helpers.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// One helper's share, to the end of the set. Reads every program once: not for a thread the
+    /// title waits on.
+    pub(crate) fn help(&self) {
+        struct Gone<'a>(&'a AtomicUsize);
+        impl Drop for Gone<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _gone = Gone(&self.helpers);
+        while !super::shutting_down() {
+            let Some(&(addr, object)) = self.objects.get(self.next.fetch_add(1, Ordering::Relaxed)) else { return };
+            let Ok((code, insts, hash)) = super::shaders::program_copy(addr) else { continue };
+            let object = object.filter(|_| !super::precompile::graphics_program(addr, &insts));
+            if let Some((rsrc2, local, modifier)) = object {
+                if !super::precompile::created_matches(addr, rsrc2, local, modifier) {
+                    continue;
+                }
+            }
+            self.look_at(addr, Arc::new(code), &insts, hash, object);
+        }
+    }
+
+    /// Notes what one program needs built.
+    pub(crate) fn look_at(&self, addr: u64, code: Arc<Vec<u32>>, insts: &[rdna::Inst], hash: u64, object: Option<(u32, [u32; 3], u32)>) {
+        use super::precompile::shared::{loading, reconcile};
+        if loading::active() {
+            loading::supplied(hash, code.clone());
+        }
+        let mut found = Vec::new();
+        if let Some((rsrc2, local, modifier)) = object {
+            // (A program the list does not name is a guess for the time after the pause: its
+            // analysis waits until then too.)
+            if loading::has_list() && !super::precompile::recorded(hash) && !loading::knows_compute(&code) {
+                self.unlisted.lock().push((addr, hash));
+                return;
+            }
+            found = compute_work(addr, &code, insts, hash, rsrc2, local, modifier);
+        } else {
+            self.words.lock().insert(hash, code.len());
+            // (Each program is entered before its pairs are looked up: of two helpers with the two
+            // programs of a pair, the later finds it.)
+            for (index, id) in super::precompile::recipes_with(&[(hash, addr)]) {
+                let (vs, ps) = super::precompile::recipe_codes(index);
+                let words = self.words.lock();
+                let size = |h| words.get(&h).copied().or_else(|| loading::known_words(h)).unwrap_or(0);
+                let why = if loading::is_secondary(index) { Why::Second } else { Why::Recorded };
+                found.push(reconcile::Work { id, pipeline: None, value: Ahead { words: size(vs) + size(ps), why, what: What::Recipe { index, id } } });
+            }
+        }
+        if !found.is_empty() {
+            let mut seen = self.seen.lock();
+            found.retain(|w| seen.insert(w.id));
+            self.found.lock().extend(found);
+        }
+    }
+
+    /// Whether anything was found since `take_missing`.
+    pub(crate) fn has_found(&self) -> bool {
+        !self.found.lock().is_empty()
+    }
+
+    /// What was found since the last call and is in no store, in the order to build it
+    /// (`Ahead::order`).
+    pub(crate) fn take_missing(&self) -> Vec<Ahead> {
+        let found = std::mem::take(&mut *self.found.lock());
+        let mut list = super::precompile::shared::reconcile::missing(found);
+        list.sort_by_key(Ahead::order);
+        list
+    }
+
+    #[cfg(test)]
+    pub(crate) fn found_ids(&self) -> std::collections::BTreeSet<u64> {
+        self.seen.lock().iter().copied().collect()
+    }
+
+    pub(crate) fn take_unlisted(&self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut *self.unlisted.lock())
+    }
+}
+
+/// The builds of a compute program as work to compare with the stores.
+fn compute_work(addr: u64, code: &Arc<Vec<u32>>, insts: &[rdna::Inst], hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> Vec<super::precompile::shared::reconcile::Work<Ahead>> {
+    use super::precompile::shared::{loading, reconcile};
+    let (specs, known) = wanted_builds(addr, code, insts, hash, rsrc2, local, modifier);
+    let work = |(n, spec): (usize, Spec)| {
+        let key = super::shaders::key_for_spec(hash, &spec);
+        let id = reconcile::compute_id(key);
+        let why = match n {
+            _ if known => Why::Recorded,
+            _ if loading::has_list() => Why::BackgroundGuess,
+            0 => Why::Guess,
+            _ => Why::Second,
+        };
+        reconcile::Work { id, pipeline: Some(('c', key)), value: Ahead { words: code.len(), why, what: What::Build { hash, code: code.clone(), spec: Box::new(spec), id } } }
+    };
+    specs.into_iter().enumerate().map(work).collect()
+}
+
+/// The missing builds of a compute program no list names, for the background lane; none if another
+/// program is at its address by now (that one is in a later set).
+pub(crate) fn guesses_of(addr: u64, hash: u64) -> Vec<Ahead> {
+    let Some((rsrc2, local, modifier)) = super::precompile::object_of(addr) else { return Vec::new() };
+    let Ok((code, insts, now)) = super::shaders::program_copy(addr) else { return Vec::new() };
+    if now != hash {
+        return Vec::new();
+    }
+    super::precompile::shared::reconcile::missing(compute_work(addr, &Arc::new(code), &insts, hash, rsrc2, local, modifier))
 }
 
 /// Work is already expanded and reconciled, so the initial count is the exact
