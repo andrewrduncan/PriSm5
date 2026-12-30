@@ -103,3 +103,7 @@ pub unsafe fn XInputSetState(_index: u32, v: *mut XINPUT_VIBRATION) -> u32 {
 // mutex read, not the potentially slow Windows driver call. Do not debounce hotplug/input.
 pub fn poll_disconnected() -> bool { true }
 pub fn initial_sample_active() -> bool { true }
+
+static HAS_TOUCHPAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_touchpad(present: bool) { HAS_TOUCHPAD.store(present, std::sync::atomic::Ordering::Relaxed); }
+pub fn has_touchpad() -> bool { HAS_TOUCHPAD.load(std::sync::atomic::Ordering::Relaxed) }

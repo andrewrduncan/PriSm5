@@ -293,7 +293,7 @@ pub fn hold_stick(right: bool, x: i32, y: i32, dur: std::time::Duration) {
 
 /// A finger drawn across the touch pad by the control channel (`swipe`).
 #[derive(Clone, Copy, Debug)]
-struct Swipe {
+pub(crate) struct Swipe {
     /// The stroke's number: each is a contact of its own.
     stroke: u32,
     start: std::time::Instant,
@@ -327,21 +327,25 @@ pub const TOUCH_SIZE: (u16, u16) = (1920, 943);
 /// on the pad; a curved stroke is a path of several points.)
 pub fn swipe(path: &[(u16, u16)], dur: std::time::Duration) {
     static STROKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if path.len() < 2 {
-        return;
+    if let Some(swipe) = make_swipe(path, dur, Instant::now(), STROKES.fetch_add(1, Relaxed)) {
+        note_device(DEVICE_PAD);
+        *SWIPE.lock() = Some(swipe);
     }
+}
+
+/// A stroke shared by control-channel and controller-generated swipes.
+pub(crate) fn make_swipe(path: &[(u16, u16)], dur: Duration, start: Instant, stroke: u32) -> Option<Swipe> {
+    if path.len() < 2 { return None; }
     let mut points = [(0, 0); SWIPE_POINTS];
     let n = path.len().min(SWIPE_POINTS);
     for (p, q) in points.iter_mut().zip(path) {
         *p = (q.0.min(TOUCH_SIZE.0 - 1), q.1.min(TOUCH_SIZE.1 - 1));
     }
-    note_device(DEVICE_PAD);
-    let stroke = STROKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    *SWIPE.lock() = Some(Swipe { stroke, start: std::time::Instant::now(), dur, points, n });
+    Some(Swipe { stroke, start, dur, points, n })
 }
 
 /// Where the finger of `s` is at `now`; None once it has lifted.
-fn finger_at(s: &Swipe, now: std::time::Instant) -> Option<(u32, u16, u16)> {
+pub(crate) fn finger_at(s: &Swipe, now: std::time::Instant) -> Option<(u32, u16, u16)> {
     let t = now.saturating_duration_since(s.start);
     let pts = &s.points[..s.n];
     let last = *pts.last()?;
@@ -369,64 +373,73 @@ fn finger_at(s: &Swipe, now: std::time::Instant) -> Option<(u32, u16, u16)> {
     Some((s.stroke, last.0, last.1))
 }
 
-/// The finger on the touch pad now (stroke, x, y), without a click: a control channel swipe's
-/// while one is drawn, else a real controller's first finger (`pad_finger`).
-pub fn finger() -> Option<(u32, u16, u16)> {
+/// Both touch contacts, from a scripted swipe, emulated fingers or the real controller.
+pub fn fingers() -> [Option<(u32, u16, u16)>; 2] {
     {
         let mut g = SWIPE.lock();
         if let Some(s) = g.as_ref() {
-            match finger_at(s, std::time::Instant::now()) {
-                Some(f) => return Some(f),
+            match finger_at(s, Instant::now()) {
+                Some(f) => return [Some(f), None],
                 None => *g = None,
             }
         }
     }
-    pad_finger()
+    if let Some(fingers) = crate::touchsticks::fingers() { return fingers; }
+    #[cfg(windows)]
+    {
+        let fingers = crate::pspad::fingers();
+        if fingers.iter().any(Option::is_some) {
+            return fingers.map(|f| f.map(|(id, x, y)| (PAD_CONTACTS | id as u32, x.min(TOUCH_SIZE.0 - 1), y.min(TOUCH_SIZE.1 - 1))));
+        }
+    }
+    *PAD_FINGERS.lock()
 }
 
-/// A real controller's first finger on its touch pad (contact, x, y in `TOUCH_SIZE` units), as
-/// SDL reports it (`pad_touch`); on Windows the HID reader's (`pspad::finger`).
-static PAD_FINGER: parking_lot::Mutex<Option<(u32, u16, u16)>> = parking_lot::Mutex::new(None);
+/// Compatibility for callers interested in one contact.
+pub fn finger() -> Option<(u32, u16, u16)> { fingers().into_iter().flatten().next() }
 
-/// Contacts of real fingers are numbered from here, apart from the swipes' strokes: a new number
-/// is a new contact for the game (`devices::touch_of`).
+static PAD_FINGERS: Mutex<[Option<(u32, u16, u16)>; 2]> = Mutex::new([None; 2]);
 const PAD_CONTACTS: u32 = 1 << 31;
 
-/// A point SDL gives (0..1 across, 0..1 down) in the touch surface's units.
-fn touch_units(x: f32, y: f32) -> (u16, u16) {
+/// A normalized SDL position in the console touch surface's units, including its far edges.
+pub(crate) fn touch_units(x: f32, y: f32) -> (u16, u16) {
     let at = |v: f32, n: u16| ((v.clamp(0.0, 1.0) * n as f32) as u16).min(n - 1);
     (at(x, TOUCH_SIZE.0), at(y, TOUCH_SIZE.1))
 }
 
-/// A real controller's touch pad (SDL's gamepad touchpad events, Linux and macOS): finger 0 of
-/// touch pad 0 put down (`down`, a new contact), moved, or lifted (`None`). The game reads it as
-/// it reads a swipe: Ghost of Yōtei has the player write names by moving a finger on the pad.
-pub fn pad_touch(down: bool, at: Option<(f32, f32)>) {
+pub fn pad_touch(down: bool, at: Option<(f32, f32)>) { pad_touch_finger(0, down, at); }
+
+/// SDL touch pad 0, fingers 0 and 1: down creates a contact, motion keeps it, None lifts it.
+pub fn pad_touch_finger(finger: usize, down: bool, at: Option<(f32, f32)>) {
     static CONTACTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let mut g = PAD_FINGER.lock();
-    *g = match at {
-        None => None,
-        Some((x, y)) => {
-            let (x, y) = touch_units(x, y);
-            let contact = match *g {
-                Some((c, _, _)) if !down => c,
-                _ => PAD_CONTACTS | (CONTACTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & !PAD_CONTACTS),
-            };
-            Some((contact, x, y))
-        }
-    };
-    if g.is_some() {
-        note_device(DEVICE_PAD);
-    }
+    let mut fingers = PAD_FINGERS.lock();
+    let Some(g) = fingers.get_mut(finger) else { return };
+    *g = at.map(|(x, y)| {
+        let (x, y) = touch_units(x, y);
+        let contact = match *g {
+            Some((c, _, _)) if !down => c,
+            _ => PAD_CONTACTS | (CONTACTS.fetch_add(1, Relaxed) & !PAD_CONTACTS),
+        };
+        (contact, x, y)
+    });
+    if g.is_some() { note_device(DEVICE_PAD); }
 }
 
-fn pad_finger() -> Option<(u32, u16, u16)> {
-    #[cfg(windows)]
-    if let Some((id, x, y)) = crate::pspad::finger() {
-        return Some((PAD_CONTACTS | id as u32, x.min(TOUCH_SIZE.0 - 1), y.min(TOUCH_SIZE.1 - 1)));
-    }
-    *PAD_FINGER.lock()
+pub fn clear_pad_touches() { *PAD_FINGERS.lock() = [None; 2]; }
+
+/// Two packed PlayStation HID contacts; the reader supplies its model's offset and Y range.
+pub(crate) fn hid_touches(data: &[u8], offset: usize, present: bool, height: u16) -> [Option<(u8, u16, u16)>; 2] {
+    std::array::from_fn(|i| {
+        let at = offset + i * 4;
+        let bytes = data.get(at..at + 4)?;
+        if !present || height == 0 || bytes[0] & 0x80 != 0 { return None; }
+        let x = u16::from(bytes[1]) | ((u16::from(bytes[2]) & 0xf) << 8);
+        let y = (u16::from(bytes[2]) >> 4) | (u16::from(bytes[3]) << 4);
+        Some((bytes[0] & 0x7f, x.min(TOUCH_SIZE.0 - 1),
+            (u32::from(y) * u32::from(TOUCH_SIZE.1) / u32::from(height)).min(u32::from(TOUCH_SIZE.1 - 1)) as u16))
+    })
 }
+
 
 /// The scripted presses and sticks into `st`.
 fn scripted(st: &mut PadState, flip: u64) {
@@ -689,7 +702,10 @@ pub fn pad_connected() -> bool {
 fn xinput(st: &mut PadState) -> (u32, i16, i16) {
     let s = xinput_state();
     PAD_CONNECTED.store(s.is_some(), Relaxed);
-    let Some(s) = s else { return (0, 0, 0) };
+    let Some(s) = s else {
+        crate::touchsticks::poll(0, [[0; 2]; 2], false, false, false);
+        return (0, 0, 0);
+    };
     let g = s.Gamepad;
     // The pad is in use once a button, a trigger or a stick past a dead zone moves.
     let stick = |v: i16| (v as i32).abs() > 12000;
@@ -712,6 +728,11 @@ fn xinput(st: &mut PadState) -> (u32, i16, i16) {
     if g.wButtons & crate::panel::XINPUT_GUIDE != 0 {
         phys |= crate::panel::GUIDE_BIT;
     }
+    let touch = crate::touchsticks::poll(phys, [[g.sThumbLX, g.sThumbLY], [g.sThumbRX, g.sThumbRY]], true,
+        {
+            #[cfg(windows)] { pad_is_playstation() }
+            #[cfg(unix)] { crate::platform::controller::has_touchpad() }
+        }, crate::panel::active() || crate::hle::libs::ime_dialog::active() || crate::hle::libs::savedata::list_active() || crate::gpu::buildfirst::held());
     // The system text box (the character's name) or the save list: the pad is its alone while
     // it is open (`pad_state`).
     if crate::hle::libs::ime_dialog::active() || crate::hle::libs::savedata::list_active() {
@@ -722,7 +743,7 @@ fn xinput(st: &mut PadState) -> (u32, i16, i16) {
     let held = phys;
     let swallowed = PAD_SWALLOW.load(Relaxed) & phys;
     PAD_SWALLOW.store(swallowed, Relaxed);
-    let phys = phys & !swallowed;
+    let phys = phys & !swallowed & !touch.suppress;
     let l = layout();
     for (i, &t) in l.pad.iter().enumerate() {
         // A trigger on its own target keeps its travel (below).
@@ -737,16 +758,17 @@ fn xinput(st: &mut PadState) -> (u32, i16, i16) {
     {
         st.buttons = (st.buttons & !TOUCH_SIDES) | if right { TOUCH_RIGHT } else { TOUCH_LEFT };
     }
-    if l.pad[PAD_LT] == BTN_L2 && swallowed & (1 << PAD_LT) == 0 {
+    if l.pad[PAD_LT] == BTN_L2 && (swallowed | touch.suppress) & (1 << PAD_LT) == 0 {
         st.l2 = st.l2.max(g.bLeftTrigger);
     }
-    if l.pad[PAD_RT] == BTN_R2 && swallowed & (1 << PAD_RT) == 0 {
+    if l.pad[PAD_RT] == BTN_R2 && (swallowed | touch.suppress) & (1 << PAD_RT) == 0 {
         st.r2 = st.r2.max(g.bRightTrigger);
     }
-    st.lx = axis(g.sThumbLX, false);
-    st.ly = axis(g.sThumbLY, true);
-    st.rx = axis(g.sThumbRX, false);
-    st.ry = axis(g.sThumbRY, true);
+    st.lx = if touch.suppress_sticks[0] { 0x80 } else { axis(touch.sticks[0][0], false) };
+    st.ly = if touch.suppress_sticks[0] { 0x80 } else { axis(touch.sticks[0][1], true) };
+    st.rx = if touch.suppress_sticks[1] { 0x80 } else { axis(touch.sticks[1][0], false) };
+    st.ry = if touch.suppress_sticks[1] { 0x80 } else { axis(touch.sticks[1][1], true) };
+    if touch.click { st.buttons |= TOUCHPAD_L; }
     (held, g.sThumbLX, g.sThumbLY)
 }
 
@@ -1373,6 +1395,7 @@ pub fn pad_state() -> PadState {
     // (Both see every poll: each keeps the buttons held from before it opened from being a
     // press. The save list: Load Game's characters, `hle::libs::savedata`.)
     if crate::gpu::buildfirst::pad_input(phys | script_bits) {
+        crate::touchsticks::suspend();
         SCRIPT_KEPT.store(script_bits, Relaxed);
         return PadState::default();
     }
@@ -1382,6 +1405,7 @@ pub fn pad_state() -> PadState {
     // pad while closed, for the buttons that open it.)
     let panel = !ime && !list && crate::panel::pad_input(phys | script_bits, lx, ly);
     if ime || list || panel {
+        crate::touchsticks::suspend();
         SCRIPT_KEPT.store(script_bits, Relaxed);
         return PadState::default();
     }
@@ -1425,16 +1449,42 @@ mod tests {
         assert_eq!(touch_units(1.0, 1.0), (1919, 942));
         assert_eq!(touch_units(-0.2, 2.0), (0, 942));
         pad_touch(true, Some((0.25, 0.5)));
-        let a = PAD_FINGER.lock().unwrap();
+        let a = PAD_FINGERS.lock()[0].unwrap();
         assert!(a.0 & PAD_CONTACTS != 0 && (a.1, a.2) == (480, 471));
         pad_touch(false, Some((0.75, 0.25)));
-        let b = PAD_FINGER.lock().unwrap();
+        let b = PAD_FINGERS.lock()[0].unwrap();
         assert_eq!(b, (a.0, 1440, 235), "a move keeps its contact");
         pad_touch(false, None);
-        assert_eq!(*PAD_FINGER.lock(), None);
+        assert_eq!(PAD_FINGERS.lock()[0], None);
         pad_touch(true, Some((0.5, 0.5)));
-        assert_ne!(PAD_FINGER.lock().unwrap().0, a.0, "a new touch is a new contact");
+        assert_ne!(PAD_FINGERS.lock()[0].unwrap().0, a.0, "a new touch is a new contact");
         pad_touch(false, None);
+        pad_touch_finger(0, true, Some((0.1, 0.2)));
+        pad_touch_finger(1, true, Some((1.0, 1.0)));
+        let pair = *PAD_FINGERS.lock();
+        assert_ne!(pair[0].unwrap().0, pair[1].unwrap().0);
+        assert_eq!((pair[1].unwrap().1, pair[1].unwrap().2), (1919, 942));
+        pad_touch_finger(0, false, None);
+        assert_eq!(PAD_FINGERS.lock()[1], pair[1]);
+        pad_touch_finger(1, false, Some((0.5, 0.5)));
+        assert_eq!(PAD_FINGERS.lock()[1].unwrap().0, pair[1].unwrap().0);
+        pad_touch_finger(1, true, Some((0.5, 0.5)));
+        assert_ne!(PAD_FINGERS.lock()[1].unwrap().0, pair[1].unwrap().0);
+        clear_pad_touches();
+    }
+
+    #[test]
+    fn both_hid_contacts_reach_the_edges_and_inactive_or_short_reports_lift_them() {
+        // Contact2: x1919,y1079. Real DualSense units scale to the console's last row942.
+        let b = [3, 0xdc, 0x55, 0x20, 4, 0x7f, 0x77, 0x43];
+        let f = hid_touches(&b, 0, true, 1080);
+        assert_eq!(f, [Some((3, 1500, 451)), Some((4, 1919, 942))]);
+        assert_eq!(hid_touches(&b[..4], 0, true, 1080), [f[0], None]);
+        assert_eq!(hid_touches(&b, 0, false, 1080), [None; 2]);
+        let mut up = b; up[0] |= 0x80;
+        assert_eq!(hid_touches(&up, 0, true, 1080), [None, f[1]]);
+        let ds4 = [1, 0x2c, 0xe1, 0x3a, 2, 0x7f, 0xe7, 0x3a];
+        assert_eq!(hid_touches(&ds4, 0, true, TOUCH_SIZE.1), [Some((1, 300, 942)), Some((2, 1919, 942))]);
     }
 
     fn path(stroke: u32, start: std::time::Instant, dur: std::time::Duration, p: &[(u16, u16)]) -> Swipe {

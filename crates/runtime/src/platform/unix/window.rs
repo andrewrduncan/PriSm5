@@ -344,6 +344,7 @@ impl State {
                     Err(e) => crate::warn!("SDL gamepad added but not opened (tried again): {e}"),
                 },
                 Event::GamepadRemoved { which, .. } => {
+                    if self.active_pad == Some(which) { crate::input::clear_pad_touches(); }
                     if let Some(p) = self.pads.remove(&which) {
                         crate::info!("SDL gamepad removed: {:?}", p.name());
                     }
@@ -358,10 +359,10 @@ impl State {
                     crate::cursor::pad_used();
                     self.input.pad_buttons.remove(&button);
                 }
-                // (The first finger of the first touch pad, the game's touch data: `input::pad_touch`.)
-                Event::GamepadTouchpadDown { touchpad: 0, finger: 0, x, y, .. } => crate::input::pad_touch(true, Some((x, y))),
-                Event::GamepadTouchpadMotion { touchpad: 0, finger: 0, x, y, .. } => crate::input::pad_touch(false, Some((x, y))),
-                Event::GamepadTouchpadUp { touchpad: 0, finger: 0, .. } => crate::input::pad_touch(false, None),
+                // (Both fingers of the first touch pad, the game's touch data: `input::pad_touch`.)
+                Event::GamepadTouchpadDown { touchpad: 0, which, finger, x, y, .. } if (0..2).contains(&finger) && self.pads.keys().min().copied() == Some(which) => crate::input::pad_touch_finger(finger as usize, true, Some((x, y))),
+                Event::GamepadTouchpadMotion { touchpad: 0, which, finger, x, y, .. } if (0..2).contains(&finger) && self.pads.keys().min().copied() == Some(which) => crate::input::pad_touch_finger(finger as usize, false, Some((x, y))),
+                Event::GamepadTouchpadUp { touchpad: 0, which, finger, .. } if (0..2).contains(&finger) && self.pads.keys().min().copied() == Some(which) => crate::input::pad_touch_finger(finger as usize, false, None),
                 Event::GamepadAxisMotion { axis, value, .. } => {
                     if cursor_pad_axis(*self.input.pad_axes.get(&axis).unwrap_or(&0), value) { crate::cursor::pad_used(); }
                     self.input.pad_axes.insert(axis, value);
@@ -395,6 +396,7 @@ impl State {
         let selected = self.pads.keys().min().copied();
         self.input.pad_buttons.clear();
         self.input.pad_axes.clear();
+        crate::platform::controller::set_touchpad(selected.and_then(|id| self.pads.get(&id)).is_some_and(|pad| pad.touchpads_count() > 0));
         if let Some(pad) = selected.and_then(|id| self.pads.get(&id)) {
             use sdl3::gamepad::{Axis::*, Button::*};
             crate::platform::controller::set_type(pad.r#type());
