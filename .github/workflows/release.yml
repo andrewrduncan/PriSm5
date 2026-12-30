@@ -217,6 +217,16 @@ jobs:
           ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
           clean: true
+      # (After the checkout, which removes what a stopped job left. On a full disk the runner itself
+      # crashed while it wrote its log, and every later build waited for it, 2026-12-30.)
+      - name: Free disk space
+        run: |
+          free=$(( $(df -k "$GITHUB_WORKSPACE" | awk 'NR == 2 { print $4 }') / 1048576 ))
+          echo "$free GiB free"
+          if [ "$free" -lt 15 ]; then
+            echo "::error::The Mac mini has $free GiB free; a build needs 15. Make room, then run this job again."
+            exit 1
+          fi
       - name: Rust targets
         run: |
           rustup target add aarch64-apple-darwin

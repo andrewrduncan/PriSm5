@@ -489,7 +489,9 @@ mod tests {
         let _lock = POLICY_TEST.lock();
         memory_short();
         let mut s = State::default();
-        s.waiting.push(Waiting { wanted: None, id: 1, bytes: 10 << 30, words: 2_069_912, rank: 4, cap: 1, name: String::new(), live_floor: Some(live_floor(2_069_912, true)), ahead: false });
+        // (A floor between the two amounts below, given here: `live_floor` has a measured one on
+        // Linux only, and elsewhere its four GiB are met by the first amount already.)
+        s.waiting.push(Waiting { wanted: None, id: 1, bytes: 10 << 30, words: 2_069_912, rank: 4, cap: 1, name: String::new(), live_floor: Some(9 << 30), ahead: false });
         s.waiting.push(Waiting { wanted: None, id: 2, bytes: 64 << 20, words: 100, rank: 4, cap: 16, name: String::new(), live_floor: None, ahead: false });
         s.waiting.push(Waiting { wanted: None, id: 3, bytes: 64 << 20, words: 200, rank: 5, cap: 16, name: String::new(), live_floor: None, ahead: true });
         for _ in 0..20 { assert_eq!(s.first_fit(Some(7 << 30), true), Some(2)); }
@@ -498,6 +500,16 @@ mod tests {
         s.active = 0;
         assert_eq!(s.first_fit(Some(13 << 30), true), Some(1), "ready large work goes next, no starvation");
         new_set();
+    }
+    #[test]
+    fn a_live_floor_is_the_measured_peak_on_linux_and_four_gib_elsewhere() {
+        let measured = live_floor(2_069_912, true);
+        if cfg!(target_os = "linux") {
+            assert!(measured > 7 << 30 && measured < 13 << 30);
+        } else {
+            assert_eq!(measured, HARD_FREE);
+        }
+        assert_eq!(live_floor(2_069_912, false), HARD_FREE);
     }
     #[test]
     fn newly_measured_large_classes_keep_four_gib_with_a_sixteen_gib_budget() {

@@ -276,12 +276,28 @@ pub fn write(path: &std::path::Path) -> std::io::Result<Vec<(String, Vec<u8>)>> 
     Ok(inner.files.into_iter().map(|(p, _, d)| (p.to_string(), d)).collect())
 }
 
+/// A test's file in a folder of its own, both removed at the end of the test, passed or not.
 #[cfg(test)]
-fn temp(name: &str, bytes: &[u8]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ps5pkg-synth-{}", std::process::id()));
+struct Temp(PathBuf);
+#[cfg(test)]
+impl std::ops::Deref for Temp {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+#[cfg(test)]
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+#[cfg(test)]
+fn temp(name: &str, bytes: &[u8]) -> Temp {
+    let dir = std::env::temp_dir().join(format!("ps5pkg-synth-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let p = dir.join(name);
-    std::fs::write(&p, bytes).unwrap();
+    let p = Temp(dir.join(name));
+    std::fs::write(&*p, bytes).unwrap();
     p
 }
 
@@ -406,7 +422,7 @@ fn cut_short_and_damaged_packages_are_errors_not_panics() {
             let at = hot[(rnd() as usize) % hot.len()];
             b[at] ^= 1 << (rnd() % 8);
         }
-        std::fs::write(&path, &b).unwrap();
+        std::fs::write(&*path, &b).unwrap();
         if let Ok(p) = Package::open(&path) {
             for f in p.files_under(0) {
                 let n = p.lookup(&f).unwrap();
@@ -421,7 +437,7 @@ fn cut_short_and_damaged_packages_are_errors_not_panics() {
         let mut b = bytes.clone();
         let at = inner_meta.start + (rnd() as usize) % (inner_meta.end - inner_meta.start);
         b[at] ^= 1 << (rnd() % 8);
-        std::fs::write(&path, &b).unwrap();
+        std::fs::write(&*path, &b).unwrap();
         if let Ok(p) = Package::open(&path) {
             for f in p.files_under(0) {
                 let _ = p.read_all(p.lookup(&f).unwrap());
