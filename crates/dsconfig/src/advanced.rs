@@ -146,8 +146,19 @@ pub static TOUCHPAD_STICKS: Setting = Setting {
     systems: &["windows", "linux", "macos"],
 };
 
+/// Touch mode's fingers touch by themselves while their stick is pushed (the runtime's
+/// `touchsticks`), instead of only while L2 or R2 is held.
+pub static TOUCHPAD_AUTO: Setting = Setting {
+    id: "touchpad_auto",
+    name: "Auto touch",
+    about: "In touch mode, pushing a stick puts its finger on the touch pad and letting go lifts it, without L2 or R2. Good for games that ask you to draw or swipe.",
+    choices: &[Choice { key: "on", label: "On" }, Choice { key: "off", label: "Off" }],
+    automatic: "off",
+    systems: &["windows", "linux", "macos"],
+};
+
 /// Every advanced setting, in the app's order.
-pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX, &SHADER_PROGRESS, &BUILD_SHADERS_FIRST, &PAUSE_PANEL, &PAUSE_FOCUS, &TOUCHPAD_STICKS, &crate::hdr::HDR, &crate::hdr::RANGE, &crate::hdr::PEAK, &crate::hdr::FULL_SCREEN, &crate::hdr::BLACK];
+pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX, &SHADER_PROGRESS, &BUILD_SHADERS_FIRST, &PAUSE_PANEL, &PAUSE_FOCUS, &TOUCHPAD_STICKS, &TOUCHPAD_AUTO, &crate::hdr::HDR, &crate::hdr::RANGE, &crate::hdr::PEAK, &crate::hdr::FULL_SCREEN, &crate::hdr::BLACK];
 
 /// The settings this system's runtime reads: the app's list.
 pub fn here() -> impl Iterator<Item = &'static Setting> {

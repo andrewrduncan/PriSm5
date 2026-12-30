@@ -57,6 +57,9 @@ pub const HOLD_TIME: Duration = Duration::from_millis(dsconfig::combo::Role::Tou
 const VIEW: u32 = bit(crate::input::PAD_VIEW);
 const VIEW_MENU: u32 = VIEW | bit(11);
 const DEADZONE: i32 = 8000;
+/// Auto touch: how long a stick rests before its finger lifts. A curve drawn through the stick's
+/// middle stays one touch.
+const LIFT: Duration = Duration::from_millis(120);
 const CONTACTS: u32 = 1 << 30;
 const fn bit(i: usize) -> u32 { 1 << i }
 const fn controls() -> u32 {
@@ -76,6 +79,10 @@ struct Engine {
     hold: u32,
     /// The buttons that open PriSm5's menu: holding them too closes touch mode.
     menu: u32,
+    /// Auto touch: a pushed stick touches by itself (`dsconfig::advanced::TOUCHPAD_AUTO`).
+    auto: bool,
+    /// Auto touch: when each stick was last pushed, while its finger is down for it.
+    drawn: [Option<Instant>; 2],
     view: State,
     positions: [[f32; 2]; 2],
     contacts: [Option<u32>; 2],
@@ -92,7 +99,7 @@ struct Engine {
 
 impl Engine {
     const fn new() -> Self {
-        Self { hold: VIEW, menu: VIEW_MENU, view: State::CLOSED, positions: motion::START,
+        Self { hold: VIEW, menu: VIEW_MENU, auto: false, drawn: [None; 2], view: State::CLOSED, positions: motion::START,
             contacts: [None; 2], manual: [None; 2], next: 0, held_since: None, cancelled: false,
             last: None, was: 0, kept: 0, stick_kept: [false; 2], swipe: None }
     }
@@ -110,6 +117,7 @@ impl Engine {
         self.view.fingers.iter_mut().for_each(|f| f.down = false);
         self.contacts = [None; 2];
         self.manual = [None; 2];
+        self.drawn = [None; 2];
         self.swipe = None;
     }
 
@@ -158,9 +166,23 @@ impl Engine {
             self.stick_kept = [true; 2];
             let velocity = |v: i16| motion::speed(v as f32 / 32767.0);
             for i in 0..2 {
+                let trigger = phys & bit(BINDINGS.touch[i]) != 0;
+                // Auto touch: a new stroke starts in the pad's middle, with room every way (over
+                // its own half beside the other finger), and moves from the next poll on.
+                let mut dt = dt;
+                if self.auto && active(sticks[i]) {
+                    if self.drawn[i].is_none() && !trigger && self.manual[i].is_none() {
+                        let both = active(sticks[1 - i]) || self.manual[1 - i].is_some();
+                        self.positions[i] = if both { motion::START[i] } else { [0.5, 0.5] };
+                        dt = 0.0;
+                    }
+                    self.drawn[i] = Some(now);
+                } else if !self.auto || self.drawn[i].is_some_and(|t| now.saturating_duration_since(t) >= LIFT) {
+                    self.drawn[i] = None;
+                }
                 self.positions[i][0] = (self.positions[i][0] + velocity(sticks[i][0]) * dt).clamp(0.0, 1.0);
                 self.positions[i][1] = (self.positions[i][1] - velocity(sticks[i][1]) * motion::ASPECT * dt).clamp(0.0, 1.0);
-                let down = phys & bit(BINDINGS.touch[i]) != 0;
+                let down = trigger || self.drawn[i].is_some();
                 if down && self.manual[i].is_none() { self.manual[i] = Some(self.contact()); }
                 if !down { self.manual[i] = None; }
                 self.contacts[i] = self.manual[i];
@@ -202,13 +224,18 @@ impl Engine {
     }
 }
 
-fn mode() -> dsconfig::touchpad_sticks::Mode {
+/// The player's choices now: touch mode's, and whether a pushed stick touches by itself.
+fn mode() -> (dsconfig::touchpad_sticks::Mode, bool) {
     use dsconfig::touchpad_sticks::{Mode, SETTING};
-    static CACHE: Mutex<Option<(Instant, Mode)>> = Mutex::new(None);
+    use dsconfig::advanced::TOUCHPAD_AUTO;
+    static CACHE: Mutex<Option<(Instant, (Mode, bool))>> = Mutex::new(None);
     let now = Instant::now();
     let mut cache = CACHE.lock();
     if let Some((at, mode)) = *cache && now.saturating_duration_since(at) < Duration::from_millis(200) { return mode; }
-    let value = crate::hdr::advanced_file().and_then(|p| SETTING.chosen_in(&p)).and_then(Mode::from_key).unwrap_or_default();
+    let file = crate::hdr::advanced_file();
+    let mode = file.as_ref().and_then(|p| SETTING.chosen_in(p)).and_then(Mode::from_key).unwrap_or_default();
+    let auto = file.as_ref().and_then(|p| TOUCHPAD_AUTO.chosen_in(p)).unwrap_or(TOUCHPAD_AUTO.automatic) == "on";
+    let value = (mode, auto);
     *cache = Some((now, value));
     value
 }
@@ -223,9 +250,13 @@ fn combos() -> (u32, u32) {
 pub(crate) fn poll(phys: u32, sticks: [[i16; 2]; 2], connected: bool, has_touchpad: bool, system_ui: bool) -> Filter {
     let (hold, menu) = combos();
     let mut e = ENGINE.lock();
-    (e.hold, e.menu) = (hold, menu);
-    e.step(Instant::now(), phys, sticks, mode().enabled(has_touchpad) && !system_ui, connected)
+    let (mode, auto) = mode();
+    (e.hold, e.menu, e.auto) = (hold, menu, auto);
+    e.step(Instant::now(), phys, sticks, mode.enabled(has_touchpad) && !system_ui, connected)
 }
+
+/// Whether a pushed stick touches by itself, for the card's hints.
+pub fn auto_touch() -> bool { ENGINE.lock().auto }
 
 pub(crate) fn fingers() -> Option<[Option<(u32, u16, u16)>; 2]> {
     let e = ENGINE.lock();
@@ -303,6 +334,47 @@ mod tests {
         e.step(t + HOLD_TIME + Duration::from_millis(200), VIEW, [[24000, -24000], [0, 0]], true, true);
         let (x, y) = (e.view.fingers[0].x - from.x, e.view.fingers[0].y - from.y);
         assert!(x > 0.05 && (x * 1920.0 - y * 943.0).abs() < 0.5, "{x} {y}");
+    }
+
+    #[test]
+    fn auto_touch_draws_one_stroke_per_push_and_starts_each_in_the_middle() {
+        let t = Instant::now(); let mut e = Engine::new(); e.auto = true; open(&mut e, t, 0);
+        let at = |ms: u64| t + HOLD_TIME + Duration::from_millis(ms);
+        let right = [[32767, 0], [0, 0]];
+        assert_eq!(e.fingers(), [None; 2], "sticks at rest touch nothing");
+        e.step(at(50), VIEW, right, true, true);
+        let first = e.fingers()[0].unwrap();
+        assert_eq!((e.view.fingers[0].x, e.view.fingers[0].y), (0.5, 0.5));
+        assert_eq!(e.fingers()[1], None, "the other stick rests");
+        e.step(at(150), VIEW, right, true, true);
+        assert!(e.view.fingers[0].x > 0.55);
+        // Through the middle on the way to another direction: the same touch.
+        e.step(at(200), VIEW, ZERO, true, true);
+        assert_eq!(e.fingers()[0].unwrap().0, first.0);
+        e.step(at(260), VIEW, [[0, -32767], [0, 0]], true, true);
+        assert_eq!(e.fingers()[0].unwrap().0, first.0);
+        assert!(e.view.fingers[0].y > 0.5);
+        // At rest: lifted. The next push is a new touch, from the middle again.
+        e.step(at(260) + LIFT, VIEW, ZERO, true, true);
+        assert_eq!(e.fingers()[0], None);
+        e.step(at(600), VIEW, right, true, true);
+        assert_ne!(e.fingers()[0].unwrap().0, first.0);
+        assert_eq!((e.view.fingers[0].x, e.view.fingers[0].y), (0.5, 0.5));
+        // Both sticks: each finger over its own half.
+        e.step(at(1000), VIEW, ZERO, true, true);
+        e.step(at(1100), VIEW, [[32767, 0], [-32767, 0]], true, true);
+        assert_eq!(e.view.fingers.map(|f| (f.x, f.down)), [(0.25, true), (0.75, true)]);
+        // Let go of View while drawing: closed and lifted.
+        e.step(at(1150), 0, right, true, true);
+        assert_eq!(e.fingers(), [None; 2]);
+    }
+
+    #[test]
+    fn without_auto_touch_a_pushed_stick_only_moves_its_finger() {
+        let t = Instant::now(); let mut e = Engine::new(); open(&mut e, t, 0);
+        e.step(t + HOLD_TIME + Duration::from_millis(100), VIEW, [[32767, 0], [0, 0]], true, true);
+        assert!(e.view.fingers[0].x > 0.25);
+        assert_eq!(e.fingers(), [None; 2]);
     }
 
     #[test]
