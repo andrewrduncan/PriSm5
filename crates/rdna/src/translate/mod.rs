@@ -7778,8 +7778,8 @@ pub(crate) fn sg64_cover(spec: &Spec, code: &[Inst], ops: &[u32]) -> Sg64Cover {
 }
 
 /// Whether what a section's result instruction leaves in SCC is reproduced from the reduction:
-/// s_or / s_and / s_xor set it to `dst != 0`; otherwise SCC must be written again before it is
-/// read, in the result's block.
+/// s_or / s_and / s_xor set it to `dst != 0`; otherwise every way on from the result must write
+/// SCC again, or end the program, before it reads it.
 fn result_scc_ok(code: &[Inst], s: &crate::wavered::Section) -> bool {
     let r = &code[s.result];
     if !crate::uniform::writes_scc(r)
@@ -7787,38 +7787,77 @@ fn result_scc_ok(code: &[Inst], s: &crate::wavered::Section) -> bool {
     {
         return true;
     }
-    let starts = block_starts(code);
-    for i in &code[s.result + 1..] {
-        if starts.contains(&i.pc) {
-            return false;
+    let cfg = crate::uniform::Cfg::new(code);
+    // From instruction `k` to the end of its block: whether SCC is read (or cannot be followed),
+    // written again, or still what it was there.
+    let run = |k: usize, end: usize| -> Option<bool> {
+        for i in &code[k..end] {
+            let n = i.base_name().unwrap_or("");
+            // (Hints, waits and branches on EXEC or VCC preserve SCC. FP MODE writes do too: every
+            // RedOp here is integer, and the original instructions remain in their original order.)
+            let keeps = matches!(
+                n,
+                "s_waitcnt"
+                    | "s_nop"
+                    | "s_inst_prefetch"
+                    | "s_clause"
+                    | "s_waitcnt_depctr"
+                    | "s_round_mode"
+                    | "s_denorm_mode"
+                    | "s_branch"
+                    | "s_cbranch_execz"
+                    | "s_cbranch_execnz"
+                    | "s_cbranch_vccz"
+                    | "s_cbranch_vccnz"
+            );
+            if keeps {
+                continue;
+            }
+            if i.is_endpgm() {
+                return Some(true);
+            }
+            let reads = n.starts_with("s_cselect")
+                || n.starts_with("s_cmov")
+                || matches!(n, "s_addc_u32" | "s_subb_u32")
+                || match i.enc {
+                    Enc::Sop1 => i.ssrc0() == crate::OP_SCC,
+                    Enc::Sop2 | Enc::Sopc => i.ssrc0() == crate::OP_SCC || i.ssrc1() == crate::OP_SCC,
+                    Enc::Vop3 | Enc::Vop3p => (0..3).any(|a| i.src(a) == crate::OP_SCC),
+                    Enc::Vop1 | Enc::Vop2 | Enc::Vopc => i.src(0) == crate::OP_SCC,
+                    _ => false,
+                };
+            // (Jumps to computed addresses and calls are not followed.)
+            let jumps = ["s_setpc", "s_swappc", "s_rfe", "s_call", "s_subvector"].iter().any(|p| n.starts_with(p));
+            if n.is_empty() || reads || jumps || i.enc == Enc::Sopp {
+                return Some(false);
+            }
+            if crate::uniform::writes_scc(i) {
+                return Some(true);
+            }
         }
-        let n = i.base_name().unwrap_or("");
-        // Scheduling hints/waits preserve SCC. FP MODE writes do too: every RedOp here
-        // is integer, and the original instructions remain in their original order.
-        if matches!(
-            n,
-            "s_waitcnt"
-                | "s_nop"
-                | "s_inst_prefetch"
-                | "s_clause"
-                | "s_waitcnt_depctr"
-                | "s_round_mode"
-                | "s_denorm_mode"
-        ) {
-            continue;
-        }
-        let reads = n.starts_with("s_cbranch_scc")
-            || n.starts_with("s_cselect")
-            || n.starts_with("s_cmov")
-            || matches!(n, "s_addc_u32" | "s_subb_u32");
-        if reads || i.enc == Enc::Sopp {
-            return false;
-        }
-        if crate::uniform::writes_scc(i) {
-            return true;
+        None
+    };
+    let nb = cfg.starts.len();
+    let first = cfg.starts.partition_point(|&x| x <= s.result) - 1;
+    let (mut seen, mut todo) = (vec![false; nb], vec![(first, s.result + 1)]);
+    while let Some((b, k)) = todo.pop() {
+        match run(k, cfg.end(b)) {
+            Some(false) => return false,
+            Some(true) => {}
+            None => {
+                for &t in &cfg.succ[b] {
+                    // (Past the program without its end: not followed.)
+                    if t >= nb {
+                        return false;
+                    }
+                    if !std::mem::replace(&mut seen[t], true) {
+                        todo.push((t, cfg.starts[t]));
+                    }
+                }
+            }
         }
     }
-    false
+    true
 }
 
 /// A single wave that runs outside lockstep in subgroups of 64 ([`Spec::wave_sg64`]).
@@ -16171,6 +16210,42 @@ pub(crate) mod tests {
     #[test]
     fn integer_reduction_scc_scan_crosses_denorm_mode() {
         assert!(reduction_scc_gap("s_denorm_mode", 0));
+    }
+
+    /// What a minimum leaves in SCC is followed through branches (Black Flag's terrain: a loop over
+    /// material ids that branches on EXEC right after its minimum): dead where each way writes it
+    /// first, or ends; read on one way, it still refuses.
+    #[test]
+    fn reduction_scc_scan_follows_branches() {
+        use crate::asm::{Asm, Src::*};
+        let source = crate::wavered::tests::MIN32;
+        let split = source.len() - 2;
+        let ok = |tail: &dyn Fn(&mut Asm)| {
+            let mut a = Asm::new();
+            tail(&mut a);
+            let mut words = source[..split].to_vec();
+            words.extend(a.words());
+            let code = crate::decode_program(&words).unwrap();
+            let section = crate::wavered::find(&code, false).into_iter().next().unwrap();
+            result_scc_ok(&code, &section)
+        };
+        let program = |branch: &'static str, taken: &'static str| {
+            move |a: &mut Asm| {
+                a.sopp(branch, 2); // to `taken`
+                a.sop2("s_lshl_b32", 90, S(91), I(7)); // writes SCC
+                a.sopp("s_endpgm", 0);
+                a.sop2(taken, 92, S(91), S(91));
+                a.sopp("s_endpgm", 0);
+            }
+        };
+        assert!(ok(&program("s_cbranch_execz", "s_add_u32")));
+        assert!(ok(&program("s_cbranch_execz", "s_mul_i32")), "the program ends without a read");
+        assert!(!ok(&program("s_cbranch_execz", "s_addc_u32")));
+        assert!(!ok(&program("s_cbranch_scc0", "s_add_u32")));
+        assert!(!ok(&|a: &mut Asm| {
+            a.sop2("s_mul_i32", 92, Code(crate::OP_SCC), S(91));
+            a.sopp("s_endpgm", 0);
+        }));
     }
 
     /// A wave64 pixel program reading lane 63 of a lane-dependent VGPR (v_readlane_b32 s4, v0, 63;
