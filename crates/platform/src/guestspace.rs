@@ -116,10 +116,11 @@ pub fn init(lo: u64, hi: u64) -> Result<Layout, &'static str> {
     // (The table goes below the view, in the base's own room for guest addresses under `lo`,
     // which no title has: never where the guest range is about to be reserved.)
     assert!(ENTRIES <= lo, "the relocation table fits below the guest range's view");
-    // (First where the alias slots leave room for it, whichever of the two is reserved first.)
+    // (On macOS first where the alias slots leave room for it, whichever of the two is reserved
+    // first; elsewhere they leave none there.)
     let least = 64 - (hi - 1).leading_zeros();
     let gap = crate::sections::RELOCATED_VIEW.trailing_zeros();
-    for shift in std::iter::once(gap).filter(|&s| s >= least).chain(least..ADDRESS_BITS) {
+    for shift in std::iter::once(gap).filter(|&s| cfg!(target_os = "macos") && s >= least).chain(least..ADDRESS_BITS) {
         let b = 1u64 << shift;
         if hi + b > 1 << ADDRESS_BITS {
             break;
