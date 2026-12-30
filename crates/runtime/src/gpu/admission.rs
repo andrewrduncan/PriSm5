@@ -65,6 +65,9 @@ pub(super) fn preparing<T>(guess: bool, f: impl FnOnce() -> T) -> T {
     let _reset = Reset(PREPARATION.with(|c| c.replace(Some(guess))));
     f()
 }
+pub(super) fn preparing_guard<T>(f: impl FnOnce() -> T) -> T {
+    preparing(preparation().unwrap_or(true), f)
+}
 fn preparation() -> Option<bool> {
     PREPARATION.with(|c| c.get()).or_else(|| super::precompile::shared::guard::is_speculating().then_some(true))
 }
@@ -303,6 +306,7 @@ pub(super) fn trace() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static POLICY_TEST: Mutex<()> = Mutex::new(());
     #[test]
     fn unmeasured_large_native_calls_are_exclusive_and_conservative() {
         let n = need(2_069_912, false);
@@ -320,6 +324,7 @@ mod tests {
     }
     #[test]
     fn large_guesses_defer_but_proven_or_live_versions_are_distinct() {
+        let _lock = POLICY_TEST.lock();
         new_set();
         preparing(true, || { assert!(deferred(SAFE_WORDS+1)); assert!(!deferred(SAFE_WORDS)); });
         preparing(false, || assert!(!deferred(SAFE_WORDS+1)));
@@ -328,7 +333,16 @@ mod tests {
         assert!(preparation().is_none());
     }
     #[test]
+    fn generic_guard_defaults_to_guess_and_keeps_explicit_provenance() {
+        let _lock = POLICY_TEST.lock();
+        new_set();
+        preparing_guard(|| assert!(deferred(SAFE_WORDS+1)));
+        preparing(false, || preparing_guard(|| assert!(!deferred(SAFE_WORDS+1))));
+        assert!(preparation().is_none());
+    }
+    #[test]
     fn memory_pressure_stops_preparation_without_poisoning_live_work() {
+        let _lock = POLICY_TEST.lock();
         new_set(); memory_short();
         preparing(false, || assert!(deferred(100)));
         assert!(!deferred(100));

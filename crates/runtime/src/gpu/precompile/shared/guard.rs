@@ -95,7 +95,7 @@ pub(crate) fn runtime_allows(id:u64)->bool {
 }
 pub(crate) fn run_runtime<T>(id:u64,work:impl FnOnce()->T,success:impl FnOnce(&T)->bool)->Result<T,Error> {
     let g=active().map_err(Error::Journal)?;
-    let result=g.run(id,||with_speculation(false,||crate::gpu::admission::track_deferral(work)),
+    let result=g.run(id,||crate::gpu::admission::preparing_guard(||with_speculation(false,||crate::gpu::admission::track_deferral(work))),
         |(value,deferred)| *deferred || success(value)).map(|(value,_)|value);
     if let Err(e)=&result {
         match e {
