@@ -7,6 +7,7 @@
 //! asked for (`address_range`).
 
 pub mod address_range;
+pub mod combo;
 pub mod advanced;
 pub mod convert;
 pub mod display;

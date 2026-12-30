@@ -152,6 +152,7 @@ impl App {
                 Page { title, note: Some("PriSm5 runs only games you own. Confirm that you own this game and that this copy was made from it. You are asked once per game.".into()), rows: vec![Row::action("back", "Cancel"), Row::action("confirm-yes", "Yes, I own it. Play")] }
             }
             Screen::Settings => self.settings_page(),
+            Screen::Controller => self.controller_page(),
             Screen::Display => self.display_page(ctx),
             Screen::PerGameConfirm => {
                 let dir = self.cfg.saves.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
@@ -560,9 +561,7 @@ impl App {
             }
         }
         rows.push(Row::toggle("fullscreen", "Start games fullscreen", self.cfg.fullscreen));
-        let labels = PanelButton::ALL.iter().map(|b| b.label().to_string()).collect();
-        let at = PanelButton::ALL.iter().position(|b| *b == self.cfg.panel_button).unwrap_or(0);
-        rows.push(Row::choice("panel-button", "Open the in-game menu with", labels, at));
+        rows.push(Row::action("controller", "Controller").value("Touch mode, menu buttons"));
         rows.push(Row::action("display", "Display settings"));
         rows.push(Row::action("computer", this_computer()));
         rows.push(Row::action("program", "PriSm5 program").value(setup_core::short(&self.cfg.program_for(&self.paths), 56)));
@@ -898,6 +897,7 @@ impl App {
                 self.open(&d);
             }
             "computer" => self.go(Screen::Computer),
+            "controller" => self.go(Screen::Controller),
             "open-logs" => self.open_logs(),
             "advanced-reset" => {
                 let failed = reset_advanced(&advanced::here().collect::<Vec<_>>(), &self.paths);
@@ -909,7 +909,7 @@ impl App {
             }
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             id => {
-                if !self.update_activate(id, ctx) && !self.windows_activate(id, ctx) {
+                if !self.controller_activate(id) && !self.update_activate(id, ctx) && !self.windows_activate(id, ctx) {
                     self.steam_activate(id, ctx);
                 }
             }
@@ -918,6 +918,9 @@ impl App {
 
     /// Left or Right (or Cross) on a row of choices: `at` chosen.
     pub(crate) fn choose(&mut self, row: &Row, at: usize, ctx: &egui::Context) {
+        if self.controller_choose(row.id, at) {
+            return;
+        }
         match row.id {
             "update-channel" => self.update_choose_channel(at, ctx),
             // (Steam's overlay and Xbox Game Bar may also take the PS / Guide button: View + Menu
@@ -1026,6 +1029,7 @@ impl App {
         let to = match self.windows_back() {
             Some(Some(to)) => to,
             Some(None) => return,
+            None if self.controller_back().is_some() => self.controller_back().unwrap_or(Screen::Settings),
             None => match self.screen {
                 Screen::Display | Screen::Computer | Screen::PerGameConfirm | Screen::Updates => Screen::Settings,
                 Screen::UpdateNotes => self.upd.notes_from,

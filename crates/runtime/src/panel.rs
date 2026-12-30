@@ -6,7 +6,8 @@
 //! starts. A change is kept in pcsettings.txt and applied at once (`pcsettings::apply`).
 //!
 //! Opening and closing: the app menu's Settings… (⌘, on macOS), F2, the controller's PS / Guide
-//! button, or its View and Menu buttons (Create / Share and Options on a PlayStation pad) held
+//! button, or its button combo (View and Menu, Create and Options on a PlayStation pad, unless the
+//! player recorded another in PriSm5 OS: `dsconfig::combo`) held
 //! together for a second; PriSm5 OS's Settings may keep only one of the two
 //! (`dsconfig::panel_button`, `buttons`). While it is open the game gets neutral input (as while
 //! the system text box is open) and keeps running.
@@ -18,7 +19,7 @@
 //! setting's description (the catalog's tooltip) shows under the list.
 //!
 //! Tabs: Quit Game and Settings, L1 / R1 (LB / RB, Tab on the keyboard, or a click on the tab)
-//! between them. The panel opens on Quit Game (the PS button, View and Menu, F2), or on Settings
+//! between them. The panel opens on Quit Game (the PS button, the button combo, F2), or on Settings
 //! when Settings… opened it. Quit Game asks once more (Cross again quits, Circle goes back), then
 //! the session ends as when the window is closed (`quit::REQUESTED`: the saves being written are
 //! waited for). Started from PriSm5 OS (`PRISM5_LAUNCHED_BY=prism5-os`), the item reads Quit to
@@ -637,8 +638,8 @@ fn commit(changes: Vec<Change>) {
 
 /// The pad's buttons held (bit i: `input::PAD_BUTTONS[i]`; bit `GUIDE_BIT`: the PS / Guide
 /// button) and its left stick (XInput's range, y up), each poll of the game's pad: opens and
-/// closes the panel (the Guide button; View and Menu held for `COMBO_HOLD`; either as `buttons`
-/// allows) and, while it is
+/// closes the panel (the Guide button; the button combo, `chord`, held for `COMBO_HOLD`; either
+/// as `buttons` allows) and, while it is
 /// open, moves in it. True while the panel is open and at the poll that closes it (the game
 /// gets no input then).
 pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
@@ -647,15 +648,13 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
     const X: u32 = 1 << 2;
     const LB: u32 = 1 << 4;
     const RB: u32 = 1 << 5;
-    const VIEW: u32 = 1 << 10;
-    const MENU: u32 = 1 << 11;
     const UP: u32 = 1 << 12;
     const DOWN: u32 = 1 << 13;
     const LEFT: u32 = 1 << 14;
     const RIGHT: u32 = 1 << 15;
     const HALF: i16 = 16384;
     static LAST: AtomicU32 = AtomicU32::new(0);
-    // (When View and Menu were first held together, and whether that hold toggled already.)
+    // (When the combo was first held, and whether that hold toggled already.)
     static COMBO: Mutex<(Option<Instant>, bool)> = Mutex::new((None, false));
     static REPEAT: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
     let mut held = phys;
@@ -678,16 +677,17 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
     let choice = buttons();
     if choice.combo() {
         let mut c = COMBO.lock();
-        if held & (VIEW | MENU) == VIEW | MENU {
-            // While both are held the game gets neutral input and neither button until it is
+        let chord = chord();
+        if held & chord == chord {
+            // While all are held the game gets neutral input and none of them until it is
             // released: pressed together (in one poll), the game never sees the Options press
-            // that would open its own menu. (One pressed a poll before the other reaches it.)
-            crate::input::swallow_pad(VIEW | MENU);
+            // that would open its own menu. (One pressed a poll before the others reaches it.)
+            crate::input::swallow_pad(chord);
             let since = *c.0.get_or_insert(now);
             if !c.1 && now - since >= COMBO_HOLD {
                 c.1 = true;
                 drop(c);
-                toggle("View + Menu held");
+                toggle("button combo held");
             }
             return true;
         } else {
@@ -748,8 +748,19 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
     true
 }
 
+/// The button combo that opens the panel held (bits of `input::PAD_BUTTONS`): PriSm5 OS's choice
+/// (`dsconfig::combo::Role::Menu`; View + Menu unless the player recorded another), read once.
+fn chord() -> u32 {
+    static CHORD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CHORD.get_or_init(|| {
+        let c = dsconfig::combo::Role::Menu.from_env();
+        crate::info!("panel: button combo {}", c.label(false));
+        c.0
+    })
+}
+
 /// Which buttons open the panel: PriSm5 OS's choice (`dsconfig::panel_button::ENV`; Automatic:
-/// View + Menu only under Steam), read once.
+/// the button combo only under Steam), read once.
 fn buttons() -> PanelButton {
     static CHOICE: std::sync::OnceLock<PanelButton> = std::sync::OnceLock::new();
     *CHOICE.get_or_init(|| {
@@ -782,8 +793,8 @@ pub const GUIDE_BIT: u32 = 1 << 16;
 /// The XInput button word's bit the window's controller code sets for the PS / Guide button
 /// (XInput's own `XINPUT_GAMEPAD_GUIDE` of XInputGetStateEx).
 pub const XINPUT_GUIDE: u16 = 0x0400;
-/// View and Menu held together this long open or close the panel.
-pub const COMBO_HOLD: Duration = Duration::from_millis(1000);
+/// The button combo held this long opens or closes the panel.
+pub const COMBO_HOLD: Duration = Duration::from_millis(dsconfig::combo::Role::Menu.hold_ms());
 const REPEAT_FIRST: Duration = Duration::from_millis(400);
 const REPEAT_NEXT: Duration = Duration::from_millis(130);
 
