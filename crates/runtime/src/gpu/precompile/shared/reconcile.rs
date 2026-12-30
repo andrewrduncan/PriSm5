@@ -111,6 +111,9 @@ fn log_difference<V>(plan:&Difference<V>,start:std::time::Instant,cpu:Option<u64
 /// standalone preparer owns the whole machine; live checks use few low-priority threads.
 fn revalidation_workers(cpus:usize,free:Option<u64>,pending:usize,standalone:bool)->usize {
     let budget=free.map_or(1,|bytes|(bytes.saturating_sub(4<<30)/(1536<<20)) as usize);
+    // A serial binary check is cheaper than falling back to rebuilding every
+    // pipeline on a small machine. Live work may instead wait for the pause.
+    let budget=if standalone{budget.max(1)}else{budget};
     cpus.min(if standalone{64}else{2}).min(budget).min(pending)
 }
 
@@ -196,6 +199,14 @@ mod tests {
         assert_eq!(revalidation_workers(64,Some(5<<30),100,false),0);
         assert_eq!(revalidation_workers(64,Some(8<<30),1,true),1);
         assert_eq!(revalidation_workers(64,Some(128<<30),0,false),0);
+    }
+    #[test]
+    fn standalone_preparation_keeps_one_worker_at_four_and_five_gib() {
+        for free in [4<<30,5<<30] {
+            assert_eq!(revalidation_workers(64,Some(free),3181,true),1);
+            assert_eq!(revalidation_workers(64,Some(free),3181,false),0);
+            assert_eq!(revalidation_workers(64,Some(free),0,true),0);
+        }
     }
     #[cfg(target_os="linux")]
     #[test]
