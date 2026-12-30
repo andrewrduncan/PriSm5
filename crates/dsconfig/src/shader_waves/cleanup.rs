@@ -106,6 +106,10 @@ impl Store {
             let live=keep_waves.iter().flat_map(|w|w.members.iter().map(|n|format!("{scope}/{n}"))).collect::<BTreeSet<_>>();
             next.locations.retain(|k,_|live.contains(k));
             next.contracts.retain(|s,_|s==scope);
+            next.visits=next.visits.iter().filter_map(|&old|{
+                let w=next.waves.get(old)?;
+                keep_waves.iter().position(|k|k.signature==w.signature && k.scope==w.scope && k.members==w.members && k.late_singles==w.late_singles)
+            }).collect();
             next.waves=keep_waves;
             for l in next.locations.values(){if l.version!=next.version{return Err(invalid("unmigrated cleanup reference"));}self.read_location(l)?;}
             self.publish(next)?;

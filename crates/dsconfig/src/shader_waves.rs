@@ -120,6 +120,8 @@ struct Index {
     last_used_ns:u64,
     #[serde(default)]
     contracts:BTreeMap<String,String>,
+    #[serde(default)]
+    visits:Vec<usize>,
     waves: Vec<Wave>,
     // scope/member -> location. Same payload can serve several waves and versions.
     locations: BTreeMap<String, Location>,
@@ -127,6 +129,7 @@ struct Index {
 impl Index {
     fn valid(&self, title: &str, version: &str) -> bool {
         self.format == 1 && self.title == title && self.version == version
+            && self.visits.len()<=4096 && self.visits.iter().all(|&n|n<self.waves.len())
             && self.contracts.len()<=4096 && self.contracts.iter().all(|(scope,text)|text.len()<=16_384 && build_scope(text).ok().as_ref()==Some(scope))
             && self.waves.len() <= 4096 && self.locations.len() <= MAX_MEMBERS
             && self.locations.iter().all(|(k, l)| k.split_once('/').is_some_and(|(scope, name)| digest(scope) && member_name(name)) && l.valid())
@@ -160,7 +163,7 @@ impl Store {
                 if !i.valid(title, version) { return Err(invalid("invalid wave index entries")); }
                 i
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Index { format: 1, title: title.into(), version: version.into(), last_used_ns:0, contracts:BTreeMap::new(), waves: Vec::new(), locations: BTreeMap::new() },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Index { format: 1, title: title.into(), version: version.into(), last_used_ns:0, contracts:BTreeMap::new(), visits:Vec::new(), waves: Vec::new(), locations: BTreeMap::new() },
             Err(e) => return Err(e),
         };
         Ok(Self { root: root.into(), index, handles: Arc::new(Mutex::new(Handles::default())), cleaning:false })
@@ -179,12 +182,15 @@ impl Store {
     fn dir(&self) -> PathBuf { self.root.join(&self.index.title).join(&self.index.version) }
     pub fn reopen(&self) -> io::Result<Self> { let mut next=Self::open(&self.root,&self.index.title,&self.index.version)?;next.handles=self.handles.clone();Ok(next) }
     pub fn waves(&self) -> &[Wave] { &self.index.waves }
+    pub fn expected_wave(&self,ordinal:usize)->Option<&Wave>{
+        if self.index.visits.is_empty(){self.index.waves.get(ordinal)}else{self.index.visits.get(ordinal).and_then(|&n|self.index.waves.get(n))}
+    }
     pub fn is_for(&self,root:&Path,title:&str,version:&str)->bool{self.root==root && self.index.title==title && self.index.version==version}
     pub fn drop_hints(&self){if let Ok(mut h)=self.handles.lock(){h.archives.clear();}}
     /// A bounded prediction only. Replay still reads and verifies the full native payload.
     pub fn prefetch_wave(&self,ordinal:usize,budget:u64)->io::Result<u64>{
         if budget>16<<20{return Err(invalid("shader wave prefetch budget"));}
-        let Some(wave)=self.index.waves.get(ordinal) else{return Ok(0)};
+        let Some(wave)=self.expected_wave(ordinal) else{return Ok(0)};
         let mut charged=0;let mut visited=BTreeSet::new();let mut bytes=vec![0u8;zar::BLOCK];
         for name in &wave.members{
             if budget.saturating_sub(charged)<zar::BLOCK as u64{break;}
@@ -322,7 +328,7 @@ impl Store {
             if old.is_none() { payloads.entry(fp.clone()).or_insert((path.clone(), md.len())); }
             members.push((name.clone(), fp, md.len(), old));
         }
-        if self.index.locations.len() + members.iter().filter(|(n,_,_,_)| self.location(scope,n).is_none()).count() > MAX_MEMBERS || self.index.waves.len() >= 4096 {
+        if self.index.locations.len() + members.iter().filter(|(n,_,_,_)| self.location(scope,n).is_none()).count() > MAX_MEMBERS {
             return Err(invalid("wave index full"));
         }
         fs::create_dir_all(self.dir())?;
@@ -333,6 +339,20 @@ impl Store {
             ordinal = ordinal.checked_add(1).ok_or_else(|| invalid("wave ordinal overflow"))?;
         };
         let mut next = self.index.clone();
+        for (name, fp, bytes, old) in members {
+            next.locations.insert(format!("{scope}/{name}"), old.unwrap_or_else(|| Location {
+                version: self.index.version.clone(), archive: archive.clone(), entry: format!("p-{fp}"), bytes, sha256: fp,
+            }));
+        }
+        let wave = Wave { signature, scope: scope.into(), programs: programs.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect(), members: names.into_iter().collect(), late_singles };
+        let wave_id=if let Some(n)=next.waves.iter().position(|w|w.signature==wave.signature && w.scope==wave.scope && w.members==wave.members && w.late_singles==wave.late_singles){n}
+            else{if next.waves.len()>=4096{return Err(invalid("wave index full"));}next.waves.push(wave);next.waves.len()-1};
+        if !local_only {
+            if next.visits.len()>=4096{next.visits.remove(0);}
+            next.visits.push(wave_id);
+        }
+        // Refuse a full metadata index before materializing an orphan archive.
+        if serde_json::to_vec(&next).map_err(io::Error::other)?.len() as u64 > MAX_INDEX-64 || !next.valid(&self.index.title,&self.index.version){return Err(invalid("wave index limits"));}
         let mut bytes_written = 0;
         if !payloads.is_empty() {
             let stage = self.dir().join(format!(".wave-stage-{}-{ordinal}", std::process::id()));
@@ -363,13 +383,6 @@ impl Store {
             if result.is_err() { let _ = fs::remove_file(&pending); }
             bytes_written = result?;
         }
-        for (name, fp, bytes, old) in members {
-            next.locations.insert(format!("{scope}/{name}"), old.unwrap_or_else(|| Location {
-                version: self.index.version.clone(), archive: archive.clone(), entry: format!("p-{fp}"), bytes, sha256: fp,
-            }));
-        }
-        let wave = Wave { signature, scope: scope.into(), programs: programs.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect(), members: names.into_iter().collect(), late_singles };
-        if next.waves.last().is_none_or(|w| w.signature != wave.signature || w.scope != wave.scope || w.members != wave.members || w.late_singles!=wave.late_singles) { next.waves.push(wave); }
         self.publish(next)?;
         Ok(bytes_written)
     }
@@ -409,6 +422,29 @@ mod tests {
         fn payload(&self, name: &str, bytes: &[u8]) -> PathBuf {
             let p = self.0.join(name); fs::write(&p, bytes).unwrap(); p
         }
+    }
+    #[test]
+    fn repeat_waves_reuse_definitions_and_keep_the_observed_order(){
+        let f=Fixture::new();let scope=build_scope("driver").unwrap();
+        let a=program_fingerprint(&[1]).unwrap();let b=program_fingerprint(&[2]).unwrap();
+        let path=f.0.join("payload");fs::write(&path,b"shared native member").unwrap();
+        let files=[("binaries/c0000000000000001.pb".into(),path)];
+        let mut store=Store::open(&f.0,"TEST","1").unwrap();
+        store.pack(&[a.clone()],&scope,&files).unwrap();store.pack(&[a.clone(),b],&scope,&files).unwrap();store.pack(&[a.clone()],&scope,&files).unwrap();
+        let store=store.reopen().unwrap();assert_eq!(store.waves().len(),2);assert_eq!(store.index.visits,vec![0,1,0]);
+        assert_eq!(store.expected_wave(2).unwrap().signature,signature(&[a]).unwrap());assert!(store.expected_wave(3).is_none());
+        assert_eq!(fs::read_dir(store.dir()).unwrap().flatten().filter(|e|e.path().extension().is_some_and(|x|x=="zar")).count(),1);
+    }
+    #[test]
+    fn a_full_definition_index_refuses_before_writing_an_orphan_archive(){
+        let f=Fixture::new();let scope=build_scope("driver").unwrap();let a=program_fingerprint(&[1]).unwrap();
+        let path=f.0.join("a");fs::write(&path,b"old").unwrap();
+        let mut store=Store::open(&f.0,"TEST","1").unwrap();store.pack(&[a],&scope,&[("binaries/c0000000000000001.pb".into(),path)]).unwrap();
+        let mut legacy=store.index.clone();legacy.waves=vec![legacy.waves[0].clone();4096];store.publish(legacy).unwrap();
+        let path=f.0.join("b");fs::write(&path,b"new").unwrap();let fp=program_fingerprint(&[2]).unwrap();
+        assert!(store.pack(&[fp],&scope,&[("binaries/c0000000000000002.pb".into(),path.clone())]).is_err());
+        assert_eq!(fs::read(path).unwrap(),b"new");
+        assert_eq!(fs::read_dir(store.dir()).unwrap().flatten().filter(|e|e.path().extension().is_some_and(|x|x=="zar")).count(),1);
     }
     impl Drop for Fixture { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
     fn scope() -> String { build_scope("test card; driver 1; translator 1; native contract 1").unwrap() }

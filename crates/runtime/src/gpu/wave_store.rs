@@ -40,7 +40,7 @@ fn advance(programs:&BTreeSet<String>){
     let mut expected=PREFETCH.lock();let Some(store)=expected.as_ref() else{return};
     let ordinal=EXPECTED.load(Ordering::Relaxed);
     let signature=dsconfig::shader_waves::signature(&programs.iter().cloned().collect::<Vec<_>>()).ok();
-    if store.waves().get(ordinal).is_none_or(|w|w.late_singles || Some(&w.signature)!=signature.as_ref()){
+    if store.expected_wave(ordinal).is_none_or(|w|w.late_singles || Some(&w.signature)!=signature.as_ref()){
         store.drop_hints();*expected=None;return;
     }
     EXPECTED.store(ordinal+1,Ordering::Relaxed);hint(store.clone(),ordinal+1);

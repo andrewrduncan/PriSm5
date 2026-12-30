@@ -149,4 +149,39 @@ mod tests{
         let mut words=marker(i,[7;8]);assert_eq!(parse(&words,[7;8]),Some(i));assert!(parse(&words,[8;8]).is_none());
         words[5]^=1;assert!(parse(&words,[7;8]).is_none());assert!(tagged(&words));
     }
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="six alternating reader pairs over the exact card-proven translation/notes files"]
+    fn isolated_reader_race_includes_file_io(){
+        use std::io::Read;
+        let reference=PathBuf::from(std::env::var_os("PRISM_NOTES_REFERENCE").expect("card-proven .tr"));
+        let metadata=reference.with_extension("notes");
+        let raw=miniz_oxide::inflate::decompress_to_vec(&std::fs::read(&reference).unwrap()).unwrap();
+        let plan=u64::from_le_bytes(raw[8..16].try_into().unwrap());let spec=u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        let original=decode(&raw,plan,spec).unwrap();let packed=std::fs::read(&metadata).unwrap();let short=decode(&packed,plan,spec).unwrap();
+        assert_eq!(short.spirv.len(),WORDS);let scope:[u32;8]=short.spirv[13..21].try_into().unwrap();assert!(parse(&short.spirv,scope).is_some());
+        assert_eq!(metadata_bytes(&raw,original.spirv.len(),&short.spirv).unwrap(),packed,"every non-code byte is identical to the unchanged path");
+        let read=|fast:bool|->Output{
+            if !fast {
+                let bytes=read_file(&reference).unwrap();
+                decode(&miniz_oxide::inflate::decompress_to_vec(&bytes).unwrap(),plan,spec).unwrap()
+            }else{
+                let m=std::fs::symlink_metadata(&metadata).unwrap();assert!(m.is_file() && m.len()<=16<<20);
+                let mut bytes=Vec::new();std::fs::File::open(&metadata).unwrap().take((16<<20)+1).read_to_end(&mut bytes).unwrap();
+                let out=decode(&bytes,plan,spec).unwrap();assert!(parse(&out.spirv,scope).is_some());out
+            }
+        };
+        std::hint::black_box(read(false));std::hint::black_box(read(true));
+        let _=crate::gpu::threadcpu::own_cycles();let mut totals=[0u64;2];
+        for pair in 0..6{
+            for fast in if pair%2==0{[false,true]}else{[true,false]}{
+                let cpu=crate::gpu::threadcpu::own_cycles();let start=std::time::Instant::now();
+                for _ in 0..128{std::hint::black_box(read(fast));}
+                let wall=start.elapsed();let cycles=crate::gpu::threadcpu::own_cycles()-cpu;totals[fast as usize]+=cycles;
+                eprintln!("NOTES_READER pair={} metadata={} reads=128 cpu_cycles={} wall_ns={}",pair+1,fast,cycles,wall.as_nanos());
+            }
+        }
+        eprintln!("NOTES_READER_TOTAL unchanged_cpu_cycles={} metadata_cpu_cycles={} code_bytes={} notes_bytes={}",totals[0],totals[1],std::fs::metadata(&reference).unwrap().len(),packed.len());
+        assert!(totals[1]<totals[0],"the isolated metadata reader must save processor work");
+    }
 }
