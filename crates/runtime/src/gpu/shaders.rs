@@ -9908,14 +9908,20 @@ pub(crate) fn translate_code_for_spec_mode(code: &[u32], code_hash: u64, mut key
     translate_kept(0, &insts, &plan, plan_key, spec_hash, &key_spec.clone(), key_spec)
 }
 
+/// The one program a vertex stage's two halves make, the back half linked at `offset` (`link_fused`).
+pub(crate) fn join_halves(front: &[u32], back: &[u32], offset: u64) -> Result<Vec<rdna::Inst>, String> {
+    let front = rdna::decode_program(front).map_err(|e| e.0.to_string())?;
+    let back = rdna::decode_program(back).map_err(|e| e.0.to_string())?;
+    let mut insts = rdna::pcflow::link_decoded(rdna::pcflow::front_half(&front), &[(offset as i64, &back[..])]).map_err(|e| e.0.to_string())?;
+    rdna::pcflow::branch_to_back_half(&mut insts, offset as u32);
+    Ok(insts)
+}
+
 pub(crate) fn translate_fused_for_spec(front: &[u32], back: &[u32], source: FusedCode, mut spec: Spec, mode: Option<u8>) -> Result<Arc<Translated>, String> {
     if hash_words(front) != source.front || hash_words(back) != source.back || spec.fused_back != source.offset as u32 {
         return Err("fused recipe code or link offset does not match its hashes/spec".into());
     }
-    let front = rdna::decode_program(front).map_err(|e| e.0.to_string())?;
-    let back = rdna::decode_program(back).map_err(|e| e.0.to_string())?;
-    let mut insts = rdna::pcflow::link_decoded(rdna::pcflow::front_half(&front), &[(source.offset as i64, &back[..])]).map_err(|e| e.0.to_string())?;
-    rdna::pcflow::branch_to_back_half(&mut insts, source.offset as u32);
+    let insts = join_halves(front, back, source.offset)?;
     let code_hash = source.hash();
     let how = recipe_mode(code_hash, mode)?;
     let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ salt_of(how);

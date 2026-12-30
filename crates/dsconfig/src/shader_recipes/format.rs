@@ -273,7 +273,7 @@ fn stage(v: &Value) -> Option<Stage> {
         x => {
             let f = obj(x, &["front", "back", "offset"])?;
             let offset = u(f.get("offset")?)?;
-            if offset & 3 != 0 || offset >= 1 << 20 {
+            if offset & 3 != 0 || offset >= MAX_FUSED_OFFSET {
                 return None;
             }
             Some(Fused {

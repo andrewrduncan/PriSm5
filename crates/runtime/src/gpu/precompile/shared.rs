@@ -166,9 +166,56 @@ fn project_bindings(code: &[rdna::Inst], users: u16, base: u16, resources: &[Res
     project_bindings_checked(code,users,base,resources,paged,modes).ok()
 }
 
-fn stage_omission(hash:u64,s:&StageSeen,words:&[u32],vertex:bool)-> &'static str {
-    if s.fused.is_some() { return "fused_stage"; }
-    if super::super::shaders::hash_words(words)!=hash { return "code_hash_mismatch"; }
+type Codes = HashMap<u64, std::sync::Arc<Vec<u32>>>;
+
+/// A stage's program: its words, and for a vertex stage joined from two halves (`FusedCode`) those of
+/// the front half with the back half beside them.
+#[derive(Clone)]
+struct StageCode {
+    hash: u64,
+    words: std::sync::Arc<Vec<u32>>,
+    back: Option<(super::super::shaders::FusedCode, std::sync::Arc<Vec<u32>>)>,
+}
+impl StageCode {
+    fn one(hash: u64, words: std::sync::Arc<Vec<u32>>) -> Self { Self { hash, words, back: None } }
+    fn joined(source: super::super::shaders::FusedCode, front: std::sync::Arc<Vec<u32>>, back: std::sync::Arc<Vec<u32>>) -> Self {
+        Self { hash: source.hash(), words: front, back: Some((source, back)) }
+    }
+    /// The code a recorded stage ran, among a store's programs.
+    fn recorded(hash: u64, s: &StageSeen, codes: &Codes) -> Option<Self> {
+        Some(match s.fused {
+            Some(f) => Self::joined(f, codes.get(&f.front)?.clone(), codes.get(&f.back)?.clone()),
+            None => Self::one(hash, codes.get(&hash)?.clone()),
+        })
+    }
+    /// Whether the words are those the hashes name.
+    fn sound(&self) -> bool {
+        use super::super::shaders::hash_words;
+        match &self.back {
+            Some((f, back)) => f.hash() == self.hash && hash_words(&self.words) == f.front && hash_words(back) == f.back,
+            None => hash_words(&self.words) == self.hash,
+        }
+    }
+    fn insts(&self) -> Option<Vec<rdna::Inst>> {
+        match &self.back {
+            Some((f, back)) => super::super::shaders::join_halves(&self.words, back, f.offset).ok(),
+            None => rdna::decode_program(&self.words).ok(),
+        }
+    }
+    /// How a list names it. None: a back half at a place the format cannot say (before the front half).
+    fn named(&self) -> Option<(wire::Fingerprint, Option<wire::Fused>)> {
+        let words = wire::Fingerprint::of_words(&self.words).ok()?;
+        let Some((f, back)) = &self.back else { return Some((words, None)) };
+        let offset = u32::try_from(f.offset).ok().filter(|o| o & 3 == 0 && *o < wire::MAX_FUSED_OFFSET)?;
+        let back = wire::Fingerprint::of_words(back).ok()?;
+        Some((wire::Fingerprint::fused(words, back, offset).ok()?, Some(wire::Fused { front: words, back, offset })))
+    }
+}
+
+fn stage_omission(s:&StageSeen,code:&StageCode,vertex:bool)-> &'static str {
+    if s.fused.is_some() && !vertex { return "fused_stage"; }
+    if !code.sound() { return "code_hash_mismatch"; }
+    if code.named().is_none() { return "fused_offset"; }
     let exact=s.exact.as_deref().and_then(Spec::from_words);
     if let Some(p)=exact.as_ref() {
         if p.tess!=0 { return "tessellation"; }
@@ -179,7 +226,7 @@ fn stage_omission(hash:u64,s:&StageSeen,words:&[u32],vertex:bool)-> &'static str
             if p.cs_local_size!=[1,1,1] && p.cs_local_size!=[rdna::translate::mesh::NGG_TRI_THREADS,1,1] { return "primitive_local_marker"; }
         }
     }
-    let Ok(code)=rdna::decode_program(words) else { return "program_decode"; };
+    let Some(code)=code.insts() else { return "program_decode"; };
     let modes=match s.mode {
         Some(0)=>vec![(GpuLoads::Cpu,true)],
         Some(1)=>vec![(GpuLoads::Data,true),(GpuLoads::Data,false)],
@@ -189,13 +236,13 @@ fn stage_omission(hash:u64,s:&StageSeen,words:&[u32],vertex:bool)-> &'static str
     let resources=exact.as_ref().map_or(s.resources.as_slice(),|p|p.resources.as_slice());
     project_bindings_checked(&code,s.user_sgprs,if vertex {8}else{0},resources,exact.as_ref().and_then(paged_by_holes).unwrap_or(0),&modes).err().unwrap_or("stage_fields")
 }
-fn graphics_omission(r:&GfxRecipe,codes:&HashMap<u64,std::sync::Arc<Vec<u32>>>)-> &'static str {
-    let Some(words)=codes.get(&r.vs) else { return "missing_vertex_code"; };
-    if stage_record(r.vs,&r.vs_seen,words,true).is_none() { return stage_omission(r.vs,&r.vs_seen,words,true); }
+fn graphics_omission(r:&GfxRecipe,codes:&Codes)-> &'static str {
+    let Some(code)=StageCode::recorded(r.vs,&r.vs_seen,codes) else { return "missing_vertex_code"; };
+    if stage_record(&r.vs_seen,&code,true).is_none() { return stage_omission(&r.vs_seen,&code,true); }
     if r.ps!=0 {
-        let Some(words)=codes.get(&r.ps) else {return "missing_pixel_code";};
         let Some(s)=r.ps_seen.as_ref() else {return "missing_pixel_settings";};
-        if stage_record(r.ps,s,words,false).is_none() {return stage_omission(r.ps,s,words,false);}
+        let Some(code)=StageCode::recorded(r.ps,s,codes) else {return "missing_pixel_code";};
+        if stage_record(s,&code,false).is_none() {return stage_omission(s,&code,false);}
     }
     "graphics_state"
 }
@@ -260,10 +307,11 @@ fn compute_record(
     })
 }
 
-fn stage_record(hash: u64, s: &StageSeen, words: &[u32], vertex: bool) -> Option<wire::Stage> {
-    if s.fused.is_some() || super::super::shaders::hash_words(words) != hash {
+fn stage_record(s: &StageSeen, program: &StageCode, vertex: bool) -> Option<wire::Stage> {
+    if s.fused.is_some() && !vertex || !program.sound() {
         return None;
     }
+    let (named, fused) = program.named()?;
     let exact = s.exact.as_deref().and_then(Spec::from_words);
     // Mesh and tessellation records require their guest register inputs; do not
     // silently turn an incomplete old recipe into an ordinary vertex pipeline.
@@ -289,7 +337,7 @@ fn stage_record(hash: u64, s: &StageSeen, words: &[u32], vertex: bool) -> Option
     } else {
         None
     };
-    let code = rdna::decode_program(words).ok()?;
+    let code = program.insts()?;
     let modes: Vec<_> = match s.mode {
         Some(0) => vec![(GpuLoads::Cpu, true)],
         Some(1) => vec![(GpuLoads::Data, true), (GpuLoads::Data, false)],
@@ -312,7 +360,7 @@ fn stage_record(hash: u64, s: &StageSeen, words: &[u32], vertex: bool) -> Option
         &modes,
     )?;
     Some(wire::Stage {
-        code: wire::Fingerprint::of_words(words).ok()?,
+        code: named,
         users: u8::try_from(s.user_sgprs).ok()?,
         wave64: s.wave64,
         batched: exact.as_ref().is_some_and(|p| p.batched),
@@ -347,7 +395,7 @@ fn stage_record(hash: u64, s: &StageSeen, words: &[u32], vertex: bool) -> Option
         },
         tessellation: 0,
         learned: Some(learned_wire(s.learn)),
-        fused: None,
+        fused,
         primitive,
         bindings,
     })
@@ -355,19 +403,15 @@ fn stage_record(hash: u64, s: &StageSeen, words: &[u32], vertex: bool) -> Option
 
 fn graphics_record(
     r: &GfxRecipe,
-    codes: &HashMap<u64, std::sync::Arc<Vec<u32>>>,
+    codes: &Codes,
     rank: u32,
 ) -> Option<wire::Record> {
-    let vertex = stage_record(r.vs, &r.vs_seen, codes.get(&r.vs)?, true)?;
+    let vertex = stage_record(&r.vs_seen, &StageCode::recorded(r.vs, &r.vs_seen, codes)?, true)?;
     let pixel = if r.ps == 0 {
         None
     } else {
-        Some(stage_record(
-            r.ps,
-            r.ps_seen.as_ref()?,
-            codes.get(&r.ps)?,
-            false,
-        )?)
+        let seen = r.ps_seen.as_ref()?;
+        Some(stage_record(seen, &StageCode::recorded(r.ps, seen, codes)?, false)?)
     };
     let s = r.state;
     Some(wire::Record {
@@ -888,8 +932,8 @@ mod tests {
     fn primitive_stage_keeps_the_ordinary_vertex_local_marker() {
         // Ordinary primitive stages retain the vertex default, not the mesh
         // translator's workgroup width, in the recorded key.
-        let words = [0xbf810000];
-        let h = crate::gpu::shaders::hash_words(&words);
+        let words = vec![0xbf810000];
+        let code = StageCode::one(crate::gpu::shaders::hash_words(&words), words.into());
         let mut spec = Spec::compute([1, 1, 1]);
         spec.stage = rdna::translate::Stage::Vertex;
         spec.user_base = 8;
@@ -897,14 +941,14 @@ mod tests {
         spec.cs_rsrc2 = 1 << 15;
         let mut seen = StageSeen::of(&spec);
         seen.exact = Some(spec.to_words());
-        let record = stage_record(h, &seen, &words, true)
+        let record = stage_record(&seen, &code, true)
             .expect("a recorded ordinary primitive stage must be representable");
         assert_eq!(record.primitive, Some(wire::Primitive { lds_bytes: 512, triangles: false }));
         let mut triangle = spec;
         triangle.cs_local_size = [rdna::translate::mesh::NGG_TRI_THREADS, 1, 1];
         let mut seen = StageSeen::of(&triangle);
         seen.exact = Some(triangle.to_words());
-        assert!(stage_record(h, &seen, &words, true).unwrap().primitive.unwrap().triangles);
+        assert!(stage_record(&seen, &code, true).unwrap().primitive.unwrap().triangles);
     }
 
     /// A list keeps what earlier sessions added, and is left alone where there is nothing new.
