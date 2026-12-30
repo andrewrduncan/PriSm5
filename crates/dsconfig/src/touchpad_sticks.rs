@@ -1,5 +1,5 @@
 //! Controller touch-pad emulation choice shared with the app and its overlay.
-//! Stored in advanced.txt under KEY; the UI owns its row and drawing.
+//! Stored in advanced.txt under KEY; its row is `advanced::TOUCHPAD_STICKS`.
 
 pub const KEY: &str = "touchpad_sticks";
 
@@ -27,19 +27,8 @@ impl Mode {
     }
 }
 
-/// Storage contract only. The app/overlay adds its own setting row.
-pub static SETTING: crate::advanced::Setting = crate::advanced::Setting {
-    id: KEY,
-    name: "Touch pad with the sticks",
-    about: "Hold View or Select to use the sticks as two fingers on the touch pad.",
-    choices: &[
-        crate::advanced::Choice { key: "auto", label: "Automatic" },
-        crate::advanced::Choice { key: "on", label: "On" },
-        crate::advanced::Choice { key: "off", label: "Off" },
-    ],
-    automatic: "auto",
-    systems: &["windows", "linux", "macos"],
-};
+/// The setting, as the app and the panel list it.
+pub use crate::advanced::TOUCHPAD_STICKS as SETTING;
 
 #[cfg(test)]
 mod tests {

@@ -12,7 +12,7 @@
 //! The card is drawn once for a frame height and controller (its words name the controller's
 //! buttons, as the panel's do); each frame only the fingers are put on a copy, and only when they
 //! moved. Colours are the look's (`dsconfig::theme`), at 203 nits in an HDR10 frame. Closed, it
-//! costs a lock-free read a frame.
+//! costs one short lock a frame.
 
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -29,26 +29,8 @@ pub struct State {
 
 /// The state from the runtime side.
 fn state() -> State {
-    standin::state()
-}
-
-/// A stand-in for `touchsticks::state` until the runtime side (branch codex/touch-sticks) lands:
-/// closed, unless `DS_TOUCH_VIEW_DEMO=1`, which shows it open with finger 1 circling over the
-/// pad and finger 2 touching, then lifting, at the right (to see the picture in a running game).
-mod standin {
-    use super::State;
-    use std::sync::OnceLock;
-    use std::time::Instant;
-
-    pub fn state() -> State {
-        static DEMO: OnceLock<Option<Instant>> = OnceLock::new();
-        let Some(t0) = *DEMO.get_or_init(|| (std::env::var("DS_TOUCH_VIEW_DEMO").as_deref() == Ok("1")).then(Instant::now)) else {
-            return State::default();
-        };
-        let t = t0.elapsed().as_secs_f32();
-        let (s, c) = (t * 1.3).sin_cos();
-        State { open: true, fingers: [(0.3 + 0.18 * c, 0.5 + 0.3 * s, false), (0.75, 0.3 + 0.4 * (t * 0.5).fract(), (t * 0.5).fract() < 0.6)] }
-    }
+    let s = crate::touchsticks::state();
+    State { open: s.open, fingers: s.fingers.map(|f| (f.x, f.y, f.down)) }
 }
 
 /// The card's picture.
