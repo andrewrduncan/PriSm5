@@ -26,15 +26,15 @@ The first start of each game after this update takes longer, because its shaders
 - It no longer needs `DS_GTA_SLOT_FIX=1`: about 30 starts without it on our Linux test machine all went through. If yours crashes near the start screen, set it and tell us.
 - It is still slow: about 10 to 11 frames a second in the opening films and about 9 on the boat on an RX 9070 XT.
 - Two causes of stops of about two seconds on the boat are gone: large lighting shaders were built again in play whenever other textures lay in their tables, and handing work to the graphics card could wait for memory. Some stops are left.
-- Ray tracing costs the graphics card less: about 10 ms a frame on the boat in our first measurement.
+- Ray tracing costs the graphics card a little less, about 1 ms a frame.
 - If the picture turns white or people have no faces, the game's files are being read too slowly. We still see that when our test machine's SSD drops to about 50 MB/s for some minutes.
 
 ### Ghost of Yōtei
 
 - With little free memory the picture could stand still for minutes while small shaders waited to be built. It no longer waits.
 - Its shader list has grown from 2,881 to 6,237 entries.
-- One shader of the opening needs about 9 GB of free memory to be built. With less, the opening film crawls; the next version cures that.
-- Known: buildings can vanish or leave trails in motion, flames show strips, and in Performance mode white blocks can appear.
+- One shader of the opening needs about 9 GB of free memory to be built. With less, the opening film crawls. A repair is ready for the next version.
+- Known: buildings can vanish or tear into trails when the camera turns; both are repaired in the next version. Atsu's ponytail can hang in the air behind her, flames show strips, and in Performance mode white blocks can appear.
 
 ### Films and sound
 
