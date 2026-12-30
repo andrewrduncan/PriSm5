@@ -2303,6 +2303,40 @@ mod bench {
             assert_eq!(snapshots[0], snapshots[1], "reader block at {addr:#x}, {n} dwords");
         }
         println!("reader_edges,9,equal");
+        let comparison_base = crate::mem::GUEST_BASE + 0x6d00_0000;
+        let comparison_data: Vec<u32> = (0..32).map(|i| i * 31 + 5).collect();
+        put(comparison_base, &comparison_data);
+        let cases: Vec<Vec<(u64, u64)>> = vec![vec![], vec![(comparison_base, 0)],
+            vec![(comparison_base, 4)], vec![(comparison_base, 32)],
+            vec![(comparison_base, 4), (comparison_base + 28, 12)],
+            vec![(comparison_base + 16, 16), (comparison_base, 12), (comparison_base + 16, 4)]];
+        let mut checked = 0;
+        for reads in &cases {
+            let expected: Vec<u32> = reads.iter().flat_map(|&(a,n)| {
+                let i = ((a - comparison_base)/4) as usize;
+                comparison_data[i..i+(n/4) as usize].iter().copied()
+            }).collect();
+            for length in 0..=expected.len()+2 {
+                let mut wanted = expected.clone();
+                wanted.resize(length, 0xdead_beef);
+                for mismatch in [None, Some(0usize), expected.len().checked_sub(1)] {
+                    let mut words = wanted.clone();
+                    if let Some(i) = mismatch.filter(|&i| i < words.len()) { words[i] ^= 1; }
+                    let answers = [false,true].map(|on| {
+                        super::super::DIRECT_PICKS.with(|c| c.set(on));
+                        super::super::same_words(reads, &words)
+                    });
+                    assert_eq!(answers[0], answers[1], "comparison reads={reads:?} expected_len={length}");
+                    if mismatch.is_none() && length >= expected.len() {
+                        assert_eq!(answers[1], Some(&words[expected.len()..]));
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        super::super::DIRECT_PICKS.with(|c| c.set(true));
+        println!("comparison_cases,{checked},equal");
+
         let mut cache = vec![0u64; 64 * 1024 * 1024 / 8];
         for path in std::env::var("DS_BENCH_DRAWS").expect("DS_BENCH_DRAWS").split(',') {
             let b = std::fs::read(path).unwrap();
@@ -2344,7 +2378,54 @@ mod bench {
                 assert_eq!(a.sgpr_data, b.sgpr_data);
             }
             println!("equal,{ps:016x},{}", draws.len());
-            // Profile the accepted block-reader path of this bundle.
+            // Exact same-loop results, including the order of reads and words, before speed.
+            for d in &draws {
+                set(d);
+                prep(d).unwrap();
+                prep(d).unwrap();
+                let before = STATS[0].load(Ordering::Relaxed);
+                let two = [false, true].map(|on| {
+                    super::super::DIRECT_PICKS.with(|c| c.set(on));
+                    prep(d).unwrap()
+                });
+                assert_eq!(STATS[0].load(Ordering::Relaxed) - before, 2, "equality needs the same lean route");
+                assert!(differences(&two[0], &two[1]).is_empty());
+                assert_eq!(two[0].reads, two[1].reads);
+                assert_eq!(two[0].words, two[1].words);
+                assert_eq!(two[0].data_loads, two[1].data_loads);
+                assert_eq!(two[0].sgpr_data, two[1].sgpr_data);
+                assert_eq!((two[0].addr, two[0].code_hash, two[0].map_gen, two[0].images_gen),
+                           (two[1].addr, two[1].code_hash, two[1].map_gen, two[1].images_gen));
+            }
+            println!("picks_equal,{ps:016x},{}", draws.len());
+            println!("race,program,pair,cold,old_ns,new_ns,count");
+            for cold in [false, true] {
+                for pair in 0..8 {
+                    let mut total = [0u128; 2];
+                    let mut counts = [0u64; 2];
+                    for on in if pair % 2 == 0 { [0, 1] } else { [1, 0] } {
+                        super::super::DIRECT_PICKS.with(|c| c.set(on != 0));
+                        for d in draws.iter().step_by(if cold { 4 } else { 1 }) {
+                            set(d);
+                            prep(d).unwrap();
+                            if cold { evict(&mut cache); }
+                            let before = STATS[0].load(Ordering::Relaxed);
+                            let t0 = std::time::Instant::now();
+                            for _ in 0..if cold { 1 } else { 8 } {
+                                std::hint::black_box(prep(d).unwrap());
+                                counts[on] += 1;
+                            }
+                            total[on] += t0.elapsed().as_nanos();
+                            assert_eq!(STATS[0].load(Ordering::Relaxed) - before, if cold { 1 } else { 8 }, "not served by lean lane");
+                        }
+                    }
+                    assert_eq!(counts[0], counts[1]);
+                    println!("race,{ps:016x},{pair},{},{:.2},{:.2},{}", cold as u8,
+                        total[0] as f64/counts[0] as f64, total[1] as f64/counts[1] as f64, counts[0]);
+                }
+            }
+            super::super::DIRECT_PICKS.with(|c| c.set(false));
+            // Accepted block reader remains enabled in both arms and in this baseline.
             super::super::DIRECT_READER.with(|c| c.set(true));
             println!("parts,program,pair,cold,outer,plan_reader,resources,depth_translation,scalar,result,total_ns,count");
             for pair in 0..8 {

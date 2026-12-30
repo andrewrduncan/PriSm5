@@ -2080,15 +2080,31 @@ fn read_runs(reads: &[(u64, u64)]) -> Vec<ReadRun> {
 }
 
 /// Whether guest memory holds `words` at `reads` (all of it readable); the words left over.
+#[cfg(test)]
+thread_local! { pub(super) static DIRECT_PICKS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
+
 fn same_words<'w>(reads: &[(u64, u64)], words: &'w [u32]) -> Option<&'w [u32]> {
     #[cfg(test)]
     let _words_part = lean::resource_part(18);
+    #[cfg(test)]
+    if !DIRECT_PICKS.with(|c| c.get()) { return same_words_loop::<false>(reads, words); }
+    // The comparison changes no guest state. When relocation is off, every address is
+    // already a host address: one table check covers the whole proof, not one per word.
+    if ::platform::guestspace::table() == 0 {
+        same_words_loop::<true>(reads, words)
+    } else {
+        same_words_loop::<false>(reads, words)
+    }
+}
+
+#[inline]
+fn same_words_loop<'w, const DIRECT: bool>(reads: &[(u64, u64)], words: &'w [u32]) -> Option<&'w [u32]> {
     let mut rest = words;
     for &(a, n) in reads {
         let (want, after) = rest.split_at_checked((n / 4) as usize)?;
         for (j, &w) in want.iter().enumerate() {
             // SAFETY: readable, as the caller checked.
-            if unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * j as u64)) as u64) as *const u32) } != w {
+            if unsafe { std::ptr::read_volatile((if DIRECT { a + 4 * j as u64 } else { ::platform::guestspace::host(a + 4 * j as u64) }) as *const u32) } != w {
                 return None;
             }
         }
