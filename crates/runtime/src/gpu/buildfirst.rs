@@ -409,9 +409,9 @@ fn coordinate() {
 }
 
 /// The builds that hold the title, and those without a proof that they are needed: for the
-/// background lane, however many (`before_play::Why::BackgroundGuess`).
+/// background lane, however many (`before_play::Ahead::is_guess`).
 pub(super) fn split_inventory(jobs:Vec<super::before_play::Ahead>)->(Vec<super::before_play::Ahead>,Vec<super::before_play::Ahead>) {
-    jobs.into_iter().partition(|a|!a.background_only())
+    jobs.into_iter().partition(|a|!a.is_guess())
 }
 
 struct Later {
