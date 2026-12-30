@@ -112,15 +112,19 @@ pub(super) fn object_of(addr: u64) -> Option<(u32, [u32; 3], u32)> {
     current_created(addr).map(|c| (c.rsrc2, c.local, c.modifier))
 }
 
-/// Whether dispatches of the program `code_hash` were recorded.
+/// Whether dispatches of the program `code_hash` were recorded: with a learned spec, or as a version
+/// used (one a list's build served from the start has no other line).
 pub(super) fn recorded(code_hash: u64) -> bool {
-    learned(|m| m.contains_key(&code_hash))
+    learned(|m| m.contains_key(&code_hash)) || USED.lock().as_ref().is_some_and(|m| m.contains_key(&code_hash))
 }
 
 /// The game's list says that the program `h` waits for data, the player's own records do not (yet):
 /// those name the form it no longer runs in, and are passed by for this session.
 fn forget_plain(h: u64) {
     learned(|m| m.remove(&h));
+    if let Some(m) = USED.lock().as_mut() {
+        m.remove(&h);
+    }
     if let Some(m) = EXACT.lock().as_mut() {
         m.retain(|(eh, _), _| *eh != h);
     }
@@ -716,6 +720,7 @@ fn load() {
                 exact.insert((h, exact_id(spec_hash_of(&spec), true)), spec);
             }
         }
+        *USED.lock() = STORE.get().and_then(|p| std::fs::read_to_string(p.with_file_name("shader-used.txt")).ok()).map(|t| used::told(&t));
         let mut codes: HashMap<u64, std::sync::Arc<Vec<u32>>> = HashMap::new();
         if let Some(b) = code_path().and_then(|p| std::fs::read(p).ok()) {
             let (passed, bad);
@@ -2082,6 +2087,24 @@ fn with_simpler(seen: Vec<Seen>) -> Vec<Seen> {
     out
 }
 
+/// The versions dispatches ran by code hash, where a session recorded any (`used::told`).
+static USED: Mutex<Option<HashMap<u64, Vec<Seen>>>> = Mutex::new(None);
+
+/// What to make before play of the versions `seen` of the program `h`: of a program whose uses were
+/// recorded those alone. The store holds every version made, also those a scan ahead read from
+/// descriptors no dispatch had any more: 1,693 of 7,011 in GTA VI's (2026-12-30), for which the next
+/// start waited 247 s. A program without a record of uses keeps all. `DS_BEFORE_PLAY_USED=0`: all do.
+fn worth_a_pause(h: u64, seen: Vec<Seen>) -> Vec<Seen> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_BEFORE_PLAY_USED").ok().as_deref() != Some("0")) {
+        return seen;
+    }
+    match USED.lock().as_ref().and_then(|m| m.get(&h)) {
+        Some(used) => with_simpler(used.clone()),
+        None => seen,
+    }
+}
+
 /// A program's learned compute specs keyed as `run_code` keys them
 /// (`--compile-bench` with `DS_CB_MEMTEST`). `modifier`: its object's (0: not known); of a program
 /// sized in threads both builds, unless its lines say which were used.
@@ -2094,7 +2117,7 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32], modifier: u32) -> Vec<Sp
     // most of its versions still to come. Taken here, so that all formats are seeded before any key.)
     let shared = shared::loading::compute(h, code, 0, modifier, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
     // (Forgotten there: the list knows that the program waits for data, `forget_plain`.)
-    let seen = if recorded(h) { seen } else { Vec::new() };
+    let seen = if recorded(h) { worth_a_pause(h, seen) } else { Vec::new() };
     // (The first seeding of a program counts: with the list's, there, where it has any.)
     super::shaders::seed_formats(h, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
     let mut done: Vec<Spec> = Vec::new();

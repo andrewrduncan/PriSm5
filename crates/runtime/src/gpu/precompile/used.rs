@@ -78,6 +78,36 @@ fn known(text: &str) -> HashSet<u64> {
         .collect()
 }
 
+/// The compute versions `text`'s whole lines name, by code hash: of a program found waiting for
+/// data (a `W` line) those of that form alone, as the store's loading takes them.
+pub(super) fn told(text: &str) -> std::collections::HashMap<u64, Vec<Seen>> {
+    let mut out: std::collections::HashMap<u64, (bool, Vec<Seen>)> = Default::default();
+    for l in text.lines() {
+        let Some((h, line)) = l.strip_prefix("U ").and_then(|l| l.split_once(' ')) else { continue };
+        if u64::from_str_radix(h, 16).ok() != Some(fnv64(line.as_bytes())) {
+            continue;
+        }
+        let waits = line.starts_with("W ");
+        let Some(rest) = line.strip_prefix("K ").or_else(|| line.strip_prefix("W ")) else { continue };
+        let Some(Ok((h, _, spec))) = parse_exact(rest) else { continue };
+        if !local_ok(spec.cs_local_size) || !crate::gpu::tablelearn::serves_here(spec.learn) || waits && !crate::gpu::shaders::known_waiters() {
+            continue;
+        }
+        let e = out.entry(h).or_default();
+        if waits != e.0 {
+            if !waits {
+                continue;
+            }
+            *e = (true, Vec::new());
+        }
+        let s = Seen::told(&spec);
+        if !e.1.contains(&s) {
+            e.1.push(s);
+        }
+    }
+    out.into_iter().map(|(h, e)| (h, e.1)).collect()
+}
+
 /// Appends the versions first used since the last call.
 pub(crate) fn flush() {
     if !on() {
