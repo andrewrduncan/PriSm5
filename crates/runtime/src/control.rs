@@ -1010,7 +1010,11 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             "gputimes" => {
                 // `gputimes on`, `gputimes off`: the GPU's time by shader between the two, a table in
                 // the run's directory (`gpu::exec::gpu_times`).
-                if let Some(t) = gpu::exec::gpu_times(parts.next() != Some("off")) {
+                // (The first line with the size the scene was drawn at meanwhile.)
+                let on = parts.next() != Some("off");
+                let sizes = gpu::present::scene_sizes(on);
+                if let Some(t) = gpu::exec::gpu_times(on) {
+                    let t = t.replacen('\n', &format!("; {sizes}\n"), 1);
                     info!("gpu times at flip {flip}: {}", t.lines().next().unwrap_or(""));
                     if let Some(d) = crate::run_dir() {
                         let _ = std::fs::write(d.join("gputimes.txt"), t);
