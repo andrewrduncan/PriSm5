@@ -1279,10 +1279,25 @@ mod tests {
                 codes.entry(fp).or_insert((h, words));
             }
         }
-        let (mut accepted, mut missing, mut unsupported) = (0, 0, 0);
+        // Apply the same program-wide data-waiter choice as compute(). A stale
+        // plain row is superseded once the list proves that this program waits.
+        let waiters: BTreeSet<_> = book.records().into_iter().filter_map(|r| match &r.recipe {
+            wire::Recipe::Compute(c) if c.waits => Some(c.code), _ => None,
+        }).collect();
+        let use_waiters = crate::gpu::shaders::known_waiters();
+        if use_waiters {
+            for fp in &waiters {
+                if let Some((h, _)) = codes.get(fp) { take_waiter(*h); }
+            }
+        }
+        let (mut accepted, mut missing, mut unsupported, mut superseded) = (0, 0, 0, 0);
         for row in book.records() {
             let ok = match &row.recipe {
                 wire::Recipe::Compute(c) => {
+                    if c.waits != (use_waiters && waiters.contains(&c.code)) {
+                        superseded += 1;
+                        continue;
+                    }
                     let Some((h, words)) = codes.get(&c.code) else { missing += 1; continue };
                     compute_spec(c, words, *h, 0).is_some()
                 }
@@ -1299,8 +1314,8 @@ mod tests {
             };
             if ok { accepted += 1; } else { unsupported += 1; }
         }
-        println!("RECIPIENT: total={} accepted={accepted} missing_code={missing} unsupported={unsupported}", book.len());
-        assert_eq!(accepted + missing + unsupported, book.len());
+        println!("RECIPIENT: total={} accepted={accepted} missing_code={missing} unsupported={unsupported} superseded={superseded}", book.len());
+        assert_eq!(accepted + missing + unsupported + superseded, book.len());
         assert!(accepted > 0, "no portable recipe exercised on this recipient");
     }
 
