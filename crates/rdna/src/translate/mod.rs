@@ -470,6 +470,8 @@ pub struct Spec {
     /// 1) as float), or (compute) the data of every image and buffer store.
     /// The register is a VGPR number, or an SGPR with PROBE_SGPR; with
     /// PROBE_UINT / PROBE_SINT its integer value is converted to float.
+    /// A probed pixel program discards nothing: every covered pixel shows
+    /// its value (0 where the instruction did not run).
     pub probe: Option<(u32, u32)>,
     /// Debugging (compute): (pc, workgroup id): after each execution of the
     /// instruction at pc, the invocations of that workgroup write their

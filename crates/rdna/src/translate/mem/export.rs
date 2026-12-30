@@ -33,8 +33,9 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
         vals.push(v);
     }
     let act = tr.active()?;
-    // Kill inactive fragments at the valid-mask export.
-    if tr.spec.stage == Stage::Fragment && ins.exp_vm() {
+    // Kill inactive fragments at the valid-mask export. (Not in a probed program: what a discarded
+    // fragment computed is often the question, `Spec::probe`.)
+    if tr.spec.stage == Stage::Fragment && ins.exp_vm() && tr.probe_var.is_none() {
         let nact = e(tr.b.logical_not(tr.t.bool_, None, act))?;
         let merge = tr.b.id();
         let kill = tr.b.id();
@@ -150,7 +151,11 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                     e(tr.b.composite_construct(ty, None, [pc, pc, pc, pc]))?
                 };
             }
-            tr.guarded(act, &mut |tr| ok(tr.b.store(var, v, None, [])))?;
+            if tr.probe_var.is_some() {
+                ok(tr.b.store(var, v, None, []))?;
+            } else {
+                tr.guarded(act, &mut |tr| ok(tr.b.store(var, v, None, [])))?;
+            }
         }
         8 => {
             if en & 1 != 0 {
