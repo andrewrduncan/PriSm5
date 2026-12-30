@@ -519,8 +519,8 @@ mod tests {
         // Later uses: refused without a new try, thus without the wait at the door.
         assert!((0..50).all(|_| refused(build(0x71))));
         assert_eq!(tries.get(), 1);
-        // More memory, but not enough for this one: still no try.
-        free.store(8 << 30, std::sync::atomic::Ordering::Release);
+        // More memory, but not enough for this one (each system's own floor): still no try.
+        free.store(live_floor(1_662_958, true) - 1, std::sync::atomic::Ordering::Release);
         assert!(refused(build(0x71)));
         assert_eq!(tries.get(), 1);
         // Another pipeline is asked for itself.
