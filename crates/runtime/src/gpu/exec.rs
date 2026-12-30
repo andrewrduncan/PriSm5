@@ -7122,8 +7122,10 @@ fn compute_pipe(p: &Prepared) -> Result<Pipe, String> {
     if r.is_ok() {
         let key = push_key(p.tr.key, push_fits_tr(&p.tr));
         super::pipeuse::note_with(key, || super::precompile::used::compute(key, &p.tr.0));
-    } else if r.as_ref().is_err_and(|e| super::admission::is_deferred(e)) {
-        super::precompile::used::wanted(push_key(p.tr.key, push_fits_tr(&p.tr)), &p.tr.0);
+    } else if let Some(e) = r.as_ref().err().filter(|e| super::admission::is_deferred(e)) {
+        let key = push_key(p.tr.key, push_fits_tr(&p.tr));
+        super::admission::note_refused(key, e);
+        super::precompile::used::wanted(key, &p.tr.0);
     }
     r
 }
@@ -7194,6 +7196,9 @@ fn compute_pipe_with(tr: &std::sync::Arc<super::shaders::Translated>, addr: u64,
     let key = push_key(tr.key, push_mode);
     if let Some(x) = PIPES.lock().as_ref().and_then(|m| m.get(&key)) {
         return Ok(x.pipe);
+    }
+    if dispatch {
+        super::admission::still_refused(key)?;
     }
     let (mine, flight) = {
         let mut g = PIPE_FLIGHTS.lock();
