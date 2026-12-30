@@ -2257,7 +2257,7 @@ mod bench {
     }
 
     thread_local! {
-        static RESOURCE: Cell<[[u64; 2]; 13]> = const { Cell::new([[0; 2]; 13]) };
+        static RESOURCE: Cell<[[u64; 2]; 19]> = const { Cell::new([[0; 2]; 19]) };
     }
     pub(super) fn profiling() -> bool { PROFILE.with(|p| p.borrow().is_some()) }
     pub(super) fn resource_note(k: usize, ns: u64) {
@@ -2350,14 +2350,14 @@ mod bench {
             for pair in 0..8 {
                 for cold in if pair % 2 == 0 { [false,true] } else { [true,false] } {
                     let mut sum = [0u64; 6];
-                    let mut detail = [[0u64; 2]; 13];
+                    let mut detail = [[0u64; 2]; 19];
                     let mut elapsed = 0u128;
                     let mut count = 0;
                     for d in draws.iter().step_by(4) {
                         set(d);
                         prep(d).unwrap();
                         if cold { evict(&mut cache); }
-                        RESOURCE.with(|c| c.set([[0; 2]; 13]));
+                        RESOURCE.with(|c| c.set([[0; 2]; 19]));
                         PROFILE.with(|p| *p.borrow_mut() = Some((std::time::Instant::now(), [0; 6])));
                         let start = std::time::Instant::now();
                         let p = prep(d).unwrap();

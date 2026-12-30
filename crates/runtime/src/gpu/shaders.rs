@@ -1804,6 +1804,8 @@ impl<'a> Reader<'a> {
     /// What decides the picks of all of a stage's tables beside the records' words (`PickGroup`):
     /// its leaves' values. None: one cannot be read.
     fn group_key(&mut self, g: &'a PickGroup, plan_key: u64, user: &[u32]) -> Option<Vec<u64>> {
+        #[cfg(test)]
+        let _key_part = lean::resource_part(13);
         let unread = self.unread.len();
         let mut k = Vec::with_capacity(g.leaves.len() + 1);
         k.push(plan_key);
@@ -1827,7 +1829,11 @@ impl<'a> Reader<'a> {
     fn group_known(&mut self, key: &Vec<u64>, hash: u64) -> Option<Arc<GroupPicks>> {
         use std::sync::atomic::Ordering::Relaxed;
         group_note(0);
+        #[cfg(test)]
+        let lookup_part = lean::resource_part(14);
         let m = GROUP_PICKS[(hash >> 60) as usize].lock().map.get(&hash).cloned()?;
+        #[cfg(test)]
+        drop(lookup_part);
         if m.read.key != *key {
             return None;
         }
@@ -1835,6 +1841,8 @@ impl<'a> Reader<'a> {
             GROUP_STATS[2].fetch_add(1, Relaxed);
             return None;
         }
+        #[cfg(test)]
+        let _replay_part = lean::resource_part(15);
         self.reads.extend_from_slice(&m.read.reads);
         self.words.extend_from_slice(&m.read.words);
         // (Written once a frame and entry: the line is shared.)
@@ -1850,6 +1858,8 @@ impl<'a> Reader<'a> {
     /// looked up once (`tune picks_span`): draws of GTA VI name their textures in ~150 words
     /// apart from each other, and asking for each was a sixth of its graphics thread.
     fn picks_unchanged(&mut self, m: &RecordPicks) -> bool {
+        #[cfg(test)]
+        let _validation_part = lean::resource_part(16);
         if !super::tune::picks_span() || super::tune::fast_read() != 1 {
             return self.unchanged(&m.reads, &m.words);
         }
@@ -1858,7 +1868,11 @@ impl<'a> Reader<'a> {
             let reads = &m.reads[at..r.end];
             at = r.end;
             let n: usize = reads.iter().map(|r| (r.1 / 4) as usize).sum();
+            #[cfg(test)]
+            let mapping_part = lean::resource_part(17);
             let clear = self.readable(r.lo, r.hi - r.lo) && self.fwd.clear_of(r.lo, r.hi);
+            #[cfg(test)]
+            drop(mapping_part);
             let same = clear.then(|| same_words(reads, words));
             // (A copy recorded meanwhile: asked word by word.)
             match same {
@@ -2067,6 +2081,8 @@ fn read_runs(reads: &[(u64, u64)]) -> Vec<ReadRun> {
 
 /// Whether guest memory holds `words` at `reads` (all of it readable); the words left over.
 fn same_words<'w>(reads: &[(u64, u64)], words: &'w [u32]) -> Option<&'w [u32]> {
+    #[cfg(test)]
+    let _words_part = lean::resource_part(18);
     let mut rest = words;
     for &(a, n) in reads {
         let (want, after) = rest.split_at_checked((n / 4) as usize)?;
