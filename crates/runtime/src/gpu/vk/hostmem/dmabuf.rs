@@ -148,6 +148,9 @@ fn create(ptr: u64, size: u64) -> Result<OwnedFd, String> {
 /// 256 there too since 2026-12-30 when direct memory is imported once (`dmempool`): it stays
 /// imported to the end, so small chunks give nothing back, and each costs every submission about
 /// 0.2 us (RX 9070 XT, no title: 336 imports 69 us a call, 42 imports 10 us, none 3 us).
+/// GTA VI's boat: 92 to 97 ms a frame against 108 and 111 with 32 (medians). In one start of about
+/// fifteen with 256 the skin of both faces was missing for a film, cause open and not shown to be
+/// the size; `DS_DMABUF_CHUNK_MIB=32` is the way back.
 /// Never over the kernel's limit on one dma-buf (`size_limit`): every chunk would be refused.
 pub fn chunk_bytes() -> u64 {
     static C: OnceLock<u64> = OnceLock::new();
