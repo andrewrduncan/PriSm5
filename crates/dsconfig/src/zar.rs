@@ -98,6 +98,40 @@ fn note_read(i: u64, stored: usize) {
     }
 }
 
+/// `DS_ZAR_READ_AHEAD` (1; a startup switch): 0 tells the system to read only what is asked for of an
+/// archive. It reads ahead of every read otherwise, on btrfs up to 4 MiB, though the loader knows the
+/// pieces it needs: GTA VI asked for 11.8 GiB on the way to the boat and the drive delivered 26.5, on
+/// a drive that gave 50 MiB/s then.
+fn reads_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_ZAR_READ_AHEAD").ok().as_deref() != Some("0"))
+}
+
+/// A handle for the archive's pieces.
+fn open_for_pieces(path: &Path) -> io::Result<File> {
+    let f = File::open(path)?;
+    if !reads_ahead() {
+        only_what_is_asked(&f);
+    }
+    Ok(f)
+}
+
+/// The system reads nothing ahead through this handle (a hint, Linux only: refused, it goes on as before).
+fn only_what_is_asked(f: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" { fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32; }
+        const RANDOM: i32 = 1;
+        unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, RANDOM) == 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = f;
+        false
+    }
+}
+
 /// `DS_ZAR_ORDER=<file>` (diagnosis): the order the archive is read in, for a race of ways of reading:
 /// 24 bytes a read, little endian: microseconds since the first, place in the file, length. Numbers
 /// only, nothing of what was read.
@@ -515,7 +549,8 @@ impl ZarArchive {
             path: path.to_path_buf(),
             size,
             modified: md.modified().ok(),
-            handles: Mutex::new(vec![f]),
+            // (Not this one: it read the headers without the hint `open_for_pieces` gives.)
+            handles: Mutex::new(vec![]),
             data_off: sec[0].0,
             data_size: sec[0].1,
             records,
@@ -590,7 +625,7 @@ impl ZarArchive {
         let h = self.handles.lock().unwrap().pop();
         let h = match h {
             Some(h) => h,
-            None => File::open(&self.path)?,
+            None => open_for_pieces(&self.path)?,
         };
         let started = std::time::Instant::now();
         let r = f(&h);
@@ -1970,6 +2005,22 @@ mod order_tests {
         let seen: Seen<2> = Seen([const { std::sync::atomic::AtomicU64::new(0) }; 2]);
         let told: Vec<bool> = [0, 63, 64, 63, 127, 0, 128, 128].into_iter().map(|i| seen.again(i)).collect();
         assert_eq!(told, [false, false, false, true, false, true, false, false], "128 is past the bits");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_handle_that_reads_nothing_ahead_reads_the_same() {
+        let path = std::env::temp_dir().join(format!("prism5-no-ahead-{}", std::process::id()));
+        let data: Vec<u8> = (0..1u32 << 18).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let f = File::open(&path).unwrap();
+        assert!(only_what_is_asked(&f), "the hint is taken");
+        for (at, len) in [(0usize, 65536usize), (65536, 30000), (5000, 10), (200_001, 62_000)] {
+            let mut out = vec![0u8; len];
+            SeekReadExact::seek_read_exact(&f, &mut out, at as u64).unwrap();
+            assert!(out == data[at..at + len], "{at}+{len}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
