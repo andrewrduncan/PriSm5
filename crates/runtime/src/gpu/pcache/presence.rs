@@ -331,6 +331,16 @@ mod tests {
         std::fs::write(&c.journal,text).unwrap();
     }
     #[test]
+    fn an_unchecked_native_file_cannot_certify_the_current_translation() {
+        let f = fixture();
+        pipeline(&f.c, 1);
+        // The file is well framed and belongs to this driver. Its own fingerprint
+        // still says nothing about the output of the translator running now.
+        let (keys, _, _) = scan(&f.c, &HashMap::new()).unwrap();
+        assert!(keys.is_empty(), "directory discovery must not attest current shader output");
+    }
+
+    #[test]
     fn a_draws_finished_pipeline_does_not_need_a_whole_program_receipt() {
         let f=fixture(); pipeline(&f.c,1); pipeline(&f.c,2);
         let legacy=crate::gpu::before_play::parse_record(&std::fs::read_to_string(&f.c.journal).unwrap(),&f.c.head);
