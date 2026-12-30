@@ -29,7 +29,7 @@ A frame rate belongs to its machine and scene. Don't compare it with another row
 
 The screenshots are captures of PriSm5's own game window.
 
-**Which build.** Unmarked games were tested with what is in the current release, 0.2.11, or older builds.
+**Which build.** Unmarked games were tested with what is in the current release, 0.2.12, or older builds.
 
 - **†** was tested on development builds that are ahead of `main`. Until their fixes reach `main`, these games may not get as far for you.
 

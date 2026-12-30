@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.12
+
+An important fix for Windows. If you play on Windows, please skip 0.2.11 and use this version.
+
+### Windows
+
+- **Your saved games are found again.** 0.2.11 looked for every game's saves in the wrong folder, so games started as if you had never played. Your saves were not changed. The same mistake gave games the wrong region, add-on folder and shader list.
+- Did you play with 0.2.11 on Windows? What you saved then is in the folder `saves/1/PPSA01341`, whatever the game. Keep a copy of it before you move anything out of there.
+
+### Known problem on Windows
+
+- Demon's Souls lost the graphics card once in our 0.2.11 tests on Windows (RX 9070 XT), during the opening fight. It did not happen again in the starts since, and we do not know the cause yet. If it happens to you, please tell us your graphics card.
+
+### All systems
+
+- Ghost of Yōtei: houses no longer tear apart while the picture moves. Hair can still drag behind.
+- Work is handed to AMD graphics cards in fewer pieces on Linux. If your system limits this, the log names the command that lifts the limit.
+
 ## 0.2.11
 
 Games now build their shaders before you play instead of while you play, and a controller without a touch pad can play the PS5's touch pad.
