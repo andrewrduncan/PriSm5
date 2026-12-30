@@ -11,6 +11,8 @@
 //!    may reach other memory next time),
 //! 3. does the access as the instruction would, its offset folded in,
 //! 4. and branches back.
+//! Where an island's room runs low, only a jump goes there, to a thunk in memory of its own
+//! ([`crate::rt::Rooms`]): how many accesses a title has patched is not bounded by the room.
 //! It changes no flags, and only x23 among the registers (which translated code never uses).
 //! Instructions that never touch relocated memory are never patched: a title that maps nothing
 //! there runs exactly the code it ran before.
@@ -188,8 +190,18 @@ pub fn thunk(acc: &Access, at: u64, back: u64, table: u64, shift: u32) -> Vec<u3
         add_const(&mut a, acc.rn, acc.rn, acc.writeback);
     }
     let here = at + 4 * a.len() as u64;
-    a.emit(branch(here, back).expect("a thunk within a branch's reach of its access"));
+    match branch(here, back) {
+        Some(b) => a.emit(b),
+        // (Out of a branch's reach: the address is done with, its register free.)
+        None => a.code.extend(jump(back)),
+    }
     a.code
+}
+
+/// A jump to anywhere, through the register thunks compute the address in: `ldr x23, #8`,
+/// `br x23`, the address.
+pub fn jump(to: u64) -> [u32; 4] {
+    [0x5800_0040 | EA, 0xd61f_0000 | EA << 5, to as u32, (to >> 32) as u32]
 }
 
 /// `b` from `from` to `to`, if in reach.

@@ -16104,12 +16104,12 @@ fn pending_for(keys: &[super::images::ImageKey]) -> bool {
 /// case is known: `single_register_check` counts where a recognised pass's colour differs; for
 /// textures `tune single_clears` takes the pass's colour (`Images::single_colour`).
 fn dcc_clear_color(code: u32, format: hal::Format, words: [u32; 2]) -> Result<Option<hal::ClearColor>, String> {
-    let f = |v: [f32; 4]| Some(hal::ClearColor::Float(v));
+    let f = |rgb, alpha| Some(super::images::clear_ones(format, rgb, alpha));
     match code {
-        0x00 => Ok(f([0.0, 0.0, 0.0, 0.0])),
-        0x40 => Ok(f([0.0, 0.0, 0.0, 1.0])),
-        0x80 => Ok(f([1.0, 1.0, 1.0, 0.0])),
-        0xC0 => Ok(f([1.0, 1.0, 1.0, 1.0])),
+        0x00 => Ok(f(false, false)),
+        0x40 => Ok(f(false, true)),
+        0x80 => Ok(f(true, false)),
+        0xC0 => Ok(f(true, true)),
         0xFF => Ok(None),
         // 0x10: a clear to one colour whose first texel also lies in each block of the surface. The
         // registers hold that colour, so it is taken from them as for 0x20. Unreal clears its decal

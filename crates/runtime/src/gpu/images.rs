@@ -4056,6 +4056,24 @@ pub fn clear_word_color(format: hal::Format, words: [u32; 2]) -> Option<hal::Cle
     })
 }
 
+/// The colour of a DCC clear code whose components are 0 or 1 (`rgb`, `alpha`) in an image of
+/// `format`. In an integer image 1 is the component's largest value, as the hardware has it and
+/// as the bits of a normalised target seen through such an image are.
+pub fn clear_ones(format: hal::Format, rgb: bool, alpha: bool) -> hal::ClearColor {
+    use hal::{ClearColor as C, Format as F};
+    let on = |c: usize| if c == 3 { alpha } else { rgb };
+    let bits = |c: usize| host_fields(format).map_or(32, |f| f[c].1);
+    match format {
+        F::R8_UINT | F::R16_UINT | F::R32_UINT | F::R8G8_UINT | F::R16G16_UINT | F::R32G32_UINT | F::R8G8B8A8_UINT | F::R16G16B16A16_UINT | F::R32G32B32A32_UINT | F::A2B10G10R10_UINT_PACK32 => {
+            C::Uint(std::array::from_fn(|c| if on(c) && bits(c) != 0 { u32::MAX >> (32 - bits(c)) } else { 0 }))
+        }
+        F::R8_SINT | F::R16_SINT | F::R32_SINT | F::R8G8_SINT | F::R16G16_SINT | F::R32G32_SINT | F::R8G8B8A8_SINT | F::R16G16B16A16_SINT | F::R32G32B32A32_SINT => {
+            C::Sint(std::array::from_fn(|c| if on(c) && bits(c) != 0 { i32::MAX >> (32 - bits(c)) } else { 0 }))
+        }
+        _ => C::Float(std::array::from_fn(|c| on(c) as u32 as f32)),
+    }
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;
@@ -4073,6 +4091,18 @@ mod layout_tests {
         // The word an RGBA8 fill of opaque red repeats is that texel's colour.
         let c = texel_of_word(texel_bytes(F::R8G8B8A8_UNORM), 0xFF00_00FF).and_then(|t| clear_word_color(F::R8G8B8A8_UNORM, t));
         assert_eq!(c, Some(hal::ClearColor::Float([1.0, 0.0, 0.0, 1.0])));
+    }
+
+    /// The bits a clear code leaves are the same through the integer image a display buffer may
+    /// have been first seen as and through its own format.
+    #[test]
+    fn a_clear_to_ones_sets_every_bit_of_an_integer_image() {
+        use hal::ClearColor as C;
+        assert_eq!(clear_ones(F::A2B10G10R10_UINT_PACK32, true, true), C::Uint([1023, 1023, 1023, 3]));
+        assert_eq!(clear_ones(F::A2B10G10R10_UINT_PACK32, false, true), C::Uint([0, 0, 0, 3]));
+        assert_eq!(clear_ones(F::R32G32B32A32_UINT, true, false), C::Uint([u32::MAX, u32::MAX, u32::MAX, 0]));
+        assert_eq!(clear_ones(F::R8G8B8A8_SINT, true, true), C::Sint([127; 4]));
+        assert_eq!(clear_ones(F::A2R10G10B10_UNORM_PACK32, true, false), C::Float([1.0, 1.0, 1.0, 0.0]));
     }
 
     #[test]
@@ -4485,6 +4515,18 @@ pub struct Surface {
     pub clear: [u32; 2],
     /// Samples the draw renders it with (PA_SC_AA_CONFIG, `tune msaa_real`; else 1).
     pub samples: u8,
+}
+
+/// The image shown for a display buffer (`Images::rendered_at`).
+#[derive(Clone, Copy)]
+pub struct Rendered {
+    pub image: hal::Image,
+    /// The image's own format: that of whatever used its memory first.
+    pub format: hal::Format,
+    /// The format the title last drew it in, where that is another.
+    pub drawn: Option<hal::Format>,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// A fast clear found pending for an image: its metadata and clear values.
@@ -9290,6 +9332,8 @@ pub struct Images {
     /// Depth images made with a stencil plane for a surface without (`stencil_beside`), until one
     /// with stencil is bound: what its memory holds is not in the plane yet (`depth_to_join`).
     plain_made: std::collections::HashSet<ImageKey>,
+    /// Colour images last drawn to in another format than their own (an alias, `alias`): that one.
+    drawn_as: HashMap<ImageKey, hal::Format>,
     /// Images the presenter was given (`rendered_at`): it uses them after the lock is let go, with no
     /// batch open and none counted, so none may be replaced under it (`promote_image`).
     shown: super::fx::Set<ImageKey>,
@@ -15346,7 +15390,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, applied_fills: Default::default(), clear_stamps: HashMap::default(), layer_stores: Default::default(), first_clears: Default::default(), plain_made: Default::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default(), depth_mem: HashMap::default() }
+        Images { qp, applied_fills: Default::default(), clear_stamps: HashMap::default(), layer_stores: Default::default(), first_clears: Default::default(), plain_made: Default::default(), drawn_as: HashMap::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default(), depth_mem: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -22660,6 +22704,7 @@ impl Images {
         self.copied.remove(key);
         self.rewritten.remove(key);
         self.plain_made.remove(key);
+        self.drawn_as.remove(key);
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
         IMAGE_BYTES.fetch_sub(img.bytes, std::sync::atomic::Ordering::Relaxed);
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -22765,6 +22810,13 @@ impl Images {
         };
         if s.stencil_base != 0 && !self.plain_made.is_empty() {
             self.plain_made.remove(&k);
+        }
+        if s.format == k.format {
+            if !self.drawn_as.is_empty() {
+                self.drawn_as.remove(&k);
+            }
+        } else if !is_depth(k.format) {
+            self.drawn_as.insert(k, s.format);
         }
         if !is_depth(k.format) {
             let n = TARGET_STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -23726,7 +23778,7 @@ impl Images {
     /// size first (the title draws a display buffer at another size after
     /// it changes its display mode, and the larger image of the old size
     /// stays at the address, no longer drawn), else the largest.
-    pub fn rendered_at(&mut self, base: u64, size: Option<(u32, u32)>) -> Option<(hal::Image, hal::Format, u32, u32)> {
+    pub fn rendered_at(&mut self, base: u64, size: Option<(u32, u32)>) -> Option<Rendered> {
         #[cfg(target_os = "linux")]
         if lease::base_reserved(base) {
             crate::error!("presentation reached an externally owned image");
@@ -23764,7 +23816,7 @@ impl Images {
         i.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
         let (image, k) = (i.image, i.key);
         self.shown.insert(k);
-        Some((image, k.format, k.width, k.height))
+        Some(Rendered { image, format: k.format, drawn: self.drawn_as.get(&k).copied(), width: k.width, height: k.height })
     }
 
     /// Reads mip 0 / layer 0 of a color image back (tightly packed texels).
@@ -26117,6 +26169,35 @@ mod promote_tests {
         assert_eq!(v.iter().map(|c| (c.src_subresource.layer_count, c.extent.depth, c.extent.width)).collect::<Vec<_>>(), [(1, 8, 64), (1, 4, 32), (1, 2, 16)]);
         let a = whole_copy(&key(0, 6, 2, false));
         assert_eq!(a.iter().map(|c| (c.src_subresource.layer_count, c.extent.depth, c.extent.height)).collect::<Vec<_>>(), [(6, 1, 32), (6, 1, 16)]);
+    }
+
+    /// Two display buffers registered alike, one of whose images was first seen as integers (a
+    /// title's T# of its memory): drawn to alike, both are shown alike. Silent Hill's strobe,
+    /// 2026-12-30: every other frame with red and blue traded, through an integer format.
+    #[test]
+    fn buffers_drawn_alike_are_shown_alike_whatever_saw_them_first() {
+        use super::super::present::shown_format;
+        use hal::Format as F;
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let own = F::A2R10G10B10_UNORM_PACK32;
+        let target = |base| Surface { base, format: own, width: 64, height: 32, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0, 0], samples: 1 };
+        let shown = [(0x7300_0000, F::A2B10G10R10_UINT_PACK32), (0x7400_0000, own)].map(|(base, first)| {
+            let k = ImageKey { format: first, ..key(base, 1, 1, false) };
+            #[cfg(gpu_vulkan)]
+            let mem = super::super::slab::Mem::test_empty();
+            #[cfg(gpu_metal)]
+            let mem = Default::default();
+            im.map_insert(k, Image { image: hal::Image::default(), key: k, views: HashMap::default(), gpu_written: false, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes: 1, used: UseStamp::new(0) });
+            assert_eq!(im.surface_image(&target(base)), Ok(k), "the image there is drawn to, no second one made");
+            let r = im.rendered_at(base, Some((64, 32))).unwrap();
+            assert_eq!(r.format, first);
+            shown_format(r.format, r.drawn, Some(own)).unwrap_or(r.format)
+        });
+        assert_eq!(shown, [own; 2]);
+        // Drawn to in its own format again, or gone, nothing of it is kept.
+        let k = ImageKey { format: F::A2B10G10R10_UINT_PACK32, ..key(0x7300_0000, 1, 1, false) };
+        assert_eq!(im.surface_image(&Surface { format: k.format, ..target(k.base) }), Ok(k));
+        assert!(im.drawn_as.is_empty());
     }
 
     /// The presenter keeps the handle past the lock: an image it was given is neither named nor

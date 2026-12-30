@@ -128,8 +128,6 @@ fn hook_named(name: &str) -> Option<(Hook, &'static str)> {
         "gtaslots::missing_item" => return Some((crate::gtaslots::missing_item, "gtaslots")),
         "nbasize::settings_made" => return Some((crate::nbasize::settings_made, "nbasize")),
         "gtasize::scales_set" => return Some((crate::gtasize::scales_set, "gtasize")),
-        "uerange::allocator_made" => return Some((crate::uerange::allocator_made, "uerange")),
-        "uerange::constants_stored" => return Some((crate::uerange::constants_stored, "uerange")),
         _ => return None,
     };
     Some((f, "dispmode"))
@@ -157,6 +155,7 @@ extern "C" fn patch_event(cpu: *mut Cpu, arg: u64) {
     match arg & 0xff {
         recomp::patches::event::IDLE => crate::jobidle::idle(),
         recomp::patches::event::WORK => crate::jobidle::work(),
+        recomp::patches::event::UNREAL_RANGE => crate::uerange::start_loaded(unsafe { &mut (*cpu).gpr[(arg >> 8) as usize & 15] }),
         recomp::patches::event::HOOK => {
             let Some(Some((f, _))) = HOOKS.get().and_then(|h| h.get((arg >> 8) as usize)) else { return };
             let cpu = unsafe { &mut *cpu };
@@ -177,15 +176,16 @@ pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
     let t = std::time::Instant::now();
     let img = recomp::image::Image::from_file(elf.to_vec()).map_err(|e| format!("{name}: {e}"))?;
     let file_name = std::path::Path::new(name).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-    let (patches, report) = match TITLE.get().and_then(Option::as_ref) {
+    let (mut patches, mut report) = match TITLE.get().and_then(Option::as_ref) {
         Some(title) => recomp::patches::Applied::for_module(title, &file_name, &img),
         None => Default::default(),
     };
-    for l in &report {
-        crate::info!("{name}: {l}");
-    }
     if patches.call_sites().next().is_some() {
         crate::jobidle::enable();
+    }
+    report.extend(patches.find_unreal_ranges(&file_name, &img));
+    for l in &report {
+        crate::info!("{name}: {l}");
     }
     let tk = translator_key();
     // (The patches applied are part of what the translation depends on.)
@@ -303,6 +303,12 @@ thread_local! {
     static GUEST: RefCell<Option<Guest>> = const { RefCell::new(None) };
 }
 
+/// What a title's stack has above its first use. A call into the host reads ten stack arguments,
+/// whatever the function takes (`recomp::native`): 96 bytes from the stack pointer, read past the
+/// stack's end when the thread's first function jumps to one (AvPlayer's at the end of a movie in
+/// Street Fighter 6, with 64 here).
+const ABOVE: u64 = 256;
+
 /// Makes this thread able to run title code: its `Cpu` with thread pointer `tp` and a stack
 /// for the title of `stack` bytes (its own mapping, a guard page below).
 pub fn enter_thread(tp: u64, stack: u64) {
@@ -314,7 +320,14 @@ pub fn enter_thread(tp: u64, stack: u64) {
     let top = base as u64 + guard + stack;
     let mut lookup = recomp::rt::new_lookup();
     let mut cpu = Box::new(Cpu { fs_base: tp, ..Default::default() });
-    cpu.gpr[4] = top - 64;
+    cpu.gpr[4] = top - ABOVE;
+    // The frame the thread's first function saves: the last one, without a caller. A title that
+    // walks its frames ends where a return address is 0 (Street Fighter 6 records the callers of
+    // its allocations so; with rbp 0 it read the frame at address 0).
+    let last = ::platform::guestspace::host(top - 32) as *mut [u64; 2];
+    // SAFETY: inside the stack, above its first use.
+    unsafe { last.write([0, 0]) };
+    cpu.gpr[5] = top - 32;
     cpu.interp = recomp::interp::entry as *const () as u64;
     cpu.patch = patch_event as *const () as u64;
     cpu.resolve = recomp::rt::resolve as *const () as u64;
@@ -392,4 +405,21 @@ pub unsafe fn fix_fault(sig: i32, ctx: *mut libc::c_void) -> bool {
         }
     }
     sig == libc::SIGBUS && unsafe { recomp::rt::fix_unaligned(ctx) }
+}
+
+#[test]
+fn a_threads_stack_ends_above_what_a_call_to_the_host_reads() {
+    std::thread::spawn(|| {
+        enter_thread(0, 1 << 20);
+        let (rsp, rbp) = unsafe { ((*recomp::native::current()).gpr[4], (*recomp::native::current()).gpr[5]) };
+        let end = GUEST.with(|g| g.borrow().as_ref().map(|g| g.stack.base + g.stack.len as u64)).unwrap();
+        assert_eq!(rsp % 16, 0);
+        // (The return address pushed, then ten arguments.)
+        assert!(rsp - 8 + 96 <= end);
+        // Its last frame: no caller, inside the stack, above its first use.
+        assert!(rbp > rsp && rbp + 16 <= end);
+        assert_eq!(unsafe { *(rbp as *const [u64; 2]) }, [0, 0]);
+    })
+    .join()
+    .unwrap();
 }

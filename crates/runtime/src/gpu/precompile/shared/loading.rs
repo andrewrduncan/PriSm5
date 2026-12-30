@@ -4,13 +4,9 @@ use super::*;
 use std::sync::{Arc, OnceLock};
 
 // Reviewed declarative inputs only; the bounded reader verifies their transport.
-const SHIPPED: &[(&str, &str, &[u8])] = &[
-    ("PPSA38500", "01.002.001", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA38500/01.002.001.jsonl.zst"))),
-    ("PPSA01342", "01.007.000", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA01342/01.007.000.jsonl.zst"))),
-    ("PPSA28416", "01.003.001", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA28416/01.003.001.jsonl.zst"))),
-    ("PPSA26344", "02.002.000", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA26344/02.002.000.jsonl.zst"))),
-    ("PPSA31246", "01.310.000", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shader-recipes/PPSA31246/01.310.000.jsonl.zst"))),
-];
+// (Every list in assets/shader-recipes, by the build script: a new one needs no line here.
+// `--update-shader-recipes` makes them.)
+const SHIPPED: &[(&str, &str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/shader_recipes.rs"));
 
 #[derive(Default)]
 struct Catalog {
@@ -1261,6 +1257,68 @@ mod tests {
         assert_eq!(different, 0);
         assert!(samples > 0);
     }
+    /// Recipient-side acceptance, using only explicit local code stores. No native compile.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "explicit local metadata/code corpus and GPU lock required"]
+    fn portable_list_recipient_acceptance() {
+        crate::hle::kernel::time::init();
+        crate::gpu::fe2::specs_as_hosted();
+        crate::gpu::vk::init().unwrap();
+        let list = std::env::var_os("PRISM_RECIPE_LIST").expect("explicit portable list");
+        let (book, report) = wire::read_asset(&std::fs::read(list).unwrap()).unwrap();
+        assert_eq!(report.skipped, 0);
+        assert!(!report.limited);
+        let sources = std::env::var_os("PRISM_RECIPE_SOURCES").expect("explicit local code stores");
+        let mut codes = BTreeMap::new();
+        for root in std::env::split_paths(&sources) {
+            let (local, _, bad) = parse_codes(&read_file(&root.join("shader-specs.code"), MAX_CODE_FILE).unwrap());
+            assert_eq!(bad, 0);
+            for (h, words) in local {
+                let fp = wire::Fingerprint::of_words(&words).unwrap();
+                codes.entry(fp).or_insert((h, words));
+            }
+        }
+        // Apply the same program-wide data-waiter choice as compute(). A stale
+        // plain row is superseded once the list proves that this program waits.
+        let waiters: BTreeSet<_> = book.records().into_iter().filter_map(|r| match &r.recipe {
+            wire::Recipe::Compute(c) if c.waits => Some(c.code), _ => None,
+        }).collect();
+        let use_waiters = crate::gpu::shaders::known_waiters();
+        if use_waiters {
+            for fp in &waiters {
+                if let Some((h, _)) = codes.get(fp) { take_waiter(*h); }
+            }
+        }
+        let (mut accepted, mut missing, mut unsupported, mut superseded) = (0, 0, 0, 0);
+        for row in book.records() {
+            let ok = match &row.recipe {
+                wire::Recipe::Compute(c) => {
+                    if c.waits != (use_waiters && waiters.contains(&c.code)) {
+                        superseded += 1;
+                        continue;
+                    }
+                    let Some((h, words)) = codes.get(&c.code) else { missing += 1; continue };
+                    compute_spec(c, words, *h, 0).is_some()
+                }
+                wire::Recipe::Graphics {vertex, pixel, state} => {
+                    let Some((h, words)) = codes.get(&vertex.code) else { missing += 1; continue };
+                    let ps = if let Some(p) = pixel {
+                        let Some((h, words)) = codes.get(&p.code) else { missing += 1; continue };
+                        Some((p, h, words))
+                    } else { None };
+                    valid_state(state).is_some()
+                        && stage_spec(vertex, words, *h, true, state.blend[0], false).is_some()
+                        && ps.is_none_or(|(p,h,words)| !stage_variants(p, words, *h, false, state.blend[0]).is_empty())
+                }
+            };
+            if ok { accepted += 1; } else { unsupported += 1; }
+        }
+        println!("RECIPIENT: total={} accepted={accepted} missing_code={missing} unsupported={unsupported} superseded={superseded}", book.len());
+        assert_eq!(accepted + missing + unsupported + superseded, book.len());
+        assert!(accepted > 0, "no portable recipe exercised on this recipient");
+    }
+
     #[test]
     fn approved_assets_have_only_known_fields() {
         for (_, _, text) in SHIPPED {

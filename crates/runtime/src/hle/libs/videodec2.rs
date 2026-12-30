@@ -48,6 +48,22 @@ mod memory {
 mod input {
     pub const AU_DATA: usize = 0x08;
     pub const AU_SIZE: usize = 0x10;
+    pub const PTS: usize = 0x18;
+    pub const DTS: usize = 0x20;
+    pub const ATTACHED: usize = 0x28;
+}
+/// OrbisVideodec2AvcPictureInfo: what is known of the picture in an output. (The fields that
+/// repeat the stream's own headers past these are left zero.)
+mod avc_info {
+    pub const SIZE: u64 = 0x78;
+    pub const VALID: usize = 0x08;
+    pub const PTS: usize = 0x10;
+    pub const DTS: usize = 0x18;
+    pub const ATTACHED: usize = 0x20;
+    pub const IDR: usize = 0x28;
+    pub const WIDTH_IN_MBS_MINUS_1: usize = 0x2C;
+    pub const HEIGHT_IN_MAP_UNITS_MINUS_1: usize = 0x30;
+    pub const FRAME_MBS_ONLY: usize = 0x34;
 }
 /// OrbisVideodec2FrameBuffer: where the title wants the next picture.
 mod frame_buffer {
@@ -97,12 +113,39 @@ struct Picture {
     width: u32,
     height: u32,
     nv12: Vec<u8>,
+    unit: Unit,
 }
+
+/// What the title gave with an access unit, returned with the picture decoded from it.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Unit {
+    pts: u64,
+    dts: u64,
+    attached: u64,
+    idr: bool,
+}
+
+/// A picture handed out: the frame buffer it is in, and what its picture information says.
+#[derive(Clone, Copy)]
+struct Shown {
+    buffer: u64,
+    width: u32,
+    height: u32,
+    unit: Unit,
+}
+
+/// The last pictures handed out, newest last: a title asks for a picture's information with
+/// the output that names its frame buffer.
+static SHOWN: Mutex<VecDeque<Shown>> = Mutex::new(VecDeque::new());
+/// More than a title's frame buffers, and more than a decoder's pictures held for reordering.
+const KEPT: usize = 64;
 
 struct Decoder {
     codec: u32,
     h264: openh264::decoder::Decoder,
     ready: VecDeque<Picture>,
+    /// Access units whose pictures are still in the decoder, by their number.
+    held: VecDeque<(u64, Unit)>,
     errors: u64,
     /// Access units given, pictures decoded, pictures handed out, frame buffers refused.
     units: u64,
@@ -132,16 +175,109 @@ fn new_h264() -> Result<openh264::decoder::Decoder, String> {
     Decoder::with_api_config(openh264::OpenH264API::from_source(), config).map_err(|e| format!("{e}"))
 }
 
-/// A decoded picture in the frame layout.
-fn picture(yuv: &openh264::decoder::DecodedYUV<'_>) -> Picture {
-    use openh264::formats::YUVSource;
-    let (w, h) = yuv.dimensions();
-    let (pitch, rows, _) = layout(w as u32, h as u32);
-    let nv12 = super::avplayer::decode::nv12(yuv, w as u32, pitch, rows);
-    Picture { width: w as u32, height: h as u32, nv12 }
+/// The decoder's planes of one picture.
+struct Planes<'a> {
+    size: (usize, usize),
+    strides: (usize, usize),
+    planes: [&'a [u8]; 3],
+}
+
+impl openh264::formats::YUVSource for Planes<'_> {
+    fn dimensions(&self) -> (usize, usize) {
+        self.size
+    }
+    fn strides(&self) -> (usize, usize, usize) {
+        (self.strides.0, self.strides.1, self.strides.1)
+    }
+    fn y(&self) -> &[u8] {
+        self.planes[0]
+    }
+    fn u(&self) -> &[u8] {
+        self.planes[1]
+    }
+    fn v(&self) -> &[u8] {
+        self.planes[2]
+    }
+}
+
+/// Whether an access unit (Annex B) holds an IDR picture: the kind of its first slice.
+fn is_idr(au: &[u8]) -> bool {
+    au.windows(4).filter(|w| w[..3] == [0, 0, 1]).map(|w| w[3] & 0x1f).find(|k| matches!(k, 1..=5)) == Some(5)
 }
 
 impl Decoder {
+    fn new(codec: u32) -> Result<Decoder, String> {
+        let h264 = new_h264()?;
+        Ok(Decoder { codec, h264, ready: VecDeque::new(), held: VecDeque::new(), errors: 0, units: 0, decoded: 0, out: 0, refused: 0 })
+    }
+
+    /// Decodes one access unit. The decoder's own interface is called, not the crate's: it
+    /// carries a number with each access unit to the picture that comes out of it, however
+    /// much later, and the crate's wrapper does not pass that on.
+    fn decode(&mut self, au: &[u8], unit: Unit) -> Result<(), String> {
+        self.units += 1;
+        self.held.push_back((self.units, unit));
+        if self.held.len() > KEPT {
+            self.held.pop_front(); // (a unit that gave no picture)
+        }
+        let mut dst = [std::ptr::null_mut::<u8>(); 3];
+        let mut info = openh264_sys2::SBufferInfo { uiInBsTimeStamp: self.units, ..Default::default() };
+        // SAFETY: the access unit and both outputs live through the call.
+        let state = unsafe { self.h264.raw_api().decode_frame_no_delay(au.as_ptr(), au.len() as i32, dst.as_mut_ptr(), &mut info) };
+        if state != 0 {
+            return Err(format!("decoding state {state:#x}"));
+        }
+        self.take(&dst, &info);
+        Ok(())
+    }
+
+    /// Takes every picture the decoder still holds.
+    fn drain(&mut self) {
+        let mut left: i32 = 0;
+        // SAFETY: the option is an i32.
+        unsafe {
+            self.h264.raw_api().get_option(openh264_sys2::DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER, (&raw mut left).cast());
+        }
+        for _ in 0..left {
+            let mut dst = [std::ptr::null_mut::<u8>(); 3];
+            let mut info = openh264_sys2::SBufferInfo::default();
+            // SAFETY: as in `decode`.
+            if unsafe { self.h264.raw_api().flush_frame(dst.as_mut_ptr(), &mut info) } != 0 {
+                break;
+            }
+            self.take(&dst, &info);
+        }
+    }
+
+    /// Queues the picture the decoder reports, if there is one.
+    fn take(&mut self, dst: &[*mut u8; 3], info: &openh264_sys2::SBufferInfo) {
+        if info.iBufferStatus == 0 || dst.iter().any(|p| p.is_null()) {
+            return;
+        }
+        // SAFETY: a picture is reported, so the system buffer is the union's live member and
+        // the planes hold `height` (chroma: half) rows of their strides until the next call.
+        let planes = unsafe {
+            let b = info.UsrData.sSystemBuffer;
+            let (h, ys, cs) = (b.iHeight as usize, b.iStride[0] as usize, b.iStride[1] as usize);
+            Planes {
+                size: (b.iWidth as usize, h),
+                strides: (ys, cs),
+                planes: [
+                    std::slice::from_raw_parts(dst[0], h * ys),
+                    std::slice::from_raw_parts(dst[1], h * cs / 2),
+                    std::slice::from_raw_parts(dst[2], h * cs / 2),
+                ],
+            }
+        };
+        let number = info.uiOutYuvTimeStamp;
+        let unit = self.held.iter().position(|(n, _)| *n == number).and_then(|i| self.held.remove(i)).map(|(_, u)| u).unwrap_or_default();
+        let (width, height) = (planes.size.0 as u32, planes.size.1 as u32);
+        let (pitch, rows, _) = layout(width, height);
+        let nv12 = super::avplayer::decode::nv12(&planes, width, pitch, rows);
+        self.decoded += 1;
+        self.ready.push_back(Picture { width, height, nv12, unit });
+    }
+
     /// Hands the oldest picture out into the title's frame buffer.
     unsafe fn hand_out(&mut self, fb: *mut u8, out: *mut u8) -> i32 {
         let Some(p) = self.ready.front() else { return 0 };
@@ -171,6 +307,12 @@ impl Decoder {
                 *(out.add(output::FORMAT) as *mut u32) = 0; // NV12
                 *(out.add(output::PITCH_BYTES) as *mut u32) = pitch;
             }
+            let mut shown = SHOWN.lock();
+            shown.retain(|s| s.buffer != buf);
+            if shown.len() >= KEPT {
+                shown.pop_front();
+            }
+            shown.push_back(Shown { buffer: buf, width: p.width, height: p.height, unit: p.unit });
         }
         self.ready.pop_front();
         self.out += 1;
@@ -227,7 +369,7 @@ sysv! {
             crate::warn!("videodec2: a decoder for codec {codec:#x} (only H.264 is decoded): refused");
             return ERROR_CODEC_TYPE;
         }
-        let h264 = match new_h264() {
+        let decoder = match Decoder::new(codec) {
             Ok(d) => d,
             Err(e) => {
                 crate::warn!("videodec2: decoder: {e}");
@@ -235,7 +377,7 @@ sysv! {
             }
         };
         let (w, h) = (*(cfg.add(config::MAX_WIDTH) as *const i32), *(cfg.add(config::MAX_HEIGHT) as *const i32));
-        let d = std::sync::Arc::new(Mutex::new(Decoder { codec, h264, ready: VecDeque::new(), errors: 0, units: 0, decoded: 0, out: 0, refused: 0 }));
+        let d = std::sync::Arc::new(Mutex::new(decoder));
         let handle = Box::leak(Box::new(0u64)) as *mut u64 as u64;
         DECODERS.lock().push((handle, d));
         crate::info!("videodec2: decoder {handle:#x} (H.264 up to {w}x{h}, decoded on the host, NV12 frames)");
@@ -260,22 +402,13 @@ sysv! {
         if au.is_null() { return ERROR_ACCESS_UNIT_POINTER; }
         if size == 0 { return ERROR_ACCESS_UNIT_SIZE; }
         let mut g = d.lock();
-        g.units += 1;
-        let decoded = match g.h264.decode(std::slice::from_raw_parts(au, size as usize)) {
-            Ok(p) => Ok(p.map(|yuv| picture(&yuv))),
-            Err(e) => Err(e.to_string()),
-        };
-        match decoded {
-            Ok(Some(p)) => {
-                g.decoded += 1;
-                g.ready.push_back(p);
-            }
-            Ok(None) => {}
-            Err(e) => {
-                g.errors += 1;
-                if g.errors <= 4 {
-                    crate::warn!("videodec2: access unit of {size} bytes: {e}");
-                }
+        let au = std::slice::from_raw_parts(::platform::guestspace::host(au as u64) as *const u8, size as usize);
+        let field = |at: usize| *(inp.add(at) as *const u64);
+        let unit = Unit { pts: field(input::PTS), dts: field(input::DTS), attached: field(input::ATTACHED), idr: is_idr(au) };
+        if let Err(e) = g.decode(au, unit) {
+            g.errors += 1;
+            if g.errors <= 4 {
+                crate::warn!("videodec2: access unit of {size} bytes: {e}");
             }
         }
         g.hand_out(fb, out)
@@ -288,11 +421,7 @@ sysv! {
         clear(fb, out);
         let mut g = d.lock();
         if g.ready.is_empty() {
-            let pics: Vec<Picture> = match g.h264.flush_remaining() {
-                Ok(frames) => frames.iter().map(picture).collect(),
-                Err(_) => Vec::new(),
-            };
-            g.ready.extend(pics);
+            g.drain();
         }
         g.hand_out(fb, out)
     }
@@ -302,6 +431,7 @@ sysv! {
         let Some(d) = decoder(h) else { return ERROR_DECODER_INSTANCE };
         let mut g = d.lock();
         g.ready.clear();
+        g.held.clear();
         match new_h264() {
             Ok(n) => {
                 g.h264 = n;
@@ -310,6 +440,29 @@ sysv! {
             Err(_) => ERROR_API_FAIL,
         }
     }
+    /// The information of the picture an output holds: the times and the value the title gave
+    /// with its access unit (Jak and Daxter: The Lost Frontier shows only pictures whose value
+    /// is 0). The second one is the second field's; pictures are whole frames here.
+    fn sceVideodec2GetAvcPictureInfo(out: *const u8, first: *mut u8, second: *mut u8) -> i32 {
+        if out.is_null() || first.is_null() { return ERROR_ARGUMENT_POINTER; }
+        for info in [first, second] {
+            if info.is_null() { continue; }
+            if *(::platform::guestspace::host(info as u64) as *const u64) != avc_info::SIZE { return ERROR_STRUCT_SIZE; }
+            std::ptr::write_bytes(info.add(8), 0, avc_info::SIZE as usize - 8);
+        }
+        if *out.add(output::VALID) == 0 { return 0; }
+        let buffer = *(out.add(output::BUFFER) as *const u64);
+        let Some(p) = SHOWN.lock().iter().find(|s| s.buffer == buffer).copied() else { return 0 };
+        *first.add(avc_info::VALID) = 1;
+        *(first.add(avc_info::PTS) as *mut u64) = p.unit.pts;
+        *(first.add(avc_info::DTS) as *mut u64) = p.unit.dts;
+        *(first.add(avc_info::ATTACHED) as *mut u64) = p.unit.attached;
+        *first.add(avc_info::IDR) = p.unit.idr as u8;
+        *(first.add(avc_info::WIDTH_IN_MBS_MINUS_1) as *mut u32) = p.width.div_ceil(16) - 1;
+        *(first.add(avc_info::HEIGHT_IN_MAP_UNITS_MINUS_1) as *mut u32) = p.height.div_ceil(16) - 1;
+        *first.add(avc_info::FRAME_MBS_ONLY) = 1;
+        0
+    }
 }
 
 pub fn register(r: &mut Registry) {
@@ -317,5 +470,47 @@ pub fn register(r: &mut Registry) {
         sceVideodec2QueryComputeMemoryInfo, sceVideodec2AllocateComputeQueue, sceVideodec2ReleaseComputeQueue,
         sceVideodec2QueryDecoderMemoryInfo, sceVideodec2CreateDecoder, sceVideodec2DeleteDecoder,
         sceVideodec2Decode, sceVideodec2Flush, sceVideodec2Reset,
+        sceVideodec2GetAvcPictureInfo,
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each picture comes out with what was given with its own access unit, and the picture
+    /// information of its output says so.
+    #[test]
+    fn a_picture_keeps_what_came_with_its_access_unit() {
+        use openh264::{encoder::Encoder, formats::YUVBuffer};
+        const N: u64 = 6;
+        let mut enc = Encoder::new().unwrap();
+        let mut d = Decoder::new(CODEC_AVC).unwrap();
+        for i in 0..N {
+            let (w, h) = (64usize, 64usize);
+            let yuv = YUVBuffer::from_vec(vec![40 + 20 * i as u8; w * h * 3 / 2], w, h);
+            let au = enc.encode(&yuv).unwrap().to_vec();
+            assert_eq!(is_idr(&au), i == 0, "unit {i}");
+            d.decode(&au, Unit { pts: 100 + i, dts: 50 + i, attached: i % 2, idr: is_idr(&au) }).unwrap();
+        }
+        d.drain();
+        assert_eq!(d.decoded, N);
+        let (_, _, bytes) = layout(64, 64);
+        for i in 0..N {
+            let mut picture = vec![0u8; bytes as usize];
+            let mut fb = [0u64; 4];
+            fb[1] = picture.as_mut_ptr() as u64;
+            fb[2] = bytes;
+            let mut out = [0u64; 7];
+            out[0] = output::SIZE;
+            let mut info = [0u64; 15];
+            info[0] = avc_info::SIZE;
+            unsafe {
+                assert_eq!(d.hand_out(fb.as_mut_ptr().cast(), out.as_mut_ptr().cast()), 0);
+                assert_eq!(sceVideodec2GetAvcPictureInfo(out.as_ptr().cast(), info.as_mut_ptr().cast(), std::ptr::null_mut()), 0);
+            }
+            assert!(picture[0].abs_diff(40 + 20 * i as u8) < 8, "picture {i} is in its place");
+            assert_eq!((info[1] & 0xff, info[2], info[3], info[4], info[5] & 0xff), (1, 100 + i, 50 + i, i % 2, (i == 0) as u64), "picture {i}");
+        }
+    }
 }

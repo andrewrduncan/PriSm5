@@ -116,11 +116,14 @@ pub fn init(lo: u64, hi: u64) -> Result<Layout, &'static str> {
     // (The table goes below the view, in the base's own room for guest addresses under `lo`,
     // which no title has: never where the guest range is about to be reserved.)
     assert!(ENTRIES <= lo, "the relocation table fits below the guest range's view");
-    let mut shift = 64 - (hi - 1).leading_zeros();
-    loop {
+    // (On macOS first where the alias slots leave room for it, whichever of the two is reserved
+    // first; elsewhere they leave none there.)
+    let least = 64 - (hi - 1).leading_zeros();
+    let gap = crate::sections::RELOCATED_VIEW.trailing_zeros();
+    for shift in std::iter::once(gap).filter(|&s| cfg!(target_os = "macos") && s >= least).chain(least..ADDRESS_BITS) {
         let b = 1u64 << shift;
         if hi + b > 1 << ADDRESS_BITS {
-            return Err("no free host range for a view of the guest range");
+            break;
         }
         if reserve_at(b, hi as usize) {
             let t = b;
@@ -132,8 +135,8 @@ pub fn init(lo: u64, hi: u64) -> Result<Layout, &'static str> {
             TABLE.store(t, Relaxed);
             return Ok(Layout { base: b, view: (lo + b, hi + b), table: t });
         }
-        shift += 1;
     }
+    Err("no free host range for a view of the guest range")
 }
 
 /// Makes the windows of guest `[a, a + n)` relocated (whole windows): their base view's

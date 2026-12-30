@@ -357,7 +357,7 @@ pub fn sleep_us(us: u64) {
     if us == 0 {
         std::thread::yield_now();
     } else {
-        title_sleep(Duration::from_micros(us), crate::thread::short_sleep);
+        title_sleep(Duration::from_micros(us), crate::thread::exact_sleep);
     }
 }
 
@@ -404,7 +404,7 @@ sysv! {
     fn sceKernelNanosleep(req: *const i64, rem: *mut i64) -> i32 {
         if req.is_null() { return sce(EINVAL); }
         let _c = crate::hle::waitcensus::scope(|| "nanosleep".into(), (*req).max(0) as u64 * 1_000_000 + (*req.add(1)).clamp(0, 999_999_999) as u64 / 1000);
-        title_sleep(Duration::new((*req).max(0) as u64, (*req.add(1)).clamp(0, 999_999_999) as u32), crate::thread::short_sleep);
+        title_sleep(Duration::new((*req).max(0) as u64, (*req.add(1)).clamp(0, 999_999_999) as u32), crate::thread::exact_sleep);
         if !rem.is_null() { *rem = 0; *rem.add(1) = 0; }
         0
     }
@@ -447,7 +447,7 @@ sysv! {
     fn nanosleep(req: *const i64, rem: *mut i64) -> i32 {
         if req.is_null() { super::set_errno(EINVAL); return -1; }
         let _c = crate::hle::waitcensus::scope(|| "nanosleep".into(), (*req).max(0) as u64 * 1_000_000 + (*req.add(1)).clamp(0, 999_999_999) as u64 / 1000);
-        title_sleep(Duration::new((*req).max(0) as u64, (*req.add(1)).clamp(0, 999_999_999) as u32), crate::thread::short_sleep);
+        title_sleep(Duration::new((*req).max(0) as u64, (*req.add(1)).clamp(0, 999_999_999) as u32), crate::thread::exact_sleep);
         if !rem.is_null() { *rem = 0; *rem.add(1) = 0; }
         0
     }

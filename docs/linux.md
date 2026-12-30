@@ -119,7 +119,10 @@ Remove diagnostic overrides before comparing performance.
 
 Put your own pre-order or Digital Deluxe packages in `Add-ons` under the settings folder.
 Keep names such as `EP9000-PPSA01341_00-DEMONSSOULSGIFT1.pkg` or `...GIFT2.pkg`; unpacked
-folders with those names also work. Restart to detect them. Upstream also searches `Add-ons`
+folders with those names also work. This works for any game: a package counts when its name or
+header holds the game's title ID (its last digit, the region's, may differ). PriSm5 tells the
+game that it is installed, but cannot open a package's files yet, so content that the game loads
+from the package itself does not work. Restart to detect them. Upstream also searches `Add-ons`
 under the cache and executable directories; avoid those locations when you need isolated
 preparation settings.
 

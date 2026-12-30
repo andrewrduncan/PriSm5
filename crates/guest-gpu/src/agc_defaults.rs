@@ -22,7 +22,20 @@ pub struct Def {
     pub regs: &'static [(u32, u32)],
 }
 
+/// The depth target's registers (the public type 0x67096014) as version 10 has them: without
+/// DB_HTILE_SURFACE (0x2AF), which later versions keep before the size. A title writes each value
+/// at its place in the run it was built for: with the later run, Silent Hill: The Short Message
+/// (version 10, 16 registers copied, the size written at the 14th) put its depth targets' size into
+/// DB_HTILE_SURFACE, and every one of them was 1x1.
+static DEPTH_TARGET_V10: Def = Def { id: 0x67096014, loc: 0x00044118, regs: &[(0x010, 0x80000180), (0x011, 0x20000180), (0x012, 0x00000000), (0x013, 0x00000000), (0x014, 0x00000000), (0x015, 0x00000000), (0x01a, 0x00000000), (0x01b, 0x00000000), (0x01c, 0x00000000), (0x01d, 0x00000000), (0x01e, 0x00000000), (0x002, 0x00000000), (0x005, 0x00000000), (0x007, 0x00000000), (0x00b, 0x00000000), (0x00a, 0x00000000)] };
+
 impl Def {
+    /// This type as `version` of the library has it (the tables here are a later version's; of the
+    /// 156 types Silent Hill looks up only the depth target's run has another length in its program).
+    pub fn for_version(&self, version: u32) -> &Def {
+        if version <= 10 && self.id == DEPTH_TARGET_V10.id { &DEPTH_TARGET_V10 } else { self }
+    }
+
     #[inline]
     pub fn table(&self) -> u32 {
         self.loc & 3
@@ -30,6 +43,46 @@ impl Def {
     #[inline]
     pub fn index(&self) -> u32 {
         (self.loc >> 2) & 0xFF
+    }
+}
+
+/// The registers of a depth target (DB_Z_INFO and what goes with it).
+pub const DEPTH_TARGET: u32 = 0x67096014;
+
+impl Def {
+    /// The run in the order a title of library version `version` indexes it. The table is right for
+    /// version 13. Version 10 and earlier omit HTILE_SURFACE entirely (a 16-register run).
+    /// Versions 11 and 12 put the size (0x007) before the HTILE surface word
+    /// (0x2af), not after (seen in titles of versions 10 and 12; 11 lies between them): Street Fighter 6 (version 10) wrote 0x086f077f, 1920x2160,
+    /// to the entry the later versions have 0x2af in, and nothing to the one after it. Its depth
+    /// targets were 1x1, and what they hid or its occlusion boxes missed was not drawn (2026-12-29).
+    /// Jak and Daxter: The Lost Frontier (version 12) wrote 0x043f077f there: no world at all.
+    pub fn regs_for(&self, version: u32) -> Vec<(u32, u32)> {
+        let selected = self.for_version(version);
+        let mut regs = selected.regs.to_vec();
+        if self.id == DEPTH_TARGET && (11..13).contains(&version) {
+            let at = |r: u32| self.regs.iter().position(|x| x.0 == r);
+            if let (Some(a), Some(b)) = (at(0x007), at(0x2af)) {
+                regs.swap(a, b);
+            }
+        }
+        regs
+    }
+}
+
+#[test]
+fn a_depth_targets_size_is_where_its_version_has_it() {
+    let d = PUBLIC.iter().find(|d| d.id == DEPTH_TARGET).unwrap();
+    assert_eq!(d.regs_for(13), d.regs, "the table's own order");
+    let old = d.regs_for(11);
+    assert_eq!(d.regs_for(12), old);
+    assert_eq!((old[13], old[14]), ((0x007, 0), (0x2af, 0x0004_0000)));
+    let (mut a, mut b) = (old.clone(), d.regs.to_vec());
+    a.sort();
+    b.sort();
+    assert_eq!(a, b, "the same registers and values");
+    for d in PUBLIC.iter().chain(INTERNAL).filter(|d| d.id != DEPTH_TARGET) {
+        assert_eq!(d.regs_for(10), d.regs);
     }
 }
 
@@ -194,3 +247,30 @@ pub const INTERNAL: &[Def] = &[
     Def { id: 0x700E23C3, loc: 0x00040404, regs: &[(0x2d3, 0x00000000)] }, // GE_NGG_SUBGRP_CNTL
     Def { id: 0x8FB4EDB5, loc: 0x00040400, regs: &[(0x00e, 0x00000002)] }, // DB_DFSM_CONTROL
 ];
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn version_10_has_the_depth_size_at_the_14th_place() {
+        let place = |v: u32, reg: u32| {
+            let d = PUBLIC.iter().find(|d| d.id == 0x67096014).unwrap().for_version(v);
+            assert_eq!((d.loc >> 18) * (d.loc >> 10 & 0xFF), d.regs.len() as u32, "the run's length in loc");
+            assert_eq!((d.index(), d.table()), (0x46, 0), "the same slot in every version");
+            (d.regs.len(), d.regs.iter().position(|r| r.0 == reg))
+        };
+        assert_eq!(place(10, 0x007), (16, Some(13)));
+        assert_eq!(place(13, 0x007), (17, Some(14)));
+        assert_eq!(place(10, 0x2AF), (16, None));
+        // (The places before it, as Silent Hill writes them: the view and HTILE's address.)
+        assert_eq!((place(10, 0x002).1, place(10, 0x005).1), (Some(11), Some(12)));
+    }
+
+    #[test]
+    fn only_the_depth_target_changes_with_the_version() {
+        for d in PUBLIC.iter().chain(INTERNAL) {
+            assert_eq!(std::ptr::eq(d.for_version(10), d), d.id != 0x67096014);
+            assert!(std::ptr::eq(d.for_version(13), d));
+        }
+    }
+}

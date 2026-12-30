@@ -85,6 +85,7 @@ mod wr {
     pub const METRICS: u64 = 0x30;
     pub const ANY: u64 = 0x48;
     pub const STEP: u64 = 0x50;
+    pub const LETTER: u64 = 0xa0;
     pub const MAGIC_VALUE: u32 = 0x5452_5753; // "SWRT"
 }
 
@@ -1157,31 +1158,33 @@ sysv! {
         step
     }
 
-    fn sceFontWritingRefersRenderStepCharacter(w: u64, letter: u64) -> u64 {
-        if letter != 0 {
-            std::ptr::write_bytes(::platform::guestspace::host(letter as u64) as *mut u8, 0, 0x40);
-        }
+    /// The step's next text character, and at `letter` the address of its place in the letter
+    /// drawn (0x40 bytes, the writing's own), which stays as it was once there is no character
+    /// left: titles read it after the last. (Jak and Daxter: The Lost Frontier and Astro Bot both
+    /// take an address there. Until 2026-12-30 the letter itself was written in its place.)
+    fn sceFontWritingRefersRenderStepCharacter(w: u64, letter: *mut u64) -> u64 {
         if w == 0 || rd32(w + wr::MAGIC) != wr::MAGIC_VALUE {
             return 0;
         }
+        let at = w + wr::LETTER;
+        wr_out(letter, at);
         // One character per step, handed back once.
         let c = rd64(w + wr::STEP_CHAR);
         if c == 0 {
             return 0;
         }
         wr64(w + wr::STEP_CHAR, 0);
-        if letter != 0 {
-            let step = w + wr::STEP;
-            for i in 0..4 {
-                wrf(letter + 4 * i, rdf(step + 4 * i));
-            }
-            wr32(letter + 0x10, 1); // texts count
-            wr32(letter + 0x14, 0); // text index in the letter
-            wr32(letter + 0x18, 1); // glyphs count
-            *(::platform::guestspace::host(((letter + 0x20)) as u64) as *mut u8) = 1; // base components
-            *(::platform::guestspace::host(((letter + 0x25)) as u64) as *mut u8) = 1; // character texts
-            *(::platform::guestspace::host(((letter + 0x26)) as u64) as *mut u8) = 1; // base texts
+        let host = |a: u64| ::platform::guestspace::host(a) as *mut u8;
+        std::ptr::write_bytes(host(at), 0, 0x40);
+        for i in 0..4 {
+            wrf(at + 4 * i, rdf(w + wr::STEP + 4 * i));
         }
+        wr32(at + 0x10, 1); // texts count
+        wr32(at + 0x14, 0); // text index in the letter
+        wr32(at + 0x18, 1); // glyphs count
+        *host(at + 0x20) = 1; // base components
+        *host(at + 0x25) = 1; // character texts
+        *host(at + 0x26) = 1; // base texts
         c
     }
 
@@ -1482,10 +1485,14 @@ mod tests {
             assert_eq!(rd64(s1 + 0x10), f);
             let adv_h = rdf(s1 + 8);
             assert!(adv_h > 10.0);
-            let mut letter = [0u8; 0x40];
-            assert_eq!(sceFontWritingRefersRenderStepCharacter(wp, letter.as_mut_ptr() as u64), first);
-            assert_eq!(letter[0x25], 1);
-            assert_eq!(sceFontWritingRefersRenderStepCharacter(wp, 0), 0);
+            let mut letter = 0u64;
+            assert_eq!(sceFontWritingRefersRenderStepCharacter(wp, &mut letter), first);
+            let texts = |l: u64| *(::platform::guestspace::host(l + 0x25) as *const u8);
+            assert_eq!(texts(letter), 1);
+            // (None left: the letter stays readable.)
+            assert_eq!(sceFontWritingRefersRenderStepCharacter(wp, &mut letter), 0);
+            assert_eq!(texts(letter), 1);
+            assert_eq!(sceFontWritingRefersRenderStepCharacter(wp, std::ptr::null_mut()), 0);
             let s2 = sceFontWritingRefersRenderStep(wp);
             assert_eq!(rd32(s2 + 0x1c), 'i' as u32);
             assert_eq!(rdf(s2 + 0x20), adv_h);

@@ -99,9 +99,6 @@ fn unified_list_end() -> [i32; 4] {
     [0, 0, -1, -1]
 }
 
-/// The add-on labels the title asks for (its caller's own two, 2026-11-24: the pre-order and the
-/// Digital Deluxe content), named in the scan's log line.
-const TITLE_ADDONS: [&str; 2] = ["DEMONSSOULSGIFT1", "DEMONSSOULSGIFT2"];
 /// The add-on scan reads at most this many files' first `ADDON_READ_BYTES` (`labels_in`).
 const ADDON_READS: usize = 32;
 const ADDON_READ_BYTES: u64 = 1 << 20;
@@ -163,12 +160,10 @@ fn addon_labels() -> &'static Vec<String> {
         }
         found.sort();
         found.dedup();
-        let asked = TITLE_ADDONS.join(" and ");
-        let unknown = !found.is_empty() && !found.iter().any(|l| TITLE_ADDONS.contains(&l.as_str()));
         crate::info!(
-            "add-ons: {} (the game asks for {asked}{}); looked in {}",
+            "add-ons: {} (packages of {}x); looked in {}",
             if found.is_empty() { "none found".to_string() } else { format!("owned: {}", found.join(", ")) },
-            if unknown { ", none of which was found" } else { "" },
+            title_family(),
             places.join("; ")
         );
         found
@@ -184,6 +179,18 @@ fn declared_addons() -> &'static dsconfig::owned::Owned {
         Ok(v) => dsconfig::owned::Owned::parse(&v),
         Err(_) => dsconfig::owned::Owned::load(&crate::paths(), &super::savedata::title_id()),
     })
+}
+
+/// The labels an add-on list holds: the packages found, then what the player named as owned
+/// (`owned.txt`; its `all` names nothing, so it answers only questions about one label).
+fn owned_list(installed: &[String], declared: &dsconfig::owned::Owned) -> Vec<String> {
+    let mut l = installed.to_vec();
+    for a in &declared.addons {
+        if a.len() == 16 && !l.contains(a) {
+            l.push(a.clone());
+        }
+    }
+    l
 }
 
 fn scan_addons(top: &std::path::Path, dir: &std::path::Path, depth: u32, s: &mut AddonScan, budget: &mut usize) {
@@ -232,13 +239,14 @@ fn labels_in(path: &std::path::Path) -> Vec<String> {
 /// Each content ID of the game's in `b` (`addon_label`), as a package's header or an unpacked
 /// folder's param.json holds it.
 fn labels_in_bytes(b: &[u8]) -> Vec<String> {
-    const PAT: &[u8] = b"PPSA0134";
+    let family = title_family();
+    let pat = family.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
-    while let Some(k) = b[i..].windows(PAT.len()).position(|w| w == PAT) {
+    while let Some(k) = b[i..].windows(pat.len()).position(|w| w == pat) {
         let at = i + k;
-        // ("PPSA0134" + digit + "_00-" + the 16-character label.)
-        let end = (at + PAT.len() + 1 + 4 + 16).min(b.len());
+        // (The family + digit + "_00-" + the 16-character label.)
+        let end = (at + pat.len() + 1 + 4 + 16).min(b.len());
         if let Some(l) = std::str::from_utf8(&b[at..end]).ok().and_then(addon_label)
             && !out.contains(&l)
         {
@@ -249,8 +257,14 @@ fn labels_in_bytes(b: &[u8]) -> Vec<String> {
     out
 }
 
+/// The running title's ID but for its last digit, which tells one region's edition from another's
+/// (PPSA02632 and PPSA02633): an add-on of any of them is the game's.
+fn title_family() -> String {
+    super::savedata::title_id().chars().take(8).collect()
+}
+
 /// The entitlement label in a package's content ID as a file or folder name has it: the 16
-/// capital letters and digits after `PPSA0134<digit>_00-` (`EP9000-PPSA01341_00-DEMONSSOULSGIFT1.pkg`
+/// capital letters and digits after `<title_family><digit>_00-` (for PPSA01341: `EP9000-PPSA01341_00-DEMONSSOULSGIFT1.pkg`
 /// gives `DEMONSSOULSGIFT1`); or a name that is the label alone (`DEMONSSOULSGIFT1.pkg`, a
 /// package renamed).
 fn addon_label(name: &str) -> Option<String> {
@@ -258,8 +272,9 @@ fn addon_label(name: &str) -> Option<String> {
         let label: String = s.chars().take(16).collect();
         (label.len() == 16 && label.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())).then_some(label)
     };
-    if let Some(i) = name.find("PPSA0134") {
-        let rest = &name[i + 8..];
+    let family = title_family();
+    if let Some(i) = name.find(&family) {
+        let rest = &name[i + family.len()..];
         return label_at(rest.strip_prefix(|c: char| c.is_ascii_digit())?.strip_prefix("_00-")?);
     }
     let stem = name.split('.').next()?;
@@ -342,6 +357,7 @@ sysv! {
         if !rec.is_null() { *(::platform::guestspace::host(rec as u64) as *mut u32) = kind; }
         0
     }
+    fn sceSystemGestureRemoveTouchRecognizer(h: i32, rec: u64) -> i32 { 0 }
     fn sceSystemGestureUpdatePrimitiveTouchRecognizer(data: u64) -> i32 { 0 }
     fn sceSystemGestureUpdateTouchRecognizer(h: i32, rec: u64) -> i32 { 0 }
     fn sceSystemGestureGetTouchEventsCount(h: i32, rec: u64) -> i32 { 0 }
@@ -358,6 +374,12 @@ sysv! {
     }
     /// (RE Requiem.) The Razor CPU profiler's sync point: no profiler here.
     fn sceRazorCpuSync() -> i32 { 0 }
+    // (Marks for Sony's profiler, which is never attached. Jak and Daxter: The Lost Frontier makes
+    // them without a pause from a thread that only waits.)
+    fn sceRazorCpuNamedSync(name: u64) -> i32 { 0 }
+    fn sceRazorCpuPushMarkerStatic(name: u64, color: u32, flags: u32) -> i32 { 0 }
+    fn sceRazorCpuPopMarker() -> i32 { 0 }
+    fn sceRazorCpuPlotValue(name: u64, value: u64) -> i32 { 0 }
 
     // ---- Share (screenshots/video sharing): accepted, nothing is captured.
     fn sceShareInitialize() -> i32 { stub_log("sceShareInitialize (sharing features inactive)", 0); 0 }
@@ -404,7 +426,8 @@ sysv! {
     }
     fn sceNpEntitlementAccessGetAddcontEntitlementInfoList(label: u32, list: *mut u8, num: u32, hit: *mut u32) -> i32 {
         if hit.is_null() || (list.is_null() && num != 0) { return 0x817D_0002u32 as i32; }
-        let owned = addon_labels();
+        let installed = addon_labels();
+        let owned = owned_list(installed, declared_addons());
         // (A count with no list; else the entries that fit.)
         let n = if list.is_null() { owned.len() } else { owned.len().min(num as usize) };
         if !list.is_null() {
@@ -412,13 +435,14 @@ sysv! {
                 let e = list.add(i * ADDCONT_ENTRY);
                 std::ptr::write_bytes(e, 0, ADDCONT_ENTRY);
                 std::ptr::copy_nonoverlapping(l.as_ptr(), e, l.len().min(16));
+                *(e.add(0x18) as *mut u32) = if installed.contains(l) { 4 } else { 0 };
             }
         }
         *hit = n as u32;
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 64 {
             let what = if owned.is_empty() { "none (the add-ons line says where they were looked for)".to_string() } else { owned.join(", ") };
-            crate::info!("sceNpEntitlementAccessGetAddcontEntitlementInfoList ({}, {num} asked): {n} add-on(s) reported as owned: {what}", if list.is_null() { "the count" } else { "the list" });
+            crate::info!("sceNpEntitlementAccessGetAddcontEntitlementInfoList ({}, service label {label}, {num} asked): {n} add-on(s) reported as owned: {what}", if list.is_null() { "the count" } else { "the list" });
         }
         0
     }
@@ -700,12 +724,12 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceNpGameIntent", [sceNpGameIntentInitialize]);
     reg!(r, "libSceSystemGesture", [
         sceSystemGestureInitializePrimitiveTouchRecognizer, sceSystemGestureFinalizePrimitiveTouchRecognizer,
-        sceSystemGestureOpen, sceSystemGestureClose, sceSystemGestureCreateTouchRecognizer,
+        sceSystemGestureOpen, sceSystemGestureClose, sceSystemGestureCreateTouchRecognizer, sceSystemGestureRemoveTouchRecognizer,
         sceSystemGestureUpdatePrimitiveTouchRecognizer, sceSystemGestureUpdateTouchRecognizer,
         sceSystemGestureGetTouchEventsCount, sceSystemGestureGetTouchEventByIndex,
         sceSystemGestureGetTouchEvents, sceSystemGestureGetPrimitiveTouchEvents,
     ]);
-    reg!(r, "libSceRazorCpu", [sceRazorCpuSync]);
+    reg!(r, "libSceRazorCpu", [sceRazorCpuSync, sceRazorCpuNamedSync, sceRazorCpuPushMarkerStatic, sceRazorCpuPopMarker, sceRazorCpuPlotValue]);
     reg!(r, "libSceShare", [sceShareInitialize, sceShareSetContentParam]);
     r.func_nid("libSceShare", "Sygnk9dr5WQ", "Sygnk9dr5WQ (unnamed: registers a callback)", ds_share_register_callback as *const () as u64);
     r.func_nid("libSceContentExport", "0GnN4QCgIfs", "0GnN4QCgIfs (unnamed: init with allocator callbacks)", ds_content_export_init as *const () as u64);
@@ -780,6 +804,15 @@ mod tests {
         super::scan_addons(&dir, &dir.join("linked-folder"), 3, &mut got, &mut budget);
         assert!(got.labels.is_empty());
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// The list holds the packages found and the labels the player names, each once.
+    #[test]
+    fn the_addon_list_holds_what_the_player_names() {
+        let of = |v: &str| super::owned_list(&["GAMEADDON0000001".to_string()], &dsconfig::owned::Owned::parse(v));
+        assert_eq!(of("game"), ["GAMEADDON0000001"]);
+        assert_eq!(of("game, GAMEADDON0000002, GAMEADDON0000001, SHORT"), ["GAMEADDON0000001", "GAMEADDON0000002"]);
+        assert_eq!(of("game, all"), ["GAMEADDON0000001"], "all names no label");
     }
 
     /// Add-on labels from package names as players have them (2026-11-24: the pre-order GIFT1

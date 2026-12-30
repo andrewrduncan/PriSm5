@@ -39,7 +39,7 @@ pub(crate) fn handed_over() -> (usize, Option<std::time::Duration>) {
 pub(crate) enum Why {
     /// Proven: the title's list names it, or a draw or dispatch is on record as having run it here.
     Recorded,
-    /// Another form of one the list names.
+    /// Another form of one the list names, not known to have run: first in the background lane.
     Second,
     /// Made once without a record that it ran, or the most likely version of a program nothing is
     /// known of: never holds the title.
@@ -55,12 +55,10 @@ pub(crate) struct Ahead {
 }
 
 impl Ahead {
-    /// Whether nothing recorded speaks for it: not to be begun beside a running title.
+    /// Whether nothing proves that it is needed: never holds the title, made in the background lane.
     pub(crate) fn is_guess(&self) -> bool {
         self.why != Why::Recorded
     }
-
-    pub(crate) fn background_only(&self)->bool { self.why==Why::BackgroundGuess }
 
     /// The order to build in: the surest first, and of those the largest, which set the end.
     pub(crate) fn order(&self) -> (Why, std::cmp::Reverse<usize>) {
@@ -502,9 +500,11 @@ mod tests {
     #[test]
     fn unlisted_programs_are_one_later_job_and_never_enlarge_the_pause() {
         let a=|why|Ahead{words:100,why,what:What::Recipe{index:0,id:0}};
-        let jobs=(0..32).map(|_|a(Why::Recorded)).chain((0..3000).map(|_|a(Why::BackgroundGuess))).collect();
+        let mut jobs=(0..32).map(|_|a(Why::Recorded)).chain((0..3000).map(|_|a(Why::BackgroundGuess))).chain((0..9).map(|_|a(Why::Second))).collect::<Vec<_>>();
+        jobs.sort_by_key(Ahead::order);
         let (paused,later)=super::super::buildfirst::split_inventory(jobs);
-        assert_eq!((paused.len(),later.len()),(32,3000));
+        assert_eq!((paused.len(),later.len()),(32,3009));
+        assert!(later[..9].iter().all(|a|a.why==Why::Second),"the list's other forms are the likelier ones");
         assert!(paused.iter().all(|a|a.why==Why::Recorded));
         let (paused,_)=super::super::buildfirst::split_inventory(vec![a(Why::BackgroundGuess)]);
         assert!(paused.is_empty(),"a set of unlisted objects must not stop the clock");

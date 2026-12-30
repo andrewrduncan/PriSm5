@@ -197,12 +197,13 @@ pub fn reg_index(addr: u32) -> u32 {
 /// types: {u32 id, u32 loc, u32 0}*, u32 count}, loc = (pointer index << 2) | table
 /// plus run-shape bits (served verbatim).
 /// Pointer slots without a known entry are NULL (the title treats them as absent).
-fn build_defaults(defs: &[super::agc_defaults::Def], what: &str) -> u64 {
+fn build_defaults(defs: &[super::agc_defaults::Def], what: &str, version: u32) -> u64 {
+    let defs: Vec<_> = defs.iter().map(|d| d.for_version(version)).collect();
     let s = crate::mem::arena_alloc(0x40, 8);
     unsafe {
         std::ptr::write_bytes(::platform::guestspace::host(s as u64) as *mut u8, 0, 0x40);
         for table in 0..4u32 {
-            let ds: Vec<&super::agc_defaults::Def> = defs.iter().filter(|d| d.table() == table).collect();
+            let ds: Vec<&super::agc_defaults::Def> = defs.iter().copied().filter(|d| d.table() == table).collect();
             let slots = ds.iter().map(|d| d.index() + 1).max().unwrap_or(0);
             if slots == 0 {
                 continue;
@@ -211,7 +212,7 @@ fn build_defaults(defs: &[super::agc_defaults::Def], what: &str) -> u64 {
             std::ptr::write_bytes(::platform::guestspace::host(ptrs as u64) as *mut u8, 0, 8 * slots as usize);
             for d in &ds {
                 let regs = crate::mem::arena_alloc(8 * d.regs.len() as u64, 8);
-                for (k, &(off, val)) in d.regs.iter().enumerate() {
+                for (k, (off, val)) in d.regs_for(version).into_iter().enumerate() {
                     *(::platform::guestspace::host(((regs + 8 * k as u64)) as u64) as *mut u32) = off;
                     *(::platform::guestspace::host(((regs + 8 * k as u64 + 4)) as u64) as *mut u32) = val;
                 }
@@ -230,7 +231,7 @@ fn build_defaults(defs: &[super::agc_defaults::Def], what: &str) -> u64 {
         *(::platform::guestspace::host(((s + 0x30)) as u64) as *mut u64) = types;
         *(::platform::guestspace::host(((s + 0x38)) as u64) as *mut u32) = defs.len() as u32;
     }
-    crate::info!("agc: {what} register defaults: {} register types", defs.len());
+    crate::info!("agc: {what} (v{version}) register defaults: {} register types", defs.len());
     s
 }
 
@@ -598,12 +599,12 @@ sysv! {
     }
     fn sceAgcGetRegisterDefaults2(version: u32) -> u64 {
         let mut g = DEFAULTS_PTR.lock();
-        if g.0 == 0 { g.0 = build_defaults(super::agc_defaults::PUBLIC, &format!("public (v{version})")); }
+        if g.0 == 0 { g.0 = build_defaults(super::agc_defaults::PUBLIC, "public", version); }
         g.0
     }
     fn sceAgcGetRegisterDefaults2Internal(version: u32) -> u64 {
         let mut g = DEFAULTS_PTR.lock();
-        if g.1 == 0 { g.1 = build_defaults(super::agc_defaults::INTERNAL, &format!("internal (v{version})")); }
+        if g.1 == 0 { g.1 = build_defaults(super::agc_defaults::INTERNAL, "internal", version); }
         g.1
     }
     /// Base PS5 (see sceKernelIsTrinityMode).

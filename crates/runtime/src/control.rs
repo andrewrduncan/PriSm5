@@ -477,28 +477,32 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 }
             }
             "findstr" => {
-                // Debug: `findstr <text>`: readable guest memory holding the
-                // ASCII text (first 64 hits; the rest of the line is the text).
+                // Debug: `findstr <text>`: readable guest memory holding the text, one or two
+                // bytes a letter (first 64 hits; the rest of the line is the text), each with
+                // what follows it.
                 let text = line.trim_start().strip_prefix("findstr").unwrap_or("").trim();
                 if text.is_empty() {
                     Err("usage: findstr <text>".into())
                 } else {
-                    let needle = text.as_bytes();
+                    let wide: Vec<u8> = text.bytes().flat_map(|c| [c, 0]).collect();
                     let spans: Vec<(u64, u64, String)> = mem::MEM.lock().vmas.values().filter(|m| m.kind != mem::VmaKind::Reserved && m.prot & 1 != 0).map(|m| (m.start, m.end(), m.name.clone())).collect();
                     let mut hits = Vec::new();
                     let t0 = Instant::now();
                     for (lo, hi, name) in &spans {
-                        if hits.len() >= 64 || hi - lo < needle.len() as u64 {
-                            continue;
-                        }
-                        let hay = unsafe { std::slice::from_raw_parts(*lo as *const u8, (hi - lo) as usize) };
-                        let mut i = 0;
-                        while let Some(k) = hay[i..].windows(needle.len()).position(|w| w == needle) {
-                            hits.push(format!("{:#x} ({name})", lo + (i + k) as u64));
-                            i += k + 1;
-                            if hits.len() >= 64 {
-                                break;
+                        // (A window at a time: each may be relocated on its own.)
+                        let mut at = *lo;
+                        while at < *hi && hits.len() < 64 {
+                            let end = (*hi).min(((at >> ::platform::guestspace::WINDOW_SHIFT) + 1) << ::platform::guestspace::WINDOW_SHIFT);
+                            let hay = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(at) as *const u8, (end - at) as usize) };
+                            for (needle, step) in [(text.as_bytes(), 1), (&wide[..], 2)] {
+                                let first = needle[0];
+                                let starts = hay.iter().enumerate().filter(|(_, c)| **c == first).map(|(k, _)| k);
+                                for k in starts.filter(|&k| hay[k..].starts_with(needle)).take(64) {
+                                    let rest: String = hay[k..].iter().step_by(step).take(48).map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' }).collect();
+                                    hits.push(format!("{:#x} ({name}) {rest}", at + k as u64));
+                                }
                             }
+                            at = end;
                         }
                     }
                     info!("findstr {text}: {} hit(s) in {} mappings ({} ms): {}", hits.len(), spans.len(), t0.elapsed().as_millis(), hits.join(", "));

@@ -77,7 +77,8 @@ mod tests {
             assert!(stdout.contains("1 passed"), "section facade child did not run: {stdout}");
             return;
         }
-        let base = if cfg!(any(target_os = "linux", target_os = "macos")) { 0x3000_0000_0000u64 } else { 0x6000_0000_0000u64 };
+        // (macOS: the last alias slot lies 81.5 TiB above, below the 128 TiB there are.)
+        let base = if cfg!(target_os = "macos") { 0x2000_0000_0000u64 } else if cfg!(target_os = "linux") { 0x3000_0000_0000 } else { 0x6000_0000_0000 };
         let k = 0x10000u64;
         reserve(base, 1 << 30, 64 << 20, 64 << 20).unwrap();
         map_view(base, 2 * k, Sec::Dmem, 0, PAGE_READWRITE).unwrap();

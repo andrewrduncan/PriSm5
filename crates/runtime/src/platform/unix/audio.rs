@@ -69,6 +69,38 @@ impl Output {
     }
 }
 
+/// Frames mixed at a time: the smallest grain titles hand over (5.3 ms).
+const CHUNK: usize = 256;
+
+/// When the queue is refilled. The device takes a whole buffer at a time (1024 frames, 21 ms),
+/// and a console a grain at a time: refilled at once, a title that waits for each of its grains
+/// to be taken runs in steps of the device's buffer. (Jak and Daxter: The Lost Frontier keeps a
+/// PSP's time by them: 19 of its movie's 30 frames a second were shown.) So the chunks are taken
+/// evenly, a little faster than they play.
+struct Refill {
+    target: usize,
+    device: usize,
+    /// The next chunk's time, from any fixed start.
+    due: Duration,
+}
+impl Refill {
+    /// How long to wait before the next chunk is mixed, with `queued` frames in the queue at
+    /// `now`; none: it is wanted now.
+    fn wait(&mut self, queued: usize, now: Duration) -> Option<Duration> {
+        if queued >= self.target {
+            return Some(Duration::from_millis(1));
+        }
+        // (Less than a device buffer below the target: there is time.)
+        if queued + self.device >= self.target && now < self.due {
+            return Some(self.due - now);
+        }
+        let step = Duration::from_secs_f64(CHUNK as f64 / super::RATE as f64 * 15.0 / 16.0);
+        self.due = self.due.max(now.saturating_sub(step / 4)) + step;
+        None
+    }
+}
+
+
 /// What `drive` needs of an output device (a test has its own).
 trait Device: Sized + Send + 'static {
     fn open(channels: usize) -> Result<Self, String>;
@@ -138,7 +170,7 @@ fn reopens() -> bool {
 /// and never pushes again (Ghost of Yotei, 2026-12-30: no film, a black screen for good).
 /// An output that can't be opened at the start is an error.
 fn drive<D: Device>(done: impl Fn() -> bool, mix: impl Fn(&mut [f32], usize, usize)) -> Result<(), String> {
-    const FRAMES: usize = 480;
+    const FRAMES: usize = CHUNK;
     let (mut first, mut lost) = (true, false);
     while !done() {
         let channels = (super::OUT_CHANNELS.load(Ordering::Relaxed) as usize).clamp(2, 8);
@@ -157,9 +189,11 @@ fn drive<D: Device>(done: impl Fn() -> bool, mix: impl Fn(&mut [f32], usize, usi
                 // (PipeWire's 1024-frame quantum is 21 ms), and a queue shorter than that is padded
                 // with silence on every pull, which sounds choppy and robotic.
                 let quantum = d.quantum();
-                let target_frames = (quantum * 2).max(FRAMES * 4);
+                let target_frames = (quantum * 2).max(1920);
                 super::LEGACY_BUFFER_FRAMES.store(target_frames + FRAMES, Ordering::Relaxed);
-                let target_bytes = target_frames * channels * std::mem::size_of::<f32>();
+                let frame_bytes = channels * std::mem::size_of::<f32>();
+                let mut refill = Refill { target: target_frames, device: quantum, due: Duration::ZERO };
+                let start = Instant::now();
                 crate::info!("audio: SDL3 output, 48000 Hz, {channels} channels, device buffer {quantum} frames, {:.1} ms queued", target_frames as f64 * 1000.0 / 48000.0);
                 let patience = if lost { PATIENCE.max(Duration::from_secs_f64(4.0 * quantum as f64 / super::RATE as f64)) } else { STALLED };
                 let mut watch = Watch::new(Instant::now());
@@ -168,15 +202,19 @@ fn drive<D: Device>(done: impl Fn() -> bool, mix: impl Fn(&mut [f32], usize, usi
                     let level = match d.queued_bytes() { Ok(n) => n, Err(e) => break Some(e) };
                     let still = watch.still(Instant::now(), level);
                     if reopens() && watch.stalled(still) { break Some(format!("it took no sound for {} ms", still.as_millis())); }
-                    if level < target_bytes {
-                        mix(&mut buffer, FRAMES, channels);
-                        if let Err(e) = d.put(&buffer) { break Some(e); }
-                        watch.put(std::mem::size_of_val(&buffer[..]));
-                    } else if reopens() && still >= patience {
-                        // (Not to be heard: the title's sound keeps its pace.)
-                        mix(&mut buffer, FRAMES, channels);
-                        std::thread::sleep(Duration::from_secs_f64(FRAMES as f64 / super::RATE as f64));
-                    } else { std::thread::sleep(Duration::from_millis(1)); }
+                    match refill.wait(level / frame_bytes, start.elapsed()) {
+                        None => {
+                            mix(&mut buffer, FRAMES, channels);
+                            if let Err(e) = d.put(&buffer) { break Some(e); }
+                            watch.put(std::mem::size_of_val(&buffer[..]));
+                        }
+                        Some(_) if reopens() && still >= patience => {
+                            // The title's grains keep their pace while the device takes none.
+                            mix(&mut buffer, FRAMES, channels);
+                            crate::thread::exact_sleep(Duration::from_secs_f64(FRAMES as f64 / super::RATE as f64));
+                        }
+                        Some(wait) => crate::thread::exact_sleep(wait),
+                    }
                 };
                 let Some(why) = why else { break };
                 if !reopens() { return Err(why); }
@@ -296,7 +334,8 @@ mod tests {
         let longest = m.windows(2).map(|w| w[1] - w[0]).max().unwrap();
         assert!(longest < STALLED + Duration::from_millis(300), "the title waited {longest:?}");
         let away = m.iter().filter(|d| (1000..2000).contains(&d.as_millis())).count();
-        assert!((80..=120).contains(&away), "{away} mixes of 10 ms in a second without a device");
+        let expected = super::super::RATE as usize / CHUNK;
+        assert!((expected * 4 / 5..=expected * 6 / 5).contains(&away), "{away} mixes of {CHUNK} frames in a second without a device");
     }
 
     #[test]
@@ -316,5 +355,35 @@ mod tests {
         assert!(!w.stalled(d));
         let d = w.still(at(3510), 100);
         assert!(w.stalled(d));
+    }
+    /// A device that takes 1024 frames every 21.3 ms: it always finds them, and the chunks come
+    /// a few milliseconds apart, none in a burst.
+    #[test]
+    fn a_device_that_takes_much_at_once_is_refilled_evenly() {
+        let device = 1024;
+        let mut r = Refill { target: 2 * device, device, due: Duration::ZERO };
+        let us = Duration::from_micros;
+        let period = us(device as u64 * 1_000_000 / 48000);
+        let (mut queued, mut now, mut pull) = (0usize, Duration::ZERO, us(5000));
+        let mut taken = Vec::new();
+        while now < Duration::from_secs(4) {
+            if now >= pull {
+                assert!(queued >= device, "{queued} frames at {now:?}");
+                queued -= device;
+                pull += period;
+            }
+            match r.wait(queued, now) {
+                None => {
+                    queued += CHUNK;
+                    taken.push(now);
+                }
+                Some(d) => now += d.min(us(100)),
+            }
+        }
+        let steady = &taken[taken.len() / 2..];
+        for w in steady.windows(2) {
+            let gap = w[1] - w[0];
+            assert!(gap > us(3000) && gap < us(8000), "{gap:?}");
+        }
     }
 }

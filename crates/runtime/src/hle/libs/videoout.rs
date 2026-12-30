@@ -712,7 +712,9 @@ sysv! {
             before: CLOSED_FLIPS.load(std::sync::atomic::Ordering::Relaxed),
             process_time: 0,
             tsc: 0,
-            flip_arg: 0,
+            // (No flip yet, as `current`: Jak and Daxter: The Lost Frontier waits for a flip event
+            // while the last flip is number 0, its first command buffer's, and never drew.)
+            flip_arg: -1,
             submit_tsc: 0,
             current: -1,
             last_flip_vblank: 0,
@@ -1006,15 +1008,18 @@ pub(crate) fn display_size(set: i32) -> Option<(u32, u32)> {
     PORT.lock().as_ref().and_then(|p| p.sets.get(set as usize).copied().flatten()).map(|a| (a.width, a.height))
 }
 
-/// Whether the display buffer of `set` holds red in its high bits (ARGB: the console shows
-/// memory's last colour component as red) or its low ones (ABGR). The format's byte 3 says which:
-/// 0x22 ABGR, 0 ARGB (Madden 27's 0x8100000000000000; the 0x8100000022000000 others use).
-/// None: a format this doesn't know.
-pub(crate) fn display_red_high(set: i32) -> Option<bool> {
+/// The format the display buffers of `set` are registered with: byte 7 says 8 or 10 bits a
+/// component, byte 3 the order: 0x22 ABGR (memory's first component is red), 0 ARGB (its last is:
+/// Madden 27's 0x8100000000000000, Silent Hill's 0x8100070400000000; the 0x8100000022000000 others
+/// use). None: a format this doesn't know.
+pub(crate) fn display_format(set: i32) -> Option<crate::gpu::hal::Format> {
+    use crate::gpu::hal::Format as F;
     let f = PORT.lock().as_ref().and_then(|p| p.sets.get(set as usize).copied().flatten())?.pixel_format;
     match (f >> 56, (f >> 24) & 0xFF) {
-        (0x81, 0x22) => Some(false),
-        (0x81, 0x00) => Some(true),
+        (0x81, 0x22) => Some(F::A2B10G10R10_UNORM_PACK32),
+        (0x81, 0x00) => Some(F::A2R10G10B10_UNORM_PACK32),
+        (0x80, 0x22) => Some(F::R8G8B8A8_UNORM),
+        (0x80, 0x00) => Some(F::B8G8R8A8_UNORM),
         _ => None,
     }
 }
@@ -1334,7 +1339,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     let read = || -> Result<(crate::gpu::present::DisplayReadback, std::path::PathBuf, bool), String> {
         let readback = match other {
             Some(at) => crate::gpu::present::read_guest_buffer(at, || None, None)?,
-            None => crate::gpu::present::read_guest_buffer(b.addr, || registered_size(b), display_red_high(b.set))?,
+            None => crate::gpu::present::read_guest_buffer(b.addr, || registered_size(b), display_format(b.set))?,
         };
         let dir = crate::run_dir().ok_or("no run directory")?;
         let hdr = other.is_none() && PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
@@ -1405,7 +1410,7 @@ mod close_tests {
             before: 0,
             process_time: 0,
             tsc: 0,
-            flip_arg: 0,
+            flip_arg: -1,
             submit_tsc: 0,
             current: -1,
             last_flip_vblank: 0,
@@ -1414,6 +1419,10 @@ mod close_tests {
             vblank_tsc: 0,
             gamma: 1.0,
         });
+        // Before any flip, neither the last flip nor the buffer shown is number 0.
+        let mut status = [0u64; 16];
+        assert_eq!(unsafe { super::sceVideoOutGetFlipStatus(1, status.as_mut_ptr().cast()) }, 0);
+        assert_eq!((status[0], status[3] as i64, status[7] as i32), (0, -1, -1));
         assert_eq!(super::close_port(2), super::ERR_INVALID_HANDLE); // not our handle
         assert_eq!(super::close_port(1), 0);
         assert!(super::PORT.lock().is_none()); // the next open finds it free

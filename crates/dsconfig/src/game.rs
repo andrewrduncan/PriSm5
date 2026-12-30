@@ -234,6 +234,14 @@ pub fn param_from(src: &Source) -> Result<(String, String), Problem> {
     Ok((id, ver))
 }
 
+/// Whether a file of `sce_module` is a library of the game, by its name. (`._libc.prx` is not:
+/// macOS keeps a file's extended attributes in such a companion on drives that have none, exFAT's
+/// for one, and a game packed or copied there brings them along: Street Fighter 6.)
+pub fn is_library(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    !n.starts_with("._") && (n.ends_with(".prx") || n.ends_with(".sprx"))
+}
+
 /// Checks the game folder at or under `dir`, or the archive `dir` (`.zar` or `.pkg`).
 pub fn check(dir: &Path) -> Result<Game, Problem> {
     let source = if crate::zar::is_archive_path(dir) {
@@ -276,7 +284,7 @@ pub fn check(dir: &Path) -> Result<Game, Problem> {
                 .list(&under("sce_module"))
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|e| !e.dir && (e.name.to_ascii_lowercase().ends_with(".prx") || e.name.to_ascii_lowercase().ends_with(".sprx")))
+                .filter(|e| !e.dir && is_library(&e.name))
                 .map(|e| e.name)
                 .collect();
             v.sort();
@@ -466,6 +474,8 @@ mod tests {
         std::fs::write(app.join("eboot.bin"), b"\x7fELF....").unwrap();
         std::fs::write(app.join("sce_module").join("libfoo.prx"), b"\x7fELF....").unwrap();
         std::fs::write(app.join("sce_module").join("notes.txt"), b"x").unwrap();
+        // (macOS's companion of a file copied through a drive without extended attributes.)
+        std::fs::write(app.join("sce_module").join("._libfoo.prx"), b"\x00\x05\x16\x07").unwrap();
         let g = check(&tmp).unwrap();
         assert_eq!((g.id.as_str(), g.profile, g.name.as_deref()), ("PPSA09999", None, Some("Another Game")));
         assert_eq!(g.modules, vec!["libfoo.prx".to_string()]);

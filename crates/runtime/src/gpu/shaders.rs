@@ -107,6 +107,11 @@ thread_local! {
     static TESS_PARAMS: std::cell::Cell<[u32; 8]> = const { std::cell::Cell::new([0; 8]) };
     /// Vertex stages prepared inside `with_triangles`: a mesh stage of triangle subgroups.
     static TRI_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Vertex stages prepared inside `with_merged_lines`: a mesh stage of a geometry program that is
+    /// one piece (`translate::MERGED`).
+    static MERGED_LINES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `makes_primitives` by program, as `CULLS`.
+    static MAKES: std::cell::RefCell<HashMap<u64, (u64, bool)>> = std::cell::RefCell::new(HashMap::new());
     /// `culls_primitives` by program: its code's hash and the answer.
     static CULLS: std::cell::RefCell<HashMap<u64, (u64, bool)>> = std::cell::RefCell::new(HashMap::new());
     /// Draw stages prepared while a `BatchedDraw` guard is held: translated
@@ -217,6 +222,38 @@ pub fn with_triangles<T>(f: impl FnOnce() -> T) -> T {
     let r = f();
     TRI_MESH.with(|c| c.set(false));
     r
+}
+
+/// Runs `f` with the primitive shaders it prepares made mesh stages of a geometry stage in one
+/// program ([`merged_lines`]).
+pub fn with_merged_lines<T>(f: impl FnOnce() -> T) -> T {
+    MERGED_LINES.with(|c| c.set(true));
+    let r = f();
+    MERGED_LINES.with(|c| c.set(false));
+    r
+}
+
+/// Whether a draw of primitive type `prim` is a line list through a geometry stage whose halves
+/// are one program, which makes its own primitives of the lines. (Jak and Daxter: The Lost
+/// Frontier: a PSP's sprites, two corners each. As a vertex stage nothing of them was drawn.)
+/// Other topologies of such programs keep their routes (`draws_fused`, `culls_primitives`).
+pub fn merged_lines<R: RegRead + ?Sized>(cp: &R, prim: u32) -> bool {
+    if prim & 0x3F != 2 || !geometry_stage(cp.ctx(VGT_SHADER_STAGES_EN)) || cp.ctx(0x28B90) & 1 != 0 || fused_pair(cp).is_some() {
+        return false;
+    }
+    let addr = ngg_addr_of(cp);
+    let Ok((insts, hash)) = program_local(addr) else { return false };
+    MAKES.with(|c| {
+        let mut c = c.borrow_mut();
+        match c.get(&addr) {
+            Some(&(h, v)) if h == hash => v,
+            _ => {
+                let v = rdna::translate::mesh::makes_primitives(&insts);
+                c.insert(addr, (hash, v));
+                v
+            }
+        }
+    })
 }
 
 /// Whether triangle draws of the primitive shader at `addr` run as mesh stages: it culls its
@@ -1668,9 +1705,9 @@ impl<'a> Reader<'a> {
     /// (`Plan::table_picks`), in rising order, each once: at most as many as a table binds. An
     /// offset whose T# does not lie in the table is left out.
     ///
-    /// `id`: the plan and the table's load. The same answer as the last time for the same buffers
+    /// `id`: the plan and the table's load; `size`: a T#'s bytes. The same answer as the last time for the same buffers
     /// stands while every word it was made from does (`RecordPicks`).
-    fn record_picks(&mut self, id: (u64, u32), l: &'a rdna::analysis::BufLoad, user: &[u32]) -> Vec<u32> {
+    fn record_picks(&mut self, id: (u64, u32), size: u32, l: &'a rdna::analysis::BufLoad, user: &[u32]) -> Vec<u32> {
         use std::sync::atomic::Ordering::Relaxed;
         let len = rdna::translate::IMAGE_TABLE_LEN as usize;
         let n = self.record_count(l, user).min(RECORDS);
@@ -1713,7 +1750,7 @@ impl<'a> Reader<'a> {
         let mut v: Vec<u32> = Vec::new();
         for record in 0..n {
             env.record = record;
-            let Some(Some(at)) = l.place(32, &mut env) else { continue };
+            let Some(Some(at)) = l.place(size, &mut env) else { continue };
             if v.last() == Some(&at) {
                 continue;
             }
@@ -2448,18 +2485,23 @@ fn records_name_their_textures_as_read_one_by_one() {
     want.sort_unstable();
     want.dedup();
     let mut rd = reader();
-    assert_eq!(rd.record_picks((1, 2), &l, &user), want);
+    assert_eq!(rd.record_picks((1, 2), 32, &l, &user), want);
     assert!(want.len() > 20 && want.iter().all(|at| at % 32 == 0 && *at < 40 * 32));
     // Every record's word is among the reads, for the hazards and the staleness check.
     assert_eq!((rd.reads.len(), rd.words.len()), (100, 100));
     // Asked again: the same, with the same reads; and not once a word has changed.
     let mut again = reader();
-    assert_eq!(again.record_picks((1, 2), &l, &user), want);
+    assert_eq!(again.record_picks((1, 2), 32, &l, &user), want);
     assert_eq!((&again.reads, &again.words), (&rd.reads, &rd.words));
     for k in 0..100 {
         unsafe { std::ptr::write_volatile(mem.as_mut_ptr().add(4 * k + 1), 3) };
     }
-    assert_eq!(reader().record_picks((1, 2), &l, &user), [3 * 32]);
+    assert_eq!(reader().record_picks((1, 2), 32, &l, &user), [3 * 32]);
+    // The last entry's second half, the end of the table: a 128-bit T# lies in it, a whole one not.
+    unsafe { std::ptr::write_volatile(mem.as_mut_ptr().add(1), 39) };
+    let half = BufLoad { at: 16, ..l };
+    assert_eq!(reader().record_picks((1, 3), 16, &half, &user), [3 * 32 + 16, 39 * 32 + 16]);
+    assert_eq!(reader().record_picks((1, 4), 32, &half, &user), [3 * 32 + 16]);
 }
 
 #[cfg(test)]
@@ -2500,10 +2542,10 @@ fn a_ring_base_and_bounded_records_name_their_textures() {
     };
     let want = |b: u32| -> Vec<u32> { [b, b + 10, b + 11, b + 12, b + 13].iter().map(|v| v * 32).collect() };
     let mut rd = reader();
-    assert_eq!(rd.record_picks((3, 0), &l, &user), want(1000));
+    assert_eq!(rd.record_picks((3, 0), 32, &l, &user), want(1000));
     // The ring moves: so do the entries.
     unsafe { std::ptr::write_volatile(mem.as_mut_ptr().add(64 + 6), 1255) };
-    assert_eq!(reader().record_picks((3, 0), &l, &user), want(1255));
+    assert_eq!(reader().record_picks((3, 0), 32, &l, &user), want(1255));
     // They stand only as a list beside its empty entry can hold them, and not when none.
     assert_eq!(base_picks(0x100, 0, want(1255), &[]), Some(want(1255)));
     assert_eq!(base_picks(0x100, 0, Vec::new(), &[]), None);
@@ -2535,7 +2577,7 @@ fn a_stages_tables_are_answered_together() {
     let hash = 0x1234_5678_9ABC_DEF0;
     assert!(rd.group_known(&key, hash).is_none());
     rd.walked = Some(Default::default());
-    let picks: Vec<Vec<u32>> = (0..2).map(|i| rd.record_picks((0x9_0001, i as u32), &loads[i], &user)).collect();
+    let picks: Vec<Vec<u32>> = (0..2).map(|i| rd.record_picks((0x9_0001, i as u32), 32, &loads[i], &user)).collect();
     let tables = picks.iter().enumerate().map(|(i, p)| TablePicks { load: i as u32, records: 50, picks: p.clone() }).collect();
     group_put(key.clone(), hash, rd.walked.take().unwrap(), tables);
     let mut again = reader();
@@ -6378,7 +6420,7 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 
 fn prepare_ngg_budget_inner<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     // (A fused pair takes the full path: its program is two halves.)
-    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() && tess_pass() == 0 {
+    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() && !MERGED_LINES.with(|c| c.get()) && tess_pass() == 0 {
         let addr = ngg_addr_of(cp);
         if super::capture::vs_dump_for(addr).is_none() {
             return prepare_ngg_r2(cp);
@@ -6398,8 +6440,10 @@ fn prepare_ngg_budget_inner<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, Str
     prep_lap(1);
     let pos_xform = vertex_xform(cp);
     let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform, holes_now(addr, code_hash));
-    spec.fused_back = back;
-    if back != 0 && spec.ngg_mesh && translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL)) != 0 {
+    if back != 0 {
+        spec.fused_back = back;
+    }
+    if spec.fused_back != 0 && spec.ngg_mesh && translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL)) != 0 {
         let layered = targets_layered(&|a| cp.ctx(a));
         note_layer_choice(addr, layered);
         if layered {
@@ -6928,8 +6972,12 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         // masked_waves.)
         spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
         spec.cs_rsrc2 = rdna::translate::mesh::ngg_rsrc2(rsrc2);
-        // (A joined pair alone: other programs keep what their RSRC2 asks for.)
-        if rdna::pcflow::joined(insts) {
+        let merged = MERGED_LINES.with(|c| c.get());
+        if merged {
+            spec.fused_back = translate::MERGED;
+        }
+        // (A geometry stage alone: other programs keep what their RSRC2 asks for.)
+        if merged || rdna::pcflow::joined(insts) {
             spec.cs_rsrc2 = rdna::translate::mesh::ngg_lds_rsrc2(rsrc2, insts);
             // (One that counts its output with ballots, where there are no subgroups of 64.)
             let t = crate::gpu::hal::translation();
@@ -11792,7 +11840,7 @@ impl<'a> StageTables<'a> {
             false => match had {
                 Some(t) if super::tune::group_picks() < 2 => t.picks.clone(),
                 _ => {
-                    let p = rd.record_picks((self.plan_key, load), l, user);
+                    let p = rd.record_picks((self.plan_key, load), if res.layout.r128 { 16 } else { 32 }, l, user);
                     if had.is_some_and(|t| t.picks != p) {
                         GROUP_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -12261,7 +12309,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let by_group = plan.group_tables.get(&pc).is_some_and(|&s| spec.stage == Stage::Compute && s < spec.user_base + spec.user_sgprs + ids);
                 let (mut at, lead) = match plan.table_picks.get(&pc) {
                     Some(l) => {
-                        let at = rd.record_picks((plan_key, pc), l, user);
+                        let at = rd.record_picks((plan_key, pc), size, l, user);
                         match l.place(size, &mut ExprReader { rd: &mut rd, user, record: FIRST_RECORD }) {
                             Some(Some(p)) => (at, p),
                             _ => return Err(unnamed()),
