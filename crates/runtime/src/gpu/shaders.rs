@@ -11946,7 +11946,9 @@ impl<'a> StageTables<'a> {
             None if pool || cut && learn && super::tune::learn_tables() > 0 => {
                 let v = Vsharp::decode(w);
                 let entries = v.extent().checked_sub(l.start as u64 + if l.r128 { 16 } else { 32 }).map_or(0, |room| room / l.stride as u64 + 1);
-                let (k, p, g) = super::tablelearn::list((self.plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), (entries, offset), super::tablelearn::most_growth(plan));
+                // (Where this draw's part of a ring of descriptors starts.)
+                let near = res.table.filter(|_| super::tune::table_base()).and_then(|pc| plan.table_bases.get(&pc)).and_then(|p| rd.eval(p, user));
+                let (k, p, g) = super::tablelearn::list((self.plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), near, (entries, offset), super::tablelearn::most_growth(plan));
                 number = k;
                 self.growth = self.growth.max(g);
                 if pool {

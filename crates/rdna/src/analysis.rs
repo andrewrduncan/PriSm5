@@ -862,6 +862,9 @@ pub struct Plan {
     /// of a buffer's records (`Prov::Record`): the entries are those the records name, found by
     /// their offsets (`translate::pick_info_offset`), instead of the table's first ones.
     pub table_picks: HashMap<u32, BufLoad>,
+    /// s_buffer_load pc of an image table -> the part of its offset that is known as the draw is
+    /// prepared (`tablebase`): what the entries learned of it are kept from.
+    pub table_bases: HashMap<u32, Prov>,
     /// s_buffer_load pc of an image table that is written -> the SGPR its offset is a multiple of,
     /// one the dispatch starts the wave with (a workgroup number, for the runtime to tell:
     /// [`group_tables`]): entry k is workgroup k's.
@@ -1745,6 +1748,7 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_loads: i
         p.load_lengths = if open_lengths(&mut opened) { data_only_loads(&opened) } else { p.load_data.clone() };
         group_tables(&mut p, code, user_base + user_sgprs);
         table_extents(&mut p);
+        p.table_bases = crate::tablebase::table_bases(&p, code);
         address_windows(&mut p, code);
         p.number_chains();
         p
