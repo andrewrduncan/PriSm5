@@ -375,8 +375,8 @@ pub mod tune {
         Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "live_memo", env: "DS_LIVE_MEMO", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "bind_split", env: "DS_BIND_SPLIT", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "lean_learned", env: "DS_LEAN_LEARNED", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lean_learned", env: "DS_LEAN_LEARNED", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_ahead", env: "DS_TABLE_AHEAD", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
@@ -1675,7 +1675,7 @@ pub mod tune {
 
     /// The image keys of a stage's textures are taken as a whole where this thread has met the same
     /// list (`images::stage_keys`); 0: one look-up a texture. 2: both, compared (`profile report`
-    /// counts differences). Live. Off until measured.
+    /// counts differences). Live.
     #[inline]
     pub fn key_lists() -> u64 {
         get(KEY_LISTS)
@@ -1686,7 +1686,7 @@ pub mod tune {
     /// Stages with learned image tables, or tables a draw's records pick from, take the lean lane
     /// (`shaders::StageTables`, the full path's own choice of entries); 0: the full path (GTA VI's
     /// boat: 1,650 stages a frame at 32 us, the lane's others 1.6). 2: as 1, every lean preparation
-    /// made by the full path too and compared. Live. Off until measured.
+    /// made by the full path too and compared. Live.
     #[inline]
     pub fn lean_learned() -> u64 {
         get(LEAN_LEARNED)
