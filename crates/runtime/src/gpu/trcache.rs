@@ -32,7 +32,10 @@ const MAGIC: &[u8; 8] = b"DSTRANS4";
 
 /// Environment switches the translator reads (`rdna`; the dumps write files
 /// while translating): any of them set keeps the store off.
-pub(crate) const TRANSLATOR_ENV: [&str; 43] = [
+pub(crate) const TRANSLATOR_ENV: [&str; 46] = [
+    "DS_LDS_BARRIERS",
+    "DS_REAL_WAVES",
+    "DS_VS_OUTLIER_REGS",
     "DS_VS_FIRST_LANE",
     "DS_RECORD_TEXTURES",
     "DS_WAVE_SG_READS",
@@ -1147,6 +1150,37 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Child processes isolate overrides from other tests and translator OnceLocks.
+    #[test]
+    fn unkeyed_translation_overrides_bypass_store() {
+        const CHILD: &str = "PRISM5_TEST_UNKEYED_TRANSLATION";
+        const KEYS: [&str; 3] = ["DS_LDS_BARRIERS", "DS_REAL_WAVES", "DS_VS_OUTLIER_REGS"];
+        if let Ok(key) = std::env::var(CHILD) {
+            let base = std::path::Path::new("translations");
+            if key.is_empty() {
+                assert!(translator_switch().is_none());
+                assert_eq!(store_dir(base).unwrap(), base.join(rdna::SOURCE_HASH));
+            } else {
+                assert_eq!(translator_switch(), Some(key.as_str()));
+                assert_eq!(store_dir(base).unwrap_err(), format!("translation store: off while {key} is set"));
+            }
+            return;
+        }
+        for (key, value) in std::iter::once(("", "")).chain(KEYS.into_iter().flat_map(|k| [(k, "0"), (k, "1")])) {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["gpu::trcache::tests::unkeyed_translation_overrides_bypass_store", "--exact", "--nocapture", "--test-threads=1"]);
+            child.env_remove("DS_TRCACHE").env(CHILD, key);
+            for name in TRANSLATOR_ENV.iter().chain(KEYS.iter()) {
+                child.env_remove(name);
+            }
+            if !key.is_empty() { child.env(key, value); }
+            let out = child.output().unwrap();
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && log.contains("test result: ok. 1 passed"),
+                "unkeyed translation override was not rejected: {key}={value}: {log} {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
 
     #[test]
     fn round_trip() {
