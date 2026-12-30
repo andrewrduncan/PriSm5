@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 357] = [
+    static ALL: [Tunable; 358] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -415,6 +415,7 @@ pub mod tune {
         Tunable { name: "texture_facts", env: "DS_TEXTURE_FACTS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "sync_census", env: "DS_SYNC_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stock_holds", env: "DS_STOCK_HOLDS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "unbind_words", env: "DS_UNBIND_WORDS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2094,6 +2095,17 @@ pub mod tune {
         get(RING_STOCK)
     }
 
+    const UNBIND_WORDS: usize = 357;
+
+    /// How many cold words of the mirror (4 MiB each with pages of 64 KiB) one unbind takes, with a
+    /// pause before the next (`resident::unback_cold`). 0: all that are ready in one call (GTA VI,
+    /// RX 9070 XT, Linux: 930 MiB took 460 ms and five frames of 244 to 577 ms followed; word by
+    /// word 1,034 MiB took 279 steps, 15 ms the longest, and no long frame). Live: read once a sweep.
+    #[inline]
+    pub fn unbind_words() -> u64 {
+        get(UNBIND_WORDS)
+    }
+
     /// Expand only proven HTILE fill bytes at the next draw; 0 leaves the metadata unchanged.
     #[inline]
     pub fn htile_marks() -> bool { get(HTILE_MARKS) != 0 }
@@ -2509,6 +2521,7 @@ pub mod tune {
         assert_eq!(ALL[STOCK_HOLDS].name, "stock_holds");
         assert_eq!(ALL[351].name, "table_memo");
         assert_eq!(ALL[352].name, "depth_looks");
+        assert_eq!(ALL[UNBIND_WORDS].name, "unbind_words");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

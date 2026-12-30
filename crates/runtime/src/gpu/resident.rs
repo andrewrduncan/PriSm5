@@ -4437,8 +4437,9 @@ const PRESSURE_COLD_SECS: f64 = 15.0;
 /// 2026-12-23. So there cold words stay bound while a quarter of the budget is free (the mark the
 /// image cache evicts down to: textures aren't thrown out while cold pages lie there), and a
 /// sweep unbinds one word a call (about 2 ms) with a pause between, shorter under pressure.
+/// Elsewhere a sweep goes word by word as well (`tune unbind_words`): on Linux 546 to 938 MiB in one
+/// call took 254 to 629 ms on an RX 9070 XT, and long frames followed, 2026-12-30.
 const WINDOWS_SPARE_SHARE: u64 = 4;
-const WINDOWS_UNBIND_WORDS: usize = 1;
 const UNBIND_PAUSE_MS: u64 = 17;
 const UNBIND_PRESSURE_PAUSE_MS: u64 = 5;
 /// A sweep ends after this long; the next goes on with what is left.
@@ -4474,6 +4475,19 @@ fn cold_after(flips: u32, factor: u32, rate: f64, secs: u64) -> u32 {
         return by_flips;
     }
     by_flips.min(((rate * secs as f64) as u32).max(PRESSURE_COLD_FLIPS))
+}
+
+/// The words one unbind may take (`tune unbind_words`; 0: no limit).
+fn unbind_limit(words: u64) -> usize {
+    match words {
+        0 => usize::MAX,
+        n => usize::try_from(n).unwrap_or(usize::MAX),
+    }
+}
+
+/// Whether a sweep goes in pieces and says so in one line at its end (Windows keeps its line a block).
+fn in_pieces(max_unbind: usize) -> bool {
+    max_unbind != usize::MAX && !cfg!(windows)
 }
 
 /// The drained words a call of `unback_cold` unbinds, `max` at most: the longest drained first.
@@ -4529,11 +4543,19 @@ pub fn maybe_unback() {
                 let cold = cold_after(cold, factor, rate, super::tune::mirror_cold_secs());
                 let pressure_flips = ((rate * PRESSURE_COLD_SECS) as u32).max(PRESSURE_COLD_FLIPS);
                 let (flips, words) = if short_of_room() { (cold.min(pressure_flips), 2048) } else { (cold, 256) };
-                let max_unbind = if cfg!(windows) { WINDOWS_UNBIND_WORDS } else { usize::MAX };
+                let max_unbind = unbind_limit(super::tune::unbind_words());
                 let mut started = words;
                 let sweep = std::time::Instant::now();
+                let (words0, pages0) = (UNBACKED[0].load(Ordering::Relaxed), UNBACKED[1].load(Ordering::Relaxed));
+                let (mut calls, mut longest) = (0u32, std::time::Duration::ZERO);
                 loop {
-                    match unback_cold(flips, started, max_unbind) {
+                    let (t, before) = (std::time::Instant::now(), UNBACKED[0].load(Ordering::Relaxed));
+                    let r = unback_cold(flips, started, max_unbind);
+                    if UNBACKED[0].load(Ordering::Relaxed) != before {
+                        calls += 1;
+                        longest = longest.max(t.elapsed());
+                    }
+                    match r {
                         Ok(true) => {
                             let pressure = short_of_room();
                             if sweep.elapsed().as_millis() >= SWEEP_MS || factor_now(spare_memory(), pressure).is_none() {
@@ -4548,6 +4570,12 @@ pub fn maybe_unback() {
                         }
                     }
                     started = 0;
+                }
+                // (One line a sweep in pieces: a line a piece would be hundreds.)
+                if calls > 0 && in_pieces(max_unbind) {
+                    let (w, p) = (UNBACKED[0].load(Ordering::Relaxed) - words0, UNBACKED[1].load(Ordering::Relaxed) - pages0);
+                    let page = MIRROR.get().map_or(64 << 10, |m| m.page);
+                    crate::info!("resident: {w} cold words of the mirror unbound in pieces ({} MiB in {calls} calls, the longest {:.1} ms) over {} ms", (p * page) >> 20, longest.as_secs_f64() * 1000.0, sweep.elapsed().as_millis());
                 }
             }
         });
@@ -4591,8 +4619,8 @@ fn unback_cold(flips: u32, max_words: usize, max_unbind: usize) -> Result<bool, 
     }
     let mut g = m.blocks.lock();
     if g.binding || !g.pending.is_empty() {
-        // (Linux sweeps once and leaves them to the next, as before.)
-        return Ok(cfg!(windows) && !g.draining.is_empty());
+        // (All in one call: left to the next sweep. In pieces: this sweep comes back to them.)
+        return Ok(max_unbind != usize::MAX && !g.draining.is_empty());
     }
     // Drained words: unbound unless placed since.
     let mut words: Vec<(usize, u64)> = Vec::new();
@@ -4669,11 +4697,11 @@ fn unback_cold(flips: u32, max_words: usize, max_unbind: usize) -> Result<bool, 
                 super::fe2::invalidate(guest_at(w as u64 * 64 * m.page), 64 * m.page);
             }
             // Blocks left with no page bound (not the one being filled;
-            // the maps' blocks stay bound). In Windows one a call, as the unbinds go (a sweep
-            // with its pauses, `WINDOWS_UNBIND_WORDS`): the rest in the calls after. One of video
+            // the maps' blocks stay bound). In pieces as many a call as words are unbound (a sweep
+            // with its pauses, `tune unbind_words`): the rest in the calls after. One of video
             // memory becomes the spare block when there is none, the floor that a block coming back
             // takes without a driver call (`take_page`).
-            let mut budget = if cfg!(windows) { 1 } else { usize::MAX };
+            let mut budget = max_unbind;
             for b in 0..g.mems.len() {
                 if budget == 0 {
                     break;
@@ -4713,7 +4741,7 @@ fn unback_cold(flips: u32, max_words: usize, max_unbind: usize) -> Result<bool, 
     let first = UNBACKED[0].fetch_add(words.len() as u64, Ordering::Relaxed) == 0;
     UNBACKED[1].fetch_add(pages, Ordering::Relaxed);
     UNBACKED[2].fetch_add(freed, Ordering::Relaxed);
-    if first || freed > 0 || t0.elapsed().as_millis() >= 50 {
+    if first || (freed > 0 && !in_pieces(max_unbind)) || t0.elapsed().as_millis() >= 50 {
         crate::info!("resident: {} cold words of the mirror unbound ({} MiB; {} blocks of {} MiB freed) in {} ms", words.len(), (pages * m.page) >> 20, freed, block_bytes() >> 20, t0.elapsed().as_millis());
     }
     r.map(|()| more)
@@ -7017,6 +7045,29 @@ mod tests {
         assert_eq!(unbind_now(ready.clone(), 4), (vec![1, 2, 9, 7], false));
         assert_eq!(unbind_now(ready, usize::MAX).0.len(), 4);
         assert_eq!(unbind_now(Vec::new(), 4), (Vec::new(), false));
+    }
+
+    /// Every drained word goes exactly once, whatever the size of the pieces, and 0 takes all at once.
+    #[test]
+    fn pieces_of_an_unbind_cover_every_word_once() {
+        assert_eq!(unbind_limit(0), usize::MAX);
+        assert_eq!(unbind_limit(1), 1);
+        let all: Vec<(u32, usize)> = (0..247).map(|w| (10 + (w as u32 % 7), w)).collect();
+        for (words, calls) in [(0u64, 1usize), (1, 247), (8, 31), (247, 1), (1000, 1)] {
+            let (mut left, mut seen, mut n) = (all.clone(), Vec::new(), 0);
+            loop {
+                let (now, more) = unbind_now(left.clone(), unbind_limit(words));
+                left.retain(|(_, w)| !now.contains(w));
+                seen.extend(now);
+                n += 1;
+                assert_eq!(more, !left.is_empty());
+                if !more {
+                    break;
+                }
+            }
+            seen.sort_unstable();
+            assert_eq!((n, seen), (calls, (0..247).collect::<Vec<_>>()), "{words} words a piece");
+        }
     }
 
     /// Exercise real signal recovery in isolated processes: policy initialization and
