@@ -27,6 +27,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
+static FILES:Mutex<()>=Mutex::new(());
+#[cfg(gpu_vulkan)]
+pub(crate) mod notes;
 
 const MAGIC: &[u8; 8] = b"DSTRANS4";
 
@@ -719,6 +722,8 @@ pub fn load(plan_key: u64, spec_hash: u64) -> Option<Output> {
     let p = path(plan_key, spec_hash)?;
     let t = std::time::Instant::now();
     if let Some(out) = p.file_name().and_then(|n| n.to_str()).and_then(take_ahead) {
+        #[cfg(gpu_vulkan)]
+        notes::track(plan_key,spec_hash,&out);
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         DECODED[1].fetch_add(1, Ordering::Relaxed);
@@ -726,6 +731,9 @@ pub fn load(plan_key: u64, spec_hash: u64) -> Option<Output> {
     }
     let Ok(z) = read_file(&p) else {
         STATS[4].fetch_add(1, Ordering::Relaxed);
+        #[cfg(gpu_vulkan)]
+        return notes::load(plan_key,spec_hash);
+        #[cfg(not(gpu_vulkan))]
         return None;
     };
     let read = t.elapsed().as_nanos() as u64;
@@ -739,6 +747,8 @@ pub fn load(plan_key: u64, spec_hash: u64) -> Option<Output> {
     } else {
         STATS[5].fetch_add(1, Ordering::Relaxed);
     }
+    #[cfg(gpu_vulkan)]
+    if let Some(o)=&out{notes::track(plan_key,spec_hash,o);}
     out
 }
 
@@ -806,6 +816,8 @@ pub fn store(plan_key: u64, spec_hash: u64, out: &Output) {
         let _ = std::thread::Builder::new().name("trcache-write".into()).spawn(writer);
     });
     let bytes = encode(out, plan_key, spec_hash);
+    #[cfg(gpu_vulkan)]
+    notes::track_encoded(plan_key,spec_hash,out,&bytes);
     PENDING.fetch_add(1, Ordering::Release);
     QUEUE.lock().push((p, bytes));
     QUEUED.notify_one();
@@ -830,6 +842,7 @@ fn writer() {
 
 fn write_entry(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let z = miniz_oxide::deflate::compress_to_vec(bytes, 1);
+    let _files=FILES.lock();
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let tmp = p.with_extension(format!("{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let result = std::fs::write(&tmp, &z).and_then(|_| std::fs::rename(&tmp, p));
@@ -1176,6 +1189,16 @@ mod tests {
             lod_free: 0,
         };
         let b = encode(&o, 0x1234, 0x5678);
+        #[cfg(gpu_vulkan)]
+        {
+            let marker=[0x0723_0203,0x4e4f_5445,1,0,0,0];
+            let metadata=notes::metadata_bytes(&b,o.spirv.len(),&marker).unwrap();
+            let mut restored=decode(&metadata,0x1234,0x5678).unwrap();
+            assert_eq!(restored.spirv,marker);
+            restored.spirv=o.spirv.clone();
+            assert_eq!(encode(&restored,0x1234,0x5678),b,"removing code preserves EVERY stored shader property");
+            assert!(notes::metadata_bytes(&b[..27],o.spirv.len(),&marker).is_none());
+        }
         let d = decode(&b, 0x1234, 0x5678).expect("decodes");
         assert_eq!(encode(&d, 0x1234, 0x5678), b);
         assert_eq!(d.in_mask, 0b1011);

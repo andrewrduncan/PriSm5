@@ -5,8 +5,10 @@ use super::*;
 pub struct Version {
     pub version:String,
     pub bytes:u64,
+    pub referenced_bytes:u64,
     pub modified_ns:u64,
     pub scopes:Vec<String>,
+    pub contracts:Vec<(String,String)>,
     pub waves:usize,
 }
 #[derive(Default,Debug)]
@@ -31,14 +33,15 @@ impl Store {
         let mut out=Vec::new();
         for s in self.versions()? {
             let archives=s.index.locations.values().map(|l|s.archive_path(l)).collect::<io::Result<BTreeSet<_>>>()?;
-            let mut bytes=0u64;let mut modified_ns=0u64;
+            let mut bytes=0u64;let mut referenced_bytes=0u64;let mut modified_ns=s.index.last_used_ns;
             for p in archives {
                 let m=fs::symlink_metadata(p)?;
                 if !m.is_file(){return Err(invalid("shader archive is not a regular file"));}
-                bytes=bytes.saturating_add(m.len());
+                referenced_bytes=referenced_bytes.saturating_add(m.len());
                 modified_ns=modified_ns.max(m.modified()?.duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos().try_into().map_err(io::Error::other)?);
             }
-            out.push(Version{version:s.index.version.clone(),bytes,modified_ns,scopes:s.index.locations.keys().filter_map(|k|k.split_once('/').map(|(scope,_)|scope.to_owned())).collect::<BTreeSet<_>>().into_iter().collect(),waves:s.index.waves.len()});
+            for p in s.index.locations.values().filter(|l|l.version==s.index.version).map(|l|s.archive_path(l)).collect::<io::Result<BTreeSet<_>>>()?{bytes=bytes.saturating_add(fs::symlink_metadata(p)?.len());}
+            out.push(Version{version:s.index.version.clone(),bytes,referenced_bytes,modified_ns,scopes:s.index.locations.keys().filter_map(|k|k.split_once('/').map(|(scope,_)|scope.to_owned())).collect::<BTreeSet<_>>().into_iter().collect(),contracts:s.index.contracts.iter().map(|(a,b)|(a.clone(),b.clone())).collect(),waves:s.index.waves.len()});
         }
         out.sort_by(|a,b|a.version.cmp(&b.version));Ok(out)
     }
@@ -66,10 +69,21 @@ impl Store {
         fs::create_dir_all(self.dir())?;
         let lease=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.root.join(&self.index.title).join(".wave-cleanup.lock"))?;
         lease.lock()?;
+        self.cleaning=true;
+        let result=self.remove_old_versions_locked(scope,interrupt_before_delete);
+        self.cleaning=false;
+        result
+    }
+    fn remove_old_versions_locked(&mut self,scope:&str,interrupt_before_delete:bool)->io::Result<Cleanup>{
         let stores=self.versions()?;
         let previous=stores.iter().flat_map(|s|s.index.locations.values().map(move |l|s.archive_path(l))).collect::<io::Result<BTreeSet<_>>>()?;
         self.index=self.reopen()?.index;
-        let keep_waves=self.index.waves.iter().filter(|w|w.scope==scope).cloned().collect::<Vec<_>>();
+        let mut keep_waves=self.index.waves.iter().filter(|w|w.scope==scope).cloned().collect::<Vec<_>>();
+        // A region not visited yet must not lose unchanged programs inherited from an
+        // older version. Carry its members as late singles, rather than assuming unused.
+        let named=keep_waves.iter().flat_map(|w|w.members.iter().cloned()).collect::<BTreeSet<_>>();
+        let extra=self.members(scope).map(|(n,_)|n.to_owned()).filter(|n|!named.contains(n)).collect::<Vec<_>>();
+        if !extra.is_empty(){keep_waves.push(Wave{signature:signature(&[])?,programs:Vec::new(),scope:scope.into(),members:extra,late_singles:true});}
         let stage=self.dir().join(format!(".wave-cleanup-{}",std::process::id()));
         fs::create_dir(&stage)?;
         let migrated=(||{
@@ -84,13 +98,14 @@ impl Store {
                     if !path.exists(){fs::write(&path,&bytes)?;}
                     files.push((name.clone(),path));
                 }
-                copied+=self.pack_inner(&wave.programs,scope,&files,&refs,true)?;
+                copied+=self.pack_inner(&wave.programs,scope,&files,&refs,true,wave.late_singles)?;
             }
             // All current locations are now independent of every version being removed.
             let _writer=self.writer()?;
             let mut next=self.index.clone();
             let live=keep_waves.iter().flat_map(|w|w.members.iter().map(|n|format!("{scope}/{n}"))).collect::<BTreeSet<_>>();
             next.locations.retain(|k,_|live.contains(k));
+            next.contracts.retain(|s,_|s==scope);
             next.waves=keep_waves;
             for l in next.locations.values(){if l.version!=next.version{return Err(invalid("unmigrated cleanup reference"));}self.read_location(l)?;}
             self.publish(next)?;
@@ -150,5 +165,37 @@ mod tests {
         let mut new=Store::open(&f.0,"TEST","2").unwrap();new.inherit(&old,&scope,&[name.clone()]).unwrap();new.pack_with_refs(&[fp],&scope,&[],&[name.clone()]).unwrap();
         let l=old.location(&scope,&name).unwrap();fs::write(old.archive_path(l).unwrap(),b"broken").unwrap();
         assert!(new.remove_old_versions(&scope).is_err());assert!(old.dir().join("wave-index.json").is_file());
+    }
+    #[test]
+    fn inherited_unvisited_members_survive_cleanup_too(){
+        let f=Fixture::new();let scope=build_scope("driver").unwrap();let fp=program_fingerprint(&[1]).unwrap();
+        let a="binaries/c0000000000000001.pb".to_owned();let b="binaries/c0000000000000002.pb".to_owned();
+        let pa=f.0.join("a");let pb=f.0.join("b");fs::write(&pa,b"visited").unwrap();fs::write(&pb,b"not visited yet").unwrap();
+        let mut old=Store::open(&f.0,"TEST","1").unwrap();old.pack(&[fp.clone()],&scope,&[(a.clone(),pa),(b.clone(),pb)]).unwrap();
+        let mut new=Store::open(&f.0,"TEST","2").unwrap();new.inherit_available(&scope).unwrap();new.pack_with_refs(&[fp],&scope,&[],&[a.clone()]).unwrap();
+        new.remove_old_versions(&scope).unwrap();let new=new.reopen().unwrap();
+        assert_eq!(new.read(&scope,&a).unwrap(),b"visited");assert_eq!(new.read(&scope,&b).unwrap(),b"not visited yet");
+    }
+    #[test]
+    fn obsolete_driver_scope_is_removed_without_touching_an_unknown_archive(){
+        let f=Fixture::new();let old=build_scope("old driver").unwrap();let current=build_scope("current driver").unwrap();let fp=program_fingerprint(&[1]).unwrap();
+        let path=f.0.join("payload");fs::write(&path,b"bytes").unwrap();let name="binaries/c0000000000000001.pb".to_owned();
+        let mut store=Store::open(&f.0,"TEST","1").unwrap();store.pack(&[fp.clone()],&old,&[(name.clone(),path.clone())]).unwrap();
+        store.describe_scope(&current,"current driver").unwrap();store.pack(&[fp],&current,&[(name.clone(),path)]).unwrap();
+        let unknown=store.dir().join("unrelated.zar");fs::write(&unknown,b"keep").unwrap();
+        let r=store.remove_old_versions(&current).unwrap();assert!(r.removed_bytes>0);
+        assert!(store.location(&old,&name).is_none());assert_eq!(store.read(&current,&name).unwrap(),b"bytes");assert_eq!(fs::read(unknown).unwrap(),b"keep");
+        let listed=store.inventory().unwrap();assert_eq!(listed.len(),1);assert_eq!(listed[0].contracts,vec![(current,"current driver".into())]);assert!(listed[0].modified_ns>0);
+    }
+    #[test]
+    fn cleanup_title_lease_excludes_other_version_writers(){
+        use std::sync::mpsc;
+        let f=Fixture::new();let dir=f.0.join("TEST");fs::create_dir(&dir).unwrap();
+        let lease=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(".wave-cleanup.lock")).unwrap();lease.lock().unwrap();
+        let mut store=Store::open(&f.0,"TEST","1").unwrap();let scope=build_scope("driver").unwrap();
+        let (started_s,started_r)=mpsc::channel();let(done_s,done_r)=mpsc::channel();
+        let worker=std::thread::spawn(move||{started_s.send(()).unwrap();store.describe_scope(&scope,"driver").unwrap();done_s.send(()).unwrap();});
+        started_r.recv().unwrap();assert!(done_r.recv_timeout(std::time::Duration::from_millis(30)).is_err());
+        drop(lease);done_r.recv_timeout(std::time::Duration::from_secs(3)).unwrap();worker.join().unwrap();
     }
 }

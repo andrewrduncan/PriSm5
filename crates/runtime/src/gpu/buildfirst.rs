@@ -289,7 +289,7 @@ struct Later {
 }
 static LATER:std::sync::OnceLock<std::sync::Arc<Later>>=std::sync::OnceLock::new();
 
-fn low_priority()->bool {
+pub(super) fn low_priority()->bool {
     #[cfg(target_os="linux")]
     { unsafe {libc::setpriority(libc::PRIO_PROCESS,0,10)==0} }
     #[cfg(not(target_os="linux"))]

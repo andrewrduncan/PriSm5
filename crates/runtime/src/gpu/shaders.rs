@@ -8915,6 +8915,14 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
             o
         }
     };
+    #[cfg(gpu_vulkan)]
+    if super::trcache::notes::tagged(&out.spirv){
+        let instructions=insts.to_vec();let plan=plan.clone();let spec=spec.clone();
+        super::trcache::notes::register(&out.spirv,move||{
+            let fresh=translate::translate(&instructions,&plan,&spec).map_err(|e|format!("native replay fallback: {e}"))?;
+            Ok(fresh)
+        });
+    }
     super::hitch::note_since(super::hitch::Kind::Translate, t0, || format!("{:?} {addr:#x}", spec.stage));
     let ms = t0.elapsed().as_millis();
     if ms >= 100 {
@@ -9129,6 +9137,8 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     let binding_facts = super::record_opts::BindingFacts::new(plan, &out.bindings);
     let mut out = out;
     let spirv_words = out.spirv.len();
+    #[cfg(gpu_vulkan)]
+    let spirv_words=super::trcache::notes::info(&out.spirv).map_or(spirv_words,|i|i.words);
     let packed = pack_spirv(&mut out);
     let atomic64_res = rdna::translate::image_atomic64_res(insts, plan, &key_spec);
     let atomic_float_res = rdna::translate::image_atomic_float_res(insts, plan, &key_spec);

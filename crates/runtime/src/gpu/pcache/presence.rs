@@ -153,6 +153,7 @@ fn current_bundles() -> Option<Arc<dsconfig::shader_waves::Store>> {
     if std::env::var("DS_SHADER_WAVES").ok().as_deref()==Some("0") {return None;}
     let root=crate::gpu::precompile::store_dir()?;
     let (title,version)=dsconfig::game::param_from(crate::game::source()).ok()?;
+    if let Some(store)=crate::gpu::wave_store::prefetched(&root,&title,&version){return Some(store);}
     match dsconfig::shader_waves::Store::open(&root,&title,&version) {
         Ok(mut store)=>{
             if store.waves().is_empty(){
@@ -426,6 +427,9 @@ impl Drop for Retiring {
     fn drop(&mut self){if let Some(s)=INDEX.lock().as_mut().filter(|s|s.config.journal==self.journal){s.retiring=false;}}
 }
 fn archive_config(c: &Config, known: &HashMap<Name,Receipt>, programs: &[String], wanted: &[(char,u64)], retire: bool) -> std::io::Result<(Config,Vec<Receipt>,ArchivedWave)> {
+    archive_config_kind(c,known,programs,wanted,retire,false)
+}
+fn archive_config_kind(c: &Config, known: &HashMap<Name,Receipt>, programs: &[String], wanted: &[(char,u64)], retire: bool, singles:bool) -> std::io::Result<(Config,Vec<Receipt>,ArchivedWave)> {
     let fail=|s|std::io::Error::other(s);
     let mut eligible=HashSet::new();
     let mut stats=HashMap::new();
@@ -442,18 +446,29 @@ fn archive_config(c: &Config, known: &HashMap<Name,Receipt>, programs: &[String]
         if !found{return Err(fail("wave has an unfinished native build"));}
     }
     let mut store=c.bundles.as_ref().ok_or_else(||fail("wave store unavailable"))?.reopen()?;
+    store.describe_scope(&c.scope,&c.head)?;
     let mut files=Vec::new();let mut refs=Vec::new();let mut selected=Vec::new();
     for n in eligible {
         let r=known.get(&n).ok_or_else(||fail("native dependency has no receipt"))?;
         if r.bundle.is_some(){refs.push(c.member(&n));} else {files.push((c.member(&n),c.path(&n)));}
         selected.push(r.clone());
     }
-    let bytes=store.pack_with_refs(programs,&c.scope,&files,&refs)?;
+    // Off keeps the loose file even after an archive receipt is published. If On is
+    // chosen later, remove that duplicate only after proving its bytes still match.
+    let mut retirement=Vec::new();
+    if retire {for r in &selected {
+        let path=c.path(&r.file);
+        if r.bundle.is_none(){retirement.push((path,r.stamp));}
+        else if let Some(st)=stamp(&path){
+            if read(&path).zip(c.read_name(&r.file)).is_some_and(|(loose,archived)|loose==archived){retirement.push((path,st));}
+        }
+    }}
+    let bytes=if singles{store.pack_singles(&c.scope,&files,&refs)?}else{store.pack_with_refs(programs,&c.scope,&files,&refs)?};
     let mut next=c.clone();next.bundles=Some(Arc::new(store));
     // No native writer/touch can change a single between this validation and retirement.
+    if !crate::gpu::aside::flush(std::time::Duration::from_secs(2)){return Err(fail("native journal still has pending writes"));}
     let _files=FILES.write();
     let _retiring=Retiring::new(c);
-    if !crate::gpu::aside::flush(std::time::Duration::from_secs(2)){return Err(fail("native journal still has pending writes"));}
     let mut now=HashMap::new();
     if selected.iter().any(|r|!c.receipt_current(r,&mut now)){return Err(fail("native files changed while packing; originals retained"));}
     let head={
@@ -476,8 +491,8 @@ fn archive_config(c: &Config, known: &HashMap<Name,Receipt>, programs: &[String]
     }
     let mut report=ArchivedWave{archive_bytes:bytes,retired_bytes:0,native_files:rows.len()};
     if retire {
-        for r in &selected {
-            if r.bundle.is_none() && stamp(&c.path(&r.file))==Some(r.stamp) && std::fs::remove_file(c.path(&r.file)).is_ok(){report.retired_bytes+=r.stamp.bytes;}
+        for (path,st) in retirement {
+            if stamp(&path)==Some(st) && std::fs::remove_file(path).is_ok(){report.retired_bytes+=st.bytes;}
         }
         #[cfg(unix)]
         for dir in [&c.cache,&c.binaries]{if dir.exists(){std::fs::File::open(dir)?.sync_all()?;}}
@@ -494,7 +509,28 @@ pub(crate) fn archive_finished_wave(programs: &[String], wanted: &[(char,u64)], 
     let _=snapshot().ok_or_else(||std::io::Error::other("native store index unavailable"))?;
     let c=config().ok_or_else(||std::io::Error::other("native store unavailable"))?;
     let known=INDEX.lock().as_ref().ok_or_else(||std::io::Error::other("native store index unavailable"))?.files.clone();
-    archive_config(&c,&known,programs,wanted,retire).map(|(_,_,report)|report)
+    let (_,_,mut report)=archive_config(&c,&known,programs,wanted,retire)?;
+    if retire && c.global.is_some() {
+        match crate::gpu::trcache::notes::retire(wanted){
+            Ok(bytes)=>report.retired_bytes+=bytes,
+            Err(e)=>crate::warn!("intermediate translation files kept: {e}"),
+        }
+    }
+    Ok(report)
+}
+
+/// The session's really used pipeline keys only: the native directory can be shared by
+/// several titles. Late singles are marked separately from handed-over program sets.
+pub(crate) fn archive_late_singles(used:&[(char,u64)],retire:bool)->std::io::Result<ArchivedWave>{
+    if READ_ONLY.load(Ordering::Relaxed) || crate::gpu::buildfirst::held() || CREATING.load(Ordering::Relaxed)!=0{return Err(std::io::Error::other("native store is not quiescent"));}
+    let ready=snapshot().ok_or_else(||std::io::Error::other("native store index unavailable"))?;
+    let keys=used.iter().copied().filter(|k|ready.contains(k)).collect::<Vec<_>>();
+    if keys.is_empty(){return Ok(ArchivedWave::default());}
+    let c=config().ok_or_else(||std::io::Error::other("native store unavailable"))?;
+    let known=INDEX.lock().as_ref().ok_or_else(||std::io::Error::other("native store index unavailable"))?.files.clone();
+    let(_,_,mut report)=archive_config_kind(&c,&known,&[],&keys,retire,true)?;
+    if retire && c.global.is_some(){match crate::gpu::trcache::notes::retire(&keys){Ok(n)=>report.retired_bytes+=n,Err(e)=>crate::warn!("intermediate translation files kept: {e}"),}}
+    Ok(report)
 }
 
 /// Only the normal-exit caller after a successful start, with no compile or pause in flight.
@@ -601,6 +637,29 @@ mod tests {
         let (keys,_,opens)=scan(&f.c,&known).unwrap();
         assert_eq!((keys.len(),opens),(2,0));
         assert_eq!(f.c.bundles.as_ref().unwrap().read(&f.c.scope,&format!("binaries/{}",a.name)).unwrap(),bytes);
+    }
+    #[test]
+    fn switching_cleanup_from_off_to_on_retires_checked_duplicates_only(){
+        let mut f=fixture();f.c.scope=dsconfig::shader_waves::build_scope(&f.c.head).unwrap();
+        f.c.bundles=Some(Arc::new(dsconfig::shader_waves::Store::open(&f.root,"TEST00001","1").unwrap()));
+        let n=pipeline(&f.c,1);let bytes=std::fs::read(f.c.path(&n)).unwrap();let known=indexed(&f.c);write_book(&f.c,&known);
+        let programs=[dsconfig::shader_waves::program_fingerprint(&[1,2,3]).unwrap()];
+        let(next,rows,r)=archive_config(&f.c,&known,&programs,&[('g',1)],false).unwrap();
+        assert_eq!(r.retired_bytes,0);assert!(f.c.path(&n).exists());
+        let known=rows.into_iter().map(|r|(r.file.clone(),r)).collect();
+        let(next,rows,r)=archive_config(&next,&known,&programs,&[('g',1)],true).unwrap();
+        assert_eq!(r.retired_bytes,bytes.len()as u64);assert!(!f.c.path(&n).exists());
+        let known=rows.into_iter().map(|r|(r.file.clone(),r)).collect();
+        assert_eq!(scan(&next,&known).unwrap().0,HashSet::from([('g',1)]));
+    }
+    #[test]
+    fn late_singles_never_retire_another_titles_unused_native_key(){
+        let mut f=fixture();f.c.scope=dsconfig::shader_waves::build_scope(&f.c.head).unwrap();
+        f.c.bundles=Some(Arc::new(dsconfig::shader_waves::Store::open(&f.root,"TEST00001","1").unwrap()));
+        let a=pipeline(&f.c,1);let other=pipeline(&f.c,2);let known=indexed(&f.c);write_book(&f.c,&known);
+        let(next,_,report)=archive_config_kind(&f.c,&known,&[],&[('g',1)],true,true).unwrap();
+        assert_eq!(report.native_files,1);assert!(!f.c.path(&a).exists());assert!(f.c.path(&other).exists());
+        let wave=next.bundles.as_ref().unwrap().waves().last().unwrap();assert!(wave.late_singles);assert!(wave.programs.is_empty());
     }
 
     fn archive_fixture(f: &mut Fixture, names: &[Name]) {
@@ -784,7 +843,7 @@ mod tests {
     fn archived_native_pipeline_restores_in_a_fresh_process() {
         let root=PathBuf::from(std::env::var_os("PRISM_WAVE_CARD_ROOT").expect("own proof root"));
         let phase=std::env::var("PRISM_WAVE_CARD_PHASE").expect("build/read phase");
-        assert!(matches!(phase.as_str(),"build"|"read"));
+        assert!(matches!(phase.as_str(),"build"|"read"|"fallback"));
         unsafe{for(k,v)in[("DS_GPU","1"),("DS_FE2","1"),("DS_TRACK","1"),("DS_GPU_CHECKPOINTS","1"),("DS_PB_WARM_MIB","0"),("DS_COMPUTE_FASTPIPE","0")]{std::env::set_var(k,v);}}
         std::fs::create_dir_all(root.join("app/sce_sys")).unwrap();
         std::fs::write(root.join("app/sce_sys/param.json"),r#"{"titleId":"TEST00001","contentVersion":"01.000.000"}"#).unwrap();
@@ -799,19 +858,35 @@ mod tests {
         let expected=case.expect.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>();
         let output=crate::gpu::relative_register_tests::execute(&case);assert_eq!(output,expected);
         if phase=="build" {
+            let backup=root.join("loose-binaries");std::fs::create_dir(&backup).unwrap();
+            for e in std::fs::read_dir(root.join("pipelines/binaries")).unwrap().flatten(){if e.file_type().unwrap().is_file(){std::fs::copy(e.path(),backup.join(e.file_name())).unwrap();}}
             let keys=snapshot().unwrap().into_iter().filter(|(kind,_)|*kind=='c').collect::<Vec<_>>();assert_eq!(keys.len(),1);
             let programs=[dsconfig::shader_waves::program_fingerprint(&case.code).unwrap()];
+            crate::gpu::trcache::flush();
             let report=archive_finished_wave(&programs,&keys,true).unwrap();
             assert!(report.retired_bytes>0 && report.archive_bytes>0);
             assert!(std::fs::read_dir(root.join("pipelines/binaries")).unwrap().flatten().all(|e|e.path().extension().is_none_or(|x|x!="pb")));
+            if crate::gpu::wave_store::clean_intermediate(){
+                let files=std::fs::read_dir(root.join("translations")).unwrap().flatten().flat_map(|d|std::fs::read_dir(d.path()).into_iter().flatten().flatten()).map(|e|e.path()).collect::<Vec<_>>();
+                assert!(files.iter().any(|p|p.extension().is_some_and(|e|e=="notes")),"metadata is retained");
+                assert!(files.iter().all(|p|p.extension().is_none_or(|e|e!="tr")),"compute SPIR-V is removed only after native archive publication");
+            }
             std::fs::write(root.join("reference-output.bin"),&output).unwrap();
             eprintln!("ARCHIVE_CARD build native_files={} retired_bytes={} archive_bytes={} output_bytes={}",report.native_files,report.retired_bytes,report.archive_bytes,output.len());
+        } else if phase=="fallback" {
+            assert_eq!(output,std::fs::read(root.join("reference-output.bin")).unwrap());
+            assert_eq!(crate::gpu::trcache::notes::counts(),(1,1));
+            assert_eq!(source_builds()-compiled,1);
+            eprintln!("ARCHIVE_NOTES fallback loaded=1 regenerated=1 source_builds=1 output_bytes={}",output.len());
         } else {
             assert_eq!(output,std::fs::read(root.join("reference-output.bin")).unwrap());
+            if crate::gpu::wave_store::clean_intermediate(){assert_eq!(crate::gpu::trcache::notes::counts(),(1,0),"native notes restore without translation");}
             assert!(binary_counts().0>before.0,"driver must restore actual pipeline binaries, not a live pipe");
             assert_eq!(source_builds(),compiled,"archive restore must not fall back to source compilation");
+            let _=snapshot().unwrap();
+            assert!(crate::gpu::aside::flush(std::time::Duration::from_secs(2)));
             let c=config().unwrap();let loaded=load(&c);let(keys,_,opens)=scan(&c,&loaded).unwrap();assert_eq!(opens,0);
-            eprintln!("ARCHIVE_CARD read from_bins={} source_builds={} ready={} payload_opens={opens} output_bytes={}",binary_counts().0-before.0,source_builds()-compiled,keys.len(),output.len());
+            eprintln!("ARCHIVE_CARD read from_bins={} source_builds={} ready={} payload_opens={opens} output_bytes={} notes={:?} binary_ms={:.6}",binary_counts().0-before.0,source_builds()-compiled,keys.len(),output.len(),crate::gpu::trcache::notes::counts(),PB[1].load(Ordering::Relaxed)as f64/1e6);
         }
     }
     #[cfg(target_os="linux")]

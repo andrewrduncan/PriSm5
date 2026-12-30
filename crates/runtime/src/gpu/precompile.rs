@@ -406,6 +406,8 @@ pub fn set_store(path: std::path::PathBuf) {
         super::ctimes::open(dir);
     }
     let _ = STORE.set(path);
+    #[cfg(gpu_vulkan)]
+    super::wave_store::start_read_ahead();
 }
 
 /// The pipelines of the last sessions made at the session's start, from the stores
