@@ -87,6 +87,8 @@ exclusive display-mode switching are not implemented. Motion Blur Fix offers **G
 Audio uses SDL's normal output device, including PipeWire-backed devices. In-game sound has
 been play-tested. Movie audio, especially during startup compilation, still needs broader
 verification. `SDL_AUDIO_DRIVER=dummy` selects silent output for unattended diagnostics.
+The sound goes to the sound server through libpulse (PipeWire's PulseAudio side or PulseAudio);
+`DS_SOUND_SERVER=0`, or a system without libpulse, plays through SDL instead.
 
 ## Files and caches
 

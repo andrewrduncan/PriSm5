@@ -1,15 +1,37 @@
-//! SDL3 playback (PipeWire/PulseAudio/ALSA according to the installed SDL driver). The shared
-//! mixer retains its bounded grain queues; this backend keeps two device buffers queued.
+//! Playback through the system's sound server (`pulse`), and through SDL3 where there is none.
+//! The shared mixer retains its bounded grain queues; this backend keeps two device buffers queued.
 use sdl3::sys::audio::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+#[path = "pulse.rs"]
+mod pulse;
+
 static READY: AtomicBool = AtomicBool::new(false);
+/// The sound goes to the sound server, and SDL's sound is not started at all: with it running, the
+/// main thread's events can wait for a device that is just being opened (`pulse`).
+static SERVER: AtomicBool = AtomicBool::new(false);
+
+/// Whether the sound server is asked: not when `SDL_AUDIO_DRIVER` names something else for the
+/// sound (`dummy`: a silent run) or with `DS_SOUND_SERVER=0` (SDL, as before).
+fn wants_server(driver: Option<&str>, switch: Option<&str>) -> bool {
+    switch != Some("0") && matches!(driver, None | Some("" | "pipewire" | "pulseaudio"))
+}
 
 /// Called once on the main thread. SDL audio stays initialized until process exit because
 /// the existing mixer worker has process lifetime.
 pub fn initialize() -> Result<(), String> {
-    if !READY.load(Ordering::Acquire) {
+    if !SERVER.load(Ordering::Acquire) && !READY.load(Ordering::Acquire) {
+        let var = |n| std::env::var(n).ok();
+        if wants_server(var("SDL_AUDIO_DRIVER").or_else(|| var("SDL_AUDIODRIVER")).as_deref(), var("DS_SOUND_SERVER").as_deref()) {
+            match pulse::answers() {
+                Ok(()) => SERVER.store(true, Ordering::Release),
+                Err(e) => crate::info!("audio: no sound server ({e}); SDL plays"),
+            }
+        }
+    }
+    if !SERVER.load(Ordering::Acquire) && !READY.load(Ordering::Acquire) {
         if !unsafe { sdl3::sys::init::SDL_InitSubSystem(sdl3::sys::init::SDL_INIT_AUDIO) } {
             return Err(sdl3::get_error().to_string());
         }
@@ -22,6 +44,7 @@ pub fn initialize() -> Result<(), String> {
 pub fn priority() {} // SDL manages its device thread; the producer does not request realtime policy.
 
 pub unsafe fn devices() -> Result<Vec<(String, String)>, String> {
+    if SERVER.load(Ordering::Acquire) { return pulse::devices(); }
     if !READY.load(Ordering::Acquire) { return Err("SDL audio is not initialized".into()); }
     let mut count = 0;
     let ids = unsafe { SDL_GetAudioPlaybackDevices(&mut count) };
@@ -36,9 +59,9 @@ pub unsafe fn devices() -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-struct Output(*mut SDL_AudioStream);
-impl Drop for Output { fn drop(&mut self) { unsafe { SDL_DestroyAudioStream(self.0) }; } }
-impl Output {
+struct SdlOutput(*mut SDL_AudioStream);
+impl Drop for SdlOutput { fn drop(&mut self) { unsafe { SDL_DestroyAudioStream(self.0) }; } }
+impl SdlOutput {
     fn new(channels: usize) -> Result<Self, String> {
         if !READY.load(Ordering::Acquire) { return Err("SDL audio initialization failed or was skipped".into()); }
         let spec = SDL_AudioSpec { format: SDL_AUDIO_F32, channels: channels as i32, freq: super::RATE as i32 };
@@ -107,16 +130,33 @@ trait Device: Sized + Send + 'static {
     fn quantum(&self) -> usize;
     fn queued_bytes(&self) -> Result<usize, String>;
     fn put(&self, samples: &[f32]) -> Result<(), String>;
+    /// Frames `queued_bytes` may count that have been taken already.
+    fn late(&self) -> usize { 0 }
+    /// How long one that has taken sound may take none before it is opened again.
+    fn patience(&self) -> Duration { STALLED }
 }
 
 // SAFETY: SDL's audio stream calls may come from any thread; the stream has one owner at a time.
-unsafe impl Send for Output {}
+unsafe impl Send for SdlOutput {}
+
+enum Output { Server(pulse::Output), Sdl(SdlOutput) }
+impl Output {
+    fn name(&self) -> &'static str { match self { Self::Server(_) => "sound server", Self::Sdl(_) => "SDL3" } }
+}
 
 impl Device for Output {
-    fn open(channels: usize) -> Result<Self, String> { Self::new(channels) }
-    fn quantum(&self) -> usize { self.device_frames() }
-    fn queued_bytes(&self) -> Result<usize, String> { self.queued() }
-    fn put(&self, samples: &[f32]) -> Result<(), String> { self.push(samples) }
+    fn open(channels: usize) -> Result<Self, String> {
+        if !SERVER.load(Ordering::Acquire) { return SdlOutput::new(channels).map(Self::Sdl); }
+        let out = pulse::Output::open(super::output_device().as_deref(), channels)?;
+        super::DEVICE_CHANNELS.store(channels as u32, Ordering::Relaxed);
+        Ok(Self::Server(out))
+    }
+    // (Cheap with the sound server; a stream whose output is gone goes to the next one so.)
+    fn patience(&self) -> Duration { match self { Self::Server(_) => Duration::from_millis(200), Self::Sdl(_) => STALLED } }
+    fn late(&self) -> usize { match self { Self::Server(o) => o.quantum(), Self::Sdl(_) => 0 } }
+    fn quantum(&self) -> usize { match self { Self::Server(o) => o.quantum(), Self::Sdl(o) => o.device_frames() } }
+    fn queued_bytes(&self) -> Result<usize, String> { match self { Self::Server(o) => o.queued(), Self::Sdl(o) => o.queued() } }
+    fn put(&self, samples: &[f32]) -> Result<(), String> { match self { Self::Server(o) => o.push(samples), Self::Sdl(o) => o.push(samples) } }
 }
 
 /// A device whose queue hasn't gone down for this long takes no sound any more.
@@ -139,7 +179,7 @@ impl Watch {
         self.level = level;
         now.saturating_duration_since(self.taken)
     }
-    fn stalled(&self, still: Duration) -> bool { still >= if self.proven { STALLED } else { SLOW_START } }
+    fn stalled(&self, still: Duration, most: Duration) -> bool { still >= if self.proven { most } else { SLOW_START } }
 }
 
 /// Opens a device in place of `old` on a thread of its own: closing one that hangs may hang too.
@@ -192,16 +232,16 @@ fn drive<D: Device>(done: impl Fn() -> bool, mix: impl Fn(&mut [f32], usize, usi
                 let target_frames = (quantum * 2).max(1920);
                 super::LEGACY_BUFFER_FRAMES.store(target_frames + FRAMES, Ordering::Relaxed);
                 let frame_bytes = channels * std::mem::size_of::<f32>();
-                let mut refill = Refill { target: target_frames, device: quantum, due: Duration::ZERO };
+                let mut refill = Refill { target: target_frames + d.late(), device: quantum, due: Duration::ZERO };
                 let start = Instant::now();
-                crate::info!("audio: SDL3 output, 48000 Hz, {channels} channels, device buffer {quantum} frames, {:.1} ms queued", target_frames as f64 * 1000.0 / 48000.0);
+                crate::info!("audio: {} output, 48000 Hz, {channels} channels, device buffer {quantum} frames, {:.1} ms queued", if SERVER.load(Ordering::Acquire) { "sound server" } else { "SDL3" }, target_frames as f64 * 1000.0 / 48000.0);
                 let patience = if lost { PATIENCE.max(Duration::from_secs_f64(4.0 * quantum as f64 / super::RATE as f64)) } else { STALLED };
                 let mut watch = Watch::new(Instant::now());
                 let why = loop {
                     if !same() { break None; }
                     let level = match d.queued_bytes() { Ok(n) => n, Err(e) => break Some(e) };
                     let still = watch.still(Instant::now(), level);
-                    if reopens() && watch.stalled(still) { break Some(format!("it took no sound for {} ms", still.as_millis())); }
+                    if reopens() && watch.stalled(still, d.patience()) { break Some(format!("it took no sound for {} ms", still.as_millis())); }
                     match refill.wait(level / frame_bytes, start.elapsed()) {
                         None => {
                             mix(&mut buffer, FRAMES, channels);
@@ -255,37 +295,33 @@ fn unheard<D: Device>(opened: mpsc::Receiver<Result<D, String>>, same: &impl Fn(
 
 pub fn smoke_test() -> Result<(), String> {
     initialize()?;
-    let output = Output::new(2)?;
-    let driver = unsafe { SDL_GetCurrentAudioDriver() };
-    let driver = if driver.is_null() { "unknown".into() } else { unsafe { std::ffi::CStr::from_ptr(driver) }.to_string_lossy() };
-    let device = unsafe { SDL_GetAudioStreamDevice(output.0) };
+    let output = Output::open(2)?;
     let seconds = std::env::var("DS_AUDIO_CHECK_SECONDS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(2).clamp(1, 60);
-    println!("SDL audio check: driver={driver} device={} duration={seconds}s rate=48000 channels=2 format=F32 silence=true", device.0);
-    let buffer = vec![0f32; 480 * 2];
-    let started = std::time::Instant::now();
-    let mut submitted = 0usize;
-    let mut last_consumed = 0;
-    let mut reported = 0;
+    println!("audio check: output={} device buffer={} frames duration={seconds}s rate=48000 channels=2 format=F32 silence=true", output.name(), output.quantum());
+    let buffer = vec![0f32; CHUNK * 2];
+    let bytes = std::mem::size_of_val(&buffer[..]);
+    let started = Instant::now();
+    let (mut submitted, mut last_consumed, mut reported) = (0usize, 0, 0);
     while started.elapsed().as_secs() < seconds {
-        let mut queued = output.queued()?;
-        while queued < buffer.len() * 8 {
-            output.push(&buffer)?;
-            submitted += buffer.len() * 4;
-            queued += buffer.len() * 4;
+        let mut queued = output.queued_bytes()?;
+        while queued < 2048 * 8 {
+            output.put(&buffer)?;
+            submitted += bytes;
+            queued += bytes;
         }
         let elapsed = started.elapsed().as_secs();
         if elapsed > reported {
             reported = elapsed;
-            let consumed = submitted.saturating_sub(output.queued()?);
-            let paused = unsafe { SDL_AudioDevicePaused(device) };
-            println!("SDL audio stream: elapsed={elapsed}s paused={paused} submitted_bytes={submitted} consumed_bytes={consumed} queued_bytes={}", output.queued()?);
-            if paused || (elapsed > 2 && consumed == last_consumed) { return Err("audio stream stopped consuming silence".into()); }
+            let queued = output.queued_bytes()?;
+            let consumed = submitted.saturating_sub(queued);
+            println!("audio check: elapsed={elapsed}s submitted_bytes={submitted} consumed_bytes={consumed} queued_bytes={queued}");
+            if elapsed > 2 && consumed == last_consumed { return Err("the output stopped consuming silence".into()); }
             last_consumed = consumed;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(4));
     }
-    let consumed = submitted.saturating_sub(output.queued()?);
-    println!("SDL audio check complete: driver={driver} elapsed={:.3}s consumed_bytes={consumed}; queue consumption is not proof of audibility", started.elapsed().as_secs_f64());
+    let consumed = submitted.saturating_sub(output.queued_bytes()?);
+    println!("audio check complete: elapsed={:.3}s consumed_bytes={consumed}; queue consumption is not proof of audibility", started.elapsed().as_secs_f64());
     if consumed == 0 { Err("audio queue did not drain".into()) } else { Ok(()) }
 }
 
@@ -322,6 +358,78 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_run_told_to_be_silent_does_not_ask_the_sound_server() {
+        assert!(wants_server(None, None) && wants_server(Some("pipewire"), Some("1")));
+        assert!(!wants_server(Some("dummy"), None) && !wants_server(Some("alsa"), None) && !wants_server(None, Some("0")));
+    }
+
+    /// By hand, beside a sound server whose output goes and comes (`SOUND_DROP=<seconds>`): the
+    /// window's events go on, and the mix keeps its pace.
+    #[test]
+    #[ignore = "needs a sound server of its own"]
+    fn events_go_on_while_the_output_goes_and_comes() {
+        let seconds = std::env::var("SOUND_DROP").ok().and_then(|s| s.parse().ok()).unwrap_or(30.0);
+        assert!(unsafe { sdl3::sys::init::SDL_Init(sdl3::sys::init::SDL_INIT_EVENTS) });
+        initialize().unwrap();
+        println!("output: {}", if SERVER.load(Ordering::Acquire) { "sound server" } else { "SDL3" });
+        println!("devices: {:?}", unsafe { devices() });
+        let t = Instant::now();
+        let over = move || t.elapsed().as_secs_f64() > seconds;
+        let mixed = std::sync::Arc::new(Mutex::new((0u64, t, Duration::ZERO)));
+        let m = mixed.clone();
+        let sound = std::thread::spawn(move || drive::<Output>(over, |b, frames, _| {
+            b.fill(0.0);
+            let mut m = m.lock().unwrap();
+            let now = Instant::now();
+            (m.0, m.2, m.1) = (m.0 + frames as u64, m.2.max(now - m.1), now);
+        }));
+        // (Every few seconds the output is opened anew, as after a stall.)
+        let (mut events, mut again) = (Duration::ZERO, t);
+        while !over() {
+            let a = Instant::now();
+            unsafe { sdl3::sys::events::SDL_PumpEvents(); sdl3::sys::events::SDL_FlushEvents(0, 0xffff) };
+            events = events.max(a.elapsed());
+            if again.elapsed() > Duration::from_millis(700) {
+                again = Instant::now();
+                super::super::DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        sound.join().unwrap().unwrap();
+        let m = mixed.lock().unwrap();
+        println!("longest wait: events {events:?}, mix {:?}; mixed {:.2} s in {:.2} s", m.2, m.0 as f64 / super::super::RATE as f64, t.elapsed().as_secs_f64());
+        assert!(events < Duration::from_millis(200), "the window's events waited {events:?}");
+    }
+
+    /// By hand, with a recorder on the sound server's output: a tone of its own for each of
+    /// `SOUND_CHANNELS` channels, the first without a break (a gap shows), the others on for every
+    /// second half second, with the time each was mixed (a delay shows).
+    #[test]
+    #[ignore = "needs a sound server and a recorder"]
+    fn a_tone_for_each_channel() {
+        let channels: usize = std::env::var("SOUND_CHANNELS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+        let seconds = std::env::var("SOUND_DROP").ok().and_then(|s| s.parse().ok()).unwrap_or(12.0);
+        assert!(unsafe { sdl3::sys::init::SDL_Init(sdl3::sys::init::SDL_INIT_EVENTS) });
+        super::super::OUT_CHANNELS.store(channels as u32, Ordering::Relaxed);
+        initialize().unwrap();
+        let t = Instant::now();
+        let clock = || { let mut c = unsafe { std::mem::zeroed::<libc::timespec>() }; unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut c) }; c.tv_sec as f64 + c.tv_nsec as f64 / 1e9 };
+        let n = AtomicUsize::new(0);
+        drive::<Output>(|| t.elapsed().as_secs_f64() > seconds, |b, frames, ch| {
+            let first = n.fetch_add(frames, Ordering::Relaxed);
+            for (i, f) in b.chunks_exact_mut(ch).enumerate() {
+                let k = first + i;
+                let on = k / 24000 % 2 == 1;
+                if k % 48000 == 24000 { println!("on {:.5}", clock() + i as f64 / 48000.0); }
+                for (c, x) in f.iter_mut().enumerate() {
+                    let w = std::f64::consts::TAU * 200.0 * (c + 1) as f64 * (k % 48000) as f64 / 48000.0;
+                    *x = if c == 0 || on { (0.1 * w.sin()) as f32 } else { 0.0 };
+                }
+            }
+        }).unwrap();
+    }
+
     /// The title's sound is taken on at its pace while the device is gone, and heard again after.
     #[test]
     fn a_device_that_stops_is_opened_again_and_the_mix_goes_on() {
@@ -345,16 +453,16 @@ mod tests {
         let mut w = Watch::new(t);
         w.put(100);
         let d = w.still(at(2999), 100);
-        assert!(!w.stalled(d), "a slow start");
+        assert!(!w.stalled(d, STALLED), "a slow start");
         let d = w.still(at(3000), 100);
-        assert!(w.stalled(d));
+        assert!(w.stalled(d, STALLED));
         let d = w.still(at(3010), 90);
-        assert!(!w.stalled(d) && w.proven);
+        assert!(!w.stalled(d, STALLED) && w.proven);
         w.put(10);
         let d = w.still(at(3509), 100);
-        assert!(!w.stalled(d));
+        assert!(!w.stalled(d, STALLED));
         let d = w.still(at(3510), 100);
-        assert!(w.stalled(d));
+        assert!(w.stalled(d, STALLED));
     }
     /// A device that takes 1024 frames every 21.3 ms: it always finds them, and the chunks come
     /// a few milliseconds apart, none in a burst.
