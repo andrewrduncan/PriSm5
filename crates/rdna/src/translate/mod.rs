@@ -8585,6 +8585,7 @@ fn scalar_write(i: &Inst, r: u16, neighbour: bool) -> bool {
     let name = i.base_name().unwrap_or("");
     let wide = |n: &str| if n.ends_with("_b64") || n.ends_with("_u64") || n.ends_with("_i64") || n == "s_bitreplicate_b64_b32" { 2 } else { 1 };
     match i.enc {
+        Enc::Sop1 if matches!(name, "s_setpc_b64" | "s_rfe_b64") => false,
         Enc::Sop1 if name.starts_with("s_movreld") => true,
         Enc::Sop1 | Enc::Sop2 | Enc::Sopk => hits(i.sdst(), wide(name)) || (name.contains("saveexec") || name.contains("wrexec")) && r >= crate::OP_EXEC_LO,
         Enc::Smem => {
@@ -15171,7 +15172,7 @@ pub(crate) mod tests {
         assert_eq!(flow.successors(&code[0], Some(4)), Some(vec![at]));
         assert_eq!(flow.successors(&code[1], Some(8)), Some(vec![bt]));
         let back = code.iter().find(|i| i.pc == bt + 4).unwrap();
-        assert_eq!(flow.successors(back, None), Some(vec![4, 8]), "back behind either call");
+        assert_eq!(flow.successors(back, None), Some(vec![8]), "back behind the call tied to this function");
         let plan = crate::analysis::analyze(&code, 4, 0);
         let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
         assert!(!out.warnings.iter().any(|w| w.contains("not followed") || w.contains("unsupported")), "{:?}", out.warnings);

@@ -67,6 +67,8 @@ pub struct PcFlow {
     pub after_jumps: Vec<u32>,
     /// `s_setpc_b64` pcs whose target `s_getpc_b64` plus a constant gives.
     pub static_jumps: Vec<(u32, u32)>,
+    /// Returns in a linked region that preserves its callers' return pair.
+    pub returns_to: Vec<(u32, Vec<u32>)>,
 }
 
 impl PcFlow {
@@ -105,8 +107,55 @@ impl PcFlow {
                 }
             }
         }
+        f.find_returns(code);
         f.starts.retain(|s| code.iter().any(|i| i.pc == *s));
         Some(f)
+    }
+
+    /// Narrow only self-contained functions that do not touch the return address. Nested calls,
+    /// other computed jumps, writes to either half and entries without a matching call retain
+    /// the ordinary conservative successors.
+    fn find_returns(&mut self, code: &[Inst]) {
+        let bounds: Vec<usize> = code.iter().enumerate().filter(|(_, i)| self.regions.binary_search(&i.pc).is_ok()).map(|(k, _)| k).chain([code.len()]).collect();
+        for w in bounds.windows(2) {
+            let body = &code[w[0]..w[1]];
+            // A preceding region that falls through supplies no call's return-address proof.
+            let previous = &code[w[0] - 1];
+            if !previous.is_endpgm() && !matches!(previous.name(), Some("s_setpc_b64" | "s_branch")) {
+                continue;
+            }
+            let pcs: BTreeSet<_> = body.iter().map(|i| i.pc).collect();
+            let contains = |pc| pcs.contains(&pc);
+            let Some(last) = body.last().filter(|i| i.name() == Some("s_setpc_b64")) else { continue };
+            let pair = last.ssrc0();
+            if pair >= crate::OP_VCC_LO || pair % 2 != 0 || returns_only(body, pair).is_err()
+                || body.iter().any(|i| i.name().is_none() || i.name() == Some("s_rfe_b64")) {
+                continue;
+            }
+            // A branch or static jump entering from outside has no call's return-address proof.
+            if code.iter().filter(|i| !contains(i.pc)).any(|i| i.branch_target().is_some_and(contains))
+                || self.static_jumps.iter().any(|(from, to)| !contains(*from) && contains(*to)) {
+                continue;
+            }
+            // An unresolved jump outside can reach the ordinary jump-table cases inside.
+            if self.after_jumps.iter().copied().any(contains) && code.iter().any(|i| !contains(i.pc)
+                && i.name() == Some("s_setpc_b64") && !self.static_jumps.iter().any(|(p, _)| *p == i.pc)) {
+                continue;
+            }
+            let calls: Vec<_> = code.iter().enumerate().filter(|(_, i)| {
+                if let Some(to) = call_target(i).or_else(|| bound_call(i)) { contains(to) }
+                else { i.enc == Enc::Sop1 && i.name() == Some("s_swappc_b64") }
+            }).collect();
+            if calls.is_empty() || calls.iter().any(|(k, i)| i.sdst() != pair || !code.get(k + 1).is_some_and(|n| n.pc == end_pc(i))) {
+                continue;
+            }
+            let mut to: Vec<_> = calls.iter().map(|(_, i)| end_pc(i)).collect();
+            to.sort_unstable();
+            to.dedup();
+            for ret in body.iter().filter(|i| i.name() == Some("s_setpc_b64") && i.ssrc0() == pair) {
+                self.returns_to.push((ret.pc, to.clone()));
+            }
+        }
     }
 
     /// Successor pcs of a program-counter instruction (`next`: the pc after it in the list),
@@ -123,6 +172,8 @@ impl PcFlow {
             if self.regions.is_empty() { next.into_iter().collect() } else { self.regions.clone() }
         } else if let Some(&(_, t)) = self.static_jumps.iter().find(|(p, _)| *p == ins.pc) {
             vec![t]
+        } else if let Some((_, to)) = self.returns_to.iter().find(|(p, _)| *p == ins.pc) {
+            to.clone()
         } else {
             let mut v: Vec<u32> = self.returns.iter().chain(&self.after_jumps).copied().collect();
             v.sort_unstable();
@@ -456,6 +507,86 @@ fn surely_writes(i: &Inst, r: u16, wave64: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_return_keeps_the_callers_resource_words() {
+        // s_mov_b32 s0, 7; call through s[14:15]; s_buffer_load_dword s4, s[0:3]; end.
+        // The return's unused destination field is zero; it does not write s[0:1].
+        let main = decode_program(&[0xBE80_0387, 0xBE8E_210E, 0xF420_0100, 0xFA00_0000, 0xBF81_0000]).unwrap();
+        let code = link(&main, &[(0x100, &[0xBE80_200E][..])]).unwrap();
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let words: Vec<_> = plan.resources.iter().map(|r| r.dwords.clone()).collect();
+        assert!(words.iter().any(|d| d.first() == Some(&crate::analysis::Prov::Const(7))), "{words:?}");
+        let reference = decode_program(&[0xBE80_0387, 0xF420_0100, 0xFA00_0000, 0xBF81_0000]).unwrap();
+        let expected = crate::analysis::analyze(&reference, 4, 0);
+        assert_eq!(words, expected.resources.iter().map(|r| r.dwords.clone()).collect::<Vec<_>>(), "the returning function has no resource-word effect");
+    }
+
+    #[test]
+    fn linked_return_reaches_its_calls_without_unrelated_jump_cases() {
+        let main = decode_program(&[0xBE8E_210E, 0xBF82_0001, 0xBF81_0000, 0xBF81_0000]).unwrap();
+        let code = link(&main, &[(0x100, &[0xBE80_200E][..])]).unwrap();
+        let flow = PcFlow::of(&code).unwrap();
+        assert_eq!(flow.successors(code.last().unwrap(), None), Some(vec![4]));
+    }
+
+    #[test]
+    fn linked_return_with_an_unproved_pair_keeps_all_successors() {
+        let main = decode_program(&[0xBE8E_210E, 0xBF82_0001, 0xBF81_0000, 0xBF81_0000]).unwrap();
+        for body in [
+            vec![0xBE8E_0380, 0xBE80_200E], // writes the low half
+            vec![0xBE8F_0380, 0xBE80_200E], // writes the high half
+            vec![0xBE82_030E, 0xBE80_200E], // reads the return address (conservative)
+            vec![0xBE90_2100, 0xBE80_200E], // calls on
+        ] {
+            let code = link(&main, &[(0x100, &body)]).unwrap();
+            let flow = PcFlow::of(&code).unwrap();
+            assert!(flow.returns_to.is_empty(), "{body:x?}");
+            let to = flow.successors(code.last().unwrap(), None).unwrap();
+            assert!(to.contains(&4) && to.contains(&8) && to.contains(&12), "{to:?}");
+        }
+        // A call writes a different return pair; no proof about s[14:15].
+        let main = decode_program(&[0xBE90_2100, 0xBF81_0000]).unwrap();
+        let code = link(&main, &[(0x100, &[0xBE80_200E][..])]).unwrap();
+        assert!(PcFlow::of(&code).unwrap().returns_to.is_empty());
+        // A branch into a callee does not establish any return-address value.
+        let main = decode_program(&[0xBE8E_2100, 0xBF82_003E, 0xBF81_0000]).unwrap();
+        assert_eq!(main[1].branch_target(), Some(0x100));
+        let code = link(&main, &[(0x100, &[0xBE80_200E][..])]).unwrap();
+        assert!(PcFlow::of(&code).unwrap().returns_to.is_empty());
+    }
+
+    #[test]
+    fn linked_return_handles_direct_calls_and_refuses_region_fallthrough() {
+        // Relative call from 0 to 0x100, with the return address in s[14:15].
+        let op = crate::tables::SOPK.iter().find(|(_, n)| *n == "s_call_b64").unwrap().0;
+        let main = decode_program(&[0xB000_0000 | (op as u32) << 23 | 14 << 16 | 63, 0xBF81_0000]).unwrap();
+        assert_eq!(call_target(&main[0]), Some(0x100));
+        let code = link(&main, &[(0x100, &[0xBE80_200E][..])]).unwrap();
+        assert_eq!(PcFlow::of(&code).unwrap().successors(code.last().unwrap(), None), Some(vec![4]));
+        let main = decode_program(&[0xBE8E_2100, 0xBF81_0000]).unwrap();
+        let code = link(&main, &[(0x100, &[0xBF80_0000][..]), (0x200, &[0xBE80_200E][..])]).unwrap();
+        assert!(PcFlow::of(&code).unwrap().returns_to.is_empty(), "fall-through supplied no return-address proof");
+    }
+
+    #[test]
+    fn linked_return_ignores_unused_destinations_but_calls_write_their_pair() {
+        for name in ["s_setpc_b64", "s_rfe_b64"] {
+            let op = crate::tables::SOP1.iter().find(|(_, n)| *n == name).unwrap().0;
+            for dst in [0, 4, 14, 100] {
+                let code = decode_program(&[0xBE80_000E | (dst as u32) << 16 | (op as u32) << 8]).unwrap();
+                assert_eq!(code[0].name(), Some(name));
+                for r in 0..128 {
+                    assert!(!crate::translate::may_write_sgpr_word(&code[0], r), "{name} s{dst}, word {r}");
+                    assert!(!crate::translate::may_write_sgpr(&code[0], r), "{name} s{dst}, pair {r}");
+                }
+            }
+        }
+        let call = decode_program(&[0xBE8E_2100]).unwrap();
+        assert!(crate::translate::may_write_sgpr_word(&call[0], 14));
+        assert!(crate::translate::may_write_sgpr_word(&call[0], 15));
+        assert!(!crate::translate::may_write_sgpr_word(&call[0], 0));
+    }
 
     /// A front half ends at its jump to the back half; one that branches past the jump keeps
     /// what follows it.
