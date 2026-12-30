@@ -1012,6 +1012,30 @@ fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
             Err(e) => out.push(format!("cb0 dump failed: {e}")),
         }
     }
+    // The other colour targets of the draw, as pictures (DS_CAPTURE_DRAWS_CBS=1): a material's
+    // properties are spread over them, and later passes may take their memory before the frame ends.
+    if std::env::var("DS_CAPTURE_DRAWS_CBS").ok().as_deref() == Some("1") {
+        for slot in 1..8 {
+            let Some(s) = super::exec::color_surface(cp, slot).ok().flatten() else { continue };
+            let r = super::images::with(|im| -> Result<(Vec<u8>, u32, u32, hal::Format), String> {
+                let t = im.target(&s)?;
+                let raw = im.read_back(t.image, t.key.format, t.key.width, t.key.height)?;
+                Ok((raw, t.key.width, t.key.height, t.key.format))
+            });
+            match r {
+                Ok((raw, w, h, format)) => {
+                    let texel = (raw.len() / (w as usize * h as usize).max(1)).max(1);
+                    let ch = changed((s.base, false), &raw, texel).map(|n| format!("{n} px changed")).unwrap_or_else(|| "first dump".into());
+                    let name = format!("{event:04}_cb{slot}_{:010x}.png", s.base);
+                    if let (Some(dir), Some(rgba)) = (crate::run_dir(), super::images::to_rgba8(format, &raw)) {
+                        let _ = std::fs::write(dir.join("draws").join(&name), super::png::encode(w, h, &rgba));
+                    }
+                    out.push(format!("cb{slot} {name} ({ch})"));
+                }
+                Err(e) => out.push(format!("cb{slot} dump failed: {e}")),
+            }
+        }
+    }
     if let Some(d) = super::exec::depth_surface(cp).filter(|d| super::images::aspects(d.format).contains(super::hal::Aspects::DEPTH)) {
         let r = super::images::with(|im| -> Result<Vec<u8>, String> {
             let t = im.target(&d)?;
