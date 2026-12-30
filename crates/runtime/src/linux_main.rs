@@ -804,6 +804,7 @@ fn run() -> Result<(), String> {
             gpu::backend::metal::log_status("work status");
             // The player's position (the gameplay camera's copy, while it takes stick input
             // freely), to place each stretch of the play on the map.
+            if let Some(v) = crate::hle::iostat::heartbeat() { info!("Linux file reads: {seconds}s {v}"); }
             if let Some(v) = vmstat_line() { info!("Linux vmstat: {seconds}s {v} thp_disabled={}", THP_DISABLED.load(Relaxed)); }
             if let Some([x, y, z]) = crate::camhook::player_pos() { info!("Linux position: {seconds}s at {x:.1} {y:.1} {z:.1}"); }
             if platform::write_watch::play_telemetry() {

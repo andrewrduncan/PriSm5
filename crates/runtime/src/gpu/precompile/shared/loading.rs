@@ -40,9 +40,9 @@ impl Catalog {
                 wire::Recipe::Graphics { vertex, pixel, ref state } => {
                     if valid_state(state).is_none() {invalid_states+=1;continue;}
                     let i = out.graphics.len();
-                    for fp in [Some(vertex.code), pixel.map(|s| s.code)]
-                        .into_iter()
-                        .flatten()
+                    for fp in std::iter::once(&vertex)
+                        .chain(pixel.as_ref())
+                        .flat_map(programs_of)
                         .collect::<BTreeSet<_>>()
                     {
                         out.graphics_by_code.entry(fp).or_default().push(i);
@@ -496,24 +496,46 @@ fn valid_state(s: &wire::GraphicsState) -> Option<crate::gpu::exec::GfxState> {
     })
 }
 
+/// The programs a listed stage is made of: its own, or the two halves of a joined one.
+fn programs_of(s: &wire::Stage) -> impl Iterator<Item = wire::Fingerprint> + use<> {
+    match s.fused {
+        Some(f) => [Some(f.front), Some(f.back)],
+        None => [Some(s.code), None],
+    }
+    .into_iter()
+    .flatten()
+}
+
+/// The code of a listed stage among the programs at hand.
+fn stage_code(s: &wire::Stage, find: impl Fn(&wire::Fingerprint) -> Option<(u64, Arc<Vec<u32>>)>) -> Option<StageCode> {
+    let Some(f) = s.fused else {
+        let (hash, words) = find(&s.code)?;
+        return Some(StageCode::one(hash, words));
+    };
+    let ((front, words), (back, back_words)) = (find(&f.front)?, find(&f.back)?);
+    Some(StageCode::joined(crate::gpu::shaders::FusedCode { front, back, offset: f.offset as u64 }, words, back_words))
+}
+
 fn stage_spec(
     s: &wire::Stage,
-    words: &[u32],
-    h: u64,
+    program: &StageCode,
     vertex: bool,
     blend: u32,
     measure: bool,
 ) -> Option<StageSeen> {
     // Unsupported linking/mesh inputs are not guessed from incomplete metadata.
     if s.batched
-        || s.fused.is_some()
+        || s.fused.is_some() && !vertex
         || s.tessellation != 0
-        || wire::Fingerprint::of_words(words).ok()? != s.code
+        || program.named()? != (s.code, s.fused)
     {
         return None;
     }
-    let insts = rdna::decode_program(words).ok()?;
-    crate::gpu::shaders::note_program(words, &insts, h);
+    let h = program.hash;
+    let insts = program.insts()?;
+    if program.back.is_none() {
+        crate::gpu::shaders::note_program(&program.words, &insts, h);
+    }
     let plan = crate::gpu::shaders::kept_plan(&insts, h, s.users as u16, if vertex { 8 } else { 0 });
     let (resources, paged) = rebind(&plan, &s.bindings)?;
     let mut spec = if vertex {
@@ -601,15 +623,18 @@ fn stage_spec(
     spec.learn = super::learned_native(s.learned, &plan);
     crate::gpu::shaders::table_policy_spec(&mut spec);
     read_paged(&mut spec, paged);
+    if let Some((source, _)) = &program.back {
+        spec.fused_back = source.offset as u32;
+    }
     let mut seen = StageSeen::of(&spec);
     seen.exact = Some(spec.to_words());
+    seen.fused = program.back.as_ref().map(|b| b.0);
     Some(seen)
 }
 
 fn stage_variants(
     s: &wire::Stage,
-    words: &[u32],
-    h: u64,
+    program: &StageCode,
     vertex: bool,
     blend: u32,
 ) -> Vec<StageSeen> {
@@ -618,7 +643,7 @@ fn stage_variants(
         if vertex && measure {
             continue;
         }
-        if let Some(spec) = stage_spec(s, words, h, vertex, blend, measure) {
+        if let Some(spec) = stage_spec(s, program, vertex, blend, measure) {
             if !out.contains(&spec) {
                 out.push(spec);
             }
@@ -659,11 +684,12 @@ fn install_graphics(catalog: &Catalog, i: usize) {
         if s.installed.contains(&i) {
             return;
         }
-        let Some(vs) = s.code.get(&vertex.code).cloned() else {
+        let find = |fp: &wire::Fingerprint| s.code.get(fp).cloned();
+        let Some(vs) = stage_code(vertex, find) else {
             return;
         };
         let ps = match pixel {
-            Some(p) => match s.code.get(&p.code).cloned() {
+            Some(p) => match stage_code(p, find) {
                 Some(p) => Some(p),
                 None => return,
             },
@@ -677,11 +703,11 @@ fn install_graphics(catalog: &Catalog, i: usize) {
     // Catalog validation precedes device initialization; only installation may
     // consult recipient capabilities, just like the stage constructors below.
     native.depth_clamp=local_depth_clamp(native.depth_clamp,crate::gpu::hal::caps().viewport_clamp);
-    let Some(vs_seen) = stage_spec(vertex, &vs.1, vs.0, true, state.blend[0], false) else {
+    let Some(vs_seen) = stage_spec(vertex, &vs, true, state.blend[0], false) else {
         return;
     };
     let choices: Vec<(Option<StageSeen>, bool)> = match (pixel, ps.as_ref()) {
-        (Some(s), Some((h, c))) => stage_variants(s, c, *h, false, state.blend[0])
+        (Some(s), Some(c)) => stage_variants(s, c, false, state.blend[0])
             .into_iter()
             .enumerate()
             .map(|(k, s)| (Some(s), k != 0))
@@ -697,9 +723,9 @@ fn install_graphics(catalog: &Catalog, i: usize) {
         .map(|(ps_seen, secondary)| {
             (
                 GfxRecipe {
-                    vs: vs.0,
+                    vs: vs.hash,
                     vs_seen: vs_seen.clone(),
-                    ps: ps.as_ref().map_or(0, |p| p.0),
+                    ps: ps.as_ref().map_or(0, |p| p.hash),
                     ps_seen,
                     state: native,
                 },
@@ -716,9 +742,16 @@ fn install_graphics(catalog: &Catalog, i: usize) {
     {
         let mut codes = CODES.lock();
         let codes = codes.get_or_insert_with(HashMap::new);
-        codes.insert(vs.0, vs.1);
-        if let Some((h, code)) = ps {
-            codes.insert(h, code);
+        for c in std::iter::once(vs).chain(ps) {
+            match c.back {
+                Some((f, back)) => {
+                    codes.insert(f.front, c.words);
+                    codes.insert(f.back, back);
+                }
+                None => {
+                    codes.insert(c.hash, c.words);
+                }
+            }
         }
     }
     // Do not insert into the learned set: a later real use must still be
@@ -1168,6 +1201,46 @@ mod tests {
     }
 
     /// The same for the pairs a session's draws used: what the list says of a stage is what ran.
+    /// A vertex stage joined from two halves is said by both and their distance, and comes back only
+    /// where both are at hand.
+    #[test]
+    fn a_joined_vertex_stage_goes_through_the_list() {
+        use crate::gpu::shaders::{FusedCode, hash_words};
+        // (s_setpc_b64 s[6:7]; s_endpgm)
+        let (front, back) = (Arc::new(vec![0xbe80_2006u32]), Arc::new(vec![0xbf81_0000u32]));
+        let source = FusedCode { front: hash_words(&front), back: hash_words(&back), offset: 256 };
+        let mut spec = Spec::compute([1, 1, 1]);
+        spec.stage = rdna::translate::Stage::Vertex;
+        spec.user_base = 8;
+        spec.fused_back = 256;
+        let mut seen = StageSeen::of(&spec);
+        seen.exact = Some(spec.to_words());
+        seen.fused = Some(source);
+        let codes: HashMap<u64, Arc<Vec<u32>>> = [(source.front, front.clone()), (source.back, back.clone())].into();
+        let code = StageCode::recorded(source.hash(), &seen, &codes).unwrap();
+        let row = stage_record(&seen, &code, true).expect("a joined stage can be said");
+        let halves = [&front, &back].map(|w| wire::Fingerprint::of_words(w).unwrap());
+        assert_eq!(row.fused, Some(wire::Fused { front: halves[0], back: halves[1], offset: 256 }));
+        assert_eq!(programs_of(&row).collect::<Vec<_>>(), halves);
+
+        let find = |fp: &wire::Fingerprint| halves.iter().position(|h| h == fp).map(|i| [(source.front, front.clone()), (source.back, back.clone())][i].clone());
+        let found = stage_code(&row, find).unwrap();
+        assert_eq!(found.hash, source.hash());
+        assert!(stage_code(&row, |fp| find(fp).filter(|_| *fp == halves[0])).is_none(), "one half alone is no program");
+        let made = stage_spec(&row, &found, true, 0, false).unwrap();
+        assert_eq!(made.fused, Some(source));
+        assert_eq!(made.exact.as_deref().and_then(Spec::from_words).unwrap().fused_back, 256);
+
+        // Another distance is another program; a distance the format cannot say, and a joined pixel stage, are left out.
+        let mut other = row.clone();
+        other.fused.as_mut().unwrap().offset = 512;
+        assert!(stage_spec(&other, &stage_code(&other, find).unwrap(), true, 0, false).is_none());
+        for offset in [258, wire::MAX_FUSED_OFFSET as u64, (-256i64) as u64] {
+            assert!(StageCode::joined(FusedCode { offset, ..source }, front.clone(), back.clone()).named().is_none());
+        }
+        assert!(stage_record(&seen, &code, false).is_none());
+    }
+
     #[cfg(gpu_vulkan)]
     #[test]
     #[ignore = "explicit local shader store and GPU lock required"]
@@ -1178,7 +1251,7 @@ mod tests {
         let root = std::path::PathBuf::from(std::env::var_os("PRISM_RECIPE_SOURCE").expect("explicit local source"));
         let (codes, _, _) = parse_codes(&read_file(&root.join("shader-specs.code"), MAX_CODE_FILE).unwrap());
         let text = std::fs::read_to_string(root.join("shader-used.txt")).unwrap();
-        let said = |s: &Spec| (s.user_sgprs, s.wave64, s.resources.clone(), s.gpu_res, s.ps_inputs.clone(), s.mrt, s.learn, s.pos_xform, s.ngg_mesh);
+        let said = |s: &Spec| (s.user_sgprs, s.wave64, s.resources.clone(), s.gpu_res, s.ps_inputs.clone(), s.mrt, s.learn, s.pos_xform, s.ngg_mesh, s.fused_back);
         let (mut right, mut paged, mut wrong, mut unsaid) = (0, 0, Vec::new(), BTreeMap::<&str, usize>::new());
         for line in text.lines() {
             let line = line.strip_prefix("U ").and_then(|l| l.split_once(' ')).map_or(line, |(_, l)| l);
@@ -1193,7 +1266,7 @@ mod tests {
             for (row, seen, h, is_vs) in [(Some(&vertex), Some(&ran.vs_seen), ran.vs, true), (pixel.as_ref(), ran.ps_seen.as_ref(), ran.ps, false)] {
                 let (Some(row), Some(was)) = (row, seen.and_then(exact)) else { continue };
                 paged += (was.gpu_res != 0) as usize;
-                let made: Vec<_> = stage_variants(row, &codes[&h], h, is_vs, state.blend[0]).iter().filter_map(exact).collect();
+                let made: Vec<_> = stage_variants(row, &StageCode::recorded(h, seen.unwrap(), &codes).unwrap(), is_vs, state.blend[0]).iter().filter_map(exact).collect();
                 if !made.iter().any(|m| said(m) == said(&was)) {
                     same = false;
                     let m = made.first();
@@ -1284,15 +1357,14 @@ mod tests {
             }
             let actual_vs = stage_spec(
                 &vertex,
-                &codes[&old.vs],
-                old.vs,
+                &StageCode::recorded(old.vs, &old.vs_seen, &codes).unwrap(),
                 true,
                 state.blend[0],
                 false,
             )
             .and_then(|s| s.exact.and_then(|w| Spec::from_words(&w)));
             let actual_ps = match pixel.as_ref() {
-                Some(p) => stage_variants(p, &codes[&old.ps], old.ps, false, state.blend[0])
+                Some(p) => stage_variants(p, &StageCode::one(old.ps, codes[&old.ps].clone()), false, state.blend[0])
                     .into_iter()
                     .filter_map(|s| s.exact.and_then(|w| Spec::from_words(&w)))
                     .find(|s| Some(s) == expected_ps.as_ref()),
@@ -1310,7 +1382,8 @@ mod tests {
             if represented % 32 == 1 {
                 for (hash, spec) in [(old.vs, Some(expected_vs)), (old.ps, expected_ps)] {
                     let Some(spec) = spec else { continue };
-                    let code = &codes[&hash];
+                    // (A joined program has no words of its own.)
+                    let Some(code) = codes.get(&hash) else { continue };
                     let insts = rdna::decode_program(code).unwrap();
                     let plan = rdna::analysis::analyze_opts(
                         &insts,
@@ -1380,14 +1453,15 @@ mod tests {
                     compute_spec(c, words, *h, 0).is_some()
                 }
                 wire::Recipe::Graphics {vertex, pixel, state} => {
-                    let Some((h, words)) = codes.get(&vertex.code) else { missing += 1; continue };
+                    let find = |fp: &wire::Fingerprint| codes.get(fp).cloned();
+                    let Some(vs) = stage_code(vertex, find) else { missing += 1; continue };
                     let ps = if let Some(p) = pixel {
-                        let Some((h, words)) = codes.get(&p.code) else { missing += 1; continue };
-                        Some((p, h, words))
+                        let Some(code) = stage_code(p, find) else { missing += 1; continue };
+                        Some((p, code))
                     } else { None };
                     valid_state(state).is_some()
-                        && stage_spec(vertex, words, *h, true, state.blend[0], false).is_some()
-                        && ps.is_none_or(|(p,h,words)| !stage_variants(p, words, *h, false, state.blend[0]).is_empty())
+                        && stage_spec(vertex, &vs, true, state.blend[0], false).is_some()
+                        && ps.is_none_or(|(p, code)| !stage_variants(p, &code, false, state.blend[0]).is_empty())
                 }
             };
             if ok { accepted += 1; } else { unsupported += 1; }
