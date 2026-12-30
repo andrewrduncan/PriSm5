@@ -607,7 +607,6 @@ pub(super) fn test_jobs(words: &[usize], free: u64, threads: usize, run: impl Fn
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(gpu_vulkan)]
     #[test]
     fn the_single_background_lane_yields_to_a_recording_wait_and_pause() {
         assert!(background_allowed(false,false,false));
@@ -616,6 +615,7 @@ mod tests {
         }
     }
 
+    #[cfg(gpu_vulkan)]
     #[test]
     fn live_pause_can_admit_sixteen_translators_with_eleven_gib_free() {
         // Live report 29 Dec: 16 workers, 10.7–11 GiB available, only five running.
