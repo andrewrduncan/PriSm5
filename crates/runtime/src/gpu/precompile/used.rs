@@ -79,8 +79,8 @@ fn known(text: &str) -> HashSet<u64> {
 }
 
 /// The compute versions `text`'s whole lines name, by code hash: of a program found waiting for
-/// data (a `W` line) those of that form alone, as the store's loading takes them.
-pub(super) fn told(text: &str) -> std::collections::HashMap<u64, Vec<Seen>> {
+/// data (a `W` line) those of that form alone, as the store's loading takes them, and whether they are.
+pub(super) fn told(text: &str) -> std::collections::HashMap<u64, (bool, Vec<Seen>)> {
     let mut out: std::collections::HashMap<u64, (bool, Vec<Seen>)> = Default::default();
     for l in text.lines() {
         let Some((h, line)) = l.strip_prefix("U ").and_then(|l| l.split_once(' ')) else { continue };
@@ -105,7 +105,7 @@ pub(super) fn told(text: &str) -> std::collections::HashMap<u64, Vec<Seen>> {
             e.1.push(s);
         }
     }
-    out.into_iter().map(|(h, e)| (h, e.1)).collect()
+    out
 }
 
 /// Appends the versions first used since the last call.
@@ -171,6 +171,27 @@ fn write(path: &std::path::Path, have: &mut Option<HashSet<u64>>, lines: impl It
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_used_version_stands_for_itself_and_outlives_the_lists_waiting_form() {
+        let spec = rdna::translate::Spec { batched: true, partial: true, cs_rsrc2: 16, ..rdna::translate::Spec::compute([8, 8, 1]) };
+        let line = |h: u64, waits: bool| row(&exact_line(h, spec_hash_of(&spec), waits, &spec)).1;
+        // The first of these programs ran in the waiting form, the second did not.
+        let (w, k) = (0x5eed_0000_0000_0001, 0x5eed_0000_0000_0002);
+        let used = told(&(line(w, false) + &line(w, true) + &line(k, false)));
+        let one = vec![Seen::told(&spec)];
+        assert!(used[&w] == (true, one.clone()) && used[&k] == (false, one.clone()));
+        assert!(used_or(used.get(&k), false, Vec::new()) == one, "not the unbatched and whole forms too");
+        assert!(used_or(used.get(&k), true, Vec::new()).is_empty(), "the other form's are not this one's");
+        // The list says that both wait: what was used in that form stays, the other goes.
+        load();
+        USED.lock().get_or_insert_with(Default::default).extend(used);
+        forget_plain(w);
+        forget_plain(k);
+        let left = USED.lock().as_ref().map(|m| (m.contains_key(&w), m.contains_key(&k)));
+        assert_eq!(left, Some((true, false)));
+        USED.lock().as_mut().unwrap().remove(&w);
+    }
 
     #[test]
     fn a_version_is_recorded_once_and_a_cut_line_does_not_count() {
