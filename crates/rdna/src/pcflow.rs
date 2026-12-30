@@ -9,7 +9,8 @@
 //! these instructions. Which callee a call reaches is only known when the program runs, so a
 //! call's successors are all linked callees, and a computed jump's are every return point, its
 //! target when `s_getpc_b64` plus a constant gives it, and every instruction after an
-//! unconditional transfer (where a jump table's cases start).
+//! unconditional transfer (where a jump table's cases start). Of a switch laid out in one piece
+//! ([`JumpTable`]) they are its cases and where those meet.
 
 use crate::{decode_program, DecodeError, Enc, Inst};
 use crate::HashMap;
@@ -50,6 +51,13 @@ pub fn bound_call(ins: &Inst) -> Option<u32> {
     (ins.enc == Enc::Sop1 && ins.w1 & 3 == 1 && ins.w1 >= FAR_BASE && ins.name() == Some("s_swappc_b64")).then_some(ins.w1 & !3)
 }
 
+/// Whether `i` writes SGPR `r`, a load of its own width (`crate::flat::writes_sgpr` takes each for
+/// the widest).
+fn writes_sgpr(i: &Inst, r: u16) -> bool {
+    let width = |n: &str| n.rsplit_once("dword").map_or(16, |(_, x)| x.trim_start_matches('x').parse().unwrap_or(1u16));
+    crate::flat::writes_sgpr(i, r) && (i.enc != Enc::Smem || r < i.sdst() + i.base_name().map_or(16, width))
+}
+
 /// Where an instruction's code ends (the next instruction's pc when contiguous).
 fn end_pc(ins: &Inst) -> u32 {
     ins.pc.wrapping_add(4 * ins.len as u32)
@@ -69,6 +77,67 @@ pub struct PcFlow {
     pub static_jumps: Vec<(u32, u32)>,
     /// Returns in a linked region that preserves its callers' return pair.
     pub returns_to: Vec<(u32, Vec<u32>)>,
+    /// `s_setpc_b64` pcs that a jump table gives the target of, with where they can lead: for a
+    /// program whose only such instruction it is, its cases in one piece.
+    pub switches: Vec<(u32, Vec<u32>)>,
+}
+
+/// A switch's table of distances in the code's memory, behind the program: the jump goes to the
+/// address `base` minus (or plus) the word its number picks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JumpTable {
+    /// The `s_setpc_b64`.
+    pub jump: u32,
+    /// What the distances count from, and where the first one lies: offsets from the program.
+    pub base: u32,
+    pub at: u32,
+    pub entries: u32,
+    pub minus: bool,
+}
+
+impl JumpTable {
+    /// The table of the program's only instruction that moves the program counter, where it is
+    /// made as compilers do: `s_min_u32 n, n, last; s_lshl_b32 n, n, 2; s_load_dword w, s[b:b+1],
+    /// at + n; s_sub_u32 b, b, w; s_subb_u32 b+1, b+1, 0; s_setpc_b64 s[b:b+1]`, with
+    /// `s[b:b+1]` from `s_getpc_b64` and a constant.
+    pub fn of(code: &[Inst]) -> Option<JumpTable> {
+        let mut ops = code.iter().enumerate().filter(|(_, i)| is_pc_op(i));
+        let (k, jump) = ops.next().filter(|(_, i)| i.name() == Some("s_setpc_b64"))?;
+        if ops.next().is_some() {
+            return None;
+        }
+        // The nearest instruction before `from` that writes `r`, with no way in between.
+        let start = code[..k].iter().rposition(|i| i.branch_target().is_some()).map_or(0, |b| b + 1);
+        let entered = code.iter().filter_map(|i| i.branch_target()).filter(|&t| t <= jump.pc).max().unwrap_or(0);
+        let made = |r: u16, from: usize| (start..from).rev().take_while(|&j| code[j].pc >= entered).find(|&j| writes_sgpr(&code[j], r));
+        let pair = jump.ssrc0();
+        let sum = made(pair, k)?;
+        let (name, i) = (code[sum].name()?, &code[sum]);
+        let minus = name == "s_sub_u32";
+        if !minus && name != "s_add_u32" || i.ssrc0() != pair {
+            return None;
+        }
+        let load = made(i.ssrc1(), sum)?;
+        let l = &code[load];
+        if l.base_name() != Some("s_load_dword") || l.smem_sbase() != pair || made(pair, sum).is_some_and(|j| j > load) {
+            return None;
+        }
+        let scaled = made(l.smem_soffset(), load)?;
+        let x = &code[scaled];
+        if x.name() != Some("s_lshl_b32") || inline_int(x.ssrc1()) != Some(2) {
+            return None;
+        }
+        let least = made(x.ssrc0(), scaled)?;
+        let m = &code[least];
+        let last = [m.ssrc0(), m.ssrc1()].into_iter().find_map(inline_int).filter(|&n| m.name() == Some("s_min_u32") && n <= 64)?;
+        let base = from_getpc(code, load, pair, 64)?;
+        Some(JumpTable { jump: jump.pc, base, at: base.wrapping_add(l.smem_offset() as u32), entries: last + 1, minus })
+    }
+
+    /// Where the table's word `w` leads.
+    pub fn target(&self, w: u32) -> u32 {
+        if self.minus { self.base.wrapping_sub(w) } else { self.base.wrapping_add(w) }
+    }
 }
 
 impl PcFlow {
@@ -108,8 +177,37 @@ impl PcFlow {
             }
         }
         f.find_returns(code);
+        f.find_switch(code);
         f.starts.retain(|s| code.iter().any(|i| i.pc == *s));
         Some(f)
+    }
+
+    /// The cases of a switch laid out in one piece behind its jump: each ends by going to the
+    /// place where all of them meet. Instructions after a transfer elsewhere are then the other
+    /// sides of plain `if`s, each of which a branch leads to; where one is not, or the cases do
+    /// not meet, the jump keeps every successor.
+    ///
+    /// (Black Flag's particles read their vertices by a switch over the format. Taken to lead to
+    /// an `else` 6 KiB on too, past the loads of the draw's constants, it left those unknown from
+    /// there: the rain looked its map of roofs up by trial in a ring that moves each frame, never
+    /// found it and took every drop to be under one.)
+    fn find_switch(&mut self, code: &[Inst]) {
+        let Some(t) = JumpTable::of(code).filter(|_| self.regions.is_empty() && self.static_jumps.is_empty()) else { return };
+        let Some(k) = code.iter().position(|i| i.pc == t.jump) else { return };
+        let Some(first) = code.get(k + 1).map(|i| i.pc) else { return };
+        let Some(meet) = code[k + 1..].iter().find(|i| i.name() == Some("s_branch")).and_then(|i| i.branch_target()).filter(|&m| m > first) else { return };
+        let inside = |pc: u32| (first..meet).contains(&pc);
+        let one_way = code.iter().filter(|i| inside(i.pc)).all(|i| !i.is_endpgm() && i.branch_target().is_none_or(|to| to == meet || inside(to) && i.name() != Some("s_branch")));
+        // (Only the jump leads in.)
+        let alone = !code.iter().any(|i| !inside(i.pc) && i.branch_target().is_some_and(inside));
+        let explained = self.after_jumps.iter().all(|&a| inside(a) || a == meet || code.iter().any(|i| i.branch_target() == Some(a)));
+        if !one_way || !alone || !explained || !code.iter().any(|i| i.pc == meet) {
+            return;
+        }
+        let mut to: Vec<u32> = self.after_jumps.iter().copied().filter(|&a| inside(a)).chain([meet]).collect();
+        to.sort_unstable();
+        to.dedup();
+        self.switches.push((t.jump, to));
     }
 
     /// Narrow only self-contained functions that do not touch the return address. Nested calls,
@@ -174,6 +272,8 @@ impl PcFlow {
             vec![t]
         } else if let Some((_, to)) = self.returns_to.iter().find(|(p, _)| *p == ins.pc) {
             to.clone()
+        } else if let Some((_, to)) = self.switches.iter().find(|(p, _)| *p == ins.pc) {
+            to.clone()
         } else {
             let mut v: Vec<u32> = self.returns.iter().chain(&self.after_jumps).copied().collect();
             v.sort_unstable();
@@ -187,9 +287,14 @@ impl PcFlow {
 /// address from `s_getpc_b64` plus or minus a constant (`s_add_u32` / `s_sub_u32` of the low
 /// half, `s_addc_u32` / `s_subb_u32` of the high half by 0), with nothing else writing the pair.
 fn static_target(code: &[Inst], k: usize) -> Option<u32> {
-    let pair = code[k].ssrc0();
+    from_getpc(code, k, code[k].ssrc0(), 8)
+}
+
+/// What `static_target` says of its jump, for the address in `pair` before the instruction at
+/// index `k`, made at most `back` instructions before it.
+fn from_getpc(code: &[Inst], k: usize, pair: u16, back: usize) -> Option<u32> {
     let mut delta: i64 = 0;
-    for j in (k.saturating_sub(8)..k).rev() {
+    for j in (k.saturating_sub(back)..k).rev() {
         let i = &code[j];
         let name = i.name().unwrap_or("");
         let writes = |r: u16| match i.enc {
@@ -211,12 +316,18 @@ fn static_target(code: &[Inst], k: usize) -> Option<u32> {
         if name == "s_getpc_b64" && i.sdst() == pair {
             return Some((end_pc(i) as i64 + delta) as u32);
         }
-        if i.enc == Enc::Sop2 && i.sdst() == pair && i.ssrc0() == pair && matches!(name, "s_add_u32" | "s_sub_u32") {
-            let c = i.lit.filter(|_| i.ssrc1() == crate::OP_LITERAL).or_else(|| inline_int(i.ssrc1()))?;
+        // (A sum's constant stands on either side.)
+        let to = |r: u16, sums: &str| match i.enc == Enc::Sop2 && i.sdst() == r {
+            true if i.ssrc0() == r => Some(i.ssrc1()),
+            true if i.ssrc1() == r && name == sums => Some(i.ssrc0()),
+            _ => None,
+        };
+        if let Some(c) = to(pair, "s_add_u32").filter(|_| matches!(name, "s_add_u32" | "s_sub_u32")) {
+            let c = i.lit.filter(|_| c == crate::OP_LITERAL).or_else(|| inline_int(c))?;
             delta += if name == "s_add_u32" { c as i32 as i64 } else { -(c as i32 as i64) };
             continue;
         }
-        if i.enc == Enc::Sop2 && i.sdst() == pair + 1 && i.ssrc0() == pair + 1 && matches!(name, "s_addc_u32" | "s_subb_u32") && inline_int(i.ssrc1()).is_some() {
+        if matches!(name, "s_addc_u32" | "s_subb_u32") && to(pair + 1, "s_addc_u32").and_then(inline_int).is_some() {
             continue;
         }
         if writes(pair) || writes(pair + 1) || is_pc_op(i) || i.branch_target().is_some() {
@@ -619,6 +730,52 @@ mod tests {
         assert_eq!(code[1].branch_target(), Some(0x400));
         assert!(PcFlow::of(&code).is_none());
         assert!(joined(&code) && !joined(&main));
+    }
+
+    /// A switch as compilers make it, the way Black Flag's particles read their vertices, and an
+    /// `if` with an `else` behind it.
+    fn a_switch(other: u32) -> Vec<u32> {
+        vec![
+            0xBE84_1F00, // 00: s_getpc_b64 s[4:5]
+            0x8004_04FF, 0x100, // 04: s_add_u32 s4, 0x100, s4 (0x104)
+            0x8205_0580, // 0c: s_addc_u32 s5, 0, s5
+            0x8380_8200, // 10: s_min_u32 s0, s0, 2
+            0x8F00_8200, // 14: s_lshl_b32 s0, s0, 2
+            0xF400_0082, 0x0000_0010, // 18: s_load_dword s2, s[4:5], 0x10 + s0
+            0x8084_0204, // 20: s_sub_u32 s4, s4, s2
+            0x8285_8005, // 24: s_subb_u32 s5, s5, 0
+            0xBE80_2004, // 28: s_setpc_b64 s[4:5]
+            0x7E00_0280, // 2c: v_mov_b32 v0, 0
+            0xBF82_0003, // 30: s_branch 0x40
+            0x7E00_0281, // 34: v_mov_b32 v0, 1
+            other, // 38: s_branch 0x40
+            0x7E00_0282, // 3c: v_mov_b32 v0, 2
+            0xBF84_0002, // 40: s_cbranch_scc0 0x4c
+            0x7E02_0280, // 44: v_mov_b32 v1, 0
+            0xBF82_0001, // 48: s_branch 0x50
+            0x7E02_0281, // 4c: v_mov_b32 v1, 1
+            0xBF81_0000, // 50: s_endpgm
+        ]
+    }
+
+    #[test]
+    fn a_switch_leads_to_its_cases_and_where_they_meet() {
+        let code = decode_program(&a_switch(0xBF82_0001)).unwrap();
+        let t = JumpTable::of(&code).expect("a table");
+        assert_eq!(t, JumpTable { jump: 0x28, base: 0x104, at: 0x114, entries: 3, minus: true });
+        assert_eq!(t.target(0xD8), 0x2c);
+        let f = PcFlow::of(&code).unwrap();
+        assert_eq!(f.after_jumps, [0x2c, 0x34, 0x3c, 0x4c]);
+        assert_eq!(f.successors(&code.iter().find(|i| i.pc == 0x28).unwrap().clone(), None), Some(vec![0x2c, 0x34, 0x3c, 0x40]), "not the else at 0x4c");
+    }
+
+    #[test]
+    fn cases_that_do_not_meet_keep_every_successor() {
+        // The second case goes to 0x50, past where the first does.
+        let code = decode_program(&a_switch(0xBF82_0005)).unwrap();
+        let f = PcFlow::of(&code).unwrap();
+        assert!(f.switches.is_empty());
+        assert_eq!(f.successors(&code.iter().find(|i| i.pc == 0x28).unwrap().clone(), None), Some(vec![0x2c, 0x34, 0x3c, 0x4c]));
     }
 
     #[test]

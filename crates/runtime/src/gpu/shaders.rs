@@ -921,9 +921,44 @@ fn program_checked(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> {
     let hash = hash_words(&code[..words.min(code.len())]);
     note_per_lane(addr, &code[..words.min(code.len())], hash);
     note_append(addr, &insts, hash);
+    check_switch(addr, &insts, |at, n| {
+        let from = addr.wrapping_add(at as i32 as i64 as u64);
+        super::cp::guest_readable(from, 4 * n as u64).then(|| (0..n as u64).map(|k| unsafe { std::ptr::read_unaligned(::platform::guestspace::host(from + 4 * k) as *const u32) }).collect())
+    });
     let insts = Arc::new(insts);
     map.insert(addr, Program { words, hash, insts: insts.clone() });
     Ok((insts, hash))
+}
+
+/// Compares where a switch's jump is taken to lead (`rdna::pcflow::PcFlow::switches`, from the
+/// code's shape) with its table, which lies behind the program and is no part of what is kept of
+/// it; whether they agree. A case left out would have its registers' values taken from the others.
+fn check_switch(addr: u64, insts: &[rdna::Inst], read: impl Fn(u32, u32) -> Option<Vec<u32>>) -> bool {
+    use rdna::pcflow::{JumpTable, PcFlow};
+    let Some(t) = JumpTable::of(insts) else { return true };
+    let Some(flow) = PcFlow::of(insts) else { return true };
+    let (Some((_, to)), Some(words)) = (flow.switches.first(), read(t.at, t.entries)) else { return true };
+    let missed: Vec<String> = words.iter().map(|&w| t.target(w)).filter(|p| !to.contains(p)).map(|p| format!("{p:#x}")).collect();
+    if !missed.is_empty() {
+        crate::warn!("gpu: program {addr:#x}: the jump at {:#x} has cases its code does not show: {} (known: {to:x?})", t.jump, missed.join(" "));
+    }
+    missed.is_empty()
+}
+
+/// A table that names a place the code's shape does not is seen, one that does not is not.
+#[test]
+fn a_switch_is_checked_against_its_table() {
+    // s_getpc_b64 s[4:5]; + 0x100; s_min_u32 s0, s0, 2; s_lshl_b32 s0, s0, 2; s_load_dword s2, s[4:5], 0x10 + s0;
+    // s[4:5] - s2; s_setpc_b64 s[4:5]; three cases that meet at 0x40; an if with an else at 0x4c.
+    let words = [
+        0xBE84_1F00, 0x8004_04FF, 0x100, 0x8205_0580, 0x8380_8200, 0x8F00_8200, 0xF400_0082, 0x10, 0x8084_0204, 0x8285_8005, 0xBE80_2004, 0x7E00_0280, 0xBF82_0003, 0x7E00_0281, 0xBF82_0001,
+        0x7E00_0282, 0xBF84_0002, 0x7E02_0280, 0xBF82_0001, 0x7E02_0281, 0xBF81_0000,
+    ];
+    let insts = rdna::decode_program(&words).unwrap();
+    let table = |to: [u32; 3]| move |at: u32, n: u32| ((at, n) == (0x114, 3)).then(|| to.iter().map(|t| 0x104 - t).collect());
+    assert!(check_switch(0, &insts, table([0x2c, 0x34, 0x40])));
+    assert!(!check_switch(0, &insts, table([0x2c, 0x34, 0x4c])));
+    assert!(check_switch(0, &insts, |_, _| None), "a table that cannot be read says nothing");
 }
 
 /// A pointer chain's structural hash (`Reader::ptrs`).
