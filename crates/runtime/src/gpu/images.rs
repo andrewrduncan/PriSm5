@@ -758,13 +758,14 @@ impl ClearedHtile {
             .map(|(_, &e)| (e - base).min(len)).max().unwrap_or(0)
     }
 
-    fn applied(&mut self, key: ImageKey, base: u64, len: u64) {
+    fn applied(&mut self, key: ImageKey, base: u64, len: u64) -> bool {
         let len = self.covered(base, len);
-        if len == 0 { return; }
+        if len == 0 { return false; }
         let blocks = self.blocks.entry(key).or_default();
         blocks.retain(|b| b.0 != base);
         blocks.push((base, len));
         self.publish();
+        true
     }
 
     /// `HTILE_KEYS` from the images held: each slot moved by its count's change since the last
@@ -816,6 +817,17 @@ impl ClearedHtile {
         self.publish();
     }
 
+    /// Retry only while the fill still proves these bytes belong to metadata.
+    fn put_back(&mut self, key: ImageKey, block: (u64, u64)) {
+        let len = self.covered(block.0, block.1);
+        if len == 0 { return; }
+        let blocks = self.blocks.entry(key).or_default();
+        if !blocks.iter().any(|b| b.0 == block.0) {
+            blocks.push((block.0, len));
+            self.publish();
+        }
+    }
+
     fn take(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
         let blocks = self.blocks.remove(key).unwrap_or_default();
         if !blocks.is_empty() {
@@ -846,6 +858,12 @@ fn a_cleared_htile_is_marked_once_after_its_clear() {
     c.applied(key(2), 0x3000, 0x100);
     assert_eq!(c.take(&key(1)), [(0x1000, 0x100)]);
     assert!(c.take(&key(1)).is_empty());
+    c.put_back(key(1), (0x1000, 0x100));
+    assert_eq!(c.take(&key(1)), [(0x1000, 0x100)]);
+    c.written_over(0x1040, 4);
+    c.put_back(key(1), (0x1000, 0x100));
+    assert!(c.take(&key(1)).is_empty(), "a write after the failed mark invalidates the retry's proof");
+
     // The title's own write comes first: nothing of ours over it.
     c.written_over(0x2000, 0x1000);
     assert_eq!(c.blocks.len(), 1);
@@ -19584,12 +19602,19 @@ impl Images {
 
     /// The clear in the HTILE at `meta` was applied to `key`, or to a run of its layers that
     /// begins there (`layers`: how many; None: the whole image).
-    pub fn htile_applied(&mut self, key: ImageKey, meta: u64, layers: Option<u32>) {
+    pub fn htile_applied(&mut self, key: ImageKey, meta: u64, layers: Option<u32>) -> bool {
         let len = match (layers, meta_layer_bytes(&key)) {
             (Some(n), Some(per)) => n as u64 * per,
             _ => htile_bytes(key.width, key.height) * key.layers.max(1) as u64,
         };
-        self.htile_cleared.applied(key, meta, len);
+        let waits = self.htile_cleared.applied(key, meta, len);
+        HTILE_WAITS.store(!self.htile_cleared.blocks.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        waits
+    }
+
+    /// An expansion that did not start recording may be tried at the next draw.
+    pub fn htile_not_marked(&mut self, key: ImageKey, block: (u64, u64)) {
+        self.htile_cleared.put_back(key, block);
         HTILE_WAITS.store(!self.htile_cleared.blocks.is_empty(), std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -19738,7 +19763,7 @@ impl Images {
             // (It may hold clear codes again: marked drawn at the next draw, as after a clear.)
             if g.cmask {
                 self.cmask_cleared(g.meta);
-            } else if is_depth(g.key.format) {
+            } else if is_depth(g.key.format) && super::tune::htile_marks() {
                 // (A clear's code left in the HTILE a draw went over reads as a second clear at the
                 // title's own rewrite of it: `Exec::expand_htile`. Whether the gate opened isn't
                 // known here; the next draw's tiles are no clear's either way.)

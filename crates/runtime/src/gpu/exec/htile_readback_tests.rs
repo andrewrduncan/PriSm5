@@ -2,6 +2,49 @@ use super::*;
 
 #[test]
 #[ignore = "requires a Vulkan GPU and guest sections; run alone under the GPU lock"]
+fn htile_expansion_preserves_the_fill_end_and_an_unrecorded_retry() {
+    use crate::gpu::images::{self, Surface};
+    use crate::mem::{MEM, PAGE, VmaKind};
+    crate::hle::kernel::time::init();
+    crate::mem::reserve_guest_range().unwrap();
+    assert!(crate::sections::on());
+    crate::gpu::vk::init().unwrap();
+    let meta = 0x20_7b00_0000;
+    let len = 0x10000u64.next_multiple_of(PAGE);
+    let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len, PAGE, 3).unwrap();
+    let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+    MEM.lock().map(meta, len, VmaKind::Direct, prot, phys, 0, "HTILE bounded expansion oracle").unwrap();
+    let ptr = ::platform::guestspace::host(meta) as *mut u32;
+    for i in 0..len as usize / 4 {
+        unsafe { ptr.add(i).write(if i < 16 { 0 } else { 0x1234_5678 }) };
+    }
+    let surface = Surface {
+        base: 0x77d0_0000, format: hal::Format::D32_SFLOAT, width: 32, height: 8,
+        layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
+        planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0, 1 << 31], samples: 1,
+    };
+    let target = images::target(&surface).unwrap();
+    images::with(|im| {
+        im.note_meta_fill(meta, 64, 0);
+        im.htile_applied(target.key, meta, None);
+    });
+    assert!(matches!(import_missed(meta).0, Missed::Imported | Missed::Window));
+    let mut exec = Exec::new("htile-expansion-oracle").unwrap();
+    exec.stopped = true;
+    exec.expand_htile(target.key);
+    assert!(images::htile_waits_for(&target.key), "a mark that could not start recording must survive for the next draw");
+    exec.stopped = false;
+    exec.expand_htile(target.key);
+    exec.submit_for("HTILE bounded expansion oracle");
+    exec.wait_own();
+    let actual = unsafe { std::slice::from_raw_parts(ptr, len as usize / 4) };
+    assert!(actual[..16].iter().all(|&w| w == images::HTILE_EXPANDED));
+    assert!(actual[16..].iter().all(|&w| w == 0x1234_5678), "expansion must stop at the title's 64-byte fill");
+    assert!(!images::htile_waits_for(&target.key), "a recorded mark is retired once");
+}
+
+#[test]
+#[ignore = "requires a Vulkan GPU and guest sections; run alone under the GPU lock"]
 fn other_htile_data_preserves_depth_and_its_pending_reload() {
     use crate::gpu::images::{self, FastClear, Surface};
     use crate::mem::{MEM, PAGE, VmaKind};
