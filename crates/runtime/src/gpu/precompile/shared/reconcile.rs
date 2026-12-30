@@ -72,10 +72,10 @@ pub(crate) fn plan<V>(wanted:Vec<Work<V>>)->Difference<V> {
     if wanted.is_empty(){return Difference{missing:Vec::new(),ready:0,failed:0,duplicates:0};}
     let start=std::time::Instant::now();
     let ids:Vec<_>=wanted.iter().map(|w|w.id).collect();
-    let logical=crate::gpu::before_play::present_many(&ids);
     let native=crate::gpu::before_play::pipeline_snapshot();
+    let logical=crate::gpu::before_play::present_many_in(&ids,native.as_ref());
     let check_keys:Vec<_>=wanted.iter().filter_map(|w|w.pipeline).collect();
-    let fallback=if native.is_none(){Some(crate::gpu::before_play::prepared_many(&check_keys))}else{None};
+    let fallback=if native.is_none(){Some(crate::gpu::before_play::prepared_in(&check_keys,None))}else{None};
     let mut next_fallback=0;
     let mut ready=std::collections::HashMap::new();
     for (i,w) in wanted.iter().enumerate() {
@@ -114,6 +114,15 @@ mod tests {
             .chain((3800..4000).map(|n|entry(n,1)))
             .chain((4000..5200).map(|n|entry(n,0))).collect()
     }
+    #[test]
+    fn one_reconcile_uses_one_presence_snapshot() {
+        let before = crate::gpu::before_play::SNAPSHOT_CALLS.with(|c| c.get());
+        let result = plan(vec![Work { id: 0x7c73_7d05_9a01, pipeline: None, value: 17 }]);
+        assert_eq!(result.missing, [17]);
+        assert_eq!(crate::gpu::before_play::SNAPSHOT_CALLS.with(|c| c.get()) - before, 1,
+            "logical receipts and direct keys must share one comparison snapshot");
+    }
+
     #[test]
     fn changed_list_builds_exactly_the_difference_from_the_existing_index() {
         let mut index:HashSet<Id>=(0..4000).map(|n|id(n,0)).collect();

@@ -163,7 +163,12 @@ pub(super) fn record_text() -> std::io::Result<String> {
 
 /// Actual native pipeline keys, once for the complete wanted-list comparison. None means
 /// unavailable: callers retain ordinary store checks rather than treating it as an empty store.
+#[cfg(test)]
+thread_local! { pub(crate) static SNAPSHOT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 pub(crate) fn pipeline_snapshot() -> Option<HashSet<(char, u64)>> {
+    #[cfg(test)]
+    SNAPSHOT_CALLS.with(|c| c.set(c.get() + 1));
     #[cfg(gpu_vulkan)]
     { super::pcache::presence_snapshot() }
     #[cfg(not(gpu_vulkan))]
@@ -182,7 +187,13 @@ pub(crate) fn compute_store_keys(key: u64) -> [u64; 2] {
 /// translation keys, just as existing whole-program receipts record them.
 pub(crate) fn prepared_many(keys: &[(char, u64)]) -> Vec<bool> {
     let native = pipeline_snapshot();
-    keys.iter().map(|&(kind, key)| match &native {
+    prepared_in(keys, native.as_ref())
+}
+
+/// Resolve against the caller's one current snapshot, retaining ordinary native checks
+/// when an index is unavailable. An unavailable index is never an empty store.
+pub(crate) fn prepared_in(keys: &[(char, u64)], native: Option<&HashSet<(char, u64)>>) -> Vec<bool> {
+    keys.iter().map(|&(kind, key)| match native {
         Some(s) if kind == 'c' => compute_store_keys(key).iter().any(|k| s.contains(&('c', *k))),
         Some(s) => kind == 'g' && s.contains(&(kind, key)),
         None if kind == 'c' => super::exec::compute_key_prepared(key),
@@ -191,9 +202,15 @@ pub(crate) fn prepared_many(keys: &[(char, u64)]) -> Vec<bool> {
 }
 
 pub(crate) fn present_many(ids: &[u64]) -> Vec<bool> {
+    let native = pipeline_snapshot();
+    present_many_in(ids, native.as_ref())
+}
+
+/// Logical receipts and direct pipeline keys must see the same store snapshot.
+pub(crate) fn present_many_in(ids: &[u64], native: Option<&HashSet<(char, u64)>>) -> Vec<bool> {
     let entries = with_done(|d| ids.iter().map(|id| d.get(id).cloned()).collect::<Vec<_>>());
     let keys: Vec<_> = entries.iter().flatten().flatten().copied().collect();
-    let present = prepared_many(&keys);
+    let present = prepared_in(&keys, native);
     let mut at = 0;
     entries.iter().map(|entry| match entry {
         None => false,
@@ -392,15 +409,16 @@ fn compute_work(addr: u64, code: &Arc<Vec<u32>>, insts: &[rdna::Inst], hash: u64
     specs.into_iter().map(work).collect()
 }
 
-/// The missing builds of a compute program no list names, for the background lane; none if another
-/// program is at its address by now (that one is in a later set).
-pub(crate) fn guesses_of(addr: u64, hash: u64) -> Vec<Ahead> {
+/// Possible builds of an unlisted compute program. The background caller reconciles
+/// a bounded group together; comparing the whole store for every object wastes cores.
+/// None if another program is at its address by now (that one is in a later set).
+pub(crate) fn guess_work(addr: u64, hash: u64) -> Vec<super::precompile::shared::reconcile::Work<Ahead>> {
     let Some((rsrc2, local, modifier)) = super::precompile::object_of(addr) else { return Vec::new() };
     let Ok((code, insts, now)) = super::shaders::program_copy(addr) else { return Vec::new() };
     if now != hash {
         return Vec::new();
     }
-    super::precompile::shared::reconcile::missing(compute_work(addr, &Arc::new(code), &insts, hash, rsrc2, local, modifier))
+    compute_work(addr, &Arc::new(code), &insts, hash, rsrc2, local, modifier)
 }
 
 /// Work is already expanded and reconciled, so the initial count is the exact

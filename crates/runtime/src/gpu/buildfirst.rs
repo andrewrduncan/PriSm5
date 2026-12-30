@@ -277,8 +277,13 @@ impl Looking {
     }
 }
 
-/// The compute programs a title's list does not name, analysed one at a time in spare time and
-/// handed to the background lane.
+/// Limit retained code/specs while amortizing the complete store comparison over objects.
+const GUESS_CHUNK: usize = 512;
+/// Inventory waves may overlap; only one guess analyser may walk programs and the store.
+static GUESS_SCAN: Mutex<()> = Mutex::new(());
+
+/// Unlisted programs are analysed in spare time, then compared as bounded groups.
+/// Native compilation keeps the existing single-worker background admission.
 fn guess_later(programs: Vec<(u64, u64)>) {
     let r = crate::thread::spawn_host("gpu-prep-guess", 8 << 20, Box::new(move || {
         crate::log::set_thread_name("gpu-prep-guess");
@@ -287,14 +292,21 @@ fn guess_later(programs: Vec<(u64, u64)>) {
             crate::warn!("unlisted shader guesses: low priority unavailable; left to first use");
             return;
         }
-        for (addr, hash) in programs {
-            while (held() || super::shaderpause::recording_demand()) && !super::shutting_down() {
-                std::thread::sleep(POLL);
+        let _one = GUESS_SCAN.lock();
+        for batch in programs.chunks(GUESS_CHUNK) {
+            let mut wanted = Vec::new();
+            for &(addr, hash) in batch {
+                while (held() || super::shaderpause::recording_demand()) && !super::shutting_down() {
+                    std::thread::sleep(POLL);
+                }
+                if super::shutting_down() {
+                    return;
+                }
+                wanted.extend(std::panic::catch_unwind(|| super::before_play::guess_work(addr, hash)).unwrap_or_default());
             }
-            if super::shutting_down() {
-                return;
-            }
-            let jobs = std::panic::catch_unwind(|| super::before_play::guesses_of(addr, hash)).unwrap_or_default();
+            let possible = wanted.len();
+            let jobs = super::precompile::shared::reconcile::missing(wanted);
+            crate::info!("shader guess batch: {} objects, {possible} possible builds, {} missing variants", batch.len(), jobs.len());
             if !jobs.is_empty() {
                 defer_unlisted(jobs);
             }
