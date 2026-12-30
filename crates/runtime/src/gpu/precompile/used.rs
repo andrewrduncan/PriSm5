@@ -267,6 +267,9 @@ mod tests {
         assert!(used_first(k, both.to_vec()) == vec![(both[1].clone(), true)]);
         assert!(used_first(k + 1, both.to_vec()).is_empty());
         // The list says that both wait: what was used in that form stays, the other goes.
+        let sh=spec_hash_of(&spec);
+        EXACT.lock().get_or_insert_with(Default::default).extend([
+            ((w,exact_id(sh,false)),spec.clone()),((w,exact_id(sh,true)),spec.clone()),((k,exact_id(sh,false)),spec.clone())]);
         forget_plain(w);
         forget_plain(k);
         let left = USED.lock().as_ref().map(|m| (m.contains_key(&w), m.contains_key(&k)));
@@ -274,6 +277,10 @@ mod tests {
         assert_eq!(USED_SPECS.lock().as_ref().map(|m|(m.contains_key(&w),m.contains_key(&k))),Some((true,false)));
         USED.lock().as_mut().unwrap().remove(&w);
         USED_SPECS.lock().as_mut().unwrap().remove(&w);
+        let mut exact=EXACT.lock();let exact=exact.as_mut().unwrap();
+        assert!(exact.contains_key(&(w,exact_id(sh,true))));
+        assert!(!exact.contains_key(&(w,exact_id(sh,false)))&&!exact.contains_key(&(k,exact_id(sh,false))));
+        exact.remove(&(w,exact_id(sh,true)));
     }
 
     /// A version is known as used by exactly what it is; its neighbour of another form, or a cut line, is not.

@@ -128,9 +128,6 @@ fn forget_plain(h: u64) {
     }
     if let Some(m)=USED_SPECS.lock().as_mut() {m.retain(|k,(waits,_)|*k!=h||*waits);}
     if let Some(m)=EXACT.lock().as_mut() {m.retain(|(code,id),s|*code!=h||*id==exact_id(spec_hash_of(s),true));}
-    if let Some(m) = EXACT.lock().as_mut() {
-        m.retain(|(eh, _), _| *eh != h);
-    }
 }
 
 /// The recorded graphics pipelines whose programs are all there now that those of the code hashes
