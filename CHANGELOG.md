@@ -29,7 +29,7 @@ The first start of each game after this update takes longer, because its shaders
 
 - More game films are decoded by the graphics card on Linux, and no picture is shown twice or left out to catch up.
 - Sound is steadier, and it comes back by itself when the output device stops.
-- Known fault: if the TV or receiver drops its HDMI connection while a game runs, the game can hang. We are testing a repair.
+- Linux: a game no longer hangs when the TV or receiver drops its HDMI connection for a moment. The sound now goes straight to the system's sound server; `DS_SOUND_SERVER=0` brings the old way back.
 
 ### Mac
 
