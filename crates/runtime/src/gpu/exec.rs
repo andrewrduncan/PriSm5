@@ -3442,7 +3442,7 @@ fn written_after_clears(ps: &[&Prepared], targets: &[super::images::ImageKey]) {
         }
     }
     if !keys.is_empty() {
-        super::images::with(|im| im.written_after_clears(&keys));
+        super::images::written_after_clears(&keys);
     }
 }
 
