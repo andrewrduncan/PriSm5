@@ -98,21 +98,60 @@ fn note_read(i: u64, stored: usize) {
     }
 }
 
-/// `DS_ZAR_READ_AHEAD` (1; a startup switch): how far the system may read ahead in an archive. 1: at
-/// every read, as it does by itself, on btrfs up to 4 MiB; 0: never; 2: from the fourth read of a row
-/// on, each beginning where the last one of its thread ended. The loader knows the pieces it needs: GTA
-/// VI asked for 11.8 GiB on the way to the boat and the drive delivered 26.5, on a drive that gave
-/// 50 MiB/s then. Without any reading ahead long rows take twice as long.
-fn read_ahead() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| read_ahead_mode(std::env::var("DS_ZAR_READ_AHEAD").ok().as_deref()))
+/// How far the system may read ahead in an archive (`DS_ZAR_READ_AHEAD`, a startup switch). 1: at every
+/// read, as it does by itself; 0: never; 2: from the fourth read of a row on, each beginning where the
+/// last one of its thread ended. Unset, by the file system the archive lies on: 1 where the system reads
+/// up to `FAR_KIB` ahead, 2 where it reads further. btrfs reads 4 MiB ahead: GTA VI's way to the boat took
+/// 48 GiB from the drive for 19 asked, NBA 2K27's reads three times what they asked; with 2 it was 12.3
+/// for 17. ext4 (128 KiB) reads 1.1 to 1.5 times what is asked and is the quickest as it is.
+fn read_ahead_for(f: &File) -> u8 {
+    static WISH: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    WISH.get_or_init(|| read_ahead_wish(std::env::var("DS_ZAR_READ_AHEAD").ok().as_deref())).unwrap_or_else(|| read_ahead_by(system_reads_ahead(f)))
 }
 
-fn read_ahead_mode(v: Option<&str>) -> u8 {
+fn read_ahead_wish(v: Option<&str>) -> Option<u8> {
     match v {
-        Some("0") => 0,
-        Some("2") => 2,
-        _ => 1,
+        Some("0") => Some(0),
+        Some("1") => Some(1),
+        Some("2") => Some(2),
+        _ => None,
+    }
+}
+
+/// Further than this is far more than a game asks for at once.
+const FAR_KIB: u32 = 1024;
+
+fn read_ahead_by(kib: Option<u32>) -> u8 {
+    if kib.is_some_and(|k| k > FAR_KIB) { 2 } else { 1 }
+}
+
+/// How many KiB the system reads ahead in this file, as far as it tells (Linux).
+fn system_reads_ahead(f: &File) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::{fd::AsRawFd, linux::fs::MetadataExt};
+        let kib = |dir: &Path| std::fs::read_to_string(dir.join("read_ahead_kb")).ok()?.trim().parse::<u32>().ok();
+        let dev = f.metadata().ok()?.st_dev();
+        let (major, minor) = ((dev >> 8 & 0xfff) | (dev >> 32 & !0xfff), (dev & 0xff) | (dev >> 12 & 0xffff_ff00));
+        let bdi = Path::new("/sys/class/bdi");
+        if let Some(k) = kib(&bdi.join(format!("{major}:{minor}"))) {
+            return Some(k);
+        }
+        // btrfs gives every subvolume a number of its own that stands nowhere there: the furthest of
+        // the btrfs file systems, and what btrfs begins with where the system does not tell.
+        unsafe extern "C" { fn fstatfs(fd: i32, buf: *mut u64) -> i32; }
+        const BTRFS: u64 = 0x9123_683e;
+        let mut buf = [0u64; 64]; // (struct statfs is 120 bytes; its first word is the type.)
+        if unsafe { fstatfs(f.as_raw_fd(), buf.as_mut_ptr()) } != 0 || buf[0] != BTRFS {
+            return None;
+        }
+        let of = |e: std::fs::DirEntry| e.file_name().to_string_lossy().starts_with("btrfs-").then(|| kib(&e.path())).flatten();
+        Some(std::fs::read_dir(bdi).ok().and_then(|d| d.flatten().filter_map(of).max()).unwrap_or(4096))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = f;
+        None
     }
 }
 
@@ -136,10 +175,10 @@ impl Row {
     }
 }
 
-/// Whether the read of `len` bytes at `at` takes a handle that reads ahead.
-fn ahead_for(at: u64, len: usize) -> bool {
+/// Whether the read of `len` bytes at `at` takes a handle that reads ahead, by the archive's `mode`.
+fn ahead_for(mode: u8, at: u64, len: usize) -> bool {
     thread_local!(static ROW_OF: std::cell::Cell<Row> = const { std::cell::Cell::new(Row { end: 0, before: 0 }) });
-    match read_ahead() {
+    match mode {
         0 => false,
         2 => ROW_OF.with(|c| {
             let mut r = c.get();
@@ -347,6 +386,9 @@ pub struct ZarArchive {
     size: u64,
     /// The archive file's write time (its entries' own: the format keeps none).
     modified: Option<std::time::SystemTime>,
+    /// `read_ahead_for` its file.
+    read_ahead: u8,
+    /// Those that read nothing ahead, and those that do.
     handles: [Mutex<Vec<File>>; 2],
     data_off: u64,
     data_size: u64,
@@ -584,6 +626,7 @@ impl ZarArchive {
             path: path.to_path_buf(),
             size,
             modified: md.modified().ok(),
+            read_ahead: read_ahead_for(&f),
             handles: [Mutex::new(vec![]), Mutex::new(vec![f])],
             data_off: sec[0].0,
             data_size: sec[0].1,
@@ -656,7 +699,7 @@ impl ZarArchive {
     }
 
     fn with_handle<T>(&self, at: u64, bytes: usize, f: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
-        let ahead = ahead_for(at, bytes);
+        let ahead = ahead_for(self.read_ahead, at, bytes);
         let handles = &self.handles[ahead as usize];
         let h = handles.lock().unwrap().pop();
         let h = match h {
@@ -2071,7 +2114,15 @@ mod order_tests {
         let reads = [(100, 10), (110, 5), (115, 5), (120, 5), (125, 5), (131, 5), (136, 1), (100, 10)];
         let told: Vec<bool> = reads.into_iter().map(|(at, len)| r.goes_on(at, len)).collect();
         assert_eq!(told, [false, false, false, true, true, false, false, false]);
-        assert_eq!([None, Some("0"), Some("1"), Some("2"), Some("x")].map(read_ahead_mode), [1, 0, 1, 2, 1]);
+    }
+
+    #[test]
+    fn the_file_system_decides_how_far_is_read_ahead_unless_told() {
+        assert_eq!([None, Some("0"), Some("1"), Some("2"), Some("x")].map(read_ahead_wish), [None, Some(0), Some(1), Some(2), None]);
+        assert_eq!([None, Some(0), Some(128), Some(1024), Some(4096)].map(read_ahead_by), [1, 1, 1, 1, 2]);
+        // Where the test lies, whatever that is: an answer, or none, never a failure.
+        let k = system_reads_ahead(&File::open(std::env::current_exe().unwrap()).unwrap());
+        eprintln!("reads ahead here: {k:?} KiB");
     }
 
     #[test]
