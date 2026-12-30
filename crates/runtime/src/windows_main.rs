@@ -21,6 +21,9 @@ pub struct Config {
     pub code_dir: String,
     /// The libraries to load from `sce_module` (`dsconfig::game::Game::modules`).
     pub modules: Vec<String>,
+    /// The game's title id and version (`dsconfig::game::Game`; empty without a game).
+    pub id: String,
+    pub version: String,
     pub run_dir: PathBuf,
     pub seconds: Option<u64>,
     /// Development control channel (see `control::poll_file`).
@@ -281,11 +284,13 @@ fn parse_args() -> Config {
     // (`DS_GAME=<folder, .zar or .pkg>`: another copy for a development run, the archive A/Bs' arm.)
     let chosen = app.or_else(|| std::env::var_os("DS_GAME").filter(|v| !v.is_empty()).map(PathBuf::from)).or_else(|| paths.chosen_game());
     let mut pack = Vec::new();
+    let (mut id, mut version) = (String::new(), String::new());
     let (app, code, source, code_dir, modules, game_problem) = match chosen.as_deref().map(dsconfig::game::check) {
         Some(Ok(g)) => {
             crate::game::set_profile(g.profile);
             // SAFETY: still the only thread (parse_args runs before any is started).
             pack = unsafe { crate::game::apply_pack_defaults(&g.id) };
+            (id, version) = (g.id, g.version);
             (g.app, g.code, g.source, g.code_dir, g.modules, None)
         }
         Some(Err(e)) => {
@@ -304,6 +309,8 @@ fn parse_args() -> Config {
         source,
         code_dir,
         modules,
+        id,
+        version,
         run_dir,
         paths,
         game_problem,
@@ -950,7 +957,8 @@ This happens when other software takes that range. Restart the PC and try again.
         dsconfig::zar::set_threads(n);
     }
     game::set(cfg.source.clone());
-    gpu::precompile::shared::loading::configure(&hle::libs::savedata::title_id(), hle::libs::app::param_json().get("contentVersion").and_then(|v|v.as_str()).unwrap_or(""));
+    // (From the checked game: `/app0` is mounted further down, nothing of it can be read yet.)
+    gpu::precompile::shared::loading::configure(&cfg.id, &cfg.version);
     prepplay::start();
     exception::install();
     heapsites::start();

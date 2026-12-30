@@ -60,21 +60,24 @@ fn sfo_int(key: &str) -> Option<u32> {
     }
 }
 
-/// Parses `/app0/sce_sys/param.json` (PS5) once.
+/// `/app0/sce_sys/param.json` (PS5), parsed once. A file that cannot be read is not remembered:
+/// asked before `/app0` is mounted, the answer would stand for the whole session, and with it the
+/// wrong title id (0.2.11 on Windows looked for every game's saves in another title's folder).
 pub fn param_json() -> &'static serde_json::Value {
     static J: OnceLock<serde_json::Value> = OnceLock::new();
+    static NONE: serde_json::Value = serde_json::Value::Null;
+    if let Some(v) = J.get() {
+        return v;
+    }
+    let Ok(b) = crate::hle::kernel::fs::read_file("/app0/sce_sys/param.json") else {
+        crate::warn!("param.json not found");
+        return &NONE;
+    };
     J.get_or_init(|| {
-        let Ok(b) = crate::hle::kernel::fs::read_file("/app0/sce_sys/param.json") else {
-            crate::warn!("param.json not found");
-            return serde_json::Value::Null;
-        };
-        match serde_json::from_slice(&b).map_err(|e| e.to_string()) {
-            Ok(v) => v,
-            Err(e) => {
-                crate::warn!("param.json unreadable: {e}");
-                serde_json::Value::Null
-            }
-        }
+        serde_json::from_slice(&b).unwrap_or_else(|e| {
+            crate::warn!("param.json unreadable: {e}");
+            serde_json::Value::Null
+        })
     })
 }
 
