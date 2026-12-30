@@ -113,6 +113,25 @@ pub static BUILD_SHADERS_FIRST: Setting = Setting {
     systems: &["windows", "linux", "macos"],
 };
 
+/// Cleanup is opt-in until its disk and driver-update costs have been measured.
+pub static CLEAN_SHADER_INTERMEDIATES: Setting = Setting {
+    id: "clean_shader_intermediates",
+    name: "Clean up intermediate shader files",
+    about: "Removes individual shader files after their completed archive has been checked. This saves disk space.",
+    choices: &[Choice { key: "on", label: "On" }, Choice { key: "off", label: "Off" }],
+    automatic: "off",
+    systems: &["windows", "linux"],
+};
+
+pub static OLD_SHADER_VERSIONS: Setting = Setting {
+    id: "old_shader_versions",
+    name: "Old shader versions",
+    about: "Removes older shader archives after the current game version has started successfully. Shaders still needed by this version are kept.",
+    choices: &[Choice { key: "on", label: "Remove automatically" }, Choice { key: "off", label: "Keep" }],
+    automatic: "off",
+    systems: &["windows", "linux"],
+};
+
 /// Whether the game is paused while PriSm5's own panel is open (the runtime's `userpause`, which
 /// reads the choice by this id).
 pub static PAUSE_PANEL: Setting = Setting {
@@ -135,7 +154,7 @@ pub static PAUSE_FOCUS: Setting = Setting {
 };
 
 /// Every advanced setting, in the app's order.
-pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX, &SHADER_PROGRESS, &BUILD_SHADERS_FIRST, &PAUSE_PANEL, &PAUSE_FOCUS, &crate::hdr::HDR, &crate::hdr::RANGE, &crate::hdr::PEAK, &crate::hdr::FULL_SCREEN, &crate::hdr::BLACK];
+pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX, &SHADER_PROGRESS, &BUILD_SHADERS_FIRST, &CLEAN_SHADER_INTERMEDIATES, &OLD_SHADER_VERSIONS, &PAUSE_PANEL, &PAUSE_FOCUS, &crate::hdr::HDR, &crate::hdr::RANGE, &crate::hdr::PEAK, &crate::hdr::FULL_SCREEN, &crate::hdr::BLACK];
 
 /// The settings this system's runtime reads: the app's list.
 pub fn here() -> impl Iterator<Item = &'static Setting> {

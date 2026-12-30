@@ -269,6 +269,8 @@ fn coordinate() {
                 crate::info!("build before play: set finished, {} / {} ready, {} attempts, {} failed, {} unsupported", b.ready, b.total, b.done, b.failed, b.omitted);
             }
         }
+        #[cfg(gpu_vulkan)]
+        if !held() && super::before_play::handed_over().0==0 {super::wave_store::seal();}
         std::thread::sleep(POLL);
     }
     work.0.lock().paused = false;

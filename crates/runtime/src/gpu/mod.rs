@@ -4110,6 +4110,8 @@ pub mod zk;
 pub mod kco;
 pub mod fe2census;
 pub mod before_play;
+#[cfg(gpu_vulkan)]
+pub mod wave_store;
 pub mod precompile;
 pub mod pipeuse;
 pub mod lockstat;

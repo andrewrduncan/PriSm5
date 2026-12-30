@@ -824,3 +824,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p.exe_dir);
     }
 }
+/// Shader versions and their archive sizes for the app's clean-up screen.
+pub fn archive_versions(paths:&dsconfig::paths::Paths,title:&str,current:&str)->std::io::Result<Vec<dsconfig::shader_waves::Version>> {
+    dsconfig::shader_waves::Store::open(&paths.shaders(),title,current)?.inventory()
+}
+
+/// The app calls this only while the game's shader preparation and runtime are stopped.
+/// Current-version members are copied and checked before older archives are removed.
+pub fn remove_old_archive_versions(paths:&dsconfig::paths::Paths,title:&str,current:&str,scope:&str)->std::io::Result<dsconfig::shader_waves::Cleanup>{
+    if crate::launch::game_running(){return Err(std::io::Error::other(crate::launch::GAME_RUNS));}
+    dsconfig::shader_waves::Store::open(&paths.shaders(),title,current)?.remove_old_versions(scope)
+}

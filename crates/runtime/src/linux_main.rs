@@ -33,6 +33,8 @@ fn shutdown(code: i32) -> ! {
         gpu::precompile::exact_flush();
         gpu::trcache::flush();
         #[cfg(gpu_vulkan)]
+        gpu::wave_store::finished_start(code);
+        #[cfg(gpu_vulkan)]
         gpu::hal::gfx_replay::flush();
         if let Some(dir) = run_dir() { let _ = std::fs::write(dir.join("pipeline-reuse.json"), gpu::pcache::reuse_report().to_string()); }
     }

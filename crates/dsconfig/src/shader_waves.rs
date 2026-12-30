@@ -7,6 +7,8 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Read, Write}, path::
 const MAX_INDEX: u64 = 16 << 20;
 const MAX_PAYLOAD: u64 = 64 << 20;
 const MAX_MEMBERS: usize = 262_144;
+mod cleanup;
+pub use cleanup::{Version, Cleanup};
 
 fn invalid(message: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
 fn component(s: &str) -> bool {
@@ -139,8 +141,11 @@ pub struct Store { root: PathBuf, index: Index, handles: Mutex<Handles> }
 impl Store {
     pub fn open(root: &Path, title: &str, version: &str) -> io::Result<Self> {
         if !component(title) || !component(version) { return Err(invalid("invalid title/version")); }
+        for dir in [root.join(title),root.join(title).join(version)] {
+            match fs::symlink_metadata(dir){Ok(m) if !m.is_dir()=>return Err(invalid("shader version path is not a directory")),Err(e) if e.kind()!=io::ErrorKind::NotFound=>return Err(e),_=>{}}
+        }
         let path = root.join(title).join(version).join("wave-index.json");
-        let index = match fs::metadata(&path) {
+        let index = match fs::symlink_metadata(&path) {
             Ok(m) => {
                 if !m.is_file() || m.len() > MAX_INDEX { return Err(invalid("oversized wave index")); }
                 let i: Index = serde_json::from_slice(&bounded_read(&path, MAX_INDEX)?).map_err(|_| invalid("invalid wave index"))?;
@@ -253,6 +258,9 @@ impl Store {
     }
     /// Existing scoped members are referenced without extracting and storing another copy.
     pub fn pack_with_refs(&mut self, programs: &[String], scope: &str, files: &[(String, PathBuf)], references: &[String]) -> io::Result<u64> {
+        self.pack_inner(programs,scope,files,references,false)
+    }
+    fn pack_inner(&mut self, programs: &[String], scope: &str, files: &[(String, PathBuf)], references: &[String], local_only:bool) -> io::Result<u64> {
         if !digest(scope) || files.len().saturating_add(references.len()) > MAX_MEMBERS || programs.len() > MAX_MEMBERS { return Err(invalid("wave limits")); }
         let signature = signature(programs)?;
         let _lease = self.writer()?;
@@ -272,7 +280,7 @@ impl Store {
             let bytes = bounded_read(path, MAX_PAYLOAD)?;
             if bytes.len() as u64 != md.len() { return Err(invalid("native payload changed")); }
             let fp = hash(&bytes)?;
-            let old = self.location(scope, name).filter(|l| l.sha256 == fp && self.read_location(l).is_ok()).cloned();
+            let old = self.location(scope, name).filter(|l| (!local_only || l.version==self.index.version) && l.sha256 == fp && self.read_location(l).is_ok()).cloned();
             if old.is_none() { payloads.entry(fp.clone()).or_insert((path.clone(), md.len())); }
             members.push((name.clone(), fp, md.len(), old));
         }
@@ -352,9 +360,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    struct Fixture(PathBuf);
+    pub(super) struct Fixture(pub(super) PathBuf);
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let path = std::env::temp_dir().join(format!("shader-waves-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             fs::create_dir(&path).unwrap(); Self(path)
         }

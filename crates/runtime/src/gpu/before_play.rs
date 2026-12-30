@@ -244,9 +244,13 @@ pub(crate) fn build_list() -> Vec<Ahead> {
     use super::precompile::shared::reconcile::{self,Work};
     let mut wanted=Vec::new();
     let mut words=HashMap::new();let mut drawn=Vec::new();
+    #[cfg(gpu_vulkan)]
+    let mut wave_programs=Vec::new();
     for (addr,object) in super::precompile::take_objects() {
         let Ok((code,insts,hash))=super::shaders::program_copy(addr) else {continue};
         let code=Arc::new(code);
+        #[cfg(gpu_vulkan)]
+        if let Ok(fp)=dsconfig::shader_waves::program_fingerprint(&code){wave_programs.push(fp);}
         if super::precompile::shared::loading::active(){super::precompile::shared::loading::supplied(hash,code.clone());}
         let object=object.filter(|_|!super::precompile::graphics_program(addr,&insts));
         let Some((rsrc2,local,modifier))=object else {words.insert(hash,code.len());drawn.push((hash,addr));continue};
@@ -266,7 +270,23 @@ pub(crate) fn build_list() -> Vec<Ahead> {
         let why=if super::precompile::shared::loading::is_secondary(index){Why::Second}else{Why::Recorded};
         wanted.push(Work{id,pipeline:None,value:Ahead{words:size(vs)+size(ps),why,what:What::Recipe{index,id}}});
     }
+    #[cfg(gpu_vulkan)]
+    super::wave_store::observe(wave_programs,wanted.iter().map(|w|(w.id,w.pipeline)).collect());
     let mut list=reconcile::missing(wanted);list.sort_by_key(Ahead::order);list
+}
+
+/// The archive uses the same logical/native completion record as preparation.
+/// Direct compute keys also cover an already-present build without a logical row.
+#[cfg(gpu_vulkan)]
+pub(super) fn wave_keys(wanted:&[(u64,Option<Key>)])->Option<Vec<Key>> {
+    with_done(|done| {
+        let mut keys=HashSet::new();
+        for (id,direct) in wanted {
+            if let Some(key)=direct {keys.insert(*key);}
+            else {keys.extend(done.get(id)?.iter().copied());}
+        }
+        Some(keys.into_iter().collect())
+    })
 }
 
 /// Work is already expanded and reconciled, so the initial count is the exact

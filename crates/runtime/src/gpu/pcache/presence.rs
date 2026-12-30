@@ -154,7 +154,13 @@ fn current_bundles() -> Option<Arc<dsconfig::shader_waves::Store>> {
     let root=crate::gpu::precompile::store_dir()?;
     let (title,version)=dsconfig::game::param_from(crate::game::source()).ok()?;
     match dsconfig::shader_waves::Store::open(&root,&title,&version) {
-        Ok(store)=>Some(Arc::new(store)),
+        Ok(mut store)=>{
+            if store.waves().is_empty(){
+                let scope=dsconfig::shader_waves::build_scope(&crate::gpu::before_play::record_head()).ok()?;
+                if let Err(e)=store.inherit_available(&scope){crate::warn!("older shader versions unavailable ({e}); missing entries will rebuild");}
+            }
+            Some(Arc::new(store))
+        },
         Err(e)=>{crate::warn!("shader wave index unavailable ({e}); using individual files");None},
     }
 }
@@ -489,6 +495,23 @@ pub(crate) fn archive_finished_wave(programs: &[String], wanted: &[(char,u64)], 
     let c=config().ok_or_else(||std::io::Error::other("native store unavailable"))?;
     let known=INDEX.lock().as_ref().ok_or_else(||std::io::Error::other("native store index unavailable"))?.files.clone();
     archive_config(&c,&known,programs,wanted,retire).map(|(_,_,report)|report)
+}
+
+/// Only the normal-exit caller after a successful start, with no compile or pause in flight.
+pub(crate) fn cleanup_old_versions() -> std::io::Result<dsconfig::shader_waves::Cleanup> {
+    if READ_ONLY.load(Ordering::Relaxed) || crate::gpu::buildfirst::held() || CREATING.load(Ordering::Relaxed)!=0 {
+        return Err(std::io::Error::other("native store is not quiescent"));
+    }
+    let c=config().ok_or_else(||std::io::Error::other("native store unavailable"))?;
+    let mut store=c.bundles.as_ref().ok_or_else(||std::io::Error::other("wave store unavailable"))?.reopen()?;
+    if !store.waves().iter().any(|w|w.scope==c.scope && !w.members.is_empty()) {
+        return Err(std::io::Error::other("no complete native wave in current scope"));
+    }
+    // Old receipts remain rebuildable index hints. Reload against the new archive locations.
+    let _files=FILES.write();
+    let report=store.remove_old_versions(&c.scope)?;
+    if let Some(s)=INDEX.lock().as_mut(){s.config.bundles=Some(Arc::new(store));}
+    Ok(report)
 }
 
 #[cfg(test)]
