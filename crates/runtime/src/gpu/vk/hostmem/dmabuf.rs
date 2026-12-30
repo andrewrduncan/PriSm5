@@ -162,7 +162,11 @@ pub fn chunk_bytes() -> u64 {
             }
             0
         } else {
-            chunk_within(mib << 20, size_limit())
+            let (want, limit) = (mib << 20, size_limit());
+            if let Some(h) = limit_hint(want, limit) {
+                crate::warn!("gpu: {h}");
+            }
+            chunk_within(want, limit)
         }
     })
 }
@@ -177,6 +181,22 @@ fn default_mib(ram: u64, import_once: bool) -> u64 {
 fn chunk_within(want: u64, limit: Option<u64>) -> u64 {
     let Some(limit) = limit.filter(|&l| l < want) else { return want };
     if limit < 4 << 20 { 0 } else { 1 << limit.ilog2() }
+}
+
+/// What to tell a player whose kernel's limit keeps the chunks under `want`: the size had and
+/// wanted, and how the limit is raised (docs/linux.md). Said once, where the size is chosen. The
+/// size cannot be changed while a title runs.
+fn limit_hint(want: u64, limit: Option<u64>) -> Option<String> {
+    let limit = limit.filter(|&l| l < want)?;
+    let had = match chunk_within(want, Some(limit)) {
+        0 => "each range by itself".to_string(),
+        n => format!("in pieces of {} MiB", n >> 20),
+    };
+    Some(format!(
+        "SLOWER THAN IT COULD BE: the graphics card gets the game's memory {had} instead of {} MiB, because this system's kernel allows {} MiB at most (udmabuf size_limit_mb). To raise it until the next boot, run: echo 1024 | sudo tee /sys/module/udmabuf/parameters/size_limit_mb   and start the game again; docs/linux.md says how to keep it",
+        want >> 20,
+        limit >> 20
+    ))
 }
 
 struct Chunk {
@@ -811,7 +831,7 @@ pub fn import(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags, host: i
 
 #[cfg(test)]
 mod chunk_tests {
-    use super::{chunk_within, default_mib};
+    use super::{chunk_within, default_mib, limit_hint};
 
     #[test]
     fn small_chunks_only_where_memory_is_short_and_given_back() {
@@ -831,5 +851,20 @@ mod chunk_tests {
         assert_eq!(chunk_within(256 * M, None), 256 * M);
         assert_eq!(chunk_within(256 * M, Some(2 * M)), 0);
         assert_eq!(chunk_within(256 * M, Some(0)), 0);
+    }
+
+    #[test]
+    fn a_kernels_limit_under_the_wanted_size_is_told_with_the_way_out() {
+        const M: u64 = 1 << 20;
+        let h = limit_hint(256 * M, Some(64 * M)).unwrap();
+        for part in ["in pieces of 64 MiB", "instead of 256 MiB", "allows 64 MiB", "echo 1024 | sudo tee /sys/module/udmabuf/parameters/size_limit_mb"] {
+            assert!(h.contains(part), "{part}: {h}");
+        }
+        assert!(limit_hint(256 * M, Some(2 * M)).unwrap().contains("each range by itself"));
+        // Enough, more than enough, not readable, or a size wanted that fits: nothing is said.
+        assert_eq!(limit_hint(256 * M, Some(256 * M)), None);
+        assert_eq!(limit_hint(256 * M, Some(2147483647 * M)), None);
+        assert_eq!(limit_hint(256 * M, None), None);
+        assert_eq!(limit_hint(32 * M, Some(64 * M)), None);
     }
 }

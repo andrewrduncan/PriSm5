@@ -44,7 +44,9 @@ NVIDIA is preferred when several GPUs are available. SDL selects Wayland or X11;
   and more); otherwise those ranges are copied at every use and gameplay runs at a few frames a
   second. `echo 1024 | sudo tee /sys/module/udmabuf/parameters/size_limit_mb` raises it until
   the next boot; a line `w /sys/module/udmabuf/parameters/size_limit_mb - - - - 1024` in
-  `/etc/tmpfiles.d/udmabuf.conf` keeps it.
+  `/etc/tmpfiles.d/udmabuf.conf` keeps it. A low limit also makes every hand-over to the
+  graphics card dearer, as the game's memory is then given to it in more pieces; the log says so
+  once at the start of a game.
 - **Memory overcommit.** One RADV system needed `sudo sysctl vm.overcommit_memory=1` (the
   NVIDIA test machine runs with the default, 0). If start-up fails with allocation or mapping
   errors, try it; what fails without it is not known yet.
