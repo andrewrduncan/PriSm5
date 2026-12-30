@@ -24,6 +24,7 @@ pub mod emu;
 pub mod format;
 pub mod flat;
 mod laneloop;
+mod lanespill;
 pub mod kernels;
 pub mod offchip;
 pub mod pcflow;

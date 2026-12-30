@@ -240,7 +240,8 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 let km = tr.u(if tr.spec.wave64 { 63 } else { 31 });
                 tr.lane_id = Some(e(tr.b.bitwise_and(tr.t.u32, None, idx, km))?);
             }
-            let lds_dwords = ((tr.spec.cs_rsrc2 >> 15) & 0x1FF) * 128;
+            // (None where LDS holds only the lanes' own spills: `T::spill_slots`.)
+            let lds_dwords = if tr.spill_slots.is_empty() { ((tr.spec.cs_rsrc2 >> 15) & 0x1FF) * 128 } else { 0 };
             let locked = tr.lds_wide;
             if lds_dwords > 0 && tr.spec.lds_device {
                 if lds_dwords > crate::translate::LDS_SLICE_DWORDS {

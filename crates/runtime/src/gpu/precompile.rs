@@ -39,6 +39,7 @@
 //! they start only when the objects are created.
 
 pub(crate) mod shared;
+pub(crate) mod used;
 
 use parking_lot::{Condvar, Mutex};
 use rdna::translate::{ImageDim, Learn, MrtSpec, NumClass, PsInput, ResSpec, Spec};
@@ -53,10 +54,32 @@ struct Created {
     rsrc2: u32,
     local: [u32; 3],
     modifier: u32,
+    registration: Option<u64>,
 }
 
 /// Compute programs by address, as their shader objects describe them.
 static CREATED: Mutex<Option<HashMap<u64, Created>>> = Mutex::new(None);
+fn remember_created(addr: u64, object: Option<Created>) {
+    let mut created=CREATED.lock();
+    if let Some(object)=object {created.get_or_insert_with(HashMap::new).insert(addr,object);}
+    else if let Some(map)=created.as_mut(){map.remove(&addr);}
+}
+fn current_created(addr: u64) -> Option<Created> {
+    let object=CREATED.lock().as_ref()?.get(&addr).copied()?;
+    (object.registration==guest_gpu::shader_metadata::shader_registration(addr)).then_some(object)
+}
+pub(super) fn created_matches(addr:u64, rsrc2:u32, local:[u32;3], modifier:u32) -> bool {
+    current_created(addr).is_some_and(|c|c.rsrc2==rsrc2 && c.local==local && c.modifier==modifier)
+}
+
+/// Exports to raster outputs identify graphics code even if a freed shader address still
+/// has an older compute object's registers. Keep it on the graphics recipe path.
+pub(super) fn graphics_program(addr:u64, code:&[rdna::Inst]) -> bool {
+    let graphics=code.iter().any(|i|i.name()==Some("exp") && matches!(i.exp_target(),0..=8|12..=15|32..=63));
+    if graphics {remember_created(addr,None);}
+    graphics
+}
+
 /// Shader objects the title created since `take_objects` last took them, by address, and when the
 /// last came.
 static NEW_OBJECTS: Mutex<(Option<std::collections::HashSet<u64>>, Option<std::time::Instant>)> = Mutex::new((None, None));
@@ -80,8 +103,7 @@ pub(super) fn new_objects() -> (usize, Option<std::time::Duration>) {
 /// dispatch modifier beside its address, None for a vertex or pixel program.
 pub(super) fn take_objects() -> Vec<(u64, Option<(u32, [u32; 3], u32)>)> {
     let new = NEW_OBJECTS.lock().0.take().unwrap_or_default();
-    let created = CREATED.lock();
-    let of = |a: u64| created.as_ref().and_then(|m| m.get(&a)).map(|c| (c.rsrc2, c.local, c.modifier));
+    let of = |a: u64| current_created(a).map(|c| (c.rsrc2, c.local, c.modifier));
     new.into_iter().map(|a| (a, of(a))).collect()
 }
 
@@ -90,15 +112,13 @@ pub(super) fn recorded(code_hash: u64) -> bool {
     learned(|m| m.contains_key(&code_hash))
 }
 
-/// Actual observations remain distinct from shared recipes inserted for preparation.
-pub(super) fn has_observed_pair(vs:u64,ps:u64)->bool {
-    gfx_learned(|g|g.set.iter().any(|r|r.vs==vs&&r.ps==ps))
-}
-fn observed_pairs(g:&GfxLearned)->std::collections::HashSet<(u64,u64)> {
-    g.set.iter().map(|r|(r.vs,r.ps)).collect()
-}
-fn wanted_graphics(g:&GfxLearned,r:&GfxRecipe,owned:&std::collections::HashSet<(u64,u64)>)->bool {
-    !owned.contains(&(r.vs,r.ps))||g.set.contains(r)
+/// The game's list says that the program `h` waits for data, the player's own records do not (yet):
+/// those name the form it no longer runs in, and are passed by for this session.
+fn forget_plain(h: u64) {
+    learned(|m| m.remove(&h));
+    if let Some(m) = EXACT.lock().as_mut() {
+        m.retain(|(eh, _), _| *eh != h);
+    }
 }
 
 /// The recorded graphics pipelines whose programs are all there now that those of the code hashes
@@ -113,11 +133,10 @@ pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
         let mut ids: Vec<usize> = new.iter().filter_map(|(h, _)| g.by_hash.get(h)).flatten().copied().collect();
         ids.sort_unstable();
         ids.dedup();
-        let owned=observed_pairs(g);
         ids.into_iter()
             .filter(|&i| {
                 let r = &g.recipes[i].1;
-                wanted_graphics(g,r,&owned) && (present.contains_key(&r.vs) || r.vs_seen.exact.is_some()) && (r.ps == 0 || present.contains_key(&r.ps) || r.ps_seen.as_ref().is_some_and(|s| s.exact.is_some()))
+                (present.contains_key(&r.vs) || r.vs_seen.exact.is_some()) && (r.ps == 0 || present.contains_key(&r.ps) || r.ps_seen.as_ref().is_some_and(|s| s.exact.is_some()))
             })
             .map(|i| {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -131,7 +150,7 @@ pub(super) fn recipes_with(new: &[(u64, u64)]) -> Vec<(usize, u64)> {
 /// The same full recipe identity used by before-play and the app.
 pub(crate) fn recipe_entry_id(index:usize)->Option<u64> {
     use std::hash::{Hash,Hasher};
-    gfx_learned(|g|g.recipes.get(index).filter(|(_,r)|wanted_graphics(g,r,&observed_pairs(g))).map(|(_,r)|{
+    gfx_learned(|g|g.recipes.get(index).map(|(_,r)|{
         let mut h=std::collections::hash_map::DefaultHasher::new();r.hash(&mut h);h.finish()
     }))
 }
@@ -161,6 +180,11 @@ struct Seen {
 }
 
 impl Seen {
+    /// What a version says of itself.
+    fn told(spec: &Spec) -> Seen {
+        Seen { rsrc2: spec.cs_rsrc2, local: spec.cs_local_size, wave64: spec.wave64, resources: spec.resources.clone(), batched: spec.batched, learn: spec.learn, partial: Some(spec.partial) }
+    }
+
     fn key_resources(&mut self, code: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan) {
         let mut spec = self.spec(0, code);
         super::shaders::key_learned_spec(code, insts, plan, &mut spec);
@@ -282,7 +306,10 @@ struct GfxLearned {
 }
 
 static GFX: Mutex<Option<GfxLearned>> = Mutex::new(None);
-/// Learned programs' code by code hash (`<store>.code`).
+/// The programs whose code is in the code file (or on its way there).
+static STORED_CODES: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// Programs' code by code hash: the code file's (`<store>.code`), this session's, and that of the
+/// programs a list names, which is in no file yet (`STORED_CODES`).
 static CODES: Mutex<Option<HashMap<u64, std::sync::Arc<Vec<u32>>>>> = Mutex::new(None);
 /// Compute programs whose learned specs were queued (by code hash): made
 /// once per session, early or when their object was created.
@@ -532,13 +559,14 @@ fn live_code(h: u64) {
         // (With a new translation store each is a translation and a write: paced by the writer.)
         super::trcache::wait_backlog(32);
         let t = std::time::Instant::now();
-        let made = super::shaders::translate_code_for_spec(&code, h, spec).map(|tr| {
+        let key=super::shaders::key_for_spec(h,&spec);
+        let made = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).map(|tr| {
             let made = super::exec::compute_live_ahead(&tr);
             if !super::exec::compute_pipe_ready(&tr) {
                 super::shaders::release_unused(tr);
             }
             made
-        });
+        }));
         match made {
             Ok(Some(true)) => {
                 LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -603,6 +631,7 @@ fn load() {
         let mut m: HashMap<u64, (u32, Vec<Seen>)> = HashMap::new();
         let mut g = GfxLearned::default();
         let mut exact: HashMap<(u64, u64), Spec> = HashMap::new();
+        let mut waiting: std::collections::BTreeMap<u64, (u32, Vec<Spec>)> = std::collections::BTreeMap::new();
         // (Read as text even with bytes that are not: a write cut by a power loss; such lines are
         // passed, the rest read.)
         if let Some(text) = STORE.get().and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()) {
@@ -624,6 +653,13 @@ fn load() {
                     } else if g.set.insert(r.clone()) {
                         add_recipe(&mut g, rank, r);
                         STATS[LOADED].fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if let Some(rest) = line.strip_prefix("W ") {
+                    // (As a K line, of a program that waits for data: `exact_line`.)
+                    if let Some(Ok((h, _, spec))) = parse_exact(rest) {
+                        if super::shaders::known_waiters() && super::tablelearn::serves_here(spec.learn) && local_ok(spec.cs_local_size) {
+                            waiting.entry(h).or_insert_with(|| (rank, Vec::new())).1.push(spec);
+                        }
                     }
                 } else if let Some(rest) = line.strip_prefix("K ") {
                     // (A compute pipeline's exact key spec, `note_compute_pipeline`: taken whole only
@@ -660,6 +696,21 @@ fn load() {
                 LINES.store(k as u64 + 1, Ordering::Relaxed);
             }
         }
+        // A program known to wait runs in that form alone: its older lines name the other one.
+        super::shaders::know_waiters(waiting.keys().copied());
+        exact.retain(|(h, _), _| !waiting.contains_key(h));
+        for (h, (rank, specs)) in waiting {
+            m.insert(h, (rank, Vec::new()));
+            for spec in specs {
+                let s = Seen::told(&spec);
+                let v = &mut m.get_mut(&h).unwrap().1;
+                if !v.contains(&s) {
+                    v.push(s);
+                    STATS[LOADED].fetch_add(1, Ordering::Relaxed);
+                }
+                exact.insert((h, exact_id(spec_hash_of(&spec), true)), spec);
+            }
+        }
         let mut codes: HashMap<u64, std::sync::Arc<Vec<u32>>> = HashMap::new();
         if let Some(b) = code_path().and_then(|p| std::fs::read(p).ok()) {
             let (passed, bad);
@@ -671,6 +722,7 @@ fn load() {
         STATS[CODES_LOADED].fetch_add(codes.len() as u64, Ordering::Relaxed);
         *LEARNED.lock() = Some(m);
         *GFX.lock() = Some(g);
+        *STORED_CODES.lock() = Some(codes.keys().copied().collect());
         *CODES.lock() = Some(codes);
         *EXACT.lock() = Some(exact);
     });
@@ -705,10 +757,16 @@ fn parse_exact(rest: &str) -> Option<Result<(u64, u64, Spec), ()>> {
     Some(Ok((h, sh, Spec::from_words(w.next()?)?)))
 }
 
-/// A `K` line for `parse_exact`.
-fn exact_line(h: u64, sh: u64, spec: &Spec) -> String {
+/// A spec's place in `EXACT`: its hash, another one for the form that reads its data on the GPU.
+fn exact_id(sh: u64, waits: bool) -> u64 {
+    sh ^ if waits { 0x5741_4954 } else { 0 }
+}
+
+/// A `K` line for `parse_exact`; `W` when the version reads its data on the GPU
+/// (`shaders::know_waiters`): its plan, so its resources too, are not those of a `K`.
+fn exact_line(h: u64, sh: u64, waits: bool, spec: &Spec) -> String {
     let body = format!("{h:016x} {sh:016x} r{} {}", super::compbench::PREPARATION_RULES, spec.to_words());
-    format!("K {body} {:016x}\n", fnv64(body.as_bytes()))
+    format!("{} {body} {:016x}\n", if waits { "W" } else { "K" }, fnv64(body.as_bytes()))
 }
 
 /// A spec's hash as pipeline keys take it.
@@ -736,39 +794,51 @@ pub(crate) fn note_compute_pipeline(addr: u64, tr: &super::shaders::Translated) 
     if *OFF.get_or_init(|| std::env::var("DS_EXACT_SPECS").ok().as_deref() == Some("0")) {
         return;
     }
-    if addr == 0 || tr.spec.stage != rdna::translate::Stage::Compute || !local_ok(tr.spec.cs_local_size) {
+    if addr == 0 {
         return;
     }
-    // (Not a diagnosis's variants: probes, dumps, outlier counts, exact ballasts; the review of
-    // 2026-11-21.)
-    let d = &tr.spec;
-    if d.probe.is_some() || d.dump.is_some() || d.outlier.is_some() || d.mark_twice || d.touch_twice || d.part_twice || d.pt_linear || d.dep_loads || d.marks_untouched {
-        return;
-    }
+    let Ok((h, sh, waits)) = kept_compute(tr) else { return };
     load();
-    let sh = spec_hash_of(&tr.spec);
-    let plan_key = tr.key ^ sh.rotate_left(1);
-    let h = crate::gpu::shaders::unsalted(plan_key ^ (tr.spec.user_sgprs as u64) << 48 ^ (tr.spec.user_base as u64) << 56);
-    if crate::gpu::shaders::data_waiter(h) {
-        return;
-    }
     {
         let mut g = EXACT.lock();
         let m = g.get_or_insert_with(HashMap::new);
-        if m.contains_key(&(h, sh)) {
+        if m.contains_key(&(h, exact_id(sh, waits))) {
             return;
         }
-        m.insert((h, sh), tr.spec.clone());
+        m.insert((h, exact_id(sh, waits)), tr.spec.clone());
     }
-    EXACT_JOBS.lock().push_back((addr, h, sh, tr.spec.clone()));
+    EXACT_JOBS.lock().push_back((addr, h, sh, waits, tr.spec.clone()));
     if !EXACT_WRITER.swap(true, Ordering::Relaxed) {
         let _ = std::thread::Builder::new().name("exact-specs".into()).spawn(exact_writer);
     }
     EXACT_CV.notify_one();
 }
 
+/// The code hash and spec hash a compute version is kept under, and whether it reads its data on
+/// the GPU; else why it is not kept.
+fn kept_compute(tr: &super::shaders::Translated) -> Result<(u64, u64, bool), &'static str> {
+    if tr.spec.stage != rdna::translate::Stage::Compute || !local_ok(tr.spec.cs_local_size) {
+        return Err("not a compute program with a workgroup size of the console's");
+    }
+    // (Not a diagnosis's variants: probes, dumps, outlier counts, exact ballasts; the review of
+    // 2026-11-21.)
+    let d = &tr.spec;
+    if d.probe.is_some() || d.dump.is_some() || d.outlier.is_some() || d.mark_twice || d.touch_twice || d.part_twice || d.pt_linear || d.dep_loads || d.marks_untouched {
+        return Err("a diagnosis's variant");
+    }
+    let sh = spec_hash_of(&tr.spec);
+    let plan_key = tr.key ^ sh.rotate_left(1);
+    let h = crate::gpu::shaders::unsalted(plan_key ^ (tr.spec.user_sgprs as u64) << 48 ^ (tr.spec.user_base as u64) << 56);
+    // (By the translation itself: one made before its program was found waiting is the other form.)
+    match crate::gpu::shaders::captured_plan_mode(tr, h) {
+        Some(0) => Ok((h, sh, false)),
+        Some(1) if crate::gpu::shaders::known_waiters() => Ok((h, sh, true)),
+        _ => Err("its program was found waiting for data, so its form is this session's own"),
+    }
+}
+
 /// The exact specs waiting for their code and line (`note_compute_pipeline`).
-static EXACT_JOBS: Mutex<std::collections::VecDeque<(u64, u64, u64, Spec)>> = Mutex::new(std::collections::VecDeque::new());
+static EXACT_JOBS: Mutex<std::collections::VecDeque<(u64, u64, u64, bool, Spec)>> = Mutex::new(std::collections::VecDeque::new());
 static EXACT_CV: Condvar = Condvar::new();
 static EXACT_WRITER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -781,7 +851,7 @@ fn exact_writer() {
     }
     loop {
         let busy = EXACT_BUSY.lock();
-        let jobs: Vec<(u64, u64, u64, Spec)> = {
+        let jobs: Vec<(u64, u64, u64, bool, Spec)> = {
             let mut g = EXACT_JOBS.lock();
             if g.is_empty() {
                 drop(busy);
@@ -803,15 +873,15 @@ static EXACT_BUSY: Mutex<()> = Mutex::new(());
 /// The queued specs' code kept and their lines written. A spec whose code could not be kept (its
 /// program unmapped or replaced meanwhile) leaves the map, so that its next creation queues it
 /// again (the review of 2026-11-21).
-fn exact_write(jobs: Vec<(u64, u64, u64, Spec)>) {
+fn exact_write(jobs: Vec<(u64, u64, u64, bool, Spec)>) {
     let mut lines = String::new();
-    for (addr, h, sh, spec) in jobs {
+    for (addr, h, sh, waits, spec) in jobs {
         keep_code(addr, h);
         if CODES.lock().as_ref().is_some_and(|c| c.contains_key(&h)) {
             EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
-            lines.push_str(&exact_line(h, sh, &spec));
+            lines.push_str(&exact_line(h, sh, waits, &spec));
         } else if let Some(m) = EXACT.lock().as_mut() {
-            m.remove(&(h, sh));
+            m.remove(&(h, exact_id(sh, waits)));
         }
     }
     if !lines.is_empty() {
@@ -822,8 +892,9 @@ fn exact_write(jobs: Vec<(u64, u64, u64, Spec)>) {
 /// At the session's end: the specs still queued written (the writer's batch in hand first, 2 s at
 /// most: a writer held up does not hold the end).
 pub(crate) fn exact_flush() {
+    super::pipeuse::flush();
     if let Some(_busy) = EXACT_BUSY.try_lock_for(std::time::Duration::from_secs(2)) {
-        let jobs: Vec<(u64, u64, u64, Spec)> = EXACT_JOBS.lock().drain(..).collect();
+        let jobs: Vec<(u64, u64, u64, bool, Spec)> = EXACT_JOBS.lock().drain(..).collect();
         if !jobs.is_empty() {
             exact_write(jobs);
         }
@@ -1014,10 +1085,18 @@ fn code_path() -> Option<std::path::PathBuf> {
     STORE.get().map(|p| p.with_extension("code"))
 }
 
+/// Whether the code of `h` is still to be written to the code file; the caller that gets `true`
+/// writes it. (Not by `CODES`: a list's programs are there from the moment the game hands them over,
+/// and until 2026-12-29 none of them was ever written: 1,693 programs of a first GTA VI
+/// session with a list, so the next session had their versions and not their code.)
+fn claim_code(h: u64) -> bool {
+    STORED_CODES.lock().get_or_insert_with(Default::default).insert(h)
+}
+
 /// Keeps the code of the program at `addr` (code hash `h`) unless kept.
 fn keep_code(addr: u64, h: u64) {
     load();
-    if CODES.lock().as_ref().is_some_and(|m| m.contains_key(&h)) {
+    if STORED_CODES.lock().as_ref().is_some_and(|m| m.contains(&h)) {
         return;
     }
     let Ok((words, hash)) = super::shaders::program_code(addr) else { return };
@@ -1030,14 +1109,10 @@ fn keep_code(addr: u64, h: u64) {
     for w in &words {
         rec.extend_from_slice(&w.to_le_bytes());
     }
-    {
-        let mut g = CODES.lock();
-        let m = g.get_or_insert_with(HashMap::new);
-        if m.contains_key(&h) {
-            return;
-        }
-        m.insert(h, std::sync::Arc::new(words));
+    if !claim_code(h) {
+        return;
     }
+    CODES.lock().get_or_insert_with(HashMap::new).entry(h).or_insert_with(|| std::sync::Arc::new(words));
     STATS[CODES_KEPT].fetch_add(1, Ordering::Relaxed);
     if let Some(p) = code_path() {
         super::aside::later(move || {
@@ -1263,7 +1338,7 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
     if super::exec::compile_trace_on() {
         crate::info!("compile trace: compute object created for cs {addr:#x} at flip {}", super::FRAMES.load(Ordering::Relaxed));
     }
-    CREATED.lock().get_or_insert_with(HashMap::new).insert(addr, Created { rsrc2, local, modifier });
+    remember_created(addr,Some(Created {rsrc2,local,modifier,registration:guest_gpu::shader_metadata::shader_registration(addr)}));
     note_object(addr);
     if super::tune::precompile() >= 2 {
         // (A program in a loaded module's image first: its guess is made at once, `run`; the
@@ -1282,6 +1357,8 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
 /// at `addr`: learned graphics pipelines of its program are made once the
 /// other stage's program has an object too.
 pub fn created_graphics(addr: u64, pixel: bool) {
+    // The title may reuse a former compute program's address for graphics code.
+    remember_created(addr,None);
     GFX_OBJECTS[pixel as usize].fetch_add(1, Ordering::Relaxed);
     note_object(addr);
     if super::exec::compile_trace_on() {
@@ -1494,15 +1571,14 @@ fn worker() {
 /// with learned specs queued by its rank, graphics pipelines it completes
 /// queued by theirs.
 fn classify(addr: u64) {
-    let Ok(code_hash) = super::shaders::program_hash_uncached(addr) else {
+    let Ok((code,insts,code_hash)) = super::shaders::program_copy(addr) else {
         DONE[4].fetch_add(1, Ordering::Relaxed);
         return;
     };
+    graphics_program(addr,&insts);
     HASH_ADDR.lock().get_or_insert_with(HashMap::new).insert(code_hash, addr);
-    if shared::loading::active() {
-        if let Ok((code,h))=super::shaders::program_code(addr) {shared::loading::supplied(h,std::sync::Arc::new(code));}
-    }
-    let compute = CREATED.lock().as_ref().is_some_and(|m| m.contains_key(&addr));
+    if shared::loading::active() {shared::loading::supplied(code_hash,std::sync::Arc::new(code));}
+    let compute = current_created(addr).is_some();
     if compute {
         // (A program in a loaded module's image without learned specs: its guess, first.)
         let learned_rank = rank(code_hash);
@@ -1738,12 +1814,10 @@ pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>)>
         })
         .collect();
     let gfx = gfx_learned(|g| {
-        let owned=observed_pairs(g);
         g.recipes
             .iter()
             .enumerate()
             .filter_map(|(i, (_, r))| {
-                if !wanted_graphics(g,r,&owned) {return None;}
                 let vs = stage_code_words(r.vs, &r.vs_seen, &codes)?;
                 let ps = if r.ps == 0 { 0 } else { stage_code_words(r.ps, r.ps_seen.as_ref()?, &codes)? };
                 Some((i, vs + ps))
@@ -1789,22 +1863,30 @@ fn gfx_record_line() -> String {
         GFX_RECORDED.load(Ordering::Relaxed), if learning() { "on" } else { "off" })
 }
 
-/// A graphics pipeline was created on a draw's path (`exec::draw`): its
-/// stages' specs and state are learned (once).
-pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&super::shaders::Translated, u64)>, state: &super::exec::GfxState) {
+/// The recipe of the pipeline of these stages, with its vertex stage's fused source; else why
+/// the lists cannot say it.
+fn gfx_recipe(vs: (&super::shaders::Translated, u64), ps: Option<&super::shaders::Translated>, state: &super::exec::GfxState) -> Result<(GfxRecipe, Option<(super::shaders::FusedCode, u64)>), &'static str> {
     // (The hash of the code the stage was translated from, not of what its address holds by now: a
     // title may load another program there while the pipeline is made. The list then named a
     // vertex program as a pixel stage, which every later start made ahead.)
     let code = |t: &super::shaders::Translated| super::shaders::unsalted(t.program_hash);
-    let (vs_hash, ps_hash) = (code(vs.0), ps.map_or(0, |p| code(p.0)));
+    let (vs_hash, ps_hash) = (code(vs.0), ps.map_or(0, code));
     let source = super::shaders::fused_code(vs.1, vs_hash);
-    if vs.0.spec.fused_back != 0 && source.is_none() { GFX_NOT_RECORDED[0].fetch_add(1, Ordering::Relaxed); return; }
-    let Some(vs_seen) = StageSeen::recorded(vs.0, vs_hash, source.map(|s| s.0)) else { return; };
+    if vs.0.spec.fused_back != 0 && source.is_none() { GFX_NOT_RECORDED[0].fetch_add(1, Ordering::Relaxed); return Err("its joined vertex program's parts are not known"); }
+    let vs_seen = StageSeen::recorded(vs.0, vs_hash, source.map(|s| s.0)).ok_or("its vertex stage's settings do not come back from text")?;
     let ps_seen = match ps {
-        Some(p) => match StageSeen::recorded(p.0, ps_hash, None) { Some(s) => Some(s), None => return },
+        Some(p) => Some(StageSeen::recorded(p, ps_hash, None).ok_or("its pixel stage's settings do not come back from text")?),
         None => None,
     };
     let r = GfxRecipe { vs: vs_hash, vs_seen, ps: ps_hash, ps_seen, state: *state };
+    Ok((r, source))
+}
+
+/// A graphics pipeline was created on a draw's path (`exec::draw`): its
+/// stages' specs and state are learned (once).
+pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&super::shaders::Translated, u64)>, state: &super::exec::GfxState) {
+    let Ok((r, source)) = gfx_recipe(vs, ps.map(|p| p.0), state) else { return };
+    let (vs_hash, ps_hash) = (r.vs, r.ps);
     let new = gfx_learned(|g| {
         if g.set.contains(&r) {
             return false;
@@ -1858,12 +1940,24 @@ fn in_module(addr: u64) -> bool {
 /// dispatches used before, and for its object's guess (`precompile` 3, or a
 /// program in a loaded module's image without learned specs: `in_module`).
 fn run(addr: u64) {
-    let Some(c) = CREATED.lock().as_ref().and_then(|m| m.get(&addr).copied()) else { return };
-    let Ok(code_hash) = super::shaders::program_hash(addr) else {
+    let Some(c) = current_created(addr) else { return };
+    let Ok((_,insts,code_hash)) = super::shaders::program_copy(addr) else {
         DONE[4].fetch_add(1, Ordering::Relaxed);
         return;
     };
+    if c.registration!=guest_gpu::shader_metadata::shader_registration(addr){return;}
+    if graphics_program(addr,&insts){classify(addr);return;}
     let seen = recipes(code_hash);
+    // (The list's first: the first seeding of a program counts, and there it holds the formats of
+    // both; and a program the list knows to wait for data loses its own older versions.)
+    let shared: Vec<Spec> = if shared::loading::active() {
+        let own: Vec<&[ResSpec]> = seen.iter().map(|s| s.resources.as_slice()).collect();
+        super::shaders::program_code(addr)
+            .map_or_else(|_| Vec::new(), |(words, _)| shared::loading::compute(code_hash, &words, addr, c.modifier, &own))
+    } else {
+        Vec::new()
+    };
+    let seen = if recorded(code_hash) { seen } else { Vec::new() };
     super::shaders::seed_formats(code_hash, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
     let module_guess = seen.is_empty() && in_module(addr);
     // (A module guess's first variant, the one its dispatches use: kept alive, so that a
@@ -1871,8 +1965,8 @@ fn run(addr: u64) {
     // again; 2026-11-19: made through the store and let go, the face encoder was compiled
     // twice at once and its dispatch still waited 2.3 s.)
     let mut keep_alive: Option<Spec> = None;
-    let mut specs=if shared::loading::active() {super::shaders::program_code(addr).ok().map_or_else(Vec::new,|(words,_)|shared::loading::compute(code_hash,&words,addr,c.modifier))}else{Vec::new()};
-    let shared_known=!specs.is_empty();
+    let mut specs: Vec<Spec> = Vec::new();
+    let shared_known = !shared.is_empty();
     for mut s in seen {
         // (Keyed as a preparation keys them now.)
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
@@ -1888,6 +1982,12 @@ fn run(addr: u64) {
             if !specs.contains(&spec) {
                 specs.push(spec);
             }
+        }
+    }
+    // (The list's added to the player's own, as in `keyed_learned_specs`.)
+    for spec in shared {
+        if !specs.contains(&spec) {
+            specs.push(spec);
         }
     }
     // The guess's dispatch variants, the LOD-rotated one first, as for learned specs (the guess
@@ -1934,14 +2034,15 @@ fn run(addr: u64) {
         // (Alive only while the store lacks it: later sessions find it there, and most of these
         // programs never run.)
         let alive = keep_alive.as_ref() == Some(&spec);
-        let id=shared::reconcile::compute_id(super::shaders::key_for_spec(code_hash,&spec));
+        let translation_key=super::shaders::key_for_spec(code_hash,&spec);
+        let id=shared::reconcile::compute_id(translation_key);
         let compile=||super::shaders::translate_for_spec(addr,spec).and_then(|tr|{
             let key=tr.key;
             let result=if alive && !super::exec::compute_pipe_stored(&tr) {super::exec::precompile_translation(&tr,addr)}else{super::exec::precompile_or_warm_release(tr,addr,true)}.ok_or_else(||"pipeline creation failed".to_string());
-            if shared_known && result.is_ok(){super::before_play::note_prepared(id,('c',key));}
+            if result.is_ok(){super::before_play::note_prepared(id,('c',key));}
             result
         });
-        let r=if shared_known {shared::guard::run_runtime(id,compile,|r|r.is_ok()).unwrap_or_else(|e|Err(format!("preparation guard: {e:?}")))}else{compile()};
+        let r=shared::guard::build(translation_key,compile);
         match r {
             Ok(true) => {
                 DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -1984,8 +2085,14 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32], modifier: u32) -> Vec<Sp
     let Ok(insts) = rdna::decode_program(code) else { return Vec::new() };
     super::shaders::note_program(code, &insts, h);
     let mut plans: Vec<(u16, rdna::analysis::Plan)> = Vec::new();
+    // (The list's versions are added to the player's own, which come first: a program met once has
+    // most of its versions still to come. Taken here, so that all formats are seeded before any key.)
+    let shared = shared::loading::compute(h, code, 0, modifier, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
+    // (Forgotten there: the list knows that the program waits for data, `forget_plain`.)
+    let seen = if recorded(h) { seen } else { Vec::new() };
+    // (The first seeding of a program counts: with the list's, there, where it has any.)
     super::shaders::seed_formats(h, &seen.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
-    let mut done=shared::loading::compute(h,code,0,modifier);
+    let mut done: Vec<Spec> = Vec::new();
     for mut s in seen {
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
         let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {
@@ -2003,6 +2110,11 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32], modifier: u32) -> Vec<Sp
             if !done.contains(&spec) {
                 done.push(spec);
             }
+        }
+    }
+    for spec in shared {
+        if !done.contains(&spec) {
+            done.push(spec);
         }
     }
     done
@@ -2061,14 +2173,16 @@ fn run_code(h: u64) {
             let _ = n;
             if TR_ONLY.load(Ordering::Relaxed) {
                 super::trcache::wait_backlog(32);
-                if let Ok(tr) = super::shaders::translate_code_for_spec(&code, h, spec) {
+                let key=super::shaders::key_for_spec(h,&spec);
+                if let Ok(tr) = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec)) {
                     super::shaders::release_unused(tr);
                     TR_AHEAD[0].fetch_add(1, Ordering::Relaxed);
                     TR_AHEAD[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
                 continue;
             }
-            let r = super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string()));
+            let key=super::shaders::key_for_spec(h,&spec);
+            let r = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string())));
             match r {
                 Ok(true) => {
                     DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -2127,7 +2241,7 @@ pub fn first_translation(addr: u64, insts: &[rdna::Inst], plan: &rdna::analysis:
         return;
     }
     STATS[FIRSTS].fetch_add(1, Ordering::Relaxed);
-    let Some(c) = CREATED.lock().as_ref().and_then(|m| m.get(&addr).copied()) else { return };
+    let Some(c) = current_created(addr) else { return };
     STATS[WITH_OBJECT].fetch_add(1, Ordering::Relaxed);
     let k = if c.modifier & (1 << 15) != 0 { 0 } else { 2 } + if actual.wave64 { 0 } else { 1 };
     MODIFIER[k].fetch_add(1, Ordering::Relaxed);
@@ -2445,6 +2559,11 @@ fn rebuild_worker(k: u64) {
 /// Learned recipe `i` made again with this start's masks (as `run_gfx` makes it for the store
 /// alone): Some(true) compiled, Some(false) there already, None not made.
 fn rebuild_gfx(i: usize) -> Option<bool> {
+    let id=recipe_entry_id(i)?;
+    shared::guard::run_runtime(id,||rebuild_gfx_inner(i),Option::is_some).ok().flatten()
+}
+
+fn rebuild_gfx_inner(i: usize) -> Option<bool> {
     let r = gfx_learned(|g| g.recipes.get(i).map(|e| e.1.clone()))?;
     let (vs_addr, ps_addr) = {
         let m = HASH_ADDR.lock();
@@ -2480,7 +2599,8 @@ fn rebuild_cs(h: u64) -> Option<bool> {
     let mut made = None;
     for spec in specs {
         super::trcache::wait_backlog(32);
-        if let Some(m) = super::shaders::translate_code_for_spec(&code, h, spec).ok().and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false)) {
+        let key=super::shaders::key_for_spec(h,&spec);
+        if let Ok(m) = shared::guard::build(key,||super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(||"pipeline creation failed".to_string()))) {
             made = Some(made.unwrap_or(false) | m);
         }
     }
@@ -3028,7 +3148,7 @@ pub fn status() -> String {
             l[4],
             l[2],
             l[5],
-            super::pipeuse::line(),
+            format!("{}\n    {}", super::pipeuse::line(), used::line()),
             super::exec::pipe_evict_line()
         )
     } else {
@@ -3216,7 +3336,7 @@ mod tests {
         let words = "s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4";
         let spec = Spec::from_words(words).expect("words read");
         let (h, sh) = (0x6825_ea61_efbc_0222u64, 0x475a_b4e0_6b9f_07cfu64);
-        let line = exact_line(h, sh, &spec);
+        let line = exact_line(h, sh, false, &spec);
         assert!(line.ends_with('\n'));
         let rest = line.trim_end().strip_prefix("K ").unwrap();
         let (h2, sh2, back) = parse_exact(rest).unwrap().unwrap();
@@ -3228,20 +3348,20 @@ mod tests {
         // (Whole, but of other preparation rules.)
         let body = format!("{:016x} {:016x} r{} {words}", 1u64, 2u64, crate::gpu::compbench::PREPARATION_RULES + 1);
         assert!(matches!(parse_exact(&format!("{body} {:016x}", fnv64(body.as_bytes()))), Some(Err(()))));
+        // The form that reads its data on the GPU: another line, which older versions pass by, and
+        // another place.
+        let w = exact_line(h, sh, true, &spec);
+        assert!(w.starts_with("W ") && parse(&w).is_none());
+        assert_eq!(parse_exact(w.trim_end().strip_prefix("W ").unwrap()), Some(Ok((h, sh, spec.clone()))));
+        assert_ne!(exact_id(sh, true), exact_id(sh, false));
     }
 
     #[test]
-    fn actual_graphics_observations_supersede_shared_settings_for_the_pair() {
-        let mut spec=Spec::compute([1,1,1]);spec.stage=rdna::translate::Stage::Vertex;
-        let shared=GfxRecipe{vs:11,vs_seen:StageSeen::of(&spec),ps:0,ps_seen:None,
-            state:super::super::exec::GfxState{rect:false,colors:[0;8],blend:[0;8],masks:[0;8],depth:0,topology_class:0,depth_clamp:0,fill:0}};
-        let mut own=shared.clone();own.state.depth=126;
-        let mut other=shared.clone();other.vs=22;
-        let mut learned=GfxLearned::default();learned.set.insert(own.clone());
-        let observed=observed_pairs(&learned);
-        assert!(!wanted_graphics(&learned,&shared,&observed));
-        assert!(wanted_graphics(&learned,&own,&observed));
-        assert!(wanted_graphics(&learned,&other,&observed));
+    fn the_code_of_a_lists_program_is_still_written_once() {
+        let h = 0x5EED_C0DE_0000_0001;
+        CODES.lock().get_or_insert_with(HashMap::new).insert(h, std::sync::Arc::new(vec![1]));
+        assert!(claim_code(h), "in memory from the list, in no file");
+        assert!(!claim_code(h));
     }
 
     #[test]
@@ -3719,5 +3839,36 @@ mod corpus_tests {
         let serial = run(1);
         assert_eq!(serial.len(), 37);
         assert_eq!(run(4), serial);
+    }
+}
+
+#[cfg(test)]
+mod creation_stage_tests {
+    use super::*;
+    #[test]
+    fn exported_program_reenters_graphics_preparation_instead_of_compute_guessing() {
+        let addr=0x7fff_1001_0000;
+        remember_created(addr,Some(Created{rsrc2:0x9c,local:[64,1,1],modifier:0x8001,registration:None}));
+        let code=rdna::decode_program(&[0xf800_00cf,0x0302_0100,0xbf81_0000]).unwrap();
+        assert!(graphics_program(addr,&code));
+        assert!(current_created(addr).is_none());
+        let null=rdna::decode_program(&[0xf800_0890,0,0xbf81_0000]).unwrap();
+        assert!(!graphics_program(addr,&null));
+    }
+    #[test]
+    fn graphics_registration_replaces_old_compute_registers() {
+        let addr=0x7fff_1000_0000;
+        guest_gpu::shader_metadata::register_shader(addr,0,64,Default::default);
+        remember_created(addr,Some(Created{rsrc2:0x9c,local:[64,1,1],modifier:0x8001,registration:guest_gpu::shader_metadata::shader_registration(addr)}));
+        assert!(created_matches(addr,0x9c,[64,1,1],0x8001));
+        guest_gpu::shader_metadata::register_shader(addr,2,128,Default::default);
+        assert!(current_created(addr).is_none(),"a new registration must invalidate compute metadata even before its notification");
+        remember_created(addr,None);
+        assert!(!CREATED.lock().as_ref().unwrap().contains_key(&addr));
+        guest_gpu::shader_metadata::register_shader(addr,0,96,Default::default);
+        remember_created(addr,Some(Created{rsrc2:4,local:[32,1,1],modifier:0,registration:guest_gpu::shader_metadata::shader_registration(addr)}));
+        assert!(created_matches(addr,4,[32,1,1],0));
+        assert!(!created_matches(addr,0x9c,[64,1,1],0x8001));
+        remember_created(addr,None);
     }
 }

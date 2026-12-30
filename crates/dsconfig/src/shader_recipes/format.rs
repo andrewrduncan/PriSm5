@@ -79,6 +79,27 @@ fn u(v: &Value) -> Option<u32> {
 fn b(v: &Value) -> Option<bool> {
     v.as_bool()
 }
+/// Absent: unknown, as in lists from before it.
+fn learned(v: Option<&Value>) -> Option<Option<Learned>> {
+    let Some(v) = v else { return Some(None) };
+    let m = obj(v, &["kind", "growth"])?;
+    let growth = n(m.get("growth")?, Learned::MOST as u64)? as u8;
+    Some(Some(match (m.get("kind")?.as_str()?, growth) {
+        ("no", 0) => Learned::No,
+        ("tables", g) => Learned::Tables(g),
+        ("pools", g) => Learned::Pools(g),
+        _ => return None,
+    }))
+}
+fn put_learned(v: &mut Value, l: Option<Learned>) {
+    let (kind, growth) = match l {
+        None => return,
+        Some(Learned::No) => ("no", 0),
+        Some(Learned::Tables(g)) => ("tables", g),
+        Some(Learned::Pools(g)) => ("pools", g),
+    };
+    v["learned"] = json!({"kind":kind,"growth":growth});
+}
 fn fp(v: &Value) -> Option<Fingerprint> {
     Fingerprint::from_hex(v.as_str()?)
 }
@@ -233,6 +254,7 @@ fn stage(v: &Value) -> Option<Stage> {
             "fused",
             "bindings",
             "primitive",
+            "learned",
         ],
     )?;
     let ins = m.get("inputs")?.as_array()?;
@@ -269,6 +291,7 @@ fn stage(v: &Value) -> Option<Stage> {
         depth_side: n(m.get("depth_side")?, 2)? as u8,
         tessellation: u(m.get("tessellation")?)?,
         fused,
+        learned: learned(m.get("learned"))?,
         primitive: match m.get("primitive") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -339,7 +362,7 @@ pub fn decode_line(line: &[u8]) -> Option<Record> {
             let c = obj(
                 c,
                 &[
-                    "code", "rsrc2", "local", "wave64", "batched", "partial", "bindings",
+                    "code", "rsrc2", "local", "wave64", "batched", "partial", "learned", "waits", "bindings",
                 ],
             )?;
             let local = fixed::<u32, 3>(c.get("local")?, |v| {
@@ -361,6 +384,9 @@ pub fn decode_line(line: &[u8]) -> Option<Record> {
                     None | Some(Value::Null) => None,
                     Some(v) => Some(b(v)?),
                 },
+                learned: learned(c.get("learned"))?,
+                // (Absent: not; the only form lists held before.)
+                waits: c.get("waits").map_or(Some(false), b)?,
                 bindings: bindings(c.get("bindings")?)?,
             })
         }
@@ -506,17 +532,23 @@ fn binding_value(row: &Binding) -> Value {
     v
 }
 fn stage_value(s: &Stage) -> Value {
-    json!({"code":fingerprint(s.code),"users":s.users,"wave64":s.wave64,"batched":s.batched,"base_instance":s.base_instance,"position":s.position,"input_mask":s.ps_input_addr,
+    let mut v = json!({"code":fingerprint(s.code),"users":s.users,"wave64":s.wave64,"batched":s.batched,"base_instance":s.base_instance,"position":s.position,"input_mask":s.ps_input_addr,
         "inputs":s.inputs.iter().map(|p|json!({"parameter":p.parameter,"flat":p.flat,"default":p.default,"custom":p.custom})).collect::<Vec<_>>(),
         "targets":s.targets.iter().map(|m|json!({"export":m.export,"class":m.class,"target":m.target,"permutation":m.permutation})).collect::<Vec<_>>(),
         "early_tests":s.early_tests,"early_ok":s.early_ok,"depth_side":s.depth_side,"tessellation":s.tessellation,
-        "fused":s.fused.map(|f|json!({"front":fingerprint(f.front),"back":fingerprint(f.back),"offset":f.offset})),"primitive":s.primitive.map(|p|json!({"lds_bytes":p.lds_bytes,"triangles":p.triangles})),"bindings":s.bindings.iter().map(binding_value).collect::<Vec<_>>()})
+        "fused":s.fused.map(|f|json!({"front":fingerprint(f.front),"back":fingerprint(f.back),"offset":f.offset})),"primitive":s.primitive.map(|p|json!({"lds_bytes":p.lds_bytes,"triangles":p.triangles})),"bindings":s.bindings.iter().map(binding_value).collect::<Vec<_>>()});
+    put_learned(&mut v, s.learned);
+    v
 }
 fn record_value(r: &Record) -> Value {
     let mut v = json!({"version":VERSION,"runs":r.runs,"runs_exact":r.runs_exact,"first_use":r.first_use,"source_count":r.source_count});
     match &r.recipe {
         Recipe::Compute(c) => {
-            v["compute"] = json!({"code":fingerprint(c.code),"rsrc2":c.rsrc2,"local":c.local,"wave64":c.wave64,"batched":c.batched,"partial":c.partial,"bindings":c.bindings.iter().map(binding_value).collect::<Vec<_>>()})
+            v["compute"] = json!({"code":fingerprint(c.code),"rsrc2":c.rsrc2,"local":c.local,"wave64":c.wave64,"batched":c.batched,"partial":c.partial,"bindings":c.bindings.iter().map(binding_value).collect::<Vec<_>>()});
+            put_learned(&mut v["compute"], c.learned);
+            if c.waits {
+                v["compute"]["waits"] = json!(true);
+            }
         }
         Recipe::Graphics {
             vertex,
@@ -570,6 +602,8 @@ mod tests {
                 wave64: true,
                 batched: false,
                 partial: Some(false),
+                learned: Some(Learned::No),
+                waits: false,
                 bindings: vec![Binding {
                     sites: vec![Site {
                         pc: 8,
@@ -612,6 +646,41 @@ mod tests {
             unreachable!()
         };
         assert_eq!(c.partial, None);
+    }
+
+    #[test]
+    fn how_a_version_bound_its_tables_survives_and_is_a_version_of_its_own() {
+        let mut book = Book::default();
+        for l in [None, Some(Learned::No), Some(Learned::Tables(0)), Some(Learned::Pools(0)), Some(Learned::Pools(2))] {
+            let mut r = compute();
+            let Recipe::Compute(ref mut c) = r.recipe else { unreachable!() };
+            c.learned = l;
+            assert_eq!(decode_line(&encode_line(&r).unwrap()), Some(r.clone()));
+            let expected=if l==Some(Learned::No) {Insertion::Duplicate}else{Insertion::Added};
+            assert_eq!(book.insert(r),expected,"known No replaces the earlier unknown");
+        }
+        assert_eq!(book.len(),4,"only four actually known learning modes, no legacy duplicate");
+        let mut old = value();
+        old["compute"].as_object_mut().unwrap().remove("learned");
+        let Recipe::Compute(old) = row(&old).unwrap().recipe else { unreachable!() };
+        assert_eq!(old.learned, None, "a list from before it says nothing, not `No`");
+        for bad in [json!({"kind":"pools","growth":3}), json!({"kind":"no","growth":1}), json!({"kind":"x","growth":0}), json!({"kind":"pools"}), json!(true)] {
+            let mut v = value();
+            v["compute"]["learned"] = bad;
+            assert!(row(&v).is_none());
+        }
+    }
+
+    #[test]
+    fn a_waiting_programs_version_is_told_apart_and_older_lists_have_none() {
+        let mut r = compute();
+        assert!(value()["compute"].get("waits").is_none());
+        let mut book = Book::default();
+        assert_eq!(book.insert(r.clone()), Insertion::Added);
+        let Recipe::Compute(ref mut c) = r.recipe else { unreachable!() };
+        c.waits = true;
+        assert_eq!(decode_line(&encode_line(&r).unwrap()), Some(r.clone()));
+        assert_eq!(book.insert(r), Insertion::Added);
     }
 
     #[test]
@@ -715,6 +784,64 @@ mod tests {
         }
     }
     #[test]
+    fn known_partial_supersedes_unknown_only_for_identical_other_settings() {
+        let known=compute();
+        let mut unknown=known.clone();unknown.runs=777;unknown.source_count=8;
+        let Recipe::Compute(c)=&mut unknown.recipe else {unreachable!()};c.partial=None;
+        for input in [vec![unknown.clone(),known.clone()],vec![known.clone(),unknown.clone()]] {
+            let mut book=Book::default();
+            for row in input {book.insert(row);}
+            assert_eq!(book.len(),1,"unknown is not another used version");
+            let rows=book.records();
+            assert_eq!(rows[0].recipe,known.recipe);
+            assert_eq!(rows[0].source_count,known.source_count,"unknown tail cannot prove exact-version source counts");
+            assert_eq!(rows[0].runs,known.runs);
+        }
+        let mut partial=known.clone();
+        let Recipe::Compute(c)=&mut partial.recipe else {unreachable!()};c.partial=Some(true);
+        let mut other=unknown.clone();
+        let Recipe::Compute(c)=&mut other.recipe else {unreachable!()};c.local=[32,1,1];
+        let mut book=Book::default();
+        for r in [unknown,known,partial,other] {book.insert(r);}
+        assert_eq!(book.len(),3,"two known used tails and a genuinely different unknown setting remain distinct");
+    }
+    #[test]
+    fn known_learning_refines_legacy_rows_without_inventing_evidence() {
+        for learned in [Learned::No, Learned::Tables(1), Learned::Pools(2)] {
+            let mut known=compute();
+            let Recipe::Compute(c)=&mut known.recipe else {unreachable!()};c.learned=Some(learned);
+            let mut unknown=known.clone();unknown.runs=777;unknown.source_count=8;unknown.first_use=0;
+            let Recipe::Compute(c)=&mut unknown.recipe else {unreachable!()};c.learned=None;
+            for input in [vec![unknown.clone(),known.clone()],vec![known.clone(),unknown.clone()]] {
+                let mut book=Book::default();for row in input {book.insert(row);}
+                assert_eq!(book.len(),1,"missing learned is not an observed No or an additional version");
+                assert_eq!(book.records()[0],&known,"unknown evidence cannot inflate a known version");
+            }
+        }
+    }
+    #[test]
+    fn learning_and_partial_refine_only_observed_combinations() {
+        let known=compute();
+        let mut pools=known.clone();
+        let Recipe::Compute(c)=&mut pools.recipe else {unreachable!()};c.learned=Some(Learned::Pools(1));
+        let mut unknown=known.clone();
+        let Recipe::Compute(c)=&mut unknown.recipe else {unreachable!()};c.learned=None;c.partial=None;
+        for input in [vec![unknown.clone(),known.clone(),pools.clone()],vec![pools.clone(),known.clone(),unknown]] {
+            let mut book=Book::default();for row in input {book.insert(row);}
+            assert_eq!(book.len(),2,"both proven No and Pools survive, legacy unknown does not");
+        }
+        let mut only_partial=known.clone();
+        let Recipe::Compute(c)=&mut only_partial.recipe else {unreachable!()};c.learned=None;
+        let mut only_learning=pools.clone();
+        let Recipe::Compute(c)=&mut only_learning.recipe else {unreachable!()};c.partial=None;
+        let mut book=Book::default();for row in [only_partial,only_learning] {book.insert(row);}
+        assert_eq!(book.len(),2,"incomparable observations must not manufacture a fully known version");
+        assert!(book.records().iter().all(|r|r.recipe!=pools.recipe));
+        book.insert(pools.clone());
+        assert_eq!(book.len(),1,"one fully observed version supersedes both incomplete descriptions");
+        assert_eq!(book.records()[0],&pools);
+    }
+    #[test]
     fn per_shader_version_limit_skips_only_the_excess_and_continues() {
         let mut text=Vec::new();
         for n in 0..MAX_VARIANTS_PER_SHADER+1 {
@@ -790,6 +917,7 @@ mod tests {
             early_ok: false,
             depth_side: 0,
             tessellation: 0,
+            learned: Some(Learned::No),
             fused: Some(Fused {
                 front,
                 back,
@@ -817,6 +945,7 @@ mod tests {
             early_ok: false,
             depth_side: 1,
             tessellation: 0,
+            learned: Some(Learned::No),
             fused: None,
             primitive: None,
             bindings: Vec::new(),
@@ -843,7 +972,15 @@ mod tests {
             source_count: 1,
         };
         let bytes = encode_line(&row).unwrap();
-        assert_eq!(decode_line(&bytes), Some(row));
+        assert_eq!(decode_line(&bytes), Some(row.clone()));
         assert!(!String::from_utf8(bytes).unwrap().contains("address"));
+        let mut unknown=row.clone();
+        let Recipe::Graphics{vertex,pixel,..}=&mut unknown.recipe else {unreachable!()};
+        vertex.learned=None;pixel.as_mut().unwrap().learned=None;
+        for input in [vec![unknown.clone(),row.clone()],vec![row.clone(),unknown]] {
+            let mut book=Book::default();for r in input {book.insert(r);}
+            assert_eq!(book.len(),1,"both graphics stages refine missing learning independently");
+            assert_eq!(book.records()[0],&row);
+        }
     }
 }

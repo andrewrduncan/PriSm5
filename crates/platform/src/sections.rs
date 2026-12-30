@@ -31,14 +31,14 @@ use crate::vm;
 /// address space was not tried.)
 pub const ALIAS_SLOTS_MAX: usize = 8;
 
-/// The alias slots in use: 8 on Linux, 3 elsewhere (`ALIAS_SLOTS_MAX` at most); `DS_ALIAS_SLOTS`
-/// (1-8) sets another count, for trying more where they were not tried (macOS: Madden 27 maps
-/// its transient heap at the same addresses more often than 3 slots hold, and an 8 MiB mapping
-/// left without one cannot be imported: its GPU work stalls).
+/// The alias slots in use: 8 on Linux and macOS, 3 elsewhere (`ALIAS_SLOTS_MAX` at most);
+/// `DS_ALIAS_SLOTS` (1-8) sets another count, for trying more where they were not tried. (macOS,
+/// 3 until 2026-12-28: a race in STAR WARS: Galactic Racer left 14 to 23 mappings without a slot,
+/// none or one with 8. Madden 27 maps its transient heap more often than 3 hold too.)
 pub fn alias_slots() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        let default = if cfg!(target_os = "linux") { 8 } else { 3 };
+        let default = if cfg!(any(target_os = "linux", target_os = "macos")) { 8 } else { 3 };
         std::env::var("DS_ALIAS_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| (1..=ALIAS_SLOTS_MAX).contains(n)).unwrap_or(default)
     })
 }
@@ -1491,7 +1491,7 @@ mod tests {
     #[test]
     fn views_follow_section_pages() {
         // (Its alias slots end below the 47-bit limit, and clear of the program at 0x55...)
-        let base = if cfg!(target_os = "linux") { 0x3000_0000_0000u64 } else { 0x6000_0000_0000u64 };
+        let base = if cfg!(any(target_os = "linux", target_os = "macos")) { 0x3000_0000_0000u64 } else { 0x6000_0000_0000u64 };
         #[cfg(unix)]
         assert!(section_view(Sec::Anon).is_err(), "not set up yet");
         reserve(base, 1 << 30, 64 << 20, 64 << 20, || false).expect("reserving the test range");

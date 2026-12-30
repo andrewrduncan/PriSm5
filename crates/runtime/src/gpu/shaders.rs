@@ -697,8 +697,35 @@ pub(crate) fn unsalted(k: u64) -> u64 {
     [GpuLoads::Vsharps, GpuLoads::Data].into_iter().map(|how| (how, k ^ salt_of(how))).find(|&(how, code)| gpu_loads(code) == how).map_or(k, |x| x.1)
 }
 
-/// Whether the program found waiting (`note_data_wait`) is `code`: its specs then are not those of
-/// a session's start, and are not kept for the next one's.
+/// Programs earlier sessions (or the game's list) know to wait for data: they read it on the GPU
+/// from their first use, so what is built ahead is the form they run in. (Either form is right for
+/// any values; only when a program changed was a matter of timing.) `DS_KNOWN_WAITERS=0`: each
+/// session finds them again.
+pub(crate) fn know_waiters(codes: impl IntoIterator<Item = u64>) {
+    if !known_waiters() {
+        return;
+    }
+    let mut new = 0;
+    {
+        let mut g = DATA_WAITERS.write();
+        for h in codes {
+            new += g.insert(h, 0).is_none() as u32;
+        }
+    }
+    if new > 0 {
+        DATA_WAITERS_ANY.store(true, std::sync::atomic::Ordering::Release);
+        // (The templates and memos hold plans from before.)
+        BATCH_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Whether the forms of waiting programs are kept and taken up (`know_waiters`).
+pub(crate) fn known_waiters() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_KNOWN_WAITERS").ok().as_deref() != Some("0")) && data_loads_mode().is_none() && gpu_lengths() && !gpu_vsharps()
+}
+
+/// Whether `code` was found waiting (`note_data_wait`), in this session or before.
 pub(crate) fn data_waiter(code: u64) -> bool {
     data_loads_mode().is_none() && gpu_data_loads(code)
 }
@@ -4356,7 +4383,8 @@ fn fmt_worker(name: String) {
         };
         fmt_wait_turn();
         let t = std::time::Instant::now();
-        let r = translate_kept(j.addr, &j.insts, &j.plan, j.plan_key, j.spec_hash, &j.spec, j.key_spec).and_then(|tr| super::exec::precompile_translation(&tr, j.addr).ok_or_else(|| "pipeline creation failed".to_string()));
+        let key=j.plan_key ^ j.spec_hash.rotate_left(1);
+        let r = super::precompile::shared::guard::build(key,||translate_kept(j.addr, &j.insts, &j.plan, j.plan_key, j.spec_hash, &j.spec, j.key_spec).and_then(|tr| super::exec::precompile_translation(&tr, j.addr).ok_or_else(|| "pipeline creation failed".to_string())));
         match r {
             Ok(_) => {
                 FMT_STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -8710,11 +8738,14 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
             FAILED.lock().as_ref().and_then(|m| m.get(&key)).map(|e| Err(e.to_string()))
         },
         || {
-            translate_now(addr, insts, plan, plan_key, spec_hash, spec, key_spec).inspect_err(|e| {
+            let translate=||translate_now(addr, insts, plan, plan_key, spec_hash, spec, key_spec).inspect_err(|e| {
                 // (Saved to be looked at: what it draws is missing.)
                 let _ = super::capture::save_program(addr);
                 FAILED.lock().get_or_insert_with(HashMap::new).insert(key, e.as_str().into());
-            })
+            });
+            if super::precompile::shared::guard::is_speculating() {
+                super::precompile::shared::guard::build(plan_key ^ spec_hash.rotate_left(1),translate)
+            } else {translate()}
         },
     )
 }
@@ -10050,7 +10081,7 @@ fn wave64_by_code(insts: &[rdna::Inst]) -> bool {
 /// program shows: a table whose entry comes from any of a buffer's records is learned as soon as
 /// that has more than are looked at (`prepare`), as 310 of 380 of GTA VI's such programs had. (Not
 /// `Learn::Tables`: 90 of Yōtei's programs with a table nothing lists had all of it bound.)
-fn guess_learn(plan: &Plan) -> translate::Learn {
+pub(super) fn guess_learn(plan: &Plan) -> translate::Learn {
     use translate::Learn;
     let pool = |i: usize| {
         let res = &plan.resources[i];

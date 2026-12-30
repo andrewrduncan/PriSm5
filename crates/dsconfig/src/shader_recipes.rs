@@ -1,6 +1,6 @@
 //! Portable shader build inputs. Lists contain fingerprints and bounded declarative
 //! settings only; executable code, addresses and local rendering policy stay outside.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const VERSION: u32 = 1;
 pub const MAX_FILE_BYTES: usize = 64 << 20;
@@ -87,6 +87,20 @@ pub struct Binding {
     pub resource: Resource,
 }
 
+/// How a version that ran bound its large image tables: whole, or only the entries the program was
+/// seen to read (`rdna::translate::Learn`). What the game's tables hold at a dispatch decides it, not
+/// the program alone, so a list must say it: without it GTA VI's list built 449 of 1,248 programs in a
+/// form no dispatch asks for (2026-12-29). The number: how often the tables had grown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Learned {
+    No,
+    Tables(u8),
+    Pools(u8),
+}
+impl Learned {
+    pub const MOST: u8 = 2;
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Compute {
     pub code: Fingerprint,
@@ -98,6 +112,12 @@ pub struct Compute {
     /// Observed thread-sized dispatch variant, never expanded into an unused one.
     /// None means the legacy use record did not retain whole/partial.
     pub partial: Option<bool>,
+    /// None: the record is from before lists said it (never the same as a known `No`).
+    pub learned: Option<Learned>,
+    /// The version reads its plain data on the GPU, its program being one that waits for GPU work
+    /// that writes it: made from another plan than one that does not, so its bindings are too. A
+    /// program with such a version runs in that form alone.
+    pub waits: bool,
     pub bindings: Vec<Binding>,
 }
 
@@ -159,6 +179,8 @@ pub struct Stage {
     pub tessellation: u32,
     pub fused: Option<Fused>,
     pub primitive: Option<Primitive>,
+    /// None: the record is from before lists said it (never the same as a known `No`).
+    pub learned: Option<Learned>,
     pub bindings: Vec<Binding>,
 }
 
@@ -213,7 +235,7 @@ pub enum Insertion {
 #[derive(Clone, Debug, Default)]
 pub struct Book {
     records: BTreeMap<Recipe, Record>,
-    variants: BTreeMap<(Fingerprint, Option<Fingerprint>, bool),usize>,
+    variants: BTreeMap<(Fingerprint, Option<Fingerprint>, bool), BTreeSet<Recipe>>,
 }
 
 impl Book {
@@ -239,19 +261,50 @@ impl Book {
             old.source_count = old.source_count.max(record.source_count);
             return Insertion::Duplicate;
         }
-        if self.records.len() >= MAX_RECORDS {
-            return Insertion::Full;
-        }
         let group=match &record.recipe {
             Recipe::Compute(c)=>(c.code,None,false),
             Recipe::Graphics{vertex,pixel,..}=>(vertex.code,pixel.as_ref().map(|p|p.code),true),
         };
-        let count=self.variants.entry(group).or_default();
-        if *count>=MAX_VARIANTS_PER_SHADER {return Insertion::ShaderFull;}
-        *count+=1;
+        // Compare only this shader's bounded set, never the whole list. A known
+        // value refines a missing one, but incomparable partial observations
+        // must not manufacture a combination that was never observed.
+        let siblings=self.variants.entry(group).or_default();
+        let mut replaced=Vec::new();
+        for sibling in siblings.iter() {
+            if refines(sibling,&record.recipe) {return Insertion::Duplicate;}
+            if refines(&record.recipe,sibling) {replaced.push(sibling.clone());}
+        }
+        if self.records.len()-replaced.len() >= MAX_RECORDS {return Insertion::Full;}
+        if siblings.len()-replaced.len() >= MAX_VARIANTS_PER_SHADER {return Insertion::ShaderFull;}
+        for old in &replaced {
+            self.records.remove(old);
+            siblings.remove(old);
+        }
+        // Unknown evidence cannot establish counts or first use for a specific
+        // version. Only the incoming, actually observed record supplies these.
+        siblings.insert(record.recipe.clone());
         self.records.insert(record.recipe.clone(), record);
-        Insertion::Added
+        if replaced.is_empty() {Insertion::Added}else{Insertion::Duplicate}
     }
+}
+
+/// Whether every fact in `less` agrees with the observation in `more`.
+fn refines(more: &Recipe, less: &Recipe) -> bool {
+    let mut comparable=more.clone();
+    match (&mut comparable,less) {
+        (Recipe::Compute(a),Recipe::Compute(b))=> {
+            if b.partial.is_none() {a.partial=None;}
+            if b.learned.is_none() {a.learned=None;}
+        }
+        (Recipe::Graphics{vertex:a,pixel:ap,..},Recipe::Graphics{vertex:b,pixel:bp,..})=> {
+            if b.learned.is_none() {a.learned=None;}
+            if let (Some(a),Some(b))=(ap,bp) {
+                if b.learned.is_none() {a.learned=None;}
+            }
+        }
+        _=>return false,
+    }
+    comparable==*less
 }
 
 mod format;

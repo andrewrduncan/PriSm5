@@ -2187,9 +2187,9 @@ thread_local! {
 
 /// The pipeline kept under `key` in `map` (`gfx`: `GFX_PIPES`), from this thread's cache
 /// when it holds it (`PIPE_TL`), its use stamped. `noted`: called the first time this thread
-/// takes it from the map (`pipeuse::note`).
+/// takes it from the map (`pipeuse::note_with`).
 #[inline]
-fn pipe_lookup(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, gfx: bool, key: u64, noted: fn(u64)) -> Option<Pipe> {
+fn pipe_lookup(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, gfx: bool, key: u64, noted: impl FnOnce(u64)) -> Option<Pipe> {
     let pgen = PIPES_GEN.load(Ordering::Acquire);
     let now = flip_now();
     let slot = ((key ^ gfx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - PIPE_TL_SLOTS.trailing_zeros())) as usize;
@@ -6589,7 +6589,7 @@ pub fn inflight_stats() -> (u64, u64, u64) {
 /// use noted, `pipeuse`).
 fn cached_compute_pipe(p: &Prepared) -> Option<Pipe> {
     let key = push_key(p.tr.key, push_fits(&[p]));
-    pipe_lookup(&PIPES, false, key, super::pipeuse::note)
+    pipe_lookup(&PIPES, false, key, |k| super::pipeuse::note_with(k, || super::precompile::used::compute(k, &p.tr.0)))
 }
 
 /// Background compiles of particle programs' pipelines (`tune
@@ -6802,7 +6802,7 @@ pub fn precompile(p: &Prepared) -> Option<bool> {
         return Some(false);
     }
     let created = std::cell::Cell::new(false);
-    let r = compute_pipe_with(&p.tr.0, p.addr, &created, false);
+    let r = super::precompile::shared::guard::build(p.tr.key,||compute_pipe_with(&p.tr.0, p.addr, &created, false));
     if compile_trace() && created.get() {
         let key = push_key(p.tr.key, push_fits(&[p]));
         AHEAD_KEYS.lock().get_or_insert_with(HashSet::new).insert(key);
@@ -6948,7 +6948,8 @@ pub(crate) fn compile_trace_on() -> bool {
 fn compute_pipe(p: &Prepared) -> Result<Pipe, String> {
     let r = compute_pipe_with(&p.tr.0, p.addr, &std::cell::Cell::new(false), true);
     if r.is_ok() {
-        super::pipeuse::note(push_key(p.tr.key, push_fits_tr(&p.tr)));
+        let key = push_key(p.tr.key, push_fits_tr(&p.tr));
+        super::pipeuse::note_with(key, || super::precompile::used::compute(key, &p.tr.0));
     }
     r
 }
@@ -8778,6 +8779,11 @@ fn reload_check_due() -> bool {
 /// [10] there with a CPU write of ours still to run that reaches the metadata
 /// (`Exec::cpu_write_to_come_at`), [11] asked there while any CPU write was to come (not a refusal).
 pub static CLEAR_GPU_NO: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// Reads of the guest memory's import without front end 2 (`Exec::guest_import_place`): [asked,
+/// given while a CPU write elsewhere was to come, refused: the recording batch's own writes, an
+/// earlier batch's reaching the range, a home, not imported whole], [6] batches handed over first
+/// for their own writes (`Exec::own_writes_first`).
+pub static IMPORT_READS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// `tune clear_outside` 2: one gate decided by its words, against the CPU's decision from the words
 /// read back after a drain (`images::read_clear_code`, the conditions the gate opened by): counted,
 /// the first differences named with their target, metadata and words.
@@ -10432,7 +10438,108 @@ struct Bound {
     window: Option<u64>,
 }
 
+/// Of a stage's bindings, those the memos missed (`tune bind_split`), by their place in the list.
+#[derive(Clone, Copy, Default)]
+struct MissingBinds(u128);
+
+impl MissingBinds {
+    const MAX: usize = 128;
+
+    fn add(&mut self, at: usize) {
+        self.0 |= 1 << at;
+    }
+
+    fn has(&self, at: usize) -> bool {
+        self.0 >> at & 1 != 0
+    }
+}
+
+/// A stage bound in parts has its bindings in the program's order, as one pass over them gives.
+#[test]
+fn a_stage_bound_in_parts_keeps_the_order_of_its_bindings() {
+    use rdna::translate::{Binding, BindingKind};
+    let info = || hal::image_binding(hal::ImageView::default());
+    for order in [[3u32, 5, 6, 9], [6, 3, 9, 5]] {
+        let bindings = order.map(|binding| Binding { binding, kind: BindingKind::StorageImage(binding as usize), count: 1 });
+        let mut missing = MissingBinds::default();
+        missing.add(1);
+        missing.add(MissingBinds::MAX - 1);
+        assert!(missing.has(1) && missing.has(MissingBinds::MAX - 1) && !missing.has(0) && !missing.has(2));
+        let mut whole = Bound::default();
+        let mut parts = Bound::default();
+        for pass in [false, true] {
+            for (i, b) in bindings.iter().enumerate() {
+                if !pass {
+                    whole.imgs.push((b.binding, hal::DescKind::SampledImage, info()));
+                    whole.img_arrays.push((b.binding, hal::DescKind::SampledImage, vec![info(); i]));
+                }
+                if missing.has(i) == pass {
+                    parts.imgs.push((b.binding, hal::DescKind::SampledImage, info()));
+                    parts.img_arrays.push((b.binding, hal::DescKind::SampledImage, vec![info(); i]));
+                }
+            }
+        }
+        assert!(parts.image_keys() != whole.image_keys());
+        parts.order_images(&bindings);
+        assert!(parts.image_keys() == whole.image_keys());
+        parts.clear_images();
+        assert!(parts.imgs.is_empty() && parts.img_arrays.is_empty());
+    }
+}
+
+/// `tune bind_split`: [stages whose missing bindings alone were resolved under the image cache's
+/// lock, those resolved whole after all because the images changed meanwhile, those compared (mode
+/// 2), of them different].
+static BIND_SPLIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `BIND_SPLIT`, for the status.
+pub fn bind_split_line() -> String {
+    let v = BIND_SPLIT.each_ref().map(|c| c.load(Ordering::Relaxed));
+    format!("    bindings split (tune bind_split): {} stages with the missing ones alone under the lock, {} whole after all; compared {}, different {}", v[0], v[1], v[2], v[3])
+}
+
+type ImageKeys = (Vec<(u32, hal::DescKind, [u64; 3])>, Vec<(u32, hal::DescKind, Vec<[u64; 3]>)>, [Vec<hal::Image>; 3], usize);
+
 impl Bound {
+    /// Forgets the images and samplers bound so far.
+    fn clear_images(&mut self) {
+        self.imgs.clear();
+        self.img_arrays.clear();
+        self.images.clear();
+        self.stored.clear();
+        self.linear_stores.clear();
+        self.stencil_views.clear();
+    }
+
+    /// Its images and samplers in the order of the program's bindings, as one pass gives them.
+    fn order_images(&mut self, bindings: &[rdna::translate::Binding]) {
+        let at = |n: u32| bindings.iter().position(|b| b.binding == n);
+        if bindings.is_sorted_by_key(|b| b.binding) {
+            self.imgs.sort_by_key(|e| e.0);
+            self.img_arrays.sort_by_key(|e| e.0);
+        } else {
+            self.imgs.sort_by_cached_key(|e| at(e.0));
+            self.img_arrays.sort_by_cached_key(|e| at(e.0));
+        }
+    }
+
+    /// What it binds of images and samplers, to compare two ways of finding them: the lists of
+    /// images as sets (their order and repeats say nothing).
+    fn image_keys(&self) -> ImageKeys {
+        let set = |v: &[hal::Image]| {
+            let mut v = v.to_vec();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        (
+            self.imgs.iter().map(|e| (e.0, e.1, hal::binding_key(&e.2))).collect(),
+            self.img_arrays.iter().map(|e| (e.0, e.1, e.2.iter().map(hal::binding_key).collect())).collect(),
+            [set(&self.images), set(&self.stored), set(&self.stencil_views)],
+            self.linear_stores.len(),
+        )
+    }
+
     /// The descriptor type of buffer binding `binding`.
     fn buffer_type(&self, binding: u32) -> hal::DescKind {
         if self.ubo == Some(binding) {
@@ -10854,7 +10961,7 @@ fn own_waits_line(flips: u64) -> String {
 
 /// The status line for indirect draws' arguments (`ARGS_ON_GPU`, `ARGS_REFUSED`).
 pub fn draw_args_line() -> String {
-    format!("    indirect records read from producer buffers: {}\n", ARGS_BUFFER_RECORDS.load(Ordering::Relaxed)) + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
+    format!("    indirect records read from producer buffers: {}\n", ARGS_BUFFER_RECORDS.load(Ordering::Relaxed)) + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}; for a CPU write to come, of an earlier batch / the recording one {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), ARGS_CPU_WRITE.each_ref().map(|c| c.load(Ordering::Relaxed)), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
 }
 
 fn flush_for_line(flips: u64) -> String {
@@ -12352,6 +12459,9 @@ pub(super) static ARGS_REFUSED: [[AtomicU64; 2]; 6] = [const { [const { AtomicU6
 /// Of those the executor refused: held, past a label wait, a batch_c batch, the path off or outside
 /// the mirror, a deferred run's batch (open, or closed and not submitted).
 pub(super) static ARGS_REFUSED_BY: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+/// Of the refusals outside the mirror, those for a CPU write to come: an earlier batch's that
+/// reaches the arguments, the recording batch's own.
+pub(super) static ARGS_CPU_WRITE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 thread_local! {
     /// Why `Exec::args_pending` last refused (an index of `ARGS_REFUSED_BY`).
     pub(super) static ARGS_WHY: std::cell::Cell<usize> = const { std::cell::Cell::new(4) };
@@ -15917,41 +16027,25 @@ fn reload_log_uses(stages: &[&Prepared], v: &[super::images::ImageKey], extra: u
     }
 }
 
+/// The T#s a stage's resources name, in order, each with whether the program writes it.
+fn stage_textures(p: &Prepared) -> impl Iterator<Item = (&super::desc::Tsharp, bool)> + Clone {
+    p.resources.iter().enumerate().flat_map(|(i, r)| {
+        let (one, table) = match r {
+            Resolved::Image(t) => (Some(t), None),
+            Resolved::ImageTable(e) => (None, Some(e)),
+            _ => (None, None),
+        };
+        let storage = (one.is_some() || table.is_some()) && p.tr.plan.resources.get(i).is_some_and(|x| x.written);
+        one.into_iter().chain(table.into_iter().flat_map(|e| e.iter().flatten())).map(move |t| (t, storage))
+    })
+}
+
 fn image_hazards_inner(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey>) -> bool {
     // This thread's memos first (no lock); the cache's lock only on a miss
     // or when a fast clear or overwrite is pending somewhere. `v` holds the
     // attachments' keys (kept); the stages' images are added.
     let extra = v.len();
-    let mut missed = false;
-    'stages: for p in stages {
-        for (i, r) in p.resources.iter().enumerate() {
-            match r {
-                Resolved::Image(t) => {
-                    let storage = p.tr.plan.resources.get(i).is_some_and(|x| x.written);
-                    match super::images::key_hit(t, storage) {
-                        Some(k) => v.extend(k),
-                        None => {
-                            missed = true;
-                            break 'stages;
-                        }
-                    }
-                }
-                Resolved::ImageTable(e) => {
-                    let storage = p.tr.plan.resources.get(i).is_some_and(|x| x.written);
-                    for t in e.iter().flatten() {
-                        match super::images::key_hit(t, storage) {
-                            Some(k) => v.extend(k),
-                            None => {
-                                missed = true;
-                                break 'stages;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    let missed = !stages.iter().all(|p| super::images::stage_keys(stage_textures(p), v));
     if !missed {
         let pending = if super::tune::pending_set() {
             super::images::pending_hit(&v)
@@ -16122,7 +16216,14 @@ fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
         let mut g = SEEN.lock();
         let seen = g.get_or_insert_with(HashMap::new);
         match seen.get(&addr) {
-            Some(&at) if vgprs.is_empty() || flip < at + 100 => return,
+            Some(&at) if vgprs.is_empty() || flip < at + 100 => {
+                // (Each stop holds the GPU for half a second: the first ones named, one line each.)
+                static MORE: AtomicU64 = AtomicU64::new(0);
+                if MORE.fetch_add(1, Ordering::Relaxed) < 64 {
+                    crate::warn!("gpu[{queue}]: loop watchdog again at flip {flip}: {n} invocation(s) of {addr:#x}");
+                }
+                return;
+            }
             Some(_) => {
                 seen.insert(addr, flip);
                 crate::warn!("gpu[{queue}]: loop watchdog again at flip {flip}: {n} invocation(s) of {addr:#x} (batch shaders {}), in the loop at {at:#x}: {}", list.join(" "), regs.join(" "));
@@ -19221,7 +19322,8 @@ fn batch_by_lines() -> String {
 }
 
 /// A batch's commands for the timeline: its most frequent shaders (draws
-/// by pixel shader, "d"), with counts.
+/// by pixel shader, "d"), with counts; all of them with `DS_TIMELINE_ALL=1` (each program's cost
+/// follows from many batches, without the cost of a batch for each command).
 fn batch_contents(shaders: &[u64]) -> String {
     let mut counts: Vec<(u64, u32)> = Vec::new();
     for &a in shaders {
@@ -19231,11 +19333,13 @@ fn batch_contents(shaders: &[u64]) -> String {
         }
     }
     counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let parts: Vec<String> = counts.iter().take(4).map(|&(a, n)| if a & DRAW_KEY != 0 { format!("d{:x}x{n}", a & !DRAW_KEY) } else { format!("{a:x}x{n}") }).collect();
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let most = if *ALL.get_or_init(|| std::env::var("DS_TIMELINE_ALL").is_ok_and(|v| v == "1")) { usize::MAX } else { 4 };
+    let parts: Vec<String> = counts.iter().take(most).map(|&(a, n)| if a & DRAW_KEY != 0 { format!("d{:x}x{n}", a & !DRAW_KEY) } else { format!("{a:x}x{n}") }).collect();
     if parts.is_empty() {
         String::new()
     } else {
-        format!(": {}{}", parts.join(" "), if counts.len() > 4 { " .." } else { "" })
+        format!(": {}{}", parts.join(" "), if counts.len() > most { " .." } else { "" })
     }
 }
 
@@ -26193,6 +26297,7 @@ impl Exec {
             CLEAR_GPU_NO[k].fetch_add(1, Ordering::Relaxed);
             false
         };
+        self.own_writes_first();
         let Some(list) = super::images::with(|im| im.gated_clears(keys)) else { return no(0) };
         // A clear comes over what buffer writes left in the image's memory.
         let over: Vec<super::images::ImageKey> = list.iter().map(|g| g.key).collect();
@@ -26396,18 +26501,47 @@ impl Exec {
     /// land. None, and the caller drains and reads on the CPU, when:
     /// - no one import holds all of it;
     /// - a video-memory home overlaps it (its copy there may be newer);
-    /// - CPU writes of ours to guest memory are still to run: the recording batch's own actions
-    ///   (those that only raise an interrupt aside), or an earlier batch's not yet performed.
-    ///   They land after this batch reads, and it would read the old bytes.
+    /// - CPU writes of ours that reach it are still to run: the recording batch's own actions
+    ///   (those that only raise an interrupt aside; `own_writes_first` hands them over before), or
+    ///   an earlier batch's not yet performed. They land after this batch reads, and it would read
+    ///   the old bytes. (`tune import_exact` 0: any such write, wherever it goes.)
     /// Used by `clear_on_gpu`, `reload_on_gpu` and `gds_load`. (`gpu_cp_store`'s copies order
     /// themselves after those writes instead.) (With front end 2 the first two ask
     /// `cpu_write_to_come_at` for what lies outside its span.)
     fn guest_import_place(&self, base: u64, size: u64) -> Option<(hal::Buffer, u64)> {
-        if !cfg!(gpu_metal) || size == 0 || self.cpu_writes_to_come() || super::homes::overlaps(base, size) {
+        if !cfg!(gpu_metal) || size == 0 {
             return None;
         }
-        let (buf, start, end) = span(base, size)?;
-        (start <= base && end >= base.checked_add(size)?).then_some((buf, base - start))
+        let count = |k: usize| IMPORT_READS[k].fetch_add(1, Ordering::Relaxed);
+        count(0);
+        let (hit, any) = self.cpu_write_to_come_at(base, size);
+        if hit || any && !super::tune::import_exact() {
+            count(if self.actions.len() > self.raises { 2 } else { 3 });
+            return None;
+        }
+        if super::homes::overlaps(base, size) {
+            count(4);
+            return None;
+        }
+        let place = span(base, size).filter(|&(_, start, end)| start <= base && base.checked_add(size).is_some_and(|e| end >= e));
+        let Some((buf, start, _)) = place else {
+            count(5);
+            return None;
+        };
+        if any {
+            count(1);
+        }
+        Some((buf, base - start))
+    }
+
+    /// Before work that reads the guest memory's import (`guest_import_place`): a recording batch
+    /// with CPU writes of its own is handed over, not waited for, so that they are known by their
+    /// ranges.
+    fn own_writes_first(&mut self) {
+        if cfg!(gpu_metal) && !super::fe2::on() && super::tune::import_exact() && self.recording && self.actions.len() > self.raises {
+            IMPORT_READS[6].fetch_add(1, Ordering::Relaxed);
+            self.submit_for("CPU writes before a read of the import");
+        }
     }
 
     /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions, as `reload_buffers`'s.
@@ -26802,6 +26936,7 @@ impl Exec {
         if super::homes::any() {
             return no(2);
         }
+        self.own_writes_first();
         let Some(list) = super::images::with(|im| im.gpu_reloads(keys)) else { return no(3) };
         // (On the main queue: a batch of the compute family's queue follows all of the main queue's
         // work before it, but a main-queue batch that samples the image once its mark is gone would
@@ -27755,8 +27890,14 @@ impl Exec {
             }
             self.submit_for("draw arguments");
         }
+        // (The recording batch's own CPU writes count as reaching any address: handed over, not
+        // waited for, they are known by their ranges.)
+        if !self.deferred && args_in_place() {
+            self.own_writes_first();
+        }
         if self.args_from_cpu(a, n) {
             ARGS_WHY.with(|c| c.set(3));
+            ARGS_CPU_WRITE[usize::from(self.actions.len() > self.raises)].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         true
@@ -32153,6 +32294,18 @@ impl Exec {
         // one of them is there (no lock); else one image-cache lock for all.
         // Into the recycled vectors (only images and samplers fill them).
         let mut cause = LockedBind::View;
+        // `tune bind_split`: the loop below goes on past what the memos miss (`missing`, by place in
+        // the program's bindings), and only that is resolved under the lock. The rest holds while no
+        // image came, went or changed its kind since (`images::lookup_gens`, asked again there).
+        // (Not a held batch, which stops at a storage image; not with floors or dropped top levels,
+        // which look at a stage's views together.)
+        let split = match super::tune::bind_split() {
+            0 => 0,
+            _ if self.held || nb > MissingBinds::MAX || found.tr.out.runtime_heaps != 0 || super::images::floors_on() || super::images::dropping() || !memo_in_lock() => 0,
+            m => m,
+        };
+        let split_gens = super::images::lookup_gens();
+        let mut missing = MissingBinds::default();
         // (Not for a program that looks images up: the memos have no list of the learned ones.)
         let memo = found.tr.out.runtime_heaps == 0 && {
             let mut all = true;
@@ -32161,7 +32314,7 @@ impl Exec {
             // before it takes that one's bindings.)
             let mut seen = SeenViews::default();
             let mut done_tables: Vec<(usize, bool, usize)> = Vec::new();
-            for b in &found.tr.out.bindings {
+            for (at_b, b) in found.tr.out.bindings.iter().enumerate() {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
                         bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(hal::ImageView::default())));
@@ -32170,9 +32323,14 @@ impl Exec {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if tables && t.raw == [0; 8] => match spec_image(&found.tr.spec, i).and_then(super::images::dummy_hit) {
                         Some(v) => bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(v))),
                         None => {
+                            if all {
+                                cause = LockedBind::Dummy;
+                            }
                             all = false;
-                            cause = LockedBind::Dummy;
-                            break;
+                            if split == 0 {
+                                break;
+                            }
+                            missing.add(at_b);
                         }
                     },
                     (BindingKind::Image(_) | BindingKind::ImageAlt(_), Some(Resolved::Image(t))) => match super::images::view_hit(t, keyed_view(&found.tr.spec, b, t), frame) {
@@ -32184,17 +32342,27 @@ impl Exec {
                             }
                         }
                         None => {
+                            if all {
+                                cause = LockedBind::View;
+                            }
                             all = false;
-                            cause = LockedBind::View;
-                            break;
+                            if split == 0 {
+                                break;
+                            }
+                            missing.add(at_b);
                         }
                     },
                     (BindingKind::Sampler(_) | BindingKind::CompareSampler(_), Some(Resolved::Sampler(sm))) => match super::images::sampler_hit(*sm, matches!(b.kind, BindingKind::CompareSampler(_))) {
                         Some(smp) => bound.imgs.push((b.binding, hal::DescKind::Sampler, hal::sampler_binding(smp))),
                         None => {
+                            if all {
+                                cause = LockedBind::Sampler;
+                            }
                             all = false;
-                            cause = LockedBind::Sampler;
-                            break;
+                            if split == 0 {
+                                break;
+                            }
+                            missing.add(at_b);
                         }
                     },
                     // Tables of textures too (`tune table_views`): most of GTA VI's materials read
@@ -32217,19 +32385,29 @@ impl Exec {
                             bound.img_arrays.push((b.binding, hal::DescKind::SampledImage, infos));
                         }
                         None => {
+                            if all {
+                                cause = LockedBind::Table;
+                            }
                             all = false;
-                            cause = LockedBind::Table;
-                            break;
+                            if split == 0 {
+                                break;
+                            }
+                            missing.add(at_b);
                         }
                     },
                     (BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::CubeFacesArray(_) | BindingKind::StorageImageArray(_), _) => {
+                        if all {
+                            cause = match b.kind {
+                                BindingKind::CubeFaces(_) => LockedBind::Cube,
+                                BindingKind::ImageArray(_) | BindingKind::CubeFacesArray(_) => LockedBind::Array,
+                                _ => LockedBind::Storage,
+                            };
+                        }
                         all = false;
-                        cause = match b.kind {
-                            BindingKind::CubeFaces(_) => LockedBind::Cube,
-                            BindingKind::ImageArray(_) | BindingKind::CubeFacesArray(_) => LockedBind::Array,
-                            _ => LockedBind::Storage,
-                        };
-                        break;
+                        if split == 0 {
+                            break;
+                        }
+                        missing.add(at_b);
                     }
                     _ => {}
                 }
@@ -32261,12 +32439,9 @@ impl Exec {
             self.stop("storage image");
             return Err(STOPPED.into());
         }
-        bound.imgs.clear();
-        bound.img_arrays.clear();
-        bound.images.clear();
-        bound.stored.clear();
-        bound.linear_stores.clear();
-        bound.stencil_views.clear();
+        if split == 0 {
+            bound.clear_images();
+        }
         // One image-cache lock for all the stage's images and samplers (the
         // re-uploads of textures the title rewrote detiled after it).
         let mut failed: Vec<String> = Vec::new();
@@ -32301,180 +32476,217 @@ impl Exec {
                     }
                 }
             }
-            for b in &found.tr.out.bindings {
-                match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
-                    (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
-                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(hal::ImageView::default())));
+            // (`tune bind_split`: what the memos missed alone; the whole stage when the images the
+            // others were found among are no longer those. Mode 2: both, compared.)
+            let mut part = split != 0 && super::images::lookup_gens() == split_gens;
+            if split != 0 && !part {
+                BIND_SPLIT[1].fetch_add(1, Ordering::Relaxed);
+                bound.clear_images();
+            }
+            let mut by_parts = None;
+            loop {
+                for (at_b, b) in found.tr.out.bindings.iter().enumerate() {
+                    if part && !missing.has(at_b) {
+                        continue;
                     }
-                    // (A null T#, `shaders::prepare`: a texture the draw's material does not have.)
-                    (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if t.raw == [0; 8] => {
-                        let declared = spec_image(&found.tr.spec, i).ok_or("image without a dimension")?;
-                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(im.dummy_view(declared)?)));
-                    }
-                    // (A written null T#, `shaders::prepare`: a null storage view, its stores
-                    // dropped as on the hardware; robustness2's null descriptors.)
-                    (BindingKind::StorageImage(_), Some(Resolved::Image(t))) if t.raw == [0; 8] => {
-                        bound.imgs.push((b.binding, hal::DescKind::StorageImage, hal::image_binding(hal::ImageView::default())));
-                    }
-                    (BindingKind::StorageImageMips(_), Some(Resolved::Image(t))) if t.raw == [0; 8] => {
-                        bound.img_arrays.push((b.binding, hal::DescKind::StorageImage, vec![hal::image_binding(hal::ImageView::default()); rdna::translate::MIP_VIEWS as usize]));
-                    }
-                    (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_), Some(Resolved::Image(t))) => {
-                        let storage = matches!(b.kind, BindingKind::StorageImage(_));
-                        // (A translation keyed by its instructions' dimension, `shaders::d2_resources`:
-                        // the view its variable takes.)
-                        let want = keyed_view(&found.tr.spec, b, t);
-                        // (A texture without its top levels read outside a sampler's clamp: made
-                        // whole first, `images::dropped`.)
-                        // (A sampled view this thread's memo holds, as the memo loop above takes it: the
-                        // stage came here for another binding, and the lock is held as briefly as
-                        // possible; hp, v182: 49 % of locked stages came for a storage image.)
-                        if !storage && memo_in_lock && matches!(b.kind, BindingKind::Image(_) | BindingKind::ImageAlt(_)) && !super::images::dropping() {
-                            if let Some((view, image)) = super::images::view_hit(t, want, frame) {
-                                if profiling_on() {
-                                    LOCKED_MEMO_HITS[0].fetch_add(1, Ordering::Relaxed);
-                                }
-                                bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(view)));
-                                bound.images.push(image);
-                                if super::images::vk_format(t.format) == Some(hal::Format::R8_UINT) {
-                                    bound.stencil_views.push(image);
-                                }
-                                continue;
-                            }
+                    match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
+                        (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
+                            bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(hal::ImageView::default())));
                         }
-                        if !storage && super::images::dropping() && b.kind_resource().is_some_and(|i| i < 64 && found.tr.out.lod_free & (1 << i) != 0) {
-                            im.whole_for_texels(t);
+                        // (A null T#, `shaders::prepare`: a texture the draw's material does not have.)
+                        (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if t.raw == [0; 8] => {
+                            let declared = spec_image(&found.tr.spec, i).ok_or("image without a dimension")?;
+                            bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(im.dummy_view(declared)?)));
                         }
-                        // (A 64-bit atomic's image: an R64 view of its 8-byte texels.)
-                        let wide = storage && b.kind_resource().is_some_and(|i| i < 64 && found.tr.atomic64_res & (1 << i) != 0);
-                        // (A float image's 32-bit atomics: an R32_UINT view of its 4-byte texels,
-                        // `rdna::translate::image_atomic_float_res`.)
-                        let raw32 = storage
-                            && b.kind_resource().is_some_and(|i| i < 64 && found.tr.atomic_float_res & (1 << i) != 0)
-                            && super::images::vk_format(t.format).is_some_and(|f| super::images::texel_bytes(f) == 4);
-                        let (view, image) = if wide {
-                            let sint = matches!(b.kind_resource().and_then(|i| found.tr.spec.resources.get(i)), Some(rdna::translate::ResSpec::Image { class: rdna::translate::NumClass::Sint, .. }));
-                            let f = if sint { hal::Format::R64_SINT } else { hal::Format::R64_UINT };
-                            im.view_as_format(t, storage, frame, want, Some(f))?
-                        } else if raw32 {
-                            im.view_as_format(t, storage, frame, want, Some(hal::Format::R32_UINT))?
-                        } else {
-                            im.view_as(t, storage, frame, want)?
-                        };
-                        let ty = if storage { hal::DescKind::StorageImage } else { hal::DescKind::SampledImage };
-                        bound.imgs.push((b.binding, ty, hal::image_binding(view)));
-                        bound.images.push(image);
-                        if storage {
-                            bound.stored.push(image);
-                            bound.linear_stores.extend(super::images::linear_store(t, image));
-                        } else if super::images::vk_format(t.format) == Some(hal::Format::R8_UINT) {
-                            bound.stencil_views.push(image);
+                        // (A written null T#, `shaders::prepare`: a null storage view, its stores
+                        // dropped as on the hardware; robustness2's null descriptors.)
+                        (BindingKind::StorageImage(_), Some(Resolved::Image(t))) if t.raw == [0; 8] => {
+                            bound.imgs.push((b.binding, hal::DescKind::StorageImage, hal::image_binding(hal::ImageView::default())));
                         }
-                    }
-                    (BindingKind::Sampler(_) | BindingKind::CompareSampler(_), Some(Resolved::Sampler(sm))) => {
-                        let compare = matches!(b.kind, BindingKind::CompareSampler(_));
-                        let smp = im.sampler(*sm, compare)?;
-                        bound.imgs.push((b.binding, hal::DescKind::Sampler, hal::sampler_binding(smp)));
-                    }
-                    (BindingKind::ImageArray(_) | BindingKind::CubeFacesArray(_), Some(Resolved::ImageTable(entries))) => {
-                        // (The translation's dimension: a table may hold null T#s only. A table of
-                        // cubes' faces: its entries as 2D arrays.)
-                        let (dim, class) = b.kind_resource().and_then(|i| spec_image(&found.tr.spec, i)).ok_or("image table without a dimension")?;
-                        // (From this thread's memos when all its entries are there, as above; each
-                        // entry's samples checked there as below.)
-                        if memo_in_lock && super::tune::table_views() {
-                            if let Some(infos) = b.kind_resource().and_then(|i| table_hits(&found.tr.spec, i, matches!(b.kind, BindingKind::CubeFacesArray(_)), b.count, entries, frame, &mut bound.images, &mut seen_in_lock)) {
-                                if profiling_on() {
-                                    LOCKED_MEMO_HITS[1].fetch_add(1, Ordering::Relaxed);
-                                }
-                                bound.img_arrays.push((b.binding, hal::DescKind::SampledImage, infos));
-                                continue;
-                            }
+                        (BindingKind::StorageImageMips(_), Some(Resolved::Image(t))) if t.raw == [0; 8] => {
+                            bound.img_arrays.push((b.binding, hal::DescKind::StorageImage, vec![hal::image_binding(hal::ImageView::default()); rdna::translate::MIP_VIEWS as usize]));
                         }
-                        let dim = if matches!(b.kind, BindingKind::CubeFacesArray(_)) { rdna::translate::ImageDim::D2Array } else { dim };
-                        let mut infos = Vec::with_capacity(b.count as usize);
-                        for k in 0..b.count as usize {
-                            let view = match entries.get(k).copied().flatten() {
-                                // (An entry of other samples than the table's declaration: the dummy.)
-                                Some(t) if !super::images::table_entry_bound(&t, dim) => None,
-                                // (A table keyed by its instructions' dimension, `shaders::table_keyed`:
-                                // 2D textures and 2D arrays in the keyed view.)
-                                Some(t) => match im.view_as(&t, false, frame, table_view_dim(dim, &t)) {
-                                    Ok((view, image)) => {
-                                        bound.images.push(image);
-                                        Some(view)
+                        (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_), Some(Resolved::Image(t))) => {
+                            let storage = matches!(b.kind, BindingKind::StorageImage(_));
+                            // (A translation keyed by its instructions' dimension, `shaders::d2_resources`:
+                            // the view its variable takes.)
+                            let want = keyed_view(&found.tr.spec, b, t);
+                            // (A texture without its top levels read outside a sampler's clamp: made
+                            // whole first, `images::dropped`.)
+                            // (A sampled view this thread's memo holds, as the memo loop above takes it: the
+                            // stage came here for another binding, and the lock is held as briefly as
+                            // possible; hp, v182: 49 % of locked stages came for a storage image.)
+                            if !storage && memo_in_lock && matches!(b.kind, BindingKind::Image(_) | BindingKind::ImageAlt(_)) && !super::images::dropping() {
+                                if let Some((view, image)) = super::images::view_hit(t, want, frame) {
+                                    if profiling_on() {
+                                        LOCKED_MEMO_HITS[0].fetch_add(1, Ordering::Relaxed);
                                     }
-                                    Err(e) => {
-                                        failed.push(format!("image table entry {:#x}: {e}", t.base));
-                                        None
+                                    bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(view)));
+                                    bound.images.push(image);
+                                    if super::images::vk_format(t.format) == Some(hal::Format::R8_UINT) {
+                                        bound.stencil_views.push(image);
                                     }
-                                },
-                                None => None,
+                                    continue;
+                                }
+                            }
+                            if !storage && super::images::dropping() && b.kind_resource().is_some_and(|i| i < 64 && found.tr.out.lod_free & (1 << i) != 0) {
+                                im.whole_for_texels(t);
+                            }
+                            // (A 64-bit atomic's image: an R64 view of its 8-byte texels.)
+                            let wide = storage && b.kind_resource().is_some_and(|i| i < 64 && found.tr.atomic64_res & (1 << i) != 0);
+                            // (A float image's 32-bit atomics: an R32_UINT view of its 4-byte texels,
+                            // `rdna::translate::image_atomic_float_res`.)
+                            let raw32 = storage
+                                && b.kind_resource().is_some_and(|i| i < 64 && found.tr.atomic_float_res & (1 << i) != 0)
+                                && super::images::vk_format(t.format).is_some_and(|f| super::images::texel_bytes(f) == 4);
+                            let (view, image) = if wide {
+                                let sint = matches!(b.kind_resource().and_then(|i| found.tr.spec.resources.get(i)), Some(rdna::translate::ResSpec::Image { class: rdna::translate::NumClass::Sint, .. }));
+                                let f = if sint { hal::Format::R64_SINT } else { hal::Format::R64_UINT };
+                                im.view_as_format(t, storage, frame, want, Some(f))?
+                            } else if raw32 {
+                                im.view_as_format(t, storage, frame, want, Some(hal::Format::R32_UINT))?
+                            } else {
+                                im.view_as(t, storage, frame, want)?
                             };
-                            let view = match view {
-                                Some(v) => v,
-                                None => im.dummy_view((dim, class))?,
-                            };
-                            infos.push(hal::image_binding(view));
-                        }
-                        bound.img_arrays.push((b.binding, hal::DescKind::SampledImage, infos));
-                    }
-                    // (A written table, `shaders::prepare`: views of one image, each at its entry's
-                    // place. The shader writes to none past them; the first stands there.)
-                    (BindingKind::StorageImageArray(i), Some(Resolved::ImageTable(entries))) => {
-                        // (Each entry at its own index, as the shader's places name them: one of other
-                        // samples than the declaration, or none, holds the first that fits instead;
-                        // `shaders::prepare` keeps a written table's entries all present and alike.)
-                        let sdim = spec_image(&found.tr.spec, i).map(|d| d.0);
-                        let mut views: Vec<Option<hal::ImageBinding>> = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
-                        for t in entries.iter().take(rdna::translate::IMAGE_TABLE_LEN as usize) {
-                            let Some(t) = t.as_ref().filter(|t| sdim.is_none_or(|d| super::images::table_entry_fits(t, d))) else {
-                                views.push(None);
-                                continue;
-                            };
-                            let (view, image) = im.view(t, true, frame)?;
-                            if !bound.stored.contains(&image) {
-                                bound.images.push(image);
+                            let ty = if storage { hal::DescKind::StorageImage } else { hal::DescKind::SampledImage };
+                            bound.imgs.push((b.binding, ty, hal::image_binding(view)));
+                            bound.images.push(image);
+                            if storage {
                                 bound.stored.push(image);
+                                bound.linear_stores.extend(super::images::linear_store(t, image));
+                            } else if super::images::vk_format(t.format) == Some(hal::Format::R8_UINT) {
+                                bound.stencil_views.push(image);
                             }
-                            views.push(Some(hal::image_binding(view)));
                         }
-                        let Some(lead) = views.iter().flatten().next().copied() else { return Err("written image table without entries".into()) };
-                        let mut infos: Vec<_> = views.iter().map(|v| v.unwrap_or(lead)).collect();
-                        infos.resize(rdna::translate::IMAGE_TABLE_LEN as usize, lead);
-                        bound.img_arrays.push((b.binding, hal::DescKind::StorageImage, infos));
+                        (BindingKind::Sampler(_) | BindingKind::CompareSampler(_), Some(Resolved::Sampler(sm))) => {
+                            let compare = matches!(b.kind, BindingKind::CompareSampler(_));
+                            let smp = im.sampler(*sm, compare)?;
+                            bound.imgs.push((b.binding, hal::DescKind::Sampler, hal::sampler_binding(smp)));
+                        }
+                        (BindingKind::ImageArray(_) | BindingKind::CubeFacesArray(_), Some(Resolved::ImageTable(entries))) => {
+                            // (The translation's dimension: a table may hold null T#s only. A table of
+                            // cubes' faces: its entries as 2D arrays.)
+                            let (dim, class) = b.kind_resource().and_then(|i| spec_image(&found.tr.spec, i)).ok_or("image table without a dimension")?;
+                            // (From this thread's memos when all its entries are there, as above; each
+                            // entry's samples checked there as below.)
+                            if memo_in_lock && !part && super::tune::table_views() {
+                                if let Some(infos) = b.kind_resource().and_then(|i| table_hits(&found.tr.spec, i, matches!(b.kind, BindingKind::CubeFacesArray(_)), b.count, entries, frame, &mut bound.images, &mut seen_in_lock)) {
+                                    if profiling_on() {
+                                        LOCKED_MEMO_HITS[1].fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    bound.img_arrays.push((b.binding, hal::DescKind::SampledImage, infos));
+                                    continue;
+                                }
+                            }
+                            let dim = if matches!(b.kind, BindingKind::CubeFacesArray(_)) { rdna::translate::ImageDim::D2Array } else { dim };
+                            let mut infos = Vec::with_capacity(b.count as usize);
+                            for k in 0..b.count as usize {
+                                let view = match entries.get(k).copied().flatten() {
+                                    // (An entry of other samples than the table's declaration: the dummy.)
+                                    Some(t) if !super::images::table_entry_bound(&t, dim) => None,
+                                    // (A table keyed by its instructions' dimension, `shaders::table_keyed`:
+                                    // 2D textures and 2D arrays in the keyed view.)
+                                    // (Of a table with an entry missing, those the memos hold: `bind_split`.)
+                                    Some(t) => match part.then(|| super::images::view_hit(&t, table_view_dim(dim, &t), frame)).flatten().map_or_else(|| im.view_as(&t, false, frame, table_view_dim(dim, &t)), Ok) {
+                                        Ok((view, image)) => {
+                                            bound.images.push(image);
+                                            Some(view)
+                                        }
+                                        Err(e) => {
+                                            failed.push(format!("image table entry {:#x}: {e}", t.base));
+                                            None
+                                        }
+                                    },
+                                    None => None,
+                                };
+                                let view = match view {
+                                    Some(v) => v,
+                                    None => im.dummy_view((dim, class))?,
+                                };
+                                infos.push(hal::image_binding(view));
+                            }
+                            bound.img_arrays.push((b.binding, hal::DescKind::SampledImage, infos));
+                        }
+                        // (A written table, `shaders::prepare`: views of one image, each at its entry's
+                        // place. The shader writes to none past them; the first stands there.)
+                        (BindingKind::StorageImageArray(i), Some(Resolved::ImageTable(entries))) => {
+                            // (Each entry at its own index, as the shader's places name them: one of other
+                            // samples than the declaration, or none, holds the first that fits instead;
+                            // `shaders::prepare` keeps a written table's entries all present and alike.)
+                            let sdim = spec_image(&found.tr.spec, i).map(|d| d.0);
+                            let mut views: Vec<Option<hal::ImageBinding>> = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
+                            for t in entries.iter().take(rdna::translate::IMAGE_TABLE_LEN as usize) {
+                                let Some(t) = t.as_ref().filter(|t| sdim.is_none_or(|d| super::images::table_entry_fits(t, d))) else {
+                                    views.push(None);
+                                    continue;
+                                };
+                                let (view, image) = im.view(t, true, frame)?;
+                                if !bound.stored.contains(&image) {
+                                    bound.images.push(image);
+                                    bound.stored.push(image);
+                                }
+                                views.push(Some(hal::image_binding(view)));
+                            }
+                            let Some(lead) = views.iter().flatten().next().copied() else { return Err("written image table without entries".into()) };
+                            let mut infos: Vec<_> = views.iter().map(|v| v.unwrap_or(lead)).collect();
+                            infos.resize(rdna::translate::IMAGE_TABLE_LEN as usize, lead);
+                            bound.img_arrays.push((b.binding, hal::DescKind::StorageImage, infos));
+                        }
+                        (BindingKind::StorageImageMips(_), Some(Resolved::Image(t))) => {
+                            // One view per mip level from the T#'s base level;
+                            // those past its last level repeat the last.
+                            let n = (t.last_level.saturating_sub(t.base_level) + 1).min(rdna::translate::MIP_VIEWS);
+                            let mut infos = Vec::with_capacity(rdna::translate::MIP_VIEWS as usize);
+                            let mut image = hal::Image::default();
+                            for k in 0..n {
+                                let mut tk = *t;
+                                tk.base_level = t.base_level + k;
+                                tk.raw[3] = (tk.raw[3] & !(0xf << 12)) | (tk.base_level << 12);
+                                let (view, img) = im.view(&tk, true, frame)?;
+                                image = img;
+                                infos.push(hal::image_binding(view));
+                            }
+                            while infos.len() < rdna::translate::MIP_VIEWS as usize {
+                                infos.push(infos[infos.len() - 1]);
+                            }
+                            MIP_VIEW_BINDINGS.fetch_add(1, Ordering::Relaxed);
+                            // Each shader and image once: which programs write
+                            // several levels per dispatch.
+                            static SEEN: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
+                            let sh = super::images::BINDING_SHADER.with(|s| s.get());
+                            if SEEN.lock().get_or_insert_with(HashSet::new).insert((sh, t.base)) {
+                                crate::info!("images: shader {sh:#x} binds {:#x} ({}x{} format {}) one view per mip level, levels {}..{}", t.base, t.width, t.height, t.format, t.base_level, t.last_level);
+                            }
+                            bound.images.push(image);
+                            bound.stored.push(image);
+                            bound.img_arrays.push((b.binding, hal::DescKind::StorageImage, infos));
+                        }
+                        (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::CubeFacesArray(_) | BindingKind::StorageImageArray(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_), _) => return Err("binding/resource mismatch".into()),
+                        _ => {}
                     }
-                    (BindingKind::StorageImageMips(_), Some(Resolved::Image(t))) => {
-                        // One view per mip level from the T#'s base level;
-                        // those past its last level repeat the last.
-                        let n = (t.last_level.saturating_sub(t.base_level) + 1).min(rdna::translate::MIP_VIEWS);
-                        let mut infos = Vec::with_capacity(rdna::translate::MIP_VIEWS as usize);
-                        let mut image = hal::Image::default();
-                        for k in 0..n {
-                            let mut tk = *t;
-                            tk.base_level = t.base_level + k;
-                            tk.raw[3] = (tk.raw[3] & !(0xf << 12)) | (tk.base_level << 12);
-                            let (view, img) = im.view(&tk, true, frame)?;
-                            image = img;
-                            infos.push(hal::image_binding(view));
-                        }
-                        while infos.len() < rdna::translate::MIP_VIEWS as usize {
-                            infos.push(infos[infos.len() - 1]);
-                        }
-                        MIP_VIEW_BINDINGS.fetch_add(1, Ordering::Relaxed);
-                        // Each shader and image once: which programs write
-                        // several levels per dispatch.
-                        static SEEN: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
-                        let sh = super::images::BINDING_SHADER.with(|s| s.get());
-                        if SEEN.lock().get_or_insert_with(HashSet::new).insert((sh, t.base)) {
-                            crate::info!("images: shader {sh:#x} binds {:#x} ({}x{} format {}) one view per mip level, levels {}..{}", t.base, t.width, t.height, t.format, t.base_level, t.last_level);
-                        }
-                        bound.images.push(image);
-                        bound.stored.push(image);
-                        bound.img_arrays.push((b.binding, hal::DescKind::StorageImage, infos));
+                }
+                if !part {
+                    break;
+                }
+                part = false;
+                if super::images::lookup_gens() != split_gens {
+                    BIND_SPLIT[1].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    BIND_SPLIT[0].fetch_add(1, Ordering::Relaxed);
+                    bound.order_images(&found.tr.out.bindings);
+                    if split != 2 {
+                        break;
                     }
-                    (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::CubeFacesArray(_) | BindingKind::StorageImageArray(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_), _) => return Err("binding/resource mismatch".into()),
-                    _ => {}
+                    by_parts = Some(bound.image_keys());
+                }
+                bound.clear_images();
+                seen_in_lock.clear();
+                failed.clear();
+            }
+            if let Some(k) = by_parts {
+                BIND_SPLIT[2].fetch_add(1, Ordering::Relaxed);
+                if k != bound.image_keys() && BIND_SPLIT[3].fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::warn!("bind_split: shader {:#x}: the parts differ from the whole", p.addr);
                 }
             }
             if super::images::floors_on() {
@@ -32773,6 +32985,75 @@ impl Exec {
         let Ok((depth, velocity)) = r else { return };
         let cmd = self.cmd();
         super::upscale::framegen::scene(cmd, j.frame, depth, velocity, (tc.width, tc.height), (j.x, j.y));
+    }
+
+    /// A step of Unreal's upscaler with MetalFX in its place (`gpu::tsr`). True: the step's own
+    /// work is left out.
+    #[cfg(gpu_metal)]
+    fn tsr_step(&mut self, p: &Prepared) -> bool {
+        use super::tsr::{self, Act, Step};
+        let Some(step) = tsr::step(p.code_hash) else { return false };
+        let image = |i: usize| match p.resources.get(i) {
+            Some(Resolved::Image(t)) => Some(t.clone()),
+            _ => None,
+        };
+        // (The images by their place among the programs' resources, the constants by theirs in
+        // the first buffer: the hashes name the exact programs.)
+        let constants = |at: u64| match p.resources.first() {
+            Some(Resolved::Buffer(v)) if super::cp::guest_readable(v.base + at, 8) => {
+                let a = ::platform::guestspace::host(v.base + at) as *const f32;
+                // SAFETY: the range was checked, constants are aligned to their size.
+                Some(unsafe { (a.read_volatile(), a.add(1).read_volatile()) })
+            }
+            _ => None,
+        };
+        let frame = super::FRAMES.load(Ordering::Relaxed);
+        if step == Step::Dilate {
+            tsr::begin(image(2));
+        }
+        if step == Step::Decimate {
+            tsr::motion(image(5));
+        }
+        let made = match tsr::act(step) {
+            Act::Run => return false,
+            Act::Skip => return true,
+            Act::Blend(from) => (|| {
+                let (scene, layer) = image(2).zip(image(4)).ok_or("its images are not where expected")?;
+                let (size, jitter) = constants(0x30).zip(constants(0x100)).ok_or("its constants are not readable")?;
+                let size = (size.0 as u32, size.1 as u32);
+                if size.0 == 0 || size.1 == 0 || size.0 > scene.width || size.1 > scene.height || !(jitter.0.abs() <= 1.0 && jitter.1.abs() <= 1.0) {
+                    return Err(format!("constants out of range: {size:?}, offset {jitter:?}"));
+                }
+                let t = super::images::with(|im| -> Result<_, String> {
+                    Ok([im.upscale_tex(&scene, false, frame)?, im.upscale_tex(&layer, false, frame)?, im.upscale_tex(&from.0, false, frame)?, im.upscale_tex(&from.1, false, frame)?])
+                })?;
+                let cmd = self.cmd();
+                tsr::blend(cmd, [&t[0], &t[1], &t[2], &t[3]], size, jitter, frame)
+            })()
+            .map(|()| true),
+            Act::Upscale => (|| {
+                let full = image(11).ok_or("its images are not where expected")?;
+                let (to, half) = super::images::with(|im| -> Result<_, String> {
+                    let half = image(13).map(|t| im.view(&t, true, frame)).transpose()?;
+                    Ok((im.upscale_tex(&full, true, frame)?, half.map(|h| h.0)))
+                })?;
+                let cmd = self.cmd();
+                tsr::upscale(cmd, to, half, (full.width, full.height), frame)
+            })()
+            .map(|()| false),
+        };
+        if let Err(e) = &made {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::warn!("upscaler: MetalFX in TSR's place: {e} (the title's own runs)");
+            }
+        }
+        match made {
+            Ok(true) => tsr::blended(true),
+            Ok(false) => tsr::upscaled(true),
+            Err(_) if step == Step::Reject => tsr::blended(false),
+            Err(_) => tsr::upscaled(false),
+        }
     }
 
     /// The chosen upscaler after the title's TAA dispatch (`gpu::upscale`): the TAA's colour,
@@ -33683,6 +33964,9 @@ impl Exec {
             p = shaders::prepare_compute(cp, wave64)?;
         }
         p = shaders::ordinary_after_refusal(p)?;
+        if indirect.is_none() && !sized && !tess {
+            groups = share_groups(&p, groups);
+        }
         taa_probe(&p);
         if super::passmap::armed() {
             super::passmap::dispatch(&self.name, &p, groups);
@@ -34270,7 +34554,8 @@ impl Exec {
             return Err(STOPPED.into());
         }
         if hal::labels_on() {
-            let l = format!("{} cs {:#x}{}", self.name, p.addr, if indirect.is_some() { " indirect" } else { "" });
+            // (The code's hash names the program in every run and on every device; the address does not.)
+            let l = format!("{} cs {:016x} {:#x}{}", self.name, p.code_hash, p.addr, if indirect.is_some() { " indirect" } else { "" });
             self.label(&l);
         }
         lap.mark(5);
@@ -34287,7 +34572,7 @@ impl Exec {
         let t_bind = since(t0);
         let set = if push { None } else { Some(self.alloc_set(set_layout)?) };
         lap.mark(8);
-        disasm_once(&p);
+        disasm_once(&p, groups);
         let writes_here = std::mem::take(&mut bound.writes);
         let sized_here = std::mem::take(&mut bound.sized_writes);
         let marked_here = std::mem::take(&mut bound.marked_writes);
@@ -34724,7 +35009,16 @@ impl Exec {
                 }
             }
         }
-        if appended {
+        // Unreal's upscaler with MetalFX in its place (`gpu::tsr`): bound and noted as ever, its
+        // work left out.
+        #[cfg(gpu_metal)]
+        let swapped = !appended && indirect.is_none() && self.tsr_step(&p);
+        #[cfg(not(gpu_metal))]
+        let swapped = false;
+        if swapped {
+            // (Pipelines and tables of other work were bound in between.)
+            self.dyncache = Default::default();
+        } else if appended {
             BATCHED[0].fetch_add(1, Ordering::Relaxed);
             if let Some(r) = self.cs_run.as_ref() {
                 if let Some(f) = r.first.as_ref() {
@@ -34878,7 +35172,7 @@ impl Exec {
                 }
             }
         }
-        if !batched {
+        if !batched && !swapped {
         {
             let cmd = self.cmd();
             let rebound = !super::tune::lean_cmd() || self.dyncache.cs_pipeline != pipeline;
@@ -35520,9 +35814,63 @@ pub fn status() -> String {
         )
 }
 
+/// The groups to run of a dispatch whose groups are all alike and share one queue of work
+/// (`shares_queue`): `tune share_groups` for each of the GPU's cores at most, where waves that wait
+/// keep others from running (`hal::waiting_cores`). Unreal's culling starts as many as the console
+/// runs at once, 1,440, which wait in a loop for each other's nodes; an Apple GPU left a few that
+/// held work without their turn until the loop watchdog had stopped all the rest, half a second
+/// later. Fewer take the same work from the queue.
+fn share_groups(p: &super::shaders::Prepared, groups: [u32; 3]) -> [u32; 3] {
+    let per_core = super::tune::share_groups();
+    if per_core == 0 || groups[1] != 1 || groups[2] != 1 {
+        return groups;
+    }
+    let Some(most) = hal::waiting_cores().map(|c| c.saturating_mul(per_core)).filter(|&m| groups[0] > m) else { return groups };
+    // (No workgroup number among the SGPRs: `COMPUTE_PGM_RSRC2`'s TGID_X_EN to TGID_Z_EN.)
+    if p.tr.spec.cs_rsrc2 >> 7 & 7 != 0 {
+        return groups;
+    }
+    static KNOWN: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+    let shares = *KNOWN.lock().get_or_insert_with(HashMap::new).entry(p.code_hash).or_insert_with(|| {
+        let shares = shares_queue(&p.insts);
+        if shares {
+            crate::info!("gpu: cs {:#x} (hash {:#x}): its {} workgroups are alike and share a queue of work: {most} at most run", p.addr, p.code_hash, groups[0]);
+        }
+        shares
+    });
+    if shares { [most, 1, 1] } else { groups }
+}
+
+/// Whether a program takes work from a queue in a loop that also looks for what other waves put
+/// there: one that holds an atomic whose result it reads and a load past the caches (glc).
+fn shares_queue(code: &[rdna::Inst]) -> bool {
+    let loops = code.iter().filter_map(|i| i.branch_target().filter(|&t| t <= i.pc).map(|t| (t, i.pc)));
+    loops.into_iter().any(|(from, to)| {
+        let has = |what: &str| code.iter().any(|i| i.pc >= from && i.pc <= to && i.glc() && i.name().is_some_and(|n| n.contains(what)));
+        has("_atomic_") && has("_load_")
+    })
+}
+
+#[test]
+fn queue_loops_are_known() {
+    const LOAD: [u32; 2] = [0xE030_2000, 0x8000_0100]; // buffer_load_dword v1, v0, s[0:3], 0 idxen
+    const LOAD_GLC: [u32; 2] = [0xE030_6000, 0x8000_0100];
+    const TAKE: [u32; 2] = [0xE0CC_6000, 0x8000_0100]; // buffer_atomic_sub ... glc
+    const END: u32 = 0xBF81_0000;
+    let shares = |w: &[u32]| shares_queue(&rdna::decode_program(w).unwrap());
+    let back = 0xBF87_FFFB; // s_cbranch_vccnz, to the first instruction from the fifth word
+    assert!(shares(&[TAKE[0], TAKE[1], LOAD_GLC[0], LOAD_GLC[1], back, END]));
+    // A plain load: it waits for nobody.
+    assert!(!shares(&[TAKE[0], TAKE[1], LOAD[0], LOAD[1], back, END]));
+    // No loop: each group does its one part.
+    assert!(!shares(&[TAKE[0], TAKE[1], LOAD_GLC[0], LOAD_GLC[1], END]));
+}
+
 /// `DS_DISASM_CS=<hex>[,...]` (diagnosis): the first dispatch of each of those compute programs
-/// logs its instructions and user SGPRs (what a kernel does, as `verify` recognises kernels).
-fn disasm_once(p: &super::shaders::Prepared) {
+/// logs its instructions and user SGPRs (what a kernel does, as `verify` recognises kernels). A
+/// number may also be the hash of a program's code, the same in every run; the first 200 dispatches
+/// from flip 1500 on of one named so log their group counts and user SGPRs.
+fn disasm_once(p: &super::shaders::Prepared, groups: [u32; 3]) {
     static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| {
         std::env::var("DS_DISASM_CS").unwrap_or_default().split([',', ';']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect()
@@ -35530,7 +35878,34 @@ fn disasm_once(p: &super::shaders::Prepared) {
     // (`ordered` in the list: every program using ds_ordered_count.)
     static ORDERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let ordered = *ORDERED.get_or_init(|| std::env::var("DS_DISASM_CS").unwrap_or_default().contains("ordered"));
-    if !list.contains(&p.addr) && !(ordered && p.insts.iter().any(|i| i.name() == Some("ds_ordered_count"))) {
+    // (`all`: the group counts and user SGPRs of each program's first 6 dispatches from flip 1500
+    // on, and its code saved.)
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var("DS_DISASM_CS").is_ok_and(|v| v == "all")) {
+        static N: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
+        if super::FRAMES.load(Ordering::Relaxed) >= 1500 {
+            let n = { let mut g = N.lock(); let n = g.get_or_insert_with(HashMap::new).entry(p.addr).or_default(); *n += 1; *n };
+            if n <= 6 {
+                let saved = (n == 1).then(|| super::capture::save_program(p.addr)).flatten().map(|f| f.display().to_string()).unwrap_or_default();
+                // (Its images too: size, layers, format and type, guest base.)
+                let image = |t: &super::desc::Tsharp| format!("{}x{}x{} f{} t{} mip{} {:#x}", t.width, t.height, t.depth, t.format, t.ty, t.base_level, t.base);
+                let images: Vec<String> = p.resources.iter().enumerate().filter_map(|(i, r)| match r {
+                    super::shaders::Resolved::Image(t) => Some(format!("#{i} {}", image(t))),
+                    _ => None,
+                }).collect();
+                crate::info!("program {:#x} hash {:#x}: {} instructions, groups {groups:?}, user {:x?} {saved}; images [{}]", p.addr, p.code_hash, p.insts.len(), p.user, images.join(", "));
+            }
+        }
+        return;
+    }
+    let by_hash = !list.is_empty() && list.contains(&p.code_hash);
+    if by_hash && super::FRAMES.load(Ordering::Relaxed) >= 1500 {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+            crate::info!("dispatch of {:#x} at flip {}: groups {groups:?}, user {:x?}", p.code_hash, super::FRAMES.load(Ordering::Relaxed), p.user);
+        }
+    }
+    if !by_hash && !list.contains(&p.addr) && !(ordered && p.insts.iter().any(|i| i.name() == Some("ds_ordered_count"))) {
         return;
     }
     static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());

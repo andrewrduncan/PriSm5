@@ -2845,7 +2845,7 @@ fn inline_helper() {
             }
         };
         let created = std::cell::Cell::new(false);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gfx_pipe_with(&job.key, job.hkey, (&*job.vs.0, job.vs.1), job.ps.as_ref().map(|p| (&*p.0, p.1)), job.push_mode, &created))).unwrap_or_else(|_| Err("pipeline creation panicked".to_string()));
+        let r = super::super::precompile::shared::guard::graphics(job.hkey,||gfx_pipe_with(&job.key, job.hkey, (&*job.vs.0, job.vs.1), job.ps.as_ref().map(|p| (&*p.0, p.1)), job.push_mode, &created));
         let mut g = ASYNC_GFX.lock();
         let mut st = slot.state.lock();
         if st.1 {
@@ -2982,7 +2982,7 @@ fn async_gfx_worker() {
         let t = std::time::Instant::now();
         let created = std::cell::Cell::new(false);
         // A panic must not leave the key pending (its draws left out forever).
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gfx_pipe_with(&job.key, job.hkey, (&*job.vs.0, job.vs.1), job.ps.as_ref().map(|p| (&*p.0, p.1)), job.push_mode, &created))).unwrap_or_else(|_| Err("pipeline creation panicked".to_string()));
+        let r = super::super::precompile::shared::guard::graphics(job.hkey,||gfx_pipe_with(&job.key, job.hkey, (&*job.vs.0, job.vs.1), job.ps.as_ref().map(|p| (&*p.0, p.1)), job.push_mode, &created));
         let mut g = ASYNC_GFX.lock();
         let st = g.get_or_insert_with(AsyncGfx::default);
         st.pending.remove(&job.hkey);
@@ -3091,6 +3091,11 @@ fn gfx_pipe_once(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push
     r
 }
 
+/// What of a pipeline's key the shader lists keep beside its stages.
+fn gfx_state(key: &GfxKey) -> GfxState {
+    GfxState { rect: key.rect_gs.is_some(), colors: key.colors, blend: key.blend, masks: key.masks, depth: key.depth, topology_class: key.topology_class, depth_clamp: key.depth_clamp, fill: key.fill }
+}
+
 fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
     created.set(true);
     let t0 = std::time::Instant::now();
@@ -3098,8 +3103,7 @@ fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, pu
     // What a later session makes ahead when the title creates these
     // shaders' objects (`gpu::precompile`).
     if super::super::precompile::learning() {
-        let state = GfxState { rect: key.rect_gs.is_some(), colors: key.colors, blend: key.blend, masks: key.masks, depth: key.depth, topology_class: key.topology_class, depth_clamp: key.depth_clamp, fill: key.fill };
-        super::super::precompile::learn_gfx(vs, ps, &state);
+        super::super::precompile::learn_gfx(vs, ps, &gfx_state(key));
     }
     super::PIPES_CREATED[1].fetch_add(1, Ordering::Relaxed);
     super::PIPES_NS[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -5224,7 +5228,7 @@ impl Exec {
                         p
                     }
                 };
-                super::super::pipeuse::note(hkey);
+                super::super::pipeuse::note_with(hkey, || super::super::precompile::used::graphics(hkey, (&vs.tr.0, vs.addr), ps.as_ref().map(|p| &p.tr.0), gfx_state(&key)));
                 if super::super::tune::odd_formats() == 2 && (shaders::odd_formats(&vs.tr.spec.resources) || ps.as_ref().is_some_and(|p| shaders::odd_formats(&p.tr.spec.resources))) {
                     crate::gpu::compile::note_odd_draw(hkey, made_here);
                 }

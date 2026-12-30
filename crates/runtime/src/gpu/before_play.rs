@@ -43,6 +43,8 @@ pub(crate) enum Why {
     Guess,
     /// Another its code leaves open.
     Second,
+    /// One unlisted program's most likely version, outside the held set.
+    BackgroundGuess,
 }
 
 /// One build to make.
@@ -58,6 +60,8 @@ impl Ahead {
     pub(crate) fn is_guess(&self) -> bool {
         self.why != Why::Recorded
     }
+
+    pub(crate) fn background_only(&self)->bool { self.why==Why::BackgroundGuess }
 
     /// The order to build in: the surest first, and of those the largest, which set the end.
     pub(crate) fn order(&self) -> (Why, std::cmp::Reverse<usize>) {
@@ -244,12 +248,14 @@ pub(crate) fn build_list() -> Vec<Ahead> {
         let Ok((code,insts,hash))=super::shaders::program_copy(addr) else {continue};
         let code=Arc::new(code);
         if super::precompile::shared::loading::active(){super::precompile::shared::loading::supplied(hash,code.clone());}
+        let object=object.filter(|_|!super::precompile::graphics_program(addr,&insts));
         let Some((rsrc2,local,modifier))=object else {words.insert(hash,code.len());drawn.push((hash,addr));continue};
+        if !super::precompile::created_matches(addr,rsrc2,local,modifier){continue;}
         let (specs,known)=wanted_builds(addr,&code,&insts,hash,rsrc2,local,modifier);
         for (n,spec) in specs.into_iter().enumerate() {
             let key=super::shaders::key_for_spec(hash,&spec);
             let id=reconcile::compute_id(key);
-            let why=if known{Why::Recorded}else if n==0{Why::Guess}else{Why::Second};
+            let why=if known{Why::Recorded}else if super::precompile::shared::loading::has_list(){Why::BackgroundGuess}else if n==0{Why::Guess}else{Why::Second};
             let work=Ahead{words:code.len(),why,what:What::Build{hash,code:code.clone(),spec:Box::new(spec),id}};
             wanted.push(Work{id,pipeline:Some(('c',key)),value:work});
         }
@@ -290,8 +296,8 @@ pub(crate) fn build(a:&Ahead,_further:impl FnOnce(Vec<Ahead>))->PreparationOutco
 /// what its object says (`shaders::object_builds`).
 fn wanted_builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> (Vec<Spec>,bool) {
     let mut specs = super::precompile::keyed_learned_specs(hash, code, modifier);
-    let known=!specs.is_empty();
-    if specs.is_empty() {
+    let known=!specs.is_empty() || super::precompile::recorded(hash) || super::precompile::shared::loading::knows_compute(code);
+    if !known {
         let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
         let plan = rdna::analysis::analyze_opts(insts, user_sgprs, 0, super::shaders::gpu_loads(hash), super::shaders::gpu_lengths());
         specs = super::shaders::object_builds(addr, insts, &plan, hash, rsrc2, local, modifier);
@@ -305,7 +311,12 @@ fn wanted_builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2
             out.push(s);
         }
     }
-    (out,known)
+    (limit_unlisted(out,known,super::precompile::shared::loading::has_list()),known)
+}
+
+fn limit_unlisted(mut specs:Vec<Spec>,known:bool,has_list:bool)->Vec<Spec> {
+    if !known && has_list {specs.truncate(1);}
+    specs
 }
 
 fn make(code: &[u32], hash: u64, spec: &Spec) -> (PreparationOutcome, Option<u64>) {
@@ -339,6 +350,21 @@ mod tests {
         let mut list = [a(9, Why::Second), a(5, Why::Guess), a(1, Why::Recorded), a(7, Why::Guess), a(3, Why::Recorded)];
         list.sort_by_key(Ahead::order);
         assert_eq!(list.map(|a| a.words), [3, 1, 7, 5, 9]);
+    }
+
+    #[test]
+    fn unlisted_programs_are_one_later_job_and_never_enlarge_the_pause() {
+        let a=|why|Ahead{words:100,why,what:What::Recipe{index:0,id:0}};
+        let jobs=(0..32).map(|_|a(Why::Recorded)).chain((0..3000).map(|_|a(Why::BackgroundGuess))).collect();
+        let (paused,later)=super::super::buildfirst::split_inventory(jobs);
+        assert_eq!((paused.len(),later.len()),(32,3000));
+        assert!(paused.iter().all(|a|a.why==Why::Recorded));
+        let (paused,_)=super::super::buildfirst::split_inventory(vec![a(Why::BackgroundGuess)]);
+        assert!(paused.is_empty(),"a set of unlisted objects must not stop the clock");
+        let variants=vec![Spec::compute([1,1,1]),Spec::compute([2,1,1])];
+        assert_eq!(limit_unlisted(variants.clone(),false,true),[variants[0].clone()]);
+        assert_eq!(limit_unlisted(variants.clone(),true,true),variants,"all and only known entries remain");
+        assert_eq!(limit_unlisted(variants.clone(),false,false),variants,"games without lists retain full preparation");
     }
 
     #[test]

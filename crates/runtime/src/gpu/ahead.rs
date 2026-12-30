@@ -136,11 +136,11 @@ fn run_slot(slot: &Slot) {
     {
         // A panic must not leave the slot running (the command processor
         // would wait for it forever).
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match slot.regs.kind {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::precompile::shared::guard::speculating(|| match slot.regs.kind {
             StageKind::Vertex => shaders::prepare_ngg(&slot.regs),
             StageKind::Pixel => shaders::prepare_ps(&slot.regs),
             StageKind::Compute => shaders::prepare_compute(&slot.regs, slot.wave64),
-        }))
+        })))
         .unwrap_or_else(|_| Err("preparation panicked".to_string()));
         let r = if slot.regs.missed.load(Ordering::Relaxed) {
             // Every such preparation is redone on the command processor:

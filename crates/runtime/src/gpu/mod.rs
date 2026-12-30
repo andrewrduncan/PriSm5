@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 315] = [
+    static ALL: [Tunable; 318] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -332,15 +332,15 @@ pub mod tune {
         Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "empty_views", env: "DS_EMPTY_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_275", env: "DS_RESERVED_275", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_276", env: "DS_RESERVED_276", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "import_exact", env: "DS_IMPORT_EXACT", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "flip_raise", env: "DS_FLIP_RAISE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_user_fx", env: "DS_NGS2_USER_FX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_ramp", env: "DS_NGS2_RAMP", default: 1, value: AtomicU64::new(UNSET) },
         // (1: want of memory drops no import window programs read through the page table.)
         Tunable { name: "keep_read", env: "DS_KEEP_READ", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_280", env: "DS_RESERVED_280", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "share_groups", env: "DS_SHARE_GROUPS", default: 4, value: AtomicU64::new(UNSET) },
+        Tunable { name: "retire_moved", env: "DS_RETIRE_MOVED", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "image_keep_mib", env: "DS_IMAGE_KEEP_MIB", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "lfe_fold", env: "DS_LFE_FOLD", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
@@ -373,6 +373,9 @@ pub mod tune {
         Tunable { name: "metal_quiet", env: "DS_METAL_QUIET", default: 31, value: AtomicU64::new(UNSET) },
         Tunable { name: "free_keeps_pool", env: "DS_FREE_KEEPS_POOL", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "live_memo", env: "DS_LIVE_MEMO", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "bind_split", env: "DS_BIND_SPLIT", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -658,6 +661,43 @@ pub mod tune {
     #[inline]
     pub fn clear_outside() -> u64 {
         get(CLEAR_OUTSIDE)
+    }
+
+    /// Without front end 2 (Metal), clears and reloads the GPU decides read the guest memory's import
+    /// unless a CPU write of ours still to run reaches what they read (`Exec::guest_import_place`;
+    /// 0: unless any is to come at all, and the CPU waits for the GPU then: 22 ms of a 53 ms frame
+    /// in STAR WARS: Galactic Racer, 2026-12-28).
+    pub fn import_exact() -> bool {
+        get(IMPORT_EXACT) != 0
+    }
+
+    /// Metal: at most this many MiB of large images let go are kept for the next ones of the same
+    /// shape (`metal::backend::Spare`), as the slabs keep their memory on Vulkan. 0: none.
+    pub fn image_keep_mib() -> u64 {
+        get(IMAGE_KEEP_MIB)
+    }
+
+    /// Large images whose memory others were written over go after some flips (`Images::retire`)
+    /// also where the backend keeps no freed image memory for the next ones
+    /// (`hal::keeps_image_memory`, Metal); 0: there only once video memory is full.
+    pub fn retire_moved() -> bool {
+        get(RETIRE_MOVED) != 0
+    }
+
+    /// The most workgroups per GPU core of a dispatch whose groups are all alike and share one queue
+    /// of work (`exec::share_groups`), where the backend asks for it (`GpuBackend::waiting_cores`); 0: as
+    /// many as the title asks for. STAR WARS: Galactic Racer on an M4 Max, 32 cores, 2026-12-28:
+    /// frozen half a second at a time with 16 and with the title's 45 a core, never with 2, 4 or 8;
+    /// and a frame 3 ms shorter.
+    pub fn share_groups() -> u32 {
+        get(SHARE_GROUPS) as u32
+    }
+
+    /// A flip queued behind GPU work counts as an interrupt does (`Exec::raise_after_gpu`): it marks
+    /// the frame ready to show and writes no guest memory. 0: as a CPU write of unknown reach, so
+    /// that the next frame's first read of the guest memory's import waits for all of this frame.
+    pub fn flip_raise() -> bool {
+        get(FLIP_RAISE) != 0
     }
 
     /// The lean lane's compiled plans per thread: entries a key may take in the table
@@ -1058,6 +1098,11 @@ pub mod tune {
     const SHARED_PARTS: usize = 264;
     const TEX_LARGE: usize = 265;
     const CLEAR_OUTSIDE: usize = 266;
+    const IMPORT_EXACT: usize = 275;
+    const FLIP_RAISE: usize = 276;
+    const IMAGE_KEEP_MIB: usize = 282;
+    const SHARE_GROUPS: usize = 280;
+    const RETIRE_MOVED: usize = 281;
     const LEAN_WAYS: usize = 267;
     const TEX_CENSUS: usize = 268;
     const FIRST_TEX: usize = 269;
@@ -1606,6 +1651,36 @@ pub mod tune {
         get(OWN_NARROW) != 0
     }
 
+    /// A view of a texture the CPU writes again and again is remembered for the frame whose first use
+    /// looked for writes to it (`images::ViewMemo`); 0: each use looks the image up in full, under
+    /// the image cache's lock (GTA VI on the boat: 3,200 a frame). Live.
+    #[inline]
+    pub fn live_memo() -> bool {
+        get(LIVE_MEMO) != 0
+    }
+
+    const LIVE_MEMO: usize = 315;
+    /// A stage with an image its thread's memos miss takes that one alone from the image cache, under
+    /// its lock, and the rest from the memos as they were found before it (`Exec::bind_stage`); 0:
+    /// the whole stage under the lock. 2: both, compared (`profile report` counts differences). Live.
+    /// With `live_memo` on the boat of GTA VI: 101.2 to 96.8 ms a frame over five pairs, 2026-12-29.
+    #[inline]
+    pub fn bind_split() -> u64 {
+        get(BIND_SPLIT)
+    }
+
+    const BIND_SPLIT: usize = 316;
+
+    /// The image keys of a stage's textures are taken as a whole where this thread has met the same
+    /// list (`images::stage_keys`); 0: one look-up a texture. 2: both, compared (`profile report`
+    /// counts differences). Live. Off until measured.
+    #[inline]
+    pub fn key_lists() -> u64 {
+        get(KEY_LISTS)
+    }
+
+    const KEY_LISTS: usize = 317;
+
     /// COND_EXEC waits for the work that writes its word (`Exec::flush_if_writes`); 0: for all
     /// of its queue's work. Off until measured.
     #[inline]
@@ -1966,6 +2041,9 @@ pub mod tune {
         assert_eq!(ALL[EVICT_SHORT].name, "evict_short");
         assert_eq!(ALL[EVICT_BY_TIME].name, "evict_by_time");
         assert_eq!(ALL[OWN_NARROW].name, "own_narrow");
+        assert_eq!(ALL[LIVE_MEMO].name, "live_memo");
+        assert_eq!(ALL[BIND_SPLIT].name, "bind_split");
+        assert_eq!(ALL[KEY_LISTS].name, "key_lists");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -1998,6 +2076,11 @@ pub mod tune {
         assert_eq!(ALL[SHARED_PARTS].name, "shared_parts");
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
+        assert_eq!(ALL[IMPORT_EXACT].name, "import_exact");
+        assert_eq!(ALL[FLIP_RAISE].name, "flip_raise");
+        assert_eq!(ALL[IMAGE_KEEP_MIB].name, "image_keep_mib");
+        assert_eq!(ALL[SHARE_GROUPS].name, "share_groups");
+        assert_eq!(ALL[RETIRE_MOVED].name, "retire_moved");
         assert_eq!(ALL[LEAN_WAYS].name, "lean_ways");
         assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
         assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");
@@ -4087,6 +4170,9 @@ pub mod tiling;
 pub mod upscale;
 #[cfg_attr(gpu_metal, path = "hal/metal/upmerge.rs")]
 pub mod upmerge;
+#[cfg(gpu_metal)]
+#[path = "hal/metal/tsr.rs"]
+pub mod tsr;
 #[cfg_attr(gpu_metal, path = "hal/metal/upcomp.rs")]
 pub mod upcomp;
 pub mod passmap;
@@ -5245,6 +5331,10 @@ pub fn profile_report() -> String {
     s.push_str(&par::status());
     s.push_str(&images::memo_stats_line());
     s.push_str(&exec::locked_binds_line());
+    s.push('\n');
+    s.push_str(&exec::bind_split_line());
+    s.push('\n');
+    s.push_str(&images::key_lists_line());
     s.push_str(&exec::pre_window_line());
     if !exec::profiling_on() {
         // (With DS_PROFILE_GPU=1 the shader profile has them.)

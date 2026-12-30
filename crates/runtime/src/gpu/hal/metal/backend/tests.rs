@@ -834,3 +834,46 @@ fn images_without_their_top_levels() {
     }
     flush_new_images();
 }
+
+/// A large image let go is given out again for the same shape, reading as zero, and for no other
+/// shape; beyond the budget, or below the least size, none is kept.
+#[test]
+fn large_images_are_given_out_again_as_zero() {
+    let desc = |w| img(Format::R32G32B32A32_UINT, ImageDim::D2, w, 1024, 1, 1, ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED, false, false);
+    let make = |w| Metal::create_image(&desc(w), false).expect("image");
+    let id = |i: Image| unsafe { image_object(i) }.unwrap().gpuResourceID().to_raw();
+    let tex = |i: Image| alloc_of_image(i);
+    // (1,033 wide: a shape no other test makes. 16.1 MiB.)
+    let (a, m, bytes) = make(1033);
+    assert!(bytes >= SPARE_FROM);
+    let out = Metal::create_buffer(bytes, BufUsage::TRANSFER_SRC | BufUsage::TRANSFER_DST, Placement::Host).unwrap();
+    let words = 1033 * 1024 * 4usize;
+    let mem = unsafe { std::slice::from_raw_parts_mut(out.ptr as *mut u32, words) };
+    mem.fill(0xABCD_1234);
+    let size = MTLSize { width: 1033, height: 1024, depth: 1 };
+    let zero = MTLOrigin { x: 0, y: 0, z: 0 };
+    let buf = alloc_of_buffer(out.buffer);
+    let t = tex(a);
+    run(|_| (), |e| unsafe { e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(&buf, 0, 1033 * 16, 0, size, &t, 0, 0, zero) });
+    drop(t);
+    let was = id(a);
+    let keep = |i: Image| { let t = IMAGES.remove(i.0).unwrap(); if let Some(t) = spare_keep_within(t, 64 << 20) { gpu::remove_after_zeroing(t) } };
+    let _ = m;
+    keep(a);
+    let (other, om, _) = make(1032);
+    assert_ne!(id(other), was, "another shape");
+    let (b, bm, _) = make(1033);
+    assert_eq!(id(b), was, "the same shape");
+    let t = tex(b);
+    run(|_| (), |e| unsafe { e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(&t, 0, 0, zero, size, &buf, 0, 1033 * 16, 0) });
+    drop(t);
+    assert!(mem.iter().all(|w| *w == 0), "given out again with its old contents");
+    // Nothing is kept beyond the budget.
+    let t = IMAGES.remove(b.0).unwrap();
+    let back = spare_keep_within(t, 8 << 20).expect("over the budget");
+    gpu::remove_after_zeroing(back);
+    let _ = bm;
+    Metal::destroy_image(other, om);
+    Metal::destroy_buffer(out);
+    flush_new_images();
+}

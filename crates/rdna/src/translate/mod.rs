@@ -2836,8 +2836,12 @@ pub(crate) struct T<'a> {
     pub lds_locks: Option<u32>,
     /// The program has such atomics.
     pub lds_wide: bool,
-    /// Register spills of stages without LDS (`spill_var`).
+    /// Register spills of stages without LDS (`spill_var`), and of a compute program that uses
+    /// LDS for nothing else (`spill_slots`).
     pub spill: Option<Word>,
+    /// [`lane_spills`]: the slot of each LDS access, all of them the lanes' own spills; empty
+    /// where LDS is memory.
+    pub spill_slots: crate::HashMap<u32, u32>,
     /// Per-lane scratch memory (`scratch_var`).
     pub scratch: Option<Word>,
     /// GDS storage buffer (when the program uses GDS instructions).
@@ -3308,7 +3312,19 @@ impl<'a> T<'a> {
         let act = self.active()?;
         let c = e(self.b.logical_and(self.t.bool_, None, c, act))?;
         match self.own_bit {
-            // (Pair waves: every mask whole, so that both halves branch alike: `T::pair`.)
+            // (Pair waves: a mask only its lanes read needs no exchange with the other half, a
+            // barrier of the whole workgroup: this half's ballot in its place. Those that a branch,
+            // EXEC or a scalar reads are whole, so that both halves branch alike.)
+            Some(_) if self.pair && !pair_masks_whole() && !self.complete.contains(&pc) => {
+                self.b.capability(Capability::GroupNonUniformBallot);
+                let sg = self.u(spirv::Scope::Subgroup as u32);
+                let m = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, c))?;
+                let mine = e(self.b.composite_extract(u, None, m, [0]))?;
+                let upper = self.pair_upper()?;
+                let lo = e(self.b.select(u, None, upper, z, mine))?;
+                let hi = e(self.b.select(u, None, upper, mine, z))?;
+                Ok((lo, hi))
+            }
             Some(_) if self.complete.contains(&pc) || self.pair || self.sg_waves && native_masks_part(1) => {
                 if self.sg_waves {
                     self.subgroup_ballot(c)
@@ -6408,6 +6424,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         lds_locks: None,
         lds_wide: code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && i.name().is_some_and(mem::needs_lds_locks)),
         spill: None,
+        spill_slots: lane_spills(spec, code),
         scratch: None,
         gds: None,
         marks: None,
@@ -6483,7 +6500,13 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         native_group: !one_wave,
         wave_red: HashMap::default(),
         wave_firsts: wave_plan.as_ref().map(|p| p.firsts.clone()).unwrap_or_default(),
-        complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
+        complete: if pair {
+            crate::wavemask::complete_masks_exec(code, spec.wave64)
+        } else if wave_masks {
+            crate::wavemask::complete_masks(code, spec.wave64)
+        } else {
+            Default::default()
+        },
         own_bit: None,
         pops_passed: pops.0,
         pops_adds: pops.1,
@@ -7611,6 +7634,13 @@ fn pair_waves_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_PAIR_WAVES").ok().as_deref() != Some("0"))
 }
 
+/// `DS_PAIR_MASKS=whole`: pair waves exchange every lane mask between their halves, also those only
+/// the lanes themselves read (before 2026-12-29, always; `T::lane_mask`).
+fn pair_masks_whole() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PAIR_MASKS").ok().as_deref() == Some("whole"))
+}
+
 /// `DS_REAL_WAVES=0` (diagnosis; also `rdnadis`): programs that need lockstep keep the portable
 /// form, votes and ballots through workgroup memory, where subgroups could be their waves.
 fn real_waves_on() -> bool {
@@ -7748,7 +7778,9 @@ pub(crate) fn sg64_cover(spec: &Spec, code: &[Inst], ops: &[u32]) -> Sg64Cover {
 /// read, in the result's block.
 fn result_scc_ok(code: &[Inst], s: &crate::wavered::Section) -> bool {
     let r = &code[s.result];
-    if !crate::uniform::writes_scc(r) || matches!(r.base_name(), Some("s_or_b32" | "s_and_b32" | "s_xor_b32")) {
+    if !crate::uniform::writes_scc(r)
+        || matches!(r.base_name(), Some("s_or_b32" | "s_and_b32" | "s_xor_b32"))
+    {
         return true;
     }
     let starts = block_starts(code);
@@ -7757,7 +7789,24 @@ fn result_scc_ok(code: &[Inst], s: &crate::wavered::Section) -> bool {
             return false;
         }
         let n = i.base_name().unwrap_or("");
-        let reads = n.starts_with("s_cbranch_scc") || n.starts_with("s_cselect") || n.starts_with("s_cmov") || matches!(n, "s_addc_u32" | "s_subb_u32");
+        // Scheduling hints/waits preserve SCC. FP MODE writes do too: every RedOp here
+        // is integer, and the original instructions remain in their original order.
+        if matches!(
+            n,
+            "s_waitcnt"
+                | "s_nop"
+                | "s_inst_prefetch"
+                | "s_clause"
+                | "s_waitcnt_depctr"
+                | "s_round_mode"
+                | "s_denorm_mode"
+        ) {
+            continue;
+        }
+        let reads = n.starts_with("s_cbranch_scc")
+            || n.starts_with("s_cselect")
+            || n.starts_with("s_cmov")
+            || matches!(n, "s_addc_u32" | "s_subb_u32");
         if reads || i.enc == Enc::Sopp {
             return false;
         }
@@ -8075,6 +8124,7 @@ fn start_partial(tr: &mut T) -> R<()> {
 fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -> (bool, bool) {
     let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
     let uses_lds = code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")));
+    let uses_lds = uses_lds && (lane_spills_part() < 2 || lane_spills(spec, code).is_empty());
     let one_wave = threads <= if spec.wave64 { 64 } else { 32 };
     let wave_scalars = spec.cs_rsrc2 & (1 << 10) != 0 || code.iter().any(|i| matches!(i.base_name(), Some("v_readlane_b32" | "v_readfirstlane_b32")));
     // A single wave that reads lane masks as values (ballots it stores or
@@ -8105,6 +8155,45 @@ fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -
         && !spec.lockstep_off
         && !lockstep_off(spec.code_base);
     (lockstep, one_wave)
+}
+
+/// What is made of LDS a compute program uses only for its lanes' own register spills
+/// ([`crate::lanespill`]). 0: nothing; 1: the slots are private variables, without the barriers
+/// that ordered them; 2: also, LDS is then no reason to run in lockstep. `DS_LANE_SPILLS`, else
+/// what the backend asked for ([`set_lane_spills`]), else 0 (Vulkan: not measured there).
+fn lane_spills_part() -> u32 {
+    #[cfg(test)]
+    if let Some(v) = LANE_SPILLS_HERE.with(|c| c.get()) {
+        return v;
+    }
+    static SAID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    SAID.get_or_init(|| std::env::var("DS_LANE_SPILLS").ok().and_then(|v| v.trim().parse().ok()))
+        .unwrap_or_else(|| if cfg!(test) { 2 } else { LANE_SPILLS.load(std::sync::atomic::Ordering::Relaxed) })
+}
+
+static LANE_SPILLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own choice of `DS_LANE_SPILLS` (tests run with 2 otherwise).
+    static LANE_SPILLS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The backend's choice of `DS_LANE_SPILLS`, made before its first translation. Metal: 2 (nine of
+/// Galactic Racer's programs in 24 to 42% less time on an M4 Max, 2026-12-29).
+pub fn set_lane_spills(part: u32) {
+    LANE_SPILLS.store(part, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`crate::lanespill::slots`] of a compute program of one wave a workgroup.
+fn lane_spills(spec: &Spec, code: &[Inst]) -> crate::HashMap<u32, u32> {
+    let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+    let one_wave = threads <= if spec.wave64 { 64 } else { 32 };
+    // (A mesh or hull stage run as compute has LDS of its own making.)
+    if spec.stage != Stage::Compute || !one_wave || spec.ngg_mesh || spec.tess != 0 || lane_spills_part() == 0 {
+        return Default::default();
+    }
+    crate::lanespill::slots(code, spec.wave64, ((spec.cs_rsrc2 >> 15) & 0x1FF) * 512)
 }
 
 /// Whether every lane of the workgroup is on when the program starts: compute, but for a
@@ -8493,7 +8582,7 @@ fn scalar_write(i: &Inst, r: u16, neighbour: bool) -> bool {
     let wide = |n: &str| if n.ends_with("_b64") || n.ends_with("_u64") || n.ends_with("_i64") || n == "s_bitreplicate_b64_b32" { 2 } else { 1 };
     match i.enc {
         Enc::Sop1 if name.starts_with("s_movreld") => true,
-        Enc::Sop1 | Enc::Sop2 | Enc::Sopk => hits(i.sdst(), wide(name)) || name.contains("saveexec") && r >= crate::OP_EXEC_LO,
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk => hits(i.sdst(), wide(name)) || (name.contains("saveexec") || name.contains("wrexec")) && r >= crate::OP_EXEC_LO,
         Enc::Smem => {
             let n = if matches!(name, "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup") { 2 } else { [("x16", 16), ("x8", 8), ("x4", 4), ("x2", 2)].iter().find(|(s, _)| name.ends_with(s)).map_or(1, |x| x.1) };
             (name.starts_with("s_load") || name.starts_with("s_buffer_load") || name.starts_with("s_mem") || name == "s_get_waveid_in_workgroup") && hits(i.sdst(), n)
@@ -11314,11 +11403,93 @@ pub(crate) mod tests {
         let scopes = barrier_scopes(&pairs.spirv);
         assert!(scopes.len() > 2 && scopes.iter().all(|&s| s == spirv::Scope::Workgroup as u32), "{scopes:?}");
         spirv_val(&pairs.spirv).unwrap();
+        // A compare whose mask only its lanes read (v_cndmask) takes no round of the pair; one whose
+        // mask a scalar counts takes one.
+        let rounds = |more: &[u32]| {
+            let mut c = words.to_vec();
+            let end = c.pop().unwrap();
+            c.extend(more);
+            c.push(end);
+            let c = crate::decode_program(&c).unwrap();
+            let t = translate(&c, &crate::analysis::analyze(&c, 12, 0), &spec).unwrap();
+            assert!(t.pair_waves, "{:?}", t.warnings);
+            spirv_val(&t.spirv).unwrap();
+            barrier_scopes(&t.spirv).len()
+        };
+        // v_cmp_lt_f32 vcc, v0, v1 ; v_cndmask_b32 v2, v0, v1, vcc ; s_bcnt1_i32_b64 s5, vcc
+        assert_eq!(rounds(&[0x7C02_0300, 0x0204_0300]), rounds(&[]));
+        assert_eq!(rounds(&[0x7C02_0300, 0x0204_0300, 0xBE85_106A]), rounds(&[]) + 1);
         // Not where a wave would be cut: a workgroup of 96 keeps the masks of one bit, reported.
         let mut odd = spec.clone();
         odd.cs_local_size = [96, 1, 1];
         let cut = translate(&code, &plan, &odd).unwrap();
         assert!(!cut.pair_waves && cut.warnings.iter().any(|w| w.contains("not as pairs of subgroups: a wave that is not whole")), "{:?}", cut.warnings);
+    }
+
+    /// A single wave that uses LDS only for its lanes' own spills has no workgroup memory and no
+    /// barrier, and does not run in lockstep for it; two waves, which share the slots, keep both.
+    #[test]
+    fn a_waves_spills_are_private() {
+        use crate::asm::{Asm, Src::*};
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", crate::OP_M0, I(0));
+        a.vop1("v_mov_b32", 2, I(1));
+        a.ds("ds_write_addtid_b32", 0, 0, 2, 0, 0);
+        a.ds("ds_write_addtid_b32", 0, 0, 2, 0, 128);
+        a.ds("ds_read_addtid_b32", 3, 0, 0, 0, 0);
+        a.end();
+        let code = crate::decode_program(&a.words()).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = cs_spec([32, 1, 1]);
+        spec.wave64 = false;
+        spec.pair_waves = true;
+        spec.cs_rsrc2 = 1 << 15;
+        let shared = |o: &Output| {
+            let m = rspirv::dr::load_words(&o.spirv).unwrap();
+            m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Variable && i.operands[0] == Operand::StorageClass(StorageClass::Workgroup)).count()
+        };
+        let one = translate(&code, &plan, &spec).unwrap();
+        assert!(!one.lockstep, "{:?}", one.warnings);
+        assert_eq!((barrier_scopes(&one.spirv), shared(&one)), (vec![], 0));
+        spirv_val(&one.spirv).unwrap();
+        spec.cs_local_size = [64, 1, 1];
+        let two = translate(&code, &plan, &spec).unwrap();
+        assert!(shared(&two) > 0 && !barrier_scopes(&two.spirv).is_empty());
+    }
+
+    /// Where no backend asks for private spills (`lane_spills_part` 0: Vulkan), a single wave's
+    /// spills stay in workgroup memory, ordered as any LDS access, and LDS keeps it in lockstep.
+    #[test]
+    fn a_waves_spills_stay_memory_where_not_asked_for() {
+        use crate::asm::{Asm, Src::*};
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", crate::OP_M0, I(0));
+        a.vop1("v_mov_b32", 2, I(1));
+        a.ds("ds_write_addtid_b32", 0, 0, 2, 0, 0);
+        a.ds("ds_write_addtid_b32", 0, 0, 2, 0, 128);
+        a.ds("ds_read_addtid_b32", 3, 0, 0, 0, 0);
+        a.end();
+        let code = crate::decode_program(&a.words()).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = cs_spec([32, 1, 1]);
+        spec.wave64 = false;
+        spec.cs_rsrc2 = 1 << 15;
+        let shared = |o: &Output| {
+            let m = rspirv::dr::load_words(&o.spirv).unwrap();
+            m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Variable && i.operands[0] == Operand::StorageClass(StorageClass::Workgroup)).count()
+        };
+        let with = |part: u32| {
+            LANE_SPILLS_HERE.with(|c| c.set(Some(part)));
+            let o = translate(&code, &plan, &spec);
+            LANE_SPILLS_HERE.with(|c| c.set(None));
+            let o = o.unwrap();
+            spirv_val(&o.spirv).unwrap();
+            (o.lockstep, shared(&o) > 0, !barrier_scopes(&o.spirv).is_empty())
+        };
+        // What a backend that asks for nothing gets.
+        assert_eq!(LANE_SPILLS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(with(0), (true, true, true));
+        assert_eq!(with(2), (false, false, false));
     }
 
     /// A single wave whose mask is read whole needs no workgroup barrier or memory where the
@@ -15902,6 +16073,99 @@ pub(crate) mod tests {
             i += ((out.spirv[i] >> 16) as usize).max(1);
         }
         assert_eq!(mins, 1, "{:?}", out.warnings);
+    }
+
+    #[test]
+    fn wave32_pixel_reduction_waits_preserve_dead_scc_proof() {
+        use crate::asm::Asm;
+        let source = crate::wavered::tests::MIN32;
+        // The last two instructions overwrite SCC, then finish. Put waits before that write.
+        let split = source.len() - 2;
+        let count = |words: &[u32]| {
+            let code = crate::decode_program(words).unwrap();
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let spec = Spec {
+                wave64: false,
+                ..ps_spec(&[])
+            };
+            let out = translate(&code, &plan, &spec).unwrap();
+            let mut at = 5;
+            let mut reductions = 0;
+            while at < out.spirv.len() {
+                reductions +=
+                    ((out.spirv[at] & 0xffff) == spirv::Op::GroupNonUniformUMin as u32) as u32;
+                at += (out.spirv[at] >> 16) as usize;
+            }
+            reductions
+        };
+        let mut gap = Asm::new();
+        gap.sopp("s_waitcnt", 0);
+        gap.sopp("s_nop", 0);
+        let mut words = source[..split].to_vec();
+        words.extend(gap.words());
+        words.extend_from_slice(&source[split..]);
+        assert_eq!(
+            count(&words),
+            1,
+            "a wait before SCC is overwritten must not lose the reduction"
+        );
+        let mut branch = Asm::new();
+        branch.sopp("s_waitcnt", 0);
+        branch.sopp("s_cbranch_scc0", 1);
+        let mut words = source[..split].to_vec();
+        words.extend(branch.words());
+        words.extend_from_slice(&source[split..]);
+        assert_eq!(
+            count(&words),
+            0,
+            "a real read of the minimum's SCC must still refuse replacement"
+        );
+    }
+
+    fn reduction_scc_gap(name: &str, immediate: u16) -> bool {
+        use crate::asm::{Asm, Src::*};
+        let source = crate::wavered::tests::MIN32;
+        let split = source.len() - 2;
+        let mut gap = Asm::new();
+        gap.sopp(name, immediate);
+        if name == "s_clause" {
+            // A valid two-instruction VMEM clause, with destinations outside the reduction.
+            gap.mubuf("buffer_load_dword", 120, 0, 16, I(0), 0, false, false);
+            gap.mubuf("buffer_load_dword", 121, 0, 16, I(0), 4, false, false);
+        }
+        let mut words = source[..split].to_vec();
+        words.extend(gap.words());
+        words.extend_from_slice(&source[split..]);
+        let code = crate::decode_program(&words).unwrap();
+        let section = crate::wavered::find(&code, false)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(section.op, crate::wavered::RedOp::MinU);
+        let hint = &code[section.result + 1];
+        assert_eq!(hint.base_name(), Some(name));
+        assert!(!crate::uniform::writes_scc(hint));
+        result_scc_ok(&code, &section)
+    }
+    #[test]
+    fn reduction_scc_scan_crosses_instruction_prefetch() {
+        assert!(reduction_scc_gap("s_inst_prefetch", 0));
+    }
+    #[test]
+    fn reduction_scc_scan_crosses_memory_clause() {
+        assert!(reduction_scc_gap("s_clause", 1));
+    }
+    #[test]
+    fn reduction_scc_scan_crosses_dependency_wait() {
+        assert!(reduction_scc_gap("s_waitcnt_depctr", 0xffff));
+    }
+    #[test]
+    fn integer_reduction_scc_scan_crosses_round_mode() {
+        assert!(reduction_scc_gap("s_round_mode", 0));
+    }
+    #[test]
+    fn integer_reduction_scc_scan_crosses_denorm_mode() {
+        assert!(reduction_scc_gap("s_denorm_mode", 0));
     }
 
     /// A wave64 pixel program reading lane 63 of a lane-dependent VGPR (v_readlane_b32 s4, v0, 63;

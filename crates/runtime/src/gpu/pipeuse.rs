@@ -81,7 +81,13 @@ thread_local! {
 pub fn set_path(store: &std::path::Path) {
     let mut name = store.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(".used");
-    let _ = PATH.set(store.with_file_name(name));
+    if PATH.set(store.with_file_name(name)).is_ok() {
+        // (Opened here, not at the first question about a past use: a session whose store is empty
+        // asks none, and none of its uses were written: GTA VI's first 45 minutes, 2026-12-29.)
+        let _ = std::thread::Builder::new().name("pipe-uses-open".into()).spawn(|| {
+            state();
+        });
+    }
 }
 
 fn keep_sessions() -> u64 {
@@ -228,9 +234,9 @@ pub fn recent(key: u64) -> bool {
     here
 }
 
-/// A draw or dispatch used the pipeline of `key`.
+/// A draw or dispatch used the pipeline of `key`; `first` is called at its first use this session.
 #[inline]
-pub fn note(key: u64) {
+pub fn note_with(key: u64, first: impl FnOnce()) {
     let world = WORLD.load(Ordering::Relaxed);
     if HERE.with(|h| {
         let h = h.borrow();
@@ -238,11 +244,13 @@ pub fn note(key: u64) {
     }) {
         return;
     }
-    note_slow(key, world);
+    if note_slow(key, world) {
+        first();
+    }
 }
 
 #[cold]
-fn note_slow(key: u64, world: u64) {
+fn note_slow(key: u64, world: u64) -> bool {
     HERE.with(|h| {
         let mut h = h.borrow_mut();
         if h.0 != world {
@@ -252,15 +260,18 @@ fn note_slow(key: u64, world: u64) {
     });
     // Keep insertion and enqueue in one order across recording threads.
     let mut noted = NOTED.lock();
-    let first = noted.get_or_insert_with(HashSet::new).insert((key, world));
+    let noted = noted.get_or_insert_with(HashSet::new);
+    let first = noted.insert((key, world));
     if first {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         PENDING.lock().push((key, world));
     }
+    first
 }
 
 /// Appends the keys used since the last flush.
-fn flush() {
+pub fn flush() {
+    super::precompile::used::flush();
     let keys = std::mem::take(&mut *PENDING.lock());
     if keys.is_empty() {
         return;

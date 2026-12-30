@@ -205,7 +205,7 @@ fn coordinate() {
         if objects > 0 && quiet.is_some_and(|q| q >= QUIET) && super::hal::ready() && super::fixedva::settled() {
             // This takes just the newly handed-over objects, including graphics pairs whose
             // other stage arrived earlier. Inventory analysis never runs on the vblank thread.
-            let jobs = super::before_play::build_list();
+            let (jobs,later)=split_inventory(super::before_play::build_list());
             if !jobs.is_empty() {
                 let pause = is_set(objects, jobs.len());
                 let mut b = work.0.lock();
@@ -242,6 +242,8 @@ fn coordinate() {
                 work.1.notify_all();
                 if pause { super::compile::pause_began(); }
             }
+            // Start the low-priority lane only after the held set is decided.
+            if !later.is_empty(){defer_unlisted(later);}
         }
         {
             let mut b = work.0.lock();
@@ -272,6 +274,69 @@ fn coordinate() {
     work.0.lock().paused = false;
     release_clock();
     work.1.notify_all();
+}
+
+pub(super) fn split_inventory(jobs:Vec<super::before_play::Ahead>)->(Vec<super::before_play::Ahead>,Vec<super::before_play::Ahead>) {
+    jobs.into_iter().partition(|a|!a.background_only())
+}
+
+struct Later {
+    jobs:Mutex<VecDeque<super::before_play::Ahead>>,
+    wake:Condvar,
+    disabled:AtomicBool,
+}
+static LATER:std::sync::OnceLock<std::sync::Arc<Later>>=std::sync::OnceLock::new();
+
+fn low_priority()->bool {
+    #[cfg(target_os="linux")]
+    { unsafe {libc::setpriority(libc::PRIO_PROCESS,0,10)==0} }
+    #[cfg(not(target_os="linux"))]
+    {
+        use crate::platform::os::Win32::System::Threading::{GetCurrentThread,SetThreadPriority,THREAD_PRIORITY_LOWEST};
+        unsafe {SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_LOWEST)!=0}
+    }
+}
+
+fn defer_unlisted(jobs:Vec<super::before_play::Ahead>) {
+    let queue=LATER.get_or_init(|| {
+        let queue=std::sync::Arc::new(Later{jobs:Mutex::new(VecDeque::new()),wake:Condvar::new(),disabled:AtomicBool::new(false)});
+        let worker=queue.clone();
+        if let Err(e)=crate::thread::spawn_host("gpu-prep-later",8<<20,Box::new(move||{
+            crate::log::set_thread_name("gpu-prep-later");
+            crate::exception::arm_watch_current_thread(false);
+            if !low_priority(){
+                let mut jobs=worker.jobs.lock();worker.disabled.store(true,Ordering::Release);jobs.clear();
+                crate::warn!("unlisted shader guesses: low priority unavailable; left to first use");
+                return;
+            }
+            loop {
+                let job={
+                    let mut jobs=worker.jobs.lock();
+                    loop {
+                        if super::shutting_down(){return;}
+                        let free=super::compile::available_memory();
+                        let eligible=!held() && !super::shaderpause::recording_demand();
+                        let at=eligible.then(||jobs.iter().position(|a|admits(0,0,reservation(a.words),free,1))).flatten();
+                        if let Some(at)=at {break jobs.remove(at).unwrap();}
+                        worker.wake.wait_for(&mut jobs,POLL);
+                    }
+                };
+                let (kind,key)=job.fingerprint();
+                let trace=super::buildtrace::begin("job-guess",kind,key,job.words);
+                let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||super::before_play::build(&job,|_|{})));
+                drop(trace);
+            }
+        })){
+            queue.disabled.store(true,Ordering::Release);
+            crate::warn!("unlisted shader guesses: no background worker ({e}); left to first use");
+        }
+        queue
+    });
+    let mut pending=queue.jobs.lock();
+    if queue.disabled.load(Ordering::Acquire){return;}
+    pending.extend(jobs);
+    pending.make_contiguous().sort_by_key(|a|a.order());
+    queue.wake.notify_one();
 }
 
 fn spawn_worker(work: &std::sync::Arc<Work>, threads: usize, n: usize) -> bool {
@@ -320,7 +385,12 @@ fn worker(work: &Work, threads: usize, number: usize) {
             }
         };
         let (kind, key) = job.fingerprint();
-        let trace = super::buildtrace::begin(if job.why == super::before_play::Why::Second { "job-secondary" } else { "job-primary" }, kind, key, job.words);
+        let phase=match job.why {
+            super::before_play::Why::Recorded=>"job-recorded",
+            super::before_play::Why::Guess|super::before_play::Why::BackgroundGuess=>"job-guess",
+            super::before_play::Why::Second=>"job-secondary",
+        };
+        let trace = super::buildtrace::begin(phase, kind, key, job.words);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::before_play::build(&job, |more| {
             let mut b = work.0.lock();
             b.total += more.len();
