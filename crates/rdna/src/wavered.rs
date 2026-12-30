@@ -512,7 +512,7 @@ fn restored_widening(
 /// lane the saved EXEC has off, as with the saved EXEC itself (a subset of the lanes, such as
 /// those still to visit).
 fn within_exec(code: &[Inst], k: usize, m: u16, wave64: bool) -> bool {
-    let starts = crate::translate::block_starts(code);
+    let starts = joins(code);
     if m > 104 && m != OP_VCC_LO && (wave64 || m != OP_VCC_LO + 1) {
         return false;
     }
@@ -540,6 +540,25 @@ fn within_exec(code: &[Inst], k: usize, m: u16, wave64: bool) -> bool {
     false
 }
 
+/// Where control may come from somewhere else than the instruction before: branch targets, and what
+/// follows a jump or an end. (A block that starts after a conditional branch no other jump leads to
+/// is entered from that branch alone: what held before it holds in the block.)
+fn joins(code: &[Inst]) -> std::collections::BTreeSet<u32> {
+    let mut starts = crate::translate::block_starts(code);
+    let mut targets: std::collections::BTreeSet<u32> = code.iter().filter_map(|i| i.branch_target()).collect();
+    // (Calls, returns and computed jumps lead there too.)
+    if let Some(f) = crate::pcflow::PcFlow::of(code) {
+        targets.extend(f.starts);
+    }
+    for w in code.windows(2) {
+        let falls = w[0].enc == Enc::Sopp && w[0].branch_target().is_some() && w[0].base_name() != Some("s_branch");
+        if falls && !targets.contains(&w[1].pc) {
+            starts.remove(&w[1].pc);
+        }
+    }
+    starts
+}
+
 /// The mask the instruction at `k` saves EXEC in, if it turns every lane on.
 fn widens(code: &[Inst], k: usize, wave64: bool) -> Option<u16> {
     let i = &code[k];
@@ -555,7 +574,7 @@ fn widens(code: &[Inst], k: usize, wave64: bool) -> Option<u16> {
 /// Whether the mask at `s` holds EXEC before `code[k]`: earlier in the block, EXEC was
 /// moved from it or it from EXEC, and neither changed after.
 fn equals_exec(code: &[Inst], k: usize, s: u16, wave64: bool) -> bool {
-    let starts = crate::translate::block_starts(code);
+    let starts = joins(code);
     let mut j = k;
     while j > 0 {
         j -= 1;
@@ -1217,6 +1236,34 @@ pub(crate) mod tests {
         let code2 = crate::decode_program(&w2).unwrap();
         assert_eq!(code2[0].base_name(), Some("s_mov_b64"));
         assert!(find(&code2, true).is_empty());
+    }
+
+    /// Assassin's Creed Black Flag's terrain material loop: `s_mov_b64 exec, s26` ends the block
+    /// before, and an `s_cbranch_execz` out of the loop stands between it and the widening. The
+    /// block is entered from that branch alone, so s26 is still EXEC there; with a jump from
+    /// elsewhere to the block, nothing is known of s26.
+    #[test]
+    fn finds_a_wave_min_after_a_branch_out_of_the_loop() {
+        let tail = [
+            0x361404FF, 0x000000FF, 0xD553000B, 0x04261708, 0xBEEA281A, 0xD501000D, 0x001A16C1, 0x261A1AFA, 0xFF01110D, 0x261A1AFA, 0xFF01120D, 0x261A1AFA, 0xFF01140D, 0x261A1AFA,
+            0xFF01180D, 0xD778100C, 0x0305830D, 0x261A190D, 0xBEFE046A, 0xD7600006, 0x00013F0D, 0xD7600007, 0x00017F0D, 0x83880706, 0x7D8A16F9, 0x06868608, 0xBF810000,
+        ];
+        // [s_branch / s_nop], s_mov_b64 exec, s26; s_cbranch_execz (to the end); s_and_b64 s6, s26, s24
+        let program = |first: u32| {
+            let mut w = vec![first, 0xBEFE_041A, 0xBF88_0000 | (tail.len() as u32), 0x8786_181A];
+            w.extend(tail);
+            crate::decode_program(&w).unwrap()
+        };
+        let code = program(0xBF80_0000);
+        assert_eq!((code[1].base_name(), code[2].base_name(), code[3].base_name()), (Some("s_mov_b64"), Some("s_cbranch_execz"), Some("s_and_b64")));
+        let secs = find(&code, true);
+        assert_eq!(secs.len(), 1, "{:x?}", refusals(&code, true));
+        assert_eq!((secs[0].op, secs[0].dst), (RedOp::MinU, 8));
+        assert!(partials_dead(&code, &secs[0]));
+        // (s_cbranch_scc1 to the s_and_b64.)
+        let code = program(0xBF85_0002);
+        assert_eq!(code[0].branch_target(), Some(code[3].pc));
+        assert!(find(&code, true).is_empty());
     }
 
     #[test]
