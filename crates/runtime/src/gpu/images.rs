@@ -111,15 +111,31 @@ pub fn lookup_gens() -> [u64; 2] {
     [LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire), GPU_IMAGES_GEN.load(std::sync::atomic::Ordering::Acquire)]
 }
 
-/// Generations of the images by address (4,096 buckets): a bucket moves when an image at an
+/// Generations of the images by address (65,536 buckets): a bucket moves when an image at an
 /// address in it is added or removed (`map_insert`, `map_remove`) or a depth plane's newer image
 /// changes (`depth_side_changed`). With GPU_IMAGES_GEN they hold
 /// what a T#'s lookup finds (`Images::lookup` looks at its own address, and at another only
 /// through the GPU-written images' stencil aliases).
-static BASE_GENS: [std::sync::atomic::AtomicU32; 4096] = [const { std::sync::atomic::AtomicU32::new(0) }; 4096];
+///
+/// So many (256 KiB) that a change seldom outdates what is kept of another address: with 4,096, a
+/// list of 50 textures shares a bucket with one of 50 changes a frame (GTA VI's films) in nearly
+/// half of all frames, by chance alone.
+static BASE_GENS: [std::sync::atomic::AtomicU32; 1 << BASE_GEN_BITS] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 << BASE_GEN_BITS];
+const BASE_GEN_BITS: u32 = 16;
 
 fn base_gen(base: u64) -> &'static std::sync::atomic::AtomicU32 {
-    &BASE_GENS[((base >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize]
+    &BASE_GENS[((base >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BASE_GEN_BITS)) as usize]
+}
+
+/// Addresses as textures have them (4, 64 and 256 KiB apart, in four places of memory) spread over
+/// the generations as by chance: few share one.
+#[test]
+fn few_addresses_share_a_generation() {
+    for step in [0x1000u64, 0x1_0000, 0x4_0000] {
+        let at: std::collections::HashSet<usize> = (0..4096u64).map(|i| base_gen(0x10_0000_0000 + i % 4 * 0x4000_0000 + i / 4 * step) as *const _ as usize).collect();
+        // (4,096 thrown into 65,536 by chance: some 3,970.)
+        assert!(at.len() > 3_800, "{step:#x} apart: {} of 4096", at.len());
+    }
 }
 
 /// What reads of the depth plane at `base` find changed (`Images::newer_depth`).
