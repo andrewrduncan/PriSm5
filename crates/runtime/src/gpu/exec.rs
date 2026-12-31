@@ -13107,6 +13107,42 @@ fn args_reach(a: u64, n: u64) -> bool {
     a % 4 == 0 && !super::homes::overlaps(a, n) && if args_in_place() { span(a, n).is_some_and(|(_, s, e)| s <= a && a + n <= e) } else { super::fe2::in_span(a, n) }
 }
 
+/// The indices (of `size` bytes) a draw can be given from `base` when only the GPU knows which it
+/// takes: of the `count` stated, those before the mapped run's end (`run`, as `mapped_short` tells
+/// it); None when there are none. The console reads only the indices drawn, so a title may state
+/// more than it maps.
+fn indices_mapped(base: u64, size: u32, count: u32, run: Option<Option<u64>>) -> Option<u32> {
+    let n = match run {
+        None => count as u64,
+        Some(end) => end?.saturating_sub(base) / size.max(1) as u64,
+    };
+    Some(n.min(count as u64) as u32).filter(|&n| n != 0)
+}
+
+/// `indices_mapped` by the guest's mappings now; None also when no import holds them where the
+/// draw would bind one: the CPU reads the record then, and binds the draw's own indices.
+pub fn index_room(base: u64, size: u32, count: u32) -> Option<u32> {
+    if !super::tune::index_room() {
+        return Some(count);
+    }
+    let bytes = |n: u32| n as u64 * size as u64;
+    let n = indices_mapped(base, size, count, mapped_short(base, base.saturating_add(bytes(count))))?;
+    (!args_in_place() || span(base, bytes(n)).is_some()).then_some(n)
+}
+
+#[test]
+fn a_draw_binds_the_indices_that_are_mapped() {
+    let (base, mib) = (0x10_bdc0_0000u64, 1u64 << 20);
+    // Mapped whole; half of it; not at all; less than one index.
+    assert_eq!(indices_mapped(base, 2, 1 << 28, None), Some(1 << 28));
+    assert_eq!(indices_mapped(base, 2, 1 << 28, Some(Some(base + 256 * mib))), Some(1 << 27));
+    assert_eq!(indices_mapped(base, 4, 1 << 28, Some(Some(base + 256 * mib))), Some(1 << 26));
+    assert_eq!(indices_mapped(base, 2, 1 << 28, Some(None)), None);
+    assert_eq!(indices_mapped(base, 2, 8, Some(Some(base + 1))), None);
+    // A run that goes on past the buffer gives no more than it states.
+    assert_eq!(indices_mapped(base, 2, 100, Some(Some(base + mib))), Some(100));
+}
+
 /// Records (plain; `indexed`: those too) wholly outside the mirror, with no wrap or partial overlap.
 fn buffer_args_range(a: u64, n: u64, indexed: bool) -> bool {
     (n == 16 || indexed && n == 20) && a >= 1 << 16 && a % 4 == 0
@@ -22968,6 +23004,9 @@ impl Exec {
         *n += 1;
         if *n == 1 {
             crate::warn!("gpu[{}]: {msg}", self.name);
+        } else if *n >= 1024 && n.is_power_of_two() {
+            // (Said once, a draw lost every frame looked like one lost: Edward's face, 2026-12-31.)
+            crate::warn!("gpu[{}]: {n} times now: {msg}", self.name);
         }
     }
 

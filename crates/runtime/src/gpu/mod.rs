@@ -353,7 +353,7 @@ pub mod tune {
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "hole_rebuild", env: "DS_HOLE_REBUILD", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_294", env: "DS_RESERVED_294", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "index_room", env: "DS_INDEX_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "seam_note", env: "DS_SEAM_NOTE", default: 1, value: AtomicU64::new(UNSET) },
@@ -455,6 +455,14 @@ pub mod tune {
     #[inline]
     pub fn draw_args_gpu() -> bool {
         get(DRAW_ARGS_GPU) != 0
+    }
+
+    /// A draw whose record the GPU reads binds its index buffer as far as the title has mapped it
+    /// (`exec::index_room`; 0: by its stated size, and the draw is lost when that goes past the
+    /// mapping: Black Flag states 512 MiB for a pool of 256, and Edward's face was missing in some
+    /// close-ups, 2026-12-31).
+    pub fn index_room() -> bool {
+        get(295) != 0
     }
 
     /// Indirect records outside the mirror are read from their producer's published buffer
