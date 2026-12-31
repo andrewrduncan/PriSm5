@@ -35,6 +35,32 @@ pub fn give_back() {
     }
 }
 
+/// The bytes the heap gave for the live block at `p`, of which `size` were asked for (`heapsites`):
+/// mimalloc's block; with another heap what was asked for.
+pub fn given(p: *mut u8, size: usize) -> usize {
+    #[cfg(windows)]
+    if MODE.load(Ordering::Acquire) == MIMALLOC {
+        unsafe extern "C" {
+            fn mi_usable_size(p: *const u8) -> usize;
+        }
+        return unsafe { mi_usable_size(p) };
+    }
+    let _ = p;
+    size
+}
+
+/// Whether `[lo, hi)` holds one of mimalloc's pages in use (`heapsites`: the allocation around it
+/// is then the heap's; its own count of what it has committed runs away from Windows' in GTA VI:
+/// 7.1 GiB said, with two of its 1 GiB areas there).
+#[cfg(windows)]
+pub fn has_page(lo: u64, hi: u64) -> bool {
+    unsafe extern "C" {
+        fn mi_is_in_heap_region(p: *const u8) -> bool;
+    }
+    // (Its smallest page is 64 KiB, and starts on such a border.)
+    MODE.load(Ordering::Acquire) == MIMALLOC && (lo..hi).step_by(64 << 10).any(|a| unsafe { mi_is_in_heap_region(a as *const u8) })
+}
+
 const UNDECIDED: u8 = 0;
 const MIMALLOC: u8 = 1;
 const SYSTEM: u8 = 2;
@@ -64,6 +90,10 @@ fn decide() -> u8 {
             SYSTEM_FOR_RANGE.store(true, Ordering::Relaxed);
         }
         let m = if env_is_system() || for_range { SYSTEM } else { MIMALLOC };
+        #[cfg(windows)]
+        if m == MIMALLOC && crate::mem::env_is("DS_HEAP_ON_DEMAND", "1") {
+            commit_on_demand();
+        }
         MODE.store(m, Ordering::Release);
         return m;
     }
@@ -75,6 +105,24 @@ fn decide() -> u8 {
         std::hint::spin_loop();
     }
 }
+
+/// `DS_HEAP_ON_DEMAND=1`: mimalloc commits its pages piece by piece as blocks are taken from them,
+/// before its first allocation. By default it commits each whole (64 KiB, 512 KiB or 4 MiB, one or
+/// more for every block size of every thread): in GTA VI it held 6.9 GiB of Windows' commit with
+/// 2.5 GiB in live blocks (2026-12-31).
+#[cfg(windows)]
+fn commit_on_demand() {
+    unsafe extern "C" {
+        fn mi_option_set(option: i32, value: std::ffi::c_long);
+    }
+    /// `mi_option_page_commit_on_demand` (mimalloc v3's `mi_option_t`).
+    const PAGE_COMMIT_ON_DEMAND: i32 = 40;
+    unsafe { mi_option_set(PAGE_COMMIT_ON_DEMAND, 1) };
+    ON_DEMAND.store(true, Ordering::Relaxed);
+}
+
+/// mimalloc commits its pages as they are used (`commit_on_demand`).
+static ON_DEMAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `DS_ALLOC=system` (read without allocating).
 fn env_is_system() -> bool {
@@ -89,6 +137,7 @@ pub fn name() -> &'static str {
     match MODE.load(Ordering::Acquire) {
         SYSTEM if SYSTEM_FOR_RANGE.load(Ordering::Relaxed) => "Windows heap (the guest range was held at the first allocation, reserved later: slower)",
         SYSTEM => "Windows heap (DS_ALLOC=system)",
+        _ if ON_DEMAND.load(Ordering::Relaxed) => "mimalloc (its pages committed as used, DS_HEAP_ON_DEMAND=1)",
         _ => "mimalloc",
     }
 }

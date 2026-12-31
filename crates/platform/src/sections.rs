@@ -39,9 +39,27 @@ pub fn alias_slots() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         let default = if cfg!(any(target_os = "linux", target_os = "macos")) { 8 } else { 3 };
-        std::env::var("DS_ALIAS_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| (1..=ALIAS_SLOTS_MAX).contains(n)).unwrap_or(default)
+        env_digit("DS_ALIAS_SLOTS").filter(|n| (1..=ALIAS_SLOTS_MAX).contains(n)).unwrap_or(default)
     })
 }
+
+/// Environment variable `name` (ASCII) when it is one digit, read without allocating:
+/// `alias_slots` is first asked while the first heap allocation reserves the guest range on
+/// Windows, and an allocation there waited for itself without end (`DS_SECTIONS=1`, 2026-12-31).
+fn env_digit(name: &str) -> Option<usize> {
+    use crate::os::Win32::System::Environment::GetEnvironmentVariableW;
+    let mut n = [0u16; 64];
+    if name.len() >= n.len() {
+        return None;
+    }
+    for (d, c) in n.iter_mut().zip(name.bytes()) {
+        *d = c as u16;
+    }
+    let mut v = [0u16; 4];
+    let len = unsafe { GetEnvironmentVariableW(n.as_ptr(), v.as_mut_ptr(), v.len() as u32) };
+    (len == 1).then(|| char::from_u32(v[0] as u32)?.to_digit(10).map(|d| d as usize)).flatten()
+}
+
 const ALIAS_BASE_DELTA: u64 = 0x900_0000_0000;
 /// Where macOS keeps a gap between the slots: the guest range's view for relocated windows
 /// (`guestspace::init`) lies at a power of two, and 64 TiB is the only one the slots leave.
@@ -1504,6 +1522,16 @@ mod tests {
         SectionHooks {
             query: |a| vm::query(a, #[cfg(unix)] |_, end| (end, false)),
             warn: |message| eprintln!("{message}"),
+        }
+    }
+
+    /// The alias slots' variable, read as the environment has it.
+    #[test]
+    fn a_digit_is_read_from_the_environment() {
+        assert_eq!(env_digit("PRISM5_NO_SUCH_VARIABLE"), None);
+        for (text, want) in [("5", Some(5)), ("12", None), ("x", None), ("", None)] {
+            unsafe { std::env::set_var("PRISM5_TEST_DIGIT", text) };
+            assert_eq!(env_digit("PRISM5_TEST_DIGIT"), want, "{text:?}");
         }
     }
 

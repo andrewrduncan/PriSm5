@@ -110,7 +110,7 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
             report_huge_alloc(l.size());
         }
         let p = unsafe { heap::HostAlloc.alloc(l) };
-        if heapsites::tracked(l.size()) {
+        if heapsites::tracked_at(p, l.size()) {
             heapsites::note_alloc(p, l.size());
         }
         p
@@ -120,14 +120,14 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
             report_huge_alloc(l.size());
         }
         let p = unsafe { heap::HostAlloc.alloc_zeroed(l) };
-        if heapsites::tracked(l.size()) {
+        if heapsites::tracked_at(p, l.size()) {
             heapsites::note_alloc(p, l.size());
         }
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
-        if heapsites::tracked(l.size()) {
-            heapsites::note_free(p);
+        if heapsites::tracked_at(p, l.size()) {
+            heapsites::note_free(p, l.size());
         }
         unsafe { heap::HostAlloc.dealloc(p, l) }
     }
@@ -135,11 +135,11 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
         if new_size > HUGE_ALLOC {
             report_huge_alloc(new_size);
         }
-        if heapsites::tracked(l.size()) {
-            heapsites::note_free(p);
+        if heapsites::tracked_at(p, l.size()) {
+            heapsites::note_free(p, l.size());
         }
         let q = unsafe { heap::HostAlloc.realloc(p, l, new_size) };
-        if heapsites::tracked(new_size) {
+        if heapsites::tracked_at(q, new_size) {
             heapsites::note_alloc(q, new_size);
         }
         q
