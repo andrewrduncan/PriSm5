@@ -13858,7 +13858,7 @@ pub static CLEARED_READS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync
 pub static APPLIED_FILLS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The metadata blocks with a fill kept so, the address of the image it was applied to, the frame
-/// of that and the image's format, by `filled_slot`'s hash: a target's bind looks for one without the cache's lock. A block another
+/// of that and the image's `applied_shape`, by `filled_slot`'s hash: a target's bind looks for one without the cache's lock. A block another
 /// displaced is not found by a target (a read asks the cache itself).
 static APPLIED_AT: [[std::sync::atomic::AtomicU64; 4]; 256] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 256];
 
@@ -13947,9 +13947,34 @@ pub fn written_after_clears(keys: &[ImageKey]) {
 /// takes the metadata block: at another address, or at the same one in another format. The second
 /// is a title's reuse of one surface and its metadata within a frame: a blurred light drawn as
 /// 11-11-10, then the block filled and strands blended into it as four halves. The parallel run's
-/// start gave the fill to the first, and the strands were drawn over the old light.
-fn other_image(by: (u64, i32), to: (u64, i32)) -> bool {
-    by.0 != to.0 || (by.1 != to.1 && super::tune::applied_fills_in_place())
+/// start gave the fill to the first, and the strands were drawn over the old light. Or in another
+/// size: a title that changes its render size fills the depth surface's HTILE and then binds the
+/// surface at the new size for the first time. The fill was applied to the image of the old size,
+/// and the new one was tested against depth from before: one picture with nothing drawn in it.
+/// (Address and `applied_shape` of each.)
+fn other_image(by: (u64, u64), to: (u64, u64)) -> bool {
+    let formats = by.1 as u32 != to.1 as u32;
+    let sizes = by.1 >> 32 != to.1 >> 32;
+    by.0 != to.0 || (formats && super::tune::applied_fills_in_place()) || (sizes && super::tune::applied_fills_sizes())
+}
+
+/// An image's format (low half) and size (width, then height, 16 bits each) as `other_image`
+/// compares them.
+fn applied_shape(k: &ImageKey) -> u64 {
+    k.format.as_raw() as u32 as u64 | (k.width as u64 & 0xFFFF) << 32 | (k.height as u64 & 0xFFFF) << 48
+}
+
+#[test]
+fn an_image_of_another_size_or_format_is_another_image() {
+    let k = |base, width, height, format| ImageKey { base, format, width, height, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
+    let shape = |k: ImageKey| (k.base, applied_shape(&k));
+    let depth = k(0x50_0287_0000, 2560, 1440, hal::Format::D32_SFLOAT_S8_UINT);
+    let small = ImageKey { width: 1920, height: 1080, ..depth };
+    assert_ne!(applied_shape(&depth), applied_shape(&small));
+    assert_ne!(applied_shape(&depth), applied_shape(&ImageKey { width: 1440, height: 2560, ..depth }), "width and height apart");
+    assert_ne!(applied_shape(&depth), applied_shape(&ImageKey { format: hal::Format::D32_SFLOAT, ..depth }));
+    assert!(!other_image(shape(depth), shape(depth)), "itself");
+    assert!(other_image(shape(depth), shape(ImageKey { base: 0x50_0000_0000, ..depth })), "another address, whatever the switch");
 }
 
 /// Whether metadata `meta` may have a fill kept that was applied to another image than `key`
@@ -13957,7 +13982,7 @@ fn other_image(by: (u64, i32), to: (u64, i32)) -> bool {
 pub(super) fn applied_elsewhere(meta: u64, key: &ImageKey) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let s = applied_slot(meta);
-    meta != 0 && s[0].load(Acquire) == meta && other_image((s[1].load(Relaxed), s[3].load(Relaxed) as i32), (key.base, key.format.as_raw())) && super::FRAMES.load(Relaxed).saturating_sub(s[2].load(Relaxed)) <= 1
+    meta != 0 && s[0].load(Acquire) == meta && other_image((s[1].load(Relaxed), s[3].load(Relaxed)), (key.base, applied_shape(key))) && super::FRAMES.load(Relaxed).saturating_sub(s[2].load(Relaxed)) <= 1
 }
 
 /// Guest ranges mapped anew, each with `WRITE_ORDER` then, and that number of the newest one left
@@ -18873,7 +18898,8 @@ impl Images {
                 .values()
                 .find(|v| v.0 == meta && v.3 == 0)
                 .and_then(|v| v.1.map(|w| (w, false)).or(v.2.map(|w| (w, true))))
-                .or_else(|| self.applied_fill(meta, now).map(|f| (f.fill.word, f.fill.doubted))),
+                // (Not a depth surface's: an HTILE word says nothing of a colour.)
+                .or_else(|| self.applied_fill(meta, now).filter(|f| !is_depth(f.by.format)).map(|f| (f.fill.word, f.fill.doubted))),
         }
     }
 
@@ -18902,7 +18928,9 @@ impl Images {
     /// Keeps the fill of `meta`, all of it `word`, that was just applied to `by`.
     fn keep_applied(&mut self, meta: u64, word: u32, by: ImageKey) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
-        if !plain_clear_code(word) || is_depth(by.format) || !super::tune::applied_fills() {
+        // (A depth surface's: its HTILE word, whose ZMASK says cleared.)
+        let clear = if is_depth(by.format) { super::tune::applied_fills_sizes() && htile_clears(word, false).0 } else { plain_clear_code(word) };
+        if !clear || !super::tune::applied_fills() {
             return;
         }
         let now = super::FRAMES.load(Relaxed);
@@ -18916,7 +18944,7 @@ impl Images {
         let s = applied_slot(meta);
         s[1].store(by.base, Relaxed);
         s[2].store(now, Relaxed);
-        s[3].store(by.format.as_raw() as u64, Relaxed);
+        s[3].store(applied_shape(&by), Relaxed);
         s[0].store(meta, Release);
     }
 
@@ -18981,6 +19009,7 @@ impl Images {
         }
         let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(f) = self.applied_recent(meta, now)
+            && !is_depth(f.by.format)
             && plain_clear_code(f.fill.word)
             && Self::key_of(t).is_some_and(|k| clearable(&k, t))
         {
@@ -20247,9 +20276,9 @@ impl Images {
             return false;
         }
         let others: Vec<ImageKey> = self.pending_clears.iter().filter(|(k, v)| **k != key && v.0 == meta && v.3 == 0).map(|(k, _)| *k).collect();
-        let kept = if others.is_empty() && !is_depth(key.format) && !self.pending_clears.contains_key(&key) {
+        let kept = if others.is_empty() && !self.pending_clears.contains_key(&key) {
             let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-            self.applied_recent(meta, now).filter(|f| other_image((f.by.base, f.by.format.as_raw()), (key.base, key.format.as_raw()))).and_then(|_| self.applied_fill(meta, now)).copied()
+            self.applied_recent(meta, now).filter(|f| is_depth(f.by.format) == is_depth(key.format) && other_image((f.by.base, applied_shape(&f.by)), (key.base, applied_shape(&key)))).and_then(|_| self.applied_fill(meta, now)).copied()
         } else {
             None
         };
@@ -20262,6 +20291,12 @@ impl Images {
             }
             stamp_clear(&mut self.clear_stamps, key);
             self.meta_watch.remove(&key);
+            if is_depth(key.format) {
+                self.htile_cleared.filled(meta, htile_bytes(key.width, key.height));
+            }
+            if trace_clears() {
+                crate::info!("trace clears: {:#x} ({:?} {}x{}) takes the fill of its metadata {meta:#x} applied to {:#x} ({}x{}) before", key.base, key.format, key.width, key.height, f.by.base, f.by.width, f.by.height);
+            }
         }
         if others.is_empty() {
             // (Taken, or a target of its own drawn now.)
@@ -28874,6 +28909,58 @@ mod promote_tests {
             assert!(!applied_elsewhere(meta, &k), "case {n}: the next draw is not stopped again");
             exec.resolve_fast_clears(&[k]);
             exec.submit_for("same place test clear");
+            exec.wait_own();
+        }
+        assert!(super::super::tune::set("applied_fills", 1));
+    }
+
+    /// A title changes its render size: the depth surface's HTILE is filled, the start of a parallel
+    /// run applies the clear to the image of the old size, and the surface is bound at the new size
+    /// for the first time. That image starts from the clear too, unless the old one was drawn into
+    /// since; `applied_fills` 3 leaves sizes and depth out, as before.
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run alone under the GPU lock"]
+    fn a_depth_fill_applied_to_the_old_size_still_clears_the_new_one() {
+        crate::mem::reserve_guest_range().unwrap();
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let first = crate::mem::GUEST_BASE + 0x0e00_0000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let mut exec = super::super::exec::Exec::new("new-size-clear").unwrap();
+        // [the switch, the old size drawn into after the fill]
+        for (n, (on, drawn)) in [(1, false), (1, true), (3, false), (2, false), (0, false)].into_iter().enumerate() {
+            assert!(super::super::tune::set("applied_fills", on));
+            let base = first + n as u64 * 0x0100_0000;
+            let meta = base + 0x0080_0000;
+            crate::mem::MEM.lock().map(base, 0x0090_0000, crate::mem::VmaKind::Internal, prot, 0, 0, "new size test").unwrap();
+            let large = Surface { base, format: hal::Format::D32_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None; 2], meta, meta_extent: None, cmask: false, clear: [0, 0], samples: 1 };
+            let small = Surface { width: 192, height: 108, ..large };
+            let before = with(|im| {
+                let k = im.surface_image(&large).unwrap();
+                im.claim_meta(k, meta, [0, 0]);
+                im.note_meta_fill(meta, 0x1000, 0);
+                k
+            });
+            assert!(with(|im| im.clears_pending(&[before])), "the fill finds the old size's image");
+            // A parallel run's start (`Cp::par_plan`).
+            let pending = with(|im| im.pending_clear_keys());
+            exec.resolve_fast_clears(&pending);
+            exec.submit_for("new size test");
+            exec.wait_own();
+            if drawn {
+                with(|im| im.map[&before].used.stamp_drawn(super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)));
+            }
+            let k = with(|im| im.surface_image(&small).unwrap());
+            assert_ne!(k, before);
+            assert_eq!(applied_elsewhere(meta, &k), on == 1, "case {n}: a parallel recorder leaves the bind");
+            assert!(!applied_elsewhere(meta, &before), "the image it was applied to looks for none");
+            let clears = on == 1 && !drawn;
+            assert_eq!(with(|im| im.claim_meta(k, meta, [0, 0])), clears, "case {n}");
+            assert_eq!(with(|im| im.clears_pending(&[k])), clears, "case {n}");
+            assert!(!applied_elsewhere(meta, &k), "case {n}: the next draw is not stopped again");
+            exec.resolve_fast_clears(&[k]);
+            exec.submit_for("new size test clear");
             exec.wait_own();
         }
         assert!(super::super::tune::set("applied_fills", 1));
