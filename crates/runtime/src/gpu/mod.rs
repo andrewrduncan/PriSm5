@@ -1444,10 +1444,17 @@ pub mod tune {
         get(APPLIED_FILLS) != 0
     }
 
-    /// The next image may also lie at the same address in another format (1, the default; 2: at
-    /// other addresses alone, as before 2026-12-31). Live.
+    /// The next image may also lie at the same address in another format (1, the default, and 3;
+    /// 2: at other addresses alone, as before 2026-12-31). Live.
     #[inline]
     pub fn applied_fills_in_place() -> bool {
+        matches!(get(APPLIED_FILLS), 1 | 3)
+    }
+
+    /// And at the same address in another size, and depth surfaces' fills are kept as well (1, the
+    /// default; 3: neither, as before). Live.
+    #[inline]
+    pub fn applied_fills_sizes() -> bool {
         get(APPLIED_FILLS) == 1
     }
 
