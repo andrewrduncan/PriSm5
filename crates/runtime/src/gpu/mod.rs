@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 338] = [
+    static ALL: [Tunable; 339] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -396,6 +396,7 @@ pub mod tune {
         Tunable { name: "moves_beside_copies", env: "DS_MOVES_BESIDE_COPIES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_cold_secs", env: "DS_MIRROR_COLD_SECS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "filter_minmax", env: "DS_FILTER_MINMAX", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "volumes_ride", env: "DS_VOLUMES_RIDE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1866,6 +1867,14 @@ pub mod tune {
     pub fn filter_minmax() -> bool {
         get(FILTER_MINMAX) != 0
     }
+    const VOLUMES_RIDE: usize = 338;
+    /// The copy of a volume (3D texture) detiled on the CPU goes with the shared uploads ahead of
+    /// the next batch, as a 2D texture's (`upload_batch`). 0: sent alone and waited for under the
+    /// image cache's lock, behind all the card still has, as before. Live.
+    #[inline]
+    pub fn volumes_ride() -> bool {
+        get(VOLUMES_RIDE) != 0
+    }
 
     const RING_STOCK: usize = 329;
 
@@ -2271,6 +2280,7 @@ pub mod tune {
         assert_eq!(ALL[MOVES_BESIDE_COPIES].name, "moves_beside_copies");
         assert_eq!(ALL[MIRROR_COLD_SECS].name, "mirror_cold_secs");
         assert_eq!(ALL[FILTER_MINMAX].name, "filter_minmax");
+        assert_eq!(ALL[VOLUMES_RIDE].name, "volumes_ride");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
