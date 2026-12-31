@@ -119,14 +119,14 @@ unsafe impl std::alloc::GlobalAlloc for Counted {
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
         if heapsites::tracked_at(p, l.size()) {
-            heapsites::note_free(p);
+            heapsites::note_free(p, l.size());
         }
         unsafe { crate::heap::linux::dealloc(p, l) }
     }
     #[inline]
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
         if heapsites::tracked_at(p, l.size()) {
-            heapsites::note_free(p);
+            heapsites::note_free(p, l.size());
         }
         let q = unsafe { crate::heap::linux::realloc(p, l, n) };
         if heapsites::tracked_at(q, n) {

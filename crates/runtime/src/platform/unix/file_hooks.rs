@@ -53,6 +53,10 @@ pub fn save_root(path: std::path::PathBuf) -> std::path::PathBuf {
 }
 
 pub fn prepare_kernel_io(base: u64, len: u64, into_guest: bool) {
+    // (Held pages, in either direction: the kernel gets EFAULT there, no signal comes, and guest
+    // memory lacks their words.)
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    crate::gpu::fe2::c4_release_sync(base, len, false);
     if into_guest {
         crate::gpu::resident::disarm_for_host(base, len);
         // (Armed pages too: a kernel copy into a read-only page fails with EFAULT, no signal.)

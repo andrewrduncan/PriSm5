@@ -527,25 +527,14 @@ pub struct Translated {
     /// DS_WAVEMASK keys translations by it): the per-thread lookup by a fast
     /// hash compares it.
     pub spec: Spec,
-    /// `DS_SPIRV_PACKED`: `out.spirv` deflated (`out.spirv` is then empty); read through `spirv`.
-    packed: Option<Arc<[u8]>>,
+    /// `DS_SPIRV_PACKED`: `out.spirv` deflated (`out.spirv` is then empty), or in the translation
+    /// store alone; read through `code`.
+    kept: code::Kept,
     /// The SPIR-V's length in words (`out.spirv`'s, or the packed module's).
     spirv_words: usize,
 }
 
 impl Translated {
-    /// The SPIR-V module, the very words translated (inflated when kept packed).
-    pub fn spirv(&self) -> std::borrow::Cow<'_, [u32]> {
-        match &self.packed {
-            None => std::borrow::Cow::Borrowed(&self.out.spirv),
-            Some(z) => {
-                let b = miniz_oxide::inflate::decompress_to_vec(z).expect("packed SPIR-V inflates");
-                SPIRV_INFLATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                std::borrow::Cow::Owned(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
-            }
-        }
-    }
-
     /// Its length in words.
     pub fn spirv_len(&self) -> usize {
         self.spirv_words
@@ -555,7 +544,7 @@ impl Translated {
     pub fn set_spirv(&mut self, words: Vec<u32>) {
         self.spirv_words = words.len();
         self.out.spirv = words;
-        self.packed = None;
+        self.kept = code::Kept::new(None);
     }
 }
 
@@ -4118,6 +4107,9 @@ thread_local! {
     /// memos of `single_format` hold while it stands (`lean::prepare`).
     static FMT_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+
+#[path = "shaders_code.rs"]
+pub(crate) mod code;
 
 #[path = "shaders_lean.rs"]
 mod lean;
@@ -9727,7 +9719,7 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     if unbound {
         note_unbound(program_hash, insts, plan);
     }
-    Translated { program_hash, binding_facts, #[cfg(gpu_metal)] vsharp_candidates, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, writes_unbound: unbound, spec: key_spec, packed, spirv_words }
+    Translated { program_hash, binding_facts, #[cfg(gpu_metal)] vsharp_candidates, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, writes_unbound: unbound, spec: key_spec, kept: code::Kept::new(packed), spirv_words }
 }
 
 /// Programs with 64-bit atomics the device has no instruction for (`Translated::atomic64_fallbacks`),
@@ -12520,9 +12512,17 @@ impl<'a> StageTables<'a> {
             None if pool || cut && learn && super::tune::learn_tables() > 0 => {
                 let v = Vsharp::decode(w);
                 let entries = v.extent().checked_sub(l.start as u64 + if l.r128 { 16 } else { 32 }).map_or(0, |room| room / l.stride as u64 + 1);
-                // (Where this draw's part of a ring of descriptors starts.)
-                let near = res.table.filter(|_| super::tune::table_base()).and_then(|pc| plan.table_bases.get(&pc)).and_then(|p| rd.eval(p, user));
-                let (k, p, g) = super::tablelearn::list((self.plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), near, (entries, offset), super::tablelearn::most_growth(plan));
+                let room = v.extent().saturating_sub(l.first() as u64);
+                let all = (super::tune::learn_tables() > 2).then(|| super::tablelearn::whole(entries, super::tablelearn::tables_of(plan), room, if l.r128 { 16 } else { 32 }, offset)).flatten();
+                // (Whole: number 0, a lane that misses its entry reads past the table.)
+                let (k, p, g) = match all {
+                    Some(p) => (0, p, 1),
+                    None => {
+                        // (Where this draw's part of a ring of descriptors starts.)
+                        let near = res.table.filter(|_| super::tune::table_base()).and_then(|pc| plan.table_bases.get(&pc)).and_then(|p| rd.eval(p, user));
+                        super::tablelearn::list((self.plan_key, i as u32), v.base + l.first() as u64, room, near, (entries, offset), super::tablelearn::most_growth(plan))
+                    }
+                };
                 number = k;
                 self.growth = self.growth.max(g);
                 if pool {

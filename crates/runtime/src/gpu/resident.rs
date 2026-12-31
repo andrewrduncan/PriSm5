@@ -558,7 +558,7 @@ pub fn linux_write_fault(addr: u64) -> bool {
     let mut ok = false;
     if cur & (ST_ARMED | ST_BUSY) == ST_ARMED && s.compare_exchange(cur, cur | ST_BUSY, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         let page = addr & !(PAGE - 1);
-        if unsafe { crate::platform::sys::mprotect( page, PAGE, libc::PROT_READ | libc::PROT_WRITE) } == 0 {
+        if crate::hosted::answering(page, || unsafe { crate::platform::sys::mprotect( page, PAGE, libc::PROT_READ | libc::PROT_WRITE) } == 0) == Some(true) {
             let frame = super::FRAMES.load(Ordering::Relaxed) as u32 + 1;
             let volatile = note_write_fault(c, i, frame);
             // Publish dirty state before attention, as on_fault does. A take can clear
@@ -2535,11 +2535,44 @@ pub fn guest_at(off: u64) -> u64 {
     MIRROR_BASE + rdna::translate::mirror_rel(off)
 }
 
+/// The number of guest address `a`'s page among the span's (`holds(a)`): what the arrays by page, the
+/// written-bit map, the hashes and the page table go by. The one place that works it out;
+/// [`page_at`] is its inverse.
+#[inline]
+pub fn page_no(a: u64) -> u64 {
+    debug_assert!((MIRROR_BASE..MIRROR_END).contains(&a), "{a:#x} is outside the span");
+    (a - MIRROR_BASE) / PAGE
+}
+
+/// The guest address of the span's page `n`.
+#[inline]
+pub fn page_at(n: u64) -> u64 {
+    MIRROR_BASE + n * PAGE
+}
+
+/// The part of guest [lo, hi) in the span (empty: its start is not below its end).
+#[inline]
+pub fn span_part(lo: u64, hi: u64) -> (u64, u64) {
+    (lo.max(MIRROR_BASE), hi.min(MIRROR_END))
+}
+
+#[test]
+fn a_pages_number_leads_back_to_it() {
+    for a in [MIRROR_BASE, MIRROR_BASE + PAGE - 1, MIRROR_BASE + 77 * PAGE + 5, MIRROR_END - 1] {
+        assert_eq!(page_at(page_no(a)), a & !(PAGE - 1));
+    }
+    assert_eq!((page_no(MIRROR_BASE), page_no(MIRROR_END - 1) + 1), (0, PLACES / PAGE));
+    assert_eq!(span_part(0, u64::MAX), (MIRROR_BASE, MIRROR_END));
+    let (lo, hi) = span_part(MIRROR_END, MIRROR_END + PAGE);
+    assert!(lo >= hi, "nothing of it is in the span");
+}
+
 /// The word of the written-bit map for the dwords at place `off` of the mirror's buffer. The map goes
 /// by guest pages, as the write-back reads it: in the small block a place is not its guest offset.
 #[inline]
 pub fn mark_word(off: u64) -> u32 {
-    ((guest_at(off) - MIRROR_BASE) / 128) as u32
+    let a = guest_at(off);
+    (page_no(a) * 32 + a % PAGE / 128) as u32
 }
 
 /// The end of the last guest address the mirror holds.
@@ -3491,7 +3524,7 @@ fn bind_pages_now(m: &Mirror, binds: &[vk::SparseMemoryBind], maps: &[(hal::Buff
 /// the place's guest page. None: a slot's place (chunk table step 3): slots are only read, and
 /// their guest pages lie outside what the maps cover.
 fn mark_page_of(at: u64, map_page: u64, span_end: u64) -> Option<u64> {
-    (at < span_end).then(|| (guest_at(at) - MIRROR_BASE) / 32 / map_page)
+    (at < span_end).then(|| page_no(guest_at(at)) * 128 / map_page)
 }
 
 #[cfg(gpu_vulkan)] // (`super::block`: Vulkan only.)
@@ -4402,6 +4435,18 @@ fn cold_factor(spare: Option<(u64, u64)>, windows: bool, linux: bool) -> Option<
     }
 }
 
+/// The flips without a placement after which a word is cold: `flips` (`tune mirror_cold`) times
+/// `factor` (`cold_factor`), or `secs` seconds at `rate` flips a second when that is less (0: no
+/// such mark), never under `PRESSURE_COLD_FLIPS`. With `factor` above 1 there is room to spare and
+/// the seconds do not count.
+fn cold_after(flips: u32, factor: u32, rate: f64, secs: u64) -> u32 {
+    let by_flips = flips.saturating_mul(factor);
+    if secs == 0 || factor > 1 {
+        return by_flips;
+    }
+    by_flips.min(((rate * secs as f64) as u32).max(PRESSURE_COLD_FLIPS))
+}
+
 /// The drained words a call of `unback_cold` unbinds, `max` at most: the longest drained first.
 /// True when some are left for the next.
 fn unbind_now(mut ready: Vec<(u32, usize)>, max: usize) -> (Vec<usize>, bool) {
@@ -4452,7 +4497,7 @@ pub fn maybe_unback() {
                 let factor_now = |spare, pressure| if pressure || by_hand { Some(1) } else { cold_factor(spare, cfg!(windows), cfg!(target_os = "linux")) };
                 let factor = factor_now(spare, pressure);
                 let Some(factor) = factor else { continue };
-                let cold = cold.saturating_mul(factor);
+                let cold = cold_after(cold, factor, rate, super::tune::mirror_cold_secs());
                 let pressure_flips = ((rate * PRESSURE_COLD_SECS) as u32).max(PRESSURE_COLD_FLIPS);
                 let (flips, words) = if short_of_room() { (cold.min(pressure_flips), 2048) } else { (cold, 256) };
                 let max_unbind = if cfg!(windows) { WINDOWS_UNBIND_WORDS } else { usize::MAX };
@@ -5518,7 +5563,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
     let _readers = crate::mem::guest_readers();
     let _arming = arm_read(false);
     for &(ra, rk) in &runs {
-        let a = MIRROR_BASE + order[ra].0 as u64 * PAGE;
+        let a = page_at(order[ra].0 as u64);
         let e = a + rk as u64 * PAGE;
         // Mapped still, and how the guest mapped it.
         let guest_prot = {
@@ -5880,7 +5925,7 @@ pub fn apply_masks(out: *const u32, cap: u32) -> u32 {
     // (pages owned since the batch's submission already are: `own_begin`).
     let mut fresh: Vec<u64> = Vec::new();
     for &(page, k) in &order {
-        let p = MIRROR_BASE + page as u64 * PAGE;
+        let p = page_at(page as u64);
         let Some(c) = chunk(p, false) else { continue };
         let i = idx(p);
         if seq != 0 && c.rseq[i].load(Ordering::Acquire) > seq {
@@ -6084,7 +6129,7 @@ fn note_shared(order: &[(u32, usize)]) {
         return;
     }
     for &(page, _) in order {
-        let p = MIRROR_BASE + page as u64 * PAGE;
+        let p = page_at(page as u64);
         let Some(c) = chunk(p, false) else { continue };
         let s = c.pages[idx(p)].load(Ordering::Acquire);
         if s & ST_VALID == 0 || s & ST_VOLATILE != 0 {
@@ -6685,7 +6730,7 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
     // (`backed` by place, the map by guest page: `claim_mark_page`.)
     for p in 0..rdna::translate::block_zero() / m.page {
         if m.backed[(p / 64) as usize].load(Ordering::Acquire) & (1u64 << (p % 64)) != 0 {
-            let k = (guest_at(p * m.page) - MIRROR_BASE) / 32 / page;
+            let k = page_no(guest_at(p * m.page)) * 128 / page;
             if !list.contains(&k) {
                 list.push(k);
             }
@@ -6921,6 +6966,17 @@ mod tests {
         assert_eq!(cold_factor(gib(5, 15), false, true), Some(1));
         assert_eq!(cold_factor(gib(20, 96), false, true), Some(ROOMY_COLD));
         assert_eq!(cold_factor(gib(20, 24), true, false), None);
+    }
+
+    /// A minute without a placement is 660 flips at 11 a second, not 3,600; at 60 a second both are
+    /// one. Without the switch, and with room to spare, the flips alone count.
+    #[test]
+    fn a_word_is_cold_after_seconds_too() {
+        assert_eq!([11.0, 60.0, 120.0].map(|r| cold_after(3600, 1, r, 60)), [660, 3600, 3600]);
+        assert_eq!([11.0, 60.0].map(|r| cold_after(3600, 1, r, 0)), [3600, 3600]);
+        assert_eq!(cold_after(3600, 1, 1.0, 60), PRESSURE_COLD_FLIPS, "never sooner than under pressure");
+        assert_eq!(cold_after(100, 1, 11.0, 60), 100, "less set by hand stays");
+        assert_eq!(cold_after(3600, ROOMY_COLD, 11.0, 60), 3600 * ROOMY_COLD);
     }
 
     /// A call unbinds at most what it is given, the longest drained first, and says whether

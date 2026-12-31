@@ -224,6 +224,13 @@ impl Release {
     pub const fn raises(self) -> bool {
         !matches!(self.interrupt(), 0 | 3)
     }
+    /// Whether it writes the L2 back (GCR_CNTL's GL2_WB) before its label: the title's CPU may
+    /// read what the work before it wrote once it sees the label.
+    #[inline]
+    pub const fn writes_l2_back(self) -> bool {
+        self.event >> 21 & 1 != 0
+    }
+
     /// A label at the bottom of the pipe with no cache action and no interrupt (address, value,
     /// bytes): nothing but a wait on it orders anything after it.
     #[inline]
@@ -524,6 +531,15 @@ fn private(operation: u32, n: u64, read: &impl Fn(u64) -> u32) -> Op {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_says_whether_it_writes_the_l2_back() {
+        let r = |event| Release { event, select: 1 << 29, address: 0x1000, data: 1, context: 0 };
+        assert!(!r(0x528).writes_l2_back() && r(0x528).plain_label().is_some());
+        assert!(r(0x528 | 1 << 21).writes_l2_back() && r(0x528 | 1 << 21).plain_label().is_none());
+        // An invalidate of the L2 alone (GL2_INV) writes nothing back.
+        assert!(!r(0x528 | 1 << 20).writes_l2_back());
+    }
 
     fn header(opcode: u32, n: usize) -> u32 {
         3 << 30 | (n as u32 - 1) << 16 | opcode << 8

@@ -919,6 +919,26 @@ pub fn outside_clear(meta: u64) -> bool {
     super::tune::clear_outside() != 0 && super::fe2::on() && !super::fe2::in_span(meta, CLEAR_SAMPLE) && !super::homes::overlaps(meta, CLEAR_SAMPLE)
 }
 
+/// Whether a fast clear on metadata `meta` with no store counted is decided by its words inside the
+/// span (`tune clear_words`): the gate reads them from the mirror, placed current as for a counted
+/// one, so they are what the write-back puts into the memory the CPU would read after a drain.
+pub fn uncounted_clear(meta: u64) -> bool {
+    uncounted_in_span(super::tune::clear_words(), super::fe2::on(), super::fe2::in_span(meta, CLEAR_SAMPLE), super::homes::overlaps(meta, CLEAR_SAMPLE))
+}
+
+fn uncounted_in_span(wanted: bool, fe2: bool, in_span: bool, home: bool) -> bool {
+    wanted && fe2 && in_span && !home
+}
+
+#[test]
+fn an_uncounted_clear_is_decided_by_its_words_only_inside_the_span_and_under_no_home() {
+    assert!(uncounted_in_span(true, true, true, false));
+    for (w, f, s, h) in [(false, true, true, false), (true, false, true, false), (true, true, false, false), (true, true, true, true)] {
+        assert!(!uncounted_in_span(w, f, s, h), "{w} {f} {s} {h}");
+    }
+    assert!(!uncounted_clear(0x1060220000), "off unless asked for");
+}
+
 /// The code a fast clear's read-back metadata words give, as `exec::record_fast_clears` decides
 /// it with no value known (and the gate kernel, `rdna::kernels::clear_gate`, with no counter): one
 /// code throughout the sample (colour: one byte repeated), else the fill's value the writes may have
@@ -1675,8 +1695,26 @@ fn memo_map_of<K, V>(cap: usize) -> HashMap<K, V> {
 /// this one a quarter of the latter's memory a thread.
 const TLS_MEMO_CAP: usize = 1 << 14;
 
+/// The most entries a table of 16,384 places takes (seven eighths): one more, and it is made anew
+/// with twice the places.
+const TLS_MEMO_FULL: usize = (1 << 14) / 8 * 7;
+
+/// The per-thread memos begin empty and grow with what their thread looks up, to 16,384 places at
+/// most (`TLS_MEMO_FULL`). `DS_MEMO_GROW=0`, as before: made at a thread's first look-up with room
+/// for `TLS_MEMO_CAP` entries, which takes 32,768 places: 2.9 MiB for each of the two, on some 70
+/// threads in GTA VI (401 MiB of its heap, counted on Windows, 2026-12-31).
+fn memo_grow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MEMO_GROW").map_or(true, |v| v.trim() != "0"))
+}
+
 fn tls_cap() -> usize {
-    TLS_MEMO_CAP
+    if memo_grow() { TLS_MEMO_FULL } else { TLS_MEMO_CAP }
+}
+
+/// The room a per-thread memo is made with.
+fn tls_room() -> usize {
+    if memo_grow() { 0 } else { TLS_MEMO_CAP }
 }
 
 /// Per-thread memos of the lookups every draw repeats (the recording
@@ -1711,7 +1749,7 @@ struct Tls {
 pub static ANISO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 thread_local! {
-    static TLS: std::cell::RefCell<Tls> = std::cell::RefCell::new(Tls { cap: tls_cap(), keys: memo_map_of(tls_cap()), views: memo_map_of(tls_cap()), ..Tls::default() });
+    static TLS: std::cell::RefCell<Tls> = std::cell::RefCell::new(Tls { cap: tls_cap(), keys: memo_map_of(tls_room()), views: memo_map_of(tls_room()), ..Tls::default() });
 }
 
 /// `f` on this thread's memos, those valid for one LOOKUP_GEN emptied if
@@ -1729,6 +1767,104 @@ fn tls<R>(f: impl FnOnce(&mut Tls) -> R) -> R {
         }
         f(&mut t)
     })
+}
+
+#[cfg(test)]
+mod memo_room_tests {
+    use super::*;
+
+    type Keys = HashMap<([u32; 8], bool), (Option<ImageKey>, u64, u32)>;
+    type Views = HashMap<[u32; 8], ViewMemo>;
+
+    /// T#s as a title's: their addresses and sizes differ, the rest is much alike.
+    fn raw(i: u32) -> [u32; 8] {
+        [0xfb00_0000 + i * 0x40, 0x1c0_0000 | (i & 3) << 30, 0x3fc_00ff + (i & 7), 0x9000_0fac, 0, 0, 0, 0]
+    }
+
+    fn view(i: u32) -> ViewMemo {
+        ViewMemo { frame: i as u64, this_frame: false, gpu_gen: 1, base_gen: 1, region: None, region_gen: 0, stale: false,
+            view: Default::default(), image: Default::default(), used: UseStamp::new(1) }
+    }
+
+    /// As the memos' users do: emptied when full, then the entry.
+    fn keep<K: std::hash::Hash + Eq, V>(m: &mut HashMap<K, V>, cap: usize, k: K, v: V) {
+        if m.len() >= cap {
+            m.clear();
+        }
+        m.insert(k, v);
+    }
+
+    /// The bytes of a table: a power of two of places, seven eighths of them its capacity, a byte
+    /// more for each.
+    fn bytes<K, V>(m: &HashMap<K, V>) -> usize {
+        if m.capacity() == 0 { 0 } else { (m.capacity() * 8 / 7).next_power_of_two() * (std::mem::size_of::<(K, V)>() + 1) }
+    }
+
+    /// Never more than 16,384 places, however many T#s come by, and nothing before the first; what
+    /// was kept last is found.
+    #[test]
+    fn a_threads_memos_grow_to_half_of_what_they_were_made_with() {
+        let mut v: Views = memo_map_of(0);
+        assert_eq!(bytes(&v), 0);
+        for i in 0..60_000u32 {
+            keep(&mut v, TLS_MEMO_FULL, raw(i), view(i));
+            assert_eq!(v.get(&raw(i)).map(|e| e.frame), Some(i as u64));
+        }
+        let old: Views = memo_map_of(TLS_MEMO_CAP);
+        assert_eq!(bytes(&v) * 2, bytes(&old));
+        assert!(v.len() <= TLS_MEMO_FULL);
+    }
+
+    /// A thread's memos made and asked, growing against made with their full room: threads that
+    /// look at 0 (made only), 60, 1,500 and 12,000 T#s, each looked up again as a frame does.
+    /// `cargo test --release -- --ignored --nocapture memo_room_race`
+    #[test]
+    #[ignore]
+    fn memo_room_race() {
+        for (n, rounds) in [(0u32, 1u32), (60, 200), (1500, 60), (12_000, 20)] {
+            let run = |grow: bool| {
+                let (room, cap) = if grow { (0, TLS_MEMO_FULL) } else { (TLS_MEMO_CAP, TLS_MEMO_CAP) };
+                let t = std::time::Instant::now();
+                let (mut k, mut v): (Keys, Views) = (memo_map_of(room), memo_map_of(room));
+                for i in 0..n {
+                    keep(&mut k, cap, (raw(i), false), (None, i as u64, 1));
+                    keep(&mut v, cap, raw(i), view(i));
+                }
+                let made = t.elapsed().as_nanos() as f64 / 1000.0;
+                let t = std::time::Instant::now();
+                let mut sum = 0u64;
+                for _ in 0..rounds {
+                    for i in 0..n {
+                        let r = raw(std::hint::black_box(i));
+                        sum += k.get(&(r, false)).unwrap().1 + v.get(&r).unwrap().frame;
+                    }
+                }
+                let asked = t.elapsed().as_nanos() as f64 / (n * rounds).max(1) as f64;
+                (made, asked, sum, bytes(&k) + bytes(&v))
+            };
+            run(false);
+            run(true);
+            let (mut a, mut b) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
+            let (mut won, mut held) = ([0, 0], [0, 0]);
+            for i in 0..36u32 {
+                let first = i.wrapping_mul(2654435761) >> 31 == 1;
+                let (x, y) = (run(first), run(!first));
+                assert_eq!(x.2, y.2, "the same answers");
+                let (old, new) = if first { (y, x) } else { (x, y) };
+                held = [old.3, new.3];
+                for (j, (o, w)) in [(old.0, new.0), (old.1, new.1)].into_iter().enumerate() {
+                    won[j] += (w < o) as u32;
+                    a[j].push(o);
+                    b[j].push(w);
+                }
+            }
+            for l in a.iter_mut().chain(b.iter_mut()) {
+                l.sort_by(f64::total_cmp);
+            }
+            eprintln!("RACE {n} T#s: {} -> {} KiB; made and filled {:.1} -> {:.1} us ({} of 36 pairs less); a look at both {:.1} -> {:.1} ns ({} of 36)",
+                held[0] >> 10, held[1] >> 10, a[0][18], b[0][18], won[0], a[1][18], b[1][18], won[1]);
+        }
+    }
 }
 
 /// Memo statistics (DS_PROFILE_GPU; `profile report`): view lookups [hit,
@@ -2042,7 +2178,37 @@ pub fn tsharp_diff_line() -> String {
 fn sampler_key_extra() -> u32 {
     let aniso = ANISO.load(std::sync::atomic::Ordering::Relaxed) as u32;
     let bias16 = super::upscale::mip_bias16();
-    aniso | ((bias16 as u32 & 0xff) << 8)
+    aniso | ((bias16 as u32 & 0xff) << 8) | (filters_minmax() as u32) << 16
+}
+
+/// Whether samplers take the S#'s FILTER_MODE (`tune filter_minmax`, and the device can).
+fn filters_minmax() -> bool {
+    #[cfg(gpu_vulkan)]
+    {
+        super::vk::filter_minmax() && super::tune::filter_minmax()
+    }
+    #[cfg(not(gpu_vulkan))]
+    {
+        false
+    }
+}
+
+/// What the sampler of an S# with first word `w0` makes of the texels under its filter: 0 their
+/// blend, 1 the least, 2 the greatest (FILTER_MODE, bits 29 and 30). A depth pyramid read with a
+/// blend instead gives a depth no texel has: at an edge, one between the wall and the sky.
+/// Comparing samplers blend the comparisons' results.
+fn filter_mode(w0: u32, compare: bool) -> u32 {
+    match w0 >> 29 & 3 {
+        m @ (1 | 2) if !compare => m,
+        _ => 0,
+    }
+}
+
+#[test]
+fn a_samplers_filter_mode_is_read_from_its_first_word() {
+    let modes = |compare: bool| [0x0000_0092u32, 0x2000_0092, 0x4000_0092, 0x6000_0092, 0x8000_0092].map(|w| filter_mode(w, compare));
+    assert_eq!(modes(false), [0, 1, 2, 0, 0]);
+    assert_eq!(modes(true), [0; 5]);
 }
 
 /// The title's own biases on its surface textures' samplers, counted over the first 512 made and
@@ -2125,6 +2291,7 @@ pub fn key_hit(t: &Tsharp, storage: bool) -> Option<Option<ImageKey>> {
 
 /// A stage's textures as last resolved on this thread (`stage_keys`): the T#s in order, each with
 /// whether the program writes it, their keys, and the generations the whole holds for.
+#[derive(Default)]
 struct KeyList {
     of: Vec<([u32; 8], bool)>,
     gpu_gen: u64,
@@ -2133,6 +2300,9 @@ struct KeyList {
 }
 
 /// Lists a thread keeps at most (one of 40 textures: about 4 KiB).
+/// How many lists a thread keeps with `tune key_list_room` 0. Full, it forgets all of them, and
+/// every list still in use is made again (GTA VI: some 110 a frame were, the 512 full every 4 to 5
+/// frames).
 const KEY_LISTS: usize = 512;
 
 thread_local! {
@@ -2152,6 +2322,13 @@ pub fn key_lists_line() -> String {
     format!("    image keys by stage (tune key_lists): {} stages answered by their list, {} lists made, {} found outdated, {} met for the first time; compared {}, different {}\n", v[0], v[1], v[2], v[5], v[3], v[4])
 }
 
+fn key_list_room() -> usize {
+    match super::tune::key_list_room() as usize {
+        0 => KEY_LISTS,
+        n => n.min(1 << 14),
+    }
+}
+
 impl KeyList {
     fn hash<'a>(ts: impl Iterator<Item = (&'a Tsharp, bool)>) -> (u64, usize) {
         ts.fold((0u64, 0), |(h, n), (t, storage)| {
@@ -2168,6 +2345,30 @@ impl KeyList {
             && self.gpu_gen == GPU_IMAGES_GEN.load(Acquire)
             && self.gens.iter().all(|(g, was)| g.load(Acquire) == *was)
             && self.of.iter().zip(ts).all(|(a, (t, storage))| a.1 == storage && a.0 == memo_raw(t))
+    }
+
+    /// The generations of the addresses of `ts` (`n` of them) as they are now, each once.
+    fn note_gens<'a>(&mut self, ts: impl Iterator<Item = (&'a Tsharp, bool)>, n: usize) {
+        self.gens.clear();
+        self.gens.reserve_exact(n);
+        self.gens.extend(ts.map(|(t, _)| (base_gen(t.base), 0)));
+        self.gens.sort_unstable_by_key(|g| g.0 as *const _ as usize);
+        self.gens.dedup_by_key(|g| g.0 as *const _ as usize);
+        for g in &mut self.gens {
+            g.1 = g.0.load(std::sync::atomic::Ordering::Acquire);
+        }
+    }
+
+    /// The `n` textures `ts` and their keys, under the generations noted before the look-up. (One
+    /// request a list for memory: `ts` does not tell its length, and lists grown step by step took
+    /// four to six.)
+    fn fill<'a>(&mut self, ts: impl Iterator<Item = (&'a Tsharp, bool)>, n: usize, gpu_gen: u64, keys: &[ImageKey]) {
+        self.gpu_gen = gpu_gen;
+        self.of.clear();
+        self.of.reserve_exact(n);
+        self.of.extend(ts.map(|(t, storage)| (memo_raw(t), storage)));
+        self.keys.clear();
+        self.keys.extend_from_slice(keys);
     }
 }
 
@@ -2217,18 +2418,22 @@ pub fn stage_keys<'a>(ts: impl Iterator<Item = (&'a Tsharp, bool)> + Clone, out:
     }
     // (The generations first: a change during the look-up leaves a list that does not hold.)
     let gpu_gen = GPU_IMAGES_GEN.load(Acquire);
-    let mut gens: Vec<_> = ts.clone().map(|(t, _)| base_gen(t.base)).collect();
-    gens.sort_unstable_by_key(|g| *g as *const _ as usize);
-    gens.dedup_by_key(|g| *g as *const _ as usize);
-    let gens = gens.into_iter().map(|g| (g, g.load(Acquire))).collect();
+    // (An outdated list is filled again in its own memory.)
+    let mut l = KEY_LIST_MEMO.with(|m| m.borrow_mut().remove(&h)).unwrap_or_default();
+    l.note_gens(ts.clone(), n);
     if !each(out) {
+        if known.is_some() {
+            // (Outdated as before: it holds for no generation.)
+            l.of.clear();
+            KEY_LIST_MEMO.with(|m| m.borrow_mut().insert(h, l));
+        }
         return false;
     }
     KEY_LIST_STATS[1].fetch_add(1, Relaxed);
-    let l = KeyList { of: ts.map(|(t, storage)| (memo_raw(t), storage)).collect(), gpu_gen, gens, keys: out[from..].to_vec() };
+    l.fill(ts, n, gpu_gen, &out[from..]);
     KEY_LIST_MEMO.with(|m| {
         let mut m = m.borrow_mut();
-        if m.len() >= KEY_LISTS {
+        if m.len() >= key_list_room() {
             m.clear();
         }
         m.insert(h, l);
@@ -2267,6 +2472,56 @@ fn a_stages_key_list_holds_for_its_textures_and_generations() {
     changed(&|v| drop(v.pop()));
     base_gen(ts[3].0.base).fetch_add(1, Release);
     assert!(!l.holds(it(ts), n), "an image at one of the addresses changed");
+}
+
+/// A list filled again in its own memory (`note_gens`, `fill`) against one made new, step by step,
+/// as before 2026-12-31: equal lists, 24 pairs, the order turned in each.
+/// `cargo test --release -- --ignored --nocapture key_list_refill_race`.
+#[test]
+#[ignore]
+fn key_list_refill_race() {
+    use std::sync::atomic::Ordering::Acquire;
+    let ts: Vec<(Tsharp, bool)> = (0..64u32).map(|i| (Tsharp::decode(&[0x7_8200_00 + i % 50 * 64, 56 << 20, 0, 9 << 28 | 0xFAC, 0, 0, 0, 0]), i % 9 == 2)).collect();
+    // (Filtered, as a stage's resources are: the length is not known beforehand.)
+    let it = |k: usize| ts.iter().skip(k % 8).take(24 + k % 32).map(|(t, s)| (t, *s)).filter(|(t, _)| t.base != 0);
+    let new = |k: usize| {
+        let mut gens: Vec<_> = it(k).map(|(t, _)| base_gen(t.base)).collect();
+        gens.sort_unstable_by_key(|g| *g as *const _ as usize);
+        gens.dedup_by_key(|g| *g as *const _ as usize);
+        let gens = gens.into_iter().map(|g| (g, g.load(Acquire))).collect();
+        KeyList { of: it(k).map(|(t, storage)| (memo_raw(t), storage)).collect(), gpu_gen: 7, gens, keys: Vec::new() }
+    };
+    const N: usize = 40_000;
+    let mut lists: Vec<Vec<KeyList>> = (0..2).map(|_| (0..128).map(new).collect()).collect();
+    let mut other: Vec<Vec<u8>> = (0..64).map(|_| Vec::new()).collect();
+    let (mut all, mut won) = ([Vec::new(), Vec::new()], 0);
+    for p in 0..24u64 {
+        let mut r = [0.0; 2];
+        for on in if p.count_ones() % 2 == 0 { [0, 1] } else { [1, 0] } {
+            let mut ns = 0;
+            for k in 0..N {
+                other[k % 64] = vec![1u8; 64 + k * 37 % 3000];
+                let t = std::time::Instant::now();
+                let l = &mut lists[on][k % 128];
+                if on == 1 {
+                    l.note_gens(it(k), 24 + k % 32);
+                    l.fill(it(k), 24 + k % 32, 7, &[]);
+                } else {
+                    *l = new(k);
+                }
+                ns += t.elapsed().as_nanos() as u64;
+            }
+            r[on] = ns as f64 / N as f64;
+            all[on].push(r[on]);
+        }
+        for (a, b) in lists[0].iter().zip(&lists[1]) {
+            let g = |l: &KeyList| l.gens.iter().map(|g| (g.0 as *const _ as usize, g.1)).collect::<Vec<_>>();
+            assert!(a.of == b.of && a.gpu_gen == b.gpu_gen && g(a) == g(b), "equal lists");
+        }
+        won += (r[1] < r[0]) as u32;
+    }
+    all.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+    println!("KEY LISTS ns a list: new {:.0}, filled again {:.0} (medians), quicker in {won} of 24", all[0][12], all[1][12]);
 }
 
 /// Import windows made for texture uploads that took 0.1 ms or longer, [before the image cache's
@@ -4038,6 +4293,24 @@ mod held_singles_tests {
     }
 }
 
+/// Of the images `at` an address the one to show: of those of `size` if there are any, the largest,
+/// the last of several as large; and whether it is the only one so large.
+fn shown_of<'a, I: Iterator<Item = &'a Image>>(at: impl Fn() -> I, size: Option<(u32, u32)>) -> Option<(&'a Image, bool)> {
+    let best = |all: &mut dyn Iterator<Item = &'a Image>| {
+        let mut top: Option<(&'a Image, u64, bool)> = None;
+        for i in all {
+            let area = i.key.width as u64 * i.key.height as u64;
+            match top {
+                Some((_, a, _)) if a > area => {}
+                Some((_, a, _)) => top = Some((i, area, a != area)),
+                None => top = Some((i, area, true)),
+            }
+        }
+        top.map(|(i, _, only)| (i, only))
+    };
+    size.and_then(|s| best(&mut at().filter(|i| (i.key.width, i.key.height) == s))).or_else(|| best(&mut at()))
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod held_single_images_tests {
     use super::*;
@@ -4054,6 +4327,117 @@ mod held_single_images_tests {
             im.pending_overwrites += 1;
         }
         key
+    }
+
+    /// The image shown is the same one by the walk (`tune fill_index` 0) and by the list at the
+    /// address (1), also where two are alike in size, whichever came first, and where none has the
+    /// size asked for.
+    #[test]
+    fn the_shown_image_is_the_same_by_the_list_and_by_the_walk() {
+        let formats = [hal::Format::R8G8B8A8_UNORM, hal::Format::A2B10G10R10_UNORM_PACK32, hal::Format::R16G16B16A16_SFLOAT];
+        let sizes = [(1920u32, 1080u32), (1080, 1920), (1280, 720), (1920, 1080)];
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let mut raw = 0u64;
+        for b in 0..64u64 {
+            // (One to four images at the address, their order another at each.)
+            for n in 0..=b % 4 {
+                let (width, height) = sizes[((n + b / 4) % 4) as usize];
+                let format = formats[((n * 2 + b / 16) % 3) as usize];
+                let of = add(&mut im, 0x9000_0000, 1, false);
+                let mut img = im.map.remove(&of).unwrap();
+                raw += 1;
+                img.key = ImageKey { base: 0x5000_0000 + b * 0x100_0000, format, width, height, ..of };
+                img.image = <hal::Image as hal::AsRaw>::from_raw(raw);
+                im.map_insert(img.key, img);
+            }
+        }
+        // (Which of the two is asked, not the switch: other tests run beside this one.)
+        let mut ties = 0;
+        for b in 0..64u64 {
+            let base = 0x5000_0000 + b * 0x100_0000;
+            for size in [None, Some((1920, 1080)), Some((1280, 720)), Some((640, 360))] {
+                let walk = shown_of(|| im.map.values().filter(|i| i.key.base == base), size).unwrap();
+                let list = shown_of(|| im.by_base[&base].iter().filter_map(|k| im.map.get(k)), size).unwrap();
+                assert_eq!(list.1, walk.1);
+                if list.1 {
+                    assert_eq!((list.0.image, list.0.key), (walk.0.image, walk.0.key));
+                } else {
+                    ties += 1;
+                }
+                let want = (walk.0.image, walk.0.key.format);
+                let shown = im.rendered_at(base, size).unwrap();
+                assert_eq!((shown.image, shown.format), want, "base {base:#x}, size {size:?}");
+            }
+        }
+        assert!(ties > 20, "{ties}");
+    }
+
+    /// The images over a fill, by the walk over all of them (`tune fill_index` 0) and by the index
+    /// (1): the same answers, and the time of each. GTA VI in play: 12,215 images, 894 of them
+    /// written by the card; its large fills' sizes.
+    /// `cargo test --release -- --ignored --nocapture fill_walk_race`
+    #[test]
+    #[ignore]
+    fn fill_walk_race() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let mut x = 5u64;
+        let mut rnd = move |n: u64| {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (x >> 33) % n
+        };
+        let sizes = [0x870000u64, 0x3c0000, 0x3c0000, 0x200000, 0x100000, 0xc0000, 0x48000, 0x48000];
+        let mut fills: Vec<(u64, u64)> = Vec::new();
+        for i in 0..12_215u64 {
+            // (Every fourteenth written by the card, some of those exactly under a fill.)
+            let written = i % 14 == 0;
+            let size = sizes[(i / 14 % 8) as usize];
+            let base = 0xfb_0000_0000 + rnd(1 << 18) * 0x10000;
+            let key = add(&mut im, base, i + 1, false);
+            let span = if written { size } else { 1 + rnd(1 << 21) };
+            let img = im.map.get_mut(&key).unwrap();
+            img.gpu_written = written;
+            img.span = span;
+            im.spans.insert(base, span, key);
+            if written {
+                im.owned.insert(base, span, key);
+                fills.push((base, size));
+            }
+        }
+        // (77 fills a frame there; half of these where no such image lies.)
+        fills.truncate(38);
+        for i in 0..39 {
+            fills.push((0xfb_0000_0000 + rnd(1 << 18) * 0x10000, sizes[i % 8]));
+        }
+        let ask = |mode: u64| {
+            assert!(super::super::tune::set("fill_index", mode));
+            let t = std::time::Instant::now();
+            let r: Vec<bool> = fills.iter().map(|&(b, n)| im.fill_covered(b, n)).collect();
+            (t.elapsed().as_nanos() as f64 / fills.len() as f64, r)
+        };
+        let want = ask(0).1;
+        assert_eq!(ask(1).1, want);
+        for &(b, n) in &fills {
+            assert!(super::super::tune::set("fill_index", 0));
+            let mut w = im.gpu_written_spans(b, n);
+            assert!(super::super::tune::set("fill_index", 1));
+            let mut i = im.gpu_written_spans(b, n);
+            w.sort_unstable();
+            i.sort_unstable();
+            assert_eq!(w, i, "[{b:#x}, +{n:#x})");
+        }
+        let (mut a, mut b, mut won) = (Vec::new(), Vec::new(), 0);
+        for i in 0..36u32 {
+            let first = (i.wrapping_mul(2654435761) >> 31) as u64;
+            let (p, q) = (ask(first), ask(1 - first));
+            assert!(p.1 == want && q.1 == want);
+            let (walk, index) = if first == 1 { (q.0, p.0) } else { (p.0, q.0) };
+            won += (index < walk) as u32;
+            a.push(walk);
+            b.push(index);
+        }
+        a.sort_by(f64::total_cmp);
+        b.sort_by(f64::total_cmp);
+        eprintln!("RACE images over a fill: {:.0} -> {:.0} ns each, faster in {won} of 36 pairs; {} of {} covered", a[18], b[18], want.iter().filter(|c| **c).count(), want.len());
     }
 
     /// Point 2: settled by key and image; an image replaced before the commit is given back to be
@@ -5690,6 +6074,12 @@ pub struct Stamps {
     /// (`stamp_stencil`: a draw that writes or clears the stencil, a clear or copy with the
     /// stencil aspect). Depth-only draws, clears and copies leave it (`stencil_written_last`).
     stencil_order: std::sync::atomic::AtomicU64,
+    /// The stencil plane whose reads were told to take the other side (0: none), so that the next
+    /// write here expires them (`Images::watch_stencil_sides`): in a depth image the next write of
+    /// its stencil, in the plane's colour view any write.
+    stencil_watch: std::sync::atomic::AtomicU64,
+    /// `stencil_watch` was set in a depth image: its depth-only writes leave it.
+    watched_as_depth: std::sync::atomic::AtomicBool,
     /// Present only where a color and depth image share an address.
     depth_side: std::sync::OnceLock<DepthSide>,
 }
@@ -5715,7 +6105,7 @@ static WRITE_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 impl UseStamp {
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0), stencil_order: std::sync::atomic::AtomicU64::new(0), depth_side: std::sync::OnceLock::new() })))
+        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0), stencil_order: std::sync::atomic::AtomicU64::new(0), stencil_watch: std::sync::atomic::AtomicU64::new(0), watched_as_depth: std::sync::atomic::AtomicBool::new(false), depth_side: std::sync::OnceLock::new() })))
     }
 
     /// Notes a use in `frame` (one store per image and frame).
@@ -5771,6 +6161,21 @@ impl UseStamp {
         if let Some(side) = self.0.depth_side.get() {
             side.wrote();
         }
+        if !self.0.watched_as_depth.load(std::sync::atomic::Ordering::Relaxed) {
+            self.stencil_side_wrote();
+        }
+    }
+
+    /// Reads told to take the other side of a stencil plane are looked up anew (`stencil_watch`):
+    /// once, however many writes follow.
+    #[inline]
+    fn stencil_side_wrote(&self) {
+        if self.0.stencil_watch.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let plane = self.0.stencil_watch.swap(0, std::sync::atomic::Ordering::AcqRel);
+            if plane != 0 {
+                depth_side_changed(plane);
+            }
+        }
     }
 
     /// A draw writes or clears the stencil of this depth image (after `stamp_drawn`), or a clear
@@ -5779,6 +6184,7 @@ impl UseStamp {
     #[inline]
     pub fn stamp_stencil(&self) {
         self.0.stencil_order.store(WRITE_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Relaxed);
+        self.stencil_side_wrote();
     }
 
     /// The order of this depth image's last stencil write (`stamp_stencil`; 0: none).
@@ -7591,6 +7997,30 @@ fn empty_slabs_line() -> String {
     String::new()
 }
 
+/// Whether a texture may be exchanged for a copy (`Images::swap_texture`) with the queues this
+/// device has.
+fn textures_move() -> bool {
+    let t = hal::timelines();
+    may_move(super::tune::upload_batch(), t.compute.is_some(), t.copied.is_some(), super::tune::moves_beside_copies())
+}
+
+/// The copies go with the batched uploads, first in the main queue's next submission. A compute
+/// queue's batch is not ordered after them and may sample the image. The copy queue (`copies`)
+/// reads and writes buffers alone, the batch-start copies' and the untiling's: images are written
+/// from those on the main queue, so it cannot meet a move (`beside`: `tune moves_beside_copies`).
+fn may_move(batched: bool, compute: bool, copies: bool, beside: bool) -> bool {
+    batched && !compute && (!copies || beside)
+}
+
+#[test]
+fn textures_move_beside_a_copy_queue_only_when_told_and_never_beside_a_compute_queue() {
+    assert!(may_move(true, false, false, false) && may_move(true, false, false, true));
+    assert!(!may_move(true, false, true, false) && may_move(true, false, true, true));
+    for (copies, beside) in [(false, false), (false, true), (true, false), (true, true)] {
+        assert!(!may_move(true, true, copies, beside) && !may_move(false, false, copies, beside));
+    }
+}
+
 /// A texture used within this many flips stays where it is (`promote`).
 const PROMOTE_AGE: u64 = 2;
 /// This process over its eviction mark (`tune vram_high` percent of its budget) at the last
@@ -8590,6 +9020,10 @@ struct Batched {
     inflight: std::collections::VecDeque<(hal::CmdBuffer, hal::Fence, Vec<StageMem>, u64, Option<u64>)>,
     spare: Vec<(hal::CmdBuffer, hal::Fence)>,
 }
+
+/// Volumes detiled on the CPU whose copy [went with the shared uploads, was sent alone and waited
+/// for] (`Images::upload_3d`, `tune volumes_ride`).
+static VOLUME_UPLOADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 static BATCHED: Mutex<Option<Batched>> = Mutex::new(None);
 /// The open command buffer and those in flight (`flush_uploads` returns at
@@ -13386,12 +13820,12 @@ pub static CLEARED_READS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync
 /// recorder left to the command processor for one.
 pub static APPLIED_FILLS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// The metadata blocks with a fill kept so, the address of the image it was applied to and the
-/// frame of that, by `filled_slot`'s hash: a target's bind looks for one without the cache's lock. A block another
+/// The metadata blocks with a fill kept so, the address of the image it was applied to, the frame
+/// of that and the image's format, by `filled_slot`'s hash: a target's bind looks for one without the cache's lock. A block another
 /// displaced is not found by a target (a read asks the cache itself).
-static APPLIED_AT: [[std::sync::atomic::AtomicU64; 3]; 256] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 256];
+static APPLIED_AT: [[std::sync::atomic::AtomicU64; 4]; 256] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 256];
 
-fn applied_slot(meta: u64) -> &'static [std::sync::atomic::AtomicU64; 3] {
+fn applied_slot(meta: u64) -> &'static [std::sync::atomic::AtomicU64; 4] {
     &APPLIED_AT[((meta >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize]
 }
 
@@ -13472,12 +13906,21 @@ pub fn written_after_clears(keys: &[ImageKey]) {
     })
 }
 
-/// Whether metadata `meta` may have a fill kept that was applied to an image at another address
-/// than `base` (`Images::applied_fills`), in this frame or the last.
-pub(super) fn applied_elsewhere(meta: u64, base: u64) -> bool {
+/// Whether a fill applied to an image of `by` (address, format) is also to clear one of `to` that
+/// takes the metadata block: at another address, or at the same one in another format. The second
+/// is a title's reuse of one surface and its metadata within a frame: a blurred light drawn as
+/// 11-11-10, then the block filled and strands blended into it as four halves. The parallel run's
+/// start gave the fill to the first, and the strands were drawn over the old light.
+fn other_image(by: (u64, i32), to: (u64, i32)) -> bool {
+    by.0 != to.0 || (by.1 != to.1 && super::tune::applied_fills_in_place())
+}
+
+/// Whether metadata `meta` may have a fill kept that was applied to another image than `key`
+/// (`other_image`, `Images::applied_fills`), in this frame or the last.
+pub(super) fn applied_elsewhere(meta: u64, key: &ImageKey) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let s = applied_slot(meta);
-    meta != 0 && s[0].load(Acquire) == meta && s[1].load(Relaxed) != base && super::FRAMES.load(Relaxed).saturating_sub(s[2].load(Relaxed)) <= 1
+    meta != 0 && s[0].load(Acquire) == meta && other_image((s[1].load(Relaxed), s[3].load(Relaxed) as i32), (key.base, key.format.as_raw())) && super::FRAMES.load(Relaxed).saturating_sub(s[2].load(Relaxed)) <= 1
 }
 
 /// Guest ranges mapped anew, each with `WRITE_ORDER` then, and that number of the newest one left
@@ -17467,13 +17910,28 @@ impl Images {
         let base = t.base;
         st.of.place(&mut regions);
         let buf = st.of.buf;
-        self.one_shot(|cmd| {
-            hal::checkpoint(cmd, hal::mark::UPLOAD, base);
-            upload_barrier(cmd, image, first);
-            hal::Cmd::raw(cmd).copy_buffer_to_image(buf, image, hal::Layout::General, &regions);
-            let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
-            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
-        });
+        let record = |cmd: hal::CmdBuffer| record_upload(cmd, image, first, buf, &regions, base);
+        // (As the 2D uploads, `tune volumes_ride`: with the uploads the next batch takes along, not
+        // waited for. On its own the copy ran behind all the card still had, and this thread held
+        // the image cache meanwhile: a 288 KiB volume rewritten each frame stood every recorder
+        // of GTA VI's boat still for 1.7 ms a frame, 2026-12-31.)
+        if super::tune::volumes_ride() && super::tune::upload_batch() {
+            match record_batched(Some(st.of), st.cap, &record) {
+                Ok(()) => {
+                    VOLUME_UPLOADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.uploads += 1;
+                    return Ok((t.base, size));
+                }
+                Err(e) => {
+                    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        crate::warn!("images: volume's upload not batched: {e}");
+                    }
+                }
+            }
+        }
+        VOLUME_UPLOADS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.one_shot(record);
         staging_free(st.of);
         self.uploads += 1;
         Ok((t.base, size))
@@ -18421,6 +18879,7 @@ impl Images {
         let s = applied_slot(meta);
         s[1].store(by.base, Relaxed);
         s[2].store(now, Relaxed);
+        s[3].store(by.format.as_raw() as u64, Relaxed);
         s[0].store(meta, Release);
     }
 
@@ -18550,6 +19009,7 @@ impl Images {
                 if let Some(k) = self.newer_depth(key) {
                     return Some((k, "depth of"));
                 }
+                self.watch_stencil_sides(key);
                 if let Some(k) = self.newer_stencil(key) {
                     return Some((k, "stencil of"));
                 }
@@ -18681,6 +19141,25 @@ impl Images {
         }
         let d = self.depth_alias(key)?;
         self.stencil_written_last(&d, key).then_some(d)
+    }
+
+    /// A lookup is about to say which side of a stencil plane reads of its view `key` take, and
+    /// memos keep the answer (`view_hit`) while nothing at the address changes. The next write of
+    /// either side is such a change (`UseStamp::stencil_side_wrote`). Without it the answer of a
+    /// frame's end, after the class pass stored to the view, stood in the next frame's lighting:
+    /// the drawn stencil was never seen, but for the frames in which some other image came or went
+    /// (Ghost of Yotei's lake: its water shaded in one frame of about 40, 2026-12-31).
+    /// (Set before the orders are compared: a write in between expires the answer at once.)
+    fn watch_stencil_sides(&self, key: &ImageKey) {
+        if key.format != hal::Format::R8_UINT || key.ty3d || self.stencil_of.is_empty() || !super::tune::stencil_sides() {
+            return;
+        }
+        let Some(d) = self.depth_alias(key) else { return };
+        if let (Some(depth), Some(view)) = (self.map.get(&d), self.map.get(key)) {
+            depth.used.0.watched_as_depth.store(true, std::sync::atomic::Ordering::Relaxed);
+            depth.used.0.stencil_watch.store(key.base, std::sync::atomic::Ordering::Release);
+            view.used.0.stencil_watch.store(key.base, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Whether depth image `d` was written after stencil view `view`, by the order of writes, not
@@ -19704,7 +20183,7 @@ impl Images {
         let others: Vec<ImageKey> = self.pending_clears.iter().filter(|(k, v)| **k != key && v.0 == meta && v.3 == 0).map(|(k, _)| *k).collect();
         let kept = if others.is_empty() && !is_depth(key.format) && !self.pending_clears.contains_key(&key) {
             let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-            self.applied_recent(meta, now).filter(|f| f.by.base != key.base).and_then(|_| self.applied_fill(meta, now)).copied()
+            self.applied_recent(meta, now).filter(|f| other_image((f.by.base, f.by.format.as_raw()), (key.base, key.format.as_raw()))).and_then(|_| self.applied_fill(meta, now)).copied()
         } else {
             None
         };
@@ -20067,6 +20546,8 @@ impl Images {
                 // the guest memory's own import decide, which shader stores bound there write in
                 // place; not under a home, whose copy in video memory may be newer.)
                 None if outside_clear(meta) => (None, 0),
+                // (Inside it a write bound without marks (`tune clear_words`): the mirror's words.)
+                None if uncounted_clear(meta) => (None, 0),
                 None => return left(4),
             };
             let cmask = self.is_cmask(meta);
@@ -21136,7 +21617,7 @@ impl Images {
         let t0 = std::time::Instant::now();
         use std::sync::atomic::Ordering::Relaxed;
         // (Another queue's work is not ordered after the uploads the copy goes with.)
-        if !super::tune::upload_batch() || hal::timelines().compute.is_some() || hal::timelines().copied.is_some() {
+        if !textures_move() {
             return;
         }
         static SEEN: Mutex<Option<HashMap<ImageKey, (hal::Image, u64)>>> = Mutex::new(None);
@@ -21308,7 +21789,7 @@ impl Images {
         }
         // (Another queue's work is not ordered after the uploads the copies go with.)
         let how = super::tune::empty_slabs();
-        let on = how != 0 && super::tune::upload_batch() && hal::timelines().compute.is_none() && hal::timelines().copied.is_none();
+        let on = how != 0 && textures_move();
         if !on {
             if let Some(e) = now.take() {
                 hal::slab_stays(e.slab);
@@ -24291,7 +24772,6 @@ impl Images {
             return None;
         }
         let shown = |i: &&Image| i.key.base == base && i.gpu_written && !is_depth(i.key.format);
-        let area = |i: &&Image| i.key.width as u64 * i.key.height as u64;
         // (The images at the address from `by_base`, `tune fill_index`: a walk over all of them each
         // flip under the lock, 0.3 ms with NBA's 32,000; 2 compares the two lists.)
         let mode = super::tune::fill_index();
@@ -24304,11 +24784,12 @@ impl Images {
                 FILL_INDEX[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        let i = if mode == 1 {
-            size.and_then(|(w, h)| at_base().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area)).or_else(|| at_base().max_by_key(area))?
-        } else {
-            let at = || self.map.values().filter(shown);
-            size.and_then(|(w, h)| at().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area)).or_else(|| at().max_by_key(area))?
+        // (Two alike in size: the last of them counts, by the order they are looked at in, which the
+        // list at the address has another of. The walk decides those as it always did.)
+        let i = match (mode == 1).then(|| shown_of(at_base, size)) {
+            Some(None) => return None,
+            Some(Some((i, true))) => i,
+            _ => shown_of(|| self.map.values().filter(shown), size)?.0,
         };
         #[cfg(target_os = "linux")]
         if key_range_reserved(&i.key, i.span) {
@@ -25624,7 +26105,14 @@ impl Images {
             max_lod: if mip == 0 || mip0_only() { min_lod.max(floor as f32 / 16.0) + 0.25 } else { max_lod.max(min_lod).max(floor as f32 / 16.0) },
             border,
         };
-        let v = <hal::B as hal::Backend>::create_sampler(&desc)?;
+        let mode = if filters_minmax() { filter_mode(s[0], compare_use) } else { 0 };
+        #[cfg(gpu_vulkan)]
+        let v = if mode != 0 { hal::vulkan::create_sampler_minmax(&desc, mode == 2)? } else { <hal::B as hal::Backend>::create_sampler(&desc)? };
+        #[cfg(not(gpu_vulkan))]
+        let v = {
+            let _ = mode;
+            <hal::B as hal::Backend>::create_sampler(&desc)?
+        };
         self.samplers.insert(key, v);
         tls(|m| {
             m.samplers.insert(key, v);
@@ -25834,6 +26322,7 @@ impl Images {
         } else {
             String::new()
         };
+        let supersede = supersede + &format!("; volumes detiled on the CPU: {} with the shared uploads, {} sent alone and waited for", VOLUME_UPLOADS[0].load(Relaxed), VOLUME_UPLOADS[1].load(Relaxed));
         let p = &PART_UPLOADS;
         let ww = &crate::mem::WRITE_WATCH_STATS;
         let check = if upload_check() {
@@ -26177,6 +26666,59 @@ mod dry_lookup_tests {
         add(&mut im, other, 3);
         assert!(im.newer_stencil(&other).is_none() && im.stencil_copy_back(&other).is_none());
         assert!(im.stencil_copy_back(&ImageKey { format: hal::Format::R8_UNORM, ..view }).is_none());
+    }
+
+    /// What a lookup said of a stencil plane's view expires with the next write of the other side,
+    /// once: a view remembered after the class pass's store must not serve the reads that follow
+    /// the next frame's stencil draws. Depth-only writes, and writes nobody looked up in between,
+    /// expire nothing; with `tune stencil_sides 0` nothing does.
+    #[test]
+    fn a_stencil_write_expires_what_reads_of_its_view_remember() {
+        const DEPTH: u64 = 0x5_1028_7000;
+        const PLANE: u64 = 0x5_1048_5000;
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        fn add(im: &mut Images, key: ImageKey, raw: u64) -> UseStamp {
+            let used = UseStamp::new(1);
+            im.map.insert(key, Image { image: <hal::Image as hal::AsRaw>::from_raw(raw), key, views: HashMap::default(), gpu_written: true,
+                source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
+                write_gen: 0, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None,
+                mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false,
+                writer: 0, mem: super::super::slab::Mem::test_empty(), bytes: 0, used });
+            im.by_base.entry(key.base).or_default().push(key);
+            im.gpu_bases.insert(key.base);
+            used
+        }
+        let depth = ImageKey { base: DEPTH, format: hal::Format::D32_SFLOAT_S8_UINT, width: 64, height: 32, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
+        let view = ImageKey { base: PLANE, format: hal::Format::R8_UINT, ..depth };
+        let (drawn, stored) = (add(&mut im, depth, 1), add(&mut im, view, 2));
+        im.stencil_of.insert(PLANE, depth);
+        let gen_now = || base_gen(PLANE).load(std::sync::atomic::Ordering::Acquire);
+        for on in [1, 0] {
+            assert!(super::super::tune::set("stencil_sides", on));
+            let moved = on as u32;
+            // The end of a frame: the class pass stored, a read is told the view.
+            stored.stamp_drawn(10);
+            assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+            let g = gen_now();
+            // The next frame: a depth-only draw changes nothing, the first stencil draw does, the
+            // ones after it do not.
+            drawn.stamp_drawn(11);
+            assert_eq!(gen_now(), g, "depth alone");
+            drawn.stamp_stencil();
+            assert_eq!(gen_now(), g + moved, "the first stencil write");
+            drawn.stamp_stencil();
+            assert_eq!(gen_now(), g + moved, "once");
+            // Reads take the stencil now; the next store to the view expires that.
+            assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
+            stored.stamp_drawn(11);
+            assert_eq!(gen_now(), g + 2 * moved, "the view's store");
+            stored.stamp_drawn(11);
+            assert_eq!(gen_now(), g + 2 * moved, "once");
+            assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+            // (Leave nothing watched for the other round.)
+            drawn.stamp_stencil();
+        }
+        assert!(super::super::tune::set("stencil_sides", 1));
     }
 
     #[test]
@@ -26727,7 +27269,7 @@ mod promote_tests {
         let mem = super::super::slab::Mem::test_empty();
         #[cfg(gpu_metal)]
         let mem = Default::default();
-        im.map.insert(k, Image { image: hal::Image::default(), key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes: 1, used: UseStamp::new(0) });
+        im.map_insert(k, Image { image: hal::Image::default(), key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes: 1, used: UseStamp::new(0) });
         assert!(im.rendered_at(k.base, Some((64, 32))).is_some());
         assert!(im.shown.contains(&k));
         assert_eq!(im.written_to_promote(0, u64::MAX), None);
@@ -27495,6 +28037,123 @@ mod promote_tests {
         assert!(super::super::tune::set("tex_helpers", helpers));
     }
 
+    /// A small volume rewritten and uploaded again behind work the card still has, with `tune
+    /// volumes_ride` on and off: every texel of the new contents is there for the work after it,
+    /// and work sent before it still reads the old ones. Then the two ways raced (printed).
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_volume_rides_with_the_uploads_in_order() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const N: usize = 32 * 32 * 36;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let base = crate::mem::GUEST_BASE + 0x0500_0000;
+        let mut t = Tsharp::decode(&[0; 8]);
+        // (Thick 64 KiB blocks; 32_UINT, as the title's.)
+        (t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel) = (base, 20, 10, 32, 32, 36, 9, 0xfac);
+        let k = Images::key_of(&t).unwrap();
+        let lay = tiling::layout_3d(9, 2, 32, 32, 36).unwrap();
+        let len = lay.size().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "volume test").unwrap();
+        // Each texel its own value, and another in each round.
+        let texel = |round: u32, i: usize| (round << 20) | i as u32;
+        let write = |round: u32| {
+            for i in 0..N {
+                let (x, y, z) = (i % 32, i / 32 % 32, i / 1024);
+                unsafe { (::platform::guestspace::host(base + lay.offset(x as u32, y as u32, z as u32)) as *mut u32).write_volatile(texel(round, i)) };
+            }
+        };
+        // The card kept busy by fills, then `after` in the same submission.
+        let (big, _bm) = hal::device_buffer(256 << 20, hal::BufUsage::TRANSFER_DST).unwrap();
+        let pool = hal::create_cmd_pool(hal::Queue::Main, true).unwrap();
+        let busy = |fills: u32, after: &dyn Fn(hal::CmdBuffer)| {
+            let cmd = hal::allocate_cmds(pool, 1).unwrap()[0];
+            let fence = hal::create_fence(false).unwrap();
+            hal::begin(cmd, true).unwrap();
+            let c = hal::Cmd::raw(cmd);
+            for i in 0..fills {
+                c.fill_buffer(big, 0, 256 << 20, i);
+                c.barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE)], &[]);
+            }
+            after(cmd);
+            hal::end(cmd).unwrap();
+            hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).unwrap();
+            fence
+        };
+        let copy = |cmd: hal::CmdBuffer, image: hal::Image, dst: hal::Buffer| {
+            let c = hal::Cmd::raw(cmd);
+            c.barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ)], &[]);
+            let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+            let extent = hal::Extent3D { width: 32, height: 32, depth: 36 };
+            let all = hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub, image_offset: hal::Offset3D::default(), image_extent: extent };
+            c.copy_image_to_buffer(image, hal::Layout::General, dst, &[all]);
+            c.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+        };
+        let (old, _om, old_at) = hal::host_buffer(4 * N as u64, hal::BufUsage::TRANSFER_DST).unwrap();
+        let (new, _nm, new_at) = hal::host_buffer(4 * N as u64, hal::BufUsage::TRANSFER_DST).unwrap();
+        let wrong = |at: *mut u8, round: u32| (0..N).filter(|&i| unsafe { (at as *const u32).add(i).read_volatile() } != texel(round, i)).count();
+        let was = super::super::tune::volumes_ride();
+        // The image made and uploaded the first time.
+        write(1);
+        defer_refreshes(false);
+        let image = with(|im| im.view_as(&t, false, 1, None).unwrap().1);
+        finish_refreshes().unwrap();
+        handed_wait();
+        with(|im| im.one_shot(|cmd| copy(cmd, image, new)));
+        assert_eq!(wrong(new_at, 1), 0, "the first upload");
+        let mut round = 1;
+        let mut again = |ride: bool, fills: u32, first: bool| -> (f64, f64) {
+            assert!(super::super::tune::set("volumes_ride", ride as u64));
+            let counts = || [0, 1].map(|i| VOLUME_UPLOADS[i].load(Relaxed));
+            let before = counts();
+            let fence = busy(fills, &|cmd| copy(cmd, image, old));
+            write(round + 1);
+            let t0 = std::time::Instant::now();
+            with(|im| im.upload_3d(image, k, &t, first)).unwrap();
+            let held = t0.elapsed().as_secs_f64() * 1e3;
+            flush_uploads();
+            with(|im| im.one_shot(|cmd| copy(cmd, image, new)));
+            let whole = t0.elapsed().as_secs_f64() * 1e3;
+            hal::wait_fence_done(fence, 10_000_000_000).unwrap();
+            assert_eq!(wrong(old_at, round), 0, "ride {ride}: work sent before reads the old texels");
+            assert_eq!(wrong(new_at, round + 1), 0, "ride {ride}: work sent after reads the new ones");
+            let now = counts();
+            assert_eq!([now[0] - before[0], now[1] - before[1]], [ride as u64, !ride as u64], "the way it went");
+            hal::destroy_fence(fence);
+            round += 1;
+            (held, whole)
+        };
+        for ride in [true, false] {
+            for fills in [0, 4] {
+                again(ride, fills, false);
+                // (As into an image just made: its layout given anew.)
+                again(ride, fills, true);
+            }
+        }
+        // 24 pairs, which goes first by a fixed mixed row.
+        let (mut held, mut whole) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
+        for i in 0..24u32 {
+            let first = (0x9A5C_36 >> i) & 1 != 0;
+            for ride in [first, !first] {
+                let (h, w) = again(ride, 4, false);
+                held[ride as usize].push(h);
+                whole[ride as usize].push(w);
+            }
+        }
+        let better = (0..24).filter(|&i| held[1][i] < held[0][i]).count();
+        let mid = |v: &[f64]| {
+            let mut v = v.to_vec();
+            v.sort_by(f64::total_cmp);
+            (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2.0
+        };
+        eprintln!("RACE upload under the lock, ms, middle of 24: waited {:.3}, riding {:.3}, riding shorter in {better} of 24; until the new texels are read back: waited {:.3}, riding {:.3}", mid(&held[0]), mid(&held[1]), mid(&whole[0]), mid(&whole[1]));
+        assert!(super::super::tune::set("volumes_ride", was as u64));
+        hal::destroy_cmd_pool(pool);
+    }
+
     /// A texture used while a file read into its memory is under way keeps what it held, whole, and
     /// has the new bytes at its next use after the read, also of one that failed halfway. Marked as
     /// the read begins (`tune read_mark_end` 0) the use meanwhile uploads half of them.
@@ -27937,8 +28596,8 @@ mod promote_tests {
             let clears = on == 1 && !drawn;
             assert!(is_filled(&t), "case {n}: a parallel recorder looks for the clear");
             if target {
-                assert_eq!(applied_elsewhere(meta, new), on == 1, "case {n}: a parallel recorder leaves the bind");
-                assert!(!applied_elsewhere(meta, old), "the image it was applied to looks for none");
+                assert_eq!(applied_elsewhere(meta, &key), on == 1, "case {n}: a parallel recorder leaves the bind");
+                assert!(!applied_elsewhere(meta, &before), "the image it was applied to looks for none");
                 let k = with(|im| im.surface_image(&moved).unwrap());
                 assert_eq!(with(|im| im.claim_meta(k, meta, [0, 0])), clears, "case {n}");
                 assert_eq!(with(|im| im.clears_pending(&[k])), clears, "case {n}");
@@ -27967,6 +28626,58 @@ mod promote_tests {
         assert!(super::super::tune::set("applied_fills", 1));
     }
 
+    /// One surface and its metadata block used twice in a frame, in two formats: the fill between
+    /// the uses is noted under the first format's image, and the start of a parallel run applies it
+    /// there. The second format's image starts from that clear too, unless the first was drawn into
+    /// since; `applied_fills` 2 hands it to other addresses alone, as before 2026-12-31.
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run alone under the GPU lock"]
+    fn a_fill_applied_to_one_format_still_clears_the_other_at_the_same_address() {
+        crate::mem::reserve_guest_range().unwrap();
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let first = crate::mem::GUEST_BASE + 0x0a00_0000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let mut exec = super::super::exec::Exec::new("same-place-clear").unwrap();
+        // [the switch, the first image drawn into after the fill]
+        for (n, (on, drawn)) in [(1, false), (1, true), (2, false), (0, false)].into_iter().enumerate() {
+            assert!(super::super::tune::set("applied_fills", on));
+            let base = first + n as u64 * 0x0100_0000;
+            let meta = base + 0x0080_0000;
+            crate::mem::MEM.lock().map(base, 0x0090_0000, crate::mem::VmaKind::Internal, prot, 0, 0, "same place test").unwrap();
+            let light = Surface { base, format: hal::Format::B10G11R11_UFLOAT_PACK32, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None; 2], meta, meta_extent: None, cmask: false, clear: [0, 0], samples: 1 };
+            let strands = Surface { format: hal::Format::R16G16B16A16_SFLOAT, ..light };
+            let before = with(|im| {
+                let k = im.surface_image(&light).unwrap();
+                im.claim_meta(k, meta, [0, 0]);
+                im.note_meta_fill(meta, 0x1000, 0);
+                k
+            });
+            assert!(with(|im| im.clears_pending(&[before])), "the fill finds the first format's image");
+            // A parallel run's start (`Cp::par_plan`).
+            let pending = with(|im| im.pending_clear_keys());
+            exec.resolve_fast_clears(&pending);
+            exec.submit_for("same place test");
+            exec.wait_own();
+            if drawn {
+                with(|im| im.map[&before].used.stamp_drawn(super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)));
+            }
+            let k = with(|im| im.surface_image(&strands).unwrap());
+            assert_ne!(k, before);
+            assert_eq!(applied_elsewhere(meta, &k), on == 1, "case {n}: a parallel recorder leaves the bind");
+            assert!(!applied_elsewhere(meta, &before), "the image it was applied to looks for none");
+            let clears = on == 1 && !drawn;
+            assert_eq!(with(|im| im.claim_meta(k, meta, [0, 0])), clears, "case {n}");
+            assert_eq!(with(|im| im.clears_pending(&[k])), clears, "case {n}");
+            assert!(!applied_elsewhere(meta, &k), "case {n}: the next draw is not stopped again");
+            exec.resolve_fast_clears(&[k]);
+            exec.submit_for("same place test clear");
+            exec.wait_own();
+        }
+        assert!(super::super::tune::set("applied_fills", 1));
+    }
+
     /// A fill kept past its clear stops no recorder once it is older than the last frame, and its
     /// place in the table looked at without the lock is given back however it goes.
     #[cfg(gpu_vulkan)]
@@ -27977,21 +28688,22 @@ mod promote_tests {
         crate::hle::kernel::time::init();
         super::super::vk::init().unwrap();
         let by = ImageKey { format: hal::Format::R16G16B16A16_SFLOAT, ..key(0x7a00_0000, 1, 1, false) };
+        let far = ImageKey { base: by.base + 0x10000, ..by };
         let metas: Vec<u64> = (0..300u64).map(|i| 0x7c00_0000 + i * 0x1000).collect();
-        let found = || metas.iter().filter(|&&m| applied_elsewhere(m, by.base + 0x10000)).count();
+        let found = || metas.iter().filter(|&&m| applied_elsewhere(m, &far)).count();
         let slots = || metas.iter().filter(|&&m| applied_slot(m)[0].load(SeqCst) == m).count();
         with(|im| {
             metas.iter().for_each(|&m| im.keep_applied(m, 0, by));
             assert!(found() > 0 && found() == slots());
-            assert!(!metas.iter().any(|&m| applied_elsewhere(m, by.base)), "its own image looks for none");
+            assert!(!metas.iter().any(|&m| applied_elsewhere(m, &by)), "its own image looks for none");
             super::super::FRAMES.fetch_add(2, SeqCst);
             assert_eq!(found(), 0, "too old to count, still kept");
             assert!(im.applied_fills.len() >= 256 && slots() > 0);
             im.keep_applied(0x7f00_0000, 0, by);
             assert_eq!((im.applied_fills.len(), slots()), (1, 0), "the old ones and their places are gone");
-            assert!(applied_elsewhere(0x7f00_0000, by.base + 0x10000));
+            assert!(applied_elsewhere(0x7f00_0000, &far));
             im.drop_applied(0x7f00_0000);
-            assert!(!applied_elsewhere(0x7f00_0000, by.base + 0x10000));
+            assert!(!applied_elsewhere(0x7f00_0000, &far));
         });
     }
 
@@ -32338,7 +33050,7 @@ fn race_key_lists() {
     let all: Vec<ImageKey> = ts.iter().map(|t| with(|im| im.resolved_key(t, false)).unwrap()).collect();
     assert_eq!(all.iter().map(|k| k.base).collect::<std::collections::HashSet<_>>().len(), TEX);
     // [stages, ns in the look-ups]
-    let race = |on: bool, again: u64| -> [f64; 2] {
+    let race = |on: bool, again: u64, own: u64, moved: usize| -> [f64; 2] {
         super::tune::set("key_lists", on as u64);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let sum = parking_lot::Mutex::new([0.0; 2]);
@@ -32351,8 +33063,8 @@ fn race_key_lists() {
                     let mut list: Vec<Tsharp> = Vec::with_capacity(40);
                     while !stop.load(Relaxed) {
                         x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17) ^ 0xA5A5;
-                        // (One of 100 lists of its own, or one never seen.)
-                        let which = if (x >> 40) % 100 < again { x % 100 } else { fresh += 1; fresh };
+                        // (One of `own` lists of its own, or one never seen.)
+                        let which = if (x >> 40) % 100 < again { x % own } else { fresh += 1; fresh };
                         let place = |i: u64| ((which.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20).wrapping_add(i * (2 * (which % 97) + 1)) % TEX as u64) as usize;
                         list.clear();
                         list.extend((0..40).map(|i| ts[place(i)]));
@@ -32372,7 +33084,7 @@ fn race_key_lists() {
             }
             for f in 0..60usize {
                 std::thread::sleep(std::time::Duration::from_millis(2));
-                for i in 0..48 {
+                for i in 0..moved {
                     base_gen(ts[(f * 48 + i * 17) % TEX].base).fetch_add(1, Release);
                 }
             }
@@ -32380,14 +33092,14 @@ fn race_key_lists() {
         });
         sum.into_inner()
     };
-    race(true, 100);
+    race(true, 100, 100, 48);
     println!("lists met before, % | key_lists | ns a stage | list hits of stages, %");
     for again in [100u64, 75, 50, 25, 0] {
         let mut rows = Vec::new();
         for p in 0..12u64 {
             let on = (p + p / 2) % 2 == 1;
             let h = KEY_LIST_STATS[0].load(Relaxed);
-            let r = race(on, again);
+            let r = race(on, again, 100, 48);
             rows.push((on, r[1] / r[0], 100.0 * (KEY_LIST_STATS[0].load(Relaxed) - h) as f64 / r[0]));
         }
         for on in [false, true] {
@@ -32396,6 +33108,27 @@ fn race_key_lists() {
         }
         let won = rows.chunks(2).filter(|c| if c[0].0 { c[0].1 < c[1].1 } else { c[1].1 < c[0].1 }).count();
         println!("    pairs with key_lists shorter: {won} of 6");
+    }
+    // `tune key_list_room`: 512 lists kept against 4,096, three of four stages naming one of `own`
+    // lists the thread comes back to, images at 5 addresses changed every 2 ms (some 18 % of the
+    // lists outdated, as in a frame of GTA VI); which goes first is drawn by lot.
+    let mut lot = 0x1231u64;
+    for own in [100u64, 400, 700, 1500] {
+        let (mut won, mut all) = (0, [Vec::new(), Vec::new()]);
+        for _ in 0..12 {
+            lot = lot.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            let mut ns = [0.0; 2];
+            for k in if lot >> 63 == 0 { [0usize, 1] } else { [1, 0] } {
+                super::tune::set("key_list_room", [0, 4096][k]);
+                let h = KEY_LIST_STATS[0].load(Relaxed);
+                let r = race(true, 75, own, 5);
+                ns[k] = r[1] / r[0];
+                all[k].push((ns[k], 100.0 * (KEY_LIST_STATS[0].load(Relaxed) - h) as f64 / r[0]));
+            }
+            won += (ns[1] < ns[0]) as u32;
+        }
+        let m = |k: usize| { let mut v: Vec<_> = all[k].iter().map(|x| x.0).collect(); v.sort_by(f64::total_cmp); (v[6], all[k].iter().map(|x| x.1).sum::<f64>() / 12.0) };
+        println!("ROOM {own} lists come back: 512 kept {:.0} ns a stage ({:.0} % by their list), 4096 kept {:.0} ({:.0} %), 4096 shorter in {won} of 12", m(0).0, m(0).1, m(1).0, m(1).1);
     }
 }
 

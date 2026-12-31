@@ -1353,8 +1353,12 @@ pub fn commit_census() -> String {
         v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
         let n = v.len();
         let shown: Vec<String> = v.iter().take(16).map(|(b, (c, r, p))| format!("{b:#x} {:.0} MiB ({r} regions, protect {p:#x})", *c as f64 / (1u64 << 20) as f64)).collect();
+        // (By kind, all of them: write-combined ones are the card's and the driver's.)
+        let combined: Vec<u64> = v.iter().filter(|(_, (_, _, p))| p & PAGE_WRITECOMBINE != 0).map(|(_, (c, _, _))| *c).collect();
+        let little = combined.iter().filter(|&&c| c < (16 << 20));
+        let combined = format!("write-combined {:.2} GiB in {} ({:.2} GiB of it in {} under 16 MiB)", gib(combined.iter().sum()), combined.len(), gib(little.clone().sum()), little.count());
         let small: u64 = v.iter().filter(|(_, (c, _, _))| *c < (16 << 20)).map(|(_, (c, _, _))| *c).sum();
-        format!("; largest of {n} allocations outside the guest range: {}; those under 16 MiB {:.2} GiB together", shown.join(", "), gib(small))
+        format!("; largest of {n} allocations outside the guest range: {}; those under 16 MiB {:.2} GiB together; {combined}", shown.join(", "), gib(small))
     } else {
         String::new()
     };
@@ -1369,6 +1373,29 @@ pub fn commit_census() -> String {
         gib(image),
         t0.elapsed().as_millis()
     )
+}
+
+/// What mimalloc really holds of Windows' commit: the committed bytes of every private allocation
+/// outside the guest range with one of its pages in it (none: another heap).
+#[cfg(windows)]
+pub fn heap_commit() -> Option<u64> {
+    // (By allocation: committed bytes, whether a page of the heap's was seen in it.)
+    let mut by_base: std::collections::HashMap<u64, (u64, bool)> = std::collections::HashMap::new();
+    let mut a: u64 = 0x1_0000;
+    while a < 0x7FFF_FFFE_0000 {
+        let Some(info) = vm::query(a) else {
+            break;
+        };
+        let end = info.base + info.size;
+        if info.state == MEM_COMMIT && info.kind == MEM_PRIVATE && info.protect == PAGE_READWRITE && !(GUEST_BASE..GUEST_END).contains(&info.base) {
+            let e = by_base.entry(info.allocation).or_insert((0, false));
+            e.0 += info.size;
+            e.1 = e.1 || crate::heap::has_page(info.base, end);
+        }
+        a = end.max(a + 0x1000);
+    }
+    let held: u64 = by_base.values().filter(|e| e.1).map(|e| e.0).sum();
+    (held != 0).then_some(held)
 }
 
 /// `commit_census` every two minutes (a thread of its own; nothing else waits for it).

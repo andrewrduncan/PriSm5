@@ -746,6 +746,14 @@ pub fn load(plan_key: u64, spec_hash: u64) -> Option<Output> {
     out
 }
 
+/// The SPIR-V words of a stored translation, read from its file now (not from what the read-ahead
+/// holds), its checksum and keys checked. None: no store, no file, or not a sound one.
+pub(super) fn read_code(plan_key: u64, spec_hash: u64) -> Option<Vec<u32>> {
+    let z = std::fs::read(path(plan_key, spec_hash)?).ok()?;
+    let b = miniz_oxide::inflate::decompress_to_vec(&z).ok()?;
+    decode(&b, plan_key, spec_hash).map(|o| o.spirv)
+}
+
 /// Waits while more than `n` translations wait for the `trcache-write` thread: a producer that
 /// can outrun the disk (`precompile::translate_ahead`: 1.2 GB queued during GTA VI's boot)
 /// paces itself so.

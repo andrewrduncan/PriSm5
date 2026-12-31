@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 335] = [
+    static ALL: [Tunable; 346] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -264,7 +264,7 @@ pub mod tune {
         Tunable { name: "forward_cp_copies", env: "DS_FORWARD_CP_COPIES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "picks_span", env: "DS_PICKS_SPAN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_views", env: "DS_TABLE_VIEWS", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "learn_tables", env: "DS_LEARN_TABLES", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "learn_tables", env: "DS_LEARN_TABLES", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "open_lengths", env: "DS_OPEN_LENGTHS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "still_reads", env: "DS_STILL_READS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "share_outside", env: "DS_SHARE_OUTSIDE", default: 0, value: AtomicU64::new(UNSET) },
@@ -273,7 +273,7 @@ pub mod tune {
         Tunable { name: "mirror_still", env: "DS_MIRROR_STILL", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "noop_ps", env: "DS_NOOP_PS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_chunk", env: "DS_PAR_CHUNK", default: 16, value: AtomicU64::new(UNSET) },
-        Tunable { name: "par_wake", env: "DS_PAR_WAKE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_wake", env: "DS_PAR_WAKE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_hold_run", env: "DS_SUBMIT_HOLD_RUN", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_cut", env: "DS_PAR_CUT", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "gfx_handshakes", env: "DS_GFX_HANDSHAKES", default: 0, value: AtomicU64::new(UNSET) },
@@ -329,7 +329,7 @@ pub mod tune {
         Tunable { name: "first_tex", env: "DS_FIRST_TEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_helpers", env: "DS_TEX_HELPERS", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "lockfree_due", env: "DS_LOCKFREE_DUE", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "empty_views", env: "DS_EMPTY_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "import_exact", env: "DS_IMPORT_EXACT", default: 1, value: AtomicU64::new(UNSET) },
@@ -387,11 +387,22 @@ pub mod tune {
         Tunable { name: "order_stamps", env: "DS_ORDER_STAMPS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "whole_runs", env: "DS_WHOLE_RUNS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ray_walk", env: "DS_RAY_WALK", default: 3, value: AtomicU64::new(UNSET) },
-        Tunable { name: "ring_stock", env: "DS_RING_STOCK", default: if cfg!(target_os = "linux") { 448 } else { 0 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "ring_stock", env: "DS_RING_STOCK", default: if cfg!(any(target_os = "linux", windows)) { 448 } else { 0 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "linear_memory", env: "DS_LINEAR_MEMORY", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_targets", env: "DS_SINGLE_TARGETS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "own_in_place", env: "DS_OWN_IN_PLACE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "seen_raw", env: "DS_SEEN_RAW", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "key_list_room", env: "DS_KEY_LIST_ROOM", default: 4096, value: AtomicU64::new(UNSET) },
+        Tunable { name: "moves_beside_copies", env: "DS_MOVES_BESIDE_COPIES", default: cfg!(windows) as u64, value: AtomicU64::new(UNSET) },
+        Tunable { name: "mirror_cold_secs", env: "DS_MIRROR_COLD_SECS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "filter_minmax", env: "DS_FILTER_MINMAX", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "volumes_ride", env: "DS_VOLUMES_RIDE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "keep_parts", env: "DS_KEEP_PARTS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "split_by_card", env: "DS_SPLIT_BY_CARD", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "clear_words", env: "DS_CLEAR_WORDS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "label_merges", env: "DS_LABEL_MERGES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "stencil_sides", env: "DS_STENCIL_SIDES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_344", env: "DS_RESERVED_344", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_base", env: "DS_TABLE_BASE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
@@ -535,7 +546,8 @@ pub mod tune {
 
     /// Texture tables with more entries than are bound, read at offsets only the GPU knows, bind
     /// the entries their programs were seen to use (`tablelearn`); 0: the table's first ones. 2:
-    /// also where the offsets come from more records than are looked at.
+    /// also where the offsets come from more records than are looked at. 3: and those of at most
+    /// `tablelearn::WHOLE` entries are bound whole.
     pub fn learn_tables() -> u64 {
         get(LEARN_TABLES)
     }
@@ -613,6 +625,8 @@ pub mod tune {
     /// whose chunk's turn came, each on a word of its own, and the command processor only for
     /// a chunk it has to act on (one that stopped, or the run's last). 0: every step wakes all
     /// the run's waiters through its condition variable, one after another. Read once a run.
+    /// Raced alone 2026-12-31 (16 logical processors, 9 threads, no card): a run takes 0.1 to 3 %
+    /// less, shorter in 127 of 128 blocks; the default since.
     #[inline]
     pub fn par_wake() -> bool {
         get(PAR_WAKE) != 0
@@ -788,7 +802,8 @@ pub mod tune {
     /// (`Images::fill_covered`, `Images::gpu_written_spans`), found by an index of every image's
     /// span (`Images::spans`) instead of a walk over all of them under the image cache's lock;
     /// and the shown image's (`Images::rendered_at`, each flip) from those at its address
-    /// (`by_base`): 0 the walk (the old way), 1 the index, 2 compare: the walk's answer taken,
+    /// (`by_base`): 0 the walk (the old way), 1 the index (default since 2026-12-31: GTA VI walked
+    /// 12,215 images a fill, 0.4 ms a frame), 2 compare: the walk's answer taken,
     /// the index's counted against it ('fill index:' on the status line). Live.
     #[inline]
     pub fn fill_index() -> u64 {
@@ -1416,6 +1431,13 @@ pub mod tune {
         get(APPLIED_FILLS) != 0
     }
 
+    /// The next image may also lie at the same address in another format (1, the default; 2: at
+    /// other addresses alone, as before 2026-12-31). Live.
+    #[inline]
+    pub fn applied_fills_in_place() -> bool {
+        get(APPLIED_FILLS) == 1
+    }
+
     const APPLIED_FILLS: usize = 309;
 
     /// A depth surface's HTILE takes whole blocks of 1024x512 pixels (`images::htile_bytes`), as the
@@ -1789,7 +1811,7 @@ pub mod tune {
         get(TABLE_BASE) != 0
     }
 
-    const TABLE_BASE: usize = 334;
+    const TABLE_BASE: usize = 345;
 
     /// A display buffer is shown in the format it was last drawn in, or for an image of integers in
     /// the registered one (`present::shown_format`). 0: in that of the image, whatever made it. Live.
@@ -1819,6 +1841,30 @@ pub mod tune {
     pub fn whole_runs() -> u64 {
         get(WHOLE_RUNS)
     }
+    const MOVES_BESIDE_COPIES: usize = 335;
+    /// Textures are moved between image slabs (`empty_slabs`) and back from system memory
+    /// (`textures_back`, `room_textures`) also on a card with a copy queue of its own, as AMD's
+    /// has in Windows (the default there since 2026-12-31). 0 (the default elsewhere): there none of
+    /// them moves. Live.
+    #[inline]
+    pub fn moves_beside_copies() -> bool {
+        get(MOVES_BESIDE_COPIES) != 0
+    }
+    const MIRROR_COLD_SECS: usize = 336;
+    /// A mirror word also counts as cold after this many seconds without a placement, when that is
+    /// less than `mirror_cold`'s flips: those are one minute at 60 flips a second and five and a
+    /// half at 11. 0 (the default until a game has run with it): by flips alone. Live.
+    #[inline]
+    pub fn mirror_cold_secs() -> u64 {
+        get(MIRROR_COLD_SECS)
+    }
+    const KEY_LIST_ROOM: usize = 334;
+    /// How many stages' lists of image keys a thread keeps (`images::stage_keys`) before it forgets
+    /// all of them; 0: 512, as before. Live.
+    #[inline]
+    pub fn key_list_room() -> u64 {
+        get(KEY_LIST_ROOM)
+    }
     const SEEN_RAW: usize = 333;
     /// The views a command's image tables found are kept by their T#'s words
     /// (`exec::SeenViews`); 0: by the whole decoded T#, as before. Live.
@@ -1834,12 +1880,75 @@ pub mod tune {
     pub fn linear_memory() -> bool {
         get(LINEAR_MEMORY) != 0
     }
+    const KEEP_PARTS: usize = 339;
+    /// A part of a parallel run whose uploads into the mirror would go over what an earlier part
+    /// writes is submitted all the same, without the copies of pages current at its turn
+    /// (`Exec::keep_without`). 0 (the default until a game has run with it): it is dropped and
+    /// recorded again. Live.
+    #[inline]
+    pub fn keep_parts() -> bool {
+        get(KEEP_PARTS) != 0
+    }
+    const FILTER_MINMAX: usize = 337;
+    /// Samplers whose S# asks for the least or the greatest of the texels they would blend
+    /// (FILTER_MODE) give it, on Vulkan devices that can (`images::filter_mode`). 0: the blend, as
+    /// before. Live (samplers bound from then on).
+    #[inline]
+    pub fn filter_minmax() -> bool {
+        get(FILTER_MINMAX) != 0
+    }
+    const VOLUMES_RIDE: usize = 338;
+    /// The copy of a volume (3D texture) detiled on the CPU goes with the shared uploads ahead of
+    /// the next batch, as a 2D texture's (`upload_batch`). 0: sent alone and waited for under the
+    /// image cache's lock, behind all the card still has, as before. Live.
+    #[inline]
+    pub fn volumes_ride() -> bool {
+        get(VOLUMES_RIDE) != 0
+    }
+    const SPLIT_BY_CARD: usize = 340;
+    /// Automatic `par_min` (`par::graphics_min`): 2 runs are split from 32 commands on while the GPU
+    /// is busy under 84% of the frames and from 64 over 85%, 1 with 70 and 85% as until 2026-12-31,
+    /// 0 always from 32. Live.
+    #[inline]
+    pub fn split_by_card() -> u64 {
+        get(SPLIT_BY_CARD)
+    }
+    const CLEAR_WORDS: usize = 341;
+    /// Fast clears on metadata inside front end 2's span whose stores nobody counted (a write
+    /// bound without marks) are decided in the command stream too, by the words the mirror holds
+    /// (`images::gated_clears`; 0: after a drain, by the CPU: once a frame in GTA VI, whose own
+    /// program writes the main depth surface's HTILE). `clear_outside` 2 checks them as well. Live.
+    #[inline]
+    pub fn clear_words() -> bool {
+        get(CLEAR_WORDS) != 0
+    }
 
     const RING_STOCK: usize = 329;
+    const LABEL_MERGES: usize = 342;
+    const STENCIL_SIDES: usize = 343;
+
+    /// A stencil write of a draw, clear or copy expires what lookups remember of the colour view of
+    /// its plane, and a write to that view what they remember of the stencil
+    /// (`Images::watch_stencil_sides`). 0: a remembered view stays until some other image changes,
+    /// as before (the lake of Ghost of Yotei without its water, 2026-12-31). Live.
+    #[inline]
+    pub fn stencil_sides() -> bool {
+        get(STENCIL_SIDES) != 0
+    }
+
+    /// A label the GPU writes whose packet writes the L2 back comes after the merge of the working
+    /// copies written before it (`Exec::gpu_cp_store`). 0: they are merged when their batch closes,
+    /// behind the label, and a CPU that waits for it can read the old result. Not measurable in
+    /// GTA VI at the still boat (-0.14 ms a frame, two standard errors 0.48, 2026-12-31). Live.
+    #[inline]
+    pub fn label_merges() -> bool {
+        get(LABEL_MERGES) != 0
+    }
 
     /// How many data rings of 512 KiB are taken from the driver at the start for the batch slots to
-    /// come (`segreserve`); a slot made then has one of them and not 2 MiB asked for in play. 0 (the
-    /// default outside Linux): as before. Live: it counts for slots made from then on, each keeps the ring it has.
+    /// come (`segreserve`); a slot made then has one of them and not 2 MiB asked for in play. On
+    /// Windows (the default there since 2026-12-31) about 0.4 GiB less of its commit. 0 (the default
+    /// elsewhere): as before. Live: it counts for slots made from then on, each keeps the ring it has.
     #[inline]
     pub fn ring_stock() -> u64 {
         get(RING_STOCK)
@@ -2236,6 +2345,16 @@ pub mod tune {
         assert_eq!(ALL[RING_STOCK].name, "ring_stock");
         assert_eq!(ALL[LINEAR_MEMORY].name, "linear_memory");
         assert_eq!(ALL[SEEN_RAW].name, "seen_raw");
+        assert_eq!(ALL[KEY_LIST_ROOM].name, "key_list_room");
+        assert_eq!(ALL[MOVES_BESIDE_COPIES].name, "moves_beside_copies");
+        assert_eq!(ALL[MIRROR_COLD_SECS].name, "mirror_cold_secs");
+        assert_eq!(ALL[FILTER_MINMAX].name, "filter_minmax");
+        assert_eq!(ALL[VOLUMES_RIDE].name, "volumes_ride");
+        assert_eq!(ALL[KEEP_PARTS].name, "keep_parts");
+        assert_eq!(ALL[SPLIT_BY_CARD].name, "split_by_card");
+        assert_eq!(ALL[CLEAR_WORDS].name, "clear_words");
+        assert_eq!(ALL[LABEL_MERGES].name, "label_merges");
+        assert_eq!(ALL[STENCIL_SIDES].name, "stencil_sides");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -5860,7 +5979,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     if capped != 0 {
         s.push_str(&format!("    buffers whose count from memory was past belief, bound with 64 MiB (`tune count_cap`): {capped}\n"));
     }
-    s.push_str(&exec::own_narrow_line()); s.push_str(&exec::draw_args_line()); s.push_str(&exec::draw::strips_line());
+    s.push_str(&exec::own_narrow_line()); s.push_str(&exec::labels_open_line()); s.push_str(&exec::draw_args_line()); s.push_str(&exec::draw::strips_line());
     s.push_str(&cp::cond_narrow_line());
     s.push_str(&cp::pred_line());
     s.push_str(&shaders::r128_line());
@@ -5903,6 +6022,9 @@ pub mod framegen;
 
 #[cfg(all(test, gpu_vulkan))]
 mod indirect_buffer_tests;
+
+#[cfg(all(test, gpu_vulkan))]
+mod label_race;
 
 #[cfg(all(test, gpu_vulkan))]
 mod relative_register_tests;

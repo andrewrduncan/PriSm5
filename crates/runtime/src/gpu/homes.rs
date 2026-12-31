@@ -740,7 +740,7 @@ fn use_inside(base: u64, size: u64, max: u64) -> bool {
 
 /// 64 KiB pages command processors read command buffers or waited labels
 /// from (`note_cp_code`, kept while homes for reads are on).
-static CP_CODE_PAGES: parking_lot::RwLock<Option<std::collections::HashSet<u64>>> = parking_lot::RwLock::new(None);
+static CP_CODE_PAGES: parking_lot::RwLock<Option<super::fx::Set<u64>>> = parking_lot::RwLock::new(None);
 /// Homes for reads refused because their range held command buffers or
 /// waited labels.
 pub static CP_CODE_REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -756,7 +756,7 @@ pub fn note_cp_code(a: u64, n: u64) {
         }
     }
     let mut g = CP_CODE_PAGES.write();
-    let s = g.get_or_insert_with(std::collections::HashSet::new);
+    let s = g.get_or_insert_with(Default::default);
     for p in first..=last {
         s.insert(p);
     }
