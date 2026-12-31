@@ -323,11 +323,15 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 Ok(())
             }
             "eqbias" => {
-                // Diagnosis of EQUAL depth tests: `eqbias <units>|always|off`.
+                // Diagnosis of EQUAL depth tests: `eqbias <units>|=<units>|always|write|off`.
                 let v = match parts.next().unwrap_or("off") {
                     "off" => None,
                     "always" => Some(f32::INFINITY),
-                    x => x.parse().ok(),
+                    "write" => Some(f32::NEG_INFINITY),
+                    x => match x.strip_prefix('=') {
+                        Some(n) => n.parse::<f32>().ok().map(|n| n + gpu::exec::EQUAL_SHIFT),
+                        None => x.parse().ok(),
+                    },
                 };
                 gpu::exec::set_equal_bias(v);
                 Ok(())

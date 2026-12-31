@@ -1206,6 +1206,10 @@ fn note_stencil_gaps(ps: u64, dctl: u32, sctl: u32, refm: u32, refm_bf: u32, dbs
 /// control command): f32 bits, NaN = off, infinity = always pass.
 pub static EQUAL_BIAS: AtomicU32 = AtomicU32::new(0x7FC0_0000);
 
+/// Added to a bias that keeps the EQUAL test (`eqbias =<units>`): the draws' depths that far from
+/// the stored ones pass, no others.
+pub const EQUAL_SHIFT: f32 = 65536.0;
+
 pub fn set_equal_bias(v: Option<f32>) {
     EQUAL_BIAS.store(v.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
 }
@@ -5860,7 +5864,8 @@ impl Exec {
                 let z_always = z_test && ztest_always(ps_addr).is_some();
                 let zop = match eq_bias {
                     _ if z_always => hal::CompareOp::Always,
-                    Some(b) if b.is_infinite() => hal::CompareOp::Always,
+                    Some(b) if b == f32::INFINITY => hal::CompareOp::Always,
+                    Some(b) if b.abs() < f32::INFINITY && b.abs() >= EQUAL_SHIFT / 2.0 => hal::CompareOp::Equal,
                     Some(_) => {
                         if reversed {
                             hal::CompareOp::GreaterOrEqual
@@ -5870,7 +5875,9 @@ impl Exec {
                     }
                     None => compare_op(dctl >> 4),
                 };
-                let eq_bias = eq_bias.filter(|b| b.is_finite());
+                // (`eqbias write`: a nearer or equal depth passes and is written, to see what these draws' depths are.)
+                let eq_writes = eq_bias == Some(f32::NEG_INFINITY);
+                let eq_bias = eq_bias.filter(|b| b.is_finite()).map(|b| if b >= EQUAL_SHIFT / 2.0 { b - EQUAL_SHIFT } else { b });
                 let back = dctl & (1 << 7) != 0;
                 // (DB_DEPTH_CONTROL's STENCILFUNC / STENCILFUNC_BF, compared and given to the face.)
                 let ffunc = (dctl >> 8) & 7;
@@ -5973,7 +5980,7 @@ impl Exec {
                     topology,
                     restart,
                     depth_test: z_test,
-                    depth_write: z_write,
+                    depth_write: z_write || eq_writes,
                     depth_compare: zop,
                     stencil_test: s_test,
                     faces: [face(sctl, ffunc, refm), face(bs, bfunc, rb)],
