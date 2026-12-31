@@ -28998,8 +28998,11 @@ impl Exec {
     pub(crate) fn sync_depth_feed(&mut self, t: &super::desc::Tsharp, feed: &super::images::ImageKey) {
         // (An R8 uint view of a stencil plane takes the stencil: `Images::stencil_copy_back`.)
         let back = |im: &mut super::images::Images| if feed.format == hal::Format::R8_UINT { im.stencil_copy_back(feed) } else { im.depth_copy_back(feed) };
-        let (first, found) = super::images::with(|im| if im.depth_first_feed(feed) { (true, None) } else { (false, back(im)) });
-        if !first && found.is_none() {
+        let (first, found) = super::images::with(|im| match im.depth_first_feed(feed) {
+            None => (None, back(im)),
+            source => (source, None),
+        });
+        if first.is_none() && found.is_none() {
             return;
         }
         if self.deferred || self.held {
@@ -29013,8 +29016,8 @@ impl Exec {
             return;
         }
         // The view's first store: its image is made here, for the surface's contents to go to.
-        let found = if first {
-            match super::images::with(|im| im.make_first_feed(t, feed)) {
+        let found = if let Some(source) = first {
+            match super::images::with(|im| im.make_first_feed(t, feed, &source)) {
                 Ok(c) => c,
                 Err(e) => return self.report(format!("images: depth plane {:#x} written by compute without its depth surface's contents: {e}", feed.base)),
             }
