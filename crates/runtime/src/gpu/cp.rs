@@ -1420,6 +1420,13 @@ pub fn past_wait_status() -> String {
             format!("    chunks dropped at their turn with uploads: {}, of them {} with pages still lacking, uploaded before the next chunk's turn ({} pages)\n", d(0), d(1), d(2))
         }
     } + &{
+        let k = |i: usize| super::exec::KEPT_PARTS[i].load(Ordering::Relaxed);
+        if k(0) + k(1) + k(2) == 0 {
+            String::new()
+        } else {
+            format!("    chunks with copies over earlier writes (`tune keep_parts`): {} went on without them ({} pages), of these {} dropped for another reason; {} had a page not current, {} could not be changed\n", k(0), k(3), k(4), k(1), k(2))
+        }
+    } + &{
         let k = |i: usize| PAST_POLLS[i].load(Ordering::Relaxed);
         if k(1) == 0 {
             String::new()
@@ -4784,6 +4791,16 @@ impl Cp {
     /// What the batches this worker closed write (`DS_RUN_PROBE`).
     pub fn worker_writes(&self) -> super::ranges::Ranges {
         self.exec.as_ref().map(|e| e.closed_writes()).unwrap_or_default()
+    }
+
+    /// The pages the batches this worker closed copy into the mirror that `writes` writes.
+    pub fn worker_uploads_in(&self, writes: &super::ranges::Ranges) -> Vec<u64> {
+        self.exec.as_ref().filter(|_| !writes.is_empty()).map(|e| e.closed_uploads_in(writes)).unwrap_or_default()
+    }
+
+    /// Those batches no longer copy `pages` (`Exec::keep_without`).
+    pub fn worker_keep_without(&mut self, pages: &[u64]) -> bool {
+        self.exec.as_mut().is_some_and(|e| e.keep_without(pages))
     }
 
     /// Why the chunk this worker recorded cannot run after work that writes `writes`: its batches
