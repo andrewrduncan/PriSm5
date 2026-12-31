@@ -1078,7 +1078,8 @@ fn writes_vgpr(i: &Inst, v: u16) -> bool {
                 return false;
             }
             let w = if i.base_name().is_none_or(|n| n.contains("64")) { 2 } else { 1 };
-            i.vdst() <= v && v < i.vdst() + w
+            // (A swap writes its source as well.)
+            i.vdst() <= v && v < i.vdst() + w || swaps(i) && i.src(0) == OP_VGPR0 + v
         }
         Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem => false,
         _ => mem_vgpr(i, v),
@@ -1190,10 +1191,15 @@ pub(crate) fn reads_vgpr(i: &Inst, v: u16) -> bool {
     }
 }
 
-/// Vector instructions that read their destination (multiply-accumulate, dot accumulate),
+/// `v_swap_b32`: each of its two VGPRs is read and written.
+pub(crate) fn swaps(i: &Inst) -> bool {
+    i.base_name() == Some("v_swap_b32")
+}
+
+/// Vector instructions that read their destination (multiply-accumulate, dot accumulate, a swap),
 /// and unknown ones.
 fn accumulates(i: &Inst) -> bool {
-    i.base_name().is_none_or(|n| n.contains("mac") || n.contains("dot") || n.starts_with("v_writelane") || n.contains("_co_ci") || n.contains("addc") || n.contains("subb"))
+    swaps(i) || i.base_name().is_none_or(|n| n.contains("mac") || n.contains("dot") || n.starts_with("v_writelane") || n.contains("_co_ci") || n.contains("addc") || n.contains("subb"))
 }
 
 /// The SGPR a combining or copying scalar step writes.
@@ -1601,6 +1607,66 @@ pub(crate) mod tests {
                 assert!(partials_dead(&code, &secs[0]));
             }
         }
+    }
+
+    /// A swap reads and writes both its registers, whichever is asked for, and a spill slot in its
+    /// source does not outlive it.
+    #[test]
+    fn a_swap_reads_and_writes_both_registers() {
+        use crate::asm::{Asm, Mods, Src::*};
+        let program = |swap: bool| {
+            let mut a = Asm::new();
+            a.vop3("v_writelane_b32", 51, &[S(6), I(11)], Mods::default());
+            if swap {
+                a.vop1("v_swap_b32", 3, V(51));
+            }
+            a.vop3("v_readlane_b32", 6, &[V(51), I(11)], Mods::default());
+            a.sopp("s_endpgm", 0);
+            crate::decode_program(&a.words()).unwrap()
+        };
+        let (kept, swapped) = (program(false), program(true));
+        let i = &swapped[1];
+        for v in [3, 51] {
+            assert_eq!((reads_vgpr(i, v), writes_vgpr(i, v), vgpr_rw(i, v)), (true, true, (true, true)), "v{v}");
+            assert!(crate::translate::may_write_vgpr(i, v), "v{v}");
+        }
+        assert!(!reads_vgpr(i, 4) && !writes_vgpr(i, 4) && !writes_vgpr(i, 50) && !crate::translate::may_write_vgpr(i, 50));
+        assert_eq!((slot_reads(&kept).len(), slot_reads(&swapped).len()), (1, 0));
+    }
+
+    /// A swap writes BOTH vector registers. Its source can hold EXEC's spill slots.
+    #[test]
+    fn a_swap_over_the_spilled_mask_leaves_it_unknown() {
+        use crate::asm::{Asm, Mods, Src::*};
+        let tail = [
+            0xD501000D, 0x001A16C1, 0x261A1AFA, 0xFF01110D, 0x261A1AFA, 0xFF01120D,
+            0x261A1AFA, 0xFF01140D, 0x261A1AFA, 0xFF01180D, 0xD778100C, 0x0305830D,
+            0x261A190D, 0xBEFE046A, 0xD7600006, 0x00013F0D, 0xD7600007, 0x00017F0D,
+            0x83880706, 0xBF810000,
+        ];
+        let program = |change: u32| {
+            let mut a = Asm::new();
+            a.vop3("v_writelane_b32", 51, &[S(7), I(25)], Mods::default());
+            a.sop1("s_mov_b64", OP_EXEC_LO, S(6));
+            a.vop3("v_writelane_b32", 51, &[S(6), I(11)], Mods::default());
+            match change {
+                1 => a.vop3("v_writelane_b32", 51, &[S(40), I(11)], Mods::default()),
+                2 => a.vop1("v_swap_b32", 3, V(51)),
+                _ => {}
+            }
+            a.vop3("v_readlane_b32", 6, &[V(51), I(11)], Mods::default());
+            a.vop3("v_readlane_b32", 7, &[V(51), I(25)], Mods::default());
+            a.sop1("s_orn2_saveexec_b64", OP_VCC_LO, Code(OP_EXEC_LO));
+            a.sop2("s_and_b64", 6, S(6), S(100));
+            let mut words = a.words();
+            words.extend(tail);
+            crate::decode_program(&words).unwrap()
+        };
+        assert_eq!(find(&program(0), true).len(), 1, "untouched spill control");
+        assert!(find(&program(1), true).is_empty(), "second store control");
+        let swapped = program(2);
+        let sections = find(&swapped, true);
+        assert!(sections.is_empty(), "v_swap writes source v51 as well: its spill mask is unknown");
     }
 
     /// A mask within EXEC before the widening, written anew after it: what it held no longer counts.

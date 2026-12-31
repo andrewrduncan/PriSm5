@@ -8697,7 +8697,8 @@ pub(crate) fn may_write_vgpr(i: &Inst, v: u16) -> bool {
         Enc::Vop1 if i.base_name() == Some("v_readfirstlane_b32") => false,
         Enc::Vop3 if crate::vop3_kind(i.op) == crate::Vop3Kind::FromVopc || matches!(i.base_name(), Some("v_readlane_b32" | "v_readfirstlane_b32")) => false,
         Enc::Ds | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch if !may_return(i) => false,
-        _ => i.vdst() <= v && v < i.vdst() + 8,
+        // (A swap writes its source as well.)
+        _ => i.vdst() <= v && v < i.vdst() + 8 || crate::wavered::swaps(i) && i.src(0) == crate::OP_VGPR0 + v,
     }
 }
 
