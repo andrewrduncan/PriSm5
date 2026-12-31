@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn tables_grow_in_the_title_that_needs_them() {
         let grows = |id: &str, system| defaults(id, system).contains(&("DS_LEARN_GROW", "1"));
-        let need = ["PPSA31246", "PPSA01649"];
+        let need = ["PPSA31246", "PPSA01649", "PPSA28183"];
         for f in named("env.defaults") {
             assert_eq!(SYSTEMS.map(|s| grows(f.pack, s)), [need.contains(&f.pack); 3], "{}", f.pack);
         }
