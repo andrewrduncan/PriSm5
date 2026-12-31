@@ -5298,23 +5298,6 @@ impl Exec {
                 if super::super::tune::odd_formats() == 2 && (shaders::odd_formats(&vs.tr.spec.resources) || ps.as_ref().is_some_and(|p| shaders::odd_formats(&p.tr.spec.resources))) {
                     crate::gpu::compile::note_odd_draw(hkey, made_here);
                 }
-                // The frames each target was drawn into (`async_gfx`).
-                for t in colors.iter().flatten() {
-                    if t.used.stamp_drawn(frame) {
-                        images::drawn_again(&t.key);
-                    }
-                }
-                if z_write || s_write || clear_z || clear_s {
-                    if let Some(d) = &depth {
-                        if d.used.stamp_drawn(frame) {
-                            images::drawn_again(&d.key);
-                        }
-                        // (The stencil's own order: depth-only draws leave it, `stencil_written_last`.)
-                        if s_write || clear_s {
-                            d.used.stamp_stencil();
-                        }
-                    }
-                }
                 let t_pipe = since(t0);
                 lap.mark(7);
                 // Profile: the step's parts by draw kind ([draws, grow ns, check
@@ -5335,6 +5318,25 @@ impl Exec {
                 }
                 if self.stopped {
                     return Err(super::STOPPED.into());
+                }
+                // The frames each target was drawn into (`async_gfx`). After the claims: a target that
+                // counts as written since the block's fill is refused it (`Images::applied_fill`), and
+                // a recorder that stopped there has written nothing.
+                for t in colors.iter().flatten() {
+                    if t.used.stamp_drawn(frame) {
+                        images::drawn_again(&t.key);
+                    }
+                }
+                if z_write || s_write || clear_z || clear_s {
+                    if let Some(d) = &depth {
+                        if d.used.stamp_drawn(frame) {
+                            images::drawn_again(&d.key);
+                        }
+                        // (The stencil's own order: depth-only draws leave it, `stencil_written_last`.)
+                        if s_write || clear_s {
+                            d.used.stamp_stencil();
+                        }
+                    }
                 }
                 // Fast clears (metadata writes), reloads and block copies of the
                 // attachments and textures.

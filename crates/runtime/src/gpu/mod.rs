@@ -1415,6 +1415,13 @@ pub mod tune {
         get(APPLIED_FILLS) != 0
     }
 
+    /// The next image may also lie at the same address in another format (1, the default; 2: at
+    /// other addresses alone, as before 2026-12-31). Live.
+    #[inline]
+    pub fn applied_fills_in_place() -> bool {
+        get(APPLIED_FILLS) == 1
+    }
+
     const APPLIED_FILLS: usize = 309;
 
     /// A depth surface's HTILE takes whole blocks of 1024x512 pixels (`images::htile_bytes`), as the
