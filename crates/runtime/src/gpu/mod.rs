@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 333] = [
+    static ALL: [Tunable; 334] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -391,6 +391,7 @@ pub mod tune {
         Tunable { name: "linear_memory", env: "DS_LINEAR_MEMORY", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_targets", env: "DS_SINGLE_TARGETS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "seen_raw", env: "DS_SEEN_RAW", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "key_list_room", env: "DS_KEY_LIST_ROOM", default: 4096, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1794,6 +1795,13 @@ pub mod tune {
     pub fn whole_runs() -> u64 {
         get(WHOLE_RUNS)
     }
+    const KEY_LIST_ROOM: usize = 333;
+    /// How many stages' lists of image keys a thread keeps (`images::stage_keys`) before it forgets
+    /// all of them; 0: 512, as before. Live.
+    #[inline]
+    pub fn key_list_room() -> u64 {
+        get(KEY_LIST_ROOM)
+    }
     const SEEN_RAW: usize = 332;
     /// The views a command's image tables found are kept by their T#'s words
     /// (`exec::SeenViews`); 0: by the whole decoded T#, as before. Live.
@@ -2210,6 +2218,7 @@ pub mod tune {
         assert_eq!(ALL[RING_STOCK].name, "ring_stock");
         assert_eq!(ALL[LINEAR_MEMORY].name, "linear_memory");
         assert_eq!(ALL[SEEN_RAW].name, "seen_raw");
+        assert_eq!(ALL[KEY_LIST_ROOM].name, "key_list_room");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

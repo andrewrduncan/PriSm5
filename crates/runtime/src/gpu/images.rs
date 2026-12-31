@@ -2133,6 +2133,9 @@ struct KeyList {
 }
 
 /// Lists a thread keeps at most (one of 40 textures: about 4 KiB).
+/// How many lists a thread keeps with `tune key_list_room` 0. Full, it forgets all of them, and
+/// every list still in use is made again (GTA VI: some 110 a frame were, the 512 full every 4 to 5
+/// frames).
 const KEY_LISTS: usize = 512;
 
 thread_local! {
@@ -2150,6 +2153,13 @@ static KEY_LIST_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::a
 pub fn key_lists_line() -> String {
     let v = KEY_LIST_STATS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     format!("    image keys by stage (tune key_lists): {} stages answered by their list, {} lists made, {} found outdated, {} met for the first time; compared {}, different {}\n", v[0], v[1], v[2], v[5], v[3], v[4])
+}
+
+fn key_list_room() -> usize {
+    match super::tune::key_list_room() as usize {
+        0 => KEY_LISTS,
+        n => n.min(1 << 14),
+    }
 }
 
 impl KeyList {
@@ -2228,7 +2238,7 @@ pub fn stage_keys<'a>(ts: impl Iterator<Item = (&'a Tsharp, bool)> + Clone, out:
     let l = KeyList { of: ts.map(|(t, storage)| (memo_raw(t), storage)).collect(), gpu_gen, gens, keys: out[from..].to_vec() };
     KEY_LIST_MEMO.with(|m| {
         let mut m = m.borrow_mut();
-        if m.len() >= KEY_LISTS {
+        if m.len() >= key_list_room() {
             m.clear();
         }
         m.insert(h, l);
@@ -32338,7 +32348,7 @@ fn race_key_lists() {
     let all: Vec<ImageKey> = ts.iter().map(|t| with(|im| im.resolved_key(t, false)).unwrap()).collect();
     assert_eq!(all.iter().map(|k| k.base).collect::<std::collections::HashSet<_>>().len(), TEX);
     // [stages, ns in the look-ups]
-    let race = |on: bool, again: u64| -> [f64; 2] {
+    let race = |on: bool, again: u64, own: u64, moved: usize| -> [f64; 2] {
         super::tune::set("key_lists", on as u64);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let sum = parking_lot::Mutex::new([0.0; 2]);
@@ -32351,8 +32361,8 @@ fn race_key_lists() {
                     let mut list: Vec<Tsharp> = Vec::with_capacity(40);
                     while !stop.load(Relaxed) {
                         x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17) ^ 0xA5A5;
-                        // (One of 100 lists of its own, or one never seen.)
-                        let which = if (x >> 40) % 100 < again { x % 100 } else { fresh += 1; fresh };
+                        // (One of `own` lists of its own, or one never seen.)
+                        let which = if (x >> 40) % 100 < again { x % own } else { fresh += 1; fresh };
                         let place = |i: u64| ((which.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20).wrapping_add(i * (2 * (which % 97) + 1)) % TEX as u64) as usize;
                         list.clear();
                         list.extend((0..40).map(|i| ts[place(i)]));
@@ -32372,7 +32382,7 @@ fn race_key_lists() {
             }
             for f in 0..60usize {
                 std::thread::sleep(std::time::Duration::from_millis(2));
-                for i in 0..48 {
+                for i in 0..moved {
                     base_gen(ts[(f * 48 + i * 17) % TEX].base).fetch_add(1, Release);
                 }
             }
@@ -32380,14 +32390,14 @@ fn race_key_lists() {
         });
         sum.into_inner()
     };
-    race(true, 100);
+    race(true, 100, 100, 48);
     println!("lists met before, % | key_lists | ns a stage | list hits of stages, %");
     for again in [100u64, 75, 50, 25, 0] {
         let mut rows = Vec::new();
         for p in 0..12u64 {
             let on = (p + p / 2) % 2 == 1;
             let h = KEY_LIST_STATS[0].load(Relaxed);
-            let r = race(on, again);
+            let r = race(on, again, 100, 48);
             rows.push((on, r[1] / r[0], 100.0 * (KEY_LIST_STATS[0].load(Relaxed) - h) as f64 / r[0]));
         }
         for on in [false, true] {
@@ -32396,6 +32406,27 @@ fn race_key_lists() {
         }
         let won = rows.chunks(2).filter(|c| if c[0].0 { c[0].1 < c[1].1 } else { c[1].1 < c[0].1 }).count();
         println!("    pairs with key_lists shorter: {won} of 6");
+    }
+    // `tune key_list_room`: 512 lists kept against 4,096, three of four stages naming one of `own`
+    // lists the thread comes back to, images at 5 addresses changed every 2 ms (some 18 % of the
+    // lists outdated, as in a frame of GTA VI); which goes first is drawn by lot.
+    let mut lot = 0x1231u64;
+    for own in [100u64, 400, 700, 1500] {
+        let (mut won, mut all) = (0, [Vec::new(), Vec::new()]);
+        for _ in 0..12 {
+            lot = lot.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            let mut ns = [0.0; 2];
+            for k in if lot >> 63 == 0 { [0usize, 1] } else { [1, 0] } {
+                super::tune::set("key_list_room", [0, 4096][k]);
+                let h = KEY_LIST_STATS[0].load(Relaxed);
+                let r = race(true, 75, own, 5);
+                ns[k] = r[1] / r[0];
+                all[k].push((ns[k], 100.0 * (KEY_LIST_STATS[0].load(Relaxed) - h) as f64 / r[0]));
+            }
+            won += (ns[1] < ns[0]) as u32;
+        }
+        let m = |k: usize| { let mut v: Vec<_> = all[k].iter().map(|x| x.0).collect(); v.sort_by(f64::total_cmp); (v[6], all[k].iter().map(|x| x.1).sum::<f64>() / 12.0) };
+        println!("ROOM {own} lists come back: 512 kept {:.0} ns a stage ({:.0} % by their list), 4096 kept {:.0} ({:.0} %), 4096 shorter in {won} of 12", m(0).0, m(0).1, m(1).0, m(1).1);
     }
 }
 
