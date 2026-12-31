@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.13
+
+### Ghost of Yōtei
+
+- The ponytail stays on her head when she moves. It used to fly far behind her.
+
+### Loading
+
+- Long stops while a game loads are gone where they came from PriSm5's own bookkeeping. Star Wars: Galactic Racer stood still for up to 13 seconds on Windows; the longest stop is now about 2 seconds.
+
+### Shaders
+
+- The lists of shaders built before you play know 963 more for Demon's Souls, Galactic Racer, Ghost of Yōtei, GTA VI and NBA 2K27, so fewer are built while you play. They now include what our Windows starts use.
+
 ## 0.2.12
 
 An important fix for Windows. If you play on Windows, please skip 0.2.11 and use this version.
