@@ -82,6 +82,9 @@ mod metal {
         pub fn pre_seams(&self) -> [bool; 3] {
             [false; 3]
         }
+        pub fn cut_copies(&mut self, _dst: hal::Buffer, _out: &[(u64, u64)]) -> bool {
+            false
+        }
         pub fn seams(&self) -> Seams {
             Seams::default()
         }
