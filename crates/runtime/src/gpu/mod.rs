@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 340] = [
+    static ALL: [Tunable; 341] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -398,6 +398,7 @@ pub mod tune {
         Tunable { name: "filter_minmax", env: "DS_FILTER_MINMAX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "volumes_ride", env: "DS_VOLUMES_RIDE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "keep_parts", env: "DS_KEEP_PARTS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "split_by_card", env: "DS_SPLIT_BY_CARD", default: 2, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1887,6 +1888,14 @@ pub mod tune {
     pub fn volumes_ride() -> bool {
         get(VOLUMES_RIDE) != 0
     }
+    const SPLIT_BY_CARD: usize = 340;
+    /// Automatic `par_min` (`par::graphics_min`): 2 runs are split from 32 commands on while the GPU
+    /// is busy under 84% of the frames and from 64 over 85%, 1 with 70 and 85% as until 2026-12-31,
+    /// 0 always from 32. Live.
+    #[inline]
+    pub fn split_by_card() -> u64 {
+        get(SPLIT_BY_CARD)
+    }
 
     const RING_STOCK: usize = 329;
 
@@ -2295,6 +2304,7 @@ pub mod tune {
         assert_eq!(ALL[FILTER_MINMAX].name, "filter_minmax");
         assert_eq!(ALL[VOLUMES_RIDE].name, "volumes_ride");
         assert_eq!(ALL[KEEP_PARTS].name, "keep_parts");
+        assert_eq!(ALL[SPLIT_BY_CARD].name, "split_by_card");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
