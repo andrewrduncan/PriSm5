@@ -399,7 +399,7 @@ pub mod tune {
         Tunable { name: "volumes_ride", env: "DS_VOLUMES_RIDE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "keep_parts", env: "DS_KEEP_PARTS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "split_by_card", env: "DS_SPLIT_BY_CARD", default: 2, value: AtomicU64::new(UNSET) },
-        Tunable { name: "clear_words", env: "DS_CLEAR_WORDS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "clear_words", env: "DS_CLEAR_WORDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "label_merges", env: "DS_LABEL_MERGES", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
