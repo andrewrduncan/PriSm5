@@ -12,15 +12,23 @@ pub enum SfoValue {
     Str(String),
 }
 
-/// Parses `/app0/sce_sys/param.sfo` once.
+/// Parses `/app0/sce_sys/param.sfo` once; failed file reads are not cached.
 pub fn param_sfo() -> &'static HashMap<String, SfoValue> {
     static SFO: OnceLock<HashMap<String, SfoValue>> = OnceLock::new();
-    SFO.get_or_init(|| {
+    param_sfo_with(&SFO, || crate::hle::kernel::fs::read_file("/app0/sce_sys/param.sfo").ok())
+}
+
+fn param_sfo_with(sfo: &OnceLock<HashMap<String, SfoValue>>, read: impl FnOnce() -> Option<Vec<u8>>) -> &HashMap<String, SfoValue> {
+    static NONE: OnceLock<HashMap<String, SfoValue>> = OnceLock::new();
+    if let Some(v) = sfo.get() {
+        return v;
+    }
+    let Some(b) = read() else {
+        crate::warn!("param.sfo not found");
+        return NONE.get_or_init(HashMap::new);
+    };
+    sfo.get_or_init(|| {
         let mut m = HashMap::new();
-        let Ok(b) = crate::hle::kernel::fs::read_file("/app0/sce_sys/param.sfo") else {
-            crate::warn!("param.sfo not found");
-            return m;
-        };
         let rd32 = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
         let rd16 = |o: usize| u16::from_le_bytes(b[o..o + 2].try_into().unwrap());
         if b.len() < 20 || rd32(0) != 0x4653_5000 {
@@ -65,15 +73,19 @@ fn sfo_int(key: &str) -> Option<u32> {
 /// wrong title id (0.2.11 on Windows looked for every game's saves in another title's folder).
 pub fn param_json() -> &'static serde_json::Value {
     static J: OnceLock<serde_json::Value> = OnceLock::new();
+    param_json_with(&J, || crate::hle::kernel::fs::read_file("/app0/sce_sys/param.json").ok())
+}
+
+fn param_json_with(j: &OnceLock<serde_json::Value>, read: impl FnOnce() -> Option<Vec<u8>>) -> &serde_json::Value {
     static NONE: serde_json::Value = serde_json::Value::Null;
-    if let Some(v) = J.get() {
+    if let Some(v) = j.get() {
         return v;
     }
-    let Ok(b) = crate::hle::kernel::fs::read_file("/app0/sce_sys/param.json") else {
+    let Some(b) = read() else {
         crate::warn!("param.json not found");
         return &NONE;
     };
-    J.get_or_init(|| {
+    j.get_or_init(|| {
         serde_json::from_slice(&b).unwrap_or_else(|e| {
             crate::warn!("param.json unreadable: {e}");
             serde_json::Value::Null
@@ -681,5 +693,46 @@ fn free_kib(path: &std::path::Path) -> Option<u64> {
     {
         let _ = path;
         None
+    }
+}
+
+#[cfg(test)]
+mod param_retry_tests {
+    use super::*;
+
+    fn sfo_bytes() -> Vec<u8> {
+        let mut b = vec![0; 55];
+        b[0..4].copy_from_slice(&0x4653_5000u32.to_le_bytes());
+        b[8..12].copy_from_slice(&36u32.to_le_bytes());
+        b[12..16].copy_from_slice(&45u32.to_le_bytes());
+        b[16..20].copy_from_slice(&1u32.to_le_bytes());
+        b[22..24].copy_from_slice(&0x0204u16.to_le_bytes());
+        b[24..28].copy_from_slice(&10u32.to_le_bytes());
+        b[28..32].copy_from_slice(&10u32.to_le_bytes());
+        b[36..45].copy_from_slice(b"TITLE_ID\0");
+        b[45..55].copy_from_slice(b"TEST00001\0");
+        b
+    }
+
+    #[test]
+    fn sfo_missing_before_mount_is_retried_then_cached() {
+        let cache = OnceLock::new();
+        assert!(param_sfo_with(&cache, || None).is_empty());
+        assert!(cache.get().is_none(), "missing SFO must not initialize its cache");
+        let loaded = param_sfo_with(&cache, || Some(sfo_bytes()));
+        assert!(matches!(loaded.get("TITLE_ID"), Some(SfoValue::Str(id)) if id == "TEST00001"));
+        let cached = param_sfo_with(&cache, || panic!("cached SFO must not be read again"));
+        assert!(std::ptr::eq(loaded, cached));
+    }
+
+    #[test]
+    fn json_missing_before_mount_is_retried_then_cached() {
+        let cache = OnceLock::new();
+        assert!(param_json_with(&cache, || None).is_null());
+        assert!(cache.get().is_none(), "missing JSON must not initialize its cache");
+        let loaded = param_json_with(&cache, || Some(br#"{"titleId":"TEST00001"}"#.to_vec()));
+        assert_eq!(loaded.get("titleId").and_then(|s| s.as_str()), Some("TEST00001"));
+        let cached = param_json_with(&cache, || panic!("cached JSON must not be read again"));
+        assert!(std::ptr::eq(loaded, cached));
     }
 }
