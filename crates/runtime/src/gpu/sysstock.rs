@@ -355,7 +355,7 @@ fn helper() {
         });
         let block = block_ty.map(|ty| {
             let t0 = std::time::Instant::now();
-            let m = ctx().system_alloc(1 << ty, block_bytes(), true);
+            let m = ctx().system_alloc_for(gvk::limit::Class::Mirror, 1 << ty, block_bytes(), true);
             COUNTS[6].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
             m
         });

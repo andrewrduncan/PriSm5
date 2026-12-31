@@ -3450,7 +3450,7 @@ fn alloc_block_now(m: &Mirror) -> Result<PageMem, String> {
 fn alloc_system_block(m: &Mirror) -> Option<PageMem> {
     let mem = match super::sysstock::take_block(m.type_bits) {
         Some(mem) => mem,
-        None => ctx().system_alloc(m.type_bits, block_bytes(), true)?.0,
+        None => ctx().system_alloc_for(super::vk::limit::Class::Mirror, m.type_bits, block_bytes(), true)?.0,
     };
     super::vk::SYSTEM_COUNT.fetch_add(1, Ordering::Relaxed);
     SYSTEM_BLOCKS[0].fetch_add(1, Ordering::Relaxed);

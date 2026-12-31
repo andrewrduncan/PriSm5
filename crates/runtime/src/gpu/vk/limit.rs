@@ -103,9 +103,19 @@ pub fn system_cap(free: u64, most: u64, class: Class) -> u64 {
 /// Whether `size` more bytes may go to the PC's memory for `class`, with `held` there, `free` at
 /// the start, `commit` left of Windows' commit (None: no such limit).
 pub fn system_takes(class: Class, held: u64, size: u64, free: u64, most: u64, commit: Option<u64>) -> bool {
-    // (Windows ends the game's own allocations when the commit runs out: issue #38.)
-    const COMMIT_KEEPS: u64 = 4 << 30;
-    held.saturating_add(size) <= system_cap(free, most, class) && commit.is_none_or(|c| c >= COMMIT_KEEPS.saturating_add(size))
+    held.saturating_add(size) <= system_cap(free, most, class) && commit.is_none_or(|c| c >= commit_keeps(class).saturating_add(size))
+}
+
+/// What stays of Windows' commit after a request for `class`: Windows ends the game's own
+/// allocations when it runs out (issue #38). An image refused is made again or drawn from
+/// elsewhere, a page of the mirror refused is read as zeros: so the mirror's blocks may go on to
+/// 1 GiB where everything else stops at 4 (`DS_MIRROR_COMMIT_GIB=4`: the mirror too, as before).
+fn commit_keeps(class: Class) -> u64 {
+    static MIRROR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    match class {
+        Class::Mirror => *MIRROR.get_or_init(|| std::env::var("DS_MIRROR_COMMIT_GIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1).clamp(1, 4) << 30),
+        _ => 4 << 30,
+    }
 }
 
 /// Whether the mirror's blocks, `held` bytes of video memory, have their share of the limit
@@ -519,6 +529,8 @@ mod tests {
         assert!(!takes(Class::Frame, 8 * gb, 12 * gb, None));
         assert!(takes(Class::Texture, 7 * gb, 60 * gb, None) && !takes(Class::Texture, 8 * gb, 60 * gb, None));
         assert!(!takes(Class::Frame, 0, 12 * gb, Some(4 * gb)) && takes(Class::Frame, 0, 12 * gb, Some(5 * gb)), "the commit kept for the game");
+        assert!(!takes(Class::Texture, 0, 12 * gb, Some(2 * gb)) && takes(Class::Mirror, 0, 12 * gb, Some(2 * gb)), "a page of the mirror goes on where images stop");
+        assert!(!takes(Class::Mirror, 0, 12 * gb, Some(gb)) && !takes(Class::Mirror, 8 * gb, 12 * gb, None), "but not without an end");
         assert!(takes(Class::Texture, 7 * gb, 0, None), "not known: as before");
     }
 
