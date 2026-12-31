@@ -905,6 +905,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // The status report without stacks (GPU, image cache with its
                 // upload breakdown, audio, file traffic).
                 info!("status at flip {flip}:\n{}{}", thread_summary(), hle::libs::agc_cmd::emit_status());
+                info!("{}", gpu::shaders::picked_line());
                 Ok(())
             }
             "waits" => {
