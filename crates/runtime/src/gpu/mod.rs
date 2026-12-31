@@ -329,7 +329,7 @@ pub mod tune {
         Tunable { name: "first_tex", env: "DS_FIRST_TEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_helpers", env: "DS_TEX_HELPERS", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "lockfree_due", env: "DS_LOCKFREE_DUE", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "empty_views", env: "DS_EMPTY_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "import_exact", env: "DS_IMPORT_EXACT", default: 1, value: AtomicU64::new(UNSET) },
@@ -788,7 +788,8 @@ pub mod tune {
     /// (`Images::fill_covered`, `Images::gpu_written_spans`), found by an index of every image's
     /// span (`Images::spans`) instead of a walk over all of them under the image cache's lock;
     /// and the shown image's (`Images::rendered_at`, each flip) from those at its address
-    /// (`by_base`): 0 the walk (the old way), 1 the index, 2 compare: the walk's answer taken,
+    /// (`by_base`): 0 the walk (the old way), 1 the index (default since 2026-12-31: GTA VI walked
+    /// 12,215 images a fill, 0.4 ms a frame), 2 compare: the walk's answer taken,
     /// the index's counted against it ('fill index:' on the status line). Live.
     #[inline]
     pub fn fill_index() -> u64 {
