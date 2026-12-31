@@ -1424,7 +1424,7 @@ pub fn past_wait_status() -> String {
         if k(0) + k(1) + k(2) == 0 {
             String::new()
         } else {
-            format!("    chunks with copies over earlier writes (`tune keep_parts`): {} went on, without them for {} pages and with them for {} that lacked; of these {} dropped for another reason; {} had a lacking page not in guest memory yet, {} could not be changed\n", k(0), k(3), k(5), k(4), k(1), k(2))
+            format!("    chunks with copies over earlier writes (`tune keep_parts`): {} went on, without them for {} pages and with them for {} that lacked; of these {} dropped for another reason; {} had a lacking page not in guest memory yet, {} could not be changed ({} copy on the compute queue, {} have no list, {} hold copies not told apart)\n", k(0), k(3), k(5), k(4), k(1), k(2), k(6), k(7), k(2).saturating_sub(k(6) + k(7)))
         }
     } + &{
         let k = |i: usize| PAST_POLLS[i].load(Ordering::Relaxed);

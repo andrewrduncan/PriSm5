@@ -17613,8 +17613,9 @@ pub static DROPPED_UP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Chunks whose copies over earlier writes were looked at (`Exec::keep_without`): [went on, a
 /// lacking page guest memory may not have either, not possible in their commands; pages whose copy
 /// was taken out; of the first, dropped for another reason after all; pages copied all the same,
-/// lacking].
-pub static KEPT_PARTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// lacking; of the third, those with a prologue on the compute queue; those without a list (the
+/// rest: their copies could not be told apart)].
+pub static KEPT_PARTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// Hot pages of small bindings a stretch past a label wait uploaded as
 /// they are when it runs (`fe2::hot_pages`): [runs, pages].
 pub static PAST_HOT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -32157,8 +32158,9 @@ impl Exec {
         let mine = |b: &Closed, out: &HashSet<u64>| -> Vec<u64> { b.fe2_up.iter().flat_map(|&(a, e)| (a..e).step_by(PAGE as usize)).filter(|p| out.contains(p)).collect() };
         // (A prologue on the compute queue is not ordered as the parts are; one recorded through
         // the driver cannot be changed.)
-        if self.closed.iter().any(|b| (b.pre_on_c || b.lists.is_none()) && !mine(b, &out).is_empty()) {
+        if let Some(b) = self.closed.iter().find(|b| (b.pre_on_c || b.lists.is_none()) && !mine(b, &out).is_empty()) {
             KEPT_PARTS[2].fetch_add(1, Ordering::Relaxed);
+            KEPT_PARTS[if b.pre_on_c { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let want = self.fe2_want(super::precache::epoch() as u32);
