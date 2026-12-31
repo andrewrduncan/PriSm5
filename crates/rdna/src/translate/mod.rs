@@ -6630,7 +6630,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // ran to the loop watchdog (2 s a frame).
     let own = tr.vs_own_lane() && vs_reductions_own();
     if own || spec.stage == Stage::Fragment && (tr.wave_sg || !spec.wave64) {
-        let secs: Vec<_> = crate::wavered::find(code, spec.wave64).into_iter().filter(|s| crate::wavered::partials_dead(code, s) && result_scc_ok(code, s)).collect();
+        let secs: Vec<_> = crate::wavered::find(code, spec.wave64).into_iter().filter(|s| crate::wavered::partials_dead(code, s) && result_scc_ok(code, s) && (!own || crate::wavered::minimum_walks_list(code, s))).collect();
         let pt = tr.b.type_pointer(None, StorageClass::Private, tr.t.u32);
         for sec in &secs {
             let var = tr.global_var(pt, StorageClass::Private);
@@ -16268,7 +16268,6 @@ pub(crate) mod tests {
 
     /// The reduction can be observable, rather than only choosing list traversal order.
     #[test]
-    #[ignore = "known: no proof yet that a reduction only walks a list (vs_reductions_own, issue to come)"]
     fn a_vertex_minimum_over_other_vertices_reaches_the_position() {
         use crate::asm::{Asm, Src::*};
         let mut prefix = Asm::new();
@@ -16375,35 +16374,29 @@ pub(crate) mod tests {
         }
     }
 
-    /// A vertex stage's whole-wave minimum is the lane's own value, as its first-lane reads: no
-    /// subgroup operation, no lane read. With `DS_VS_FIRST_LANE=subgroup`: the subgroup's.
+    /// The own-lane shortcut needs a proved bounded list walk, not just dead reduction partials.
     #[test]
-    fn a_vertex_stages_whole_wave_minimum_is_the_lanes_own_value() {
-        let code = crate::decode_program(&crate::wavered::tests::MIN32).unwrap();
-        let plan = crate::analysis::analyze(&code, 8, 0);
-        let mut spec = cs_spec([64, 1, 1]);
-        spec.stage = Stage::Vertex;
-        spec.user_sgprs = 8;
-        spec.user_base = 8;
-        spec.wave64 = false;
-        let with = |own: bool| {
-            VS_FIRST_LANE_TEST.with(|c| c.set(Some(own)));
-            VS_REDUCTIONS_TEST.with(|c| c.set(Some(true)));
-            let o = translate(&code, &plan, &spec);
-            VS_FIRST_LANE_TEST.with(|c| c.set(None));
-            // Switched off, the reductions alone are left as they are.
-            VS_REDUCTIONS_TEST.with(|c| c.set(Some(false)));
-            VS_FIRST_LANE_TEST.with(|c| c.set(Some(true)));
-            let off = translate(&code, &plan, &spec).unwrap();
-            VS_FIRST_LANE_TEST.with(|c| c.set(None));
-            VS_REDUCTIONS_TEST.with(|c| c.set(None));
-            assert!(!off.warnings.iter().any(|w| w.contains("own value")), "{:?}", off.warnings);
-            o.unwrap()
-        };
-        let own = with(true);
-        spirv_val(&own.spirv).unwrap();
-        assert!(own.warnings.iter().any(|w| w.contains("1 whole-wave reduction(s) as the lane's own value")), "{:?}", own.warnings);
-        assert!(!with(false).warnings.iter().any(|w| w.contains("own value")));
+    fn a_vertex_stages_proved_list_minimum_is_the_lanes_own_value() {
+        for (words, expected) in [(crate::wavered::tests::list_walk_words(0), true), (crate::wavered::tests::MIN32.to_vec(), false)] {
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
+            let mut spec = cs_spec([32, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.user_base = 8;
+            spec.wave64 = false;
+            spec.resources = vec![ResSpec::Buffer { format: 20, dst_sel: 0xFAC }; plan.resources.len()];
+            for enabled in [false, true] {
+                VS_FIRST_LANE_TEST.with(|c| c.set(Some(true)));
+                VS_REDUCTIONS_TEST.with(|c| c.set(Some(enabled)));
+                let out = translate(&code, &plan, &spec);
+                VS_FIRST_LANE_TEST.with(|c| c.set(None));
+                VS_REDUCTIONS_TEST.with(|c| c.set(None));
+                let out = out.unwrap();
+                spirv_val(&out.spirv).unwrap();
+                assert_eq!(out.warnings.iter().any(|w| w.contains("whole-wave reduction(s) as the lane's own value")), enabled && expected, "{:?}", out.warnings);
+            }
+        }
     }
 
     #[test]
