@@ -1075,7 +1075,7 @@ mod counts_lanes_tests {
         let (mut at, mut progs) = (0, Vec::new());
         while at + 12 <= raw.len() {
             let hash = u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
-            let len = u32::from_le_bytes(raw[at + 8..at + 12].try_into().unwrap()) as usize;
+            let len = 4 * u32::from_le_bytes(raw[at + 8..at + 12].try_into().unwrap()) as usize;
             let Some(b) = raw.get(at + 12..at + 12 + len) else { break };
             let words: Vec<u32> = b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
             if let Ok(i) = rdna::decode_program(&words) && rdna::translate::mesh::makes_primitives(&i) {
