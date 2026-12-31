@@ -853,8 +853,8 @@ fn note_proven(addr: u64, hash: u64, raw: u64, table: &Option<(rdna::pcflow::Jum
 /// Whether what was kept of the program at `addr` by its code hash still stands as far as its
 /// switch goes: it was not proven, or its table holds the words that proved it.
 pub(super) fn switch_holds(addr: u64, code_hash: u64) -> bool {
-    let gen = PROVEN_GEN.load(std::sync::atomic::Ordering::Acquire);
-    if gen == 0 {
+    let now = PROVEN_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if now == 0 {
         return true;
     }
     thread_local! {
@@ -862,8 +862,8 @@ pub(super) fn switch_holds(addr: u64, code_hash: u64) -> bool {
     }
     MINE.with(|m| {
         let mut m = m.borrow_mut();
-        if m.0 != gen {
-            *m = (gen, PROVEN.lock().clone().unwrap_or_default());
+        if m.0 != now {
+            *m = (now, PROVEN.lock().clone().unwrap_or_default());
         }
         let Some((hash, from, words)) = m.1.get(&addr) else { return true };
         *hash != code_hash
