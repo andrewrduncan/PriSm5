@@ -8900,6 +8900,10 @@ struct Batched {
     spare: Vec<(hal::CmdBuffer, hal::Fence)>,
 }
 
+/// Volumes detiled on the CPU whose copy [went with the shared uploads, was sent alone and waited
+/// for] (`Images::upload_3d`, `tune volumes_ride`).
+static VOLUME_UPLOADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 static BATCHED: Mutex<Option<Batched>> = Mutex::new(None);
 /// The open command buffer and those in flight (`flush_uploads` returns at
 /// once at 0).
@@ -17785,13 +17789,28 @@ impl Images {
         let base = t.base;
         st.of.place(&mut regions);
         let buf = st.of.buf;
-        self.one_shot(|cmd| {
-            hal::checkpoint(cmd, hal::mark::UPLOAD, base);
-            upload_barrier(cmd, image, first);
-            hal::Cmd::raw(cmd).copy_buffer_to_image(buf, image, hal::Layout::General, &regions);
-            let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
-            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
-        });
+        let record = |cmd: hal::CmdBuffer| record_upload(cmd, image, first, buf, &regions, base);
+        // (As the 2D uploads, `tune volumes_ride`: with the uploads the next batch takes along, not
+        // waited for. On its own the copy ran behind all the card still had, and this thread held
+        // the image cache meanwhile: a 288 KiB volume rewritten each frame stood every recorder
+        // of GTA VI's boat still for 1.7 ms a frame, 2026-12-31.)
+        if super::tune::volumes_ride() && super::tune::upload_batch() {
+            match record_batched(Some(st.of), st.cap, &record) {
+                Ok(()) => {
+                    VOLUME_UPLOADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.uploads += 1;
+                    return Ok((t.base, size));
+                }
+                Err(e) => {
+                    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        crate::warn!("images: volume's upload not batched: {e}");
+                    }
+                }
+            }
+        }
+        VOLUME_UPLOADS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.one_shot(record);
         staging_free(st.of);
         self.uploads += 1;
         Ok((t.base, size))
@@ -26160,6 +26179,7 @@ impl Images {
         } else {
             String::new()
         };
+        let supersede = supersede + &format!("; volumes detiled on the CPU: {} with the shared uploads, {} sent alone and waited for", VOLUME_UPLOADS[0].load(Relaxed), VOLUME_UPLOADS[1].load(Relaxed));
         let p = &PART_UPLOADS;
         let ww = &crate::mem::WRITE_WATCH_STATS;
         let check = if upload_check() {
@@ -27819,6 +27839,123 @@ mod promote_tests {
         assert!(got.iter().all(|&x| x == 0x5a5a_5a5a), "the image holds guest memory's bytes");
         HELPER_DELAY_US.store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(super::super::tune::set("tex_helpers", helpers));
+    }
+
+    /// A small volume rewritten and uploaded again behind work the card still has, with `tune
+    /// volumes_ride` on and off: every texel of the new contents is there for the work after it,
+    /// and work sent before it still reads the old ones. Then the two ways raced (printed).
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_volume_rides_with_the_uploads_in_order() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const N: usize = 32 * 32 * 36;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let base = crate::mem::GUEST_BASE + 0x0500_0000;
+        let mut t = Tsharp::decode(&[0; 8]);
+        // (Thick 64 KiB blocks; 32_UINT, as the title's.)
+        (t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel) = (base, 20, 10, 32, 32, 36, 9, 0xfac);
+        let k = Images::key_of(&t).unwrap();
+        let lay = tiling::layout_3d(9, 2, 32, 32, 36).unwrap();
+        let len = lay.size().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "volume test").unwrap();
+        // Each texel its own value, and another in each round.
+        let texel = |round: u32, i: usize| (round << 20) | i as u32;
+        let write = |round: u32| {
+            for i in 0..N {
+                let (x, y, z) = (i % 32, i / 32 % 32, i / 1024);
+                unsafe { (::platform::guestspace::host(base + lay.offset(x as u32, y as u32, z as u32)) as *mut u32).write_volatile(texel(round, i)) };
+            }
+        };
+        // The card kept busy by fills, then `after` in the same submission.
+        let (big, _bm) = hal::device_buffer(256 << 20, hal::BufUsage::TRANSFER_DST).unwrap();
+        let pool = hal::create_cmd_pool(hal::Queue::Main, true).unwrap();
+        let busy = |fills: u32, after: &dyn Fn(hal::CmdBuffer)| {
+            let cmd = hal::allocate_cmds(pool, 1).unwrap()[0];
+            let fence = hal::create_fence(false).unwrap();
+            hal::begin(cmd, true).unwrap();
+            let c = hal::Cmd::raw(cmd);
+            for i in 0..fills {
+                c.fill_buffer(big, 0, 256 << 20, i);
+                c.barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE)], &[]);
+            }
+            after(cmd);
+            hal::end(cmd).unwrap();
+            hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).unwrap();
+            fence
+        };
+        let copy = |cmd: hal::CmdBuffer, image: hal::Image, dst: hal::Buffer| {
+            let c = hal::Cmd::raw(cmd);
+            c.barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ)], &[]);
+            let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+            let extent = hal::Extent3D { width: 32, height: 32, depth: 36 };
+            let all = hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub, image_offset: hal::Offset3D::default(), image_extent: extent };
+            c.copy_image_to_buffer(image, hal::Layout::General, dst, &[all]);
+            c.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+        };
+        let (old, _om, old_at) = hal::host_buffer(4 * N as u64, hal::BufUsage::TRANSFER_DST).unwrap();
+        let (new, _nm, new_at) = hal::host_buffer(4 * N as u64, hal::BufUsage::TRANSFER_DST).unwrap();
+        let wrong = |at: *mut u8, round: u32| (0..N).filter(|&i| unsafe { (at as *const u32).add(i).read_volatile() } != texel(round, i)).count();
+        let was = super::super::tune::volumes_ride();
+        // The image made and uploaded the first time.
+        write(1);
+        defer_refreshes(false);
+        let image = with(|im| im.view_as(&t, false, 1, None).unwrap().1);
+        finish_refreshes().unwrap();
+        handed_wait();
+        with(|im| im.one_shot(|cmd| copy(cmd, image, new)));
+        assert_eq!(wrong(new_at, 1), 0, "the first upload");
+        let mut round = 1;
+        let mut again = |ride: bool, fills: u32, first: bool| -> (f64, f64) {
+            assert!(super::super::tune::set("volumes_ride", ride as u64));
+            let counts = || [0, 1].map(|i| VOLUME_UPLOADS[i].load(Relaxed));
+            let before = counts();
+            let fence = busy(fills, &|cmd| copy(cmd, image, old));
+            write(round + 1);
+            let t0 = std::time::Instant::now();
+            with(|im| im.upload_3d(image, k, &t, first)).unwrap();
+            let held = t0.elapsed().as_secs_f64() * 1e3;
+            flush_uploads();
+            with(|im| im.one_shot(|cmd| copy(cmd, image, new)));
+            let whole = t0.elapsed().as_secs_f64() * 1e3;
+            hal::wait_fence_done(fence, 10_000_000_000).unwrap();
+            assert_eq!(wrong(old_at, round), 0, "ride {ride}: work sent before reads the old texels");
+            assert_eq!(wrong(new_at, round + 1), 0, "ride {ride}: work sent after reads the new ones");
+            let now = counts();
+            assert_eq!([now[0] - before[0], now[1] - before[1]], [ride as u64, !ride as u64], "the way it went");
+            hal::destroy_fence(fence);
+            round += 1;
+            (held, whole)
+        };
+        for ride in [true, false] {
+            for fills in [0, 4] {
+                again(ride, fills, false);
+                // (As into an image just made: its layout given anew.)
+                again(ride, fills, true);
+            }
+        }
+        // 24 pairs, which goes first by a fixed mixed row.
+        let (mut held, mut whole) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
+        for i in 0..24u32 {
+            let first = (0x9A5C_36 >> i) & 1 != 0;
+            for ride in [first, !first] {
+                let (h, w) = again(ride, 4, false);
+                held[ride as usize].push(h);
+                whole[ride as usize].push(w);
+            }
+        }
+        let better = (0..24).filter(|&i| held[1][i] < held[0][i]).count();
+        let mid = |v: &[f64]| {
+            let mut v = v.to_vec();
+            v.sort_by(f64::total_cmp);
+            (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2.0
+        };
+        eprintln!("RACE upload under the lock, ms, middle of 24: waited {:.3}, riding {:.3}, riding shorter in {better} of 24; until the new texels are read back: waited {:.3}, riding {:.3}", mid(&held[0]), mid(&held[1]), mid(&whole[0]), mid(&whole[1]));
+        assert!(super::super::tune::set("volumes_ride", was as u64));
+        hal::destroy_cmd_pool(pool);
     }
 
     /// A texture used while a file read into its memory is under way keeps what it held, whole, and
