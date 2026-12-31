@@ -4817,6 +4817,22 @@ fn no_import_for_test(_: u64, _: u64) -> bool {
     false
 }
 
+/// Tests: the page whose copy by the CPU fails, as for want of staging memory (0: none).
+#[cfg(test)]
+static NO_STAGE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+fn no_stage_for_test(page: u64) -> bool {
+    let p = NO_STAGE.load(Ordering::Relaxed);
+    p != 0 && (page..page + super::resident::PAGE).contains(&p)
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn no_stage_for_test(_: u64) -> bool {
+    false
+}
+
 /// Imported buffer covering guest [base, base+size): (buffer, window start, window end).
 #[track_caller]
 fn span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
@@ -14675,6 +14691,63 @@ mod span_lookup_tests {
         }
     }
 
+    /// A clear's gate reads its metadata from the mirror. An upload that fails leaves the mirror's
+    /// old words there, and the placement still binds them: the gate must be refused, also when the
+    /// same batch asks again and the placement comes from the memo. The next batch may go on.
+    #[cfg(target_os = "linux")]
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_clears_words_are_refused_when_their_upload_failed() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::default_on();
+        assert!(super::enabled(), "no GPU execution");
+        let len = 0x1_0000u64.next_multiple_of(PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, 2 * len, PAGE, 3).unwrap();
+        let at = crate::mem::MMAP_BASE + 0xD000_0000;
+        let [meta, other] = [0u64, 1].map(|k| at + k * 0x1000_0000);
+        for (k, a) in [meta, other].into_iter().enumerate() {
+            MEM.lock().map(a, len, VmaKind::Direct, prot, phys + k as u64 * len, 0, "clear words test").unwrap();
+        }
+        let write = |a: u64, v: u32| unsafe { (a as *mut u32).write_volatile(v) };
+        let n = super::super::images::CLEAR_SAMPLE;
+        let mut e = super::Exec::new("clear-words").unwrap();
+        assert!(super::super::fe2::on() && super::super::resident::holds(meta), "front end 2 off, or the page outside the mirror");
+        for (round, fails) in [false, true, false, true].into_iter().enumerate() {
+            write(meta, 0xFFFC_000F + round as u32);
+            write(other, round as u32);
+            super::super::precache::end_scope(1);
+            // (No import, and no copy by the CPU either.)
+            let bad = if fails { meta } else { 0 };
+            super::NO_IMPORT.store(bad, Ordering::Relaxed);
+            super::NO_STAGE.store(bad, Ordering::Relaxed);
+            e.begin();
+            let first = e.clear_words_place(meta, n);
+            // The placement alone says nothing: it binds what the mirror holds.
+            let bound = e.fe2_place_as(super::super::resident::place::IMAGE_SOURCE, meta, n, false);
+            let again = e.clear_words_place(meta, n);
+            let beside = e.clear_words_place(other, n);
+            super::NO_IMPORT.store(0, Ordering::Relaxed);
+            super::NO_STAGE.store(0, Ordering::Relaxed);
+            let after = e.clear_words_place(meta, n);
+            println!("round {round}, fails {fails}: first {}, again {}, beside {}, after {}", first.is_some(), again.is_some(), beside.is_some(), after.is_some());
+            assert!(bound.is_some(), "round {round}: bound as the mirror holds it");
+            assert_eq!([first.is_some(), again.is_some(), after.is_some()], [!fails; 3], "round {round}: the gate, until the batch ends");
+            assert!(beside.is_some(), "round {round}: other metadata is not refused with it");
+            e.submit_for("clear words test");
+            e.wait_own();
+            assert!(!e.fe2_lacks(meta, n), "round {round}: the next batch starts anew");
+        }
+        for a in [meta, other] {
+            MEM.lock().unmap_range(a, a + len);
+        }
+    }
+
     /// Two chunks of a parallel run are recorded at the same time, the later one first: it finds a
     /// page lacking that the earlier one writes, and copies it whole. Without those copies
     /// (`Exec::keep_without`) it reads what the earlier one wrote, and the rest of the page is as
@@ -20858,6 +20931,10 @@ pub struct Exec {
     /// The imports (start, buffer) its uploads read (`Span::first_use`).
     fe2_spans: Vec<(u64, hal::Buffer)>,
     fe2_mine: super::fx::Set<u64>,
+    /// Ranges of the batch being recorded that the mirror may hold old: their upload failed, or
+    /// their check did. Placements bind them all the same (`fe2_place_inner`), also a repeat from
+    /// the memo, which reports nothing; what must read the newest words asks `fe2_lacks`.
+    fe2_missing: Vec<(u64, u64)>,
     /// Scratch: the runs of an upload this batch claimed (`fe2::run_claim`).
     fe2_claimed: Vec<(u64, u64)>,
     fe2_marked: bool,
@@ -22998,6 +23075,7 @@ impl Exec {
                 fe2_run: (0, 0),
                 fe2_spans: Vec::new(),
                 fe2_mine: Default::default(),
+                fe2_missing: Vec::new(),
                 fe2_claimed: Vec::new(),
                 fe2_marked: false,
                 table_read: None,
@@ -23980,6 +24058,7 @@ impl Exec {
                 b.fe2_spans = std::mem::take(&mut self.fe2_spans);
             }
             self.fe2_mine.clear();
+            self.fe2_missing.clear();
             self.f3_placed.clear();
             if f3_rewrite_on() {
                 f3_check_rewrites();
@@ -24105,6 +24184,7 @@ impl Exec {
             note_span_uses(&std::mem::take(&mut self.fe2_spans), seq);
         }
         self.fe2_mine.clear();
+        self.fe2_missing.clear();
         self.f3_placed.clear();
         if f3_rewrite_on() {
             f3_check_rewrites();
@@ -24248,6 +24328,7 @@ impl Exec {
         self.fe2_up.clear();
         self.fe2_spans.clear();
         self.fe2_mine.clear();
+        self.fe2_missing.clear();
         self.f3_placed.clear();
         if f3_rewrite_on() {
             f3_check_rewrites();
@@ -25609,6 +25690,7 @@ impl Exec {
         self.fe2_mine = mine;
         self.fe2_up = up;
         if let Err(e) = r {
+            self.fe2_missing.push((lo, hi));
             self.report_error(&format!("front end 2: {e} (bound as the mirror holds it)"), || format!("{lo:#x}..{hi:#x}"));
         }
         // Deferred CP writes into the range not performed yet: the batch is
@@ -25856,6 +25938,7 @@ impl Exec {
         use super::resident::PAGE;
         // (Only into a batch being recorded: `fe2_place` begins one.)
         if !self.recording {
+            self.fe2_missing.push((a, b));
             return false;
         }
         if upload_hazard_on() {
@@ -25925,7 +26008,8 @@ impl Exec {
                             x += PAGE;
                             continue;
                         }
-                        if !(mapped || crate::mem::os_readable(x, PAGE)) || self.mirror_stage(mbuf, x).is_none() {
+                        if !(mapped || crate::mem::os_readable(x, PAGE)) || no_stage_for_test(x) || self.mirror_stage(mbuf, x).is_none() {
+                            self.fe2_missing.push((x, b));
                             let readable = crate::mem::os_readable(x, PAGE);
                             self.report_error("front end 2: a page to copy into the mirror has no import window and cannot be copied by the CPU", || format!("{x:#x} (run {a:#x}..{b:#x}; readable {readable})"));
                             return false;
@@ -27318,6 +27402,19 @@ impl Exec {
         }
     }
 
+    /// Whether the mirror may hold guest [base, base+size) old in this batch (`fe2_missing`).
+    fn fe2_lacks(&self, base: u64, size: u64) -> bool {
+        self.fe2_missing.iter().any(|&(a, b)| a < base + size && base < b)
+    }
+
+    /// Where the card reads the `n` bytes of metadata a clear's gate decides by, in the mirror.
+    /// None: not all of them, or not surely the newest (their upload failed): the CPU decides
+    /// after a drain, from guest memory.
+    fn clear_words_place(&mut self, meta: u64, n: u64) -> Option<(hal::Buffer, u64)> {
+        let (b, at, got) = self.fe2_place_as(super::resident::place::IMAGE_SOURCE, meta, n, false)?;
+        (got >= n && !self.stopped && !self.fe2_lacks(meta, n)).then_some((b, at))
+    }
+
     /// Records the fast clears pending for `keys` by shader writes that may have reached their
     /// metadata, the GPU deciding each when it gets there (`rdna::kernels::clear_gate`): a write's
     /// range is what its descriptor spans, and few of those over a transient heap store into the
@@ -27400,9 +27497,9 @@ impl Exec {
                 }
                 CLEAR_BY_WORDS.fetch_add(1, Ordering::Relaxed);
             }
-            match self.fe2_place_as(super::resident::place::IMAGE_SOURCE, g.meta, n, false) {
-                Some((b, at, got)) if got >= n && !self.stopped => from.push((b, at)),
-                _ => return no(3),
+            match self.clear_words_place(g.meta, n) {
+                Some(p) => from.push(p),
+                None => return no(3),
             }
         }
         CLEAR_GPU_NO[7].fetch_add(1, Ordering::Relaxed);
