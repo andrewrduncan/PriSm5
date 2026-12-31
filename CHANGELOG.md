@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.14
+
+### Ghost of Yōtei
+
+- White blocks and white edges around people and things are gone.
+- Land no longer goes missing in the distance, for example when you look through the spyglass.
+- The old man's face in the opening is drawn right.
+
+### Grand Theft Auto VI
+
+- About 2 ms less work a frame on our Linux test machine (RX 9070 XT). It is still slow: about 13 frames a second in the opening film and 12 on the boat.
+
+### Windows
+
+- PriSm5 sets aside less memory: about 4 GB less in GTA VI. Windows could run out of it although the RAM was not full.
+
 ## 0.2.13
 
 ### Ghost of Yōtei
