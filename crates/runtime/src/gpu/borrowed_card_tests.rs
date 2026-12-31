@@ -169,6 +169,13 @@ fn a_program_loads_by_address_what_the_card_wrote_in_a_window() {
     run(&[(write, &by_binding(0x3333)), (read, &by_address)]);
     assert_eq!((seen(), page()), ([0x3333, 0x3333, 0xCCCC_0002], vec![0x3333, 0x3333, 0xCCCC_0002]));
     in_mirror(0x3333);
+    // Again, and the very words the card wrote to the memory before: the new memory gets them too.
+    map();
+    bring();
+    fill(0xDDDD_0000);
+    run(&[(write, &by_binding(0x3333)), (read, &by_address)]);
+    assert_eq!((seen(), page()), ([0x3333, 0x3333, 0xDDDD_0002], vec![0x3333, 0x3333, 0xDDDD_0002]), "the same words into new memory");
+    in_mirror(0x3333);
     // By the borrowed address itself: the same memory, and the runtime knows of it.
     if let Some(w) = borrowed::get() {
         let s = w.span_of(a).unwrap();

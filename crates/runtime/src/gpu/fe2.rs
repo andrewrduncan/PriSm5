@@ -3213,6 +3213,9 @@ pub static LOOSE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// `mirror_pages`' checks made one thread at a time: pages a thread came to check and found checked
 /// by the one before it, the calls that found all of theirs so, microseconds waiting for it.
 pub static SHARED_CHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The part of `mirror_pages`' checks that is of a window (`borrowed`), whose pages all count as read
+/// by address: ranges, pages, pages the CPU had written, microseconds.
+pub static WINDOW_CHECKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// What `mirror_pages` found in a chunk: the chunk's changes and the host's events it reflects, and
 /// whether some page depends on the view it was asked for.
@@ -3385,8 +3388,14 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
     for &(a, b) in &runs {
         written.clear();
         let _taking = Taking::new(a, b, ep);
+        let window = (a >= MIRROR_END).then(std::time::Instant::now);
         if super::precache::take_written_for(a, b - a, &mut written, None, crate::mem::WW_WHO_FE2).is_none() {
             invalidate(a, b - a);
+        }
+        if let Some(t) = window {
+            for (n, v) in WINDOW_CHECKS.iter().zip([1, (b - a) / PAGE, written.len() as u64, t.elapsed().as_micros() as u64]) {
+                n.fetch_add(v, Ordering::Relaxed);
+            }
         }
         if super::exec::profiling() {
             let mut x = a;
@@ -4985,7 +4994,8 @@ pub fn invalidate(base: u64, len: u64) {
     super::resident::unmarked_write(base, len, std::panic::Location::caller());
     // (Slots on: the whole range, slots outside the span too, chunk table step 3; else the span's
     // part.)
-    let (lo, hi) = if super::resident::slots_on() {
+    // (A window's pages lie outside it as well, slots or none.)
+    let (lo, hi) = if super::resident::slots_on() || super::borrowed::get().is_some() {
         (base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE).min(rdna::translate::PT_SPACE))
     } else {
         super::resident::span_part(base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE))
@@ -5229,12 +5239,11 @@ pub fn hash_clear_range(base: u64, len: u64) {
     if HASHES.get().is_none() || len == 0 {
         return;
     }
-    let lo = base.max(MIRROR_BASE) & !(PAGE - 1);
-    let hi = base.saturating_add(len).min(MIRROR_END).next_multiple_of(PAGE);
-    if lo < hi {
+    let parts = super::resident::numbered_parts(base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE));
+    if !parts.is_empty() {
         let mut q = HASH_CLEAR_RANGES.lock();
         for l in q.iter_mut() {
-            l.push((lo, hi));
+            l.extend_from_slice(&parts);
         }
     }
 }

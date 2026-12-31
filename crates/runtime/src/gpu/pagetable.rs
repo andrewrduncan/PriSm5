@@ -2475,6 +2475,11 @@ pub fn status() -> String {
         ),
     };
     let stale = format!("{stale}; {}", super::exec::leading_at_free_status());
+    let [ranges, pages, written, us] = [0, 1, 2, 3].map(|i| super::fe2::WINDOW_CHECKS[i].load(Ordering::Relaxed));
+    let stale = match super::borrowed::get() {
+        Some(_) => format!("{stale}; of a window's pages checked for CPU writes: {pages} in {ranges} ranges, {written} found written, {} ms", us / 1000),
+        None => stale,
+    };
     let line = format!(
         "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), kept in pieces {} ({} MiB kept, {} MiB of changed pages imported again; pieces joined again once settled {}, {} MiB), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),

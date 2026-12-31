@@ -2569,6 +2569,20 @@ pub fn span_part(lo: u64, hi: u64) -> (u64, u64) {
     (lo.max(MIRROR_BASE), hi.min(MIRROR_END))
 }
 
+/// Guest [lo, hi) as far as the mirror has page numbers for it (`page_no`): the span's part, and
+/// those in opened chunks of a window. Whole ranges for whole ranges: `page_no` counts on through each.
+pub fn numbered_parts(lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let (a, b) = span_part(lo, hi);
+    let mut v = Vec::new();
+    if a < b {
+        v.push((a, b));
+    }
+    if hi > MIRROR_END {
+        v.extend(super::borrowed::get().into_iter().flat_map(|w| w.parts(lo, hi)).map(|(a, b, _)| (a, b)));
+    }
+    v
+}
+
 #[test]
 fn a_windows_pages_have_the_places_and_numbers_they_borrow() {
     if rdna::translate::block_packed() {
@@ -2580,6 +2594,7 @@ fn a_windows_pages_have_the_places_and_numbers_they_borrow() {
     let w: &'static super::borrowed::Window = Box::leak(Box::new(super::borrowed::Window::new(lo, lo + 4 * chunk, &[]).unwrap()));
     super::borrowed::test_set(Some(w));
     assert!(!holds(lo) && !holds_range(lo, PAGE), "no chunk of it opened");
+    assert_eq!(numbered_parts(MIRROR_END - PAGE, lo + chunk), [(MIRROR_END - PAGE, MIRROR_END)], "the span's part alone");
     assert!(w.open(lo, 2 * chunk));
     let at = w.borrowed().0;
     for a in [lo, lo + 5 * PAGE + 12, lo + chunk - 4, lo + 2 * chunk - 4] {
@@ -2591,6 +2606,9 @@ fn a_windows_pages_have_the_places_and_numbers_they_borrow() {
         assert_eq!(mark_word(mirror_at(a)) as u64, (s - MIRROR_BASE) / 128);
     }
     assert!(holds_range(lo + chunk - PAGE, 2 * PAGE), "over two opened chunks, one piece");
+    let parts = numbered_parts(MIRROR_END - PAGE, lo + 4 * chunk);
+    assert_eq!(parts, [(MIRROR_END - PAGE, MIRROR_END), (lo, lo + 2 * chunk)], "and the opened chunks");
+    assert_eq!(page_no(lo + 2 * chunk - PAGE) - page_no(lo), 2 * chunk / PAGE - 1, "one run of numbers");
     assert!(!holds_range(lo + 2 * chunk - PAGE, 2 * PAGE), "into one not opened");
     assert!(!holds_range(MIRROR_END - PAGE, 2 * PAGE), "from the span outward");
     // Closed: no new reader; what is written back still finds its place.
