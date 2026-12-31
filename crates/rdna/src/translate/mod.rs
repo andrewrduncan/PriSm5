@@ -64,6 +64,7 @@
 //! and no workgroup barrier is needed.
 
 mod active;
+mod header;
 mod alu;
 mod bvh;
 pub use alu::{native_f16, native_float, native_float_session, set_native_f16, set_native_float};
@@ -1590,6 +1591,9 @@ impl Spec {
         if fresh_header_insts() != FRESH_HEADER_INSTS {
             (0x4652_4553u32, fresh_header_insts()).hash(state);
         }
+        if header::wanted() {
+            0x4844_424Cu32.hash(state);
+        }
         if scalar_reads() {
             0x5343_5244u32.hash(state);
         }
@@ -3087,6 +3091,9 @@ pub(crate) struct T<'a> {
     pub check_addresses: bool,
     /// Such a read is being made.
     pub volatile_data: bool,
+    /// Immutable header words, by block label, data binding and command-base value. Kept in
+    /// their defining block: no read or value is hoisted across a branch or loop backedge.
+    pub header_words: HashMap<(Word, Word, Option<Word>), [Option<Word>; ADDR_HEADER_DWORDS as usize]>,
     pub zero_addr: Option<Word>,
     /// The block's device address as pushed ([`set_base_push`]), loaded in the entry block: the
     /// mirror, with the zero page and the page table at fixed distances ([`block_zero`]).
@@ -3933,6 +3940,23 @@ impl<'a> T<'a> {
 
     /// Dword `k` of the address block's header (0, 1: the zero page).
     pub fn addr_header(&mut self, k: u32) -> R<Word> {
+        let key = (header::wanted() && k < ADDR_HEADER_DWORDS)
+            .then(|| self.current_label().ok().map(|label| (label, self.sgpr_data, self.sgpr_base)))
+            .flatten();
+        if let Some(key) = key {
+            if let Some(value) = self.header_words.get(&key).and_then(|words| words[k as usize]) {
+                return Ok(value);
+            }
+        }
+        let value = self.read_addr_header(k)?;
+        if let Some(key) = key {
+            self.header_words.entry(key).or_insert([None; ADDR_HEADER_DWORDS as usize])[k as usize] = Some(value);
+        }
+        Ok(value)
+    }
+
+    /// Emits the original access, including its volatility in long programs.
+    fn read_addr_header(&mut self, k: u32) -> R<Word> {
         let idx = self.addr_info_at + k;
         if !self.fresh_header {
             return self.sgpr_data(idx);
@@ -6557,6 +6581,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         fresh_header: code.len() >= fresh_header_insts(),
         check_addresses: code.len() >= fresh_header_insts(),
         volatile_data: false,
+        header_words: HashMap::default(),
         zero_addr: None,
         base: None,
         bvh_fn: None,
@@ -13245,6 +13270,67 @@ pub(crate) mod tests {
 
     /// Held by the tests that set `set_high_addresses` for the whole process: one at a time.
     static HIGH_ADDRESSES_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn header_blocks_reuse_only_in_the_defining_block_and_keep_address_guards() {
+        use rspirv::spirv::Op;
+        let _alone = HIGH_ADDRESSES_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        struct Restore(Option<Option<BasePush>>, bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_BASE_PUSH.with(|c| c.set(self.0));
+                set_high_addresses(self.1);
+            }
+        }
+        let _restore = Restore(TEST_BASE_PUSH.with(|c| c.replace(Some(None))), high_addresses());
+        set_high_addresses(true);
+        let mut words = vec![0x7e080500, 0x7e0a0501, 0xbe8603ff, 0x00000100, 0xbe8703ff, 0x00016204];
+        words.extend(std::iter::repeat_n(0x7e000000, FRESH_HEADER_INSTS));
+        for _ in 0..8 { words.extend([0xf4240202, 0xfa000010]); }
+        words.push(0xbf810000);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = cs_spec([64, 1, 1]);
+        let make = |on| header::with_mode(on, || translate(&code, &plan, &spec).unwrap());
+        let old = make(false);
+        let cached = make(true);
+        assert_eq!(make(false).spirv, old.spirv, "off is deterministic and restored");
+        let bindings = |out: &Output| out.bindings.iter().map(|b| (b.binding, b.kind, b.count)).collect::<Vec<_>>();
+        assert_eq!(bindings(&cached), bindings(&old));
+        assert_eq!(cached.warnings, old.warnings);
+        let census = |words: &[u32]| {
+            spirv_val(words).unwrap();
+            let m = rspirv::dr::load_words(words).unwrap();
+            let defs: HashMap<_, _> = m.all_inst_iter().filter_map(|i| i.result_id.map(|id| (id, i))).collect();
+            let guard = m.all_inst_iter().filter(|i| i.class.opcode == Op::IEqual && i.operands.last().is_some_and(|v| {
+                let Operand::IdRef(id) = v else { return false };
+                defs.get(id).is_some_and(|c| c.class.opcode == Op::Constant && c.operands == [Operand::LiteralBit64(0x1ffff)])
+            })).count();
+            let mut loads = 0;
+            let mut duplicate = 0;
+            for f in &m.functions {
+                for b in &f.blocks {
+                    let mut seen = crate::HashSet::default();
+                    for i in &b.instructions {
+                        if i.class.opcode != Op::Load || !i.operands.contains(&Operand::MemoryAccess(spirv::MemoryAccess::VOLATILE)) { continue; }
+                        let Some(Operand::IdRef(ptr)) = i.operands.first() else { continue };
+                        let Some(ptr) = defs.get(ptr) else { continue };
+                        if ptr.class.opcode != Op::AccessChain { continue; }
+                        loads += 1;
+                        duplicate += usize::from(!seen.insert(ptr.operands.clone()));
+                    }
+                }
+            }
+            (loads, duplicate, guard)
+        };
+        let before = census(&old.spirv);
+        let after = census(&cached.spirv);
+        assert!(before.1 > 0 && before.0 > after.0, "must remove real duplicate header loads: {before:?} {after:?}");
+        assert_eq!(after.1, 0, "one read per block/address");
+        assert!(before.2 > 0);
+        assert_eq!(before.2, after.2, "every high-address guard remains");
+        assert!(cached.spirv.len() < old.spirv.len());
+    }
 
     /// Four dwords through a V# from a table, in a long program: the one access as ever, and behind
     /// it one loop for the dwords one by one, which the driver is told to leave a loop. In a short

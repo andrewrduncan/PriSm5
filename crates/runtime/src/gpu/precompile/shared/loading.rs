@@ -420,6 +420,20 @@ pub(crate) fn compute(h: u64, code: &[u32], addr: u64, modifier: u32, own: &[&[R
 /// A valid nonempty game list remains a list even if this card cannot use a row.
 pub(crate) fn has_list() -> bool { revision()!=0 }
 
+/// Coverage of the portable list by supplied local code, for the translation-only word census.
+/// An uninstalled graphics row may lack code or recipient support; it is never counted as built.
+pub(crate) fn corpus_coverage() -> String {
+    let Some(catalog) = CATALOG.get() else { return "no catalog".into() };
+    let supplied = SUPPLIED.lock();
+    let compute = catalog.compute.values().map(Vec::len).sum::<usize>();
+    let covered = catalog.compute.iter().filter(|(fp, _)| supplied.as_ref().is_some_and(|s| s.code.contains_key(*fp)))
+        .map(|(_, rows)| rows.len()).sum::<usize>();
+    let graphics = catalog.graphics.len();
+    let installed = supplied.as_ref().map_or(0, |s| s.installed.len());
+    format!("compute rows {covered}/{compute} have code; graphics rows {installed}/{graphics} installed; unresolved compute {}, graphics {}",
+        compute.saturating_sub(covered), graphics.saturating_sub(installed))
+}
+
 pub(crate) fn knows_compute(code:&[u32])->bool {
     let Some(c)=CATALOG.get() else{return false};
     let Ok(fp)=wire::Fingerprint::of_words(code) else{return false};

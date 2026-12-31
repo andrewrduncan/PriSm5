@@ -3962,21 +3962,43 @@ mod tests {
 /// a translation that fails gives `ERR:<reason>` in place of its hash. Two builds' files differ
 /// exactly where their translations do (same device: specs depend on its features). Returns the
 /// process's exit code.
+/// `DS_CORPUS_WORDS=1` appends `/word_count` to each successful SPIR-V digest, for size
+/// comparisons over the same complete compute and graphics lists without building pipelines.
 pub(crate) fn translation_corpus(out: &std::path::Path) -> i32 {
     load();
+    let sizes = std::env::var("DS_CORPUS_WORDS").ok().as_deref() == Some("1");
+    let list_only = sizes && shared::loading::has_list();
+    if sizes {
+        // Resolve the complete shipped lists against kept code, just as newly supplied objects
+        // do. This installs metadata only; this diagnostic never starts pipeline workers.
+        let codes = CODES.lock().clone().unwrap_or_default();
+        let mut ordered: Vec<_> = codes.into_iter().collect();
+        ordered.sort_unstable_by_key(|(hash, _)| *hash);
+        for (hash, code) in ordered { shared::loading::supplied(hash, code); }
+        crate::info!("translation corpus lists: {}", shared::loading::corpus_coverage());
+    }
     // (A stable digest: the spec's fields as written, FNV-1a.)
     let fnv = |s: &str| s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |a, b| (a ^ b as u64).wrapping_mul(0x100_0000_01b3));
     let t0 = std::time::Instant::now();
     let workers = corpus_workers();
     crate::info!("translation corpus: {workers} translation workers (DS_CORPUS_WORKERS)");
     let mut batch = CorpusBatch::new(workers);
-    let hashes: Vec<u64> = learned(|m| m.keys().copied().collect());
+    let mut hashes: Vec<u64> = if list_only { Vec::new() } else { learned(|m| m.keys().copied().collect()) };
+    if list_only {
+        let codes = CODES.lock().clone().unwrap_or_default();
+        hashes.extend(codes.iter().filter(|(_, code)| shared::loading::knows_compute(code)).map(|(&hash, _)| hash));
+        hashes.sort_unstable();
+        hashes.dedup();
+    }
     for h in hashes {
         let Some(code) = code_of(h) else {
             batch.push(CorpusJob::Ready(format!("c {h:016x} - ERR:no_code")));
             continue;
         };
-        let specs = keyed_learned_specs(h, &code, 0);
+        let local = keyed_learned_specs(h, &code, 0);
+        let specs = if list_only {
+            shared::loading::compute(h, &code, 0, 0, &local.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>())
+        } else { local };
         if specs.is_empty() {
             batch.push(CorpusJob::Ready(format!("c {h:016x} - ERR:no_spec")));
         }
@@ -3987,13 +4009,29 @@ pub(crate) fn translation_corpus(out: &std::path::Path) -> i32 {
     let mut lines = batch.finish();
     let n_compute = lines.len();
     let mut batch = CorpusBatch::new(workers);
-    let recipes: Vec<GfxRecipe> = gfx_learned(|g| g.recipes.iter().map(|e| e.1.clone()).collect());
+    let recipes: Vec<(usize, GfxRecipe)> = gfx_learned(|g| g.recipes.iter().enumerate().map(|(i, e)| (i, e.1.clone())).collect());
+    let recipes: Vec<GfxRecipe> = recipes.into_iter().filter(|(i, _)| !list_only ||
+        (shared::loading::is_listed(*i) && !shared::loading::is_secondary(*i))).map(|(_, r)| r).collect();
     for r in &recipes {
         let recipe_digest = fnv(&(gfx_body(r) + "\n"));
-        let Some(vs_code) = code_of(r.vs) else {
+        // A joined stage is kept as its original two halves, not as a blob under the link key.
+        // Leave the older golden-corpus path unchanged; the list census follows the recorded link.
+        let source = list_only.then_some(r.vs_seen.fused).flatten();
+        let Some(vs_code) = code_of(source.map_or(r.vs, |f| f.front)) else {
             batch.push(CorpusJob::Ready(format!("g {:016x} {:016x} {recipe_digest:016x} ERR:no_vs_code -", r.vs, r.ps)));
             continue;
         };
+        let fused = if let Some(source) = source {
+            if source.hash() != r.vs {
+                batch.push(CorpusJob::Ready(format!("g {:016x} {:016x} {recipe_digest:016x} ERR:bad_vs_link_key -", r.vs, r.ps)));
+                continue;
+            }
+            let Some(back) = code_of(source.back) else {
+                batch.push(CorpusJob::Ready(format!("g {:016x} {:016x} {recipe_digest:016x} ERR:no_vs_back_code -", r.vs, r.ps)));
+                continue;
+            };
+            Some((source, back, r.vs_seen.mode))
+        } else { None };
         let ps_code = if r.ps == 0 { None } else { code_of(r.ps) };
         if r.ps != 0 && ps_code.is_none() {
             batch.push(CorpusJob::Ready(format!("g {:016x} {:016x} {recipe_digest:016x} - ERR:no_ps_code", r.vs, r.ps)));
@@ -4005,7 +4043,7 @@ pub(crate) fn translation_corpus(out: &std::path::Path) -> i32 {
         };
         let digest = fnv(&format!("{vs_spec:?}|{ps_spec:?}|{:?}", r.state));
         batch.push(CorpusJob::Graphics {
-            vs: r.vs, ps: r.ps, digest, vs_code, vs_spec,
+            vs: r.vs, ps: r.ps, digest, vs_code, vs_spec, fused,
             pixel: ps_spec.zip(ps_code),
         });
     }
@@ -4055,25 +4093,50 @@ enum CorpusJob {
     Graphics {
         vs: u64, ps: u64, digest: u64, vs_code: std::sync::Arc<Vec<u32>>, vs_spec: Spec,
         pixel: Option<(Spec, std::sync::Arc<Vec<u32>>)>,
+        fused: Option<(super::shaders::FusedCode, std::sync::Arc<Vec<u32>>, Option<u8>)>,
     },
 }
 
 impl CorpusJob {
     fn execute(self) -> String {
+        let error = |e: String| format!("ERR:{}", e.split_whitespace().collect::<Vec<_>>().join("_"));
         let tr = |code: &[u32], h: u64, spec: Spec| match super::shaders::translate_code_unkept(code, h, spec) {
-            Ok(t) => format!("{:016x}", super::shaders::hash_words(&t.spirv())),
-            Err(e) => format!("ERR:{}", e.split_whitespace().collect::<Vec<_>>().join("_")),
+            Ok(t) => corpus_shader_text(&t),
+            Err(e) => error(e),
         };
         match self {
             Self::Ready(line) => line,
             Self::Compute { h, digest, code, spec } => format!("c {h:016x} {digest:016x} {}", tr(&code, h, spec)),
-            Self::Graphics { vs, ps, digest, vs_code, vs_spec, pixel } => {
-                let v = tr(&vs_code, vs, vs_spec);
+            Self::Graphics { vs, ps, digest, vs_code, vs_spec, pixel, fused } => {
+                let v = if let Some((source, back, mode)) = fused {
+                    match super::shaders::translate_fused_for_spec(&vs_code, &back, source, vs_spec, mode) {
+                        Ok(t) => {
+                            if let Some(dir) = std::env::var_os("DS_CORPUS_FUSED_SPV") {
+                                let words = t.spirv();
+                                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                                if let Err(e) = std::fs::write(std::path::PathBuf::from(dir).join(format!("{vs:016x}-{digest:016x}.spv")), bytes) {
+                                    return format!("g {vs:016x} {ps:016x} {digest:016x} {} -", error(format!("fused dump: {e}")));
+                                }
+                            }
+                            corpus_shader_text(&t)
+                        }
+                        Err(e) => error(e),
+                    }
+                } else { tr(&vs_code, vs, vs_spec) };
                 let p = pixel.map_or_else(|| "-".into(), |(s, c)| tr(&c, ps, s));
                 format!("g {vs:016x} {ps:016x} {digest:016x} {v} {p}")
             }
         }
     }
+}
+
+/// Same golden digest formatting for ordinary and linked stages; no extra SPIR-V copy.
+fn corpus_shader_text(t: &super::shaders::Translated) -> String {
+    let words = t.spirv();
+    let hash = super::shaders::hash_words(&words);
+    if std::env::var("DS_CORPUS_WORDS").ok().as_deref() == Some("1") {
+        format!("{hash:016x}/{}", words.len())
+    } else { format!("{hash:016x}") }
 }
 
 /// Serial mode translates as each spec is enumerated, preserving the original ordering of
