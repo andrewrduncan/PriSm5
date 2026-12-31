@@ -6074,6 +6074,12 @@ pub struct Stamps {
     /// (`stamp_stencil`: a draw that writes or clears the stencil, a clear or copy with the
     /// stencil aspect). Depth-only draws, clears and copies leave it (`stencil_written_last`).
     stencil_order: std::sync::atomic::AtomicU64,
+    /// The stencil plane whose reads were told to take the other side (0: none), so that the next
+    /// write here expires them (`Images::watch_stencil_sides`): in a depth image the next write of
+    /// its stencil, in the plane's colour view any write.
+    stencil_watch: std::sync::atomic::AtomicU64,
+    /// `stencil_watch` was set in a depth image: its depth-only writes leave it.
+    watched_as_depth: std::sync::atomic::AtomicBool,
     /// Present only where a color and depth image share an address.
     depth_side: std::sync::OnceLock<DepthSide>,
 }
@@ -6099,7 +6105,7 @@ static WRITE_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 impl UseStamp {
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0), stencil_order: std::sync::atomic::AtomicU64::new(0), depth_side: std::sync::OnceLock::new() })))
+        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0), stencil_order: std::sync::atomic::AtomicU64::new(0), stencil_watch: std::sync::atomic::AtomicU64::new(0), watched_as_depth: std::sync::atomic::AtomicBool::new(false), depth_side: std::sync::OnceLock::new() })))
     }
 
     /// Notes a use in `frame` (one store per image and frame).
@@ -6155,6 +6161,21 @@ impl UseStamp {
         if let Some(side) = self.0.depth_side.get() {
             side.wrote();
         }
+        if !self.0.watched_as_depth.load(std::sync::atomic::Ordering::Relaxed) {
+            self.stencil_side_wrote();
+        }
+    }
+
+    /// Reads told to take the other side of a stencil plane are looked up anew (`stencil_watch`):
+    /// once, however many writes follow.
+    #[inline]
+    fn stencil_side_wrote(&self) {
+        if self.0.stencil_watch.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let plane = self.0.stencil_watch.swap(0, std::sync::atomic::Ordering::AcqRel);
+            if plane != 0 {
+                depth_side_changed(plane);
+            }
+        }
     }
 
     /// A draw writes or clears the stencil of this depth image (after `stamp_drawn`), or a clear
@@ -6163,6 +6184,7 @@ impl UseStamp {
     #[inline]
     pub fn stamp_stencil(&self) {
         self.0.stencil_order.store(WRITE_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Relaxed);
+        self.stencil_side_wrote();
     }
 
     /// The order of this depth image's last stencil write (`stamp_stencil`; 0: none).
@@ -18987,6 +19009,7 @@ impl Images {
                 if let Some(k) = self.newer_depth(key) {
                     return Some((k, "depth of"));
                 }
+                self.watch_stencil_sides(key);
                 if let Some(k) = self.newer_stencil(key) {
                     return Some((k, "stencil of"));
                 }
@@ -19118,6 +19141,25 @@ impl Images {
         }
         let d = self.depth_alias(key)?;
         self.stencil_written_last(&d, key).then_some(d)
+    }
+
+    /// A lookup is about to say which side of a stencil plane reads of its view `key` take, and
+    /// memos keep the answer (`view_hit`) while nothing at the address changes. The next write of
+    /// either side is such a change (`UseStamp::stencil_side_wrote`). Without it the answer of a
+    /// frame's end, after the class pass stored to the view, stood in the next frame's lighting:
+    /// the drawn stencil was never seen, but for the frames in which some other image came or went
+    /// (Ghost of Yotei's lake: its water shaded in one frame of about 40, 2026-12-31).
+    /// (Set before the orders are compared: a write in between expires the answer at once.)
+    fn watch_stencil_sides(&self, key: &ImageKey) {
+        if key.format != hal::Format::R8_UINT || key.ty3d || self.stencil_of.is_empty() || !super::tune::stencil_sides() {
+            return;
+        }
+        let Some(d) = self.depth_alias(key) else { return };
+        if let (Some(depth), Some(view)) = (self.map.get(&d), self.map.get(key)) {
+            depth.used.0.watched_as_depth.store(true, std::sync::atomic::Ordering::Relaxed);
+            depth.used.0.stencil_watch.store(key.base, std::sync::atomic::Ordering::Release);
+            view.used.0.stencil_watch.store(key.base, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Whether depth image `d` was written after stencil view `view`, by the order of writes, not
@@ -26624,6 +26666,59 @@ mod dry_lookup_tests {
         add(&mut im, other, 3);
         assert!(im.newer_stencil(&other).is_none() && im.stencil_copy_back(&other).is_none());
         assert!(im.stencil_copy_back(&ImageKey { format: hal::Format::R8_UNORM, ..view }).is_none());
+    }
+
+    /// What a lookup said of a stencil plane's view expires with the next write of the other side,
+    /// once: a view remembered after the class pass's store must not serve the reads that follow
+    /// the next frame's stencil draws. Depth-only writes, and writes nobody looked up in between,
+    /// expire nothing; with `tune stencil_sides 0` nothing does.
+    #[test]
+    fn a_stencil_write_expires_what_reads_of_its_view_remember() {
+        const DEPTH: u64 = 0x5_1028_7000;
+        const PLANE: u64 = 0x5_1048_5000;
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        fn add(im: &mut Images, key: ImageKey, raw: u64) -> UseStamp {
+            let used = UseStamp::new(1);
+            im.map.insert(key, Image { image: <hal::Image as hal::AsRaw>::from_raw(raw), key, views: HashMap::default(), gpu_written: true,
+                source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
+                write_gen: 0, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None,
+                mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false,
+                writer: 0, mem: super::super::slab::Mem::test_empty(), bytes: 0, used });
+            im.by_base.entry(key.base).or_default().push(key);
+            im.gpu_bases.insert(key.base);
+            used
+        }
+        let depth = ImageKey { base: DEPTH, format: hal::Format::D32_SFLOAT_S8_UINT, width: 64, height: 32, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
+        let view = ImageKey { base: PLANE, format: hal::Format::R8_UINT, ..depth };
+        let (drawn, stored) = (add(&mut im, depth, 1), add(&mut im, view, 2));
+        im.stencil_of.insert(PLANE, depth);
+        let gen_now = || base_gen(PLANE).load(std::sync::atomic::Ordering::Acquire);
+        for on in [1, 0] {
+            assert!(super::super::tune::set("stencil_sides", on));
+            let moved = on as u32;
+            // The end of a frame: the class pass stored, a read is told the view.
+            stored.stamp_drawn(10);
+            assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+            let g = gen_now();
+            // The next frame: a depth-only draw changes nothing, the first stencil draw does, the
+            // ones after it do not.
+            drawn.stamp_drawn(11);
+            assert_eq!(gen_now(), g, "depth alone");
+            drawn.stamp_stencil();
+            assert_eq!(gen_now(), g + moved, "the first stencil write");
+            drawn.stamp_stencil();
+            assert_eq!(gen_now(), g + moved, "once");
+            // Reads take the stencil now; the next store to the view expires that.
+            assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
+            stored.stamp_drawn(11);
+            assert_eq!(gen_now(), g + 2 * moved, "the view's store");
+            stored.stamp_drawn(11);
+            assert_eq!(gen_now(), g + 2 * moved, "once");
+            assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+            // (Leave nothing watched for the other round.)
+            drawn.stamp_stencil();
+        }
+        assert!(super::super::tune::set("stencil_sides", 1));
     }
 
     #[test]
