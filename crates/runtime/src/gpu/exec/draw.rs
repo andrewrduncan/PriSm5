@@ -3535,6 +3535,10 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         writes: Some([writes(&vs.0), ps.is_some_and(|p| writes(&p.0))]),
         describe: &describe,
     })?;
+    vs.0.made();
+    if let Some(p) = ps {
+        p.0.made();
+    }
     if c.validation && missing != 0 {
         crate::info!("vertex link: supplied mask {missing:#x} vs {:#x} ps {:#x}", vs.1, ps.map_or(0, |p| p.1));
     }

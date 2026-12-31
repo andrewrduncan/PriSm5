@@ -119,13 +119,9 @@ fn replace(entry: Option<&mut PipeEntry>, ticket: u64, optimized: Pipe) -> Optio
 impl Job {
     fn run(self) -> Result<(), String> {
         let t = Instant::now();
-        let optimized = compute_pipeline(
-            &self.tr.out,
-            &self.tr.code()?,
-            self.push_mode,
-            Some(self.key),
-            Some(self.tr.program_hash),
-        )?;
+        let optimized = self.tr.build_with(|code| {
+            compute_pipeline(&self.tr.out, code, self.push_mode, Some(self.key), Some(self.tr.program_hash))
+        })?;
         let elapsed = t.elapsed();
         if compile_trace() {
             crate::info!(

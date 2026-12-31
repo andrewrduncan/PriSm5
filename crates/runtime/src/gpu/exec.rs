@@ -7273,7 +7273,7 @@ fn compute_pipe_create(tr: &std::sync::Arc<super::shaders::Translated>, addr: u6
     created.set(true);
     let t0 = std::time::Instant::now();
     let temporary = std::cell::Cell::new(None);
-    let pipe = build_compute_pipeline(&tr.out, &tr.code()?, push_mode, Some(key), Some(tr.program_hash), fastpipe::enabled().then_some(&temporary))?;
+    let pipe = tr.build_with(|code| build_compute_pipeline(&tr.out, code, push_mode, Some(key), Some(tr.program_hash), fastpipe::enabled().then_some(&temporary)))?;
     let foreground = t0.elapsed();
     super::compile::note_program(addr);
     super::precompile::note_compute_pipeline(addr, tr);
