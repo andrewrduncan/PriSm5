@@ -7846,6 +7846,30 @@ fn empty_slabs_line() -> String {
     String::new()
 }
 
+/// Whether a texture may be exchanged for a copy (`Images::swap_texture`) with the queues this
+/// device has.
+fn textures_move() -> bool {
+    let t = hal::timelines();
+    may_move(super::tune::upload_batch(), t.compute.is_some(), t.copied.is_some(), super::tune::moves_beside_copies())
+}
+
+/// The copies go with the batched uploads, first in the main queue's next submission. A compute
+/// queue's batch is not ordered after them and may sample the image. The copy queue (`copies`)
+/// reads and writes buffers alone, the batch-start copies' and the untiling's: images are written
+/// from those on the main queue, so it cannot meet a move (`beside`: `tune moves_beside_copies`).
+fn may_move(batched: bool, compute: bool, copies: bool, beside: bool) -> bool {
+    batched && !compute && (!copies || beside)
+}
+
+#[test]
+fn textures_move_beside_a_copy_queue_only_when_told_and_never_beside_a_compute_queue() {
+    assert!(may_move(true, false, false, false) && may_move(true, false, false, true));
+    assert!(!may_move(true, false, true, false) && may_move(true, false, true, true));
+    for (copies, beside) in [(false, false), (false, true), (true, false), (true, true)] {
+        assert!(!may_move(true, true, copies, beside) && !may_move(false, false, copies, beside));
+    }
+}
+
 /// A texture used within this many flips stays where it is (`promote`).
 const PROMOTE_AGE: u64 = 2;
 /// This process over its eviction mark (`tune vram_high` percent of its budget) at the last
@@ -21401,7 +21425,7 @@ impl Images {
         let t0 = std::time::Instant::now();
         use std::sync::atomic::Ordering::Relaxed;
         // (Another queue's work is not ordered after the uploads the copy goes with.)
-        if !super::tune::upload_batch() || hal::timelines().compute.is_some() || hal::timelines().copied.is_some() {
+        if !textures_move() {
             return;
         }
         static SEEN: Mutex<Option<HashMap<ImageKey, (hal::Image, u64)>>> = Mutex::new(None);
@@ -21573,7 +21597,7 @@ impl Images {
         }
         // (Another queue's work is not ordered after the uploads the copies go with.)
         let how = super::tune::empty_slabs();
-        let on = how != 0 && super::tune::upload_batch() && hal::timelines().compute.is_none() && hal::timelines().copied.is_none();
+        let on = how != 0 && textures_move();
         if !on {
             if let Some(e) = now.take() {
                 hal::slab_stays(e.slab);

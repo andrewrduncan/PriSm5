@@ -4402,6 +4402,18 @@ fn cold_factor(spare: Option<(u64, u64)>, windows: bool, linux: bool) -> Option<
     }
 }
 
+/// The flips without a placement after which a word is cold: `flips` (`tune mirror_cold`) times
+/// `factor` (`cold_factor`), or `secs` seconds at `rate` flips a second when that is less (0: no
+/// such mark), never under `PRESSURE_COLD_FLIPS`. With `factor` above 1 there is room to spare and
+/// the seconds do not count.
+fn cold_after(flips: u32, factor: u32, rate: f64, secs: u64) -> u32 {
+    let by_flips = flips.saturating_mul(factor);
+    if secs == 0 || factor > 1 {
+        return by_flips;
+    }
+    by_flips.min(((rate * secs as f64) as u32).max(PRESSURE_COLD_FLIPS))
+}
+
 /// The drained words a call of `unback_cold` unbinds, `max` at most: the longest drained first.
 /// True when some are left for the next.
 fn unbind_now(mut ready: Vec<(u32, usize)>, max: usize) -> (Vec<usize>, bool) {
@@ -4452,7 +4464,7 @@ pub fn maybe_unback() {
                 let factor_now = |spare, pressure| if pressure || by_hand { Some(1) } else { cold_factor(spare, cfg!(windows), cfg!(target_os = "linux")) };
                 let factor = factor_now(spare, pressure);
                 let Some(factor) = factor else { continue };
-                let cold = cold.saturating_mul(factor);
+                let cold = cold_after(cold, factor, rate, super::tune::mirror_cold_secs());
                 let pressure_flips = ((rate * PRESSURE_COLD_SECS) as u32).max(PRESSURE_COLD_FLIPS);
                 let (flips, words) = if short_of_room() { (cold.min(pressure_flips), 2048) } else { (cold, 256) };
                 let max_unbind = if cfg!(windows) { WINDOWS_UNBIND_WORDS } else { usize::MAX };
@@ -6921,6 +6933,17 @@ mod tests {
         assert_eq!(cold_factor(gib(5, 15), false, true), Some(1));
         assert_eq!(cold_factor(gib(20, 96), false, true), Some(ROOMY_COLD));
         assert_eq!(cold_factor(gib(20, 24), true, false), None);
+    }
+
+    /// A minute without a placement is 660 flips at 11 a second, not 3,600; at 60 a second both are
+    /// one. Without the switch, and with room to spare, the flips alone count.
+    #[test]
+    fn a_word_is_cold_after_seconds_too() {
+        assert_eq!([11.0, 60.0, 120.0].map(|r| cold_after(3600, 1, r, 60)), [660, 3600, 3600]);
+        assert_eq!([11.0, 60.0].map(|r| cold_after(3600, 1, r, 0)), [3600, 3600]);
+        assert_eq!(cold_after(3600, 1, 1.0, 60), PRESSURE_COLD_FLIPS, "never sooner than under pressure");
+        assert_eq!(cold_after(100, 1, 11.0, 60), 100, "less set by hand stays");
+        assert_eq!(cold_after(3600, ROOMY_COLD, 11.0, 60), 3600 * ROOMY_COLD);
     }
 
     /// A call unbinds at most what it is given, the longest drained first, and says whether
