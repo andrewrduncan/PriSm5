@@ -10830,44 +10830,44 @@ fn a_stage_bound_in_parts_keeps_the_order_of_its_bindings() {
         whole.clear_images();
         assert!(whole.spare_arrays.is_empty() && whole.img_arrays.is_empty());
     }
+}
 
-    /// Race: the bindings of a stage's 16 tables in new lists and in those of the stage before.
-    #[test]
-    #[ignore = "a race of two ways, for the numbers; run alone"]
-    fn race_of_new_and_kept_binding_lists() {
-        let none = hal::image_binding(hal::ImageView::default());
-        let mut lot = 0x1232u64;
-        for len in [16usize, 64] {
-            let (mut faster, mut all) = (0, [Vec::new(), Vec::new()]);
-            for _ in 0..24 {
-                lot = lot.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
-                let mut took = [0.0; 2];
-                for way in if lot >> 63 == 0 { [0, 1] } else { [1, 0] } {
-                    let mut b = Bound::default();
-                    let at = std::time::Instant::now();
-                    for _ in 0..20_000 {
-                        for n in 0..16 {
-                            let l = if way == 0 {
-                                vec![none; std::hint::black_box(len)]
-                            } else {
-                                let mut l = b.spare_arrays.pop().unwrap_or_default();
-                                l.clear();
-                                l.resize(std::hint::black_box(len), none);
-                                l
-                            };
-                            b.img_arrays.push((n, hal::DescKind::SampledImage, l));
-                        }
-                        std::hint::black_box(&b.img_arrays);
-                        if way == 0 { b.img_arrays.clear() } else { b.clear_arrays() }
+/// Race: the bindings of a stage's 16 tables in new lists and in those of the stage before.
+#[test]
+#[ignore = "a race of two ways, for the numbers; run alone"]
+fn race_of_new_and_kept_binding_lists() {
+    let none = hal::image_binding(hal::ImageView::default());
+    let mut lot = 0x1232u64;
+    for len in [16usize, 64] {
+        let (mut faster, mut all) = (0, [Vec::new(), Vec::new()]);
+        for _ in 0..24 {
+            lot = lot.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            let mut took = [0.0; 2];
+            for way in if lot >> 63 == 0 { [0, 1] } else { [1, 0] } {
+                let mut b = Bound::default();
+                let at = std::time::Instant::now();
+                for _ in 0..20_000 {
+                    for n in 0..16 {
+                        let l = if way == 0 {
+                            vec![none; std::hint::black_box(len)]
+                        } else {
+                            let mut l = b.spare_arrays.pop().unwrap_or_default();
+                            l.clear();
+                            l.resize(std::hint::black_box(len), none);
+                            l
+                        };
+                        b.img_arrays.push((n, hal::DescKind::SampledImage, l));
                     }
-                    took[way] = at.elapsed().as_nanos() as f64 / 320_000.0;
-                    all[way].push(took[way]);
+                    std::hint::black_box(&b.img_arrays);
+                    if way == 0 { b.img_arrays.clear() } else { b.clear_arrays() }
                 }
-                faster += (took[1] < took[0]) as u32;
+                took[way] = at.elapsed().as_nanos() as f64 / 320_000.0;
+                all[way].push(took[way]);
             }
-            all.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
-            println!("RACE bindings, {len} entries: new list {:.0} ns a table, kept {:.0} (medians), kept faster in {faster} of 24", all[0][12], all[1][12]);
+            faster += (took[1] < took[0]) as u32;
         }
+        all.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+        println!("RACE bindings, {len} entries: new list {:.0} ns a table, kept {:.0} (medians), kept faster in {faster} of 24", all[0][12], all[1][12]);
     }
 }
 
