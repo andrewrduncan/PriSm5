@@ -23,7 +23,7 @@ const WORDS: usize = (((MIRROR_END - MIRROR_BASE) >> SHIFT) as usize).div_ceil(6
 
 /// A block and the span addresses it borrows; fixed once made, but for the chunks opened.
 pub struct Window {
-    /// The guest block, whole chunks.
+    /// The guest block's whole chunks.
     lo: u64,
     hi: u64,
     /// The span address `lo` borrows.
@@ -58,12 +58,25 @@ pub fn test_set(w: Option<&'static Window>) {
     TEST.with(|t| t.set(w));
 }
 
+/// The whole chunks guest [base, base+size) touches.
+pub fn chunks_of(base: u64, size: u64) -> (u64, u64) {
+    (base & !(CHUNK - 1), base.saturating_add(size).next_multiple_of(CHUNK))
+}
+
 impl Window {
-    /// For guest block [lo, hi) at the highest free piece of the span: `taken` are the title's
-    /// mappings and reservations. None: it is not wholly outside the span, or no piece is free.
+    /// For the whole chunks within guest block [lo, hi), at the highest free piece of the span:
+    /// `taken` are the title's mappings and reservations. The chunks at its ends that hold other
+    /// addresses too stay out. None: no whole chunk in it, not wholly past the span (`resident`
+    /// asks for those alone), no piece free, or the span is packed (its places are not one piece).
+    ///
+    /// `taken` says what is there now, not what was: whoever makes the session's window proves that
+    /// nothing is known yet of the places borrowed.
     pub fn new(lo: u64, hi: u64, taken: &[(u64, u64)]) -> Option<Self> {
-        let (lo, hi) = (lo & !(CHUNK - 1), hi.checked_next_multiple_of(CHUNK)?);
-        if lo >= hi || lo < MIRROR_END && hi > MIRROR_BASE {
+        if lo >= hi || lo < MIRROR_END || rdna::translate::block_packed() {
+            return None;
+        }
+        let (lo, hi) = (lo.checked_next_multiple_of(CHUNK)?, hi & !(CHUNK - 1));
+        if lo >= hi {
             return None;
         }
         let n = hi - lo;
@@ -140,6 +153,23 @@ impl Window {
         self.span_of(a).map(|_| a)
     }
 
+    /// The parts of guest [lo, hi) in opened chunks, joined: (start, end, span address of start).
+    pub fn parts(&self, lo: u64, hi: u64) -> Vec<(u64, u64, u64)> {
+        let mut v: Vec<(u64, u64, u64)> = Vec::new();
+        let (mut a, hi) = (lo.max(self.lo), hi.min(self.hi));
+        while a < hi {
+            let e = ((a & !(CHUNK - 1)) + CHUNK).min(hi);
+            if let Some(s) = self.span_of(a) {
+                match v.last_mut() {
+                    Some(l) if l.1 == a => l.1 = e,
+                    _ => v.push((a, e, s)),
+                }
+            }
+            a = e;
+        }
+        v
+    }
+
     /// Whether guest [base, base+size) may be placed now: every chunk of it opened, none closed.
     pub fn takes(&self, base: u64, size: u64) -> bool {
         self.all(base, size, |w, b| self.given[w].load(Ordering::Acquire) & b != 0 && self.closed[w].load(Ordering::Acquire) & b == 0)
@@ -150,52 +180,80 @@ impl Window {
 mod tests {
     use super::*;
 
-    /// (A block past the span, no whole number of chunks at either end.)
+    /// A block past the span, no whole chunk at either end; its whole chunks are four from `IN` on.
     const LO: u64 = MIRROR_END + 100 * CHUNK + 0x3f_0000;
     const HI: u64 = LO + 5 * CHUNK;
+    const IN: u64 = MIRROR_END + 101 * CHUNK;
+
+    fn window(taken: &[(u64, u64)]) -> Option<Window> {
+        Window::new(LO, HI, taken)
+    }
 
     #[test]
     fn an_opened_chunks_addresses_go_both_ways_in_one_piece() {
-        let w = Window::new(LO, HI, &[]).unwrap();
+        let Some(w) = window(&[]) else { return assert!(rdna::translate::block_packed()) };
         let (at, end) = w.borrowed();
-        assert!(end == MIRROR_END && end - at == 6 * CHUNK && (LO & !(CHUNK - 1)).wrapping_sub(at) % CHUNK == 0);
-        assert_eq!((w.span_of(LO), w.guest_of(at + 0x3f_0000)), (None, None), "not opened");
-        // (From the first chunk over two edges into the third.)
-        assert!(w.open(LO + 8, 2 * CHUNK));
-        for a in [LO, LO + CHUNK, LO + CHUNK + 4097, LO + 2 * CHUNK] {
+        assert!(end == MIRROR_END && end - at == 4 * CHUNK && at % CHUNK == 0);
+        assert_eq!((w.span_of(IN), w.guest_of(at)), (None, None), "not opened");
+        // (From the first chunk over one edge into the second.)
+        assert!(w.open(IN + 8, CHUNK));
+        for a in [IN, IN + CHUNK - 1, IN + CHUNK, IN + CHUNK + 4097] {
             let s = w.span_of(a).unwrap();
-            assert!(s >= at && s < end && s % CHUNK == a % CHUNK && w.guest_of(s) == Some(a));
+            assert!(s >= at && s < end && s - at == a - IN && w.guest_of(s) == Some(a));
         }
-        assert_eq!(w.span_of(LO + 2 * CHUNK).unwrap() - w.span_of(LO).unwrap(), 2 * CHUNK, "one piece");
-        assert_eq!(w.span_of(LO + 3 * CHUNK), None, "the next chunk is not opened");
-        assert!(w.takes(LO, 2 * CHUNK) && !w.takes(LO, 3 * CHUNK) && !w.takes(LO, 0));
+        assert_eq!(w.span_of(IN + 2 * CHUNK), None, "the next chunk is not opened");
+        assert_eq!(w.parts(0, u64::MAX), [(IN, IN + 2 * CHUNK, at)], "joined, the opened alone");
+        assert_eq!((w.parts(IN + 4096, IN + 8192), w.parts(IN + 2 * CHUNK, HI)), (vec![(IN + 4096, IN + 8192, at + 4096)], vec![]));
+        assert!(w.takes(IN, 2 * CHUNK) && !w.takes(IN, 2 * CHUNK + 1) && !w.takes(IN, 0));
         // (Neither end is overstepped, nor does an address wrap.)
-        assert!(!w.open(HI, 2 * CHUNK) && !w.takes(LO, u64::MAX) && w.span_of(at).is_none() && w.guest_of(end).is_none() && w.guest_of(at - 1).is_none());
+        assert!(!w.open(IN + 3 * CHUNK, 2 * CHUNK) && !w.takes(IN, u64::MAX));
+        assert!(w.span_of(at).is_none() && w.guest_of(end).is_none() && w.guest_of(at - 1).is_none());
+    }
+
+    #[test]
+    fn chunks_that_hold_other_addresses_too_stay_out() {
+        let Some(w) = window(&[]) else { return assert!(rdna::translate::block_packed()) };
+        assert!(!w.open(LO, 4096) && !w.open(HI - 4096, 4096) && !w.open(IN - 8, 16));
+        assert_eq!((w.span_of(LO), w.span_of(HI - 1)), (None, None));
     }
 
     #[test]
     fn a_closed_chunk_keeps_its_places_and_is_never_opened_again() {
-        let w = Window::new(LO, HI, &[]).unwrap();
-        assert!(w.open(LO, 2 * CHUNK));
-        let s = w.span_of(LO + 5);
-        w.close(LO);
-        assert!(!w.takes(LO, 4096) && !w.takes(LO, 2 * CHUNK) && w.takes(LO + CHUNK, 4096));
-        assert!(s.is_some() && w.span_of(LO + 5) == s, "what is still to be written back finds its page");
-        assert!(!w.open(LO, 4096) && !w.takes(LO, 4096));
+        let Some(w) = window(&[]) else { return assert!(rdna::translate::block_packed()) };
+        assert!(w.open(IN, 2 * CHUNK));
+        let s = w.span_of(IN + 5);
+        w.close(IN);
+        assert!(!w.takes(IN, 4096) && !w.takes(IN, 2 * CHUNK) && w.takes(IN + CHUNK, 4096));
+        assert!(s.is_some() && w.span_of(IN + 5) == s, "what is still to be written back finds its page");
+        assert!(!w.open(IN, 4096) && !w.takes(IN, 4096));
     }
 
     #[test]
     fn it_lies_where_the_title_has_nothing() {
         let top = (MIRROR_END - 2 * CHUNK, MIRROR_END - CHUNK);
-        let low = (MIRROR_END - 10 * CHUNK, MIRROR_END - 9 * CHUNK + 1);
-        let w = Window::new(LO, HI, &[low, top]).unwrap();
-        assert_eq!(w.borrowed().1, top.0, "right below the upper one");
+        let low = (MIRROR_END - 8 * CHUNK, MIRROR_END - 5 * CHUNK + 1);
+        let Some(w) = window(&[low, top]) else { return assert!(rdna::translate::block_packed()) };
         let (at, end) = w.borrowed();
         assert!([low, top].iter().all(|&(a, b)| b <= at || a >= end));
-        assert!(Window::new(LO, HI, &[(MIRROR_BASE, MIRROR_END)]).is_none(), "nothing free");
-        assert!(Window::new(MIRROR_BASE + CHUNK, MIRROR_BASE + 2 * CHUNK, &[]).is_none(), "in the span already");
-        assert!(Window::new(MIRROR_END - CHUNK, HI, &[]).is_none(), "partly in the span");
-        assert!(Window::new(MIRROR_END, MIRROR_END + (MIRROR_END - MIRROR_BASE) + CHUNK, &[]).is_none(), "larger than the span");
-        assert!(Window::new(LO, u64::MAX, &[]).is_none());
+        assert_eq!(end, low.0, "between the two is too little room");
+        assert!(window(&[(MIRROR_BASE, MIRROR_END)]).is_none(), "nothing free");
+    }
+
+    #[test]
+    fn what_it_cannot_hold_is_refused() {
+        for (lo, hi) in [
+            (LO, LO),
+            (HI, LO),
+            (LO, LO + 4096),
+            (LO, LO + CHUNK),                 // no whole chunk in it
+            (0, MIRROR_BASE),                 // below the span
+            (MIRROR_BASE + CHUNK, MIRROR_BASE + 2 * CHUNK), // in it
+            (MIRROR_END - CHUNK, HI),         // partly in it
+            (MIRROR_END, MIRROR_END + (MIRROR_END - MIRROR_BASE) + CHUNK), // larger than it
+            (LO, u64::MAX),
+            (u64::MAX - 1, u64::MAX),
+        ] {
+            assert!(Window::new(lo, hi, &[]).is_none(), "{lo:#x}..{hi:#x}");
+        }
     }
 }

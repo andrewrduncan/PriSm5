@@ -464,7 +464,9 @@ fn push_outside(guest: u64, len: u64, dev: u64) -> u64 {
     let mut l = LEAVES.lock();
     let mut runs = Vec::new();
     let pages = outside_runs(&mut l, &mut runs, guest, len, dev);
+    borrowed_runs(&mut runs, guest, len, dev);
     let mut p = PENDING.lock();
+    borrowed_not_mirrored(&runs);
     p.extend(runs);
     PUSHES.fetch_add(1, Ordering::AcqRel);
     drop(p);
@@ -663,6 +665,96 @@ fn pages(guest: u64, len: u64) -> Option<(u64, u64, u64)> {
     (hi > lo).then(|| ((lo - PT_BASE) >> PT_PAGE_SHIFT, (hi - lo) >> PT_PAGE_SHIFT, lo))
 }
 
+/// The table's page of guest `a`, by the place it borrows if a window holds it
+/// (`borrowed::Window`); None: neither in the span nor in an opened chunk.
+#[inline]
+fn page_of(a: u64) -> Option<u64> {
+    super::resident::holds(a).then(|| super::resident::page_no(a))
+}
+
+/// The entries a window's opened chunks borrow for the parts of [guest, guest+len), its first byte
+/// at device address `dev` (0: cleared), added to `runs`: always the pages' own guest memory, where
+/// the write-back stores. (What programs load by is the directory's leaf, `lead_outer`.)
+fn borrowed_runs(runs: &mut Vec<Run>, guest: u64, len: u64, dev: u64) {
+    let Some(w) = super::borrowed::get() else { return };
+    for (a, b, s) in w.parts(guest & !(PAGE - 1), guest.saturating_add(len)) {
+        let first = (s - PT_BASE) >> PT_PAGE_SHIFT;
+        runs.push(Run::table(first, (b - a).div_ceil(PAGE), if dev == 0 { 0 } else { dev.wrapping_add(a.wrapping_sub(guest)) }));
+    }
+}
+
+/// The borrowed entries among `runs` are written by someone else now (`not_mirrored`), so the next
+/// look leads their pages again. Under `PENDING`, with the runs queued.
+fn borrowed_not_mirrored(runs: &[Run]) {
+    for r in runs.iter().filter(|r| r.buf == 0 && r.first < PAGES) {
+        not_mirrored(r.first, r.n);
+    }
+}
+
+/// Opens the chunks of guest [base, base+size) of the session's window, their borrowed entries
+/// written for what is mapped there already. False: a part is outside the window or was closed.
+#[allow(dead_code)] // (No window is made yet.)
+pub(super) fn open_borrowed(base: u64, size: u64) -> bool {
+    let Some(w) = super::borrowed::get() else { return false };
+    // (Under the list's lock: a map before it is in the list, one after it finds the chunk open.)
+    let leads = LEADS.lock();
+    if !w.open(base, size) {
+        return false;
+    }
+    let (lo, hi) = super::borrowed::chunks_of(base, size);
+    let mut runs = Vec::new();
+    for (a, b, dev) in leads.within(lo, hi) {
+        borrowed_runs(&mut runs, a, b - a, dev);
+    }
+    let mut p = PENDING.lock();
+    PUSHES.fetch_add(1, Ordering::AcqRel);
+    borrowed_not_mirrored(&runs);
+    p.extend(runs);
+    true
+}
+
+/// A leaf's entries to write for pages of a window: `n` from entry `first` of leaf buffer `buf`,
+/// for the table's (borrowed) pages from `page` on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Outer {
+    buf: u32,
+    first: u64,
+    n: u64,
+    page: u64,
+}
+
+/// What a program's own address leads to for a window's page `page` whose borrowed entry is `e`:
+/// its place in the mirror (at device address `mirror`) while flagged, its guest memory otherwise.
+fn outer_entry(e: u64, page: u64, mirror: u64) -> u64 {
+    if e & PT_IN_MIRROR != 0 && mirror != 0 { mirror + page * PAGE } else { e & !PT_FLAGS }
+}
+
+/// The leaves' entries that follow from the borrowed ones among pages `spans` of `entries`: one
+/// source for both, so they cannot say different things. Pages with no entry are left out: what
+/// clears them clears the leaf too (`outside_runs`), and an opened chunk's may still be to come.
+fn lead_outer(entries: &[u64], spans: &[(u64, u64)], w: &super::borrowed::Window, leaf: impl Fn(u64) -> Option<u64>) -> Vec<Outer> {
+    let (at, end) = w.borrowed();
+    let (lo, hi) = ((at - PT_BASE) >> PT_PAGE_SHIFT, (end - PT_BASE) >> PT_PAGE_SHIFT);
+    let mut v: Vec<Outer> = Vec::new();
+    for &(a, b) in spans {
+        for page in a.max(lo)..b.min(hi) {
+            if entries[page as usize] == 0 {
+                continue;
+            }
+            let Some(g) = w.guest_of(PT_BASE + (page << PT_PAGE_SHIFT)) else { continue };
+            let k = (g >> PT_PAGE_SHIFT) % LEAF;
+            // (On in the same leaf: no look-up a page.)
+            if let Some(o) = v.last_mut().filter(|o| o.page + o.n == page && k != 0) {
+                o.n += 1;
+                continue;
+            }
+            let Some(x) = leaf(g >> PT_DIR_SHIFT) else { continue };
+            v.push(Outer { buf: (x / POOL_LEAVES) as u32 + 1, first: x % POOL_LEAVES * LEAF + k, n: 1, page });
+        }
+    }
+    v
+}
+
 /// Guest [guest, guest+len) is at device address `dev` (its first byte)
 /// from the next batch on; the range's pages are whole pages of it.
 pub fn map(guest: u64, len: u64, dev: u64) {
@@ -728,11 +820,14 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     let mut l = LEAVES.lock();
     let mut runs = Vec::new();
     STATS[1].fetch_add(outside_runs(&mut l, &mut runs, guest, len, 0), Ordering::Relaxed);
+    borrowed_runs(&mut runs, guest, len, 0);
     for &(g, n, dev) in maps {
         STATS[0].fetch_add(outside_runs(&mut l, &mut runs, g, n, dev), Ordering::Relaxed);
+        borrowed_runs(&mut runs, g, n, dev);
     }
     let mut p = PENDING.lock();
     PUSHES.fetch_add(1, Ordering::AcqRel);
+    borrowed_not_mirrored(&runs);
     p.extend(runs);
     if len > 0 {
         if let Some((first, n, _)) = pages(guest, len) {
@@ -806,6 +901,14 @@ impl Leads {
         if dev != 0 {
             self.put(s, e, dev);
         }
+    }
+
+    /// The parts of guest [lo, hi) whose entries lead anywhere: (start, end, device address of start).
+    fn within(&self, lo: u64, hi: u64) -> Vec<(u64, u64, u64)> {
+        // (Disjoint and in order: going down from `hi`, the ends fall too.)
+        let mut v: Vec<_> = self.by_guest.range(..hi).rev().take_while(|&(_, &(end, _))| end > lo).map(|(&a, &(end, d))| (a.max(lo), end.min(hi), d.wrapping_add(a.max(lo) - a))).collect();
+        v.reverse();
+        v
     }
 
     /// The guest pieces whose entries lead into device [va, va+len): (start, end, device address of
@@ -1168,7 +1271,7 @@ static SEEN: [AtomicU64; super::fe2::MIRROR_CHUNKS] = [const { AtomicU64::new(0)
 
 /// The place in `SEEN` of the chunk with first page `first`.
 fn seen_at(first: u64) -> &'static AtomicU64 {
-    &SEEN[super::fe2::chunk_no(PT_BASE + (first << PT_PAGE_SHIFT))]
+    &SEEN[super::fe2::chunk_no(super::resident::page_at(first))]
 }
 
 /// The last look at all chunks (`point_at_mirror`): the low half of `fe2::mirror_stamp` from before
@@ -1237,11 +1340,11 @@ fn sweep_due(len: usize, now: u64, swept: &AtomicU64) -> bool {
 
 /// Pages `bits` of the 64 (or fewer) at guest `at` are marked GPU-written no longer.
 pub fn unmarked(at: u64, bits: u64) {
-    if own_mode() == 0 || !(PT_BASE..PT_END).contains(&at) {
+    if own_mode() == 0 {
         return;
     }
+    let Some(first) = page_of(at) else { return };
     let now = super::FRAMES.load(Ordering::Relaxed);
-    let first = (at - PT_BASE) >> PT_PAGE_SHIFT;
     let mut m = UNMARKED.lock();
     if sweep_due(m.len(), now, &UNMARKED_SWEPT) {
         m.retain(|_, f| *f + UNMARKED_FLIPS >= now);
@@ -1297,7 +1400,9 @@ pub fn own_pages(writes: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
     if m.is_empty() {
         return Vec::new();
     }
-    unmarked_in(&mut m, super::FRAMES.load(Ordering::Relaxed), writes).into_iter().map(|(p, n)| (PT_BASE + (p << PT_PAGE_SHIFT), n << PT_PAGE_SHIFT)).collect()
+    // (A window's writes by the places they borrow, the pages found by their own addresses again.)
+    let writes = writes.map(|(a, n)| (if a >= PT_END { page_of(a).map_or(a, |p| PT_BASE + (p << PT_PAGE_SHIFT) + a % PAGE) } else { a }, n));
+    unmarked_in(&mut m, super::FRAMES.load(Ordering::Relaxed), writes).into_iter().map(|(p, n)| (super::resident::page_at(p), n << PT_PAGE_SHIFT)).collect()
 }
 
 /// Batch `seq`, about to be submitted, reads through the table and wrote `writes`.
@@ -1367,7 +1472,7 @@ fn own_runs(seq: u64) -> (Vec<Run>, Vec<Run>) {
         std::mem::replace(&mut *o, later)
     };
     // (Ranges of several batches may overlap: sorted, each page once.)
-    let mut pages: Vec<(u64, u64)> = own.values().flatten().map(|&(a, n)| ((a - PT_BASE) >> PT_PAGE_SHIFT, n >> PT_PAGE_SHIFT)).collect();
+    let mut pages: Vec<(u64, u64)> = own.values().flatten().map(|&(a, n)| (super::resident::page_no(a), n >> PT_PAGE_SHIFT)).collect();
     pages.sort_unstable();
     OWN_STATS[0].fetch_add(own.len() as u64, Ordering::Relaxed);
     let m = MIRRORED.lock();
@@ -1439,11 +1544,11 @@ pub fn point_at_mirror(want: u32, ep: u32) {
         return;
     }
     let t0 = std::time::Instant::now();
-    let first_of = |at: u64| (at - PT_BASE) >> PT_PAGE_SHIFT;
+    let first_of = super::resident::page_no;
     // (Chunks whose pages changed, with their bits: looked up without the locks, which the takes
     // would hold for long.)
     let mut news = Vec::new();
-    let (takes, pages, holds) = super::fe2::mirror_pages(want, ep, |a| known((a - PT_BASE) >> PT_PAGE_SHIFT), |at, changes, host| super::fe2::seen_view(SEEN[super::fe2::chunk_no(at)].load(Ordering::Acquire), changes, host), |at, seen, bits| news.push((first_of(at), seen, *bits)));
+    let (takes, pages, holds) = super::fe2::mirror_pages(want, ep, |a| known(first_of(a)), |at, changes, host| super::fe2::seen_view(SEEN[super::fe2::chunk_no(at)].load(Ordering::Acquire), changes, host), |at, seen, bits| news.push((first_of(at), seen, *bits)));
     let checked = t0.elapsed();
     if !news.is_empty() {
         flag_pages(&news);
@@ -1588,6 +1693,66 @@ fn record_pending(u: &mut Option<Updater>, seq: u64) -> Result<Option<(hal::CmdB
     }
 }
 
+#[cfg(test)]
+#[test]
+fn a_windows_leaf_entries_follow_the_borrowed_ones() {
+    use super::borrowed::{Window, test_set};
+    if rdna::translate::block_packed() {
+        return;
+    }
+    let chunk = 1u64 << super::resident::SLOT_SHIFT;
+    let lo = PT_END + 200 * chunk;
+    let w: &'static Window = Box::leak(Box::new(Window::new(lo, lo + 2 * chunk, &[]).unwrap()));
+    test_set(Some(w));
+    let (dev, mirror) = (0x9_0000_0000u64, 0x50_0000_0000u64);
+    let mut runs = Vec::new();
+    borrowed_runs(&mut runs, lo, chunk, dev);
+    assert!(runs.is_empty() && page_of(lo).is_none(), "no chunk of it opened");
+    assert!(w.open(lo, chunk));
+    // Six pages over a leaf's edge (2 MiB), mapped: only the opened chunk's borrowed entries.
+    let g = lo + (LEAF - 3) * PAGE;
+    borrowed_runs(&mut runs, g, 6 * PAGE, dev);
+    borrowed_runs(&mut runs, lo + chunk, PAGE, dev);
+    let p = page_of(g).unwrap();
+    assert_eq!(runs.iter().map(|r| (r.buf, r.first, r.n, r.dev)).collect::<Vec<_>>(), [(0, p, 6, dev)]);
+    let mut e = vec![0u64; (p + 8) as usize];
+    let set = |e: &mut Vec<u64>, first: u64, n: u64, to: u64| apply(&mut e[first as usize..(first + n) as usize], first, to);
+    set(&mut e, p, 6, dev);
+    // Two pages in the mirror, one of them across the edge.
+    set(&mut e, p + 2, 2, FLAG_ON);
+    let block = g >> PT_DIR_SHIFT;
+    let leaf = |b: u64| Some(if b == block { 5 } else { POOL_LEAVES + 1 });
+    let o = lead_outer(&e, &[(0, p + 8)], w, leaf);
+    assert_eq!(o, [Outer { buf: 1, first: 5 * LEAF + LEAF - 3, n: 3, page: p }, Outer { buf: 2, first: LEAF, n: 3, page: p + 3 }], "in two leaves, unmapped pages left out");
+    let leads = |e: &[u64]| (p..p + 6).map(|k| outer_entry(e[k as usize], k, mirror)).collect::<Vec<_>>();
+    let own = |k: u64| dev + k * PAGE;
+    assert_eq!(leads(&e), [own(0), own(1), mirror + (p + 2) * PAGE, mirror + (p + 3) * PAGE, own(4), own(5)]);
+    assert_eq!(mirror + (p + 2) * PAGE, mirror + super::resident::mirror_at(g + 2 * PAGE), "the place its bindings use");
+    // The borrowed entries lead to guest memory all the while; off again, the leaf's do too.
+    assert!((0..6).all(|k| e[(p + k) as usize] & !PT_FLAGS == own(k)));
+    set(&mut e, p + 2, 2, FLAG_OFF);
+    assert_eq!(leads(&e), (0..6).map(own).collect::<Vec<_>>());
+    // Flagged, then mapped anew: guest memory at the new address, until a look leads it again.
+    set(&mut e, p, 6, FLAG_ON);
+    set(&mut e, p, 6, 2 * dev);
+    assert_eq!(leads(&e)[5], 2 * dev + 5 * PAGE);
+    // Cleared: flags do nothing, and nothing is written over the leaf's own clear.
+    set(&mut e, p, 6, 0);
+    set(&mut e, p, 6, FLAG_ON);
+    assert!(lead_outer(&e, &[(p, p + 6)], w, leaf).is_empty());
+    test_set(None);
+}
+
+#[cfg(test)]
+#[test]
+fn the_list_of_leads_gives_the_parts_within_a_range() {
+    let mut l = Leads::new();
+    l.set(0x1000, 0x5000, 0x10_0000);
+    l.set(0x8000, 0x9000, 0x20_0000);
+    assert_eq!(l.within(0x3000, 0x8800), [(0x3000, 0x5000, 0x10_2000), (0x8000, 0x8800, 0x20_0000)]);
+    assert!(l.within(0x5000, 0x8000).is_empty());
+}
+
 /// Runs taken for a recording that failed, back in front of those queued meanwhile: later runs of
 /// the same pages win, so the order stays the order they were queued in.
 fn put_back(queue: &mut Vec<Run>, runs: Vec<Run>) {
@@ -1662,7 +1827,12 @@ fn record_runs(u: &mut Option<Updater>, runs: &[Run]) -> Result<Option<(hal::Cmd
             _ => merged.push((a, b)),
         }
     }
-    let total: u64 = merged.iter().map(|&(a, b)| b - a).sum::<u64>() + others.iter().map(|r| r.n).sum::<u64>();
+    // (A window's pages: what programs load by follows from the entries as they are now.)
+    let outer = super::borrowed::get().map_or(Vec::new(), |w| {
+        let l = LEAVES.lock();
+        lead_outer(&entries, &merged, w, |block| l.of.get(&block).copied())
+    });
+    let total: u64 = merged.iter().map(|&(a, b)| b - a).sum::<u64>() + others.iter().map(|r| r.n).sum::<u64>() + outer.iter().map(|o| o.n).sum::<u64>();
     let bytes = (total * 8).max(8);
     let from = match staging_fit(spare.iter().map(|s| s.size), bytes) {
         Some(i) => spare.swap_remove(i),
@@ -1705,6 +1875,15 @@ fn record_runs(u: &mut Option<Updater>, runs: &[Run]) -> Result<Option<(hal::Cmd
             }
             regions.push((buf, hal::BufferCopy { src_offset: at * 8, dst_offset: first * 8, size: n * 8 }));
             at += n;
+        }
+        // (Last: they win over the same pages' maps above.)
+        let mirror = MIRROR_AT.load(Ordering::Relaxed);
+        for o in &outer {
+            for k in 0..o.n {
+                words.add((at + k) as usize).write(outer_entry(entries[(o.page + k) as usize], o.page + k, mirror));
+            }
+            regions.push((o.buf, hal::BufferCopy { src_offset: at * 8, dst_offset: o.first * 8, size: o.n * 8 }));
+            at += o.n;
         }
     }
     let cmd = hal::allocate_cmds(*pool, 1).map_err(|e| format!("page table command buffer: {e}"))?[0];
