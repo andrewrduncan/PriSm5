@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 346] = [
+    static ALL: [Tunable; 345] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -275,7 +275,7 @@ pub mod tune {
         Tunable { name: "par_chunk", env: "DS_PAR_CHUNK", default: 16, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_wake", env: "DS_PAR_WAKE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_hold_run", env: "DS_SUBMIT_HOLD_RUN", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "par_cut", env: "DS_PAR_CUT", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_cut", env: "DS_PAR_CUT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "gfx_handshakes", env: "DS_GFX_HANDSHAKES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "skip_free", env: "DS_SKIP_FREE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "eop_marker", env: "DS_EOP_MARKER", default: 0, value: AtomicU64::new(UNSET) },
@@ -402,7 +402,6 @@ pub mod tune {
         Tunable { name: "clear_words", env: "DS_CLEAR_WORDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "label_merges", env: "DS_LABEL_MERGES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_sides", env: "DS_STENCIL_SIDES", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_344", env: "DS_RESERVED_344", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_base", env: "DS_TABLE_BASE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
@@ -1812,7 +1811,7 @@ pub mod tune {
         get(TABLE_BASE) != 0
     }
 
-    const TABLE_BASE: usize = 345;
+    const TABLE_BASE: usize = 344;
 
     /// A display buffer is shown in the format it was last drawn in, or for an image of integers in
     /// the registered one (`present::shown_format`). 0: in that of the image, whatever made it. Live.
