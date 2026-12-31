@@ -13,6 +13,7 @@
 //! ([`JumpTable`]) they are its cases and where those meet, once its table is known to lead nowhere
 //! else ([`prove_switch`]).
 
+use crate::translate::may_write_sgpr_word;
 use crate::{decode_program, DecodeError, Enc, Inst};
 use crate::HashMap;
 use std::collections::BTreeSet;
@@ -146,7 +147,7 @@ impl JumpTable {
         // The nearest instruction before `from` that writes `r`, with no way in between.
         let start = code[..k].iter().rposition(|i| i.branch_target().is_some()).map_or(0, |b| b + 1);
         let entered = code.iter().filter_map(|i| i.branch_target()).filter(|&t| t <= jump.pc).max().unwrap_or(0);
-        let made = |r: u16, from: usize| (start..from).rev().take_while(|&j| code[j].pc >= entered).find(|&j| writes_sgpr(&code[j], r));
+        let made = |r: u16, from: usize| (start..from).rev().take_while(|&j| code[j].pc >= entered).find(|&j| may_write_sgpr_word(&code[j], r));
         let pair = jump.ssrc0();
         let sum = made(pair, k)?;
         let (name, i) = (code[sum].name()?, &code[sum]);
@@ -167,14 +168,62 @@ impl JumpTable {
         let least = made(x.ssrc0(), scaled)?;
         let m = &code[least];
         let last = [m.ssrc0(), m.ssrc1()].into_iter().find_map(inline_int).filter(|&n| m.name() == Some("s_min_u32") && n <= 64)?;
-        let base = from_getpc(code, load, pair, 64)?;
+        // (The high half follows the low one, and nothing else touches either.)
+        let high = made(pair + 1, k)?;
+        if high < sum || !carries(code, sum, high, pair) || (load..high).any(|j| j != sum && may_write_sgpr_word(&code[j], pair + 1)) {
+            return None;
+        }
+        let base = JumpTable::base(code, load, pair, start, entered)?;
         Some(JumpTable { jump: jump.pc, base, at: base.wrapping_add(l.smem_offset() as u32), entries: last + 1, minus })
+    }
+
+    /// The offset from the program that `s[pair:pair+1]` holds before the load at `load`: from the
+    /// nearest `s_getpc_b64` on, no way in or out, and every instruction that may write either half
+    /// one of a constant's sum below 2 GiB with its carry. Anything else: None. (`from_getpc` is
+    /// more lenient: it knows scalar writers only.)
+    fn base(code: &[Inst], load: usize, pair: u16, start: usize, entered: u32) -> Option<u32> {
+        let from = (start..load).rev().find(|&j| code[j].name() == Some("s_getpc_b64") && code[j].sdst() == pair)?;
+        if code[from].pc < entered {
+            return None;
+        }
+        let mut base = end_pc(&code[from]);
+        let mut writers = (from + 1..load).filter(|&j| may_write_sgpr_word(&code[j], pair) || may_write_sgpr_word(&code[j], pair + 1));
+        while let Some(low) = writers.next() {
+            let (high, i) = (writers.next()?, &code[low]);
+            let c = match i.name()? {
+                "s_add_u32" if i.ssrc0() == pair => i.ssrc1(),
+                "s_add_u32" if i.ssrc1() == pair => i.ssrc0(),
+                "s_sub_u32" if i.ssrc0() == pair => i.ssrc1(),
+                _ => return None,
+            };
+            let c = if c == crate::OP_LITERAL { i.lit? } else { inline_int(c)? };
+            if i.sdst() != pair || c > i32::MAX as u32 || !carries(code, low, high, pair) {
+                return None;
+            }
+            base = if i.name() == Some("s_add_u32") { base.wrapping_add(c) } else { base.wrapping_sub(c) };
+        }
+        Some(base)
     }
 
     /// Where the table's word `w` leads.
     pub fn target(&self, w: u32) -> u32 {
         if self.minus { self.base.wrapping_sub(w) } else { self.base.wrapping_add(w) }
     }
+}
+
+/// Whether the instruction at `high` adds 0 to the high half of `pair` with the carry of the sum
+/// at `low` of its low half.
+fn carries(code: &[Inst], low: usize, high: usize, pair: u16) -> bool {
+    let i = &code[high];
+    let zero = |r: u16| inline_int(r) == Some(0);
+    let sum = match (code[low].name(), i.name()) {
+        (Some("s_add_u32"), Some("s_addc_u32")) => i.ssrc0() == pair + 1 && zero(i.ssrc1()) || i.ssrc1() == pair + 1 && zero(i.ssrc0()),
+        (Some("s_sub_u32"), Some("s_subb_u32")) => i.ssrc0() == pair + 1 && zero(i.ssrc1()),
+        _ => false,
+    };
+    // (Scalar operations between them would leave another carry.)
+    sum && i.sdst() == pair + 1 && low < high
+        && code[low + 1..high].iter().all(|i| !matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc) || i.name().is_some_and(|n| n.starts_with("s_mov_") || n.starts_with("s_movk_")))
 }
 
 impl PcFlow {
@@ -834,6 +883,42 @@ mod tests {
             assert!(!prove_switch(&mut code, bad));
             assert_eq!(leads(&code), wide);
         }
+    }
+
+    /// Anything that may put another value into either half of the address, on any way to the jump,
+    /// and the table is not known: the one read would not be the one the program uses.
+    #[test]
+    fn a_table_at_an_address_not_proven_is_none() {
+        let good = a_switch(0xBF82_0001);
+        // `words` before the word at `at`: 1 the first sum, 3 its carry, 4 the clamp, 6 the load, 8 the second sum, 9 its carry, 10 the jump.
+        let with = |at: usize, words: &[u32]| {
+            let mut w = good.clone();
+            w.splice(at..at, words.iter().copied());
+            decode_program(&w).unwrap()
+        };
+        let first_lane = |s: u32| 0x7E00_0500 | s << 17; // v_readfirstlane_b32 s, v0
+        assert_eq!(with(4, &[first_lane(4)])[3].name(), Some("v_readfirstlane_b32"));
+        assert!(JumpTable::of(&with(4, &[0x7E06_0280])).is_some(), "a vector register is no matter");
+        assert!(JumpTable::of(&with(4, &[first_lane(3)])).is_some(), "nor another scalar one");
+        // Before and after the sum with its constant, between the load and the jump.
+        for half in [4, 5] {
+            for at in [1, 4, 6, 8, 9, 10] {
+                assert!(JumpTable::of(&with(at, &[first_lane(half)])).is_none(), "s{half} written before word {at}");
+            }
+            // s_mov_b32; v_cmp_eq_u32 (VOP3) into the pair; s_movreld_b32: anywhere.
+            for w in [vec![0xBE80_0380 | half << 16], vec![0xD4C2_0000 | half, 0x0002_0100], vec![0xBE80_3080]] {
+                assert!(JumpTable::of(&with(4, &w)).is_none(), "s{half} by {w:x?}");
+            }
+        }
+        // Another carry, a high half that is not 0, and a way in behind the address.
+        assert!(JumpTable::of(&with(3, &[0xBF06_8000])).is_none(), "s_cmp_eq_u32 before the carry");
+        let mut other = good.clone();
+        other[3] = 0x8205_0581;
+        assert!(JumpTable::of(&decode_program(&other).unwrap()).is_none(), "s_addc_u32 of 1");
+        let mut back = good.clone();
+        *back.last_mut().unwrap() = 0xBF82_0000 | (0x10i32 / 4 - 0x54 / 4) as u16 as u32; // 50: s_branch 0x10
+        back.push(0xBF81_0000);
+        assert!(JumpTable::of(&decode_program(&back).unwrap()).is_none(), "entered at the clamp");
     }
 
     #[test]

@@ -92,6 +92,33 @@ fn a_table_changed_after_a_hit_widens_the_program() {
     assert_eq!(other, Ok(raw));
 }
 
+/// A table the title unmaps, with the program's words and registration left: no fault, and wide.
+#[test]
+fn a_table_unmapped_after_a_hit_widens_the_program() {
+    let raw = hash_words(&CODE);
+    // The program at the end of a page, so that its table lies in the next.
+    crate::mem::reserve_guest_range().unwrap();
+    let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ;
+    let page = crate::mem::PAGE;
+    let start = {
+        let mut m = crate::mem::MEM.lock();
+        let a = m.find_free(crate::mem::MMAP_BASE, 2 * page, page, crate::mem::TITLE_END).unwrap();
+        for k in 0..2 {
+            m.map(a + k * page, page, crate::mem::VmaKind::Internal, prot, 0, 0, "switch proof test").unwrap();
+        }
+        a
+    };
+    let a = start + page - 0x100;
+    put(a, &CODE);
+    put(a + TABLE, &distances(INSIDE));
+    guest_gpu::shader_metadata::register_shader(a, 0, 4 * CODE.len(), Default::default);
+    assert_eq!(program_local(a).unwrap().1, proven_hash(raw));
+    crate::mem::MEM.lock().unmap_range(start + page, start + 2 * page);
+    assert!(!switch_holds(a, proven_hash(raw)));
+    let (wide, now) = program_local(a).unwrap();
+    assert_eq!((now, leads(&wide)), (raw, WIDE.to_vec()));
+}
+
 /// The same through whole preparations, whose templates by address ask no program again.
 #[test]
 fn a_preparation_kept_by_address_follows_the_table() {

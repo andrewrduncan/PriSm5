@@ -824,7 +824,8 @@ fn table_now(addr: u64, at: u32, n: u32) -> Option<Vec<u32>> {
     if !super::cp::guest_readable(from, 4 * n as u64) {
         return None;
     }
-    copy_words(from, unsafe { std::slice::from_raw_parts(::platform::guestspace::host(from) as *const u32, n as usize) })
+    let mut words = vec![0u32; n as usize];
+    copy_into(from, &mut words).then_some(words)
 }
 
 /// The programs with a proven switch by address: their code hash, the table's address and its
@@ -866,9 +867,14 @@ pub(super) fn switch_holds(addr: u64, code_hash: u64) -> bool {
             *m = (now, PROVEN.lock().clone().unwrap_or_default());
         }
         let Some((hash, from, words)) = m.1.get(&addr) else { return true };
-        *hash != code_hash
-            || super::cp::guest_readable(*from, 4 * words.len() as u64)
-                && words.iter().enumerate().all(|(k, &w)| unsafe { std::ptr::read_unaligned(::platform::guestspace::host(from + 4 * k as u64) as *const u32) } == w)
+        if *hash != code_hash {
+            return true;
+        }
+        // (Copied by a read that fails: the title may unmap the table between any check and it.
+        // A table has 65 words at most, `JumpTable::of`.)
+        let mut now = [0u32; 65];
+        let Some(now) = now.get_mut(..words.len()) else { return false };
+        super::cp::guest_readable(*from, 4 * words.len() as u64) && copy_into(*from, now) && *now == words[..]
     })
 }
 
@@ -936,12 +942,17 @@ pub(crate) fn program_copy(addr: u64) -> Result<(Vec<u32>, Vec<rdna::Inst>, u64)
 /// `words` (the slice at `addr`) copied by a read that fails instead of faulting (one call for
 /// every system); None where not all of it could be read.
 fn copy_words(addr: u64, words: &[u32]) -> Option<Vec<u32>> {
+    let mut v = vec![0u32; words.len()];
+    copy_into(addr, &mut v).then_some(v)
+}
+
+/// Fills `to` from guest memory at `addr` by such a read; whether all of it could be read.
+fn copy_into(addr: u64, to: &mut [u32]) -> bool {
     use crate::platform::os::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
-    let mut v = vec![0u32; words.len()];
-    let (len, mut n) = (v.len() * 4, 0usize);
-    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), ::platform::guestspace::host(addr as u64) as *const core::ffi::c_void, v.as_mut_ptr() as *mut core::ffi::c_void, len, &mut n) } != 0;
-    (ok && n == len).then_some(v)
+    let (len, mut n) = (to.len() * 4, 0usize);
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), ::platform::guestspace::host(addr) as *const core::ffi::c_void, to.as_mut_ptr() as *mut core::ffi::c_void, len, &mut n) } != 0;
+    ok && n == len
 }
 
 /// Program words at `addr`: the Agc shader object's code size when known,
