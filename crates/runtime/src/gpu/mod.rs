@@ -275,7 +275,7 @@ pub mod tune {
         Tunable { name: "par_chunk", env: "DS_PAR_CHUNK", default: 16, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_wake", env: "DS_PAR_WAKE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_hold_run", env: "DS_SUBMIT_HOLD_RUN", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "par_cut", env: "DS_PAR_CUT", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_cut", env: "DS_PAR_CUT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "gfx_handshakes", env: "DS_GFX_HANDSHAKES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "skip_free", env: "DS_SKIP_FREE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "eop_marker", env: "DS_EOP_MARKER", default: 0, value: AtomicU64::new(UNSET) },
@@ -645,7 +645,9 @@ pub mod tune {
     /// earlier part's write, `par::commit`: recorded by its worker for nothing, then again by
     /// the command processor while the chunks after it wait) ends before that chunk's first
     /// command when it is planned again (`Cp::par_plan`): the commands from there are the next
-    /// run's, planned once the writer is submitted. 0: runs end only where the stream ends them.
+    /// run's, planned once the writer is submitted. On since 2026-12-31: GTA VI's standing boat, 12
+    /// turns with it, mean frame faster in 11 of them (0.35 of 69 ms). 0: runs end only where the
+    /// stream ends them.
     #[inline]
     pub fn par_cut() -> bool {
         get(PAR_CUT) != 0
