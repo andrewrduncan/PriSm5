@@ -8993,6 +8993,8 @@ fn reload_check_due() -> bool {
 /// [10] there with a CPU write of ours still to run that reaches the metadata
 /// (`Exec::cpu_write_to_come_at`), [11] asked there while any CPU write was to come (not a refusal).
 pub static CLEAR_GPU_NO: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// Clears inside the span decided by their words, no store counted (`tune clear_words`).
+static CLEAR_BY_WORDS: AtomicU64 = AtomicU64::new(0);
 /// Reads of the guest memory's import without front end 2 (`Exec::guest_import_place`): [asked,
 /// given while a CPU write elsewhere was to come, refused: the recording batch's own writes, an
 /// earlier batch's reaching the range, a home, not imported whole], [6] batches handed over first
@@ -9038,14 +9040,16 @@ static CLEAR_CHECK_BY: Mutex<Option<HashMap<(u64, u32, u32, hal::Format), [u64; 
 /// Status part: the check of gates outside the span (empty when none ran).
 pub fn clear_check_line() -> String {
     let k: Vec<u64> = CLEAR_CHECK.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let words = CLEAR_BY_WORDS.load(Ordering::Relaxed);
+    let words = if words == 0 { String::new() } else { format!("    clears inside the span decided by their words, their stores not counted (`tune clear_words`): {words}\n") };
     if k[0] == 0 {
-        return String::new();
+        return words;
     }
     let g = CLEAR_CHECK_BY.lock();
     let mut by: Vec<_> = g.as_ref().map(|m| m.iter().collect()).unwrap_or_default();
     by.sort_by_key(|x| std::cmp::Reverse(x.1[0]));
     let t: Vec<String> = by.iter().take(8).map(|((b, w, h, f), n)| format!("{b:#x} {w}x{h} {f:?} {}/{}", n[1], n[0])).collect();
-    format!("    clear check outside the span (`tune clear_outside` 2): {} gates compared with the CPU's decision from the words read back after a drain, {} differing ({} of them where the words had changed since the gate read them); opened a clear {}, asked only {}; by target (opened/asked): {}\n", k[0], k[1], k[2], k[3], k[4], t.join(", "))
+    words + &format!("    clear check of the gates by words (`tune clear_outside` 2): {} gates compared with the CPU's decision from the words read back after a drain, {} differing ({} of them where the words had changed since the gate read them); opened a clear {}, asked only {}; by target (opened/asked): {}\n", k[0], k[1], k[2], k[3], k[4], t.join(", "))
 }
 
 pub static SEAM_BLOCK: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
@@ -27388,9 +27392,13 @@ impl Exec {
                 }
                 continue;
             }
-            // (No counter in the span: never meant, `images::outside_clear`.)
+            // (No counter in the span: only by its words, `images::uncounted_clear`; the switch may
+            // have gone off since `gated_clears`.)
             if g.counter.is_none() {
-                return no(3);
+                if !super::images::uncounted_clear(g.meta) {
+                    return no(3);
+                }
+                CLEAR_BY_WORDS.fetch_add(1, Ordering::Relaxed);
             }
             match self.fe2_place_as(super::resident::place::IMAGE_SOURCE, g.meta, n, false) {
                 Some((b, at, got)) if got >= n && !self.stopped => from.push((b, at)),

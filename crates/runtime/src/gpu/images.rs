@@ -919,6 +919,26 @@ pub fn outside_clear(meta: u64) -> bool {
     super::tune::clear_outside() != 0 && super::fe2::on() && !super::fe2::in_span(meta, CLEAR_SAMPLE) && !super::homes::overlaps(meta, CLEAR_SAMPLE)
 }
 
+/// Whether a fast clear on metadata `meta` with no store counted is decided by its words inside the
+/// span (`tune clear_words`): the gate reads them from the mirror, placed current as for a counted
+/// one, so they are what the write-back puts into the memory the CPU would read after a drain.
+pub fn uncounted_clear(meta: u64) -> bool {
+    uncounted_in_span(super::tune::clear_words(), super::fe2::on(), super::fe2::in_span(meta, CLEAR_SAMPLE), super::homes::overlaps(meta, CLEAR_SAMPLE))
+}
+
+fn uncounted_in_span(wanted: bool, fe2: bool, in_span: bool, home: bool) -> bool {
+    wanted && fe2 && in_span && !home
+}
+
+#[test]
+fn an_uncounted_clear_is_decided_by_its_words_only_inside_the_span_and_under_no_home() {
+    assert!(uncounted_in_span(true, true, true, false));
+    for (w, f, s, h) in [(false, true, true, false), (true, false, true, false), (true, true, false, false), (true, true, true, true)] {
+        assert!(!uncounted_in_span(w, f, s, h), "{w} {f} {s} {h}");
+    }
+    assert!(!uncounted_clear(0x1060220000), "off unless asked for");
+}
+
 /// The code a fast clear's read-back metadata words give, as `exec::record_fast_clears` decides
 /// it with no value known (and the gate kernel, `rdna::kernels::clear_gate`, with no counter): one
 /// code throughout the sample (colour: one byte repeated), else the fill's value the writes may have
@@ -20405,6 +20425,8 @@ impl Images {
                 // the guest memory's own import decide, which shader stores bound there write in
                 // place; not under a home, whose copy in video memory may be newer.)
                 None if outside_clear(meta) => (None, 0),
+                // (Inside it a write bound without marks (`tune clear_words`): the mirror's words.)
+                None if uncounted_clear(meta) => (None, 0),
                 None => return left(4),
             };
             let cmask = self.is_cmask(meta);

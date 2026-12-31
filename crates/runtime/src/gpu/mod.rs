@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 341] = [
+    static ALL: [Tunable; 342] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -399,6 +399,7 @@ pub mod tune {
         Tunable { name: "volumes_ride", env: "DS_VOLUMES_RIDE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "keep_parts", env: "DS_KEEP_PARTS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "split_by_card", env: "DS_SPLIT_BY_CARD", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "clear_words", env: "DS_CLEAR_WORDS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1896,6 +1897,15 @@ pub mod tune {
     pub fn split_by_card() -> u64 {
         get(SPLIT_BY_CARD)
     }
+    const CLEAR_WORDS: usize = 341;
+    /// Fast clears on metadata inside front end 2's span whose stores nobody counted (a write
+    /// bound without marks) are decided in the command stream too, by the words the mirror holds
+    /// (`images::gated_clears`; 0: after a drain, by the CPU: once a frame in GTA VI, whose own
+    /// program writes the main depth surface's HTILE). `clear_outside` 2 checks them as well. Live.
+    #[inline]
+    pub fn clear_words() -> bool {
+        get(CLEAR_WORDS) != 0
+    }
 
     const RING_STOCK: usize = 329;
 
@@ -2305,6 +2315,7 @@ pub mod tune {
         assert_eq!(ALL[VOLUMES_RIDE].name, "volumes_ride");
         assert_eq!(ALL[KEEP_PARTS].name, "keep_parts");
         assert_eq!(ALL[SPLIT_BY_CARD].name, "split_by_card");
+        assert_eq!(ALL[CLEAR_WORDS].name, "clear_words");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
