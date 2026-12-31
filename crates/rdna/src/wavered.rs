@@ -220,6 +220,274 @@ pub fn partials_dead(code: &[Inst], s: &Section) -> bool {
     partials_live_at(code, s).is_none()
 }
 
+/// A bounded merge of independent per-lane lists: replacing MinU by this lane's head only
+/// removes waiting iterations. This deliberately accepts one counted, straight-body loop form;
+/// unknown control, shared effects, escaping minima and partial input masks are refused.
+/// The caller still needs `partials_dead` and the result's SCC check.
+pub fn minimum_walks_list(code: &[Inst], s: &Section) -> bool {
+    list_walk(code, s).is_some()
+}
+
+/// Fixed scalar writes only, for scratch liveness (a possible indexed/conditional write is no kill).
+fn walk_sdefs(i: &Inst, wave64: bool) -> Vec<u16> {
+    let n = i.base_name().unwrap_or("");
+    let scalar = match i.enc {
+        Enc::Sop1 => ["s_mov_b", "s_not_b", "s_or_saveexec_b", "s_orn2_saveexec_b"].iter().any(|p| n.starts_with(p)),
+        Enc::Sop2 => ["s_add_", "s_sub_", "s_and_", "s_andn2_", "s_or_", "s_xor_", "s_mul_", "s_min_", "s_max_", "s_lshl_", "s_lshr_", "s_ashr_", "s_bfe_", "s_cselect_b"].iter().any(|p| n.starts_with(p)),
+        Enc::Sopk => matches!(n, "s_movk_i32" | "s_addk_i32" | "s_mulk_i32"),
+        Enc::Smem => n.starts_with("s_load_dword") || n.starts_with("s_buffer_load_dword"),
+        _ => false,
+    };
+    let mut out: Vec<_> = if scalar { (0..128).filter(|&r| crate::translate::may_write_sgpr_word(i, r)).collect() }
+        else if matches!(n, "v_readlane_b32" | "v_readfirstlane_b32") { vec![i.vdst()] }
+        else if matches!(i.enc, Enc::Vopc | Enc::Vop2 | Enc::Vop3) {
+            let mut v: Vec<_> = (0..128).filter(|&r| crate::translate::may_write_sgpr_word(i, r)).collect();
+            if !wave64 { v.truncate(1); }
+            v
+        } else { Vec::new() };
+    if crate::uniform::writes_scc(i) { out.push(crate::OP_SCC); }
+    out
+}
+
+fn walk_sreads(i: &Inst, r: u16) -> bool {
+    if r != crate::OP_SCC {
+        // A buffer SMEM descriptor is four words, not the address pair of s_load.
+        return reads_sgpr(i, r) || i.enc == Enc::Smem
+            && i.base_name().is_some_and(|n| n.starts_with("s_buffer_load"))
+            && i.smem_sbase() <= r && r < i.smem_sbase() + 4;
+    }
+    let n = i.base_name().unwrap_or("");
+    n.starts_with("s_cselect") || n.starts_with("s_cmov") || n.starts_with("s_cbranch_scc")
+        || matches!(n, "s_addc_u32" | "s_subb_u32") || reads_special(i, r)
+        || matches!(i.enc, Enc::Sop1) && i.ssrc0() == r
+        || matches!(i.enc, Enc::Sop2 | Enc::Sopc) && (i.ssrc0() == r || i.ssrc1() == r)
+}
+
+/// Scratch from a loop must not be read after leaving it, on any CFG path, before replacement.
+fn walk_dead_after(code: &[Inst], first: usize, regs: &[u16], wave64: bool) -> bool {
+    let cfg = crate::uniform::Cfg::new(code);
+    let mut work = vec![(first, regs.to_vec())];
+    let mut seen = crate::HashSet::default();
+    while let Some((mut k, mut live)) = work.pop() {
+        if !seen.insert((k, live.clone())) { continue; }
+        if seen.len() > 4096 { return false; }
+        while k < code.len() && !live.is_empty() {
+            let i = &code[k];
+            if live.iter().any(|&r| walk_sreads(i, r)) { return false; }
+            let defs = walk_sdefs(i, wave64);
+            live.retain(|r| !defs.contains(r));
+            if i.is_endpgm() { break; }
+            if i.branch_target().is_some() || i.base_name().is_some_and(|n| n.contains("setpc") || n.contains("swappc")) {
+                let b = cfg.starts.partition_point(|&a| a <= k) - 1;
+                if cfg.succ[b].is_empty() { return false; }
+                for &to in &cfg.succ[b] {
+                    let Some(&at) = cfg.starts.get(to) else { return false };
+                    work.push((at, live.clone()));
+                }
+                break;
+            }
+            k += 1;
+        }
+    }
+    true
+}
+
+fn list_walk(code: &[Inst], s: &Section) -> Option<()> {
+    if s.op != RedOp::MinU || s.widen >= s.input || s.input >= s.result || s.result >= code.len() { return None; }
+    // Without alias analysis, any global write in this shader might change a waiting lane's
+    // reloaded list or payload. LDS is a separate address space; vertex exports are allowed.
+    if code.iter().any(|i| matches!(i.enc, Enc::Mubuf | Enc::Mtbuf | Enc::Global | Enc::Flat | Enc::Mimg | Enc::Smem)
+        && i.base_name().is_none_or(|n| n.contains("store") || n.contains("atomic"))) { return None; }
+    let wave64 = code[s.widen].base_name()?.ends_with("b64");
+    let words = if wave64 { 2 } else { 1 };
+    let mask = |n: &str| format!("s_{n}_b{}", if wave64 { 64 } else { 32 });
+    let name = |j: usize, n: &str| code.get(j).is_some_and(|i| i.base_name() == Some(n));
+    let wait = |i: &Inst| i.base_name().is_some_and(|n| n == "s_nop" || n.starts_with("s_waitcnt"));
+    let pair = |r: u16| (r..r + words).collect::<Vec<_>>();
+    let saved = widens(code, s.widen, wave64)?;
+    // The sentinel's cselect consumes this saved active mask, not an arbitrary old VCC.
+    if saved != OP_VCC_LO || s.dst >= 106 { return None; }
+    let input = &code[s.input];
+    let imask = if input.enc == Enc::Vop2 { OP_VCC_LO } else { input.src(2) };
+    if imask != saved { return None; } // A subset of EXEC is not this lane's list participation.
+    let head = input.src(1).checked_sub(OP_VGPR0)?;
+    if head > 255 { return None; }
+    // Immediately preceding the reduction: index = cursor + base; head = list[index].
+    let load = (0..s.widen).rev().find(|&j| !wait(&code[j]))?;
+    let l = &code[load];
+    if l.enc != Enc::Mubuf || l.base_name()? != "buffer_load_dword" || l.vdst() != head
+        || l.buf_offen() || !l.buf_idxen() || crate::bits(l.w0, 16, 1) != 0 || crate::bits(l.w1, 23, 1) != 0 { return None; }
+    let add = load.checked_sub(1)?;
+    let a = &code[add];
+    if a.base_name()? != "v_add_u32" || a.vdst() as u32 != crate::bits(l.w1, 0, 8) { return None; }
+    let cursor = a.src(0).checked_sub(OP_VGPR0)?;
+    let base = a.src(1).checked_sub(OP_VGPR0)?;
+    if a.enc != Enc::Vop2 || a.ext != Ext::None || [cursor, base].contains(&a.vdst()) { return None; }
+    let header = add.checked_sub(5)?;
+    if !name(header, "s_cbranch_execz") || !name(header + 1, "v_cmp_ge_u32") { return None; }
+    let bound = &code[header + 1];
+    let count = bound.src(1).checked_sub(OP_VGPR0)?;
+    if bound.src(0) != OP_VGPR0 + cursor || bound.ext != Ext::None || bound.enc != Enc::Vopc
+        || a.vdst() == count || cursor == base || cursor == count || head == cursor || head == base || head == count { return None; }
+    let remove = |j: usize, dst: u16| {
+        let i = &code[j];
+        i.base_name() == Some(mask("andn2").as_str()) && i.sdst() == dst && i.ssrc0() == dst && i.ssrc1() == OP_VCC_LO
+    };
+    if !remove(header + 2, OP_EXEC_LO) || !name(header + 4, "s_cbranch_execz") { return None; }
+    let active = code[header + 3].sdst();
+    if !remove(header + 3, active) || !equals_exec(code, header, active, wave64) { return None; }
+    // add is header+5, not header+6 (checked below to keep all intervening instructions known).
+    if add != header + 5 { return None; }
+    let done_pc = code[header].branch_target()?;
+    let done = code.binary_search_by_key(&done_pc, |i| i.pc).ok()?;
+    if code[header + 4].branch_target()? != done_pc || done <= s.result + 10 || done < 5 { return None; }
+    let restore = &code[done];
+    if restore.base_name()? != mask("mov") || restore.sdst() != OP_EXEC_LO { return None; }
+    let outer = restore.ssrc0();
+    if outer >= 104 || active >= 104 || pair(active).iter().any(|r| pair(outer).contains(r)) || !equals_exec(code, header, outer, wave64) { return None; }
+    let protected: Vec<_> = pair(active).into_iter().chain(pair(outer)).collect();
+    if pair(saved).iter().any(|r| protected.contains(r)) || protected.contains(&s.dst) { return None; }
+    let j = s.result + 1;
+    let sentinel = &code[j];
+    if sentinel.base_name()? != "s_cmp_eq_u32" || ![(sentinel.ssrc0(), sentinel.ssrc1()), (sentinel.ssrc1(), sentinel.ssrc0())]
+        .iter().any(|&(a, b)| a == s.dst && const_value(sentinel, b) == Some(u32::MAX)) { return None; }
+    let cmp = &code[j + 1];
+    let scalar0 = sdwa_scalars(cmp)[0].unwrap_or(cmp.src(0));
+    let unequal = cmp.sdwa_sdst().or_else(|| (cmp.enc == Enc::Vop3).then(|| cmp.vdst()))?;
+    if cmp.base_name()? != "v_cmp_lg_u32" || scalar0 != s.dst || cmp.src(1) != OP_VGPR0 + head
+        || unequal == OP_VCC_LO || pair(unequal).iter().any(|r| protected.contains(r) || *r == s.dst) { return None; }
+    if let Ext::Sdwa(d) = cmp.ext {
+        // Full dword operands, without sign/absolute/negate modifiers; scalar source0 only.
+        if crate::bits(d, 16, 3) != 6 || crate::bits(d, 24, 3) != 6
+            || d & ((7 << 19) | (7 << 27) | (1 << 31)) != 0 { return None; }
+    } else if cmp.vop3_abs() != 0 || cmp.vop3_neg() != 0 { return None; }
+    let cs = &code[j + 2];
+    if cs.base_name()? != mask("cselect") || cs.sdst() != OP_VCC_LO || cs.ssrc0() != OP_VCC_LO
+        || const_value(cs, cs.ssrc1()) != Some(0) || !remove(j + 3, OP_EXEC_LO) || !remove(j + 4, active)
+        || !name(j + 5, "s_cbranch_execz") || code[j + 5].branch_target()? != done_pc { return None; }
+    let select = &code[j + 6];
+    if select.base_name()? != "v_cndmask_b32" || select.enc != Enc::Vop3 || select.ext != Ext::None
+        || select.vop3_abs() != 0 || select.vop3_neg() != 0 || select.vop3_clamp() || select.vop3_omod() != 0 || select.vop3_opsel() != 0 || select.src(2) != unequal { return None; }
+    let process = const_value(select, select.src(0))?;
+    let waiting = const_value(select, select.src(1))?;
+    let status = select.vdst();
+    if process == waiting || [cursor, count, base, head].contains(&status)
+        || [cursor, count, base, head].iter().any(|v| s.vgprs.contains(v)) { return None; }
+    // A widened reduction also runs lanes that already finished their lists. Its temporaries
+    // must not clobber a parked lane's cursor or invariant inputs. The status may alias a
+    // temporary: select replaces it for every active lane before its first read, and the
+    // inactive lanes never rejoin active. partials_dead covers its eventual outside use.
+    let cmpeq = |i: &Inst, value: u32| i.base_name() == Some("v_cmpx_eq_u32")
+        && i.enc == Enc::Vopc && i.ext == Ext::None && i.src(1) == OP_VGPR0 + status && const_value(i, i.src(0)) == Some(value);
+    if !cmpeq(&code[j + 7], process) || !name(j + 8, "s_cbranch_execz") { return None; }
+    let latch = code.binary_search_by_key(&code[j + 8].branch_target()?, |i| i.pc).ok()?;
+    if latch <= j + 9 || latch + 5 != done { return None; }
+    let lm = &code[latch];
+    if lm.base_name()? != mask("mov") || lm.sdst() != OP_EXEC_LO || lm.ssrc0() != active
+        || !cmpeq(&code[latch + 1], waiting) || !name(latch + 2, "s_cbranch_execz")
+        || code[latch + 2].branch_target()? != done_pc || !name(latch + 3, "v_mov_b32")
+        || code[latch + 3].vdst() != status || !name(latch + 4, "s_branch")
+        || code[latch + 4].branch_target()? != code[header].pc { return None; }
+    let body = j + 9;
+    let advance = &code[body];
+    if advance.base_name()? != "v_add_u32" || advance.vdst() != cursor
+        || advance.enc != Enc::Vop2 || advance.ext != Ext::None || advance.src(1) != OP_VGPR0 + cursor || const_value(advance, advance.src(0)) != Some(1) { return None; }
+    // No edge from elsewhere may enter half-way through the proof's loop.
+    for (k, i) in code.iter().enumerate() {
+        if k < header || k >= done {
+            if i.branch_target().is_some_and(|pc| code[header].pc <= pc && pc < done_pc) { return None; }
+            if i.base_name().is_some_and(|n| n.contains("setpc") || n.contains("swappc")) { return None; }
+        }
+    }
+    // The reduction itself may not hide an effect executed on waiting iterations.
+    for k in s.widen + 1..s.result {
+        let i = &code[k];
+        let restoring = i.base_name() == Some(mask("mov").as_str()) && i.sdst() == OP_EXEC_LO && i.ssrc0() == saved;
+        if !s.steps.contains(&k) && !restoring && !wait(i) { return None; }
+    }
+    let mut body_writes: Vec<_> = code[body..latch].iter().flat_map(|i|
+        (0..128).filter(move |&r| crate::translate::may_write_sgpr_word(i, r))
+            .chain(crate::uniform::writes_scc(i).then_some(crate::OP_SCC))).collect();
+    body_writes.sort_unstable(); body_writes.dedup();
+    let mut undefined = body_writes.clone();
+    undefined.extend(s.sgprs.iter().copied());
+    undefined.push(crate::OP_SCC);
+    undefined.retain(|r| *r != s.dst);
+    // These canonical tests have already replaced their comparison masks and SCC.
+    for i in &code[j..body] {
+        let defs = walk_sdefs(i, wave64);
+        undefined.retain(|r| !defs.contains(r));
+    }
+    let mut scratch = s.sgprs.clone();
+    scratch.extend([s.dst, crate::OP_SCC]);
+    let mut candidate = vec![s.dst];
+    let mut partials = s.vgprs.clone();
+    let mut masks: Vec<_> = pair(OP_EXEC_LO).into_iter().chain(protected.iter().copied()).chain(pair(unequal)).chain(pair(OP_VCC_LO)).collect();
+    for (k, i) in code[body..latch].iter().enumerate() {
+        let n = i.base_name()?;
+        // A wave-shared scratch value carried from the previous processed head can depend on
+        // other lanes' scheduling. Every such word needs its own definition in this body.
+        if undefined.iter().any(|&r| walk_sreads(i, r)) { return None; }
+        let defs = walk_sdefs(i, wave64);
+        undefined.retain(|r| !defs.contains(r));
+        if partials.iter().any(|&v| reads_vgpr(i, v)) { return None; }
+        partials.retain(|&v| !vgpr_written(i, v));
+        if reads_special(i, crate::OP_VCCZ) || reads_special(i, crate::OP_EXECZ) { return None; }
+        if i.branch_target().is_some() || writes_by_index(i) || reads_by_index(i) || !matches!(i.ext, Ext::None | Ext::Sdwa(_))
+            || n.starts_with("v_interp") || n.contains("lane") || n.contains("perm") || n.contains("barrier") || n.contains("sendmsg")
+            || n.contains("atomic") || n.contains("store") || n.contains("write") || n.contains("swap")
+            || n.contains("setpc") || n.contains("swappc") || n.contains("setreg") || n.contains("getreg") || n.contains("mbcnt") || n.contains("cmov") || n.contains("movrel") { return None; }
+        if !matches!(i.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc | Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Smem | Enc::Sopp) { return None; }
+        if i.enc == Enc::Sopp && !wait(i) { return None; }
+        if i.enc == Enc::Smem && !(n.starts_with("s_load_dword") || n.starts_with("s_buffer_load_dword")) { return None; }
+        // Do not silently classify control/mode/cache scalar instructions as pure ALU.
+        if matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk)
+            && walk_sdefs(i, wave64).is_empty() { return None; }
+        if i.enc == Enc::Sopc && !n.starts_with("s_cmp_") { return None; }
+        if !wait(i) && (crate::translate::may_write_sgpr_word(i, OP_EXEC_LO)
+            || crate::translate::may_write_sgpr_word(i, OP_EXEC_LO + 1)) { return None; }
+        if protected.iter().any(|&r| crate::translate::may_write_sgpr_word(i, r))
+            || [base, count].iter().any(|&v| writes_vgpr(i, v)) || k != 0 && writes_vgpr(i, cursor) { return None; }
+        // Candidate data may form scalar read addresses under head==minimum, but cannot reach
+        // vector data, comparisons, exports or stores. The loaded payload itself is untainted.
+        let uses = candidate.iter().any(|&r| walk_sreads(i, r));
+        if uses && !matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Smem) { return None; }
+        let mask_read = |r: u16| match i.enc {
+            Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc => {
+                (0..valu_sources(i)).any(|k| i.src(k) == r) || sdwa_scalars(i).into_iter().flatten().any(|s| s == r)
+                    || i.enc == Enc::Vop2 && (n == "v_cndmask_b32" || n.contains("_co_ci") || n.contains("addc") || n.contains("subb")) && pair(OP_VCC_LO).contains(&r)
+            }
+            _ => walk_sreads(i, r),
+        };
+        if n == "v_cndmask_b32" {
+            let selector = if i.enc == Enc::Vop2 { OP_VCC_LO } else { i.src(2) };
+            if !pair(selector).iter().all(|r| masks.contains(r)) { return None; }
+        }
+        if masks.iter().any(|&r| mask_read(r)) {
+            if n != "v_cndmask_b32" { return None; }
+            let selector = if i.enc == Enc::Vop2 { OP_VCC_LO } else { i.src(2) };
+            if masks.iter().any(|&r| (i.src(0) == r || i.src(1) == r) || mask_read(r) && !pair(selector).contains(&r)) { return None; }
+        }
+        masks.retain(|r| !defs.contains(r));
+        if matches!(i.enc, Enc::Vopc) || i.enc == Enc::Vop3 && crate::vop3_kind(i.op) == crate::Vop3Kind::FromVopc
+            || i.enc == Enc::Vop2 && n.contains("_co_") { masks.extend(defs.iter().copied()); }
+        if uses && i.enc != Enc::Smem && defs.is_empty() { return None; }
+        candidate.retain(|r| !defs.contains(r));
+        if uses && i.enc != Enc::Smem { candidate.extend(defs.iter().copied()); }
+        scratch.extend((0..128).filter(|&r| crate::translate::may_write_sgpr_word(i, r)));
+        if crate::uniform::writes_scc(i) { scratch.push(crate::OP_SCC); }
+    }
+    scratch.sort_unstable(); scratch.dedup();
+    // Body scratch must not feed the next header, including its resource descriptors.
+    let mut live = scratch.clone();
+    for i in &code[header..=s.result] {
+        if live.iter().any(|&r| walk_sreads(i, r)) { return None; }
+        let defs = walk_sdefs(i, wave64);
+        live.retain(|r| !defs.contains(r));
+    }
+    walk_dead_after(code, done + 1, &scratch, wave64).then_some(())
+}
+
 /// Where [`partials_dead`] finds a partial value read (or gives up), if it does.
 pub fn partials_live_at(code: &[Inst], s: &Section) -> Option<u32> {
     let cfg = crate::uniform::Cfg::new(code);
@@ -1727,6 +1995,178 @@ pub(crate) mod tests {
         assert_eq!(find(&program(&|a| a.sop1("s_mov_b32", 31, I(0))), false).len(), 1);
         assert!(find(&program(&|a| a.sop1("s_mov_b32", 30, S(80))), false).is_empty());
         assert_eq!(find(&program(&|a| a.sop2("s_and_b32", 30, S(30), S(81))), false).len(), 1);
+    }
+
+    /// A synthetic bounded list merge. No title bytes or hashes participate in admission.
+    pub fn list_walk_words(change: u32) -> Vec<u32> {
+        use crate::asm::{Asm, Mods, Src::*};
+        let mut a = Asm::new();
+        let external_entry = (change == 13).then_some(0);
+        if external_entry.is_some() { a.sopp("s_branch", 0); }
+        a.vop1("v_mov_b32", 70, I(0));
+        a.vop1("v_mov_b32", 71, I(2));
+        a.vop1("v_mov_b32", 72, I(0));
+        a.vop1("v_mov_b32", 20, I(0));
+        a.sop1("s_mov_b32", 8, Code(OP_EXEC_LO));
+        a.sop1("s_mov_b32", 10, Code(OP_EXEC_LO));
+        a.sop2("s_and_b32", 12, Code(OP_EXEC_LO), S(80));
+        let header = a.words().len();
+        let mut done_branches = vec![a.words().len()];
+        a.sopp("s_cbranch_execz", 0);
+        a.vopc("v_cmp_ge_u32", V(70), 71);
+        a.sop2("s_andn2_b32", OP_EXEC_LO, Code(OP_EXEC_LO), Code(OP_VCC_LO));
+        a.sop2("s_andn2_b32", 10, S(10), Code(OP_VCC_LO));
+        done_branches.push(a.words().len());
+        a.sopp("s_cbranch_execz", 0);
+        a.vop2("v_add_u32", 75, V(70), 72);
+        a.mubuf("buffer_load_dword", 76, 75, 64, I(0), 0, false, true);
+        a.sop1("s_orn2_saveexec_b32", OP_VCC_LO, Code(OP_EXEC_LO));
+        if change == 3 {
+            a.vop3("v_cndmask_b32", 79, &[I(-1), V(76), S(12)], Mods::default());
+        } else {
+            a.vop2("v_cndmask_b32", 79, I(-1), 76);
+        }
+        let mut words = a.words();
+        // Canonical row/half reduction, independently recognised by find().
+        words.extend_from_slice(&MIN32[7..21]);
+        let mut tail = Asm::new();
+        tail.sopc("s_cmp_eq_u32", I(-1), S(74));
+        tail.vop3("v_cmp_lg_u32", 32, &[S(74), V(76)], Mods::default());
+        tail.sop2("s_cselect_b32", OP_VCC_LO, Code(OP_VCC_LO), I(0));
+        tail.sop2("s_andn2_b32", OP_EXEC_LO, Code(OP_EXEC_LO), Code(OP_VCC_LO));
+        tail.sop2("s_andn2_b32", 10, S(10), Code(OP_VCC_LO));
+        done_branches.push(words.len() + tail.words().len());
+        tail.sopp("s_cbranch_execz", 0);
+        tail.vop3("v_cndmask_b32", 77, &[I(3), I(4), S(32)], Mods::default());
+        tail.vopc("v_cmpx_eq_u32", I(3), 77);
+        let to_latch = words.len() + tail.words().len();
+        tail.sopp("s_cbranch_execz", 0);
+        tail.vop2("v_add_u32", 70, I(if change == 4 { 2 } else { 1 }), 70);
+        match change {
+            1 => tail.vop1("v_mov_b32", 22, S(74)), // raw minimum reaches vector data
+            2 => tail.mubuf("buffer_store_dword", 20, 75, 64, I(0), 0, false, true),
+            5 => tail.vop1("v_readfirstlane_b32", 40, V(20)),
+            6 => tail.vop1("v_mov_b32", 71, I(3)), // list length changes
+            7 => tail.vop1("v_movreld_b32", 1, V(2)),
+            9 => { tail.vop1("v_mov_b32", 22, S(40)); tail.sop2("s_add_u32", 40, S(40), I(1)); }
+            10 => tail.vop1("v_mov_b32", 22, V(79)), // an unreplaced reduction partial
+            11 => tail.vop3("v_cndmask_b32", 22, &[I(0), I(1), S(40)], Mods::default()),
+            12 => tail.vop1("v_mov_b32", 22, Code(crate::OP_VCCZ)), // all lanes' predicate, not own bit
+            _ => {}
+        }
+        tail.vop2("v_add_u32", 20, V(20), 76);
+        tail.vop1("v_mov_b32", 77, I(4));
+        let latch = words.len() + tail.words().len();
+        tail.sop1("s_mov_b32", OP_EXEC_LO, S(10));
+        tail.vopc("v_cmpx_eq_u32", I(4), 77);
+        done_branches.push(words.len() + tail.words().len());
+        tail.sopp("s_cbranch_execz", 0);
+        tail.vop1("v_mov_b32", 77, I(0));
+        let back = words.len() + tail.words().len();
+        tail.sopp("s_branch", 0);
+        let done = words.len() + tail.words().len();
+        tail.sop1("s_mov_b32", OP_EXEC_LO, S(8));
+        if change == 8 { tail.vop1("v_mov_b32", 22, S(74)); }
+        if change == 14 { tail.mubuf("buffer_store_dword", 20, 75, 64, I(0), 0, false, true); }
+        tail.end();
+        words.extend(tail.words());
+        let patch = |w: &mut Vec<u32>, at: usize, to: usize| w[at] |= ((to as i32 - at as i32 - 1) as i16 as u16) as u32;
+        for at in done_branches { patch(&mut words, at, done); }
+        patch(&mut words, to_latch, latch);
+        patch(&mut words, back, header);
+        if let Some(at) = external_entry { patch(&mut words, at, header); }
+        words
+    }
+
+    #[test]
+    fn a_list_walk_proof_takes_only_the_bounded_local_walk() {
+        for change in 0..=14 {
+            let code = crate::decode_program(&list_walk_words(change)).unwrap();
+            let secs = find(&code, false);
+            assert!(secs.len() <= 1, "fixture {change}");
+            assert_eq!(secs.first().is_some_and(|s| minimum_walks_list(&code, s)), change == 0, "fixture {change}");
+            if change == 0 {
+                assert!(partials_dead(&code, &secs[0]));
+                let mut other = secs[0].clone();
+                other.op = RedOp::Or;
+                assert!(!minimum_walks_list(&code, &other));
+            }
+        }
+        let bare = crate::decode_program(&MIN32).unwrap();
+        assert!(!minimum_walks_list(&bare, &find(&bare, false)[0]));
+    }
+
+    /// Independent interpreter: a real wave's scheduling versus one console lane at a time.
+    /// Empty, duplicate, unsorted and sentinel-terminated immutable lists share this program.
+    #[test]
+    fn list_walk_is_identical_when_other_lanes_only_change_the_schedule() {
+        use crate::asm::{Asm, Src::*};
+        struct Lists(Vec<u8>);
+        impl crate::emu::Env for Lists {
+            fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
+                let at = addr.checked_sub(0x1000).and_then(|a| usize::try_from(a).ok()).expect("list address");
+                let data = self.0.get(at..at + out.len()).expect("list read must be mapped");
+                out.copy_from_slice(data); true
+            }
+            fn write(&mut self, _: u64, _: &[u8]) { panic!("private walk must not write memory") }
+            fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> { None }
+            fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) { panic!("no image writes") }
+        }
+        fn run(data: &[u32], lane: Option<u32>) -> [u32; 32] {
+            let mut seed = Asm::new();
+            if let Some(l) = lane { seed.vop1("v_mov_b32", 0, L(l)); }
+            seed.vop1("v_mov_b32", 70, I(0));
+            seed.vop2("v_and_b32", 71, I(3), 0);
+            seed.vop2("v_lshlrev_b32", 72, I(2), 0);
+            seed.vop1("v_mov_b32", 20, I(0));
+            for (reg, value) in [(64, 0x1000), (65, 4 << 16), (66, 128), (67, (1 << 28) | (20 << 12) | 0xFAC)] {
+                seed.sop1("s_mov_b32", reg, L(value));
+            }
+            // Replace only the fixture's initial inputs. All internal branches are relative.
+            let mut words = seed.words();
+            words.extend_from_slice(&list_walk_words(0)[4..]);
+            let code = crate::decode_program(&words).unwrap();
+            let sections = find(&code, false);
+            assert_eq!(sections.len(), 1);
+            assert!(minimum_walks_list(&code, &sections[0]));
+            let mut memory = Lists(data.iter().flat_map(|v| v.to_le_bytes()).collect());
+            let launch = crate::emu::Launch { wave64: false, local_size: [32, 1, 1], rsrc2: 0,
+                user: vec![], group: [0; 3], threads: [if lane.is_some() {1} else {32}, 1, 1],
+                lds_bytes: 0, code_base: 0, float_mode: 0xc0, probe: None };
+            let result = std::cell::Cell::new([0; 32]);
+            let mut group = crate::emu::Group::new(&code, &mut memory, launch);
+            group.trace = Some(Box::new(|_, _, _, v| result.set(v[20][..32].try_into().unwrap())));
+            group.run(100_000).unwrap();
+            drop(group);
+            result.get()
+        }
+        for seed in 0u32..8 {
+            let data: Vec<_> = (0u32..128).map(|k| if (k + seed) % 13 == 0 { u32::MAX }
+                else { k.wrapping_mul(17).wrapping_add(seed) % 11 }).collect();
+            let wave = run(&data, None);
+            for lane in 0..32 {
+                let end = lane * 4 + (lane & 3);
+                let expected: u32 = data[lane * 4..end].iter().copied().take_while(|&v| v != u32::MAX).sum();
+                assert_eq!(wave[lane], expected, "seed {seed}, lane {lane}");
+                assert_eq!(run(&data, Some(lane as u32))[0], expected, "single lane {lane}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs DS_LIST_PROOF_CODES pointing to local code binaries; no title data in repo"]
+    fn list_walk_proof_real_programs() {
+        let root = std::path::PathBuf::from(std::env::var_os("DS_LIST_PROOF_CODES").unwrap_or_else(|| "/target/list-proof-codes".into()));
+        for f in std::fs::read_dir(root).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|s| s == "bin")) {
+            let data = std::fs::read(f.path()).unwrap();
+            let words: Vec<_> = data.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let code = crate::decode_program(&words).unwrap();
+            for wide in [false, true] {
+                for sec in find(&code, wide) {
+                    eprintln!("LIST_PROOF {:?} wave{} result={:#x} op={:?} dead={} proof={}", f.file_name(), if wide {64} else {32}, code[sec.result].pc, sec.op, partials_dead(&code, &sec), minimum_walks_list(&code, &sec));
+                }
+            }
+        }
     }
 
     /// A wave32 light-list walk's minimum: EXEC put back from s73, the mask `s_and_b32 s30, s73,
