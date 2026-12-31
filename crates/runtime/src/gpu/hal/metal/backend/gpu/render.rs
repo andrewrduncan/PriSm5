@@ -39,6 +39,7 @@
 //! in a buffer, and indirect draws of mesh pipelines, run a small kernel first that writes the
 //! draws' arguments (zero past the count) or mesh threadgroup counts and descriptions.
 
+pub(super) mod notes;
 pub(super) mod quiet;
 
 use super::*;
@@ -90,6 +91,8 @@ pub(super) struct Gfx {
     vimages: bool,
     /// Its second state, without the emulator's page reports.
     quiet: Option<Box<quiet::Quiet>>,
+    /// The pixel stage's own notes, drawn apart from it.
+    notes: Option<Box<notes::Notes>>,
     /// The vertex stage writes memory, be it only the emulator's reports.
     tells: bool,
 }
@@ -335,13 +338,20 @@ fn ds_formats(f: Format) -> (MTLPixelFormat, MTLPixelFormat) {
 
 /// The graphics pipeline of `b` (module documentation), cached by everything it is made from.
 pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
+    let Some((plain, notes)) = notes::apart(b) else { return compile_as(b, None) };
+    let stages: Vec<crate::gpu::hal::GfxStage> = b.stages.iter().map(|s| crate::gpu::hal::GfxStage { kind: s.kind, spirv: if s.kind == StageKind::Fragment { &plain } else { s.spirv }, name: s.name.clone() }).collect();
+    compile_as(&GfxBuild { stages: &stages, ..*b }, Some(notes))
+}
+
+/// `b` as it is, with the pixel stage's notes that were taken from it (`notes::apart`).
+fn compile_as(b: &GfxBuild, notes: Option<Box<notes::Notes>>) -> Result<Arc<Gfx>, String> {
     static CACHE: Mutex<Option<HashMap<u64, Cached>>> = Mutex::new(None);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for s in b.stages {
         s.kind.hash(&mut h);
         s.spirv.hash(&mut h);
     }
-    (b.colors, b.blend, b.depth, b.topology_class, b.depth_clamp, b.patches, b.fill).hash(&mut h);
+    (b.colors, b.blend, b.depth, b.topology_class, b.depth_clamp, b.patches, b.fill, notes.is_some()).hash(&mut h);
     let key = h.finish();
     if let Some(c) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return Ok(c.0.clone());
@@ -516,7 +526,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
         wrote |= MTLStages::Fragment;
     }
     let vimages = vmsl.layout.slots.iter().any(|s| s.image.is_some());
-    let g = Arc::new(Gfx { state, route, vlayout: vmsl.layout, vpush: vmsl.push_constants, flayout, fpush, class: b.topology_class, depth_clamp: b.depth_clamp, fill: b.fill, wrote, vimages, quiet, tells: shader::writes_memory(vs_alone) });
+    let g = Arc::new(Gfx { state, route, vlayout: vmsl.layout, vpush: vmsl.push_constants, flayout, fpush, class: b.topology_class, depth_clamp: b.depth_clamp, fill: b.fill, wrote, vimages, quiet, notes, tells: shader::writes_memory(vs_alone) });
     CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Cached(g.clone()));
     store.note('G', key);
     Ok(g)
@@ -1464,6 +1474,17 @@ fn indirect_shapes(r: &mut Rec, rect: bool, args: (Buffer, u64), stride: u32, ma
 }
 
 pub(super) fn draw(r: &mut Rec, call: Call) {
+    draw_once(r, call);
+    if let Some(g) = r.gfx.pipeline.clone().filter(|g| g.notes.is_some() && r.pass.is_some()) {
+        let geometry = match call {
+            Call::Direct { count, .. } => count as u64,
+            Call::Indirect { .. } => 0,
+        };
+        notes::follow(r, &g, geometry, |r| draw_once(r, call));
+    }
+}
+
+fn draw_once(r: &mut Rec, call: Call) {
     let Some(g) = r.gfx.pipeline.clone() else {
         once!("metal: draw without a graphics pipeline; skipped");
         return;
@@ -1704,6 +1725,7 @@ fn mesh_restart_draw(r: &mut Rec, g: &Gfx, draw_binding: u32, topo: u32, [count,
 }
 
 /// How `draw_mesh` gets its threadgroup counts.
+#[derive(Clone, Copy)]
 pub(super) enum MeshCall {
     Direct([u32; 3]),
     /// `count` records of (x, y, z) words, `stride` bytes apart, at this buffer's offset.
@@ -1712,6 +1734,13 @@ pub(super) enum MeshCall {
 
 /// A draw of an NGG mesh pipeline (`Route::Ngg`): (x, y, z) threadgroups of the stage's size.
 pub(super) fn draw_mesh(r: &mut Rec, call: MeshCall) {
+    draw_mesh_once(r, call);
+    if let Some(g) = r.gfx.pipeline.clone().filter(|g| g.notes.is_some() && r.pass.is_some()) {
+        notes::follow(r, &g, 0, |r| draw_mesh_once(r, call));
+    }
+}
+
+fn draw_mesh_once(r: &mut Rec, call: MeshCall) {
     let Some(g) = r.gfx.pipeline.clone() else {
         once!("metal: mesh draw without a graphics pipeline; skipped");
         return;

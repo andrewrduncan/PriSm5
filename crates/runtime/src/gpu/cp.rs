@@ -8479,7 +8479,7 @@ impl Cp {
                 break;
             }
             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), if indexed { rd32(a + 16) } else { 0 }] };
-            if capturing && subs.len() < 8 {
+            if capturing && (subs.len() < 8 || super::capture::all_args()) {
                 subs.push(format!("{:?}", &w[..rec as usize / 4]));
             }
             let w = if indexed {

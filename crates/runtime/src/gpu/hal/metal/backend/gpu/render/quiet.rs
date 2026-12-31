@@ -44,9 +44,7 @@ pub(super) struct Quiet {
     vertices: AtomicU64,
     asked: AtomicBool,
     made: OnceLock<Arc<Gfx>>,
-    turn: AtomicU32,
-    /// Geometry drawn, by its hash: the hash, and in the low bits its draws that still report.
-    seen: Box<[AtomicU64]>,
+    turns: Turns,
 }
 unsafe impl Send for Quiet {}
 unsafe impl Sync for Quiet {}
@@ -79,8 +77,7 @@ impl Quiet {
             vertices: AtomicU64::new(0),
             asked: AtomicBool::new(false),
             made: OnceLock::new(),
-            turn: AtomicU32::new(0),
-            seen: (0..SEEN).map(|_| AtomicU64::new(0)).collect(),
+            turns: Turns::default(),
         }
     }
 
@@ -110,7 +107,7 @@ impl Quiet {
             }
         };
         MADE.fetch_add(1, Ordering::Relaxed);
-        Ok(Arc::new(Gfx { state, vlayout: m.layout, vpush: m.push_constants, flayout: g.flayout.clone(), quiet: None, ..*g }))
+        Ok(Arc::new(Gfx { state, vlayout: m.layout, vpush: m.push_constants, flayout: g.flayout.clone(), quiet: None, notes: None, ..*g }))
     }
 
     /// A vertex stage in the mesh stage's place, where the pixel stage allows
@@ -132,7 +129,36 @@ impl Quiet {
         MADE.fetch_add(1, Ordering::Relaxed);
         MESHES[1].fetch_add(1, Ordering::Relaxed);
         let vimages = m.layout.slots.iter().any(|s| s.image.is_some());
-        Ok(Arc::new(Gfx { state, route: Route::Vertex, vlayout: m.layout, vpush: m.push_constants, flayout: p.layout, fpush: p.push_constants, vimages, quiet: None, ..*g }))
+        Ok(Arc::new(Gfx { state, route: Route::Vertex, vlayout: m.layout, vpush: m.push_constants, flayout: p.layout, fpush: p.push_constants, vimages, quiet: None, notes: None, ..*g }))
+    }
+}
+
+/// Which of a pipeline's draws report.
+pub(super) struct Turns {
+    turn: AtomicU32,
+    /// Geometry drawn, by its hash: the hash, and in the low bits its draws that still report.
+    seen: Box<[AtomicU64]>,
+}
+
+impl Default for Turns {
+    fn default() -> Turns {
+        Turns { turn: AtomicU32::new(0), seen: (0..SEEN).map(|_| AtomicU64::new(0)).collect() }
+    }
+}
+
+impl Turns {
+    /// Why this draw reports: its geometry is new (1), pages just came in (2), its turn, one draw in
+    /// `every` (3). None: it doesn't.
+    pub(super) fn why(&self, geometry: u64, every: u64) -> Option<usize> {
+        let geometry = (geometry + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        // (By the frame too: a frame of a multiple of `every` draws would have the same ones report.)
+        let turn = self.turn.fetch_add(1, Ordering::Relaxed) as u64 + capture::flips();
+        match (self.known(geometry), pages_came(), turn % every) {
+            (false, _, _) => Some(1),
+            (_, true, _) => Some(2),
+            (_, _, 0) => Some(3),
+            _ => None,
+        }
     }
 
     /// Whether this draw's geometry was drawn often enough before by this pipeline.
@@ -212,15 +238,7 @@ pub(super) fn pick(g: &Arc<Gfx>, vertices: u64, geometry: u64) -> Option<Arc<Gfx
         return None;
     };
     DRAWS[0].fetch_add(1, Ordering::Relaxed);
-    let geometry = (geometry + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    // (By the frame too: a frame of a multiple of `every` draws would have the same ones report.)
-    let turn = q.turn.fetch_add(1, Ordering::Relaxed) as u64 + capture::flips();
-    let why = match (q.known(geometry), pages_came(), turn % every) {
-        (false, _, _) => 1,
-        (_, true, _) => 2,
-        (_, _, 0) => 3,
-        _ => return Some(made.clone()),
-    };
+    let Some(why) = q.turns.why(geometry, every) else { return Some(made.clone()) };
     DRAWS[why].fetch_add(1, Ordering::Relaxed);
     None
 }
@@ -241,20 +259,28 @@ fn utility() {
 
 /// Has the second state of `g` made.
 fn ask(g: Arc<Gfx>) {
-    static TO: OnceLock<Mutex<std::sync::mpsc::Sender<Arc<Gfx>>>> = OnceLock::new();
+    later(Box::new(move || {
+        let q = g.quiet.as_ref().unwrap();
+        let _permit = crate::gpu::compile::driver_permit();
+        match q.make(&g) {
+            Ok(made) => drop(q.made.set(made)),
+            Err(e) => once!("metal: no state without page reports for {}: {e}", q.name),
+        }
+    }));
+}
+
+/// Something to make on the thread for what nothing waits for.
+pub(super) type Job = Box<dyn FnOnce() + Send>;
+
+/// Has `job` done there, after those before it.
+pub(super) fn later(job: Job) {
+    static TO: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
     let to = TO.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Arc<Gfx>>();
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
         let run = move || {
             utility();
-            for g in rx {
-                objc2::rc::autoreleasepool(|_| {
-                    let q = g.quiet.as_ref().unwrap();
-                    let _permit = crate::gpu::compile::driver_permit();
-                    match q.make(&g) {
-                        Ok(made) => drop(q.made.set(made)),
-                        Err(e) => once!("metal: no state without page reports for {}: {e}", q.name),
-                    }
-                });
+            for job in rx {
+                objc2::rc::autoreleasepool(|_| job());
             }
         };
         if let Err(e) = std::thread::Builder::new().name("metal-quiet".into()).stack_size(16 << 20).spawn(run) {
@@ -262,7 +288,7 @@ fn ask(g: Arc<Gfx>) {
         }
         Mutex::new(tx)
     });
-    to.lock().unwrap().send(g).ok();
+    to.lock().unwrap().send(job).ok();
 }
 
 #[cfg(test)]

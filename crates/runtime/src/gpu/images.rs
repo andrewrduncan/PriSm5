@@ -25392,7 +25392,8 @@ impl Images {
     /// (mip 0, layer 0) to `<dir>/<name>.png`; its description.
     pub fn dump_one(&mut self, base: u64, dir: &std::path::Path, name: &str) -> Result<String, String> {
         // A depth surface: its depth as R32 floats (`<name>.raw`).
-        if let Some(k) = self.map.values().filter(|i| i.key.base == base && is_depth(i.key.format)).max_by_key(|i| i.gpu_written).map(|i| i.key) {
+        if let Some(k) = self.map.values().filter(|i| i.key.base == base && is_depth(i.key.format)).max_by_key(|i| (i.gpu_written, i.used.get())).map(|i| i.key) {
+            // (The one in use: a title that changes its render size leaves others there.)
             // (Also when the color images there were never written by the GPU: a depth
             // surface's R32F alias the cache keeps apart.)
             let only_depth = self.map.values().all(|i| i.key.base != base || is_depth(i.key.format));

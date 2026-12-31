@@ -1493,6 +1493,13 @@ fn zero_stats() -> Zeros {
     *ON.get_or_init(|| zeros_of(std::env::var("DS_CAPTURE_ZEROS").ok().as_deref()))
 }
 
+/// `DS_CAPTURE_ARGS=1`: indirect draws list the arguments of all their draws, not the first eight
+/// (their memory is another list's by the end of the frame).
+pub fn all_args() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CAPTURE_ARGS").ok().as_deref() == Some("1"))
+}
+
 /// `DS_CAPTURE_TABLES=1`: the draws of `DS_CAPTURE_DRAWS` tell of each image of their image tables
 /// what they tell of the images bound one by one (its image here, its guest data, whether the two
 /// are equal), with its T#: a table's entries were only listed.

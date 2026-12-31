@@ -641,9 +641,36 @@ pub fn writes_memory(words: &[u32]) -> bool {
 /// The module without its writes to memory by address (stores, and atomics, whose results become
 /// their operands). None: it has none, or it writes in other ways too.
 pub fn without_address_writes(words: &[u32]) -> Option<Vec<u32>> {
+    without_writes(words, &[rspirv::spirv::StorageClass::PhysicalStorageBuffer])
+}
+
+/// The module without any of its writes to buffers, for one whose writes are all the emulator's: as
+/// `without_address_writes`, storage buffers' too.
+pub fn without_own_writes(words: &[u32]) -> Option<Vec<u32>> {
     use rspirv::spirv::StorageClass;
+    without_writes(words, &[StorageClass::PhysicalStorageBuffer, StorageClass::StorageBuffer])
+}
+
+/// Whether a pixel stage has its tests before it runs, or gives its own depth.
+pub fn tests_early_or_gives_depth(words: &[u32]) -> bool {
+    use rspirv::spirv::ExecutionMode;
+    instructions(words).any(|(_, op, i)| op == Op::ExecutionMode as u32 && [ExecutionMode::EarlyFragmentTests as u32, ExecutionMode::DepthReplacing as u32].contains(&i[2]))
+}
+
+/// A pixel stage with its depth and stencil tests before it runs.
+pub fn with_early_tests(words: &[u32]) -> Vec<u32> {
+    let mut out = words.to_vec();
+    // (Execution modes follow the entry points.)
+    if let Some((at, _, i)) = instructions(words).filter(|(_, op, _)| *op == Op::EntryPoint as u32).last() {
+        let mode = [3 << 16 | Op::ExecutionMode as u32, i[2], rspirv::spirv::ExecutionMode::EarlyFragmentTests as u32];
+        out.splice(at + i.len()..at + i.len(), mode);
+    }
+    out
+}
+
+fn without_writes(words: &[u32], classes: &[rspirv::spirv::StorageClass]) -> Option<Vec<u32>> {
     let types: std::collections::HashSet<u32> =
-        instructions(words).filter(|(_, op, i)| *op == Op::TypePointer as u32 && i[2] == StorageClass::PhysicalStorageBuffer as u32).map(|(_, _, i)| i[1]).collect();
+        instructions(words).filter(|(_, op, i)| *op == Op::TypePointer as u32 && classes.iter().any(|c| i[2] == *c as u32)).map(|(_, _, i)| i[1]).collect();
     let pointers: std::collections::HashSet<u32> = instructions(words).filter(|(_, _, i)| i.len() > 2 && types.contains(&i[1])).map(|(_, _, i)| i[2]).collect();
     let mut out = words.get(..5)?.to_vec();
     let mut found = false;
