@@ -16066,6 +16066,26 @@ mod own_narrow_tests {
     }
 }
 
+/// Labels written by the GPU whose packet writes the L2 back (the title's CPU may read results
+/// behind them): [with working copies of written buffers not merged back yet, those copies, labels
+/// that had them merged first (`tune label_merges`)].
+pub(super) static LABELS_OPEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// While set every merge of a working copy is refused (`Exec::merge_set`), and how many were.
+#[cfg(test)]
+pub(super) static REFUSE_MERGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(super) static MERGES_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Status line: `LABELS_OPEN`.
+pub fn labels_open_line() -> String {
+    let c = LABELS_OPEN.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if c[0] == 0 {
+        return String::new();
+    }
+    format!("    labels behind results still in working copies: {} ({} copies), merged before the label (`tune label_merges`) {}\n", c[0], c[1], c[2])
+}
+
 /// Status line: `OWN_NARROW`.
 pub fn own_narrow_line() -> String {
     let c = OWN_NARROW.each_ref().map(|c| c.load(Ordering::Relaxed));
@@ -21438,6 +21458,9 @@ pub struct Exec {
     job_unknown: Vec<u64>,
     job_reports: std::collections::VecDeque<(Vec<(u64, u64)>, String)>,
     since_draws: bool,
+    /// The end-of-pipe label about to be written is one the title's CPU may read results behind
+    /// (`tune label_merges`; `Cp::release_mem`).
+    pub(super) label_for_cpu: bool,
     /// The batch's barrier segments so far (`seg_stamps`).
     segs: Vec<SegMark>,
     /// The record the next segment mark ends (a write-back's: `SegMark::wb`)
@@ -23280,6 +23303,7 @@ impl Exec {
                 job_unknown: Vec::new(),
                 job_reports: Default::default(),
                 since_draws: false,
+                label_for_cpu: false,
                 segs: Vec::new(),
                 seg_wb: 0,
                 wb_counted: 0,
@@ -30552,6 +30576,22 @@ impl Exec {
             },
             CpData::Gds(off) => Some((fixed().gds, off)),
         };
+        // (`tune label_merges`: what the work before the label wrote into working copies goes to
+        // guest memory before the label does. It went there at the batch's close, behind the
+        // label and all work recorded after it: a CPU that waits for the label and reads the
+        // result found the old one, `label_race`, every round, 2026-12-31.)
+        if self.label_for_cpu && !self.resident.is_empty() {
+            LABELS_OPEN[0].fetch_add(1, Ordering::Relaxed);
+            LABELS_OPEN[1].fetch_add(self.resident.len() as u64, Ordering::Relaxed);
+            if super::tune::label_merges() {
+                LABELS_OPEN[2].fetch_add(1, Ordering::Relaxed);
+                if let Err(e) = self.flush_resident(None) {
+                    // (Nothing in it fails today: a merge that cannot be recorded is a whole copy.)
+                    self.report(format!("shadows before a label: {e}"));
+                    return false;
+                }
+            }
+        }
         self.gpu_writes_open = true;
         if hal::labels_on() {
             let l = format!("{} cp write", self.name);
@@ -30934,6 +30974,11 @@ impl Exec {
         if !self.resident.iter().any(hit) {
             return Ok(());
         }
+        // (A merge that cannot be made or recorded becomes a copy of the whole working copy, as with
+        // `DS_SHADOW_MERGE=0`: it needs no pipeline and no descriptors, so the results reach guest
+        // memory behind this in any case, at the price that words the CPU changed meanwhile are
+        // written over. Dropped, they never came, and a label behind them was seen all the same.)
+        let merge = if shadow_merge() { merge_pipe().map_err(|e| self.report(format!("merge of working copies, copied whole instead: {e}"))).ok() } else { None };
         let (flush, keep): (Vec<Shadow>, Vec<Shadow>) = std::mem::take(&mut self.resident).into_iter().partition(hit);
         self.resident = keep;
         let n = flush.len();
@@ -30944,7 +30989,6 @@ impl Exec {
         // The dispatches' writes to the working copies come first.
         self.end_rendering_then_barrier();
         hal::checkpoint(self.cmd(), hal::mark::SHADOW_OUT, 0);
-        let merge = if shadow_merge() { Some(merge_pipe()?) } else { None };
         // Diagnosis (`tune skip_copies 2`): the merges left out (timing only).
         // 16/32/64: only those of windows of at least 1 MiB / 256 KiB to 1 MiB
         // / under 256 KiB.
@@ -30982,9 +31026,15 @@ impl Exec {
             // stores cost without changing what later work reads.
             let again = asked(65536).then(spread).flatten().or_else(|| asked(32768).then_some(dst));
             for dst in std::iter::once(dst).chain(again) {
-                match merge {
-                    Some(m) => {
-                        let set = self.alloc_set(m.set_layout)?;
+                let set = merge.and_then(|m| match self.merge_set(m.set_layout) {
+                    Ok(set) => Some((m, set)),
+                    Err(e) => {
+                        self.report(format!("merge of a working copy, copied whole instead: {e}"));
+                        None
+                    }
+                });
+                match set {
+                    Some((m, set)) => {
                         let infos = [
                             hal::BufferRange { buffer: self.shadow(), offset: sh.shadow_off, range: sh.range },
                             hal::BufferRange { buffer: self.shadow(), offset: sh.pristine_off, range: sh.range },
@@ -34112,6 +34162,16 @@ impl Exec {
             }
             bound.window = Some(wb);
         }
+    }
+
+    /// `alloc_set` for a merge of `flush_resident`.
+    fn merge_set(&mut self, layout: hal::BindLayout) -> Result<hal::DescSet, String> {
+        #[cfg(test)]
+        if REFUSE_MERGES.load(Ordering::Relaxed) {
+            MERGES_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return Err("refused by the test".into());
+        }
+        self.alloc_set(layout)
     }
 
     fn alloc_set(&mut self, layout: hal::BindLayout) -> Result<hal::DescSet, String> {

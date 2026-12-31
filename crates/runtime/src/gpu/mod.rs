@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 342] = [
+    static ALL: [Tunable; 343] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -400,6 +400,7 @@ pub mod tune {
         Tunable { name: "keep_parts", env: "DS_KEEP_PARTS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "split_by_card", env: "DS_SPLIT_BY_CARD", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_words", env: "DS_CLEAR_WORDS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "label_merges", env: "DS_LABEL_MERGES", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1908,6 +1909,16 @@ pub mod tune {
     }
 
     const RING_STOCK: usize = 329;
+    const LABEL_MERGES: usize = 342;
+
+    /// A label the GPU writes whose packet writes the L2 back comes after the merge of the working
+    /// copies written before it (`Exec::gpu_cp_store`). 0: they are merged when their batch closes,
+    /// behind the label, and a CPU that waits for it can read the old result. Not measurable in
+    /// GTA VI at the still boat (-0.14 ms a frame, two standard errors 0.48, 2026-12-31). Live.
+    #[inline]
+    pub fn label_merges() -> bool {
+        get(LABEL_MERGES) != 0
+    }
 
     /// How many data rings of 512 KiB are taken from the driver at the start for the batch slots to
     /// come (`segreserve`); a slot made then has one of them and not 2 MiB asked for in play. On
@@ -2316,6 +2327,7 @@ pub mod tune {
         assert_eq!(ALL[KEEP_PARTS].name, "keep_parts");
         assert_eq!(ALL[SPLIT_BY_CARD].name, "split_by_card");
         assert_eq!(ALL[CLEAR_WORDS].name, "clear_words");
+        assert_eq!(ALL[LABEL_MERGES].name, "label_merges");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -5940,7 +5952,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     if capped != 0 {
         s.push_str(&format!("    buffers whose count from memory was past belief, bound with 64 MiB (`tune count_cap`): {capped}\n"));
     }
-    s.push_str(&exec::own_narrow_line()); s.push_str(&exec::draw_args_line()); s.push_str(&exec::draw::strips_line());
+    s.push_str(&exec::own_narrow_line()); s.push_str(&exec::labels_open_line()); s.push_str(&exec::draw_args_line()); s.push_str(&exec::draw::strips_line());
     s.push_str(&cp::cond_narrow_line());
     s.push_str(&cp::pred_line());
     s.push_str(&shaders::r128_line());
@@ -5983,6 +5995,9 @@ pub mod framegen;
 
 #[cfg(all(test, gpu_vulkan))]
 mod indirect_buffer_tests;
+
+#[cfg(all(test, gpu_vulkan))]
+mod label_race;
 
 #[cfg(all(test, gpu_vulkan))]
 mod relative_register_tests;
