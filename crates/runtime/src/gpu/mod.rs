@@ -375,7 +375,7 @@ pub mod tune {
         Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "live_memo", env: "DS_LIVE_MEMO", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "bind_split", env: "DS_BIND_SPLIT", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_learned", env: "DS_LEAN_LEARNED", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_ahead", env: "DS_TABLE_AHEAD", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "list_memo", env: "DS_LIST_MEMO", default: 1, value: AtomicU64::new(UNSET) },

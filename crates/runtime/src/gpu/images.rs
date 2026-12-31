@@ -33642,7 +33642,7 @@ fn race_key_lists() {
         all.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
         println!("SHARED {threads} threads, {own} lists, {moved} addresses: own lists {:.0} ns a stage, shared {:.0} (medians), shared shorter in {won} of 12", all[0][6], all[1][6]);
     }
-    super::tune::set("key_lists", 1);
+    super::tune::set("key_lists", 3);
 }
 
 /// `written_after_clears` with `tune order_stamps`: the image under the key now is noted, also after
