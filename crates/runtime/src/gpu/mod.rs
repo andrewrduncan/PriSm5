@@ -273,7 +273,7 @@ pub mod tune {
         Tunable { name: "mirror_still", env: "DS_MIRROR_STILL", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "noop_ps", env: "DS_NOOP_PS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_chunk", env: "DS_PAR_CHUNK", default: 16, value: AtomicU64::new(UNSET) },
-        Tunable { name: "par_wake", env: "DS_PAR_WAKE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_wake", env: "DS_PAR_WAKE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_hold_run", env: "DS_SUBMIT_HOLD_RUN", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_cut", env: "DS_PAR_CUT", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "gfx_handshakes", env: "DS_GFX_HANDSHAKES", default: 0, value: AtomicU64::new(UNSET) },
@@ -617,6 +617,8 @@ pub mod tune {
     /// whose chunk's turn came, each on a word of its own, and the command processor only for
     /// a chunk it has to act on (one that stopped, or the run's last). 0: every step wakes all
     /// the run's waiters through its condition variable, one after another. Read once a run.
+    /// Raced alone 2026-12-31 (16 logical processors, 9 threads, no card): a run takes 0.1 to 3 %
+    /// less, shorter in 127 of 128 blocks; the default since.
     #[inline]
     pub fn par_wake() -> bool {
         get(PAR_WAKE) != 0
