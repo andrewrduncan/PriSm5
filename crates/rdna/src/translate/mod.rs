@@ -3662,9 +3662,19 @@ impl<'a> T<'a> {
         ok(self.b.store(self.scc, v, None, []))
     }
 
+    /// A vertex stage run as the API's vertex shader, whose lanes read their own values where the
+    /// program asks for one of the wave's ([`vs_first_lane_own`]).
+    pub(crate) fn vs_own_lane(&self) -> bool {
+        self.spec.stage == Stage::Vertex && !self.spec.ngg_mesh && vs_first_lane_own()
+    }
+
     /// `x` reduced by `op` over the subgroup's invocations present ([`WavePlan`]).
     pub(crate) fn subgroup_reduce(&mut self, op: crate::wavered::RedOp, x: Word) -> R<Word> {
         use crate::wavered::RedOp;
+        // (A vertex stage: each lane a wave of its own, as its first-lane reads, `wave_read_first`.)
+        if self.vs_own_lane() {
+            return Ok(x);
+        }
         self.b.capability(Capability::GroupNonUniform);
         self.b.capability(Capability::GroupNonUniformArithmetic);
         let sg = self.u(spirv::Scope::Subgroup as u32);
@@ -4460,7 +4470,7 @@ impl<'a> T<'a> {
         // body parts or vanished (with it 3 launches of 3 whole, without 0 of 2, 2026-12-23). (A
         // mesh stage's workgroup is the console's wave: exact as it is.) Counted
         // (`VS_OWN_LANE_SITES`) and named per site; `DS_VS_FIRST_LANE=subgroup`: as before.
-        if self.spec.stage == Stage::Vertex && !self.spec.ngg_mesh && vs_first_lane_own() {
+        if self.vs_own_lane() {
             VS_OWN_LANE_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // (Named per site, program and pc in its translation's warnings: a title that reads
             // a first lane to share a value it computed differently per lane would read its own.)
@@ -6595,7 +6605,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // read 0 there, where the hardware's lanes outside EXEC give the operation's identity: a
     // minimum walked to its end found 0 forever (the light lists of Ghost of Yotei and, in waves
     // of 32, Marvel's Wolverine: tiles of a face left black by the loop watchdog).
-    if spec.stage == Stage::Fragment && (tr.wave_sg || !spec.wave64) {
+    // Vertex stages: a minimum is the lane's own value. Its steps read lanes 31 and 63, which a
+    // subgroup of the driver's packing does not have: Black Flag's depth of plants walks each
+    // vertex's list by the wave's least entry, which was never one of its own, so every vertex
+    // ran to the loop watchdog (2 s a frame).
+    let own = tr.vs_own_lane();
+    if own || spec.stage == Stage::Fragment && (tr.wave_sg || !spec.wave64) {
         let secs: Vec<_> = crate::wavered::find(code, spec.wave64).into_iter().filter(|s| crate::wavered::partials_dead(code, s) && result_scc_ok(code, s)).collect();
         let pt = tr.b.type_pointer(None, StorageClass::Private, tr.t.u32);
         for sec in &secs {
@@ -6604,7 +6619,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
             let scc = crate::uniform::writes_scc(&code[sec.result]);
             tr.wave_red.insert(code[sec.result].pc, WaveRed::Result { dst: sec.dst, var, scc: scc && matches!(code[sec.result].base_name(), Some("s_or_b32" | "s_and_b32" | "s_xor_b32")) });
         }
-        if !secs.is_empty() {
+        if own && !secs.is_empty() {
+            tr.warn(format!("vertex stage: {} whole-wave reduction(s) as the lane's own value", secs.len()));
+        } else if !secs.is_empty() {
             tr.warn(format!("fragment program in subgroups of {}: {} whole-wave reduction(s) as subgroup reductions", if spec.wave64 { 64 } else { 32 }, secs.len()));
         }
     }
@@ -16227,6 +16244,29 @@ pub(crate) mod tests {
             i += ((out.spirv[i] >> 16) as usize).max(1);
         }
         assert_eq!(mins, 1, "{:?}", out.warnings);
+    }
+
+    /// A vertex stage's whole-wave minimum is the lane's own value, as its first-lane reads: no
+    /// subgroup operation, no lane read. With `DS_VS_FIRST_LANE=subgroup`: the subgroup's.
+    #[test]
+    fn a_vertex_stages_whole_wave_minimum_is_the_lanes_own_value() {
+        let code = crate::decode_program(&crate::wavered::tests::MIN32).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.user_sgprs = 8;
+        spec.user_base = 8;
+        spec.wave64 = false;
+        let with = |own: bool| {
+            VS_FIRST_LANE_TEST.with(|c| c.set(Some(own)));
+            let o = translate(&code, &plan, &spec);
+            VS_FIRST_LANE_TEST.with(|c| c.set(None));
+            o.unwrap()
+        };
+        let own = with(true);
+        spirv_val(&own.spirv).unwrap();
+        assert!(own.warnings.iter().any(|w| w.contains("1 whole-wave reduction(s) as the lane's own value")), "{:?}", own.warnings);
+        assert!(!with(false).warnings.iter().any(|w| w.contains("own value")));
     }
 
     #[test]

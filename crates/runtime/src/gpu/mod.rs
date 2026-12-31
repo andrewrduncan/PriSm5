@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 346] = [
+    static ALL: [Tunable; 347] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -353,7 +353,7 @@ pub mod tune {
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "hole_rebuild", env: "DS_HOLE_REBUILD", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_294", env: "DS_RESERVED_294", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "index_room", env: "DS_INDEX_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "seam_note", env: "DS_SEAM_NOTE", default: 1, value: AtomicU64::new(UNSET) },
@@ -404,6 +404,7 @@ pub mod tune {
         Tunable { name: "stencil_sides", env: "DS_STENCIL_SIDES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_base", env: "DS_TABLE_BASE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "pause_direct", env: "DS_PAUSE_DIRECT", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "first_sample", env: "DS_FIRST_SAMPLE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -466,6 +467,14 @@ pub mod tune {
     #[inline]
     pub fn draw_args_gpu() -> bool {
         get(DRAW_ARGS_GPU) != 0
+    }
+
+    /// A draw whose record the GPU reads binds its index buffer as far as the title has mapped it
+    /// (`exec::index_room`; 0: by its stated size, and the draw is lost when that goes past the
+    /// mapping: Black Flag states 512 MiB for a pool of 256, and Edward's face was missing in some
+    /// close-ups, 2026-12-31).
+    pub fn index_room() -> bool {
+        get(295) != 0
     }
 
     /// Indirect records outside the mirror are read from their producer's published buffer
@@ -1466,6 +1475,16 @@ pub mod tune {
 
     const MSAA_REAL: usize = 310;
 
+    /// A draw that runs its pixel program once a sample, into targets kept single-sampled, is drawn
+    /// as its first sample: at that sample's place in the pixel (`exec::draw::first_sample_at`).
+    /// 0: at the pixel's centre, as before 2026-12-31. Live.
+    #[inline]
+    pub fn first_sample() -> bool {
+        get(FIRST_SAMPLE) != 0
+    }
+
+    const FIRST_SAMPLE: usize = 346;
+
     /// Metal: less waiting between passes (bits): 1 a pass's geometry stages wait for compute work
     /// and shader writes by a fence, not for the pixels of the passes before it; 2 labels are
     /// written together at the next compute encoder or the command buffer's end, not each in an
@@ -2441,6 +2460,7 @@ pub mod tune {
         assert_eq!(ALL[SINGLE_TARGETS].name, "single_targets");
         assert_eq!(ALL[OWN_IN_PLACE].name, "own_in_place");
         assert_eq!(ALL[MSAA_REAL].name, "msaa_real");
+        assert_eq!(ALL[FIRST_SAMPLE].name, "first_sample");
     }
 
     #[cfg(test)]

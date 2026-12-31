@@ -147,8 +147,9 @@ struct Tables {
     /// A table's number (its place in `all`, from 1) by plan and resource.
     by: super::fx::Map<(u64, u32), u32>,
     all: Vec<Table>,
-    /// Slots holding a note that could not be used.
-    idle: Vec<u32>,
+    /// Notes that could not be used, by slot: (table's number, offset). Left where they are, their
+    /// lanes do not write them again; another note in the slot is taken as any is.
+    idle: super::fx::Map<u32, (u32, u32)>,
     idle_since: Option<Instant>,
 }
 
@@ -345,8 +346,11 @@ pub fn collect() {
     let now = Instant::now();
     if t.idle_since.is_some_and(|s| now.duration_since(s) >= AGE) {
         t.idle_since = None;
-        for s in t.idle.drain(..) {
-            word(2 + 2 * s).store(0, Ordering::Release);
+        for (s, note) in t.idle.drain() {
+            // (Another note that came since stays: it is still to be taken.)
+            if (word(2 + 2 * s).load(Ordering::Acquire), word(3 + 2 * s).load(Ordering::Acquire)) == note {
+                word(2 + 2 * s).store(0, Ordering::Release);
+            }
         }
     }
     if !new {
@@ -354,7 +358,10 @@ pub fn collect() {
     }
     for s in 0..MISSED_SLOTS {
         let (n, off) = (word(2 + 2 * s).load(Ordering::Acquire), word(3 + 2 * s).load(Ordering::Acquire));
-        if n == 0 || t.idle.contains(&s) {
+        // (Only the note that could not be used is passed over. With its slot passed over, what a
+        // full table asked for in vain hid another table's note for `AGE`: Black Flag's rocks were
+        // black for seconds, their material's table having room.)
+        if n == 0 || t.idle.get(&s) == Some(&(n, off)) {
             continue;
         }
         // (Halves of two notes: the next lane that misses its entry writes it again.)
@@ -380,10 +387,16 @@ pub fn collect() {
             // frame is never seen: a texture that stays black for as long as the view stands still.)
             off as u64 + 32 <= e.room && (names_texture(at) || e.spare() && super::cp::guest_readable(at, 32)) && e.add(off.wrapping_sub(near), now)
         };
+        if whole && traced() {
+            let e = &t.all[place(n)];
+            let at = e.base + off as u64;
+            let what = if learned { "learned" } else if !names_texture(at) { "no texture there" } else { "no room" };
+            crate::info!("tablelearn: table {} ({} entries) offset {off:#x} slot {s}: {what}; {} slots idle", place(n), e.at.len(), t.idle.len());
+        }
         if learned || !whole {
             word(2 + 2 * s).store(0, Ordering::Release);
         } else {
-            t.idle.push(s);
+            t.idle.insert(s, (n, off));
             t.idle_since.get_or_insert(now);
         }
         if learned && STATS[0].fetch_add(1, Ordering::Relaxed) == 0 {
@@ -393,6 +406,12 @@ pub fn collect() {
             STATS[1].fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// `DS_TRACE_TABLELEARN=1`: every note taken is logged with what became of it.
+fn traced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TRACE_TABLELEARN").ok().as_deref() == Some("1"))
 }
 
 /// Whether a usable T# lies at `a`.
@@ -547,6 +566,7 @@ mod tests {
         assert_eq!(watch(id, 0x8011_9013_d00), w);
         let (l, ..) = list(id, 0x1000, 1 << 20, None, (0, |_| None), 0);
         assert!(l != w && is_watched(w) && !is_watched(l));
+        let _alone = NOTED.lock();
         let mut notes = vec![0u32; MISSED_DWORDS as usize];
         set_notes(notes.as_mut_ptr());
         let off = 0x4520;
@@ -564,6 +584,46 @@ mod tests {
         assert!(g.as_ref().unwrap().all[w as usize - 1].at.is_empty());
         drop(g);
         assert!(line().contains("0x80119013d00"), "{}", line());
+    }
+
+    /// The tests that have `collect` read notes of their own, one at a time.
+    static NOTED: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    /// A note a full table cannot use is passed over where it stands, but not another table's in
+    /// the same slot: that one is taken at once, also when the first one's time is up meanwhile.
+    #[test]
+    fn a_refused_note_does_not_hide_anothers() {
+        let (full, ..) = list((0x7E57_0003, 1), 0x1000, 1 << 20, None, (9000, |_| None), 0);
+        for k in 0..KEPT as u32 {
+            assert!(TABLES.lock().as_mut().unwrap().all[place(full)].add(k * 32, Instant::now()));
+        }
+        let w = watch((0x7E57_0003, 2), 0x7E57_0003_00);
+        let off = 9000 * 32;
+        let slot = missed_slot(full, off);
+        let other = (0..).map(|k| k * 32).find(|&o| missed_slot(w, o) == slot).unwrap();
+        let _alone = NOTED.lock();
+        let mut notes = vec![0u32; MISSED_DWORDS as usize];
+        let p = notes.as_mut_ptr();
+        set_notes(p);
+        let at = |k: u32| unsafe { &*(p.add(k as usize) as *const AtomicU32) };
+        let note = |n: u32, o: u32| {
+            at(2 + 2 * slot).store(n, Ordering::Release);
+            at(3 + 2 * slot).store(o, Ordering::Release);
+            at(0).store(1, Ordering::Release);
+            collect();
+            at(2 + 2 * slot).load(Ordering::Acquire)
+        };
+        let parked = || TABLES.lock().as_ref().unwrap().idle.get(&slot).copied();
+        assert_eq!((note(full, off), parked()), (full, Some((full, off))));
+        assert_eq!(note(full, off), full);
+        assert_eq!(note(w, other), 0);
+        // (Its time up, and the other's note come in the same turn.)
+        assert_eq!(note(full, off), full);
+        TABLES.lock().as_mut().unwrap().idle_since = Instant::now().checked_sub(AGE);
+        let before = STATS[2].load(Ordering::Relaxed);
+        assert_eq!(note(w, other), 0);
+        assert!(STATS[2].load(Ordering::Relaxed) > before && parked().is_none());
+        set_notes(std::ptr::null_mut());
     }
 
     /// A ring of descriptors: what one draw's base was seen to be followed by is bound behind every

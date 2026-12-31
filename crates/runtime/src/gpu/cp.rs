@@ -9489,13 +9489,17 @@ impl Cp {
                         let slot = self.instance_offset_loc();
                         let mut refused = self.args_refused(locations, slot);
                         if refused == 0 {
-                            let size = if indexed { self.index_size().filter(|_| self.index_count != 0) } else { Some(0) };
+                            // (Its index size, and how many indices it may take: `exec::index_room`.)
+                            let size = if indexed {
+                                self.index_size().filter(|_| self.index_count != 0).and_then(|sz| Some((sz, super::exec::index_room(self.index_base, sz, self.index_count)?)))
+                            } else {
+                                Some((0, 3))
+                            };
                             refused = 4;
-                            if let Some(sz) = size {
+                            if let Some((sz, count)) = size {
                                 refused = 5;
                                 if self.exec.as_mut().is_some_and(|e| e.args_pending(a, if indexed { 20 } else { 16 })) {
                                     let index = indexed.then_some((self.index_base, sz));
-                                    let count = if indexed { self.index_count } else { 3 };
                                     let base_inst = (slot != 0).then(|| (slot - 0x8C) as u16);
                                     let args = super::exec::DrawArgs { count, instances: 1, index, base_vertex: Some(0), first_instance: 0, base_inst, gpu: Some(a) };
                                     if base_inst.is_none() && !self.exec.as_ref().is_some_and(|e| e.buffer_args_for(a)) {

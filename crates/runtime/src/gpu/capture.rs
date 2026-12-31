@@ -1289,7 +1289,18 @@ pub fn draw(cp: &Cp, what: &str) {
                     let _ = writeln!(s, "      {name} {l}");
                 }
                 if super::exec::enabled() {
+                    let tables = dumps_env().is_some_and(|(a, b)| table_images() && (a..=b).contains(&c.events));
                     for r in p.resources.iter() {
+                        if let (super::shaders::Resolved::ImageTable(e), true) = (r, tables) {
+                            for t in e.iter().flatten() {
+                                let d = super::images::with(|im| {
+                                    let guest = c.looked_at.text(*t, c.events, || im.describe_guest(t));
+                                    let card = c.read_back.text(*t, c.events, || im.gpu_zero_stats(t).map_or(String::new(), |z| format!("; {z}")));
+                                    im.describe_cached(t) + &guest + &card
+                                });
+                                let _ = writeln!(s, "      {name} table image {:#x} {}x{} f{} levels {}..{} min_lod {:.2} {:08x?}: {d}", t.base, t.width, t.height, t.format, t.base_level, t.last_level, t.min_lod as f32 / 256.0, t.raw);
+                            }
+                        }
                         if let super::shaders::Resolved::Image(t) = r {
                             let begun = std::time::Instant::now();
                             let d = super::images::with(|im| {
@@ -1415,6 +1426,9 @@ pub fn draw(cp: &Cp, what: &str) {
     );
     let inputs: Vec<String> = (0..(ctx(0x286D8) & 0x3F).min(8)).map(|n| format!("{:#x}", ctx(0x28644 + 4 * n))).collect();
     let _ = writeln!(s, "    ps_in_control {:#x} input_cntl [{}] z_format {:#x}", ctx(0x286D8), inputs.join(" "), ctx(0x28710));
+    if ctx(0x28BE0) & 7 != 0 {
+        let _ = writeln!(s, "    samples: mode1 {:#x} eqaa {:#x} locs {:#010x}", ctx(0x28A4C), ctx(0x28804), ctx(0x28BF8));
+    }
     // Raster, depth/stencil and blend state.
     let blends: Vec<String> = (0..8u32).filter(|i| (mask >> (4 * i)) & 0xF != 0).map(|i| format!("{i}:{:#x}", ctx(0x28780 + 4 * i))).collect();
     let _ = writeln!(
@@ -1477,6 +1491,14 @@ pub fn packet(cp: &Cp, what: &str) {
 fn zero_stats() -> Zeros {
     static ON: std::sync::OnceLock<Zeros> = std::sync::OnceLock::new();
     *ON.get_or_init(|| zeros_of(std::env::var("DS_CAPTURE_ZEROS").ok().as_deref()))
+}
+
+/// `DS_CAPTURE_TABLES=1`: the draws of `DS_CAPTURE_DRAWS` tell of each image of their image tables
+/// what they tell of the images bound one by one (its image here, its guest data, whether the two
+/// are equal), with its T#: a table's entries were only listed.
+fn table_images() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CAPTURE_TABLES").ok().as_deref() == Some("1"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
