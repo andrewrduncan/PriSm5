@@ -387,7 +387,7 @@ pub mod tune {
         Tunable { name: "order_stamps", env: "DS_ORDER_STAMPS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "whole_runs", env: "DS_WHOLE_RUNS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ray_walk", env: "DS_RAY_WALK", default: 3, value: AtomicU64::new(UNSET) },
-        Tunable { name: "ring_stock", env: "DS_RING_STOCK", default: if cfg!(target_os = "linux") { 448 } else { 0 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "ring_stock", env: "DS_RING_STOCK", default: if cfg!(any(target_os = "linux", windows)) { 448 } else { 0 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "linear_memory", env: "DS_LINEAR_MEMORY", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_targets", env: "DS_SINGLE_TARGETS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "own_in_place", env: "DS_OWN_IN_PLACE", default: 1, value: AtomicU64::new(UNSET) },
@@ -1870,8 +1870,9 @@ pub mod tune {
     const RING_STOCK: usize = 329;
 
     /// How many data rings of 512 KiB are taken from the driver at the start for the batch slots to
-    /// come (`segreserve`); a slot made then has one of them and not 2 MiB asked for in play. 0 (the
-    /// default outside Linux): as before. Live: it counts for slots made from then on, each keeps the ring it has.
+    /// come (`segreserve`); a slot made then has one of them and not 2 MiB asked for in play. On
+    /// Windows (the default there since 2026-12-31) about 0.4 GiB less of its commit. 0 (the default
+    /// elsewhere): as before. Live: it counts for slots made from then on, each keeps the ring it has.
     #[inline]
     pub fn ring_stock() -> u64 {
         get(RING_STOCK)

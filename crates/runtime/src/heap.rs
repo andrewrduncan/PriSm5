@@ -91,7 +91,7 @@ fn decide() -> u8 {
         }
         let m = if env_is_system() || for_range { SYSTEM } else { MIMALLOC };
         #[cfg(windows)]
-        if m == MIMALLOC && crate::mem::env_is("DS_HEAP_ON_DEMAND", "1") {
+        if m == MIMALLOC && !crate::mem::env_is("DS_HEAP_ON_DEMAND", "0") {
             commit_on_demand();
         }
         MODE.store(m, Ordering::Release);
@@ -106,10 +106,12 @@ fn decide() -> u8 {
     }
 }
 
-/// `DS_HEAP_ON_DEMAND=1`: mimalloc commits its pages piece by piece as blocks are taken from them,
-/// before its first allocation. By default it commits each whole (64 KiB, 512 KiB or 4 MiB, one or
-/// more for every block size of every thread): in GTA VI it held 6.9 GiB of Windows' commit with
-/// 2.5 GiB in live blocks (2026-12-31).
+/// mimalloc commits its pages piece by piece as blocks are taken from them; set before its first
+/// allocation. `DS_HEAP_ON_DEMAND=0`: each whole, as it does by itself (64 KiB, 512 KiB or 4 MiB, one
+/// or more for every block size of every thread). Measured 2026-12-31 in a large game: 4.2 GiB of
+/// Windows' commit instead of 6.9 for 2.5 GiB in live blocks. The price: a block freed and taken
+/// anew costs about 8 ns more (70.8 to 78.6 with 16 threads, slower in 9 of 10 pairs); a frame of
+/// that game showed no loss (slower in 5 of 12 pairs of 8 s).
 #[cfg(windows)]
 fn commit_on_demand() {
     unsafe extern "C" {
@@ -137,7 +139,7 @@ pub fn name() -> &'static str {
     match MODE.load(Ordering::Acquire) {
         SYSTEM if SYSTEM_FOR_RANGE.load(Ordering::Relaxed) => "Windows heap (the guest range was held at the first allocation, reserved later: slower)",
         SYSTEM => "Windows heap (DS_ALLOC=system)",
-        _ if ON_DEMAND.load(Ordering::Relaxed) => "mimalloc (its pages committed as used, DS_HEAP_ON_DEMAND=1)",
+        _ if ON_DEMAND.load(Ordering::Relaxed) => "mimalloc (its pages committed as used; DS_HEAP_ON_DEMAND=0: whole)",
         _ => "mimalloc",
     }
 }
