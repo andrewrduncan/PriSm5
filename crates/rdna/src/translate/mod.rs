@@ -1165,17 +1165,16 @@ thread_local! {
     static VS_REDUCTIONS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// A vertex stage's whole-wave reductions are the lane's own value too (with [`vs_first_lane_own`]).
-/// Right where the program only walks a list by the wave's least entry (Black Flag's plants), wrong
-/// where the reduction itself reaches an export: no proof tells the two apart yet (review of PR
-/// #101, 2026-12-31). So on by default on macOS alone, where that title needs it;
-/// `DS_VS_REDUCTIONS=own` or `=steps` elsewhere and there.
+/// A vertex stage's MinU is its own head only for a proved bounded, independent list walk
+/// ([`crate::wavered::minimum_walks_list`]), with dead partials and no live result SCC. Other
+/// operations and unproved uses retain their steps. On by default with [`vs_first_lane_own`];
+/// `DS_VS_REDUCTIONS=steps` disables it, `=own` enables it explicitly on any platform.
 pub fn vs_reductions_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     vs_first_lane_own() && VS_REDUCTIONS_TEST.with(|c| c.get()).unwrap_or_else(|| *ON.get_or_init(|| match std::env::var("DS_VS_REDUCTIONS").ok().as_deref() {
         Some("own") => true,
         Some("steps") => false,
-        _ => cfg!(target_os = "macos"),
+        _ => true,
     }))
 }
 
@@ -6624,7 +6623,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // read 0 there, where the hardware's lanes outside EXEC give the operation's identity: a
     // minimum walked to its end found 0 forever (the light lists of Ghost of Yotei and, in waves
     // of 32, Marvel's Wolverine: tiles of a face left black by the loop watchdog).
-    // Vertex stages: a minimum is the lane's own value. Its steps read lanes 31 and 63, which a
+    // Vertex stages: only a proved independent list's minimum is the lane's own head. Its
+    // steps read lanes 31 and 63, which a
     // subgroup of the driver's packing does not have: Black Flag's depth of plants walks each
     // vertex's list by the wave's least entry, which was never one of its own, so every vertex
     // ran to the loop watchdog (2 s a frame).
