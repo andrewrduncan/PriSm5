@@ -267,7 +267,7 @@ pub mod tune {
         Tunable { name: "learn_tables", env: "DS_LEARN_TABLES", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "open_lengths", env: "DS_OPEN_LENGTHS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "still_reads", env: "DS_STILL_READS", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "share_outside", env: "DS_SHARE_OUTSIDE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "share_outside", env: "DS_SHARE_OUTSIDE", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "gpu_clock", env: "DS_GPU_CLOCK", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "rt_hw", env: "DS_RT_HW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_still", env: "DS_MIRROR_STILL", default: 1, value: AtomicU64::new(UNSET) },
@@ -573,9 +573,10 @@ pub mod tune {
     /// (`precache::shares`); 2: buffers over `pre_max` too (`precache::big`). A title whose whole
     /// heap lies out there copied 116 MB a frame, 91% of it a range copied before in the same
     /// frame: shared, the card's time fell from 41.8 to 36.4 ms a frame, and from 64.2 to 55.1 in
-    /// a heavier view with the larger ones as well (one launch, switched live, 2026-12-24). Off:
-    /// in another launch the card's time fell by 9.6 ms a frame while the scene moved, but a still
-    /// view lost 5.1 ms a frame, not explained yet (2026-12-25).
+    /// a heavier view with the larger ones as well (one launch, switched live, 2026-12-24). On (1)
+    /// since 2026-12-31, with at most `precache::OUTSIDE_MIB` of video memory: a still view 2.35 ms
+    /// a frame faster in 10 of 10 pairs, a film 72.1 to 73.2 ms against 74.3; driving is not
+    /// settled. (Not measured on macOS: off there.)
     #[inline]
     pub fn share_outside() -> bool {
         get(SHARE_OUTSIDE) != 0
@@ -2295,7 +2296,7 @@ pub mod tune {
         assert_eq!(ALL[OPEN_LENGTHS].name, "open_lengths");
         assert_eq!(ALL[STILL_READS].name, "still_reads");
         assert_eq!(ALL[KEEP_READ].name, "keep_read");
-        assert_eq!(ALL[SHARE_OUTSIDE].name, "share_outside");
+        assert_eq!((ALL[SHARE_OUTSIDE].name, ALL[SHARE_OUTSIDE].default), ("share_outside", !cfg!(target_os = "macos") as u64));
         assert_eq!(ALL[GPU_CLOCK].name, "gpu_clock");
         assert_eq!(ALL[RT_HW].name, "rt_hw");
         assert_eq!(ALL[MIRROR_STILL].name, "mirror_still");
@@ -4461,6 +4462,7 @@ pub mod threadcpu;
 
 pub use prism_util::fx;
 
+mod non_guest;
 pub mod images;
 pub mod png;
 pub mod track;

@@ -9449,6 +9449,28 @@ fn writes_unbound(insts: &[rdna::Inst], plan: &Plan) -> bool {
     plan.resources.iter().any(|r| r.runtime && r.written) || !unbound_stores(insts, plan).is_empty()
 }
 
+/// Proven non-guest stores do not end sharing; uncertain or additional guest writes still do.
+#[test]
+fn a_bounded_flat_store_is_not_an_unlisted_guest_write() {
+    let code = rdna::decode_words(&[
+        0xbed4_0b81, // s_brev_b32 s84, 1
+        3579379720, 70647380, 1879048192,
+        3422699533, 402791167, 262272,
+        3698327552, 8193031, 0xbf81_0000,
+    ]).unwrap();
+    let plan = rdna::analysis::analyze(&code, 0, 0);
+    assert!(!writes_unbound(&code, &plan), "bounded local store must not end guest slots/copy sharing");
+    let mut uncertain = code.clone();
+    uncertain[0].w0 ^= 1; // lower clamp bound can be 0: guest addresses are possible
+    assert!(writes_unbound(&uncertain, &rdna::analysis::analyze(&uncertain, 0, 0)));
+    let mut mixed = code.clone();
+    let mut global = rdna::decode_words(&[0xdc70_8000, 0x007d_0200, 0xbf81_0000]).unwrap();
+    let end = mixed.pop().unwrap().pc;
+    for i in &mut global { i.pc += end; }
+    mixed.extend(global);
+    assert!(writes_unbound(&mixed, &rdna::analysis::analyze(&mixed, 0, 0)), "another global store retains the ban");
+}
+
 /// A call writes what its linked callee stores; one with no callee linked writes nothing.
 #[test]
 fn a_call_writes_what_its_linked_callee_stores() {
@@ -9491,10 +9513,11 @@ fn only_stores_at_computed_addresses_are_unbound_writes() {
 }
 
 /// The instructions that make a program `writes_unbound`: stores and atomics no binding of the
-/// plan lists (FLAT, and GLOBAL/MUBUF/MTBUF/SMEM without `inst_res`).
+/// plan lists (FLAT, and GLOBAL/MUBUF/MTBUF/SMEM without `inst_res`). A FLAT address proven
+/// outside guest memory is local or unmapped and cannot invalidate a guest copy or resident slot.
 fn unbound_stores<'a>(insts: &'a [rdna::Inst], plan: &Plan) -> Vec<&'a rdna::Inst> {
     use rdna::Enc;
-    insts
+    let mut stores: Vec<_> = insts
         .iter()
         .filter(|i| {
             let writes = i.name().is_none_or(|n| n.contains("_store") || n.contains("_atomic"));
@@ -9504,7 +9527,12 @@ fn unbound_stores<'a>(insts: &'a [rdna::Inst], plan: &Plan) -> Vec<&'a rdna::Ins
                 _ => false,
             }
         })
-        .collect()
+        .collect();
+    if stores.iter().any(|i| i.enc == Enc::Flat) {
+        let bounded = super::non_guest::bounded_stores(insts);
+        stores.retain(|i| i.enc != Enc::Flat || !bounded.contains(&i.pc));
+    }
+    stores
 }
 
 /// `DS_UNBOUND_DUMP=1` (diagnosis; the chunk table's step 3 and shared copies, #21): a program that
