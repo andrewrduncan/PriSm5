@@ -121,7 +121,7 @@ impl Job {
         let t = Instant::now();
         let optimized = compute_pipeline(
             &self.tr.out,
-            &self.tr.spirv(),
+            &self.tr.code()?,
             self.push_mode,
             Some(self.key),
             Some(self.tr.program_hash),

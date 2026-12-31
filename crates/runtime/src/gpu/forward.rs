@@ -251,6 +251,8 @@ static PROGRAMS: Mutex<Option<HashMap<u64, Option<Roles>>>> = Mutex::new(None);
 static DISTRUSTED: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
 
 thread_local! {
+    /// The answers of `PROGRAMS` this thread was given.
+    static ROLES_HERE: RefCell<super::fx::Map<u64, Option<Roles>>> = RefCell::new(Default::default());
     /// This thread reads guest memory for the graphics queue.
     static HERE: Cell<bool> = const { Cell::new(false) };
     /// This thread's copy of the entries: (generation, the entries'
@@ -1006,8 +1008,14 @@ pub fn is_copy_kernel(p: &Prepared) -> bool {
 fn roles(p: &Prepared) -> Option<Roles> {
     let insts = &p.found.insts;
     let key = p.code_hash;
+    // (Asked for every dispatch, up to three times: some 3,000 a frame in GTA VI. What a program is
+    // never changes, so each thread keeps the answers it was given and takes no lock again.)
+    if let Some(r) = ROLES_HERE.with(|m| m.borrow().get(&key).copied()) {
+        return r;
+    }
     let known = PROGRAMS.lock().get_or_insert_with(HashMap::new).get(&key).copied();
     if let Some(r) = known {
+        ROLES_HERE.with(|m| m.borrow_mut().insert(key, r));
         return r;
     }
     let r = recognize(insts, &p.found.tr.plan);
@@ -1751,4 +1759,65 @@ fn a_write_leaves_the_words_beside_it() {
     assert_eq!(words_beside(0x1000, 56, 0x0FF0, 0x1000), [None, None], "covered whole");
     assert_eq!(words_beside(0x1000, 4, 0x1005, 1), [Some(0..1), Some(2..4)], "a part of a word takes it whole");
     assert_eq!(words_beside(0x1000, 4, 0x100C, u64::MAX), [Some(0..3), None]);
+}
+
+#[cfg(test)]
+mod quick_maps_race {
+    use super::*;
+
+    /// A look at a table with 64-bit keys, its standard hash against ours: label addresses under a
+    /// lock (`cp::WAITED` and the like), and a program's roles from the shared table under its lock
+    /// against this thread's own answers.
+    /// `cargo test --release -- --ignored --nocapture quick_maps_race`
+    #[test]
+    #[ignore]
+    fn quick_maps_race() {
+        let labels: Vec<u64> = (0..4096u64).map(|i| 0xfb_0000_0000 + i * 64 + (i % 7) * 0x10000).collect();
+        let programs: Vec<u64> = (0..700u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234).collect();
+        let slow: Mutex<HashMap<u64, u64>> = Mutex::new(labels.iter().map(|&k| (k, k)).collect());
+        let quick: Mutex<super::super::fx::Map<u64, u64>> = Mutex::new(labels.iter().map(|&k| (k, k)).collect());
+        let shared: Mutex<HashMap<u64, Option<Roles>>> = Mutex::new(programs.iter().map(|&k| (k, None)).collect());
+        ROLES_HERE.with(|m| *m.borrow_mut() = programs.iter().map(|&k| (k, None)).collect());
+        const N: usize = 400_000;
+        let time = |f: &dyn Fn(usize) -> u64| {
+            let t = std::time::Instant::now();
+            let mut sum = 0u64;
+            for i in 0..N {
+                sum = sum.wrapping_add(f(std::hint::black_box(i.wrapping_mul(40503))));
+            }
+            std::hint::black_box(sum);
+            (t.elapsed().as_nanos() as f64 / N as f64, sum)
+        };
+        let label = |new: bool| {
+            if new {
+                time(&|i| quick.lock().get(&labels[i % labels.len()]).copied().unwrap())
+            } else {
+                time(&|i| slow.lock().get(&labels[i % labels.len()]).copied().unwrap())
+            }
+        };
+        let role = |new: bool| {
+            if new {
+                time(&|i| ROLES_HERE.with(|m| m.borrow().get(&programs[i % programs.len()]).copied()).unwrap().is_none() as u64)
+            } else {
+                time(&|i| shared.lock().get(&programs[i % programs.len()]).copied().unwrap().is_none() as u64)
+            }
+        };
+        for (what, ask) in [("a label looked up", &label as &dyn Fn(bool) -> (f64, u64)), ("a program's roles", &role)] {
+            ask(false);
+            ask(true);
+            let (mut a, mut b, mut won) = (Vec::new(), Vec::new(), 0);
+            for i in 0..36u32 {
+                let first = i.wrapping_mul(2654435761) >> 31 == 1;
+                let (x, y) = (ask(first), ask(!first));
+                assert_eq!(x.1, y.1, "the same answers");
+                let (o, n) = if first { (y.0, x.0) } else { (x.0, y.0) };
+                won += (n < o) as u32;
+                a.push(o);
+                b.push(n);
+            }
+            a.sort_by(f64::total_cmp);
+            b.sort_by(f64::total_cmp);
+            eprintln!("RACE {what}: {:.1} -> {:.1} ns, faster in {won} of 36 pairs", a[18], b[18]);
+        }
+    }
 }

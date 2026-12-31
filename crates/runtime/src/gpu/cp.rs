@@ -476,7 +476,7 @@ pub struct Cp {
     /// signature (`tune par_cost`).
     run_costs: HashMap<u64, RunCost>,
     /// What a draw of each program costs to record, in cycles (`tune cost_by_program`).
-    prog_costs: HashMap<u64, f32>,
+    prog_costs: super::fx::Map<u64, f32>,
     /// The frame `run_costs` was last pruned in (at most once a frame: a
     /// vista's runs keep it above its bound).
     run_costs_pruned: u64,
@@ -541,13 +541,13 @@ static BY_PROGRAM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The costs a run begins with: each command's draws at what one of its program's costs in other
 /// runs (`known`, cycles), NaN for a program not measured yet.
-fn costs_by_program(known: &HashMap<u64, f32>, progs: &[u64], draws: Option<&[u32]>) -> Vec<f32> {
+fn costs_by_program(known: &super::fx::Map<u64, f32>, progs: &[u64], draws: Option<&[u32]>) -> Vec<f32> {
     let one = |i: usize| draws.and_then(|d| d.get(i)).map_or(1, |&d| d.max(1)) as f32;
     progs.iter().enumerate().map(|(i, p)| known.get(p).map_or(f32::NAN, |&c| c * one(i))).collect()
 }
 
 /// A program's cost of a draw with one more command of it measured.
-fn note_program_cost(known: &mut HashMap<u64, f32>, prog: u64, each: f32) {
+fn note_program_cost(known: &mut super::fx::Map<u64, f32>, prog: u64, each: f32) {
     if known.len() > 4096 {
         known.clear();
     }
@@ -577,7 +577,7 @@ fn teaches(first_whole: bool, prog: Option<&u64>) -> bool {
 #[test]
 fn a_large_packet_has_a_cost_of_its_own() {
     let (single, large) = (7, 7 | LARGE);
-    let mut known = HashMap::new();
+    let mut known = super::fx::Map::default();
     for _ in 0..50 {
         note_program_cost(&mut known, single, 10.0);
     }
@@ -602,7 +602,7 @@ fn sh_value(r: u32, n: u64, word: impl Fn(u64) -> u32) -> Option<u32> {
 
 #[test]
 fn a_new_run_begins_with_its_programs_costs() {
-    let mut known = HashMap::new();
+    let mut known = super::fx::Map::default();
     note_program_cost(&mut known, 7, 100.0);
     note_program_cost(&mut known, 7, 200.0);
     assert!((known[&7] - 110.0).abs() < 1e-3);
@@ -2161,12 +2161,12 @@ impl Fetched {
 /// Last GPU write to each label-sized address: (queue, value, packet address)
 /// for wait diagnostics.
 /// (and the exact address written: two 4-byte labels share a slot).
-static LAST_WRITE: parking_lot::Mutex<Option<std::collections::HashMap<u64, (String, u64, u64, u64)>>> = parking_lot::Mutex::new(None);
+static LAST_WRITE: parking_lot::Mutex<Option<super::fx::Map<u64, (String, u64, u64, u64)>>> = parking_lot::Mutex::new(None);
 
 /// Recent CP writes to each polled label (time, value), newest last: a
 /// queue that reaches a WAIT_REG_MEM late still sees the writes made after
 /// its command buffer was submitted (`missed_write`).
-static LABEL_WRITES: parking_lot::Mutex<Option<HashMap<u64, std::collections::VecDeque<(Instant, u64)>>>> = parking_lot::Mutex::new(None);
+static LABEL_WRITES: parking_lot::Mutex<Option<super::fx::Map<u64, std::collections::VecDeque<(Instant, u64)>>>> = parking_lot::Mutex::new(None);
 const LABEL_WRITES_KEEP: usize = 64;
 /// Labels `LABEL_WRITES` keeps before those unwritten for `LABEL_WRITES_AGE` go (at least).
 const LABEL_WRITES_ADDRS_MIN: usize = 1 << 14;
@@ -2197,7 +2197,7 @@ const COLD_WRITES_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 /// synchronously on a queue's first frame put it hundreds of milliseconds behind. If
 /// first-frame compile stalls prove common, compiling pipelines asynchronously or ahead of
 /// time is the real fix (it also helps weak CPUs); this stays as a deadlock breaker.
-static COLD_WRITES: parking_lot::Mutex<Option<HashMap<u64, std::collections::VecDeque<(Instant, u64)>>>> = parking_lot::Mutex::new(None);
+static COLD_WRITES: parking_lot::Mutex<Option<super::fx::Map<u64, std::collections::VecDeque<(Instant, u64)>>>> = parking_lot::Mutex::new(None);
 
 /// Records a CP write of a label: into `LABEL_WRITES` (the history waits check as they go)
 /// for a label a queue has waited on, else into `COLD_WRITES`. A repeated value refreshes
@@ -2217,7 +2217,7 @@ fn record_label_write(addr: u64, value: u64) {
     // written stays known to `cp_waited`.)
     if WAITED.lock().as_mut().is_some_and(|w| w.get_mut(&(addr & !7)).map(|t| *t = now).is_some()) {
         let mut g = LABEL_WRITES.lock();
-        let m = g.get_or_insert_with(HashMap::new);
+        let m = g.get_or_insert_with(Default::default);
         if m.len() >= LABEL_WRITES_ADDRS_NOW.load(Ordering::Relaxed) && !m.contains_key(&addr) {
             // Titles wait on labels at ever new addresses (Demon's Souls: ~1,500 a second, the
             // map grew ~7 MiB a minute for good, leak1 2026-12-19). Those unwritten for
@@ -2233,7 +2233,7 @@ fn record_label_write(addr: u64, value: u64) {
         return;
     }
     let mut g = COLD_WRITES.lock();
-    let m = g.get_or_insert_with(HashMap::new);
+    let m = g.get_or_insert_with(Default::default);
     if m.len() >= COLD_WRITES_ADDRS && !m.contains_key(&addr) {
         // Amortized: an eviction frees at least a quarter of the map.
         m.retain(|_, h| h.back().is_some_and(|(t, _)| now.duration_since(*t) < COLD_WRITES_AGE));
@@ -2762,7 +2762,7 @@ static LABEL_LOG: parking_lot::Mutex<std::collections::VecDeque<LabelEvent>> = p
 /// labels at ever new addresses, ~1,000 a second in Demon's Souls (leak1 2026-12-19). A write
 /// refreshes the time too (`record_label_write`). A label forgotten is as one never waited on:
 /// its next wait lists it again.
-static WAITED: parking_lot::Mutex<Option<HashMap<u64, Instant>>> = parking_lot::Mutex::new(None);
+static WAITED: parking_lot::Mutex<Option<super::fx::Map<u64, Instant>>> = parking_lot::Mutex::new(None);
 const WAITED_ADDRS_MIN: usize = 1 << 15;
 static WAITED_ADDRS_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(WAITED_ADDRS_MIN);
 const WAITED_AGE: Duration = Duration::from_secs(120);
@@ -2772,7 +2772,7 @@ const WAITED_AGE: Duration = Duration::from_secs(120);
 fn note_waited(a: u64) {
     let now = Instant::now();
     let mut g = WAITED.lock();
-    let m = g.get_or_insert_with(HashMap::new);
+    let m = g.get_or_insert_with(Default::default);
     if m.len() >= WAITED_ADDRS_NOW.load(Ordering::Relaxed) && !m.contains_key(&a) {
         m.retain(|_, t| now.duration_since(*t) < WAITED_AGE);
         WAITED_ADDRS_NOW.store((m.len() * 2).max(WAITED_ADDRS_MIN), Ordering::Relaxed);
@@ -2830,7 +2830,7 @@ pub(super) fn cp_waited(a: u64) -> bool {
 /// it, its CP reads wait for unfinished writers (`Exec::sync_for_reads`), so
 /// the command processors record ahead of the GPU instead of idling until
 /// each batch completes. `DS_PROMISES=0` turns this off.
-static PROMISES: parking_lot::Mutex<Option<HashMap<u64, (u64, u64, u8, bool, Instant, u32)>>> = parking_lot::Mutex::new(None);
+static PROMISES: parking_lot::Mutex<Option<super::fx::Map<u64, (u64, u64, u8, bool, Instant, u32)>>> = parking_lot::Mutex::new(None);
 /// Moves with every promise made: a polling wait looks at the promises
 /// again only then (one that did not satisfy it cannot start to; it can
 /// only go stale). Every poll took PROMISES' lock before: ~6% of the
@@ -2910,7 +2910,7 @@ pub(super) fn promise(seq: u64, addr: u64, value: u64, bytes: u8, by_cpu: bool, 
         return;
     }
     let mut g = PROMISES.lock();
-    let m = g.get_or_insert_with(HashMap::new);
+    let m = g.get_or_insert_with(Default::default);
     if m.len() > 1 << 14 {
         let done = super::exec::completed_seq();
         m.retain(|_, p| p.0 > done);
@@ -3927,7 +3927,7 @@ impl Cp {
             hs_until: (0, 0),
             stop_rest: (0, 0),
             run_costs: HashMap::new(),
-            prog_costs: HashMap::new(),
+            prog_costs: Default::default(),
             run_costs_pruned: u64::MAX,
             run_cuts: HashMap::new(),
             last_wait_gpu: false,
@@ -5199,7 +5199,7 @@ impl Cp {
 
     /// The costs of the run `sig` of `n` commands, planned now; one seen for the first time begins
     /// with its programs' (`tune cost_by_program`).
-    fn run_cost<'a>(all: &'a mut HashMap<u64, RunCost>, known: &HashMap<u64, f32>, sig: u64, n: usize, frame: u64, progs: &[u64], draws: Option<&[u32]>) -> &'a mut RunCost {
+    fn run_cost<'a>(all: &'a mut HashMap<u64, RunCost>, known: &super::fx::Map<u64, f32>, sig: u64, n: usize, frame: u64, progs: &[u64], draws: Option<&[u32]>) -> &'a mut RunCost {
         let on = super::tune::cost_by_program();
         let rc = all.entry(sig).or_insert_with(|| {
             let costs = if on { costs_by_program(known, progs, draws) } else { vec![f32::NAN; n] };
@@ -11785,7 +11785,7 @@ mod tests {
 
     fn history(addr: u64, values: &[u64]) {
         let mut g = LABEL_WRITES.lock();
-        let h = g.get_or_insert_with(HashMap::new).entry(addr).or_default();
+        let h = g.get_or_insert_with(Default::default).entry(addr).or_default();
         h.clear();
         h.extend(values.iter().map(|&v| (Instant::now(), v)));
     }

@@ -1675,8 +1675,26 @@ fn memo_map_of<K, V>(cap: usize) -> HashMap<K, V> {
 /// this one a quarter of the latter's memory a thread.
 const TLS_MEMO_CAP: usize = 1 << 14;
 
+/// The most entries a table of 16,384 places takes (seven eighths): one more, and it is made anew
+/// with twice the places.
+const TLS_MEMO_FULL: usize = (1 << 14) / 8 * 7;
+
+/// The per-thread memos begin empty and grow with what their thread looks up, to 16,384 places at
+/// most (`TLS_MEMO_FULL`). `DS_MEMO_GROW=0`, as before: made at a thread's first look-up with room
+/// for `TLS_MEMO_CAP` entries, which takes 32,768 places: 2.9 MiB for each of the two, on some 70
+/// threads in GTA VI (401 MiB of its heap, counted on Windows, 2026-12-31).
+fn memo_grow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MEMO_GROW").map_or(true, |v| v.trim() != "0"))
+}
+
 fn tls_cap() -> usize {
-    TLS_MEMO_CAP
+    if memo_grow() { TLS_MEMO_FULL } else { TLS_MEMO_CAP }
+}
+
+/// The room a per-thread memo is made with.
+fn tls_room() -> usize {
+    if memo_grow() { 0 } else { TLS_MEMO_CAP }
 }
 
 /// Per-thread memos of the lookups every draw repeats (the recording
@@ -1711,7 +1729,7 @@ struct Tls {
 pub static ANISO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 thread_local! {
-    static TLS: std::cell::RefCell<Tls> = std::cell::RefCell::new(Tls { cap: tls_cap(), keys: memo_map_of(tls_cap()), views: memo_map_of(tls_cap()), ..Tls::default() });
+    static TLS: std::cell::RefCell<Tls> = std::cell::RefCell::new(Tls { cap: tls_cap(), keys: memo_map_of(tls_room()), views: memo_map_of(tls_room()), ..Tls::default() });
 }
 
 /// `f` on this thread's memos, those valid for one LOOKUP_GEN emptied if
@@ -1729,6 +1747,104 @@ fn tls<R>(f: impl FnOnce(&mut Tls) -> R) -> R {
         }
         f(&mut t)
     })
+}
+
+#[cfg(test)]
+mod memo_room_tests {
+    use super::*;
+
+    type Keys = HashMap<([u32; 8], bool), (Option<ImageKey>, u64, u32)>;
+    type Views = HashMap<[u32; 8], ViewMemo>;
+
+    /// T#s as a title's: their addresses and sizes differ, the rest is much alike.
+    fn raw(i: u32) -> [u32; 8] {
+        [0xfb00_0000 + i * 0x40, 0x1c0_0000 | (i & 3) << 30, 0x3fc_00ff + (i & 7), 0x9000_0fac, 0, 0, 0, 0]
+    }
+
+    fn view(i: u32) -> ViewMemo {
+        ViewMemo { frame: i as u64, this_frame: false, gpu_gen: 1, base_gen: 1, region: None, region_gen: 0, stale: false,
+            view: Default::default(), image: Default::default(), used: UseStamp::new(1) }
+    }
+
+    /// As the memos' users do: emptied when full, then the entry.
+    fn keep<K: std::hash::Hash + Eq, V>(m: &mut HashMap<K, V>, cap: usize, k: K, v: V) {
+        if m.len() >= cap {
+            m.clear();
+        }
+        m.insert(k, v);
+    }
+
+    /// The bytes of a table: a power of two of places, seven eighths of them its capacity, a byte
+    /// more for each.
+    fn bytes<K, V>(m: &HashMap<K, V>) -> usize {
+        if m.capacity() == 0 { 0 } else { (m.capacity() * 8 / 7).next_power_of_two() * (std::mem::size_of::<(K, V)>() + 1) }
+    }
+
+    /// Never more than 16,384 places, however many T#s come by, and nothing before the first; what
+    /// was kept last is found.
+    #[test]
+    fn a_threads_memos_grow_to_half_of_what_they_were_made_with() {
+        let mut v: Views = memo_map_of(0);
+        assert_eq!(bytes(&v), 0);
+        for i in 0..60_000u32 {
+            keep(&mut v, TLS_MEMO_FULL, raw(i), view(i));
+            assert_eq!(v.get(&raw(i)).map(|e| e.frame), Some(i as u64));
+        }
+        let old: Views = memo_map_of(TLS_MEMO_CAP);
+        assert_eq!(bytes(&v) * 2, bytes(&old));
+        assert!(v.len() <= TLS_MEMO_FULL);
+    }
+
+    /// A thread's memos made and asked, growing against made with their full room: threads that
+    /// look at 0 (made only), 60, 1,500 and 12,000 T#s, each looked up again as a frame does.
+    /// `cargo test --release -- --ignored --nocapture memo_room_race`
+    #[test]
+    #[ignore]
+    fn memo_room_race() {
+        for (n, rounds) in [(0u32, 1u32), (60, 200), (1500, 60), (12_000, 20)] {
+            let run = |grow: bool| {
+                let (room, cap) = if grow { (0, TLS_MEMO_FULL) } else { (TLS_MEMO_CAP, TLS_MEMO_CAP) };
+                let t = std::time::Instant::now();
+                let (mut k, mut v): (Keys, Views) = (memo_map_of(room), memo_map_of(room));
+                for i in 0..n {
+                    keep(&mut k, cap, (raw(i), false), (None, i as u64, 1));
+                    keep(&mut v, cap, raw(i), view(i));
+                }
+                let made = t.elapsed().as_nanos() as f64 / 1000.0;
+                let t = std::time::Instant::now();
+                let mut sum = 0u64;
+                for _ in 0..rounds {
+                    for i in 0..n {
+                        let r = raw(std::hint::black_box(i));
+                        sum += k.get(&(r, false)).unwrap().1 + v.get(&r).unwrap().frame;
+                    }
+                }
+                let asked = t.elapsed().as_nanos() as f64 / (n * rounds).max(1) as f64;
+                (made, asked, sum, bytes(&k) + bytes(&v))
+            };
+            run(false);
+            run(true);
+            let (mut a, mut b) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
+            let (mut won, mut held) = ([0, 0], [0, 0]);
+            for i in 0..36u32 {
+                let first = i.wrapping_mul(2654435761) >> 31 == 1;
+                let (x, y) = (run(first), run(!first));
+                assert_eq!(x.2, y.2, "the same answers");
+                let (old, new) = if first { (y, x) } else { (x, y) };
+                held = [old.3, new.3];
+                for (j, (o, w)) in [(old.0, new.0), (old.1, new.1)].into_iter().enumerate() {
+                    won[j] += (w < o) as u32;
+                    a[j].push(o);
+                    b[j].push(w);
+                }
+            }
+            for l in a.iter_mut().chain(b.iter_mut()) {
+                l.sort_by(f64::total_cmp);
+            }
+            eprintln!("RACE {n} T#s: {} -> {} KiB; made and filled {:.1} -> {:.1} us ({} of 36 pairs less); a look at both {:.1} -> {:.1} ns ({} of 36)",
+                held[0] >> 10, held[1] >> 10, a[0][18], b[0][18], won[0], a[1][18], b[1][18], won[1]);
+        }
+    }
 }
 
 /// Memo statistics (DS_PROFILE_GPU; `profile report`): view lookups [hit,
@@ -4048,6 +4164,24 @@ mod held_singles_tests {
     }
 }
 
+/// Of the images `at` an address the one to show: of those of `size` if there are any, the largest,
+/// the last of several as large; and whether it is the only one so large.
+fn shown_of<'a, I: Iterator<Item = &'a Image>>(at: impl Fn() -> I, size: Option<(u32, u32)>) -> Option<(&'a Image, bool)> {
+    let best = |all: &mut dyn Iterator<Item = &'a Image>| {
+        let mut top: Option<(&'a Image, u64, bool)> = None;
+        for i in all {
+            let area = i.key.width as u64 * i.key.height as u64;
+            match top {
+                Some((_, a, _)) if a > area => {}
+                Some((_, a, _)) => top = Some((i, area, a != area)),
+                None => top = Some((i, area, true)),
+            }
+        }
+        top.map(|(i, _, only)| (i, only))
+    };
+    size.and_then(|s| best(&mut at().filter(|i| (i.key.width, i.key.height) == s))).or_else(|| best(&mut at()))
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod held_single_images_tests {
     use super::*;
@@ -4064,6 +4198,117 @@ mod held_single_images_tests {
             im.pending_overwrites += 1;
         }
         key
+    }
+
+    /// The image shown is the same one by the walk (`tune fill_index` 0) and by the list at the
+    /// address (1), also where two are alike in size, whichever came first, and where none has the
+    /// size asked for.
+    #[test]
+    fn the_shown_image_is_the_same_by_the_list_and_by_the_walk() {
+        let formats = [hal::Format::R8G8B8A8_UNORM, hal::Format::A2B10G10R10_UNORM_PACK32, hal::Format::R16G16B16A16_SFLOAT];
+        let sizes = [(1920u32, 1080u32), (1080, 1920), (1280, 720), (1920, 1080)];
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let mut raw = 0u64;
+        for b in 0..64u64 {
+            // (One to four images at the address, their order another at each.)
+            for n in 0..=b % 4 {
+                let (width, height) = sizes[((n + b / 4) % 4) as usize];
+                let format = formats[((n * 2 + b / 16) % 3) as usize];
+                let of = add(&mut im, 0x9000_0000, 1, false);
+                let mut img = im.map.remove(&of).unwrap();
+                raw += 1;
+                img.key = ImageKey { base: 0x5000_0000 + b * 0x100_0000, format, width, height, ..of };
+                img.image = <hal::Image as hal::AsRaw>::from_raw(raw);
+                im.map_insert(img.key, img);
+            }
+        }
+        // (Which of the two is asked, not the switch: other tests run beside this one.)
+        let mut ties = 0;
+        for b in 0..64u64 {
+            let base = 0x5000_0000 + b * 0x100_0000;
+            for size in [None, Some((1920, 1080)), Some((1280, 720)), Some((640, 360))] {
+                let walk = shown_of(|| im.map.values().filter(|i| i.key.base == base), size).unwrap();
+                let list = shown_of(|| im.by_base[&base].iter().filter_map(|k| im.map.get(k)), size).unwrap();
+                assert_eq!(list.1, walk.1);
+                if list.1 {
+                    assert_eq!((list.0.image, list.0.key), (walk.0.image, walk.0.key));
+                } else {
+                    ties += 1;
+                }
+                let want = (walk.0.image, walk.0.key.format);
+                let shown = im.rendered_at(base, size).unwrap();
+                assert_eq!((shown.image, shown.format), want, "base {base:#x}, size {size:?}");
+            }
+        }
+        assert!(ties > 20, "{ties}");
+    }
+
+    /// The images over a fill, by the walk over all of them (`tune fill_index` 0) and by the index
+    /// (1): the same answers, and the time of each. GTA VI in play: 12,215 images, 894 of them
+    /// written by the card; its large fills' sizes.
+    /// `cargo test --release -- --ignored --nocapture fill_walk_race`
+    #[test]
+    #[ignore]
+    fn fill_walk_race() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let mut x = 5u64;
+        let mut rnd = move |n: u64| {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (x >> 33) % n
+        };
+        let sizes = [0x870000u64, 0x3c0000, 0x3c0000, 0x200000, 0x100000, 0xc0000, 0x48000, 0x48000];
+        let mut fills: Vec<(u64, u64)> = Vec::new();
+        for i in 0..12_215u64 {
+            // (Every fourteenth written by the card, some of those exactly under a fill.)
+            let written = i % 14 == 0;
+            let size = sizes[(i / 14 % 8) as usize];
+            let base = 0xfb_0000_0000 + rnd(1 << 18) * 0x10000;
+            let key = add(&mut im, base, i + 1, false);
+            let span = if written { size } else { 1 + rnd(1 << 21) };
+            let img = im.map.get_mut(&key).unwrap();
+            img.gpu_written = written;
+            img.span = span;
+            im.spans.insert(base, span, key);
+            if written {
+                im.owned.insert(base, span, key);
+                fills.push((base, size));
+            }
+        }
+        // (77 fills a frame there; half of these where no such image lies.)
+        fills.truncate(38);
+        for i in 0..39 {
+            fills.push((0xfb_0000_0000 + rnd(1 << 18) * 0x10000, sizes[i % 8]));
+        }
+        let ask = |mode: u64| {
+            assert!(super::super::tune::set("fill_index", mode));
+            let t = std::time::Instant::now();
+            let r: Vec<bool> = fills.iter().map(|&(b, n)| im.fill_covered(b, n)).collect();
+            (t.elapsed().as_nanos() as f64 / fills.len() as f64, r)
+        };
+        let want = ask(0).1;
+        assert_eq!(ask(1).1, want);
+        for &(b, n) in &fills {
+            assert!(super::super::tune::set("fill_index", 0));
+            let mut w = im.gpu_written_spans(b, n);
+            assert!(super::super::tune::set("fill_index", 1));
+            let mut i = im.gpu_written_spans(b, n);
+            w.sort_unstable();
+            i.sort_unstable();
+            assert_eq!(w, i, "[{b:#x}, +{n:#x})");
+        }
+        let (mut a, mut b, mut won) = (Vec::new(), Vec::new(), 0);
+        for i in 0..36u32 {
+            let first = (i.wrapping_mul(2654435761) >> 31) as u64;
+            let (p, q) = (ask(first), ask(1 - first));
+            assert!(p.1 == want && q.1 == want);
+            let (walk, index) = if first == 1 { (q.0, p.0) } else { (p.0, q.0) };
+            won += (index < walk) as u32;
+            a.push(walk);
+            b.push(index);
+        }
+        a.sort_by(f64::total_cmp);
+        b.sort_by(f64::total_cmp);
+        eprintln!("RACE images over a fill: {:.0} -> {:.0} ns each, faster in {won} of 36 pairs; {} of {} covered", a[18], b[18], want.iter().filter(|c| **c).count(), want.len());
     }
 
     /// Point 2: settled by key and image; an image replaced before the commit is given back to be
@@ -24311,7 +24556,6 @@ impl Images {
             return None;
         }
         let shown = |i: &&Image| i.key.base == base && i.gpu_written && !is_depth(i.key.format);
-        let area = |i: &&Image| i.key.width as u64 * i.key.height as u64;
         // (The images at the address from `by_base`, `tune fill_index`: a walk over all of them each
         // flip under the lock, 0.3 ms with NBA's 32,000; 2 compares the two lists.)
         let mode = super::tune::fill_index();
@@ -24324,11 +24568,12 @@ impl Images {
                 FILL_INDEX[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        let i = if mode == 1 {
-            size.and_then(|(w, h)| at_base().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area)).or_else(|| at_base().max_by_key(area))?
-        } else {
-            let at = || self.map.values().filter(shown);
-            size.and_then(|(w, h)| at().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area)).or_else(|| at().max_by_key(area))?
+        // (Two alike in size: the last of them counts, by the order they are looked at in, which the
+        // list at the address has another of. The walk decides those as it always did.)
+        let i = match (mode == 1).then(|| shown_of(at_base, size)) {
+            Some(None) => return None,
+            Some(Some((i, true))) => i,
+            _ => shown_of(|| self.map.values().filter(shown), size)?.0,
         };
         #[cfg(target_os = "linux")]
         if key_range_reserved(&i.key, i.span) {
@@ -26747,7 +26992,7 @@ mod promote_tests {
         let mem = super::super::slab::Mem::test_empty();
         #[cfg(gpu_metal)]
         let mem = Default::default();
-        im.map.insert(k, Image { image: hal::Image::default(), key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes: 1, used: UseStamp::new(0) });
+        im.map_insert(k, Image { image: hal::Image::default(), key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes: 1, used: UseStamp::new(0) });
         assert!(im.rendered_at(k.base, Some((64, 32))).is_some());
         assert!(im.shown.contains(&k));
         assert_eq!(im.written_to_promote(0, u64::MAX), None);

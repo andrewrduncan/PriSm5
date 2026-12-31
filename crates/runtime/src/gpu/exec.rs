@@ -2232,8 +2232,8 @@ thread_local! {
 
 /// Compute pipelines by translation key; graphics pipelines by state hash.
 /// Pipelines are created outside these locks.
-static PIPES: Mutex<Option<HashMap<u64, PipeEntry>>> = Mutex::new(None);
-static GFX_PIPES: Mutex<Option<HashMap<u64, PipeEntry>>> = Mutex::new(None);
+static PIPES: Mutex<Option<super::fx::Map<u64, PipeEntry>>> = Mutex::new(None);
+static GFX_PIPES: Mutex<Option<super::fx::Map<u64, PipeEntry>>> = Mutex::new(None);
 
 /// A kept pipeline and the flip of its last use by a draw or dispatch (or
 /// of its creation): idle ones go once the maps hold more than the budget
@@ -2280,7 +2280,7 @@ thread_local! {
 /// when it holds it (`PIPE_TL`), its use stamped. `noted`: called the first time this thread
 /// takes it from the map (`pipeuse::note_with`).
 #[inline]
-fn pipe_lookup(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, gfx: bool, key: u64, noted: impl FnOnce(u64)) -> Option<Pipe> {
+fn pipe_lookup(map: &Mutex<Option<super::fx::Map<u64, PipeEntry>>>, gfx: bool, key: u64, noted: impl FnOnce(u64)) -> Option<Pipe> {
     let pgen = PIPES_GEN.load(Ordering::Acquire);
     let now = flip_now();
     let slot = ((key ^ gfx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - PIPE_TL_SLOTS.trailing_zeros())) as usize;
@@ -7273,7 +7273,7 @@ fn compute_pipe_create(tr: &std::sync::Arc<super::shaders::Translated>, addr: u6
     created.set(true);
     let t0 = std::time::Instant::now();
     let temporary = std::cell::Cell::new(None);
-    let pipe = build_compute_pipeline(&tr.out, &tr.spirv(), push_mode, Some(key), Some(tr.program_hash), fastpipe::enabled().then_some(&temporary))?;
+    let pipe = build_compute_pipeline(&tr.out, &tr.code()?, push_mode, Some(key), Some(tr.program_hash), fastpipe::enabled().then_some(&temporary))?;
     let foreground = t0.elapsed();
     super::compile::note_program(addr);
     super::precompile::note_compute_pipeline(addr, tr);
@@ -7319,13 +7319,13 @@ fn keep_gfx_pipe(hkey: u64, pipe: Pipe) -> Pipe {
 
 /// Stores a newly created pipeline unless another queue stored one under
 /// the same key meanwhile (then the new one is destroyed unused).
-fn keep_pipe(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, key: u64, pipe: Pipe) -> Pipe {
+fn keep_pipe(map: &Mutex<Option<super::fx::Map<u64, PipeEntry>>>, key: u64, pipe: Pipe) -> Pipe {
     keep_pipe_tagged(map, key, pipe, 0)
 }
 
-fn keep_pipe_tagged(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, key: u64, pipe: Pipe, fast_ticket: u64) -> Pipe {
+fn keep_pipe_tagged(map: &Mutex<Option<super::fx::Map<u64, PipeEntry>>>, key: u64, pipe: Pipe, fast_ticket: u64) -> Pipe {
     let mut g = map.lock();
-    let m = g.get_or_insert_with(HashMap::new);
+    let m = g.get_or_insert_with(Default::default);
     if let Some(x) = m.get(&key) {
         {
             hal::destroy_pipeline(pipe.pipeline);
@@ -7600,7 +7600,7 @@ pub(super) static FORCE_NONCE: std::sync::atomic::AtomicBool = std::sync::atomic
 /// pipeline cache (`--compile-bench`): how long its creation took.
 pub(super) fn bench_compute_pipeline(tr: &super::shaders::Translated) -> Result<std::time::Duration, String> {
     let t = std::time::Instant::now();
-    let pipe = compute_pipeline(&tr.out, &tr.spirv(), push_fits_tr(tr), None, Some(tr.program_hash))?;
+    let pipe = compute_pipeline(&tr.out, &tr.code()?, push_fits_tr(tr), None, Some(tr.program_hash))?;
     let d = t.elapsed();
     super::pstats::report(pipe.pipeline, &format!("compile bench {:#018x}", tr.key));
     {
@@ -7616,7 +7616,7 @@ pub(super) fn bench_compute_pipeline(tr: &super::shaders::Translated) -> Result<
 /// `DS_CB_MEMTEST`): pipeline, layout and set layout.
 pub(super) fn store_compute_pipeline_parts(tr: &super::shaders::Translated) -> Result<(hal::Pipeline, hal::PipelineLayout, hal::BindLayout), String> {
     let push_mode = push_fits_tr(tr);
-    let pipe = compute_pipeline(&tr.out, &tr.spirv(), push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
+    let pipe = compute_pipeline(&tr.out, &tr.code()?, push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
     Ok((pipe.pipeline, pipe.layout, pipe.set_layout))
 }
 
@@ -7636,7 +7636,7 @@ pub(super) fn destroy_pipeline_parts(p: (hal::Pipeline, hal::PipelineLayout, hal
 pub(super) fn store_compute_pipeline(tr: &super::shaders::Translated) -> Result<std::time::Duration, String> {
     let push_mode = push_fits_tr(tr);
     let t = std::time::Instant::now();
-    let pipe = compute_pipeline(&tr.out, &tr.spirv(), push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
+    let pipe = compute_pipeline(&tr.out, &tr.code()?, push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
     let d = t.elapsed();
     {
         hal::destroy_pipeline(pipe.pipeline);
@@ -11934,7 +11934,7 @@ mod cmask_fill_tests {
     }
 }
 
-static UNSUBMITTED_LABELS: Mutex<Option<HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>>> = Mutex::new(None);
+static UNSUBMITTED_LABELS: Mutex<Option<super::fx::Map<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>>> = Mutex::new(None);
 /// GPU-side label writes recorded while another queue blocked on the label
 /// (`tune label_early`: their batches were submitted at the next packet).
 pub static LABEL_EARLY: AtomicU64 = AtomicU64::new(0);
@@ -19076,7 +19076,7 @@ fn place_census_line() -> String {
 }
 
 thread_local! {
-    static PLACE_MEMO_LOCAL: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+    static PLACE_MEMO_LOCAL: [std::cell::Cell<u64>; 4] = const { [const { std::cell::Cell::new(0) }; 4] };
 }
 
 /// Counts a placement by how it was answered (`PLACE_HOW`'s numbering: 0 the placement memo,
@@ -19084,9 +19084,32 @@ thread_local! {
 #[inline]
 fn place_memo_count(how: u8) {
     PLACE_HOW.with(|c| c.set(how));
-    PLACE_MEMO_LOCAL.with(|c| {
+    PLACE_MEMO_LOCAL.with(|c| place_memo_add(c, [0, 2, 1, 3][how as usize]));
+}
+
+/// One more of kind `i`; each kind given on at its own 4,096. (All four were read, summed and
+/// written back at every placement: 0.3 ms a frame of GTA VI's graphics thread, 2026-12-30.)
+#[inline]
+fn place_memo_add(c: &[std::cell::Cell<u64>; 4], i: usize) {
+    let n = c[i].get() + 1;
+    if n < 4096 {
+        c[i].set(n);
+    } else {
+        c[i].set(0);
+        PLACE_MEMO[i].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod place_memo_count_race {
+    use super::*;
+    use std::cell::Cell;
+
+    /// As it was: the four together, summed at each.
+    #[inline]
+    fn old(c: &Cell<[u64; 4]>, i: usize) {
         let mut v = c.get();
-        v[[0, 2, 1, 3][how as usize]] += 1;
+        v[i] += 1;
         if v.iter().sum::<u64>() >= 4096 {
             for (a, b) in PLACE_MEMO.iter().zip(v.iter()) {
                 a.fetch_add(*b, Ordering::Relaxed);
@@ -19094,7 +19117,41 @@ fn place_memo_count(how: u8) {
             v = [0; 4];
         }
         c.set(v);
-    });
+    }
+
+    /// `cargo test --release -- --ignored --nocapture place_memo_race`
+    #[test]
+    #[ignore]
+    fn place_memo_race() {
+        const N: usize = 4_000_000;
+        thread_local! {
+            static OLD: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
+            static NEW: [Cell<u64>; 4] = const { [const { Cell::new(0) }; 4] };
+        }
+        let kinds: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 30) as u8).collect();
+        let run = |new: bool| {
+            let t = std::time::Instant::now();
+            for i in 0..N {
+                let k = std::hint::black_box(kinds[i & 4095]) as usize & 3;
+                if new { NEW.with(|c| place_memo_add(c, k)) } else { OLD.with(|c| old(c, k)) }
+            }
+            t.elapsed().as_nanos() as f64 / N as f64
+        };
+        run(false);
+        run(true);
+        let (mut a, mut b, mut won) = (Vec::new(), Vec::new(), 0);
+        for i in 0..36u32 {
+            let first = i.wrapping_mul(2654435761) >> 31 == 1;
+            let (x, y) = (run(first), run(!first));
+            let (o, n) = if first { (y, x) } else { (x, y) };
+            won += (n < o) as u32;
+            a.push(o);
+            b.push(n);
+        }
+        a.sort_by(f64::total_cmp);
+        b.sort_by(f64::total_cmp);
+        eprintln!("RACE placement count: {:.2} -> {:.2} ns each, faster in {won} of 36 pairs", a[18], b[18]);
+    }
 }
 
 /// The placement memo's answers timed (`DS_STEP_LAPS`): [hit cycles, hits, miss cycles, misses,
@@ -29874,7 +29931,7 @@ impl Exec {
         // (A queue that comes to wait for it has the batch sent, as for a label written:
         // `gpu_cp_store`.)
         if !(self.deferred && (!self.held || self.par_worker)) {
-            UNSUBMITTED_LABELS.lock().get_or_insert_with(HashMap::new).insert(a & !7, self.submit_request.clone());
+            UNSUBMITTED_LABELS.lock().get_or_insert_with(Default::default).insert(a & !7, self.submit_request.clone());
         }
         LATE_LABELS[0].fetch_add(1, Ordering::Relaxed);
         true
@@ -30172,7 +30229,7 @@ impl Exec {
             // (Past a run, a request ends the stretch: `Cp::run` settles it
             // and submits. A parallel worker's batch goes at its turn.)
             if !(self.deferred && (!self.held || self.par_worker)) {
-                UNSUBMITTED_LABELS.lock().get_or_insert_with(HashMap::new).insert(a & !7, self.submit_request.clone());
+                UNSUBMITTED_LABELS.lock().get_or_insert_with(Default::default).insert(a & !7, self.submit_request.clone());
                 // Another queue already blocks on it: submit at the next packet.
                 if super::tune::label_early() && super::cp::waited_now_for(a, v, n) {
                     self.submit_request.store(true, Ordering::SeqCst);
@@ -31427,7 +31484,7 @@ impl Exec {
         // The open batch's label writes can be asked for now (`gpu_cp_write`).
         if self.recording && !self.pending_promises.is_empty() {
             let mut g = UNSUBMITTED_LABELS.lock();
-            let m = g.get_or_insert_with(HashMap::new);
+            let m = g.get_or_insert_with(Default::default);
             for p in &self.pending_promises {
                 m.insert(p.0 & !7, self.submit_request.clone());
             }
@@ -36401,6 +36458,7 @@ pub fn status() -> String {
         + &super::defer::status()
         + &super::pcache::status()
         + &super::trcache::status()
+        + &super::shaders::code::status()
         + &unpublished_line()
         + &super::images::scrub_status()
         + &super::images::stream_status()

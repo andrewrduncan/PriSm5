@@ -3407,7 +3407,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     let missing = if key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_none() {
         ps.map_or(0, |p| p.0.out.in_mask & !vs.0.out.param_mask & !batch)
     } else { 0 };
-    let vs_spirv = vs.0.spirv();
+    let vs_spirv = vs.0.code()?;
     // An NGG primitive shader making its own primitives: a mesh stage (`Spec::ngg_mesh`), its
     // outputs as translated (no generated stages).
     let mesh = vs.0.spec.ngg_mesh;
@@ -3440,7 +3440,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     }
     let tess = !mesh && c.bary_tess && key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_some();
     // (The fragment stage's module: inflated once here when its translation keeps it packed.)
-    let ps_spirv = ps.map(|p| p.0.spirv());
+    let ps_spirv = ps.map(|p| p.0.code()).transpose()?;
     let own_bary = match (mesh_io, &ps_spirv) {
         (Some(io), Some(code)) => Some(rdna::translate::mesh::own_barycentrics(code, io)?),
         _ => None,
