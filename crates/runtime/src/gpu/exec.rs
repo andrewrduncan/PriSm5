@@ -9543,6 +9543,12 @@ const MORE_POOLS: usize = 8;
 /// Batches that went on in a further descriptor pool instead of ending "full", and pools made.
 static POOL_CHAIN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Sampled images one pool of a slot holds.
+#[cfg(test)]
+pub(super) fn sampled_images_a_pool() -> u32 {
+    pool_sizes().iter().filter(|(k, _)| matches!(k, hal::DescKind::SampledImage)).map(|x| x.1).sum()
+}
+
 /// The descriptor counts of a slot's pool, by POOL_TYPES.
 fn pool_sizes() -> Vec<(hal::DescKind, u32)> {
     POOL_TYPES.iter().copied().zip(POOL_LIMITS[1..].iter().copied()).collect()

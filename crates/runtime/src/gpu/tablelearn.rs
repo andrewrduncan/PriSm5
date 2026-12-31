@@ -216,12 +216,17 @@ pub fn serves_here(learn: Learn) -> bool {
 /// The most entries a table bound whole has (`whole`): those of a table grown once.
 pub const WHOLE: u64 = (IMAGE_TABLE_LEN as u64) * 4 - 1;
 
+/// Descriptors the learned tables of one stage may have together to be bound whole: a draw has
+/// two stages, and both take them from the same pool.
+const TOGETHER_WHOLE: u32 = TOGETHER / 2;
+
 /// The offsets of all `entries` entries of a table read at offsets only the GPU knows, the k-th at
-/// `at(k)`, of `room` bytes: where they are few enough to be bound at once, and `tables` such
-/// tables of a program find room together. None: they are learned (`list`).
-pub fn whole(entries: u64, tables: u32, room: u64, at: impl Fn(u64) -> Option<u32>) -> Option<Vec<u32>> {
-    let fits = entries <= WHOLE && tables * Learn::Tables(1).len() <= TOGETHER;
-    fits.then(|| (0..entries).filter_map(at).filter(|&o| o as u64 + 32 <= room).collect())
+/// `at(k)` and `width` bytes long (16 or 32: a T# of 4 or 8 words), of `room` bytes: where they are
+/// few enough to be bound at once, and `tables` such tables of a stage find room together. None:
+/// they are learned (`list`).
+pub fn whole(entries: u64, tables: u32, room: u64, width: u32, at: impl Fn(u64) -> Option<u32>) -> Option<Vec<u32>> {
+    let fits = entries <= WHOLE && tables * Learn::Tables(1).len() <= TOGETHER_WHOLE;
+    fits.then(|| (0..entries).filter_map(at).filter(|&o| o as u64 + width as u64 <= room).collect())
 }
 
 /// Learned tables a program has.
@@ -405,13 +410,39 @@ mod tests {
     #[test]
     fn a_small_table_is_bound_whole() {
         let at = |k: u64| (k > 0).then(|| (k as u32 - 1) * 440);
-        let all = whole(93, 1, 92 * 440, at).unwrap();
+        let all = whole(93, 1, 92 * 440, 32, at).unwrap();
         assert_eq!((all.len(), all[0], all[91]), (92, 0, 91 * 440));
         assert!(all.len() > KEPT);
-        assert_eq!(whole(93, 1, 90 * 440, at).unwrap().len(), 90);
-        assert_eq!(whole(WHOLE, 1, 1 << 20, at).map(|l| l.len()), Some(WHOLE as usize - 1));
-        assert!(whole(WHOLE + 1, 1, 1 << 20, at).is_none());
-        assert!(whole(93, TOGETHER / 256, 1 << 20, at).is_some() && whole(93, TOGETHER / 256 + 1, 1 << 20, at).is_none());
+        assert_eq!(whole(93, 1, 90 * 440, 32, at).unwrap().len(), 90);
+        assert!(whole(WHOLE + 1, 1, 1 << 20, 32, at).is_none());
+    }
+
+    /// The last entry counts where all of it lies in the table, 16 or 32 bytes long, and no byte
+    /// less; packed entries and those with other data between.
+    #[test]
+    fn the_last_entry_of_a_small_table_is_bound() {
+        for n in [1, 63, 64, 93, WHOLE] {
+            for width in [16u32, 32] {
+                for stride in [width, 440] {
+                    let at = |k: u64| Some(k as u32 * stride);
+                    let room = (n - 1) * stride as u64 + width as u64;
+                    let all = whole(n, 1, room, width, at).unwrap();
+                    assert_eq!((all.len() as u64, all.last().copied()), (n, at(n - 1)), "{n} of {width} bytes, {stride} apart");
+                    assert_eq!(whole(n, 1, room - 1, width, at).unwrap().len() as u64, n - 1);
+                }
+            }
+        }
+    }
+
+    /// Two stages that both bind as many whole tables as they may fit one descriptor pool, with
+    /// room left for what else they bind; one table more, and a stage's are learned.
+    #[test]
+    fn whole_tables_of_both_stages_fit_a_pool() {
+        let at = |k: u64| Some(k as u32 * 32);
+        let most = (1..100).rev().find(|&t| whole(93, t, 1 << 20, 32, at).is_some()).unwrap();
+        let (one, pool) = (most * Learn::Tables(1).len(), super::super::exec::sampled_images_a_pool());
+        assert!(most >= 8 && whole(93, most + 1, 1 << 20, 32, at).is_none());
+        assert!(2 * one + 2048 <= pool, "{one} a stage, {pool} a pool");
     }
 
     /// A full table grows as often as it may, at once, and turns over only at its longest; entries

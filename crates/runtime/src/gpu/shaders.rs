@@ -12387,7 +12387,7 @@ impl<'a> StageTables<'a> {
                 let v = Vsharp::decode(w);
                 let entries = v.extent().checked_sub(l.start as u64 + if l.r128 { 16 } else { 32 }).map_or(0, |room| room / l.stride as u64 + 1);
                 let room = v.extent().saturating_sub(l.first() as u64);
-                let all = (super::tune::learn_tables() > 2).then(|| super::tablelearn::whole(entries, super::tablelearn::tables_of(plan), room, offset)).flatten();
+                let all = (super::tune::learn_tables() > 2).then(|| super::tablelearn::whole(entries, super::tablelearn::tables_of(plan), room, if l.r128 { 16 } else { 32 }, offset)).flatten();
                 // (Whole: number 0, a lane that misses its entry reads past the table.)
                 let (k, p, g) = match all {
                     Some(p) => (0, p, 1),
