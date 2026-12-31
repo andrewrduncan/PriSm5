@@ -90,6 +90,10 @@ fn decide() -> u8 {
             SYSTEM_FOR_RANGE.store(true, Ordering::Relaxed);
         }
         let m = if env_is_system() || for_range { SYSTEM } else { MIMALLOC };
+        #[cfg(windows)]
+        if m == MIMALLOC && crate::mem::env_is("DS_HEAP_ON_DEMAND", "1") {
+            commit_on_demand();
+        }
         MODE.store(m, Ordering::Release);
         return m;
     }
@@ -101,6 +105,24 @@ fn decide() -> u8 {
         std::hint::spin_loop();
     }
 }
+
+/// `DS_HEAP_ON_DEMAND=1`: mimalloc commits its pages piece by piece as blocks are taken from them,
+/// before its first allocation. By default it commits each whole (64 KiB, 512 KiB or 4 MiB, one or
+/// more for every block size of every thread): in GTA VI it held 6.9 GiB of Windows' commit with
+/// 2.5 GiB in live blocks (2026-12-31).
+#[cfg(windows)]
+fn commit_on_demand() {
+    unsafe extern "C" {
+        fn mi_option_set(option: i32, value: std::ffi::c_long);
+    }
+    /// `mi_option_page_commit_on_demand` (mimalloc v3's `mi_option_t`).
+    const PAGE_COMMIT_ON_DEMAND: i32 = 40;
+    unsafe { mi_option_set(PAGE_COMMIT_ON_DEMAND, 1) };
+    ON_DEMAND.store(true, Ordering::Relaxed);
+}
+
+/// mimalloc commits its pages as they are used (`commit_on_demand`).
+static ON_DEMAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `DS_ALLOC=system` (read without allocating).
 fn env_is_system() -> bool {
@@ -115,6 +137,7 @@ pub fn name() -> &'static str {
     match MODE.load(Ordering::Acquire) {
         SYSTEM if SYSTEM_FOR_RANGE.load(Ordering::Relaxed) => "Windows heap (the guest range was held at the first allocation, reserved later: slower)",
         SYSTEM => "Windows heap (DS_ALLOC=system)",
+        _ if ON_DEMAND.load(Ordering::Relaxed) => "mimalloc (its pages committed as used, DS_HEAP_ON_DEMAND=1)",
         _ => "mimalloc",
     }
 }
