@@ -160,7 +160,8 @@ mod tests {
         let (at, end) = w.borrowed();
         assert!(end == MIRROR_END && end - at == 6 * CHUNK && (LO & !(CHUNK - 1)).wrapping_sub(at) % CHUNK == 0);
         assert_eq!((w.span_of(LO), w.guest_of(at + 0x3f_0000)), (None, None), "not opened");
-        assert!(w.open(LO + CHUNK - 8, 16 + CHUNK));
+        // (From the first chunk over two edges into the third.)
+        assert!(w.open(LO + 8, 2 * CHUNK));
         for a in [LO, LO + CHUNK, LO + CHUNK + 4097, LO + 2 * CHUNK] {
             let s = w.span_of(a).unwrap();
             assert!(s >= at && s < end && s % CHUNK == a % CHUNK && w.guest_of(s) == Some(a));
