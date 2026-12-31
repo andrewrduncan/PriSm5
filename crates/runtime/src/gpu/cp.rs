@@ -4190,6 +4190,7 @@ impl Cp {
             e.stopped = false;
             e.stop_why = "";
             e.chunk_reads.clear();
+            e.chunk_staged.clear();
             e.chunk_slot_reads.clear();
             e.stale_reads.clear();
             e.stale_writes.clear();
@@ -4813,6 +4814,9 @@ impl Cp {
         let e = self.exec.as_ref().filter(|_| !writes.is_empty())?;
         if !uploads_fine && e.closed_uploads_over(writes) {
             Some("uploads over earlier writes")
+        } else if e.chunk_staged_over(writes) {
+            // (Whatever was found of the others: guest memory has the writes by now, these do not.)
+            Some("CPU copies of earlier writes")
         } else if e.closed_copies_over(writes) {
             Some("copies of earlier writes")
         } else if e.chunk_slot_reads_over(writes) {

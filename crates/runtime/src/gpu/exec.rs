@@ -4782,6 +4782,22 @@ fn cp_store_from_import_or_fe2(src: u64, bytes: u64) -> bool {
     }
 }
 
+/// A page `Exec::fe2_upload` finds no import for (tests; 0: none).
+#[cfg(test)]
+static NO_IMPORT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+fn no_import_for_test(a: u64, b: u64) -> bool {
+    let p = NO_IMPORT.load(Ordering::Relaxed);
+    p != 0 && a <= p && p < b
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn no_import_for_test(_: u64, _: u64) -> bool {
+    false
+}
+
 /// Imported buffer covering guest [base, base+size): (buffer, window start, window end).
 #[track_caller]
 fn span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
@@ -14536,10 +14552,10 @@ mod span_lookup_tests {
         assert!(super::enabled(), "no GPU execution");
         let len = 0x1_0000u64.next_multiple_of(PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
-        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, 4 * len, PAGE, 3).unwrap();
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, 6 * len, PAGE, 3).unwrap();
         let at = crate::mem::MMAP_BASE + 0xD000_0000;
-        let [code, input, mid, out] = [0u64, 1, 2, 3].map(|k| at + k * 0x1000_0000);
-        for (k, a) in [code, input, mid, out].into_iter().enumerate() {
+        let [code, input, mid, out, mid_b, out_b] = [0u64, 1, 2, 3, 4, 5].map(|k| at + k * 0x1000_0000);
+        for (k, a) in [code, input, mid, out, mid_b, out_b].into_iter().enumerate() {
             MEM.lock().map(a, len, VmaKind::Direct, prot, phys + k as u64 * len, 0, "kept chunk test").unwrap();
         }
         // s_buffer_load_dwordx2 s[8:9], s[0:3], 0; s_waitcnt 0; v_mov_b32 v1, s8; v_mov_b32 v2, s9;
@@ -14581,7 +14597,7 @@ mod span_lookup_tests {
             e.set_par_worker();
             e
         });
-        // 0: as recorded, copies and all; 1: without them; 2: the earlier chunk not submitted yet;
+        // 0: as recorded, copies and all; 1: without them; 2: the earlier chunk not submitted yet, the page lacks;
         // 3: without them, and nothing else; 4: the title writes the page after the earlier chunk: it
         // lacks again, and the copy stays and brings both. In 0 and 1 a word of the page changes in guest memory
         // once the earlier chunk is done, which only a copy still there takes into the mirror (the
@@ -14612,7 +14628,7 @@ mod span_lookup_tests {
             assert_eq!(over, [page], "round {round}");
             assert!(workers[1].closed_uploads_over(&writes));
             if how == 2 {
-                assert!(!workers[1].keep_without(&over), "nothing has brought the page yet");
+                assert!(workers[1].keep_without(&over) && workers[1].closed_uploads_over(&writes), "nothing has brought the page yet: the chunk's own copy stays");
                 workers.iter_mut().for_each(|e| e.discard_closed());
                 continue;
             }
@@ -14638,6 +14654,47 @@ mod span_lookup_tests {
             println!("round {round}, {}: read {got:x?}", ["with the copy", "without it", "", "without it, nothing written since", "with it, the page written since"][how]);
             assert_eq!(got, [v, if how == 0 || how == 4 { late } else { v + 3 }], "round {round}, {how}");
             assert_eq!([0, 1, 2, 100].map(|k| word(mid, k)), [v, late, v + 1, v + 5], "round {round}: the page");
+        }
+        // Two pages, the second copied by the CPU for want of an import: that copy is of the time it
+        // was recorded, no write-back reaches it. The first page alone would let the chunk go on;
+        // it then reads the old words of the second, so the CPU's copies must refuse it.
+        let (first_b, second_b) = (job(input, mid_b), job(mid_b, out_b));
+        for (round, go_on) in [true, false, true, false].into_iter().enumerate() {
+            let v = 0x1000 * (round as u32 + 1);
+            for (a, k, x) in [(input, 0, v), (input, 1, v + 1), (mid, 0, v + 2), (mid, 1, v + 3), (mid_b, 0, v + 4), (mid_b, 1, v + 5)] {
+                write(a, k, x);
+            }
+            super::super::precache::end_scope(1);
+            for (k, jobs) in [(1, [&second, &second_b]), (0, [&first, &first_b])] {
+                super::NO_IMPORT.store(if k == 1 { mid_b } else { 0 }, Ordering::Relaxed);
+                let e = &mut workers[k];
+                e.chunk_staged.clear();
+                e.fe2_run = (0x8_0040 + round as u64, k as u32 + 1);
+                e.begin();
+                jobs.iter().for_each(|cp| e.dispatch(cp, [1, 1, 1], 1 | 1 << 15));
+                assert!(!e.stopped, "chunk {} stopped: {}", k + 1, e.stop_why);
+                e.close();
+                e.fe2_run = (0, 0);
+            }
+            super::NO_IMPORT.store(0, Ordering::Relaxed);
+            let writes = workers[0].closed_writes();
+            assert_eq!(workers[1].closed_uploads_in(&writes), [mid], "the CPU's copy is no import's");
+            assert!(workers[1].chunk_staged_over(&writes) && !workers[0].chunk_staged_over(&writes), "the CPU's copy is noted");
+            assert!(workers[0].submit_closed().is_some());
+            assert!(workers[1].keep_without(&[mid]), "the imported page alone is no reason to drop it");
+            if go_on {
+                assert!(workers[1].submit_closed().is_some());
+            } else {
+                workers[1].discard_closed();
+                main.begin();
+                [&second, &second_b].iter().for_each(|cp| main.dispatch(cp, [1, 1, 1], 1 | 1 << 15));
+                main.submit_for("kept chunk test");
+            }
+            main.wait_own();
+            workers.iter_mut().for_each(|e| e.wait_own());
+            let got = [word(out, 0), word(out, 2), word(out_b, 0), word(out_b, 2)];
+            println!("round staged {round}, {}: read {got:x?}", if go_on { "going on" } else { "dropped" });
+            assert_eq!(got, [v, v + 3, if go_on { v + 4 } else { v }, v + 5], "round {round}");
         }
         // The race: a second chunk of 25 jobs at its turn, dropped and recorded again by the command
         // processor, against the same chunk without its copies; the same words either way.
@@ -14697,7 +14754,7 @@ mod span_lookup_tests {
             t[t.len() / 2]
         });
         println!("round race: recorded again {again:.1} us, kept {kept:.1} us (medians of 24, {JOBS} jobs), quicker kept in {wins} of 24");
-        for a in [code, input, mid, out] {
+        for a in [code, input, mid, out, mid_b, out_b] {
             MEM.lock().unmap_range(a, a + len);
         }
     }
@@ -20966,6 +21023,9 @@ pub struct Exec {
     /// A parallel worker's executor: the guest memory the CPU read for its chunk's commands
     /// (descriptors, constants, sizes), checked at the chunk's turn (`par::commit`).
     pub chunk_reads: Vec<(u64, u64)>,
+    /// The pages a deferred executor's chunk copies into the mirror from what the CPU read when it
+    /// was recorded (`mirror_stage`): work before it that writes them is not in those copies.
+    pub chunk_staged: Vec<(u64, u64)>,
     /// A parallel worker's executor: `images::IMAGES_REPLACED` when its chunk began.
     pub images_at: u64,
     /// A parallel worker's executor: the ranges its chunk's commands read from slots (chunk table
@@ -22910,6 +22970,7 @@ impl Exec {
                 past_up: HashSet::new(),
                 par_writes: None,
                 chunk_reads: Vec::new(),
+                chunk_staged: Vec::new(),
                 images_at: 0,
                 chunk_slot_reads: Vec::new(),
                 stale_reads: Vec::new(),
@@ -25650,7 +25711,7 @@ impl Exec {
         let mut x = a;
         while x < b {
             let e = ((x & !(window_bytes() - 1)) + window_bytes()).min(b);
-            let found = span(x, e - x);
+            let found = span(x, e - x).filter(|_| !no_import_for_test(x, e));
             match found {
                 Some((buf, start, wend)) => {
                     let e = e.min(wend);
@@ -26222,6 +26283,9 @@ impl Exec {
     /// Copies the dword runs `runs` (first dword, dwords) of guest page `pg`
     /// into the batch's staging and records their copies into the mirror.
     fn mirror_stage_runs(&mut self, mbuf: hal::Buffer, pg: u64, runs: &[(u32, u32)]) -> bool {
+        if self.deferred {
+            self.chunk_staged.push((pg, super::resident::PAGE));
+        }
         use super::resident as res;
         let bytes: u64 = runs.iter().map(|r| 4 * r.1 as u64).sum();
         if bytes == 0 {
@@ -26263,6 +26327,9 @@ impl Exec {
     /// into the mirror (the batch's prologue); past STAGE_SEG, into extra
     /// staging buffers of the slot. Returns where the copy is.
     fn mirror_stage(&mut self, mbuf: hal::Buffer, pg: u64) -> Option<*const u8> {
+        if self.deferred {
+            self.chunk_staged.push((pg, super::resident::PAGE));
+        }
         use super::resident as res;
         if self.stage_used + res::PAGE <= STAGE_SEG {
             let (sbuf, sptr) = self.stage_buffer()?;
@@ -26323,6 +26390,9 @@ impl Exec {
         for &pg in &need[..claimed] {
             let at = self.stage_used;
             unsafe { std::ptr::copy_nonoverlapping(::platform::guestspace::host(pg as u64) as *const u8, sptr.add(at as usize), res::PAGE as usize) };
+            if self.deferred {
+                self.chunk_staged.push((pg, res::PAGE));
+            }
             self.pre_copies.push((sbuf, mbuf, hal::BufferCopy { src_offset: at, dst_offset: res::mirror_at(pg), size: res::PAGE }));
             self.stage_used += res::PAGE;
             self.res_pages.push(pg);
@@ -32032,6 +32102,11 @@ impl Exec {
     /// Whether the CPU read something for the chunk that `writes` writes.
     pub fn chunk_reads_over(&self, writes: &super::ranges::Ranges) -> bool {
         self.chunk_reads.iter().any(|&(a, n)| n > 0 && writes.overlaps(a, n))
+    }
+
+    /// Whether the CPU copied for the chunk, when it was recorded, what `writes` writes.
+    pub fn chunk_staged_over(&self, writes: &super::ranges::Ranges) -> bool {
+        self.chunk_staged.iter().any(|&(a, n)| writes.overlaps(a, n))
     }
 
     /// Whether the chunk read from a slot what `writes` writes.

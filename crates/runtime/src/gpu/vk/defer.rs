@@ -621,9 +621,9 @@ pub struct Cut {
 }
 
 /// `regions` without what they copy to `out` (destination ranges in order, apart from each other),
-/// and how many bytes that was.
-fn regions_without(regions: &[vk::BufferCopy], out: &[(u64, u64)]) -> (Vec<vk::BufferCopy>, u64) {
-    let (mut kept, mut cut) = (Vec::with_capacity(regions.len() + out.len()), 0);
+/// and those parts, added to `cut`.
+fn regions_without(regions: &[vk::BufferCopy], out: &[(u64, u64)], cut: &mut Vec<(u64, u64)>) -> Vec<vk::BufferCopy> {
+    let mut kept = Vec::with_capacity(regions.len() + out.len());
     for r in regions {
         let end = r.dst_offset + r.size;
         let mut at = r.dst_offset;
@@ -635,12 +635,12 @@ fn regions_without(regions: &[vk::BufferCopy], out: &[(u64, u64)]) -> (Vec<vk::B
         for &(a, b) in out.iter().filter(|o| o.0 < end && r.dst_offset < o.1) {
             let (a, b) = (a.max(at), b.min(end));
             keep(at, a);
-            cut += b - a;
+            cut.push((a, b));
             at = b;
         }
         keep(at, end);
     }
-    (kept, cut)
+    kept
 }
 
 impl List {
@@ -652,7 +652,7 @@ impl List {
         if out.windows(2).any(|w| w[0].1 > w[1].0) {
             return false;
         }
-        let (mut changed, mut cut) = (Vec::new(), 0);
+        let (mut changed, mut cut) = (Vec::new(), Vec::new());
         for (i, op) in self.ops.iter().enumerate() {
             let Op::CopyBuffer(s, d, r) = *op else { continue };
             if d != dst || r.n == 0 {
@@ -660,13 +660,15 @@ impl List {
             }
             // SAFETY: `copy_buffer` put `r.n` regions there.
             let regions = unsafe { std::slice::from_raw_parts(self.arena.as_ptr().add(r.at as usize).cast::<vk::BufferCopy>(), r.n as usize) };
-            let (kept, n) = regions_without(regions, &out);
-            if n != 0 {
-                cut += n;
+            let n = cut.len();
+            let kept = regions_without(regions, &out, &mut cut);
+            if cut.len() != n {
                 changed.push((i, s, kept));
             }
         }
-        if cut != out.iter().map(|o| o.1 - o.0).sum::<u64>() {
+        cut.sort_unstable();
+        let bytes = |v: &[(u64, u64)]| v.iter().map(|o| o.1 - o.0).sum::<u64>();
+        if cut.windows(2).any(|w| w[0].1 > w[1].0) || bytes(&cut) != bytes(&out) {
             return false;
         }
         for (i, s, kept) in changed {
@@ -1990,6 +1992,12 @@ mod tests {
         let before = read(&l);
         // Bytes nobody copies, or ranges over each other: nothing changes.
         assert!(!l.cut_copies(m, &[(140, 160)]) && !l.cut_copies(m, &[(100, 120), (110, 130)]));
+        assert_eq!(read(&l), before);
+        // Ten bytes copied twice do not make up for ten nobody copies.
+        let twice = l.put([c(0, 300, 10)].as_ptr(), 1);
+        l.ops.push(Op::CopyBuffer(other, m, twice));
+        assert!(!l.cut_copies(m, &[(300, 320)]));
+        l.ops.pop();
         assert_eq!(read(&l), before);
         // From the middle of one region, the whole of another, and all a command had.
         assert!(l.cut_copies(m, &[(300, 310), (110, 120), (200, 210)]));
