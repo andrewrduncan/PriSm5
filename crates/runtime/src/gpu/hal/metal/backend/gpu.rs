@@ -707,7 +707,7 @@ pub fn passes_clause(flips: u64) -> String {
 
 /// The frame times line's part for `tune metal_quiet`.
 pub fn quiet_clause(flips: u64) -> String {
-    render::quiet::clause(flips)
+    render::quiet::clause(flips) + &render::notes::clause(flips)
 }
 
 /// Makes compute encoder `e`'s work wait for the queue's earlier work of the stages `after`.

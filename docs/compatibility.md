@@ -208,7 +208,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the menus, the opening at sea, the wreck, swimming, and the shore after it on foot, played with a controller. Saving, loading and photo mode work.
 - **Frame rate:** on the M4 Max about 14 fps in Performance mode in the first ship scene (2026-12-30), and about 8 to 9 in Fidelity mode on the shore (2026-12-31). The game lowers its own render size while it is slow: most of both was drawn at 1280x720.
-- **Known problems:** too slow to really be played yet. Hair can look like a smooth cap from behind in the shade, eyes can be red in close-ups, and there are glitches under water and at the water's edge. It has lost the graphics card in a few test runs.
+- **Known problems:** too slow to really be played yet. Eyes can be red in close-ups and there are glitches under water and at the water's edge. It has lost the graphics card in a few test runs.
 - **Linux and Windows:** not tried yet.
 
 ### Jak and Daxter: The Lost Frontier
