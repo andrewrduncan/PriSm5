@@ -1993,6 +1993,8 @@ pub(crate) mod tests {
     pub fn list_walk_words(change: u32) -> Vec<u32> {
         use crate::asm::{Asm, Mods, Src::*};
         let mut a = Asm::new();
+        let external_entry = (change == 13).then_some(0);
+        if external_entry.is_some() { a.sopp("s_branch", 0); }
         a.vop1("v_mov_b32", 70, I(0));
         a.vop1("v_mov_b32", 71, I(2));
         a.vop1("v_mov_b32", 72, I(0));
@@ -2063,12 +2065,13 @@ pub(crate) mod tests {
         for at in done_branches { patch(&mut words, at, done); }
         patch(&mut words, to_latch, latch);
         patch(&mut words, back, header);
+        if let Some(at) = external_entry { patch(&mut words, at, header); }
         words
     }
 
     #[test]
     fn a_list_walk_proof_takes_only_the_bounded_local_walk() {
-        for change in 0..=12 {
+        for change in 0..=13 {
             let code = crate::decode_program(&list_walk_words(change)).unwrap();
             let secs = find(&code, false);
             assert!(secs.len() <= 1, "fixture {change}");
