@@ -5982,6 +5982,12 @@ pub struct WrittenWatch {
 }
 
 impl WrittenWatch {
+    /// One that watches nothing.
+    #[cfg(test)]
+    pub(super) fn none() -> WrittenWatch {
+        WrittenWatch { p0: 0, p1: 0, counts: Vec::new() }
+    }
+
     /// What `written_since` compares, for the GPU to compare in its command stream: the record's
     /// buffer, the pages' counters in it (byte offset, how many) and their sum when the watch was
     /// taken (they only grow: a sum that stands means none changed). None: they wrap around.

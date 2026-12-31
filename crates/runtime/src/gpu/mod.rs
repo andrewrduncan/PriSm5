@@ -1931,7 +1931,9 @@ pub mod tune {
     /// A stencil write of a draw, clear or copy expires what lookups remember of the colour view of
     /// its plane, and a write to that view what they remember of the stencil
     /// (`Images::watch_stencil_sides`). 0: a remembered view stays until some other image changes,
-    /// as before (the lake of Ghost of Yotei without its water, 2026-12-31). Live.
+    /// as before (the lake of Ghost of Yotei without its water, 2026-12-31). A reload after a buffer
+    /// write counts likewise, from where the write was noted, and zeros over a depth plane leave the
+    /// stencil. Live.
     #[inline]
     pub fn stencil_sides() -> bool {
         get(STENCIL_SIDES) != 0
