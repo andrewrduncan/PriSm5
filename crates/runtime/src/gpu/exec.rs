@@ -14633,6 +14633,64 @@ mod span_lookup_tests {
             assert_eq!(got, [v, if how == 0 { late } else { v + 3 }], "round {round}, {how}");
             assert_eq!([0, 1, 2, 100].map(|k| word(mid, k)), [v, late, v + 1, v + 5], "round {round}: the page");
         }
+        // The race: a second chunk of 25 jobs at its turn, dropped and recorded again by the command
+        // processor, against the same chunk without its copies; the same words either way.
+        const JOBS: u64 = 25;
+        let jobs: Vec<_> = (0..JOBS).map(|k| job(mid, out + 64 * k)).collect();
+        let (mut times, mut wins) = ([Vec::new(), Vec::new()], 0);
+        for pair in 0..24u32 {
+            let mut row = [0.0; 2];
+            for keep in if pair.wrapping_mul(0x9E37_79B9) >> 31 == 0 { [0, 1] } else { [1, 0] } {
+                let round = 100 + 2 * pair + keep;
+                let v = 0x1_0000 + 0x100 * round;
+                for (a, k, x) in [(input, 0, v), (input, 1, v + 1), (mid, 0, v + 2), (mid, 1, v + 3), (mid, 2, v + 4)] {
+                    write(a, k, x);
+                }
+                super::super::precache::end_scope(1);
+                for k in [1, 0] {
+                    let e = &mut workers[k];
+                    e.fe2_run = (0x8_0000 + round as u64, k as u32 + 1);
+                    e.begin();
+                    for cp in if k == 0 { std::slice::from_ref(&first) } else { &jobs[..] } {
+                        e.dispatch(cp, [1, 1, 1], 1 | 1 << 15);
+                    }
+                    assert!(!e.stopped, "chunk {} stopped: {}", k + 1, e.stop_why);
+                    e.close();
+                    e.fe2_run = (0, 0);
+                }
+                let writes = workers[0].closed_writes();
+                assert!(workers[0].submit_closed().is_some());
+                let t = std::time::Instant::now();
+                let over = workers[1].closed_uploads_in(&writes);
+                assert!(!over.is_empty());
+                if keep == 1 {
+                    assert!(workers[1].keep_without(&over));
+                    workers[1].submit_closed();
+                } else {
+                    let up = workers[1].closed_uploads();
+                    workers[1].discard_closed();
+                    assert!(main.upload_dropped(&up));
+                    main.begin();
+                    for cp in &jobs {
+                        main.dispatch(cp, [1, 1, 1], 1 | 1 << 15);
+                    }
+                    main.submit_for("kept chunk race");
+                }
+                row[keep as usize] = t.elapsed().as_secs_f64() * 1e6;
+                main.wait_own();
+                workers.iter_mut().for_each(|e| e.wait_own());
+                for k in 0..JOBS {
+                    assert_eq!([word(out + 64 * k, 0), word(out + 64 * k, 2)], [v, v + 3], "pair {pair}, keep {keep}, job {k}");
+                }
+            }
+            wins += (row[1] < row[0]) as u32;
+            (0..2).for_each(|k| times[k].push(row[k]));
+        }
+        let [again, kept] = times.map(|mut t| {
+            t.sort_by(f64::total_cmp);
+            t[t.len() / 2]
+        });
+        println!("round race: recorded again {again:.1} us, kept {kept:.1} us (medians of 24, {JOBS} jobs), quicker kept in {wins} of 24");
         for a in [code, input, mid, out] {
             MEM.lock().unmap_range(a, a + len);
         }
