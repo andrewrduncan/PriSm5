@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 345] = [
+    static ALL: [Tunable; 346] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -403,6 +403,7 @@ pub mod tune {
         Tunable { name: "label_merges", env: "DS_LABEL_MERGES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_sides", env: "DS_STENCIL_SIDES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_base", env: "DS_TABLE_BASE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "pause_direct", env: "DS_PAUSE_DIRECT", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1815,6 +1816,18 @@ pub mod tune {
 
     const TABLE_BASE: usize = 344;
 
+    /// While the title is held for its builds (`buildfirst::held`), what the inventory finds goes
+    /// to the builders as the stores' records name it missing; each looks for a finished pipeline
+    /// itself before it compiles (`pcache::create_pipeline_now`, by the same fingerprint). GTA VI's
+    /// first start after an update held the builders for 140 of 289 s behind that look alone,
+    /// made for every program on two threads. 0: looked for ahead there too. Live.
+    #[inline]
+    pub fn pause_direct() -> bool {
+        get(PAUSE_DIRECT) != 0
+    }
+
+    const PAUSE_DIRECT: usize = 345;
+
     /// A display buffer is shown in the format it was last drawn in, or for an image of integers in
     /// the registered one (`present::shown_format`). 0: in that of the image, whatever made it. Live.
     #[inline]
@@ -2320,6 +2333,7 @@ pub mod tune {
         assert_eq!(ALL[PAR_WAKE].name, "par_wake");
         assert_eq!(ALL[SUBMIT_HOLD_RUN].name, "submit_hold_run");
         assert_eq!(ALL[PAR_CUT].name, "par_cut");
+        assert_eq!(ALL[PAUSE_DIRECT].name, "pause_direct");
         assert_eq!(ALL[GFX_HANDSHAKES].name, "gfx_handshakes");
         assert_eq!(ALL[SKIP_FREE].name, "skip_free");
         assert_eq!(ALL[EOP_MARKER].name, "eop_marker");
