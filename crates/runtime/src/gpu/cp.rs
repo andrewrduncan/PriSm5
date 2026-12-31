@@ -10505,6 +10505,7 @@ impl Cp {
         let range = Some((dst, if daic { 4 } else { bytes }));
         super::precache::invalidate(dst, if daic { 4 } else { bytes });
         super::exec::trace_writes(|| format!("{} DMA_DATA (src_sel {src_sel}, from {src:#x})", self.name), dst, bytes);
+        super::exec::note_big_write(dst, if daic { 4 } else { bytes as u64 }, "DMA", 0);
         if super::exec::write_journal_on() {
             super::exec::journal_write(dst, if daic { 4 } else { bytes as u64 }, &self.name, src, u32::MAX, "CP DMA", false);
         }

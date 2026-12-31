@@ -427,6 +427,23 @@ pub fn enabled() -> bool {
     super::tune::pre_share() && crate::mem::write_watched()
 }
 
+/// Video memory for the shared copies of memory outside the mirror (`tune share_outside`), MiB: what
+/// it was measured with. (Copies of everything, without front end 2, may take `tune pre_share_mib`.)
+const OUTSIDE_MIB: u64 = 256;
+
+/// The most the shared copies may hold, MiB: of all memory (`enabled`) or of that outside the mirror.
+fn limit_mib(all: bool, set: u64) -> u64 {
+    if all { set } else { set.min(OUTSIDE_MIB) }
+}
+
+/// Copies of memory outside the mirror stay within what they were measured with; a smaller setting
+/// counts, and the copies of everything keep theirs.
+#[cfg(test)]
+#[test]
+fn copies_from_outside_the_mirror_have_a_small_limit() {
+    assert_eq!([limit_mib(false, 4096), limit_mib(false, 64), limit_mib(true, 4096)], [OUTSIDE_MIB, 64, 4096]);
+}
+
 /// Whether a copy of memory at `base` is shared. Front end 2 turns sharing off (`enabled`): its
 /// mirror holds what the copies would. Not for memory past the mirror's end: GTA VI streams its
 /// models into 288 GiB of addresses at 0x400_0000_0000, and each batch copied what it bound of them
@@ -779,7 +796,7 @@ impl Cache {
         // 4 GiB: ~1.44 GiB of a 24 GB GPU's 23 GB budget, ~448 MiB of an 8 GB
         // one; 1 GiB left a quarter of the vista's shareable copies without
         // space, FINDINGS.md 2026-10-27).
-        let mib = crate::gpu::hal::budget_share(16, super::tune::pre_share_mib() as u64 * (1 << 20));
+        let mib = crate::gpu::hal::budget_share(16, limit_mib(enabled(), super::tune::pre_share_mib()) * (1 << 20));
         let max = ((mib / CHUNK).max(2) as usize).min(if super::images::over_mark() { hot_chunks() } else { usize::MAX });
         let idle = |s: &Slot| s.cap == CHUNK && Arc::strong_count(&s.chunk) == 1;
         let k = match self.chunks.iter().position(idle) {
