@@ -1675,8 +1675,26 @@ fn memo_map_of<K, V>(cap: usize) -> HashMap<K, V> {
 /// this one a quarter of the latter's memory a thread.
 const TLS_MEMO_CAP: usize = 1 << 14;
 
+/// The most entries a table of 16,384 places takes (seven eighths): one more, and it is made anew
+/// with twice the places.
+const TLS_MEMO_FULL: usize = (1 << 14) / 8 * 7;
+
+/// The per-thread memos begin empty and grow with what their thread looks up, to 16,384 places at
+/// most (`TLS_MEMO_FULL`). `DS_MEMO_GROW=0`, as before: made at a thread's first look-up with room
+/// for `TLS_MEMO_CAP` entries, which takes 32,768 places: 2.9 MiB for each of the two, on some 70
+/// threads in GTA VI (401 MiB of its heap, counted on Windows, 2026-12-31).
+fn memo_grow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MEMO_GROW").map_or(true, |v| v.trim() != "0"))
+}
+
 fn tls_cap() -> usize {
-    TLS_MEMO_CAP
+    if memo_grow() { TLS_MEMO_FULL } else { TLS_MEMO_CAP }
+}
+
+/// The room a per-thread memo is made with.
+fn tls_room() -> usize {
+    if memo_grow() { 0 } else { TLS_MEMO_CAP }
 }
 
 /// Per-thread memos of the lookups every draw repeats (the recording
@@ -1711,7 +1729,7 @@ struct Tls {
 pub static ANISO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 thread_local! {
-    static TLS: std::cell::RefCell<Tls> = std::cell::RefCell::new(Tls { cap: tls_cap(), keys: memo_map_of(tls_cap()), views: memo_map_of(tls_cap()), ..Tls::default() });
+    static TLS: std::cell::RefCell<Tls> = std::cell::RefCell::new(Tls { cap: tls_cap(), keys: memo_map_of(tls_room()), views: memo_map_of(tls_room()), ..Tls::default() });
 }
 
 /// `f` on this thread's memos, those valid for one LOOKUP_GEN emptied if
@@ -1729,6 +1747,104 @@ fn tls<R>(f: impl FnOnce(&mut Tls) -> R) -> R {
         }
         f(&mut t)
     })
+}
+
+#[cfg(test)]
+mod memo_room_tests {
+    use super::*;
+
+    type Keys = HashMap<([u32; 8], bool), (Option<ImageKey>, u64, u32)>;
+    type Views = HashMap<[u32; 8], ViewMemo>;
+
+    /// T#s as a title's: their addresses and sizes differ, the rest is much alike.
+    fn raw(i: u32) -> [u32; 8] {
+        [0xfb00_0000 + i * 0x40, 0x1c0_0000 | (i & 3) << 30, 0x3fc_00ff + (i & 7), 0x9000_0fac, 0, 0, 0, 0]
+    }
+
+    fn view(i: u32) -> ViewMemo {
+        ViewMemo { frame: i as u64, this_frame: false, gpu_gen: 1, base_gen: 1, region: None, region_gen: 0, stale: false,
+            view: Default::default(), image: Default::default(), used: UseStamp::new(1) }
+    }
+
+    /// As the memos' users do: emptied when full, then the entry.
+    fn keep<K: std::hash::Hash + Eq, V>(m: &mut HashMap<K, V>, cap: usize, k: K, v: V) {
+        if m.len() >= cap {
+            m.clear();
+        }
+        m.insert(k, v);
+    }
+
+    /// The bytes of a table: a power of two of places, seven eighths of them its capacity, a byte
+    /// more for each.
+    fn bytes<K, V>(m: &HashMap<K, V>) -> usize {
+        if m.capacity() == 0 { 0 } else { (m.capacity() * 8 / 7).next_power_of_two() * (std::mem::size_of::<(K, V)>() + 1) }
+    }
+
+    /// Never more than 16,384 places, however many T#s come by, and nothing before the first; what
+    /// was kept last is found.
+    #[test]
+    fn a_threads_memos_grow_to_half_of_what_they_were_made_with() {
+        let mut v: Views = memo_map_of(0);
+        assert_eq!(bytes(&v), 0);
+        for i in 0..60_000u32 {
+            keep(&mut v, TLS_MEMO_FULL, raw(i), view(i));
+            assert_eq!(v.get(&raw(i)).map(|e| e.frame), Some(i as u64));
+        }
+        let old: Views = memo_map_of(TLS_MEMO_CAP);
+        assert_eq!(bytes(&v) * 2, bytes(&old));
+        assert!(v.len() <= TLS_MEMO_FULL);
+    }
+
+    /// A thread's memos made and asked, growing against made with their full room: threads that
+    /// look at 0 (made only), 60, 1,500 and 12,000 T#s, each looked up again as a frame does.
+    /// `cargo test --release -- --ignored --nocapture memo_room_race`
+    #[test]
+    #[ignore]
+    fn memo_room_race() {
+        for (n, rounds) in [(0u32, 1u32), (60, 200), (1500, 60), (12_000, 20)] {
+            let run = |grow: bool| {
+                let (room, cap) = if grow { (0, TLS_MEMO_FULL) } else { (TLS_MEMO_CAP, TLS_MEMO_CAP) };
+                let t = std::time::Instant::now();
+                let (mut k, mut v): (Keys, Views) = (memo_map_of(room), memo_map_of(room));
+                for i in 0..n {
+                    keep(&mut k, cap, (raw(i), false), (None, i as u64, 1));
+                    keep(&mut v, cap, raw(i), view(i));
+                }
+                let made = t.elapsed().as_nanos() as f64 / 1000.0;
+                let t = std::time::Instant::now();
+                let mut sum = 0u64;
+                for _ in 0..rounds {
+                    for i in 0..n {
+                        let r = raw(std::hint::black_box(i));
+                        sum += k.get(&(r, false)).unwrap().1 + v.get(&r).unwrap().frame;
+                    }
+                }
+                let asked = t.elapsed().as_nanos() as f64 / (n * rounds).max(1) as f64;
+                (made, asked, sum, bytes(&k) + bytes(&v))
+            };
+            run(false);
+            run(true);
+            let (mut a, mut b) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
+            let (mut won, mut held) = ([0, 0], [0, 0]);
+            for i in 0..36u32 {
+                let first = i.wrapping_mul(2654435761) >> 31 == 1;
+                let (x, y) = (run(first), run(!first));
+                assert_eq!(x.2, y.2, "the same answers");
+                let (old, new) = if first { (y, x) } else { (x, y) };
+                held = [old.3, new.3];
+                for (j, (o, w)) in [(old.0, new.0), (old.1, new.1)].into_iter().enumerate() {
+                    won[j] += (w < o) as u32;
+                    a[j].push(o);
+                    b[j].push(w);
+                }
+            }
+            for l in a.iter_mut().chain(b.iter_mut()) {
+                l.sort_by(f64::total_cmp);
+            }
+            eprintln!("RACE {n} T#s: {} -> {} KiB; made and filled {:.1} -> {:.1} us ({} of 36 pairs less); a look at both {:.1} -> {:.1} ns ({} of 36)",
+                held[0] >> 10, held[1] >> 10, a[0][18], b[0][18], won[0], a[1][18], b[1][18], won[1]);
+        }
+    }
 }
 
 /// Memo statistics (DS_PROFILE_GPU; `profile report`): view lookups [hit,
