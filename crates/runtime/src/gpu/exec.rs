@@ -17267,6 +17267,7 @@ fn image_hazards_inner(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey
     v.truncate(extra);
     super::images::with(|im| {
         for p in stages {
+            let (from, note) = (v.len(), super::images::ListNote::begin(stage_textures(p)));
             for (i, r) in p.resources.iter().enumerate() {
                 match r {
                     Resolved::Image(t) => {
@@ -17286,6 +17287,7 @@ fn image_hazards_inner(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey
                     _ => {}
                 }
             }
+            note.done(stage_textures(p), &v[from..]);
         }
         im.clears_pending(v) || im.overwrites_pending(v) || im.block_copies_possible(v) || (super::tune::depth_views() && im.depth_feed_possible(v))
     })

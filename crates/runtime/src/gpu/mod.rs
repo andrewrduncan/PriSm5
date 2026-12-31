@@ -1791,7 +1791,8 @@ pub mod tune {
 
     /// The image keys of a stage's textures are taken as a whole where this thread has met the same
     /// list (`images::stage_keys`); 0: one look-up a texture. 2: both, compared (`profile report`
-    /// counts differences). Live.
+    /// counts differences). 3: the lists of all threads are shared, and made under the image
+    /// cache's lock too where a look-up took it; 4: as 3, compared. Live.
     #[inline]
     pub fn key_lists() -> u64 {
         get(KEY_LISTS)
