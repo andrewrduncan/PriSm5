@@ -12167,6 +12167,27 @@ fn calls_in_place() -> bool {
     *ON.get_or_init(|| !std::env::var("DS_CALLS_IN_PLACE").is_ok_and(|v| v == "0"))
 }
 
+/// The user words that name the functions a program calls, by the hash of the program as it runs
+/// (linked or not, `link_calls`): commands that differ in one of them may run other programs.
+static CALL_WORDS: Mutex<Option<HashMap<u64, std::collections::BTreeSet<u16>>>> = Mutex::new(None);
+/// Whether `CALL_WORDS` has any program.
+static CALL_WORDS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn note_call_words(hash: u64, calls: &[(u32, Prov, Prov)]) {
+    let words = calls.iter().flat_map(|c| [&c.1, &c.2]).filter_map(|p| if let Prov::User(i) = p { Some(*i as u16) } else { None });
+    CALL_WORDS.lock().get_or_insert_with(HashMap::new).entry(hash).or_default().extend(words);
+    CALL_WORDS_ANY.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether two commands of the program with hash `code_hash` (`Prepared::code_hash`) name the same
+/// functions to call: always, for a program without calls.
+fn same_calls(code_hash: u64, a: &[u32], b: &[u32]) -> bool {
+    if !CALL_WORDS_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    CALL_WORDS.lock().as_ref().and_then(|m| m.get(&code_hash)).is_none_or(|w| w.iter().all(|&i| a.get(i as usize) == b.get(i as usize)))
+}
+
 /// The program with the callees of its `s_swappc_b64` calls linked in (`rdna::pcflow::link`),
 /// where a call's target address comes from the user data (or constants) and is code; its hash then
 /// also covers the callees' code and, within 2 GiB of the program, their addresses, so plans and
@@ -12180,7 +12201,9 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     thread_local! {
         static CALLS: RefCell<HashMap<(u64, u16, u16), Calls>> = RefCell::new(HashMap::new());
     }
-    static LINKED: Mutex<Option<HashMap<(u64, bool), (Arc<Vec<rdna::Inst>>, u64)>>> = Mutex::new(None);
+    // By the key, the wave size and the user data's layout (`CALL_WORDS` is noted once for each).
+    type Linked = HashMap<(u64, bool, u16, u16), (Arc<Vec<rdna::Inst>>, u64)>;
+    static LINKED: Mutex<Option<Linked>> = Mutex::new(None);
     static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
     let ckey = (code_hash, spec.user_sgprs, spec.user_base);
     let calls = CALLS.with(|c| {
@@ -12197,6 +12220,8 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                 if all > calls.len() && set.insert(code_hash) {
                     *n += all - calls.len();
                 }
+                drop(g);
+                note_call_words(code_hash, &calls);
                 std::rc::Rc::new(calls)
             })
             .clone()
@@ -12267,7 +12292,8 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     if parts.is_empty() && far_parts.is_empty() {
         return (insts, code_hash);
     }
-    if let Some((p, own)) = LINKED.lock().as_ref().and_then(|m| m.get(&(key, spec.wave64)).cloned()) {
+    let lkey = (key, spec.wave64, spec.user_sgprs, spec.user_base);
+    if let Some((p, own)) = LINKED.lock().as_ref().and_then(|m| m.get(&lkey).cloned()) {
         linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));
         return (Arc::new(Local(p)), own);
     }
@@ -12293,7 +12319,8 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                 }
             }
             let v = Arc::new(v);
-            LINKED.lock().get_or_insert_with(HashMap::new).insert((key, spec.wave64), (v.clone(), own));
+            note_call_words(own, &calls);
+            LINKED.lock().get_or_insert_with(HashMap::new).insert(lkey, (v.clone(), own));
             linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));
             (Arc::new(Local(v)), own)
         }

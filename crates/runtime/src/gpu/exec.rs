@@ -12999,6 +12999,15 @@ fn args_reach(a: u64, n: u64) -> bool {
     a % 4 == 0 && !super::homes::overlaps(a, n) && if args_in_place() { span(a, n).is_some_and(|(_, s, e)| s <= a && a + n <= e) } else { super::fe2::in_span(a, n) }
 }
 
+/// `DS_WRITE_MERGES=0`: a command processor's write over a working copy leaves its merge for later,
+/// which puts the older words over it (as until 2026-12-31).
+fn write_merges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_WRITE_MERGES").ok().as_deref() != Some("0"))
+}
+/// Those merges.
+static WRITE_MERGES: AtomicU64 = AtomicU64::new(0);
+
 /// Records (plain; `indexed`: those too) wholly outside the mirror, with no wrap or partial overlap.
 fn buffer_args_range(a: u64, n: u64, indexed: bool) -> bool {
     (n == 16 || indexed && n == 20) && a >= 1 << 16 && a % 4 == 0
@@ -30663,6 +30672,17 @@ impl Exec {
             },
             CpData::Gds(off) => Some((fixed().gds, off)),
         };
+        // What earlier work wrote of this range into a working copy goes to guest memory before the
+        // write does, as before a binding that uses it in place (`resident_read`): merged behind
+        // it, the older words came over the newer ones (a program's word, a fill over it, the word
+        // back again: `write_order_tests`, 2026-12-31).
+        if write_merges() && self.resident.iter().any(|s| s.guest < a + bytes && a < s.guest + s.range) {
+            WRITE_MERGES.fetch_add(1, Ordering::Relaxed);
+            if let Err(e) = self.flush_resident(Some(&[(a, bytes)])) {
+                self.report(format!("shadows before a write over them: {e}"));
+                return false;
+            }
+        }
         // (`tune label_merges`: what the work before the label wrote into working copies goes to
         // guest memory before the label does. It went there at the batch's close, behind the
         // label and all work recorded after it: a CPU that waits for the label and reads the
@@ -36988,8 +37008,16 @@ fn linear_line() -> String {
     format!("    linear images stored to: {asked} asked for the CPU's writes ({images} levels known, {ranges} ranges of memory the CPU writes); {copies} written back ({} MiB)\n", bytes >> 20)
 }
 
+/// Status part: `WRITE_MERGES` ("" with none).
+fn write_merges_line() -> String {
+    match WRITE_MERGES.load(Ordering::Relaxed) {
+        0 => String::new(),
+        n => format!("    command processor writes over working copies: {n} merged them first (DS_WRITE_MERGES)\n"),
+    }
+}
+
 pub fn status() -> String {
-    linear_line() + &tess_line() + &super::shaders::odd_format_line() + &own_lane_line() + &heap_window_line() + &runtime_writes_line() + &format!(
+    linear_line() + &write_merges_line() + &tess_line() + &super::shaders::odd_format_line() + &own_lane_line() + &heap_window_line() + &runtime_writes_line() + &format!(
         "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),

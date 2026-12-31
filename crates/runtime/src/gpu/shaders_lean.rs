@@ -1824,6 +1824,10 @@ pub(in crate::gpu) fn join_content() -> u64 {
 #[allow(clippy::too_many_arguments)]
 pub(in crate::gpu) fn join_items(addr: u64, code_hash: u64, user: &[u32; 16], user_sgprs: u16, user_base: u16, first: &Found, jf: &mut JoinFirst, block: &mut [u32], items: &mut Vec<(usize, Resolved)>, reads: &mut Vec<(u64, u64)>) -> Option<u64> {
     let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
+    // (A command that calls another function than the run's first is another program.)
+    if !super::same_calls(code_hash, &jf.user, user) {
+        return None;
+    }
     let lp = plan_for(plan_key, &first.insts, Stage::Compute)?;
     if !lp.ok {
         return None;
@@ -2891,5 +2895,123 @@ mod tests {
         let m = by_addr(&[(0, 8), (0, 4)], &[1, 2, 3]);
         assert_eq!(m.get(&0), Some(&3));
         assert_eq!(m.get(&4), Some(&2));
+    }
+}
+
+/// Programs that call functions far from them.
+#[cfg(test)]
+mod joined_tests {
+    use super::*;
+    use crate::gpu::{cp::{Cp, Space}, shaders};
+    use rdna::asm::{Asm, Src};
+
+    /// Guest memory at or above `from`.
+    fn guest(from: u64) -> u64 {
+        crate::mem::reserve_guest_range().unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ;
+        let mut m = crate::mem::MEM.lock();
+        let a = m.find_free(from, crate::mem::PAGE, crate::mem::PAGE, crate::mem::TITLE_END).unwrap();
+        m.map(a, crate::mem::PAGE, crate::mem::VmaKind::Internal, prot, 0, 0, "joined programs test").unwrap();
+        a
+    }
+
+    fn put(a: u64, words: &[u32]) {
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), ::platform::guestspace::host(a) as *mut u32, words.len()) };
+    }
+
+    /// A program the title made a shader object of: only those have templates, and so the short way.
+    fn put_program(a: u64, words: &[u32]) {
+        put(a, words);
+        guest_gpu::shader_metadata::register_shader(a, 0, 4 * words.len(), Default::default);
+    }
+
+    /// A function that loads `v[to]` through the V# at s[8:11] and works on it, `len` instructions.
+    fn function(to: u16, len: usize) -> Vec<u32> {
+        let mut a = Asm::default();
+        a.mubuf("buffer_load_dword", to, 0, 8, Src::I(0), 4 * to, false, false);
+        for k in 2..len {
+            a.vop2("v_xor_b32", to, Src::I((k % 60) as i32), to);
+        }
+        a.sop1("s_setpc_b64", 0, Src::S(14));
+        a.end();
+        a.words()
+    }
+
+    /// Calls the functions at s[0:1] and s[2:3], stores what the first loaded; without them (`calls`
+    /// false) stores alone.
+    fn main_program(calls: bool) -> Vec<u32> {
+        let mut a = Asm::default();
+        if calls {
+            a.sop1("s_swappc_b64", 14, Src::S(0));
+            a.sop1("s_swappc_b64", 14, Src::S(2));
+        }
+        a.mubuf("buffer_store_dword", 1, 0, 4, Src::I(0), 0, false, false);
+        a.end();
+        a.words()
+    }
+
+    fn command(code: u64, f: [u64; 2], data: u64) -> Cp {
+        let mut cp = Cp::new("joined programs", false);
+        for (r, v) in [(0x20C, (code >> 8) as u32), (0x20D, (code >> 40) as u32), (0x212, crate::gpu::rundispatch::RSRC1_TITLE), (0x213, 12 << 1), (0x207, 64), (0x208, 1), (0x209, 1)] {
+            cp.write_reg(Space::Sh, r, v);
+        }
+        let v = |a: u64| [a as u32, (a >> 32) as u32, 1024, 3 << 28 | 20 << 12 | 0xFAC];
+        let user = [f[0] as u32, (f[0] >> 32) as u32, f[1] as u32, (f[1] >> 32) as u32].into_iter().chain(v(data)).chain(v(data + 1024));
+        for (k, w) in user.enumerate() {
+            cp.write_reg(Space::Sh, 0x240 + k as u32, w);
+        }
+        cp
+    }
+
+    /// `join_items` takes a later command as the first one's program only when it calls the same.
+    #[test]
+    fn commands_that_call_other_functions_are_not_merged() {
+        let code = guest(crate::mem::MMAP_BASE);
+        let far = guest(code + (5 << 30));
+        put_program(code, &main_program(true));
+        put(far, &function(1, 9));
+        put(far + 0x400, &function(2, 9));
+        let p = shaders::prepare_compute(&command(code, [far, far + 0x400], code), false).unwrap();
+        let first: [u32; 16] = std::array::from_fn(|k| k as u32 + 1);
+        for k in 0..16 {
+            let mut other = first;
+            other[k] ^= 1;
+            assert_eq!(super::super::same_calls(p.code_hash, &first, &other), k >= 4, "user word {k}");
+        }
+        assert!(super::super::same_calls(p.code_hash ^ 1, &first, &[0; 16]), "a program without calls");
+    }
+
+    /// The same through `join_items`: a later command with other data is taken, one that calls
+    /// another function is not (it got the first one's program until 2026-12-31).
+    #[test]
+    fn a_later_command_with_another_function_is_prepared_by_itself() {
+        let code = guest(crate::mem::MMAP_BASE);
+        let data = guest(crate::mem::MMAP_BASE);
+        let far = guest(code + (5 << 30));
+        put_program(code, &main_program(true));
+        put(far, &function(1, 9));
+        put(far + 0x400, &function(2, 9));
+        put(far + 0x800, &function(1, 15));
+        let words = |cp: &Cp| -> [u32; 16] { std::array::from_fn(|k| cp.reg(Space::Sh, 0x240 + k as u32)) };
+        let first = command(code, [far, far + 0x400], data);
+        let join = |p: &Prepared, later: &Cp| {
+            let mut block = p.sgpr_data.clone();
+            let (mut items, mut reads) = (Vec::new(), Vec::new());
+            let mut jf = JoinFirst::new(words(&first));
+            let (us, ub) = (p.tr.spec.user_sgprs, p.tr.spec.user_base);
+            join_items(p.addr, p.code_hash, &words(later), us, ub, &p.found, &mut jf, &mut block, &mut items, &mut reads)
+        };
+        let p = shaders::prepare_compute(&first, false).unwrap();
+        // (The first question makes the plan of the short way, the next full preparation its translation.)
+        let _ = join(&p, &first);
+        let p = shaders::prepare_compute(&first, false).unwrap();
+        assert_eq!(join(&p, &first), Some(0), "the same command");
+        // (Other data to read, s[8]; a command that writes elsewhere, s[4], is never taken.)
+        let mut elsewhere = command(code, [far, far + 0x400], data);
+        elsewhere.write_reg(Space::Sh, 0x240 + 8, data as u32 + 2048);
+        let other_data = join(&p, &elsewhere);
+        assert!(other_data.is_some_and(|m| m != 0), "other data: {other_data:?}");
+        assert_eq!(join(&p, &command(code, [far + 0x800, far + 0x400], data)), None, "another function");
+        assert_ne!(shaders::prepare_compute(&command(code, [far + 0x800, far + 0x400], data), false).unwrap().code_hash, p.code_hash);
     }
 }
