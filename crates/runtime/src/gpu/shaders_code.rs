@@ -80,10 +80,12 @@ impl Kept {
     /// The packed module and its `asks`, if it is in memory, a pipeline was made from it, and no
     /// build asked for it for `rest` seconds.
     fn at_rest(&self, rest: u32) -> Option<(Arc<[u8]>, u64)> {
+        // (Looked at with `packed` locked, as `words` notes them: a build asking between the look and
+        // the count would pass for one before it.)
+        let g = self.packed.lock();
         if !self.made.load(Relaxed) || now().saturating_sub(self.asked.load(Relaxed)) < rest {
             return None;
         }
-        let g = self.packed.lock();
         Some((g.clone()?, self.asks.load(Relaxed)))
     }
 
