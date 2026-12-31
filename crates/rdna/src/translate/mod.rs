@@ -1189,7 +1189,7 @@ pub mod tr_set {
     pub const GIVEN: u32 = 1;
     /// `DS_NATIVE_WAVES=1`.
     pub const NATIVE_WAVES: u32 = 2;
-    /// `DS_NATIVE_MASKS=1`.
+    /// `DS_NATIVE_MASKS`.
     pub const NATIVE_MASKS: u32 = 4;
     /// `DS_UNDEF_REGS=1`.
     pub const UNDEF_REGS: u32 = 8;
@@ -1424,7 +1424,7 @@ fn native_masks_part(bit: u32) -> bool {
     native_masks() && native_masks_parts() & bit != 0
 }
 
-/// Translation variable (`DS_NATIVE_MASKS=1`; off by default): where a wave is one subgroup and
+/// Translation variable (on; `DS_NATIVE_MASKS=0`: not): where a wave is one subgroup and
 /// keeps whole lane masks ([`T::sg_waves`]), every compare's mask is the subgroup's ballot, and a
 /// lane's bit of a mask is read by an inverse ballot: both are what the card does with masks by
 /// itself, where a shift, an AND and a compare a lane stood for each read. Part of every spec's
@@ -1438,7 +1438,9 @@ pub fn native_masks() -> bool {
         return v;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_MASKS").ok().as_deref() == Some("1"))
+    // (On since 2026-12-31: eleven recorded dispatches of GTA VI write the same bytes either way,
+    // none slower. Off before for square blocks in its picture, `docs/translation-overhead.md`.)
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_MASKS").ok().as_deref() != Some("0"))
 }
 
 #[cfg(test)]
