@@ -286,34 +286,40 @@ pub fn note_submitted(queue: u32, bufs: &[(u64, u32)]) {
     }
 }
 
-/// A CP write of `len` bytes at `a` (recorded or performed): while a frame
-/// is recorded, the location's contents before the frame's first write.
-/// The last CP writes (address, bytes, first word after it, queue thread,
-/// when): a window for naming the writer of words a dispatch read wrong
-/// (`recent_writes_near`).
-static RECENT: parking_lot::Mutex<std::collections::VecDeque<(u64, u64, u32, String, std::time::Instant)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+/// The last CP writes (address, bytes, queue thread, frame): a window for naming the writer of
+/// words a dispatch read wrong (`recent_writes_near`).
+static RECENT: parking_lot::Mutex<std::collections::VecDeque<(u64, u64, &'static str, u64)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
 const RECENT_MAX: usize = 4096;
+
+thread_local! {
+    /// This thread's name, kept for good: one small text a queue thread, not one a write.
+    static NAME: &'static str = Box::leak(std::thread::current().name().unwrap_or("?").to_string().into_boxed_str());
+}
 
 /// The recent CP writes overlapping [a, a + len), newest last.
 pub fn recent_writes_near(a: u64, len: u64) -> Vec<String> {
-    let now = std::time::Instant::now();
+    let now = super::FRAMES.load(Ordering::Relaxed);
     RECENT
         .lock()
         .iter()
         .filter(|w| w.0 < a + len && a < w.0 + w.1)
-        .map(|w| format!("{:#x}+{} (first word then {:#x}) by {} {} ms ago", w.0, w.1, w.2, w.3, now.duration_since(w.4).as_millis()))
+        .map(|w| format!("{:#x}+{} by {} {} frames ago", w.0, w.1, w.2, now.saturating_sub(w.3)))
         .collect()
 }
 
+/// A CP write of `len` bytes at `a` (recorded or performed): while a frame
+/// is recorded, the location's contents before the frame's first write.
+/// (Every write of every title comes here: until 2026-12-31 each read the word it was about to
+/// replace, for the list above. In GTA VI's film that read was 3,420 of the 3,837 faults which
+/// asked for pages held on the card, a page at a time.)
 pub fn note_cp_write(a: u64, len: u64) {
     {
-        let first = if len >= 4 && super::cp::guest_readable(a, 4) { unsafe { (::platform::guestspace::host(a as u64) as *const u32).read_unaligned() } } else { 0 };
-        let name = std::thread::current().name().unwrap_or("?").to_string();
+        let e = (a, len, NAME.with(|n| *n), super::FRAMES.load(Ordering::Relaxed));
         let mut r = RECENT.lock();
         if r.len() >= RECENT_MAX {
             r.pop_front();
         }
-        r.push_back((a, len, first, name, std::time::Instant::now()));
+        r.push_back(e);
     }
     if !RECORDING.load(Ordering::Relaxed) {
         return;
