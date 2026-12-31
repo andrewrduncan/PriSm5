@@ -468,11 +468,15 @@ pub fn note_since(kind: Kind, t0: std::time::Instant, what: impl FnOnce() -> Str
     note(kind, end.saturating_sub(us), end, || text);
 }
 
-/// A presented flip (`pacing::note_flip`): flip `n` shown at `us`. A frame
+/// A presented flip (`pacing::note_flip`): flip `n` is shown now. A frame
 /// half again as long as the median of the last 60 and at least a vblank
 /// over it is a hitch: logged with the work that overlapped it (from a
 /// median before its start, as work just before a frame delays it too).
-pub fn flip(n: u64, us: u64) {
+pub fn flip(n: u64) {
+    // (Not the title's time of the flip: that stands still while programs are built before play or
+    // the game is paused, and every frame after such a pause ended that much before the GPU's work
+    // in it: no GPU time for the rest of the session, 11.2 s apart in GTA VI, 2026-12-31.)
+    let us = now_us();
     let mut s = STATE.lock();
     let prev = s.last_flip;
     s.last_flip = us;
@@ -588,4 +592,14 @@ pub fn window_report_and_reset() -> String {
     s.by_kind = [0; KINDS + 1];
     s.worst.clear();
     line
+}
+
+#[cfg(test)]
+#[test]
+fn a_frame_ends_on_the_clock_of_the_gpus_times() {
+    crate::hle::kernel::time::init();
+    let before = now_us();
+    flip(1);
+    let at = STATE.lock().last_flip;
+    assert!(before <= at && at <= now_us());
 }
