@@ -13882,7 +13882,12 @@ const OP_FE2_SCATTERS: usize = 12;
 /// GPU-performed CP writes of labels a command processor of ours waits on
 /// (`cp::cp_waited`; `seg_stamps` names their segments apart).
 const OP_CP_WRITES_WAITED: usize = 13;
-const OPS: usize = 14;
+/// Copies between images of ours (depth planes and their colour views, stencil feeds, textures of
+/// one block; a conversion on the way counts too), each before the barrier that ends its segment.
+const OP_IMAGE_COPIES: usize = 14;
+/// Images cleared outside a render pass, other than fast clears; counted as the copies are.
+const OP_IMAGE_CLEARS: usize = 15;
+const OPS: usize = 16;
 
 fn ops_line(ops: &[u64; OPS]) -> String {
     let kib = |b: u64| b.div_ceil(1024);
@@ -13910,6 +13915,12 @@ fn ops_line(ops: &[u64; OPS]) -> String {
     }
     if ops[OP_FAST_CLEARS] > 0 {
         parts.push(format!("{} fast clears", ops[OP_FAST_CLEARS]));
+    }
+    if ops[OP_IMAGE_COPIES] > 0 {
+        parts.push(format!("{} steps of image copies", ops[OP_IMAGE_COPIES]));
+    }
+    if ops[OP_IMAGE_CLEARS] > 0 {
+        parts.push(format!("{} steps of image clears", ops[OP_IMAGE_CLEARS]));
     }
     if parts.is_empty() {
         "no other operations".to_string()
@@ -18492,7 +18503,7 @@ static WB_SIZES: Mutex<([[u64; 4]; 7], [f64; 9])> = Mutex::new(([[0; 4]; 7], [0.
 
 /// What a segment without commands recorded (its operation counts' change).
 fn seg_kind(a: &[u64; OPS], b: &[u64; OPS]) -> &'static str {
-    const KINDS: [(usize, &str); 10] = [
+    const KINDS: [(usize, &str); 12] = [
         (OP_FE2_SCATTERS, "front end 2 write-backs"),
         (OP_MERGES, "shadow merges"),
         (OP_SHADOWS_IN, "shadow copies in"),
@@ -18501,10 +18512,33 @@ fn seg_kind(a: &[u64; OPS], b: &[u64; OPS]) -> &'static str {
         (OP_CP_WRITES_WAITED, "CP writes waited"),
         (OP_CP_WRITES, "CP writes"),
         (OP_FAST_CLEARS, "fast clears"),
+        (OP_IMAGE_COPIES, "image copies"),
+        (OP_IMAGE_CLEARS, "image clears"),
         (OP_WRITE_BACK_BYTES, "home write-backs"),
         (OP_PASS_ENDS, "rendering ends"),
     ];
     KINDS.iter().find(|&&(k, _)| b[k] > a[k]).map_or("barriers only", |&(_, n)| n)
+}
+
+#[cfg(test)]
+mod seg_kind_tests {
+    use super::*;
+
+    /// A segment that only copied or cleared images is named so, not "barriers only"; one that
+    /// also ended a render pass keeps the image work's name.
+    #[test]
+    fn image_copies_and_clears_have_their_names() {
+        let none = [0u64; OPS];
+        assert_eq!(seg_kind(&none, &none), "barriers only");
+        for (op, name) in [(OP_IMAGE_COPIES, "image copies"), (OP_IMAGE_CLEARS, "image clears"), (OP_FAST_CLEARS, "fast clears")] {
+            let mut after = none;
+            after[op] = 1;
+            assert_eq!(seg_kind(&none, &after), name);
+            assert_eq!(seg_kind(&after, &after), "barriers only", "counted in the segment before");
+            after[OP_PASS_ENDS] = 1;
+            assert_eq!(seg_kind(&none, &after), name);
+        }
+    }
 }
 
 /// Splits a completed batch's time among its barrier segments (`seg_stamps`).
@@ -25003,6 +25037,7 @@ impl Exec {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
         }
         if seg_stamps() {
+            self.ops[OP_IMAGE_CLEARS] += 1;
             self.barrier();
         }
     }
@@ -27877,6 +27912,7 @@ impl Exec {
             }
             cmd.copy_buffer(from[i].0, buf, &[hal::BufferCopy { src_offset: from[i].1, dst_offset: at + 4 * CLEAR_WORDS_AT as u64, size: super::images::CLEAR_SAMPLE }]);
         }
+        self.ops[OP_IMAGE_CLEARS] += 1;
         self.barrier();
         cmd.bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
         cmd.push_bindings(hal::BindPoint::Compute, pipe.layout, &[(0, hal::DescKind::StorageBuffer, hal::buffer_range(buf, 0, hal::WHOLE_SIZE))], &[]);
@@ -27889,6 +27925,7 @@ impl Exec {
         // The next dispatch binds its own pipeline and pushes all its descriptors.
         self.dyncache.cs_pipeline = pipe.pipeline;
         self.dyncache.pushed[1] = PushedSet::default();
+        self.ops[OP_IMAGE_CLEARS] += 1;
         self.barrier();
         // (`tune clear_outside` 2: the gate's open words and the sample it read, of those decided
         // by their words, to a host buffer compared after a drain below.)
@@ -27900,6 +27937,7 @@ impl Exec {
                 let (at, to) = (region * i as u64, CHECK_BYTES * j as u64);
                 cmd.copy_buffer(buf, *hb, &[hal::BufferCopy { src_offset: at + 4 * CLEAR_OPEN_AT as u64, dst_offset: to, size: 4 * CLEAR_SLOTS as u64 }, hal::BufferCopy { src_offset: at + 4 * CLEAR_WORDS_AT as u64, dst_offset: to + 4 * CLEAR_SLOTS as u64, size: super::images::CLEAR_SAMPLE }]);
             }
+            self.ops[OP_IMAGE_CLEARS] += 1;
             self.barrier();
         }
         for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
@@ -27921,6 +27959,7 @@ impl Exec {
                 cmd.end_conditional();
             }
         }
+        self.ops[OP_IMAGE_CLEARS] += 1;
         self.barrier();
         // (As for `reload_on_gpu`: what another queue submits once they are not pending follows.)
         self.fixed_here(list.iter().map(|g| g.key), "fast clear decided on the GPU");
@@ -28299,9 +28338,10 @@ impl Exec {
                     }
                 }
             };
+            // (Before its barrier: the segment the barrier ends holds the clear.)
+            self.ops[OP_FAST_CLEARS] += 1;
             self.barrier();
             FAST_CLEARS.fetch_add(1, Ordering::Relaxed);
-            self.ops[OP_FAST_CLEARS] += 1;
             static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
             if SEEN.lock().get_or_insert_with(HashSet::new).insert(k.base) {
                 crate::info!("images: fast clear of {:#x} {}x{} {:?} ({what}; metadata {:#x})", k.base, k.width, k.height, k.format, c.meta);
@@ -28869,6 +28909,7 @@ impl Exec {
                 );
             }
         }
+        self.ops[OP_IMAGE_COPIES] += 1;
         self.barrier();
     }
 
@@ -29021,6 +29062,7 @@ impl Exec {
             let bh = band.min(h - y);
             if y != 0 {
                 // The buffer's previous band is read out before it is overwritten.
+                self.ops[OP_IMAGE_COPIES] += 1;
                 self.barrier();
             }
             let region = |aspect, buffer_offset| hal::BufferImageCopy {
@@ -29032,6 +29074,7 @@ impl Exec {
                 image_extent: hal::Extent3D { width: w, height: bh, depth: 1 },
             };
             hal::Cmd::raw(cmd).copy_image_to_buffer(src, hal::Layout::General, buf, &[region(hal::Aspects::COLOR, 0)]);
+            self.ops[OP_IMAGE_COPIES] += 1;
             self.barrier();
             if straight {
                 hal::Cmd::raw(cmd).copy_buffer_to_image(buf, depth.image, hal::Layout::General, &[region(hal::Aspects::STENCIL, 0)]);
@@ -29048,10 +29091,12 @@ impl Exec {
             // The next dispatch binds its own pipeline and pushes all its descriptors.
             self.dyncache.cs_pipeline = pipe.pipeline;
             self.dyncache.pushed[1] = PushedSet::default();
+            self.ops[OP_IMAGE_COPIES] += 1;
             self.barrier();
             hal::Cmd::raw(cmd).copy_buffer_to_image(buf, depth.image, hal::Layout::General, &[region(hal::Aspects::STENCIL, PACKED_AT)]);
             y += bh;
         }
+        self.ops[OP_IMAGE_COPIES] += 1;
         self.barrier();
         STENCIL_FEEDS[0].fetch_add(1, Ordering::Relaxed);
         static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
@@ -29097,6 +29142,7 @@ impl Exec {
         while y < h {
             let bh = band.min(h - y);
             if y != 0 {
+                self.ops[OP_IMAGE_COPIES] += 1;
                 self.barrier();
             }
             let region = hal::BufferImageCopy {
@@ -29108,6 +29154,7 @@ impl Exec {
                 image_extent: hal::Extent3D { width: w, height: bh, depth: 1 },
             };
             hal::Cmd::raw(cmd).copy_image_to_buffer(src, hal::Layout::General, buf, &[region]);
+            self.ops[OP_IMAGE_COPIES] += 1;
             self.barrier();
             let rect = hal::Rect { x: 0, y: y as i32, width: w, height: bh };
             let c = hal::Cmd::raw(cmd);
@@ -29143,6 +29190,7 @@ impl Exec {
         }
         // The title's next draw binds its own pipeline and sets its own state.
         self.dyncache = Default::default();
+        self.ops[OP_IMAGE_COPIES] += 1;
         self.barrier();
         STENCIL_FEEDS[0].fetch_add(1, Ordering::Relaxed);
         STENCIL_FEEDS[if export { 5 } else { 6 }].fetch_add(1, Ordering::Relaxed);
@@ -29212,6 +29260,7 @@ impl Exec {
                     {
                         hal::Cmd::raw(cmd).copy_image_to_buffer(d.src, hal::Layout::General, buf, &[region(from, src_at)]);
                         if let Some(p) = pipe {
+                            self.ops[OP_IMAGE_COPIES] += 1;
                             self.barrier();
                             let pairs = (d.width * h).div_ceil(2);
                             let floats = va + FLOATS_AT;
@@ -29223,6 +29272,7 @@ impl Exec {
                             // The next dispatch binds its own pipeline and pushes all its descriptors.
                             self.dyncache.cs_pipeline = p.pipeline;
                             self.dyncache.pushed[1] = PushedSet::default();
+                            self.ops[OP_IMAGE_COPIES] += 1;
                             self.barrier();
                         } else {
                             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[transfer], &[]);
@@ -29246,6 +29296,7 @@ impl Exec {
                 );
             }
         }
+        self.ops[OP_IMAGE_COPIES] += 1;
         self.barrier();
     }
 
