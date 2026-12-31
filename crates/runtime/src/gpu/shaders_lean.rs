@@ -337,6 +337,9 @@ fn lean_runtime() -> bool {
 /// descriptor pointer, a descriptor word, an image of no known dimension, an image table, a
 /// scalar load's pointer] (`FAIL_NAMES`).
 static FAIL_AT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Picked textures that are none (`tune picked_null`): [bound so by the short way, among the
+/// preparations made both ways (`compare`), of those the ones that differed].
+static PICKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 const FAIL_NAMES: [&str; 5] = ["descriptor pointer", "descriptor word", "image dimension", "image table", "scalar load pointer"];
 
 /// Preparations left to the full path by the plan's reason: [-, plan errors, image table, runtime
@@ -1440,6 +1443,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                     };
                     let used = super::null_class_of(lp.uses.get(i));
                     let (dim, class) = if r.written { (dim, used) } else { super::image_null_shape(lp.key, i, dim, dim_key, used) };
+                    PICKED[0].fetch_add(picked_none as u64, Ordering::Relaxed);
                     specs.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                     resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
                     continue;
@@ -2036,6 +2040,10 @@ pub(super) fn compare(a: &Prepared, b: &Prepared, second: bool) -> bool {
         LEARNED_CHECKED[1].fetch_add((b.tr.spec.learn != translate::Learn::No) as u64, Ordering::Relaxed);
         LEARNED_CHECKED[2].fetch_add(!diffs.is_empty() as u64, Ordering::Relaxed);
     }
+    if !second && plan.resources.iter().zip(&b.found.resources).any(|(r, v)| r.kind == ResKind::Image && !r.written && matches!(r.dwords[0], Prov::Expr(_)) && matches!(v, Resolved::Image(t) if !t.has_address())) {
+        PICKED[1].fetch_add(1, Ordering::Relaxed);
+        PICKED[2].fetch_add(!diffs.is_empty() as u64, Ordering::Relaxed);
+    }
     if diffs.is_empty() {
         if second {
             STATS[7].fetch_add(1, Ordering::Relaxed);
@@ -2066,6 +2074,13 @@ pub(super) fn settled(b: &Prepared, agreed: bool) {
 }
 
 /// `DS_LEAN_CHECK=1`'s counts so far (logged every 2^20 checks).
+/// What `tune picked_null` did, for the log at `status`; the comparison's own line once it ran.
+pub(in crate::gpu) fn picked_line() -> String {
+    let [bound, both, off] = PICKED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let line = format!("picked textures that are none: {bound} bound by the short way, {} preparations left to the full path for an image; {both} of the preparations made both ways had one, {off} of them differing at first", FAIL_AT[2].load(Ordering::Relaxed));
+    if STATS[5].load(Ordering::Relaxed) == 0 { line } else { format!("{line}; {}", check_line()) }
+}
+
 fn check_line() -> String {
     let [made, first, _, second] = [5, 6, 7, 8].map(|k: usize| STATS[k].load(Ordering::Relaxed));
     let [gone, every] = SETTLED.each_ref().map(|c| c.load(Ordering::Relaxed));
@@ -3118,6 +3133,7 @@ mod picked_tests {
         assert!(tune::set("picked_null", 1));
         commands.iter().for_each(|c| drop(prepare(c)));
         let (before, served) = (refused(), STATS[0].load(Ordering::Relaxed));
+        let bound = PICKED[0].load(Ordering::Relaxed);
         for _ in 0..3 {
             for (c, f) in commands.iter().zip(&full) {
                 let p = prepare(c);
@@ -3127,6 +3143,7 @@ mod picked_tests {
             }
         }
         assert_eq!(refused(), before);
+        assert!(PICKED[0].load(Ordering::Relaxed) >= bound + 12 && picked_line().starts_with("picked textures"));
         assert!(STATS[0].load(Ordering::Relaxed) >= served + 15, "the short way did not serve them");
         // The descriptor at its place changes: the next preparation has the texture.
         let real: Vec<u32> = (0..8).map(|k| unsafe { *(::platform::guestspace::host(scene.at + 0x3000 + 32 + 4 * k) as *const u32) }).collect();

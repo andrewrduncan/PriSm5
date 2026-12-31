@@ -12151,6 +12151,11 @@ fn note_call_words(hash: u64, calls: &[(u32, Prov, Prov)]) {
     CALL_WORDS_ANY.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// `lean::picked_line`, for `status`.
+pub(crate) fn picked_line() -> String {
+    lean::picked_line()
+}
+
 /// Whether two commands of the program with hash `code_hash` (`Prepared::code_hash`) name the same
 /// functions to call: always, for a program without calls.
 fn same_calls(code_hash: u64, a: &[u32], b: &[u32]) -> bool {
