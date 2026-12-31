@@ -8695,7 +8695,7 @@ pub fn c4_control(what: &str) -> Result<String, String> {
 }
 
 /// Status line of C4 (since the last one, per flip where it says so).
-fn c4_line() -> String {
+pub(super) fn c4_line() -> String {
     if !c4_on() || HELD_MAP.get().is_none() {
         return String::new();
     }
