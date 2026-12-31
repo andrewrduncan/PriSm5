@@ -1884,9 +1884,38 @@ fn written_line() -> String {
     format!("; unmarked writes into held chunks {} (tune slot_check_all); MiB out for writes of known size {} (in {} writes); chunks thrown out whole by wider writes {} (by writes of known size, before MiB: {}); of the chunks thrown out, {chunks} had writes of known size over {mib} MiB (of {})", UNMARKED.load(Ordering::Relaxed), MIB_OUT.load(Ordering::Relaxed), MIB_MARKS.load(Ordering::Relaxed), OUT_BY[1].load(Ordering::Relaxed), OUT_BY[0].load(Ordering::Relaxed), chunks * 64)
 }
 
+/// The slots ended because none was ever given (`none_fits`).
+static SLOTS_UNFIT: AtomicBool = AtomicBool::new(false);
+
+/// `DS_SLOTS_UNFIT`: refusals after which slots none of which was ever given end for the session
+/// (0: never).
+fn unfit_limit() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_SLOTS_UNFIT").ok().and_then(|v| v.parse().ok()).unwrap_or(50_000))
+}
+
+/// Whether a title has no use for slots: asked for `refused` times and `given` none. By requests,
+/// not by time: a menu asks for none however long it stands. (STAR WARS Galactic Racer: 735,424
+/// refused in a start, all ranges over more than two chunks, none given; GTA VI: its first one
+/// given with none refused before, seven starts of seven. 2026-12-31.)
+fn none_fits(given: u64, refused: u64, limit: u64) -> bool {
+    given == 0 && limit != 0 && refused >= limit
+}
+
+#[test]
+fn slots_end_only_where_none_was_ever_given() {
+    assert!(none_fits(0, 50_000, 50_000) && none_fits(0, 735_424, 50_000));
+    assert!(!none_fits(0, 0, 50_000) && !none_fits(0, 49_999, 50_000), "a menu, a start");
+    assert!(!none_fits(1, u64::MAX, 50_000), "one given: they serve");
+    assert!(!none_fits(0, u64::MAX, 0), "switched off");
+}
+
 /// Counts a refusal for `why`; the first few of each say their range.
 fn slot_refused(why: usize, base: u64, end: u64) {
-    tally(8 + why);
+    if tally(8 + why) >= 64 && none_fits(GIVES.load(Ordering::Relaxed), REFUSED_WHY.iter().map(|n| n.load(Ordering::Relaxed)).sum(), unfit_limit()) && !SLOTS_ENDED.swap(true, Ordering::AcqRel) {
+        SLOTS_UNFIT.store(true, Ordering::Relaxed);
+        crate::info!("resident: slots ended for the session: asked for {} times, none ever fitted (DS_SLOTS_UNFIT)", unfit_limit());
+    }
     if why <= RF_RACED {
         tally(SL_REFUSED);
     }
@@ -2321,7 +2350,7 @@ pub fn slots_line() -> String {
         v[SL_MADE], SLOT_COUNT.load(Ordering::Relaxed), v[SL_REUSED], v[SL_OUT], v[SL_REFUSED],
         REFUSED_WHY[RF_NEIGHBOURS].load(Ordering::Relaxed), REFUSED_WHY[RF_ROOM].load(Ordering::Relaxed), REFUSED_WHY[RF_RACED].load(Ordering::Relaxed),
         REFUSED_WHY[RF_OUT].load(Ordering::Relaxed), REFUSED_WHY[RF_WIDE].load(Ordering::Relaxed), REFUSED_WHY[RF_MIB].load(Ordering::Relaxed), v[SL_STALE], v[SL_COMPARED], written_line(),
-        if SLOTS_ENDED.load(Ordering::Relaxed) { "; ENDED (a program stores where no binding lists)" } else if !super::tune::slots_read() { "; not read now (slots_read 0)" } else { "" }
+        if SLOTS_UNFIT.load(Ordering::Relaxed) { "; ENDED (none ever fitted)" } else if SLOTS_ENDED.load(Ordering::Relaxed) { "; ENDED (a program stores where no binding lists)" } else if !super::tune::slots_read() { "; not read now (slots_read 0)" } else { "" }
     )
 }
 

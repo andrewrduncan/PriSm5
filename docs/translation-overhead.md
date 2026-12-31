@@ -64,7 +64,7 @@ page table 90 to 280, a formatted load 100.
 |---|---|
 | `DS_WATCHDOG_SGPRS=0` | the watchdog's record without SGPRs (its report then shows none) |
 | `DS_NATIVE_WAVES=1` | a wave that is one subgroup runs on the card's EXEC; relative reads by a tree of scalar branches |
-| `DS_NATIVE_MASKS=1` | programs that stay in lockstep, with waves as subgroups: whole masks, inverse ballots, longer lane guards |
+| `DS_NATIVE_MASKS=0` | (on by default since 2026-12-31) without: programs that stay in lockstep, with waves as subgroups: whole masks, inverse ballots, longer lane guards |
 | `DS_TR_NATIVE_FLOAT=1023` | adds bit 512 (conversions) to the default parts |
 | `DS_UNDEF_REGS=1` | VGPRs of compute programs start without a value instead of zero |
 | `DS_SCALAR_READS=1` | table entries and what scalar loads read are said to be read only |
@@ -109,7 +109,10 @@ wrong flag. A scalar instruction now stays behind such a read. `DS_NATIVE_MASKS_
 masks, 2 bits read by inverse ballots, 4 the long guards) splits the switch for diagnosis.
 
 That fault was real but not the deck's: masks alone stayed blocky on the rig with the fix
-(2026-12-19, v183), so `DS_NATIVE_MASKS` stays out of the set. What is known since:
+(2026-12-19, v183), so `DS_NATIVE_MASKS` stayed out of the set until 2026-12-31. Then, on the
+rig's card and bundle x, eleven recorded dispatches of the boat scene wrote the same bytes with and
+without it, and 12 turns with it on the standing boat show no blocks. What had made them, or what
+took them away, was not found; `DS_NATIVE_MASKS=0` is the way back. What was known by December:
 `conformance::masks` generates programs of compares, scalar mask code, selects, the condition code
 read by vector code, EXEC narrowed and given back, branches, a waterfall, a loop lanes leave,
 buffer loads and stores under EXEC, float compares with NaNs, counts, ranks and first lanes of

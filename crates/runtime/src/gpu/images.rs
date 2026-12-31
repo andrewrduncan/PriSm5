@@ -6100,6 +6100,9 @@ pub struct Stamps {
     stencil_watch: std::sync::atomic::AtomicU64,
     /// `stencil_watch` was set in a depth image: its depth-only writes leave it.
     watched_as_depth: std::sync::atomic::AtomicBool,
+    /// `WRITE_ORDER` when a buffer write over its memory was last noted (`Image::overwritten`;
+    /// 0: none since its last reload): where that write lies once a reload brings it here.
+    marked: std::sync::atomic::AtomicU64,
     /// Present only where a color and depth image share an address.
     depth_side: std::sync::OnceLock<DepthSide>,
 }
@@ -6125,7 +6128,7 @@ static WRITE_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 impl UseStamp {
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0), stencil_order: std::sync::atomic::AtomicU64::new(0), stencil_watch: std::sync::atomic::AtomicU64::new(0), watched_as_depth: std::sync::atomic::AtomicBool::new(false), depth_side: std::sync::OnceLock::new() })))
+        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0), stencil_order: std::sync::atomic::AtomicU64::new(0), stencil_watch: std::sync::atomic::AtomicU64::new(0), watched_as_depth: std::sync::atomic::AtomicBool::new(false), marked: std::sync::atomic::AtomicU64::new(0), depth_side: std::sync::OnceLock::new() })))
     }
 
     /// Notes a use in `frame` (one store per image and frame).
@@ -6184,6 +6187,40 @@ impl UseStamp {
         if !self.0.watched_as_depth.load(std::sync::atomic::Ordering::Relaxed) {
             self.stencil_side_wrote();
         }
+    }
+
+    /// A buffer write over the image's memory is noted (`marked`). `sure`: it stores there, not only
+    /// may; which side of a stencil plane reads take is asked anew then (`marked_after`).
+    fn stamp_marked(&self, sure: bool) {
+        self.0.marked.store(WRITE_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Relaxed);
+        if sure && !self.0.watched_as_depth.load(std::sync::atomic::Ordering::Relaxed) {
+            self.stencil_side_wrote();
+        }
+    }
+
+    /// Whether the buffer write noted last, not in the image yet, comes after `order`.
+    fn marked_after(&self, order: u64) -> bool {
+        self.0.marked.load(std::sync::atomic::Ordering::Relaxed) > order
+    }
+
+    /// The write noted last is in the image now (`stored`), or stored nothing here, or nobody
+    /// knows: whether it is the image's last write. It counts from where it was noted: a reload
+    /// comes at the image's next use, and a stencil drawn in between is newer than the plane's
+    /// clear before it (Ghost of Yotei clears its stencil plane through a buffer, then draws).
+    fn stamp_reloaded(&self, stored: bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let at = self.0.marked.swap(0, Relaxed);
+        if !stored || at == 0 || self.0.order.fetch_max(at, Relaxed) >= at {
+            return false;
+        }
+        if let Some(side) = self.0.depth_side.get() {
+            // (Which side of the address is the newer is for the next lookup; either's next write tells.)
+            side.last.store(0, std::sync::atomic::Ordering::Release);
+        }
+        if !self.0.watched_as_depth.load(Relaxed) {
+            self.stencil_side_wrote();
+        }
+        true
     }
 
     /// Reads told to take the other side of a stencil plane are looked up anew (`stencil_watch`):
@@ -19120,6 +19157,14 @@ impl Images {
         }
     }
 
+    /// `k` was reloaded after a buffer write over its memory (`stored`: the write is known to have
+    /// reached it): what lookups at its address remember goes when that write is its last.
+    fn note_reloaded(&self, k: &ImageKey, stored: bool) {
+        if self.map.get(k).is_some_and(|i| i.used.stamp_reloaded(stored && super::tune::stencil_sides())) {
+            depth_side_changed(k.base);
+        }
+    }
+
     /// A clear or whole copy into `k` is being recorded (`UseStamp::stamp_filled`).
     fn note_filled(&self, k: &ImageKey) {
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
@@ -19160,7 +19205,27 @@ impl Images {
             return None;
         }
         let d = self.depth_alias(key)?;
-        self.stencil_written_last(&d, key).then_some(d)
+        if !self.stencil_written_last(&d, key) {
+            return None;
+        }
+        // (A buffer write over the view, noted after the stencil's last write, reaches the view at
+        // its next use: that use is this read, which must therefore take the view.)
+        if super::tune::stencil_sides()
+            && let (Some(depth), Some(view)) = (self.map.get(&d), self.map.get(key))
+            && view.overwritten
+            && view.used.marked_after(depth.used.stencil_order())
+        {
+            if !self.marked_only.contains_key(key) {
+                return None;
+            }
+            // (Only the card knows whether that one stored anything: as before, the drawn stencil.)
+            static UNDECIDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = UNDECIDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                crate::info!("images: stencil view {:#x} read while a write that may have stored to it is undecided ({n} so far)", key.base);
+            }
+        }
+        Some(d)
     }
 
     /// A lookup is about to say which side of a stencil plane reads of its view `key` take, and
@@ -20175,6 +20240,7 @@ impl Images {
             self.marked_only.remove(k);
             self.single_later.remove(k);
             let Some(img) = self.map.get_mut(k) else { continue };
+            img.used.stamp_marked(true);
             if !img.overwritten {
                 img.overwritten = true;
                 img.written_otherwise();
@@ -21065,6 +21131,7 @@ impl Images {
                 }
                 // (Every binding of this range a marked one.)
                 let is_marked = !marked.is_empty() && marked.iter().filter(|&&x| x == (b, n)).count() == writes.iter().filter(|&&x| x == (b, n)).count();
+                let sure_before = img.overwritten && !self.marked_only.contains_key(&k);
                 if !img.overwritten {
                     img.overwritten = true;
                     img.written_otherwise();
@@ -21082,6 +21149,11 @@ impl Images {
                     }
                 } else if !is_marked {
                     self.marked_only.remove(&k);
+                }
+                // (Sure is what the lookups take for sure: no watch of this image, whatever the
+                // reason. A write that only may store does not move a sure one's place.)
+                if !is_marked || !sure_before {
+                    img.used.stamp_marked(!self.marked_only.contains_key(&k));
                 }
                 OVERWRITE_BY.lock().insert(k.base, (b, n));
                 *OVER_NOTES.lock().entry(k.base).or_default() += 1;
@@ -23141,6 +23213,8 @@ impl Images {
             }
             self.overwritten_keys.remove(k);
             self.marked_only.remove(k);
+            // (Where the card decides whether anything was stored, nobody here knows.)
+            self.note_reloaded(k, list.iter().any(|r| r.image == image && r.unless_unwritten.is_none()));
             self.pending_change += 1;
             self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
             self.note_gen += 1;
@@ -23193,6 +23267,7 @@ impl Images {
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
             if unwritten {
                 self.overwrite_unwritten += 1;
+                self.note_reloaded(k, false);
                 continue;
             }
             let (span, layout) = (img.span, img.layout);
@@ -23207,7 +23282,9 @@ impl Images {
             let how = if zero {
                 let format = k.format;
                 self.one_shot(|cmd| {
-                    let range = hal::Subresources { aspects: aspects(format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
+                    // (These bytes are the depth plane's; the stencil lies in a plane of its own.)
+                    let aspects = if is_depth(format) && super::tune::stencil_sides() { hal::Aspects::DEPTH } else { aspects(format) };
+                    let range = hal::Subresources { aspects, base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
                     let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
                     hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
                     if is_depth(format) {
@@ -23241,6 +23318,7 @@ impl Images {
                 self.report(format!("image {:#x} ({:?}) overwritten through a buffer with non-zero data: not applied", k.base, k.format));
                 continue;
             };
+            self.note_reloaded(k, true);
             static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
             if SEEN.lock().get_or_insert_with(Default::default).insert(k.base) {
                 crate::info!("images: {:#x} {}x{}x{} {:?} overwritten through a buffer view of its memory: {how}", k.base, k.width, k.height, k.layers, k.format);
@@ -26738,6 +26816,129 @@ mod dry_lookup_tests {
             assert_eq!(im.lookup(&view, false), Some((view, "exact")));
             // (Leave nothing watched for the other round.)
             drawn.stamp_stencil();
+        }
+        assert!(super::super::tune::set("stencil_sides", 1));
+
+        // A buffer write over the view's plane counts from where it was noted, not from its reload:
+        // the stencil drawn in between stays the newer side.
+        let mark = |im: &mut Images, sure| {
+            stored.stamp_marked(sure);
+            im.map.get_mut(&view).unwrap().overwritten = true;
+        };
+        let reload = |im: &mut Images, stored| {
+            im.map.get_mut(&view).unwrap().overwritten = false;
+            im.note_reloaded(&view, stored);
+        };
+        mark(&mut im, true);
+        drawn.stamp_stencil();
+        assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")), "the clear before the draws");
+        reload(&mut im, true);
+        assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")), "nor by its reload");
+        // Noted after the draws it is the newer: that expires the answer, and the read takes the
+        // view, whose use brings the bytes in.
+        let g = gen_now();
+        mark(&mut im, true);
+        assert!(gen_now() > g);
+        assert_eq!(im.lookup(&view, false), Some((view, "exact")), "not reloaded yet");
+        reload(&mut im, true);
+        assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+        // With the switch off the read stays with the stencil, as before.
+        drawn.stamp_stencil();
+        mark(&mut im, true);
+        assert!(super::super::tune::set("stencil_sides", 0));
+        assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
+        assert!(super::super::tune::set("stencil_sides", 1));
+        assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+        reload(&mut im, true);
+        // One that only may have stored leaves the stencil the newer; so does one that is known to
+        // have stored nothing, then or later.
+        drawn.stamp_stencil();
+        mark(&mut im, false);
+        im.marked_only.insert(view, super::super::fe2::WrittenWatch::none());
+        assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
+        im.marked_only.remove(&view);
+        reload(&mut im, false);
+        reload(&mut im, true);
+        assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
+        // By the notes of buffer writes themselves: one that only may store, but which nothing here
+        // watches (no record of pages in a test), is taken for sure, and the kept answer goes too.
+        im.map.get_mut(&view).unwrap().span = 64 * 32;
+        im.index_owned(view);
+        let write = [(PLANE, 64 * 32)];
+        let g = gen_now();
+        im.note_overwrites_marked(&write, &write);
+        assert!(im.map[&view].overwritten && !im.marked_only.contains_key(&view));
+        assert!(gen_now() > g, "what is looked up anew and what is remembered agree");
+        assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+        // A second one that only may store does not move the sure one's place.
+        drawn.stamp_stencil();
+        im.note_overwrites_marked(&write, &write);
+        assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
+        im.note_overwrites_marked(&write, &[]);
+        assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+        reload(&mut im, true);
+        // A reload of the depth plane's memory leaves the stencil's order.
+        let order = drawn.stencil_order();
+        drawn.stamp_marked(true);
+        im.note_reloaded(&depth, true);
+        assert_eq!(drawn.stencil_order(), order);
+    }
+
+    /// Zeros written over a depth surface's memory clear its depth, not the stencil, which lies in
+    /// a plane of its own.
+    #[test]
+    #[cfg(gpu_vulkan)]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_reload_of_depth_memory_keeps_the_stencil() {
+        use hal::Format as F;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        const W: u32 = 64;
+        const H: u32 = 48;
+        const BYTES: u64 = 0x10_0000;
+        let base = crate::mem::GUEST_BASE + 0x0700_0000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, BYTES, crate::mem::VmaKind::Internal, prot, 0, 0, "depth reload").unwrap();
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(base) as *mut u8, 0, BYTES as usize); }
+        let s = Surface {
+            base, format: F::D32_SFLOAT_S8_UINT, width: W, height: H, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: base + BYTES / 2,
+            planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0, 0], samples: 1,
+        };
+        let t = target(&s).unwrap();
+        let (buf, _mem, ptr) = hal::host_buffer((W * H * 4) as u64, hal::BufUsage::TRANSFER_DST).unwrap();
+        let read = |aspect_mask| {
+            let region = hal::BufferImageCopy {
+                buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+                image_subresource: hal::ImageLayers { aspect_mask, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: W, height: H, depth: 1 },
+            };
+            with(|im| im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.copy_image_to_buffer(t.image, hal::Layout::General, buf, &[region]);
+                cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+            }));
+        };
+        let depths = || { read(hal::Aspects::DEPTH); unsafe { std::slice::from_raw_parts(ptr as *const f32, (W * H) as usize) }.to_vec() };
+        let stencils = || { read(hal::Aspects::STENCIL); unsafe { std::slice::from_raw_parts(ptr as *const u8, (W * H) as usize) }.to_vec() };
+        for (on, kept) in [(1, 0x4c), (0, 0)] {
+            assert!(super::super::tune::set("stencil_sides", on));
+            with(|im| im.one_shot(|cmd| {
+                let range = hal::Subresources { aspects: aspects(s.format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.clear_depth_stencil_image(t.image, hal::Layout::General, 0.75, 0x4c, &[range]);
+                cmd.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE)], &[]);
+            }));
+            assert!(depths().iter().all(|&d| d == 0.75) && stencils().iter().all(|&x| x == 0x4c));
+            with(|im| {
+                im.map.get_mut(&t.key).unwrap().overwritten = true;
+                im.overwritten_keys.insert(t.key);
+                im.pending_overwrites += 1;
+                im.reload_overwritten(&[t.key]);
+                assert!(!im.map[&t.key].overwritten);
+            });
+            assert!(depths().iter().all(|&d| d == 0.0), "the zeros are in the depth");
+            assert!(stencils().iter().all(|&x| x == kept), "stencil_sides {on}");
         }
         assert!(super::super::tune::set("stencil_sides", 1));
     }

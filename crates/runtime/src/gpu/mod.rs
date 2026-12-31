@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 346] = [
+    static ALL: [Tunable; 347] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -267,7 +267,7 @@ pub mod tune {
         Tunable { name: "learn_tables", env: "DS_LEARN_TABLES", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "open_lengths", env: "DS_OPEN_LENGTHS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "still_reads", env: "DS_STILL_READS", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "share_outside", env: "DS_SHARE_OUTSIDE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "share_outside", env: "DS_SHARE_OUTSIDE", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "gpu_clock", env: "DS_GPU_CLOCK", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "rt_hw", env: "DS_RT_HW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_still", env: "DS_MIRROR_STILL", default: 1, value: AtomicU64::new(UNSET) },
@@ -275,7 +275,7 @@ pub mod tune {
         Tunable { name: "par_chunk", env: "DS_PAR_CHUNK", default: 16, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_wake", env: "DS_PAR_WAKE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_hold_run", env: "DS_SUBMIT_HOLD_RUN", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "par_cut", env: "DS_PAR_CUT", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_cut", env: "DS_PAR_CUT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "gfx_handshakes", env: "DS_GFX_HANDSHAKES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "skip_free", env: "DS_SKIP_FREE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "eop_marker", env: "DS_EOP_MARKER", default: 0, value: AtomicU64::new(UNSET) },
@@ -403,6 +403,7 @@ pub mod tune {
         Tunable { name: "label_merges", env: "DS_LABEL_MERGES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_sides", env: "DS_STENCIL_SIDES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_base", env: "DS_TABLE_BASE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "pause_direct", env: "DS_PAUSE_DIRECT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_sample", env: "DS_FIRST_SAMPLE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
@@ -583,9 +584,10 @@ pub mod tune {
     /// (`precache::shares`); 2: buffers over `pre_max` too (`precache::big`). A title whose whole
     /// heap lies out there copied 116 MB a frame, 91% of it a range copied before in the same
     /// frame: shared, the card's time fell from 41.8 to 36.4 ms a frame, and from 64.2 to 55.1 in
-    /// a heavier view with the larger ones as well (one launch, switched live, 2026-12-24). Off:
-    /// in another launch the card's time fell by 9.6 ms a frame while the scene moved, but a still
-    /// view lost 5.1 ms a frame, not explained yet (2026-12-25).
+    /// a heavier view with the larger ones as well (one launch, switched live, 2026-12-24). On (1)
+    /// since 2026-12-31, with at most `precache::OUTSIDE_MIB` of video memory: a still view 2.35 ms
+    /// a frame faster in 10 of 10 pairs, a film 72.1 to 73.2 ms against 74.3; driving is not
+    /// settled. (Not measured on macOS: off there.)
     #[inline]
     pub fn share_outside() -> bool {
         get(SHARE_OUTSIDE) != 0
@@ -654,7 +656,9 @@ pub mod tune {
     /// earlier part's write, `par::commit`: recorded by its worker for nothing, then again by
     /// the command processor while the chunks after it wait) ends before that chunk's first
     /// command when it is planned again (`Cp::par_plan`): the commands from there are the next
-    /// run's, planned once the writer is submitted. 0: runs end only where the stream ends them.
+    /// run's, planned once the writer is submitted. On since 2026-12-31: GTA VI's standing boat, 12
+    /// turns with it, mean frame faster in 11 of them (0.35 of 69 ms). 0: runs end only where the
+    /// stream ends them.
     #[inline]
     pub fn par_cut() -> bool {
         get(PAR_CUT) != 0
@@ -1479,7 +1483,7 @@ pub mod tune {
         get(FIRST_SAMPLE) != 0
     }
 
-    const FIRST_SAMPLE: usize = 345;
+    const FIRST_SAMPLE: usize = 346;
 
     /// Metal: less waiting between passes (bits): 1 a pass's geometry stages wait for compute work
     /// and shader writes by a fence, not for the pixels of the passes before it; 2 labels are
@@ -1831,6 +1835,18 @@ pub mod tune {
 
     const TABLE_BASE: usize = 344;
 
+    /// While the title is held for its builds (`buildfirst::held`), what the inventory finds goes
+    /// to the builders as the stores' records name it missing; each looks for a finished pipeline
+    /// itself before it compiles (`pcache::create_pipeline_now`, by the same fingerprint). GTA VI's
+    /// first start after an update held the builders for 140 of 289 s behind that look alone,
+    /// made for every program on two threads. 0: looked for ahead there too. Live.
+    #[inline]
+    pub fn pause_direct() -> bool {
+        get(PAUSE_DIRECT) != 0
+    }
+
+    const PAUSE_DIRECT: usize = 345;
+
     /// A display buffer is shown in the format it was last drawn in, or for an image of integers in
     /// the registered one (`present::shown_format`). 0: in that of the image, whatever made it. Live.
     #[inline]
@@ -1948,7 +1964,9 @@ pub mod tune {
     /// A stencil write of a draw, clear or copy expires what lookups remember of the colour view of
     /// its plane, and a write to that view what they remember of the stencil
     /// (`Images::watch_stencil_sides`). 0: a remembered view stays until some other image changes,
-    /// as before (the lake of Ghost of Yotei without its water, 2026-12-31). Live.
+    /// as before (the lake of Ghost of Yotei without its water, 2026-12-31). A reload after a buffer
+    /// write counts likewise, from where the write was noted, and zeros over a depth plane leave the
+    /// stencil. Live.
     #[inline]
     pub fn stencil_sides() -> bool {
         get(STENCIL_SIDES) != 0
@@ -2325,7 +2343,7 @@ pub mod tune {
         assert_eq!(ALL[OPEN_LENGTHS].name, "open_lengths");
         assert_eq!(ALL[STILL_READS].name, "still_reads");
         assert_eq!(ALL[KEEP_READ].name, "keep_read");
-        assert_eq!(ALL[SHARE_OUTSIDE].name, "share_outside");
+        assert_eq!((ALL[SHARE_OUTSIDE].name, ALL[SHARE_OUTSIDE].default), ("share_outside", !cfg!(target_os = "macos") as u64));
         assert_eq!(ALL[GPU_CLOCK].name, "gpu_clock");
         assert_eq!(ALL[RT_HW].name, "rt_hw");
         assert_eq!(ALL[MIRROR_STILL].name, "mirror_still");
@@ -2334,6 +2352,7 @@ pub mod tune {
         assert_eq!(ALL[PAR_WAKE].name, "par_wake");
         assert_eq!(ALL[SUBMIT_HOLD_RUN].name, "submit_hold_run");
         assert_eq!(ALL[PAR_CUT].name, "par_cut");
+        assert_eq!(ALL[PAUSE_DIRECT].name, "pause_direct");
         assert_eq!(ALL[GFX_HANDSHAKES].name, "gfx_handshakes");
         assert_eq!(ALL[SKIP_FREE].name, "skip_free");
         assert_eq!(ALL[EOP_MARKER].name, "eop_marker");
@@ -4493,6 +4512,7 @@ pub mod threadcpu;
 
 pub use prism_util::fx;
 
+mod non_guest;
 pub mod images;
 pub mod png;
 pub mod track;
@@ -6041,6 +6061,8 @@ pub mod framegen;
 
 #[cfg(all(test, gpu_vulkan))]
 mod indirect_buffer_tests;
+#[cfg(all(test, gpu_vulkan))]
+mod write_order_tests;
 
 #[cfg(all(test, gpu_vulkan))]
 mod label_race;

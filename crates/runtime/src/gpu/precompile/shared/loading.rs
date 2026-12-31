@@ -258,14 +258,14 @@ fn read_paged(spec: &mut Spec, paged: u64) {
 }
 
 fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifier: u32, own: &[&[ResSpec]]) -> Vec<Spec> {
-    if code.len() > 1 << 18 || crate::gpu::shaders::hash_words(code) != h {
+    if code.len() > 1 << 18 || !crate::gpu::shaders::names_code(code, h) {
         return Vec::new();
     }
     let Ok(fp) = wire::Fingerprint::of_words(code) else {
         return Vec::new();
     };
     if !rows.iter().any(|c|c.code==fp){return Vec::new();}
-    let Ok(insts) = rdna::decode_program(code) else {
+    let Ok(insts) = crate::gpu::shaders::decode_named(code, h) else {
         return Vec::new();
     };
     crate::gpu::shaders::note_program(code, &insts, h);
@@ -338,7 +338,7 @@ pub(crate) fn supplied(h: u64, code: Arc<Vec<u32>>) {
     else {
         return;
     };
-    if code.len() > 1 << 18 || crate::gpu::shaders::hash_words(&code) != h {
+    if code.len() > 1 << 18 || !crate::gpu::shaders::names_code(&code, h) {
         return;
     }
     let waits;
@@ -1048,7 +1048,7 @@ mod tests {
                         .stack_size(8 << 20)
                         .spawn_scoped(s, || {
                             while let Some((h, code, row)) = programs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                                let Ok(insts) = rdna::decode_program(code) else { continue };
+                                let Ok(insts) = crate::gpu::shaders::decode_named(code, *h) else { continue };
                                 inventory.look_at(0, code.clone(), &insts, *h, *row);
                             }
                         })
@@ -1124,7 +1124,7 @@ mod tests {
                     .stack_size(8 << 20)
                     .spawn_scoped(s, || {
                         while let Some((h, code)) = codes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                            let Ok(insts) = rdna::decode_program(code) else { continue };
+                            let Ok(insts) = crate::gpu::shaders::decode_named(code, *h) else { continue };
                             inventory.look_at(0, code.clone(), &insts, *h, crate::gpu::precompile::object_like(*h));
                         }
                     })
@@ -1392,7 +1392,7 @@ mod tests {
                     let Some(spec) = spec else { continue };
                     // (A joined program has no words of its own.)
                     let Some(code) = codes.get(&hash) else { continue };
-                    let insts = rdna::decode_program(code).unwrap();
+                    let insts = crate::gpu::shaders::decode_named(code, hash).unwrap();
                     let plan = rdna::analysis::analyze_opts(
                         &insts,
                         spec.user_sgprs,

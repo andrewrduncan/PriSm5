@@ -70,7 +70,7 @@ pub fn capture(count: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Flip `n` was presented at `us` (process time).
+/// Flip `n` was presented at `us` (the title's process time, which stands still in a pause).
 pub fn note_flip(n: u64, us: u64) {
     let mut s = STATE.lock();
     if let Some((t, _)) = s.last {
@@ -84,7 +84,7 @@ pub fn note_flip(n: u64, us: u64) {
     let window = if complete { s.capture.take() } else { None };
     drop(s);
     crate::perfhud::note_flip(us);
-    super::hitch::flip(n, us);
+    super::hitch::flip(n);
     super::fe2::census_sample();
     super::pagetable::page_in_misses();
     super::pagetable::retry_leaves();
