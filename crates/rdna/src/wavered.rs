@@ -2100,8 +2100,8 @@ pub(crate) mod tests {
         struct Lists(Vec<u8>);
         impl crate::emu::Env for Lists {
             fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
-                let Some(at) = addr.checked_sub(0x1000).and_then(|a| usize::try_from(a).ok()) else { return false };
-                let Some(data) = self.0.get(at..at + out.len()) else { return false };
+                let at = addr.checked_sub(0x1000).and_then(|a| usize::try_from(a).ok()).expect("list address");
+                let data = self.0.get(at..at + out.len()).expect("list read must be mapped");
                 out.copy_from_slice(data); true
             }
             fn write(&mut self, _: u64, _: &[u8]) { panic!("private walk must not write memory") }
@@ -2115,7 +2115,7 @@ pub(crate) mod tests {
             seed.vop2("v_and_b32", 71, I(3), 0);
             seed.vop2("v_lshlrev_b32", 72, I(2), 0);
             seed.vop1("v_mov_b32", 20, I(0));
-            for (reg, value) in [(64, 0x1000), (65, 4 << 16), (66, 128), (67, 0x31000000)] {
+            for (reg, value) in [(64, 0x1000), (65, 4 << 16), (66, 128), (67, (1 << 28) | (20 << 12) | 0xFAC)] {
                 seed.sop1("s_mov_b32", reg, L(value));
             }
             // Replace only the fixture's initial inputs. All internal branches are relative.
