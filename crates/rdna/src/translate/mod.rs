@@ -6631,7 +6631,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let own = tr.vs_own_lane() && vs_reductions_own();
     if own || spec.stage == Stage::Fragment && (tr.wave_sg || !spec.wave64) {
         let secs: Vec<_> = crate::wavered::find(code, spec.wave64).into_iter().filter(|s| crate::wavered::partials_dead(code, s) && result_scc_ok(code, s) && (!own || crate::wavered::minimum_walks_list(code, s))).collect();
-        let pt = tr.b.type_pointer(None, StorageClass::Private, tr.t.u32);
+        // (With nothing found nothing is declared either: a vertex program then stays as it was. A
+        // fragment program has always had the type.)
+        let pt = if own && secs.is_empty() { 0 } else { tr.b.type_pointer(None, StorageClass::Private, tr.t.u32) };
         for sec in &secs {
             let var = tr.global_var(pt, StorageClass::Private);
             tr.wave_red.insert(code[sec.input].pc, WaveRed::Input { op: sec.op, vgpr: sec.input_vgpr, var });
@@ -16371,6 +16373,36 @@ pub(crate) mod tests {
                 }
             }
             println!("COUNT {game}: {n} vertex programs, {bad} not decoded, {mesh} making primitives, {lanes} with cross-lane steps, {hits} hits");
+        }
+    }
+
+    /// A vertex program with nothing to shorten is translated word for word as with the switch off
+    /// (a type declared for nothing made 189 of GTA VI's vertex programs new to the driver).
+    #[test]
+    fn a_vertex_program_without_a_proved_list_stays_word_for_word() {
+        use crate::asm::{Asm, Mods, Src::*};
+        let mut a = Asm::new();
+        a.vop1("v_mov_b32", 1, I(0));
+        a.vop3("v_add_f32", 2, &[V(1), V(1)], Mods::default());
+        a.sopp("s_endpgm", 0);
+        for words in [a.words(), crate::wavered::tests::MIN32.to_vec()] {
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
+            let mut spec = cs_spec([32, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.user_base = 8;
+            spec.wave64 = false;
+            spec.resources = vec![ResSpec::Buffer { format: 20, dst_sel: 0xFAC }; plan.resources.len()];
+            let [off, on] = [false, true].map(|enabled| {
+                VS_FIRST_LANE_TEST.with(|c| c.set(Some(true)));
+                VS_REDUCTIONS_TEST.with(|c| c.set(Some(enabled)));
+                let out = translate(&code, &plan, &spec);
+                VS_FIRST_LANE_TEST.with(|c| c.set(None));
+                VS_REDUCTIONS_TEST.with(|c| c.set(None));
+                out.unwrap().spirv
+            });
+            assert!(off == on, "{} and {} words", off.len(), on.len());
         }
     }
 
