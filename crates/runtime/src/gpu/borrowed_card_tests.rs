@@ -66,6 +66,25 @@ fn dispatch(cb: &mut Vec<u32>, program: u64, user: &[u32]) {
     // (The title's wait between two dispatches: CS_PARTIAL_FLUSH.)
     packet(cb, 0x46, &[0x407]);
 }
+/// Submits `cb` and returns once all of it is on the card, or done, with the label it sets at its end.
+fn start(cb: &[u32]) -> (u64, u64, u32) {
+    let memory = rundispatch::guest(1 << 20, "window fixture long command buffer").unwrap();
+    assert!(4 * cb.len() + 4096 < 1 << 20);
+    let label = copy(&[0], "window fixture completion");
+    put(memory, cb);
+    let mut state = [memory, memory + (1 << 20), memory + 4 * cb.len() as u64, memory + (1 << 20), 0, 0, 0, 0];
+    let st = state.as_mut_ptr() as u64;
+    assert_ne!(unsafe { agc::sceAgcCbReleaseMem(st, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) }, 0);
+    let words = ((state[2] - memory) / 4) as u32;
+    let before = exec::submitted_seq();
+    submit(GFX, vec![(memory, words)]);
+    let (q, t) = (queue(GFX), std::time::Instant::now());
+    while q.done.load(std::sync::atomic::Ordering::SeqCst) < q.submitted.load(std::sync::atomic::Ordering::SeqCst) || exec::submitted_seq() == before {
+        assert!(t.elapsed().as_secs() < 30, "not submitted");
+        std::hint::spin_loop();
+    }
+    (label, memory, words)
+}
 fn finish(cb: &[u32]) {
     let memory = rundispatch::guest(65536, "window fixture command buffer").unwrap();
     let label = copy(&[0], "window fixture completion");
@@ -176,6 +195,44 @@ fn a_program_loads_by_address_what_the_card_wrote_in_a_window() {
     run(&[(write, &by_binding(0x3333)), (read, &by_address)]);
     assert_eq!((seen(), page()), ([0x3333, 0x3333, 0xDDDD_0002], vec![0x3333, 0x3333, 0xDDDD_0002]), "the same words into new memory");
     in_mirror(0x3333);
+    // Other memory at the address while work with the old one runs: what that work stores belongs
+    // into the old memory, nothing of it into the new. (Two blocks of physical memory: mapped anew
+    // without one, the address may get the very memory it had.)
+    let blocks = [0; 2].map(|_: u64| mem::MEM.lock().dmem_allocate(0, mem::DMEM_SIZE, SIZE, SIZE, 3).unwrap());
+    assert_ne!(blocks[0], blocks[1]);
+    // (As a title's calls change a mapping. Whether work was still running then.)
+    let to = |k: usize| {
+        let mut m = mem::lock_image_mapping_write(&[(a, SIZE)]);
+        let running = exec::completed_seq() < exec::submitted_seq();
+        m.map(a, SIZE, mem::VmaKind::Direct, prot, blocks[k], 0, "window fixture").unwrap();
+        running
+    };
+    let mut caught = 0;
+    for round in 0..8u32 {
+        let (old, new) = (0xEE00_0000 + (round << 12), 0xEF00_0000 + (round << 12));
+        to(0);
+        fill(old);
+        bring();
+        let mut cb = Vec::new();
+        for _ in 0..4000 {
+            dispatch(&mut cb, write, &by_binding(0x4444));
+        }
+        let (label, memory, words) = start(&cb);
+        caught += to(1) as u32;
+        fill(new);
+        rundispatch::wait_label(label, memory, words).unwrap();
+        enqueue(GFX, Vec::new(), Some(Ctl::Finish));
+        bring();
+        run(&[(read, &by_address)]);
+        let clean = [new, new + 5, new + 2];
+        assert_eq!((seen(), page()), (clean, clean.to_vec()), "round {round}, {caught} caught: old work stored into the new memory");
+        run(&[(write, &by_binding(0x5555)), (read, &by_address)]);
+        assert_eq!((seen(), page()), ([0x5555, 0x5555, new + 2], vec![0x5555, 0x5555, new + 2]), "round {round}: the new memory is used");
+        in_mirror(0x5555);
+        to(0);
+        assert_eq!(page(), [0x4444, 0x4444, old + 2], "round {round}, {caught} caught: the old work's words in the old memory");
+    }
+    eprintln!("WINDOW remapped with old work on the card in {caught} of 8 rounds");
     // By the borrowed address itself: the same memory, and the runtime knows of it.
     if let Some(w) = borrowed::get() {
         let s = w.span_of(a).unwrap();
