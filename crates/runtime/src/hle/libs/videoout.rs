@@ -26,24 +26,26 @@ const ERR_RESOURCE_BUSY: i32 = 0x8029_0009u32 as i32;
 const ERR_INVALID_HANDLE: i32 = 0x8029_000Bu32 as i32;
 pub const ERR_FLIP_QUEUE_FULL: i32 = 0x8029_0012u32 as i32;
 
-/// Output reported to the title: 1080p SDR at 59.94 Hz (resolution 1 = 1080p,
-/// 2 = 2160p; dynamic range 1 = SDR). A lower output keeps GPU emulation cost
-/// down during bring-up; it is a choice of this port, not a console default.
-const OUTPUT_RESOLUTION: u32 = 1;
-
-/// The output's resolution as the title is told it: `OUTPUT_RESOLUTION`, or 2160p with
-/// `DS_OUTPUT_LINES=2160` (GTA VI lays its screen out for 3840x2160 whatever it is told, and
-/// makes 1920x1080 display buffers for a 1080p SDR output: its picture then fills a quarter).
+/// The output's resolution as the title is told it (1 = 1080p, 2 = 2160p), at 59.94 Hz: 2160p,
+/// whatever the screen is; the window scales the picture to it, as a console's output does.
+/// `DS_OUTPUT_LINES=1080` is the way back to 1080p (the answer until 31 December 2026).
+/// A title told of a 1080p SDR output may make 1920x1080 display buffers and still lay its first
+/// screens out for 3840x2160: they filled a quarter of the screen.
 fn output_resolution() -> u32 {
     static R: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *R.get_or_init(|| match std::env::var("DS_OUTPUT_LINES").as_deref().map(str::trim) {
-        Ok("2160") => 2,
-        Err(_) | Ok("" | "1080") => OUTPUT_RESOLUTION,
-        Ok(v) => {
-            crate::warn!("DS_OUTPUT_LINES={v}: not 1080 or 2160; 1080 is reported");
-            OUTPUT_RESOLUTION
+    *R.get_or_init(|| resolution_for(std::env::var("DS_OUTPUT_LINES").ok().as_deref()))
+}
+
+/// `output_resolution` for a value of `DS_OUTPUT_LINES`.
+fn resolution_for(lines: Option<&str>) -> u32 {
+    match lines.map(str::trim) {
+        Some("1080") => 1,
+        None | Some("" | "2160") => 2,
+        Some(v) => {
+            crate::warn!("DS_OUTPUT_LINES={v}: not 1080 or 2160; 2160 is reported");
+            2
         }
-    })
+    }
 }
 /// The vblank rate while the frame rate is uncapped (`tune uncapped`, the PC tab's Frame Rate
 /// Limit): well above what the title renders at, so a frame is shown as soon as it is done.
@@ -770,7 +772,7 @@ sysv! {
     }
     /// Lets the output status name a 2560x1440 output as that resolution (without this call the
     /// console reports such a screen as 1080p to titles that do not know the value). The output
-    /// reported here is 1080p (`OUTPUT_RESOLUTION`), so nothing changes for the title.
+    /// reported here is 2160p or 1080p (`output_resolution`), so nothing changes for the title.
     fn sceVideoOutAllowOutputResolutionWqhdDetection(h: i32) -> i32 { port(h, |_| 0).unwrap_or_else(|e| e) }
     /// Output options: 16 reserved words, all zero.
     fn sceVideoOutInitializeOutputOptions(opt: *mut u8) -> i32 {
@@ -1503,6 +1505,15 @@ pub mod latency {
 
 #[cfg(test)]
 mod output_call_tests {
+    #[test]
+    fn the_output_is_reported_as_2160p_unless_1080_is_asked_for() {
+        assert_eq!(super::resolution_for(None), 2);
+        assert_eq!(super::resolution_for(Some("")), 2);
+        assert_eq!(super::resolution_for(Some("2160")), 2);
+        assert_eq!(super::resolution_for(Some(" 1080 ")), 1);
+        assert_eq!(super::resolution_for(Some("1440")), 2);
+    }
+
     /// Marvel's Wolverine calls this before its first frame: the NID must be served.
     #[test]
     fn wqhd_detection_is_served() {
