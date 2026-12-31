@@ -1168,14 +1168,26 @@ thread_local! {
 /// A vertex stage's MinU is its own head only for a proved bounded, independent list walk
 /// ([`crate::wavered::minimum_walks_list`]), with dead partials and no live result SCC. Other
 /// operations and unproved uses retain their steps. On by default with [`vs_first_lane_own`];
-/// `DS_VS_REDUCTIONS=steps` disables it, `=own` enables it explicitly on any platform.
+/// `DS_VS_REDUCTIONS=steps` disables it, `=proved` enables it as described on any platform, `=own`
+/// without asking for the proof ([`vs_reductions_need_proof`]).
 pub fn vs_reductions_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     vs_first_lane_own() && VS_REDUCTIONS_TEST.with(|c| c.get()).unwrap_or_else(|| *ON.get_or_init(|| match std::env::var("DS_VS_REDUCTIONS").ok().as_deref() {
-        Some("own") => true,
         Some("steps") => false,
         _ => true,
     }))
+}
+
+/// Whether [`vs_reductions_own`] takes proved list walks only. Not on macOS, where subgroups do not
+/// follow the waves and the steps of an unproved one end in the loop watchdog; `DS_VS_REDUCTIONS`
+/// (`own`, `proved`) says otherwise. Tests that set the switch ask for the proof.
+fn vs_reductions_need_proof() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    VS_REDUCTIONS_TEST.with(|c| c.get()).is_some() || *ON.get_or_init(|| match std::env::var("DS_VS_REDUCTIONS").ok().as_deref() {
+        Some("own") => false,
+        Some("proved") => true,
+        _ => !cfg!(target_os = "macos"),
+    })
 }
 
 /// Vertex-stage first-lane reads translated as the lane's own value this run (`vs_first_lane_own`;
@@ -6623,14 +6635,15 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // read 0 there, where the hardware's lanes outside EXEC give the operation's identity: a
     // minimum walked to its end found 0 forever (the light lists of Ghost of Yotei and, in waves
     // of 32, Marvel's Wolverine: tiles of a face left black by the loop watchdog).
-    // Vertex stages: only a proved independent list's minimum is the lane's own head. Its
+    // Vertex stages: only a proved independent list's minimum is the lane's own head (on macOS any
+    // reduction with dead partials: `vs_reductions_need_proof`). Its
     // steps read lanes 31 and 63, which a
     // subgroup of the driver's packing does not have: Black Flag's depth of plants walks each
     // vertex's list by the wave's least entry, which was never one of its own, so every vertex
     // ran to the loop watchdog (2 s a frame).
     let own = tr.vs_own_lane() && vs_reductions_own();
     if own || spec.stage == Stage::Fragment && (tr.wave_sg || !spec.wave64) {
-        let secs: Vec<_> = crate::wavered::find(code, spec.wave64).into_iter().filter(|s| crate::wavered::partials_dead(code, s) && result_scc_ok(code, s) && (!own || crate::wavered::minimum_walks_list(code, s))).collect();
+        let secs: Vec<_> = crate::wavered::find(code, spec.wave64).into_iter().filter(|s| crate::wavered::partials_dead(code, s) && result_scc_ok(code, s) && (!own || !vs_reductions_need_proof() || crate::wavered::minimum_walks_list(code, s))).collect();
         // (With nothing found nothing is declared either: a vertex program then stays as it was. A
         // fragment program has always had the type.)
         let pt = if own && secs.is_empty() { 0 } else { tr.b.type_pointer(None, StorageClass::Private, tr.t.u32) };
