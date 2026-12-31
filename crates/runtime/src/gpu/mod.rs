@@ -4444,6 +4444,9 @@ pub mod pstats;
 pub mod ranges;
 pub mod homes;
 pub mod resident;
+// (`resident` asks it; nothing makes one yet.)
+#[allow(dead_code)]
+pub mod borrowed;
 #[cfg(gpu_vulkan)]
 pub mod slab;
 #[cfg(gpu_vulkan)]

@@ -1754,13 +1754,16 @@ pub fn mirror() -> Option<(hal::Buffer, u64)> {
 /// Whether the mirror holds guest address `a` (`rdna::translate::mirror_offset`).
 #[inline]
 pub fn holds(a: u64) -> bool {
-    rdna::translate::mirror_offset(a.wrapping_sub(MIRROR_BASE)).is_some()
+    off_of(a).is_some()
 }
 
 /// Whether it holds guest [base, base+size), in one piece.
 #[inline]
 pub fn holds_range(base: u64, size: u64) -> bool {
     let end = base.saturating_add(size);
+    if base >= MIRROR_END {
+        return super::borrowed::get().is_some_and(|w| w.takes(base, size));
+    }
     base >= MIRROR_BASE && end <= MIRROR_END && (!rdna::translate::block_packed() || size == 0 || matches!((off_of(base), off_of(end - 1)), (Some(a), Some(b)) if b - a == size - 1))
 }
 
@@ -1780,6 +1783,8 @@ pub fn placed_live(base: u64, size: u64) -> bool {
 
 #[inline]
 fn off_of(a: u64) -> Option<u64> {
+    // (Past the span: a window's addresses, at the places they borrow.)
+    let a = if a >= MIRROR_END { super::borrowed::get()?.span_of(a)? } else { a };
     rdna::translate::mirror_offset(a.wrapping_sub(MIRROR_BASE))
 }
 
@@ -2532,7 +2537,7 @@ pub fn guest_at(off: u64) -> u64 {
             return g;
         }
     }
-    MIRROR_BASE + rdna::translate::mirror_rel(off)
+    guest_of_span(MIRROR_BASE + rdna::translate::mirror_rel(off))
 }
 
 /// The number of guest address `a`'s page among the span's (`holds(a)`): what the arrays by page, the
@@ -2540,6 +2545,7 @@ pub fn guest_at(off: u64) -> u64 {
 /// [`page_at`] is its inverse.
 #[inline]
 pub fn page_no(a: u64) -> u64 {
+    let a = if a >= MIRROR_END { super::borrowed::get().and_then(|w| w.span_of(a)).unwrap_or(a) } else { a };
     debug_assert!((MIRROR_BASE..MIRROR_END).contains(&a), "{a:#x} is outside the span");
     (a - MIRROR_BASE) / PAGE
 }
@@ -2547,13 +2553,53 @@ pub fn page_no(a: u64) -> u64 {
 /// The guest address of the span's page `n`.
 #[inline]
 pub fn page_at(n: u64) -> u64 {
-    MIRROR_BASE + n * PAGE
+    guest_of_span(MIRROR_BASE + n * PAGE)
 }
 
-/// The part of guest [lo, hi) in the span (empty: its start is not below its end).
+/// The guest address span address `s` stands for: itself, or the one of a window that borrows it.
+#[inline]
+fn guest_of_span(s: u64) -> u64 {
+    super::borrowed::get().and_then(|w| w.guest_of(s)).unwrap_or(s)
+}
+
+/// The part of guest [lo, hi) in the span (empty: its start is not below its end). A window's
+/// addresses are none of it: whoever walks a wide range asks for them apart (none is made yet).
 #[inline]
 pub fn span_part(lo: u64, hi: u64) -> (u64, u64) {
     (lo.max(MIRROR_BASE), hi.min(MIRROR_END))
+}
+
+#[test]
+fn a_windows_pages_have_the_places_and_numbers_they_borrow() {
+    if rdna::translate::block_packed() {
+        return;
+    }
+    let lo = MIRROR_END + (200 << SLOT_SHIFT);
+    let chunk = 1u64 << SLOT_SHIFT;
+    assert!(!holds(lo) && place_of(lo).is_none(), "no window");
+    let w: &'static super::borrowed::Window = Box::leak(Box::new(super::borrowed::Window::new(lo, lo + 4 * chunk, &[]).unwrap()));
+    super::borrowed::test_set(Some(w));
+    assert!(!holds(lo) && !holds_range(lo, PAGE), "no chunk of it opened");
+    assert!(w.open(lo, 2 * chunk));
+    let at = w.borrowed().0;
+    for a in [lo, lo + 5 * PAGE + 12, lo + chunk - 4, lo + 2 * chunk - 4] {
+        let s = a - lo + at;
+        assert!(holds(a));
+        assert_eq!((mirror_at(a), page_no(a)), (mirror_at(s), page_no(s)));
+        assert_eq!((guest_at(mirror_at(a)), page_at(page_no(a))), (a, a & !(PAGE - 1)));
+        // (The written bit of its dword, as the write-back finds it.)
+        assert_eq!(mark_word(mirror_at(a)) as u64, (s - MIRROR_BASE) / 128);
+    }
+    assert!(holds_range(lo + chunk - PAGE, 2 * PAGE), "over two opened chunks, one piece");
+    assert!(!holds_range(lo + 2 * chunk - PAGE, 2 * PAGE), "into one not opened");
+    assert!(!holds_range(MIRROR_END - PAGE, 2 * PAGE), "from the span outward");
+    // Closed: no new reader; what is written back still finds its place.
+    w.close(lo);
+    assert!(!holds_range(lo, PAGE) && holds(lo) && guest_at(mirror_at(lo)) == lo);
+    // The span's own addresses stay what they are.
+    assert_eq!((guest_at(0), page_at(3), page_no(MIRROR_BASE)), (MIRROR_BASE, MIRROR_BASE + 3 * PAGE, 0));
+    super::borrowed::test_set(None);
+    assert!(!holds(lo));
 }
 
 #[test]
