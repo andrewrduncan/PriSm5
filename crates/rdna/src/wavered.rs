@@ -407,6 +407,7 @@ fn vgpr_written(i: &Inst, v: u16) -> bool {
             i.const_lane_op().is_none()
                 && i.base_name().is_some_and(|n| !n.contains("writelane"))
                 && i.vdst() == v
+                && !writes_by_index(i)
                 && writes_vgpr(i, v)
                 && full
         }
@@ -653,14 +654,12 @@ impl MaskWords {
             }
         }
         self.regs.retain(|&r, _| !crate::translate::may_write_sgpr_word(i, r));
-        let relative = name.starts_with("v_movreld") || name.starts_with("v_movrelsd") || name.starts_with("v_swaprel");
         self.slots.retain(|&(v, _), _| {
-            !relative
-                && !match i.enc {
-                    Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc => writes_vgpr(i, v),
-                    Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem => false,
-                    _ => mem_vgpr(i, v),
-                }
+            !match i.enc {
+                Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc => writes_vgpr(i, v),
+                Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem => false,
+                _ => mem_vgpr(i, v),
+            }
         });
         self.regs.extend(left);
     }
@@ -1079,7 +1078,7 @@ fn writes_vgpr(i: &Inst, v: u16) -> bool {
             }
             let w = if i.base_name().is_none_or(|n| n.contains("64")) { 2 } else { 1 };
             // (A swap writes its source as well.)
-            i.vdst() <= v && v < i.vdst() + w || swaps(i) && i.src(0) == OP_VGPR0 + v
+            i.vdst() <= v && v < i.vdst() + w || swaps(i) && i.src(0) == OP_VGPR0 + v || writes_by_index(i)
         }
         Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem => false,
         _ => mem_vgpr(i, v),
@@ -1186,6 +1185,7 @@ pub(crate) fn reads_vgpr(i: &Inst, v: u16) -> bool {
                 o >= OP_VGPR0 && o - OP_VGPR0 <= v && v < o - OP_VGPR0 + w
             }) || ext_src.is_some_and(|s| s <= v && v < s + w)
                 || accumulates(i) && i.vdst() <= v && v < i.vdst() + w
+                || reads_by_index(i)
         }
         _ => true,
     }
@@ -1194,6 +1194,16 @@ pub(crate) fn reads_vgpr(i: &Inst, v: u16) -> bool {
 /// `v_swap_b32`: each of its two VGPRs is read and written.
 pub(crate) fn swaps(i: &Inst) -> bool {
     i.base_name() == Some("v_swap_b32")
+}
+
+/// Whether `i` writes a VGPR that M0 chooses: any, as far as its code tells.
+pub(crate) fn writes_by_index(i: &Inst) -> bool {
+    matches!(i.base_name(), Some("v_movreld_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32"))
+}
+
+/// Whether `i` reads a VGPR that M0 chooses.
+fn reads_by_index(i: &Inst) -> bool {
+    matches!(i.base_name(), Some("v_movrels_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32"))
 }
 
 /// Vector instructions that read their destination (multiply-accumulate, dot accumulate, a swap),
@@ -1632,6 +1642,25 @@ pub(crate) mod tests {
         }
         assert!(!reads_vgpr(i, 4) && !writes_vgpr(i, 4) && !writes_vgpr(i, 50) && !crate::translate::may_write_vgpr(i, 50));
         assert_eq!((slot_reads(&kept).len(), slot_reads(&swapped).len()), (1, 0));
+    }
+
+    /// A register chosen by M0 may be any: a spill slot does not outlive such a write, no register is
+    /// surely replaced by it, and such a read may be of any.
+    #[test]
+    fn a_register_chosen_by_m0_may_be_any() {
+        use crate::asm::{Asm, Mods, Src::*};
+        for (name, writes, reads) in [("v_movreld_b32", true, false), ("v_movrels_b32", false, true), ("v_movrelsd_b32", true, true), ("v_movrelsd_2_b32", true, true), ("v_swaprel_b32", true, true)] {
+            let mut a = Asm::new();
+            a.vop3("v_writelane_b32", 51, &[S(6), I(11)], Mods::default());
+            a.vop1(name, 8, V(2));
+            a.vop3("v_readlane_b32", 6, &[V(51), I(11)], Mods::default());
+            a.sopp("s_endpgm", 0);
+            let code = crate::decode_program(&a.words()).unwrap();
+            let i = &code[1];
+            assert_eq!((writes_vgpr(i, 51), crate::translate::may_write_vgpr(i, 51), reads_vgpr(i, 51)), (writes, writes, reads), "{name}");
+            assert_eq!(slot_reads(&code).len(), !writes as usize, "{name}");
+            assert!(!writes || !vgpr_written(i, 8), "{name}: v8 is perhaps not the one written");
+        }
     }
 
     /// A swap writes BOTH vector registers. Its source can hold EXEC's spill slots.
