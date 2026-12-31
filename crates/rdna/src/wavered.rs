@@ -391,7 +391,7 @@ fn list_walk(code: &[Inst], s: &Section) -> Option<()> {
     // No edge from elsewhere may enter half-way through the proof's loop.
     for (k, i) in code.iter().enumerate() {
         if k < header || k >= done {
-            if i.branch_target().is_some_and(|pc| code[header].pc < pc && pc < done_pc) { return None; }
+            if i.branch_target().is_some_and(|pc| code[header].pc <= pc && pc < done_pc) { return None; }
             if i.base_name().is_some_and(|n| n.contains("setpc") || n.contains("swappc")) { return None; }
         }
     }
