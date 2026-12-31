@@ -1003,14 +1003,14 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
 fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<Place>, failed: bool, state: Box<ChunkState>) {
     let mut t = std::time::Instant::now();
     let granted = run.turn.load(Ordering::Acquire) > i;
-    // (Copies over earlier writes are taken out where the pages are current by now; the lock is not
-    // held for that look.)
+    // (Copies over earlier writes are taken out where the pages are current by now, and right where
+    // they are not; the lock is not held for that look.)
     let mut kept = false;
     if granted && !failed && super::tune::keep_parts() {
         let over = cp.worker_uploads_in(&run.writes.lock());
         kept = !over.is_empty() && cp.worker_keep_without(&over);
     }
-    let stale = if granted && !failed { cp.worker_stale(&run.writes.lock()) } else { None };
+    let stale = if granted && !failed { cp.worker_stale(&run.writes.lock(), kept) } else { None };
     if kept && stale.is_some() {
         super::exec::KEPT_PARTS[4].fetch_add(1, Ordering::Relaxed);
     }

@@ -1861,7 +1861,7 @@ pub mod tune {
     }
     const KEEP_PARTS: usize = 338;
     /// A part of a parallel run whose uploads into the mirror would go over what an earlier part
-    /// writes is submitted without those copies when its pages are current at its turn
+    /// writes is submitted all the same, without the copies of pages current at its turn
     /// (`Exec::keep_without`). 0 (the default until a game has run with it): it is dropped and
     /// recorded again. Live.
     #[inline]

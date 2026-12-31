@@ -1424,7 +1424,7 @@ pub fn past_wait_status() -> String {
         if k(0) + k(1) + k(2) == 0 {
             String::new()
         } else {
-            format!("    chunks with copies over earlier writes (`tune keep_parts`): {} went on without them ({} pages), of these {} dropped for another reason; {} had a page not current, {} could not be changed\n", k(0), k(3), k(4), k(1), k(2))
+            format!("    chunks with copies over earlier writes (`tune keep_parts`): {} went on, without them for {} pages and with them for {} that lacked; of these {} dropped for another reason; {} had a lacking page not in guest memory yet, {} could not be changed\n", k(0), k(3), k(5), k(4), k(1), k(2))
         }
     } + &{
         let k = |i: usize| PAST_POLLS[i].load(Ordering::Relaxed);
@@ -4805,13 +4805,13 @@ impl Cp {
 
     /// Why the chunk this worker recorded cannot run after work that writes `writes`: its batches
     /// copy such pages into the mirror or read them from copies made at their start, or the CPU read
-    /// them for it (`par::commit`).
-    pub fn worker_stale(&self, writes: &super::ranges::Ranges) -> Option<&'static str> {
+    /// them for it (`par::commit`). `uploads_fine`: those copies were looked at (`worker_keep_without`).
+    pub fn worker_stale(&self, writes: &super::ranges::Ranges, uploads_fine: bool) -> Option<&'static str> {
         if self.exec.as_ref().is_some_and(|e| e.images_at != super::images::IMAGES_REPLACED.load(Ordering::Acquire)) {
             return Some("an image replaced since it was recorded");
         }
         let e = self.exec.as_ref().filter(|_| !writes.is_empty())?;
-        if e.closed_uploads_over(writes) {
+        if !uploads_fine && e.closed_uploads_over(writes) {
             Some("uploads over earlier writes")
         } else if e.closed_copies_over(writes) {
             Some("copies of earlier writes")
