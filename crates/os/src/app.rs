@@ -100,6 +100,10 @@ pub enum Screen {
     UpdateNotice,
     /// The offered build's notes.
     UpdateNotes,
+    /// Settings' Controller page (`controller_ui`), its combo recording and its touch mode test.
+    Controller,
+    ComboRecord,
+    TouchTest,
 }
 
 impl Screen {
@@ -123,13 +127,16 @@ impl Screen {
             "updates" => Screen::Updates,
             "update" => Screen::UpdateNotice,
             "update-notes" => Screen::UpdateNotes,
+            "controller" => Screen::Controller,
+            "record" => Screen::ComboRecord,
+            "touch-test" => Screen::TouchTest,
             _ => return None,
         })
     }
 
     /// A list screen (rows from `App::page`).
     fn is_list(self) -> bool {
-        !matches!(self, Screen::Home | Screen::Playing | Screen::Converting | Screen::Installing | Screen::CacheMoving)
+        !matches!(self, Screen::Home | Screen::Playing | Screen::Converting | Screen::Installing | Screen::CacheMoving | Screen::ComboRecord | Screen::TouchTest)
     }
 
     /// The row of the page it was opened from that opens it (chosen again on Back).
@@ -151,6 +158,8 @@ impl Screen {
             Screen::PrismUninstall => "uninstall-prism5",
             Screen::Updates => "updates",
             Screen::UpdateNotes => "update-notes",
+            Screen::Controller => "controller",
+            Screen::TouchTest => "touch-test",
             _ => "",
         }
     }
@@ -216,7 +225,9 @@ pub struct App {
     /// The background shown before the current one, while it fades out.
     fade_from: Option<usize>,
     fade_since: Instant,
-    pad: pad::Pad,
+    pub(crate) pad: pad::Pad,
+    /// The Controller page's recording and touch mode test.
+    pub(crate) ctl: crate::controller_ui::CtlState,
     pub(crate) running: Option<Running>,
     toast: Option<(String, Instant)>,
     shot: Option<Shot>,
@@ -302,6 +313,7 @@ impl App {
             pointer_hidden: false,
             fade_since: Instant::now(),
             pad,
+            ctl: Default::default(),
             running: None,
             toast: None,
             shot,
@@ -737,6 +749,7 @@ impl App {
                     self.cache_stop();
                 }
             }
+            Screen::ComboRecord | Screen::TouchTest => self.controller_act(a),
             _ => {
                 let page = self.page(ctx);
                 self.settle_row(&page);
@@ -859,6 +872,12 @@ impl eframe::App for App {
             come_forward(&ctx);
         }
         let mut actions: Vec<Action> = self.pad.rx.try_iter().collect();
+        // (The Controller page and its screens show the controller as it is: repainted as it
+        // changes. Recording, or touch mode open in its test, the presses are theirs.)
+        self.pad.watch(matches!(self.screen, Screen::Controller | Screen::ComboRecord | Screen::TouchTest));
+        if self.controller_takes_pad() {
+            actions.clear();
+        }
         // (The controllers are read whichever window is in front: presses meant for another
         // program are dropped.)
         let focused = ctx.input(|i| i.focused);
@@ -949,6 +968,8 @@ impl App {
             Screen::Converting => self.draw_converting(ui, &p, r, s),
             Screen::Installing => self.draw_installing(ui, &p, r, s),
             Screen::CacheMoving => self.draw_cache_moving(ui, &p, r, s),
+            Screen::ComboRecord => self.draw_record(&p, r, s),
+            Screen::TouchTest => self.draw_touch_test(ui, &p, r, s),
             x if x.is_list() => {
                 let page = self.page(&ctx);
                 self.settle_row(&page);
@@ -1211,6 +1232,7 @@ impl App {
             Screen::Converting => &[(Glyph::Circle, "Stop")],
             Screen::Installing => &[(Glyph::Circle, "Cancel")],
             Screen::CacheMoving => &[(Glyph::Circle, "Stop")],
+            Screen::ComboRecord | Screen::TouchTest => &[],
             _ => &[(Glyph::Cross, "Choose"), (Glyph::Circle, "Back")],
         };
         let mut x = r.right() - 90.0 * s;

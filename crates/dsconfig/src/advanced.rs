@@ -134,8 +134,31 @@ pub static PAUSE_FOCUS: Setting = Setting {
     systems: &["windows", "linux", "macos"],
 };
 
+/// The touch pad played with the sticks (the runtime's `touchsticks`, which reads the choice by
+/// this id): holding View / Create opens touch mode, where the sticks move two fingers on the
+/// touch pad, for controllers that have none (Automatic) or for any (On).
+pub static TOUCHPAD_STICKS: Setting = Setting {
+    id: "touchpad_sticks",
+    name: "Touch pad with sticks",
+    about: "Hold View (Create on a PlayStation controller) to use the sticks as the touch pad: they move two fingers on it. Automatic turns it on only for a controller without a touch pad.",
+    choices: &[Choice { key: "auto", label: "Automatic" }, Choice { key: "on", label: "On" }, Choice { key: "off", label: "Off" }],
+    automatic: "auto",
+    systems: &["windows", "linux", "macos"],
+};
+
+/// Touch mode's fingers touch by themselves while their stick is pushed (the runtime's
+/// `touchsticks`), instead of only while L2 or R2 is held.
+pub static TOUCHPAD_AUTO: Setting = Setting {
+    id: "touchpad_auto",
+    name: "Auto touch",
+    about: "In touch mode, pushing a stick puts its finger on the touch pad and letting go lifts it, without L2 or R2. Turn it off to place a finger first and touch with L2 or R2.",
+    choices: &[Choice { key: "on", label: "On" }, Choice { key: "off", label: "Off" }],
+    automatic: "on",
+    systems: &["windows", "linux", "macos"],
+};
+
 /// Every advanced setting, in the app's order.
-pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX, &SHADER_PROGRESS, &BUILD_SHADERS_FIRST, &PAUSE_PANEL, &PAUSE_FOCUS, &crate::hdr::HDR, &crate::hdr::RANGE, &crate::hdr::PEAK, &crate::hdr::FULL_SCREEN, &crate::hdr::BLACK];
+pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX, &SHADER_PROGRESS, &BUILD_SHADERS_FIRST, &PAUSE_PANEL, &PAUSE_FOCUS, &TOUCHPAD_STICKS, &TOUCHPAD_AUTO, &crate::hdr::HDR, &crate::hdr::RANGE, &crate::hdr::PEAK, &crate::hdr::FULL_SCREEN, &crate::hdr::BLACK];
 
 /// The settings this system's runtime reads: the app's list.
 pub fn here() -> impl Iterator<Item = &'static Setting> {
@@ -164,10 +187,13 @@ impl Setting {
     }
 
     /// The app's choices for this setting: automatic first (None, its value named if known), then each
-    /// value. The first of each pair is what [`Setting::choose`] takes.
+    /// value. The first of each pair is what [`Setting::choose`] takes. A choice labelled
+    /// Automatic is that first entry itself, not listed twice.
     pub fn options(&self) -> Vec<(Option<&'static str>, String)> {
-        let auto = self.choice(self.automatic).map_or("Automatic".into(), |c| format!("Automatic ({})", c.label));
-        std::iter::once((None, auto)).chain(self.choices.iter().map(|c| (Some(c.key), c.label.to_string()))).collect()
+        let named = self.choice(self.automatic).filter(|c| c.label != "Automatic");
+        let auto = named.map_or("Automatic".into(), |c| format!("Automatic ({})", c.label));
+        let own = |c: &&Choice| c.key != self.automatic || named.is_some();
+        std::iter::once((None, auto)).chain(self.choices.iter().filter(own).map(|c| (Some(c.key), c.label.to_string()))).collect()
     }
 
     /// Keeps the player's choice, or None: automatic again. The file's other lines stay, those of
@@ -234,6 +260,8 @@ mod tests {
         }
         assert_eq!(VIDEO_MEMORY_LIMIT.options()[0], (None, "Automatic".to_string()));
         assert_eq!(ADDRESS_RANGE.options()[0], (None, "Automatic (84 GB)".to_string()));
+        // (A choice called Automatic is the automatic entry, once.)
+        assert_eq!(TOUCHPAD_STICKS.options(), [(None, "Automatic".to_string()), (Some("on"), "On".to_string()), (Some("off"), "Off".to_string())]);
     }
 
     #[test]

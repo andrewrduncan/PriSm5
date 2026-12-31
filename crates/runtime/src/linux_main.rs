@@ -411,7 +411,9 @@ fn run() -> Result<(), String> {
     if headless || load_only { unsafe { std::env::set_var("DS_GPU", "0"); } }
     else { gpu::exec::default_on(); }
     audio::SPATIAL.store(0, std::sync::atomic::Ordering::Relaxed);
-    audio::SILENT.store(headless || offscreen || load_only, std::sync::atomic::Ordering::Relaxed);
+    // (`DS_OFFSCREEN_SOUND=1`: a run without a window has sound too, to be recorded from the sound server.)
+    let sound = !headless && !load_only && (!offscreen || std::env::var("DS_OFFSCREEN_SOUND").ok().as_deref() == Some("1"));
+    audio::SILENT.store(!sound, std::sync::atomic::Ordering::Relaxed);
     if let Some(stage) = prepare_stage {
         let root = prepare_root.as_ref().unwrap();
         let name = if stage == prepplay::Stage::NewGame { "newgame".into() } else { format!("tour-{}", prepare_chunk.ok_or("tour needs --prepare-chunk")?.0) };
@@ -484,7 +486,7 @@ fn run() -> Result<(), String> {
     achievements::init(&game.source, trophies, "en-GB");
     input::init(&paths.controls_file());
     display::init(paths.display_file());
-    if !headless && !offscreen && !load_only {
+    if sound {
         if let Err(e) = audio::initialize() { warn!("audio initialization: {e}; paced null output will be used"); }
     }
 

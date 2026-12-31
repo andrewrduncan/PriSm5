@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 327] = [
+    static ALL: [Tunable; 335] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -372,7 +372,7 @@ pub mod tune {
         Tunable { name: "metal_stages", env: "DS_METAL_STAGES", default: 7, value: AtomicU64::new(UNSET) },
         Tunable { name: "metal_quiet", env: "DS_METAL_QUIET", default: 31, value: AtomicU64::new(UNSET) },
         Tunable { name: "free_keeps_pool", env: "DS_FREE_KEEPS_POOL", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "draw_args_buffer", env: "DS_DRAW_ARGS_BUFFER", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "live_memo", env: "DS_LIVE_MEMO", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "bind_split", env: "DS_BIND_SPLIT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "key_lists", env: "DS_KEY_LISTS", default: 1, value: AtomicU64::new(UNSET) },
@@ -384,6 +384,14 @@ pub mod tune {
         Tunable { name: "room_moves", env: "DS_ROOM_MOVES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "room_textures", env: "DS_ROOM_TEXTURES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "htile_marks", env: "DS_HTILE_MARKS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "order_stamps", env: "DS_ORDER_STAMPS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "whole_runs", env: "DS_WHOLE_RUNS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "ray_walk", env: "DS_RAY_WALK", default: 3, value: AtomicU64::new(UNSET) },
+        Tunable { name: "ring_stock", env: "DS_RING_STOCK", default: if cfg!(target_os = "linux") { 448 } else { 0 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "linear_memory", env: "DS_LINEAR_MEMORY", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "single_targets", env: "DS_SINGLE_TARGETS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "own_in_place", env: "DS_OWN_IN_PLACE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "seen_raw", env: "DS_SEEN_RAW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_base", env: "DS_TABLE_BASE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
@@ -449,10 +457,13 @@ pub mod tune {
         get(DRAW_ARGS_GPU) != 0
     }
 
-    /// Plain indirect records outside the mirror are read from their producer's published buffer
-    /// (`Exec::args_pending`; 0: the CPU waits for the producer and reads them).
-    pub fn draw_args_buffer() -> bool {
-        get(314) != 0
+    /// Indirect records outside the mirror are read from their producer's published buffer
+    /// (`Exec::args_pending`; 0: the CPU waits for the producer and reads them). 1: plain records
+    /// alone; 2: indexed ones too, and those of a producer handed over before and still running
+    /// (Ghost of Yotei, walking at the home base, 2026-12-30, turns of 1 and 2: 6.1 against 0.2 ms
+    /// a frame of waiting for them).
+    pub fn draw_args_buffer() -> u64 {
+        get(314)
     }
 
     /// Textures stored into while GPU work still writes their memory get its bytes in the command
@@ -807,6 +818,28 @@ pub mod tune {
     #[inline]
     pub fn single_clears() -> u64 {
         get(SINGLE_CLEARS)
+    }
+
+    const SINGLE_TARGETS: usize = 331;
+    /// A drawn image cleared by DCC keys 0x10 ("the block's colour is its first texel") takes the
+    /// colour that a recognised pass stored at its blocks' starts (`exec::block_pass_colour`).
+    /// 0: the clear registers' colour, as before. Live (from the image's next clear on).
+    #[inline]
+    pub fn single_targets() -> bool {
+        get(SINGLE_TARGETS) != 0
+    }
+
+    const OWN_IN_PLACE: usize = 332;
+    /// A program that may read back through the guest page table what it writes gets no video
+    /// memory shadows for the buffers it writes: it writes them in guest memory itself, where the
+    /// table leads. A shadow is merged there after the program, whose own reads found the words of
+    /// an earlier frame (Ghost of Yotei's hair: its last step takes the points it has just moved
+    /// through a V# it picks when it runs; the ponytail flew far behind her, 2026-12-31). 1: for
+    /// programs with a buffer whose V# is only known when they run; 2: for all that read memory at
+    /// addresses they compute (rays, pointers) too; 0: shadows as for others. Live.
+    #[inline]
+    pub fn own_in_place() -> u64 {
+        get(OWN_IN_PLACE)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -1756,7 +1789,7 @@ pub mod tune {
         get(TABLE_BASE) != 0
     }
 
-    const TABLE_BASE: usize = 326;
+    const TABLE_BASE: usize = 334;
 
     /// A display buffer is shown in the format it was last drawn in, or for an image of integers in
     /// the registered one (`present::shown_format`). 0: in that of the image, whatever made it. Live.
@@ -1767,6 +1800,50 @@ pub mod tune {
 
     const SHOW_REGISTERED: usize = 321;
     const HTILE_MARKS: usize = 325;
+    const ORDER_STAMPS: usize = 326;
+
+    /// Writes noted after their images' clears (`images::written_after_clears`) by each thread's own
+    /// memo of the images' stamps, without the image cache's lock; 2: also compared with the cache.
+    /// 0: a look-up under the lock each, as before. Live.
+    #[inline]
+    pub fn order_stamps() -> u64 {
+        get(ORDER_STAMPS)
+    }
+
+    const WHOLE_RUNS: usize = 327;
+
+    /// Each thread remembers which ranges it found mapped without a hole (`exec::mapped_short`)
+    /// until a mapping change touches them; 2: also compared with the table. 0: the table is walked
+    /// under its lock each time, as before. Live.
+    #[inline]
+    pub fn whole_runs() -> u64 {
+        get(WHOLE_RUNS)
+    }
+    const SEEN_RAW: usize = 333;
+    /// The views a command's image tables found are kept by their T#'s words
+    /// (`exec::SeenViews`); 0: by the whole decoded T#, as before. Live.
+    #[inline]
+    pub fn seen_raw() -> bool {
+        get(SEEN_RAW) != 0
+    }
+    const LINEAR_MEMORY: usize = 330;
+    /// A linear image is written back to guest memory after every batch storing to it when the CPU
+    /// was seen writing any part of that memory, whatever image lay there then
+    /// (`exec::CpuSide`). 0: only when it was seen for this very address and size, as before. Live.
+    #[inline]
+    pub fn linear_memory() -> bool {
+        get(LINEAR_MEMORY) != 0
+    }
+
+    const RING_STOCK: usize = 329;
+
+    /// How many data rings of 512 KiB are taken from the driver at the start for the batch slots to
+    /// come (`segreserve`); a slot made then has one of them and not 2 MiB asked for in play. 0 (the
+    /// default outside Linux): as before. Live: it counts for slots made from then on, each keeps the ring it has.
+    #[inline]
+    pub fn ring_stock() -> u64 {
+        get(RING_STOCK)
+    }
 
     /// Expand only proven HTILE fill bytes at the next draw; 0 leaves the metadata unchanged.
     #[inline]
@@ -1803,6 +1880,17 @@ pub mod tune {
     #[inline]
     pub fn tr_set() -> u32 {
         get(TR_SET) as u32
+    }
+
+    const RAY_WALK: usize = 328;
+    /// How programs that test rays in arithmetic look memory up, a sum. 1: as those with the card's
+    /// instruction do (`tr_set::WALK_PATHS`); 2: a whole box node by one look-up
+    /// (`tr_set::WHOLE_NODES`). The bytes read are the same. Live: each program is translated the
+    /// first time it is used under a value. One ray dispatch of GTA VI, recorded and played alone
+    /// (2026-12-30, RX 9070 XT, 30 pairs): 1.25 ms at 0, 1.07 at 3, the same bytes written.
+    #[inline]
+    pub fn ray_walk() -> u32 {
+        get(RAY_WALK) as u32
     }
 
     /// Textures in system memory that every flip uses are copied back to video memory on the card
@@ -2142,6 +2230,12 @@ pub mod tune {
         assert_eq!(ALL[TABLE_BASE].name, "table_base");
         assert_eq!(ALL[SHOW_REGISTERED].name, "show_registered");
         assert_eq!(ALL[HTILE_MARKS].name, "htile_marks");
+        assert_eq!(ALL[ORDER_STAMPS].name, "order_stamps");
+        assert_eq!(ALL[WHOLE_RUNS].name, "whole_runs");
+        assert_eq!(ALL[RAY_WALK].name, "ray_walk");
+        assert_eq!(ALL[RING_STOCK].name, "ring_stock");
+        assert_eq!(ALL[LINEAR_MEMORY].name, "linear_memory");
+        assert_eq!(ALL[SEEN_RAW].name, "seen_raw");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
@@ -2207,6 +2301,8 @@ pub mod tune {
         assert_eq!(ALL[ODD_FORMATS].name, "odd_formats");
         assert_eq!(ALL[RT_FIRST_CONTENTS].name, "rt_first_contents");
         assert_eq!(ALL[HTILE_BLOCK].name, "htile_block");
+        assert_eq!(ALL[SINGLE_TARGETS].name, "single_targets");
+        assert_eq!(ALL[OWN_IN_PLACE].name, "own_in_place");
         assert_eq!(ALL[MSAA_REAL].name, "msaa_real");
     }
 
@@ -5240,6 +5336,10 @@ pub fn start_profiler() {
     *PROFILE_LEAF.lock() = Some(Default::default());
     *PROFILE_ATOMIC.lock() = Some(Default::default());
     *PROFILE_ATOMIC_SITES.lock() = Some(Default::default());
+    // (Nothing to sample with: the report says so, `profile_summary`.)
+    if !crate::exception::SAMPLES_THREADS {
+        return;
+    }
     let _ = crate::thread::spawn_host(
         "gpu-profiler",
         1 << 20,
@@ -5502,9 +5602,25 @@ pub fn profile_report() -> String {
     s
 }
 
+/// What the report says in place of the function tables where threads cannot be sampled. (Until
+/// 2026-12-30 it printed them empty on Linux, each with "1 samples", and they were read as results.)
+fn no_samples_line(samples_threads: bool) -> Option<&'static str> {
+    (!samples_threads).then_some("    gpu profile: no samples on this system (threads are not sampled here; use perf for time by function)\n")
+}
+
+#[cfg(test)]
+#[test]
+fn the_profile_says_when_threads_cannot_be_sampled() {
+    assert_eq!(no_samples_line(true), None);
+    assert!(no_samples_line(false).is_some_and(|l| l.contains("no samples on this system") && l.ends_with('\n')));
+}
+
 fn profile_summary() -> String {
     let g = PROFILE.lock();
     let Some(m) = g.as_ref() else { return String::new() };
+    if let Some(line) = no_samples_line(crate::exception::SAMPLES_THREADS) {
+        return line.into();
+    }
     let mut v: Vec<(&String, &u64)> = m.iter().collect();
     v.sort_by(|a, b| b.1.cmp(a.1));
     let mut s = format!("    gpu profile ({} ms samples):\n", PROFILE_MS.load(Ordering::Relaxed));
@@ -5734,6 +5850,10 @@ pub fn status_ex(with_stacks: bool) -> String {
     let merged = exec::ADDRESS_MERGES.load(Ordering::Relaxed);
     if merged != 0 {
         s.push_str(&format!("    shadows merged before a program that reads memory at addresses of its own: {merged} times\n"));
+    }
+    let own = exec::OWN_IN_PLACE.load(Ordering::Relaxed);
+    if own != 0 {
+        s.push_str(&format!("    written buffers without a shadow, as their program may read them back through the page table: {own} (`tune own_in_place`)\n"));
     }
     s.push_str(&exec::title_order_line());
     let capped = shaders::COUNT_CAPPED.load(Ordering::Relaxed);

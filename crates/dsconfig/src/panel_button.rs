@@ -4,8 +4,8 @@
 //! The PS / Guide button is also the system's on some machines (Steam's overlay in SteamOS's
 //! Gaming Mode, Big Picture and games started from Steam, Xbox Game Bar on Windows, macOS's Game
 //! Controllers setting): there one press would open both. `Auto`, the default, keeps the panel
-//! off it under Steam (`under_steam`); View + Menu (Create / Share and Options on a PlayStation
-//! pad) always works there.
+//! off it under Steam (`under_steam`); the button combo (`combo::Role::Menu`: View + Menu, Create
+//! and Options on a PlayStation pad, unless the player recorded another) always works there.
 
 /// The variable PriSm5 OS sets for the game (`PanelButton::key`); unset: `PanelButton::Auto`.
 pub const ENV: &str = "PRISM5_PANEL_BUTTON";
@@ -15,11 +15,11 @@ pub enum PanelButton {
     /// `Combo` under Steam, whose overlay takes the PS / Guide button too; else `Either`.
     #[default]
     Auto,
-    /// A tap of the PS / Guide button, or View and Menu held together.
+    /// A tap of the PS / Guide button, or the button combo held (`combo::Role::Menu`).
     Either,
     /// A tap of the PS / Guide button only.
     Guide,
-    /// View and Menu held together only.
+    /// The button combo held only.
     Combo,
 }
 
@@ -43,9 +43,9 @@ impl PanelButton {
     pub fn label(self) -> &'static str {
         match self {
             PanelButton::Auto => "Automatic",
-            PanelButton::Either => "PS / Guide or View + Menu",
+            PanelButton::Either => "PS / Guide or the button combo",
             PanelButton::Guide => "PS / Guide button only",
-            PanelButton::Combo => "View + Menu only",
+            PanelButton::Combo => "The button combo only",
         }
     }
 
@@ -64,7 +64,7 @@ impl PanelButton {
         matches!(self, PanelButton::Either | PanelButton::Guide)
     }
 
-    /// View and Menu held together open the panel (after `resolve`).
+    /// The button combo held opens the panel (after `resolve`).
     pub fn combo(self) -> bool {
         matches!(self, PanelButton::Auto | PanelButton::Either | PanelButton::Combo)
     }

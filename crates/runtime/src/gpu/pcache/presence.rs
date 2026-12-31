@@ -1,5 +1,5 @@
 //! Finished native pipelines, indexed in the existing built-ahead journal. Payloads are
-//! validated once, when written or discovered; repeat comparisons check file metadata.
+//! validated against a current creator or replay; repeat comparisons check file metadata.
 //! Replay retains its full checksum, fingerprint and driver validation.
 use super::*;
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,12 @@ fn stamp(path: &Path) -> Option<Stamp> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Receipt { scope: String, file: Name, stamp: Stamp, dependencies: Vec<Name> }
+struct Receipt {
+    scope: String, file: Name, stamp: Stamp, dependencies: Vec<Name>,
+    // None in old receipts or unproven publication: payload integrity alone is not
+    // proof that it belongs to the current translator's create-info.
+    #[serde(default)] fingerprint: Option<u64>,
+}
 
 #[derive(Clone)]
 struct Config {
@@ -62,7 +67,6 @@ struct Config {
     vendor: u32,
     device: u32,
     uuid: [u8; 16],
-    migrate: bool,
 }
 impl Config {
     fn current() -> Option<Self> {
@@ -74,13 +78,12 @@ impl Config {
         let head = crate::gpu::before_play::record_head();
         let text = crate::gpu::before_play::record_text().ok()?;
         if text.lines().next() != Some(head.as_str()) { return None; }
-        let migrate = !text.lines().any(|l| l == "# native receipts only");
         let mut digest = dsconfig::sha::Sha256::new().ok()?;
         digest.update(head.as_bytes()).ok()?;
         let scope = dsconfig::sha::hex(&digest.finish().ok()?);
         let c = ctx();
         let p = unsafe { c.instance.get_physical_device_properties(c.pdev) };
-        Some(Self { cache, binaries, journal, head, scope, global: c.pbin.as_ref().map(|p| p.global.clone()), vendor: p.vendor_id, device: p.device_id, uuid: p.pipeline_cache_uuid, migrate })
+        Some(Self { cache, binaries, journal, head, scope, global: c.pbin.as_ref().map(|p| p.global.clone()), vendor: p.vendor_id, device: p.device_id, uuid: p.pipeline_cache_uuid })
     }
     fn path(&self, n: &Name) -> PathBuf { (if n.binary { &self.binaries } else { &self.cache }).join(&n.name) }
     fn name(&self, p: &Path) -> Option<Name> {
@@ -100,7 +103,12 @@ pub(crate) fn presence_scope() -> String {
     format!("{:08x}:{:08x} driver {:08x}; {mode}",p.vendor_id,p.device_id,p.driver_version)
 }
 
-struct State { config: Config, files: HashMap<Name, Receipt> }
+struct State { config: Config, files: HashMap<Name, Receipt>, keys: HashMap<(char,u64),Vec<Name>> }
+fn key_index(files:&HashMap<Name,Receipt>)->HashMap<(char,u64),Vec<Name>> {
+    let mut out:HashMap<_,Vec<_>>=HashMap::new();
+    for n in files.keys() { if let Some(k)=n.key(){out.entry(k).or_default().push(n.clone());} }
+    out
+}
 static INDEX: Mutex<Option<State>> = Mutex::new(None);
 
 fn load(config: &Config) -> HashMap<Name, Receipt> {
@@ -128,7 +136,8 @@ fn config() -> Option<Config> {
     if state.is_none() {
         let c = Config::current()?;
         let files = load(&c);
-        *state = Some(State { config: c, files });
+        let keys=key_index(&files);
+        *state = Some(State { config: c, files, keys });
     }
     Some(state.as_ref()?.config.clone())
 }
@@ -138,6 +147,10 @@ fn publish(c: &Config, r: Receipt) {
         let mut state = INDEX.lock();
         let Some(s) = state.as_mut().filter(|s| s.config.scope == c.scope) else { return };
         if s.files.len() >= MAX_ROWS && !s.files.contains_key(&r.file) { return; }
+        if let Some(k)=r.file.key() {
+            let names=s.keys.entry(k).or_default();
+            if !names.contains(&r.file){names.push(r.file.clone());}
+        }
         s.files.insert(r.file.clone(), r.clone());
     }
     let path = c.journal.clone();
@@ -154,7 +167,7 @@ fn read(path: &Path) -> Option<Vec<u8>> {
     (b.len() as u64 <= MAX_FILE).then_some(b)
 }
 
-fn validate(c: &Config, name: &Name, bytes: &[u8], known: impl Fn(&Name) -> Option<Receipt>) -> Option<Vec<Receipt>> {
+fn validate(c: &Config, name: &Name, bytes: &[u8], expected:Option<u64>, known: impl Fn(&Name) -> Option<Receipt>) -> Option<Vec<Receipt>> {
     let mut dependencies = Vec::new();
     let mut extra = Vec::new();
     if name.key().is_none() { return None; }
@@ -162,7 +175,7 @@ fn validate(c: &Config, name: &Name, bytes: &[u8], known: impl Fn(&Name) -> Opti
         let global = c.global.as_ref()?;
         let at = 12usize.checked_add(global.len())?;
         let fp = u64::from_le_bytes(bytes.get(at..at+8)?.try_into().ok()?);
-        let parts = decode_pb(bytes, global, fp)?;
+        let parts = decode_pb(bytes, global, expected.unwrap_or(fp))?;
         for part in parts {
             match part {
                 super::super::vk::pbin::Part::Own(_, data) if !data.is_empty() => {},
@@ -173,7 +186,7 @@ fn validate(c: &Config, name: &Name, bytes: &[u8], known: impl Fn(&Name) -> Opti
                     if !known(&dep).is_some_and(|r| r.scope == c.scope && r.stamp == st) {
                         let d = load_shared_at(&path)?;
                         if hash.is_some_and(|h| fnv64(&d) != h) { return None; }
-                        extra.push(Receipt { scope: c.scope.clone(), file: dep.clone(), stamp: st, dependencies: Vec::new() });
+                        extra.push(Receipt { scope: c.scope.clone(), file: dep.clone(), stamp: st, dependencies: Vec::new(), fingerprint:None });
                     }
                     dependencies.push(dep);
                 },
@@ -205,7 +218,7 @@ fn validate(c: &Config, name: &Name, bytes: &[u8], known: impl Fn(&Name) -> Opti
                 prefix.copy_from_slice(first.get(..32)?);
             }
             total = rest.len().checked_add(n)?;
-            if !trusted { extra.push(Receipt { scope: c.scope.clone(), file: dep.clone(), stamp: st, dependencies: Vec::new() }); }
+            if !trusted { extra.push(Receipt { scope: c.scope.clone(), file: dep.clone(), stamp: st, dependencies: Vec::new(), fingerprint:None }); }
             dependencies.push(dep);
         } else { prefix.copy_from_slice(bytes.get(..32)?); total = bytes.len(); }
         let word = |at| Some(u32::from_le_bytes(prefix.get(at..at+4)?.try_into().ok()?));
@@ -213,7 +226,7 @@ fn validate(c: &Config, name: &Name, bytes: &[u8], known: impl Fn(&Name) -> Opti
             || word(4)? != 1 || word(8)? != c.vendor || word(12)? != c.device
             || prefix.get(16..32)? != c.uuid { return None; }
     }
-    extra.push(Receipt { scope: c.scope.clone(), file: name.clone(), stamp: stamp(&c.path(name))?, dependencies });
+    extra.push(Receipt { scope: c.scope.clone(), file: name.clone(), stamp: stamp(&c.path(name))?, dependencies, fingerprint:expected });
     Some(extra)
 }
 
@@ -223,7 +236,7 @@ pub(super) fn written(path: &Path, bytes: &[u8]) {
     let Some(c) = config() else { return };
     let Some(name) = c.name(path).filter(|n| n.key().is_some()) else { return };
     // Dependency receipts are infrequent; clone only those named by this pipeline in validate.
-    if let Some(rows) = validate(&c, &name, bytes, |n| INDEX.lock().as_ref().and_then(|s| s.files.get(n).cloned())) {
+    if let Some(rows) = validate(&c, &name, bytes, name.key().and_then(super::creation_for), |n| INDEX.lock().as_ref().and_then(|s| s.files.get(n).cloned())) {
         for r in rows { publish(&c, r); }
     }
 }
@@ -247,27 +260,22 @@ fn scan(c: &Config, known: &HashMap<Name, Receipt>) -> Option<(HashSet<(char,u64
         Err(_) => return None,
     };
     let mut present = HashSet::new();
-    let mut learned = Vec::new();
-    let mut opens = 0;
+    let learned = Vec::new();
+    let opens = 0;
     let mut stats = HashMap::<Name, Option<Stamp>>::new();
     for e in entries.take(MAX_ROWS * 2) {
         let e = e.ok()?;
         let Some(name) = c.name(&e.path()).filter(|n| n.key().is_some()) else { continue };
         let Some(st) = stamp(&e.path()) else { continue };
         stats.insert(name.clone(), Some(st));
-        let reusable = known.get(&name).is_some_and(|r| r.scope == c.scope && r.stamp == st
+        let reusable = known.get(&name).is_some_and(|r| r.fingerprint.is_some() && r.scope == c.scope && r.stamp == st
             && r.dependencies.iter().all(|n| {
                 let now = *stats.entry(n.clone()).or_insert_with(|| stamp(&c.path(n)));
                 known.get(n).is_some_and(|r| r.scope == c.scope && Some(r.stamp) == now)
             }));
         if reusable { present.insert(name.key()?); continue; }
-        if !c.migrate { continue; }
-        opens += 1;
-        let Some(bytes) = read(&e.path()) else { continue };
-        if let Some(rows) = validate(c, &name, &bytes, |n| known.get(n).cloned()) {
-            present.insert(name.key()?);
-            learned.extend(rows);
-        }
+        // Discovery never proves which current program a native container holds.
+
     }
     Some((present, learned, opens))
 }
@@ -282,23 +290,67 @@ pub(crate) fn snapshot() -> Option<HashSet<(char,u64)>> {
     Some(keys)
 }
 
+/// A current producer or replay attests a particular file against actual create-info.
+pub(super) fn replayed(path:&Path, fp:u64) {
+    let Some(c)=config() else{return};
+    let Some(name)=c.name(path) else{return};
+    let Some(before)=stamp(path) else{return};
+    let Some(bytes)=read(path) else{return};
+    let Some(rows)=validate(&c,&name,&bytes,Some(fp),|n|INDEX.lock().as_ref().and_then(|s|s.files.get(n).cloned())) else{return};
+    if stamp(path)!=Some(before){return;}
+    for r in rows {publish(&c,r);}
+}
+fn current_receipts(c:&Config,key:(char,u64))->Vec<Receipt> {
+    let state=INDEX.lock();
+    let Some(s)=state.as_ref() else{return Vec::new()};
+    s.keys.get(&key).into_iter().flatten().filter_map(|n|s.files.get(n)).filter(|r|
+        r.scope==c.scope && r.fingerprint.is_some() && stamp(&c.path(&r.file))==Some(r.stamp)
+        && r.dependencies.iter().all(|n|s.files.get(n).is_some_and(|d|d.scope==c.scope&&stamp(&c.path(n))==Some(d.stamp)))
+    ).cloned().collect()
+}
+pub(super) fn known_prepared(key:(char,u64))->bool {
+    config().is_some_and(|c|!current_receipts(&c,key).is_empty())
+}
 pub(crate) fn prepared_rows(key: (char,u64)) -> Option<String> {
-    let c = config()?;
-    let (kind, translation) = key;
-    let keys = if kind == 'c' { crate::gpu::before_play::compute_store_keys(translation).to_vec() }
-        else if kind == 'g' { vec![translation] } else { return None };
-    for key in keys {
-        let base = if c.global.is_some() { c.binaries.join(format!("{kind}{key:016x}.pb")) } else { c.cache.join(format!("{kind}{key:016x}.bin")) };
-        let path = if let Some(global) = &c.global { own_path(base, global) } else { base };
-        let Some(name) = c.name(&path) else { continue };
-        let Some(bytes) = read(&path) else { continue };
-        if let Some(rows) = validate(&c, &name, &bytes, |n| INDEX.lock().as_ref().and_then(|s| s.files.get(n).cloned())) {
-            let text = rows.iter().map(line).collect();
-            for r in rows { publish(&c, r); }
-            return Some(text);
+    let c=config()?;
+    let (kind,translation)=key;
+    let keys=if kind=='c' {crate::gpu::before_play::compute_store_keys(translation).to_vec()}
+        else if kind=='g' {vec![translation]} else{return None};
+    // A successful canonical create/replay takes priority over any other variant
+    // under that key. In particular, never attest its old, incompatible base file.
+    for &key in &keys {
+        let Some(fp)=super::creation_for((kind,key)) else{continue};
+        if let Some(r)=current_receipts(&c,(kind,key)).into_iter().find(|r|r.fingerprint==Some(fp)) {
+            return receipt_text(&c,&r);
+        }
+        if c.global.is_some() {
+            let dir=&c.binaries;
+            for name in [format!("{kind}{key:016x}.pb"),variant_name(kind,key,fp)] {
+                let path=own_path(dir.join(name),c.global.as_ref()?);
+                replayed(&path,fp);
+            }
+        } else {
+            // Only a successful current creator can attest an opaque driver cache.
+            replayed(&c.cache.join(format!("{kind}{key:016x}.bin")),fp);
+        }
+        let rows=current_receipts(&c,(kind,key));
+        if let Some(r)=rows.into_iter().find(|r|r.fingerprint==Some(fp)) {
+            return receipt_text(&c,&r);
         }
     }
+    if super::checking_binaries(){return None;}
+    for key in keys {
+        if let Some(r)=current_receipts(&c,(kind,key)).first(){return receipt_text(&c,r);}
+    }
     None
+}
+fn receipt_text(c:&Config,r:&Receipt)->Option<String> {
+    let state=INDEX.lock();let s=state.as_ref()?;
+    let mut text=String::new();
+    for n in &r.dependencies {text.push_str(&line(s.files.get(n)?));}
+    text.push_str(&line(r));
+    // Metadata was checked by current_receipts immediately before collecting rows.
+    (r.scope==c.scope).then_some(text)
 }
 
 #[cfg(test)]
@@ -310,7 +362,7 @@ mod tests {
     fn fixture() -> Fixture {
         let base = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let root = base.join(format!("presence-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let c = Config { cache: root.join("pipelines"), binaries: root.join("pipelines/binaries"), journal: root.join("built-ahead.txt"), head: "# test translator and driver".into(), scope: "test-scope".into(), global: Some(vec![7;36]), vendor: 0x1002, device: 1, uuid: [9;16], migrate: true };
+        let c = Config { cache: root.join("pipelines"), binaries: root.join("pipelines/binaries"), journal: root.join("built-ahead.txt"), head: "# test translator and driver".into(), scope: "test-scope".into(), global: Some(vec![7;36]), vendor: 0x1002, device: 1, uuid: [9;16] };
         std::fs::create_dir_all(&c.binaries).unwrap();
         std::fs::write(&c.journal, format!("{}\n",c.head)).unwrap();
         Fixture { root, c }
@@ -322,8 +374,17 @@ mod tests {
         name
     }
     fn indexed(c: &Config) -> HashMap<Name,Receipt> {
-        let (_, rows, _) = scan(c,&HashMap::new()).unwrap();
-        rows.into_iter().map(|r| (r.file.clone(),r)).collect()
+        let mut out=HashMap::new();
+        for e in std::fs::read_dir(&c.binaries).unwrap().flatten() {
+            let Some(name)=c.name(&e.path()) else{continue};
+            let Some((_,key))=name.key() else{continue};
+            let bytes=std::fs::read(e.path()).unwrap();
+            // In this fixture the current create-info fingerprint is its test key.
+            if let Some(rows)=validate(c,&name,&bytes,Some(key),|n|out.get(n).cloned()) {
+                out.extend(rows.into_iter().map(|r|(r.file.clone(),r)));
+            }
+        }
+        out
     }
     fn write_book(c: &Config, files: &HashMap<Name,Receipt>) {
         let mut text = format!("{}\n",c.head);
@@ -331,13 +392,50 @@ mod tests {
         std::fs::write(&c.journal,text).unwrap();
     }
     #[test]
+    fn an_unchecked_native_file_cannot_certify_the_current_translation() {
+        let f = fixture();
+        pipeline(&f.c, 1);
+        // The file is well framed and belongs to this driver. Its own fingerprint
+        // still says nothing about the output of the translator running now.
+        let (keys, _, _) = scan(&f.c, &HashMap::new()).unwrap();
+        assert!(keys.is_empty(), "directory discovery must not attest current shader output");
+    }
+
+    #[test]
+    fn an_opaque_cache_header_also_needs_a_current_producer() {
+        let f=fixture();let mut c=f.c.clone();c.global=None;
+        let name=Name{binary:false,name:"c0000000000000042.bin".into()};
+        let mut bytes=Vec::new();
+        for word in [32u32,1,c.vendor,c.device] {bytes.extend(word.to_le_bytes());}
+        bytes.extend(c.uuid);
+        bytes.push(7); // A cache header alone contains no finished program.
+        std::fs::write(c.path(&name),&bytes).unwrap();
+        assert!(scan(&c,&HashMap::new()).unwrap().0.is_empty());
+        let rows=validate(&c,&name,&bytes,Some(42),|_|None).unwrap();
+        let mut known:HashMap<_,_>=rows.into_iter().map(|r|(r.file.clone(),r)).collect();
+        assert_eq!(scan(&c,&known).unwrap().0,HashSet::from([('c',0x42)]));
+        known.get_mut(&name).unwrap().fingerprint=None;
+        assert!(scan(&c,&known).unwrap().0.is_empty(),"a legacy header cannot attest current code");
+    }
+
+    #[test]
+    fn a_valid_container_needs_the_current_creation_fingerprint_and_driver() {
+        let f=fixture();let name=pipeline(&f.c,1);
+        let bytes=std::fs::read(f.c.path(&name)).unwrap();
+        assert!(validate(&f.c,&name,&bytes,Some(1),|_|None).is_some());
+        assert!(validate(&f.c,&name,&bytes,Some(2),|_|None).is_none(),"another program under the same native filename");
+        let mut driver=f.c.clone();driver.global=Some(vec![8;36]);
+        assert!(validate(&driver,&name,&bytes,Some(1),|_|None).is_none(),"a driver change rejects even equal code");
+    }
+
+    #[test]
     fn a_draws_finished_pipeline_does_not_need_a_whole_program_receipt() {
         let f=fixture(); pipeline(&f.c,1); pipeline(&f.c,2);
         let legacy=crate::gpu::before_play::parse_record(&std::fs::read_to_string(&f.c.journal).unwrap(),&f.c.head);
         assert!(legacy.is_empty(),"the old whole-object view misses the draw's files");
-        let (keys,rows,opens)=scan(&f.c,&HashMap::new()).unwrap();
+        let (keys,rows,opens)=scan(&f.c,&indexed(&f.c)).unwrap();
         assert_eq!(keys,HashSet::from([('g',1),('g',2)]));
-        assert_eq!((rows.len(),opens),(2,2));
+        assert_eq!((rows.len(),opens),(0,0));
     }
     #[test]
     fn indexed_comparison_does_not_open_payloads_and_deletion_is_missing() {
@@ -363,10 +461,10 @@ mod tests {
             let name=f.c.name(&path).expect("the renderer's own published filename");
             assert_eq!(name.key(),Some(('g',key)));
         }
-        let (keys,rows,opens)=scan(&f.c,&HashMap::new()).unwrap();
+        let (keys,rows,opens)=scan(&f.c,&indexed(&f.c)).unwrap();
         assert_eq!(keys,HashSet::from([('g',1),('g',2),('g',3),('g',4)]));
-        assert_eq!((rows.len(),opens),(4,4));
-        let known=rows.into_iter().map(|r|(r.file.clone(),r)).collect();
+        assert_eq!((rows.len(),opens),(0,0));
+        let known=indexed(&f.c);
         let (keys,rows,opens)=scan(&f.c,&known).unwrap();
         assert_eq!((keys.len(),rows.len(),opens),(4,0,0));
     }
@@ -381,12 +479,14 @@ mod tests {
         // The native file was committed, but its journal row was lost to process death.
         pipeline(&f.c,12);
         let (keys,_,opens)=scan(&f.c,&load(&f.c)).unwrap();
-        assert_eq!(keys,HashSet::from([('g',10),('g',12)]));assert_eq!(opens,1);
+        assert_eq!(keys,HashSet::from([('g',10)]));assert_eq!(opens,0);
+        let (keys,_,_)=scan(&f.c,&indexed(&f.c)).unwrap();
+        assert_eq!(keys,HashSet::from([('g',10),('g',12)]),"fresh output attestation recovers the committed file without compiling");
     }
     #[test]
     fn another_translator_driver_or_damaged_payload_is_not_ready() {
         let f=fixture();let a=pipeline(&f.c,1);let files=indexed(&f.c);write_book(&f.c,&files);
-        let mut other=f.c.clone();other.scope="other-translator".into();other.head="# other translator".into();other.migrate=false;
+        let mut other=f.c.clone();other.scope="other-translator".into();other.head="# other translator".into();
         assert!(scan(&other,&load(&other)).unwrap().0.is_empty());
         let mut driver=f.c.clone();driver.global=Some(vec![8;36]);driver.scope="other-driver".into();
         assert!(scan(&driver,&HashMap::new()).unwrap().0.is_empty());

@@ -80,6 +80,17 @@ pub fn tick() {
     HELD.store(want, Relaxed);
 }
 
+/// The vblank thread's, each pass after the ticks: reads the pad while the title is held under the
+/// panel or by the shader preparation (`gpu::buildfirst`). Both see the pad only in the title's own
+/// polls (`input::pad_state`), and a title that polls on the thread held at its frame boundary
+/// (Ghost of Yotei) makes none: the panel could be opened but not used or closed. Where the title
+/// polls on, a press still counts once (each poll swaps the buttons last seen).
+pub fn poll_pad() {
+    if held() && crate::panel::active() || crate::gpu::buildfirst::held() {
+        let _ = crate::input::pad_state();
+    }
+}
+
 /// A frame boundary on a title's thread: returns once nothing asks for a pause and the title's
 /// time goes on.
 pub fn boundary() {

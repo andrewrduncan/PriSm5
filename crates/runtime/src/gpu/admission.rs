@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 pub(super) const START_FREE: u64 = 5 << 30;
 const HARD_FREE: u64 = 4 << 30;
 const BASE: u64 = 32 << 20;
+/// Kept free beside running builds when a small build of the picture's joins them.
+const LIVE_FREE: u64 = 1 << 30;
+/// The largest need of a version up to `SAFE_WORDS`, rounded up.
+const SMALL: u64 = 640 << 20;
 const LIVE_MEMORY_WAIT: Duration = Duration::from_millis(100);
 
 pub(super) fn enabled() -> bool {
@@ -60,6 +64,48 @@ pub(super) fn track_deferral<T>(f: impl FnOnce() -> T) -> (T, bool) {
 pub(super) fn is_deferred(error: &str) -> bool { error.contains(DEFERRED) }
 fn defer() -> String { DEFERRAL.with(|c| c.set(true)); DEFERRED.into() }
 
+/// A live build refused for want of memory: how much it asks for, and how often it was passed by since.
+struct Refused { floor: u64, passed: u64 }
+static REFUSED: Mutex<std::collections::BTreeMap<u64, Refused>> = Mutex::new(std::collections::BTreeMap::new());
+thread_local! { static REFUSED_FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) }; }
+
+/// `DS_REFUSED_ONCE=0`: a refused live build goes all the way to the door at every use, as before.
+fn refused_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_REFUSED_ONCE").as_deref() != Ok("0"))
+}
+
+/// Before the pipeline `key` is made for a command that stands on it: the refusal at once where its
+/// build was refused for want of memory and that much is still not free. Each use otherwise prepares
+/// the whole module for the driver and waits `LIVE_MEMORY_WAIT` at the door, only to be refused
+/// again (Ghost of Yotei's opening, 2026-12-30: 1,662,958 words, 8870 MiB asked for with 3 GiB
+/// free, 206 ms in every frame).
+pub(super) fn still_refused(key: u64) -> Result<(), String> {
+    // (Looked up first: the free memory is asked for only where a build was refused.)
+    let Some(floor) = REFUSED.lock().get(&key).map(|r| r.floor) else { return Ok(()) };
+    let free = available_memory();
+    let mut g = REFUSED.lock();
+    if !free.is_some_and(|m| m >= floor) {
+        if let Some(r) = g.get_mut(&key) { r.passed += 1; }
+        return Err(defer());
+    }
+    if let Some(r) = g.remove(&key) {
+        crate::info!("live native build: pipeline {key:#x}, refused for memory and passed by {} times since, is tried again (available {} MiB, need {} MiB)", r.passed, free.unwrap_or(0) >> 20, floor >> 20);
+    }
+    Ok(())
+}
+
+/// The calling thread's build of the pipeline `key` failed with `error`: kept for `still_refused`
+/// where the door refused it for want of memory.
+pub(super) fn note_refused(key: u64, error: &str) {
+    if let Some(floor) = REFUSED_FLOOR.with(|c| c.take())
+        && is_deferred(error)
+        && refused_once()
+    {
+        REFUSED.lock().entry(key).or_insert(Refused { floor, passed: 0 });
+    }
+}
+
 /// Provenance belongs to a version, not to the presence of any recipe for its program.
 pub(super) fn preparing<T>(guess: bool, f: impl FnOnce() -> T) -> T {
     struct Reset(Option<bool>);
@@ -70,7 +116,7 @@ pub(super) fn preparing<T>(guess: bool, f: impl FnOnce() -> T) -> T {
 pub(super) fn preparing_guard<T>(f: impl FnOnce() -> T) -> T {
     preparing(preparation().unwrap_or(true), f)
 }
-fn preparation() -> Option<bool> {
+pub(super) fn preparation() -> Option<bool> {
     PREPARATION.with(|c| c.get()).or_else(|| super::precompile::shared::guard::is_speculating().then_some(true))
 }
 pub(super) fn pressure() -> bool { PRESSURE.load(std::sync::atomic::Ordering::Acquire) }
@@ -211,6 +257,15 @@ fn beside_others(held: bool, ahead: bool, rank: usize) -> bool {
     held || !ahead || rank >= least
 }
 
+/// Whether a small build that a command stands on goes by the live rule: the start floor is there
+/// to hold back work made ahead, but the picture cannot go on without this one, and it needs some
+/// 40 to 400 MiB. Ghost of Yotei, 2026-12-30, 4.8 GiB free: builds of 38 MiB stood at the door for
+/// 76 s, and a scene whose memory stayed below the floor never came. `DS_LIVE_SMALL=0`: as before.
+fn live_small() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LIVE_SMALL").as_deref() != Ok("0"))
+}
+
 struct Waiting {
     /// (Read at every look: the wait can begin while the build stands here.)
     wanted: Option<Wanted>,
@@ -229,6 +284,11 @@ impl Waiting {
     }
     fn rank(&self) -> usize {
         self.rank.max(self.wanted())
+    }
+    /// Alone it always runs; beside others it leaves them their measured peaks.
+    fn fits_live(&self, active: usize, budget: &Budget, free: Option<u64>) -> bool {
+        !self.ahead && self.live_floor.is_none() && self.bytes <= SMALL
+            && (active == 0 || free.is_some_and(|f| f >= LIVE_FREE + budget.pending() + self.bytes))
     }
 }
 #[derive(Default)]
@@ -252,7 +312,7 @@ impl State {
             .filter(|w| self.active < if full { w.cap } else { 1 })
             .filter(|w| match w.live_floor {
                 Some(floor) => self.active == 0 && free.is_some_and(|f| f >= floor),
-                None => self.budget.fits(w.bytes, free),
+                None => self.budget.fits(w.bytes, free) || live_small() && w.fits_live(self.active, &self.budget, free),
             });
         if live_ready { candidates.min_by_key(|w| w.id) }
         else { candidates.min_by_key(|w| (std::cmp::Reverse(w.rank()), std::cmp::Reverse(w.words), w.id)) }
@@ -310,6 +370,7 @@ pub(super) fn enter_checked(words: usize, cap: usize, rank: usize, measured: boo
 }
 pub(super) fn enter_named(words: usize, cap: usize, rank: usize, measured: bool, program: u64) -> Result<Permit, String> {
     let live_floor = (words > SAFE_WORDS && preparation().is_none()).then(|| live_floor(words, measured));
+    REFUSED_FLOOR.with(|c| c.set(None));
     if deferred(words) { return Err(defer()); }
     let bytes = need(words, measured);
     let mut s = STATE.lock();
@@ -336,7 +397,7 @@ pub(super) fn enter_named(words: usize, cap: usize, rank: usize, measured: bool,
         if free.is_some_and(|f| f < HARD_FREE) { memory_short(); }
         if let Some(floor) = live_floor {
             if !warned && !free.is_some_and(|f| f >= floor) {
-                crate::warn!("live native build: program {program:#018x}, {words} native words deferred for memory (available {} MiB, need {} MiB); bounded wait then retry at use", free.unwrap_or(0) >> 20, floor >> 20);
+                crate::warn!("live native build: program {program:#018x}, {words} native words deferred for memory (available {} MiB, need {} MiB); tried again once that much is free", free.unwrap_or(0) >> 20, floor >> 20);
                 warned = true;
             }
         }
@@ -353,9 +414,15 @@ pub(super) fn enter_named(words: usize, cap: usize, rank: usize, measured: bool,
         // whole frame indefinitely for unavailable memory: the same version retries at use.
         if live_floor.is_some_and(|floor| !free.is_some_and(|f| f >= floor))
             && began.elapsed() >= LIVE_MEMORY_WAIT {
+            REFUSED_FLOOR.with(|c| c.set(live_floor));
             s.waiting.retain(|w| w.id != id);
             WAKE.notify_all();
             return Err(defer());
+        }
+        // (The line at the end comes only once the wait is over: one that lasts must be seen too.)
+        if !warned && began.elapsed() >= Duration::from_secs(2) {
+            crate::warn!("build admission: a {} build, program {program:#018x}, {words} native words, has stood at the door for 2 s (available {} MiB, {} MiB budget, {} active, {} MiB of theirs still to come)", if preparation().is_some() { "prepared" } else { "live" }, free.unwrap_or(0) >> 20, bytes >> 20, s.active, s.budget.pending() >> 20);
+            warned = true;
         }
         WAKE.wait_for(&mut s, Duration::from_millis(10));
     }
@@ -435,6 +502,41 @@ pub(super) fn trace() -> String {
 mod tests {
     use super::*;
     static POLICY_TEST: Mutex<()> = Mutex::new(());
+    #[test]
+    fn a_refused_live_build_is_tried_again_only_once_its_memory_is_free() {
+        let _lock = POLICY_TEST.lock();
+        let free = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(3 << 30));
+        TEST_FREE.with(|f| *f.borrow_mut() = Some(free.clone()));
+        let tries = std::cell::Cell::new(0);
+        let build = |key: u64| {
+            still_refused(key)?;
+            tries.set(tries.get() + 1);
+            enter_named(1_662_958, 1, 4, true, 0x496c).map(drop).inspect_err(|e| note_refused(key, e))
+        };
+        let refused = |r: Result<(), String>| r.is_err_and(|e| is_deferred(&e));
+        assert!(refused(build(0x71)));
+        assert_eq!(tries.get(), 1);
+        // Later uses: refused without a new try, thus without the wait at the door.
+        assert!((0..50).all(|_| refused(build(0x71))));
+        assert_eq!(tries.get(), 1);
+        // More memory, but not enough for this one (each system's own floor): still no try.
+        free.store(live_floor(1_662_958, true) - 1, std::sync::atomic::Ordering::Release);
+        assert!(refused(build(0x71)));
+        assert_eq!(tries.get(), 1);
+        // Another pipeline is asked for itself.
+        assert!(refused(build(0x72)));
+        assert_eq!(tries.get(), 2);
+        // Enough: built at the next use, and nothing is remembered of it.
+        free.store(13 << 30, std::sync::atomic::Ordering::Release);
+        assert!(build(0x71).is_ok() && build(0x72).is_ok());
+        assert_eq!(tries.get(), 4);
+        assert!(!REFUSED.lock().contains_key(&0x71) && !REFUSED.lock().contains_key(&0x72));
+        // Neither an error of another kind nor a deferral that was not the door's is remembered.
+        note_refused(0x73, "a bad module");
+        note_refused(0x73, DEFERRED);
+        assert!(!REFUSED.lock().contains_key(&0x73));
+        TEST_FREE.with(|f| *f.borrow_mut() = None);
+    }
     #[test]
     fn live_required_builds_admit_and_memory_deferral_retries_at_the_next_use() {
         let _lock = POLICY_TEST.lock();
@@ -624,6 +726,25 @@ mod tests {
         assert!(!b.fits(u64::MAX, Some(u64::MAX)));
     }
     #[test]
+    fn a_small_build_of_the_picture_does_not_wait_for_the_start_floor() {
+        let w = |id, bytes, ahead| Waiting { wanted: None, id, bytes, words: 22_016, rank: 4, cap: 8, name: String::new(), live_floor: None, ahead };
+        let mut s = State::default();
+        s.waiting.push(w(0, 38 << 20, false));
+        for free in [Some(START_FREE - 1), Some(64 << 20), None] { assert_eq!(s.first_fit(free, true), Some(0), "alone it always runs"); }
+        s.active = 1;
+        s.budget.add(400 << 20);
+        let least = LIVE_FREE + (438 << 20);
+        assert_eq!(s.first_fit(Some(least), true), Some(0));
+        assert_eq!(s.first_fit(Some(least - 1), true), None, "a running build keeps its peak");
+        assert_eq!(s.first_fit(None, true), None);
+        s.active = 0;
+        s.waiting = vec![w(1, 38 << 20, true)];
+        assert_eq!(s.first_fit(Some(START_FREE - 1), true), None, "work made ahead keeps the start floor");
+        s.waiting = vec![w(2, SMALL + 1, false)];
+        assert_eq!(s.first_fit(Some(START_FREE - 1), true), None);
+        assert!(need(SAFE_WORDS, false) <= SMALL && need(SAFE_WORDS, true) <= SMALL);
+    }
+    #[test]
     fn a_small_native_build_passes_a_large_one_that_cannot_fit() {
         let mut s = State::default();
         for (id, bytes) in [(0, 8 << 30), (1, 64 << 20), (2, 128 << 20)] {
@@ -668,7 +789,7 @@ mod tests {
         waited(&wanted, 2);
         assert_eq!(s.first_fit(Some(20 << 30), false), None, "the background stays one at a time");
         assert_eq!(s.first_fit(Some(20 << 30), true), Some(1), "the picture's build goes beside it");
-        assert_eq!(s.first_fit(Some(START_FREE - 1), true), None, "memory's limits stay");
+        assert_eq!(s.first_fit(Some(LIVE_FREE), true), None, "memory's limits stay");
         // The mark is the pipeline's: it ends with it.
         let seen = || WANTED.with(|w| w.borrow().as_ref().map(|w| w.load(std::sync::atomic::Ordering::Acquire)));
         assert_eq!((for_waiters(&wanted, seen), seen()), (Some(2), None));

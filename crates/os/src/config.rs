@@ -26,6 +26,10 @@ pub struct Config {
     pub fullscreen: bool,
     /// The controller buttons that open a game's panel (handed to the game it starts).
     pub panel_button: dsconfig::panel_button::PanelButton,
+    /// The button combos that open the in-game menu and touch mode (`dsconfig::combo`, handed
+    /// to the game it starts); None: the default.
+    pub menu_combo: Option<dsconfig::combo::Combo>,
+    pub touch_combo: Option<dsconfig::combo::Combo>,
     /// Settings shows its Advanced section (`dsconfig::advanced`).
     pub advanced: bool,
     /// The games last played, most recent first (their file names in the games folder).
@@ -39,11 +43,29 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Config {
-        Config { games: None, games_once: None, saves: None, saves_before: None, program: None, fullscreen: true, panel_button: Default::default(), advanced: false, recent: Vec::new(), update_channel: Default::default(), update_auto: true, update_later: None }
+        Config { games: None, games_once: None, saves: None, saves_before: None, program: None, fullscreen: true, panel_button: Default::default(), menu_combo: None, touch_combo: None, advanced: false, recent: Vec::new(), update_channel: Default::default(), update_auto: true, update_later: None }
     }
 }
 
 impl Config {
+    /// The combo in use for `role`: the player's, or the default.
+    pub fn combo(&self, role: dsconfig::combo::Role) -> dsconfig::combo::Combo {
+        let chosen = match role {
+            dsconfig::combo::Role::Menu => self.menu_combo,
+            dsconfig::combo::Role::Touch => self.touch_combo,
+        };
+        chosen.unwrap_or(role.default_combo())
+    }
+
+    /// Keeps `c` as `role`'s combo (the default kept as none chosen).
+    pub fn set_combo(&mut self, role: dsconfig::combo::Role, c: dsconfig::combo::Combo) {
+        let v = (c != role.default_combo()).then_some(c);
+        match role {
+            dsconfig::combo::Role::Menu => self.menu_combo = v,
+            dsconfig::combo::Role::Touch => self.touch_combo = v,
+        }
+    }
+
     pub fn path(paths: &Paths) -> PathBuf {
         paths.user.join(FILE)
     }
@@ -63,6 +85,8 @@ impl Config {
             program: dir("program"),
             fullscreen: get("fullscreen") != Some("0"),
             panel_button: get("panel_button").and_then(dsconfig::panel_button::PanelButton::from_key).unwrap_or_default(),
+            menu_combo: get("menu_combo").and_then(dsconfig::combo::Combo::parse),
+            touch_combo: get("touch_combo").and_then(dsconfig::combo::Combo::parse),
             advanced: get("advanced") == Some("1"),
             recent: get("recent").map(|v| v.split('|').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default(),
             update_channel: get("update_channel").and_then(crate::update::Channel::from_key).unwrap_or_default(),
@@ -84,16 +108,19 @@ impl Config {
              # saves: a folder for each game's saves and settings; empty: PriSm5's own folder\n\
              # saves_before: that folder after \"Stop using per-game folders\"\n\
              # program: the PriSm5 program; empty: the one beside the app\n\
-             # panel_button: what opens a game's panel: either (PS / Guide or View + Menu), guide or combo (View + Menu)\n\
+             # panel_button: what opens a game's panel: either (PS / Guide or the button combo), guide or combo (the button combo)\n\
+             # menu_combo, touch_combo: the buttons held to open the menu and touch mode (view+menu, view); empty: those\n\
              # advanced: 1 shows Settings' Advanced section (the choices are in advanced.txt)\n\
              # update_channel: dev (Developer) or stable; update_auto: 1 checks by itself; update_later: the build not offered again\n\
-             games = {}\nsaves = {}\nsaves_before = {}\nprogram = {}\nfullscreen = {}\npanel_button = {}\nadvanced = {}\nrecent = {}\nupdate_channel = {}\nupdate_auto = {}\nupdate_later = {}\n",
+             games = {}\nsaves = {}\nsaves_before = {}\nprogram = {}\nfullscreen = {}\npanel_button = {}\nmenu_combo = {}\ntouch_combo = {}\nadvanced = {}\nrecent = {}\nupdate_channel = {}\nupdate_auto = {}\nupdate_later = {}\n",
             p(&self.games),
             p(&self.saves),
             p(&self.saves_before),
             p(&self.program),
             self.fullscreen as u8,
             self.panel_button.key(),
+            self.menu_combo.map(|c| c.key()).unwrap_or_default(),
+            self.touch_combo.map(|c| c.key()).unwrap_or_default(),
             self.advanced as u8,
             self.recent.join(" | "),
             self.update_channel.key(),
@@ -251,7 +278,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let c = Config { games: Some("/g".into()), games_once: None, saves: None, saves_before: Some("/s".into()), program: Some("/p/prism5".into()), fullscreen: false, panel_button: dsconfig::panel_button::PanelButton::Combo, advanced: true, recent: vec!["A.zar".into(), "B".into()], update_channel: crate::update::Channel::Stable, update_auto: false, update_later: Some(812) };
+        let c = Config { games: Some("/g".into()), games_once: None, saves: None, saves_before: Some("/s".into()), program: Some("/p/prism5".into()), fullscreen: false, panel_button: dsconfig::panel_button::PanelButton::Combo, menu_combo: Some(dsconfig::combo::Combo::of(&["l3", "r3"])), touch_combo: None, advanced: true, recent: vec!["A.zar".into(), "B".into()], update_channel: crate::update::Channel::Stable, update_auto: false, update_later: Some(812) };
         let kv: Vec<(String, String)> = c.text().lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().into(), v.trim().into())).collect();
         assert_eq!(Config::from_kv(&kv), c);
     }

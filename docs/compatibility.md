@@ -29,7 +29,7 @@ A frame rate belongs to its machine and scene. Don't compare it with another row
 
 The screenshots are captures of PriSm5's own game window.
 
-**Which build.** Unmarked games were tested with what is in the current release, 0.2.10, or older builds.
+**Which build.** Unmarked games were tested with what is in the current release, 0.2.13, or older builds.
 
 - **†** was tested on development builds that are ahead of `main`. Until their fixes reach `main`, these games may not get as far for you.
 
@@ -37,23 +37,23 @@ The screenshots are captures of PriSm5's own game window.
 
 | Game | Title ID | Version | Status | Last check | Machine | Best fps |
 |---|---|---|---|---|---|---|
-| [Demon's Souls](#demons-souls) | PPSA01341, PPSA01342 | 01.007.000 | **Playable** | 2026-12-27 | Radeon 8060S, RX 9070 XT, M4 Max | 88 with the limit off, 60 with it on (RX 9070 XT) |
+| [Demon's Souls](#demons-souls) | PPSA01341, PPSA01342 | 01.007.000 | **Playable** | 2026-12-30 | Radeon 8060S, RX 9070 XT, M4 Max | 88 with the limit off, 60 with it on (RX 9070 XT) |
 | [God of War Sons of Sparta](#god-of-war-sons-of-sparta) | PPSA28997 | 01.008.001 | **Playable** | 2026-12-28 | RX 9070 XT, Radeon 8060S, M4 Max | 60, the game's limit (all three) |
-| [STAR WARS: Galactic Racer](#star-wars-galactic-racer) | PPSA28416 | 01.003.001 | **Playable** | 2026-12-28 | RX 9070 XT, Radeon 8060S, M4 Max | About 48 to 55 in a race; 60, the game's limit, in quiet places (RX 9070 XT) |
+| [STAR WARS: Galactic Racer](#star-wars-galactic-racer) | PPSA28416 | 01.003.001 | **Playable** | 2026-12-30 | RX 9070 XT, Radeon 8060S, M4 Max | About 43 to 55 in a race; 60, the game's limit, in quiet places (RX 9070 XT) |
 | [Astro Bot](#astro-bot) | PPSA21567 | 01.019.000 | **Playable** | 2026-12-26 | RX 9070 XT, M4 Max | 60, opening scenes; about 36 in Sky Garden (RX 9070 XT) |
 | [Madden NFL 27](#madden-nfl-27) | PPSA32904 | 01.007.000 | **Playable** | 2026-12-26 | RX 9070 XT, Radeon 8060S | 40 to 50 in a match (RX 9070 XT, Windows) |
-| [NBA 2K27](#nba-2k27) | PPSA35889 | 01.007.000 | **Playable** | 2026-12-26 | RX 9070 XT, Radeon 8060S | About 27 to 42 in a match (RX 9070 XT) |
+| [NBA 2K27](#nba-2k27) | PPSA35889 | 01.007.000 | **Playable** | 2026-12-30 | RX 9070 XT, Radeon 8060S | About 27 to 42 in a match (RX 9070 XT) |
 | [Ratchet & Clank: Rift Apart](#ratchet--clank-rift-apart) | PPSA01474 | 01.005.003 | **In game** | 2026-12-26 | RX 9070 XT | About 33, city street (RX 9070 XT) |
 | [Marvel's Wolverine](#marvels-wolverine) | PPSA03671 | 01.001.005 | **In game** | 2026-12-26 | RX 9070 XT, Radeon 8060S | About 16, Trask Outpost (RX 9070 XT) |
-| [Grand Theft Auto VI](#grand-theft-auto-vi) | PPSA38500 | 01.002.001 | **In game** | 2026-12-29 | RX 9070 XT | With ray tracing: about 18 to 19 in the office film, 5 to 14 in the films after it, 11 to 12 in the cell (RX 9070 XT) |
+| [Grand Theft Auto VI](#grand-theft-auto-vi) | PPSA38500 | 01.002.001 | **In game** | 2026-12-30 | RX 9070 XT | With ray tracing: about 10 to 11 in the opening films, about 9 on the boat (RX 9070 XT) |
 | [Gran Turismo 7](#gran-turismo-7) | PPSA01317 | 01.710.000 | **In game** | 2026-12-26 | RX 9070 XT | 25 to 34, driving in Music Rally (RX 9070 XT) |
 | [SILENT HILL: The Short Message](#silent-hill-the-short-message) † | PPSA10112 | 01.000.001 | **In game** | 2026-12-23 | RX 9070 XT, Radeon 8060S | About 39, first room, with a setting still being tested; about 14 without it (RX 9070 XT) |
 | [Marvel's Spider-Man 2](#marvels-spider-man-2) † | PPSA08338 | 01.005.001 | **In game** | 2026-12-23 | RX 9070 XT | About 18, street (RX 9070 XT) |
 | [Resident Evil Requiem](#resident-evil-requiem) | PPSA31246 | 01.310.000 | **In game** | 2026-12-27 | RX 9070 XT, M4 Max | About 14 to 17, city street (RX 9070 XT) |
 | [Call of Duty: Modern Warfare 4](#call-of-duty-modern-warfare-4) | PPSA01649 | 01.113.000 | **In game** | 2026-12-27 | Radeon 8060S, RX 9070 XT | About 6, first mission (RX 9070 XT) |
-| [Jak and Daxter: The Lost Frontier](#jak-and-daxter-the-lost-frontier) † | PPSA14325 | 01.000.002 | **In game** | 2026-12-29 | M4 Max | 30, the first area; the game's own rate (M4 Max) |
-| [Street Fighter 6](#street-fighter-6) † | PPSA02633 | 01.000.034 | **Menus** | 2026-12-29 | M4 Max | About 54, from the start to mode select (M4 Max) |
-| [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-27 | RX 9070 XT, Radeon 8060S | About 14, opening scenes (RX 9070 XT) |
+| [Jak and Daxter: The Lost Frontier](#jak-and-daxter-the-lost-frontier) | PPSA14325 | 01.000.002 | **In game** | 2026-12-29 | M4 Max | 30, the first area; the game's own rate (M4 Max) |
+| [Street Fighter 6](#street-fighter-6) | PPSA02633 | 01.000.034 | **Menus** | 2026-12-29 | M4 Max | About 54, from the start to mode select (M4 Max) |
+| [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-30 | RX 9070 XT, Radeon 8060S | About 14, opening scenes (RX 9070 XT) |
 | [SAROS](#saros) † | PPSA07631 | 01.005.002 | **Menus** | 2026-12-23 | RX 9070 XT | 60, language screen (RX 9070 XT) |
 
 Any other PS5 game can be chosen, but it is untested.
@@ -128,10 +128,10 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 - **How far it gets:** the intro video, the start screen, the pause menu and settings, the opening cutscenes and gameplay in the prison opening: the cell, the corridor and the common room. One run, driven by hand with ray tracing off, went on through the office cutscene into the next chapter's outdoor cutscenes (2026-12-19). Nothing after that has been tested.
 - **Ray tracing:** the game is built around it for its lighting, so it is on by default in the development branch. On AMD it uses the card's own ray tests through a patched RADV driver; other Vulkan devices do the same tests with ordinary shader arithmetic, which is slower.
-- **Setting it needs:** start it with `DS_GTA_SLOT_FIX=1` in the environment. Without it the game crashed shortly after its title screen in 3 of 8 runs (2026-12-18). The setting edits a few bytes of the game's code in memory, so it is off by default.
+- **Settings:** none needed since 0.2.11. Earlier it crashed shortly after its title screen in 3 of 8 runs (2026-12-18) without `DS_GTA_SLOT_FIX=1`; about 30 starts without it on 2026-12-29 and 2026-12-30 had no crash (RX 9070 XT, Linux). The setting edits a few bytes of the game's code in memory, so it stays off on Linux and Windows; on the Mac it is on by itself.
 - **Frame rate:** on the RX 9070 XT with ray tracing on, about 12 fps standing at the cell window (10.8 with PriSm5's GPU profiling on), up to 15 while moving around in the cell and about 10 in the corridor (2026-12-19). With it off, 13 to 17 fps at the window. The picture is 3840x2160, drawn by the game at 2560x1440. The intro video and start screen run at 30.
 - **Known problems:** it is slow throughout. The opening cutscenes run at 1 to 5 fps while shaders are compiled, heads or clothes can be missing for a whole film ([#94](https://github.com/andrewrduncan/PriSm5/issues/94); a likely cause is repaired in 0.2.10), and parts of a scene can arrive late: the bar's room was missing for the first seconds of its cutscene. The first start with a new build or graphics driver compiles for minutes. When graphics memory runs short the world can turn black with only the on-screen display left; it was seen on the 16 GB RX 9070 XT, and pausing the game brought the picture back. A memory-budget fix is in `main` (`c8d218a1`, 2026-12-19). It passed the four-game regression suite on the Radeon 8060S; the GTA VI case still needs confirmation on that build. With ray tracing on, the common room is dark apart from its lit walls; whether that is right is not known. With it off, eyes glow white, windows glow orange and floors show blotches; with it on, these are gone in the scenes compared (2026-12-19). The outdoor scenes have not been checked with it on.
-- **Latest check:** on 2026-12-26 a build of `main` ran for almost six minutes with ray tracing, into the boat scene, at about 12 fps, without a fault in the log. The water there is still very dark.
+- **Latest check:** on 2026-12-30 `main` ran for seven minutes with ray tracing and no settings of ours, through the opening films and into driving the boat, without a crash, at about 9 fps on the boat. The opening films ran at 10 to 11 the same day. Trees far away are too bright a green.
 - **Builds:** development builds of 2026-12-18, 2026-12-19 and 2026-12-23.
 
 ### Madden NFL 27
@@ -179,7 +179,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 - **How far it gets:** the menus, the team screen, the introductions and a match, played with the controller.
 - **Frame rate:** about 27 to 42 fps through a first quarter on the RX 9070 XT (2026-12-26). Close-ups and cutscenes are slower ([#21](https://github.com/andrewrduncan/PriSm5/issues/21)). On 2026-12-23 a match ran at 6 to 10 on the Radeon 8060S; it has not been measured there since the changes.
 - **What has improved:** it has sound, clear glass at the club boxes, and pictures on the scoreboard and the boards along the court.
-- **Known problems:** the hair of some players sparkles ([#51](https://github.com/andrewrduncan/PriSm5/issues/51)). At some camera cuts parts of a player break for a frame or two ([#42](https://github.com/andrewrduncan/PriSm5/issues/42)). Right after the first load the player in the main menu is torn for a few pictures ([#84](https://github.com/andrewrduncan/PriSm5/issues/84)). The first starts after an update are slow while its shaders are prepared.
+- **Known problems:** at some camera cuts parts of a player break for a frame or two ([#42](https://github.com/andrewrduncan/PriSm5/issues/42)). Right after the first load the player in the main menu is torn for a few pictures ([#84](https://github.com/andrewrduncan/PriSm5/issues/84)). The first starts after an update are slow while its shaders are prepared.
 - **Builds:** `71b44509` (2026-12-27) on Linux; an older one also started on Windows.
 
 ### Resident Evil Requiem

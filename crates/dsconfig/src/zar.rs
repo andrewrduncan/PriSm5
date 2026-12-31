@@ -77,6 +77,158 @@ pub fn lower_io_priority() {
     }
 }
 
+/// Bytes of an archive's stored blocks read more than once by this process.
+pub static READ_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Which blocks were read (a bit each: 512 GiB unpacked; one archive for a process, as a game has).
+struct Seen<const N: usize>([std::sync::atomic::AtomicU64; N]);
+static SEEN: Seen<{ 1 << 17 }> = Seen([const { std::sync::atomic::AtomicU64::new(0) }; 1 << 17]);
+
+impl<const N: usize> Seen<N> {
+    /// Notes block `i`; whether it was read before. (Past the bits: no.)
+    fn again(&self, i: u64) -> bool {
+        let bit = 1u64 << (i % 64);
+        self.0.get((i / 64) as usize).is_some_and(|w| w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit != 0)
+    }
+}
+
+fn note_read(i: u64, stored: usize) {
+    if SEEN.again(i) {
+        READ_AGAIN.fetch_add(stored as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// How far the system may read ahead in an archive (`DS_ZAR_READ_AHEAD`, a startup switch). 1: at every
+/// read, as it does by itself; 0: never; 2: from the fourth read of a row on, each beginning where the
+/// last one of its thread ended. Unset, by the file system the archive lies on: 1 where the system reads
+/// up to `FAR_KIB` ahead, 2 where it reads further. btrfs reads 4 MiB ahead: GTA VI's way to the boat took
+/// 48 GiB from the drive for 19 asked, NBA 2K27's reads three times what they asked; with 2 it was 12.3
+/// for 17. ext4 (128 KiB) reads 1.1 to 1.5 times what is asked and is the quickest as it is.
+fn read_ahead_for(f: &File) -> u8 {
+    static WISH: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    WISH.get_or_init(|| read_ahead_wish(std::env::var("DS_ZAR_READ_AHEAD").ok().as_deref())).unwrap_or_else(|| read_ahead_by(system_reads_ahead(f)))
+}
+
+fn read_ahead_wish(v: Option<&str>) -> Option<u8> {
+    match v {
+        Some("0") => Some(0),
+        Some("1") => Some(1),
+        Some("2") => Some(2),
+        _ => None,
+    }
+}
+
+/// Further than this is far more than a game asks for at once.
+const FAR_KIB: u32 = 1024;
+
+fn read_ahead_by(kib: Option<u32>) -> u8 {
+    if kib.is_some_and(|k| k > FAR_KIB) { 2 } else { 1 }
+}
+
+/// How many KiB the system reads ahead in this file, as far as it tells (Linux).
+fn system_reads_ahead(f: &File) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::{fd::AsRawFd, linux::fs::MetadataExt};
+        let kib = |dir: &Path| std::fs::read_to_string(dir.join("read_ahead_kb")).ok()?.trim().parse::<u32>().ok();
+        let dev = f.metadata().ok()?.st_dev();
+        let (major, minor) = ((dev >> 8 & 0xfff) | (dev >> 32 & !0xfff), (dev & 0xff) | (dev >> 12 & 0xffff_ff00));
+        let bdi = Path::new("/sys/class/bdi");
+        if let Some(k) = kib(&bdi.join(format!("{major}:{minor}"))) {
+            return Some(k);
+        }
+        // btrfs gives every subvolume a number of its own that stands nowhere there: the furthest of
+        // the btrfs file systems, and what btrfs begins with where the system does not tell.
+        unsafe extern "C" { fn fstatfs(fd: i32, buf: *mut u64) -> i32; }
+        const BTRFS: u64 = 0x9123_683e;
+        let mut buf = [0u64; 64]; // (struct statfs is 120 bytes; its first word is the type.)
+        if unsafe { fstatfs(f.as_raw_fd(), buf.as_mut_ptr()) } != 0 || buf[0] != BTRFS {
+            return None;
+        }
+        let of = |e: std::fs::DirEntry| e.file_name().to_string_lossy().starts_with("btrfs-").then(|| kib(&e.path())).flatten();
+        Some(std::fs::read_dir(bdi).ok().and_then(|d| d.flatten().filter_map(of).max()).unwrap_or(4096))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = f;
+        None
+    }
+}
+
+/// A row this long goes through a handle that reads ahead (mode 2).
+const ROW: u32 = 3;
+
+/// Reads of a thread one after the other: where the last ended, and how many before the next one began
+/// where the one before them ended.
+#[derive(Clone, Copy, Default)]
+struct Row {
+    end: u64,
+    before: u32,
+}
+
+impl Row {
+    /// Notes a read of `len` bytes at `at`; whether it goes on a row of `ROW` reads.
+    fn goes_on(&mut self, at: u64, len: usize) -> bool {
+        self.before = if at == self.end { self.before.saturating_add(1) } else { 0 };
+        self.end = at + len as u64;
+        self.before >= ROW
+    }
+}
+
+/// Whether the read of `len` bytes at `at` takes a handle that reads ahead, by the archive's `mode`.
+fn ahead_for(mode: u8, at: u64, len: usize) -> bool {
+    thread_local!(static ROW_OF: std::cell::Cell<Row> = const { std::cell::Cell::new(Row { end: 0, before: 0 }) });
+    match mode {
+        0 => false,
+        2 => ROW_OF.with(|c| {
+            let mut r = c.get();
+            let on = r.goes_on(at, len);
+            c.set(r);
+            on
+        }),
+        _ => true,
+    }
+}
+
+/// The system reads nothing ahead through this handle (a hint, Linux only: refused, it goes on as before).
+fn only_what_is_asked(f: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" { fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32; }
+        const RANDOM: i32 = 1;
+        unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, RANDOM) == 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = f;
+        false
+    }
+}
+
+/// `DS_ZAR_ORDER=<file>` (diagnosis): the order the archive is read in, for a race of ways of reading:
+/// 24 bytes a read, little endian: microseconds since the first, place in the file, length. Numbers
+/// only, nothing of what was read.
+fn note_order(at: u64, len: usize) {
+    type Log = (std::time::Instant, Mutex<std::io::BufWriter<File>>);
+    static LOG: std::sync::OnceLock<Option<Log>> = std::sync::OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        let f = File::create(std::env::var_os("DS_ZAR_ORDER")?).ok()?;
+        Some((std::time::Instant::now(), Mutex::new(std::io::BufWriter::with_capacity(24 << 7, f))))
+    });
+    if let Some((begun, f)) = log {
+        let _ = f.lock().unwrap().write_all(&order_line(begun.elapsed().as_micros() as u64, at, len));
+    }
+}
+
+fn order_line(us: u64, at: u64, len: usize) -> [u8; 24] {
+    let mut b = [0; 24];
+    for (to, v) in b.chunks_exact_mut(8).zip([us, at, len as u64]) {
+        to.copy_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
 /// Parallelize reads of at least 256 KiB in pipeline mode. The shared pool
 /// replaces per-read thread creation and retains one zstd context per worker.
 const PIPELINE_PAR_MIN: u64 = 4;
@@ -234,7 +386,10 @@ pub struct ZarArchive {
     size: u64,
     /// The archive file's write time (its entries' own: the format keeps none).
     modified: Option<std::time::SystemTime>,
-    handles: Mutex<Vec<File>>,
+    /// `read_ahead_for` its file.
+    read_ahead: u8,
+    /// Those that read nothing ahead, and those that do.
+    handles: [Mutex<Vec<File>>; 2],
     data_off: u64,
     data_size: u64,
     records: Vec<OffsetRecord>,
@@ -471,7 +626,8 @@ impl ZarArchive {
             path: path.to_path_buf(),
             size,
             modified: md.modified().ok(),
-            handles: Mutex::new(vec![f]),
+            read_ahead: read_ahead_for(&f),
+            handles: [Mutex::new(vec![]), Mutex::new(vec![f])],
             data_off: sec[0].0,
             data_size: sec[0].1,
             records,
@@ -542,16 +698,24 @@ impl ZarArchive {
         out
     }
 
-    fn with_handle<T>(&self, bytes: usize, f: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
-        let h = self.handles.lock().unwrap().pop();
+    fn with_handle<T>(&self, at: u64, bytes: usize, f: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
+        let ahead = ahead_for(self.read_ahead, at, bytes);
+        let handles = &self.handles[ahead as usize];
+        let h = handles.lock().unwrap().pop();
         let h = match h {
             Some(h) => h,
-            None => File::open(&self.path)?,
+            None => {
+                let h = File::open(&self.path)?;
+                if !ahead {
+                    only_what_is_asked(&h);
+                }
+                h
+            }
         };
         let started = std::time::Instant::now();
         let r = f(&h);
         cost(0, started, if r.is_ok() { bytes } else { 0 });
-        let mut pool = self.handles.lock().unwrap();
+        let mut pool = handles.lock().unwrap();
         if pool.len() < HANDLES {
             pool.push(h);
         }
@@ -574,11 +738,12 @@ impl ZarArchive {
     fn load_block(&self, i: u64, out: &mut [u8]) -> io::Result<()> {
         let (off, stored, codec) = self.block_at(i)?;
         let at = self.data_off + off;
+        note_read(i, stored);
         if codec == STORED_CODEC && stored == BLOCK {
-            return self.with_handle(BLOCK, |h| SeekReadExact::seek_read_exact(h, out, at));
+            return self.with_handle(at, BLOCK, |h| { note_order(at, out.len()); SeekReadExact::seek_read_exact(h, out, at) });
         }
         let mut src = vec![0u8; stored];
-        self.with_handle(stored, |h| SeekReadExact::seek_read_exact(h, &mut src, at))?;
+        self.with_handle(at, stored, |h| { note_order(at, stored); SeekReadExact::seek_read_exact(h, &mut src, at) })?;
         decode(&src, codec, out)
     }
 
@@ -598,11 +763,14 @@ impl ZarArchive {
             }
             return Ok(());
         }
+        for (i, x) in spans.iter().enumerate() {
+            note_read(first + i as u64, x.1);
+        }
         let len = (spans[spans.len() - 1].0 + spans[spans.len() - 1].1 as u64 - start) as usize;
         STORED.with(|b| -> io::Result<()> {
             let mut src = b.borrow_mut();
             src.resize(len, 0);
-            self.with_handle(len, |h| SeekReadExact::seek_read_exact(h, &mut src[..len], self.data_off + start))?;
+            self.with_handle(self.data_off + start, len, |h| { note_order(self.data_off + start, len); SeekReadExact::seek_read_exact(h, &mut src[..len], self.data_off + start) })?;
             let src = &src[..len];
             if let Some(gpu) = gpu.filter(|_| spans.iter().any(|s| s.2 == GDEFLATE_CODEC)) {
                 let mut i = 0;
@@ -1910,5 +2078,57 @@ mod tests {
         assert_eq!(name_order("ab", "abc"), std::cmp::Ordering::Less);
         assert_eq!(name_order("B.bin", "a.bin"), std::cmp::Ordering::Greater);
         assert_eq!(name_order("_x", "a"), std::cmp::Ordering::Less);
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    #[test]
+    fn a_block_counts_as_read_again_from_its_second_time() {
+        let seen: Seen<2> = Seen([const { std::sync::atomic::AtomicU64::new(0) }; 2]);
+        let told: Vec<bool> = [0, 63, 64, 63, 127, 0, 128, 128].into_iter().map(|i| seen.again(i)).collect();
+        assert_eq!(told, [false, false, false, true, false, true, false, false], "128 is past the bits");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_handle_that_reads_nothing_ahead_reads_the_same() {
+        let path = std::env::temp_dir().join(format!("prism5-no-ahead-{}", std::process::id()));
+        let data: Vec<u8> = (0..1u32 << 18).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let f = File::open(&path).unwrap();
+        assert!(only_what_is_asked(&f), "the hint is taken");
+        for (at, len) in [(0usize, 65536usize), (65536, 30000), (5000, 10), (200_001, 62_000)] {
+            let mut out = vec![0u8; len];
+            SeekReadExact::seek_read_exact(&f, &mut out, at as u64).unwrap();
+            assert!(out == data[at..at + len], "{at}+{len}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn only_the_fourth_read_of_a_row_reads_ahead() {
+        let mut r = Row::default();
+        let reads = [(100, 10), (110, 5), (115, 5), (120, 5), (125, 5), (131, 5), (136, 1), (100, 10)];
+        let told: Vec<bool> = reads.into_iter().map(|(at, len)| r.goes_on(at, len)).collect();
+        assert_eq!(told, [false, false, false, true, true, false, false, false]);
+    }
+
+    #[test]
+    fn the_file_system_decides_how_far_is_read_ahead_unless_told() {
+        assert_eq!([None, Some("0"), Some("1"), Some("2"), Some("x")].map(read_ahead_wish), [None, Some(0), Some(1), Some(2), None]);
+        assert_eq!([None, Some(0), Some(128), Some(1024), Some(4096)].map(read_ahead_by), [1, 1, 1, 1, 2]);
+        // Where the test lies, whatever that is: an answer, or none, never a failure.
+        let k = system_reads_ahead(&File::open(std::env::current_exe().unwrap()).unwrap());
+        eprintln!("reads ahead here: {k:?} KiB");
+    }
+
+    #[test]
+    fn a_read_in_the_order_is_three_numbers() {
+        let b = order_line(7, 1 << 33, 65_536);
+        let v: Vec<u64> = b.chunks_exact(8).map(|x| u64::from_le_bytes(x.try_into().unwrap())).collect();
+        assert_eq!(v, [7, 1 << 33, 65_536]);
     }
 }

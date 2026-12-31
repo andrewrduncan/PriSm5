@@ -19,6 +19,7 @@ mod cursor;
 mod achievements;
 mod audio;
 mod moviesync;
+mod video_decode;
 mod cpucheck;
 #[cfg_attr(unix, path = "platform/unix/exception.rs")]
 mod exception;
@@ -36,6 +37,7 @@ mod placement;
 mod hostload;
 mod hle;
 mod input;
+pub mod touchsticks;
 mod loader;
 #[cfg(windows)]
 mod pspad;
@@ -90,6 +92,7 @@ mod gtawatch;
 mod textbox;
 mod hdr;
 mod shaderprog;
+mod touchview;
 mod userpause;
 mod overlay;
 mod panel;

@@ -344,6 +344,7 @@ impl State {
                     Err(e) => crate::warn!("SDL gamepad added but not opened (tried again): {e}"),
                 },
                 Event::GamepadRemoved { which, .. } => {
+                    if self.active_pad == Some(which) { crate::input::clear_pad_touches(); }
                     if let Some(p) = self.pads.remove(&which) {
                         crate::info!("SDL gamepad removed: {:?}", p.name());
                     }
@@ -358,10 +359,10 @@ impl State {
                     crate::cursor::pad_used();
                     self.input.pad_buttons.remove(&button);
                 }
-                // (The first finger of the first touch pad, the game's touch data: `input::pad_touch`.)
-                Event::GamepadTouchpadDown { touchpad: 0, finger: 0, x, y, .. } => crate::input::pad_touch(true, Some((x, y))),
-                Event::GamepadTouchpadMotion { touchpad: 0, finger: 0, x, y, .. } => crate::input::pad_touch(false, Some((x, y))),
-                Event::GamepadTouchpadUp { touchpad: 0, finger: 0, .. } => crate::input::pad_touch(false, None),
+                // (Both fingers of the first touch pad, the game's touch data: `input::pad_touch`.)
+                Event::GamepadTouchpadDown { touchpad: 0, which, finger, x, y, .. } if (0..2).contains(&finger) && self.pads.keys().min().copied() == Some(which) => crate::input::pad_touch_finger(finger as usize, true, Some((x, y))),
+                Event::GamepadTouchpadMotion { touchpad: 0, which, finger, x, y, .. } if (0..2).contains(&finger) && self.pads.keys().min().copied() == Some(which) => crate::input::pad_touch_finger(finger as usize, false, Some((x, y))),
+                Event::GamepadTouchpadUp { touchpad: 0, which, finger, .. } if (0..2).contains(&finger) && self.pads.keys().min().copied() == Some(which) => crate::input::pad_touch_finger(finger as usize, false, None),
                 Event::GamepadAxisMotion { axis, value, .. } => {
                     if cursor_pad_axis(*self.input.pad_axes.get(&axis).unwrap_or(&0), value) { crate::cursor::pad_used(); }
                     self.input.pad_axes.insert(axis, value);
@@ -395,6 +396,7 @@ impl State {
         let selected = self.pads.keys().min().copied();
         self.input.pad_buttons.clear();
         self.input.pad_axes.clear();
+        crate::platform::controller::set_touchpad(selected.and_then(|id| self.pads.get(&id)).is_some_and(|pad| pad.touchpads_count() > 0));
         if let Some(pad) = selected.and_then(|id| self.pads.get(&id)) {
             use sdl3::gamepad::{Axis::*, Button::*};
             crate::platform::controller::set_type(pad.r#type());
@@ -816,6 +818,7 @@ mod tests {
         assert_eq!(crate::input::pad_state(), crate::input::PadState::default());
         input.pad_buttons.insert(Button::South);
         input.pad_buttons.insert(Button::Touchpad);
+        crate::platform::controller::set_touchpad(true);
         input.pad_axes.insert(Axis::LeftX, -32768);
         input.pad_axes.insert(Axis::TriggerRight, 32767);
         publish(&input, true);
@@ -828,6 +831,62 @@ mod tests {
         publish(&input, true);
         assert!(key_down(b'W') && key_down(0x10) && key_down(0x12));
         publish(&Input::default(), false);
+        crate::input::pad_state();
+        // A pad without a touch surface uses the same production input path. The release,
+        // not its first held poll, is the short Select click.
+        crate::platform::controller::set_touchpad(false);
+        let mut xbox = Input::default();
+        xbox.pad_buttons.insert(Button::Back);
+        publish(&xbox, true);
+        assert_eq!(crate::input::pad_state().buttons & crate::input::BTN_TOUCHPAD, 0);
+        xbox.pad_buttons.clear();
+        publish(&xbox, true);
+        assert_ne!(crate::input::pad_state().buttons & crate::input::BTN_TOUCHPAD, 0);
+        assert_eq!(crate::input::pad_state().buttons & crate::input::BTN_TOUCHPAD, 0);
+        xbox.pad_buttons.insert(Button::Back);
+        publish(&xbox, true);
+        crate::input::pad_state();
+        std::thread::sleep(crate::touchsticks::HOLD_TIME + std::time::Duration::from_millis(10));
+        xbox.pad_buttons.insert(Button::South);
+        xbox.pad_axes.extend([(Axis::LeftX, 32767), (Axis::RightX, -32768), (Axis::TriggerLeft, 32767), (Axis::TriggerRight, 32767)]);
+        publish(&xbox, true);
+        let held = crate::input::pad_state();
+        assert!(crate::touchsticks::state().open);
+        assert_eq!((held.lx, held.ly, held.rx, held.ry, held.l2, held.r2), (128, 128, 128, 128, 0, 0));
+        assert_eq!(held.buttons & (crate::input::BTN_CROSS | crate::input::BTN_L2 | crate::input::BTN_R2), 0);
+        assert_ne!(held.buttons & crate::input::BTN_TOUCHPAD, 0);
+        let fingers = crate::input::fingers();
+        assert!(fingers.iter().all(Option::is_some));
+        assert_ne!(fingers[0].unwrap().0, fingers[1].unwrap().0);
+        xbox.pad_buttons.remove(&Button::Back);
+        publish(&xbox, true);
+        assert_eq!(crate::input::pad_state(), crate::input::PadState::default(), "held controls stay out after closing");
+        assert!(!crate::touchsticks::state().open);
+        assert_eq!(crate::input::fingers(), [None; 2]);
+        publish(&Input::default(), true);
+        crate::input::pad_state();
+        publish(&xbox, true);
+        let fresh = crate::input::pad_state();
+        assert_eq!((fresh.lx, fresh.rx, fresh.l2, fresh.r2), (255, 0, 255, 255));
+        assert_ne!(fresh.buttons & crate::input::BTN_CROSS, 0);
+        publish(&Input::default(), true);
+        crate::input::pad_state();
+        // The title held under the panel polls no pad: the vblank thread's own pass must let the
+        // pad close the panel again (Ghost of Yotei, 2026-12-30).
+        crate::panel::open("test");
+        crate::userpause::tick();
+        assert!(crate::userpause::held() && crate::panel::active());
+        crate::userpause::poll_pad();
+        let mut circle = Input::default();
+        circle.pad_buttons.insert(Button::East);
+        publish(&circle, true);
+        assert!(crate::panel::active(), "nothing read the pad yet");
+        crate::userpause::poll_pad();
+        assert!(!crate::panel::active(), "the pad closes the panel while the title is held");
+        crate::userpause::tick();
+        assert!(!crate::userpause::held());
+        publish(&Input::default(), false);
+        crate::input::pad_state();
     }
 }
 

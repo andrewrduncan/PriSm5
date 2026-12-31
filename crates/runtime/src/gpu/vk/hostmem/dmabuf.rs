@@ -145,26 +145,58 @@ fn create(ptr: u64, size: u64) -> Result<OwnedFd, String> {
 /// use in each: Demon's Souls pinned 9.2 GB for 2.3 GB of windows used in the last ten seconds.
 /// With 32 and unused ones aged out (`exec::import_trim_flips`) 3.9 GB in ~120 chunks, the GTT
 /// 11.1 -> 5.2 GB, fps within the noise of one run each (Radeon 8060S); one imported again costs at most 2.6 ms.
+/// 256 there too since 2026-12-30 when direct memory is imported once (`dmempool`): it stays
+/// imported to the end, so small chunks give nothing back, and each costs every submission about
+/// 0.2 us (RX 9070 XT, no title: 336 imports 69 us a call, 42 imports 10 us, none 3 us).
+/// GTA VI's boat: 92 to 97 ms a frame against 108 and 111 with 32 (medians). In one start of about
+/// fifteen with 256 the skin of both faces was missing for a film, cause open and not shown to be
+/// the size; `DS_DMABUF_CHUNK_MIB=32` is the way back.
 /// Never over the kernel's limit on one dma-buf (`size_limit`): every chunk would be refused.
 pub fn chunk_bytes() -> u64 {
     static C: OnceLock<u64> = OnceLock::new();
     *C.get_or_init(|| {
-        let mib = std::env::var("DS_DMABUF_CHUNK_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_else(|| if crate::sections::ahead::meminfo("MemTotal:") < 40 << 30 { 32 } else { 256 });
+        let mib = std::env::var("DS_DMABUF_CHUNK_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_else(|| default_mib(crate::sections::ahead::meminfo("MemTotal:"), crate::gpu::dmempool::wanted()));
         if mib == 0 || !mib.is_power_of_two() || !(4..=1024).contains(&mib) {
             if mib != 0 {
                 crate::warn!("gpu: DS_DMABUF_CHUNK_MIB={mib} is not a power of two of 4-1024: one dma-buf per import window");
             }
             0
         } else {
-            chunk_within(mib << 20, size_limit())
+            let (want, limit) = (mib << 20, size_limit());
+            if let Some(h) = limit_hint(want, limit) {
+                crate::warn!("gpu: {h}");
+            }
+            chunk_within(want, limit)
         }
     })
+}
+
+/// The chunk size in MiB when none is set: by the machine's memory, and whether direct memory is
+/// imported once.
+fn default_mib(ram: u64, import_once: bool) -> u64 {
+    if ram < 40 << 30 && !import_once { 32 } else { 256 }
 }
 
 /// The largest power of two of at most `want` (itself one) within `limit`; 0 under 4 MiB.
 fn chunk_within(want: u64, limit: Option<u64>) -> u64 {
     let Some(limit) = limit.filter(|&l| l < want) else { return want };
     if limit < 4 << 20 { 0 } else { 1 << limit.ilog2() }
+}
+
+/// What to tell a player whose kernel's limit keeps the chunks under `want`: the size had and
+/// wanted, and how the limit is raised (docs/linux.md). Said once, where the size is chosen. The
+/// size cannot be changed while a title runs.
+fn limit_hint(want: u64, limit: Option<u64>) -> Option<String> {
+    let limit = limit.filter(|&l| l < want)?;
+    let had = match chunk_within(want, Some(limit)) {
+        0 => "each range by itself".to_string(),
+        n => format!("in pieces of {} MiB", n >> 20),
+    };
+    Some(format!(
+        "SLOWER THAN IT COULD BE: the graphics card gets the game's memory {had} instead of {} MiB, because this system's kernel allows {} MiB at most (udmabuf size_limit_mb). To raise it until the next boot, run: echo 1024 | sudo tee /sys/module/udmabuf/parameters/size_limit_mb   and start the game again; docs/linux.md says how to keep it",
+        want >> 20,
+        limit >> 20
+    ))
 }
 
 struct Chunk {
@@ -799,7 +831,16 @@ pub fn import(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags, host: i
 
 #[cfg(test)]
 mod chunk_tests {
-    use super::chunk_within;
+    use super::{chunk_within, default_mib, limit_hint};
+
+    #[test]
+    fn small_chunks_only_where_memory_is_short_and_given_back() {
+        const G: u64 = 1 << 30;
+        assert_eq!(default_mib(32 * G, false), 32);
+        assert_eq!(default_mib(32 * G, true), 256);
+        assert_eq!(default_mib(64 * G, false), 256);
+        assert_eq!(default_mib(64 * G, true), 256);
+    }
 
     #[test]
     fn chunks_stay_within_the_kernels_limit() {
@@ -810,5 +851,20 @@ mod chunk_tests {
         assert_eq!(chunk_within(256 * M, None), 256 * M);
         assert_eq!(chunk_within(256 * M, Some(2 * M)), 0);
         assert_eq!(chunk_within(256 * M, Some(0)), 0);
+    }
+
+    #[test]
+    fn a_kernels_limit_under_the_wanted_size_is_told_with_the_way_out() {
+        const M: u64 = 1 << 20;
+        let h = limit_hint(256 * M, Some(64 * M)).unwrap();
+        for part in ["in pieces of 64 MiB", "instead of 256 MiB", "allows 64 MiB", "echo 1024 | sudo tee /sys/module/udmabuf/parameters/size_limit_mb"] {
+            assert!(h.contains(part), "{part}: {h}");
+        }
+        assert!(limit_hint(256 * M, Some(2 * M)).unwrap().contains("each range by itself"));
+        // Enough, more than enough, not readable, or a size wanted that fits: nothing is said.
+        assert_eq!(limit_hint(256 * M, Some(256 * M)), None);
+        assert_eq!(limit_hint(256 * M, Some(2147483647 * M)), None);
+        assert_eq!(limit_hint(256 * M, None), None);
+        assert_eq!(limit_hint(32 * M, Some(64 * M)), None);
     }
 }

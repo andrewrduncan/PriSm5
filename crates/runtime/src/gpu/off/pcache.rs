@@ -139,6 +139,10 @@ fn pipelines_being_made_are_counted() {
     .unwrap();
 }
 
+/// Stored binaries are checked ahead of their use on Vulkan alone (`before_play`).
+pub(super) fn checking_binaries() -> bool {
+    false
+}
 pub fn status() -> String {
     crate::gpu::hal::metal::store::status()
 }

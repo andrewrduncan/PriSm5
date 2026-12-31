@@ -1,7 +1,8 @@
 //! What the port draws over the game's picture, for the presenters: the system dialogs the PS5
 //! itself would show (the text entry, `hle::libs::ime_dialog`; the save list,
 //! `hle::libs::savedata`), the performance overlay (`perfhud`), the port's Advanced Settings
-//! panel (`panel`), its HDR calibration screen (`hdr`) and the shader progress (`shaderprog`). Each is an opaque picture
+//! panel (`panel`), its HDR calibration screen (`hdr`), the shader progress (`shaderprog`) and touch mode's card
+//! (`touchview`). Each is an opaque picture
 //! (top-down BGRA8, display values; PQ values for HDR10 frames) placed in the picture as shown.
 //! Both presenters draw these (`gpu::hal::metal::present`, `gpu::vk::present`'s `draw_layers`),
 //! in order, each at 1:1, a layer with round corners as its `spans`.
@@ -160,6 +161,13 @@ pub fn layers(picture: (u32, u32, u32, u32), hdr: bool) -> Vec<Layer> {
     {
         crate::shaderprog::placed(rx + rw - margin - p.w, bottom - p.h, rh);
         out.push(Layer { name: "shader progress", key: p.key, w: p.w, h: p.h, x: rx + rw - margin - p.w, y: bottom - p.h, px: Pixels::Box(p.px.clone()), corner: p.corner });
+    }
+    // Touch mode (`crate::touchview`): centred at the bottom, over the game's own buttons there.
+    if let Some(p) = crate::touchview::picture(rh, hdr)
+        && p.w + 2 * margin <= rw
+        && p.h + 2 * margin <= rh
+    {
+        out.push(Layer { name: "touch mode", key: p.key, w: p.w, h: p.h, x: rx + (rw - p.w) / 2, y: ry + rh - margin - p.h, px: Pixels::Box(p.px.clone()), corner: p.corner });
     }
     // The Advanced Settings panel, centred over the picture, over the rest.
     if let Some(p) = crate::panel::picture(rw, rh, hdr)

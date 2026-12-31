@@ -61,6 +61,128 @@ pub(super) fn rings(n: u64) -> Vec<Seg> {
     made.into_iter().map(|(b, p)| (b, hal::Memory::default(), p as usize)).collect()
 }
 
+/// Bytes of a small ring (`tune ring_stock`). Of 271,000 batches of GTA VI 1,616 used more.
+pub(super) const SMALL_RING: u64 = 512 << 10;
+/// Small rings made in one allocation while the stock is filled at the start (64 MiB).
+const SMALL_AT_ONCE: u64 = 128;
+/// With fewer than this left, as many again are made, each on its own: a request of 512 KiB is
+/// quick in play too, where one of 2 MiB took up to 2.2 s (GTA VI's boat ashore, 2026-12-30: 45
+/// rings, 10.4 s, and submissions did not get through meanwhile).
+const SMALL_LOW: usize = 32;
+static SMALL: Mutex<Vec<(hal::Buffer, usize)>> = Mutex::new(Vec::new());
+/// The stock: 0 not begun, 1 its thread runs, 2 it rests.
+static SMALL_STATE: AtomicU64 = AtomicU64::new(0);
+/// [made at the start, ms of that, taken ready, made at their use, ns making those, the longest,
+/// made ahead in play, given up for a large one].
+static SMALL_USES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+fn small_room() -> bool {
+    !super::shutting_down() && !super::exec::DEVICE_LOST.load(Ordering::Relaxed) && hal::host_budget().is_none_or(|(used, budget)| budget.saturating_sub(used) >= KEEP_FREE)
+}
+
+/// How many allocations of how many rings fill a stock of `want` at the start.
+fn small_batches(want: u64) -> Vec<u64> {
+    let mut v = vec![SMALL_AT_ONCE; (want / SMALL_AT_ONCE) as usize];
+    v.extend(Some(want % SMALL_AT_ONCE).filter(|&n| n != 0));
+    v
+}
+
+/// Whether the stock's thread has something to do: `state` as in `SMALL_STATE`, `left` rings.
+fn small_due(state: u64, left: usize) -> bool {
+    state == 0 || state == 2 && left < SMALL_LOW
+}
+
+/// The stock's thread: the first time the whole stock, later `SMALL_LOW` more.
+fn small_fill(first: bool, want: u64) {
+    if first {
+        let t = std::time::Instant::now();
+        #[cfg(gpu_vulkan)]
+        for n in small_batches(want) {
+            if !small_room() {
+                break;
+            }
+            let Ok(made) = super::vk::ctx().host_buffers(n, SMALL_RING, hal::vulkan::buffer_usage(ring_use())) else { break };
+            SMALL_USES[0].fetch_add(made.len() as u64, Ordering::Relaxed);
+            SMALL.lock().extend(made.into_iter().map(|(b, p)| (b, p as usize)));
+        }
+        let ms = t.elapsed().as_millis() as u64;
+        SMALL_USES[1].store(ms, Ordering::Relaxed);
+        crate::info!("gpu: {} rings of 512 KiB for batch slots taken at the start in {ms} ms (`tune ring_stock` {want})", SMALL_USES[0].load(Ordering::Relaxed));
+    } else {
+        for _ in 0..SMALL_LOW {
+            if !small_room() {
+                break;
+            }
+            let Ok((b, _, p)) = hal::host_buffer(SMALL_RING, ring_use()) else { break };
+            SMALL.lock().push((b, p as usize));
+            SMALL_USES[6].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    SMALL_STATE.store(2, Ordering::Release);
+}
+
+fn small_ask(left: usize) {
+    let state = SMALL_STATE.load(Ordering::Acquire);
+    if !small_due(state, left) || SMALL_STATE.compare_exchange(state, 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let want = super::tune::ring_stock();
+    if std::thread::Builder::new().name("gpu-rings".into()).spawn(move || small_fill(state == 0, want)).is_err() {
+        SMALL_STATE.store(state, Ordering::Release);
+    }
+}
+
+/// A data ring for a new batch slot: its buffer, where the CPU writes it, its bytes.
+pub(super) fn take_ring() -> Result<(hal::Buffer, *mut u8, u64), String> {
+    if super::tune::ring_stock() == 0 {
+        return take(RINGS).map(|(b, _, p)| (b, p, SEGS[RINGS]));
+    }
+    let (got, left) = {
+        let mut g = SMALL.lock();
+        (g.pop(), g.len())
+    };
+    small_ask(left);
+    if let Some((b, p)) = got {
+        SMALL_USES[2].fetch_add(1, Ordering::Relaxed);
+        return Ok((b, ::platform::guestspace::host(p as u64) as *mut u8, SMALL_RING));
+    }
+    let t = std::time::Instant::now();
+    let (b, _, p) = hal::host_buffer(SMALL_RING, ring_use())?;
+    let ns = t.elapsed().as_nanos() as u64;
+    SMALL_USES[3].fetch_add(1, Ordering::Relaxed);
+    SMALL_USES[4].fetch_add(ns, Ordering::Relaxed);
+    SMALL_USES[5].fetch_max(ns, Ordering::Relaxed);
+    Ok((b, p, SMALL_RING))
+}
+
+/// A large ring in place of a slot's small one, for a command that needs more than that; the small
+/// one, which no batch uses, serves the next slot.
+pub(super) fn large_ring(small: (hal::Buffer, *mut u8)) -> Result<(hal::Buffer, *mut u8, u64), String> {
+    let (b, _, p) = take(RINGS)?;
+    SMALL.lock().push((small.0, small.1 as usize));
+    SMALL_USES[7].fetch_add(1, Ordering::Relaxed);
+    Ok((b, p, SEGS[RINGS]))
+}
+
+fn small_line() -> String {
+    let v = SMALL_USES.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if v.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    format!("    slots' rings of 512 KiB (`tune ring_stock`): {} made at the start in {} ms, {} taken ready ({} left), {} made at their use in {:.1} ms (longest {:.1} ms), {} made ahead in play; {} given up for one of 2 MiB\n", v[0], v[1], v[2], SMALL.lock().len(), v[3], v[4] as f64 / 1e6, v[5] as f64 / 1e6, v[6], v[7])
+}
+
+#[cfg(test)]
+#[test]
+fn the_stock_of_small_rings_is_taken_whole_and_early() {
+    assert_eq!(small_batches(448), [128, 128, 128, 64]);
+    assert_eq!(small_batches(100), [100]);
+    assert!(small_batches(0).is_empty());
+    assert!(small_due(0, 0) && small_due(2, SMALL_LOW - 1));
+    assert!(!small_due(1, 0), "one thread at a time");
+    assert!(!small_due(2, SMALL_LOW));
+}
+
 /// Starts setting memory aside, once, when the switch is on.
 pub(super) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -293,5 +415,5 @@ pub(super) fn line() -> String {
     };
     let big = BIG_USES.each_ref().map(|c| c.load(Ordering::Relaxed));
     let state = ["off", "being filled", "filled", "ended early"][FILL[0].load(Ordering::Relaxed).min(3) as usize];
-    format!("    slots' system memory (`tune seg_reserve`, {state}, {} ms, {} staging buffers): snapshot segments {}; rings {}; larger snapshot segments {} taken again, {} made at their use in {} ms (longest {} ms); top-ups ended for want of room {}\n", FILL[1].load(Ordering::Relaxed), FILL[2].load(Ordering::Relaxed), part(SNAPS), part(RINGS), big[0], big[1], big[2] / 1_000_000, big[3] / 1_000_000, DENIALS.load(Ordering::Relaxed))
+    small_line() + &format!("    slots' system memory (`tune seg_reserve`, {state}, {} ms, {} staging buffers): snapshot segments {}; rings {}; larger snapshot segments {} taken again, {} made at their use in {} ms (longest {} ms); top-ups ended for want of room {}\n", FILL[1].load(Ordering::Relaxed), FILL[2].load(Ordering::Relaxed), part(SNAPS), part(RINGS), big[0], big[1], big[2] / 1_000_000, big[3] / 1_000_000, DENIALS.load(Ordering::Relaxed))
 }

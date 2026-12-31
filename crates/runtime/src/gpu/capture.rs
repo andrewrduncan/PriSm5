@@ -35,6 +35,53 @@ struct Capture {
     /// UCONFIG registers), written to `regsets-<flip>.txt`; the draw lines name theirs.
     regsets: Vec<String>,
     regset_ids: std::collections::HashMap<u64, usize>,
+    /// What the guest's memory held for each T# when the frame first used it, with that event.
+    looked_at: LookedAt<super::desc::Tsharp>,
+    /// The same for what the card's image held (`zero_stats`).
+    read_back: LookedAt<super::desc::Tsharp>,
+    /// Where the capture's own time goes: all of it, images described, draws written.
+    began: std::time::Instant,
+    images: std::time::Duration,
+    draws: std::time::Duration,
+}
+
+impl Capture {
+    fn new(flip: u64) -> Self {
+        Self {
+            flip,
+            text: format!("# frame after flip {flip}\n"),
+            shaders: BTreeSet::new(),
+            events: 0,
+            textures: Default::default(),
+            targets: Default::default(),
+            regsets: Vec::new(),
+            regset_ids: Default::default(),
+            looked_at: Default::default(),
+            read_back: Default::default(),
+            began: std::time::Instant::now(),
+            images: Default::default(),
+            draws: Default::default(),
+        }
+    }
+}
+
+/// Texts that cost a walk over guest memory or a read from the card, made at their first use in a frame. A frame names the
+/// same few hundred textures in thousands of draws: made again for each, a capture of an Unreal frame
+/// took 30 ms a draw, minutes in all, and the game stood still meanwhile (SILENT HILL, 2026-12-30).
+struct LookedAt<K>(std::collections::HashMap<K, (u64, String)>);
+impl<K> Default for LookedAt<K> {
+    fn default() -> Self { Self(Default::default()) }
+}
+impl<K: std::hash::Hash + Eq> LookedAt<K> {
+    /// The text of `k`; a repeated one says at which event it was made.
+    fn text(&mut self, k: K, event: u64, look: impl FnOnce() -> String) -> String {
+        use std::collections::hash_map::Entry;
+        match self.0.entry(k) {
+            Entry::Occupied(e) if e.get().0 != event && !e.get().1.is_empty() => format!("{} (as at #{})", e.get().1, e.get().0),
+            Entry::Occupied(e) => e.get().1.clone(),
+            Entry::Vacant(v) => v.insert((event, look())).1.clone(),
+        }
+    }
 }
 
 static ACTIVE: Mutex<Option<Capture>> = Mutex::new(None);
@@ -132,7 +179,7 @@ pub fn on_flip(flip: u64) {
         if !last {
             MORE.store(more - 1, Ordering::SeqCst);
             watch_reset();
-            *g = Some(Capture { flip, text: format!("# frame after flip {flip}\n"), shaders: BTreeSet::new(), events: 0, textures: Default::default(), targets: Default::default(), regsets: Vec::new(), regset_ids: Default::default() });
+            *g = Some(Capture::new(flip));
         }
         return;
     }
@@ -141,7 +188,7 @@ pub fn on_flip(flip: u64) {
         ARMED.store(u64::MAX, Ordering::SeqCst);
         MORE.store(if SCENE_PROBE.load(Ordering::Acquire) { 0 } else if UNTIL_NEW.load(Ordering::Acquire) { 120 } else { std::env::var("DS_CAPTURE_COUNT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).saturating_sub(1) }, Ordering::SeqCst);
         watch_reset();
-        *g = Some(Capture { flip, text: format!("# frame after flip {flip}\n"), shaders: BTreeSet::new(), events: 0, textures: Default::default(), targets: Default::default(), regsets: Vec::new(), regset_ids: Default::default() });
+        *g = Some(Capture::new(flip));
         CAPTURE_ON.store(true, Ordering::SeqCst);
         crate::info!("capture: recording the frame after flip {flip}");
     }
@@ -151,7 +198,7 @@ pub fn on_flip(flip: u64) {
 /// `(x, y)` watched, without flips; `test_end` gives its text back instead of writing it.
 pub fn test_begin(x: u32, y: u32) {
     set_watch_pixel(Some((x, y)));
-    *ACTIVE.lock() = Some(Capture { flip: 0, text: String::new(), shaders: BTreeSet::new(), events: 0, textures: Default::default(), targets: Default::default(), regsets: Vec::new(), regset_ids: Default::default() });
+    *ACTIVE.lock() = Some(Capture { text: String::new(), ..Capture::new(0) });
     CAPTURE_ON.store(true, Ordering::SeqCst);
 }
 
@@ -164,6 +211,7 @@ pub fn test_end() -> String {
 }
 
 fn finish(c: Capture, dumps: bool) {
+    crate::info!("capture: the frame took {:.1} s; {:.1} s of it writing down its draws, {:.1} s of that on their images", c.began.elapsed().as_secs_f64(), c.draws.as_secs_f64(), c.images.as_secs_f64());
     let Some(dir) = crate::run_dir() else { return };
     let path = dir.join(format!("capture-{}.txt", c.flip));
     let _ = std::fs::write(&path, &c.text);
@@ -1145,6 +1193,7 @@ pub fn draw(cp: &Cp, what: &str) {
     let mut g = ACTIVE.lock();
     let Some(c) = g.as_mut() else { return };
     c.events += 1;
+    let begun = std::time::Instant::now();
     let mut s = String::new();
     let ctx = |a: u32| cp.reg(Space::Ctx, (a - 0x28000) / 4);
     let _ = writeln!(
@@ -1242,13 +1291,18 @@ pub fn draw(cp: &Cp, what: &str) {
                 if super::exec::enabled() {
                     for r in p.resources.iter() {
                         if let super::shaders::Resolved::Image(t) = r {
+                            let begun = std::time::Instant::now();
                             let d = super::images::with(|im| {
-                                let d = im.describe(t);
-                                match zero_stats().then(|| im.gpu_zero_stats(t)).flatten() {
-                                    Some(z) => format!("{d}; {z}"),
-                                    None => d,
-                                }
+                                let guest = c.looked_at.text(*t, c.events, || im.describe_guest(t));
+                                let mut zeros = || im.gpu_zero_stats(t).map_or(String::new(), |z| format!("; {z}"));
+                                let card = match zero_stats() {
+                                    Zeros::Off => String::new(),
+                                    Zeros::Once => c.read_back.text(*t, c.events, zeros),
+                                    Zeros::EveryDraw => zeros(),
+                                };
+                                im.describe_cached(t) + &guest + &card
                             });
+                            c.images += begun.elapsed();
                             let _ = writeln!(s, "      {name} image {:#x}: {d}", t.base);
                         }
                     }
@@ -1406,6 +1460,7 @@ pub fn draw(cp: &Cp, what: &str) {
         ctx(0x2881C)
     );
     c.text.push_str(&s);
+    c.draws += begun.elapsed();
 }
 
 /// Records a synchronization or memory packet.
@@ -1417,9 +1472,22 @@ pub fn packet(cp: &Cp, what: &str) {
 
 /// `DS_CAPTURE_ZEROS=0`: no share of zero bytes per image of a draw. Each is the whole image read
 /// back at that draw: a GTA VI frame of 14,000 events did not finish in five minutes.
-fn zero_stats() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_CAPTURE_ZEROS").ok().as_deref() != Some("0"))
+/// Since 2026-12-30 once a frame for each image unless `DS_CAPTURE_ZEROS=all`: read at every draw, a
+/// SILENT HILL frame took 30 ms a draw and the game stood still for minutes.
+fn zero_stats() -> Zeros {
+    static ON: std::sync::OnceLock<Zeros> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| zeros_of(std::env::var("DS_CAPTURE_ZEROS").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Zeros { Off, Once, EveryDraw }
+
+fn zeros_of(v: Option<&str>) -> Zeros {
+    match v {
+        Some("0") => Zeros::Off,
+        Some("all") => Zeros::EveryDraw,
+        _ => Zeros::Once,
+    }
 }
 
 /// Records one dispatch.
@@ -1699,3 +1767,22 @@ mod input_selector_tests {
 
 #[cfg(all(test, gpu_vulkan))]
 mod buffer_input_tests;
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_looks_at_each_texture_once() {
+        let mut seen = LookedAt::default();
+        let mut looks = 0;
+        let mut at = |k: u32, event: u64, text: &str| seen.text(k, event, || { looks += 1; text.to_string() });
+        assert_eq!(at(1, 5, "; 40% zero"), "; 40% zero");
+        assert_eq!(at(1, 5, "x"), "; 40% zero", "the same draw's second stage");
+        assert_eq!(at(1, 9, "x"), "; 40% zero (as at #5)", "a later draw says from when it is");
+        assert_eq!(at(2, 9, "; 7% zero"), "; 7% zero");
+        assert_eq!((at(3, 9, ""), at(3, 10, "x")), (String::new(), String::new()));
+        assert_eq!(looks, 3);
+        assert_eq!([None, Some("1"), Some("0"), Some("all")].map(zeros_of), [Zeros::Once, Zeros::Once, Zeros::Off, Zeros::EveryDraw]);
+    }
+}

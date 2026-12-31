@@ -34,7 +34,7 @@ fn get_state_ex() -> Option<GetStateEx> {
             }
         };
         if f.is_none() {
-            crate::info!("controller: no XInputGetStateEx here: an Xbox controller's Guide button is not seen (hold View and Menu instead)");
+            crate::info!("controller: no XInputGetStateEx here: an Xbox controller's Guide button is not seen (hold the button combo instead)");
         }
         f
     })

@@ -22,6 +22,7 @@ pub(crate) const PREPARATION_ENV: &[&str] = &[
     "DS_WAIT_IDLE", "DS_PIXEL_INTERLOCK",
     "DS_BATCH_CS",
     "DS_BVH_MISS",
+    "DS_CUBE_TABLES",
     "DS_DEPTH_SIDE",
     "DS_DUAL_SOURCE",
     "DS_GPU_DATA_LOADS",
@@ -30,6 +31,7 @@ pub(crate) const PREPARATION_ENV: &[&str] = &[
     "DS_GPU_VSHARP",
     "DS_GPU_VSHARPS",
     "DS_IMAGE_DIM_KEYS",
+    "DS_KEEP_SEVERAL",
     "DS_TABLE_DIM_KEYS",
     "DS_LOCKSTEP_FREE",
     "DS_LOCKSTEP_HASHES",
@@ -53,6 +55,7 @@ pub(crate) const PREPARATION_ENV: &[&str] = &[
     "DS_BATCH_CS_SKIP",
     "DS_RT_HW",
     "DS_TR_SET",
+    "DS_RAY_WALK",
     "DS_SGPR_PC",
     "DS_SGPR_UBO",
     "DS_LEARN_TABLES",
@@ -582,6 +585,25 @@ pub fn translation_fingerprint_cached(src: &dsconfig::zar::Source, dir: Option<&
 /// (`translation_fingerprint_cached`).
 static FP_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The translation keys of the listed versions with a record of use (`precompile::keyed_specs`). The
+/// launcher's preparation built every version as a guess, so one too large for a guess
+/// (`admission::SAFE_WORDS`) was put off in every preparation, however much memory was free; beside the
+/// game it found too little, and the title went without it (Ghost of Yotei, 2026-12-30: one program put
+/// off 120 times in one start). The memory rules hold for a proven version as for any other.
+/// `DS_PREPARE_PROVEN=0`: all as guesses, as before.
+static PROVEN: std::sync::LazyLock<parking_lot::RwLock<std::collections::HashSet<u64>>> = std::sync::LazyLock::new(Default::default);
+
+fn note_proven(keys: impl Iterator<Item = u64>) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("DS_PREPARE_PROVEN").as_deref() != Ok("0")) {
+        PROVEN.write().extend(keys);
+    }
+}
+
+fn is_proven(key: u64) -> bool {
+    PROVEN.read().contains(&key)
+}
+
 /// `bundle_compute`, one program in `sample` by code hash.
 fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<rdna::translate::Spec>)> {
     let graphics=super::precompile::shared::loading::has_graphics();
@@ -606,7 +628,9 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
             if p.stage!=0 {continue;}
             programs += 1;
             let modifier=object_regs(&p.object).map_or(0,|(_,_,m)|m);
-            let shared=super::precompile::keyed_learned_specs(p.hash,&code,modifier);
+            let shared=super::precompile::keyed_specs(p.hash,&code,modifier);
+            note_proven(shared.iter().filter(|(_,proven)|*proven).map(|(s,_)|super::shaders::key_for_spec(p.hash,s)));
+            let shared:Vec<_>=shared.into_iter().map(|(s,_)|s).collect();
             if !shared.is_empty(){out.push((p.hash,code,shared));continue;}
             // The game can learn unlisted programs later; a manual preparation
             // must not turn a short proven list back into thousands of guesses.
@@ -1105,11 +1129,12 @@ fn work_item_inner(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64
         use super::precompile::shared::{guard,reconcile};
         let key=super::shaders::key_for_spec(*h,spec);
         let id=reconcile::compute_id(key);
-        let result=guard::run_runtime(id,||{
+        let build=||guard::run_runtime(id,||{
             let result=prepare_compute(code,*h,spec);
             if result.as_ref().is_ok_and(|(_,o)|o.ready()){super::before_play::note_prepared(id,('c',key));}
             result
         },|r|r.as_ref().is_ok_and(|(_,o)|o.ready()));
+        let result=if is_proven(key){super::admission::preparing(false,build)}else{build()};
         match result.unwrap_or_else(|e|Err(format!("preparation guard: {e:?}"))) {
             Ok((d, outcome)) => (d.as_nanos() as u64, *n as u64, outcome),
             Err(e) => {
@@ -1282,6 +1307,7 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         let n = code.len();
         // (The guess and, for the engine's programs, its image-dimension variants.)
         for (k, spec) in specs.into_iter().enumerate() {
+            if super::precompile::shared::loading::has_list() && !is_proven(super::shaders::key_for_spec(h,&spec)) {continue;}
             let (f0, s0) = (first.len(), second.len());
             if spec.lod_stats && !spec.batched && super::shaders::cs_lod_rotation() {
                 let mut plain = spec.clone();
@@ -1326,7 +1352,8 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         let have: std::collections::HashSet<(u64, u64)> = progs.iter().map(|p| (p.0, spec_hash(&p.2))).collect();
         let mut extra: Vec<(u64, std::sync::Arc<Vec<u32>>, rdna::translate::Spec, usize)> = Vec::new();
         for (h, code, specs) in learned {
-            for spec in specs {
+            for (spec, proven) in specs {
+                note_proven(proven.then(|| super::shaders::key_for_spec(h, &spec)).into_iter());
                 if !keep_fmt && format_specialized(&spec) {
                     fmt_left += 1;
                     continue;
@@ -1345,11 +1372,13 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
     let exact_n = {
         let have: std::collections::HashSet<(u64, u64)> = progs.iter().map(|p| (p.0, spec_hash(&p.2))).collect();
         let mut extra: Vec<(u64, std::sync::Arc<Vec<u32>>, rdna::translate::Spec, usize)> = Vec::new();
-        for (h, code, mut spec) in super::precompile::exact_work() {
+        for (h, code, mut spec, proven) in super::precompile::exact_work() {
+            if super::precompile::shared::loading::has_list() && !proven {continue;}
             // (Its translation modes as this device takes them now: a key spec kept under other
             // modes, as 0.1.0's on a card that now runs the portable translation, would make a
             // pipeline no dispatch looks up.)
             super::shaders::apply_modes(&mut spec, h);
+            note_proven(proven.then(|| super::shaders::key_for_spec(h, &spec)).into_iter());
             if !keep_fmt && format_specialized(&spec) {
                 fmt_left += 1;
                 continue;
@@ -1366,7 +1395,9 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
     };
     // (`DS_PRECOMPILE_LIMIT=<n>`, a test: the list cut to its first n compute items and n
     // graphics ones, before those stored are left out: a whole preparation's flow in minutes.)
+    if super::precompile::shared::loading::has_list() {progs.retain(|(h,_,spec,_)|is_proven(super::shaders::key_for_spec(*h,spec)));}
     let mut recipes = recipes;
+    recipes.retain(|&(index,_)|super::precompile::ahead_graphics(index));
     if let Some(n) = std::env::var("DS_PRECOMPILE_LIMIT").ok().and_then(|v| v.parse::<usize>().ok()) {
         progs.truncate(n);
         recipes.truncate(n);
@@ -1381,7 +1412,26 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         let key=super::shaders::key_for_spec(p.0,&p.2);
         Work{id:reconcile::compute_id(key),pipeline:Some(('c',key)),value:Item::Compute(p)}
     }).chain(recipes.drain(..).filter_map(|r|super::precompile::recipe_entry_id(r.0).map(|id|Work{id,pipeline:None,value:Item::Graphics(r)}))).collect();
-    let plan=reconcile::plan(wanted);
+    let plan=reconcile::plan_checked(wanted,|w| {
+        #[cfg(gpu_vulkan)]
+        { super::pcache::check_binaries(|| {
+            let (ok,key)=match &w.value {
+                Item::Compute((h,code,spec,_))=>{
+                    let Ok(input)=super::shaders::prepared_code(code,*h,spec.clone()) else{return false};
+                    let key=input.key();
+                    let Ok((_,o))=prepare_compute(code,*h,spec) else{return false};
+                    (o.ready(),Some(('c',key)))
+                },
+                Item::Graphics((i,_))=>{
+                    let (o,k)=super::exec::with_ahead_key(||super::precompile::prepare_gfx_outcome(*i));
+                    (o.ready(),k.map(|k|('g',k)))
+                }
+            };
+            ok&&key.is_some_and(|k|super::before_play::note_prepared(w.id,k))
+        }) }
+        #[cfg(not(gpu_vulkan))]
+        { let _=w;false }
+    });
     let (held,quarantined)=(plan.ready,plan.failed);
     for item in plan.missing {match item {Item::Compute(p)=>progs.push(p),Item::Graphics(r)=>recipes.push(r)}}
     // (`DS_PREPARE_RECENT=1`: only the compute pipelines recent sessions used (`pipeuse::recent`,
@@ -1744,7 +1794,7 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
         // keeps the formats the learned dispatches had instead of the
         // run-time decode, `FORMAT_RT`: what specializing them would save.)
         if let Ok(insts) = rdna::decode_program(code) {
-            spec.bvh_hw = !spec.bvh_miss && super::shaders::bvh_hw() && super::shaders::traces(*h, &insts);
+            super::shaders::ray_modes(&mut spec, super::shaders::traces(*h, &insts));
             let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false, false);
             let learned = spec.resources.clone();
             // (Their single formats noted first, as the title's load does.)
@@ -1841,6 +1891,19 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
 mod recent_tests {
     /// `DS_PREPARE_RECENT`: a program stays when its translation key is a recent one; another spec
     /// of the same program has another key and goes.
+    /// A version with a record of use passes the door for large builds, a guess of its size does not.
+    #[test]
+    fn a_proven_version_is_not_built_as_a_guess() {
+        use crate::gpu::admission::{deferred, preparing, preparing_guard, SAFE_WORDS};
+        super::note_proven([0xb16_0001].into_iter());
+        assert!(super::is_proven(0xb16_0001) && !super::is_proven(0xb16_0002));
+        // (As `work_item_inner` runs them: the guard's own mark inside.)
+        assert!(preparing_guard(|| deferred(SAFE_WORDS + 1)));
+        if !crate::gpu::admission::pressure() {
+            assert!(!preparing(false, || preparing_guard(|| deferred(SAFE_WORDS + 1))));
+        }
+    }
+
     #[test]
     fn only_programs_of_recent_sessions_stay() {
         let spec = |user_sgprs| rdna::translate::Spec { user_sgprs, ..rdna::translate::Spec::compute([8, 8, 1]) };

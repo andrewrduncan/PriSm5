@@ -1214,6 +1214,11 @@ static UNMARKED: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::c
 static UNMARKS: AtomicU64 = AtomicU64::new(0);
 /// Flips a page is remembered for: longer than a batch stays open.
 const UNMARKED_FLIPS: u64 = 4;
+/// Above so many pages the old ones are looked for, once a flip (`UNMARKED_SWEPT`, the latest such
+/// flip): a second look within a flip finds none. Looked for at each call, a load that marks more
+/// pages than this in a few flips went through all of them for every page.
+const UNMARKED_MANY: usize = 1 << 16;
+static UNMARKED_SWEPT: AtomicU64 = AtomicU64::new(u64::MAX);
 /// What batches that read through the table wrote of those pages, by batch (`own_pages`).
 static OWN: Mutex<std::collections::BTreeMap<u64, Vec<(u64, u64)>>> = Mutex::new(std::collections::BTreeMap::new());
 /// Batches with such pages, pages found, pages whose entry led to guest memory at the submission.
@@ -1225,6 +1230,11 @@ fn own_mode() -> u8 {
     *ON.get_or_init(|| std::env::var("DS_PT_OWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
+/// Whether old pages are looked for among `len` now: at most once a flip.
+fn sweep_due(len: usize, now: u64, swept: &AtomicU64) -> bool {
+    len > UNMARKED_MANY && swept.swap(now, Ordering::Relaxed) != now
+}
+
 /// Pages `bits` of the 64 (or fewer) at guest `at` are marked GPU-written no longer.
 pub fn unmarked(at: u64, bits: u64) {
     if own_mode() == 0 || !(PT_BASE..PT_END).contains(&at) {
@@ -1233,7 +1243,7 @@ pub fn unmarked(at: u64, bits: u64) {
     let now = super::FRAMES.load(Ordering::Relaxed);
     let first = (at - PT_BASE) >> PT_PAGE_SHIFT;
     let mut m = UNMARKED.lock();
-    if m.len() > 1 << 16 {
+    if sweep_due(m.len(), now, &UNMARKED_SWEPT) {
         m.retain(|_, f| *f + UNMARKED_FLIPS >= now);
     }
     UNMARKS.fetch_add(1, Ordering::AcqRel);
@@ -1382,6 +1392,16 @@ fn own_runs(seq: u64) -> (Vec<Run>, Vec<Run>) {
     }
     let to = |dev: u64| runs.iter().map(|&(p, n)| Run::table(p, n, dev)).collect();
     (to(FLAG_ON), to(FLAG_OFF))
+}
+
+#[cfg(test)]
+#[test]
+fn old_unmarked_pages_are_looked_for_once_a_flip() {
+    let swept = AtomicU64::new(u64::MAX);
+    let looks = |len, flip| (0..1000).filter(|_| sweep_due(len, flip, &swept)).count();
+    assert_eq!(looks(UNMARKED_MANY, 7), 0, "few pages");
+    assert_eq!(looks(UNMARKED_MANY + 1, 7), 1, "many: once, however many calls the flip has");
+    assert_eq!(looks(UNMARKED_MANY + 1, 8), 1, "and at the next flip again");
 }
 
 #[cfg(test)]

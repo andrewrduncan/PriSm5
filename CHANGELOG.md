@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.2.13
+
+### Ghost of Yōtei
+
+- The ponytail stays on her head when she moves. It used to fly far behind her.
+
+### Loading
+
+- Long stops while a game loads are gone where they came from PriSm5's own bookkeeping. Star Wars: Galactic Racer stood still for up to 13 seconds on Windows; the longest stop is now about 2 seconds.
+
+### Shaders
+
+- The lists of shaders built before you play know 963 more for Demon's Souls, Galactic Racer, Ghost of Yōtei, GTA VI and NBA 2K27, so fewer are built while you play. They now include what our Windows starts use.
+
+## 0.2.12
+
+An important fix for Windows. If you play on Windows, please skip 0.2.11 and use this version.
+
+### Windows
+
+- **Your saved games are found again.** 0.2.11 looked for every game's saves in the wrong folder, so games started as if you had never played. Your saves were not changed. The same mistake gave games the wrong region, add-on folder and shader list.
+- Did you play with 0.2.11 on Windows? What you saved then is in the folder `saves/1/PPSA01341`, whatever the game. Keep a copy of it before you move anything out of there.
+
+### All systems
+
+- Ghost of Yōtei: houses no longer tear apart while the picture moves. Hair can still drag behind.
+- Work is handed to AMD graphics cards in fewer pieces on Linux. If your system limits this, the log names the command that lifts the limit.
+
+## 0.2.11
+
+Games now build their shaders before you play instead of while you play, and a controller without a touch pad can play the PS5's touch pad.
+
+The first start of each game after this update takes longer, because its shaders are prepared again once.
+
+### Shaders
+
+- When a game hands over its shaders, PriSm5 stops the game, builds them on all processor cores and then goes on. You can go on at once from the progress window, or turn this off with **Build shaders before playing** in the settings.
+- PriSm5 now comes with lists of the shaders that nine games really use, so those are built up front: Demon's Souls, Galactic Racer, Ghost of Yōtei, GTA VI, Jak and Daxter, NBA 2K27, Resident Evil Requiem, SILENT HILL and Street Fighter 6. The lists hold only fingerprints and settings, no game code.
+- In a game with a list, PriSm5 no longer builds guesses in the background.
+- PriSm5 remembers the shaders you use beyond those lists and builds them ahead at the next start. New places can still stutter the first time.
+- Starting a game writes much less to your drive. A repeated start of GTA VI wrote 0.6 GB instead of 4.3.
+
+### Controller
+
+- **Touch pad with sticks:** hold View and the two sticks become two fingers on the touch pad. Pushing a stick touches the pad and letting go lifts the finger, the d-pad swipes and Cross clicks. It is new, and we would like to hear how it works for you.
+- Prefer to place a finger before it touches? Turn off **Auto touch** in the settings; L2 and R2 then touch.
+- The in-game menu takes the controller in every game: in Ghost of Yōtei it opened and then could not be used or closed.
+- A new **Controller** page in PriSm5's settings: choose or record the buttons that open the menu and the touch pad, and try the touch pad there.
+
+### Grand Theft Auto VI
+
+- It no longer needs `DS_GTA_SLOT_FIX=1`: about 30 starts without it on our Linux test machine all went through. If yours crashes near the start screen, set it and tell us.
+- It is still slow: about 10 to 11 frames a second in the opening films and about 9 on the boat on an RX 9070 XT.
+- Two causes of stops of about two seconds on the boat are gone: large lighting shaders were built again in play whenever other textures lay in their tables, and handing work to the graphics card could wait for memory. Some stops are left.
+- Ray tracing costs the graphics card a little less, about 1 ms a frame.
+- If the picture turns white or people have no faces, the game's files are being read too slowly. We still see that when our test machine's SSD drops to about 50 MB/s for some minutes.
+
+### Ghost of Yōtei
+
+- With little free memory the picture could stand still for minutes while small shaders waited to be built. It no longer waits.
+- Its shader list has grown from 2,881 to 6,237 entries.
+- One shader of the opening needs about 9 GB of free memory to be built. With less, the opening film crawls. A repair is ready for the next version.
+- Known: buildings can vanish or tear into trails when the camera turns; both are repaired in the next version. Atsu's ponytail can hang in the air behind her, flames show strips, and in Performance mode white blocks can appear.
+
+### Films and sound
+
+- More game films are decoded by the graphics card on Linux, and no picture is shown twice or left out to catch up.
+- Sound is steadier, and it comes back by itself when the output device stops.
+- Linux: a repair for games that hung when the TV or receiver dropped its HDMI connection for a moment. We have not been able to try it with a real receiver yet; tell us if it still happens. The sound now goes straight to the system's sound server; `DS_SOUND_SERVER=0` brings the old way back.
+
+### Mac
+
+- New: STAR WARS: Galactic Racer, God of War Sons of Sparta, Jak and Daxter: The Lost Frontier and the menus of Street Fighter 6 run on Apple silicon.
+
 ## 0.2.10
 
 The shader notice now tells you what is really being built, and Grand Theft Auto VI draws its opening films much closer to the PS5. GTA VI is still experimental.

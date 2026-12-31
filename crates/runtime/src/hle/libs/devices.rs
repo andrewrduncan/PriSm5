@@ -241,58 +241,58 @@ fn note_pad_buffer(data: *mut PadData, how: &str) {
 /// place: with no finger reported the click did nothing (the Tool Belt, a Discord report on 0.1.7,
 /// 2026-11-25). With no click, `finger` (contact number, x, y): one drawn across the pad
 /// (`input::swipe`).
-fn touch_of(buttons: u32, finger: Option<(u32, u16, u16)>) -> [u8; 24] {
-    use crate::input::{BTN_TOUCHPAD, TOUCH_RIGHT, TOUCH_SIDES};
-    use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
-    // (The sides held at the last read, and the next contact id.)
-    static WAS: AtomicU32 = AtomicU32::new(0);
-    // (The finger's contact at the last read, plus one.)
-    static STROKE: AtomicU32 = AtomicU32::new(0);
-    static NEXT_ID: AtomicU8 = AtomicU8::new(0);
-    static IDS: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
-    let mut t = [0u8; 24];
-    if buttons & BTN_TOUCHPAD == 0 {
-        WAS.store(0, Relaxed);
-        if let Some((stroke, x, y)) = finger {
-            if STROKE.swap(stroke.wrapping_add(1), Relaxed) != stroke.wrapping_add(1) {
-                IDS[0].store(NEXT_ID.fetch_add(1, Relaxed) & 0x7f, Relaxed);
-            }
-            t[0] = 1;
-            t[8..10].copy_from_slice(&x.to_le_bytes());
-            t[10..12].copy_from_slice(&y.to_le_bytes());
-            t[12] = IDS[0].load(Relaxed);
+#[derive(Default)]
+struct TouchContacts {
+    previous: [Option<(u32, u8)>; 2],
+    next: u8,
+}
+
+impl TouchContacts {
+    fn encode(&mut self, buttons: u32, mut fingers: [Option<(u32, u16, u16)>; 2]) -> [u8; 24] {
+        use crate::input::{BTN_TOUCHPAD, TOUCH_LEFT, TOUCH_RIGHT, TOUCH_SIDES, TOUCH_SIZE};
+        // A click without actual fingers retains the established half-pad contacts.
+        if fingers.iter().all(Option::is_none) && buttons & BTN_TOUCHPAD != 0 {
+            let sides = match buttons & TOUCH_SIDES { 0 => TOUCH_LEFT, s => s };
+            fingers = [TOUCH_LEFT, TOUCH_RIGHT].map(|side| {
+                (sides & side != 0).then_some((side, if side == TOUCH_LEFT { 480 } else { 1440 }, TOUCH_SIZE.1 / 2))
+            });
         }
-        return t;
+        let mut reserved = [false; 128];
+        for &(source, id) in self.previous.iter().flatten() {
+            if fingers.iter().flatten().any(|f| f.0 == source) { reserved[id as usize] = true; }
+        }
+        let mut next = [None; 2];
+        let mut t = [0u8; 24];
+        for (n, (source, x, y)) in fingers.into_iter().flatten().enumerate() {
+            let id = self.previous.iter().flatten().find(|p| p.0 == source).map(|p| p.1).unwrap_or_else(|| {
+                while reserved[(self.next & 0x7f) as usize] { self.next = self.next.wrapping_add(1); }
+                let id = self.next & 0x7f;
+                self.next = self.next.wrapping_add(1);
+                reserved[id as usize] = true;
+                id
+            });
+            next[n] = Some((source, id));
+            let o = 8 + n * 8;
+            t[o..o + 2].copy_from_slice(&x.min(TOUCH_SIZE.0 - 1).to_le_bytes());
+            t[o + 2..o + 4].copy_from_slice(&y.min(TOUCH_SIZE.1 - 1).to_le_bytes());
+            t[o + 4] = id;
+            t[0] += 1;
+        }
+        self.previous = next;
+        t
     }
-    // (A click without a side, from no binding of ours, is on the left half.)
-    let sides = match buttons & TOUCH_SIDES {
-        0 => crate::input::TOUCH_LEFT,
-        s => s,
-    };
-    let was = WAS.swap(sides, Relaxed);
-    let mut n = 0usize;
-    for (i, (side, x)) in [(crate::input::TOUCH_LEFT, 480u16), (TOUCH_RIGHT, 1440u16)].into_iter().enumerate() {
-        if sides & side == 0 {
-            continue;
-        }
-        if was & side == 0 {
-            IDS[i].store(NEXT_ID.fetch_add(1, Relaxed) & 0x7f, Relaxed);
-        }
-        let o = 8 + n * 8;
-        t[o..o + 2].copy_from_slice(&x.to_le_bytes());
-        t[o + 2..o + 4].copy_from_slice(&(crate::input::TOUCH_SIZE.1 / 2).to_le_bytes());
-        t[o + 4] = IDS[i].load(Relaxed);
-        n += 1;
-    }
-    t[0] = n as u8;
-    t
+}
+
+fn touch_of(buttons: u32, fingers: [Option<(u32, u16, u16)>; 2]) -> [u8; 24] {
+    static CONTACTS: parking_lot::Mutex<TouchContacts> = parking_lot::Mutex::new(TouchContacts { previous: [None; 2], next: 0 });
+    CONTACTS.lock().encode(buttons, fingers)
 }
 
 fn read_pad() -> PadData {
     let mut d: PadData = unsafe { std::mem::zeroed() };
     let st = crate::input::pad_state();
     d.buttons = st.buttons & !(crate::input::TOUCH_SIDES | crate::input::SHAKE);
-    d.touch = touch_of(st.buttons, crate::input::finger());
+    d.touch = touch_of(st.buttons, crate::input::fingers());
     d.lx = st.lx;
     d.ly = st.ly;
     d.rx = st.rx;
@@ -556,5 +556,52 @@ mod tests {
         assert!((a[0] - 2.5).abs() < 1e-3 && a[1] == 1.0 && (w[2] - 6.0).abs() < 1e-3);
         // Three quarters in: the other way.
         assert!((motion_of(true, 3 * 1_000_000 / 24).0[0] + 2.5).abs() < 1e-3);
+    }
+}
+
+#[cfg(test)]
+mod touch_contact_tests {
+    use super::*;
+    #[test]
+    fn two_contacts_keep_ids_through_lifts_and_compaction() {
+        let mut t = TouchContacts::default();
+        let a = t.encode(0, [Some((1000, 0, 0)), Some((2000, 1919, 942))]);
+        assert_eq!(a[0], 2);
+        assert_ne!(a[12], a[20]);
+        assert_eq!(&a[16..20], &[127, 7, 174, 3]);
+        let b = t.encode(0, [None, Some((2000, 960, 471))]);
+        assert_eq!((b[0], b[12]), (1, a[20]));
+        let c = t.encode(0, [Some((1001, 0, 0)), Some((2000, 960, 471))]);
+        assert_ne!(c[12], a[12]);
+        assert_eq!(c[20], a[20]);
+        t.encode(0, [None; 2]);
+        let d = t.encode(0, [Some((1001, 0, 0)), None]);
+        assert_ne!(d[12], c[12]);
+    }
+
+    #[test]
+    fn clicks_keep_real_fingers_and_empty_clicks_keep_their_halves() {
+        use crate::input::*;
+        let mut t = TouchContacts::default();
+        let a = t.encode(TOUCHPAD_L, [Some((9, 123, 456)), Some((10, 999, 888))]);
+        assert_eq!(a[0], 2);
+        assert_eq!(&a[8..12], &[123, 0, 200, 1]);
+        let a = t.encode(BTN_TOUCHPAD | TOUCH_LEFT | TOUCH_RIGHT, [None; 2]);
+        assert_eq!(a[0], 2);
+        let b = t.encode(TOUCHPAD_R, [None; 2]);
+        assert_eq!((b[0], b[12]), (1, a[20]));
+        t.encode(0, [None; 2]);
+        assert_ne!(t.encode(TOUCHPAD_R, [None; 2])[12], b[12]);
+    }
+
+    #[test]
+    fn an_id_wrap_never_reuses_the_other_live_contacts_id() {
+        let mut t = TouchContacts::default();
+        let first = t.encode(0, [Some((1, 0, 0)), None])[12];
+        for source in 2..300 {
+            let f = t.encode(0, [Some((1, 0, 0)), Some((source, 0, 0))]);
+            assert_eq!(f[12], first);
+            assert_ne!(f[20], first);
+        }
     }
 }

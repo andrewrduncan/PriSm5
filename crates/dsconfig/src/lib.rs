@@ -7,6 +7,7 @@
 //! asked for (`address_range`).
 
 pub mod address_range;
+pub mod combo;
 pub mod advanced;
 pub mod convert;
 pub mod display;
@@ -16,6 +17,7 @@ pub mod hdr;
 pub mod owned;
 pub mod panel_button;
 pub mod theme;
+pub mod touchpad_sticks;
 pub mod paths;
 pub mod saves;
 pub mod self_file;

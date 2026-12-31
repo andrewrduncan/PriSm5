@@ -23,6 +23,7 @@
 mod app;
 mod cli;
 mod config;
+mod controller_ui;
 mod jobs;
 mod launch;
 mod library;

@@ -271,14 +271,19 @@ impl Looking {
         let unlisted = self.inventory.take_unlisted();
         crate::info!("build before play: inventory of {} objects in {:.1} s: {} missing, {} programs outside the list left for later",
             self.inventory.objects(), self.since.elapsed().as_secs_f64(), self.set.missing, unlisted.len());
-        if !unlisted.is_empty() {
+        if !super::precompile::shared::loading::has_list() && !unlisted.is_empty() {
             guess_later(unlisted);
         }
     }
 }
 
-/// The compute programs a title's list does not name, analysed one at a time in spare time and
-/// handed to the background lane.
+/// Limit retained code/specs while amortizing the complete store comparison over objects.
+const GUESS_CHUNK: usize = 512;
+/// Inventory waves may overlap; only one guess analyser may walk programs and the store.
+static GUESS_SCAN: Mutex<()> = Mutex::new(());
+
+/// Unlisted programs are analysed in spare time, then compared as bounded groups.
+/// Native compilation keeps the existing single-worker background admission.
 fn guess_later(programs: Vec<(u64, u64)>) {
     let r = crate::thread::spawn_host("gpu-prep-guess", 8 << 20, Box::new(move || {
         crate::log::set_thread_name("gpu-prep-guess");
@@ -287,14 +292,24 @@ fn guess_later(programs: Vec<(u64, u64)>) {
             crate::warn!("unlisted shader guesses: low priority unavailable; left to first use");
             return;
         }
-        for (addr, hash) in programs {
-            while (held() || super::shaderpause::recording_demand()) && !super::shutting_down() {
-                std::thread::sleep(POLL);
+        let _one = GUESS_SCAN.lock();
+        for batch in programs.chunks(GUESS_CHUNK) {
+            let began = std::time::Instant::now();
+            let cpu = super::buildtrace::cpu_ns();
+            let mut wanted = Vec::new();
+            for &(addr, hash) in batch {
+                while (held() || super::shaderpause::recording_demand()) && !super::shutting_down() {
+                    std::thread::sleep(POLL);
+                }
+                if super::shutting_down() {
+                    return;
+                }
+                wanted.extend(std::panic::catch_unwind(|| super::before_play::guess_work(addr, hash)).unwrap_or_default());
             }
-            if super::shutting_down() {
-                return;
-            }
-            let jobs = std::panic::catch_unwind(|| super::before_play::guesses_of(addr, hash)).unwrap_or_default();
+            let possible = wanted.len();
+            let jobs = super::precompile::shared::reconcile::missing(wanted);
+            let cpu = cpu.zip(super::buildtrace::cpu_ns()).map(|(a,b)| b.saturating_sub(a).to_string()).unwrap_or_else(|| "unknown".into());
+            crate::info!("shader guess batch: {} objects, {possible} possible builds, {} missing variants; wall_ms={:.3} cpu_ns={cpu} includes_reconcile=true", batch.len(), jobs.len(), began.elapsed().as_secs_f64() * 1000.0);
             if !jobs.is_empty() {
                 defer_unlisted(jobs);
             }
@@ -411,7 +426,12 @@ fn coordinate() {
 /// The builds that hold the title, and those without a proof that they are needed: for the
 /// background lane, however many (`before_play::Ahead::is_guess`).
 pub(super) fn split_inventory(jobs:Vec<super::before_play::Ahead>)->(Vec<super::before_play::Ahead>,Vec<super::before_play::Ahead>) {
-    jobs.into_iter().partition(|a|!a.is_guess())
+    split_inventory_for(jobs,super::precompile::shared::loading::has_list())
+}
+
+pub(super) fn split_inventory_for(jobs:Vec<super::before_play::Ahead>,listed:bool)->(Vec<super::before_play::Ahead>,Vec<super::before_play::Ahead>) {
+    let (recorded, guesses): (Vec<_>,Vec<_>)=jobs.into_iter().partition(|a|!a.is_guess());
+    (recorded,if listed {Vec::new()} else {guesses})
 }
 
 struct Later {
@@ -421,9 +441,9 @@ struct Later {
 }
 static LATER:std::sync::OnceLock<std::sync::Arc<Later>>=std::sync::OnceLock::new();
 
-fn low_priority()->bool {
+pub(super) fn low_priority()->bool {
     #[cfg(target_os="linux")]
-    { unsafe {libc::setpriority(libc::PRIO_PROCESS,0,10)==0} }
+    { unsafe {libc::getpriority(libc::PRIO_PROCESS,0)>=10 || libc::setpriority(libc::PRIO_PROCESS,0,10)==0} }
     #[cfg(not(target_os="linux"))]
     {
         use crate::platform::os::Win32::System::Threading::{GetCurrentThread,SetThreadPriority,THREAD_PRIORITY_LOWEST};
@@ -431,7 +451,12 @@ fn low_priority()->bool {
     }
 }
 
+fn background_allowed(pressure:bool,held:bool,recording:bool)->bool {
+    !pressure && !held && !recording
+}
+
 fn defer_unlisted(jobs:Vec<super::before_play::Ahead>) {
+    if super::precompile::shared::loading::has_list(){return;}
     let queue=LATER.get_or_init(|| {
         let queue=std::sync::Arc::new(Later{jobs:Mutex::new(VecDeque::new()),wake:Condvar::new(),disabled:AtomicBool::new(false)});
         let worker=queue.clone();
@@ -449,7 +474,7 @@ fn defer_unlisted(jobs:Vec<super::before_play::Ahead>) {
                     loop {
                         if super::shutting_down(){return;}
                         let free=super::compile::available_memory();
-                        let eligible=!super::admission::pressure() && !held() && !super::shaderpause::recording_demand();
+                        let eligible=background_allowed(super::admission::pressure(),held(),super::shaderpause::recording_demand());
                         let at=eligible.then(||jobs.iter().position(|a|admits(0,0,reservation(a.words),free,1))).flatten();
                         if let Some(at)=at {break jobs.remove(at).unwrap();}
                         worker.wake.wait_for(&mut jobs,POLL);
@@ -582,6 +607,14 @@ pub(super) fn test_jobs(words: &[usize], free: u64, threads: usize, run: impl Fn
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_single_background_lane_yields_to_a_recording_wait_and_pause() {
+        assert!(background_allowed(false,false,false));
+        for (pressure,held,recording) in [(true,false,false),(false,true,false),(false,false,true),(true,true,true)] {
+            assert!(!background_allowed(pressure,held,recording));
+        }
+    }
+
     #[cfg(gpu_vulkan)]
     #[test]
     fn live_pause_can_admit_sixteen_translators_with_eleven_gib_free() {

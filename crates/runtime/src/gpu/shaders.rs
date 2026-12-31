@@ -1894,6 +1894,12 @@ impl<'a> Reader<'a> {
     /// apart from each other, and asking for each was a sixth of its graphics thread.
     fn picks_unchanged(&mut self, m: &RecordPicks) -> bool {
         #[cfg(test)]
+        if !DEFER_PICK_COUNT.with(|c| c.get()) { return self.picks_unchanged_loop::<false>(m); }
+        self.picks_unchanged_loop::<true>(m)
+    }
+
+    fn picks_unchanged_loop<const DEFER: bool>(&mut self, m: &RecordPicks) -> bool {
+        #[cfg(test)]
         let _validation_part = lean::resource_part(16);
         if !super::tune::picks_span() || super::tune::fast_read() != 1 {
             return self.unchanged(&m.reads, &m.words);
@@ -1902,13 +1908,16 @@ impl<'a> Reader<'a> {
         for r in &m.runs {
             let reads = &m.reads[at..r.end];
             at = r.end;
-            let n: usize = reads.iter().map(|r| (r.1 / 4) as usize).sum();
+            // The clear fast proof does not need this count. Only forwarding fallback does.
+            let counted = if DEFER { None } else {
+                Some(reads.iter().map(|r| (r.1 / 4) as usize).sum::<usize>())
+            };
             #[cfg(test)]
             let mapping_part = lean::resource_part(17);
             let clear = self.readable(r.lo, r.hi - r.lo) && self.fwd.clear_of(r.lo, r.hi);
             #[cfg(test)]
             drop(mapping_part);
-            let same = clear.then(|| same_words(reads, words));
+            let same = clear.then(|| same_words_shape(reads, words, r.one_word));
             // (A copy recorded meanwhile: asked word by word.)
             match same {
                 Some(rest) if self.fwd.clear_of(r.lo, r.hi) => match rest {
@@ -1916,6 +1925,9 @@ impl<'a> Reader<'a> {
                     None => return false,
                 },
                 _ => {
+                    let n = counted.unwrap_or_else(|| {
+                        reads.iter().map(|r| (r.1 / 4) as usize).sum()
+                    });
                     let Some((want, after)) = words.split_at_checked(n) else { return false };
                     if !self.unchanged(reads, want) {
                         return false;
@@ -2080,7 +2092,7 @@ struct RecordPicks {
 
 impl RecordPicks {
     fn bytes(&self) -> usize {
-        64 + self.key.capacity() * 8 + self.reads.capacity() * 16 + self.words.capacity() * 4 + self.picks.capacity() * 4
+        64 + self.key.capacity() * 8 + self.reads.capacity() * 16 + self.words.capacity() * 4 + self.picks.capacity() * 4 + self.runs.capacity() * 8
     }
 }
 
@@ -2095,6 +2107,8 @@ struct ReadRun {
     lo: u64,
     hi: u64,
     end: usize,
+    /// Every range in this run contains exactly one dword. Fixed when the proof is made.
+    one_word: bool,
 }
 
 /// `reads` as runs of ranges at most 64 KiB apart: whether a run may be read is asked once.
@@ -2107,8 +2121,9 @@ fn read_runs(reads: &[(u64, u64)]) -> Vec<ReadRun> {
                 r.lo = r.lo.min(a);
                 r.hi = r.hi.max(a + n);
                 r.end = i + 1;
+                r.one_word &= n == 4;
             }
-            _ => v.push(ReadRun { lo: a, hi: a + n, end: i + 1 }),
+            _ => v.push(ReadRun { lo: a, hi: a + n, end: i + 1, one_word: n == 4 }),
         }
     }
     v
@@ -2117,19 +2132,48 @@ fn read_runs(reads: &[(u64, u64)]) -> Vec<ReadRun> {
 /// Whether guest memory holds `words` at `reads` (all of it readable); the words left over.
 #[cfg(test)]
 thread_local! { pub(super) static DIRECT_PICKS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
+#[cfg(test)]
+thread_local! { pub(super) static DEFER_PICK_COUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
+#[cfg(test)]
+thread_local! { pub(super) static ONE_WORD_PICKS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
 
+#[cfg(test)]
 fn same_words<'w>(reads: &[(u64, u64)], words: &'w [u32]) -> Option<&'w [u32]> {
+    same_words_shape(reads, words, false)
+}
+
+fn same_words_shape<'w>(reads: &[(u64, u64)], words: &'w [u32], one_word: bool) -> Option<&'w [u32]> {
+    // The same timer surrounds both comparisons; no per-arm or per-word timing checks.
     #[cfg(test)]
     let _words_part = lean::resource_part(18);
     #[cfg(test)]
-    if !DIRECT_PICKS.with(|c| c.get()) { return same_words_loop::<false>(reads, words); }
-    // The comparison changes no guest state. When relocation is off, every address is
-    // already a host address: one table check covers the whole proof, not one per word.
-    if ::platform::guestspace::table() == 0 {
+    let one_word = one_word && ONE_WORD_PICKS.with(|c| c.get());
+    let direct = ::platform::guestspace::table() == 0;
+    #[cfg(test)]
+    let direct = direct && DIRECT_PICKS.with(|c| c.get());
+    if one_word {
+        if direct { same_one_word_loop::<true>(reads, words) } else { same_one_word_loop::<false>(reads, words) }
+    } else if direct {
         same_words_loop::<true>(reads, words)
     } else {
         same_words_loop::<false>(reads, words)
     }
+}
+
+#[inline]
+fn same_one_word_loop<'w, const DIRECT: bool>(reads: &[(u64, u64)], words: &'w [u32]) -> Option<&'w [u32]> {
+    let mut rest = words;
+    for &(a, _) in reads {
+        // Check one prefix word at a time, just as the general loop does. Even an
+        // incomplete proof reads its valid prefix in order before refusing its tail.
+        let (&want, after) = rest.split_first()?;
+        // SAFETY: the caller checked readability; the run's shape was fixed by read_runs.
+        if unsafe { std::ptr::read_volatile((if DIRECT { a } else { ::platform::guestspace::host(a) }) as *const u32) } != want {
+            return None;
+        }
+        rest = after;
+    }
+    Some(rest)
 }
 
 #[inline]
@@ -2156,8 +2200,76 @@ mod read_run_tests {
     fn ranges_near_each_other_are_one_run() {
         let far = 0x100_0000;
         let v = read_runs(&[(0x1000, 4), (0x1040, 4), (0x800, 8), (far, 4), (far + 64, 4)]);
-        assert_eq!(v, [ReadRun { lo: 0x800, hi: 0x1044, end: 3 }, ReadRun { lo: far, hi: far + 68, end: 5 }]);
+        assert_eq!(v, [ReadRun { lo: 0x800, hi: 0x1044, end: 3, one_word: false }, ReadRun { lo: far, hi: far + 68, end: 5, one_word: true }]);
         assert!(read_runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn one_word_runs_keep_prefixes_mismatches_and_suffixes() {
+        let mem: Vec<u32> = (0..64).map(|i| i * 19 + 7).collect();
+        let base = mem.as_ptr() as u64;
+        for direct in [false, true] {
+        DIRECT_PICKS.with(|c| c.set(direct));
+        for reads in [vec![], vec![(base, 0)], vec![(base, 4)],
+                      vec![(base, 4), (base + 160, 4), (base, 4)],
+                      vec![(base, 4), (base + 160, 8)],
+                      vec![(base, 0), (base + 160, 8)]] {
+            let runs = read_runs(&reads);
+            let mut at = 0;
+            for r in &runs {
+                assert_eq!(r.one_word, reads[at..r.end].iter().all(|r| r.1 == 4));
+                at = r.end;
+            }
+            let expected: Vec<u32> = reads.iter().flat_map(|&(a, n)| {
+                let i = ((a - base) / 4) as usize;
+                mem[i..i + (n / 4) as usize].iter().copied()
+            }).collect();
+            for length in 0..=expected.len() + 2 {
+                for mismatch in [None, Some(0), expected.len().checked_sub(1)] {
+                    let mut words = expected.clone(); words.resize(length, 99);
+                    if let Some(i) = mismatch.filter(|&i| i < words.len()) { words[i] ^= 1; }
+                    let one_word = reads.iter().all(|r| r.1 == 4);
+                    assert_eq!(same_words_shape(&reads, &words, one_word), same_words(&reads, &words));
+                }
+            }
+        }
+        }
+        DIRECT_PICKS.with(|c| c.set(true));
+    }
+
+    #[test]
+    fn deferred_count_preserves_clear_and_fallback_proofs() {
+        let mem: Vec<u32> = (0..64).map(|i| i * 17 + 3).collect();
+        let base = mem.as_ptr() as u64;
+        let reads = vec![(base, 8), (base + 160, 12)];
+        let expected = vec![mem[0], mem[1], mem[40], mem[41], mem[42]];
+        for fallback in [false, true] {
+            for length in 0..=expected.len() + 1 {
+                for mismatch in [None, Some(0), Some(4)] {
+                    let mut words = expected.clone();
+                    words.resize(length, 99);
+                    if let Some(i) = mismatch.filter(|&i| i < words.len()) { words[i] ^= 1; }
+                    let mut proof = RecordPicks { key: Vec::new(), runs: read_runs(&reads), reads: reads.clone(), words, picks: Vec::new() };
+                    if fallback { proof.runs[0].lo = 0; }
+                    let answers = [false, true].map(|defer| {
+                        let mut rd = Reader::new(0);
+                        rd.spans[0] = (base, base + 172);
+                        if fallback {
+                            // A run's broad span need not be mapped although each read is.
+                            // Force that refusal without reading outside either live buffer range.
+                            rd.spans[0] = (base, base + 8);
+                            rd.spans[1] = (base + 160, base + 172);
+                            assert!(!rd.readable(proof.runs[0].lo, proof.runs[0].hi));
+                        }
+                        let result = if defer { rd.picks_unchanged_loop::<true>(&proof) }
+                                     else { rd.picks_unchanged_loop::<false>(&proof) };
+                        (result, rd.reads, rd.words, rd.unread)
+                    });
+                    assert_eq!(answers[0], answers[1], "fallback={fallback} length={length} mismatch={mismatch:?}");
+                    assert_eq!(answers[1].0, length >= expected.len() && mismatch.is_none());
+                }
+            }
+        }
     }
 
     #[test]
@@ -2316,7 +2428,7 @@ impl GroupPicks {
     /// About what it takes of memory.
     fn bytes(&self) -> usize {
         let r = &self.read;
-        std::mem::size_of::<Self>() + 8 * r.key.len() + 16 * r.reads.len() + 4 * r.words.len() + 24 * r.runs.len() + self.tables.iter().map(|t| std::mem::size_of::<TablePicks>() + 4 * t.picks.len()).sum::<usize>()
+        std::mem::size_of::<Self>() + 8 * r.key.len() + 16 * r.reads.len() + 4 * r.words.len() + std::mem::size_of::<ReadRun>() * r.runs.len() + self.tables.iter().map(|t| std::mem::size_of::<TablePicks>() + 4 * t.picks.len()).sum::<usize>()
     }
 }
 
@@ -4057,13 +4169,31 @@ fn tmpl_key(spec: &Spec) -> u64 {
         0 => {}
         v => h.write_u32(0x5241_5900 | (v != 1) as u32),
     }
+    // (And `ray_walk`: `ray_modes`.)
+    h.write_u32(super::tune::ray_walk() & 3);
     h.finish() | 1
+}
+
+/// Whether a slot that has had two formats begins the next start as one of several
+/// (`DS_KEEP_SEVERAL=1`, `seed_formats`). Off, it begins with the one again, and each such slot
+/// that changes in play makes one more version: Yotei's cs 0x80001c0300 (519,000 SPIR-V words)
+/// had five, in 14 versions, and was built twice in one session's play, 6 s each (2026-12-30).
+fn keep_several() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_KEEP_SEVERAL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether a learned spec shows that slot `i` had several formats: decoded at run time there, and
+/// another slot not. (With all of them so it is a stand-in, `fmt_run_time`, and says nothing.)
+fn names_several(spec: &[ResSpec], i: usize) -> bool {
+    matches!(spec.get(i), Some(ResSpec::Buffer { format: translate::FORMAT_RT, .. }))
+        && spec.iter().any(|r| matches!(r, ResSpec::Buffer { format, .. } if *format != translate::FORMAT_RT && translate::rt_format_entry(*format as u16) != 0))
 }
 
 /// Seeds the formats a program's learned specs (`specs`, each a resource
 /// list) give its formatted buffers: one format and swizzle in all of them a
 /// single format, two different ones several (run-time); specs keyed with the
-/// run-time decode say nothing. Pairs already seen are left as they are.
+/// run-time decode say nothing, but for `keep_several`. Pairs already seen are left as they are.
 pub(crate) fn seed_formats(code: u64, specs: &[&[ResSpec]]) {
     // `DS_FMT_SEED=0` (diagnosis): nothing seeded, so precompiles key
     // format-loaded buffers run-time as specs learned before 2026-11-06 do,
@@ -4073,10 +4203,15 @@ pub(crate) fn seed_formats(code: u64, specs: &[&[ResSpec]]) {
     if !*SEED.get_or_init(|| std::env::var("DS_FMT_SEED").ok().as_deref() != Some("0")) {
         return;
     }
+    seed_formats_as(code, specs, keep_several());
+}
+
+/// `seed_formats`; `several`: `keep_several`.
+fn seed_formats_as(code: u64, specs: &[&[ResSpec]], several: bool) {
     let n = specs.iter().map(|s| s.len()).max().unwrap_or(0);
     for i in 0..n {
         let mut one: Option<u32> = None;
-        let mut multi = false;
+        let mut multi = several && specs.iter().any(|s| names_several(s, i));
         for s in specs {
             if let Some(ResSpec::Buffer { format, dst_sel }) = s.get(i) {
                 if translate::rt_format_entry(*format as u16) != 0 {
@@ -4234,6 +4369,24 @@ fn wide_formats(insts: &[rdna::Inst], plan: &Plan) -> u64 {
             _ => m,
         }
     })
+}
+
+#[test]
+fn a_slot_that_had_several_formats_keeps_them_in_the_next_start() {
+    let b = |format: u8| ResSpec::Buffer { format, dst_sel: if format == translate::FORMAT_RT { 0 } else { 516 } };
+    let rt = translate::FORMAT_RT;
+    // Slot 0 changed in one start, slot 1 in another; slot 2 never; the last is a stand-in.
+    let learned = [vec![b(5), b(5), b(5)], vec![b(rt), b(5), b(5)], vec![b(5), b(rt), b(5)], vec![b(rt); 3]];
+    let specs: Vec<&[ResSpec]> = learned.iter().map(|s| s.as_slice()).collect();
+    let single = |code| [0, 1, 2].map(|i| seeded_single(code, i, 5, 516));
+    seed_formats_as(0x5CA4_0101, &specs, false);
+    assert_eq!(single(0x5CA4_0101), [true; 3], "as before: each start begins with the one format");
+    seed_formats_as(0x5CA4_0102, &specs, true);
+    assert_eq!(single(0x5CA4_0102), [false, false, true]);
+    assert!(!single_format(0x5CA4_0102, 0, 5, 516) && single_format(0x5CA4_0102, 2, 5, 516), "the first dispatch asks for that version");
+    // A stand-in beside the plain version says nothing of any slot.
+    seed_formats_as(0x5CA4_0103, &[specs[0], specs[3]], true);
+    assert_eq!(single(0x5CA4_0103), [true; 3]);
 }
 
 #[test]
@@ -4732,6 +4885,9 @@ pub fn prep_parts_line() -> String {
     let mut s = lean::status() + &tmpl_census_line();
     s.push_str(&table_laps_line());
     s.push_str(&dim0_table_line());
+    if cube_tables() {
+        s.push_str(&format!("    cube tables: {} preparations held textures and no cube\n", CUBE_TABLES_FLAT.load(std::sync::atomic::Ordering::Relaxed)));
+    }
     for (k, name) in ["vertex", "pixel", "compute", "compute, indirect dispatches", "pixel with image tables (from the plan on)"].iter().enumerate() {
         let v: Vec<u64> = PREP_PARTS[k].iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
         let n = v[PREP_PARTS_N];
@@ -5343,7 +5499,7 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
         | if exact32 { rdna::translate::tr_set::EXACT_WAVE32 } else { 0 };
     spec.pair_waves = spec.stage == rdna::translate::Stage::Compute && !spec.ngg_mesh && pair_waves_here(t.compute_subgroups32, t.wave64_compute);
     spec.pops_interlock = spec.stage == rdna::translate::Stage::Fragment && crate::gpu::hal::translation().pixel_interlock;
-    spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);
+    ray_modes(spec, known_to_trace(code_hash));
 }
 
 /// `Spec::pair_waves` for a mesh stage whose program needs its waves whole.
@@ -5686,7 +5842,7 @@ fn marks_held_wanted() -> bool {
 fn tr_set_in_force() -> u32 {
     use rdna::translate::tr_set as bit;
     let asked = super::tune::tr_set();
-    let set = table_policy_set(set_in_force(asked), table_dim_keys());
+    let set = ray_walk_set(table_policy_set(set_in_force(asked), table_dim_keys()), 0);
     if set == 0 {
         return 0;
     }
@@ -5700,7 +5856,7 @@ fn tr_set_in_force() -> u32 {
         } else {
             "the default native float parts"
         };
-        crate::info!("translation set: tr_set {asked} asked for, {set} in force ({floats}{})", if set != asked { "; bit 128 (once the fixed addresses) means nothing now" } else { "" });
+        crate::info!("translation set: tr_set {asked} asked for, {set} in force ({floats}{})", if asked & bit::RETIRED != 0 { "; bit 128 (once the fixed addresses) means nothing now" } else { "" });
     }
     set
 }
@@ -5717,9 +5873,69 @@ fn set_in_force(asked: u32) -> u32 {
     if asked & bit::GIVEN == 0 { 0 } else { asked & !bit::RETIRED }
 }
 
+/// How a program tests rays, for those that do (`tracing`): as the device's instruction, or in
+/// arithmetic with the walk of `tune ray_walk`. Every other program's spec stays without either, so
+/// its key and its stored translation do too. (For a day, 2026-12-30, the walk's bits were in
+/// every spec, and so every key was new for the sake of GTA VI's 14 programs that test rays.)
+pub(crate) fn ray_modes(spec: &mut rdna::translate::Spec, tracing: bool) {
+    ray_modes_as(spec, tracing, bvh_hw(), super::tune::ray_walk());
+}
+
+fn ray_modes_as(spec: &mut rdna::translate::Spec, tracing: bool, hw: bool, walk: u32) {
+    let tests = tracing && !spec.bvh_miss;
+    spec.bvh_hw = tests && hw;
+    spec.tr_set = ray_walk_set(spec.tr_set, if tests && !hw { walk } else { 0 });
+}
+
+/// `set` with the ray walk's two bits as `walk` has them, whatever was asked for in them.
+fn ray_walk_set(set: u32, walk: u32) -> u32 {
+    use rdna::translate::tr_set as bit;
+    let on = |n: u32, b: u32| if walk & n != 0 { b } else { 0 };
+    set & !(bit::WALK_PATHS | bit::WHOLE_NODES) | on(1, bit::WALK_PATHS) | on(2, bit::WHOLE_NODES)
+}
+
 #[cfg(test)]
 mod set_in_force_tests {
     use rdna::translate::tr_set as bit;
+
+    #[test]
+    fn the_ray_walk_has_its_own_switch() {
+        use super::ray_walk_set as f;
+        let both = bit::WALK_PATHS | bit::WHOLE_NODES;
+        assert_eq!([0, 1, 2, 3].map(|w| f(0, w)), [0, bit::WALK_PATHS, bit::WHOLE_NODES, both]);
+        assert_eq!(f(bit::GIVEN | bit::SEVEN | both, 0), bit::GIVEN | bit::SEVEN, "the rest stays");
+    }
+
+    /// No program but those that test rays in arithmetic gets another key by the ray walk.
+    #[test]
+    fn the_ray_walk_renews_only_programs_that_test_rays_in_arithmetic() {
+        use std::hash::{Hash, Hasher};
+        let key = |s: &rdna::translate::Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        // (As the command processor makes a dispatch's.)
+        let base = super::cs_spec(0x1000, 0, [32, 1, 1], false, 1, 0);
+        assert_eq!(base.tr_set & (bit::WALK_PATHS | bit::WHOLE_NODES), 0, "no program known to trace: neither bit");
+        let made = |tracing, miss, hw, walk| {
+            let mut s = rdna::translate::Spec { bvh_miss: miss, ..base.clone() };
+            super::ray_modes_as(&mut s, tracing, hw, walk);
+            s
+        };
+        for walk in 0..4 {
+            for hw in [false, true] {
+                assert_eq!(key(&made(false, false, hw, walk)), key(&base), "tests no rays");
+                assert_eq!(key(&made(true, false, true, walk)), key(&made(true, false, true, 0)), "the device's instruction");
+                assert_eq!(key(&made(true, true, hw, walk)), key(&made(true, true, false, 0)), "nothing is hit");
+            }
+        }
+        let keys: std::collections::HashSet<u64> = (0..4).map(|w| key(&made(true, false, false, w))).collect();
+        assert_eq!(keys.len(), 4, "in arithmetic: each walk its own");
+        let mut s = made(true, false, false, 3);
+        super::ray_modes_as(&mut s, false, false, 3);
+        assert_eq!(key(&s), key(&base), "a spec made before for one that does: taken out again");
+    }
 
     /// The bit the fixed addresses had is taken out of every given set and nothing else is: the
     /// measured seven keep their scalar reads.
@@ -7852,6 +8068,17 @@ fn key_table_spec(key: u64, insts: &[rdna::Inst], plan: &Plan, spec: &mut Spec) 
             }
         }
     }
+    // (Versions learned from a table without a cube are led to the cubes' one.)
+    if cube_tables() {
+        for (r, resource) in spec.resources.iter_mut().enumerate() {
+            if let ResSpec::Image { dim, .. } = resource
+                && !matches!(dim, ImageDim::Cube | ImageDim::CubeArray)
+                && plan.resources.get(r).is_some_and(|x| x.kind == ResKind::ImageTable && !x.written)
+                && table_keyed(key, insts, plan, r).0 == Some(ImageDim::Cube) {
+                *dim = ImageDim::Cube;
+            }
+        }
+    }
 }
 
 /// `key_learned`; `many`: `formats_at_run_time`. Specs learned without it held whatever lay in the
@@ -8564,7 +8791,8 @@ fn table_keyed(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> (O
     }
     let resource = &plan.resources[r];
     let d1 = table_dim_keys() && resource.kind == ResKind::ImageTable && !resource.written && !mixed_image_table(plan, r);
-    let k = (table_keyed_dim(mask, d1), any && sampled);
+    let cube = cube_tables() && any && sampled && resource.kind == ResKind::ImageTable && !resource.written && cubes_alone(mask);
+    let k = (if cube { Some(ImageDim::Cube) } else { table_keyed_dim(mask, d1) }, any && sampled);
     KEYED.with(|m| m.borrow_mut().insert((plan_key, r), k));
     k
 }
@@ -8574,6 +8802,47 @@ fn table_keyed(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> (O
 fn table_dim_keys() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_TABLE_DIM_KEYS").ok().as_deref() != Some("0"))
+}
+
+/// A table its program samples as cubes alone is keyed as cubes, and what is no cube in it is none
+/// there, as it already is beside one cube (`DS_CUBE_TABLES=0`: the first other texture leads a
+/// table without a cube, as before 2026-12-30). Each kind of texture was a translation of its own:
+/// GTA VI's lighting program of 24,916 words (two such tables) was made 39 times in play in 30
+/// starts, 2.1 s each, with everything behind it waiting. One pair of starts, 150 s of its boat:
+/// seven such builds and five stops of 2.3 to 2.8 s without this, none with it, pictures alike.
+/// A table without a cube reads 0 (`note_cube_table` names them). No bit in the key: the
+/// dimension is the key's own.
+fn cube_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CUBE_TABLES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether instructions of these DIM fields (a bit each) are cubes' alone.
+fn cubes_alone(mask: u8) -> bool {
+    mask == 1 << 3
+}
+
+/// The dimension of a keyed table's view, led by an entry of dimension `first`: the key, but a
+/// table of cube arrays keeps theirs (a cube instruction picks their slice).
+fn keyed_table_view(key: ImageDim, first: ImageDim) -> ImageDim {
+    if key == ImageDim::Cube { first } else { key }
+}
+
+/// Preparations of tables keyed as cubes that held textures and no cube.
+static CUBE_TABLES_FLAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts such a table, and names the first 16 of a program and slot.
+fn note_cube_table(read: &[Option<Tsharp>], resource: usize, program: u64) {
+    if read.iter().flatten().any(|t| matches!(t.dim(), Some(ImageDim::Cube | ImageDim::CubeArray))) { return; }
+    let Some((entry, t)) = read.iter().enumerate().find_map(|(i, t)| t.as_ref().map(|t| (i, t))) else { return };
+    CUBE_TABLES_FLAT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static SEEN: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock();
+    if seen.len() < 16 && !seen.contains(&(program, resource)) {
+        seen.push((program, resource));
+        crate::info!("cube table without a cube: program {program:#x}, resource {resource}, {} entries, entry {entry} at {:#x}, {}x{}x{}, format {}, type {}: none there",
+            read.len(), t.base, t.width, t.height, t.depth, t.format, t.ty);
+    }
 }
 
 fn table_keyed_dim(mask: u8, d1: bool) -> Option<ImageDim> {
@@ -8625,6 +8894,7 @@ fn keyed_table_fits(key: ImageDim, bound: Option<ImageDim>, inst: ImageDim) -> b
     match key {
         ImageDim::D1 => matches!(bound, Some(ImageDim::D1 | ImageDim::D1Array)),
         ImageDim::D2 | ImageDim::D2Array => matches!(bound, Some(ImageDim::D2 | ImageDim::D2Array)),
+        ImageDim::Cube => matches!(bound, Some(ImageDim::Cube | ImageDim::CubeArray)),
         _ => false,
     }
 }
@@ -8834,9 +9104,73 @@ fn once_at_a_time<T>(flights: &Flights, key: (u64, u64), patience: std::time::Du
     have().unwrap_or_else(make)
 }
 
+/// `once_at_a_time` for a translation made ahead: `guard` (the preparation's, for the same program
+/// and spec) is taken before the flight, never within it. The other preparations hold their guard
+/// while they come for the translation: with the flight taken first, one waited for the guard
+/// inside its flight, the guard's holder for that flight, and the graphics thread with them, until
+/// `patience` ran out: the picture stood still for 2.0 s (2026-12-30, several games).
+fn kept_once<T>(
+    flights: &Flights,
+    key: (u64, u64),
+    patience: std::time::Duration,
+    guard: Option<impl FnOnce(&mut dyn FnMut() -> Result<T, String>) -> Result<T, String>>,
+    have: impl Fn() -> Option<Result<T, String>>,
+    make: impl Fn() -> Result<T, String>,
+) -> Result<T, String> {
+    match guard {
+        // (Nothing is noted for one that is there already.)
+        Some(guard) => have().unwrap_or_else(|| guard(&mut || once_at_a_time(flights, key, patience, &have, &make))),
+        None => once_at_a_time(flights, key, patience, have, make),
+    }
+}
+
 #[cfg(test)]
 mod flight_tests {
     use super::*;
+
+    /// A worker that made its guard's entry its own and comes for the translation, one that comes
+    /// for the translation and needs that guard, and the graphics thread: none waits for `patience`.
+    #[test]
+    fn a_guarded_translation_never_waits_for_its_guards_holder() {
+        use crate::gpu::precompile::shared::guard::{Attempt, Guard, Journal};
+        struct Nowhere;
+        impl Journal for Nowhere {
+            fn states(&self) -> std::io::Result<HashMap<u64, Attempt>> {
+                Ok(HashMap::new())
+            }
+            fn note(&self, _: u64, _: Attempt, _: bool) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (guard, flights, kept, made) = (Guard::new(Nowhere).unwrap(), Flights::new(None), Mutex::new(None), AtomicU32::new(0));
+        let patience = Duration::from_secs(20);
+        let have = || kept.lock().map(Ok);
+        let make = || {
+            made.fetch_add(1, Ordering::Relaxed);
+            *kept.lock() = Some(7);
+            Ok(7)
+        };
+        let guarded = |work: &mut dyn FnMut() -> Result<u32, String>| guard.run(5, work, |r| r.is_ok()).unwrap();
+        let none = || None::<fn(&mut dyn FnMut() -> Result<u32, String>) -> Result<u32, String>>;
+        let (started, holds) = std::sync::mpsc::channel();
+        let t = std::time::Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut work = || {
+                    started.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(300));
+                    kept_once(&flights, (1, 2), patience, none(), have, make)
+                };
+                assert_eq!(guarded(&mut work), Ok(7));
+            });
+            holds.recv().unwrap();
+            s.spawn(|| assert_eq!(kept_once(&flights, (1, 2), patience, Some(guarded), have, make), Ok(7)));
+            std::thread::sleep(Duration::from_millis(100));
+            s.spawn(|| assert_eq!(kept_once(&flights, (1, 2), patience, none(), have, make), Ok(7)));
+        });
+        assert!(t.elapsed() < patience / 2, "{:?}", t.elapsed());
+        assert_eq!(made.load(Ordering::Relaxed), 1);
+    }
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
@@ -8882,10 +9216,12 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
     /// frame (Wolverine, 2026-12-17).
     static FAILED: Mutex<Option<HashMap<(u64, u64), Arc<str>>>> = Mutex::new(None);
     let key = (plan_key, spec_hash);
-    once_at_a_time(
+    let guard = super::precompile::shared::guard::is_speculating();
+    kept_once(
         &FLIGHTS,
         key,
         std::time::Duration::from_secs(2),
+        guard.then_some(|work: &mut dyn FnMut() -> Result<Arc<Translated>, String>| super::precompile::shared::guard::build(plan_key ^ spec_hash.rotate_left(1), work)),
         || {
             if let Some(t) = TRANSLATIONS.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
                 return Some(Ok(t));
@@ -8893,14 +9229,11 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
             FAILED.lock().as_ref().and_then(|m| m.get(&key)).map(|e| Err(e.to_string()))
         },
         || {
-            let translate=||translate_now(addr, insts, plan, plan_key, spec_hash, spec, key_spec).inspect_err(|e| {
+            translate_now(addr, insts, plan, plan_key, spec_hash, spec, key_spec.clone()).inspect_err(|e| {
                 // (Saved to be looked at: what it draws is missing.)
                 let _ = super::capture::save_program(addr);
                 FAILED.lock().get_or_insert_with(HashMap::new).insert(key, e.as_str().into());
-            });
-            if super::precompile::shared::guard::is_speculating() {
-                super::precompile::shared::guard::build(plan_key ^ spec_hash.rotate_left(1),translate)
-            } else {translate()}
+            })
         },
     )
 }
@@ -9367,7 +9700,7 @@ pub fn atomic64_status() -> String {
 }
 
 /// The key a translation is kept under in `TRANSLATIONS` (what `translated` made its own from).
-fn kept_key(t: &Translated) -> (u64, u64) {
+pub(super) fn kept_key(t: &Translated) -> (u64, u64) {
     let plan_key = t.program_hash ^ (t.spec.user_sgprs as u64) << 48 ^ (t.spec.user_base as u64) << 56;
     (plan_key, (plan_key ^ t.key).rotate_right(1))
 }
@@ -11387,11 +11720,55 @@ fn table_picks_of(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, sto
     // whose record 0, what an empty probe names, is a 2D texture of one texel: led by that one,
     // every probe was bound as none.)
     let first: Option<(ImageDim, u16)> = candidates().find(|&(d, _)| addressable(inst, d)).or_else(|| candidates().next());
+    // (In the list it was given: a second one of the same length was 2,500 blocks a frame in GTA VI.)
+    let (mut entries, mut n) = (read, 0);
+    for t in &mut entries {
+        let usable = t.as_ref().is_some_and(|t| {
+            let Some((fd, ff)) = first else { return false };
+            fits(t) && (keyed.is_some_and(|k| k != ImageDim::Cube) || t.dim() == Some(fd)) && num_class(t.format) == want_class.unwrap_or(num_class(ff))
+        });
+        if !usable && stop && !(mixed && t.is_some()) {
+            break;
+        }
+        if !usable {
+            *t = None;
+        }
+        n += 1;
+    }
+    entries.truncate(n);
+    (entries, first)
+}
+
+/// `table_picks_of` as it was, with a list of its own: the reference for the one in place.
+#[cfg(test)]
+fn table_picks_copied(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, stop: bool) -> (Vec<Option<Tsharp>>, Option<(ImageDim, u16)>) {
+    let ImageFacts { keyed, sampled, dim: inst, mixed } = facts;
+    let want_class = sampled.then_some(rdna::translate::NumClass::Float);
+    // `mixed`: a table read in several dimensions (lights' projected textures, cubes and
+    // 2D ones): this resource's instructions take theirs, the others' stay null here.
+    let of_kind = |d: ImageDim| match res_dim {
+        3 => matches!(d, ImageDim::Cube | ImageDim::CubeArray),
+        2 => matches!(d, ImageDim::D3 | ImageDim::D3OrD2),
+        _ => !matches!(d, ImageDim::Cube | ImageDim::CubeArray | ImageDim::D3 | ImageDim::D3OrD2),
+    };
+    let fits = |t: &Tsharp| {
+        let dim = t.dim();
+        match keyed {
+            Some(key) => keyed_table_fits(key, dim, inst),
+            None => (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d))),
+        }
+    };
+    let candidates = || read.iter().flatten().filter(|t| fits(t) && want_class.is_none_or(|c| num_class(t.format) == c)).map(|t| (t.dim().unwrap(), t.format));
+    // The entry whose dimension and class the view takes: the first one the instructions can
+    // address, else the first. (RE Requiem's reflection probes are cubes, picked from a table
+    // whose record 0, what an empty probe names, is a 2D texture of one texel: led by that one,
+    // every probe was bound as none.)
+    let first: Option<(ImageDim, u16)> = candidates().find(|&(d, _)| addressable(inst, d)).or_else(|| candidates().next());
     let mut entries = Vec::with_capacity(read.len());
     for t in read {
         let usable = t.as_ref().is_some_and(|t| {
             let Some((fd, ff)) = first else { return false };
-            fits(t) && (keyed.is_some() || t.dim() == Some(fd)) && num_class(t.format) == want_class.unwrap_or(num_class(ff))
+            fits(t) && (keyed.is_some_and(|k| k != ImageDim::Cube) || t.dim() == Some(fd)) && num_class(t.format) == want_class.unwrap_or(num_class(ff))
         });
         if !usable && stop && !(mixed && t.is_some()) {
             break;
@@ -11399,6 +11776,84 @@ fn table_picks_of(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, sto
         entries.push(t.filter(|_| usable));
     }
     (entries, first)
+}
+
+/// Tables of all kinds of entries (none, flat, array, cube, 3D, other number classes).
+#[cfg(test)]
+fn mixed_tables(count: usize, len: usize) -> Vec<Vec<Option<Tsharp>>> {
+    let mut x = 0x2026_1231u64;
+    let mut next = move || {
+        x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        (x >> 33) as u32
+    };
+    (0..count)
+        .map(|k| {
+            (0..len)
+                .map(|_| {
+                    // (Some tables nearly all of one kind, as a material's are, others of everything.)
+                    let odd = next() % 16 < [0, 1, 8, 16][k % 4];
+                    let ty = if odd { [9, 10, 11, 13, 14][next() as usize % 5] } else { 9 };
+                    let format = if odd { [71, 56, 20, 62][next() as usize % 4] } else { 71 };
+                    let t = Tsharp::decode(&[0x40_0000 + 0x100 * (next() % 512), format << 20 | 3 << 30, 0x1ff | 0x7ff << 14, ty << 28 | 0xfac, 0, 0, 0, 0]);
+                    (!odd || next() % 4 != 0).then_some(t)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The filter in place gives the list and the lead that the one with a second list gave.
+#[test]
+fn a_tables_entries_filtered_in_place_are_those_of_a_second_list() {
+    use ImageDim::*;
+    let (mut asked, mut cut, mut emptied) = (0, 0, 0);
+    for read in mixed_tables(64, 40).into_iter().chain([Vec::new(), vec![None; 5]]) {
+        for keyed in [None, Some(D2), Some(D2Array), Some(Cube)] {
+            for (dim, res_dim) in [(D2, 0), (D2Array, 0), (D3, 2), (Cube, 3)] {
+                for k in 0..8 {
+                    let facts = ImageFacts { keyed, sampled: k & 1 != 0, dim, mixed: k & 2 != 0 };
+                    let want = table_picks_copied(read.clone(), res_dim, facts, k & 4 != 0);
+                    let got = table_picks_of(read.clone(), res_dim, facts, k & 4 != 0);
+                    assert!(got == want, "{keyed:?} {dim:?} {k}");
+                    asked += 1;
+                    cut += (got.0.len() < read.len()) as u32;
+                    emptied += got.0.iter().zip(&read).any(|(g, r)| g.is_none() && r.is_some()) as u32;
+                }
+            }
+        }
+    }
+    assert!(cut > asked / 16 && emptied > asked / 16, "{cut} cut and {emptied} emptied of {asked}: not a test of either");
+}
+
+/// Race: a table's entries filtered into a second list and in place, by lot.
+#[test]
+#[ignore = "a race of two ways, for the numbers; run alone"]
+fn race_of_table_filters() {
+    let mut lot = 0x1231u64;
+    for len in [4, 16, 40, 64] {
+        let tables = mixed_tables(256, len);
+        let facts = ImageFacts { keyed: None, sampled: true, dim: ImageDim::D2, mixed: false };
+        let (mut faster, mut all) = (0, [Vec::new(), Vec::new()]);
+        for _ in 0..24 {
+            lot = lot.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            let mut took = [0.0; 2];
+            for way in if lot >> 63 == 0 { [0, 1] } else { [1, 0] } {
+                let at = std::time::Instant::now();
+                for _ in 0..200 {
+                    for t in &tables {
+                        // (Both make the list they are given, as `table_entries` does.)
+                        let read = std::hint::black_box(t).clone();
+                        std::hint::black_box(if way == 0 { table_picks_copied(read, 0, facts, false) } else { table_picks_of(read, 0, facts, false) });
+                    }
+                }
+                took[way] = at.elapsed().as_nanos() as f64 / (200 * tables.len()) as f64;
+                all[way].push(took[way]);
+            }
+            faster += (took[1] < took[0]) as u32;
+        }
+        all.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+        println!("RACE filter, {len} entries: second list {:.0} ns a table, in place {:.0} (medians), in place faster in {faster} of 24", all[0][12], all[1][12]);
+    }
 }
 
 fn descriptor_choice_address(v: &Vsharp, offset: u32, first: u32, words: usize) -> Option<u64> {
@@ -11431,7 +11886,7 @@ fn descriptor_choices(raw: Vec<[u32; 8]>, res_dim: u8, facts: ImageFacts) -> Res
     if entries.iter().zip(&raw).any(|(e, d)| e.is_none() && *d != [0; 8]) {
         return Err("descriptor choice has an incompatible dimension or number class".into());
     }
-    let dim = facts.keyed.or(first.map(|x| x.0)).unwrap_or(facts.dim);
+    let dim = facts.keyed.map(|k| first.map_or(k, |f| keyed_table_view(k, f.0))).or(first.map(|x| x.0)).unwrap_or(facts.dim);
     let class = if facts.sampled { rdna::translate::NumClass::Float } else { first.map_or(rdna::translate::NumClass::Float, |x| num_class(x.1)) };
     Ok((entries, dim, class, order.unwrap_or(0)))
 }
@@ -11487,6 +11942,9 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
     if keyed == Some(ImageDim::D2) && inst == ImageDim::D1 {
         note_dim0_table(&read, i, addr);
     }
+    if keyed == Some(ImageDim::Cube) {
+        note_cube_table(&read, i, addr);
+    }
     #[cfg(test)]
     drop(table_read_part);
     let (mut entries, first) = table_picks_of(read, res.dim, facts, stop);
@@ -11499,7 +11957,7 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
         }
     }
     let (dim, class) = match (keyed, first) {
-        (Some(k), Some((_, format))) => (k, want_class.unwrap_or(num_class(format))),
+        (Some(k), Some((dim, format))) => (keyed_table_view(k, dim), want_class.unwrap_or(num_class(format))),
         (Some(k), None) => (k, want_class.unwrap_or(rdna::translate::NumClass::Float)),
         (None, Some((dim, format))) => (dim, num_class(format)),
         // Nothing but null T#s, which read 0 (records without a texture, such as
@@ -12090,7 +12548,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let tracing = traces(code_hash, &insts);
     // (`DS_BVH_MISS`: the answer is "nothing hit", whoever would have tested.)
     spec.bvh_miss = tracing && bvh_miss(addr);
-    spec.bvh_hw = tracing && !spec.bvh_miss && bvh_hw();
+    ray_modes(spec, tracing);
     if tracing {
         // (Named once each way: the profile's lines give programs by address.)
         static NAMED: Mutex<std::collections::BTreeSet<(u64, bool, bool)>> = Mutex::new(std::collections::BTreeSet::new());
@@ -12152,7 +12610,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         // checkouts or DS_CAPTURE_CODE=1.)
         static SAVED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
         let saved = if SAVED.lock().get_or_insert_with(Default::default).insert(addr) { super::capture::save_program(addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default() } else { String::new() };
-        return Err(format!("{:?} shader {addr:#x}: {}{saved}", spec.stage, why));
+        return Err(format!("{:?} shader {addr:#x} (code {code_hash:#x}): {}{saved}", spec.stage, why));
     }
     // Bits past a hole the plan doesn't read as buffers it doesn't write (`holes`: the same code
     // under another user-data layout numbers its resources otherwise): read as bound.
@@ -13096,6 +13554,30 @@ mod table_shape_tests {
     }
 
     #[test]
+    fn a_table_sampled_as_cubes_alone_binds_cubes_alone() {
+        let texture = |ty: u32| Tsharp::decode(&[0x2214_c000, 0x0380_0000, 0, (ty << 28) | 0x0090_0fac, 0, 0x0070_0000, 0, 0]);
+        let (one, flat, cube) = (texture(8), texture(9), texture(11));
+        assert!(cubes_alone(8) && ![0, 1, 2, 9, 10, 40].iter().any(|&m| cubes_alone(m)), "one other instruction keeps the old rule");
+        let run = |keyed, read: &[Option<Tsharp>], stop| {
+            let facts = ImageFacts { keyed, sampled: true, dim: ImageDim::Cube, mixed: false };
+            let (e, first) = table_picks_of(read.to_vec(), 3, facts, stop);
+            (e.iter().map(Option::is_some).collect::<Vec<_>>(), first.map(|f| f.0))
+        };
+        let key = Some(ImageDim::Cube);
+        // Without a cube: the first texture led and named the version; keyed, all are none.
+        assert_eq!(run(None, &[Some(one), None], false), (vec![true, false], Some(ImageDim::D1)));
+        assert_eq!(run(None, &[Some(flat), None], false), (vec![true, false], Some(ImageDim::D2)));
+        assert_eq!(run(key, &[Some(one), Some(flat), None], false), (vec![false; 3], None));
+        // With one: the same as before, in both ways of ending.
+        for stop in [false, true] {
+            for read in [vec![Some(flat), Some(cube), None], vec![Some(cube), Some(one), Some(cube)], vec![Some(cube); 3]] {
+                assert_eq!(run(key, &read, stop), run(None, &read, stop), "{stop}");
+            }
+        }
+        assert_eq!((keyed_table_view(ImageDim::Cube, ImageDim::CubeArray), keyed_table_view(ImageDim::D2, ImageDim::D1)), (ImageDim::CubeArray, ImageDim::D2));
+    }
+
+    #[test]
     fn one_dim_tables_keep_both_one_and_two_dimensional_entries() {
         let texture = |ty: u32| Tsharp::decode(&[0x2214_c000, 0x0380_0000, 0, (ty << 28) | 0x0090_0fac, 0, 0x0070_0000, 0, 0]);
         let (one, flat, cube, array) = (texture(8), texture(9), texture(11), texture(12));
@@ -13305,4 +13787,20 @@ fn a_table_asked_for_ahead_answers_the_same() {
     let (off, on) = (answer(0), answer(1));
     assert_eq!(off, on);
     assert_eq!(on.0.iter().map(|t| t.map(|t| t[0])).collect::<Vec<_>>(), [Some(0x1_0028), Some(0x1_0003), Some(0x1_0011), None]);
+}
+
+#[cfg(test)]
+pub(super) fn profile_pick_shapes() -> [usize; 4] {
+    let mut out = [0; 4];
+    for shard in &GROUP_PICKS {
+        let g = shard.lock();
+        for entry in g.map.values() {
+            let reads = &entry.read.reads;
+            out[0] += 1;
+            out[1] += (!reads.is_empty() && reads.iter().all(|r| r.1 == 4)) as usize;
+            out[2] += reads.len();
+            out[3] += reads.iter().filter(|r| r.1 == 4).count();
+        }
+    }
+    out
 }

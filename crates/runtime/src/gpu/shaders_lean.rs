@@ -2385,7 +2385,7 @@ mod bench {
                 prep(d).unwrap();
                 let before = STATS[0].load(Ordering::Relaxed);
                 let two = [false, true].map(|on| {
-                    super::super::DIRECT_PICKS.with(|c| c.set(on));
+                    super::super::ONE_WORD_PICKS.with(|c| c.set(on));
                     prep(d).unwrap()
                 });
                 assert_eq!(STATS[0].load(Ordering::Relaxed) - before, 2, "equality needs the same lean route");
@@ -2397,14 +2397,16 @@ mod bench {
                 assert_eq!((two[0].addr, two[0].code_hash, two[0].map_gen, two[0].images_gen),
                            (two[1].addr, two[1].code_hash, two[1].map_gen, two[1].images_gen));
             }
-            println!("picks_equal,{ps:016x},{}", draws.len());
+            println!("scalar_equal,{ps:016x},{}", draws.len());
+            println!("pick_shapes,{ps:016x},{:?}", super::super::profile_pick_shapes());
+            if std::env::var_os("DS_BENCH_PROFILE_ONLY").is_none() {
             println!("race,program,pair,cold,old_ns,new_ns,count");
             for cold in [false, true] {
                 for pair in 0..8 {
                     let mut total = [0u128; 2];
                     let mut counts = [0u64; 2];
                     for on in if pair % 2 == 0 { [0, 1] } else { [1, 0] } {
-                        super::super::DIRECT_PICKS.with(|c| c.set(on != 0));
+                        super::super::ONE_WORD_PICKS.with(|c| c.set(on != 0));
                         for d in draws.iter().step_by(if cold { 4 } else { 1 }) {
                             set(d);
                             prep(d).unwrap();
@@ -2424,8 +2426,10 @@ mod bench {
                         total[0] as f64/counts[0] as f64, total[1] as f64/counts[1] as f64, counts[0]);
                 }
             }
-            super::super::DIRECT_PICKS.with(|c| c.set(false));
-            // Accepted block reader remains enabled in both arms and in this baseline.
+            }
+            super::super::DIRECT_PICKS.with(|c| c.set(true));
+            super::super::ONE_WORD_PICKS.with(|c| c.set(true));
+            // Both accepted direct readers remain enabled in both arms and in this baseline.
             super::super::DIRECT_READER.with(|c| c.set(true));
             println!("parts,program,pair,cold,outer,plan_reader,resources,depth_translation,scalar,result,total_ns,count");
             for pair in 0..8 {

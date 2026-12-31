@@ -11,8 +11,9 @@
 //! (`shaders::object_builds`, `compbench::prepare_compute`): kept in the stores, not in memory, and
 //! never what decides a dispatch, whose own key is looked up as ever.
 //!
-//! A program whose dispatches were recorded, here or in a list, is built as they were; the guess
-//! from its object is for the others.
+//! A program whose dispatches were recorded, here or in a list, is built as they were.
+//! With a shipped list, unlisted programs stay on the ordinary first-use path.
+//! Without one, the most likely object version keeps its single low-priority lane.
 //!
 //! Programs done are named in `built-ahead.txt` beside the shader lists, for this translator, device
 //! and driver, each with the pipelines it has: one whose pipelines are gone from the store is listed
@@ -27,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 mod journal;
 pub(crate) use journal::{EntryState, entry_states, note_entry, attempt_append, attempt_rows};
 pub(super) use journal::append as append_record;
+pub(crate) use journal::SuccessBatch;
 
 /// Programs of every stage handed over since `build_list` last took them, and how long ago the last
 /// (None: none). Many may be built already: whether a set is worth a pause is `build_list`'s to say.
@@ -111,6 +113,11 @@ fn record_line(id: u64, keys: &[Key]) -> String {
     line + " .\n"
 }
 
+/// Whether the record says exactly this of the entry already.
+fn recorded(done: &Done, id: u64, key: Key) -> bool {
+    done.get(&id).is_some_and(|had| *had == [key])
+}
+
 pub(super) fn parse_record(text: &str, head: &str) -> Done {
     let mut lines = text.lines();
     if lines.next() != Some(head) {
@@ -161,9 +168,14 @@ pub(super) fn record_text() -> std::io::Result<String> {
     journal::read(&record_path().ok_or_else(|| std::io::Error::other("build journal unavailable"))?)
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static SNAPSHOT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// Actual native pipeline keys, once for the complete wanted-list comparison. None means
 /// unavailable: callers retain ordinary store checks rather than treating it as an empty store.
 pub(crate) fn pipeline_snapshot() -> Option<HashSet<(char, u64)>> {
+    #[cfg(test)]
+    SNAPSHOT_CALLS.with(|c| c.set(c.get() + 1));
     #[cfg(gpu_vulkan)]
     { super::pcache::presence_snapshot() }
     #[cfg(not(gpu_vulkan))]
@@ -182,7 +194,13 @@ pub(crate) fn compute_store_keys(key: u64) -> [u64; 2] {
 /// translation keys, just as existing whole-program receipts record them.
 pub(crate) fn prepared_many(keys: &[(char, u64)]) -> Vec<bool> {
     let native = pipeline_snapshot();
-    keys.iter().map(|&(kind, key)| match &native {
+    prepared_in(keys, native.as_ref())
+}
+
+/// Resolve against the caller's one current snapshot, retaining ordinary native checks
+/// when an index is unavailable. An unavailable index is never an empty store.
+pub(crate) fn prepared_in(keys: &[(char, u64)], native: Option<&HashSet<(char, u64)>>) -> Vec<bool> {
+    keys.iter().map(|&(kind, key)| match native {
         Some(s) if kind == 'c' => compute_store_keys(key).iter().any(|k| s.contains(&('c', *k))),
         Some(s) => kind == 'g' && s.contains(&(kind, key)),
         None if kind == 'c' => super::exec::compute_key_prepared(key),
@@ -191,9 +209,15 @@ pub(crate) fn prepared_many(keys: &[(char, u64)]) -> Vec<bool> {
 }
 
 pub(crate) fn present_many(ids: &[u64]) -> Vec<bool> {
+    let native = pipeline_snapshot();
+    present_many_in(ids, native.as_ref())
+}
+
+/// Logical receipts and direct pipeline keys must see the same store snapshot.
+pub(crate) fn present_many_in(ids: &[u64], native: Option<&HashSet<(char, u64)>>) -> Vec<bool> {
     let entries = with_done(|d| ids.iter().map(|id| d.get(id).cloned()).collect::<Vec<_>>());
     let keys: Vec<_> = entries.iter().flatten().flatten().copied().collect();
-    let present = prepared_many(&keys);
+    let present = prepared_in(&keys, native);
     let mut at = 0;
     entries.iter().map(|entry| match entry {
         None => false,
@@ -213,8 +237,16 @@ pub(crate) fn note_prepared(id: u64, key: (char, u64)) -> bool {
         if !prepared_many(&[key])[0] { return false; }
         String::new()
     };
-    rows.push_str(&record_line(id, &[key]));
-    if append_record(&path, &rows, true).is_err() { return false; }
+    // Recorded so before: every start prepares the whole list again, and a row forced to the drive
+    // writes ~100 KiB on btrfs. (Its receipts, should they have changed, are appended without.)
+    let already=!super::precompile::shared::guard::force_all()&&with_done(|d|recorded(d,id,key));
+    #[cfg(gpu_vulkan)]
+    let checking=super::pcache::checking_binaries();
+    #[cfg(not(gpu_vulkan))]
+    let checking=false;
+    if already&&!checking{return true;}
+    if !already {rows.push_str(&record_line(id, &[key]));}
+    if journal::append_success(&path, &rows).is_err() { return false; }
     with_done(|d| { d.insert(id, vec![key]); });
     true
 }
@@ -345,6 +377,7 @@ impl Inventory {
                     true if loading::is_secondary(index) && !super::precompile::recipe_used(index) => Why::Second,
                     true => Why::Recorded,
                 };
+                if super::precompile::shared::loading::has_list() && why!=Why::Recorded {continue;}
                 found.push(reconcile::Work { id, pipeline: None, value: Ahead { words: size(vs) + size(ps), why, what: What::Recipe { index, id } } });
             }
         }
@@ -364,7 +397,7 @@ impl Inventory {
     /// (`Ahead::order`).
     pub(crate) fn take_missing(&self) -> Vec<Ahead> {
         let found = std::mem::take(&mut *self.found.lock());
-        let mut list = super::precompile::shared::reconcile::missing(found);
+        let mut list = super::precompile::shared::reconcile::plan_checked(found,|w|revalidate(&w.value)).missing;
         list.sort_by_key(Ahead::order);
         list
     }
@@ -392,21 +425,47 @@ fn compute_work(addr: u64, code: &Arc<Vec<u32>>, insts: &[rdna::Inst], hash: u64
     specs.into_iter().map(work).collect()
 }
 
-/// The missing builds of a compute program no list names, for the background lane; none if another
-/// program is at its address by now (that one is in a later set).
-pub(crate) fn guesses_of(addr: u64, hash: u64) -> Vec<Ahead> {
+pub(crate) fn guess_work(addr: u64, hash: u64) -> Vec<super::precompile::shared::reconcile::Work<Ahead>> {
     let Some((rsrc2, local, modifier)) = super::precompile::object_of(addr) else { return Vec::new() };
     let Ok((code, insts, now)) = super::shaders::program_copy(addr) else { return Vec::new() };
     if now != hash {
         return Vec::new();
     }
-    super::precompile::shared::reconcile::missing(compute_work(addr, &Arc::new(code), &insts, hash, rsrc2, local, modifier))
+    compute_work(addr, &Arc::new(code), &insts, hash, rsrc2, local, modifier)
+}
+
+/// Rehydrate only a finished binary using the current translation and create-info.
+fn revalidate(a:&Ahead)->bool {
+    // Secondary and speculative variants remain background work; inspecting
+    // them must not lengthen the proven set's pause.
+    if a.why!=Why::Recorded{return false;}
+    #[cfg(gpu_vulkan)]
+    { super::pcache::check_binaries(|| {
+        let id=match &a.what{What::Recipe{id,..}|What::Build{id,..}=>*id};
+        let (outcome,key)=match &a.what {
+            What::Recipe{index,..}=>{
+                let (o,k)=super::exec::with_ahead_key(||super::precompile::prepare_gfx_outcome(*index));
+                (o,k.map(|k|('g',k)))
+            },
+            What::Build{hash,code,spec,..}=>{
+                let Ok(input)=super::shaders::prepared_code(code,*hash,(**spec).clone()) else{return false};
+                let key=input.key();
+                match super::compbench::prepare_compute(code,*hash,spec) {
+                    Ok((_,o))=>(o,Some(('c',key))), Err(_)=>return false,
+                }
+            }
+        };
+        outcome.ready()&&key.is_some_and(|k|note_prepared(id,k))
+    }) }
+    #[cfg(not(gpu_vulkan))]
+    { let _=a;false }
 }
 
 /// Work is already expanded and reconciled, so the initial count is the exact
 /// number of builds still missing. Each successful variant has its own receipt.
 pub(crate) fn build(a:&Ahead,_further:impl FnOnce(Vec<Ahead>))->PreparationOutcome {
     use super::precompile::shared::guard;
+    if super::precompile::shared::loading::has_list() && a.is_guess() {return PreparationOutcome::Skipped;}
     if super::admission::pressure() { return PreparationOutcome::Skipped; }
     let id=match &a.what{What::Recipe{id,..}|What::Build{id,..}=>*id};
     guard::run_runtime(id,||super::admission::preparing(a.is_guess(), ||match &a.what {
@@ -427,9 +486,18 @@ pub(crate) fn build(a:&Ahead,_further:impl FnOnce(Vec<Ahead>))->PreparationOutco
 }
 
 /// The builds a program needs, the likeliest first, each with whether it is proven
-/// (`precompile::keyed_specs`): those its dispatches were recorded with, keyed as dispatches are now,
-/// else the most likely one by what its object says (`shaders::object_builds`).
+/// (`precompile::keyed_specs`): those its dispatches were recorded with, keyed as dispatches are now.
 fn wanted_builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> Vec<(Spec, bool)> {
+    if !super::precompile::shared::loading::has_list() {return wanted_without_list(addr,code,insts,hash,rsrc2,local,modifier);}
+
+    let specs=super::precompile::keyed_specs(hash,code,modifier);
+    // The complete version is witnessed by a use or a shared-list row. An unknown
+    // program stays on the ordinary first-use path, with no guessed native build.
+    let _=(addr,insts,rsrc2,local);
+    merged(specs.into_iter().filter(|(_,proven)|*proven))
+}
+
+fn wanted_without_list(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2: u32, local: [u32; 3], modifier: u32) -> Vec<(Spec, bool)> {
     let mut specs = super::precompile::keyed_specs(hash, code, modifier);
     let known = !specs.is_empty() || super::precompile::recorded(hash) || super::precompile::shared::loading::knows_compute(code);
     if !known {
@@ -444,6 +512,13 @@ fn wanted_builds(addr: u64, code: &[u32], insts: &[rdna::Inst], hash: u64, rsrc2
     limit_unknown(out, known)
 }
 
+fn limit_unknown(mut specs: Vec<(Spec, bool)>, known: bool) -> Vec<(Spec, bool)> {
+    if !known {
+        specs.truncate(1);
+    }
+    specs
+}
+
 /// Each once, proven if one of the same is.
 fn merged(specs: impl Iterator<Item = (Spec, bool)>) -> Vec<(Spec, bool)> {
     let mut out: Vec<(Spec, bool)> = Vec::new();
@@ -454,14 +529,6 @@ fn merged(specs: impl Iterator<Item = (Spec, bool)>) -> Vec<(Spec, bool)> {
         }
     }
     out
-}
-
-/// Of a program nothing is known of the most likely version alone.
-fn limit_unknown(mut specs: Vec<(Spec, bool)>, known: bool) -> Vec<(Spec, bool)> {
-    if !known {
-        specs.truncate(1);
-    }
-    specs
 }
 
 fn make(code: &[u32], hash: u64, spec: &Spec) -> (PreparationOutcome, Option<u64>) {
@@ -480,6 +547,15 @@ fn make(code: &[u32], hash: u64, spec: &Spec) -> (PreparationOutcome, Option<u64
 mod tests {
     use super::*;
 
+    /// Only the very same row is left out: another pipeline, kind or a whole program's list is written.
+    #[test]
+    fn what_the_record_says_already_is_not_written_again() {
+        let done = parse_record(&format!("head\n{}{}", record_line(7, &[('g', 1)]), record_line(8, &[('c', 1), ('c', 2)])), "head");
+        assert!(recorded(&done, 7, ('g', 1)));
+        for (id, key) in [(7, ('g', 2)), (7, ('c', 1)), (8, ('c', 1)), (9, ('g', 1))] {
+            assert!(!recorded(&done, id, key), "{id} {key:?}");
+        }
+    }
     #[test]
     fn a_record_holds_for_its_own_translator_and_driver() {
         let (a, b) = (0x0123_4567_89ab_cdefu64, 7u64);
@@ -498,23 +574,65 @@ mod tests {
     }
 
     #[test]
-    fn unlisted_programs_are_one_later_job_and_never_enlarge_the_pause() {
+    fn unlisted_programs_are_not_background_jobs_or_pause_work() {
         let a=|why|Ahead{words:100,why,what:What::Recipe{index:0,id:0}};
         let mut jobs=(0..32).map(|_|a(Why::Recorded)).chain((0..3000).map(|_|a(Why::BackgroundGuess))).chain((0..9).map(|_|a(Why::Second))).collect::<Vec<_>>();
         jobs.sort_by_key(Ahead::order);
-        let (paused,later)=super::super::buildfirst::split_inventory(jobs);
-        assert_eq!((paused.len(),later.len()),(32,3009));
-        assert!(later[..9].iter().all(|a|a.why==Why::Second),"the list's other forms are the likelier ones");
+        let (paused,later)=super::super::buildfirst::split_inventory_for(jobs,true);
+        assert_eq!((paused.len(),later.len()),(32,0));
+        assert!(later.is_empty(),"neither guessed programs nor unused sibling formats are built");
         assert!(paused.iter().all(|a|a.why==Why::Recorded));
-        let (paused,_)=super::super::buildfirst::split_inventory(vec![a(Why::BackgroundGuess)]);
+        let (paused,_)=super::super::buildfirst::split_inventory_for(vec![a(Why::BackgroundGuess)],true);
         assert!(paused.is_empty(),"a set of unlisted objects must not stop the clock");
         let variants=vec![Spec::compute([1,1,1]),Spec::compute([2,1,1])];
-        let both=|proven|variants.iter().map(|s|(s.clone(),proven)).collect::<Vec<_>>();
-        assert_eq!(limit_unknown(both(false),false),both(false)[..1],"the most likely one alone");
-        assert_eq!(limit_unknown(both(true),true),both(true),"all known entries remain");
         // The proof goes with the version, not with its program.
         let mixed=merged([(variants[0].clone(),false),(variants[1].clone(),false),(variants[0].clone(),true)].into_iter());
         assert_eq!(mixed,[(variants[0].clone(),true),(variants[1].clone(),false)]);
+    }
+
+    #[test]
+    fn first_object_guess_depends_on_the_titles_list_in_a_fresh_process() {
+        const TEST:&str="gpu::before_play::tests::first_object_guess_depends_on_the_titles_list_in_a_fresh_process";
+        const CHILD:&str="PRISM_LIST_POLICY_CHILD";
+        let Ok(mode)=std::env::var(CHILD) else {
+            for mode in ["listed","unlisted"] {
+                let status=std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact",TEST,"--nocapture","--test-threads=1"])
+                    .env(CHILD,mode).env_remove("DS_SHADER_RECIPES").status().unwrap();
+                assert!(status.success(),"list policy failed in {mode} title");
+            }
+            return;
+        };
+        let listed=mode=="listed";
+        let loading=&super::super::precompile::shared::loading::configure;
+        loading(if listed {"PPSA26344"} else {"NO-SHIPPED-LIST"},"02.002.000");
+        assert_eq!(super::super::precompile::shared::loading::has_list(),listed);
+        let code=[0xBF80_0042,0xBF81_0000];
+        let hash=super::super::shaders::hash_words(&code);
+        let insts=rdna::decode_program(&code).unwrap();
+        let builds=wanted_builds(0,&code,&insts,hash,16,[32,1,1],0);
+        if listed {
+            assert!(builds.is_empty(),"an unknown object cannot broaden a shipped list");
+        } else {
+            let plan=rdna::analysis::analyze_opts(&insts,8,0,super::super::shaders::gpu_loads(hash),super::super::shaders::gpu_lengths());
+            let first=super::super::shaders::object_builds(0,&insts,&plan,hash,16,[32,1,1],0)
+                .into_iter().flat_map(super::super::shaders::variants_ahead).next().unwrap();
+            assert_eq!(builds,[(first,false)],"a new unlisted title keeps exactly the first object version");
+        }
+    }
+
+    #[test]
+    fn no_list_keeps_guesses_in_the_later_lane_and_never_in_the_pause() {
+        let a=|why|Ahead{words:100,why,what:What::Recipe{index:0,id:0}};
+        let (paused,later)=super::super::buildfirst::split_inventory_for(
+            vec![a(Why::Recorded),a(Why::BackgroundGuess),a(Why::Second)],false);
+        assert_eq!(paused.len(),1);
+        assert_eq!(later.len(),2);
+        assert!(paused.iter().all(|a|!a.is_guess()));
+        assert!(later.iter().all(Ahead::is_guess));
+        let versions=vec![(Spec::compute([1,1,1]),false),(Spec::compute([2,1,1]),false)];
+        assert_eq!(limit_unknown(versions.clone(),false),versions[..1]);
+        assert_eq!(limit_unknown(versions.clone(),true),versions);
     }
 
     #[test]
@@ -523,4 +641,106 @@ mod tests {
         assert_eq!(compute_id(71),compute_id(71));
         assert_ne!(compute_id(71),compute_id(72));
     }
+    #[cfg(all(target_os="linux",gpu_vulkan))]
+    #[test]
+    #[ignore="two fresh-process phases, synthetic output and native source/replay counters; exclusive GPU turn"]
+    fn current_translation_reuses_equal_binaries_and_builds_changed_ones() {
+        use super::super::{shaders,trcache,pcache,hal,exec};
+        use rdna::conformance as c;
+        let root=std::path::PathBuf::from(std::env::var_os("PRISM_REUSE_CARD_ROOT").expect("owned fixture root"));
+        let phase=std::env::var("PRISM_REUSE_CARD_PHASE").unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        crate::mem::reserve_guest_range().unwrap();assert!(crate::sections::on());
+        super::super::precompile::set_store(root.join("shader-specs.txt"));
+        pcache::set_dir(root.join("pipelines"));trcache::set_dir(root.join("translations"));
+        hal::init().unwrap();super::super::fixedva::init();assert!(super::super::tune::set("par",0));
+        super::super::compile::preparing_only();
+        assert!(pcache::reuse_report()["binary_mode"].as_bool().unwrap(),"oracle requires explicit pipeline binaries");
+        let cases:Vec<_>=[(248,0),(249,0),(250,0),(249,1)].into_iter().map(|(b,o)|c::relative_mixed_case(false,b,3,1,o)).collect();
+        let expected=|case:&c::Case|case.expect.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>();
+        let stage=|case:&c::Case| {
+            let copy=|words:&[u32]|{
+                let at=super::super::rundispatch::guest(4*words.len() as u64,"shader cache oracle").unwrap();
+                unsafe{std::ptr::copy_nonoverlapping(words.as_ptr(),platform::guestspace::host(at) as *mut u32,words.len());}
+                at
+            };
+            let code=copy(&case.code);let input=copy(&case.input);let output=copy(&vec![c::UNWRITTEN;case.expect.len()]);
+            let mut cp=super::super::cp::Cp::new("shader cache oracle",false);
+            cp.regs.sh[0x207..0x20a].copy_from_slice(&[case.threads(),1,1]);
+            cp.regs.sh[0x20c..0x20e].copy_from_slice(&[(code>>8) as u32,(code>>40) as u32]);
+            cp.regs.sh[0x212..0x214].copy_from_slice(&[super::super::rundispatch::RSRC1_TITLE,case.rsrc2()]);
+            cp.regs.sh[0x240..0x248].copy_from_slice(&case.user_data(input,output));
+            shaders::prepare_compute(&cp,case.wave64).unwrap().tr.clone()
+        };
+        let manifest=root.join("oracle.json");
+        if phase=="write" {
+            let mut rows=Vec::new();
+            for case in &cases {
+                assert_eq!(super::super::relative_register_tests::execute(case),expected(case));
+                let tr=stage(case);let (plan,spec)=shaders::kept_key(&tr);
+                let hash=shaders::hash_words(&case.code);
+                assert_eq!(shaders::prepared_code(&case.code,hash,tr.spec.clone()).unwrap().key(),tr.key);
+                let native=exec::compute_store_keys(tr.key).into_iter().map(|k|root.join(format!("pipelines/binaries/c{k:016x}.pb"))).find(|p|p.exists()).expect("dispatch and saved spec use the same native key");
+                rows.push(serde_json::json!({"hash":hash,"key":tr.key,"plan":plan,"spec_hash":spec,"spec":tr.spec.to_words(),"native":native.file_name().unwrap().to_str().unwrap()}));
+            }
+            trcache::flush();super::super::aside::flush_at_end();
+            let donor=trcache::load(rows[1]["plan"].as_u64().unwrap(),rows[1]["spec_hash"].as_u64().unwrap()).unwrap();
+            // A changed old translation, plus a second entry with correct old translation
+            // but another program's valid native payload under its filename.
+            trcache::store_prebuilt(rows[2]["plan"].as_u64().unwrap(),rows[2]["spec_hash"].as_u64().unwrap(),&donor).unwrap();
+            let binaries=root.join("pipelines/binaries");
+            for i in [2,3] {std::fs::copy(binaries.join(rows[1]["native"].as_str().unwrap()),binaries.join(rows[i]["native"].as_str().unwrap())).unwrap();}
+            let current=root.join("translations").join(rdna::SOURCE_HASH);
+            let prior=root.join("translations/previous-output-oracle");std::fs::create_dir_all(&prior).unwrap();
+            for e in std::fs::read_dir(&current).unwrap().flatten(){if e.path().extension().is_some_and(|x|x=="tr"){std::fs::rename(e.path(),prior.join(e.file_name())).unwrap();}}
+            // Preserve auxiliary hole observations: only the translation epoch is simulated.
+            let head=record_head();std::fs::write(root.join("built-ahead.txt"),format!("# older translation epoch\n{head}\n")).unwrap();
+            std::fs::write(&manifest,serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
+            eprintln!("REUSE_CARD_WRITE four native programs; changed and mixed entries staged");return;
+        }
+        let rows:Vec<serde_json::Value>=serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        let wanted=|| {
+            let list=Inventory::new(Vec::new(),1);
+            for i in [0,2,3] {
+                let row=&rows[i];let hash=row["hash"].as_u64().unwrap();
+                let spec=Spec::from_words(row["spec"].as_str().unwrap()).unwrap();
+                let input=shaders::prepared_code(&cases[i].code,hash,spec.clone()).unwrap();
+                let key=input.key();assert_eq!(key,row["key"].as_u64().unwrap(),"fixture key must remain stable");
+                let id=super::super::precompile::shared::reconcile::compute_id(key);
+                list.found.lock().push(super::super::precompile::shared::reconcile::Work{id,pipeline:Some(('c',key)),value:Ahead{words:cases[i].code.len(),why:Why::Recorded,what:What::Build{hash,code:Arc::new(cases[i].code.clone()),spec:Box::new(spec),id}}});
+            }
+            list.take_missing()
+        };
+        if phase=="check" {
+            let before=pcache::reuse_report()["source_create_calls"].as_u64().unwrap();
+            let missing=wanted();assert_eq!(missing.len(),2,"equal native reused; changed and mixed stay missing");
+            assert_eq!(pcache::reuse_report()["source_create_calls"].as_u64().unwrap(),before,"inspection cannot compile");
+            // Warm only the driver's internal cache. Preparation must still publish
+            // the matching explicit variant, rather than certify its wrong base file.
+            for a in &missing {
+                if let What::Build{hash,code,spec,..}=&a.what {
+                    let input=shaders::prepared_code(code,*hash,(**spec).clone()).unwrap();
+                    let tr=shaders::translate_code_prepared(input).unwrap();
+                    exec::bench_compute_pipeline(&tr).unwrap();
+                }
+            }
+            for a in &missing {assert!(build(a,|_|{}).ready());}
+            assert_eq!(pcache::reuse_report()["source_create_calls"].as_u64().unwrap()-before,2,"changed programs are built before first use");
+            for i in [0,2,3] {assert_eq!(super::super::relative_register_tests::execute(&cases[i]),expected(&cases[i]),"every output byte of case {i}");}
+            assert_eq!(pcache::reuse_report()["source_create_calls"].as_u64().unwrap()-before,2,"first use does not compile late");
+            assert!(wanted().is_empty());
+            let row=&rows[3];let base=root.join("pipelines/binaries").join(row["native"].as_str().unwrap());
+            let old=std::fs::read(&base).unwrap();let global=u32::from_le_bytes(old[8..12].try_into().unwrap()) as usize;
+            let old_fp=u64::from_le_bytes(old[12+global..20+global].try_into().unwrap());
+            let native=rows[3]["native"].as_str().unwrap();let key=u64::from_str_radix(&native[1..17],16).unwrap();
+            let variants:Vec<_>=std::fs::read_dir(root.join("pipelines/binaries")).unwrap().flatten().filter(|e|e.file_name().to_string_lossy()!=native&&e.file_name().to_string_lossy().starts_with(&format!("c{key:016x}."))&&e.path().extension().is_some_and(|x|x=="pb")).collect();
+            assert!(!variants.is_empty(),"correct variant lives beside the wrong base");
+            for e in variants {std::fs::remove_file(e.path()).unwrap();}
+            assert_eq!(std::fs::read(&base).unwrap(),old,"wrong base must not be rewritten under a new fingerprint");
+            assert_eq!(wanted().len(),1,"deleting the matching variant cannot expose its wrong base as ready");
+            eprintln!("REUSE_CARD_PASS equal=1 changed=1 mixed=1 source_before_first_use=2 late_source=0 outputs=all_bytes old_base_fp={old_fp:016x} deletion_missing=1");
+        } else {panic!("unknown phase {phase}");}
+        super::super::aside::flush_at_end();trcache::flush();
+    }
+
 }

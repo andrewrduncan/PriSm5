@@ -2000,6 +2000,63 @@ impl Unmappable {
     }
 }
 
+/// One thread's ranges known to be mapped without a hole: from an address some buffer began at to
+/// where the walk of the mapping table ended (`mapped_short`). A buffer anywhere in one is mapped
+/// whole too: the walk from its base takes the same steps. Good until a mapping change touches the
+/// range walked, or a view change: the rule of `Unmappable`.
+#[derive(Default)]
+struct WholeRuns {
+    view_gen: u64,
+    /// (start, end, the mapping generation it was walked at or last found untouched at), the last
+    /// used first.
+    runs: Vec<(u64, u64, u64)>,
+}
+
+impl WholeRuns {
+    const LEN: usize = 32;
+
+    fn holds(&mut self, generation: (u64, u64), base: u64, end: u64) -> bool {
+        if self.view_gen != generation.1 {
+            return false;
+        }
+        let Some(i) = self.runs.iter().position(|r| r.0 <= base && base < r.1 && end <= r.1) else { return false };
+        let (start, to, seen) = self.runs[i];
+        if seen != generation.0 {
+            if !crate::mem::table_view_held_for(seen, start, to) {
+                self.runs.remove(i);
+                return false;
+            }
+            self.runs[i].2 = generation.0;
+        }
+        self.runs[..=i].rotate_right(1);
+        true
+    }
+
+    fn put(&mut self, generation: (u64, u64), base: u64, to: u64) {
+        if self.view_gen != generation.1 {
+            self.view_gen = generation.1;
+            self.runs.clear();
+        }
+        // (Those it covers are older or as old.)
+        self.runs.retain(|r| r.0 < base || to < r.1);
+        self.runs.insert(0, (base, to, generation.0));
+        self.runs.truncate(Self::LEN);
+    }
+}
+
+/// `tune whole_runs`: [answered from a thread's own runs, walks of the table that found the range
+/// whole, that did not, compared, different].
+static WHOLE_RUNS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Their status line ("" before one was met).
+pub(super) fn whole_runs_line() -> String {
+    let v = WHOLE_RUNS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if v == [0; 5] {
+        return String::new();
+    }
+    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4])
+}
+
 /// What the guest's mappings are told apart by: any change of them advances it.
 fn maps_generation() -> (u64, u64) {
     (crate::mem::MAP_GEN.load(Ordering::SeqCst), crate::mem::VIEW_GEN.load(Ordering::SeqCst))
@@ -2150,8 +2207,37 @@ fn mapped_short(base: u64, end: u64) -> Option<Option<u64>> {
     }
     let w = window_bytes();
     let asked = (base & !(w - 1), end.checked_next_multiple_of(w).unwrap_or(end));
-    let run_end = mapping_run(base, asked.0, asked.1).map(|r| r.1);
-    if run_end.is_some_and(|e| e >= end) {
+    // (A range mapped whole was walked anew at every call, up to 256 MiB of small mappings under the
+    // table's lock, and all recorders queued there: GTA VI's boat, 22 ms of a frame, card1
+    // 2026-12-30. The walk back from the base says nothing about where the run ends.)
+    let mode = super::tune::whole_runs();
+    if mode != 0 && WHOLE.with(|r| r.borrow_mut().holds(generation, base, end)) {
+        WHOLE_KNOWN.with(|c| {
+            c.set(c.get() + 1);
+            if c.get() == 64 {
+                WHOLE_RUNS[0].fetch_add(c.replace(0), Ordering::Relaxed);
+            }
+        });
+        if mode == 2 {
+            let whole = mapping_run(base, asked.0, asked.1).is_some_and(|r| r.1 >= end);
+            // (A mapping changed meanwhile: the two say nothing of each other.)
+            if maps_generation() == generation {
+                WHOLE_RUNS[3].fetch_add(1, Ordering::Relaxed);
+                if !whole && WHOLE_RUNS[4].fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::warn!("whole_runs: {base:#x}..{end:#x} was taken for mapped whole and is not");
+                }
+            }
+        }
+        return None;
+    }
+    let run_end = mapping_run(base, if mode != 0 { base } else { asked.0 }, asked.1).map(|r| r.1);
+    if mode != 0 {
+        WHOLE_RUNS[if run_end.is_some_and(|e| e >= end) { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(to) = run_end.filter(|&e| e >= end) {
+        if mode != 0 {
+            WHOLE.with(|r| r.borrow_mut().put(generation, base, to));
+        }
         return None;
     }
     UNMAPPABLE.with(|u| u.borrow_mut().put(generation, base, end, asked, run_end));
@@ -2163,6 +2249,9 @@ thread_local! {
     static SPAN_CACHE: std::cell::RefCell<SpanSlots> = const { std::cell::RefCell::new(SpanSlots::new()) };
     /// The ranges it asked for that none can cover.
     static UNMAPPABLE: std::cell::RefCell<Unmappable> = std::cell::RefCell::new(Unmappable::default());
+    /// The ranges it found mapped whole, and its answers from them not yet in `WHOLE_RUNS`.
+    static WHOLE: std::cell::RefCell<WholeRuns> = std::cell::RefCell::new(WholeRuns::default());
+    static WHOLE_KNOWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The code whose `span` lookup is importing now (hitch notes).
     static IMPORT_SITE: std::cell::Cell<Option<&'static std::panic::Location<'static>>> = const { std::cell::Cell::new(None) };
 }
@@ -3468,7 +3557,7 @@ fn written_after_clears(ps: &[&Prepared], targets: &[super::images::ImageKey]) {
         }
     }
     if !keys.is_empty() {
-        super::images::with(|im| im.written_after_clears(&keys));
+        super::images::written_after_clears(&keys);
     }
 }
 
@@ -6117,19 +6206,41 @@ fn staged_readable(claim: &[u64], copy: &[u64]) -> bool {
 static CPU_SIDE: Mutex<Option<CpuSide>> = Mutex::new(None);
 
 /// By address and size: the memory's tracked region until a CPU write to it was seen, then None.
+/// Beside it the memory where one was seen, as ranges [from, to) in order that neither overlap nor
+/// touch: every store asks for it.
 #[derive(Default)]
-struct CpuSide(HashMap<(u64, u64), Option<u32>>);
+struct CpuSide(HashMap<(u64, u64), Option<u32>>, Vec<(u64, u64)>);
 
 impl CpuSide {
+    /// Whether a CPU write was seen to an image's memory that shares bytes with [a, a+n).
+    fn seen(&self, a: u64, n: u64) -> bool {
+        let next = self.1.partition_point(|r| r.1 <= a);
+        self.1.get(next).is_some_and(|r| r.0 < a + n)
+    }
+
+    /// A CPU write was seen to the memory of the image at [a, a+n).
+    fn see(&mut self, a: u64, n: u64) {
+        self.0.insert((a, n), None);
+        let from = self.1.partition_point(|r| r.1 < a);
+        let to = self.1.partition_point(|r| r.0 <= a + n);
+        let whole = self.1[from..to].iter().fold((a, a + n), |w, r| (w.0.min(r.0), w.1.max(r.1)));
+        self.1.splice(from..to, [whole]);
+    }
+
     /// A store to the image at [a, a+n): whether it is written back, and whether the CPU's writes
     /// to its memory were first seen now. The first store always is: the CPU may have prepared
     /// the memory before anything watched it, and then waits for this very store (Marvel's
     /// Wolverine and Ratchet & Clank do, for their occlusion depth's sentinel to go). Later the
     /// region tells: write marks go to whoever takes them first, but regions hear of all takes.
-    fn stored(&mut self, a: u64, n: u64) -> (bool, bool) {
+    /// `by_memory` (`tune linear_memory`): what was seen holds for the memory, not for one image
+    /// there. A title that changes its render size lays a depth pyramid of another size over the
+    /// same memory, which it writes no more: each level went back once, and the CPU read that one
+    /// for the rest of the session.
+    fn stored(&mut self, a: u64, n: u64, by_memory: bool) -> (bool, bool) {
         use super::track;
         match self.0.get(&(a, n)) {
             Some(None) => return (true, false),
+            _ if by_memory && self.seen(a, n) => return (true, false),
             Some(&Some(region)) => {
                 let _ = super::precache::take_written_for(a, n, &mut Vec::new(), None, 7);
                 let wrote = matches!(track::take_dirty(region), Some((track::Why::Written(_) | track::Why::Fault(_), _)));
@@ -6146,7 +6257,7 @@ impl CpuSide {
                 }
             }
         }
-        self.0.insert((a, n), None);
+        self.see(a, n);
         (true, true)
     }
 }
@@ -6156,13 +6267,69 @@ fn linear_images_the_cpu_writes_are_written_back() {
     // (No guest memory there: the marks come from another taker, `track::cpu_pages`.)
     let (a, b, n) = (0x7a10_0000, 0x7a20_0000, 8192);
     let mut c = CpuSide::default();
-    assert_eq!(c.stored(a, n), (true, false));
-    assert_eq!(c.stored(b, n), (true, false));
+    assert_eq!(c.stored(a, n, true), (true, false));
+    assert_eq!(c.stored(b, n, true), (true, false));
     super::track::cpu_pages(&[a + 4096], None);
-    assert_eq!(c.stored(a, n), (true, true));
-    assert_eq!(c.stored(a, n), (true, false));
+    assert_eq!(c.stored(a, n, true), (true, true));
+    assert_eq!(c.stored(a, n, true), (true, false));
     assert_eq!(c.0[&(a, n)], None);
 }
+
+/// An image of another size over memory the CPU was seen writing goes back every time and needs no
+/// watch of its own; beside that memory, or with the switch off, it is watched like any new one.
+#[test]
+fn a_linear_image_of_another_size_keeps_what_its_memory_is_for() {
+    // (No guest memory there, so no second store without a write: a take reports it all written.)
+    let (a, n) = (0x7a30_0000, 0x8000);
+    let mut c = CpuSide::default();
+    assert_eq!(c.stored(a, n, true), (true, false));
+    super::track::cpu_pages(&[a + 4096], None);
+    assert_eq!(c.stored(a, n, true), (true, true));
+    // (Smaller, inside it; larger, reaching past its end.)
+    for (b, m) in [(a + 0x1000, 0x2000), (a + 0x7000, 0x9000)] {
+        for _ in 0..3 {
+            assert_eq!(c.stored(b, m, true), (true, false));
+            assert!(!c.0.contains_key(&(b, m)));
+        }
+        assert_eq!(c.stored(b, m, false), (true, false));
+        assert!(c.0[&(b, m)].is_some());
+        // (Turned on again, the memory's answer goes before its own watch.)
+        assert_eq!(c.stored(b, m, true), (true, false));
+        assert!(c.0[&(b, m)].is_some());
+    }
+    // (Its neighbours, touching it at either end.)
+    for (b, m) in [(a - 0x3000, 0x3000), (a + 0x10000, 0x3000)] {
+        assert_eq!(c.stored(b, m, true), (true, false));
+        assert!(c.0[&(b, m)].is_some());
+    }
+    let mut c = CpuSide::default();
+    c.see(a, n);
+    assert_eq!(c.stored(a + n, 0x3000, true), (true, false));
+    assert!(c.0[&(a + n, 0x3000)].is_some());
+}
+
+/// The ranges answer as a walk over every image seen does, and stay in order and apart.
+#[test]
+fn memory_the_cpu_writes_is_kept_as_ranges_in_order() {
+    let (mut c, mut all, mut x) = (CpuSide::default(), Vec::new(), 1u64);
+    let mut next = |below: u64| {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (x >> 33) % below
+    };
+    for _ in 0..200 {
+        let (a, n) = (next(4000), 1 + next(24));
+        c.see(a, n);
+        all.push((a, n));
+        assert!(c.1.windows(2).all(|w| w[0].1 < w[1].0), "{:?}", c.1);
+        for _ in 0..50 {
+            let (b, m) = (next(4100), 1 + next(40));
+            assert_eq!(c.seen(b, m), all.iter().any(|&(a, n)| a < b + m && b < a + n), "{b} {m} {:?}", c.1);
+        }
+    }
+}
+
+/// Stores to linear images `CpuSide` was asked about.
+static LINEAR_ASKED: AtomicU64 = AtomicU64::new(0);
 
 /// Linear image write-backs (`Exec::linear_write_back`): count, bytes.
 pub static LINEAR_WRITE_BACKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -7124,6 +7291,10 @@ fn compute_pipe(p: &Prepared) -> Result<Pipe, String> {
     if r.is_ok() {
         let key = push_key(p.tr.key, push_fits_tr(&p.tr));
         super::pipeuse::note_with(key, || super::precompile::used::compute(key, &p.tr.0));
+    } else if let Some(e) = r.as_ref().err().filter(|e| super::admission::is_deferred(e)) {
+        let key = push_key(p.tr.key, push_fits_tr(&p.tr));
+        super::admission::note_refused(key, e);
+        super::precompile::used::wanted(key, &p.tr.0);
     }
     r
 }
@@ -7194,6 +7365,9 @@ fn compute_pipe_with(tr: &std::sync::Arc<super::shaders::Translated>, addr: u64,
     let key = push_key(tr.key, push_mode);
     if let Some(x) = PIPES.lock().as_ref().and_then(|m| m.get(&key)) {
         return Ok(x.pipe);
+    }
+    if dispatch {
+        super::admission::still_refused(key)?;
     }
     let (mine, flight) = {
         let mut g = PIPE_FLIGHTS.lock();
@@ -9471,9 +9645,29 @@ static BAR_RING_BYTES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// slot's video-memory ring had no room left (`tune ring_vram`).
 static RING_FALLBACK: AtomicU64 = AtomicU64::new(0);
 
-/// The size of ring `which` (0 system memory, 1 video memory).
-fn ring_seg(which: usize) -> u64 {
-    if which == 1 { RING_VRAM_SEG } else { RING_SEG }
+/// Kept free in a small ring (`tune ring_stock`) when a command's room is looked at: what it puts
+/// there besides its stages' data (a mesh draw's record, a draw run of one with its table), which
+/// has no way out when the ring is full (`Exec::reserve` starts the next batch before).
+const SMALL_RING_KEEP: u64 = 4 << 10;
+
+/// Whether a system-memory ring of `size` bytes with `used` taken has room for a command's `need`.
+fn ring_fits(used: u64, align: u64, need: u64, size: u64) -> bool {
+    let keep = if size < RING_SEG { SMALL_RING_KEEP } else { 0 };
+    used.next_multiple_of(align) + need + keep <= size
+}
+
+#[cfg(test)]
+#[test]
+fn a_small_ring_keeps_room_for_what_follows_a_commands_data() {
+    let small = super::segreserve::SMALL_RING;
+    assert!(ring_fits(0, 256, small - SMALL_RING_KEEP, small));
+    assert!(!ring_fits(0, 256, small - SMALL_RING_KEEP + 1, small));
+    assert!(!ring_fits(1, 256, small - SMALL_RING_KEEP, small));
+    // A draw run of one draw with its table, and a mesh draw's record, fit in what is kept.
+    let run = 16 + 4 * (5 + rdna::translate::BATCH_DRAW_ENTRY_DWORDS as u64);
+    assert!(2 * (run + 256) + 4 * rdna::translate::mesh::NGG_TRI_RECORD as u64 + 256 <= SMALL_RING_KEEP);
+    // As before with a ring of the usual size.
+    assert!(ring_fits(0, 256, RING_SEG, RING_SEG) && !ring_fits(1, 256, RING_SEG, RING_SEG));
 }
 /// Descriptor pool of a slot: sets, then descriptors of each POOL_TYPES type.
 const POOL_LIMITS: [u32; 6] = [4096, 32768, 8192, 2048, 8192, 4096];
@@ -10457,28 +10651,159 @@ fn table_view_dim(dim: rdna::translate::ImageDim, t: &super::desc::Tsharp) -> Op
 
 /// The views a command's image tables found so far (`table_hits`): GTA 6's long shading
 /// dispatches bind 15-34 tables of one buffer, ~330 entries naming ~120 images.
-type SeenViews = super::fx::Map<(super::desc::Tsharp, Option<hal::ViewDim>), hal::ImageView>;
+/// Keyed by the T#'s own eight words as the view memo behind it is (`images::view_key`), four
+/// 64-bit words to hash, and made with room for its first table's entries: the whole decoded T# was
+/// some twenty fields, hashed again at each growth from nothing (GTA VI, still boat, 2026-12-30:
+/// 1.1 ms a frame of the graphics thread). `tune seen_raw` 0: as before.
+#[derive(Default)]
+struct SeenViews {
+    raw: Option<super::fx::Map<[u64; 4], hal::ImageView>>,
+    whole: super::fx::Map<(super::desc::Tsharp, Option<hal::ViewDim>), hal::ImageView>,
+}
+
+impl SeenViews {
+    fn new() -> SeenViews {
+        SeenViews::of(super::tune::seen_raw())
+    }
+
+    fn of(raw: bool) -> SeenViews {
+        SeenViews { raw: raw.then(Default::default), whole: Default::default() }
+    }
+
+    /// Forgets all of them (their rooms stay).
+    fn clear(&mut self) {
+        if let Some(m) = self.raw.as_mut() {
+            m.clear();
+        }
+        self.whole.clear();
+    }
+
+    /// The view found before for `t` read as `want`, else what `find` gives, kept (None is not).
+    /// `room`: how many entries the table asking has.
+    #[inline]
+    fn view(&mut self, t: &super::desc::Tsharp, want: Option<hal::ViewDim>, room: usize, find: impl FnOnce() -> Option<hal::ImageView>) -> Option<hal::ImageView> {
+        let Some(m) = self.raw.as_mut() else {
+            if let Some(&v) = self.whole.get(&(*t, want)) {
+                return Some(v);
+            }
+            let v = find()?;
+            self.whole.insert((*t, want), v);
+            return Some(v);
+        };
+        let k = super::images::view_key(t, want);
+        let k: [u64; 4] = std::array::from_fn(|i| k[2 * i] as u64 | (k[2 * i + 1] as u64) << 32);
+        if let Some(&v) = m.get(&k) {
+            return Some(v);
+        }
+        let v = find()?;
+        if m.is_empty() {
+            m.reserve(room.clamp(8, 256));
+        }
+        m.insert(k, v);
+        Some(v)
+    }
+}
+
+#[cfg(all(test, gpu_vulkan))]
+mod seen_views_tests {
+    use super::super::desc::Tsharp;
+    use super::*;
+    use ash::vk::Handle;
+
+    /// `n` entries naming `images` textures, some of them read as a 2D array, some with other LOD
+    /// counter bits than before (the same view: `images::view_key`).
+    fn entries(n: usize, images: usize) -> Vec<(Tsharp, Option<hal::ViewDim>, u64)> {
+        let mut x = 0x2026_1230u64;
+        let mut next = || {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            x >> 33
+        };
+        (0..n)
+            .map(|k| {
+                let i = if k < images { k as u64 } else { next() % images as u64 };
+                let array = i % 7 == 0;
+                let t = Tsharp::decode(&[0x40_0000 + 0x100 * i as u32, 71 << 20 | 3 << 30, 0x1ff | 0x7ff << 14, 9 << 28 | 0xfac, 0, 11 << 4, (next() & 0xff) as u32, 0]);
+                (t, array.then_some(hal::ViewDim::D2Array), i + 1)
+            })
+            .collect()
+    }
+
+    fn walk(raw: bool, tables: &[Vec<(Tsharp, Option<hal::ViewDim>, u64)>]) -> (Vec<u64>, usize) {
+        let (mut seen, mut found, mut out) = (SeenViews::of(raw), 0, Vec::new());
+        for t in tables {
+            for (t2, want, id) in t {
+                out.push(seen.view(t2, *want, t.len(), || { found += 1; Some(hal::ImageView::from_raw(*id)) }).unwrap().as_raw());
+            }
+        }
+        (out, found)
+    }
+
+    #[test]
+    fn a_table_entry_finds_its_own_view_by_the_words_of_its_descriptor() {
+        let tables: Vec<_> = entries(330, 120).chunks(16).map(|c| c.to_vec()).collect();
+        let want: Vec<u64> = tables.iter().flatten().map(|e| e.2).collect();
+        let (whole, raw) = (walk(false, &tables), walk(true, &tables));
+        assert!(whole.0 == want && raw.0 == want);
+        assert_eq!(raw.1, 120, "each texture looked up once, whatever its LOD counter");
+        // Another dimension of the same texture is another view; a view not found is not kept.
+        let t = tables[0][1].0;
+        let mut seen = SeenViews::of(true);
+        assert_eq!(seen.view(&t, None, 1, || None), None);
+        assert_eq!(seen.view(&t, None, 1, || Some(hal::ImageView::from_raw(1))).unwrap().as_raw(), 1);
+        assert_eq!(seen.view(&t, Some(hal::ViewDim::D2Array), 1, || Some(hal::ImageView::from_raw(2))).unwrap().as_raw(), 2);
+        assert_eq!(seen.view(&t, None, 1, || None).unwrap().as_raw(), 1);
+    }
+
+    /// The two keys raced: a long dispatch's tables (330 entries, 120 textures), a draw's (40 of 40)
+    /// and one small table (4 of 4), 24 pairs each in drawn order.
+    #[test]
+    #[ignore = "a race: run alone"]
+    fn seen_views_race() {
+        let mut lot = 0x1230u64;
+        for (n, images, chunk, rounds) in [(330, 120, 16, 2_000), (40, 40, 40, 20_000), (4, 4, 4, 200_000)] {
+            let tables: Vec<_> = entries(n, images).chunks(chunk).map(|c| c.to_vec()).collect();
+            let (mut faster, mut all) = (0, [Vec::new(), Vec::new()]);
+            for _ in 0..24 {
+                lot = lot.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+                let mut t = [0.0; 2];
+                for k in if lot >> 63 == 0 { [0, 1] } else { [1, 0] } {
+                    let at = std::time::Instant::now();
+                    for _ in 0..rounds {
+                        std::hint::black_box(walk(k == 1, std::hint::black_box(&tables)));
+                    }
+                    t[k] = at.elapsed().as_secs_f64() * 1e9 / (rounds * n) as f64;
+                    all[k].push(t[k]);
+                }
+                faster += (t[1] < t[0]) as u32;
+            }
+            all.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+            eprintln!("SEEN {n} entries of {images} textures: whole {:.1} ns an entry, raw {:.1} (medians), raw faster in {faster} of 24", all[0][12], all[1][12]);
+        }
+    }
+}
 
 /// An image table's bindings from this thread's memos (`faces`: a table of cubes as 2D arrays,
 /// `BindingKind::CubeFacesArray`), its images added to `images` (once a command: `seen`); None
 /// when one is not there. An entry of other samples than the declaration stays the dummy, as in
 /// the locked lookup (`images::table_entry_bound`).
-fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, count: u32, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews) -> Option<Vec<hal::ImageBinding>> {
+fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, count: u32, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews, spare: &mut Vec<Vec<hal::ImageBinding>>) -> Option<Vec<hal::ImageBinding>> {
     let (dim, class) = spec_image(spec, i)?;
     let dim = if faces { rdna::translate::ImageDim::D2Array } else { dim };
     let none = hal::image_binding(super::images::dummy_hit((dim, class))?);
-    let mut infos = vec![none; count as usize];
+    let mut infos = spare.pop().unwrap_or_default();
+    infos.clear();
+    infos.resize(count as usize, none);
     for (info, t) in infos.iter_mut().zip(entries) {
         if let Some(t) = t.as_ref().filter(|t| super::images::table_entry_bound(t, dim)) {
             let want = table_view_dim(dim, t);
-            let view = match seen.get(&(*t, want)) {
-                Some(&v) => v,
-                None => {
-                    let (view, image) = super::images::view_hit(t, want, frame)?;
-                    images.push(image);
-                    seen.insert((*t, want), view);
-                    view
-                }
+            let view = seen.view(t, want, entries.len(), || {
+                let (view, image) = super::images::view_hit(t, want, frame)?;
+                images.push(image);
+                Some(view)
+            });
+            let Some(view) = view else {
+                keep_array(spare, infos);
+                return None;
             };
             *info = hal::image_binding(view);
         }
@@ -10569,6 +10894,9 @@ struct Bound {
     /// Image arrays: image tables (sampled), storage images bound per mip
     /// level.
     img_arrays: Vec<(u32, hal::DescKind, Vec<hal::ImageBinding>)>,
+    /// Lists of image arrays bound before, for the next ones (at most `SPARE_ARRAYS`): some 3,600
+    /// new ones a frame in GTA VI.
+    spare_arrays: Vec<Vec<hal::ImageBinding>>,
     /// Guest ranges the stage writes.
     writes: Vec<(u64, u64)>,
     /// Guest ranges its buffer bindings only read (unbounded pointers to
@@ -10658,6 +10986,57 @@ fn a_stage_bound_in_parts_keeps_the_order_of_its_bindings() {
         assert!(parts.image_keys() == whole.image_keys());
         parts.clear_images();
         assert!(parts.imgs.is_empty() && parts.img_arrays.is_empty());
+        // Its arrays' lists are kept for the next ones, no more than so many and none too long.
+        assert_eq!(parts.spare_arrays.len(), bindings.len().min(SPARE_ARRAYS));
+        for n in 0..2 * SPARE_ARRAYS {
+            parts.img_arrays.push((n as u32, hal::DescKind::SampledImage, vec![info(); 4]));
+        }
+        parts.clear_images();
+        assert_eq!(parts.spare_arrays.len(), SPARE_ARRAYS);
+        whole.clear_images();
+        whole.spare_arrays.clear();
+        whole.img_arrays.push((0, hal::DescKind::SampledImage, Vec::with_capacity(SPARE_LEN + 1)));
+        whole.clear_images();
+        assert!(whole.spare_arrays.is_empty() && whole.img_arrays.is_empty());
+    }
+}
+
+/// Race: the bindings of a stage's 16 tables in new lists and in those of the stage before.
+#[test]
+#[ignore = "a race of two ways, for the numbers; run alone"]
+fn race_of_new_and_kept_binding_lists() {
+    let none = hal::image_binding(hal::ImageView::default());
+    let mut lot = 0x1232u64;
+    for len in [16usize, 64] {
+        let (mut faster, mut all) = (0, [Vec::new(), Vec::new()]);
+        for _ in 0..24 {
+            lot = lot.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            let mut took = [0.0; 2];
+            for way in if lot >> 63 == 0 { [0, 1] } else { [1, 0] } {
+                let mut b = Bound::default();
+                let at = std::time::Instant::now();
+                for _ in 0..20_000 {
+                    for n in 0..16 {
+                        let l = if way == 0 {
+                            vec![none; std::hint::black_box(len)]
+                        } else {
+                            let mut l = b.spare_arrays.pop().unwrap_or_default();
+                            l.clear();
+                            l.resize(std::hint::black_box(len), none);
+                            l
+                        };
+                        b.img_arrays.push((n, hal::DescKind::SampledImage, l));
+                    }
+                    std::hint::black_box(&b.img_arrays);
+                    if way == 0 { b.img_arrays.clear() } else { b.clear_arrays() }
+                }
+                took[way] = at.elapsed().as_nanos() as f64 / 320_000.0;
+                all[way].push(took[way]);
+            }
+            faster += (took[1] < took[0]) as u32;
+        }
+        all.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+        println!("RACE bindings, {len} entries: new list {:.0} ns a table, kept {:.0} (medians), kept faster in {faster} of 24", all[0][12], all[1][12]);
     }
 }
 
@@ -10674,11 +11053,30 @@ pub fn bind_split_line() -> String {
 
 type ImageKeys = (Vec<(u32, hal::DescKind, [u64; 3])>, Vec<(u32, hal::DescKind, Vec<[u64; 3]>)>, [Vec<hal::Image>; 3], usize);
 
+/// Lists a `Bound` keeps for its next image arrays, and the longest one kept (a table that has not
+/// grown binds 64).
+const SPARE_ARRAYS: usize = 32;
+const SPARE_LEN: usize = 256;
+
+/// Keeps `list` for a later image array, unless there are enough or it is too long.
+fn keep_array(spare: &mut Vec<Vec<hal::ImageBinding>>, list: Vec<hal::ImageBinding>) {
+    if spare.len() < SPARE_ARRAYS && list.capacity() <= SPARE_LEN {
+        spare.push(list);
+    }
+}
+
 impl Bound {
+    /// Forgets its image arrays, whose lists serve the next ones.
+    fn clear_arrays(&mut self) {
+        for e in self.img_arrays.drain(..) {
+            keep_array(&mut self.spare_arrays, e.2);
+        }
+    }
+
     /// Forgets the images and samplers bound so far.
     fn clear_images(&mut self) {
         self.imgs.clear();
-        self.img_arrays.clear();
+        self.clear_arrays();
         self.images.clear();
         self.stored.clear();
         self.linear_stores.clear();
@@ -11135,7 +11533,7 @@ fn own_waits_line(flips: u64) -> String {
 
 /// The status line for indirect draws' arguments (`ARGS_ON_GPU`, `ARGS_REFUSED`).
 pub fn draw_args_line() -> String {
-    format!("    indirect records read from producer buffers: {}\n", ARGS_BUFFER_RECORDS.load(Ordering::Relaxed)) + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}; for a CPU write to come, of an earlier batch / the recording one {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), ARGS_CPU_WRITE.each_ref().map(|c| c.load(Ordering::Relaxed)), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
+    format!("    indirect records read from producer buffers: {}; with `tune draw_args_buffer` 2 not, as another queue wrote them / no import / a shadow / a CPU write to come / imports changed: {:?}\n", ARGS_BUFFER_RECORDS.load(Ordering::Relaxed), ARGS_BUFFER_REFUSED.each_ref().map(|c| c.load(Ordering::Relaxed))) + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}; for a CPU write to come, of an earlier batch / the recording one {:?}), triangles the program culls {:?}; records the CPU read naming a base vertex no register takes: {}, a first instance: {}; base vertices put into the program's register: {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), ARGS_CPU_WRITE.each_ref().map(|c| c.load(Ordering::Relaxed)), pair(&ARGS_REFUSED[5]), super::cp::FIRSTS_UNTAKEN[0].load(Ordering::Relaxed), super::cp::FIRSTS_UNTAKEN[1].load(Ordering::Relaxed), super::cp::BASE_WORDS.load(Ordering::Relaxed))
 }
 
 fn flush_for_line(flips: u64) -> String {
@@ -12028,6 +12426,32 @@ fn shadow_min() -> u64 {
     super::tune::shadow_min()
 }
 
+/// Written buffers bound in guest memory in place of a shadow because their program may read them
+/// back through the page table (`tune own_in_place`).
+pub(super) static OWN_IN_PLACE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a program's written buffers go without shadows (`tune own_in_place` at `mode`):
+/// `reaches`: it reads guest memory through the page table; `picks`: one of its buffers has a V#
+/// only known when it runs.
+fn writes_in_place(mode: u64, reaches: bool, picks: bool) -> bool {
+    reaches && match mode {
+        0 => false,
+        1 => picks,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_program_that_picks_a_buffer_as_it_runs_writes_its_own_in_place() {
+    // (Yotei's hair program: it picks the buffer it has just written.)
+    assert!(writes_in_place(1, true, true));
+    assert!(!writes_in_place(1, true, false), "a program that only follows pointers keeps its shadows");
+    assert!(writes_in_place(2, true, false), "unless asked for all");
+    assert!(!writes_in_place(2, false, true) && !writes_in_place(1, false, true), "nothing read through the table");
+    assert!(!writes_in_place(0, true, true), "off");
+}
+
 /// `DS_GPU_SHADOW_MERGE=0` copies whole shadows back (the earlier behaviour,
 /// for A/B comparisons) instead of only the dwords a dispatch changed.
 fn shadow_merge() -> bool {
@@ -12655,6 +13079,18 @@ fn reloads_in_stream() -> bool {
 }
 
 pub(super) static ARGS_BUFFER_RECORDS: AtomicU64 = AtomicU64::new(0);
+/// Records outside the mirror the CPU had to wait for with `tune draw_args_buffer` 2, by why: not
+/// written by this queue's own open or running work, no import holds them, a shadow does not vouch
+/// for them, a CPU write is to come, the imports changed meanwhile.
+pub(super) static ARGS_BUFFER_REFUSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether shadow `s` leaves the record at [a, a + n) in `at`, the import the draw would read it
+/// from: one that holds it whole and untainted, merged into that very buffer, or none of it.
+fn shadow_vouches(s: &Shadow, a: u64, n: u64, at: (hal::Buffer, u64)) -> bool {
+    a >= s.guest + s.range || s.guest >= a + n
+        || !s.tainted && s.guest + s.bias <= a && a + n <= s.guest + s.bias + s.size.min(s.range - s.bias)
+            && s.host == at.0 && s.host_off + a - s.guest == at.1
+}
 
 fn args_on_gpu() -> bool {
     super::tune::draw_args_gpu() && (args_in_place() || super::fe2::on() && super::resident::mirror_address() != 0) && !verify::enabled() && !sync_mode() && !DEVICE_LOST.load(Ordering::Relaxed)
@@ -12671,17 +13107,17 @@ fn args_reach(a: u64, n: u64) -> bool {
     a % 4 == 0 && !super::homes::overlaps(a, n) && if args_in_place() { span(a, n).is_some_and(|(_, s, e)| s <= a && a + n <= e) } else { super::fe2::in_span(a, n) }
 }
 
-/// Plain records wholly outside the mirror, with no wrap or partial overlap.
-fn buffer_args_range(a: u64, n: u64) -> bool {
-    n == 16 && a >= 1 << 16 && a % 4 == 0
+/// Records (plain; `indexed`: those too) wholly outside the mirror, with no wrap or partial overlap.
+fn buffer_args_range(a: u64, n: u64, indexed: bool) -> bool {
+    (n == 16 || indexed && n == 20) && a >= 1 << 16 && a % 4 == 0
         && a.checked_add(n).is_some_and(|end| end <= super::resident::MIRROR_BASE || a >= super::resident::MIRROR_END)
 }
 
 /// No import is created here: the producer must already have bound this exact range. The
 /// caller either only compares it, or holds OpenGen until its consumer batch has submitted.
-fn existing_args_import(a: u64) -> Option<(hal::Buffer, u64)> {
-    if super::homes::overlaps(a, 16) { return None; }
-    spans_read().iter().find(|s| s.valid && s.start <= a && a + 16 <= s.end).map(|s| (s.buffer, a - s.start))
+fn existing_args_import(a: u64, n: u64) -> Option<(hal::Buffer, u64)> {
+    if super::homes::overlaps(a, n) { return None; }
+    spans_read().iter().find(|s| s.valid && s.start <= a && a + n <= s.end).map(|s| (s.buffer, a - s.start))
 }
 
 /// The pipeline of `rdna::kernels::draw_args`.
@@ -14372,8 +14808,16 @@ mod span_lookup_tests {
         assert_eq!(u.get((g0, 0), a + 0x1000, a + 0x3000), None);
         assert_eq!(u.get((g0, 1), a + 0x1000, a + 0x9000), None);
         // A mapping change elsewhere leaves them; one inside the range asked about does not.
-        let g1 = crate::mem::note_change_for_test(a + 0x4000_0000, a + 0x4001_0000);
-        assert_eq!(u.get((g1, 0), a + 0x1000, a + 0x9000), Some(Some(a + 0x3000)), "a change elsewhere");
+        // (Other tests note changes at the same time. More of them than the list keeps, and the range
+        // is forgotten, as it must be: asked again then. A get that never holds fails every time.)
+        let held = (0..200).any(|_| {
+            let g = crate::mem::MAP_GEN.load(Ordering::SeqCst);
+            u.put((g, 0), a + 0x1000, a + 0x9000, asked, Some(a + 0x3000));
+            let g1 = crate::mem::note_change_for_test(a + 0x4000_0000, a + 0x4001_0000);
+            assert_ne!(g, g1, "the change was noted");
+            u.get((g1, 0), a + 0x1000, a + 0x9000) == Some(Some(a + 0x3000))
+        });
+        assert!(held, "a change elsewhere");
         let g2 = crate::mem::note_change_for_test(a + 0x80_0000, a + 0x81_0000);
         assert_eq!(u.get((g2, 0), a + 0x1000, a + 0x9000), None, "a change in the range asked about");
         for i in 0..2 * Unmappable::LEN as u64 {
@@ -16272,11 +16716,12 @@ fn pending_for(keys: &[super::images::ImageKey]) -> bool {
 /// Clear color of a DCC fast-clear code (gfx10: 00 -> 0000, 40 -> 0001,
 /// 80 -> 1110, C0 -> 1111, RGBA; 20 -> the CLEAR_WORD registers; FF:
 /// uncompressed, nothing to clear). Codes from Mesa radeonsi si_clear.c and ac_descriptors.h.
-/// 10 is not a register clear there: GFX9_DCC_CLEAR_SINGLE, each block's colour its first texel
-/// (radv_meta_clear.c `radv_clear_dcc_comp_to_single`; radeonsi never uses it on gfx10). It is
-/// still taken from the registers here, which radv also sets to that colour, until a target's
-/// case is known: `single_register_check` counts where a recognised pass's colour differs; for
-/// textures `tune single_clears` takes the pass's colour (`Images::single_colour`).
+/// 10 is not a register clear there: GFX9_DCC_CLEAR_SINGLE, each 256-byte block's colour its own
+/// first texel, no register asked (radv_meta_clear.c `radv_clear_dcc_comp_to_single`, which leaves
+/// the registers alone; radeonsi never uses it on gfx10). For it `words` are the texel a
+/// recognised pass stored there (`block_pass_colour`), and the registers only where no such pass
+/// is known (Unreal sets them to that colour too); for textures `tune single_clears` takes the
+/// pass's colour (`Images::single_colour`).
 fn dcc_clear_color(code: u32, format: hal::Format, words: [u32; 2]) -> Result<Option<hal::ClearColor>, String> {
     let f = |rgb, alpha| Some(super::images::clear_ones(format, rgb, alpha));
     match code {
@@ -16285,10 +16730,10 @@ fn dcc_clear_color(code: u32, format: hal::Format, words: [u32; 2]) -> Result<Op
         0x80 => Ok(f(true, false)),
         0xC0 => Ok(f(true, true)),
         0xFF => Ok(None),
-        // 0x10: a clear to one colour whose first texel also lies in each block of the surface. The
-        // registers hold that colour, so it is taken from them as for 0x20. Unreal clears its decal
-        // targets so ("nothing painted" is no colour the other codes have); one left out keeps what
-        // its memory held before.
+        // 0x10: a clear to one colour, which lies in the first texel of each block of the surface;
+        // the caller gives it (`single_target_words`), or the registers. Unreal clears its decal
+        // targets so, with the registers at that colour too ("nothing painted" is no colour the
+        // other codes have); one left out keeps what its memory held before.
         0x10 | 0x20 => super::images::clear_word_color(format, words).map(Some).ok_or_else(|| format!("DCC clear-register code for {format:?} not supported")),
         c => Err(format!("DCC code {c:#x} not supported")),
     }
@@ -16453,6 +16898,8 @@ struct Slot {
     /// The SGPR data rings (RING_SEG each): system memory and video memory
     /// (allocated when `tune ring_vram` first chooses it).
     rings: [Option<(hal::Buffer, *mut u8)>; 2],
+    /// Bytes of the one in system memory (`segreserve::take_ring`).
+    ring_bytes: u64,
     /// Front end 2's write-back counters copied before and after each of
     /// the batch's write-backs (`seg_stamps`; WB_COUNTS records, made on
     /// first use).
@@ -16900,11 +17347,11 @@ impl Slot {
             };
             // SGPR data in system memory: a copy in video memory, read by
             // every invocation, made no measurable difference (`tune ring_vram`).
-            let (ring, _mem, ring_ptr) = super::segreserve::take(super::segreserve::RINGS)?;
+            let (ring, ring_ptr, ring_bytes) = super::segreserve::take_ring()?;
             SLOT_MEM[0].fetch_add(1, Ordering::Relaxed);
-            SLOT_MEM[5].fetch_add(RING_SEG, Ordering::Relaxed);
+            SLOT_MEM[5].fetch_add(ring_bytes, Ordering::Relaxed);
             if ringcheck::fill() {
-                for k in 0..RING_SEG / 8 {
+                for k in 0..ring_bytes / 8 {
                     unsafe { (::platform::guestspace::host(ring_ptr as u64) as *mut u64).add(k as usize).write(ringcheck::FILL + 8 * k) };
                 }
             }
@@ -16934,6 +17381,7 @@ impl Slot {
                     hal::QueryPool::default()
                 },
                 rings: [Some((ring, ring_ptr)), None],
+                ring_bytes,
                 wb_counts: None,
                 snap: None,
                 snap_full: Vec::new(),
@@ -17176,6 +17624,8 @@ struct BlockPass {
     bytes: u64,
     element: Vec<u8>,
     program: u64,
+    /// The flip at which it last stored there.
+    flip: u64,
 }
 
 static BLOCK_PASSES: Mutex<Vec<BlockPass>> = Mutex::new(Vec::new());
@@ -17189,12 +17639,13 @@ fn block_pass_at(base: u64) -> bool {
 
 /// Notes a block-origin pass (diagnosis: once per program and range, logged).
 fn note_block_pass(name: &str, program: u64, base: u64, bytes: u64, element: Vec<u8>) {
+    let flip = super::FRAMES.load(Ordering::Relaxed);
     let mut g = BLOCK_PASSES.lock();
     let at = g.iter().position(|b| b.base == base);
     let new = match at {
         Some(i) => {
             let new = g[i].program != program || g[i].bytes != bytes;
-            g[i] = BlockPass { base, bytes, element: element.clone(), program };
+            g[i] = BlockPass { base, bytes, element: element.clone(), program, flip };
             new
         }
         None => {
@@ -17202,7 +17653,7 @@ fn note_block_pass(name: &str, program: u64, base: u64, bytes: u64, element: Vec
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let i = NEXT.fetch_add(1, Ordering::Relaxed) as usize % BLOCK_PASS_BASES.len();
             BLOCK_PASS_BASES[i].store(base, Ordering::Relaxed);
-            let b = BlockPass { base, bytes, element: element.clone(), program };
+            let b = BlockPass { base, bytes, element: element.clone(), program, flip };
             if i < g.len() {
                 g[i] = b;
             } else {
@@ -17254,13 +17705,100 @@ fn note_single_reads(textures: &[((u64, u64), super::desc::Tsharp)]) {
     }
 }
 
-/// A target's fast clear by key 0x10 (its colour from the registers, `dcc_clear_color`) against
-/// the colour a recognised pass stored at its block origins, where one did: counted, and named
-/// once per image where they differ.
+/// The clear words of a target `bytes` long at `base`, of `texel`-byte texels, whose keys all say
+/// 0x10: the texel that a recognised pass stored at the start of every block of it. None: no such
+/// pass, one that does not reach every block, or an element that is not one texel.
+fn block_pass_colour(passes: &[BlockPass], base: u64, bytes: u64, texel: u32) -> Option<([u32; 2], u64)> {
+    let p = passes.iter().find(|p| p.base == base && p.bytes >= bytes)?;
+    Some((super::images::single_texel(&p.element, texel)?, p.flip))
+}
+
+/// Target clears that took a pass's colour, by the pass's age in flips: [this flip's or the one
+/// before, up to 8, older], and the oldest. (An old one may stand for a store since then by a
+/// program not recognised: nothing goes by the age, it is only counted.)
+static SINGLE_AGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn note_single_age(age: u64) {
+    SINGLE_AGES[match age { 0..=1 => 0, 2..=8 => 1, _ => 2 }].fetch_add(1, Ordering::Relaxed);
+    SINGLE_AGES[3].fetch_max(age, Ordering::Relaxed);
+}
+
+/// The colour that key 0x10 means for target `k` (`tune single_targets`). Ghost of Yotei fills its
+/// motion image so with "not a number" (work the motion out from the camera) and leaves the
+/// registers at 0 (nothing moves): from the registers everything that stands still kept the
+/// picture before while the camera turned, torn posts and ghosts (2026-12-30).
+fn single_target_words(k: &super::images::ImageKey, words: [u32; 2]) -> [u32; 2] {
+    if !super::tune::single_targets() || k.layers != 1 || k.levels != 1 {
+        return words;
+    }
+    let texel = super::images::texel_bytes(k.format);
+    let bytes = k.width as u64 * k.height as u64 * k.samples.max(1) as u64 * texel as u64;
+    let found = block_pass_colour(&BLOCK_PASSES.lock(), k.base, bytes, texel);
+    let Some((colour, at)) = found else { return words };
+    note_single_age(super::FRAMES.load(Ordering::Relaxed).saturating_sub(at));
+    colour
+}
+
+#[cfg(test)]
+#[test]
+fn a_target_whose_keys_name_the_first_texel_takes_the_passes_colour() {
+    // A 1920x1080 motion image of two half floats, "not a number" at the start of every block.
+    let (base, bytes) = (0x50_59da_0000, 1920 * 1080 * 4);
+    let nan = vec![0, 0x7e, 0, 0x7e];
+    let pass = |base, bytes, element: &Vec<u8>| BlockPass { base, bytes, element: element.clone(), program: 1, flip: 0 };
+    let whole = [pass(base, 0x87_0000, &nan)];
+    assert_eq!(block_pass_colour(&whole, base, bytes, 4), Some(([0x7e00_7e00, 0], 0)));
+    let c = dcc_clear_color(0x10, hal::Format::R16G16_SFLOAT, [0x7e00_7e00, 0]).unwrap().unwrap();
+    assert!(matches!(c, hal::ClearColor::Float(f) if f[0].is_nan() && f[1].is_nan()));
+    // Another image, a pass over a part of it, another texel size, no pass: the registers.
+    assert_eq!(block_pass_colour(&whole, base + 0x1_0000, bytes, 4), None);
+    assert_eq!(block_pass_colour(&[pass(base, bytes - 256, &nan)], base, bytes, 4), None);
+    assert_eq!(block_pass_colour(&whole, base, bytes, 8), None);
+    assert_eq!(block_pass_colour(&[], base, bytes, 4), None);
+    // The element is bits, stored through whatever format the pass took (32_UINT here): the
+    // target's own format reads them.
+    let red = [pass(base, bytes, &vec![0xff, 0, 0, 0xff])];
+    let colour = |f: hal::Format| dcc_clear_color(0x10, f, block_pass_colour(&red, base, bytes, super::images::texel_bytes(f)).unwrap().0);
+    assert_eq!(colour(hal::Format::R8G8B8A8_UNORM), Ok(Some(hal::ClearColor::Float([1.0, 0.0, 0.0, 1.0]))));
+    assert_eq!(colour(hal::Format::B8G8R8A8_UNORM), Ok(Some(hal::ClearColor::Float([0.0, 0.0, 1.0, 1.0]))));
+    assert_eq!(colour(hal::Format::R32_UINT), Ok(Some(hal::ClearColor::Uint([0xff00_00ff, 0, 0, 0]))));
+}
+
+/// The choice for a target itself: the same however often it is asked (a draw, then the eliminate
+/// step, which clears through the same place), the registers for an image of several layers or
+/// levels and for one larger than what the pass stored over.
+#[cfg(test)]
+#[test]
+fn a_targets_first_texel_colour_is_chosen_the_same_at_every_clear() {
+    use super::images::ImageKey;
+    let base = 0x7b_1000_0000u64;
+    let k = ImageKey { base, format: hal::Format::R16G16_SFLOAT, width: 256, height: 128, layers: 1, levels: 1, ty3d: false, cube: false, samples: 1 };
+    let (regs, nan) = ([0u32, 0], [0x7e00_7e00u32, 0]);
+    assert_eq!(single_target_words(&k, regs), regs, "no pass seen");
+    note_block_pass("test", 1, base, 256 * 128 * 4, vec![0, 0x7e, 0, 0x7e]);
+    assert_eq!([single_target_words(&k, regs), single_target_words(&k, regs)], [nan, nan]);
+    for other in [ImageKey { layers: 2, ..k }, ImageKey { levels: 2, ..k }, ImageKey { height: 256, ..k }, ImageKey { samples: 4, ..k }, ImageKey { base: base + 0x1_0000, ..k }] {
+        assert_eq!(single_target_words(&other, regs), regs, "{other:?}");
+    }
+    // Another colour stored there later is the one that counts.
+    note_block_pass("test", 1, base, 256 * 128 * 4, vec![0, 0x3c, 0, 0]);
+    assert_eq!(single_target_words(&k, regs), [0x3c00, 0]);
+}
+
+/// A target's fast clear by key 0x10: the registers' colour against the one a recognised pass
+/// stored at its block origins, where one did: counted, and named once per image where they differ
+/// (the pass's is taken: `single_target_words`).
 fn single_register_check(k: &super::images::ImageKey, words: [u32; 2]) {
     let element = BLOCK_PASSES.lock().iter().find(|b| b.base == k.base).map(|b| b.element.clone());
     let Some(element) = element else {
         SINGLE_OTHER[2].fetch_add(1, Ordering::Relaxed);
+        static NAMED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        let mut s = NAMED.lock();
+        if s.len() < 32 && !s.contains(&k.base) {
+            s.push(k.base);
+            drop(s);
+            crate::info!("gpu: target {:#x} {}x{} {:?} cleared by DCC key 0x10 with no pass seen that stored its colour: the registers' {:?} taken", k.base, k.width, k.height, k.format, super::images::clear_word_color(k.format, words));
+        }
         return;
     };
     let pass = super::images::single_texel(&element, super::images::texel_bytes(k.format)).and_then(|t| super::images::clear_word_color(k.format, t));
@@ -17273,7 +17811,7 @@ fn single_register_check(k: &super::images::ImageKey, words: [u32; 2]) {
         if s.len() < 16 && !s.contains(&k.base) {
             s.push(k.base);
             drop(s);
-            crate::info!("gpu: target {:#x} {}x{} {:?} cleared by DCC key 0x10 to the registers' {regs:?}; its block origins hold {pass:?} (element {element:02x?})", k.base, k.width, k.height, k.format);
+            crate::info!("gpu: target {:#x} {}x{} {:?} cleared by DCC key 0x10: the registers hold {regs:?}, its block origins {pass:?} (element {element:02x?})", k.base, k.width, k.height, k.format);
         }
     }
 }
@@ -17296,8 +17834,8 @@ fn single_clears_line() -> String {
         return String::new();
     }
     format!(
-        "    single-colour DCC (`tune single_clears` {}): {} cleared (settled), {} cleared where the reload stood, {} reloaded as the colour no longer held, {} logged only, {} refused ({}), {} dropped with their held stretch, {} not settled (image replaced before the commit); {} images learned with single-colour keys; target clears by key 0x10 against a pass's colour: {} same, {} differ, {} with no pass\n",
-        super::tune::single_clears(), r[0], r[6], r[7], r[1], r[2], SINGLE_REFUSED.lock().iter().map(|(w, n)| format!("{n} {w}")).collect::<Vec<_>>().join(", "), r[4], r[5], r[3], o[0], o[1], o[2]
+        "    single-colour DCC (`tune single_clears` {}): {} cleared (settled), {} cleared where the reload stood, {} reloaded as the colour no longer held, {} logged only, {} refused ({}), {} dropped with their held stretch, {} not settled (image replaced before the commit); {} images learned with single-colour keys; target clears by key 0x10 against a pass's colour: {} same, {} differ, {} with no pass; the pass's taken {} times from the last flip, {} up to 8 old, {} older (oldest {})\n",
+        super::tune::single_clears(), r[0], r[6], r[7], r[1], r[2], SINGLE_REFUSED.lock().iter().map(|(w, n)| format!("{n} {w}")).collect::<Vec<_>>().join(", "), r[4], r[5], r[3], o[0], o[1], o[2], SINGLE_AGES[0].load(Ordering::Relaxed), SINGLE_AGES[1].load(Ordering::Relaxed), SINGLE_AGES[2].load(Ordering::Relaxed), SINGLE_AGES[3].load(Ordering::Relaxed)
     )
 }
 
@@ -20607,7 +21145,11 @@ pub struct Exec {
     /// Where those records are written (`ARGS_SLOTS` of them, used in turn) and its address.
     args_buf: Option<(hal::Buffer, u64)>,
     /// A producer-owned import candidate, rechecked inside the draw's OpenGen work scope.
-    buffer_args: Option<(u64, u64)>,
+    /// (Address, bytes, `SPAN_GEN`.)
+    buffer_args: Option<(u64, u64, u64)>,
+    /// The shadows of this queue's batches handed over and still running, by batch: what
+    /// `args_pending` asks of a producer that is no longer open.
+    shadows_left: Vec<(u64, Shadow)>,
     args_next: u64,
     /// Mirror mode: placements (page ranges) that deferred CP writes not yet
     /// performed write into: the batch is submitted after them, and their
@@ -22395,6 +22937,7 @@ impl Exec {
                 await_next: false,
                 args_buf: None,
                 buffer_args: None,
+                shadows_left: Vec::new(),
                 args_next: 0,
                 mm_cp: Vec::new(),
                 clamp_args: None,
@@ -22839,7 +23382,7 @@ impl Exec {
         if ringcheck::on() && self.ring_used == [0; 2] {
             for (k, r) in self.slots[self.cur].rings.iter().enumerate() {
                 if let Some((_, ptr)) = *r {
-                    ringcheck::begin(ptr, ring_seg(k));
+                    ringcheck::begin(ptr, self.ring_seg(k));
                 }
             }
         }
@@ -22952,6 +23495,7 @@ impl Exec {
         if profiling() {
             *SUBMIT_WHY.lock().get_or_insert_with(HashMap::new).entry((self.name.clone(), why)).or_default() += 1;
         }
+        let left = if !self.deferred && !self.held && super::tune::draw_args_buffer() > 1 { self.resident.clone() } else { Vec::new() };
         if let Err(e) = self.flush_resident(None) {
             self.report(format!("shadow write-back: {e}"));
         }
@@ -23332,6 +23876,11 @@ impl Exec {
         super::precache::invalidate_ranges_except(&writes, &std::mem::take(&mut self.shared_kept));
         st.mark(9);
         self.inflight.insert_all(seq, &writes);
+        if !left.is_empty() || !self.shadows_left.is_empty() {
+            let done = done_seq();
+            self.shadows_left.retain(|s| s.0 > done);
+            self.shadows_left.extend(left.into_iter().map(|s| (seq, s)));
+        }
         st.mark(10);
         self.own_gen += 1;
         self.clean_evict(writes.iter());
@@ -23914,7 +24463,8 @@ impl Exec {
             if ls.always {
                 return true;
             }
-            let (keep, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes);
+            LINEAR_ASKED.fetch_add(1, Ordering::Relaxed);
+            let (keep, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes, super::tune::linear_memory());
             if found {
                 crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}): the CPU writes its memory; written back to guest memory after the batches storing to it from now on", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch);
             }
@@ -25936,7 +26486,7 @@ impl Exec {
         }
         b.bufs.clear();
         b.imgs.clear();
-        b.img_arrays.clear();
+        b.clear_arrays();
         b.writes.clear();
         b.reads.clear();
         b.gds = false;
@@ -26576,7 +27126,7 @@ impl Exec {
                         (true, false) => &[(0x00, 0x20)],
                         (false, _) => &[(0x00, 0x00), (0x40, 0x40), (0x80, 0x80), (0xC0, 0xC0), (0x10, 0x10), (0x20, 0x20)],
                     };
-                    codes.iter().filter_map(|&(c, dcc)| dcc_clear_color(dcc, g.key.format, g.clear).ok().flatten().map(|value| (0xFF, c, ClearAttachment::Color { index: 0, value }))).collect()
+                    codes.iter().filter_map(|&(c, dcc)| dcc_clear_color(dcc, g.key.format, if dcc == 0x10 { single_target_words(&g.key, g.clear) } else { g.clear }).ok().flatten().map(|value| (0xFF, c, ClearAttachment::Color { index: 0, value }))).collect()
                 }
             })
             .collect();
@@ -27000,10 +27550,12 @@ impl Exec {
                     }
                     (false, x) => x,
                 };
+                let mut words = c.clear;
                 if code == 0x10 {
                     single_register_check(&k, c.clear);
+                    words = single_target_words(&k, c.clear);
                 }
-                match dcc_clear_color(code, k.format, c.clear) {
+                match dcc_clear_color(code, k.format, words) {
                     Ok(Some(color)) => {
                         self.begin();
                         if !self.recording {
@@ -28053,26 +28605,46 @@ impl Exec {
     /// GPU work, and the draw may take them on the GPU.
     pub fn args_pending(&mut self, a: u64, n: u64) -> bool {
         self.buffer_args = None;
-        // Only our open producer is admitted here. submit_for publishes its resident shadows
+        // Only our own producer is admitted here. submit_for publishes its resident shadows
         // into the same imported buffer, with the usual barrier and queue order; no CPU wait.
-        if cfg!(gpu_vulkan) && super::tune::draw_args_buffer() && args_on_gpu()
-            && buffer_args_range(a, n) && !self.held && !self.past_grow && !self.batch_c && !self.deferred
-            && self.pending.overlaps_any(&[(a, n)]) && !self.cpu_write_to_come_at(a, n).0
+        // (`wide`: also one handed over before that still runs, as the second record of the same
+        // batch finds it: the last work in flight that writes the record has to be this queue's.)
+        let wide = super::tune::draw_args_buffer() > 1;
+        if cfg!(gpu_vulkan) && super::tune::draw_args_buffer() != 0 && args_on_gpu()
+            && buffer_args_range(a, n, wide) && !self.held && !self.past_grow && !self.batch_c && !self.deferred
         {
-            revalidate_spans();
-            let generation = SPAN_GEN.load(Ordering::SeqCst);
-            if let Some((buf, off)) = existing_args_import(a) {
-                // A partially overlapping or tainted shadow cannot vouch for this record.
-                let publishes = self.resident.iter().filter(|s| a < s.guest + s.range && s.guest < a + n)
-                    .all(|s| !s.tainted && s.guest + s.bias <= a && a + n <= s.guest + s.bias + s.size.min(s.range - s.bias)
-                        && s.host == buf && s.host_off + a - s.guest == off);
-                if publishes {
-                    self.submit_for("draw arguments");
-                    if SPAN_GEN.load(Ordering::SeqCst) == generation && !self.cpu_write_to_come_at(a, n).0 {
-                        self.buffer_args = Some((a, generation));
-                        return true;
+            let r = [(a, n)];
+            let open = self.pending.overlaps_any(&r);
+            let latest = if wide { INFLIGHT.latest(&r) } else { None };
+            let ours = open || latest.is_some() && latest == self.inflight.latest(&r, done_seq());
+            // (Nothing writes it any more: the CPU reads it without a wait.)
+            let refused = if !ours && latest.is_none() {
+                None
+            } else if !ours {
+                Some(0)
+            } else if self.cpu_write_to_come_at(a, n).0 {
+                Some(3)
+            } else {
+                revalidate_spans();
+                let generation = SPAN_GEN.load(Ordering::SeqCst);
+                match existing_args_import(a, n) {
+                    None => Some(1),
+                    // A partially overlapping or tainted shadow cannot vouch for this record.
+                    Some(at) if !self.resident.iter().chain(self.shadows_left.iter().map(|s| &s.1)).all(|s| shadow_vouches(s, a, n, at)) => Some(2),
+                    Some(_) => {
+                        if open {
+                            self.submit_for("draw arguments");
+                        }
+                        if SPAN_GEN.load(Ordering::SeqCst) == generation && !self.cpu_write_to_come_at(a, n).0 {
+                            self.buffer_args = Some((a, n, generation));
+                            return true;
+                        }
+                        Some(4)
                     }
                 }
+            };
+            if let Some(k) = refused.filter(|_| wide) {
+                ARGS_BUFFER_REFUSED[k].fetch_add(1, Ordering::Relaxed);
             }
         }
         let r = [(a, n)];
@@ -28118,19 +28690,19 @@ impl Exec {
     }
 
     pub(super) fn buffer_args_for(&self, a: u64) -> bool {
-        self.buffer_args.is_some_and(|(at, _)| a == at)
+        self.buffer_args.is_some_and(|(at, ..)| a == at)
     }
 
     /// Look up only an existing producer import, while draw()'s work generation is published.
     /// Any later remap retires this buffer by the renderer's ordinary generation/fence path,
     /// including submissions inside draw preparation before the argument prologue is recorded.
     fn buffer_args_source(&self, a: u64) -> Option<(hal::Buffer, u64)> {
-        let (at, generation) = self.buffer_args?;
+        let (at, n, generation) = self.buffer_args?;
         revalidate_spans();
-        if at != a || generation != SPAN_GEN.load(Ordering::SeqCst) || self.cpu_write_to_come_at(a, 16).0 {
+        if at != a || generation != SPAN_GEN.load(Ordering::SeqCst) || self.cpu_write_to_come_at(a, n).0 {
             return None;
         }
-        let source = existing_args_import(a)?;
+        let source = existing_args_import(a, n)?;
         (generation == SPAN_GEN.load(Ordering::SeqCst)).then_some(source)
     }
 
@@ -28143,7 +28715,7 @@ impl Exec {
         let bytes = if matches!(kind, rdna::kernels::ARGS_INDEXED | rdna::kernels::ARGS_TRIS_INDEXED) { 20 } else { 16 };
         let unmapped = || format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)");
         let src = if let Some((buf, off)) = source {
-            debug_assert_eq!(kind, rdna::kernels::ARGS_PLAIN);
+            debug_assert!(matches!(kind, rdna::kernels::ARGS_PLAIN | rdna::kernels::ARGS_INDEXED));
             hal::buffer_address(buf) + off
         } else if args_in_place() {
             let (buf, start, _) = span(a, bytes).ok_or_else(unmapped)?;
@@ -30268,6 +30840,11 @@ impl Exec {
         Some((buf, at, bias))
     }
 
+    /// The size of the recording slot's ring `which` (0 system memory, 1 video memory).
+    fn ring_seg(&self, which: usize) -> u64 {
+        if which == 1 { RING_VRAM_SEG } else { self.slots[self.cur].ring_bytes }
+    }
+
     /// Allocates SGPR data space in the current slot's ring segment.
     fn ring_alloc(&mut self, which: usize, bytes: u64) -> Option<u64> {
         self.ring_alloc_at(which, bytes, self.ring_align)
@@ -30275,7 +30852,7 @@ impl Exec {
 
     /// `ring_alloc` at a multiple of `align`.
     fn ring_alloc_at(&mut self, which: usize, bytes: u64, align: u64) -> Option<u64> {
-        let seg = ring_seg(which);
+        let seg = self.ring_seg(which);
         let off = self.ring_used[which].next_multiple_of(align);
         if off + bytes > seg {
             return None;
@@ -30342,7 +30919,7 @@ impl Exec {
         }
         // (The system-memory ring decides: a command goes there when the
         // video-memory one has no room left, `bind_sgpr`.)
-        let others = self.ring_used[0].next_multiple_of(self.ring_align) + ring <= RING_SEG
+        let others = ring_fits(self.ring_used[0], self.ring_align, ring, self.slots[self.cur].ring_bytes)
             && (shadow == 0 || self.shadow_used + shadow <= self.slots[self.cur].shadow_cap || self.shadow_room(self.shadow_used + shadow));
         let pool = (0..6).all(|k| self.pool_use[k] + need[k] <= POOL_LIMITS[k]);
         // (Only the descriptor pool is full: the batch goes on in a further one of its slot.)
@@ -30352,6 +30929,15 @@ impl Exec {
             self.begin();
             if !self.recording {
                 return;
+            }
+            // (The new batch's ring is small and this command alone needs more: a large one, from here
+            // on this slot's. Nothing of the batch names the small one yet.)
+            let s = &mut self.slots[self.cur];
+            if self.ring_used[0] == 0 && s.ring_bytes < RING_SEG && !ring_fits(0, self.ring_align, ring, s.ring_bytes) {
+                if let Some(Ok((b, p, bytes))) = s.rings[0].map(super::segreserve::large_ring) {
+                    SLOT_MEM[5].fetch_add(bytes - s.ring_bytes, Ordering::Relaxed);
+                    (s.rings[0], s.ring_bytes) = (Some((b, p)), bytes);
+                }
             }
         }
         for k in 0..6 {
@@ -31707,6 +32293,8 @@ impl Exec {
         let fx = fixed();
         BIND_PLACE.with(|f| f.set(place_class(if self.deferred { 2 } else if self.acb50 { 3 } else if self.compute_cp { 1 } else { 0 }, self.batch_shaders.len())));
         let mut clk = BindClock::start();
+        // (What it writes it may read back through the page table: written in place.)
+        let mut own_in_place = false;
         {
             // Address-mode translations: the zero page in the address block's
             // header (`Spec::addresses`).
@@ -31751,6 +32339,7 @@ impl Exec {
                         self.flush_resident(Some(&windows))?;
                     }
                 }
+                own_in_place = writes_in_place(super::tune::own_in_place(), reaches && !found.tr.spec.pt_linear, found.tr.plan.resources.iter().any(|r| r.runtime));
                 if !found.tr.spec.pt_linear {
                     note_table_reader(p.addr, &found.tr);
                 }
@@ -32301,7 +32890,11 @@ impl Exec {
                                     let s_off = self.shadow_used.next_multiple_of(256);
                                     let span = s_range.next_multiple_of(256);
                                     let all_scratch = res.written && range <= SCRATCH_BYTES && super::tune::scratch_all();
-                                    let want = !all_scratch && allow_shadow && shadow_writes() && res.written && (alias.is_none() || one.is_some()) && s_range <= super::tune::shadow_max() && (s_atomic || s_range >= shadow_min());
+                                    let shadowed = !all_scratch && allow_shadow && shadow_writes() && res.written && (alias.is_none() || one.is_some()) && s_range <= super::tune::shadow_max() && (s_atomic || s_range >= shadow_min());
+                                    if shadowed && own_in_place {
+                                        OWN_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    let want = shadowed && !own_in_place;
                                     let window = (s_guest, s_range);
                                     // This resource's place in the window.
                                     let sub = (base - s_guest) & !(align - 1);
@@ -32560,7 +33153,7 @@ impl Exec {
             let tables = super::tune::table_views();
             // (A command's tables: each T# looked up once, a table listing the same entries as one
             // before it takes that one's bindings.)
-            let mut seen = SeenViews::default();
+            let mut seen = SeenViews::new();
             let mut done_tables: Vec<(usize, bool, usize)> = Vec::new();
             for (at_b, b) in found.tr.out.bindings.iter().enumerate() {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
@@ -32620,10 +33213,15 @@ impl Exec {
                         done_tables
                             .iter()
                             .find(|&&(j, f, at)| f == faces && bound.img_arrays[at].2.len() == b.count as usize && spec_image(&found.tr.spec, j) == spec_image(&found.tr.spec, i) && matches!(found.resources.get(j), Some(Resolved::ImageTable(e)) if e == entries))
-                            .map(|&(_, _, at)| bound.img_arrays[at].2.clone())
+                            .map(|&(_, _, at)| {
+                                let mut infos = bound.spare_arrays.pop().unwrap_or_default();
+                                infos.clear();
+                                infos.extend_from_slice(&bound.img_arrays[at].2);
+                                infos
+                            })
                             .or_else(|| {
                                 BindClock::mark(&mut clk, 13);
-                                let r = table_hits(&found.tr.spec, i, faces, b.count, entries, frame, &mut bound.images, &mut seen);
+                                let r = table_hits(&found.tr.spec, i, faces, b.count, entries, frame, &mut bound.images, &mut seen, &mut bound.spare_arrays);
                                 BindClock::mark(&mut clk, 14);
                                 r
                             })
@@ -32697,7 +33295,7 @@ impl Exec {
         let memo_in_lock = memo_in_lock();
         // (This stage's own: a view another stage of the command also took is noted again, a
         // duplicate in `bound.images` and nothing else; review of 96d21e37.)
-        let mut seen_in_lock = SeenViews::default();
+        let mut seen_in_lock = SeenViews::new();
         super::images::defer_refreshes(p.stage == rdna::translate::Stage::Compute);
         let r: Result<(), String> = super::images::with(|im| {
             // (Run-time images: those learned, kept with the command; `rtimages`.)
@@ -32818,7 +33416,7 @@ impl Exec {
                             // (From this thread's memos when all its entries are there, as above; each
                             // entry's samples checked there as below.)
                             if memo_in_lock && !part && super::tune::table_views() {
-                                if let Some(infos) = b.kind_resource().and_then(|i| table_hits(&found.tr.spec, i, matches!(b.kind, BindingKind::CubeFacesArray(_)), b.count, entries, frame, &mut bound.images, &mut seen_in_lock)) {
+                                if let Some(infos) = b.kind_resource().and_then(|i| table_hits(&found.tr.spec, i, matches!(b.kind, BindingKind::CubeFacesArray(_)), b.count, entries, frame, &mut bound.images, &mut seen_in_lock, &mut bound.spare_arrays)) {
                                     if profiling_on() {
                                         LOCKED_MEMO_HITS[1].fetch_add(1, Ordering::Relaxed);
                                     }
@@ -33016,7 +33614,7 @@ impl Exec {
         }
         // With `Spec::sgpr_pc` the whole ring, the stage adding its offset
         // (the binding then stays the same for the batch).
-        let (at, range) = if pc.is_some() { (0, ring_seg(which)) } else { (off, len) };
+        let (at, range) = if pc.is_some() { (0, self.ring_seg(which)) } else { (off, len) };
         // The open batched run's window when this command's data lies inside
         // it (its descriptors then match the run's), else one from here on.
         let wb = match &self.cs_run {
@@ -33044,7 +33642,7 @@ impl Exec {
     /// from `off` down to the uniform alignment, inside the ring segment.
     fn window_at(&self, which: usize, off: u64) -> u64 {
         let a = self.ubo_align;
-        (off / a * a).min((ring_seg(which) - SGPR_WINDOW_BYTES) / a * a)
+        (off / a * a).min((self.ring_seg(which) - SGPR_WINDOW_BYTES) / a * a)
     }
 
     /// Moves a command's uniform window (`Bound::window`) to `wb`.
@@ -35773,8 +36371,19 @@ fn own_lane_line() -> String {
     format!("    vertex-stage first-lane reads as the lane's own value: {n} sites translated (DS_VS_FIRST_LANE=subgroup: the subgroup's first lane)\n")
 }
 
+/// What `Exec::linear_write_back` was asked, what it keeps for its answer and what it copied.
+fn linear_line() -> String {
+    let asked = LINEAR_ASKED.load(Ordering::Relaxed);
+    if asked == 0 {
+        return String::new();
+    }
+    let (images, ranges) = CPU_SIDE.lock().as_ref().map_or((0, 0), |c| (c.0.len(), c.1.len()));
+    let [copies, bytes] = [0, 1].map(|i| LINEAR_WRITE_BACKS[i].load(Ordering::Relaxed));
+    format!("    linear images stored to: {asked} asked for the CPU's writes ({images} levels known, {ranges} ranges of memory the CPU writes); {copies} written back ({} MiB)\n", bytes >> 20)
+}
+
 pub fn status() -> String {
-    tess_line() + &super::shaders::odd_format_line() + &own_lane_line() + &heap_window_line() + &runtime_writes_line() + &format!(
+    linear_line() + &tess_line() + &super::shaders::odd_format_line() + &own_lane_line() + &heap_window_line() + &runtime_writes_line() + &format!(
         "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),
@@ -36396,11 +37005,25 @@ mod buffer_args_tests {
     fn only_aligned_plain_records_wholly_outside_the_mirror_qualify() {
         let start = super::super::resident::MIRROR_BASE;
         let end = super::super::resident::MIRROR_END;
-        assert!(buffer_args_range(end, 16));
-        assert!(buffer_args_range(start - 16, 16));
+        assert!(buffer_args_range(end, 16, false));
+        assert!(buffer_args_range(start - 16, 16, false));
+        assert!(buffer_args_range(end, 20, true) && buffer_args_range(start - 20, 20, true) && buffer_args_range(end, 16, true));
+        assert!(!buffer_args_range(start - 16, 20, true) && !buffer_args_range(end, 24, true), "indexed records whole too");
         for (a, n) in [(0, 16), (end + 1, 16), (end, 0), (end, 12), (end, 20), (u64::MAX - 15, 16), (start - 4, 16), (start, 16), (end - 4, 16)] {
-            assert!(!buffer_args_range(a, n), "{a:#x}+{n}");
+            assert!(!buffer_args_range(a, n, false), "{a:#x}+{n}");
         }
+    }
+
+    #[test]
+    fn a_shadow_vouches_only_for_records_it_holds_whole() {
+        let host: hal::Buffer = Default::default();
+        let s = Shadow { host, guest: 0x1000, reused: false, host_off: 0x400, range: 0x100, shadow_off: 0, pristine_off: 0, bias: 0x10, size: 0x80, since: None, tainted: false, writer: 0, ordered: 0 };
+        let at = |a: u64| (host, 0x400 + a - 0x1000);
+        assert!(shadow_vouches(&s, 0x1010, 20, at(0x1010)) && shadow_vouches(&s, 0x107c, 20, at(0x107c)), "whole, up to its last byte");
+        assert!(!shadow_vouches(&s, 0x100c, 20, at(0x100c)) && !shadow_vouches(&s, 0x1080, 20, at(0x1080)), "partly the resource's");
+        assert!(!shadow_vouches(&s, 0x1010, 20, (host, 0)), "merged elsewhere than where the draw reads");
+        assert!(!shadow_vouches(&Shadow { tainted: true, ..s }, 0x1010, 20, at(0x1010)), "written in place meanwhile");
+        assert!(shadow_vouches(&Shadow { tainted: true, ..s }, 0x1100, 20, (host, 0)) && shadow_vouches(&s, 0xfec, 20, (host, 0)), "beside it: nothing to say");
     }
 
     #[test]
@@ -36421,4 +37044,135 @@ mod buffer_args_tests {
         assert!(last.unwrap() > 9, "the producer fence alone does not retire the import");
         assert!(last.unwrap() <= 10, "the consumer fence retires it");
     }
+}
+
+/// `mapped_short` with `tune whole_runs` answers as the walk of the table does: buffers with and
+/// without a size over mappings in small pieces with holes, reservations and pieces without access,
+/// while pieces come, go and lose their access. Then the race: eight threads, a heap in 64 KiB
+/// pieces, a mapping elsewhere changing meanwhile.
+#[cfg(test)]
+#[test]
+fn ranges_mapped_whole_are_remembered_until_a_change_touches_them() {
+    use crate::mem::{MEM, Vma, VmaKind, bump_gen};
+    let a = 0x7F27_0000_0000u64;
+    const P: u64 = 0x1_0000;
+    let piece = |i: u64, kind: VmaKind, prot: u32| Vma { start: a + i * P, size: P, kind, prot, phys: 0, mtype: 0, name: "test".into(), slots: 0, off: 0, born: 0 };
+    let put = |i: u64, v: Option<Vma>| {
+        let mut st = MEM.lock();
+        match v {
+            Some(v) => drop(st.vmas.insert(a + i * P, v)),
+            None => drop(st.vmas.remove(&(a + i * P))),
+        }
+        bump_gen(a + i * P, a + (i + 1) * P);
+    };
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    let n = 1024u64;
+    (0..n).for_each(|i| put(i, Some(piece(i, VmaKind::Flexible, 3))));
+    // A change between two asks gives the new answer: a hole, a reservation, a piece without access,
+    // each at the start, inside and at the end of the range, and whole again once repaired. A change
+    // elsewhere leaves what is known.
+    assert!(super::tune::set("whole_runs", 1));
+    let known = |base: u64, end: u64| WHOLE.with(|w| w.borrow_mut().holds(maps_generation(), base, end));
+    let (base, end) = (a + 10 * P + 0x100, a + 200 * P);
+    for at in [10u64, 11, 100, 199] {
+        for broken in [None, Some(piece(at, VmaKind::Reserved, 3)), Some(piece(at, VmaKind::Flexible, 0))] {
+            assert_eq!(mapped_short(base, end), None);
+            assert!(known(base, end) && known(base + 5 * P, end - P), "asked once, known, and what lies in it");
+            bump_gen(a - 3 * P, a - 2 * P);
+            assert!(known(base, end), "a change elsewhere");
+            let no_access = broken.as_ref().is_some_and(|v| v.prot == 0);
+            put(at, broken);
+            assert!(!known(base, end), "a change in it");
+            // (The walk takes the piece the buffer begins in whatever its access.)
+            let want = if at > 10 { Some(Some(a + at * P)) } else if no_access { None } else { Some(None) };
+            assert_eq!(mapped_short(base, end), want, "piece {at} changed");
+            put(at, Some(piece(at, VmaKind::Flexible, 3)));
+            assert_eq!(mapped_short(base, end), None, "piece {at} repaired");
+        }
+    }
+    let (mut whole, mut short) = (0, 0);
+    for t in 0..30_000 {
+        if rnd(40) == 0 {
+            let i = rnd(n);
+            put(i, match rnd(12) {
+                0 => None,
+                1 => Some(piece(i, VmaKind::Reserved, 3)),
+                2 => Some(piece(i, VmaKind::Flexible, 0)),
+                _ => Some(piece(i, VmaKind::Flexible, 3)),
+            });
+        }
+        // (What was broken is repaired now and then, so that long runs come back.)
+        if t % 3000 == 0 {
+            (0..n).for_each(|i| put(i, Some(piece(i, VmaKind::Flexible, 3))));
+        }
+        let base = a + rnd(n * P);
+        let (base, end) = match rnd(5) {
+            // (Nothing, at a seam.)
+            0 => (base & !(P - 1), base & !(P - 1)),
+            k => (base, base + [16, 0x4000, 0x20_0000, 0x200_0000][k as usize - 1]),
+        };
+        assert!(super::tune::set("whole_runs", 1));
+        let new = mapped_short(base, end);
+        // (Asked of the table itself: the memo of ranges mapped in part is another's.)
+        let run = mapping_run(base, base, end).map(|r| r.1);
+        let old = if run.is_some_and(|e| e >= end) { None } else { Some(run) };
+        assert_eq!(new, old, "step {t}: {base:#x}..{end:#x}");
+        whole += new.is_none() as u32;
+        short += new.is_some() as u32;
+    }
+    assert!(whole > 3000 && short > 3000, "both kinds met: {whole}, {short}");
+
+    let m = 4096u64;
+    (0..m).for_each(|i| put(i, Some(piece(i, VmaKind::Flexible, 3))));
+    println!("bytes asked | threads | way 0 us a call | way 1 | pairs won by 1 of 6");
+    for (bytes, threads) in [(0x4000u64, 1u64), (0x4000, 8), (0x100_0000, 1), (0x100_0000, 8), (0x800_0000, 1), (0x800_0000, 8)] {
+        let calls = if bytes > 0x10_0000 { 400u64 } else { 4000 };
+        let (mut took, mut won) = ([0.0f64; 2], 0);
+        for p in 0..6u64 {
+            let mut one = [0.0f64; 2];
+            for way in [p % 2, 1 - p % 2] {
+                assert!(super::tune::set("whole_runs", way));
+                let stop = std::sync::atomic::AtomicBool::new(false);
+                std::thread::scope(|s| {
+                    // (GTA VI's streaming changes about 1,400 mappings a second.)
+                    let stop = &stop;
+                    s.spawn(move || {
+                        let mut i = 0;
+                        while !stop.load(Ordering::Relaxed) {
+                            bump_gen(a - (2 + i % 64) * P, a - (1 + i % 64) * P);
+                            i += 1;
+                            std::thread::sleep(std::time::Duration::from_micros(700));
+                        }
+                    });
+                    let t0 = std::time::Instant::now();
+                    let all: Vec<_> = (0..threads)
+                        .map(|t| {
+                            s.spawn(move || {
+                                let mut y = 0x1234_5677u64 + t * 0x9E37;
+                                for _ in 0..calls {
+                                    y = y.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                    let base = a + (y >> 33) % (m * P - bytes);
+                                    assert_eq!(mapped_short(base, base + bytes), None);
+                                }
+                            })
+                        })
+                        .collect();
+                    all.into_iter().for_each(|h| h.join().unwrap());
+                    one[way as usize] = t0.elapsed().as_secs_f64() * 1e6 / calls as f64;
+                    stop.store(true, Ordering::Relaxed);
+                });
+            }
+            won += (one[1] < one[0]) as u32;
+            (0..2).for_each(|w| took[w] += one[w] / 6.0);
+        }
+        println!("{bytes:#x} | {threads} | {:.2} | {:.2} | {won}", took[0], took[1]);
+    }
+    assert!(super::tune::set("whole_runs", 1));
+    (0..m).for_each(|i| put(i, None));
 }
