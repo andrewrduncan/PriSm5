@@ -723,6 +723,41 @@ struct Outer {
     page: u64,
 }
 
+/// The span's pieces of 64 MiB that ever had an entry queued, for good: a map since cleared may
+/// still be queued, or recorded and not run, where neither the list of leads nor the entries say so.
+static EVER: [AtomicU64; EVER_WORDS] = [const { AtomicU64::new(0) }; EVER_WORDS];
+const EVER_PAGES: u64 = 1 << (26 - PT_PAGE_SHIFT);
+const EVER_WORDS: usize = (PAGES.div_ceil(EVER_PAGES) as usize).div_ceil(64);
+
+/// Pages [first, first+n) of the span get entries (`EVER`).
+fn note_ever(first: u64, n: u64) {
+    for c in first / EVER_PAGES..(first + n).div_ceil(EVER_PAGES) {
+        let (w, b) = (&EVER[c as usize / 64], 1 << (c % 64));
+        if w.load(Ordering::Relaxed) & b == 0 {
+            w.fetch_or(b, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Whether nothing of span addresses [lo, hi) ever had an entry.
+pub(super) fn never_mapped(lo: u64, hi: u64) -> bool {
+    pages(lo, hi - lo).is_some_and(|(first, n, _)| (first / EVER_PAGES..(first + n).div_ceil(EVER_PAGES)).all(|c| EVER[c as usize / 64].load(Ordering::SeqCst) >> (c % 64) & 1 == 0))
+}
+
+#[cfg(test)]
+#[test]
+fn a_mapped_place_was_mapped_for_good() {
+    // (A piece no other test maps.)
+    let a = PT_BASE + 5 * (EVER_PAGES << PT_PAGE_SHIFT);
+    let size = EVER_PAGES << PT_PAGE_SHIFT;
+    assert!(never_mapped(a, a + size));
+    let (first, n, _) = pages(a + size - PAGE, 2 * PAGE).unwrap();
+    note_ever(first, n);
+    assert!(!never_mapped(a, a + size) && !never_mapped(a + size, a + size + PAGE), "both pieces it touches");
+    assert!(never_mapped(a - size, a) && never_mapped(a + 2 * size, a + 3 * size));
+    assert!(!never_mapped(PT_END, PT_END + size), "not of the span: no answer");
+}
+
 /// What a program's own address leads to for a window's page `page` whose borrowed entry is `e`:
 /// its place in the mirror (at device address `mirror`) while flagged, its guest memory otherwise.
 fn outer_entry(e: u64, page: u64, mirror: u64) -> u64 {
@@ -771,6 +806,7 @@ pub fn map(guest: u64, len: u64, dev: u64) {
     let d = dev.wrapping_add(lo.wrapping_sub(guest));
     let mut p = PENDING.lock();
     PUSHES.fetch_add(1, Ordering::AcqRel);
+    note_ever(first, n);
     p.push(Run::table(first, n, d));
     not_mirrored(first, n);
     drop(p);
@@ -839,6 +875,7 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     }
     for &(g, l, dev) in maps {
         if let Some((first, n, lo)) = pages(g, l) {
+            note_ever(first, n);
             p.push(Run::table(first, n, dev.wrapping_add(lo.wrapping_sub(g))));
             not_mirrored(first, n);
             super::dmempool::note(first, n, true);
@@ -2290,6 +2327,24 @@ fn a_queued_update_is_found() {
     assert!(!is_queued(&runs, 2, 14) && !is_queued(&runs, 1, 10), "past its end; a clear");
 }
 
+/// What a leaf's entry should be: what the page's borrowed entry says (`led`) where it has one,
+/// even if that is nothing; else where the memory mapped there is.
+fn wanted(led: Option<u64>, direct: u64) -> u64 {
+    led.unwrap_or(direct)
+}
+
+#[cfg(test)]
+#[test]
+fn a_leaf_at_guest_memory_is_wrong_while_its_page_is_led_into_the_mirror() {
+    let (page, mirror, host) = (7, 0x50_0000_0000u64, 0x9_0000_0000u64);
+    let on = Some(outer_entry(host | PT_IN_MIRROR, page, mirror));
+    let off = Some(outer_entry(host, page, mirror));
+    let place = mirror + 7 * PAGE;
+    assert_eq!((wanted(on, host), wanted(off, host)), (place, host));
+    assert!(wanted(on, host) != host && wanted(off, host) != place, "the other one is wrong each time");
+    assert_eq!((wanted(None, host), wanted(Some(0), host)), (host, 0));
+}
+
 /// Diagnosis (`ptaudit`): the leaves outside the table's span as the GPU sees them, each entry
 /// against the direct memory mapped there now: right, missing, leading elsewhere, left over where
 /// nothing is mapped; the directory's entries against the leaves. (A missing entry whose update is
@@ -2325,7 +2380,7 @@ pub fn audit_outside() -> String {
     queued.extend(PENDING.lock().iter().copied());
     // (A window's pages: what their borrowed entries say, as last recorded.)
     let mirror = MIRROR_AT.load(Ordering::Relaxed);
-    let led = |a: u64| page_of(a).and_then(|p| ENTRIES.lock().get(p as usize).map(|&e| outer_entry(e, p, mirror)));
+    let led = |a: u64| page_of(a).map(|p| outer_entry(ENTRIES.lock().get(p as usize).copied().unwrap_or(0), p, mirror));
     let (mut coming, mut borrowed) = (0u64, 0u64);
     let (mut right, mut windows, mut missing, mut other, mut left, mut lost) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut first: Vec<String> = Vec::new();
@@ -2339,19 +2394,18 @@ pub fn audit_outside() -> String {
         let at = block << PT_DIR_SHIFT;
         let want = super::dmempool::entries(at, 1 << PT_DIR_SHIFT);
         for (i, &e) in got[pool][(k * LEAF) as usize..][..LEAF as usize].iter().enumerate() {
-            let w = want[i];
+            // (What the borrowed entry says goes before what is mapped: a leaf still at guest
+            // memory while its page is led into the mirror is wrong.)
+            let led = led(at + i as u64 * PAGE);
+            let w = wanted(led, want[i]);
             let kind = match (w, e) {
                 (0, 0) => continue,
                 _ if w == e => {
-                    right += 1;
-                    continue;
-                }
-                (_, 1..) if led(at + i as u64 * PAGE) == Some(e) => {
-                    borrowed += 1;
+                    *(if led.is_some() { &mut borrowed } else { &mut right }) += 1;
                     continue;
                 }
                 // (Through an import window of its own: other memory, or a page reached both ways.)
-                (_, 1..) if super::exec::window_of(at + i as u64 * PAGE).is_some_and(|(a, _, va)| va + (at + i as u64 * PAGE - a) == e) => {
+                (_, 1..) if led.is_none() && super::exec::window_of(at + i as u64 * PAGE).is_some_and(|(a, _, va)| va + (at + i as u64 * PAGE - a) == e) => {
                     windows += 1;
                     continue;
                 }

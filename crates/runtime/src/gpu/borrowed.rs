@@ -12,7 +12,9 @@
 //! own guest memory: the write-back stores there, no program's address leads to it. The one in the
 //! directory's leaf is what programs that compute addresses load by.
 //!
-//! `resident` asks the session's window ([`get`]) for addresses past the span. None is made yet.
+//! `resident` asks the session's window ([`get`]) for addresses past the span. It is made at the
+//! title's own reservation of the block ([`made_for`]), before anything is mapped there, at places
+//! nothing was ever known of. A reservation of ours keeps them so.
 
 use super::resident::{MIRROR_BASE, MIRROR_END};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +34,8 @@ pub struct Window {
     given: [AtomicU64; WORDS],
     /// By chunk: closed to new readers and writers.
     closed: [AtomicU64; WORDS],
+    /// The title was given the places: no chunk is opened any more.
+    ended: std::sync::atomic::AtomicBool,
 }
 
 /// The session's window. Set at most once, before any work that may use it.
@@ -45,6 +49,60 @@ pub fn get() -> Option<&'static Window> {
         return Some(w);
     }
     WINDOW.get()
+}
+
+/// Blocks smaller than this get no window.
+const LEAST: u64 = 1 << 30;
+
+/// The title reserved [lo, lo+len): its window, if it is large, past the span and the session has
+/// none yet (`tune borrow_places`).
+pub fn made_for(lo: u64, len: u64) {
+    if len < LEAST || lo < MIRROR_END || !super::tune::borrow_places() || WINDOW.get().is_some() {
+        return;
+    }
+    // (Under the map's lock from the look to our reservation: nothing is mapped there in between.)
+    let mut st = crate::mem::MEM.lock();
+    // (Asked again under it: another reservation may have been first.)
+    if WINDOW.get().is_some() {
+        return;
+    }
+    let taken: Vec<(u64, u64)> = st.vmas_over(MIRROR_BASE, MIRROR_END).map(|v| (v.start, v.end())).collect();
+    let cold = |a: u64, b: u64| super::fe2::never_known(a, b) && super::pagetable::never_mapped(a, b);
+    let Some(w) = cold_window(lo, lo + len, taken, cold) else {
+        crate::info!("gpu: no places of the mirror free for the block at {lo:#x}+{len:#x}");
+        return;
+    };
+    let (at, end) = w.borrowed();
+    use crate::mem::{Vma, VmaKind};
+    st.vmas.insert(at, Vma { start: at, size: end - at, kind: VmaKind::Reserved, prot: 0, phys: 0, mtype: 0, name: ::platform::guestmem::BORROWED_NAME.to_string(), slots: 0, off: 0, born: 0 });
+    crate::info!("gpu: the block at {:#x}..{:#x} borrows the mirror's places of {at:#x}..{end:#x}", w.lo, w.hi);
+    let _ = WINDOW.set(w);
+}
+
+/// A window at the highest free piece whose every chunk is `cold`: `taken` says what is mapped now,
+/// not what was.
+fn cold_window(lo: u64, hi: u64, mut taken: Vec<(u64, u64)>, cold: impl Fn(u64, u64) -> bool) -> Option<Window> {
+    loop {
+        let w = Window::new(lo, hi, &taken)?;
+        let (at, end) = w.borrowed();
+        // (The lowest one that is not: the next try lies below it.)
+        match (at..end).step_by(CHUNK as usize).find(|&a| !cold(a, a + CHUNK)) {
+            Some(a) => taken.push((a, a + CHUNK)),
+            None => return Some(w),
+        }
+    }
+}
+
+/// The title is about to have [a, a+len): the window gives its places back if they are among it.
+/// False: it cannot, the mapping must be refused.
+pub fn give_way(a: u64, len: u64) -> bool {
+    let Some(w) = WINDOW.get() else { return true };
+    let (at, end) = w.borrowed();
+    if a >= end || a.saturating_add(len) <= at || w.end() {
+        return true;
+    }
+    crate::error!("gpu: the title maps {a:#x}+{len:#x}, places the block at {:#x} borrowed and uses: refused", w.lo);
+    false
 }
 
 #[cfg(test)]
@@ -85,7 +143,15 @@ impl Window {
         while let Some(&(a, _)) = taken.iter().find(|&&(a, b)| a < at + n && b > at) {
             at = a.checked_sub(n)? & !(CHUNK - 1);
         }
-        (at >= MIRROR_BASE).then(|| Self { lo, hi, at, given: [const { AtomicU64::new(0) }; WORDS], closed: [const { AtomicU64::new(0) }; WORDS] })
+        (at >= MIRROR_BASE).then(|| Self { lo, hi, at, given: [const { AtomicU64::new(0) }; WORDS], closed: [const { AtomicU64::new(0) }; WORDS], ended: Default::default() })
+    }
+
+    /// Ends it, so that the title may have the places borrowed. False: a chunk was opened, work of
+    /// it may be under way, and the places stay taken.
+    fn end(&self) -> bool {
+        // (`open` marks its chunks first and looks here after: one of the two sees the other.)
+        self.ended.store(true, Ordering::SeqCst);
+        self.given.iter().all(|w| w.load(Ordering::SeqCst) == 0)
     }
 
     /// The span addresses borrowed: no mapping may be given there (one the title fixes there must
@@ -105,10 +171,12 @@ impl Window {
     /// closed before (a closed chunk stays so).
     pub fn open(&self, base: u64, size: u64) -> bool {
         self.all(base, size, |w, b| self.closed[w].load(Ordering::Acquire) & b == 0)
+            && !self.ended.load(Ordering::SeqCst)
             && self.all(base, size, |w, b| {
-                self.given[w].fetch_or(b, Ordering::AcqRel);
+                self.given[w].fetch_or(b, Ordering::SeqCst);
                 true
             })
+            && !self.ended.load(Ordering::SeqCst)
     }
 
     /// Closes `a`'s chunk: no new reader or writer; its places keep answering, for work recorded
@@ -237,6 +305,27 @@ mod tests {
         assert!([low, top].iter().all(|&(a, b)| b <= at || a >= end));
         assert_eq!(end, low.0, "between the two is too little room");
         assert!(window(&[(MIRROR_BASE, MIRROR_END)]).is_none(), "nothing free");
+    }
+
+    #[test]
+    fn it_takes_only_places_nothing_was_known_of() {
+        if rdna::translate::block_packed() {
+            return;
+        }
+        // (Two chunks used once and free again: the window lies below the lower of them.)
+        let used = [MIRROR_END - CHUNK, MIRROR_END - 3 * CHUNK];
+        let w = cold_window(LO, HI, vec![], |a, _| !used.contains(&a)).unwrap();
+        assert_eq!(w.borrowed().1, used[1]);
+        assert!(cold_window(LO, HI, vec![], |_, _| false).is_none(), "none cold: no window");
+    }
+
+    #[test]
+    fn it_ends_only_while_no_chunk_was_opened() {
+        let Some(w) = window(&[]) else { return assert!(rdna::translate::block_packed()) };
+        assert!(w.end() && !w.open(IN, 4096) && w.span_of(IN).is_none(), "ended: never opened again");
+        let w = window(&[]).unwrap();
+        assert!(w.open(IN, 4096) && !w.end(), "in use: the places stay taken");
+        assert!(w.span_of(IN).is_some() && !w.open(IN + CHUNK, 4096));
     }
 
     #[test]

@@ -1448,6 +1448,12 @@ fn chunk(addr: u64, create: bool) -> Option<&'static Chunk> {
     Some(make_chunk(slot))
 }
 
+/// Whether nothing was ever known of the mirror's chunks that hold span addresses [lo, hi): no
+/// page of them placed, marked, armed or hashed (`chunk` makes one at the first of these).
+pub fn never_known(lo: u64, hi: u64) -> bool {
+    (lo..hi).step_by(1 << CHUNK_SHIFT).all(|a| chunk_no(a) != NO_CHUNK && chunk(a, false).is_none())
+}
+
 /// A new chunk in `slot` (or the one another thread put there first); out
 /// of line: its initializer's frame would make every `chunk` call probe the
 /// stack.

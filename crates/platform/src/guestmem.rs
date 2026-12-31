@@ -46,6 +46,13 @@ impl Vma {
     pub fn host_hole(&self) -> bool {
         self.kind == VmaKind::Reserved && self.name == HOST_HOLE_NAME
     }
+
+    /// Whether this holds addresses the runtime itself uses for something else (`BORROWED_NAME`):
+    /// no search hands them out, unmapping leaves it in the map, a mapping that names them
+    /// replaces it.
+    pub fn borrowed(&self) -> bool {
+        self.kind == VmaKind::Reserved && self.name == BORROWED_NAME
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -578,6 +585,8 @@ pub fn table_view_held_for(g0: u64, start: u64, end: u64) -> bool {
 
 /// Name of reserved ranges occupied by the host before guest address-space setup.
 pub const HOST_HOLE_NAME: &str = "held by the host at the start";
+/// The name of a range the runtime uses the addresses of for something else (`Vma::borrowed`).
+pub const BORROWED_NAME: &str = "places borrowed by a window";
 
 #[derive(Clone, Copy)]
 pub struct MapRequest<'a> {
@@ -830,8 +839,9 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
         self.split_at(start, why);
         self.split_at(end, why);
         // (A window the host kept stays in the map whatever is unmapped over it: without its entry
-        // the next search for room would hand it out.)
-        let keys: Vec<u64> = self.vmas.range(start..end).filter(|(_, v)| !v.host_hole()).map(|(k, _)| *k).collect();
+        // the next search for room would hand it out. Borrowed addresses go only to a mapping.)
+        let unmapped = why == crate::sections::SPLIT_UNMAP;
+        let keys: Vec<u64> = self.vmas.range(start..end).filter(|(_, v)| !v.host_hole() && !(unmapped && v.borrowed())).map(|(k, _)| *k).collect();
         self.section_spans.take();
         for k in keys {
             let v = self.table.vmas.remove(&k).unwrap();
