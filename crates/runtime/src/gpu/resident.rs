@@ -2535,11 +2535,44 @@ pub fn guest_at(off: u64) -> u64 {
     MIRROR_BASE + rdna::translate::mirror_rel(off)
 }
 
+/// The number of guest address `a`'s page among the span's (`holds(a)`): what the arrays by page, the
+/// written-bit map, the hashes and the page table go by. The one place that works it out;
+/// [`page_at`] is its inverse.
+#[inline]
+pub fn page_no(a: u64) -> u64 {
+    debug_assert!((MIRROR_BASE..MIRROR_END).contains(&a), "{a:#x} is outside the span");
+    (a - MIRROR_BASE) / PAGE
+}
+
+/// The guest address of the span's page `n`.
+#[inline]
+pub fn page_at(n: u64) -> u64 {
+    MIRROR_BASE + n * PAGE
+}
+
+/// The part of guest [lo, hi) in the span (empty: its start is not below its end).
+#[inline]
+pub fn span_part(lo: u64, hi: u64) -> (u64, u64) {
+    (lo.max(MIRROR_BASE), hi.min(MIRROR_END))
+}
+
+#[test]
+fn a_pages_number_leads_back_to_it() {
+    for a in [MIRROR_BASE, MIRROR_BASE + PAGE - 1, MIRROR_BASE + 77 * PAGE + 5, MIRROR_END - 1] {
+        assert_eq!(page_at(page_no(a)), a & !(PAGE - 1));
+    }
+    assert_eq!((page_no(MIRROR_BASE), page_no(MIRROR_END - 1) + 1), (0, PLACES / PAGE));
+    assert_eq!(span_part(0, u64::MAX), (MIRROR_BASE, MIRROR_END));
+    let (lo, hi) = span_part(MIRROR_END, MIRROR_END + PAGE);
+    assert!(lo >= hi, "nothing of it is in the span");
+}
+
 /// The word of the written-bit map for the dwords at place `off` of the mirror's buffer. The map goes
 /// by guest pages, as the write-back reads it: in the small block a place is not its guest offset.
 #[inline]
 pub fn mark_word(off: u64) -> u32 {
-    ((guest_at(off) - MIRROR_BASE) / 128) as u32
+    let a = guest_at(off);
+    (page_no(a) * 32 + a % PAGE / 128) as u32
 }
 
 /// The end of the last guest address the mirror holds.
@@ -3491,7 +3524,7 @@ fn bind_pages_now(m: &Mirror, binds: &[vk::SparseMemoryBind], maps: &[(hal::Buff
 /// the place's guest page. None: a slot's place (chunk table step 3): slots are only read, and
 /// their guest pages lie outside what the maps cover.
 fn mark_page_of(at: u64, map_page: u64, span_end: u64) -> Option<u64> {
-    (at < span_end).then(|| (guest_at(at) - MIRROR_BASE) / 32 / map_page)
+    (at < span_end).then(|| page_no(guest_at(at)) * 128 / map_page)
 }
 
 #[cfg(gpu_vulkan)] // (`super::block`: Vulkan only.)
@@ -5530,7 +5563,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
     let _readers = crate::mem::guest_readers();
     let _arming = arm_read(false);
     for &(ra, rk) in &runs {
-        let a = MIRROR_BASE + order[ra].0 as u64 * PAGE;
+        let a = page_at(order[ra].0 as u64);
         let e = a + rk as u64 * PAGE;
         // Mapped still, and how the guest mapped it.
         let guest_prot = {
@@ -5892,7 +5925,7 @@ pub fn apply_masks(out: *const u32, cap: u32) -> u32 {
     // (pages owned since the batch's submission already are: `own_begin`).
     let mut fresh: Vec<u64> = Vec::new();
     for &(page, k) in &order {
-        let p = MIRROR_BASE + page as u64 * PAGE;
+        let p = page_at(page as u64);
         let Some(c) = chunk(p, false) else { continue };
         let i = idx(p);
         if seq != 0 && c.rseq[i].load(Ordering::Acquire) > seq {
@@ -6096,7 +6129,7 @@ fn note_shared(order: &[(u32, usize)]) {
         return;
     }
     for &(page, _) in order {
-        let p = MIRROR_BASE + page as u64 * PAGE;
+        let p = page_at(page as u64);
         let Some(c) = chunk(p, false) else { continue };
         let s = c.pages[idx(p)].load(Ordering::Acquire);
         if s & ST_VALID == 0 || s & ST_VOLATILE != 0 {
@@ -6697,7 +6730,7 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
     // (`backed` by place, the map by guest page: `claim_mark_page`.)
     for p in 0..rdna::translate::block_zero() / m.page {
         if m.backed[(p / 64) as usize].load(Ordering::Acquire) & (1u64 << (p % 64)) != 0 {
-            let k = (guest_at(p * m.page) - MIRROR_BASE) / 32 / page;
+            let k = page_no(guest_at(p * m.page)) * 128 / page;
             if !list.contains(&k) {
                 list.push(k);
             }

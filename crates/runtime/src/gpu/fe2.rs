@@ -654,7 +654,7 @@ pub fn page_state(a: u64, want: u32) -> String {
 /// The flip, plus one, a CPU write to the page of `a` was last found (`Chunk::wrote`; 0: never
 /// found, or no chunk of the mirror's table holds it). For censuses.
 pub fn wrote_flip(a: u64) -> u32 {
-    chunk(a, false).map_or(0, |c| c.wrote[((a - MIRROR_BASE) >> 12) as usize & (CHUNK_PAGES - 1)].load(Ordering::Relaxed))
+    chunk(a, false).map_or(0, |c| c.wrote[idx(a)].load(Ordering::Relaxed))
 }
 
 /// Front end 2's lean check (`Exec::fe2_place_quick`): whether every page of the read-only range
@@ -1006,8 +1006,7 @@ pub fn upload_census(a: u64, b: u64) {
     }
     let flip = super::FRAMES.load(Ordering::Relaxed) + 1;
     let (mut n, mut again, mut later) = (0u64, 0u64, 0u64);
-    let mut p = (a & !(PAGE - 1)).max(MIRROR_BASE);
-    let hi = b.min(MIRROR_END);
+    let (mut p, hi) = super::resident::span_part(a & !(PAGE - 1), b);
     while p < hi {
         let Some(c) = chunk(p, true) else {
             p += PAGE;
@@ -1634,7 +1633,7 @@ pub fn note_cp_mirror() {
 /// Pages of [lo, hi) GPU work wrote (as far as front end 2 knows: its
 /// write marks' pages; `fe2census`).
 pub fn gpu_pages(lo: u64, hi: u64) -> u64 {
-    let (mut x, hi) = ((lo & !(PAGE - 1)).max(MIRROR_BASE), hi.min(MIRROR_END));
+    let (mut x, hi) = super::resident::span_part(lo & !(PAGE - 1), hi);
     let mut n = 0;
     while x < hi {
         let e = word_end(x, hi);
@@ -2771,7 +2770,7 @@ fn hole_snapshot(ta: u64, tb: u64) {
     HOLE_WORDS.with(|h| {
         let mut h = h.borrow_mut();
         h.clear();
-        let (mut x, hi) = (ta.max(MIRROR_BASE), tb.min(MIRROR_END));
+        let (mut x, hi) = super::resident::span_part(ta, tb);
         while x < hi {
             let e = word_end(x, hi);
             if let Some(c) = chunk(x, false) {
@@ -4251,10 +4250,10 @@ fn behind_thread() {
 /// `arm_part` armed [x, y) on the armer's thread.
 fn behind_note_armed(x: u64, y: u64) {
     let m = behind_map();
-    let (lo, hi) = (x.max(MIRROR_BASE), y.min(MIRROR_END));
+    let (lo, hi) = super::resident::span_part(x, y);
     let mut p = lo;
     while p < hi {
-        let i = ((p - MIRROR_BASE) / PAGE) as usize;
+        let i = super::resident::page_no(p) as usize;
         m[i / 32].fetch_or(1 << (i % 32), Ordering::Relaxed);
         p += PAGE;
     }
@@ -4279,7 +4278,7 @@ fn behind_disarm_all() -> u64 {
         while r != 0 {
             let bit = r.trailing_zeros() as u64;
             r &= r - 1;
-            let p = MIRROR_BASE + (i as u64 * 32 + bit) * PAGE;
+            let p = super::resident::page_at(i as u64 * 32 + bit);
             let Some(c) = chunk(p, false) else { continue };
             let (k, wi) = (idx(p) % 64, idx(p) / 64);
             if c.armed[wi].load(Ordering::Acquire) >> k & 1 == 0 || c4_held(p) {
@@ -4983,7 +4982,7 @@ pub fn invalidate(base: u64, len: u64) {
     let (lo, hi) = if super::resident::slots_on() {
         (base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE).min(rdna::translate::PT_SPACE))
     } else {
-        ((base & !(PAGE - 1)).max(MIRROR_BASE), base.saturating_add(len).next_multiple_of(PAGE).min(MIRROR_END))
+        super::resident::span_part(base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE))
     };
     if lo >= hi {
         return;
@@ -5209,7 +5208,7 @@ struct HashTables {
 }
 
 static HASHES: std::sync::OnceLock<HashTables> = std::sync::OnceLock::new();
-const HASH_TABLE_BYTES: u64 = (MIRROR_END - MIRROR_BASE) / PAGE * 8;
+const HASH_TABLE_BYTES: u64 = super::resident::PLACES / PAGE * 8;
 const HASH_ZERO_BYTES: u64 = 64 << 10;
 /// Tables to clear before their family's next write-back (mapping changes,
 /// `wbs on`): a bit per table.
@@ -5256,7 +5255,7 @@ pub fn hash_clear_uploads(cmd: hal::CmdBuffer, copies: &[(hal::Buffer, hal::Buff
     // (Uploads into slots have no hashes: the tables are the span's.)
     let span_places = rdna::translate::block_zero();
     let mut runs: Vec<(u64, u64)> = copies.iter().filter(|c| c.1 == mbuf && c.2.dst_offset < span_places).map(|c| {
-        let p = (super::resident::guest_at(c.2.dst_offset) - MIRROR_BASE) / PAGE;
+        let p = super::resident::page_no(super::resident::guest_at(c.2.dst_offset));
         (p, p + (c.2.dst_offset % PAGE + c.2.size).div_ceil(PAGE))
     }).collect();
     runs.sort_unstable();
@@ -5358,7 +5357,7 @@ struct HeldMap {
 }
 
 static HELD_MAP: std::sync::OnceLock<HeldMap> = std::sync::OnceLock::new();
-const HELD_MAP_WORDS: usize = ((MIRROR_END - MIRROR_BASE) / PAGE / 32) as usize;
+const HELD_MAP_WORDS: usize = (super::resident::PLACES / PAGE / 32) as usize;
 
 /// Sets (or clears) page `page`'s bit in the hold census's map: whether it
 /// was set.
@@ -5367,7 +5366,7 @@ fn held_mark(page: u64, on: bool) -> bool {
     if !super::resident::holds(page) {
         return false;
     }
-    let i = ((page - MIRROR_BASE) / PAGE) as usize;
+    let i = super::resident::page_no(page) as usize;
     // SAFETY: HELD_MAP_WORDS host-memory words, mapped for the process's life.
     let w = unsafe { &*(::platform::guestspace::host(m.words as u64) as *const AtomicU32).add(i / 32) };
     let bit = 1u32 << (i % 32);
@@ -5420,7 +5419,7 @@ fn never_hold(p: u64) -> bool {
     if !hold_once() || !super::resident::holds(p) {
         return false;
     }
-    let i = ((p - MIRROR_BASE) / PAGE) as usize;
+    let i = super::resident::page_no(p) as usize;
     no_hold()[i / 32].load(Ordering::Relaxed) >> (i % 32) & 1 != 0
 }
 
@@ -5430,7 +5429,7 @@ fn wb_recent(p: u64) -> bool {
     if !super::resident::holds(p) {
         return false;
     }
-    let i = ((p - MIRROR_BASE) / PAGE) as usize;
+    let i = super::resident::page_no(p) as usize;
     r[i / 32].load(Ordering::Relaxed) >> (i % 32) & 1 != 0
 }
 
@@ -5480,7 +5479,7 @@ fn hold_thread() {
             while r != 0 {
                 let b = r.trailing_zeros() as u64;
                 r &= r - 1;
-                let page = MIRROR_BASE + (i as u64 * 32 + b) * PAGE;
+                let page = super::resident::page_at(i as u64 * 32 + b);
                 let k = crate::engine::record_key(page);
                 *by_rec.entry(k).or_insert(0) += 1;
                 wb_pages.push((page, k.2));
@@ -5531,7 +5530,7 @@ fn note_hold_fault(page: u64, write: bool, rip: u64) {
         crate::engine::note_count(if write { crate::engine::C_HOLD_TW } else { crate::engine::C_HOLD_TR }, page);
     }
     if hold_once() && super::resident::holds(page) {
-        let i = ((page - MIRROR_BASE) / PAGE) as usize;
+        let i = super::resident::page_no(page) as usize;
         if no_hold()[i / 32].fetch_or(1 << (i % 32), Ordering::Relaxed) >> (i % 32) & 1 == 0 {
             NO_HOLD_PAGES.fetch_add(1, Ordering::Relaxed);
         }
@@ -5592,7 +5591,7 @@ fn hold_tick(last_reconcile: &mut std::time::Instant) {
         while bits != 0 {
             let k = bits.trailing_zeros();
             bits &= bits - 1;
-            let page = MIRROR_BASE + (i as u64 * 32 + k as u64) * PAGE;
+            let page = super::resident::page_at(i as u64 * 32 + k as u64);
             if !crate::hosted::held(page) && w.fetch_and(!(1u32 << k), Ordering::AcqRel) & (1u32 << k) != 0 {
                 ended += 1;
             }
@@ -5681,7 +5680,7 @@ fn note_wb_lazy_fault(page: u64, write: bool, rip: u64) {
     if !wb_buckets() || !super::resident::holds(page) {
         return;
     }
-    let k = ((page - MIRROR_BASE) >> (rdna::kernels::WB_BUCKET_SHIFT as u64 + 12)) as usize;
+    let k = (super::resident::page_no(page) >> rdna::kernels::WB_BUCKET_SHIFT) as usize;
     if wb_lazy_bits()[k / 64].load(Ordering::Relaxed) & (1 << (k % 64)) == 0 {
         return;
     }
@@ -5735,7 +5734,7 @@ pub fn wbb_control(what: &str) -> Result<String, String> {
     runs.clear();
     if what == "lazy" && crate::hosted::on() {
         for &k in WB_UNTOUCHED.lock().iter() {
-            let lo = MIRROR_BASE + ((k as u64) << (rdna::kernels::WB_BUCKET_SHIFT as u64 + 12));
+            let lo = super::resident::page_at((k as u64) << rdna::kernels::WB_BUCKET_SHIFT);
             let hi = lo + (1u64 << (rdna::kernels::WB_BUCKET_SHIFT as u64 + 12));
             let mut p = lo;
             while p < hi {
@@ -5770,15 +5769,17 @@ pub fn wbb_control(what: &str) -> Result<String, String> {
 }
 
 fn wb_bits(b: &std::sync::OnceLock<Box<[AtomicU64]>>) -> &[AtomicU64] {
-    b.get_or_init(|| (0..(MIRROR_END - MIRROR_BASE) / PAGE / 64).map(|_| AtomicU64::new(0)).collect())
+    b.get_or_init(|| (0..super::resident::PLACES / PAGE / 64).map(|_| AtomicU64::new(0)).collect())
 }
 
 fn note_wb_pages(b: &std::sync::OnceLock<Box<[AtomicU64]>>, a: u64, n: u64) {
     let bits = wb_bits(b);
-    let lo = a.max(MIRROR_BASE);
-    let hi = a.saturating_add(n.max(1)).min(MIRROR_END);
-    let mut p = (lo - MIRROR_BASE) / PAGE;
-    while lo < hi && MIRROR_BASE + p * PAGE < hi {
+    let (lo, hi) = super::resident::span_part(a, a.saturating_add(n.max(1)));
+    if lo >= hi {
+        return;
+    }
+    let mut p = super::resident::page_no(lo);
+    while super::resident::page_at(p) < hi {
         bits[(p / 64) as usize].fetch_or(1 << (p % 64), Ordering::Relaxed);
         p += 1;
     }
@@ -5848,14 +5849,14 @@ pub fn wb_buckets_line() -> String {
         let cw: u32 = (0..per).map(|j| cpu[k * per + j].load(Ordering::Relaxed).count_ones()).sum();
         let rw: u32 = (0..per).map(|j| rd[k * per + j].load(Ordering::Relaxed).count_ones()).sum();
         let ci = (rw > 0) as usize + 2 * (cw > 0) as usize;
-        let id = crate::engine::owner(MIRROR_BASE + ((k as u64) << (rdna::kernels::WB_BUCKET_SHIFT + 12))) as usize;
+        let id = crate::engine::owner(super::resident::page_at((k as u64) << rdna::kernels::WB_BUCKET_SHIFT)) as usize;
         by_owner[id][0] += dw;
         by_owner[id][1] += pg;
-        let key = crate::engine::record_key(MIRROR_BASE + ((k as u64) << (rdna::kernels::WB_BUCKET_SHIFT + 12)));
+        let key = crate::engine::record_key(super::resident::page_at((k as u64) << rdna::kernels::WB_BUCKET_SHIFT));
         let r = by_rec.entry(key).or_default();
         r[0] += dw;
         r[1] += pg;
-        weighted.push((MIRROR_BASE + ((k as u64) << (rdna::kernels::WB_BUCKET_SHIFT + 12)), key.2, dw));
+        weighted.push((super::resident::page_at((k as u64) << rdna::kernels::WB_BUCKET_SHIFT), key.2, dw));
         cls[ci][0] += 1;
         cls[ci][1] += dw;
         cls[ci][2] += pg;
@@ -5882,7 +5883,7 @@ pub fn wb_buckets_line() -> String {
     let mut by_map: std::collections::HashMap<(u64, u64, String), u64> = std::collections::HashMap::new();
     *WB_UNTOUCHED.lock() = quiet.iter().map(|q| q.1).collect();
     for &(dw, k) in &quiet {
-        let a = MIRROR_BASE + ((k as u64) << (rdna::kernels::WB_BUCKET_SHIFT + 12));
+        let a = super::resident::page_at((k as u64) << rdna::kernels::WB_BUCKET_SHIFT);
         *by_map.entry(crate::mem::vma_label(a).unwrap_or((a, 0, "?".into()))).or_insert(0) += dw;
     }
     let mut maps: Vec<_> = by_map.into_iter().collect();
@@ -6005,8 +6006,8 @@ pub fn written_watch(base: u64, len: u64) -> Option<WrittenWatch> {
         return None;
     }
     let w = written()?;
-    let p0 = (base - MIRROR_BASE) / PAGE;
-    let p1 = (base + len - 1 - MIRROR_BASE) / PAGE;
+    let p0 = super::resident::page_no(base);
+    let p1 = super::resident::page_no(base + len - 1);
     if p1 - p0 >= WRITTEN_BUCKETS {
         return None;
     }
@@ -6078,7 +6079,7 @@ pub fn record_scatter_at(cmd: hal::CmdBuffer, on_c: bool, site: u8) -> Option<ha
                     hal::Cmd::raw(cmd).fill_buffer(ht.tables[k].0, 0, hal::WHOLE_SIZE, 0);
                 } else {
                     for (lo, hi) in ranges {
-                        hal::Cmd::raw(cmd).fill_buffer(ht.tables[k].0, (lo - MIRROR_BASE) / PAGE * 8, (hi - lo) / PAGE * 8, 0);
+                        hal::Cmd::raw(cmd).fill_buffer(ht.tables[k].0, super::resident::page_no(lo) * 8, (hi - lo) / PAGE * 8, 0);
                     }
                 }
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
@@ -6472,7 +6473,7 @@ fn self_test() -> Result<String, String> {
     let marks = super::resident::marks().ok_or("no written-bit map")?;
     let (table, table_at) = super::pagetable::buffer().ok_or("no page table")?;
     let guest = super::resident::held_end() - PAGE;
-    let page = (guest - MIRROR_BASE) / PAGE;
+    let page = super::resident::page_no(guest);
     let pattern: Vec<u8> = (0..1024u32).flat_map(|i| (0x5000_0000 + i).to_le_bytes()).collect();
     super::resident::upload_now(guest, &pattern)?;
     let n = 64 << 10;
@@ -6567,7 +6568,7 @@ fn scatter_bench() -> Result<String, String> {
     let marks = super::resident::marks().ok_or("no written-bit map")?;
     let (table, table_at) = super::pagetable::buffer().ok_or("no page table")?;
     let guest = super::resident::held_end() - bench_pages * PAGE;
-    let p0 = (guest - MIRROR_BASE) / PAGE;
+    let p0 = super::resident::page_no(guest);
     if p0 % 32 != 0 {
         return Err("its pages do not start a word of touched bits".into());
     }
@@ -7127,7 +7128,7 @@ fn c5_record_clearing(cmd: hal::CmdBuffer, pages: Option<&[u64]>, clear: bool) -
         (true, Some(pages)) => {
             let mut h = std::collections::HashMap::new();
             for &p in pages.iter().filter(|&&p| super::resident::holds(p)) {
-                let i = ((p - MIRROR_BASE) / PAGE) as usize;
+                let i = super::resident::page_no(p) as usize;
                 *h.entry(i / 32).or_insert(0u32) |= 1u32 << (i % 32);
             }
             h
@@ -7140,7 +7141,7 @@ fn c5_record_clearing(cmd: hal::CmdBuffer, pages: Option<&[u64]>, clear: bool) -
     match pages {
         None => runs.push((0, HELD_MAP_WORDS)),
         Some(pages) => {
-            let mut ws: Vec<usize> = pages.iter().filter(|&&p| super::resident::holds(p)).map(|&p| ((p - MIRROR_BASE) / PAGE / 32) as usize).collect();
+            let mut ws: Vec<usize> = pages.iter().filter(|&&p| super::resident::holds(p)).map(|&p| (super::resident::page_no(p) / 32) as usize).collect();
             ws.sort_unstable();
             ws.dedup();
             for w in ws {
@@ -7300,10 +7301,10 @@ fn c4_armed_map() -> &'static [AtomicU32] {
 /// `arm_part` armed [x, y) in C4's round (`C4_ARMING`).
 fn c4_note_armed(x: u64, y: u64) {
     let m = c4_armed_map();
-    let (lo, hi) = (x.max(MIRROR_BASE), y.min(MIRROR_END));
+    let (lo, hi) = super::resident::span_part(x, y);
     let mut p = lo;
     while p < hi {
-        let i = ((p - MIRROR_BASE) / PAGE) as usize;
+        let i = super::resident::page_no(p) as usize;
         m[i / 32].fetch_or(1 << (i % 32), Ordering::Relaxed);
         p += PAGE;
     }
@@ -7312,7 +7313,7 @@ fn c4_note_armed(x: u64, y: u64) {
 
 /// Whether C4's rounds armed page `p` (`c4_note_armed`).
 fn c4_armed_by_round(p: u64) -> bool {
-    let i = ((p - MIRROR_BASE) / PAGE) as usize;
+    let i = super::resident::page_no(p) as usize;
     c4_armed_map()[i / 32].load(Ordering::Relaxed) >> (i % 32) & 1 != 0
 }
 
@@ -7336,7 +7337,7 @@ pub fn c4_arm_control(what: &str) -> Result<String, String> {
                 while v != 0 {
                     let bit = v.trailing_zeros() as u64;
                     v &= v - 1;
-                    let p = MIRROR_BASE + (i as u64 * 32 + bit) * PAGE;
+                    let p = super::resident::page_at(i as u64 * 32 + bit);
                     match runs.last_mut() {
                         Some(l) if l.1 == p => l.1 = p + PAGE,
                         _ => runs.push((p, p + PAGE)),
@@ -7364,11 +7365,11 @@ pub fn c4_any_held(lo: u64, hi: u64) -> bool {
         return false;
     }
     let Some(m) = HELD_MAP.get() else { return false };
-    let (lo, hi) = (lo.max(MIRROR_BASE), hi.min(MIRROR_END));
+    let (lo, hi) = super::resident::span_part(lo, hi);
     if lo >= hi {
         return false;
     }
-    let (a, b) = (((lo - MIRROR_BASE) / PAGE) as usize, ((hi - MIRROR_BASE).div_ceil(PAGE)) as usize);
+    let (a, b) = (super::resident::page_no(lo) as usize, super::resident::page_no(hi - 1) as usize + 1);
     // SAFETY: HELD_MAP_WORDS host-memory words, mapped for the process's life.
     let words = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m.words as u64) as *const AtomicU32, HELD_MAP_WORDS) };
     let mut i = a;
@@ -7390,7 +7391,7 @@ pub fn c4_all_held(lo: u64, hi: u64) -> bool {
         return false;
     }
     let Some(m) = HELD_MAP.get() else { return false };
-    let (a, b) = (((lo - MIRROR_BASE) / PAGE) as usize, ((hi - MIRROR_BASE).div_ceil(PAGE)) as usize);
+    let (a, b) = (super::resident::page_no(lo) as usize, super::resident::page_no(hi - 1) as usize + 1);
     // SAFETY: HELD_MAP_WORDS host-memory words, mapped for the process's life.
     let words = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m.words as u64) as *const AtomicU32, HELD_MAP_WORDS) };
     let mut i = a;
@@ -7458,11 +7459,10 @@ pub fn c4_no_hold(a: u64, n: u64, why: usize) {
     if !c4_on() {
         return;
     }
-    let lo = (a & !(PAGE - 1)).max(MIRROR_BASE);
-    let hi = a.saturating_add(n.max(1)).next_multiple_of(PAGE).min(MIRROR_END);
+    let (lo, hi) = super::resident::span_part(a & !(PAGE - 1), a.saturating_add(n.max(1)).next_multiple_of(PAGE));
     let mut p = lo;
     while p < hi {
-        let i = ((p - MIRROR_BASE) / PAGE) as usize;
+        let i = super::resident::page_no(p) as usize;
         let bit = 1u32 << (i % 32);
         // (Tested first: every preparation's reads come here, ~20-34 pages a
         // draw, nearly all marked already; a shared read-modify-write each
@@ -7594,8 +7594,7 @@ pub fn c4_drop_sync(base: u64, len: u64) {
     if !c4_on() || !c4_any_held(base, base.saturating_add(len)) {
         return;
     }
-    let lo = (base & !(PAGE - 1)).max(MIRROR_BASE);
-    let hi = base.saturating_add(len).next_multiple_of(PAGE).min(MIRROR_END);
+    let (lo, hi) = super::resident::span_part(base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE));
     let _lock = crate::hosted::arm_lock();
     let mut pages = Vec::new();
     let mut p = lo;
@@ -7615,7 +7614,7 @@ pub fn c4_drop_sync(base: u64, len: u64) {
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         for &m in &maps {
             for &p in &pages {
-                hal::Cmd::raw(cmd).fill_buffer(m, (p - MIRROR_BASE) / PAGE * 128, 128, 0);
+                hal::Cmd::raw(cmd).fill_buffer(m, super::resident::page_no(p) * 128, 128, 0);
             }
         }
         // (C5: their stores marked again.)
@@ -7649,8 +7648,7 @@ pub fn c4_forgotten(base: u64, len: u64) {
     if !c4_on() || !c4_any_held(base, base.saturating_add(len)) {
         return;
     }
-    let lo = (base & !(PAGE - 1)).max(MIRROR_BASE);
-    let hi = base.saturating_add(len).next_multiple_of(PAGE).min(MIRROR_END);
+    let (lo, hi) = super::resident::span_part(base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE));
     let mut pages = Vec::new();
     let mut p = lo;
     while p < hi {
@@ -7671,7 +7669,7 @@ pub fn c4_forgotten(base: u64, len: u64) {
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         for &m in &maps {
             for &p in &pages {
-                hal::Cmd::raw(cmd).fill_buffer(m, (p - MIRROR_BASE) / PAGE * 128, 128, 0);
+                hal::Cmd::raw(cmd).fill_buffer(m, super::resident::page_no(p) * 128, 128, 0);
             }
         }
         // (C5: their stores marked again.)
@@ -7754,7 +7752,7 @@ fn c4_round() {
         while v != 0 {
             let b = v.trailing_zeros() as u64;
             v &= v - 1;
-            let p = MIRROR_BASE + (i as u64 * 32 + b) * PAGE;
+            let p = super::resident::page_at(i as u64 * 32 + b);
             WB_BY_OWNER[crate::engine::owner(p) as usize].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -7765,7 +7763,7 @@ fn c4_round() {
             while v != 0 {
                 let bit = v.trailing_zeros() as u64;
                 v &= v - 1;
-                let p = MIRROR_BASE + (i as u64 * 32 + bit) * PAGE;
+                let p = super::resident::page_at(i as u64 * 32 + bit);
                 let key = crate::engine::record_key(p);
                 if !targets[key.2 as usize] {
                     continue;
@@ -7818,7 +7816,7 @@ fn c4_round() {
         while v != 0 {
             let b = v.trailing_zeros() as u64;
             v &= v - 1;
-            let p = MIRROR_BASE + (i as u64 * 32 + b) * PAGE;
+            let p = super::resident::page_at(i as u64 * 32 + b);
             if !targets[crate::engine::record_key(p).2 as usize] {
                 continue;
             }
@@ -7974,8 +7972,8 @@ fn c4_release_thread() {
         }
         let mut pages: Vec<u64> = reqs.iter().map(|r| r.page).collect();
         for &(lo, hi, never, _) in &sync {
-            let mut p = (lo & !(PAGE - 1)).max(MIRROR_BASE);
-            while p < hi.min(MIRROR_END) {
+            let (mut p, hi) = super::resident::span_part(lo & !(PAGE - 1), hi);
+            while p < hi {
                 if c4_held(p) {
                     pages.push(p);
                 }
@@ -7994,7 +7992,7 @@ fn c4_release_thread() {
                     while v != 0 {
                         let b = v.trailing_zeros() as u64;
                         v &= v - 1;
-                        pages.push(MIRROR_BASE + (i as u64 * 32 + b) * PAGE);
+                        pages.push(super::resident::page_at(i as u64 * 32 + b));
                     }
                 }
             }
@@ -8158,7 +8156,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
         // (The pages' mask words cleared: their dwords are stored.)
         for &m in &maps {
             for &p in pages {
-                hal::Cmd::raw(cmd).fill_buffer(m, (p - MIRROR_BASE) / PAGE * 128, 128, 0);
+                hal::Cmd::raw(cmd).fill_buffer(m, super::resident::page_no(p) * 128, 128, 0);
             }
         }
         let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ | hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
@@ -8378,8 +8376,7 @@ impl Drop for Fallback {
 pub fn record_fallback(cmd: hal::CmdBuffer, on_c: bool, ranges: &[(u64, u64, u64)]) -> Option<Fallback> {
     let mut pages: Vec<(u64, u64)> = Vec::new();
     for &(lo, hi, since) in ranges {
-        let mut p = lo.max(MIRROR_BASE) & !(PAGE - 1);
-        let e = hi.min(MIRROR_END);
+        let (mut p, e) = super::resident::span_part(lo & !(PAGE - 1), hi);
         while p < e {
             pages.push((p, since));
             p += PAGE;
@@ -8420,7 +8417,7 @@ pub fn record_fallback(cmd: hal::CmdBuffer, on_c: bool, ranges: &[(u64, u64, u64
                     Some(r) if r.src_offset + r.size == src && r.dst_offset + r.size == dst => r.size += PAGE,
                     _ => pr.push(hal::BufferCopy { src_offset: src, dst_offset: dst, size: PAGE }),
                 }
-                let (src, dst) = ((p - MIRROR_BASE) / PAGE * 128, FB_PART as u64 * PAGE + j as u64 * 128);
+                let (src, dst) = (super::resident::page_no(p) * 128, FB_PART as u64 * PAGE + j as u64 * 128);
                 match mr.last_mut() {
                     Some(r) if r.src_offset + r.size == src && r.dst_offset + r.size == dst => r.size += 128,
                     _ => mr.push(hal::BufferCopy { src_offset: src, dst_offset: dst, size: 128 }),
@@ -8440,7 +8437,7 @@ pub fn record_fallback(cmd: hal::CmdBuffer, on_c: bool, ranges: &[(u64, u64, u64
                 n += 1;
             }
             let p = pages[k].0;
-            hal::Cmd::raw(cmd).fill_buffer(marks, (p - MIRROR_BASE) / PAGE * 128, n as u64 * 128, 0);
+            hal::Cmd::raw(cmd).fill_buffer(marks, super::resident::page_no(p) * 128, n as u64 * 128, 0);
             super::zk::clear(cmd, p, n as u64 * PAGE);
             k += n;
         }

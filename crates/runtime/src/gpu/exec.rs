@@ -4315,7 +4315,7 @@ fn audit_mirror(buf: hal::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) ->
             // it; none marked: GPU writes that set no marks, or marks cleared
             // without their stores).
             let marks = {
-                let off = p - super::resident::MIRROR_BASE;
+                let off = super::resident::page_no(p) * super::resident::PAGE;
                 let dword_at = off / 128;
                 let page = off / 4096;
                 let page_word_at = (rdna::kernels::MARK_PAGE_BITS_AT as u64 + page / 32) * 4;
@@ -26337,7 +26337,7 @@ impl Exec {
                 let mut at = 0u64;
                 while at < n_all {
                     let n = (n_all - at).min(PART);
-                    let first = (a - res::MIRROR_BASE) / res::PAGE + at;
+                    let first = res::page_no(a) + at;
                     push([n as u32, cap, first as u32, 0]);
                     hal::Cmd::raw(cmd).dispatch(n as u32, 1, 1);
                     at += n;
