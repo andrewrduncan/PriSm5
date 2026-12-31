@@ -10,7 +10,8 @@
 //! call's successors are all linked callees, and a computed jump's are every return point, its
 //! target when `s_getpc_b64` plus a constant gives it, and every instruction after an
 //! unconditional transfer (where a jump table's cases start). Of a switch laid out in one piece
-//! ([`JumpTable`]) they are its cases and where those meet.
+//! ([`JumpTable`]) they are its cases and where those meet, once its table is known to lead nowhere
+//! else ([`prove_switch`]).
 
 use crate::{decode_program, DecodeError, Enc, Inst};
 use crate::HashMap;
@@ -82,6 +83,42 @@ pub struct PcFlow {
     pub switches: Vec<(u32, Vec<u32>)>,
 }
 
+/// The second word of a one-word `s_setpc_b64` (it has none, `Inst::w1` is 0) whose jump table was
+/// read and leads to the cases its code shows and nowhere else ([`prove_switch`]). It goes with the
+/// instruction to every reader of the program, so that all take the same successors.
+const SWITCH: u32 = 0x5357_4954;
+
+/// The program's switch as its code shows it: the table, and where its jump can lead if the table
+/// says nothing else. The table lies behind the program, and only it can tell.
+pub fn switch_cases(code: &[Inst]) -> Option<(JumpTable, Vec<u32>)> {
+    let t = JumpTable::of(code)?;
+    PcFlow::layout(code).cases(code, t).map(|to| (t, to))
+}
+
+/// Marks the program's switch as leading to its cases only, when `table` (the words of its
+/// [`JumpTable`]; None: not readable) has all its entries and each leads to one of them; else takes
+/// the mark away, and the jump keeps every successor. Whether it is marked.
+pub fn prove_switch(code: &mut [Inst], table: Option<&[u32]>) -> bool {
+    let Some((t, to)) = switch_cases(code) else { return false };
+    let proven = table.is_some_and(|w| w.len() == t.entries as usize && w.iter().all(|&w| to.contains(&t.target(w))));
+    if let Some(i) = code.iter_mut().find(|i| i.pc == t.jump) {
+        i.w1 = if proven { SWITCH } else { 0 };
+    }
+    proven
+}
+
+/// The mark of [`prove_switch`] for code kept from a program that had it. Whether it has one now.
+pub fn mark_proven(code: &mut [Inst]) -> bool {
+    let Some((t, _)) = switch_cases(code) else { return false };
+    code.iter_mut().filter(|i| i.pc == t.jump).for_each(|i| i.w1 = SWITCH);
+    true
+}
+
+/// Whether `ins` is a switch's jump with the mark of [`prove_switch`].
+pub fn is_proven(ins: &Inst) -> bool {
+    ins.enc == Enc::Sop1 && ins.w1 == SWITCH && ins.name() == Some("s_setpc_b64")
+}
+
 /// A switch's table of distances in the code's memory, behind the program: the jump goes to the
 /// address `base` minus (or plus) the word its number picks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +183,16 @@ impl PcFlow {
         if !code.iter().any(is_pc_op) {
             return None;
         }
+        let mut f = PcFlow::layout(code);
+        // (Only with the mark: the code's shape alone does not say where the table leads.)
+        if let Some(t) = code.iter().find(|i| is_proven(i)).and_then(|_| JumpTable::of(code)) {
+            f.switches.extend(f.cases(code, t).map(|to| (t.jump, to)));
+        }
+        Some(f)
+    }
+
+    /// The flow without its switch.
+    fn layout(code: &[Inst]) -> PcFlow {
         let mut f = PcFlow::default();
         for (k, ins) in code.iter().enumerate() {
             let next = code.get(k + 1);
@@ -177,9 +224,8 @@ impl PcFlow {
             }
         }
         f.find_returns(code);
-        f.find_switch(code);
         f.starts.retain(|s| code.iter().any(|i| i.pc == *s));
-        Some(f)
+        f
     }
 
     /// The cases of a switch laid out in one piece behind its jump: each ends by going to the
@@ -191,23 +237,25 @@ impl PcFlow {
     /// an `else` 6 KiB on too, past the loads of the draw's constants, it left those unknown from
     /// there: the rain looked its map of roofs up by trial in a ring that moves each frame, never
     /// found it and took every drop to be under one.)
-    fn find_switch(&mut self, code: &[Inst]) {
-        let Some(t) = JumpTable::of(code).filter(|_| self.regions.is_empty() && self.static_jumps.is_empty()) else { return };
-        let Some(k) = code.iter().position(|i| i.pc == t.jump) else { return };
-        let Some(first) = code.get(k + 1).map(|i| i.pc) else { return };
-        let Some(meet) = code[k + 1..].iter().find(|i| i.name() == Some("s_branch")).and_then(|i| i.branch_target()).filter(|&m| m > first) else { return };
+    fn cases(&self, code: &[Inst], t: JumpTable) -> Option<Vec<u32>> {
+        if !self.regions.is_empty() || !self.static_jumps.is_empty() {
+            return None;
+        }
+        let k = code.iter().position(|i| i.pc == t.jump)?;
+        let first = code.get(k + 1)?.pc;
+        let meet = code[k + 1..].iter().find(|i| i.name() == Some("s_branch")).and_then(|i| i.branch_target()).filter(|&m| m > first)?;
         let inside = |pc: u32| (first..meet).contains(&pc);
         let one_way = code.iter().filter(|i| inside(i.pc)).all(|i| !i.is_endpgm() && i.branch_target().is_none_or(|to| to == meet || inside(to) && i.name() != Some("s_branch")));
         // (Only the jump leads in.)
         let alone = !code.iter().any(|i| !inside(i.pc) && i.branch_target().is_some_and(inside));
         let explained = self.after_jumps.iter().all(|&a| inside(a) || a == meet || code.iter().any(|i| i.branch_target() == Some(a)));
         if !one_way || !alone || !explained || !code.iter().any(|i| i.pc == meet) {
-            return;
+            return None;
         }
         let mut to: Vec<u32> = self.after_jumps.iter().copied().filter(|&a| inside(a)).chain([meet]).collect();
         to.sort_unstable();
         to.dedup();
-        self.switches.push((t.jump, to));
+        Some(to)
     }
 
     /// Narrow only self-contained functions that do not touch the return address. Nested calls,
@@ -379,6 +427,9 @@ pub fn front_half(code: &[Inst]) -> &[Inst] {
 /// program of its own, linked after the front half at its offset.
 pub fn link_decoded(main: &[Inst], parts: &[(i64, &[Inst])]) -> Result<Vec<Inst>, DecodeError> {
     let mut out: Vec<Inst> = main.to_vec();
+    if !parts.is_empty() {
+        out.iter_mut().filter(|i| is_proven(i)).for_each(|i| i.w1 = 0);
+    }
     for &(offset, decoded) in parts {
         let at = offset as i32 as u32;
         if out.iter().any(|i| i.pc == at) {
@@ -387,6 +438,9 @@ pub fn link_decoded(main: &[Inst], parts: &[(i64, &[Inst])]) -> Result<Vec<Inst>
         let mut part = decoded.to_vec();
         for i in &mut part {
             i.pc = i.pc.wrapping_add(at);
+            if is_proven(i) {
+                i.w1 = 0;
+            }
         }
         // Drop what overlaps code already listed.
         let (lo, hi) = (at, part.last().map(end_pc).unwrap_or(at));
@@ -760,19 +814,33 @@ mod tests {
 
     #[test]
     fn a_switch_leads_to_its_cases_and_where_they_meet() {
-        let code = decode_program(&a_switch(0xBF82_0001)).unwrap();
+        let mut code = decode_program(&a_switch(0xBF82_0001)).unwrap();
         let t = JumpTable::of(&code).expect("a table");
         assert_eq!(t, JumpTable { jump: 0x28, base: 0x104, at: 0x114, entries: 3, minus: true });
         assert_eq!(t.target(0xD8), 0x2c);
-        let f = PcFlow::of(&code).unwrap();
-        assert_eq!(f.after_jumps, [0x2c, 0x34, 0x3c, 0x4c]);
-        assert_eq!(f.successors(&code.iter().find(|i| i.pc == 0x28).unwrap().clone(), None), Some(vec![0x2c, 0x34, 0x3c, 0x40]), "not the else at 0x4c");
+        let leads = |code: &[Inst]| PcFlow::of(code).unwrap().successors(code.iter().find(|i| i.pc == 0x28).unwrap(), None).unwrap();
+        let (wide, narrow) = (vec![0x2c, 0x34, 0x3c, 0x4c], vec![0x2c, 0x34, 0x3c, 0x40]);
+        assert_eq!(PcFlow::of(&code).unwrap().after_jumps, wide);
+        assert_eq!(leads(&code), wide, "the shape alone proves nothing");
+        let table = |to: [u32; 3]| to.map(|t| 0x104 - t);
+        assert!(prove_switch(&mut code, Some(&table([0x2c, 0x34, 0x40]))));
+        assert_eq!(leads(&code), narrow, "not the else at 0x4c");
+        // Linked with other code it is one of several, and the mark goes.
+        let far = decode_program(&[0xBE80_200E]).unwrap();
+        assert!(!link_decoded(&code, &[(0x400, &far[..])]).unwrap().iter().any(is_proven));
+        // A case outside, a table not read or not whole: every successor again.
+        for bad in [Some(&table([0x2c, 0x34, 0x4c])[..]), None, Some(&table([0x2c, 0x34, 0x40])[..2])] {
+            assert!(mark_proven(&mut code) && leads(&code) == narrow);
+            assert!(!prove_switch(&mut code, bad));
+            assert_eq!(leads(&code), wide);
+        }
     }
 
     #[test]
     fn cases_that_do_not_meet_keep_every_successor() {
         // The second case goes to 0x50, past where the first does.
-        let code = decode_program(&a_switch(0xBF82_0005)).unwrap();
+        let mut code = decode_program(&a_switch(0xBF82_0005)).unwrap();
+        assert!(!mark_proven(&mut code) && !prove_switch(&mut code, Some(&[0xD8, 0xD0, 0xC4])));
         let f = PcFlow::of(&code).unwrap();
         assert!(f.switches.is_empty());
         assert_eq!(f.successors(&code.iter().find(|i| i.pc == 0x28).unwrap().clone(), None), Some(vec![0x2c, 0x34, 0x3c, 0x4c]));

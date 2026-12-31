@@ -13,8 +13,12 @@ use std::sync::Arc;
 
 struct Program {
     words: usize,
+    /// Its words' (`hash_words`), and the code hash it is known by ([`proven_hash`]).
+    raw: u64,
     hash: u64,
     insts: Arc<Vec<rdna::Inst>>,
+    /// Its switch's table and what that held when the program was decoded.
+    table: Option<(rdna::pcflow::JumpTable, Option<Vec<u32>>)>,
 }
 
 static PROGRAMS: Mutex<Option<HashMap<u64, Program>>> = Mutex::new(None);
@@ -157,7 +161,11 @@ fn holes_seen(addr: u64, code_hash: u64) -> (u64, std::cell::Cell<u64>) {
 
 /// Whether a record made with `kept` (`holes_seen`) holds for its program still: no note since,
 /// or none that changed its bits. (Only the program a note is about is prepared again.)
+/// (Asked of every record kept by address: so a switch's table is looked at here too.)
 pub(super) fn holes_hold(kept: &(u64, std::cell::Cell<u64>), addr: u64, code_hash: u64) -> bool {
+    if !switch_holds(addr, code_hash) {
+        return false;
+    }
     let n = super::holes::notes();
     if kept.1.get() == n {
         return true;
@@ -781,6 +789,100 @@ pub(crate) fn hash_words(w: &[u32]) -> u64 {
     h.finish()
 }
 
+/// The code hash of a program whose switch was proven by its table
+/// (`rdna::pcflow::prove_switch`), `raw` being its words' hash, by which the program is known while
+/// the table is not read or leads elsewhere. The two are analysed differently, so plans,
+/// translations, pipelines and what is learned are kept apart, in memory and in the stores: each
+/// is found only by the program whose flow it was made with.
+const fn proven_hash(raw: u64) -> u64 {
+    raw ^ 0x5377_6974_6368_2E31
+}
+
+/// Whether the code hash `h` names a program of these words, its switch proven or not.
+pub(crate) fn names_code(words: &[u32], h: u64) -> bool {
+    let raw = hash_words(words);
+    raw == h || proven_hash(raw) == h
+}
+
+/// Kept words decoded as the program their code hash `h` names: the table is not kept with them,
+/// but the hash says whether it proved the switch.
+pub(crate) fn decode_named(words: &[u32], h: u64) -> Result<Vec<rdna::Inst>, rdna::DecodeError> {
+    let mut insts = rdna::decode_program(words)?;
+    if proven_hash(hash_words(words)) == h {
+        rdna::pcflow::mark_proven(&mut insts);
+    }
+    Ok(insts)
+}
+
+/// The code hash of a program just decoded, whose words hash to `raw`: its switch, if it has one,
+/// is compared with its table, which `read` gives (from an offset from the program, so many
+/// words). With the table and what it held.
+pub(crate) fn name_program(addr: u64, insts: &mut [rdna::Inst], raw: u64, read: impl Fn(u32, u32) -> Option<Vec<u32>>) -> (u64, Option<(rdna::pcflow::JumpTable, Option<Vec<u32>>)>) {
+    let Some((t, to)) = rdna::pcflow::switch_cases(insts) else { return (raw, None) };
+    let words = read(t.at, t.entries);
+    let proven = rdna::pcflow::prove_switch(insts, words.as_deref());
+    if let (false, Some(w)) = (proven, &words) {
+        let missed: Vec<String> = w.iter().map(|&w| t.target(w)).filter(|p| !to.contains(p)).map(|p| format!("{p:#x}")).collect();
+        crate::warn!("gpu: program {addr:#x}: the jump at {:#x} has cases its code does not show: {} (known: {to:x?}); it keeps every successor", t.jump, missed.join(" "));
+    }
+    (if proven { proven_hash(raw) } else { raw }, Some((t, words)))
+}
+
+/// The words of a table `at` bytes from the program at `addr`, as they are now (a read that fails
+/// where the title unmaps them meanwhile).
+fn table_now(addr: u64, at: u32, n: u32) -> Option<Vec<u32>> {
+    let from = addr.wrapping_add(at as i32 as i64 as u64);
+    if !super::cp::guest_readable(from, 4 * n as u64) {
+        return None;
+    }
+    copy_words(from, unsafe { std::slice::from_raw_parts(::platform::guestspace::host(from) as *const u32, n as usize) })
+}
+
+/// The programs with a proven switch by address: their code hash, the table's address and its
+/// words. A record kept by address does not hash the code again, and no registration tells of a
+/// change of the table: it is compared at every use ([`switch_holds`]). `PROVEN_GEN` counts the
+/// changes, 0 while there is none; each thread has a copy.
+type Proven = super::fx::Map<u64, (u64, u64, Arc<Vec<u32>>)>;
+static PROVEN: Mutex<Option<Proven>> = Mutex::new(None);
+static PROVEN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_proven(addr: u64, hash: u64, raw: u64, table: &Option<(rdna::pcflow::JumpTable, Option<Vec<u32>>)>) {
+    let mut g = PROVEN.lock();
+    let changed = match table {
+        Some((t, Some(w))) if hash != raw => {
+            g.get_or_insert_with(Default::default).insert(addr, (hash, addr.wrapping_add(t.at as i32 as i64 as u64), Arc::new(w.clone())));
+            true
+        }
+        // (Kept: a record of the proven form still asks for it, and must be refused.)
+        _ => false,
+    };
+    if changed {
+        PROVEN_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether what was kept of the program at `addr` by its code hash still stands as far as its
+/// switch goes: it was not proven, or its table holds the words that proved it.
+pub(super) fn switch_holds(addr: u64, code_hash: u64) -> bool {
+    let gen = PROVEN_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if gen == 0 {
+        return true;
+    }
+    thread_local! {
+        static MINE: std::cell::RefCell<(u64, Proven)> = std::cell::RefCell::new((0, Proven::default()));
+    }
+    MINE.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.0 != gen {
+            *m = (gen, PROVEN.lock().clone().unwrap_or_default());
+        }
+        let Some((hash, from, words)) = m.1.get(&addr) else { return true };
+        *hash != code_hash
+            || super::cp::guest_readable(*from, 4 * words.len() as u64)
+                && words.iter().enumerate().all(|(k, &w)| unsafe { std::ptr::read_unaligned(::platform::guestspace::host(from + 4 * k as u64) as *const u32) } == w)
+    })
+}
+
 /// The size in bytes of a program no shader object describes: up to the
 /// `s_endpgm` that ends it, the first one no branch before it jumps past (an
 /// early exit's `s_endpgm` is followed by the blocks a branch reaches past it,
@@ -835,10 +937,10 @@ fn code_copy(addr: u64) -> Option<Vec<u32>> {
 /// A copy of the program at `addr` up to its last instruction, decoded, with its code hash.
 pub(crate) fn program_copy(addr: u64) -> Result<(Vec<u32>, Vec<rdna::Inst>, u64), String> {
     let mut code = code_copy(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?;
-    let insts = rdna::decode_program(&code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
+    let mut insts = rdna::decode_program(&code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
     let last = insts.last().ok_or("empty program")?;
     code.truncate((last.pc / 4 + last.len as u32) as usize);
-    let hash = hash_words(&code);
+    let (hash, _) = name_program(addr, &mut insts, hash_words(&code), |at, n| table_now(addr, at, n));
     Ok((code, insts, hash))
 }
 
@@ -891,7 +993,7 @@ fn program_local(addr: u64) -> Result<(Arc<Local<Vec<rdna::Inst>>>, u64), String
             }
             e.0 = regs;
         }
-        Some((e.2.clone(), e.3))
+        switch_holds(addr, e.3).then(|| (e.2.clone(), e.3))
     });
     if let Some(h) = hit {
         return Ok(h);
@@ -905,61 +1007,33 @@ fn program_local(addr: u64) -> Result<(Arc<Local<Vec<rdna::Inst>>>, u64), String
     Ok((insts, hash))
 }
 
-/// The program at `addr`, decoded (cached and checked by hashing its code).
+/// The program at `addr`, decoded (cached and checked by hashing its code and comparing its
+/// switch's table).
 fn program_checked(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> {
     let code = code_slice(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?;
     let mut g = PROGRAMS.lock();
     let map = g.get_or_insert_with(HashMap::new);
     if let Some(p) = map.get(&addr) {
-        if p.words <= code.len() && hash_words(&code[..p.words]) == p.hash {
+        if p.words <= code.len() && hash_words(&code[..p.words]) == p.raw && p.table.as_ref().is_none_or(|(t, w)| table_now(addr, t.at, t.entries) == *w) {
             return Ok((p.insts.clone(), p.hash));
         }
     }
-    let insts = rdna::decode_program(code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
+    let mut insts = rdna::decode_program(code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
     let last = insts.last().ok_or("empty program")?;
     let words = (last.pc / 4 + last.len as u32) as usize;
-    let hash = hash_words(&code[..words.min(code.len())]);
+    let raw = hash_words(&code[..words.min(code.len())]);
+    let (hash, table) = name_program(addr, &mut insts, raw, |at, n| table_now(addr, at, n));
     note_per_lane(addr, &code[..words.min(code.len())], hash);
     note_append(addr, &insts, hash);
-    check_switch(addr, &insts, |at, n| {
-        let from = addr.wrapping_add(at as i32 as i64 as u64);
-        super::cp::guest_readable(from, 4 * n as u64).then(|| (0..n as u64).map(|k| unsafe { std::ptr::read_unaligned(::platform::guestspace::host(from + 4 * k) as *const u32) }).collect())
-    });
+    note_proven(addr, hash, raw, &table);
     let insts = Arc::new(insts);
-    map.insert(addr, Program { words, hash, insts: insts.clone() });
+    map.insert(addr, Program { words, raw, hash, insts: insts.clone(), table });
     Ok((insts, hash))
 }
 
-/// Compares where a switch's jump is taken to lead (`rdna::pcflow::PcFlow::switches`, from the
-/// code's shape) with its table, which lies behind the program and is no part of what is kept of
-/// it; whether they agree. A case left out would have its registers' values taken from the others.
-fn check_switch(addr: u64, insts: &[rdna::Inst], read: impl Fn(u32, u32) -> Option<Vec<u32>>) -> bool {
-    use rdna::pcflow::{JumpTable, PcFlow};
-    let Some(t) = JumpTable::of(insts) else { return true };
-    let Some(flow) = PcFlow::of(insts) else { return true };
-    let (Some((_, to)), Some(words)) = (flow.switches.first(), read(t.at, t.entries)) else { return true };
-    let missed: Vec<String> = words.iter().map(|&w| t.target(w)).filter(|p| !to.contains(p)).map(|p| format!("{p:#x}")).collect();
-    if !missed.is_empty() {
-        crate::warn!("gpu: program {addr:#x}: the jump at {:#x} has cases its code does not show: {} (known: {to:x?})", t.jump, missed.join(" "));
-    }
-    missed.is_empty()
-}
-
-/// A table that names a place the code's shape does not is seen, one that does not is not.
-#[test]
-fn a_switch_is_checked_against_its_table() {
-    // s_getpc_b64 s[4:5]; + 0x100; s_min_u32 s0, s0, 2; s_lshl_b32 s0, s0, 2; s_load_dword s2, s[4:5], 0x10 + s0;
-    // s[4:5] - s2; s_setpc_b64 s[4:5]; three cases that meet at 0x40; an if with an else at 0x4c.
-    let words = [
-        0xBE84_1F00, 0x8004_04FF, 0x100, 0x8205_0580, 0x8380_8200, 0x8F00_8200, 0xF400_0082, 0x10, 0x8084_0204, 0x8285_8005, 0xBE80_2004, 0x7E00_0280, 0xBF82_0003, 0x7E00_0281, 0xBF82_0001,
-        0x7E00_0282, 0xBF84_0002, 0x7E02_0280, 0xBF82_0001, 0x7E02_0281, 0xBF81_0000,
-    ];
-    let insts = rdna::decode_program(&words).unwrap();
-    let table = |to: [u32; 3]| move |at: u32, n: u32| ((at, n) == (0x114, 3)).then(|| to.iter().map(|t| 0x104 - t).collect());
-    assert!(check_switch(0, &insts, table([0x2c, 0x34, 0x40])));
-    assert!(!check_switch(0, &insts, table([0x2c, 0x34, 0x4c])));
-    assert!(check_switch(0, &insts, |_, _| None), "a table that cannot be read says nothing");
-}
+#[cfg(test)]
+#[path = "switch_proof_tests.rs"]
+mod switch_proof_tests;
 
 /// A pointer chain's structural hash (`Reader::ptrs`).
 fn ptr_hash(p: &Ptr) -> u64 {
@@ -3351,6 +3425,8 @@ pub(super) fn cacheable_draw_program(p: &Prepared) -> bool {
             e.0 == crate::hle::libs::agc::shader_registrations() && Arc::ptr_eq(&e.2, &p.insts)
         })
     })
+    // (That cache asks neither the program nor its switch's table.)
+    && !p.insts.iter().any(rdna::pcflow::is_proven)
 }
 
 /// The registers a stage preparation reads, captured ahead of execution
@@ -9802,10 +9878,10 @@ fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: 
 
 fn stored_plan(code: &[u32], code_hash: u64, plan_key: u64, key_spec: &Spec) -> Result<(Vec<rdna::Inst>, Plan), String> {
     let _trace = super::buildtrace::begin("analysis", 't', code_hash, code.len());
-    if hash_words(code) != code_hash {
+    if !names_code(code, code_hash) {
         return Err("stored code does not match its hash".into());
     }
-    let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
+    let insts = decode_named(code, code_hash).map_err(|e| format!("decode stored code: {}", e.0))?;
     let plan = rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths());
     if let Some(why) = refused(&plan) {
         return Err(why);
@@ -10175,10 +10251,11 @@ pub(crate) fn program_hash(addr: u64) -> Result<u64, String> {
 /// instruction), and that hash (`gpu::precompile` keeps them).
 pub(crate) fn program_code(addr: u64) -> Result<(Vec<u32>, u64), String> {
     let code = code_slice(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?;
-    let insts = rdna::decode_program(code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
+    let mut insts = rdna::decode_program(code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
     let last = insts.last().ok_or("empty program")?;
     let words = ((last.pc / 4 + last.len as u32) as usize).min(code.len());
-    Ok((code[..words].to_vec(), hash_words(&code[..words])))
+    let (hash, _) = name_program(addr, &mut insts, hash_words(&code[..words]), |at, n| table_now(addr, at, n));
+    Ok((code[..words].to_vec(), hash))
 }
 
 /// The translation of stored program words (`gpu::precompile`, before the
@@ -10204,7 +10281,7 @@ fn stored_spec_keys(code_hash: u64, key_spec: &Spec) -> (u64, u64) {
 /// ('image resource N has no specialization'; 225 of NBA's 1464, 2026-12-25).
 pub(crate) fn spec_fits_code(code: &[u32], code_hash: u64, spec: &Spec) -> bool {
     let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
-    let Ok(i) = rdna::decode_program(code) else { return true };
+    let Ok(i) = decode_named(code, code_hash) else { return true };
     let plan = rdna::analysis::analyze_opts(&i, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), gpu_lengths());
     resources_fit(plan.resources.iter().map(|r| r.kind), &spec.resources)
 }
@@ -10279,7 +10356,7 @@ fn recipe_mode(code_hash: u64, mode: Option<u8>) -> Result<GpuLoads, String> {
 }
 
 pub(crate) fn translate_code_for_spec_mode(code: &[u32], code_hash: u64, mut key_spec: Spec, mode: Option<u8>) -> Result<Arc<Translated>, String> {
-    if hash_words(code) != code_hash {
+    if !names_code(code, code_hash) {
         return Err("stored code does not match its hash".into());
     }
     let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ salt_of(recipe_mode(code_hash, mode)?);
@@ -10289,7 +10366,7 @@ pub(crate) fn translate_code_for_spec_mode(code: &[u32], code_hash: u64, mut key
     let plan = match cached {
         Some(p) => p,
         None => {
-            let i = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
+            let i = decode_named(code, code_hash).map_err(|e| format!("decode stored code: {}", e.0))?;
             let p = plan_once(plan_key, || rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths()));
             insts = Some(i);
             p
@@ -10301,7 +10378,7 @@ pub(crate) fn translate_code_for_spec_mode(code: &[u32], code_hash: u64, mut key
     stored_holes(&mut key_spec, plan_key, &plan);
     let insts = match insts {
         Some(i) => i,
-        None => rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?,
+        None => decode_named(code, code_hash).map_err(|e| format!("decode stored code: {}", e.0))?,
     };
     key_table_spec(plan_key, &insts, &plan, &mut key_spec);
     let spec_hash = {
@@ -10329,7 +10406,7 @@ pub(crate) fn join_halves(front: &[u32], back: &[u32], offset: u64) -> Result<Ve
 }
 
 pub(crate) fn translate_fused_for_spec(front: &[u32], back: &[u32], source: FusedCode, mut spec: Spec, mode: Option<u8>) -> Result<Arc<Translated>, String> {
-    if hash_words(front) != source.front || hash_words(back) != source.back || spec.fused_back != source.offset as u32 {
+    if !names_code(front, source.front) || !names_code(back, source.back) || spec.fused_back != source.offset as u32 {
         return Err("fused recipe code or link offset does not match its hashes/spec".into());
     }
     let insts = join_halves(front, back, source.offset)?;
@@ -10353,15 +10430,15 @@ pub(crate) fn program_hash_uncached(addr: u64) -> Result<u64, String> {
     // created, and a title may unmap them meanwhile. Read through the slice, that unmap ended the
     // session (NBA 2K27, cap-nba2: gpu-precompile6 at the unmapped page, 2026-12-24).)
     let code = code_copy(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?;
-    if let Some(p) = PROGRAMS.lock().as_ref().and_then(|m| m.get(&addr).map(|p| (p.words, p.hash))) {
+    if let Some(p) = PROGRAMS.lock().as_ref().and_then(|m| m.get(&addr).filter(|p| p.table.is_none()).map(|p| (p.words, p.hash))) {
         if p.0 <= code.len() && hash_words(&code[..p.0]) == p.1 {
             return Ok(p.1);
         }
     }
-    let insts = rdna::decode_program(&code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
+    let mut insts = rdna::decode_program(&code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
     let last = insts.last().ok_or("empty program")?;
     let words = (last.pc / 4 + last.len as u32) as usize;
-    Ok(hash_words(&code[..words.min(code.len())]))
+    Ok(name_program(addr, &mut insts, hash_words(&code[..words.min(code.len())]), |at, n| table_now(addr, at, n)).0)
 }
 
 /// The decoded program at `addr` and its plan for `user_sgprs` user-data

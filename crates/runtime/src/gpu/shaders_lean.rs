@@ -1823,6 +1823,10 @@ pub(in crate::gpu) fn join_content() -> u64 {
 /// another format): the full preparation runs.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::gpu) fn join_items(addr: u64, code_hash: u64, user: &[u32; 16], user_sgprs: u16, user_base: u16, first: &Found, jf: &mut JoinFirst, block: &mut [u32], items: &mut Vec<(usize, Resolved)>, reads: &mut Vec<(u64, u64)>) -> Option<u64> {
+    // (The first command's template was asked then, not for these.)
+    if !super::switch_holds(addr, code_hash) {
+        return None;
+    }
     let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
     let lp = plan_for(plan_key, &first.insts, Stage::Compute)?;
     if !lp.ok {

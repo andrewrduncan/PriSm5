@@ -1124,7 +1124,7 @@ fn parse_codes(b: &[u8]) -> (HashMap<u64, std::sync::Arc<Vec<u32>>>, usize, usiz
             continue;
         }
         let words: Vec<u32> = b[at + 12..end].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        if super::shaders::hash_words(&words) != h {
+        if !super::shaders::names_code(&words, h) {
             at += 4;
             passed += 4;
             bad += 1;
@@ -2265,7 +2265,7 @@ pub(crate) fn keyed_specs(h: u64, code: &[u32], modifier: u32) -> Vec<(Spec, boo
     load();
     if !shared::loading::has_list() && !used_compute(h){return keyed_without_list(h,code,modifier);}
     load();
-    let Ok(insts)=rdna::decode_program(code) else {return Vec::new()};
+    let Ok(insts)=super::shaders::decode_named(code,h) else {return Vec::new()};
     super::shaders::note_program(code,&insts,h);
     let observed=USED_SPECS.lock().as_ref().and_then(|m|m.get(&h).cloned());
     let own_resources=observed.as_ref().into_iter().flat_map(|(_,specs)|specs.iter().map(|s|s.resources.as_slice())).collect::<Vec<_>>();
@@ -2288,7 +2288,7 @@ pub(crate) fn keyed_specs(h: u64, code: &[u32], modifier: u32) -> Vec<(Spec, boo
 
 fn keyed_without_list(h: u64, code: &[u32], modifier: u32) -> Vec<(Spec, bool)> {
     let seen = recipes(h);
-    let Ok(insts) = rdna::decode_program(code) else { return Vec::new() };
+    let Ok(insts) = super::shaders::decode_named(code, h) else { return Vec::new() };
     super::shaders::note_program(code, &insts, h);
     let mut plans: Vec<(u16, std::sync::Arc<rdna::analysis::Plan>)> = Vec::new();
     // (The list's versions are added to the player's own, which come first: a program met once has
@@ -2340,7 +2340,7 @@ fn fits(code_hash: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, s: &S
 fn run_code_without_list(h: u64) {
     let Some(code) = code_of(h) else { return };
     let seen = recipes(h);
-    let insts = rdna::decode_program(&code).ok();
+    let insts = super::shaders::decode_named(&code, h).ok();
     if let Some(i) = &insts {
         super::shaders::note_program(&code, i, h);
     }
