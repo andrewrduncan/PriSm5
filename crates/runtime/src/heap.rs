@@ -35,6 +35,36 @@ pub fn give_back() {
     }
 }
 
+/// The bytes the heap gave for the live block at `p`, of which `size` were asked for (`heapsites`):
+/// mimalloc's block; with another heap what was asked for.
+pub fn given(p: *mut u8, size: usize) -> usize {
+    #[cfg(windows)]
+    if MODE.load(Ordering::Acquire) == MIMALLOC {
+        unsafe extern "C" {
+            fn mi_usable_size(p: *const u8) -> usize;
+        }
+        return unsafe { mi_usable_size(p) };
+    }
+    let _ = p;
+    size
+}
+
+/// The bytes mimalloc has committed now, its free pages included (none: another heap).
+#[cfg(windows)]
+pub fn held() -> Option<u64> {
+    unsafe extern "C" {
+        fn mi_stats_get(stats: *mut u64) -> bool;
+    }
+    /// `mi_stats_t`'s version these places belong to (`MI_STAT_VERSION`).
+    const VERSION: u64 = 5;
+    // (`mi_stats_t`: its size and version, then [total, peak, current] of pages, reserved,
+    // committed, and more. It is filled only when both are this mimalloc's own.)
+    let mut s = [0u64; 546];
+    s[0] = std::mem::size_of_val(&s) as u64;
+    s[1] = VERSION;
+    (MODE.load(Ordering::Acquire) == MIMALLOC && unsafe { mi_stats_get(s.as_mut_ptr()) }).then_some(s[10])
+}
+
 const UNDECIDED: u8 = 0;
 const MIMALLOC: u8 = 1;
 const SYSTEM: u8 = 2;
