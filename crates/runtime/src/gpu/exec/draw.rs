@@ -2131,6 +2131,24 @@ pub(crate) fn window_transform(ctx: &dyn Fn(u32) -> u32, area: (u32, u32)) -> (h
     (hal::Viewport { x, y, width, height, min_depth: z0.clamp(0.0, 1.0), max_depth: z1.clamp(0.0, 1.0) }, approx)
 }
 
+/// Where in the pixel (from its centre, in pixels, y down) the first sample of a draw lies that runs
+/// its pixel program once a sample and interpolates there (PA_SC_MODE_CNTL_0 MSAA_ENABLE,
+/// PA_SC_AA_CONFIG, `shaders::iterates_samples`, SPI_PS_INPUT_ENA PERSP_SAMPLE or LINEAR_SAMPLE):
+/// PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0, 4-bit signed x and y in 1/16 pixel. (0, 0) for other draws.
+///
+/// Rendered single-sampled, the one sample kept stands for sample 0, so the draw's window moves by
+/// this the other way and the pixel's centre sees what that sample sees. At the centre itself a
+/// half-size copy of the scene reads on the edge between two of the scene's pixels, and rounding
+/// takes one or the other: lines across the picture (Black Flag's see-through layer).
+fn first_sample_at(ctx: &dyn Fn(u32) -> u32) -> (f32, f32) {
+    if ctx(0x28BE0) & 7 == 0 || ctx(0x28A48) & 1 == 0 || ctx(0x286CC) & 0x11 == 0 || !shaders::iterates_samples(ctx(0x28A4C), ctx(0x28804)) {
+        return (0.0, 0.0);
+    }
+    let w = ctx(0x28BF8);
+    let s4 = |v: u32| (((v & 0xF) as i32 ^ 8) - 8) as f32 / 16.0;
+    (s4(w), s4(w >> 4))
+}
+
 /// Pipeline state that is baked into a graphics pipeline.
 #[derive(Hash, Clone, Copy, PartialEq, Eq)]
 struct GfxKey {
@@ -5761,7 +5779,11 @@ impl Exec {
         // (The vertex stage applies the rest: `pos_xform`, keyed into its translation.)
         let vte = reg(0x28818);
         let (xs, xo, ys, yo, zs, zo) = (f32r(reg(0x2843C)), f32r(reg(0x28440)), f32r(reg(0x28444)), f32r(reg(0x28448)), f32r(reg(0x2844C)), f32r(reg(0x28450)));
-        let (vp, approx) = window_transform(&|r| reg(r), area);
+        let (mut vp, approx) = window_transform(&|r| reg(r), area);
+        if super::super::tune::first_sample() && samples_from(&|r| reg(r)).0 == 1 {
+            let (x, y) = first_sample_at(&|r| reg(r));
+            (vp.x, vp.y) = (vp.x - x, vp.y - y);
+        }
         if reg(0x28800) & 2 != 0 {
             super::super::present::note_viewport(vp.width, vp.height);
         }
@@ -7398,6 +7420,23 @@ mod window_tests {
         assert!(a.is_none());
         assert_eq!((vp.x, vp.y, vp.width, vp.height, vp.min_depth, vp.max_depth), (0.0, 1080.0, 1920.0, -1080.0, 0.0, 1.0));
         assert_eq!(pos_xform(0x43F, DX, 960f32.to_bits()), 0);
+    }
+
+    /// A draw run once a sample lies at its first sample; one run once a pixel, or interpolating at
+    /// the centre, or without multisampling, stays where it is.
+    #[test]
+    fn the_first_sample_of_a_draw_run_once_a_sample() {
+        // (Black Flag's copy of the scene: samples at -4/16 and 4/16.)
+        let r = [(0x28BE0, 0x21_0002), (0x28A48, 3), (0x286CC, 1), (0x28A4C, 1 << 16), (0x28804, 2 << 4), (0x28BF8, 0x44C4_4CCC)];
+        assert_eq!(first_sample_at(&regs(&r)), (-0.25, -0.25));
+        for (reg, v) in [(0x28BE0, 0), (0x28A48, 2), (0x286CC, 2), (0x28A4C, 0), (0x28804, 0)] {
+            let mut q = r;
+            q.iter_mut().find(|x| x.0 == reg).unwrap().1 = v;
+            assert_eq!(first_sample_at(&regs(&q)), (0.0, 0.0), "register {reg:#x} {v:#x}");
+        }
+        let mut q = r;
+        q[5].1 = 0x26;
+        assert_eq!(first_sample_at(&regs(&q)), (0.375, 0.125));
     }
 
     /// -1..1 clip-space z: the range spans offset - scale .. offset + scale (the stage moves z);

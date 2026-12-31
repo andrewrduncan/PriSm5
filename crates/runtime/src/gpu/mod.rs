@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 345] = [
+    static ALL: [Tunable; 346] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -403,6 +403,7 @@ pub mod tune {
         Tunable { name: "label_merges", env: "DS_LABEL_MERGES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_sides", env: "DS_STENCIL_SIDES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_base", env: "DS_TABLE_BASE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "first_sample", env: "DS_FIRST_SAMPLE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1470,6 +1471,16 @@ pub mod tune {
 
     const MSAA_REAL: usize = 310;
 
+    /// A draw that runs its pixel program once a sample, into targets kept single-sampled, is drawn
+    /// as its first sample: at that sample's place in the pixel (`exec::draw::first_sample_at`).
+    /// 0: at the pixel's centre, as before 2026-12-31. Live.
+    #[inline]
+    pub fn first_sample() -> bool {
+        get(FIRST_SAMPLE) != 0
+    }
+
+    const FIRST_SAMPLE: usize = 345;
+
     /// Metal: less waiting between passes (bits): 1 a pass's geometry stages wait for compute work
     /// and shader writes by a fence, not for the pixels of the passes before it; 2 labels are
     /// written together at the next compute encoder or the command buffer's end, not each in an
@@ -2430,6 +2441,7 @@ pub mod tune {
         assert_eq!(ALL[SINGLE_TARGETS].name, "single_targets");
         assert_eq!(ALL[OWN_IN_PLACE].name, "own_in_place");
         assert_eq!(ALL[MSAA_REAL].name, "msaa_real");
+        assert_eq!(ALL[FIRST_SAMPLE].name, "first_sample");
     }
 
     #[cfg(test)]

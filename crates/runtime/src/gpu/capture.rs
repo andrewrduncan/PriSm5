@@ -1415,6 +1415,9 @@ pub fn draw(cp: &Cp, what: &str) {
     );
     let inputs: Vec<String> = (0..(ctx(0x286D8) & 0x3F).min(8)).map(|n| format!("{:#x}", ctx(0x28644 + 4 * n))).collect();
     let _ = writeln!(s, "    ps_in_control {:#x} input_cntl [{}] z_format {:#x}", ctx(0x286D8), inputs.join(" "), ctx(0x28710));
+    if ctx(0x28BE0) & 7 != 0 {
+        let _ = writeln!(s, "    samples: mode1 {:#x} eqaa {:#x} locs {:#010x}", ctx(0x28A4C), ctx(0x28804), ctx(0x28BF8));
+    }
     // Raster, depth/stencil and blend state.
     let blends: Vec<String> = (0..8u32).filter(|i| (mask >> (4 * i)) & 0xF != 0).map(|i| format!("{i}:{:#x}", ctx(0x28780 + 4 * i))).collect();
     let _ = writeln!(
