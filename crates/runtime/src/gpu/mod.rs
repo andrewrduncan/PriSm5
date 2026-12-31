@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 333] = [
+    static ALL: [Tunable; 334] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -391,6 +391,7 @@ pub mod tune {
         Tunable { name: "linear_memory", env: "DS_LINEAR_MEMORY", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_targets", env: "DS_SINGLE_TARGETS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "own_in_place", env: "DS_OWN_IN_PLACE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "seen_raw", env: "DS_SEEN_RAW", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1807,6 +1808,13 @@ pub mod tune {
     pub fn whole_runs() -> u64 {
         get(WHOLE_RUNS)
     }
+    const SEEN_RAW: usize = 333;
+    /// The views a command's image tables found are kept by their T#'s words
+    /// (`exec::SeenViews`); 0: by the whole decoded T#, as before. Live.
+    #[inline]
+    pub fn seen_raw() -> bool {
+        get(SEEN_RAW) != 0
+    }
     const LINEAR_MEMORY: usize = 330;
     /// A linear image is written back to guest memory after every batch storing to it when the CPU
     /// was seen writing any part of that memory, whatever image lay there then
@@ -2215,6 +2223,7 @@ pub mod tune {
         assert_eq!(ALL[RAY_WALK].name, "ray_walk");
         assert_eq!(ALL[RING_STOCK].name, "ring_stock");
         assert_eq!(ALL[LINEAR_MEMORY].name, "linear_memory");
+        assert_eq!(ALL[SEEN_RAW].name, "seen_raw");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

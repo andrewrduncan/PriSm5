@@ -1645,7 +1645,7 @@ fn memo_raw(t: &Tsharp) -> [u32; 8] {
 /// own view handed to a program that declares a 2D array reads as anything (Wolverine's sparks
 /// were plain squares, 2026-12-17).
 #[inline]
-fn view_key(t: &Tsharp, want: Option<hal::ViewDim>) -> [u32; 8] {
+pub(super) fn view_key(t: &Tsharp, want: Option<hal::ViewDim>) -> [u32; 8] {
     let mut r = memo_raw(t);
     r[6] |= want.map_or(0, |d| d as u32 + 1);
     r

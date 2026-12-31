@@ -11671,6 +11671,50 @@ fn table_picks_of(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, sto
     // whose record 0, what an empty probe names, is a 2D texture of one texel: led by that one,
     // every probe was bound as none.)
     let first: Option<(ImageDim, u16)> = candidates().find(|&(d, _)| addressable(inst, d)).or_else(|| candidates().next());
+    // (In the list it was given: a second one of the same length was 2,500 blocks a frame in GTA VI.)
+    let (mut entries, mut n) = (read, 0);
+    for t in &mut entries {
+        let usable = t.as_ref().is_some_and(|t| {
+            let Some((fd, ff)) = first else { return false };
+            fits(t) && (keyed.is_some_and(|k| k != ImageDim::Cube) || t.dim() == Some(fd)) && num_class(t.format) == want_class.unwrap_or(num_class(ff))
+        });
+        if !usable && stop && !(mixed && t.is_some()) {
+            break;
+        }
+        if !usable {
+            *t = None;
+        }
+        n += 1;
+    }
+    entries.truncate(n);
+    (entries, first)
+}
+
+/// `table_picks_of` as it was, with a list of its own: the reference for the one in place.
+#[cfg(test)]
+fn table_picks_copied(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, stop: bool) -> (Vec<Option<Tsharp>>, Option<(ImageDim, u16)>) {
+    let ImageFacts { keyed, sampled, dim: inst, mixed } = facts;
+    let want_class = sampled.then_some(rdna::translate::NumClass::Float);
+    // `mixed`: a table read in several dimensions (lights' projected textures, cubes and
+    // 2D ones): this resource's instructions take theirs, the others' stay null here.
+    let of_kind = |d: ImageDim| match res_dim {
+        3 => matches!(d, ImageDim::Cube | ImageDim::CubeArray),
+        2 => matches!(d, ImageDim::D3 | ImageDim::D3OrD2),
+        _ => !matches!(d, ImageDim::Cube | ImageDim::CubeArray | ImageDim::D3 | ImageDim::D3OrD2),
+    };
+    let fits = |t: &Tsharp| {
+        let dim = t.dim();
+        match keyed {
+            Some(key) => keyed_table_fits(key, dim, inst),
+            None => (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d))),
+        }
+    };
+    let candidates = || read.iter().flatten().filter(|t| fits(t) && want_class.is_none_or(|c| num_class(t.format) == c)).map(|t| (t.dim().unwrap(), t.format));
+    // The entry whose dimension and class the view takes: the first one the instructions can
+    // address, else the first. (RE Requiem's reflection probes are cubes, picked from a table
+    // whose record 0, what an empty probe names, is a 2D texture of one texel: led by that one,
+    // every probe was bound as none.)
+    let first: Option<(ImageDim, u16)> = candidates().find(|&(d, _)| addressable(inst, d)).or_else(|| candidates().next());
     let mut entries = Vec::with_capacity(read.len());
     for t in read {
         let usable = t.as_ref().is_some_and(|t| {
@@ -11683,6 +11727,84 @@ fn table_picks_of(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, sto
         entries.push(t.filter(|_| usable));
     }
     (entries, first)
+}
+
+/// Tables of all kinds of entries (none, flat, array, cube, 3D, other number classes).
+#[cfg(test)]
+fn mixed_tables(count: usize, len: usize) -> Vec<Vec<Option<Tsharp>>> {
+    let mut x = 0x2026_1231u64;
+    let mut next = move || {
+        x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        (x >> 33) as u32
+    };
+    (0..count)
+        .map(|k| {
+            (0..len)
+                .map(|_| {
+                    // (Some tables nearly all of one kind, as a material's are, others of everything.)
+                    let odd = next() % 16 < [0, 1, 8, 16][k % 4];
+                    let ty = if odd { [9, 10, 11, 13, 14][next() as usize % 5] } else { 9 };
+                    let format = if odd { [71, 56, 20, 62][next() as usize % 4] } else { 71 };
+                    let t = Tsharp::decode(&[0x40_0000 + 0x100 * (next() % 512), format << 20 | 3 << 30, 0x1ff | 0x7ff << 14, ty << 28 | 0xfac, 0, 0, 0, 0]);
+                    (!odd || next() % 4 != 0).then_some(t)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The filter in place gives the list and the lead that the one with a second list gave.
+#[test]
+fn a_tables_entries_filtered_in_place_are_those_of_a_second_list() {
+    use ImageDim::*;
+    let (mut asked, mut cut, mut emptied) = (0, 0, 0);
+    for read in mixed_tables(64, 40).into_iter().chain([Vec::new(), vec![None; 5]]) {
+        for keyed in [None, Some(D2), Some(D2Array), Some(Cube)] {
+            for (dim, res_dim) in [(D2, 0), (D2Array, 0), (D3, 2), (Cube, 3)] {
+                for k in 0..8 {
+                    let facts = ImageFacts { keyed, sampled: k & 1 != 0, dim, mixed: k & 2 != 0 };
+                    let want = table_picks_copied(read.clone(), res_dim, facts, k & 4 != 0);
+                    let got = table_picks_of(read.clone(), res_dim, facts, k & 4 != 0);
+                    assert!(got == want, "{keyed:?} {dim:?} {k}");
+                    asked += 1;
+                    cut += (got.0.len() < read.len()) as u32;
+                    emptied += got.0.iter().zip(&read).any(|(g, r)| g.is_none() && r.is_some()) as u32;
+                }
+            }
+        }
+    }
+    assert!(cut > asked / 16 && emptied > asked / 16, "{cut} cut and {emptied} emptied of {asked}: not a test of either");
+}
+
+/// Race: a table's entries filtered into a second list and in place, by lot.
+#[test]
+#[ignore = "a race of two ways, for the numbers; run alone"]
+fn race_of_table_filters() {
+    let mut lot = 0x1231u64;
+    for len in [4, 16, 40, 64] {
+        let tables = mixed_tables(256, len);
+        let facts = ImageFacts { keyed: None, sampled: true, dim: ImageDim::D2, mixed: false };
+        let (mut faster, mut all) = (0, [Vec::new(), Vec::new()]);
+        for _ in 0..24 {
+            lot = lot.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            let mut took = [0.0; 2];
+            for way in if lot >> 63 == 0 { [0, 1] } else { [1, 0] } {
+                let at = std::time::Instant::now();
+                for _ in 0..200 {
+                    for t in &tables {
+                        // (Both make the list they are given, as `table_entries` does.)
+                        let read = std::hint::black_box(t).clone();
+                        std::hint::black_box(if way == 0 { table_picks_copied(read, 0, facts, false) } else { table_picks_of(read, 0, facts, false) });
+                    }
+                }
+                took[way] = at.elapsed().as_nanos() as f64 / (200 * tables.len()) as f64;
+                all[way].push(took[way]);
+            }
+            faster += (took[1] < took[0]) as u32;
+        }
+        all.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+        println!("RACE filter, {len} entries: second list {:.0} ns a table, in place {:.0} (medians), in place faster in {faster} of 24", all[0][12], all[1][12]);
+    }
 }
 
 fn descriptor_choice_address(v: &Vsharp, offset: u32, first: u32, words: usize) -> Option<u64> {
