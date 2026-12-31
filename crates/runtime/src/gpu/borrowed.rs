@@ -34,8 +34,10 @@ pub struct Window {
     given: [AtomicU64; WORDS],
     /// By chunk: closed to new readers and writers.
     closed: [AtomicU64; WORDS],
-    /// The title was given the places: no chunk is opened any more.
-    ended: std::sync::atomic::AtomicBool,
+    /// The title asked for the places: no chunk is opened any more. Held while a chunk is opened
+    /// and while the window ends, so that no place is given out by both (nothing else is locked
+    /// under it).
+    ended: parking_lot::Mutex<bool>,
 }
 
 /// The session's window. Set at most once, before any work that may use it.
@@ -109,6 +111,8 @@ pub fn give_way(a: u64, len: u64) -> bool {
 thread_local! {
     /// A test's window, on its own thread alone.
     static TEST: std::cell::Cell<Option<&'static Window>> = const { std::cell::Cell::new(None) };
+    /// Runs once in this thread's next `open`, after it looked and before it marks a chunk.
+    static OPENING: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -149,9 +153,9 @@ impl Window {
     /// Ends it, so that the title may have the places borrowed. False: a chunk was opened, work of
     /// it may be under way, and the places stay taken.
     fn end(&self) -> bool {
-        // (`open` marks its chunks first and looks here after: one of the two sees the other.)
-        self.ended.store(true, Ordering::SeqCst);
-        self.given.iter().all(|w| w.load(Ordering::SeqCst) == 0)
+        let mut ended = self.ended.lock();
+        *ended = true;
+        self.given.iter().all(|w| w.load(Ordering::Acquire) == 0)
     }
 
     /// The span addresses borrowed: no mapping may be given there (one the title fixes there must
@@ -170,13 +174,19 @@ impl Window {
     /// Opens the chunks of guest [base, base+size): false if a part lies outside the block or was
     /// closed before (a closed chunk stays so).
     pub fn open(&self, base: u64, size: u64) -> bool {
-        self.all(base, size, |w, b| self.closed[w].load(Ordering::Acquire) & b == 0)
-            && !self.ended.load(Ordering::SeqCst)
-            && self.all(base, size, |w, b| {
-                self.given[w].fetch_or(b, Ordering::SeqCst);
-                true
-            })
-            && !self.ended.load(Ordering::SeqCst)
+        let ended = self.ended.lock();
+        if *ended || !self.all(base, size, |w, b| self.closed[w].load(Ordering::Acquire) & b == 0) {
+            return false;
+        }
+        #[cfg(test)]
+        if let Some(f) = OPENING.with(|o| o.take()) {
+            f();
+        }
+        // (From here on `span_of` answers: only for a window that has not ended.)
+        self.all(base, size, |w, b| {
+            self.given[w].fetch_or(b, Ordering::AcqRel);
+            true
+        })
     }
 
     /// Closes `a`'s chunk: no new reader or writer; its places keep answering, for work recorded
@@ -326,6 +336,29 @@ mod tests {
         let w = window(&[]).unwrap();
         assert!(w.open(IN, 4096) && !w.end(), "in use: the places stay taken");
         assert!(w.span_of(IN).is_some() && !w.open(IN + CHUNK, 4096));
+    }
+
+    /// The title names the places just as a chunk is being opened: the window may not end with
+    /// success and the chunk's addresses answer after it.
+    #[test]
+    fn an_end_during_an_open_waits_and_is_refused() {
+        let Some(w) = window(&[]) else { return assert!(rdna::translate::block_packed()) };
+        let w: &'static Window = Box::leak(Box::new(w));
+        let (say, hear) = std::sync::mpsc::channel();
+        let hear = std::rc::Rc::new(hear);
+        let h = hear.clone();
+        OPENING.with(|o| {
+            o.set(Some(Box::new(move || {
+                std::thread::spawn(move || say.send(w.end()));
+                assert!(h.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "it ended in the middle of the open");
+            })))
+        });
+        assert!(w.open(IN, 4096));
+        assert_eq!(hear.recv_timeout(std::time::Duration::from_secs(10)), Ok(false), "the chunk is open: the places stay taken");
+        assert!(w.span_of(IN).is_some() && !w.open(IN + CHUNK, 4096));
+        // The other way round: ended first, nothing answers.
+        let w = window(&[]).unwrap();
+        assert!(w.end() && !w.open(IN, 4096) && !w.takes(IN, 4096) && w.span_of(IN).is_none());
     }
 
     #[test]

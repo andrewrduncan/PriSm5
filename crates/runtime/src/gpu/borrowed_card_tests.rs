@@ -1,0 +1,183 @@
+//! A window's page on the card, through the real command processor: what one program writes by a
+//! binding, the next loads by an address it computes, and the game's memory has it afterwards.
+//! With `DS_BORROW_PLACES=0` the same programs run without a window: the control.
+use super::*;
+use crate::{hle::libs::agc_cmd as agc, mem};
+use rdna::asm::{Asm, Src::*};
+
+const SIZE: u64 = 0x1_0000;
+/// The words of the page the writer stores, and one it does not.
+const WRITTEN: [usize; 2] = [0, 5];
+const LEFT: usize = 2;
+
+fn packet(cb: &mut Vec<u32>, op: u32, words: &[u32]) {
+    cb.push(0xc000_0000 | ((words.len() as u32 - 1) << 16) | op << 8);
+    cb.extend_from_slice(words);
+}
+fn host(at: u64) -> *mut u32 {
+    platform::guestspace::host(at) as *mut u32
+}
+fn put(at: u64, words: &[u32]) {
+    // SAFETY: callers use their own allocations, between finished submissions.
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), host(at), words.len()) };
+}
+fn word(at: u64) -> u32 {
+    // SAFETY: as in `put`.
+    unsafe { std::ptr::read_volatile(host(at)) }
+}
+fn copy(words: &[u32], name: &str) -> u64 {
+    let at = rundispatch::guest(4 * words.len() as u64, name).unwrap();
+    put(at, words);
+    at
+}
+
+/// Stores s4 to the `WRITTEN` words of the buffer in s0..3.
+fn writer() -> u64 {
+    let mut c = Asm::new();
+    c.vop1("v_mov_b32", 1, S(4));
+    for w in WRITTEN {
+        c.mubuf("buffer_store_dword", 1, 0, 0, I(0), 4 * w as u16, false, false);
+    }
+    c.end();
+    copy(&c.words(), "window fixture writer")
+}
+/// Takes an address from the buffer in s0..3, loads the words `WRITTEN` and `LEFT` from there and
+/// stores them to the buffer in s4..7.
+fn reader() -> u64 {
+    let mut c = Asm::new();
+    c.mubuf("buffer_load_dword", 0, 0, 0, I(0), 0, false, false);
+    c.mubuf("buffer_load_dword", 1, 0, 0, I(0), 4, false, false);
+    c.sopp("s_waitcnt", 0);
+    for (k, w) in WRITTEN.into_iter().chain([LEFT]).enumerate() {
+        c.global("global_load_dword", 2 + k as u16, 0, 0, None, 4 * w as i16);
+    }
+    c.sopp("s_waitcnt", 0);
+    for k in 0..3 {
+        c.mubuf("buffer_store_dword", 2 + k, 0, 4, I(0), 4 * k, false, false);
+    }
+    c.end();
+    copy(&c.words(), "window fixture reader")
+}
+fn dispatch(cb: &mut Vec<u32>, program: u64, user: &[u32]) {
+    for (at, words) in [(0x207, &[1, 1, 1][..]), (0x20c, &[(program >> 8) as u32, (program >> 40) as u32]), (0x212, &[rundispatch::RSRC1_TITLE, (user.len() as u32) << 1]), (0x240, user)] {
+        packet(cb, 0x76, &[&[at], words].concat());
+    }
+    packet(cb, 0x15, &[1, 1, 1, 0x41]);
+    // (The title's wait between two dispatches: CS_PARTIAL_FLUSH.)
+    packet(cb, 0x46, &[0x407]);
+}
+fn finish(cb: &[u32]) {
+    let memory = rundispatch::guest(65536, "window fixture command buffer").unwrap();
+    let label = copy(&[0], "window fixture completion");
+    put(memory, cb);
+    let mut state = [memory, memory + 65536, memory + 4 * cb.len() as u64, memory + 65536, 0, 0, 0, 0];
+    let st = state.as_mut_ptr() as u64;
+    assert_ne!(unsafe { agc::sceAgcCbReleaseMem(st, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) }, 0);
+    let words = ((state[2] - memory) / 4) as u32;
+    submit(GFX, vec![(memory, words)]);
+    enqueue(GFX, Vec::new(), Some(Ctl::Finish));
+    rundispatch::wait_label(label, memory, words).unwrap();
+}
+
+#[test]
+#[ignore = "requires Vulkan, DS_SECTIONS=1 and DS_TRACK=1; run alone under the GPU turn"]
+fn a_program_loads_by_address_what_the_card_wrote_in_a_window() {
+    unsafe { for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_TRACK", "1"), ("DS_GPU_CHECKPOINTS", "1")] { std::env::set_var(k, v); } }
+    mem::reserve_guest_range().unwrap();
+    // (What video memory holds is write-protected: the test's own writes fault, as a title's do.)
+    #[cfg(unix)]
+    let _stack = crate::platform::signals::SignalStack::new().unwrap();
+    #[cfg(unix)]
+    crate::platform::signals::ensure_installed().unwrap();
+    assert!(tune::set("par", 0));
+    let windowed = tune::borrow_places();
+    let chunk = 1u64 << resident::SLOT_SHIFT;
+    let prot = mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
+    // The title reserves a gigabyte past the span and maps a little of it.
+    let block = {
+        let mut m = mem::MEM.lock();
+        let at = m.find_free(resident::MIRROR_END + 64 * chunk, 16 * chunk, chunk, rdna::translate::PT_SPACE).unwrap();
+        m.map(at, 16 * chunk, mem::VmaKind::Reserved, 0, 0, 0, "reserved").unwrap()
+    };
+    borrowed::made_for(block, 16 * chunk);
+    let a = block + 2 * chunk + 0x3_0000;
+    let map = || mem::MEM.lock().map(a, SIZE, mem::VmaKind::Internal, prot, 0, 0, "window fixture").unwrap();
+    map();
+    assert_eq!(borrowed::get().is_some(), windowed);
+    if windowed {
+        assert!(pagetable::open_borrowed(a, SIZE) && fe2::in_span(a, SIZE));
+    }
+    let (write, read) = (writer(), reader());
+    let pointer = copy(&[a as u32, (a >> 32) as u32], "window fixture pointer");
+    let out = copy(&[0; 16], "window fixture output");
+    let by_binding = |v: u32| [&rdna::conformance::raw_buffer(a, SIZE as u32)[..], &[v]].concat();
+    let by_address = [rdna::conformance::raw_buffer(pointer, 8), rdna::conformance::raw_buffer(out, 16)].concat();
+    let seen = || [word(out), word(out + 4), word(out + 8)];
+    let page = || WRITTEN.into_iter().chain([LEFT]).map(|w| word(a + 4 * w as u64)).collect::<Vec<_>>();
+    let fill = |v: u32| put(a, &(0..1024).map(|i| v + i).collect::<Vec<_>>());
+    let run = |parts: &[(u64, &[u32])]| {
+        put(out, &[0xdead_beef; 4]);
+        let mut cb = Vec::new();
+        for (p, user) in parts {
+            dispatch(&mut cb, *p, user);
+        }
+        finish(&cb);
+    };
+    // (Memory no binding names is brought in after a read of it missed: here before one does.)
+    let bring = || {
+        exec::import_missed(a);
+        assert!(exec::window_of(a).is_some(), "imported");
+    };
+    // (The card is up once something ran.)
+    run(&[(write, &[&rdna::conformance::raw_buffer(out, 64)[..], &[1]].concat())]);
+    assert_eq!(word(out), 1);
+    bring();
+    fill(0xAAAA_0000);
+    run(&[(read, &by_address)]);
+    assert_eq!(seen(), [0xAAAA_0000, 0xAAAA_0005, 0xAAAA_0002], "the CPU's words, before anything was written");
+    // Written by a binding, loaded by address, in one batch.
+    run(&[(write, &by_binding(0x1111)), (read, &by_address)]);
+    assert_eq!(seen(), [0x1111, 0x1111, 0xAAAA_0002], "in the writer's batch");
+    assert_eq!(page(), [0x1111, 0x1111, 0xAAAA_0002], "in the game's memory: the marked words alone");
+    // (Where the card wrote: only the window's place in video memory shows it went there. The
+    // write-back's own counters are copied from the card once in many batches.)
+    let in_mirror = |want: u32| {
+        if windowed {
+            eprintln!("WINDOW asks video memory for {want:x}");
+            let m = resident::readback_now(a, 4).unwrap();
+            assert_eq!(u32::from_le_bytes(m[..4].try_into().unwrap()), want, "written in video memory");
+        }
+    };
+    in_mirror(0x1111);
+    run(&[(read, &by_address)]);
+    assert_eq!(seen(), [0x1111, 0x1111, 0xAAAA_0002], "in a later batch");
+    eprintln!("WINDOW the CPU writes");
+    // The CPU's own words after that, and the card's over them again.
+    fill(0xBBBB_0000);
+    run(&[(read, &by_address)]);
+    assert_eq!(seen(), [0xBBBB_0000, 0xBBBB_0005, 0xBBBB_0002], "what the CPU wrote since");
+    run(&[(read, &by_address), (write, &by_binding(0x2222)), (read, &by_address)]);
+    assert_eq!((seen(), page()), ([0x2222, 0x2222, 0xBBBB_0002], vec![0x2222, 0x2222, 0xBBBB_0002]));
+    in_mirror(0x2222);
+    eprintln!("WINDOW other memory at the address");
+    // Other memory at the same address.
+    map();
+    bring();
+    fill(0xCCCC_0000);
+    run(&[(read, &by_address)]);
+    assert_eq!(seen(), [0xCCCC_0000, 0xCCCC_0005, 0xCCCC_0002], "the new memory");
+    run(&[(write, &by_binding(0x3333)), (read, &by_address)]);
+    assert_eq!((seen(), page()), ([0x3333, 0x3333, 0xCCCC_0002], vec![0x3333, 0x3333, 0xCCCC_0002]));
+    in_mirror(0x3333);
+    // By the borrowed address itself: the same memory, and the runtime knows of it.
+    if let Some(w) = borrowed::get() {
+        let s = w.span_of(a).unwrap();
+        put(pointer, &[s as u32, (s >> 32) as u32]);
+        run(&[(read, &by_address)]);
+        pagetable::note_regions();
+        eprintln!("WINDOW borrowed address read: {:x?}, noted {}", seen(), pagetable::programs_read(s, s + 4096));
+        assert!(pagetable::programs_read(s, s + 4096), "noted");
+        eprintln!("WINDOW {}", pagetable::audit_outside());
+    }
+    eprintln!("WINDOW_CARD_EQUAL windowed={windowed}");
+}

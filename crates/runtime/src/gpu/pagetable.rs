@@ -58,6 +58,14 @@ fn known(page: u64) -> bool {
     KNOWN[r / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0
 }
 
+/// Whether the page at guest `a` (`resident::holds`) counts as read by programs that compute
+/// addresses: found to be (`known`), or of an opened window. A program reports the regions it read
+/// within the table alone, and a window's lie past it: its pages would never be checked for CPU
+/// writes, and what the card wrote before would be read for good.
+fn read_by_address(a: u64) -> bool {
+    a >= super::resident::MIRROR_END || known(super::resident::page_no(a))
+}
+
 /// Whether programs were found to read any region of guest [start, end) through the table
 /// (`KNOWN`, from the feedback words). No binding names such memory, so no use of it stamps its
 /// import window (`exec::read_through_table` asks here as well as after misses).
@@ -165,6 +173,12 @@ pub fn note_regions() {
                 continue;
             }
             let first = r as u64 * REGION_PAGES;
+            // (Nothing of the title's is mapped at a window's borrowed addresses: no program should
+            // have one. It is given the block's memory.)
+            let at = PT_BASE + (first << PT_PAGE_SHIFT);
+            if super::borrowed::get().map(|w| w.borrowed()).is_some_and(|(a, b)| at < b && at + (REGION_PAGES << PT_PAGE_SHIFT) > a) {
+                crate::warn!("gpu: a program reads at {at:#x}, an address a window borrows");
+            }
             let mut p = PENDING.lock();
             w.fetch_or(1 << b, Ordering::Relaxed);
             p.push(Run::table(first, REGION_PAGES, KNOWN_ON));
@@ -1603,7 +1617,7 @@ pub fn point_at_mirror(want: u32, ep: u32) {
     // (Chunks whose pages changed, with their bits: looked up without the locks, which the takes
     // would hold for long.)
     let mut news = Vec::new();
-    let (takes, pages, holds) = super::fe2::mirror_pages(want, ep, |a| known(first_of(a)), |at, changes, host| super::fe2::seen_view(SEEN[super::fe2::chunk_no(at)].load(Ordering::Acquire), changes, host), |at, seen, bits| news.push((first_of(at), seen, *bits)));
+    let (takes, pages, holds) = super::fe2::mirror_pages(want, ep, |a| read_by_address(a), |at, changes, host| super::fe2::seen_view(SEEN[super::fe2::chunk_no(at)].load(Ordering::Acquire), changes, host), |at, seen, bits| news.push((first_of(at), seen, *bits)));
     let checked = t0.elapsed();
     if !news.is_empty() {
         flag_pages(&news);
@@ -1769,6 +1783,7 @@ fn a_windows_leaf_entries_follow_the_borrowed_ones() {
     borrowed_runs(&mut runs, g, 6 * PAGE, dev);
     borrowed_runs(&mut runs, lo + chunk, PAGE, dev);
     let p = page_of(g).unwrap();
+    assert!(read_by_address(g) && !known(p), "checked for CPU writes though no program can report it");
     assert_eq!(runs.iter().map(|r| (r.buf, r.first, r.n, r.dev)).collect::<Vec<_>>(), [(0, p, 6, dev)]);
     let mut e = vec![0u64; (p + 8) as usize];
     let set = |e: &mut Vec<u64>, first: u64, n: u64, to: u64| apply(&mut e[first as usize..(first + n) as usize], first, to);

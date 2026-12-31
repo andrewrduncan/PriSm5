@@ -6023,6 +6023,8 @@ pub mod framegen;
 
 #[cfg(all(test, gpu_vulkan))]
 mod indirect_buffer_tests;
+#[cfg(all(test, gpu_vulkan))]
+mod borrowed_card_tests;
 
 #[cfg(all(test, gpu_vulkan))]
 mod label_race;
