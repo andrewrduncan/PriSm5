@@ -14429,6 +14429,125 @@ mod span_lookup_tests {
         }
     }
 
+    /// Pages the GPU writes stay with the card (`DS_C4_LINUX=1`): the next command finds its own words
+    /// there while guest memory still has older ones, a CPU read waits and sees the newest, a CPU
+    /// write keeps them beside its own, and a page is unmapped while it is held.
+    #[cfg(target_os = "linux")]
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU, DS_SECTIONS=1 DS_IMPORT_ONCE=1 DS_C4_LINUX=1 DS_C4_QUIET=2; run alone under the GPU lock"]
+    fn a_held_page_is_the_cards_until_the_cpu_touches_it() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        use std::sync::atomic::AtomicU32;
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::super::resident::init_linux_faults();
+        crate::platform::signals::ensure_installed().unwrap();
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        super::default_on();
+        assert!(super::enabled(), "no GPU execution");
+        let len = 0x1_0000u64.next_multiple_of(PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, 4 * len, PAGE, 3).unwrap();
+        let at = crate::mem::MMAP_BASE + 0xD000_0000;
+        let mem: [u64; 4] = std::array::from_fn(|k| at + k as u64 * 0x1000_0000);
+        for (k, &a) in mem.iter().enumerate() {
+            MEM.lock().map(a, len, VmaKind::Direct, prot, phys + k as u64 * len, 0, "held page test").unwrap();
+        }
+        let (code, outs) = (mem[0], [mem[1], mem[2], mem[3]]);
+        // s_buffer_load_dword s8, s[0:3], 0; s_waitcnt 0; s_add_u32 s8, s8, 1; v_mov_b32 v1, s8;
+        // buffer_store_dword v1, off, s[4:7], 0; s_endpgm
+        for (k, w) in [0xF420_0200u32, 0xFA00_0000, 0xBF8C_0000, 0x8008_8108, 0x7E02_0208, 0xE070_0000, 0x8001_0100, 0xBF81_0000].into_iter().enumerate() {
+            unsafe { (code as *mut u32).add(k).write_volatile(w) };
+        }
+        let cps = outs.map(|out| {
+            let mut cp = super::super::cp::Cp::new("held-page", true);
+            for (r, v) in [(0x20C, (code >> 8) as u32), (0x20D, (code >> 40) as u32), (0x212, 0), (0x213, 8 << 1), (0x207, 1), (0x208, 1), (0x209, 1)] {
+                cp.write_reg(Space::Sh, r, v);
+            }
+            let raw = [out as u32, (out >> 32) as u32, len as u32, 3 << 28 | 20 << 12 | 0xFAC];
+            for (k, v) in raw.into_iter().chain(raw).enumerate() {
+                cp.write_reg(Space::Sh, 0x240 + k as u32, v);
+            }
+            cp
+        });
+        let word = |a: u64, i: usize| unsafe { &*((a as *const AtomicU32).add(i)) };
+        // (Guest memory by its second view: a look there is no touch.)
+        let views = outs.map(|a| crate::sections::alias_of(a, crate::mem::bridge_aliases(a, a + PAGE).unwrap()));
+        for &a in &outs {
+            word(a, 0).store(0, Ordering::SeqCst);
+            word(a, 5).store(7, Ordering::SeqCst);
+        }
+        let mut main = super::Exec::new("held-main").unwrap();
+        assert!(super::super::fe2::c4_on(), "held pages are off: run with DS_IMPORT_ONCE=1 DS_C4_LINUX=1");
+        let held = |k: usize| super::super::fe2::c4_any_held(outs[k], outs[k] + PAGE);
+        // The words each page has by the card's work: every dispatch adds one. The pipeline may not be there
+        // for the first ones: counted from the first that stored.
+        let mut round = |k: usize| {
+            super::super::FRAMES.fetch_add(1, Ordering::Relaxed);
+            super::super::precache::end_scope(1);
+            main.begin();
+            main.dispatch(&cps[k], [1, 1, 1], 1 | 1 << 15);
+            main.submit_for("held page test");
+            main.wait_own();
+        };
+        let view = |k: usize| word(views[k], 0).load(Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        for k in 0..3 {
+            while view(k) == 0 {
+                assert!(t0.elapsed().as_secs() < 20, "never stored");
+                round(k);
+            }
+        }
+        // Each page's count, known as long as its guest copy follows.
+        let mut count = [view(0), view(1), view(2)];
+        while !(0..3).all(held) {
+            assert!(t0.elapsed().as_secs() < 40, "held {:?}; {}", [held(0), held(1), held(2)], super::super::fe2::c4_line());
+            for k in 0..3 {
+                round(k);
+                count[k] += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for k in 0..3 {
+            for _ in 0..10 {
+                round(k);
+                count[k] += 1;
+            }
+        }
+        assert!((0..3).all(held), "a page released without a touch");
+        for k in 0..3 {
+            assert!(view(k) < count[k], "page {k}: guest memory already has {}, nothing was kept back", view(k));
+        }
+        // A read: the newest word.
+        let t = std::time::Instant::now();
+        assert_eq!(word(outs[0], 0).load(Ordering::SeqCst), count[0], "the CPU read an older word");
+        let read = t.elapsed();
+        assert!(!held(0));
+        // A write: it stays, and so does the card's word beside it; the next command sees both.
+        let t = std::time::Instant::now();
+        word(outs[1], 5).store(0x55, Ordering::SeqCst);
+        let wrote = t.elapsed();
+        assert_eq!((word(outs[1], 0).load(Ordering::SeqCst), word(outs[1], 5).load(Ordering::SeqCst)), (count[1], 0x55));
+        word(outs[1], 0).store(1000, Ordering::SeqCst);
+        for k in 0..2 {
+            round(k);
+        }
+        assert_eq!((word(outs[0], 0).load(Ordering::SeqCst), word(outs[1], 0).load(Ordering::SeqCst)), (count[0] + 1, 1001));
+        assert_eq!(word(outs[1], 5).load(Ordering::SeqCst), 0x55, "the CPU's word was overwritten");
+        // Unmapped while held.
+        assert!(held(2));
+        let t = std::time::Instant::now();
+        MEM.lock().unmap_range(outs[2], outs[2] + len);
+        let unmapped = t.elapsed();
+        assert!(!crate::hosted::held(outs[2]), "a hold outlived its mapping");
+        assert!(read.as_millis() < 100 && wrote.as_millis() < 100 && unmapped.as_millis() < 500, "read {read:?}, write {wrote:?}, unmap {unmapped:?}");
+        println!("held page test: all parts done; read {read:?}, write {wrote:?}, unmap {unmapped:?}; {}", super::super::fe2::c4_line());
+        for a in [code, outs[0], outs[1]] {
+            MEM.lock().unmap_range(a, a + len);
+        }
+    }
+
     /// Two chunks of a parallel run read the same page: the first uploads it, the second leaves it to
     /// that upload. The first is dropped at its turn: without `Exec::upload_dropped` the second reads
     /// what the mirror held before; with it, the title's words. A page current by then is left as it is.
