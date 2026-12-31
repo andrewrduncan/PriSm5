@@ -14520,7 +14520,7 @@ mod span_lookup_tests {
     /// Two chunks of a parallel run are recorded at the same time, the later one first: it finds a
     /// page lacking that the earlier one writes, and copies it whole. Without those copies
     /// (`Exec::keep_without`) it reads what the earlier one wrote, and the rest of the page is as
-    /// the title left it; with them, or while the earlier one is not submitted, it must be dropped.
+    /// the title left it. While the earlier one is not submitted it cannot, and must be dropped.
     #[cfg(target_os = "linux")]
     #[cfg(gpu_vulkan)]
     #[test]
@@ -14581,8 +14581,11 @@ mod span_lookup_tests {
             e.set_par_worker();
             e
         });
-        // 0: as recorded, copies and all; 1: without them; 2: the earlier chunk not submitted yet.
-        for (round, how) in [0, 1, 0, 1, 2, 1].into_iter().enumerate() {
+        // 0: as recorded, copies and all; 1: without them; 2: the earlier chunk not submitted yet;
+        // 3: without them, and nothing else. In 0 and 1 a word of the page changes in guest memory
+        // once the earlier chunk is done, which only a copy still there takes into the mirror (the
+        // earlier chunk's own words are back in guest memory by then: here the copy does no harm).
+        for (round, how) in [3, 0, 1, 3, 0, 1, 2, 3].into_iter().enumerate() {
             let v = 0x100 * (round as u32 + 1);
             for (k, x) in [(0, v), (1, v + 1)] {
                 write(input, k, x);
@@ -14613,22 +14616,22 @@ mod span_lookup_tests {
                 continue;
             }
             assert!(workers[0].submit_closed().is_some());
-            if how == 1 {
+            if how != 0 {
                 assert!(workers[1].keep_without(&over), "round {round}: the page is current");
                 assert!(!workers[1].closed_uploads_over(&writes));
+            }
+            let late = if how == 3 { v + 3 } else { v + 6 };
+            if how != 3 {
+                workers[0].wait_own();
+                write(mid, 1, late);
             }
             assert!(workers[1].submit_closed().is_some());
             workers[1].wait_own();
             workers[0].wait_own();
-            // What the second read: the first's words, or the title's old ones.
             let got = [word(out, 0), word(out, 2)];
-            println!("round {round}, {}: read {got:x?}", ["with the copies", "without them"][how]);
-            if how == 1 {
-                assert_eq!(got, [v, v + 3], "round {round}");
-                assert_eq!([0, 1, 2, 100].map(|k| word(mid, k)), [v, v + 3, v + 1, v + 5], "round {round}: the page");
-            } else {
-                assert_eq!(got, [v + 2, v + 3], "round {round}: the copies no longer go over the first chunk's work: the test shows nothing");
-            }
+            println!("round {round}, {}: read {got:x?}", ["with the copy", "without it", "", "without it, nothing written since"][how]);
+            assert_eq!(got, [v, if how == 0 { late } else { v + 3 }], "round {round}, {how}");
+            assert_eq!([0, 1, 2, 100].map(|k| word(mid, k)), [v, late, v + 1, v + 5], "round {round}: the page");
         }
         for a in [code, input, mid, out] {
             MEM.lock().unmap_range(a, a + len);
