@@ -18683,12 +18683,86 @@ fn note_pre_stable(base: u64, size: u64, n: u64, frame: u64, why: u8) {
     }
 }
 
+/// Who writes the ranges of `PRE_BIG` (DS_PROFILE_GPU), as the writes are recorded: by range, whether
+/// one was recorded since its last copy, the copies [after such a write, with none between], and the
+/// writers by (kind, program) with their writes. In the order of recording: parallel recorders are
+/// ahead of or behind the title's order, and a store into an image or by the processor is not seen.
+#[derive(Default)]
+struct RangeWriters {
+    written: bool,
+    copies: [u64; 2],
+    by: HashMap<(&'static str, u64), u64>,
+}
+
+static PRE_WRITERS: Mutex<Option<HashMap<(u64, u64), RangeWriters>>> = Mutex::new(None);
+
+fn writers_copied(m: &mut HashMap<(u64, u64), RangeWriters>, base: u64, size: u64) {
+    let e = m.entry((base, size)).or_default();
+    e.copies[!e.written as usize] += 1;
+    e.written = false;
+}
+
+fn writers_wrote(m: &mut HashMap<(u64, u64), RangeWriters>, base: u64, size: u64, kind: &'static str, program: u64) {
+    let end = base.saturating_add(size);
+    for (_, e) in m.iter_mut().filter(|((b, s), _)| *b < end && base < b.saturating_add(*s)) {
+        e.written = true;
+        *e.by.entry((kind, program)).or_insert(0) += 1;
+    }
+}
+
+/// A write of guest [base, base+size) recorded (`PRE_WRITERS`; nothing unless profiling).
+pub(super) fn note_big_write(base: u64, size: u64, kind: &'static str, program: u64) {
+    if size == 0 || !profiling() {
+        return;
+    }
+    if let Some(m) = PRE_WRITERS.lock().as_mut() {
+        writers_wrote(m, base, size, kind, program);
+    }
+}
+
+/// The profile line of who writes the ranges copied most (`PRE_WRITERS`), the 20 largest by bytes.
+fn pre_writers_line(ranges: &[(u64, u64)], flips: f64) -> String {
+    let g = PRE_WRITERS.lock();
+    let Some(m) = g.as_ref() else { return String::new() };
+    let parts: Vec<String> = ranges
+        .iter()
+        .take(20)
+        .filter_map(|r| m.get(r).map(|e| (r, e)))
+        .map(|((b, s), e)| {
+            let mut by: Vec<(&(&'static str, u64), &u64)> = e.by.iter().collect();
+            by.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            let who: Vec<String> = by.iter().take(5).map(|((k, p), n)| format!("{k} {p:#x} {:.1}/flip", **n as f64 / flips)).collect();
+            let who = if who.is_empty() { "no recorded write".to_string() } else { who.join(", ") };
+            format!("{b:#x}+{s:#x} copied after a write {:.1}/flip, with none between {:.1}/flip; {} writers: {who}", e.copies[0] as f64 / flips, e.copies[1] as f64 / flips, by.len())
+        })
+        .collect();
+    format!("    who writes the largest batch-start copies (as recorded): {}\n", parts.join(" | "))
+}
+
+#[cfg(test)]
+#[test]
+fn the_writers_of_a_copied_range_are_told() {
+    let mut m = HashMap::new();
+    writers_copied(&mut m, 0x1000, 0x1000);
+    writers_copied(&mut m, 0x1000, 0x1000);
+    writers_wrote(&mut m, 0x1800, 0x10, "shader", 7);
+    writers_wrote(&mut m, 0x2000, 0x10, "shader", 8);
+    writers_wrote(&mut m, 0xf00, 0x100, "fill", 0);
+    writers_copied(&mut m, 0x1000, 0x1000);
+    writers_copied(&mut m, 0x1000, 0x1000);
+    let e = &m[&(0x1000, 0x1000)];
+    assert_eq!(e.copies, [1, 3]);
+    assert_eq!(e.by.len(), 1);
+    assert_eq!(e.by[&("shader", 7)], 1);
+}
+
 /// A batch-start copy of `n` bytes (DS_PROFILE_GPU): ranges of 1 MiB or more
 /// counted by range (`PRE_BIG`; `repeat`: copied before in this frame).
 fn note_pre_big(base: u64, size: u64, n: u64, why: u8, repeat: bool) {
     if n < 1 << 20 {
         return;
     }
+    writers_copied(PRE_WRITERS.lock().get_or_insert_with(HashMap::new), base, size);
     let mut g = PRE_BIG.lock();
     let m = g.1.get_or_insert_with(HashMap::new);
     if m.len() > 1 << 14 {
@@ -18718,6 +18792,7 @@ fn pre_big_line() -> String {
         })
         .collect();
     format!("    batch-start copies of 1 MiB or more ({:.1} MB/flip in {} ranges), the largest: {}\n", total as f64 / flips / 1e6, m.len(), parts.join("; "))
+        + &pre_writers_line(&v.iter().map(|x| *x.0).collect::<Vec<_>>(), flips)
 }
 
 fn note_pre_repeat(base: u64, size: u64, n: u64, why: u8) {
@@ -20645,6 +20720,7 @@ pub fn reset_shader_profile() {
     *PRE_UNCHANGED_WHY.lock() = [0; 10];
     PRE_CONTENT.lock().1 = [[[0; 2]; 3]; 3];
     *PRE_BIG.lock() = (super::FRAMES.load(Ordering::Relaxed), None);
+    *PRE_WRITERS.lock() = None;
     for c in BEGIN_STATS.iter().chain(OFFTHREAD_RESETS.iter()).chain(SUBMIT_STATS.iter()).chain(SUBMIT_STEPS.iter()).chain(SUBMIT_STEPS_RUN.iter()) {
         c.store(0, Ordering::Relaxed);
     }
@@ -27119,6 +27195,7 @@ impl Exec {
         if len == 0 || base % 4 != 0 || len % 4 != 0 || DEVICE_LOST.load(Ordering::Relaxed) || super::homes::overlaps(base, len) {
             return Ok(false);
         }
+        note_big_write(base, len, "fill", v as u64);
         if write_journal_on() {
             journal_write(base, len, &self.name, v as u64, u32::MAX, if guest.is_some() { "fill (guest in parts)" } else { "fill" }, true);
         }
@@ -30544,6 +30621,7 @@ impl Exec {
         if bytes == 0 || a % 4 != 0 || DEVICE_LOST.load(Ordering::Relaxed) || super::homes::overlaps(a, bytes) {
             return false;
         }
+        note_big_write(a, bytes, "command processor", 0);
         if super::census::on() {
             super::census::note(a, bytes, super::census::CP_WRITE);
         }
@@ -33289,6 +33367,7 @@ impl Exec {
                                 }
                                 let size = self.open_written(p, &found.tr.plan, i, res_i, size);
                                 bound.writes.push((base, size));
+                                note_big_write(base, size, "shader", p.addr);
                                 if write_journal_on() {
                                     let marks = facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks), |f| f.marks);
                                     journal_write(base, size, &self.name, p.addr, i as u32, if from_mirror.is_some() { "mirrored" } else { "home" }, marks && from_mirror.is_some());
@@ -33354,6 +33433,7 @@ impl Exec {
                                         }
                                         let size = self.open_written(p, &found.tr.plan, i, res_i, size);
                                         bound.writes.push((base, size));
+                                        note_big_write(base, size, "shader", p.addr);
                                         if write_journal_on() {
                                             journal_write(base, size, &self.name, p.addr, i as u32, "host", false);
                                         }
