@@ -101,7 +101,7 @@ pub fn switch_cases(code: &[Inst]) -> Option<(JumpTable, Vec<u32>)> {
 /// the mark away, and the jump keeps every successor. Whether it is marked.
 pub fn prove_switch(code: &mut [Inst], table: Option<&[u32]>) -> bool {
     let Some((t, to)) = switch_cases(code) else { return false };
-    let proven = table.is_some_and(|w| w.len() == t.entries as usize && w.iter().all(|&w| to.contains(&t.target(w))));
+    let proven = table.is_some_and(|w| w.len() == t.entries as usize && w.iter().all(|&w| t.target(w).is_some_and(|p| to.contains(&p))));
     if let Some(i) = code.iter_mut().find(|i| i.pc == t.jump) {
         i.w1 = if proven { SWITCH } else { 0 };
     }
@@ -174,19 +174,22 @@ impl JumpTable {
             return None;
         }
         let base = JumpTable::base(code, load, pair, start, entered)?;
-        Some(JumpTable { jump: jump.pc, base, at: base.wrapping_add(l.smem_offset() as u32), entries: last + 1, minus })
+        // (Offsets from the program are signed words: one the sum leaves that range by is none.)
+        let at = base + l.smem_offset() as i64;
+        let end = at + 4 * (last as i64 + 1);
+        Some(JumpTable { jump: jump.pc, base: offset(base)?, at: offset(at).filter(|_| offset(end).is_some())?, entries: last + 1, minus })
     }
 
     /// The offset from the program that `s[pair:pair+1]` holds before the load at `load`: from the
     /// nearest `s_getpc_b64` on, no way in or out, and every instruction that may write either half
     /// one of a constant's sum below 2 GiB with its carry. Anything else: None. (`from_getpc` is
     /// more lenient: it knows scalar writers only.)
-    fn base(code: &[Inst], load: usize, pair: u16, start: usize, entered: u32) -> Option<u32> {
+    fn base(code: &[Inst], load: usize, pair: u16, start: usize, entered: u32) -> Option<i64> {
         let from = (start..load).rev().find(|&j| code[j].name() == Some("s_getpc_b64") && code[j].sdst() == pair)?;
         if code[from].pc < entered {
             return None;
         }
-        let mut base = end_pc(&code[from]);
+        let mut base = end_pc(&code[from]) as i64;
         let mut writers = (from + 1..load).filter(|&j| may_write_sgpr_word(&code[j], pair) || may_write_sgpr_word(&code[j], pair + 1));
         while let Some(low) = writers.next() {
             let (high, i) = (writers.next()?, &code[low]);
@@ -200,15 +203,22 @@ impl JumpTable {
             if i.sdst() != pair || c > i32::MAX as u32 || !carries(code, low, high, pair) {
                 return None;
             }
-            base = if i.name() == Some("s_add_u32") { base.wrapping_add(c) } else { base.wrapping_sub(c) };
+            base = if i.name() == Some("s_add_u32") { base + c as i64 } else { base - c as i64 };
         }
         Some(base)
     }
 
-    /// Where the table's word `w` leads.
-    pub fn target(&self, w: u32) -> u32 {
-        if self.minus { self.base.wrapping_sub(w) } else { self.base.wrapping_add(w) }
+    /// Where the table's word `w` leads; None: 2 GiB or more from the program (the address is 64
+    /// bits wide and the word has no sign: it does not come round).
+    pub fn target(&self, w: u32) -> Option<u32> {
+        let base = self.base as i32 as i64;
+        offset(if self.minus { base - w as i64 } else { base + w as i64 })
     }
+}
+
+/// A distance from the program as the signed word that offsets are kept as.
+fn offset(at: i64) -> Option<u32> {
+    i32::try_from(at).ok().map(|at| at as u32)
 }
 
 /// Whether the instruction at `high` adds 0 to the high half of `pair` with the carry of the sum
@@ -866,7 +876,12 @@ mod tests {
         let mut code = decode_program(&a_switch(0xBF82_0001)).unwrap();
         let t = JumpTable::of(&code).expect("a table");
         assert_eq!(t, JumpTable { jump: 0x28, base: 0x104, at: 0x114, entries: 3, minus: true });
-        assert_eq!(t.target(0xD8), 0x2c);
+        assert_eq!(t.target(0xD8), Some(0x2c));
+        // Exact, not modulo 4 GiB: a base below the program, and words that come round.
+        let below = JumpTable { base: 0x1000u32.wrapping_neg(), ..t };
+        assert_eq!((below.target(0x102Cu32.wrapping_neg()), below.target(4)), (None, Some(0x1004u32.wrapping_neg())));
+        assert_eq!(JumpTable { minus: false, ..t }.target(0xD8u32.wrapping_neg()), None);
+        assert_eq!((JumpTable { minus: false, ..below }).target(0x102C), Some(0x2c));
         let leads = |code: &[Inst]| PcFlow::of(code).unwrap().successors(code.iter().find(|i| i.pc == 0x28).unwrap(), None).unwrap();
         let (wide, narrow) = (vec![0x2c, 0x34, 0x3c, 0x4c], vec![0x2c, 0x34, 0x3c, 0x40]);
         assert_eq!(PcFlow::of(&code).unwrap().after_jumps, wide);
@@ -915,6 +930,22 @@ mod tests {
         let mut other = good.clone();
         other[3] = 0x8205_0581;
         assert!(JumpTable::of(&decode_program(&other).unwrap()).is_none(), "s_addc_u32 of 1");
+        // Sums that leave the signed range together, each being within it; back within it is fine.
+        let sums = |list: &[(u32, u32)]| {
+            let mut w = good.clone();
+            for &(add, c) in list.iter().rev() {
+                // s_add_u32 s4, c, s4 and its carry, or s_sub_u32 s4, s4, c and its borrow.
+                w.splice(1..1, if add != 0 { [0x8004_04FF, c, 0x8205_0580] } else { [0x8084_FF04, c, 0x8285_8005] });
+            }
+            JumpTable::of(&decode_program(&w).unwrap()).map(|t| t.base)
+        };
+        assert_eq!(sums(&[]), Some(0x104));
+        assert_eq!(sums(&[(1, 0x6000_0000)]), Some(0x6000_0104));
+        assert_eq!(sums(&[(1, 0x6000_0000), (1, 0x6000_0000)]), None);
+        assert_eq!(sums(&[(1, 0x6000_0000), (1, 0x6000_0000), (0, 0x6000_0000)]), Some(0x6000_0104));
+        assert_eq!(sums(&[(0, 0x1104)]), Some(0x1000u32.wrapping_neg()));
+        assert_eq!(sums(&[(0, 0x7000_0000), (0, 0x7000_0000)]), None);
+        assert_eq!(sums(&[(1, 0x7FFF_FEFB)]), None, "the table's end past the range");
         let mut back = good.clone();
         *back.last_mut().unwrap() = 0xBF82_0000 | (0x10i32 / 4 - 0x54 / 4) as u16 as u32; // 50: s_branch 0x10
         back.push(0xBF81_0000);

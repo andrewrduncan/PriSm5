@@ -811,7 +811,7 @@ pub(crate) fn name_program(addr: u64, insts: &mut [rdna::Inst], raw: u64, read: 
     let words = read(t.at, t.entries);
     let proven = rdna::pcflow::prove_switch(insts, words.as_deref());
     if let (false, Some(w)) = (proven, &words) {
-        let missed: Vec<String> = w.iter().map(|&w| t.target(w)).filter(|p| !to.contains(p)).map(|p| format!("{p:#x}")).collect();
+        let missed: Vec<String> = w.iter().map(|&w| t.target(w)).filter(|p| !p.is_some_and(|p| to.contains(&p))).map(|p| p.map_or_else(|| "far away".into(), |p| format!("{p:#x}"))).collect();
         crate::warn!("gpu: program {addr:#x}: the jump at {:#x} has cases its code does not show: {} (known: {to:x?}); it keeps every successor", t.jump, missed.join(" "));
     }
     (if proven { proven_hash(raw) } else { raw }, Some((t, words)))
