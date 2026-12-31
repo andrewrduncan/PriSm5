@@ -1447,6 +1447,14 @@ fn answer(pointer: usize) {
         return;
     }
     crate::gpu::resident::FAULT_RIP.with(|v| v.set(r.rip));
+    // (A held page: the access runs again once its words are back, whatever else it meets then.)
+    if crate::hosted::wait_released(r.address, r.write, r.rip) {
+        RECOVERED.fetch_add(1, Ordering::Relaxed);
+        let done = r.done.as_ptr();
+        r.done.store(1, Ordering::Release);
+        unsafe { crate::platform::sys::futex_wake(done.cast(), false) }
+        return;
+    }
     let generation = crate::sections::split_generation();
     let split = crate::sections::wait_split(r.address);
     let resident = crate::gpu::resident::on_fault(r.address, r.write);
@@ -1529,7 +1537,7 @@ fn start_service() -> std::io::Result<()> {
                     }
                 }
                 let address = unsafe { (*(pointer as *const Request)).address };
-                if crate::gpu::resident::fault_may_wait(address) {
+                if crate::gpu::resident::fault_may_wait(address) || crate::hosted::held(address & !4095) {
                     if std::thread::Builder::new()
                         .name("linux-fault-readback".into())
                         .spawn(move || {
