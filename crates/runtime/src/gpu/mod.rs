@@ -393,7 +393,7 @@ pub mod tune {
         Tunable { name: "own_in_place", env: "DS_OWN_IN_PLACE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "seen_raw", env: "DS_SEEN_RAW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "key_list_room", env: "DS_KEY_LIST_ROOM", default: 4096, value: AtomicU64::new(UNSET) },
-        Tunable { name: "moves_beside_copies", env: "DS_MOVES_BESIDE_COPIES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "moves_beside_copies", env: "DS_MOVES_BESIDE_COPIES", default: cfg!(windows) as u64, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_cold_secs", env: "DS_MIRROR_COLD_SECS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "filter_minmax", env: "DS_FILTER_MINMAX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "volumes_ride", env: "DS_VOLUMES_RIDE", default: 1, value: AtomicU64::new(UNSET) },
@@ -1830,7 +1830,8 @@ pub mod tune {
     const MOVES_BESIDE_COPIES: usize = 335;
     /// Textures are moved between image slabs (`empty_slabs`) and back from system memory
     /// (`textures_back`, `room_textures`) also on a card with a copy queue of its own, as AMD's
-    /// has in Windows. 0 (the default until a game has run with it): there none of them moves. Live.
+    /// has in Windows (the default there since 2026-12-31). 0 (the default elsewhere): there none of
+    /// them moves. Live.
     #[inline]
     pub fn moves_beside_copies() -> bool {
         get(MOVES_BESIDE_COPIES) != 0
