@@ -2158,7 +2158,37 @@ pub fn tsharp_diff_line() -> String {
 fn sampler_key_extra() -> u32 {
     let aniso = ANISO.load(std::sync::atomic::Ordering::Relaxed) as u32;
     let bias16 = super::upscale::mip_bias16();
-    aniso | ((bias16 as u32 & 0xff) << 8)
+    aniso | ((bias16 as u32 & 0xff) << 8) | (filters_minmax() as u32) << 16
+}
+
+/// Whether samplers take the S#'s FILTER_MODE (`tune filter_minmax`, and the device can).
+fn filters_minmax() -> bool {
+    #[cfg(gpu_vulkan)]
+    {
+        super::vk::filter_minmax() && super::tune::filter_minmax()
+    }
+    #[cfg(not(gpu_vulkan))]
+    {
+        false
+    }
+}
+
+/// What the sampler of an S# with first word `w0` makes of the texels under its filter: 0 their
+/// blend, 1 the least, 2 the greatest (FILTER_MODE, bits 29 and 30). A depth pyramid read with a
+/// blend instead gives a depth no texel has: at an edge, one between the wall and the sky.
+/// Comparing samplers blend the comparisons' results.
+fn filter_mode(w0: u32, compare: bool) -> u32 {
+    match w0 >> 29 & 3 {
+        m @ (1 | 2) if !compare => m,
+        _ => 0,
+    }
+}
+
+#[test]
+fn a_samplers_filter_mode_is_read_from_its_first_word() {
+    let modes = |compare: bool| [0x0000_0092u32, 0x2000_0092, 0x4000_0092, 0x6000_0092, 0x8000_0092].map(|w| filter_mode(w, compare));
+    assert_eq!(modes(false), [0, 1, 2, 0, 0]);
+    assert_eq!(modes(true), [0; 5]);
 }
 
 /// The title's own biases on its surface textures' samplers, counted over the first 512 made and
@@ -25913,7 +25943,14 @@ impl Images {
             max_lod: if mip == 0 || mip0_only() { min_lod.max(floor as f32 / 16.0) + 0.25 } else { max_lod.max(min_lod).max(floor as f32 / 16.0) },
             border,
         };
-        let v = <hal::B as hal::Backend>::create_sampler(&desc)?;
+        let mode = if filters_minmax() { filter_mode(s[0], compare_use) } else { 0 };
+        #[cfg(gpu_vulkan)]
+        let v = if mode != 0 { hal::vulkan::create_sampler_minmax(&desc, mode == 2)? } else { <hal::B as hal::Backend>::create_sampler(&desc)? };
+        #[cfg(not(gpu_vulkan))]
+        let v = {
+            let _ = mode;
+            <hal::B as hal::Backend>::create_sampler(&desc)?
+        };
         self.samplers.insert(key, v);
         tls(|m| {
             m.samplers.insert(key, v);

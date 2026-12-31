@@ -623,7 +623,20 @@ pub const fn border_color(b: BorderColor) -> vk::BorderColor {
 pub type Sampler = vk::Sampler;
 
 pub fn create_sampler(d: &SamplerDesc) -> Result<Sampler, String> {
-    let ci = vk::SamplerCreateInfo::default()
+    create_sampler_as(d, vk::SamplerReductionMode::WEIGHTED_AVERAGE)
+}
+
+/// A sampler that gives the least of the texels under its filter, or the greatest (`max`), instead
+/// of their blend (needs `vk::filter_minmax`; not for comparing samplers).
+pub fn create_sampler_minmax(d: &SamplerDesc, max: bool) -> Result<Sampler, String> {
+    let sampler = create_sampler_as(d, if max { vk::SamplerReductionMode::MAX } else { vk::SamplerReductionMode::MIN })?;
+    crate::gpu::vk::defer::digest::register_sampler(sampler, d, 1 + max as u32);
+    Ok(sampler)
+}
+
+fn create_sampler_as(d: &SamplerDesc, reduction: vk::SamplerReductionMode) -> Result<Sampler, String> {
+    let mut mode = vk::SamplerReductionModeCreateInfo::default().reduction_mode(reduction);
+    let mut ci = vk::SamplerCreateInfo::default()
         .mag_filter(filter(d.mag))
         .min_filter(filter(d.min))
         .mipmap_mode(mip_filter(d.mip))
@@ -639,6 +652,9 @@ pub fn create_sampler(d: &SamplerDesc) -> Result<Sampler, String> {
         .max_lod(d.max_lod)
         .border_color(border_color(d.border))
         .unnormalized_coordinates(false);
+    if reduction != vk::SamplerReductionMode::WEIGHTED_AVERAGE {
+        ci = ci.push_next(&mut mode);
+    }
     unsafe { crate::gpu::vk::ctx().device.create_sampler(&ci, None) }.map_err(|e| format!("sampler: {e}"))
 }
 
@@ -860,7 +876,7 @@ impl super::Backend for Vulkan {
 
     fn create_sampler(d: &SamplerDesc) -> Result<vk::Sampler, String> {
         let sampler = create_sampler(d)?;
-        crate::gpu::vk::defer::digest::register_sampler(sampler, d);
+        crate::gpu::vk::defer::digest::register_sampler(sampler, d, 0);
         Ok(sampler)
     }
 

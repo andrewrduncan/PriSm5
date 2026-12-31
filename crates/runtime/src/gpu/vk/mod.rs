@@ -396,6 +396,13 @@ static MIRROR_CLAMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// The device waits for presents (`DS_PRESENT_STATS=1`: VK_KHR_present_id and present_wait).
 pub static PRESENT_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static FILTER_MINMAX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether samplers may give the least or greatest texel under their filter (`Images::sampler`).
+pub fn filter_minmax() -> bool {
+    FILTER_MINMAX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether samplers may use `MIRROR_CLAMP_TO_EDGE` (`Images::sampler`).
 pub fn mirror_clamp() -> bool {
     MIRROR_CLAMP.load(std::sync::atomic::Ordering::Relaxed)
@@ -1335,6 +1342,8 @@ fn init_inner() -> Result<(), String> {
         // reported the samplers.)
         let mirror_clamp = f12_supported.sampler_mirror_clamp_to_edge != 0;
         MIRROR_CLAMP.store(mirror_clamp, std::sync::atomic::Ordering::Relaxed);
+        let filter_minmax = f12_supported.sampler_filter_minmax != 0;
+        FILTER_MINMAX.store(filter_minmax, std::sync::atomic::Ordering::Relaxed);
         // (shaderFloat16, the 8-bit storage features and shaderInt8: no program the port makes
         // uses them, and the upscalers ask for theirs; on where the device has them, as always,
         // and off where it has not: until 2026-12-01 they were asked for on every card, and a
@@ -1476,6 +1485,10 @@ fn init_inner() -> Result<(), String> {
         let binary_features = if sampled_export_size != 0 { binary_features + "|descriptor_buffer_export" } else { binary_features };
         let binary_compatibility = format!("contract2|{binary_extensions:?}|{binary_features}");
         crate::info!("Vulkan pipeline compatibility: {binary_compatibility}");
+        // Samplers of the least or greatest texel (`filter_minmax`): enabled after the pipelines'
+        // compatibility identity on purpose. A sampler's own mode, nothing a pipeline or shader is
+        // made from: with it in, every binary stored before was refused.
+        f12 = f12.sampler_filter_minmax(filter_minmax);
         // Image views clamped to the T#'s MIN_LOD (`images`): the title's streaming sets it to
         // its finest resident mip, and the mips below stay unmapped (zero-filled here, black).
         // Enabled after the pipelines' compatibility identity on purpose: a view's own clamp,

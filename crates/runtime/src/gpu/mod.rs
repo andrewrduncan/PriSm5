@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 337] = [
+    static ALL: [Tunable; 338] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -395,6 +395,7 @@ pub mod tune {
         Tunable { name: "key_list_room", env: "DS_KEY_LIST_ROOM", default: 4096, value: AtomicU64::new(UNSET) },
         Tunable { name: "moves_beside_copies", env: "DS_MOVES_BESIDE_COPIES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_cold_secs", env: "DS_MIRROR_COLD_SECS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "filter_minmax", env: "DS_FILTER_MINMAX", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1857,6 +1858,14 @@ pub mod tune {
     pub fn linear_memory() -> bool {
         get(LINEAR_MEMORY) != 0
     }
+    const FILTER_MINMAX: usize = 337;
+    /// Samplers whose S# asks for the least or the greatest of the texels they would blend
+    /// (FILTER_MODE) give it, on Vulkan devices that can (`images::filter_mode`). 0: the blend, as
+    /// before. Live (samplers bound from then on).
+    #[inline]
+    pub fn filter_minmax() -> bool {
+        get(FILTER_MINMAX) != 0
+    }
 
     const RING_STOCK: usize = 329;
 
@@ -2261,6 +2270,7 @@ pub mod tune {
         assert_eq!(ALL[KEY_LIST_ROOM].name, "key_list_room");
         assert_eq!(ALL[MOVES_BESIDE_COPIES].name, "moves_beside_copies");
         assert_eq!(ALL[MIRROR_COLD_SECS].name, "mirror_cold_secs");
+        assert_eq!(ALL[FILTER_MINMAX].name, "filter_minmax");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
