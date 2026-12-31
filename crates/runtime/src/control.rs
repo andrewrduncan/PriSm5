@@ -93,9 +93,36 @@ pub const COMMANDS: &[&str] = &[
     "watchwrites", "emucheck", "probe", "treecheck", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "findsize", "setsize", "frametimes", "gputimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "tsrswap", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
-    "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
+    "imgprobe", "skiprw", "memsave", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "memscan", "panel", "fds", "peek", "quit",
 ];
+
+/// `memsave`: guest memory [a, a+n) to the run directory, 64 KiB at a time (holes in the file where
+/// nothing is mapped).
+fn save_memory(a: u64, n: u64) -> Result<(), String> {
+    use std::io::{Seek, Write};
+    const STEP: u64 = 64 << 10;
+    let dir = crate::run_dir().ok_or("no run directory")?;
+    let path = dir.join(format!("mem-{a:x}.bin"));
+    let mut out = std::io::BufWriter::with_capacity(4 << 20, std::fs::File::create(&path).map_err(|e| e.to_string())?);
+    let (mut at, mut holes) = (a, 0);
+    let end = a.checked_add(n).ok_or("the range wraps")?;
+    while at < end {
+        let k = STEP.min(end - at);
+        if gpu::cp::guest_readable(at, k) {
+            let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(at) as *const u8, k as usize) };
+            out.write_all(bytes).map_err(|e| e.to_string())?;
+        } else {
+            holes += k;
+            out.seek(std::io::SeekFrom::Current(k as i64)).map_err(|e| e.to_string())?;
+        }
+        at += k;
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    out.get_ref().set_len(n).map_err(|e| e.to_string())?;
+    info!("memsave: {a:#x}+{n:#x} saved, {holes:#x} of it not mapped");
+    Ok(())
+}
 
 fn dispatch(line: &str, flip: u64) -> Result<(), String> {
     let mut parts = line.split_whitespace();
@@ -682,19 +709,28 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 let rest = line.trim_start().strip_prefix("probe").unwrap_or("").trim();
                 gpu::shaders::set_probe(rest)
             }
+            "memsave" => {
+                // Diagnosis: `memsave <hex address> <hex length>`: that guest range as
+                // `mem-<address>.bin` in the run directory, zeros where nothing is mapped (counted).
+                let mut hex = || parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
+                match (hex(), hex()) {
+                    (Some(a), Some(n)) if n > 0 && n <= 4 << 30 => save_memory(a, n),
+                    _ => Err("usage: memsave <hex address> <hex length, at most 100000000>".into()),
+                }
+            }
             "treecheck" => {
                 // Diagnosis: the ray tracing trees a program's next dispatch traces (`gpu::treecheck`).
                 gpu::treecheck::ask(parts.next().unwrap_or(""))
             }
             "csdump" => {
-                // Diagnosis: `csdump <hex compute shader address>`: its next dispatch writes
-                // its buffer resources' guest memory to the run directory.
+                // Diagnosis: `csdump <hex compute shader address> [<n>]`: its next n dispatches write
+                // their buffer resources' guest memory to the run directory.
                 match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
                     Some(a) => {
-                        gpu::exec::request_cs_dump(a);
+                        gpu::exec::request_cs_dump(a, parts.next().and_then(|n| n.parse().ok()).unwrap_or(1));
                         Ok(())
                     }
-                    None => Err("usage: csdump <hex address>".into()),
+                    None => Err("usage: csdump <hex address> [<dispatches>]".into()),
                 }
             }
             "skipcs" => {

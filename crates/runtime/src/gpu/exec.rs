@@ -36,38 +36,61 @@ static SKIP_CS: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = par
 /// its lock to find it empty).
 static SKIP_CS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `csdump <hex cs>` (control, diagnosis): the compute program whose next dispatch writes the
-/// guest memory of its buffer resources to the run directory (0: none asked).
+/// `csdump <hex cs> [<n>]` (control, diagnosis): the compute program whose next `n` dispatches
+/// write the guest memory of their buffer resources to the run directory (0: none asked).
 static CS_DUMP: AtomicU64 = AtomicU64::new(0);
+/// Dispatches still to be saved, and those saved since it was asked.
+static CS_DUMP_LEFT: AtomicU64 = AtomicU64::new(0);
+static CS_DUMP_SAVED: parking_lot::Mutex<(u32, Vec<(u64, u64)>)> = parking_lot::Mutex::new((0, Vec::new()));
 
-/// Asks for the buffers of `addr`'s next dispatch (`csdump`).
-pub fn request_cs_dump(addr: u64) {
+/// Asks for the buffers of `addr`'s next `n` dispatches (`csdump`).
+pub fn request_cs_dump(addr: u64, n: u64) {
+    *CS_DUMP_SAVED.lock() = (0, Vec::new());
+    CS_DUMP_LEFT.store(n.clamp(1, 64), Ordering::Release);
     CS_DUMP.store(addr, Ordering::Release);
 }
 
-/// The asked dump (`csdump`): each buffer resource's guest bytes (its stride times its records,
-/// up to 64 MiB) as `cs-<program>-res<N>-<base>.bin`, with a log line naming them. Guest memory
-/// as it stands when the dispatch is recorded: GPU-written ranges hold what was written back
-/// so far.
+/// The asked dump (`csdump`): each buffer resource's guest bytes (its stride times its records, as
+/// far as it is mapped, at most 64 MiB; 64 KiB of one without a stride, a constant buffer whose
+/// V# spans its heap), as the command processor sees them when the dispatch is recorded. A buffer
+/// of 1 MiB and more is saved once for all the dispatches asked for.
 fn cs_dump(p: &Prepared) {
-    if CS_DUMP.load(Ordering::Relaxed) != p.addr || CS_DUMP.compare_exchange(p.addr, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+    if CS_DUMP.load(Ordering::Relaxed) != p.addr {
         return;
     }
     let Some(dir) = crate::run_dir() else { return };
+    let mut saved = CS_DUMP_SAVED.lock();
+    if CS_DUMP_LEFT.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
+        return;
+    }
+    let k = saved.0;
+    saved.0 += 1;
     let mut names = Vec::new();
     for (i, r) in p.resources.iter().enumerate() {
         let Resolved::Buffer(v) = r else { continue };
-        let len = (v.stride.max(4) as u64 * v.num_records as u64).min(64 << 20);
+        let most = if v.stride <= 1 { 64 << 10 } else { 64 << 20 };
+        let asked = (v.stride.max(1) as u64 * v.num_records as u64).min(most);
+        let len = if asked == 0 { 0 } else { super::holes::mapped_extent(v.base, asked, maps_generation()) };
+        let what = format!("res{i} {:#x} stride {} records {} format {}", v.base, v.stride, v.num_records, v.format);
         if len == 0 || !super::cp::guest_readable(v.base, len) {
+            names.push(format!("{what}: not readable"));
+            continue;
+        }
+        let large = len >= 1 << 20;
+        if large && saved.1.contains(&(v.base, len)) {
+            names.push(format!("{what}: saved before"));
             continue;
         }
         let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(v.base as u64) as *const u8, len as usize) };
-        let name = format!("cs-{:x}-res{i}-{:x}.bin", p.addr, v.base);
+        let name = format!("cs-{:x}-{k}-res{i}-{:x}.bin", p.addr, v.base);
         if std::fs::write(dir.join(&name), bytes).is_ok() {
-            names.push(format!("{name} (stride {}, {} records, format {})", v.stride, v.num_records, v.format));
+            names.push(format!("{what}: {len} bytes"));
+            if large {
+                saved.1.push((v.base, len));
+            }
         }
     }
-    crate::info!("csdump: cs {:#x} for flip {}: {}", p.addr, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, names.join(", "));
+    crate::info!("csdump: cs {:#x} dispatch {k} for flip {}: {}", p.addr, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, names.join("; "));
 }
 
 /// Adds or removes a compute shader address; returns whether it is listed now.
