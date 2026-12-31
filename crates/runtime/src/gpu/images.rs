@@ -2291,6 +2291,7 @@ pub fn key_hit(t: &Tsharp, storage: bool) -> Option<Option<ImageKey>> {
 
 /// A stage's textures as last resolved on this thread (`stage_keys`): the T#s in order, each with
 /// whether the program writes it, their keys, and the generations the whole holds for.
+#[derive(Default)]
 struct KeyList {
     of: Vec<([u32; 8], bool)>,
     gpu_gen: u64,
@@ -2345,6 +2346,30 @@ impl KeyList {
             && self.gens.iter().all(|(g, was)| g.load(Acquire) == *was)
             && self.of.iter().zip(ts).all(|(a, (t, storage))| a.1 == storage && a.0 == memo_raw(t))
     }
+
+    /// The generations of the addresses of `ts` (`n` of them) as they are now, each once.
+    fn note_gens<'a>(&mut self, ts: impl Iterator<Item = (&'a Tsharp, bool)>, n: usize) {
+        self.gens.clear();
+        self.gens.reserve_exact(n);
+        self.gens.extend(ts.map(|(t, _)| (base_gen(t.base), 0)));
+        self.gens.sort_unstable_by_key(|g| g.0 as *const _ as usize);
+        self.gens.dedup_by_key(|g| g.0 as *const _ as usize);
+        for g in &mut self.gens {
+            g.1 = g.0.load(std::sync::atomic::Ordering::Acquire);
+        }
+    }
+
+    /// The `n` textures `ts` and their keys, under the generations noted before the look-up. (One
+    /// request a list for memory: `ts` does not tell its length, and lists grown step by step took
+    /// four to six.)
+    fn fill<'a>(&mut self, ts: impl Iterator<Item = (&'a Tsharp, bool)>, n: usize, gpu_gen: u64, keys: &[ImageKey]) {
+        self.gpu_gen = gpu_gen;
+        self.of.clear();
+        self.of.reserve_exact(n);
+        self.of.extend(ts.map(|(t, storage)| (memo_raw(t), storage)));
+        self.keys.clear();
+        self.keys.extend_from_slice(keys);
+    }
 }
 
 /// The image keys of a stage's textures `ts` (each with whether the program writes it), added to
@@ -2393,15 +2418,19 @@ pub fn stage_keys<'a>(ts: impl Iterator<Item = (&'a Tsharp, bool)> + Clone, out:
     }
     // (The generations first: a change during the look-up leaves a list that does not hold.)
     let gpu_gen = GPU_IMAGES_GEN.load(Acquire);
-    let mut gens: Vec<_> = ts.clone().map(|(t, _)| base_gen(t.base)).collect();
-    gens.sort_unstable_by_key(|g| *g as *const _ as usize);
-    gens.dedup_by_key(|g| *g as *const _ as usize);
-    let gens = gens.into_iter().map(|g| (g, g.load(Acquire))).collect();
+    // (An outdated list is filled again in its own memory.)
+    let mut l = KEY_LIST_MEMO.with(|m| m.borrow_mut().remove(&h)).unwrap_or_default();
+    l.note_gens(ts.clone(), n);
     if !each(out) {
+        if known.is_some() {
+            // (Outdated as before: it holds for no generation.)
+            l.of.clear();
+            KEY_LIST_MEMO.with(|m| m.borrow_mut().insert(h, l));
+        }
         return false;
     }
     KEY_LIST_STATS[1].fetch_add(1, Relaxed);
-    let l = KeyList { of: ts.map(|(t, storage)| (memo_raw(t), storage)).collect(), gpu_gen, gens, keys: out[from..].to_vec() };
+    l.fill(ts, n, gpu_gen, &out[from..]);
     KEY_LIST_MEMO.with(|m| {
         let mut m = m.borrow_mut();
         if m.len() >= key_list_room() {
@@ -2443,6 +2472,56 @@ fn a_stages_key_list_holds_for_its_textures_and_generations() {
     changed(&|v| drop(v.pop()));
     base_gen(ts[3].0.base).fetch_add(1, Release);
     assert!(!l.holds(it(ts), n), "an image at one of the addresses changed");
+}
+
+/// A list filled again in its own memory (`note_gens`, `fill`) against one made new, step by step,
+/// as before 2026-12-31: equal lists, 24 pairs, the order turned in each.
+/// `cargo test --release -- --ignored --nocapture key_list_refill_race`.
+#[test]
+#[ignore]
+fn key_list_refill_race() {
+    use std::sync::atomic::Ordering::Acquire;
+    let ts: Vec<(Tsharp, bool)> = (0..64u32).map(|i| (Tsharp::decode(&[0x7_8200_00 + i % 50 * 64, 56 << 20, 0, 9 << 28 | 0xFAC, 0, 0, 0, 0]), i % 9 == 2)).collect();
+    // (Filtered, as a stage's resources are: the length is not known beforehand.)
+    let it = |k: usize| ts.iter().skip(k % 8).take(24 + k % 32).map(|(t, s)| (t, *s)).filter(|(t, _)| t.base != 0);
+    let new = |k: usize| {
+        let mut gens: Vec<_> = it(k).map(|(t, _)| base_gen(t.base)).collect();
+        gens.sort_unstable_by_key(|g| *g as *const _ as usize);
+        gens.dedup_by_key(|g| *g as *const _ as usize);
+        let gens = gens.into_iter().map(|g| (g, g.load(Acquire))).collect();
+        KeyList { of: it(k).map(|(t, storage)| (memo_raw(t), storage)).collect(), gpu_gen: 7, gens, keys: Vec::new() }
+    };
+    const N: usize = 40_000;
+    let mut lists: Vec<Vec<KeyList>> = (0..2).map(|_| (0..128).map(new).collect()).collect();
+    let mut other: Vec<Vec<u8>> = (0..64).map(|_| Vec::new()).collect();
+    let (mut all, mut won) = ([Vec::new(), Vec::new()], 0);
+    for p in 0..24u64 {
+        let mut r = [0.0; 2];
+        for on in if p.count_ones() % 2 == 0 { [0, 1] } else { [1, 0] } {
+            let mut ns = 0;
+            for k in 0..N {
+                other[k % 64] = vec![1u8; 64 + k * 37 % 3000];
+                let t = std::time::Instant::now();
+                let l = &mut lists[on][k % 128];
+                if on == 1 {
+                    l.note_gens(it(k), 24 + k % 32);
+                    l.fill(it(k), 24 + k % 32, 7, &[]);
+                } else {
+                    *l = new(k);
+                }
+                ns += t.elapsed().as_nanos() as u64;
+            }
+            r[on] = ns as f64 / N as f64;
+            all[on].push(r[on]);
+        }
+        for (a, b) in lists[0].iter().zip(&lists[1]) {
+            let g = |l: &KeyList| l.gens.iter().map(|g| (g.0 as *const _ as usize, g.1)).collect::<Vec<_>>();
+            assert!(a.of == b.of && a.gpu_gen == b.gpu_gen && g(a) == g(b), "equal lists");
+        }
+        won += (r[1] < r[0]) as u32;
+    }
+    all.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+    println!("KEY LISTS ns a list: new {:.0}, filled again {:.0} (medians), quicker in {won} of 24", all[0][12], all[1][12]);
 }
 
 /// Import windows made for texture uploads that took 0.1 ms or longer, [before the image cache's
