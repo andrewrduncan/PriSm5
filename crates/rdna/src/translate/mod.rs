@@ -1160,6 +1160,25 @@ pub fn vs_first_lane_own() -> bool {
     VS_FIRST_LANE_TEST.with(|c| c.get()).unwrap_or_else(|| *ON.get_or_init(|| std::env::var("DS_VS_FIRST_LANE").ok().as_deref() != Some("subgroup")))
 }
 
+thread_local! {
+    /// Tests: `vs_reductions_own` as given.
+    static VS_REDUCTIONS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A vertex stage's whole-wave reductions are the lane's own value too (with [`vs_first_lane_own`]).
+/// Right where the program only walks a list by the wave's least entry (Black Flag's plants), wrong
+/// where the reduction itself reaches an export: no proof tells the two apart yet (review of PR
+/// #101, 2026-12-31). So on by default on macOS alone, where that title needs it;
+/// `DS_VS_REDUCTIONS=own` or `=steps` elsewhere and there.
+pub fn vs_reductions_own() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    vs_first_lane_own() && VS_REDUCTIONS_TEST.with(|c| c.get()).unwrap_or_else(|| *ON.get_or_init(|| match std::env::var("DS_VS_REDUCTIONS").ok().as_deref() {
+        Some("own") => true,
+        Some("steps") => false,
+        _ => cfg!(target_os = "macos"),
+    }))
+}
+
 /// Vertex-stage first-lane reads translated as the lane's own value this run (`vs_first_lane_own`;
 /// translations loaded from the store not counted).
 pub static VS_OWN_LANE_SITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -6609,7 +6628,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // subgroup of the driver's packing does not have: Black Flag's depth of plants walks each
     // vertex's list by the wave's least entry, which was never one of its own, so every vertex
     // ran to the loop watchdog (2 s a frame).
-    let own = tr.vs_own_lane();
+    let own = tr.vs_own_lane() && vs_reductions_own();
     if own || spec.stage == Stage::Fragment && (tr.wave_sg || !spec.wave64) {
         let secs: Vec<_> = crate::wavered::find(code, spec.wave64).into_iter().filter(|s| crate::wavered::partials_dead(code, s) && result_scc_ok(code, s)).collect();
         let pt = tr.b.type_pointer(None, StorageClass::Private, tr.t.u32);
@@ -16260,8 +16279,16 @@ pub(crate) mod tests {
         spec.wave64 = false;
         let with = |own: bool| {
             VS_FIRST_LANE_TEST.with(|c| c.set(Some(own)));
+            VS_REDUCTIONS_TEST.with(|c| c.set(Some(true)));
             let o = translate(&code, &plan, &spec);
             VS_FIRST_LANE_TEST.with(|c| c.set(None));
+            // Switched off, the reductions alone are left as they are.
+            VS_REDUCTIONS_TEST.with(|c| c.set(Some(false)));
+            VS_FIRST_LANE_TEST.with(|c| c.set(Some(true)));
+            let off = translate(&code, &plan, &spec).unwrap();
+            VS_FIRST_LANE_TEST.with(|c| c.set(None));
+            VS_REDUCTIONS_TEST.with(|c| c.set(None));
+            assert!(!off.warnings.iter().any(|w| w.contains("own value")), "{:?}", off.warnings);
             o.unwrap()
         };
         let own = with(true);
