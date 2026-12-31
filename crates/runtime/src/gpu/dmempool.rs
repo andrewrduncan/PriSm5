@@ -104,7 +104,7 @@ pub(super) fn written(a: u64, hi: u64) -> u64 {
     let mut e = run_end(a, hi);
     if e == a {
         // (Nothing cleared: other memory's entries lead to its windows.)
-        repoint(a, hi - a, false, None);
+        repoint(a, hi - a, None);
         e = run_end(a, hi);
     }
     if e > a {
@@ -191,9 +191,31 @@ fn pieces(list: &[(u64, u64, u64)], mut dev: impl FnMut(u64) -> Option<(u64, u64
     out
 }
 
-/// Points the table at the direct memory guest [a, a+n) maps now; `clear`: its other pages
-/// leave the table in the same update. The ranges pointed at go to `covered`.
-pub(super) fn repoint(a: u64, n: u64, clear: bool, covered: Option<&mut Vec<(u64, u64)>>) {
+/// The chunks of the direct memory guest [a, e) maps now, imported where they are not (a driver
+/// call: with neither `MEM` nor the import list held).
+pub(super) fn import_direct(a: u64, e: u64) {
+    let (a, e) = (a & !(PAGE - 1), e.min(PT_SPACE).next_multiple_of(PAGE));
+    if a < e {
+        let need = direct(&crate::mem::mapping_read(), a, e);
+        pieces(&need, |p| chunk(p, true));
+    }
+}
+
+/// `repoint` under the caller's `MEM`, the other pages of [a, a+n) leaving the table in the same
+/// update: a chunk not imported yet (`import_direct`) leaves its pages without an entry.
+pub(super) fn repoint_under(st: &crate::mem::MappingRead, a: u64, n: u64) {
+    let (a, e) = (a & !(PAGE - 1), a.saturating_add(n).min(PT_SPACE).next_multiple_of(PAGE));
+    if a >= e {
+        return;
+    }
+    let maps = pieces(&direct(st, a, e), |p| chunk(p, false));
+    super::pagetable::repoint(a, e - a, &maps);
+    STATS[3].fetch_add(1, Ordering::Relaxed);
+    STATS[4].fetch_add(maps.iter().map(|m| m.1 / PAGE).sum(), Ordering::Relaxed);
+}
+
+/// Points the table at the direct memory guest [a, a+n) maps now. The ranges pointed at go to `covered`.
+pub(super) fn repoint(a: u64, n: u64, covered: Option<&mut Vec<(u64, u64)>>) {
     let (a, e) = (a & !(PAGE - 1), a.saturating_add(n).min(PT_SPACE).next_multiple_of(PAGE));
     if a >= e {
         return;
@@ -207,7 +229,7 @@ pub(super) fn repoint(a: u64, n: u64, clear: bool, covered: Option<&mut Vec<(u64
     let st = crate::mem::mapping_read();
     STATS[7].fetch_add((waited + t.elapsed()).as_nanos() as u64, Ordering::Relaxed);
     let maps = pieces(&direct(&st, a, e), |p| chunk(p, false));
-    super::pagetable::repoint(a, if clear { e - a } else { 0 }, &maps);
+    super::pagetable::repoint(a, 0, &maps);
     drop(st);
     STATS[3].fetch_add(1, Ordering::Relaxed);
     STATS[4].fetch_add(maps.iter().map(|m| m.1 / PAGE).sum(), Ordering::Relaxed);
@@ -283,7 +305,7 @@ pub(super) fn late(ranges: &[(u64, u64)]) {
                 let mut x = a;
                 while x < e {
                     let n = (e - x).min(2 * CHUNK);
-                    repoint(x, n, false, None);
+                    repoint(x, n, None);
                     x += n;
                 }
             }

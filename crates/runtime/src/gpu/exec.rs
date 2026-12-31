@@ -3870,7 +3870,7 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
             // Direct memory imported once (`dmempool`): its pages lead there, with no import. The
             // window's other memory, and one holding front end 4's pages, as below.
             if pool && !super::fe2::c4_any_held(r.start, r.end) {
-                super::dmempool::repoint(r.start, r.end - r.start, false, Some(&mut r.covered));
+                super::dmempool::repoint(r.start, r.end - r.start, Some(&mut r.covered));
                 if !super::dmempool::other_memory(r.start, r.end) {
                     continue;
                 }
@@ -3909,7 +3909,26 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
         // unmapped pages another window's re-import had just mapped, which stayed listed: their
         // write-backs were lost, 22-482,639 pages a first session (the evening's review found the
         // other thread's case).
-        let listed = spans_read();
+        // (The memory map, which the pool's entries are looked up in, is taken first and the list
+        // only tried under it. Asked for while the list was held, it closed a ring that stood
+        // still: the map's holder waited for the guest readers, one of them for the list, and a
+        // writer of the list was queued, which stops new readers.)
+        if pool {
+            for r in &ranges_dead {
+                super::dmempool::import_direct(r.start, r.end);
+            }
+        }
+        let (map, listed) = loop {
+            let map = pool.then(crate::mem::mapping_read);
+            if map.is_none() {
+                break (None, spans_read());
+            }
+            if let Some(l) = SPANS.try_read() {
+                break (map, l);
+            }
+            drop(map);
+            drop(spans_read());
+        };
         let mut all: Vec<(u64, u64)> = ranges_dead.iter().flat_map(|r| r.covered.iter().copied()).collect();
         all.extend(listed.iter().filter(|v| v.valid && ranges_dead.iter().any(|r| v.start < r.end && r.start < v.end)).map(|v| (v.start, v.end)));
         all.sort_unstable();
@@ -3931,10 +3950,9 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
                         let n = next.map_or(r.end, |c| c.0.min(r.end));
                         // (Looked up again for the pool: another thread may have mapped
                         // and pointed at pages there meanwhile.)
-                        if pool {
-                            super::dmempool::repoint(x, n - x, true, None);
-                        } else {
-                            super::pagetable::unmap(x, n - x);
+                        match &map {
+                            Some(map) => super::dmempool::repoint_under(map, x, n - x),
+                            None => super::pagetable::unmap(x, n - x),
                         }
                         x = n;
                     }
@@ -3942,6 +3960,7 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
             }
         }
         drop(listed);
+        drop(map);
     }
     // Buried now the table no longer leads to them (the maps and clears
     // above apply before the next batch): batches begun until now may still
