@@ -540,6 +540,132 @@ fn within_exec(code: &[Inst], k: usize, m: u16, wave64: bool) -> bool {
     false
 }
 
+/// Whether the mask at `m` holds, before the input at `code[j]`, lanes of EXEC only as it was before
+/// the widening at `code[k]`: as [`within_exec`] when nothing writes it between the two, else (or
+/// when it came out of spill slots) by [`MaskWords`].
+fn input_mask_within_exec(code: &[Inst], k: usize, j: usize, m: u16, wave64: bool) -> bool {
+    if !code[k + 1..j].iter().any(|i| writes_mask(i, m, wave64)) && within_exec(code, k, m, wave64) {
+        return true;
+    }
+    if MaskWords::register(m).is_none() {
+        return false;
+    }
+    let joins = joins(code);
+    let first = (0..=k).rev().find(|&b| b == 0 || joins.contains(&code[b].pc)).unwrap_or(0);
+    let mut w = MaskWords::default();
+    code[first..k].iter().for_each(|i| w.step(i));
+    let words = if wave64 { 2 } else { 1 };
+    let exec: Vec<u32> = (0..words).map(|n| w.word(OP_EXEC_LO + n)).collect();
+    code[k..j].iter().for_each(|i| w.step(i));
+    (0..words).all(|n| {
+        let x = w.word(m + n);
+        w.within(x, exec[n as usize])
+    })
+}
+
+/// The values of SGPR words, and of the VGPR lanes SGPRs are spilled to, followed forward through
+/// straight code: equal numbers are equal values, whatever they are. With it which values are an
+/// AND of which others, so hold no bit those lack. (Black Flag's terrain material loop keeps
+/// EXEC in two spill slots: it moves EXEC from s[6:7], stores both, loads them back, widens, and
+/// only then takes `s_and_b64 s6, s6, s100` as its input's mask.)
+#[derive(Default)]
+struct MaskWords {
+    regs: crate::HashMap<u16, u32>,
+    slots: crate::HashMap<(u16, u32), u32>,
+    /// What each value was ANDed from.
+    of: crate::HashMap<u32, [u32; 2]>,
+    count: u32,
+}
+
+impl MaskWords {
+    /// `r` when it is a register a mask may lie in (an SGPR, VCC, EXEC).
+    fn register(r: u16) -> Option<u16> {
+        (r < 106 || (OP_VCC_LO..OP_VCC_LO + 2).contains(&r) || (OP_EXEC_LO..OP_EXEC_LO + 2).contains(&r)).then_some(r)
+    }
+
+    fn fresh(&mut self) -> u32 {
+        self.count += 1;
+        self.count
+    }
+
+    /// The value in register `r` (a new one when nothing is known of it).
+    fn word(&mut self, r: u16) -> u32 {
+        if let Some(&x) = self.regs.get(&r) {
+            return x;
+        }
+        let x = self.fresh();
+        self.regs.insert(r, x);
+        x
+    }
+
+    fn and(&mut self, a: u32, b: u32) -> u32 {
+        let x = self.fresh();
+        self.of.insert(x, [a, b]);
+        x
+    }
+
+    /// Whether every bit of value `x` is one of value `y`.
+    fn within(&self, x: u32, y: u32) -> bool {
+        // (An AND is numbered after what it was made from: the walk ends.)
+        x == y || self.of.get(&x).is_some_and(|p| p.iter().any(|&a| self.within(a, y)))
+    }
+
+    fn step(&mut self, i: &Inst) {
+        if let Some((write, vgpr, lane)) = i.const_lane_op() {
+            if write {
+                let x = match Self::register(i.src(0)) {
+                    Some(r) => self.word(r),
+                    None => self.fresh(),
+                };
+                self.slots.insert((vgpr, lane), x);
+            } else {
+                let x = match self.slots.get(&(vgpr, lane)) {
+                    Some(&x) => x,
+                    None => self.fresh(),
+                };
+                self.slots.insert((vgpr, lane), x);
+                self.regs.insert(i.vdst(), x);
+            }
+            return;
+        }
+        let name = i.base_name().unwrap_or("");
+        let words = if name.ends_with("_b64") { 2 } else { 1 };
+        // What the instruction leaves, from the values before it.
+        let mut left: Vec<(u16, u32)> = Vec::new();
+        for n in 0..words {
+            match name {
+                "s_mov_b32" | "s_mov_b64" => {
+                    if let Some(a) = Self::register(i.ssrc0()) {
+                        left.push((i.sdst() + n, self.word(a + n)));
+                    }
+                }
+                "s_and_b32" | "s_and_b64" => {
+                    let (a, b) = (Self::register(i.ssrc0()), Self::register(i.ssrc1()));
+                    let a = a.map(|a| self.word(a + n));
+                    let b = b.map(|b| self.word(b + n));
+                    if let Some(x) = a.or(b) {
+                        let x = self.and(x, b.unwrap_or(x));
+                        left.push((i.sdst() + n, x));
+                    }
+                }
+                _ if i.enc == Enc::Sop1 && name.contains("saveexec") => left.push((i.sdst() + n, self.word(OP_EXEC_LO + n))),
+                _ => {}
+            }
+        }
+        self.regs.retain(|&r, _| !crate::translate::may_write_sgpr_word(i, r));
+        let relative = name.starts_with("v_movreld") || name.starts_with("v_movrelsd") || name.starts_with("v_swaprel");
+        self.slots.retain(|&(v, _), _| {
+            !relative
+                && !match i.enc {
+                    Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc => writes_vgpr(i, v),
+                    Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem => false,
+                    _ => mem_vgpr(i, v),
+                }
+        });
+        self.regs.extend(left);
+    }
+}
+
 /// Where control may come from somewhere else than the instruction before: branch targets, and what
 /// follows a jump or an end. (A block that starts after a conditional branch no other jump leads to
 /// is entered from that branch alone: what held before it holds in the block.)
@@ -632,7 +758,7 @@ fn run(code: &[Inst], starts: &std::collections::BTreeSet<u32>, k: usize, saved:
                 Enc::Vop3 if i.vop3_abs() == 0 && i.vop3_neg() == 0 => (i.src(0), i.src(1), i.src(2)),
                 _ => (0, 0, 0),
             };
-            if (m == saved || within_exec(code, k, m, wave64)) && x >= OP_VGPR0 {
+            if (m == saved || input_mask_within_exec(code, k, j, m, wave64)) && x >= OP_VGPR0 {
                 if let Some(id) = const_value(i, c) {
                     let ok_ = [RedOp::Or, RedOp::And, RedOp::MaxI, RedOp::MinI].iter().any(|o| o.identity() == id);
                     if ok_ {
@@ -1423,6 +1549,74 @@ pub(crate) mod tests {
                 "SDWA dst_sel{dst}, unused{unused}"
             );
         }
+    }
+
+    /// The minimum of Black Flag's terrain material loop with its masks spilled: EXEC moved from
+    /// s[6:7], both words kept in lanes 25 and 11 of v51 and loaded back, and the input's mask made
+    /// after the widening (`s_and_b64 s6, s6, s100`). Refused, its pixels asked lanes 31 and 63 of
+    /// the wave for the least layer, got 0 and never ended: rocks left black by the loop watchdog.
+    #[test]
+    fn finds_a_wave_min_whose_mask_is_made_from_spilled_exec_after_the_widening() {
+        use crate::asm::{Asm, Mods, Src::*};
+        // From the input `v_cndmask v13, -1, v11, s6` to the minimum in s8.
+        let tail = [
+            0xD501000D, 0x001A16C1, 0x261A1AFA, 0xFF01110D, 0x261A1AFA, 0xFF01120D, 0x261A1AFA, 0xFF01140D, 0x261A1AFA, 0xFF01180D, 0xD778100C, 0x0305830D, 0x261A190D, 0xBEFE046A,
+            0xD7600006, 0x00013F0D, 0xD7600007, 0x00017F0D, 0x83880706, 0xBF810000,
+        ];
+        let program = |change: u32| {
+            let store = |a: &mut Asm, s: u16, lane: u32| a.vop3("v_writelane_b32", 51, &[S(s), I(lane as i32)], Mods::default());
+            let load = |a: &mut Asm, s: u16, lane: u32| a.vop3("v_readlane_b32", s, &[V(51), I(lane as i32)], Mods::default());
+            let mut a = Asm::new();
+            store(&mut a, 7, 25);
+            if change == 1 {
+                a.sop1("s_mov_b32", 7, S(40)); // EXEC's high word is another than the one stored.
+            }
+            a.sop1("s_mov_b64", OP_EXEC_LO, S(6));
+            store(&mut a, 6, 11);
+            match change {
+                2 => store(&mut a, 40, 11),                                   // another value in the slot
+                3 => a.vop1("v_mov_b32", 51, V(3)),                           // the slots' VGPR reused
+                4 => a.vopc("v_cmpx_lg_u32", V(3), 4),                        // fewer lanes on than stored
+                _ => {}
+            }
+            load(&mut a, 6, if change == 5 { 12 } else { 11 });
+            load(&mut a, 7, 25);
+            a.sop1("s_orn2_saveexec_b64", OP_VCC_LO, Code(OP_EXEC_LO));
+            match change {
+                6 => a.sop1("s_mov_b64", 6, S(100)),                          // a mask not within EXEC
+                7 => a.sop2("s_or_b64", 6, S(6), S(100)),
+                8 => a.sop2("s_and_b64", 6, S(100), S(6)),                    // the other way round
+                _ => a.sop2("s_and_b64", 6, S(6), S(100)),
+            }
+            let mut w = a.words();
+            w.extend(tail);
+            crate::decode_program(&w).unwrap()
+        };
+        for (change, ok) in [(0, true), (1, false), (2, false), (3, false), (4, false), (5, false), (6, false), (7, false), (8, true)] {
+            let code = program(change);
+            let secs = find(&code, true);
+            assert_eq!(secs.len(), ok as usize, "change {change}: {:x?}", refusals(&code, true));
+            if ok {
+                assert_eq!((secs[0].op, secs[0].dst, secs[0].input_vgpr), (RedOp::MinU, 8, 13));
+                assert!(partials_dead(&code, &secs[0]));
+            }
+        }
+    }
+
+    /// A mask within EXEC before the widening, written anew after it: what it held no longer counts.
+    #[test]
+    fn a_mask_changed_after_the_widening_is_not_the_one_before_it() {
+        use crate::asm::{Asm, Src::*};
+        // (MIN32: the widening is its word 3, the mask s30.)
+        let program = |f: &dyn Fn(&mut Asm)| {
+            let mut a = Asm::new();
+            f(&mut a);
+            let w: Vec<u32> = MIN32[..4].iter().copied().chain(a.words()).chain(MIN32[4..].iter().copied()).collect();
+            crate::decode_program(&w).unwrap()
+        };
+        assert_eq!(find(&program(&|a| a.sop1("s_mov_b32", 31, I(0))), false).len(), 1);
+        assert!(find(&program(&|a| a.sop1("s_mov_b32", 30, S(80))), false).is_empty());
+        assert_eq!(find(&program(&|a| a.sop2("s_and_b32", 30, S(30), S(81))), false).len(), 1);
     }
 
     /// A wave32 light-list walk's minimum: EXEC put back from s73, the mask `s_and_b32 s30, s73,
