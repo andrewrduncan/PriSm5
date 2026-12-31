@@ -910,10 +910,6 @@ fn program_checked(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> {
     let hash = hash_words(&code[..words.min(code.len())]);
     note_per_lane(addr, &code[..words.min(code.len())], hash);
     note_append(addr, &insts, hash);
-    // (Pushed one by one, the list has room for up to twice its instructions, and is kept as long
-    // as the program is: 284 MiB of GTA VI's heap with it, 2026-12-31.)
-    let mut insts = insts;
-    insts.shrink_to_fit();
     let insts = Arc::new(insts);
     map.insert(addr, Program { words, hash, insts: insts.clone() });
     Ok((insts, hash))

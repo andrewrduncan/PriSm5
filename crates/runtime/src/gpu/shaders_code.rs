@@ -4,23 +4,26 @@
 //! It is read again only to build a pipeline: a stage's first, another with the same stage, or one
 //! made again after it was dropped. Kept for the session it was 456 MiB of GTA VI's heap
 //! (counted on Windows, 2026-12-31), the same words as in the store's files. With the switch a
-//! thread of its own lets one go whose pipeline was built `REST` seconds ago, once its file was
-//! read back and held the very same words. A pipeline built after that reads the file; where it is
-//! gone or damaged, the program is translated again from its kept instructions, and taken only if
-//! the words are the same. Failing that too, the pipeline is not made: the draw is left out, with
-//! an error in the log.
+//! thread of its own lets one go from which a pipeline was really made (`Translated::made`; not one
+//! only looked at, nor one whose builds all failed) and which no build asked for in `REST` seconds,
+//! once its file was read back and held the very same words, if none asked for it meanwhile. A
+//! pipeline built after that reads the file; where it is gone or damaged, the program is translated
+//! again from its kept instructions, and taken only if the words are the same. Failing that too,
+//! the pipeline is not made: the draw is left out, with an error in the log.
 
 use super::{hash_words, kept_key, salt_of, translate, Translated, PROGRAMS, TRANSLATIONS};
 use rdna::analysis::GpuLoads;
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
-/// Seconds a module stays in memory after a pipeline was last built from it.
+/// Seconds a module stays in memory after a build last asked for it.
 const REST: u32 = 60;
-/// Modules read back at most in one round, and the seconds between rounds.
+/// Modules read back at most in one round, and the seconds between rounds. (With 5 s between them
+/// GTA VI's 3,169 modules took until 303 s of its start to go, and Windows' memory was shortest at
+/// 68 s: 2026-12-31.)
 const ROUND: usize = 64;
-const EVERY: u64 = 5;
+const EVERY: u64 = 1;
 
 /// [modules let go, their packed bytes, files read back that did not hold the module, modules read
 /// for a pipeline, ns, the longest ns, of them on recording threads, ns, their longest ns, files
@@ -44,14 +47,27 @@ pub(super) struct Kept {
     packed: parking_lot::Mutex<Option<Arc<[u8]>>>,
     /// `hash_words` of a module let go, 0 while it is in memory.
     hash: AtomicU64,
-    /// When a pipeline was last built from it (`now`), 0 before the first.
+    /// When a build last asked for it, or it could not go (`now`); 0: never.
     asked: AtomicU32,
+    /// How often builds asked for it (counted with `packed` locked: `let_go` compares).
+    asks: AtomicU64,
+    /// Whether a pipeline was made from it.
+    made: AtomicBool,
 }
+
+/// A module that may go: its packed words, and `Kept::asks` when it was picked.
+type Due = ((u64, u64), Arc<[u8]>, u64);
 
 impl Clone for Kept {
     fn clone(&self) -> Kept {
         let g = self.packed.lock();
-        Kept { packed: parking_lot::Mutex::new(g.clone()), hash: AtomicU64::new(self.hash.load(Relaxed)), asked: AtomicU32::new(self.asked.load(Relaxed)) }
+        Kept {
+            packed: parking_lot::Mutex::new(g.clone()),
+            hash: AtomicU64::new(self.hash.load(Relaxed)),
+            asked: AtomicU32::new(self.asked.load(Relaxed)),
+            asks: AtomicU64::new(self.asks.load(Relaxed)),
+            made: AtomicBool::new(self.made.load(Relaxed)),
+        }
     }
 }
 
@@ -60,22 +76,30 @@ impl Kept {
         if packed.is_some() && from_store() {
             start();
         }
-        Kept { packed: parking_lot::Mutex::new(packed), hash: AtomicU64::new(0), asked: AtomicU32::new(0) }
+        Kept { packed: parking_lot::Mutex::new(packed), hash: AtomicU64::new(0), asked: AtomicU32::new(0), asks: AtomicU64::new(0), made: AtomicBool::new(false) }
     }
 
-    /// The packed module, if one is in memory and no pipeline was built from it for `rest` seconds.
-    fn at_rest(&self, rest: u32) -> Option<Arc<[u8]>> {
-        let asked = self.asked.load(Relaxed);
-        if asked == 0 || now().saturating_sub(asked) < rest {
+    /// The packed module and its `asks`, if it is in memory, a pipeline was made from it, and no
+    /// build asked for it for `rest` seconds.
+    fn at_rest(&self, rest: u32) -> Option<(Arc<[u8]>, u64)> {
+        // (Looked at with `packed` locked, as `words` notes them: a build asking between the look and
+        // the count would pass for one before it.)
+        let g = self.packed.lock();
+        if !self.made.load(Relaxed) || now().saturating_sub(self.asked.load(Relaxed)) < rest {
             return None;
         }
-        self.packed.lock().clone()
+        Some((g.clone()?, self.asks.load(Relaxed)))
     }
 
-    fn let_go(&self, hash: u64) {
+    /// Lets the module `z` go, picked at `asks`; false: it is another by now, or was asked for since.
+    fn let_go(&self, z: &Arc<[u8]>, asks: u64, hash: u64) -> bool {
         let mut g = self.packed.lock();
+        if self.asks.load(Relaxed) != asks || !g.as_ref().is_some_and(|p| Arc::ptr_eq(p, z)) {
+            return false;
+        }
         self.hash.store(hash, Relaxed);
         *g = None;
+        true
     }
 }
 
@@ -86,36 +110,59 @@ fn inflate(z: &[u8]) -> Vec<u32> {
 }
 
 impl Translated {
-    /// The SPIR-V module to build a pipeline from, the very words translated.
+    /// The SPIR-V module to build a pipeline from, the very words translated. (`made` says that the
+    /// build succeeded.)
     pub fn code(&self) -> Result<Cow<'_, [u32]>, String> {
+        self.words(true)
+    }
+
+    /// A pipeline was made from `code`, and is kept: the module may leave memory.
+    pub fn made(&self) {
+        self.kept.made.store(true, Relaxed);
+    }
+
+    /// `build` with the module; `made` if it succeeds.
+    pub fn build_with<T>(&self, build: impl FnOnce(&[u32]) -> Result<T, String>) -> Result<T, String> {
+        let r = build(&self.code()?);
+        if r.is_ok() {
+            self.made();
+        }
+        r
+    }
+
+    /// The module, for a build or only to be looked at (then nothing is noted of it).
+    fn words(&self, build: bool) -> Result<Cow<'_, [u32]>, String> {
         if !self.out.spirv.is_empty() {
             return Ok(Cow::Borrowed(&self.out.spirv));
         }
-        self.kept.asked.store(now(), Relaxed);
         let (z, hash) = {
             let g = self.kept.packed.lock();
+            if build {
+                self.kept.asked.store(now(), Relaxed);
+                self.kept.asks.fetch_add(1, Relaxed);
+            }
             (g.clone(), self.kept.hash.load(Relaxed))
         };
         match z {
             Some(z) => Ok(Cow::Owned(inflate(&z))),
-            None if hash != 0 => self.read_back(hash).map(Cow::Owned),
+            None if hash != 0 => self.read_back(hash, build).map(Cow::Owned),
             None => Ok(Cow::Borrowed(&self.out.spirv)),
         }
     }
 
-    /// `code` for tests and captures: nothing where there is none.
+    /// The module to be looked at (tests, captures), not for a build: nothing where there is none.
     pub fn spirv(&self) -> Cow<'_, [u32]> {
-        self.code().unwrap_or(Cow::Borrowed(&[]))
+        self.words(false).unwrap_or(Cow::Borrowed(&[]))
     }
 
     /// The words of a module let go, `hash` their hash: from the store's file, else translated again.
-    fn read_back(&self, hash: u64) -> Result<Vec<u32>, String> {
+    fn read_back(&self, hash: u64, build: bool) -> Result<Vec<u32>, String> {
         let recording = crate::gpu::shaderpause::recording_waits();
         let t = std::time::Instant::now();
         let key = kept_key(self);
         let read = crate::gpu::trcache::read_code(key.0, key.1).filter(|w| hash_words(w) == hash);
         let ns = t.elapsed().as_nanos() as u64;
-        for at in [Some(3), recording.is_some().then_some(6)].into_iter().flatten() {
+        for at in [build.then_some(3), (build && recording.is_some()).then_some(6)].into_iter().flatten() {
             STATS[at].fetch_add(1, Relaxed);
             STATS[at + 1].fetch_add(ns, Relaxed);
             STATS[at + 2].fetch_max(ns, Relaxed);
@@ -132,7 +179,7 @@ impl Translated {
                 Ok(out.spirv)
             }
             None => {
-                STATS[11].fetch_add(1, Relaxed);
+                STATS[11].fetch_add(build as u64, Relaxed);
                 let e = format!("{:?} program {:#018x}: its translation is gone from the store and could not be made again; what it draws is left out", self.spec.stage, self.program_hash);
                 crate::error!("{e}");
                 Err(e)
@@ -165,17 +212,24 @@ fn start() {
     });
 }
 
-/// Lets go of up to `ROUND` modules no pipeline was built from for `rest` seconds, each once its
-/// file was read back (its checksum and keys are checked there) and held the same words.
+/// Lets go of up to `ROUND` modules that are `due`.
 fn round(rest: u32) -> usize {
+    release(due(rest))
+}
+
+/// Up to `ROUND` modules at rest for `rest` seconds (`Kept::at_rest`).
+fn due(rest: u32) -> Vec<Due> {
     // (The packed bytes are taken, not the translation: `release_unused` counts its holders.)
-    let due: Vec<((u64, u64), Arc<[u8]>)> = {
-        let g = TRANSLATIONS.lock();
-        let Some(m) = g.as_ref() else { return 0 };
-        m.iter().filter_map(|(k, t)| Some((*k, t.kept.at_rest(rest)?))).take(ROUND).collect()
-    };
+    let g = TRANSLATIONS.lock();
+    let Some(m) = g.as_ref() else { return Vec::new() };
+    m.iter().filter_map(|(k, t)| t.kept.at_rest(rest).map(|(z, asks)| (*k, z, asks))).take(ROUND).collect()
+}
+
+/// Lets go of each once its file was read back (its checksum and keys are checked there) and held
+/// the same words, unless a build asked for it since it was picked.
+fn release(due: Vec<Due>) -> usize {
     let mut gone = 0;
-    for (key, z) in due {
+    for (key, z, asks) in due {
         if crate::gpu::trcache::written(key.0, key.1) != Some(true) {
             again_later(key);
             continue;
@@ -187,8 +241,7 @@ fn round(rest: u32) -> usize {
             continue;
         }
         let hash = hash_words(&words).max(1);
-        if let Some(t) = TRANSLATIONS.lock().as_ref().and_then(|m| m.get(&key)) {
-            t.kept.let_go(hash);
+        if TRANSLATIONS.lock().as_ref().and_then(|m| m.get(&key)).is_some_and(|t| t.kept.let_go(&z, asks, hash)) {
             STATS[0].fetch_add(1, Relaxed);
             STATS[1].fetch_add(z.len() as u64, Relaxed);
             gone += 1;
@@ -225,7 +278,8 @@ mod tests {
 
     /// A module let go is read back word for word; with its file gone, and with it damaged, it is
     /// translated again and stored anew; with the program gone too there is an error, no module.
-    /// Nothing goes before a pipeline was built, nor without its file.
+    /// Nothing goes that was only looked at or whose build failed, nor without its file, nor what a
+    /// build asked for while its file was read.
     #[test]
     fn a_module_let_go_comes_back_or_fails_openly() {
         const NAME: &str = "gpu::shaders::code::tests::a_module_let_go_comes_back_or_fails_openly";
@@ -246,15 +300,26 @@ mod tests {
         let key = kept_key(&t);
         let file = std::fs::read_dir(&root).unwrap().flatten().filter(|e| e.path().is_dir()).flat_map(|e| std::fs::read_dir(e.path()).unwrap().flatten())
             .map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "tr")).unwrap();
-        assert_eq!(round(0), 0, "no pipeline was built from it yet");
-        let words = t.code().unwrap().into_owned();
+        assert_eq!(round(0), 0, "nothing asked for it yet");
+        let words = t.spirv().into_owned();
         assert!(words.len() > 5 && words[0] == 0x0723_0203);
+        assert_eq!((round(0), t.kept.asks.load(Relaxed)), (0, 0), "only looked at");
+        assert_eq!(t.build_with(|w| if w == &words[..] { Err::<(), _>("the driver refuses".to_string()) } else { Ok(()) }), Err("the driver refuses".into()));
+        assert_eq!((round(0), t.kept.asks.load(Relaxed)), (0, 1), "its build failed");
+        assert_eq!(t.build_with(|w| Ok(w.len())), Ok(words.len()));
         assert_eq!(round(1000), 0, "built just now");
         let away = file.with_extension("away");
         std::fs::rename(&file, &away).unwrap();
         assert_eq!(round(0), 0, "no file");
         std::fs::rename(&away, &file).unwrap();
-        assert_eq!(round(0), 1);
+        let picked = due(0);
+        assert_eq!(picked.len(), 1);
+        drop(t.code().unwrap());
+        assert_eq!(release(picked), 0, "asked for while its file was read");
+        assert!(t.kept.packed.lock().is_some());
+        let picked = due(0);
+        drop(t.spirv());
+        assert_eq!(release(picked), 1, "a look does not hold it");
         assert!(t.kept.packed.lock().is_none() && t.out.spirv.is_empty());
         assert_eq!(*t.code().unwrap(), words[..], "from the file");
         assert_eq!(STATS[9].load(Relaxed), 0);
