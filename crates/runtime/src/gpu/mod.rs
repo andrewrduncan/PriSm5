@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 344] = [
+    static ALL: [Tunable; 345] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -402,6 +402,7 @@ pub mod tune {
         Tunable { name: "clear_words", env: "DS_CLEAR_WORDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "label_merges", env: "DS_LABEL_MERGES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_sides", env: "DS_STENCIL_SIDES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "picked_null", env: "DS_PICKED_NULL", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1914,6 +1915,7 @@ pub mod tune {
     const RING_STOCK: usize = 329;
     const LABEL_MERGES: usize = 342;
     const STENCIL_SIDES: usize = 343;
+    const PICKED_NULL: usize = 344;
 
     /// A stencil write of a draw, clear or copy expires what lookups remember of the colour view of
     /// its plane, and a write to that view what they remember of the stencil
@@ -1922,6 +1924,14 @@ pub mod tune {
     #[inline]
     pub fn stencil_sides() -> bool {
         get(STENCIL_SIDES) != 0
+    }
+
+    /// A texture picked while the program runs that turns out to be none is bound as none by the
+    /// short preparation too (`shaders::lean`), in the shape the full path gives it. 0: every
+    /// preparation that meets one takes the full path. Live.
+    #[inline]
+    pub fn picked_null() -> bool {
+        get(PICKED_NULL) != 0
     }
 
     /// A label the GPU writes whose packet writes the L2 back comes after the merge of the working
@@ -2342,6 +2352,7 @@ pub mod tune {
         assert_eq!(ALL[CLEAR_WORDS].name, "clear_words");
         assert_eq!(ALL[LABEL_MERGES].name, "label_merges");
         assert_eq!(ALL[STENCIL_SIDES].name, "stencil_sides");
+        assert_eq!(ALL[PICKED_NULL].name, "picked_null");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
