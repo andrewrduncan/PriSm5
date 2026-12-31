@@ -26815,7 +26815,7 @@ mod promote_tests {
         let mem = super::super::slab::Mem::test_empty();
         #[cfg(gpu_metal)]
         let mem = Default::default();
-        im.map.insert(k, Image { image: hal::Image::default(), key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes: 1, used: UseStamp::new(0) });
+        im.map_insert(k, Image { image: hal::Image::default(), key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes: 1, used: UseStamp::new(0) });
         assert!(im.rendered_at(k.base, Some((64, 32))).is_some());
         assert!(im.shown.contains(&k));
         assert_eq!(im.written_to_promote(0, u64::MAX), None);
