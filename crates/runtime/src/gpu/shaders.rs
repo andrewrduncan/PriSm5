@@ -288,6 +288,18 @@ pub fn culls_primitives(addr: u64) -> bool {
 }
 
 thread_local! {
+    /// `counts_lanes`'s answers by the program's code hash and whether its waves have 64 lanes.
+    static COUNTS: std::cell::RefCell<prism_util::fx::Map<(u64, bool), bool>> = std::cell::RefCell::new(Default::default());
+}
+
+/// Whether the primitive program `insts` counts its wave's lanes (`rdna::translate::mesh`). That
+/// looks through the whole program for what reads its masks, and a specialization is made at every
+/// draw that has no template (one whose arguments the GPU writes): so it is remembered.
+fn counts_lanes(insts: &[rdna::Inst], code_hash: u64, wave64: bool) -> bool {
+    COUNTS.with(|c| *c.borrow_mut().entry((code_hash, wave64)).or_insert_with(|| rdna::translate::mesh::counts_lanes(insts, wave64)))
+}
+
+thread_local! {
     /// `base_vertex_added`'s answers: program address -> (its code's hash, slot, answer).
     static BASE_ADDED: std::cell::RefCell<prism_util::fx::Map<u64, (u64, u32, bool)>> = std::cell::RefCell::new(Default::default());
 }
@@ -1034,6 +1046,66 @@ fn program_checked(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> {
 #[cfg(test)]
 #[path = "switch_proof_tests.rs"]
 mod switch_proof_tests;
+
+#[cfg(test)]
+mod counts_lanes_tests {
+    /// v_cmp_lg_u32 vcc, 0, v0; s_bcnt1_i32_b64 s4, vcc; s_mov_b32 m0, 0x1003;
+    /// s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3 done; s_endpgm
+    const COUNTS: [u32; 10] = [0x7D8A_0080, 0xBE84_106A, 0xBEFC_03FF, 0x0000_1003, 0xBF90_0009, 0xF800_0941, 0, 0xF800_08CF, 0x0302_0100, 0xBF81_0000];
+
+    #[test]
+    fn a_program_is_looked_through_once_and_each_has_its_own_answer() {
+        let counting = rdna::decode_program(&COUNTS).unwrap();
+        let plain = rdna::decode_program(&COUNTS[2..]).unwrap();
+        assert!(super::counts_lanes(&counting, 1, true));
+        assert!(!super::counts_lanes(&plain, 2, true));
+        for wave64 in [true, false] {
+            assert_eq!(super::counts_lanes(&counting, 3, wave64), rdna::translate::mesh::counts_lanes(&counting, wave64));
+        }
+        // (By the hash: other instructions under a known one are not looked through.)
+        assert!(super::counts_lanes(&plain, 1, true));
+        assert!(!super::counts_lanes(&counting, 2, true));
+    }
+
+    /// `DS_RACE_CODES`: a store's `shader-specs.code` (as built here: /target/race.code).
+    #[test]
+    #[ignore = "a race; needs a game's shader store"]
+    fn race_counts_lanes() {
+        let raw = std::fs::read(std::env::var("DS_RACE_CODES").unwrap_or("/target/race.code".into())).unwrap();
+        let (mut at, mut progs) = (0, Vec::new());
+        while at + 12 <= raw.len() {
+            let hash = u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+            let len = u32::from_le_bytes(raw[at + 8..at + 12].try_into().unwrap()) as usize;
+            let Some(b) = raw.get(at + 12..at + 12 + len) else { break };
+            let words: Vec<u32> = b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            if let Ok(i) = rdna::decode_program(&words) && rdna::translate::mesh::makes_primitives(&i) {
+                progs.push((hash, i));
+            }
+            at += 12 + len;
+        }
+        assert!(!progs.is_empty());
+        let each = |f: &dyn Fn(u64, &[rdna::Inst]) -> bool| {
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                for (h, i) in &progs {
+                    std::hint::black_box(f(*h, i));
+                }
+            }
+            t.elapsed().as_nanos() as u64 / (20 * progs.len() as u64)
+        };
+        for (h, i) in &progs {
+            assert_eq!(super::counts_lanes(i, *h, true), rdna::translate::mesh::counts_lanes(i, true));
+        }
+        let mean = progs.iter().map(|p| p.1.len()).sum::<usize>() / progs.len();
+        println!("{} mesh programs, {mean} instructions on average, {} count lanes", progs.len(), progs.iter().filter(|p| super::counts_lanes(&p.1, p.0, true)).count());
+        for pair in 0..12 {
+            let old = || each(&|_, i| rdna::translate::mesh::counts_lanes(i, true));
+            let new = || each(&|h, i| super::counts_lanes(i, h, true));
+            let (o, n) = if pair % 2 == 0 { let o = old(); (o, new()) } else { let n = new(); (old(), n) };
+            println!("pair {pair}: looked through {o} ns, remembered {n} ns");
+        }
+    }
+}
 
 /// A pointer chain's structural hash (`Reader::ptrs`).
 fn ptr_hash(p: &Ptr) -> u64 {
@@ -6828,7 +6900,7 @@ fn prepare_ngg_budget_inner<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, Str
     let (insts, code_hash, back) = link_fused(fused_back_addr(cp), addr, insts, code_hash);
     prep_lap(1);
     let pos_xform = vertex_xform(cp);
-    let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform, holes_now(addr, code_hash));
+    let mut spec = ngg_spec(addr, rsrc2, stages, (&insts, code_hash), pos_xform, holes_now(addr, code_hash));
     if back != 0 {
         spec.fused_back = back;
     }
@@ -7111,7 +7183,7 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         Some(h) => {
             prep_lap(1);
             if r2_check() {
-                r2_check_spec("vs", addr, &h.2, ngg_spec(addr, rsrc2, stages, &h.0, pos_xform, holes_now(addr, h.1)));
+                r2_check_spec("vs", addr, &h.2, ngg_spec(addr, rsrc2, stages, (&h.0, h.1), pos_xform, holes_now(addr, h.1)));
             }
             h
         }
@@ -7119,7 +7191,7 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             let (insts, code_hash) = program_local(addr)?;
             prep_lap(1);
             let holes = holes_seen(addr, code_hash);
-            let spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform, holes.0);
+            let spec = ngg_spec(addr, rsrc2, stages, (&insts, code_hash), pos_xform, holes.0);
             let id = next_tmpl_id();
             let registered = LOCAL_PROGRAMS.with(|c| c.borrow().contains_key(&addr));
             let tkey = if registered { tmpl_key(&spec) } else { 0 };
@@ -7270,7 +7342,7 @@ pub static CLIP_DISTANCES: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// written as ones that clip (`translate::cull_as_clip`).
 pub static CULL_AS_CLIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform: u32, holes: u64) -> Spec {
+fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, (insts, code_hash): (&[rdna::Inst], u64), pos_xform: u32, holes: u64) -> Spec {
     let user_sgprs = user_count(rsrc2);
     // (The distances only for a program that exports more than its position.)
     let more = insts.iter().any(|i| i.enc == rdna::Enc::Exp && matches!(i.exp_target(), 13..=15));
@@ -7370,7 +7442,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
             spec.cs_rsrc2 = rdna::translate::mesh::ngg_lds_rsrc2(rsrc2, insts);
         }
         // (One that counts its output with ballots, where there are no subgroups of 64.)
-        if merged || rdna::pcflow::joined(insts) || rdna::translate::mesh::counts_lanes(insts, spec.wave64) {
+        if merged || rdna::pcflow::joined(insts) || counts_lanes(insts, code_hash, spec.wave64) {
             spec.pair_waves = mesh_pair_waves();
         }
         spec.batched = false;
