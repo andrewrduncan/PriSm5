@@ -1,6 +1,7 @@
 //! A window's page on the card, through the real command processor: what one program writes by a
 //! binding, the next loads by an address it computes, and the game's memory has it afterwards.
-//! With `DS_BORROW_PLACES=0` the same programs run without a window: the control.
+//! Two controls run the same programs without a window: `DS_BORROW_PLACES=0` at the same kind of
+//! address (written through working copies), `DS_WINDOW_AT=span` at one the mirror always holds.
 use super::*;
 use crate::{hle::libs::agc_cmd as agc, mem};
 use rdna::asm::{Asm, Src::*};
@@ -110,13 +111,14 @@ fn a_program_loads_by_address_what_the_card_wrote_in_a_window() {
     crate::platform::signals::ensure_installed().unwrap();
     assert!(tune::set("par", 0));
     // (None is made where pages are held: Windows.)
-    let windowed = tune::borrow_places() && !fe2::c4_wanted();
+    let in_span = std::env::var("DS_WINDOW_AT").is_ok_and(|v| v == "span");
+    let windowed = tune::borrow_places() && !fe2::c4_wanted() && !in_span;
     let chunk = 1u64 << resident::SLOT_SHIFT;
     let prot = mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
     // The title reserves a gigabyte past the span and maps a little of it.
     let block = {
         let mut m = mem::MEM.lock();
-        let at = m.find_free(resident::MIRROR_END + 64 * chunk, 16 * chunk, chunk, rdna::translate::PT_SPACE).unwrap();
+        let at = m.find_free(if in_span { resident::MIRROR_BASE + 512 * chunk } else { resident::MIRROR_END + 64 * chunk }, 16 * chunk, chunk, rdna::translate::PT_SPACE).unwrap();
         m.map(at, 16 * chunk, mem::VmaKind::Reserved, 0, 0, 0, "reserved").unwrap()
     };
     borrowed::made_for(block, 16 * chunk);
@@ -158,15 +160,16 @@ fn a_program_loads_by_address_what_the_card_wrote_in_a_window() {
         let stored = || fe2::UNIMPORTED_WB[0].load(std::sync::atomic::Ordering::Relaxed);
         for round in 0..4u32 {
             let (old, v) = (0x7A00_0000 + (round << 12), 0x7B00_0000 + round);
-            map();
-            fill(old);
+            // (Memory of its own each time: once remapped, an address is imported again at once.)
+            let at = a + (8 << 20) * (round as u64 + 1);
+            mem::MEM.lock().map(at, SIZE, mem::VmaKind::Internal, prot, 0, 0, "window fixture").unwrap();
+            put(at, &(0..1024).map(|i| old + i).collect::<Vec<_>>());
             let before = stored();
-            run(&[(write, &by_binding(v))]);
-            assert_eq!(page(), [v, v, old + 2], "round {round}: stored without an import");
+            run(&[(write, &[&rdna::conformance::raw_buffer(at, SIZE as u32)[..], &[v]].concat())]);
+            assert_eq!([0, 5, 2].map(|w| word(at + 4 * w)), [v, v, old + 2], "round {round}: stored without an import");
             assert!(stored() > before, "round {round}: by the fallback");
-            assert!(exec::window_of(a).is_none(), "round {round}: not imported");
         }
-        eprintln!("WINDOW_CARD_EQUAL windowed={windowed} without an import");
+        eprintln!("WINDOW_CARD_EQUAL windowed={windowed} in_span={in_span} without an import");
         return;
     }
     bring();
@@ -180,7 +183,7 @@ fn a_program_loads_by_address_what_the_card_wrote_in_a_window() {
     // (Where the card wrote: only the window's place in video memory shows it went there. The
     // write-back's own counters are copied from the card once in many batches.)
     let in_mirror = |want: u32| {
-        if windowed {
+        if windowed || in_span {
             eprintln!("WINDOW asks video memory for {want:x}");
             let m = resident::readback_now(a, 4).unwrap();
             assert_eq!(u32::from_le_bytes(m[..4].try_into().unwrap()), want, "written in video memory");
@@ -190,6 +193,11 @@ fn a_program_loads_by_address_what_the_card_wrote_in_a_window() {
     run(&[(read, &by_address)]);
     assert_eq!(seen(), [0x1111, 0x1111, 0xAAAA_0002], "in a later batch");
     eprintln!("WINDOW the CPU writes");
+    // (What programs read by address in the span is learned once a flip: a flip's step. Until then
+    // such a read can find old words. A window's pages count as read from the start.)
+    if in_span {
+        pagetable::note_regions();
+    }
     // The CPU's own words after that, and the card's over them again.
     fill(0xBBBB_0000);
     run(&[(read, &by_address)]);
@@ -205,7 +213,14 @@ fn a_program_loads_by_address_what_the_card_wrote_in_a_window() {
     let word_to = |cb: &mut Vec<u32>, at: u64, v: u32| packet(cb, 0x37, &[&[5 << 8][..], &halves(at), &[v]].concat());
     let fill_with = |cb: &mut Vec<u32>, at: u64, v: u32, n: u32| packet(cb, 0x50, &[&[2 << 29, v, 0][..], &halves(at), &[n]].concat());
     let copy_to = |cb: &mut Vec<u32>, from: u64, to: u64, n: u32| packet(cb, 0x50, &[&[0][..], &halves(from), &halves(to), &[n]].concat());
-    let (source, target) = (copy(&(0..1024).map(|i| 0x5A00_0000 + i).collect::<Vec<_>>(), "window fixture source"), copy(&[0; 1024], "window fixture target"));
+    // (Memory of a title's, in the span: from elsewhere the CPU copies, after the batch.)
+    let title = |name: &str| {
+        let mut m = mem::MEM.lock();
+        let at = m.find_free(resident::MIRROR_BASE + 256 * chunk, SIZE, chunk, resident::MIRROR_END).unwrap();
+        m.map(at, SIZE, mem::VmaKind::Internal, prot, 0, 0, name).unwrap()
+    };
+    let (source, target) = (title("window fixture source"), title("window fixture target"));
+    put(source, &(0..1024).map(|i| 0x5A00_0000 + i).collect::<Vec<_>>());
     for round in 0..4u32 {
         let v = 0x6000_0000 + (round << 8);
         let go = |what: &str, middle: &dyn Fn(&mut Vec<u32>), want: [u32; 3]| {
@@ -290,5 +305,5 @@ fn a_program_loads_by_address_what_the_card_wrote_in_a_window() {
         assert!(pagetable::programs_read(s, s + 4096), "noted");
         eprintln!("WINDOW {}", pagetable::audit_outside());
     }
-    eprintln!("WINDOW_CARD_EQUAL windowed={windowed}");
+    eprintln!("WINDOW_CARD_EQUAL windowed={windowed} in_span={in_span}");
 }
