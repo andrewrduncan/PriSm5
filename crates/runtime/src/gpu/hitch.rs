@@ -254,7 +254,9 @@ fn take_pending(s: &mut State) {
         let p = s.pending.pop_front().unwrap();
         let busy = gpu_busy(s, p.start, p.end);
         let span = p.end.saturating_sub(p.start);
-        if span > 0 {
+        // (No GPU time at all: its batches' times were not read, not an idle GPU. The share stays, so
+        // that a lost reading steers nothing, `par::graphics_min`.)
+        if span > 0 && busy > 0 {
             let x = (busy as f64 / span as f64).min(1.0);
             let old = BUSY_SHARE.load(Ordering::Relaxed) as f64 / 1e6;
             BUSY_SHARE.store(((old + (x - old) / 16.0) * 1e6) as u64, Ordering::Relaxed);
