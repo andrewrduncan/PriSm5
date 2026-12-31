@@ -45,21 +45,9 @@ static SCENE_WIDTH: AtomicU64 = AtomicU64::new(0);
 /// A depth-tested draw's viewport (`SCENE_WIDTH`).
 #[inline]
 pub fn note_viewport(w: f32, h: f32) {
-    if ON.load(Relaxed) && is_scene(w, h) {
+    if ON.load(Relaxed) && crate::gpu::present::is_scene(w, h) {
         SCENE_WIDTH.fetch_max(w as u64, Relaxed);
     }
-}
-
-/// Whether a viewport has a picture's shape (not a shadow map's or a probe's).
-fn is_scene(w: f32, h: f32) -> bool {
-    let h = h.abs();
-    w >= 640.0 && h > 0.0 && (w / h - 16.0 / 9.0).abs() < 0.02
-}
-
-#[test]
-fn only_picture_shaped_viewports_tell_the_scene_size() {
-    assert!(is_scene(1280.0, 720.0) && is_scene(2304.0, -1296.0) && is_scene(1534.0, 863.0));
-    assert!(!is_scene(2048.0, 2048.0) && !is_scene(320.0, 180.0) && !is_scene(1280.0, 0.0));
 }
 
 /// Large flashes' frames saved (`DS_FRAME_WATCH=2`).

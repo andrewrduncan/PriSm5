@@ -258,14 +258,14 @@ fn read_paged(spec: &mut Spec, paged: u64) {
 }
 
 fn compute_rows(rows: &[&wire::Compute], code: &[u32], h: u64, addr: u64, modifier: u32, own: &[&[ResSpec]]) -> Vec<Spec> {
-    if code.len() > 1 << 18 || crate::gpu::shaders::hash_words(code) != h {
+    if code.len() > 1 << 18 || !crate::gpu::shaders::names_code(code, h) {
         return Vec::new();
     }
     let Ok(fp) = wire::Fingerprint::of_words(code) else {
         return Vec::new();
     };
     if !rows.iter().any(|c|c.code==fp){return Vec::new();}
-    let Ok(insts) = rdna::decode_program(code) else {
+    let Ok(insts) = crate::gpu::shaders::decode_named(code, h) else {
         return Vec::new();
     };
     crate::gpu::shaders::note_program(code, &insts, h);
@@ -338,7 +338,7 @@ pub(crate) fn supplied(h: u64, code: Arc<Vec<u32>>) {
     else {
         return;
     };
-    if code.len() > 1 << 18 || crate::gpu::shaders::hash_words(&code) != h {
+    if code.len() > 1 << 18 || !crate::gpu::shaders::names_code(&code, h) {
         return;
     }
     let waits;
@@ -611,6 +611,10 @@ fn stage_spec(
         ];
         spec.cs_rsrc2 = (p.lds_bytes / 512) << 15;
         spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
+        // (As the draw's own preparation chooses, `shaders::ngg_spec`.)
+        if program.back.is_some() || rdna::translate::mesh::counts_lanes(&insts, spec.wave64) {
+            spec.pair_waves = crate::gpu::shaders::mesh_pair_waves();
+        }
         spec.batched = false;
         spec.addresses = false;
     }
@@ -885,9 +889,13 @@ mod tests {
             rebind(&plan, &bindings),
             Some((vec![expected[1].clone(), expected[0].clone()], 1))
         );
+        // One the program writes goes by pages only where the backend takes such stores, and one it
+        // uses with atomics nowhere (`holes::fits`).
         plan.resources[0].written = true;
-        assert!(rebind(&plan, &bindings).is_none(), "a buffer the program writes is never read so");
-        plan.resources[0].written = false;
+        assert_eq!(rebind(&plan, &bindings).is_some(), crate::gpu::holes::written_too());
+        plan.resources[0].atomic = true;
+        assert!(rebind(&plan, &bindings).is_none(), "atomics are never made by pages");
+        (plan.resources[0].written, plan.resources[0].atomic) = (false, false);
         // One nothing is bound for has no instruction: left out, and found again by the analysis.
         let mut with = plan.resources[0].clone();
         (with.runtime, with.written) = (true, false);
@@ -1040,7 +1048,7 @@ mod tests {
                         .stack_size(8 << 20)
                         .spawn_scoped(s, || {
                             while let Some((h, code, row)) = programs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                                let Ok(insts) = rdna::decode_program(code) else { continue };
+                                let Ok(insts) = crate::gpu::shaders::decode_named(code, *h) else { continue };
                                 inventory.look_at(0, code.clone(), &insts, *h, *row);
                             }
                         })
@@ -1116,7 +1124,7 @@ mod tests {
                     .stack_size(8 << 20)
                     .spawn_scoped(s, || {
                         while let Some((h, code)) = codes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                            let Ok(insts) = rdna::decode_program(code) else { continue };
+                            let Ok(insts) = crate::gpu::shaders::decode_named(code, *h) else { continue };
                             inventory.look_at(0, code.clone(), &insts, *h, crate::gpu::precompile::object_like(*h));
                         }
                     })
@@ -1384,7 +1392,7 @@ mod tests {
                     let Some(spec) = spec else { continue };
                     // (A joined program has no words of its own.)
                     let Some(code) = codes.get(&hash) else { continue };
-                    let insts = rdna::decode_program(code).unwrap();
+                    let insts = crate::gpu::shaders::decode_named(code, hash).unwrap();
                     let plan = rdna::analysis::analyze_opts(
                         &insts,
                         spec.user_sgprs,

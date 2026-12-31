@@ -23,6 +23,7 @@ pub mod coverage;
 pub mod emu;
 pub mod format;
 pub mod flat;
+pub mod tablebase;
 mod laneloop;
 mod lanespill;
 pub mod kernels;

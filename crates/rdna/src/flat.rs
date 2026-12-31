@@ -57,7 +57,7 @@ fn writes_exec(ins: &Inst) -> bool {
 }
 
 /// Whether an instruction writes SGPR `s`.
-fn writes_sgpr(ins: &Inst, s: u16) -> bool {
+pub(crate) fn writes_sgpr(ins: &Inst, s: u16) -> bool {
     if ins.enc != Enc::Smem {
         return crate::translate::writes_sgpr(ins, s);
     }

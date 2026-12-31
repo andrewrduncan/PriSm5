@@ -307,7 +307,7 @@ pub fn layout_3d_of(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32
         return (!bc || levels <= 1).then(|| linear_3d(elem_log2, width, height, depth, levels));
     }
     if !is_thick_3d(sw) {
-        return thin_3d(sw, elem_log2, width, height, depth, levels);
+        return thin_3d(sw, elem_log2, texels.0, texels.1, depth, levels, bc);
     }
     let block_log2 = block_log2(sw)?;
     let table = pattern_table_3d(sw)?;
@@ -428,42 +428,39 @@ pub fn layout_3d_of(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32
 /// `Gfx10Lib::GetSwizzlePatternInfo` (MIT) gives a 3D resource with these modes the 2D pattern
 /// and `ComputeSurfaceAddrFromCoordMacroTiled` puts slice z at z * sliceSize, the slice size a
 /// 2D surface's (pitch x padded height, thin block dimensions), with no slice term in the pipe /
-/// bank XOR: a stack of 2D slices. One mip only (a thin chain's slices hold the whole 2D chain
-/// with its tail; not seen yet): None otherwise.
-fn thin_3d(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32, levels: u32) -> Option<Vec<Layout3d>> {
-    if levels > 1 {
-        return None;
-    }
-    let block_log2 = block_log2(sw)?;
+/// bank XOR: a stack of 2D slices. With several mips each slice holds the whole 2D chain with its
+/// tail (`layout`), and a mip's slice z lies z whole chains on: Black Flag's 64x64 RGBA8 volumes.
+/// `width` and `height` in texels (`bc`: of a block-compressed format).
+fn thin_3d(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32, levels: u32, bc: bool) -> Option<Vec<Layout3d>> {
+    let chain = layout(sw, elem_log2, width, height, levels, bc)?;
     let p = pattern(sw, elem_log2)?;
-    let log2_num = block_log2.checked_sub(elem_log2)?;
-    let log2_w = (log2_num + 1) / 2;
-    let (bw, bh) = (1u32 << log2_w, 1u32 << (log2_num - log2_w));
-    let (width, height, depth) = (width.max(1), height.max(1), depth.max(1));
-    let (pitch, padded_height) = (width.next_multiple_of(bw), height.next_multiple_of(bh));
-    let mut l = Layout3d {
-        elem_log2,
-        width,
-        height,
-        depth,
-        block_w: bw,
-        block_h: bh,
-        block_d: 1,
-        block_log2,
-        pitch,
-        padded_height,
-        padded_depth: depth,
-        stride: 0,
-        base: 0,
-        tail: None,
-        slabs: depth,
-        p,
-        xs: (0..pitch).map(|x| field_offset(&p, block_log2, 0, x)).collect(),
-        ys: (0..padded_height).map(|y| field_offset(&p, block_log2, 1, y)).collect(),
-        zs: (0..depth).map(|z| field_offset(&p, block_log2, 2, z)).collect(),
-    };
-    l.stride = l.slab_size();
-    Some(vec![l])
+    let (block_log2, depth) = (chain.block_log2, depth.max(1));
+    let mips = chain.mips.iter().enumerate().map(|(i, m)| {
+        let (tx, ty) = m.tail.unwrap_or((0, 0));
+        let ld = (depth >> i).max(1);
+        Layout3d {
+            elem_log2,
+            width: m.width,
+            height: m.height,
+            depth: ld,
+            block_w: chain.block_w,
+            block_h: chain.block_h,
+            block_d: 1,
+            block_log2,
+            pitch: m.pitch,
+            padded_height: m.padded_height,
+            padded_depth: ld,
+            stride: chain.slice_size,
+            base: m.offset,
+            tail: m.tail,
+            slabs: depth,
+            p,
+            xs: (0..m.width.next_multiple_of(chain.block_w)).map(|x| field_offset(&p, block_log2, 0, x + tx)).collect(),
+            ys: (0..m.height.next_multiple_of(chain.block_h)).map(|y| field_offset(&p, block_log2, 1, y + ty)).collect(),
+            zs: (0..ld).map(|z| field_offset(&p, block_log2, 2, z)).collect(),
+        }
+    });
+    Some(mips.collect())
 }
 
 /// SW_LINEAR volumes (addrlib `Gfx10Lib::ComputeSurfaceInfoLinear`, MIT): each row's pitch
@@ -1539,7 +1536,7 @@ mod thin_3d_tests {
     /// A 3D surface with a thin swizzle (64KB_R_X, Ghost of Yotei's 1408x1408 RGBA16F volumes):
     /// slice z is the 2D surface's layout `z` slice sizes on, its offsets a 2D surface's of that
     /// size with the pattern's z bits XORed in (addrlib passes the slice as the equation's z),
-    /// none in slice 0; a thin chain of several mips is not laid out (None).
+    /// none in slice 0.
     #[test]
     fn thin_volume_is_a_stack_of_2d_slices() {
         for (sw, el, w, h) in [(27u32, 3u32, 1408u32, 1408u32), (27, 3, 32, 128), (26, 2, 100, 60)] {
@@ -1554,6 +1551,31 @@ mod thin_3d_tests {
                 assert!(z != 0 || zx == 0);
             }
         }
-        assert!(super::layout_3d_mips(27, 3, 64, 64, 4, 3).is_none());
+    }
+
+    /// Each slice of a thin volume with mips holds the 2D chain of its size, the tail too: every
+    /// texel of every mip is where the 2D chain has it, whole chains on for its slice, and the
+    /// detiler reads it there.
+    #[test]
+    fn a_thin_volume_with_mips_is_a_stack_of_2d_chains() {
+        for (sw, el, w, h, d, levels) in [(27u32, 2u32, 64u32, 64u32, 64u32, 7u32), (27, 2, 256, 192, 8, 9), (26, 3, 300, 100, 5, 4), (27, 0, 512, 512, 3, 3)] {
+            let l3 = super::layout_3d_mips(sw, el, w, h, d, levels).unwrap();
+            let l2 = super::layout(sw, el, w, h, levels, false).unwrap();
+            assert_eq!(l3.len(), levels as usize);
+            assert_eq!(l3[0].size(), l2.slice_size * d as u64, "swizzle {sw} {w}x{h}");
+            let bytes: Vec<u8> = (0..l3[0].size()).map(|i| (i.wrapping_mul(0x9E37_79B9) >> 13) as u8).collect();
+            for (i, m) in l3.iter().enumerate() {
+                assert_eq!((m.width, m.height, m.depth), ((w >> i).max(1), (h >> i).max(1), (d >> i).max(1)));
+                let mut out = Vec::new();
+                m.detile(&bytes, &mut out);
+                for (x, y, z) in [(0, 0, 0), (m.width - 1, m.height - 1, m.depth - 1), (m.width / 3, m.height / 2, m.depth / 2)] {
+                    let zx = super::field_offset(&m.p, m.block_log2, 2, z) as u64;
+                    let at = z as u64 * l2.slice_size + (l2.offset(i, 0, x, y) ^ zx);
+                    assert_eq!(m.offset(x, y, z), at, "swizzle {sw} {w}x{h} mip {i} ({x}, {y}, {z})");
+                    let o = ((z * m.height + y) * m.width + x) as usize;
+                    assert_eq!(out[o << el], bytes[at as usize], "swizzle {sw} {w}x{h} mip {i} ({x}, {y}, {z}) detiled");
+                }
+            }
+        }
     }
 }

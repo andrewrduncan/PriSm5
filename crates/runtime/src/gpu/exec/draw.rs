@@ -959,7 +959,7 @@ impl Exec {
             scissor.0,
             scissor.1,
             viewport,
-            if a.count as u64 * a.instances as u64 >= ABSURD_DRAW { ": dropped" } else { "" }
+            if known_vertices(a) >= ABSURD_DRAW { ": dropped" } else { "" }
         );
     }
 }
@@ -995,7 +995,23 @@ fn draw_log_ps() -> Option<u64> {
 /// 2^28: a title's first frame of play drew 4 x 236,903,763 tile quads (just under 2^30), its
 /// tile counter seeded once from a word an earlier pass had written, and the device was lost on a
 /// Mac (the read's own fix: `Cp::sync_reads`).
-const ABSURD_DRAW: u64 = 1 << 28;
+const ABSURD_DRAW: u64 = rdna::kernels::ARGS_MAX_VERTICES as u64 + 1;
+
+/// The vertex invocations `a` is known to make. None are known of a draw whose record the GPU
+/// reads: its count here is its index buffer's size, and the kernel that reads the record drops
+/// one of absurd size (`rdna::kernels::draw_args`). Black Flag keeps its models' indices in one
+/// buffer of 2^28, and every such draw of them was dropped for it.
+fn known_vertices(a: &DrawArgs) -> u64 {
+    if a.gpu.is_some() { 0 } else { a.count as u64 * a.instances as u64 }
+}
+
+#[test]
+fn a_draw_the_gpu_counts_is_not_absurd() {
+    let draw = |count, gpu| DrawArgs { count, instances: 1, index: Some((0x1000, 4)), base_vertex: Some(0), first_instance: 0, base_inst: None, gpu };
+    assert!(known_vertices(&draw(1 << 28, None)) >= ABSURD_DRAW);
+    assert!(known_vertices(&draw((1 << 28) - 1, None)) < ABSURD_DRAW);
+    assert_eq!(known_vertices(&draw(1 << 28, Some(0x2000))), 0);
+}
 pub static ABSURD_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// `draw` outcome when the vertex stage needs the start instance on the CPU
@@ -4336,9 +4352,10 @@ impl Exec {
         // A draw of absurd size is logged (the first 16 a boot): 2026-11-06,
         // a 6 s frame at Phalanx's door had the GPU busy throughout on
         // ~20-draw worker batches of 385-487 ms each, unexplained.
-        if a.count as u64 * a.instances as u64 >= huge_draw() || draw_log_ps().is_some_and(|ps| ps == ps_addr(cp)) {
+        let vertices = known_vertices(a);
+        if vertices >= huge_draw() || draw_log_ps().is_some_and(|ps| ps == ps_addr(cp)) {
             self.note_huge_draw(cp, a);
-            if a.count as u64 * a.instances as u64 >= ABSURD_DRAW {
+            if vertices >= ABSURD_DRAW {
                 ABSURD_DROPPED.fetch_add(1, Ordering::Relaxed);
                 #[cfg(unix)]
                 if fg_hudless { crate::gpu::framegen::note("HUDless skip: absurd draw dropped", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
@@ -4401,7 +4418,7 @@ impl Exec {
             6 => (hal::Topology::TriangleStrip, 2, false),
             // Agc rect list (7, see PROVENANCE) and the hardware RECTLIST.
             7 | 0x11 => (hal::Topology::TriangleList, 2, true),
-            p => return Err(format!("primitive type {p:#x} not supported (draw skipped)")),
+            p => return Err(format!("primitive type {p:#x} not supported (shader stages {:#x}, vs {:#x}; draw skipped)", reg(0x28B54), super::super::shaders::ngg_addr(cp))),
         };
         let aa = reg(0x28BE0);
         if aa & 7 != 0 {

@@ -470,6 +470,8 @@ pub struct Spec {
     /// 1) as float), or (compute) the data of every image and buffer store.
     /// The register is a VGPR number, or an SGPR with PROBE_SGPR; with
     /// PROBE_UINT / PROBE_SINT its integer value is converted to float.
+    /// A probed pixel program discards nothing: every covered pixel shows
+    /// its value (0 where the instruction did not run).
     pub probe: Option<(u32, u32)>,
     /// Debugging (compute): (pc, workgroup id): after each execution of the
     /// instruction at pc, the invocations of that workgroup write their
@@ -1687,8 +1689,9 @@ impl Spec {
         if self.wave_sg64 {
             0x5347_3634u32.hash(state);
         }
-        // (Only wave64 compute programs can translate otherwise with it: others keep their keys.)
-        if self.pair_waves && self.wave64 && self.stage == Stage::Compute {
+        // (Only wave64 compute programs, and mesh stages made as such, can translate otherwise with
+        // it: others keep their keys.)
+        if self.pair_waves && self.wave64 && (self.stage == Stage::Compute || self.ngg_mesh) {
             0x5041_4952u32.hash(state);
         }
         if self.partial {
@@ -5966,8 +5969,8 @@ fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         // review C34. GTA VI's face programs read lanes 31 and 63 of a wave of vertices: one
         // eyelid, half a mouth moved.)
         // (A fused pair keeps it: its geometry half counts its output with ballots, right only in
-        // real waves, `masked_waves`.)
-        let sg64 = if s.fused_back != 0 { false } else { std::mem::take(&mut s.wave_sg64) };
+        // real waves, `masked_waves`. So does any program that counts its lanes.)
+        let sg64 = if s.fused_back != 0 || mesh::counts_lanes(code, s.wave64) { false } else { std::mem::take(&mut s.wave_sg64) };
         let mut out = translate(code, plan, &s)?;
         let wrapped = out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"));
         // (Subgroups of 64, each lane for itself: `FORCE_WAVE_SG` 2.)
@@ -6215,8 +6218,13 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if !spec.addresses && (spec.gpu_loads != 0 || spec.gpu_res != 0 && spec.pt_linear) {
         return Err("GPU-resolved chains need device addresses (`Spec::addresses`)".into());
     }
-    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].written || plan.resources[r].kind != ResKind::Buffer)) {
-        return Err(format!("GPU-resolved resource {r} is not a read-only buffer"));
+    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].atomic || plan.resources[r].kind != ResKind::Buffer)) {
+        return Err(format!("GPU-resolved resource {r} is not a buffer read or stored to without atomics"));
+    }
+    // (A stored one: each store looks its page up and is dropped where the table maps none, as
+    // those through a V# in registers are. Not with front end 2's mirror as the table.)
+    if spec.pt_linear && let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && plan.resources[r].written) {
+        return Err(format!("GPU-resolved resource {r} is written, which the mirror as page table does not take"));
     }
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -6298,10 +6306,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let exact_waves = ranked.is_some();
     let sg = ranked.unwrap_or(sg);
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
+    // A mesh stage's program that needs its waves whole: a joined pair, or one counting its lanes.
+    let mesh_waves = spec.ngg_mesh && (spec.fused_back != 0 || mesh::counts_lanes(code, spec.wave64));
     // A single wave in subgroups of 64 whose cross-lane operations they cover: no lockstep.
     let native_partial = spec.stage == Stage::Compute && native_waves() && partial_wave::needs_lanes(code, spec.wave64, spec.cs_local_size);
     let subgroup_exact = spec.wave_sg64 || native_partial && !spec.wave64 && spec.tr_set & tr_set::EXACT_WAVE32 != 0;
-    let wave_plan = if (lockstep || native_partial) && (one_wave || native_waves()) && subgroup_exact && !spec.partial && !(spec.ngg_mesh && spec.fused_back != 0) { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
+    let wave_plan = if (lockstep || native_partial) && (one_wave || native_waves()) && subgroup_exact && !spec.partial && !mesh_waves { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
     let lockstep = lockstep && wave_plan.is_none();
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
@@ -6330,7 +6340,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // (And a single wave of 64 started with lanes off that would run in lockstep, as real waves do
     // below: counts of its EXEC took in one lane alone.)
     let parted_pair = one_wave && lockstep && spec.partial && spec.wave64 && !spec.wave_sg64 && pair_waves_refusal(spec, code, structured, one_wave).is_none();
-    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || (spec.wave_sg64 || spec.pair_waves) && spec.fused_back != 0) && !exact_waves && (parted_pair || !one_wave && (needs_masks() || parted_reads()));
+    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || (spec.wave_sg64 || spec.pair_waves) && mesh_waves) && !exact_waves && (parted_pair || !one_wave && (needs_masks() || parted_reads()));
     let masked_waves_why = if masked_waves { real_waves_refusal(spec, code, structured, one_wave) } else { None };
     // Without subgroups of 64: each wave a pair of subgroups of 32, where it can be.
     let (pair, pair_why) = match masked_waves_why {
@@ -7793,8 +7803,8 @@ pub(crate) fn sg64_cover(spec: &Spec, code: &[Inst], ops: &[u32]) -> Sg64Cover {
 }
 
 /// Whether what a section's result instruction leaves in SCC is reproduced from the reduction:
-/// s_or / s_and / s_xor set it to `dst != 0`; otherwise SCC must be written again before it is
-/// read, in the result's block.
+/// s_or / s_and / s_xor set it to `dst != 0`; otherwise every way on from the result must write
+/// SCC again, or end the program, before it reads it.
 fn result_scc_ok(code: &[Inst], s: &crate::wavered::Section) -> bool {
     let r = &code[s.result];
     if !crate::uniform::writes_scc(r)
@@ -7802,38 +7812,77 @@ fn result_scc_ok(code: &[Inst], s: &crate::wavered::Section) -> bool {
     {
         return true;
     }
-    let starts = block_starts(code);
-    for i in &code[s.result + 1..] {
-        if starts.contains(&i.pc) {
-            return false;
+    let cfg = crate::uniform::Cfg::new(code);
+    // From instruction `k` to the end of its block: whether SCC is read (or cannot be followed),
+    // written again, or still what it was there.
+    let run = |k: usize, end: usize| -> Option<bool> {
+        for i in &code[k..end] {
+            let n = i.base_name().unwrap_or("");
+            // (Hints, waits and branches on EXEC or VCC preserve SCC. FP MODE writes do too: every
+            // RedOp here is integer, and the original instructions remain in their original order.)
+            let keeps = matches!(
+                n,
+                "s_waitcnt"
+                    | "s_nop"
+                    | "s_inst_prefetch"
+                    | "s_clause"
+                    | "s_waitcnt_depctr"
+                    | "s_round_mode"
+                    | "s_denorm_mode"
+                    | "s_branch"
+                    | "s_cbranch_execz"
+                    | "s_cbranch_execnz"
+                    | "s_cbranch_vccz"
+                    | "s_cbranch_vccnz"
+            );
+            if keeps {
+                continue;
+            }
+            if i.is_endpgm() {
+                return Some(true);
+            }
+            let reads = n.starts_with("s_cselect")
+                || n.starts_with("s_cmov")
+                || matches!(n, "s_addc_u32" | "s_subb_u32")
+                || match i.enc {
+                    Enc::Sop1 => i.ssrc0() == crate::OP_SCC,
+                    Enc::Sop2 | Enc::Sopc => i.ssrc0() == crate::OP_SCC || i.ssrc1() == crate::OP_SCC,
+                    Enc::Vop3 | Enc::Vop3p => (0..3).any(|a| i.src(a) == crate::OP_SCC),
+                    Enc::Vop1 | Enc::Vop2 | Enc::Vopc => i.src(0) == crate::OP_SCC,
+                    _ => false,
+                };
+            // (Jumps to computed addresses and calls are not followed.)
+            let jumps = ["s_setpc", "s_swappc", "s_rfe", "s_call", "s_subvector"].iter().any(|p| n.starts_with(p));
+            if n.is_empty() || reads || jumps || i.enc == Enc::Sopp {
+                return Some(false);
+            }
+            if crate::uniform::writes_scc(i) {
+                return Some(true);
+            }
         }
-        let n = i.base_name().unwrap_or("");
-        // Scheduling hints/waits preserve SCC. FP MODE writes do too: every RedOp here
-        // is integer, and the original instructions remain in their original order.
-        if matches!(
-            n,
-            "s_waitcnt"
-                | "s_nop"
-                | "s_inst_prefetch"
-                | "s_clause"
-                | "s_waitcnt_depctr"
-                | "s_round_mode"
-                | "s_denorm_mode"
-        ) {
-            continue;
-        }
-        let reads = n.starts_with("s_cbranch_scc")
-            || n.starts_with("s_cselect")
-            || n.starts_with("s_cmov")
-            || matches!(n, "s_addc_u32" | "s_subb_u32");
-        if reads || i.enc == Enc::Sopp {
-            return false;
-        }
-        if crate::uniform::writes_scc(i) {
-            return true;
+        None
+    };
+    let nb = cfg.starts.len();
+    let first = cfg.starts.partition_point(|&x| x <= s.result) - 1;
+    let (mut seen, mut todo) = (vec![false; nb], vec![(first, s.result + 1)]);
+    while let Some((b, k)) = todo.pop() {
+        match run(k, cfg.end(b)) {
+            Some(false) => return false,
+            Some(true) => {}
+            None => {
+                for &t in &cfg.succ[b] {
+                    // (Past the program without its end: not followed.)
+                    if t >= nb {
+                        return false;
+                    }
+                    if !std::mem::replace(&mut seen[t], true) {
+                        todo.push((t, cfg.starts[t]));
+                    }
+                }
+            }
         }
     }
-    false
+    true
 }
 
 /// A single wave that runs outside lockstep in subgroups of 64 ([`Spec::wave_sg64`]).
@@ -13196,6 +13245,32 @@ pub(crate) mod tests {
         assert!(translate(&code, &plan, &spec).is_err(), "front end 2's mirror needs addresses");
     }
 
+    /// A buffer stored to goes through the page table the same way, a dropped store where the table
+    /// maps nothing (a pool with holes in the guest's mappings); one used with atomics does not.
+    #[test]
+    fn a_gpu_resolved_buffer_is_stored_to() {
+        // buffer_store_dword v1, v0, s[4:7], 0 idxen; s_endpgm
+        let code = crate::decode_program(&[0xe0702000, 0x80010100, 0xbf810000]).unwrap();
+        let mut plan = crate::analysis::analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty() && plan.resources.len() == 1 && plan.resources[0].written && !plan.resources[0].atomic, "{:?}", plan.resources);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.gpu_res = 1;
+        let paged = translate(&code, &plan, &spec).unwrap();
+        assert!(paged.warnings.is_empty(), "{:?}", paged.warnings);
+        assert!(paged.bindings.iter().all(|b| !matches!(b.kind, BindingKind::Buffer(0))));
+        spirv_val(&paged.spirv).unwrap();
+        // The store is made through a device pointer, inside a branch on the page being there.
+        let m = rspirv::dr::load_words(&paged.spirv).unwrap();
+        assert!(m.all_inst_iter().any(|i| i.class.opcode == spirv::Op::Store && i.operands.len() > 2), "no store through the table");
+        spec.pt_linear = true;
+        spec.addresses = true;
+        assert!(translate(&code, &plan, &spec).is_err(), "the mirror as page table");
+        (spec.pt_linear, spec.addresses) = (false, false);
+        plan.resources[0].atomic = true;
+        assert!(translate(&code, &plan, &spec).is_err(), "atomics");
+    }
+
     /// An s_buffer_load through a V# built when the program runs (from a lane's value) gets no
     /// binding: it reads through the guest page table (`Output::guest_reads`), no warnings.
     #[test]
@@ -14241,9 +14316,22 @@ pub(crate) mod tests {
         spirv_val(&out.spirv).unwrap();
         assert!(out.pair_waves && !asks_wave_subgroups(&out.spirv));
         spec.pair_waves = false;
-        // A mesh stage that is no joined pair keeps its mode where subgroups of 64 are given.
-        spec.wave_sg64 = true;
+        // A mesh stage that is no joined pair and counts its lanes: the same.
         spec.fused_back = 0;
+        assert!(mesh::counts_lanes(&code, true));
+        spec.pair_waves = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(out.pair_waves && !asks_wave_subgroups(&out.spirv));
+        spec.pair_waves = false;
+        spec.wave_sg64 = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(asks_wave_subgroups(&out.spirv));
+        // One that counts none keeps its mode where subgroups of 64 are given.
+        let code = crate::decode_program(&words[2..]).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        assert!(!mesh::counts_lanes(&code, true));
         let out = translate(&code, &plan, &spec).unwrap();
         assert!(!asks_wave_subgroups(&out.spirv));
     }
@@ -16230,6 +16318,42 @@ pub(crate) mod tests {
     #[test]
     fn integer_reduction_scc_scan_crosses_denorm_mode() {
         assert!(reduction_scc_gap("s_denorm_mode", 0));
+    }
+
+    /// What a minimum leaves in SCC is followed through branches (Black Flag's terrain: a loop over
+    /// material ids that branches on EXEC right after its minimum): dead where each way writes it
+    /// first, or ends; read on one way, it still refuses.
+    #[test]
+    fn reduction_scc_scan_follows_branches() {
+        use crate::asm::{Asm, Src::*};
+        let source = crate::wavered::tests::MIN32;
+        let split = source.len() - 2;
+        let ok = |tail: &dyn Fn(&mut Asm)| {
+            let mut a = Asm::new();
+            tail(&mut a);
+            let mut words = source[..split].to_vec();
+            words.extend(a.words());
+            let code = crate::decode_program(&words).unwrap();
+            let section = crate::wavered::find(&code, false).into_iter().next().unwrap();
+            result_scc_ok(&code, &section)
+        };
+        let program = |branch: &'static str, taken: &'static str| {
+            move |a: &mut Asm| {
+                a.sopp(branch, 2); // to `taken`
+                a.sop2("s_lshl_b32", 90, S(91), I(7)); // writes SCC
+                a.sopp("s_endpgm", 0);
+                a.sop2(taken, 92, S(91), S(91));
+                a.sopp("s_endpgm", 0);
+            }
+        };
+        assert!(ok(&program("s_cbranch_execz", "s_add_u32")));
+        assert!(ok(&program("s_cbranch_execz", "s_mul_i32")), "the program ends without a read");
+        assert!(!ok(&program("s_cbranch_execz", "s_addc_u32")));
+        assert!(!ok(&program("s_cbranch_scc0", "s_add_u32")));
+        assert!(!ok(&|a: &mut Asm| {
+            a.sop2("s_mul_i32", 92, Code(crate::OP_SCC), S(91));
+            a.sopp("s_endpgm", 0);
+        }));
     }
 
     /// A wave64 pixel program reading lane 63 of a lane-dependent VGPR (v_readlane_b32 s4, v0, 63;

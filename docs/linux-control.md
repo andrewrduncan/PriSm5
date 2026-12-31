@@ -37,13 +37,15 @@ The ones a driving agent uses most:
 | `walktest <x> <y> <ms> [name]` | The left stick held, the player's speed logged |
 | `shot <name>`, `burst <name> <n> ...` | Screenshots of the next flip(s) into the run directory |
 | `cam`, `uistack`, `gamestep` | Camera controllers, the UI stack, frame steps |
-| `find`, `find32`, `findstr`, `peek`, `poke`, `mem` | Guest memory search, read, write, dump |
+| `find`, `find32`, `scan32`, `findstr`, `peek`, `poke`, `mem` | Guest memory search, read, write, dump |
 | `convar`, `convars`, `pcset`, `pcstate` | PC settings and their console variables |
 | `panel open\|close\|toggle\|up\|down\|left\|right\|apply\|back\|state` | The Advanced Settings panel, as a controller moves in it (`state` logs its rows) |
 | `probe`, `emucheck`, `itemcensus`, `dump`, `capture` | GPU diagnosis |
 | `fds` | Open files: the process's host file descriptors, the guest's open files, and the game's package files held open (at most 256) and reopened |
 | `note <text>` | A marker in the log |
 | `quit` | Orderly shutdown |
+
+On the Mac `watch <hex>[,<hex>...] [=<hex value>]` (up to 4) finds the guest code that stores to an address by hardware watchpoints; `watch off` logs each writer with its registers. `scan32 <hex | f1.5 | ?>...` searches the memory that is present, without bringing any in.
 
 Windows-only on Linux (they answer with an error): `watch` (DR0-3 hardware watchpoints) and
 `breaklog` (logging breakpoints). `wsinfo` reports the resident set from `/proc`.

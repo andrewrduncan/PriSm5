@@ -136,12 +136,16 @@ pub(super) fn bundle_programs(b: &[u8]) -> Option<Vec<BundleProgram>> {
         let code = b.get(at..at + size as usize)?;
         let object = b.get(at + size as usize..at + size as usize + meta as usize).unwrap_or(&[]).to_vec();
         let words: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        let end = rdna::decode_program(&words).ok().and_then(|v| v.last().map(|l| (l.pc / 4 + l.len as u32) as usize))?;
+        let mut insts = rdna::decode_program(&words).ok()?;
+        let end = insts.last().map(|l| (l.pc / 4 + l.len as u32) as usize)?;
         if end != words.len() {
             STATS[4].fetch_add(1, Ordering::Relaxed);
         }
         let code = words[..end.min(words.len())].to_vec();
-        out.push(BundleProgram { stage, hash: super::shaders::hash_words(&code), code, object });
+        // (A switch's table lies behind the program's last instruction, in the same piece.)
+        let table = |at: u32, n: u32| (at % 4 == 0).then(|| words.get(at as usize / 4..(at as usize / 4).checked_add(n as usize)?).map(<[u32]>::to_vec)).flatten();
+        let (hash, _) = super::shaders::name_program(0, &mut insts, super::shaders::hash_words(&code), table);
+        out.push(BundleProgram { stage, hash, code, object });
     }
     Some(out)
 }

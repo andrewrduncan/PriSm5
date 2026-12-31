@@ -1823,6 +1823,10 @@ pub(in crate::gpu) fn join_content() -> u64 {
 /// another format): the full preparation runs.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::gpu) fn join_items(addr: u64, code_hash: u64, user: &[u32; 16], user_sgprs: u16, user_base: u16, first: &Found, jf: &mut JoinFirst, block: &mut [u32], items: &mut Vec<(usize, Resolved)>, reads: &mut Vec<(u64, u64)>) -> Option<u64> {
+    // (The first command's template was asked then, not for these.)
+    if !super::switch_holds(addr, code_hash) {
+        return None;
+    }
     let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
     // (A command that calls another function than the run's first is another program.)
     if !super::same_calls(code_hash, &jf.user, user) {
@@ -2846,7 +2850,7 @@ mod tests {
         // (User word 2 is 40: below 41, not below 40.)
         let when = |n: u32, other: Option<Shared<Expr>>| Expr::When(CmpOp::Lt, leaf(Prov::User(2)), c(n), hi.clone(), other);
         let buf = |records: u32| BufLoad { base: Ptr::User(0), word1: Prov::Const(16 << 16), records: Prov::Const(records), at: 0x1000, reg: Expr::Leaf(Prov::User(2)) };
-        let record = RecordWord { base: Ptr::User(0), word1: Prov::Const(16 << 16), records: Prov::Const(0x200), at: 4, step: 0, from: Prov::Const(0), first: Prov::Const(0x101) };
+        let record = RecordWord { base: Ptr::User(0), word1: Prov::Const(16 << 16), records: Prov::Const(0x200), at: 4, step: 0, from: Prov::Const(0), first: Prov::Const(0x101), most: rdna::analysis::LIST };
         let word = |x: Expr| Prov::Expr(e(x));
         let mut all: Vec<Prov> = (0..60u32).map(|i| Prov::Mem(at(16 * i), 4)).collect();
         all.extend([

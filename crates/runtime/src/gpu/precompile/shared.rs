@@ -190,16 +190,16 @@ impl StageCode {
     }
     /// Whether the words are those the hashes name.
     fn sound(&self) -> bool {
-        use super::super::shaders::hash_words;
+        use super::super::shaders::names_code;
         match &self.back {
-            Some((f, back)) => f.hash() == self.hash && hash_words(&self.words) == f.front && hash_words(back) == f.back,
-            None => hash_words(&self.words) == self.hash,
+            Some((f, back)) => f.hash() == self.hash && names_code(&self.words, f.front) && names_code(back, f.back),
+            None => names_code(&self.words, self.hash),
         }
     }
     fn insts(&self) -> Option<Vec<rdna::Inst>> {
         match &self.back {
             Some((f, back)) => super::super::shaders::join_halves(&self.words, back, f.offset).ok(),
-            None => rdna::decode_program(&self.words).ok(),
+            None => super::super::shaders::decode_named(&self.words, self.hash).ok(),
         }
     }
     /// How a list names it. None: a back half at a place the format cannot say (before the front half).
@@ -283,10 +283,10 @@ fn compute_record(
     {
         return None;
     }
-    if super::super::shaders::hash_words(words) != hash {
+    if !super::super::shaders::names_code(words, hash) {
         return None;
     }
-    let code = rdna::decode_program(words).ok()?;
+    let code = super::super::shaders::decode_named(words, hash).ok()?;
     let bindings = project_bindings(&code, s.user_sgprs, 0, &s.resources, paged_by_holes(s)?, modes)?;
     Some(wire::Record {
         recipe: wire::Recipe::Compute(wire::Compute {
@@ -642,7 +642,7 @@ pub(crate) fn export(stores: &[std::path::PathBuf], output: &Path) -> io::Result
                 };
                 let first = witnesses.values().copied().min().unwrap_or(rank);
                 let Some(record) = compute_record(h, &s, words, &modes, first, waits) else {
-                    let why=rdna::decode_program(words).ok().map(|code|paged_by_holes(&s).map_or(Some("guest_loads"),|paged|project_bindings_checked(&code,s.user_sgprs,0,&s.resources,paged,&modes).err()).unwrap_or("compute_fields")).unwrap_or("program_decode");
+                    let why=super::super::shaders::decode_named(words,h).ok().map(|code|paged_by_holes(&s).map_or(Some("guest_loads"),|paged|project_bindings_checked(&code,s.user_sgprs,0,&s.resources,paged,&modes).err()).unwrap_or("compute_fields")).unwrap_or("program_decode");
                     *report.omissions.entry(format!("compute:{why}")).or_default()+=1;
                     report.incompatible += 1;
                     continue;

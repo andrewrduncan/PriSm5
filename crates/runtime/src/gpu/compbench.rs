@@ -184,7 +184,7 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
     // to the guess with the LOD rule applied].
     let mut var_equal = [0u64; 5];
     for (h, code, specs) in super::precompile::learned_compute() {
-        let Ok(insts) = rdna::decode_program(&code) else { continue };
+        let Ok(insts) = super::shaders::decode_named(&code, h) else { continue };
         super::shaders::note_program(&code, &insts, h);
         let is_engine = engine.contains_key(&h);
         engine_learned += is_engine as u64;
@@ -639,7 +639,7 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
                 no_object += 1;
                 continue;
             };
-            let Ok(insts) = rdna::decode_program(&code) else { continue };
+            let Ok(insts) = super::shaders::decode_named(&code, p.hash) else { continue };
             // (Its special translation modes noted first, as the title's load would.)
             super::shaders::note_program(&code, &insts, p.hash);
             let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
@@ -1793,7 +1793,7 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
         // (Learned specs as a preparation keys them now; `DS_CB_FORMATS=1`
         // keeps the formats the learned dispatches had instead of the
         // run-time decode, `FORMAT_RT`: what specializing them would save.)
-        if let Ok(insts) = rdna::decode_program(code) {
+        if let Ok(insts) = super::shaders::decode_named(code, *h) {
             super::shaders::ray_modes(&mut spec, super::shaders::traces(*h, &insts));
             let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false, false);
             let learned = spec.resources.clone();
@@ -1811,7 +1811,7 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
         // DS_CB_LOCKSTEP_CENSUS=1: why each program runs in lockstep mode (`rdna::translate::
         // lockstep_census`), one line per program; no translation or compile.
         if matches!(std::env::var("DS_CB_LOCKSTEP_CENSUS").ok().as_deref(), Some("1" | "2")) {
-            if let Ok(insts) = rdna::decode_program(code) {
+            if let Ok(insts) = super::shaders::decode_named(code, *h) {
                 crate::info!("lockstep census: {h:016x} {n} instructions {}", rdna::translate::lockstep_census(&spec, &insts));
                 // (`DS_CB_CODE_DIR=<dir>`: each program's words as <hash>.bin, for offline analysis.)
                 if let Ok(dir) = std::env::var("DS_CB_CODE_DIR") {

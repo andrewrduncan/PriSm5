@@ -76,8 +76,16 @@ fn load(path: &str) -> Result<Arc<LoadedModule>, i32> {
 
 /// Links and patches a loaded module.
 fn link(m: &LoadedModule) -> Result<(), String> {
+    let known = crate::hle::UNRESOLVED.read().len();
     let stats = loader::relocate(m).map_err(|e| format!("linking: {e}"))?;
     crate::info!("{}: linked {stats:?}", m.name);
+    // (`unresolved.txt` is written before the title runs.)
+    let new: Vec<String> = crate::hle::UNRESOLVED.read().iter().skip(known).map(|u| format!("{} [{}]", crate::hle::describe_nid(&u.nid), u.lib)).collect();
+    if !new.is_empty() {
+        crate::warn!("{}: unresolved imports: {}", m.name, new.join(", "));
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    crate::native::bind_unresolved();
     let patched = loader::finalize(m).map_err(|e| format!("patching: {e}"))?;
     loader::report_patch(m, &patched);
     if !patched.fs_unknown.is_empty() {

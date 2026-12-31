@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 344] = [
+    static ALL: [Tunable; 346] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -402,6 +402,8 @@ pub mod tune {
         Tunable { name: "clear_words", env: "DS_CLEAR_WORDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "label_merges", env: "DS_LABEL_MERGES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_sides", env: "DS_STENCIL_SIDES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_344", env: "DS_RESERVED_344", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "table_base", env: "DS_TABLE_BASE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1802,6 +1804,16 @@ pub mod tune {
 
     const LIST_MEMO: usize = 320;
 
+    /// Entries learned of a texture table are kept as what follows the part of their offset that
+    /// the draw's constants say (`Plan::table_bases`), for titles that write each frame's
+    /// descriptors into a ring. 0: as whole offsets. Live.
+    #[inline]
+    pub fn table_base() -> bool {
+        get(TABLE_BASE) != 0
+    }
+
+    const TABLE_BASE: usize = 345;
+
     /// A display buffer is shown in the format it was last drawn in, or for an image of integers in
     /// the registered one (`present::shown_format`). 0: in that of the image, whatever made it. Live.
     #[inline]
@@ -2325,6 +2337,7 @@ pub mod tune {
         assert_eq!(ALL[LEAN_LEARNED].name, "lean_learned");
         assert_eq!(ALL[TABLE_AHEAD].name, "table_ahead");
         assert_eq!(ALL[LIST_MEMO].name, "list_memo");
+        assert_eq!(ALL[TABLE_BASE].name, "table_base");
         assert_eq!(ALL[SHOW_REGISTERED].name, "show_registered");
         assert_eq!(ALL[HTILE_MARKS].name, "htile_marks");
         assert_eq!(ALL[ORDER_STAMPS].name, "order_stamps");

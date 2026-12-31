@@ -8248,6 +8248,30 @@ impl Cp {
         (if base { 0 } else { rdna::kernels::ARGS_NO_BASE }) | (if first { 0 } else { rdna::kernels::ARGS_NO_INSTANCE })
     }
 
+    /// Why an indirect draw's arguments have to be read by the CPU (from 1: `exec::ARGS_REFUSED`),
+    /// or 0. `slot`: the register its start instance goes to (`instance_offset_loc`).
+    fn args_refused(&self, locations: ir::Locations, slot: u32) -> usize {
+        if (locations.base_vertex, locations.start_instance) != (0, 0) {
+            1
+        } else if super::shaders::culls_primitives(super::shaders::ngg_addr(self)) && super::shaders::draws_fused(self) {
+            // (A joined pair's triangles are assembled from arguments the CPU knows.)
+            6
+        } else if self.base_register() != 0 {
+            // (The word goes into a register: the CPU has to know it.)
+            1
+        } else if self.reg(Space::Uc, 0x242) & 0x3F == 9 {
+            // (A tessellated draw's passes are counted here: `draw_tess` leaves out one whose
+            // arguments the CPU does not know.)
+            2
+        } else if slot != 0 && !self.cpu_args_base_ok(0, slot) {
+            2
+        } else if super::capture::capturing() || super::verify::args_check_on() {
+            3
+        } else {
+            0
+        }
+    }
+
     /// The register an indirect draw's base vertex goes to where its packet names none
     /// (`base_in_register`); 0: none, the draw carries it.
     fn base_register(&self) -> u32 {
@@ -9463,21 +9487,7 @@ impl Cp {
                         // (An instance offset slot takes the start instance from the draw itself,
                         // `DrawArgs::base_inst`, where the stage and the device allow it.)
                         let slot = self.instance_offset_loc();
-                        let mut refused = if (locations.base_vertex, locations.start_instance) != (0, 0) {
-                            1
-                        } else if super::shaders::culls_primitives(super::shaders::ngg_addr(self)) && super::shaders::draws_fused(self) {
-                            // (A joined pair's triangles are assembled from arguments the CPU knows.)
-                            6
-                        } else if self.base_register() != 0 {
-                            // (The word goes into a register: the CPU has to know it.)
-                            1
-                        } else if slot != 0 && !self.cpu_args_base_ok(0, slot) {
-                            2
-                        } else if super::capture::capturing() || super::verify::args_check_on() {
-                            3
-                        } else {
-                            0
-                        };
+                        let mut refused = self.args_refused(locations, slot);
                         if refused == 0 {
                             let size = if indexed { self.index_size().filter(|_| self.index_count != 0) } else { Some(0) };
                             refused = 4;

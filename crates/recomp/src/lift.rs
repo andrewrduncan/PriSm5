@@ -14,7 +14,7 @@
 
 use crate::a64::{AtomicOp, Asm, Cond, Shift, Size, ZR};
 use crate::state::{flag, host, off};
-use iced_x86::{ConditionCode, Instruction, Mnemonic, OpKind, Register, RflagsBits};
+use iced_x86::{ConditionCode, EncodingKind, Instruction, Mnemonic, OpKind, Register, RflagsBits};
 
 mod simd;
 mod string;
@@ -516,6 +516,11 @@ impl<'a> Lifter<'a> {
     /// Translates one instruction (not a branch, call or return).
     pub fn lift(&mut self, i: &Instruction) -> R<()> {
         use Mnemonic as M;
+        // AVX-512, which the console's Zen 2 has not (#UD): data taken for code, or a path the title
+        // takes on other processors. What follows knows 16 vector registers of 32 bytes.
+        if i.encoding() == EncodingKind::EVEX {
+            return Err(Unsupported(format!("{:?}: AVX-512", i.code())));
+        }
         if crate::interp::supports(i) {
             let (reads, writes) = Self::unordered_access(i);
             if writes && !self.relaxed {

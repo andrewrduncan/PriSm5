@@ -234,11 +234,47 @@ pub fn shot_next() {
     super::present_metal::shot_next();
 }
 
-/// A depth-tested draw's viewport, for the frame watch's scene size.
+/// A depth-tested draw's viewport: the size a title with dynamic resolution draws its scene at (its
+/// targets keep the largest size, so they do not tell).
 #[inline]
-pub fn note_viewport(_w: f32, _h: f32) {
+pub fn note_viewport(w: f32, h: f32) {
     #[cfg(gpu_vulkan)]
-    super::vk::framewatch::note_viewport(_w, _h);
+    super::vk::framewatch::note_viewport(w, h);
+    if SIZES_ON.load(Relaxed) && is_scene(w, h) {
+        *SIZES.lock().entry((w as u32, h.abs() as u32)).or_default() += 1;
+    }
+}
+
+/// Whether a viewport has a picture's shape (not a shadow map's or a probe's).
+pub(super) fn is_scene(w: f32, h: f32) -> bool {
+    let h = h.abs();
+    w >= 640.0 && h > 0.0 && (w / h - 16.0 / 9.0).abs() < 0.02
+}
+
+#[test]
+fn only_picture_shaped_viewports_tell_the_scene_size() {
+    assert!(is_scene(1280.0, 720.0) && is_scene(2304.0, -1296.0) && is_scene(1534.0, 863.0));
+    assert!(!is_scene(2048.0, 2048.0) && !is_scene(320.0, 180.0) && !is_scene(1280.0, 0.0));
+}
+
+/// The sizes the scene's draws had while they are counted, with how many draws each.
+static SIZES: parking_lot::Mutex<std::collections::BTreeMap<(u32, u32), u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+static SIZES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Counts the scene's sizes from now on, or no longer; what was counted: the draws' mean pixels
+/// and the sizes most of them had. Speeds of a title with dynamic resolution compare only with it.
+pub fn scene_sizes(on: bool) -> String {
+    SIZES_ON.store(on, Relaxed);
+    let sizes = std::mem::take(&mut *SIZES.lock());
+    let draws: u64 = sizes.values().sum();
+    if draws == 0 {
+        return "no scene draws".into();
+    }
+    let pixels: f64 = sizes.iter().map(|(&(w, h), &n)| w as f64 * h as f64 * n as f64).sum();
+    let mut most: Vec<_> = sizes.into_iter().collect();
+    most.sort_by_key(|s| std::cmp::Reverse(s.1));
+    let most: Vec<String> = most.iter().take(4).map(|((w, h), n)| format!("{w}x{h} {}%", n * 100 / draws)).collect();
+    format!("scene {:.2} Mpixel ({})", pixels / draws as f64 / 1e6, most.join(", "))
 }
 
 /// The frame watch (`vk::framewatch`: the presented frames compared as they go; Vulkan only).

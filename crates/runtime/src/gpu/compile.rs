@@ -393,8 +393,14 @@ fn take(job: Job) {
 /// Whether a draw that waits for its missing pipeline scans the draws after it
 /// (`Cp::prefetch_gfx`; `DS_GFX_AHEAD=0` off; needs the workers, `enabled`).
 pub fn gfx_ahead() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    enabled() && *ON.get_or_init(|| std::env::var("DS_GFX_AHEAD").ok().as_deref() != Some("0"))
+    enabled() && gfx_ahead_steps() != 0
+}
+
+/// `DS_GFX_AHEAD` (diagnosis): 0 off, 2 the scan alone, 3 its draws prepared too but no pipeline
+/// queued, else all of it.
+fn gfx_ahead_steps() -> u8 {
+    static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_GFX_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
 }
 
 /// Scanned draws handed over once each per (vertex stage's registers, pixel stage's registers,
@@ -498,6 +504,9 @@ pub fn submit_draws(draws: Vec<(Arc<Slot>, Option<Arc<Slot>>, super::exec::GfxRe
     GFX[0].fetch_add(1, Ordering::Relaxed);
     GFX[1].fetch_add(draws.len() as u64, Ordering::Relaxed);
     GFX[9].fetch_add(ns, Ordering::Relaxed);
+    if gfx_ahead_steps() == 2 {
+        return;
+    }
     let keys: Vec<DrawKey> = draws
         .iter()
         .map(|(vs, ps, regs)| {
@@ -530,8 +539,9 @@ fn run_draw(vs: &Slot, ps: Option<&Slot>, g: &super::exec::GfxRegs) {
     let prep = |s: &Slot| {
         let r = s.regs();
         let p = match r.kind {
-            StageKind::Vertex => shaders::prepare_ngg(r),
-            StageKind::Pixel => shaders::prepare_ps(r),
+            // (Its tables may not be written yet: the formats they hold are not noted.)
+            StageKind::Vertex => shaders::with_scanned(|| shaders::prepare_ngg(r)),
+            StageKind::Pixel => shaders::with_scanned(|| shaders::prepare_ps(r)),
             StageKind::Compute => return None,
         };
         // (`DS_COMPILE_TRACE=1`: the first stages not prepared and why.)
@@ -582,6 +592,9 @@ fn run_draw(vs: &Slot, ps: Option<&Slot>, g: &super::exec::GfxRegs) {
     let odd = shaders::odd_formats(&v.tr.spec.resources) || p.as_ref().is_some_and(|p| shaders::odd_formats(&p.tr.spec.resources));
     if odd && super::tune::odd_formats() == 1 {
         ODD[0].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if gfx_ahead_steps() == 3 {
         return;
     }
     let q = super::exec::queue_gfx_ahead(g, &v, p.as_ref());
