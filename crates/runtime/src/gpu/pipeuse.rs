@@ -65,7 +65,7 @@ static WORLD: AtomicU64 = AtomicU64::new(0);
 
 static STATE: OnceLock<State> = OnceLock::new();
 /// Keys used this session, noted once each a world, and those not written yet (key, world id).
-static NOTED: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
+static NOTED: Mutex<Option<super::fx::Set<(u64, u64)>>> = Mutex::new(None);
 static PENDING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// [keys used this session (once a world), keys written, recent keys loaded, lines read, keys of
 /// the worlds' recent visits loaded, answers recent only for the world being played].
@@ -74,7 +74,7 @@ static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 thread_local! {
     /// Keys this thread noted already in the current world (its id first: no global lock after
     /// a key's first use on a thread in a world).
-    static HERE: std::cell::RefCell<(u64, HashSet<u64>)> = std::cell::RefCell::new((0, HashSet::new()));
+    static HERE: std::cell::RefCell<(u64, super::fx::Set<u64>)> = std::cell::RefCell::new((0, Default::default()));
 }
 
 /// The usage file beside the shader-spec store (`precompile::set_store`).
@@ -254,13 +254,13 @@ fn note_slow(key: u64, world: u64) -> bool {
     HERE.with(|h| {
         let mut h = h.borrow_mut();
         if h.0 != world {
-            *h = (world, HashSet::new());
+            *h = (world, Default::default());
         }
         h.1.insert(key);
     });
     // Keep insertion and enqueue in one order across recording threads.
     let mut noted = NOTED.lock();
-    let noted = noted.get_or_insert_with(HashSet::new);
+    let noted = noted.get_or_insert_with(Default::default);
     let first = noted.insert((key, world));
     if first {
         STATS[0].fetch_add(1, Ordering::Relaxed);

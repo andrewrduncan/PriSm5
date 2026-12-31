@@ -2232,8 +2232,8 @@ thread_local! {
 
 /// Compute pipelines by translation key; graphics pipelines by state hash.
 /// Pipelines are created outside these locks.
-static PIPES: Mutex<Option<HashMap<u64, PipeEntry>>> = Mutex::new(None);
-static GFX_PIPES: Mutex<Option<HashMap<u64, PipeEntry>>> = Mutex::new(None);
+static PIPES: Mutex<Option<super::fx::Map<u64, PipeEntry>>> = Mutex::new(None);
+static GFX_PIPES: Mutex<Option<super::fx::Map<u64, PipeEntry>>> = Mutex::new(None);
 
 /// A kept pipeline and the flip of its last use by a draw or dispatch (or
 /// of its creation): idle ones go once the maps hold more than the budget
@@ -2280,7 +2280,7 @@ thread_local! {
 /// when it holds it (`PIPE_TL`), its use stamped. `noted`: called the first time this thread
 /// takes it from the map (`pipeuse::note_with`).
 #[inline]
-fn pipe_lookup(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, gfx: bool, key: u64, noted: impl FnOnce(u64)) -> Option<Pipe> {
+fn pipe_lookup(map: &Mutex<Option<super::fx::Map<u64, PipeEntry>>>, gfx: bool, key: u64, noted: impl FnOnce(u64)) -> Option<Pipe> {
     let pgen = PIPES_GEN.load(Ordering::Acquire);
     let now = flip_now();
     let slot = ((key ^ gfx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - PIPE_TL_SLOTS.trailing_zeros())) as usize;
@@ -7319,13 +7319,13 @@ fn keep_gfx_pipe(hkey: u64, pipe: Pipe) -> Pipe {
 
 /// Stores a newly created pipeline unless another queue stored one under
 /// the same key meanwhile (then the new one is destroyed unused).
-fn keep_pipe(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, key: u64, pipe: Pipe) -> Pipe {
+fn keep_pipe(map: &Mutex<Option<super::fx::Map<u64, PipeEntry>>>, key: u64, pipe: Pipe) -> Pipe {
     keep_pipe_tagged(map, key, pipe, 0)
 }
 
-fn keep_pipe_tagged(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, key: u64, pipe: Pipe, fast_ticket: u64) -> Pipe {
+fn keep_pipe_tagged(map: &Mutex<Option<super::fx::Map<u64, PipeEntry>>>, key: u64, pipe: Pipe, fast_ticket: u64) -> Pipe {
     let mut g = map.lock();
-    let m = g.get_or_insert_with(HashMap::new);
+    let m = g.get_or_insert_with(Default::default);
     if let Some(x) = m.get(&key) {
         {
             hal::destroy_pipeline(pipe.pipeline);
@@ -11934,7 +11934,7 @@ mod cmask_fill_tests {
     }
 }
 
-static UNSUBMITTED_LABELS: Mutex<Option<HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>>> = Mutex::new(None);
+static UNSUBMITTED_LABELS: Mutex<Option<super::fx::Map<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>>> = Mutex::new(None);
 /// GPU-side label writes recorded while another queue blocked on the label
 /// (`tune label_early`: their batches were submitted at the next packet).
 pub static LABEL_EARLY: AtomicU64 = AtomicU64::new(0);
@@ -29931,7 +29931,7 @@ impl Exec {
         // (A queue that comes to wait for it has the batch sent, as for a label written:
         // `gpu_cp_store`.)
         if !(self.deferred && (!self.held || self.par_worker)) {
-            UNSUBMITTED_LABELS.lock().get_or_insert_with(HashMap::new).insert(a & !7, self.submit_request.clone());
+            UNSUBMITTED_LABELS.lock().get_or_insert_with(Default::default).insert(a & !7, self.submit_request.clone());
         }
         LATE_LABELS[0].fetch_add(1, Ordering::Relaxed);
         true
@@ -30229,7 +30229,7 @@ impl Exec {
             // (Past a run, a request ends the stretch: `Cp::run` settles it
             // and submits. A parallel worker's batch goes at its turn.)
             if !(self.deferred && (!self.held || self.par_worker)) {
-                UNSUBMITTED_LABELS.lock().get_or_insert_with(HashMap::new).insert(a & !7, self.submit_request.clone());
+                UNSUBMITTED_LABELS.lock().get_or_insert_with(Default::default).insert(a & !7, self.submit_request.clone());
                 // Another queue already blocks on it: submit at the next packet.
                 if super::tune::label_early() && super::cp::waited_now_for(a, v, n) {
                     self.submit_request.store(true, Ordering::SeqCst);
@@ -31484,7 +31484,7 @@ impl Exec {
         // The open batch's label writes can be asked for now (`gpu_cp_write`).
         if self.recording && !self.pending_promises.is_empty() {
             let mut g = UNSUBMITTED_LABELS.lock();
-            let m = g.get_or_insert_with(HashMap::new);
+            let m = g.get_or_insert_with(Default::default);
             for p in &self.pending_promises {
                 m.insert(p.0 & !7, self.submit_request.clone());
             }
