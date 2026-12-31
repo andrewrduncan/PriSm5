@@ -294,6 +294,10 @@ fn walk_dead_after(code: &[Inst], first: usize, regs: &[u16], wave64: bool) -> b
 
 fn list_walk(code: &[Inst], s: &Section) -> Option<()> {
     if s.op != RedOp::MinU || s.widen >= s.input || s.input >= s.result || s.result >= code.len() { return None; }
+    // Without alias analysis, any global write in this shader might change a waiting lane's
+    // reloaded list or payload. LDS is a separate address space; vertex exports are allowed.
+    if code.iter().any(|i| matches!(i.enc, Enc::Mubuf | Enc::Mtbuf | Enc::Global | Enc::Flat | Enc::Mimg | Enc::Smem)
+        && i.base_name().is_none_or(|n| n.contains("store") || n.contains("atomic"))) { return None; }
     let wave64 = code[s.widen].base_name()?.ends_with("b64");
     let words = if wave64 { 2 } else { 1 };
     let mask = |n: &str| format!("s_{n}_b{}", if wave64 { 64 } else { 32 });
@@ -2059,6 +2063,7 @@ pub(crate) mod tests {
         let done = words.len() + tail.words().len();
         tail.sop1("s_mov_b32", OP_EXEC_LO, S(8));
         if change == 8 { tail.vop1("v_mov_b32", 22, S(74)); }
+        if change == 14 { tail.mubuf("buffer_store_dword", 20, 75, 64, I(0), 0, false, true); }
         tail.end();
         words.extend(tail.words());
         let patch = |w: &mut Vec<u32>, at: usize, to: usize| w[at] |= ((to as i32 - at as i32 - 1) as i16 as u16) as u32;
@@ -2071,7 +2076,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_list_walk_proof_takes_only_the_bounded_local_walk() {
-        for change in 0..=13 {
+        for change in 0..=14 {
             let code = crate::decode_program(&list_walk_words(change)).unwrap();
             let secs = find(&code, false);
             assert!(secs.len() <= 1, "fixture {change}");
