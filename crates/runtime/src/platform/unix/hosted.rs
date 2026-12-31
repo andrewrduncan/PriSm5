@@ -761,7 +761,7 @@ mod tests {
                 .output().unwrap();
             let said = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             assert!(out.status.success(), "{said}");
-            assert!(said.contains("SKIP held pages") || said.contains("held pages done"), "the test did not run: {said}");
+            assert!(said.contains("SKIP held pages") || said.contains("held pages: all parts done"), "the test did not run: {said}");
             if said.contains("SKIP held pages") {
                 eprintln!("NOT TESTED, held pages: this place forbids the async write watch (userfaultfd)");
             }
@@ -878,34 +878,46 @@ mod tests {
         });
 
         // A page held again at once after its release: its waiter knows of the release and asks
-        // anew, not only when it asks again by the clock (250 ms).
-        let hold = || {
+        // anew, not only when it asks again by the clock (250 ms). (The waiter may also get through
+        // between the two: then another one, until 20 waited again.)
+        let (mut reqs, mut again, mut longest) = (Vec::new(), 0, std::time::Duration::ZERO);
+        for _ in 0..400 {
+            if again >= 20 {
+                break;
+            }
+            take_held(&mut reqs);
             let _ = arm(a, PAGE);
             assert_eq!(hold_by_host(&[(a, a + PAGE)]), [true]);
-        };
-        hold();
-        std::thread::scope(|s| {
-            let waiter = s.spawn(|| {
-                let _stack = crate::platform::signals::SignalStack::new().unwrap();
-                at(0, 0).load(Ordering::SeqCst)
-            });
-            let (mut reqs, mut t) = (Vec::new(), std::time::Instant::now());
-            for i in 0..11 {
-                while !wait_held(100) {}
-                take_held(&mut reqs);
-                if i == 0 {
-                    t = std::time::Instant::now();
+            std::thread::scope(|s| {
+                let waiter = s.spawn(|| {
+                    let _stack = crate::platform::signals::SignalStack::new().unwrap();
+                    at(0, 0).load(Ordering::SeqCst)
+                });
+                let mut released = None;
+                while !waiter.is_finished() {
+                    if !wait_held(1) {
+                        assert!(released.is_none_or(|t: std::time::Instant| t.elapsed().as_secs() < 5), "no request for a page held again");
+                        continue;
+                    }
+                    take_held(&mut reqs);
+                    if let Some(t) = released {
+                        (again, longest) = (again + 1, longest.max(t.elapsed()));
+                    }
+                    let _lock = arm_lock();
+                    release(a, PAGE).unwrap();
+                    released = Some(std::time::Instant::now());
+                    if again < 20 {
+                        let _ = arm(a, PAGE);
+                        assert_eq!(hold_by_host(&[(a, a + PAGE)]), [true]);
+                    }
                 }
-                let _lock = arm_lock();
                 release(a, PAGE).unwrap();
-                if i < 10 {
-                    hold();
-                }
-            }
-            let took = t.elapsed();
-            assert_eq!(waiter.join().unwrap(), 1);
-            assert!(took.as_millis() < 1200, "ten releases missed: {took:?}");
-        });
+                assert_eq!(waiter.join().unwrap(), 1);
+            });
+        }
+        eprintln!("held again at once: {again} waits, the longest {longest:?}");
+        assert!(again >= 20 && longest.as_millis() < 200, "{again} waited again, the longest {longest:?}");
+        take_held(&mut reqs);
 
         // A mapping change drops a hold: the thread that waits goes on.
         arm(a, PAGE).unwrap();
@@ -923,5 +935,6 @@ mod tests {
         });
         assert_eq!(held_pages(), 0);
         crate::mem::MEM.lock().unmap_range(a, a + PAGES * PAGE);
+        println!("held pages: all parts done");
     }
 }
