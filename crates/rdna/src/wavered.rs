@@ -1168,6 +1168,11 @@ pub(crate) fn vgpr_rw(i: &Inst, v: u16) -> (bool, bool) {
 
 /// Conservative: whether `i` may read VGPR `v`.
 pub(crate) fn reads_vgpr(i: &Inst, v: u16) -> bool {
+    reads_named(i, v) || reads_by_index(i)
+}
+
+/// Whether `i` names VGPR `v` as one it reads, whatever M0 chooses beside it.
+pub(crate) fn reads_named(i: &Inst, v: u16) -> bool {
     match i.enc {
         Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem => false,
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
@@ -1185,7 +1190,6 @@ pub(crate) fn reads_vgpr(i: &Inst, v: u16) -> bool {
                 o >= OP_VGPR0 && o - OP_VGPR0 <= v && v < o - OP_VGPR0 + w
             }) || ext_src.is_some_and(|s| s <= v && v < s + w)
                 || accumulates(i) && i.vdst() <= v && v < i.vdst() + w
-                || reads_by_index(i)
         }
         _ => true,
     }
@@ -1212,7 +1216,7 @@ pub(crate) fn vgpr_named(i: &Inst, v: u16) -> bool {
 }
 
 /// Whether `i` reads a VGPR that M0 chooses.
-fn reads_by_index(i: &Inst) -> bool {
+pub(crate) fn reads_by_index(i: &Inst) -> bool {
     matches!(i.base_name(), Some("v_movrels_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32"))
 }
 

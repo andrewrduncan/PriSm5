@@ -445,8 +445,13 @@ fn scc_values() -> bool {
 /// Masks spilled to a lane of a VGPR (`v_writelane_b32 v20, s7, 27`) and read back
 /// ([`crate::wavered::slot_reads`]) are followed through their slot, as a move through a register
 /// is: the translation keeps the slot as scalar state of each invocation, which then holds its
-/// own lane's bit as the SGPR did. A slot any other instruction may read is read whole. Slots
-/// past the first [`SLOTS`] are read whole where they are written, as all were.
+/// own lane's bit as the SGPR did. A slot any other instruction may read is read whole; a read of
+/// a register M0 chooses is one of those it names and of those M0 is proved to choose
+/// ([`crate::translate::relative::m0_sets`]). With M0 unknown it is taken as none of a slot: it
+/// reads an array's elements, and a compiler does not keep a lane mask in one of them. (Not a
+/// proof: a program that patches a mask into one lane of such an element and reads it back so gets
+/// the lane's bit. Taken as a read of any register, 275 of GTA VI's 1,173 compute programs made
+/// their spilled masks whole.) Slots past the first [`SLOTS`] are read whole where they are written, as all were.
 fn follow_slots(code: &[Inst], fx: &mut [Fx]) {
     let mut slots: crate::HashMap<(u16, u32), usize> = Default::default();
     for i in code {
@@ -465,6 +470,7 @@ fn follow_slots(code: &[Inst], fx: &mut [Fx]) {
         by_vgpr.entry(v).or_default().push(k);
     }
     let reads = crate::wavered::slot_reads(code);
+    let chosen = if code.iter().any(crate::wavered::reads_by_index) { crate::translate::relative::m0_sets(code).unwrap_or_default() } else { Default::default() };
     for (i, f) in code.iter().zip(fx.iter_mut()) {
         match i.const_lane_op() {
             Some((true, v, l)) => {
@@ -489,6 +495,8 @@ fn follow_slots(code: &[Inst], fx: &mut [Fx]) {
         }
         for (&v, ks) in &by_vgpr {
             let (r, w) = crate::wavered::vgpr_rw(i, v);
+            let r = r && (!crate::wavered::reads_by_index(i) || crate::wavered::reads_named(i, v)
+                || chosen.get(&i.pc).is_some_and(|m0| m0.iter().any(|&m| i.src(0) as u32 + m == (crate::OP_VGPR0 + v) as u32)));
             if r {
                 f.whole.extend(ks);
             }
@@ -1169,6 +1177,30 @@ pub fn mask_value_reads(code: &[Inst], wave64: bool) -> Vec<(u32, Option<u32>)> 
 
 #[cfg(test)]
 mod tests {
+    /// A read M0 places reads a spill slot where it names the slot's register or M0 is proved to
+    /// choose it, not where M0 is unknown or proved to choose others.
+    #[test]
+    fn an_indexed_read_reaches_a_spill_slot_only_where_m0_is_known_to_choose_it() {
+        use crate::asm::{Asm, Mods, Src::*};
+        let whole = |m0: crate::asm::Src, source: u16| {
+            let mut a = Asm::new();
+            a.sop1("s_mov_b32", crate::OP_M0, m0);
+            a.vop3("v_writelane_b32", 51, &[S(6), I(11)], Mods::default());
+            a.vop1("v_movrels_b32", 8, V(source));
+            a.vop3("v_readlane_b32", 6, &[V(51), I(11)], Mods::default());
+            a.sopp("s_endpgm", 0);
+            let code = crate::decode_program(&a.words()).unwrap();
+            let mut fx: Vec<super::Fx> = code.iter().map(|i| super::value_effects(i, false)).collect();
+            super::follow_slots(&code, &mut fx);
+            let at = code.iter().position(|i| i.base_name() == Some("v_movrels_b32")).unwrap();
+            fx[at].whole.contains(&super::SLOT0)
+        };
+        assert!(!whole(S(1), 4), "unknown");
+        assert!(!whole(I(3), 4), "v7");
+        assert!(whole(I(47), 4), "v51");
+        assert!(whole(S(1), 51), "named");
+    }
+
     use super::*;
 
     /// A compare's mask narrowed by a constant pattern of lanes needs the wave's whole masks;
