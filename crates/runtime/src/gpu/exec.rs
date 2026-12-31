@@ -12053,6 +12053,32 @@ fn shadow_min() -> u64 {
     super::tune::shadow_min()
 }
 
+/// Written buffers bound in guest memory in place of a shadow because their program may read them
+/// back through the page table (`tune own_in_place`).
+pub(super) static OWN_IN_PLACE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a program's written buffers go without shadows (`tune own_in_place` at `mode`):
+/// `reaches`: it reads guest memory through the page table; `picks`: one of its buffers has a V#
+/// only known when it runs.
+fn writes_in_place(mode: u64, reaches: bool, picks: bool) -> bool {
+    reaches && match mode {
+        0 => false,
+        1 => picks,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_program_that_picks_a_buffer_as_it_runs_writes_its_own_in_place() {
+    // (Yotei's hair program: it picks the buffer it has just written.)
+    assert!(writes_in_place(1, true, true));
+    assert!(!writes_in_place(1, true, false), "a program that only follows pointers keeps its shadows");
+    assert!(writes_in_place(2, true, false), "unless asked for all");
+    assert!(!writes_in_place(2, false, true) && !writes_in_place(1, false, true), "nothing read through the table");
+    assert!(!writes_in_place(0, true, true), "off");
+}
+
 /// `DS_GPU_SHADOW_MERGE=0` copies whole shadows back (the earlier behaviour,
 /// for A/B comparisons) instead of only the dwords a dispatch changed.
 fn shadow_merge() -> bool {
@@ -31894,6 +31920,8 @@ impl Exec {
         let fx = fixed();
         BIND_PLACE.with(|f| f.set(place_class(if self.deferred { 2 } else if self.acb50 { 3 } else if self.compute_cp { 1 } else { 0 }, self.batch_shaders.len())));
         let mut clk = BindClock::start();
+        // (What it writes it may read back through the page table: written in place.)
+        let mut own_in_place = false;
         {
             // Address-mode translations: the zero page in the address block's
             // header (`Spec::addresses`).
@@ -31938,6 +31966,7 @@ impl Exec {
                         self.flush_resident(Some(&windows))?;
                     }
                 }
+                own_in_place = writes_in_place(super::tune::own_in_place(), reaches && !found.tr.spec.pt_linear, found.tr.plan.resources.iter().any(|r| r.runtime));
                 if !found.tr.spec.pt_linear {
                     note_table_reader(p.addr, &found.tr);
                 }
@@ -32454,7 +32483,11 @@ impl Exec {
                                     let s_off = self.shadow_used.next_multiple_of(256);
                                     let span = s_range.next_multiple_of(256);
                                     let all_scratch = res.written && range <= SCRATCH_BYTES && super::tune::scratch_all();
-                                    let want = !all_scratch && allow_shadow && shadow_writes() && res.written && (alias.is_none() || one.is_some()) && s_range <= super::tune::shadow_max() && (s_atomic || s_range >= shadow_min());
+                                    let shadowed = !all_scratch && allow_shadow && shadow_writes() && res.written && (alias.is_none() || one.is_some()) && s_range <= super::tune::shadow_max() && (s_atomic || s_range >= shadow_min());
+                                    if shadowed && own_in_place {
+                                        OWN_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    let want = shadowed && !own_in_place;
                                     let window = (s_guest, s_range);
                                     // This resource's place in the window.
                                     let sub = (base - s_guest) & !(align - 1);

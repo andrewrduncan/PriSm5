@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 332] = [
+    static ALL: [Tunable; 333] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -390,6 +390,7 @@ pub mod tune {
         Tunable { name: "ring_stock", env: "DS_RING_STOCK", default: if cfg!(target_os = "linux") { 448 } else { 0 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "linear_memory", env: "DS_LINEAR_MEMORY", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_targets", env: "DS_SINGLE_TARGETS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "own_in_place", env: "DS_OWN_IN_PLACE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -824,6 +825,19 @@ pub mod tune {
     #[inline]
     pub fn single_targets() -> bool {
         get(SINGLE_TARGETS) != 0
+    }
+
+    const OWN_IN_PLACE: usize = 332;
+    /// A program that may read back through the guest page table what it writes gets no video
+    /// memory shadows for the buffers it writes: it writes them in guest memory itself, where the
+    /// table leads. A shadow is merged there after the program, whose own reads found the words of
+    /// an earlier frame (Ghost of Yotei's hair: its last step takes the points it has just moved
+    /// through a V# it picks when it runs; the ponytail flew far behind her, 2026-12-31). 1: for
+    /// programs with a buffer whose V# is only known when they run; 2: for all that read memory at
+    /// addresses they compute (rays, pointers) too; 0: shadows as for others. Live.
+    #[inline]
+    pub fn own_in_place() -> u64 {
+        get(OWN_IN_PLACE)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -2267,6 +2281,7 @@ pub mod tune {
         assert_eq!(ALL[RT_FIRST_CONTENTS].name, "rt_first_contents");
         assert_eq!(ALL[HTILE_BLOCK].name, "htile_block");
         assert_eq!(ALL[SINGLE_TARGETS].name, "single_targets");
+        assert_eq!(ALL[OWN_IN_PLACE].name, "own_in_place");
         assert_eq!(ALL[MSAA_REAL].name, "msaa_real");
     }
 
@@ -5814,6 +5829,10 @@ pub fn status_ex(with_stacks: bool) -> String {
     let merged = exec::ADDRESS_MERGES.load(Ordering::Relaxed);
     if merged != 0 {
         s.push_str(&format!("    shadows merged before a program that reads memory at addresses of its own: {merged} times\n"));
+    }
+    let own = exec::OWN_IN_PLACE.load(Ordering::Relaxed);
+    if own != 0 {
+        s.push_str(&format!("    written buffers without a shadow, as their program may read them back through the page table: {own} (`tune own_in_place`)\n"));
     }
     s.push_str(&exec::title_order_line());
     let capped = shaders::COUNT_CAPPED.load(Ordering::Relaxed);
