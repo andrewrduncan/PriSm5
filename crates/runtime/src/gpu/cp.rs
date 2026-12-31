@@ -10675,7 +10675,14 @@ impl Cp {
         let (name, at) = (self.name.clone(), self.cur_packet);
         if matches!(data_sel, 1 | 2) && (int_sel == 0 || int_sel == 3) {
             let (vals, label) = if data_sel == 1 { (vec![data as u32], (data & 0xFFFF_FFFF, 4u8)) } else { (vec![data as u32, (data >> 32) as u32], (data, 8u8)) };
-            if self.gpu_cp_write(a, &vals, Some(label), true) {
+            if let Some(e) = self.exec.as_mut() {
+                e.label_for_cpu = r.writes_l2_back();
+            }
+            let done = self.gpu_cp_write(a, &vals, Some(label), true);
+            if let Some(e) = self.exec.as_mut() {
+                e.label_for_cpu = false;
+            }
+            if done {
                 return;
             }
         }

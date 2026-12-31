@@ -4817,6 +4817,22 @@ fn no_import_for_test(_: u64, _: u64) -> bool {
     false
 }
 
+/// Tests: the page whose copy by the CPU fails, as for want of staging memory (0: none).
+#[cfg(test)]
+static NO_STAGE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+fn no_stage_for_test(page: u64) -> bool {
+    let p = NO_STAGE.load(Ordering::Relaxed);
+    p != 0 && (page..page + super::resident::PAGE).contains(&p)
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn no_stage_for_test(_: u64) -> bool {
+    false
+}
+
 /// Imported buffer covering guest [base, base+size): (buffer, window start, window end).
 #[track_caller]
 fn span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
@@ -8993,6 +9009,8 @@ fn reload_check_due() -> bool {
 /// [10] there with a CPU write of ours still to run that reaches the metadata
 /// (`Exec::cpu_write_to_come_at`), [11] asked there while any CPU write was to come (not a refusal).
 pub static CLEAR_GPU_NO: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// Clears inside the span decided by their words, no store counted (`tune clear_words`).
+static CLEAR_BY_WORDS: AtomicU64 = AtomicU64::new(0);
 /// Reads of the guest memory's import without front end 2 (`Exec::guest_import_place`): [asked,
 /// given while a CPU write elsewhere was to come, refused: the recording batch's own writes, an
 /// earlier batch's reaching the range, a home, not imported whole], [6] batches handed over first
@@ -9038,14 +9056,16 @@ static CLEAR_CHECK_BY: Mutex<Option<HashMap<(u64, u32, u32, hal::Format), [u64; 
 /// Status part: the check of gates outside the span (empty when none ran).
 pub fn clear_check_line() -> String {
     let k: Vec<u64> = CLEAR_CHECK.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let words = CLEAR_BY_WORDS.load(Ordering::Relaxed);
+    let words = if words == 0 { String::new() } else { format!("    clears inside the span decided by their words, their stores not counted (`tune clear_words`): {words}\n") };
     if k[0] == 0 {
-        return String::new();
+        return words;
     }
     let g = CLEAR_CHECK_BY.lock();
     let mut by: Vec<_> = g.as_ref().map(|m| m.iter().collect()).unwrap_or_default();
     by.sort_by_key(|x| std::cmp::Reverse(x.1[0]));
     let t: Vec<String> = by.iter().take(8).map(|((b, w, h, f), n)| format!("{b:#x} {w}x{h} {f:?} {}/{}", n[1], n[0])).collect();
-    format!("    clear check outside the span (`tune clear_outside` 2): {} gates compared with the CPU's decision from the words read back after a drain, {} differing ({} of them where the words had changed since the gate read them); opened a clear {}, asked only {}; by target (opened/asked): {}\n", k[0], k[1], k[2], k[3], k[4], t.join(", "))
+    words + &format!("    clear check of the gates by words (`tune clear_outside` 2): {} gates compared with the CPU's decision from the words read back after a drain, {} differing ({} of them where the words had changed since the gate read them); opened a clear {}, asked only {}; by target (opened/asked): {}\n", k[0], k[1], k[2], k[3], k[4], t.join(", "))
 }
 
 pub static SEAM_BLOCK: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
@@ -14671,6 +14691,63 @@ mod span_lookup_tests {
         }
     }
 
+    /// A clear's gate reads its metadata from the mirror. An upload that fails leaves the mirror's
+    /// old words there, and the placement still binds them: the gate must be refused, also when the
+    /// same batch asks again and the placement comes from the memo. The next batch may go on.
+    #[cfg(target_os = "linux")]
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_clears_words_are_refused_when_their_upload_failed() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::default_on();
+        assert!(super::enabled(), "no GPU execution");
+        let len = 0x1_0000u64.next_multiple_of(PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, 2 * len, PAGE, 3).unwrap();
+        let at = crate::mem::MMAP_BASE + 0xD000_0000;
+        let [meta, other] = [0u64, 1].map(|k| at + k * 0x1000_0000);
+        for (k, a) in [meta, other].into_iter().enumerate() {
+            MEM.lock().map(a, len, VmaKind::Direct, prot, phys + k as u64 * len, 0, "clear words test").unwrap();
+        }
+        let write = |a: u64, v: u32| unsafe { (a as *mut u32).write_volatile(v) };
+        let n = super::super::images::CLEAR_SAMPLE;
+        let mut e = super::Exec::new("clear-words").unwrap();
+        assert!(super::super::fe2::on() && super::super::resident::holds(meta), "front end 2 off, or the page outside the mirror");
+        for (round, fails) in [false, true, false, true].into_iter().enumerate() {
+            write(meta, 0xFFFC_000F + round as u32);
+            write(other, round as u32);
+            super::super::precache::end_scope(1);
+            // (No import, and no copy by the CPU either.)
+            let bad = if fails { meta } else { 0 };
+            super::NO_IMPORT.store(bad, Ordering::Relaxed);
+            super::NO_STAGE.store(bad, Ordering::Relaxed);
+            e.begin();
+            let first = e.clear_words_place(meta, n);
+            // The placement alone says nothing: it binds what the mirror holds.
+            let bound = e.fe2_place_as(super::super::resident::place::IMAGE_SOURCE, meta, n, false);
+            let again = e.clear_words_place(meta, n);
+            let beside = e.clear_words_place(other, n);
+            super::NO_IMPORT.store(0, Ordering::Relaxed);
+            super::NO_STAGE.store(0, Ordering::Relaxed);
+            let after = e.clear_words_place(meta, n);
+            println!("round {round}, fails {fails}: first {}, again {}, beside {}, after {}", first.is_some(), again.is_some(), beside.is_some(), after.is_some());
+            assert!(bound.is_some(), "round {round}: bound as the mirror holds it");
+            assert_eq!([first.is_some(), again.is_some(), after.is_some()], [!fails; 3], "round {round}: the gate, until the batch ends");
+            assert!(beside.is_some(), "round {round}: other metadata is not refused with it");
+            e.submit_for("clear words test");
+            e.wait_own();
+            assert!(!e.fe2_lacks(meta, n), "round {round}: the next batch starts anew");
+        }
+        for a in [meta, other] {
+            MEM.lock().unmap_range(a, a + len);
+        }
+    }
+
     /// Two chunks of a parallel run are recorded at the same time, the later one first: it finds a
     /// page lacking that the earlier one writes, and copies it whole. Without those copies
     /// (`Exec::keep_without`) it reads what the earlier one wrote, and the rest of the page is as
@@ -15987,6 +16064,26 @@ mod own_narrow_tests {
         // The writer completed since it was found: as before.
         assert_eq!(own_narrow_wait(false, false, None), Err(3));
     }
+}
+
+/// Labels written by the GPU whose packet writes the L2 back (the title's CPU may read results
+/// behind them): [with working copies of written buffers not merged back yet, those copies, labels
+/// that had them merged first (`tune label_merges`)].
+pub(super) static LABELS_OPEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// While set every merge of a working copy is refused (`Exec::merge_set`), and how many were.
+#[cfg(test)]
+pub(super) static REFUSE_MERGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(super) static MERGES_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Status line: `LABELS_OPEN`.
+pub fn labels_open_line() -> String {
+    let c = LABELS_OPEN.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if c[0] == 0 {
+        return String::new();
+    }
+    format!("    labels behind results still in working copies: {} ({} copies), merged before the label (`tune label_merges`) {}\n", c[0], c[1], c[2])
 }
 
 /// Status line: `OWN_NARROW`.
@@ -20854,6 +20951,10 @@ pub struct Exec {
     /// The imports (start, buffer) its uploads read (`Span::first_use`).
     fe2_spans: Vec<(u64, hal::Buffer)>,
     fe2_mine: super::fx::Set<u64>,
+    /// Ranges of the batch being recorded that the mirror may hold old: their upload failed, or
+    /// their check did. Placements bind them all the same (`fe2_place_inner`), also a repeat from
+    /// the memo, which reports nothing; what must read the newest words asks `fe2_lacks`.
+    fe2_missing: Vec<(u64, u64)>,
     /// Scratch: the runs of an upload this batch claimed (`fe2::run_claim`).
     fe2_claimed: Vec<(u64, u64)>,
     fe2_marked: bool,
@@ -21357,6 +21458,9 @@ pub struct Exec {
     job_unknown: Vec<u64>,
     job_reports: std::collections::VecDeque<(Vec<(u64, u64)>, String)>,
     since_draws: bool,
+    /// The end-of-pipe label about to be written is one the title's CPU may read results behind
+    /// (`tune label_merges`; `Cp::release_mem`).
+    pub(super) label_for_cpu: bool,
     /// The batch's barrier segments so far (`seg_stamps`).
     segs: Vec<SegMark>,
     /// The record the next segment mark ends (a write-back's: `SegMark::wb`)
@@ -22994,6 +23098,7 @@ impl Exec {
                 fe2_run: (0, 0),
                 fe2_spans: Vec::new(),
                 fe2_mine: Default::default(),
+                fe2_missing: Vec::new(),
                 fe2_claimed: Vec::new(),
                 fe2_marked: false,
                 table_read: None,
@@ -23198,6 +23303,7 @@ impl Exec {
                 job_unknown: Vec::new(),
                 job_reports: Default::default(),
                 since_draws: false,
+                label_for_cpu: false,
                 segs: Vec::new(),
                 seg_wb: 0,
                 wb_counted: 0,
@@ -23976,6 +24082,7 @@ impl Exec {
                 b.fe2_spans = std::mem::take(&mut self.fe2_spans);
             }
             self.fe2_mine.clear();
+            self.fe2_missing.clear();
             self.f3_placed.clear();
             if f3_rewrite_on() {
                 f3_check_rewrites();
@@ -24101,6 +24208,7 @@ impl Exec {
             note_span_uses(&std::mem::take(&mut self.fe2_spans), seq);
         }
         self.fe2_mine.clear();
+        self.fe2_missing.clear();
         self.f3_placed.clear();
         if f3_rewrite_on() {
             f3_check_rewrites();
@@ -24244,6 +24352,7 @@ impl Exec {
         self.fe2_up.clear();
         self.fe2_spans.clear();
         self.fe2_mine.clear();
+        self.fe2_missing.clear();
         self.f3_placed.clear();
         if f3_rewrite_on() {
             f3_check_rewrites();
@@ -25605,6 +25714,7 @@ impl Exec {
         self.fe2_mine = mine;
         self.fe2_up = up;
         if let Err(e) = r {
+            self.fe2_missing.push((lo, hi));
             self.report_error(&format!("front end 2: {e} (bound as the mirror holds it)"), || format!("{lo:#x}..{hi:#x}"));
         }
         // Deferred CP writes into the range not performed yet: the batch is
@@ -25852,6 +25962,7 @@ impl Exec {
         use super::resident::PAGE;
         // (Only into a batch being recorded: `fe2_place` begins one.)
         if !self.recording {
+            self.fe2_missing.push((a, b));
             return false;
         }
         if upload_hazard_on() {
@@ -25921,7 +26032,8 @@ impl Exec {
                             x += PAGE;
                             continue;
                         }
-                        if !(mapped || crate::mem::os_readable(x, PAGE)) || self.mirror_stage(mbuf, x).is_none() {
+                        if !(mapped || crate::mem::os_readable(x, PAGE)) || no_stage_for_test(x) || self.mirror_stage(mbuf, x).is_none() {
+                            self.fe2_missing.push((x, b));
                             let readable = crate::mem::os_readable(x, PAGE);
                             self.report_error("front end 2: a page to copy into the mirror has no import window and cannot be copied by the CPU", || format!("{x:#x} (run {a:#x}..{b:#x}; readable {readable})"));
                             return false;
@@ -27314,6 +27426,19 @@ impl Exec {
         }
     }
 
+    /// Whether the mirror may hold guest [base, base+size) old in this batch (`fe2_missing`).
+    fn fe2_lacks(&self, base: u64, size: u64) -> bool {
+        self.fe2_missing.iter().any(|&(a, b)| a < base + size && base < b)
+    }
+
+    /// Where the card reads the `n` bytes of metadata a clear's gate decides by, in the mirror.
+    /// None: not all of them, or not surely the newest (their upload failed): the CPU decides
+    /// after a drain, from guest memory.
+    fn clear_words_place(&mut self, meta: u64, n: u64) -> Option<(hal::Buffer, u64)> {
+        let (b, at, got) = self.fe2_place_as(super::resident::place::IMAGE_SOURCE, meta, n, false)?;
+        (got >= n && !self.stopped && !self.fe2_lacks(meta, n)).then_some((b, at))
+    }
+
     /// Records the fast clears pending for `keys` by shader writes that may have reached their
     /// metadata, the GPU deciding each when it gets there (`rdna::kernels::clear_gate`): a write's
     /// range is what its descriptor spans, and few of those over a transient heap store into the
@@ -27388,13 +27513,17 @@ impl Exec {
                 }
                 continue;
             }
-            // (No counter in the span: never meant, `images::outside_clear`.)
+            // (No counter in the span: only by its words, `images::uncounted_clear`; the switch may
+            // have gone off since `gated_clears`.)
             if g.counter.is_none() {
-                return no(3);
+                if !super::images::uncounted_clear(g.meta) {
+                    return no(3);
+                }
+                CLEAR_BY_WORDS.fetch_add(1, Ordering::Relaxed);
             }
-            match self.fe2_place_as(super::resident::place::IMAGE_SOURCE, g.meta, n, false) {
-                Some((b, at, got)) if got >= n && !self.stopped => from.push((b, at)),
-                _ => return no(3),
+            match self.clear_words_place(g.meta, n) {
+                Some(p) => from.push(p),
+                None => return no(3),
             }
         }
         CLEAR_GPU_NO[7].fetch_add(1, Ordering::Relaxed);
@@ -30447,6 +30576,22 @@ impl Exec {
             },
             CpData::Gds(off) => Some((fixed().gds, off)),
         };
+        // (`tune label_merges`: what the work before the label wrote into working copies goes to
+        // guest memory before the label does. It went there at the batch's close, behind the
+        // label and all work recorded after it: a CPU that waits for the label and reads the
+        // result found the old one, `label_race`, every round, 2026-12-31.)
+        if self.label_for_cpu && !self.resident.is_empty() {
+            LABELS_OPEN[0].fetch_add(1, Ordering::Relaxed);
+            LABELS_OPEN[1].fetch_add(self.resident.len() as u64, Ordering::Relaxed);
+            if super::tune::label_merges() {
+                LABELS_OPEN[2].fetch_add(1, Ordering::Relaxed);
+                if let Err(e) = self.flush_resident(None) {
+                    // (Nothing in it fails today: a merge that cannot be recorded is a whole copy.)
+                    self.report(format!("shadows before a label: {e}"));
+                    return false;
+                }
+            }
+        }
         self.gpu_writes_open = true;
         if hal::labels_on() {
             let l = format!("{} cp write", self.name);
@@ -30829,6 +30974,11 @@ impl Exec {
         if !self.resident.iter().any(hit) {
             return Ok(());
         }
+        // (A merge that cannot be made or recorded becomes a copy of the whole working copy, as with
+        // `DS_SHADOW_MERGE=0`: it needs no pipeline and no descriptors, so the results reach guest
+        // memory behind this in any case, at the price that words the CPU changed meanwhile are
+        // written over. Dropped, they never came, and a label behind them was seen all the same.)
+        let merge = if shadow_merge() { merge_pipe().map_err(|e| self.report(format!("merge of working copies, copied whole instead: {e}"))).ok() } else { None };
         let (flush, keep): (Vec<Shadow>, Vec<Shadow>) = std::mem::take(&mut self.resident).into_iter().partition(hit);
         self.resident = keep;
         let n = flush.len();
@@ -30839,7 +30989,6 @@ impl Exec {
         // The dispatches' writes to the working copies come first.
         self.end_rendering_then_barrier();
         hal::checkpoint(self.cmd(), hal::mark::SHADOW_OUT, 0);
-        let merge = if shadow_merge() { Some(merge_pipe()?) } else { None };
         // Diagnosis (`tune skip_copies 2`): the merges left out (timing only).
         // 16/32/64: only those of windows of at least 1 MiB / 256 KiB to 1 MiB
         // / under 256 KiB.
@@ -30877,9 +31026,15 @@ impl Exec {
             // stores cost without changing what later work reads.
             let again = asked(65536).then(spread).flatten().or_else(|| asked(32768).then_some(dst));
             for dst in std::iter::once(dst).chain(again) {
-                match merge {
-                    Some(m) => {
-                        let set = self.alloc_set(m.set_layout)?;
+                let set = merge.and_then(|m| match self.merge_set(m.set_layout) {
+                    Ok(set) => Some((m, set)),
+                    Err(e) => {
+                        self.report(format!("merge of a working copy, copied whole instead: {e}"));
+                        None
+                    }
+                });
+                match set {
+                    Some((m, set)) => {
                         let infos = [
                             hal::BufferRange { buffer: self.shadow(), offset: sh.shadow_off, range: sh.range },
                             hal::BufferRange { buffer: self.shadow(), offset: sh.pristine_off, range: sh.range },
@@ -34007,6 +34162,16 @@ impl Exec {
             }
             bound.window = Some(wb);
         }
+    }
+
+    /// `alloc_set` for a merge of `flush_resident`.
+    fn merge_set(&mut self, layout: hal::BindLayout) -> Result<hal::DescSet, String> {
+        #[cfg(test)]
+        if REFUSE_MERGES.load(Ordering::Relaxed) {
+            MERGES_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return Err("refused by the test".into());
+        }
+        self.alloc_set(layout)
     }
 
     fn alloc_set(&mut self, layout: hal::BindLayout) -> Result<hal::DescSet, String> {
