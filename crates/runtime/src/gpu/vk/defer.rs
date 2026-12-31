@@ -620,7 +620,71 @@ pub struct Cut {
     pub light: bool,
 }
 
+/// `regions` without what they copy to `out` (destination ranges in order, apart from each other),
+/// and those parts, added to `cut`.
+fn regions_without(regions: &[vk::BufferCopy], out: &[(u64, u64)], cut: &mut Vec<(u64, u64)>) -> Vec<vk::BufferCopy> {
+    let mut kept = Vec::with_capacity(regions.len() + out.len());
+    for r in regions {
+        let end = r.dst_offset + r.size;
+        let mut at = r.dst_offset;
+        let mut keep = |a: u64, b: u64| {
+            if a < b {
+                kept.push(vk::BufferCopy { src_offset: r.src_offset + (a - r.dst_offset), dst_offset: a, size: b - a });
+            }
+        };
+        for &(a, b) in out.iter().filter(|o| o.0 < end && r.dst_offset < o.1) {
+            let (a, b) = (a.max(at), b.min(end));
+            keep(at, a);
+            cut.push((a, b));
+            at = b;
+        }
+        keep(at, end);
+    }
+    kept
+}
+
+impl List {
+    /// Takes the copies to `out` of buffer `dst` out of its commands. False, and nothing changed,
+    /// unless each of those bytes was copied exactly once.
+    fn cut_copies(&mut self, dst: vk::Buffer, out: &[(u64, u64)]) -> bool {
+        let mut out = out.to_vec();
+        out.sort_unstable();
+        if out.windows(2).any(|w| w[0].1 > w[1].0) {
+            return false;
+        }
+        let (mut changed, mut cut) = (Vec::new(), Vec::new());
+        for (i, op) in self.ops.iter().enumerate() {
+            let Op::CopyBuffer(s, d, r) = *op else { continue };
+            if d != dst || r.n == 0 {
+                continue;
+            }
+            // SAFETY: `copy_buffer` put `r.n` regions there.
+            let regions = unsafe { std::slice::from_raw_parts(self.arena.as_ptr().add(r.at as usize).cast::<vk::BufferCopy>(), r.n as usize) };
+            let n = cut.len();
+            let kept = regions_without(regions, &out, &mut cut);
+            if cut.len() != n {
+                changed.push((i, s, kept));
+            }
+        }
+        cut.sort_unstable();
+        let bytes = |v: &[(u64, u64)]| v.iter().map(|o| o.1 - o.0).sum::<u64>();
+        if cut.windows(2).any(|w| w[0].1 > w[1].0) || bytes(&cut) != bytes(&out) {
+            return false;
+        }
+        for (i, s, kept) in changed {
+            let r = self.put(kept.as_ptr(), kept.len() as u32);
+            self.ops[i] = Op::CopyBuffer(s, dst, r);
+        }
+        true
+    }
+}
+
 impl Lists {
+    /// The batch's prologue copies nothing to the ranges `out` of `dst` any more (`List::cut_copies`).
+    pub fn cut_copies(&mut self, dst: vk::Buffer, out: &[(u64, u64)]) -> bool {
+        self.0[1].1.as_mut().is_some_and(|l| l.cut_copies(dst, out))
+    }
+
     /// The batch's prologue buffer when its list holds commands (0: none).
     pub fn pre_raw(&self) -> u64 {
         if self.0[1].1.as_ref().is_some_and(|l| !l.ops.is_empty()) { self.0[1].0 } else { 0 }
@@ -1114,6 +1178,8 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 Op::Dispatch(x, y, z) => (f0.cmd_dispatch)(cb, x, y, z),
                 Op::DispatchBase(v) => (f1.cmd_dispatch_base)(cb, v[0], v[1], v[2], v[3], v[4], v[5]),
                 Op::DispatchIndirect(b, o) => (f0.cmd_dispatch_indirect)(cb, b, o),
+                // (Every region taken out: `Lists::cut_copies`.)
+                Op::CopyBuffer(_, _, r) if r.n == 0 => {}
                 Op::CopyBuffer(s, d, r) => (f0.cmd_copy_buffer)(cb, s, d, r.n, at(r).cast()),
                 Op::CopyImage(s, sl, d, dl, r) => (f0.cmd_copy_image)(cb, s, sl, d, dl, r.n, at(r).cast()),
                 Op::BlitImage(s, sl, d, dl, r, f) => (f0.cmd_blit_image)(cb, s, sl, d, dl, r.n, at(r).cast(), f),
@@ -1901,6 +1967,42 @@ mod tests {
         l.ops.push(Op::FillBuffer(vk::Buffer::null(), 0, 65536, 0));
         full(&mut l); // kept: a dispatch
         assert_eq!(l2_census(&l, &[]), [3, 1, 1, 1]);
+    }
+
+    #[test]
+    fn copies_are_taken_out_of_a_list_by_destination() {
+        use vk::Handle;
+        let (m, other) = (vk::Buffer::from_raw(1), vk::Buffer::from_raw(2));
+        let c = |s: u64, d: u64, n: u64| vk::BufferCopy { src_offset: s, dst_offset: d, size: n };
+        let mut l = List::default();
+        for (d, r) in [(m, vec![c(0, 100, 50), c(60, 200, 10)]), (other, vec![c(0, 100, 50)]), (m, vec![c(500, 300, 10)])] {
+            let s = l.put(r.as_ptr(), r.len() as u32);
+            l.ops.push(Op::CopyBuffer(other, d, s));
+        }
+        let read = |l: &List| -> Vec<Vec<(u64, u64, u64)>> {
+            l.ops
+                .iter()
+                .map(|op| {
+                    let Op::CopyBuffer(_, _, r) = *op else { unreachable!() };
+                    let p = unsafe { l.arena.as_ptr().add(r.at as usize).cast::<vk::BufferCopy>() };
+                    (0..r.n as usize).map(|k| unsafe { *p.add(k) }).map(|x| (x.src_offset, x.dst_offset, x.size)).collect()
+                })
+                .collect()
+        };
+        let before = read(&l);
+        // Bytes nobody copies, or ranges over each other: nothing changes.
+        assert!(!l.cut_copies(m, &[(140, 160)]) && !l.cut_copies(m, &[(100, 120), (110, 130)]));
+        assert_eq!(read(&l), before);
+        // Ten bytes copied twice do not make up for ten nobody copies.
+        let twice = l.put([c(0, 300, 10)].as_ptr(), 1);
+        l.ops.push(Op::CopyBuffer(other, m, twice));
+        assert!(!l.cut_copies(m, &[(300, 320)]));
+        l.ops.pop();
+        assert_eq!(read(&l), before);
+        // From the middle of one region, the whole of another, and all a command had.
+        assert!(l.cut_copies(m, &[(300, 310), (110, 120), (200, 210)]));
+        assert_eq!(read(&l), [vec![(0, 100, 10), (20, 120, 30)], vec![(0, 100, 50)], vec![]]);
+        assert!(!l.cut_copies(m, &[(110, 120)]), "taken out already");
     }
 
     #[test]

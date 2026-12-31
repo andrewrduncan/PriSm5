@@ -3423,7 +3423,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     let missing = if key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_none() {
         ps.map_or(0, |p| p.0.out.in_mask & !vs.0.out.param_mask & !batch)
     } else { 0 };
-    let vs_spirv = vs.0.spirv();
+    let vs_spirv = vs.0.code()?;
     // An NGG primitive shader making its own primitives: a mesh stage (`Spec::ngg_mesh`), its
     // outputs as translated (no generated stages).
     let mesh = vs.0.spec.ngg_mesh;
@@ -3456,7 +3456,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     }
     let tess = !mesh && c.bary_tess && key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_some();
     // (The fragment stage's module: inflated once here when its translation keeps it packed.)
-    let ps_spirv = ps.map(|p| p.0.spirv());
+    let ps_spirv = ps.map(|p| p.0.code()).transpose()?;
     let own_bary = match (mesh_io, &ps_spirv) {
         (Some(io), Some(code)) => Some(rdna::translate::mesh::own_barycentrics(code, io)?),
         _ => None,
@@ -3551,6 +3551,10 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         writes: Some([writes(&vs.0), ps.is_some_and(|p| writes(&p.0))]),
         describe: &describe,
     })?;
+    vs.0.made();
+    if let Some(p) = ps {
+        p.0.made();
+    }
     if c.validation && missing != 0 {
         crate::info!("vertex link: supplied mask {missing:#x} vs {:#x} ps {:#x}", vs.1, ps.map_or(0, |p| p.1));
     }
@@ -5315,23 +5319,6 @@ impl Exec {
                 if super::super::tune::odd_formats() == 2 && (shaders::odd_formats(&vs.tr.spec.resources) || ps.as_ref().is_some_and(|p| shaders::odd_formats(&p.tr.spec.resources))) {
                     crate::gpu::compile::note_odd_draw(hkey, made_here);
                 }
-                // The frames each target was drawn into (`async_gfx`).
-                for t in colors.iter().flatten() {
-                    if t.used.stamp_drawn(frame) {
-                        images::drawn_again(&t.key);
-                    }
-                }
-                if z_write || s_write || clear_z || clear_s {
-                    if let Some(d) = &depth {
-                        if d.used.stamp_drawn(frame) {
-                            images::drawn_again(&d.key);
-                        }
-                        // (The stencil's own order: depth-only draws leave it, `stencil_written_last`.)
-                        if s_write || clear_s {
-                            d.used.stamp_stencil();
-                        }
-                    }
-                }
                 let t_pipe = since(t0);
                 lap.mark(7);
                 // Profile: the step's parts by draw kind ([draws, grow ns, check
@@ -5352,6 +5339,25 @@ impl Exec {
                 }
                 if self.stopped {
                     return Err(super::STOPPED.into());
+                }
+                // The frames each target was drawn into (`async_gfx`). After the claims: a target that
+                // counts as written since the block's fill is refused it (`Images::applied_fill`), and
+                // a recorder that stopped there has written nothing.
+                for t in colors.iter().flatten() {
+                    if t.used.stamp_drawn(frame) {
+                        images::drawn_again(&t.key);
+                    }
+                }
+                if z_write || s_write || clear_z || clear_s {
+                    if let Some(d) = &depth {
+                        if d.used.stamp_drawn(frame) {
+                            images::drawn_again(&d.key);
+                        }
+                        // (The stencil's own order: depth-only draws leave it, `stencil_written_last`.)
+                        if s_write || clear_s {
+                            d.used.stamp_stencil();
+                        }
+                    }
                 }
                 // Fast clears (metadata writes), reloads and block copies of the
                 // attachments and textures.

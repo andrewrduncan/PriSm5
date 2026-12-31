@@ -23,9 +23,11 @@
 //!   (`fe2::word_ok`): what makes arming worth it. Async uffd write protection stays the
 //!   tracker underneath: an armed page's write, once allowed, also marks it written there.
 //!
-//! Held pages (`hold`, front end 2's C4) are not served: they need the host to suspend the
-//! faulting thread, and C4 stays off on Linux.
-use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
+//! - Held pages (`hold_by_host`, front end 2's C4) are no-access while their newest words lie in
+//!   video memory. The handler leaves a fault on one to the fault service, which has a thread of
+//!   its own wait for the release (`wait_released`); the faulting thread sleeps meanwhile and
+//!   then runs its access again. Nothing but a release or a mapping change opens a held page.
+use parking_lot::{Condvar, Mutex, ReentrantMutex, ReentrantMutexGuard};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
@@ -50,6 +52,8 @@ pub struct HeldRequest {
 
 struct Leaf {
     words: [AtomicU64; LEAF_WORDS],
+    /// The held ones of them (their armed bit stays set beside it).
+    held: [AtomicU64; LEAF_WORDS],
 }
 
 static L1_TABLE: [AtomicPtr<Leaf>; L1] = [const { AtomicPtr::new(std::ptr::null_mut()) }; L1];
@@ -120,7 +124,7 @@ fn bit(a: u64, create: bool) -> Option<(&'static AtomicU64, u64)> {
         if !create {
             return None;
         }
-        let fresh = Box::into_raw(Box::new(Leaf { words: [const { AtomicU64::new(0) }; LEAF_WORDS] }));
+        let fresh = Box::into_raw(Box::new(Leaf { words: [const { AtomicU64::new(0) }; LEAF_WORDS], held: [const { AtomicU64::new(0) }; LEAF_WORDS] }));
         leaf = match slot.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => fresh,
             Err(other) => {
@@ -132,6 +136,21 @@ fn bit(a: u64, create: bool) -> Option<(&'static AtomicU64, u64)> {
     let page = (a - crate::mem::GUEST_BASE) / PAGE % LEAF_PAGES;
     let leaf: &'static Leaf = unsafe { &*leaf };
     Some((&leaf.words[(page / 64) as usize], 1u64 << (page % 64)))
+}
+
+/// The word and mask of page `a`'s held bit, if its leaf exists (async-signal-safe).
+#[inline]
+fn held_bit(a: u64) -> Option<(&'static AtomicU64, u64)> {
+    if !in_range(a) {
+        return None;
+    }
+    let leaf = L1_TABLE[leaf_of(a)].load(Ordering::Acquire);
+    if leaf.is_null() {
+        return None;
+    }
+    let page = (a - crate::mem::GUEST_BASE) / PAGE % LEAF_PAGES;
+    let leaf: &'static Leaf = unsafe { &*leaf };
+    Some((&leaf.held[(page / 64) as usize], 1u64 << (page % 64)))
 }
 
 #[inline]
@@ -166,18 +185,75 @@ fn clear_bits(lo: u64, hi: u64) {
     }
 }
 
-pub fn page_held(_a: u64) -> bool {
-    false
+/// Pages held now.
+static HELD_PAGES: AtomicU64 = AtomicU64::new(0);
+/// Fault answers under way that make a page writable (`answering`).
+static ANSWERING: AtomicU64 = AtomicU64::new(0);
+/// Somebody serves the requests (`set_held_served`): nothing is held before.
+static HELD_SERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Faults on held pages not yet taken by the release thread, and its call.
+static REQUESTS: Mutex<Vec<HeldRequest>> = Mutex::new(Vec::new());
+static REQUESTED: Condvar = Condvar::new();
+/// The waits for a release: [page, the wait's number, released since]. (Told by the release itself:
+/// a page held again before its waiter woke looks as if it had never been released.)
+static WAITERS: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
+static RELEASED: Condvar = Condvar::new();
+/// Waits for a release: [count, total ns, longest ns]; holds given up because a fault answer
+/// was still under way, runs refused because a page of theirs was no longer armed.
+static HELD_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static HOLDS_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether page `a`'s newest words lie in video memory (async-signal-safe).
+#[inline]
+pub fn held(a: u64) -> bool {
+    HELD_PAGES.load(Ordering::SeqCst) != 0 && held_bit(a).is_some_and(|(w, m)| w.load(Ordering::SeqCst) & m != 0)
 }
-pub fn held(_a: u64) -> bool {
-    false
+pub fn page_held(a: u64) -> bool {
+    held(a)
 }
 pub fn held_pages() -> u64 {
-    0
+    HELD_PAGES.load(Ordering::Relaxed)
+}
+
+/// Runs `f`, which makes page `a` writable for a write fault, unless the page is held (None).
+/// A hold sets its bits first and waits for the answers under way: one that began before is
+/// over before the page is closed, one that begins later sees the bit. Async-signal-safe.
+#[inline]
+pub fn answering<T>(a: u64, f: impl FnOnce() -> T) -> Option<T> {
+    ANSWERING.fetch_add(1, Ordering::SeqCst);
+    let r = if held(a) { None } else { Some(f()) };
+    ANSWERING.fetch_sub(1, Ordering::SeqCst);
+    r
+}
+
+/// Clears the held bits of [lo, hi) and wakes the threads that wait for them.
+fn clear_held(lo: u64, hi: u64) {
+    if HELD_PAGES.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let mut n = 0;
+    let mut a = lo;
+    while a < hi {
+        let Some((w, m)) = held_bit(a) else {
+            a = leaf_end(a).min(hi);
+            continue;
+        };
+        n += (w.fetch_and(!m, Ordering::SeqCst) & m != 0) as u64;
+        a += PAGE;
+    }
+    if n != 0 {
+        HELD_PAGES.fetch_sub(n, Ordering::SeqCst);
+        for w in WAITERS.lock().iter_mut().filter(|w| (lo..hi).contains(&w.0)) {
+            w.2 = true;
+        }
+        RELEASED.notify_all();
+    }
 }
 pub fn splitting(_lo: u64, _hi: u64) {}
 pub fn set_held_answered() {}
-pub fn set_held_served(_on: bool) {}
+pub fn set_held_served(on: bool) {
+    HELD_SERVED.store(on, Ordering::Release);
+}
 pub fn set_word_mode() {}
 
 /// Holds off every other arm and disarm (re-entrant).
@@ -249,10 +325,60 @@ fn arm_as(base: u64, len: u64, prot: i32) -> Result<(), String> {
 }
 
 pub fn hold(_base: u64, _len: u64) -> Result<(), String> {
-    Err("held pages need the Windows host (C4 stays off on Linux)".into())
+    Err("unarmed pages are held only through the Windows host".into())
 }
+
+/// Holds `runs` (whole pages, armed): no-access from here on, each access waiting for the
+/// release. Per run: true held. A run with a page no longer armed is refused (a write came
+/// since the caller looked), and all of them when fault answers do not end within 1 ms.
 pub fn hold_by_host(runs: &[(u64, u64)]) -> Vec<bool> {
-    vec![false; runs.len()]
+    let mut out = vec![false; runs.len()];
+    if !on() || !HELD_SERVED.load(Ordering::Acquire) {
+        return out;
+    }
+    let _lock = arm_lock();
+    for (o, &(lo, hi)) in out.iter_mut().zip(runs) {
+        *o = lo < hi && lo % PAGE == 0 && hi % PAGE == 0 && (lo..hi).step_by(PAGE as usize).all(|a| is_armed(a) && !held(a));
+        if *o {
+            // (Counted before the bits are set: `held` asks the count first.)
+            HELD_PAGES.fetch_add((hi - lo) / PAGE, Ordering::SeqCst);
+            for a in (lo..hi).step_by(PAGE as usize) {
+                let (w, m) = held_bit(a).expect("an armed page has its leaf");
+                w.fetch_or(m, Ordering::SeqCst);
+            }
+        }
+    }
+    let t = std::time::Instant::now();
+    let mut quiet = true;
+    while ANSWERING.load(Ordering::SeqCst) != 0 {
+        if t.elapsed() > std::time::Duration::from_millis(1) {
+            quiet = false;
+            HOLDS_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    for (o, &(lo, hi)) in out.iter_mut().zip(runs) {
+        if !*o {
+            continue;
+        }
+        // (A write answered before the bits were seen: the page is writable, its words newer
+        // than video memory's. Not held.)
+        let armed = quiet && (lo..hi).step_by(PAGE as usize).all(is_armed);
+        if armed && mprotect(lo, hi - lo, libc::PROT_NONE) {
+            continue;
+        }
+        *o = false;
+        HOLDS_REFUSED[1].fetch_add(1, Ordering::Relaxed);
+        if armed {
+            // (It stops at the first hole, the pages before it closed: read-only again.)
+            for a in (lo..hi).step_by(PAGE as usize) {
+                mprotect(a, PAGE, libc::PROT_READ);
+            }
+        }
+        clear_held(lo, hi);
+    }
+    out
 }
 
 /// The end of the 128 MiB of guest space holding `a` (`leaf_events`' unit).
@@ -303,8 +429,13 @@ pub fn disarm(base: u64, len: u64) {
         if a >= hi {
             break;
         }
+        // (A held page stays held: whoever holds it puts its words back first.)
+        if held(a) {
+            a += PAGE;
+            continue;
+        }
         let mut e = a + PAGE;
-        while e < hi && is_armed(e) {
+        while e < hi && is_armed(e) && !held(e) {
             e += PAGE;
         }
         if mprotect(a, e - a, libc::PROT_READ | libc::PROT_WRITE) {
@@ -367,6 +498,7 @@ pub fn forget(base: u64, len: u64) {
     let hi = base.saturating_add(len).next_multiple_of(PAGE).min(crate::mem::GUEST_END);
     if lo < hi {
         clear_bits(lo, hi);
+        clear_held(lo, hi);
     }
 }
 
@@ -385,6 +517,10 @@ fn post(page: u64, write: bool, rip: u64) {
 /// fault posted. Async-signal-safe (atomics and one mprotect). False: not an armed page.
 fn answer(addr: u64, write: bool, rip: u64) -> bool {
     let page = addr & !(PAGE - 1);
+    answering(page, || answer_armed(page, write, rip)).unwrap_or(false)
+}
+
+fn answer_armed(page: u64, write: bool, rip: u64) -> bool {
     let Some((w, m)) = bit(page, false) else { return false };
     if w.load(Ordering::Acquire) & m == 0 {
         return false;
@@ -458,16 +594,88 @@ pub fn service_fault(addr: u64, write: bool, rip: u64) -> bool {
     ok
 }
 
-pub fn take_held(_out: &mut Vec<HeldRequest>) {}
-pub fn wait_held(_ms: u32) -> bool {
-    false
+/// Waits until page `addr` was released, whether or not it is held again by then, on a thread of the fault service for the one that
+/// touched it (outside signal context). False: it was not held.
+pub fn wait_released(addr: u64, write: bool, rip: u64) -> bool {
+    let page = addr & !(PAGE - 1);
+    if !held(page) {
+        return false;
+    }
+    let stamp = now_ns();
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let mut asked = None;
+    let mut g = WAITERS.lock();
+    // (`held` is asked under the lock: a release that comes after it finds this wait listed.)
+    g.push((page, number, false));
+    while held(page) && !g.iter().any(|w| w.1 == number && w.2) {
+        // (Asked again now and then: a release that failed leaves its pages held.)
+        if asked.is_none_or(|t: std::time::Instant| t.elapsed() > std::time::Duration::from_millis(250)) {
+            asked = Some(std::time::Instant::now());
+            REQUESTS.lock().push(HeldRequest { page, write, suspended: false, rip, tid: 0, stamp: stamp as i64 });
+            REQUESTED.notify_all();
+        }
+        RELEASED.wait_for(&mut g, std::time::Duration::from_millis(50));
+    }
+    g.retain(|w| w.1 != number);
+    drop(g);
+    let ns = now_ns().saturating_sub(stamp);
+    HELD_WAITS[0].fetch_add(1, Ordering::Relaxed);
+    HELD_WAITS[1].fetch_add(ns, Ordering::Relaxed);
+    HELD_WAITS[2].fetch_max(ns, Ordering::Relaxed);
+    true
 }
-pub fn release(_base: u64, _len: u64) -> Result<u64, String> {
-    Err("held pages need the Windows host".into())
+
+/// The faults on held pages since the last call.
+pub fn take_held(out: &mut Vec<HeldRequest>) {
+    out.append(&mut REQUESTS.lock());
 }
-pub fn released_bits(_base: u64, _len: u64) {}
-pub fn resume_waiter(_r: &HeldRequest) -> Result<u64, String> {
-    Err("held pages need the Windows host".into())
+/// Waits up to `ms` for such a fault; whether there is one.
+pub fn wait_held(ms: u32) -> bool {
+    let mut g = REQUESTS.lock();
+    if g.is_empty() {
+        REQUESTED.wait_for(&mut g, std::time::Duration::from_millis(ms as u64));
+    }
+    !g.is_empty()
+}
+
+/// The held pages of guest [base, base+len) have their newest words in guest memory (put there
+/// by the caller): read-write, then their bits cleared. The pages released.
+pub fn release(base: u64, len: u64) -> Result<u64, String> {
+    let _lock = arm_lock();
+    let lo = (base & !(PAGE - 1)).max(crate::mem::GUEST_BASE);
+    let hi = base.saturating_add(len).next_multiple_of(PAGE).min(crate::mem::GUEST_END);
+    let (mut a, mut n) = (lo, 0);
+    while a < hi {
+        if !held(a) {
+            a += PAGE;
+            continue;
+        }
+        let mut e = a + PAGE;
+        while e < hi && held(e) {
+            e += PAGE;
+        }
+        if !mprotect(a, e - a, libc::PROT_READ | libc::PROT_WRITE) {
+            return Err(format!("mprotect {a:#x}+{:#x}: {} (those pages stay held; {n} released)", e - a, std::io::Error::last_os_error()));
+        }
+        released_bits(a, e - a);
+        n += (e - a) / PAGE;
+        a = e;
+    }
+    Ok(n)
+}
+
+/// Held pages of guest [base, base+len) the caller made read-write itself (under `arm_lock`):
+/// their bits cleared, the waiting threads woken.
+pub fn released_bits(base: u64, len: u64) {
+    let (lo, hi) = (base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE).min(crate::mem::GUEST_END));
+    clear_bits(lo, hi);
+    clear_held(lo, hi);
+}
+
+/// Its thread wakes by itself once the page is no longer held: the wait until now (ns).
+pub fn resume_waiter(r: &HeldRequest) -> Result<u64, String> {
+    Ok(now_ns().saturating_sub(r.stamp as u64))
 }
 
 /// The faults answered since the last call: (page, a write, the faulting instruction); false
@@ -518,10 +726,215 @@ pub fn status() -> String {
         return "Linux page arming off (DS_LINUX_ARMING=0)".into();
     }
     let s = |i: usize| STATS[i].load(Ordering::Relaxed);
+    let w = HELD_WAITS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let held = if HELD_SERVED.load(Ordering::Relaxed) {
+        format!(
+            "; held pages {} now, {} waits for a release, {:.1} ms in all, {:.2} ms at most; holds given up {}, runs refused {}",
+            held_pages(), w[0], w[1] as f64 / 1e6, w[2] as f64 / 1e6, HOLDS_REFUSED[0].load(Ordering::Relaxed), HOLDS_REFUSED[1].load(Ordering::Relaxed)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "Linux page arming: {} armed pages now; {} arms, {} disarms, {} failures; faults answered {} in the handler, {} by the service ({} refused during remaps, waiting {:.1} ms in all, {:.2} ms at most; {} let through during remaps, outside their range); {} ring overflows",
+        "Linux page arming: {} armed pages now; {} arms, {} disarms, {} failures; faults answered {} in the handler, {} by the service ({} refused during remaps, waiting {:.1} ms in all, {:.2} ms at most; {} let through during remaps, outside their range); {} ring overflows{held}",
         s(S_ARMED_PAGES), s(S_ARMS), s(S_DISARMS), s(S_FAILED), s(F_SIGNAL), s(F_SERVICE), s(F_REFUSED),
         REFUSED_WAIT[1].load(Ordering::Relaxed) as f64 / 1e6, REFUSED_WAIT[2].load(Ordering::Relaxed) as f64 / 1e6,
         crate::gpu::resident::REMAP_OUTSIDE.load(Ordering::Relaxed), s(S_OVERFLOW)
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// Threads read and write pages while others are held and released over and over: no access
+    /// passes a held page, no write is lost, every waiting thread goes on. In a process of its
+    /// own (the fault handlers and the write watch are process-wide).
+    #[test]
+    fn a_held_page_keeps_its_threads_until_its_words_are_back() {
+        const NAME: &str = "hosted::tests::a_held_page_keeps_its_threads_until_its_words_are_back";
+        if std::env::var_os("PRISM5_HELD_TEST").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env("PRISM5_HELD_TEST", "1").env("DS_SECTIONS", "1").env("DS_RESIDENT", "0")
+                .env_remove("DS_LINUX_ARMING").env_remove("DS_LINUX_WRITE_WATCH")
+                .output().unwrap();
+            let said = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success(), "{said}");
+            assert!(said.contains("SKIP held pages") || said.contains("held pages: all parts done"), "the test did not run: {said}");
+            if said.contains("SKIP held pages") {
+                eprintln!("NOT TESTED, held pages: this place forbids the async write watch (userfaultfd)");
+            }
+            return;
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        crate::gpu::resident::init_linux_faults();
+        crate::platform::signals::ensure_installed().unwrap();
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        if !on() {
+            println!("SKIP held pages: no async write watch here");
+            return;
+        }
+        const PAGES: u64 = 8;
+        let a = crate::mem::MMAP_BASE + (192 << 20);
+        crate::mem::MEM.lock().map(a, PAGES * PAGE, crate::mem::VmaKind::Flexible, 3, 0, 0, "held-test").unwrap();
+        let at = |p: u64, i: u64| unsafe { &*(::platform::guestspace::host(a + p * PAGE + i * 8) as *const AtomicU64) };
+        for p in 0..PAGES {
+            at(p, 0).store(1, Ordering::SeqCst);
+        }
+        arm(a, PAGES * PAGE).unwrap();
+        assert_eq!(hold_by_host(&[(a, a + PAGE)]), [false], "nothing is held that nobody releases");
+        set_held_served(true);
+
+        // A disarm leaves a held page closed; a release opens it.
+        assert_eq!(hold_by_host(&[(a, a + 2 * PAGE), (a + 4 * PAGE, a + 5 * PAGE)]), [true, true]);
+        assert_eq!(held_pages(), 3);
+        disarm(a, PAGES * PAGE);
+        assert!(held(a) && held(a + PAGE) && held(a + 4 * PAGE) && !armed(a + 2 * PAGE));
+        assert_eq!(hold_by_host(&[(a + 2 * PAGE, a + 3 * PAGE)]), [false], "a page no longer armed is not held");
+        assert_eq!(release(a, PAGES * PAGE), Ok(3));
+        assert_eq!((held_pages(), at(0, 0).load(Ordering::SeqCst)), (0, 1));
+
+        // A held page's words are taken away and garbage put there, through the memory's second
+        // view, and come back at its release: a read that gets through sees the garbage, a write that does
+        // is overwritten.
+        let slot = crate::mem::bridge_aliases(a, a + PAGES * PAGE).unwrap();
+        let view = crate::sections::alias_of(a, slot);
+        let word = |p: u64, i: usize| unsafe { &*((view + p * PAGE + i as u64 * 8) as *const AtomicU64) };
+        const WORDS: usize = PAGE as usize / 8;
+        let away: [Mutex<Vec<u64>>; PAGES as usize] = [const { Mutex::new(Vec::new()) }; PAGES as usize];
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let holds = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            let server = s.spawn(|| {
+                let mut reqs = Vec::new();
+                while !stop.load(Ordering::SeqCst) || held_pages() != 0 {
+                    wait_held(1);
+                    take_held(&mut reqs);
+                    let ending = stop.load(Ordering::SeqCst);
+                    for p in 0..PAGES {
+                        if held(a + p * PAGE) && (ending || reqs.iter().any(|r| r.page == a + p * PAGE)) {
+                            std::thread::sleep(std::time::Duration::from_micros(50));
+                            let _lock = arm_lock();
+                            for (i, &x) in away[p as usize].lock().iter().enumerate() {
+                                word(p, i).store(x, Ordering::SeqCst);
+                            }
+                            release(a + p * PAGE, PAGE).unwrap();
+                        }
+                    }
+                    reqs.clear();
+                }
+            });
+            let holder = s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    // (Open for a moment, or a thread woken by a release always finds it closed.)
+                    std::thread::sleep(std::time::Duration::from_micros(500));
+                    for p in 0..PAGES {
+                        let _lock = arm_lock();
+                        let (lo, hi) = (a + p * PAGE, a + (p + 1) * PAGE);
+                        if held(lo) {
+                            continue;
+                        }
+                        let _ = arm(lo, PAGE);
+                        // (Taken away under the lock a release takes too.)
+                        if hold_by_host(&[(lo, hi)])[0] {
+                            *away[p as usize].lock() = (0..WORDS).map(|i| word(p, i).swap(!0, Ordering::SeqCst)).collect();
+                            holds.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+            let users: Vec<_> = (1..5u64)
+                .map(|i| {
+                    let (at, stop) = (&at, &stop);
+                    s.spawn(move || {
+                        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+                        let mut n = 0u64;
+                        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                        while std::time::Instant::now() < end && !stop.load(Ordering::SeqCst) {
+                            n += 1;
+                            for p in 0..PAGES {
+                                let w = at(p, i);
+                                assert_eq!(w.load(Ordering::SeqCst), n - 1, "page {p}: a write was lost");
+                                w.store(n, Ordering::SeqCst);
+                            }
+                        }
+                        n
+                    })
+                })
+                .collect();
+            let rounds: Vec<u64> = users.into_iter().map(|u| u.join().unwrap()).collect();
+            stop.store(true, Ordering::SeqCst);
+            holder.join().unwrap();
+            server.join().unwrap();
+            let waits = HELD_WAITS[0].load(Ordering::Relaxed);
+            assert!(waits > 100 && holds.load(Ordering::Relaxed) > 100 && rounds.iter().all(|&n| n > 10), "{waits} waits, rounds {rounds:?}");
+            for p in 0..PAGES {
+                for (i, &n) in rounds.iter().enumerate() {
+                    assert_eq!(at(p, i as u64 + 1).load(Ordering::SeqCst), n);
+                }
+            }
+            println!("held pages done: {} holds, rounds {rounds:?}; {}", holds.load(Ordering::Relaxed), status());
+        });
+
+        // A page held again at once after its release: its waiter knows of the release and asks
+        // anew, not only when it asks again by the clock (250 ms). (The waiter may also get through
+        // between the two: then another one, until 20 waited again.)
+        let (mut reqs, mut again, mut longest) = (Vec::new(), 0, std::time::Duration::ZERO);
+        for _ in 0..400 {
+            if again >= 20 {
+                break;
+            }
+            take_held(&mut reqs);
+            let _ = arm(a, PAGE);
+            assert_eq!(hold_by_host(&[(a, a + PAGE)]), [true]);
+            std::thread::scope(|s| {
+                let waiter = s.spawn(|| {
+                    let _stack = crate::platform::signals::SignalStack::new().unwrap();
+                    at(0, 0).load(Ordering::SeqCst)
+                });
+                let mut released = None;
+                while !waiter.is_finished() {
+                    if !wait_held(1) {
+                        assert!(released.is_none_or(|t: std::time::Instant| t.elapsed().as_secs() < 5), "no request for a page held again");
+                        continue;
+                    }
+                    take_held(&mut reqs);
+                    if let Some(t) = released {
+                        (again, longest) = (again + 1, longest.max(t.elapsed()));
+                    }
+                    let _lock = arm_lock();
+                    release(a, PAGE).unwrap();
+                    released = Some(std::time::Instant::now());
+                    if again < 20 {
+                        let _ = arm(a, PAGE);
+                        assert_eq!(hold_by_host(&[(a, a + PAGE)]), [true]);
+                    }
+                }
+                release(a, PAGE).unwrap();
+                assert_eq!(waiter.join().unwrap(), 1);
+            });
+        }
+        eprintln!("held again at once: {again} waits, the longest {longest:?}");
+        assert!(again >= 20 && longest.as_millis() < 200, "{again} waited again, the longest {longest:?}");
+        take_held(&mut reqs);
+
+        // A mapping change drops a hold: the thread that waits goes on.
+        arm(a, PAGE).unwrap();
+        assert_eq!(hold_by_host(&[(a, a + PAGE)]), [true]);
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let _stack = crate::platform::signals::SignalStack::new().unwrap();
+                at(0, 0).load(Ordering::SeqCst)
+            });
+            while !wait_held(100) {}
+            assert!(!waiter.is_finished());
+            assert!(mprotect(a, PAGE, libc::PROT_READ | libc::PROT_WRITE));
+            forget(a, PAGE);
+            assert_eq!(waiter.join().unwrap(), 1);
+        });
+        assert_eq!(held_pages(), 0);
+        crate::mem::MEM.lock().unmap_range(a, a + PAGES * PAGE);
+        println!("held pages: all parts done");
+    }
 }

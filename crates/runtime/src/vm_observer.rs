@@ -124,6 +124,10 @@ impl VmObserver for RuntimeVmObserver {
     }
 
     fn before_host_access(&self, base: u64, len: u64) {
+        // (Held pages here, before `mem::GUEST_READERS`: a release waits for the card, and every mapping
+        // change would wait with it. `prepare_kernel_io` only meets those held since.)
+        #[cfg(all(target_os = "linux", gpu_vulkan))]
+        crate::gpu::fe2::c4_release_sync(base, len, false);
         crate::gpu::resident::release_range(base, len);
     }
 

@@ -10,6 +10,11 @@
 //!
 //! Where `grows` says so a table that is full grows (`Learn::len`: 64 entries, 256, 1024), its
 //! programs translated anew; only the longest gives up entries for others.
+//!
+//! A table that its own size says fits one step longer is bound whole there and nothing of it is
+//! learned (`whole`): Ghost of Yōtei finds the visible parts of its land by the height map of each
+//! of some 90 pieces, one entry a piece, in one dispatch a frame. Those past the 63 bound read no
+//! height, so their land was found out of sight and left out.
 
 //!
 //! A title that writes each frame's descriptors into a ring reads them at a base its constants
@@ -248,9 +253,10 @@ fn grows_by(set: Option<&str>) -> bool {
 }
 
 /// Whether a learned spec serves a session where tables grow or not (`grows`): one with grown
-/// tables is no draw's where they do not. It stays in the store, for a session where they do.
-pub fn serves(learn: Learn, grows: bool) -> bool {
-    grows || learn.growth() == 0
+/// tables is no draw's where they do not, but for the first step where small ones are bound whole
+/// (`wholes`). It stays in the store, for a session where they do.
+pub fn serves(learn: Learn, grows: bool, wholes: bool) -> bool {
+    grows || learn.growth() <= wholes as u8
 }
 
 /// Learned specs passed over at their load because they do not serve this session (`serves`).
@@ -258,11 +264,33 @@ pub static PASSED: AtomicU64 = AtomicU64::new(0);
 
 /// `serves` for this session; one that does not is counted.
 pub fn serves_here(learn: Learn) -> bool {
-    let yes = serves(learn, grows());
+    let yes = serves(learn, grows(), super::tune::learn_tables() > 2);
     if !yes {
         PASSED.fetch_add(1, Ordering::Relaxed);
     }
     yes
+}
+
+/// The most entries a table bound whole has (`whole`): those of a table grown once.
+pub const WHOLE: u64 = (IMAGE_TABLE_LEN as u64) * 4 - 1;
+
+/// Descriptors the learned tables of one stage may have together to be bound whole: a draw has
+/// two stages, and both take them from the same pool.
+const TOGETHER_WHOLE: u32 = TOGETHER / 2;
+
+/// The offsets of all `entries` entries of a table read at offsets only the GPU knows, the k-th at
+/// `at(k)` and `width` bytes long (16 or 32: a T# of 4 or 8 words), of `room` bytes: where they are
+/// few enough to be bound at once, and `tables` such tables of a stage find room together. None:
+/// they are learned (`list`).
+pub fn whole(entries: u64, tables: u32, room: u64, width: u32, at: impl Fn(u64) -> Option<u32>) -> Option<Vec<u32>> {
+    let fits = entries <= WHOLE && tables * Learn::Tables(1).len() <= TOGETHER_WHOLE;
+    fits.then(|| (0..entries).filter_map(at).filter(|&o| o as u64 + width as u64 <= room).collect())
+}
+
+/// Learned tables a program has.
+pub fn tables_of(plan: &rdna::analysis::Plan) -> u32 {
+    let of = |l: Learn| (0..plan.resources.len()).filter(|&r| rdna::translate::learned_table(plan, r, l)).count() as u32;
+    of(Learn::Tables(0)).max(of(Learn::Pools(0)))
 }
 
 /// How often the learned tables of a program may grow (0 where they do not: `grows`).
@@ -270,8 +298,7 @@ pub fn most_growth(plan: &rdna::analysis::Plan) -> u8 {
     if !grows() {
         return 0;
     }
-    let of = |l: Learn| (0..plan.resources.len()).filter(|&r| rdna::translate::learned_table(plan, r, l)).count() as u32;
-    let tables = of(Learn::Tables(0)).max(of(Learn::Pools(0)));
+    let tables = tables_of(plan);
     (0..=Learn::MOST).rev().find(|&g| tables * Learn::Tables(g).len() <= TOGETHER).unwrap_or(0)
 }
 
@@ -430,11 +457,52 @@ mod tests {
     fn tables_grow_only_where_asked() {
         assert_eq!([None, Some("0"), Some("1")].map(grows_by), [false, false, true]);
         for l in [Learn::No, Learn::Tables(0), Learn::Pools(0)] {
-            assert!(serves(l, false) && serves(l, true));
+            assert!([false, true].iter().all(|&w| serves(l, false, w) && serves(l, true, w)));
         }
         for l in [Learn::Tables(1), Learn::Tables(2), Learn::Pools(1)] {
-            assert!(!serves(l, false) && serves(l, true));
+            assert!(!serves(l, false, false) && serves(l, true, false));
+            assert_eq!(serves(l, false, true), l.growth() == 1);
         }
+    }
+
+    /// A table is bound whole where all its entries fit one step longer, with the program's others:
+    /// none is left out, and those before the first a load reaches or past the end have no offset.
+    #[test]
+    fn a_small_table_is_bound_whole() {
+        let at = |k: u64| (k > 0).then(|| (k as u32 - 1) * 440);
+        let all = whole(93, 1, 92 * 440, 32, at).unwrap();
+        assert_eq!((all.len(), all[0], all[91]), (92, 0, 91 * 440));
+        assert!(all.len() > KEPT);
+        assert_eq!(whole(93, 1, 90 * 440, 32, at).unwrap().len(), 90);
+        assert!(whole(WHOLE + 1, 1, 1 << 20, 32, at).is_none());
+    }
+
+    /// The last entry counts where all of it lies in the table, 16 or 32 bytes long, and no byte
+    /// less; packed entries and those with other data between.
+    #[test]
+    fn the_last_entry_of_a_small_table_is_bound() {
+        for n in [1, 63, 64, 93, WHOLE] {
+            for width in [16u32, 32] {
+                for stride in [width, 440] {
+                    let at = |k: u64| Some(k as u32 * stride);
+                    let room = (n - 1) * stride as u64 + width as u64;
+                    let all = whole(n, 1, room, width, at).unwrap();
+                    assert_eq!((all.len() as u64, all.last().copied()), (n, at(n - 1)), "{n} of {width} bytes, {stride} apart");
+                    assert_eq!(whole(n, 1, room - 1, width, at).unwrap().len() as u64, n - 1);
+                }
+            }
+        }
+    }
+
+    /// Two stages that both bind as many whole tables as they may fit one descriptor pool, with
+    /// room left for what else they bind; one table more, and a stage's are learned.
+    #[test]
+    fn whole_tables_of_both_stages_fit_a_pool() {
+        let at = |k: u64| Some(k as u32 * 32);
+        let most = (1..100).rev().find(|&t| whole(93, t, 1 << 20, 32, at).is_some()).unwrap();
+        let (one, pool) = (most * Learn::Tables(1).len(), super::super::exec::sampled_images_a_pool());
+        assert!(most >= 8 && whole(93, most + 1, 1 << 20, 32, at).is_none());
+        assert!(2 * one + 2048 <= pool, "{one} a stage, {pool} a pool");
     }
 
     /// A full table grows as often as it may, at once, and turns over only at its longest; entries
