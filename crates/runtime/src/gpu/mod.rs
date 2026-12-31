@@ -393,6 +393,8 @@ pub mod tune {
         Tunable { name: "own_in_place", env: "DS_OWN_IN_PLACE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "seen_raw", env: "DS_SEEN_RAW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "key_list_room", env: "DS_KEY_LIST_ROOM", default: 4096, value: AtomicU64::new(UNSET) },
+        Tunable { name: "moves_beside_copies", env: "DS_MOVES_BESIDE_COPIES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "mirror_cold_secs", env: "DS_MIRROR_COLD_SECS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1816,6 +1818,22 @@ pub mod tune {
     pub fn whole_runs() -> u64 {
         get(WHOLE_RUNS)
     }
+    const MOVES_BESIDE_COPIES: usize = 335;
+    /// Textures are moved between image slabs (`empty_slabs`) and back from system memory
+    /// (`textures_back`, `room_textures`) also on a card with a copy queue of its own, as AMD's
+    /// has in Windows. 0 (the default until a game has run with it): there none of them moves. Live.
+    #[inline]
+    pub fn moves_beside_copies() -> bool {
+        get(MOVES_BESIDE_COPIES) != 0
+    }
+    const MIRROR_COLD_SECS: usize = 336;
+    /// A mirror word also counts as cold after this many seconds without a placement, when that is
+    /// less than `mirror_cold`'s flips: those are one minute at 60 flips a second and five and a
+    /// half at 11. 0 (the default until a game has run with it): by flips alone. Live.
+    #[inline]
+    pub fn mirror_cold_secs() -> u64 {
+        get(MIRROR_COLD_SECS)
+    }
     const KEY_LIST_ROOM: usize = 334;
     /// How many stages' lists of image keys a thread keeps (`images::stage_keys`) before it forgets
     /// all of them; 0: 512, as before. Live.
@@ -2240,6 +2258,8 @@ pub mod tune {
         assert_eq!(ALL[LINEAR_MEMORY].name, "linear_memory");
         assert_eq!(ALL[SEEN_RAW].name, "seen_raw");
         assert_eq!(ALL[KEY_LIST_ROOM].name, "key_list_room");
+        assert_eq!(ALL[MOVES_BESIDE_COPIES].name, "moves_beside_copies");
+        assert_eq!(ALL[MIRROR_COLD_SECS].name, "mirror_cold_secs");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
