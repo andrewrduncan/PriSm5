@@ -519,25 +519,14 @@ pub struct Translated {
     /// DS_WAVEMASK keys translations by it): the per-thread lookup by a fast
     /// hash compares it.
     pub spec: Spec,
-    /// `DS_SPIRV_PACKED`: `out.spirv` deflated (`out.spirv` is then empty); read through `spirv`.
-    packed: Option<Arc<[u8]>>,
+    /// `DS_SPIRV_PACKED`: `out.spirv` deflated (`out.spirv` is then empty), or in the translation
+    /// store alone; read through `code`.
+    kept: code::Kept,
     /// The SPIR-V's length in words (`out.spirv`'s, or the packed module's).
     spirv_words: usize,
 }
 
 impl Translated {
-    /// The SPIR-V module, the very words translated (inflated when kept packed).
-    pub fn spirv(&self) -> std::borrow::Cow<'_, [u32]> {
-        match &self.packed {
-            None => std::borrow::Cow::Borrowed(&self.out.spirv),
-            Some(z) => {
-                let b = miniz_oxide::inflate::decompress_to_vec(z).expect("packed SPIR-V inflates");
-                SPIRV_INFLATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                std::borrow::Cow::Owned(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
-            }
-        }
-    }
-
     /// Its length in words.
     pub fn spirv_len(&self) -> usize {
         self.spirv_words
@@ -547,7 +536,7 @@ impl Translated {
     pub fn set_spirv(&mut self, words: Vec<u32>) {
         self.spirv_words = words.len();
         self.out.spirv = words;
-        self.packed = None;
+        self.kept = code::Kept::new(None);
     }
 }
 
@@ -4011,6 +4000,9 @@ thread_local! {
     /// memos of `single_format` hold while it stands (`lean::prepare`).
     static FMT_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+
+#[path = "shaders_code.rs"]
+pub(crate) mod code;
 
 #[path = "shaders_lean.rs"]
 mod lean;
@@ -9609,7 +9601,7 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     if unbound {
         note_unbound(program_hash, insts, plan);
     }
-    Translated { program_hash, binding_facts, #[cfg(gpu_metal)] vsharp_candidates, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, writes_unbound: unbound, spec: key_spec, packed, spirv_words }
+    Translated { program_hash, binding_facts, #[cfg(gpu_metal)] vsharp_candidates, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, writes_unbound: unbound, spec: key_spec, kept: code::Kept::new(packed), spirv_words }
 }
 
 /// Programs with 64-bit atomics the device has no instruction for (`Translated::atomic64_fallbacks`),

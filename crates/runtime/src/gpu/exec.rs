@@ -7273,7 +7273,7 @@ fn compute_pipe_create(tr: &std::sync::Arc<super::shaders::Translated>, addr: u6
     created.set(true);
     let t0 = std::time::Instant::now();
     let temporary = std::cell::Cell::new(None);
-    let pipe = build_compute_pipeline(&tr.out, &tr.spirv(), push_mode, Some(key), Some(tr.program_hash), fastpipe::enabled().then_some(&temporary))?;
+    let pipe = build_compute_pipeline(&tr.out, &tr.code()?, push_mode, Some(key), Some(tr.program_hash), fastpipe::enabled().then_some(&temporary))?;
     let foreground = t0.elapsed();
     super::compile::note_program(addr);
     super::precompile::note_compute_pipeline(addr, tr);
@@ -7600,7 +7600,7 @@ pub(super) static FORCE_NONCE: std::sync::atomic::AtomicBool = std::sync::atomic
 /// pipeline cache (`--compile-bench`): how long its creation took.
 pub(super) fn bench_compute_pipeline(tr: &super::shaders::Translated) -> Result<std::time::Duration, String> {
     let t = std::time::Instant::now();
-    let pipe = compute_pipeline(&tr.out, &tr.spirv(), push_fits_tr(tr), None, Some(tr.program_hash))?;
+    let pipe = compute_pipeline(&tr.out, &tr.code()?, push_fits_tr(tr), None, Some(tr.program_hash))?;
     let d = t.elapsed();
     super::pstats::report(pipe.pipeline, &format!("compile bench {:#018x}", tr.key));
     {
@@ -7616,7 +7616,7 @@ pub(super) fn bench_compute_pipeline(tr: &super::shaders::Translated) -> Result<
 /// `DS_CB_MEMTEST`): pipeline, layout and set layout.
 pub(super) fn store_compute_pipeline_parts(tr: &super::shaders::Translated) -> Result<(hal::Pipeline, hal::PipelineLayout, hal::BindLayout), String> {
     let push_mode = push_fits_tr(tr);
-    let pipe = compute_pipeline(&tr.out, &tr.spirv(), push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
+    let pipe = compute_pipeline(&tr.out, &tr.code()?, push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
     Ok((pipe.pipeline, pipe.layout, pipe.set_layout))
 }
 
@@ -7636,7 +7636,7 @@ pub(super) fn destroy_pipeline_parts(p: (hal::Pipeline, hal::PipelineLayout, hal
 pub(super) fn store_compute_pipeline(tr: &super::shaders::Translated) -> Result<std::time::Duration, String> {
     let push_mode = push_fits_tr(tr);
     let t = std::time::Instant::now();
-    let pipe = compute_pipeline(&tr.out, &tr.spirv(), push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
+    let pipe = compute_pipeline(&tr.out, &tr.code()?, push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
     let d = t.elapsed();
     {
         hal::destroy_pipeline(pipe.pipeline);
@@ -36458,6 +36458,7 @@ pub fn status() -> String {
         + &super::defer::status()
         + &super::pcache::status()
         + &super::trcache::status()
+        + &super::shaders::code::status()
         + &unpublished_line()
         + &super::images::scrub_status()
         + &super::images::stream_status()
