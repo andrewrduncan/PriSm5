@@ -16266,6 +16266,115 @@ pub(crate) mod tests {
         assert_eq!(mins, 1, "{:?}", out.warnings);
     }
 
+    /// The reduction can be observable, rather than only choosing list traversal order.
+    #[test]
+    #[ignore = "known: no proof yet that a reduction only walks a list (vs_reductions_own, issue to come)"]
+    fn a_vertex_minimum_over_other_vertices_reaches_the_position() {
+        use crate::asm::{Asm, Src::*};
+        let mut prefix = Asm::new();
+        prefix.sop1("s_mov_b32", 73, I(-1));
+        prefix.sop1("s_mov_b32", 80, I(-1));
+        // stage_inputs supplies VertexIndex in v5. All lanes contribute their own index.
+        prefix.vop1("v_mov_b32", 76, V(5));
+        let mut base = prefix.words();
+        base.extend_from_slice(&crate::wavered::tests::MIN32[..22]);
+
+        // Independently run the console reduction with vertex indices 0..31 as input.
+        // The compute interpreter initializes v0 with the lane index; seed vertex input v5.
+        let mut seed = Asm::new();
+        seed.vop1("v_mov_b32", 5, V(0));
+        let reference: Vec<_> = seed.words().into_iter().chain(base.iter().copied())
+            .chain([0xbf810000]).collect();
+        let reference = crate::decode_program(&reference).unwrap();
+        struct NoMem;
+        impl crate::emu::Env for NoMem {
+            fn read(&mut self, _: u64, _: &mut [u8]) -> bool { false }
+            fn write(&mut self, _: u64, _: &[u8]) { panic!("no memory operation expected") }
+            fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> { None }
+            fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+        }
+        let mut env = NoMem;
+        let launch = crate::emu::Launch { wave64: false, local_size: [32, 1, 1], rsrc2: 0,
+            user: vec![], group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base: 0,
+            float_mode: 0xC0, probe: None };
+        let last = std::cell::Cell::new((u32::MAX, u32::MAX));
+        let mut group = crate::emu::Group::new(&reference, &mut env, launch);
+        group.trace = Some(Box::new(|_, _, regs, values| last.set((regs[74], values[76][31]))));
+        group.run(1000).unwrap();
+        drop(group);
+        assert_eq!(last.get(), (0, 31), "whole-wave minimum 0 differs from lane31's own31");
+
+        // The minimum is the exported position's X, so another lane's minimum matters.
+        let mut result = Asm::new();
+        result.vop1("v_mov_b32", 0, S(74));
+        result.vop1("v_cvt_f32_u32", 0, V(0));
+        result.vop1("v_mov_b32", 1, I(0));
+        result.vop1("v_mov_b32", 2, I(0));
+        result.vop1("v_mov_b32", 3, L(0x3f800000));
+        base.extend(result.words());
+        base.extend([0xf80008cf, 0x03020100, 0xbf810000]);
+        let code = crate::decode_program(&base).unwrap();
+        let sections = crate::wavered::find(&code, false);
+        assert_eq!(sections.len(), 1);
+        assert!(crate::wavered::partials_dead(&code, &sections[0]));
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([32, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.user_sgprs = 8;
+        spec.user_base = 8;
+        spec.wave64 = false;
+        VS_FIRST_LANE_TEST.with(|c| c.set(Some(true)));
+        VS_REDUCTIONS_TEST.with(|c| c.set(Some(true)));
+        let out = translate(&code, &plan, &spec);
+        VS_FIRST_LANE_TEST.with(|c| c.set(None));
+        VS_REDUCTIONS_TEST.with(|c| c.set(None));
+        let out = out.unwrap();
+        spirv_val(&out.spirv).unwrap();
+        eprintln!("observable vertex minimum: console=0, lane31 input=31; warnings={:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w.contains("whole-wave reduction(s) as the lane's own value")),
+            "a minimum over other vertex indices escapes into position, no uniformity/use proof");
+    }
+
+    /// `DS_VS_REDUCTIONS`, whom it would touch: the vertex programs of the games' stores
+    /// (`DS_COUNT_CODES`: a folder with a `<game>.code` each, as `shader-specs.code`) in which a
+    /// whole-wave reduction is recognised, by wave size.
+    #[test]
+    #[ignore = "a count; needs the games' shader stores"]
+    fn count_vertex_reductions() {
+        let dir = std::env::var("DS_COUNT_CODES").unwrap_or("/target/vertex-codes".into());
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).collect();
+        files.sort();
+        assert!(!files.is_empty());
+        for f in files {
+            let raw = std::fs::read(&f).unwrap();
+            let game = f.file_stem().unwrap().to_string_lossy().into_owned();
+            let (mut at, mut n, mut bad, mut mesh, mut lanes, mut hits) = (0, 0, 0, 0, 0, 0);
+            while at + 12 <= raw.len() {
+                let hash = u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+                let len = 4 * u32::from_le_bytes(raw[at + 8..at + 12].try_into().unwrap()) as usize;
+                let words: Vec<u32> = raw[at + 12..at + 12 + len].chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+                at += 12 + len;
+                n += 1;
+                let Ok(code) = crate::decode_program(&words) else {
+                    bad += 1;
+                    continue;
+                };
+                let prims = mesh::makes_primitives(&code);
+                mesh += prims as u32;
+                lanes += code.iter().any(|i| matches!(i.base_name(), Some("v_readlane_b32" | "v_permlanex16_b32" | "v_permlane16_b32")) || matches!(i.ext, crate::Ext::Dpp16(_))) as u32;
+                for wave64 in [false, true] {
+                    let all = crate::wavered::find(&code, wave64);
+                    let taken: Vec<_> = all.iter().filter(|s| crate::wavered::partials_dead(&code, s) && result_scc_ok(&code, s)).collect();
+                    if !all.is_empty() {
+                        hits += 1;
+                        println!("COUNT HIT {game} {hash:016x} wave {} instructions {} own primitives {prims}: found {}, taken {:?}", if wave64 { 64 } else { 32 }, code.len(), all.len(), taken.iter().map(|s| (s.op, format!("{:#x}", code[s.result].pc))).collect::<Vec<_>>());
+                    }
+                }
+            }
+            println!("COUNT {game}: {n} vertex programs, {bad} not decoded, {mesh} making primitives, {lanes} with cross-lane steps, {hits} hits");
+        }
+    }
+
     /// A vertex stage's whole-wave minimum is the lane's own value, as its first-lane reads: no
     /// subgroup operation, no lane read. With `DS_VS_FIRST_LANE=subgroup`: the subgroup's.
     #[test]
