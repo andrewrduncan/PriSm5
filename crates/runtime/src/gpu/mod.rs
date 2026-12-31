@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 348] = [
+    static ALL: [Tunable; 349] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -406,6 +406,7 @@ pub mod tune {
         Tunable { name: "pause_direct", env: "DS_PAUSE_DIRECT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_sample", env: "DS_FIRST_SAMPLE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "picked_null", env: "DS_PICKED_NULL", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "first_feeds", env: "DS_FIRST_FEEDS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1969,6 +1970,15 @@ pub mod tune {
     const LABEL_MERGES: usize = 342;
     const STENCIL_SIDES: usize = 343;
     const PICKED_NULL: usize = 347;
+    const FIRST_FEEDS: usize = 348;
+
+    /// The first store of GPU work through a view of a depth or stencil plane finds the surface's
+    /// contents in it too (`Images::depth_first_feed`). 0: that view starts out as guest memory has
+    /// it, and what the program does not write goes back to the surface so. Live.
+    #[inline]
+    pub fn first_feeds() -> bool {
+        get(FIRST_FEEDS) != 0
+    }
 
     /// A stencil write of a draw, clear or copy expires what lookups remember of the colour view of
     /// its plane, and a write to that view what they remember of the stencil
@@ -2410,6 +2420,7 @@ pub mod tune {
         assert_eq!(ALL[LABEL_MERGES].name, "label_merges");
         assert_eq!(ALL[STENCIL_SIDES].name, "stencil_sides");
         assert_eq!(ALL[PICKED_NULL].name, "picked_null");
+        assert_eq!(ALL[FIRST_FEEDS].name, "first_feeds");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

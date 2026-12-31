@@ -3320,6 +3320,10 @@ pub fn depth_copies_possible(keys: &[ImageKey]) -> bool {
     flags.iter().any(|&f| f)
 }
 
+/// Views of depth and stencil planes given the surface's contents before the first store through
+/// them (`Images::make_first_feed`).
+pub static FIRST_FEEDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A depth image's depth plane to refresh from the color image GPU work
 /// stored it through (`Images::take_depth_copies`).
 pub struct DepthCopy {
@@ -19782,6 +19786,35 @@ impl Images {
     /// clear of unknown value after the view's writes is those shaders' own update of the HTILE.
     /// The copy, and whether a clear is to be made first.
     pub fn depth_copy_back(&self, feed: &ImageKey) -> Option<(DepthCopy, bool)> {
+        self.depth_copy_back_as(feed, false)
+    }
+
+    /// Whether GPU work is about to store through `feed`, a view of a depth or stencil plane, for
+    /// the first time: its image is not made yet, or holds an upload of guest memory, where a
+    /// rendered surface's contents never went. The view must take the surface's contents then
+    /// (`make_first_feed`): Ghost of Yotei stores to its depth buffer by compute in mid frame, and
+    /// in the first frame at another size every draw before that was lost (2026-12-31).
+    pub fn depth_first_feed(&self, feed: &ImageKey) -> bool {
+        super::tune::first_feeds()
+            && !feed.ty3d
+            && matches!(feed.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM | hal::Format::R8_UINT)
+            && self.map.get(feed).is_none_or(|i| !i.gpu_written)
+            && self.depth_alias(feed).is_some()
+    }
+
+    /// Makes the image of `feed` (T# `t`) for that first store, and says the copy it must take and
+    /// whether a clear is to be made first (as `depth_copy_back`).
+    pub fn make_first_feed(&mut self, t: &Tsharp, feed: &ImageKey) -> Result<Option<(DepthCopy, bool)>, String> {
+        self.view_as(t, true, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), None)?;
+        let n = FIRST_FEEDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 64 {
+            crate::info!("images: {:#x} {}x{} {:?}: first store through this view of a depth surface's plane, its contents copied in ({n} so far)", feed.base, feed.width, feed.height, feed.format);
+        }
+        Ok(if feed.format == hal::Format::R8_UINT { self.stencil_copy_back_as(feed, true) } else { self.depth_copy_back_as(feed, true) })
+    }
+
+    /// `depth_copy_back`; `first`: whatever the view's stores (`make_first_feed`).
+    fn depth_copy_back_as(&self, feed: &ImageKey, first: bool) -> Option<(DepthCopy, bool)> {
         if feed.ty3d || !matches!(feed.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) {
             return None;
         }
@@ -19793,10 +19826,10 @@ impl Images {
             .flatten()
             .filter_map(|k| self.map.get(k))
             .filter(|i| i.gpu_written && !i.key.ty3d && depth_feed_format(&i.key) == Some(feed.format) && i.key.width == feed.width && i.key.height == feed.height)
-            .max_by_key(|i| i.block_gen)?;
+            .max_by_key(|i| if first { (i.used.order(), 0) } else { (0, i.block_gen) })?;
         let pending = self.pending_clears.get(&d.key);
         let known = pending.is_some_and(|p| p.1.is_some());
-        if f.write_gen > d.block_gen && !known {
+        if !first && f.write_gen > d.block_gen && !known {
             return None;
         }
         let copy = DepthCopy { key: d.key, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: d.key.layers.min(feed.layers).max(1), only: LayerSet::ALL, texel: if feed.format == hal::Format::R32_SFLOAT { 4 } else { 2 }, convert: feed.format == hal::Format::R16_UNORM && d.key.format == hal::Format::D32_SFLOAT_S8_UINT, seq: f.write_gen, stencil: None };
@@ -19810,6 +19843,11 @@ impl Images {
     /// view's last stores, or a clear of known value waits for it. The class pass reads the
     /// stencil through the view it stores to; the copy and whether a clear is to be made first.
     pub fn stencil_copy_back(&self, feed: &ImageKey) -> Option<(DepthCopy, bool)> {
+        self.stencil_copy_back_as(feed, false)
+    }
+
+    /// `stencil_copy_back`; `first`: whatever the view's stores (`make_first_feed`).
+    fn stencil_copy_back_as(&self, feed: &ImageKey, first: bool) -> Option<(DepthCopy, bool)> {
         if feed.ty3d || feed.format != hal::Format::R8_UINT || self.stencil_of.is_empty() || !super::tune::depth_views() {
             return None;
         }
@@ -19818,7 +19856,7 @@ impl Images {
         let d = self.map.get(&dk)?;
         let pending = self.pending_clears.get(&dk);
         let known = pending.is_some_and(|p| p.1.is_some());
-        if !self.stencil_written_last(&dk, feed) && !known {
+        if !first && !self.stencil_written_last(&dk, feed) && !known {
             return None;
         }
         let copy = DepthCopy { key: dk, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: dk.layers.min(feed.layers).max(1), only: LayerSet::ALL, texel: 1, convert: false, seq: f.write_gen, stencil: Some(feed.base) };
@@ -27280,6 +27318,71 @@ mod promote_tests {
             assert_eq!(read(&mut exec), [0.2, 0.1, 0.6, 0.75, 0.5, 0.5]);
         }
         assert!(super::super::tune::set("depth_layers", 1));
+    }
+
+    /// The first store through a view of a depth plane finds the surface's depth in the view's new
+    /// image, and what it leaves alone comes back to the surface as it was. (`tune first_feeds` 0:
+    /// the view has guest memory's zeros, and the surface takes those.)
+    #[test]
+    #[cfg(gpu_vulkan)]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn the_first_store_through_a_view_of_depth_finds_the_surfaces_depth() {
+        const W: u32 = 256;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let n = (W * W) as usize;
+        let (buf, _mem, ptr) = hal::host_buffer((n * 4) as u64, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
+        let host = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, n) };
+        let region = |aspect_mask| hal::BufferImageCopy {
+            buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: W, height: W, depth: 1 },
+        };
+        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        let mut exec = super::super::exec::Exec::new("gpu-gfx").unwrap();
+        for (on, base) in [(0, crate::mem::GUEST_BASE + 0x1400_0000), (1, crate::mem::GUEST_BASE + 0x1600_0000)] {
+            assert!(super::super::tune::set("first_feeds", on));
+            let mut t = Tsharp::decode(&[0; 8]);
+            (t.base, t.format, t.ty, t.width, t.height, t.sw_mode, t.dst_sel) = (base, 22, 9, W, W, 24, 0xfac);
+            let len = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+            crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "first feed test").unwrap();
+            let depth = target(&Surface {
+                base, format: hal::Format::D32_SFLOAT, width: W, height: W, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
+                planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0, 1 << 31], samples: 1,
+            }).unwrap();
+            host.fill(0.5);
+            with(|im| im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.copy_buffer_to_image(buf, depth.image, hal::Layout::General, &[region(hal::Aspects::DEPTH)]);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+            }));
+            let feed = Images::key_of(&t).unwrap();
+            exec.sync_depth_feed(&t, &feed);
+            assert!(!exec.stopped);
+            // (The dispatch's own binding, after it: a store that touches nothing.)
+            let view = with(|im| im.view_as(&t, true, 1, None).unwrap().1);
+            exec.flush_for("first feed test");
+            let mut read = |image, aspect| {
+                with(|im| im.one_shot(|cmd| {
+                    let cmd = hal::Cmd::raw(cmd);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                    cmd.copy_image_to_buffer(image, hal::Layout::General, buf, &[region(aspect)]);
+                    cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+                }));
+                let got = unsafe { std::slice::from_raw_parts(ptr as *const f32, n) };
+                assert!(got.iter().all(|v| *v == got[0]), "one value");
+                got[0]
+            };
+            let want = if on == 1 { 0.5 } else { 0.0 };
+            assert_eq!(read(view, hal::Aspects::COLOR), want, "the view, first_feeds {on}");
+            exec.sync_depth_views(&[depth.key]);
+            exec.flush_for("first feed test");
+            assert_eq!(read(depth.image, hal::Aspects::DEPTH), want, "the surface after it, first_feeds {on}");
+            assert!(!with(|im| im.depth_first_feed(&feed)), "only the first");
+        }
+        assert!(super::super::tune::set("first_feeds", 1));
     }
 
     #[test]
