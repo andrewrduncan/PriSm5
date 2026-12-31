@@ -19,9 +19,11 @@ use std::sync::Arc;
 
 /// Seconds a module stays in memory after a build last asked for it.
 const REST: u32 = 60;
-/// Modules read back at most in one round, and the seconds between rounds.
+/// Modules read back at most in one round, and the seconds between rounds. (With 5 s between them
+/// GTA VI's 3,169 modules took until 303 s of its start to go, and Windows' memory was shortest at
+/// 68 s: 2026-12-31.)
 const ROUND: usize = 64;
-const EVERY: u64 = 5;
+const EVERY: u64 = 1;
 
 /// [modules let go, their packed bytes, files read back that did not hold the module, modules read
 /// for a pipeline, ns, the longest ns, of them on recording threads, ns, their longest ns, files
