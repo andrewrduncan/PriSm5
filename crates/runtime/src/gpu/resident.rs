@@ -2445,6 +2445,9 @@ fn slots_go_behind_the_block_whole() {
 /// The places there are (bytes): what arrays by place cover. (The span's size: in the small
 /// block the places end earlier, at `rdna::translate::block_zero`.)
 pub const PLACES: u64 = MIRROR_END - MIRROR_BASE;
+/// From here to the span's end nothing of the title's is placed: the mirror's self-tests use the
+/// last pages.
+pub const TESTS_FROM: u64 = MIRROR_END - (1 << 30);
 
 /// The parts of guest [lo, hi) the mirror holds, in order, each in one piece in the mirror (its
 /// places follow on as its addresses do): at most one in the whole span, two in the small block's

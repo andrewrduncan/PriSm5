@@ -68,7 +68,8 @@ pub fn made_for(lo: u64, len: u64) {
     if WINDOW.get().is_some() {
         return;
     }
-    let taken: Vec<(u64, u64)> = st.vmas_over(MIRROR_BASE, MIRROR_END).map(|v| (v.start, v.end())).collect();
+    // (Nor the pages of the mirror's self-tests, which may run after this.)
+    let taken: Vec<(u64, u64)> = st.vmas_over(MIRROR_BASE, MIRROR_END).map(|v| (v.start, v.end())).chain([(super::resident::TESTS_FROM, MIRROR_END)]).collect();
     let cold = |a: u64, b: u64| super::fe2::never_known(a, b) && super::pagetable::never_mapped(a, b);
     let Some(w) = cold_window(lo, lo + len, taken, cold) else {
         crate::info!("gpu: no places of the mirror free for the block at {lo:#x}+{len:#x}");

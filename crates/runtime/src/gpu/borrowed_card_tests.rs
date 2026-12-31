@@ -125,6 +125,7 @@ fn a_program_loads_by_address_what_the_card_wrote_in_a_window() {
     assert_eq!(borrowed::get().is_some(), windowed);
     if windowed {
         assert!(pagetable::open_borrowed(a, SIZE) && fe2::in_span(a, SIZE));
+        assert!(borrowed::get().unwrap().borrowed().1 <= resident::TESTS_FROM, "not the self-tests' pages");
     }
     let (write, read) = (writer(), reader());
     let pointer = copy(&[a as u32, (a >> 32) as u32], "window fixture pointer");

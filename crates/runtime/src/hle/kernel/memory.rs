@@ -129,7 +129,7 @@ fn mirrored_place(st: &MemState, hint: u64, len: u64, align: u64) -> Option<u64>
         return None;
     }
     // (The mirror's last GiB stays free: its self-tests use its last pages.)
-    st.find_free(0x12_0000_0000, mem::align_up(len, PAGE), align.max(2 << 20), MIRROR_END - (1 << 30))
+    st.find_free(0x12_0000_0000, mem::align_up(len, PAGE), align.max(2 << 20), crate::gpu::resident::TESTS_FROM)
 }
 
 /// The name of the ranges sceKernelReserveVirtualRange reserves.
