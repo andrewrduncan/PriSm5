@@ -19076,7 +19076,7 @@ fn place_census_line() -> String {
 }
 
 thread_local! {
-    static PLACE_MEMO_LOCAL: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+    static PLACE_MEMO_LOCAL: [std::cell::Cell<u64>; 4] = const { [const { std::cell::Cell::new(0) }; 4] };
 }
 
 /// Counts a placement by how it was answered (`PLACE_HOW`'s numbering: 0 the placement memo,
@@ -19084,9 +19084,32 @@ thread_local! {
 #[inline]
 fn place_memo_count(how: u8) {
     PLACE_HOW.with(|c| c.set(how));
-    PLACE_MEMO_LOCAL.with(|c| {
+    PLACE_MEMO_LOCAL.with(|c| place_memo_add(c, [0, 2, 1, 3][how as usize]));
+}
+
+/// One more of kind `i`; each kind given on at its own 4,096. (All four were read, summed and
+/// written back at every placement: 0.3 ms a frame of GTA VI's graphics thread, 2026-12-30.)
+#[inline]
+fn place_memo_add(c: &[std::cell::Cell<u64>; 4], i: usize) {
+    let n = c[i].get() + 1;
+    if n < 4096 {
+        c[i].set(n);
+    } else {
+        c[i].set(0);
+        PLACE_MEMO[i].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod place_memo_count_race {
+    use super::*;
+    use std::cell::Cell;
+
+    /// As it was: the four together, summed at each.
+    #[inline]
+    fn old(c: &Cell<[u64; 4]>, i: usize) {
         let mut v = c.get();
-        v[[0, 2, 1, 3][how as usize]] += 1;
+        v[i] += 1;
         if v.iter().sum::<u64>() >= 4096 {
             for (a, b) in PLACE_MEMO.iter().zip(v.iter()) {
                 a.fetch_add(*b, Ordering::Relaxed);
@@ -19094,7 +19117,41 @@ fn place_memo_count(how: u8) {
             v = [0; 4];
         }
         c.set(v);
-    });
+    }
+
+    /// `cargo test --release -- --ignored --nocapture place_memo_race`
+    #[test]
+    #[ignore]
+    fn place_memo_race() {
+        const N: usize = 4_000_000;
+        thread_local! {
+            static OLD: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
+            static NEW: [Cell<u64>; 4] = const { [const { Cell::new(0) }; 4] };
+        }
+        let kinds: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 30) as u8).collect();
+        let run = |new: bool| {
+            let t = std::time::Instant::now();
+            for i in 0..N {
+                let k = std::hint::black_box(kinds[i & 4095]) as usize & 3;
+                if new { NEW.with(|c| place_memo_add(c, k)) } else { OLD.with(|c| old(c, k)) }
+            }
+            t.elapsed().as_nanos() as f64 / N as f64
+        };
+        run(false);
+        run(true);
+        let (mut a, mut b, mut won) = (Vec::new(), Vec::new(), 0);
+        for i in 0..36u32 {
+            let first = i.wrapping_mul(2654435761) >> 31 == 1;
+            let (x, y) = (run(first), run(!first));
+            let (o, n) = if first { (y, x) } else { (x, y) };
+            won += (n < o) as u32;
+            a.push(o);
+            b.push(n);
+        }
+        a.sort_by(f64::total_cmp);
+        b.sort_by(f64::total_cmp);
+        eprintln!("RACE placement count: {:.2} -> {:.2} ns each, faster in {won} of 36 pairs", a[18], b[18]);
+    }
 }
 
 /// The placement memo's answers timed (`DS_STEP_LAPS`): [hit cycles, hits, miss cycles, misses,

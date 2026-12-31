@@ -4066,6 +4066,74 @@ mod held_single_images_tests {
         key
     }
 
+    /// The images over a fill, by the walk over all of them (`tune fill_index` 0) and by the index
+    /// (1): the same answers, and the time of each. GTA VI in play: 12,215 images, 894 of them
+    /// written by the card; its large fills' sizes.
+    /// `cargo test --release -- --ignored --nocapture fill_walk_race`
+    #[test]
+    #[ignore]
+    fn fill_walk_race() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let mut x = 5u64;
+        let mut rnd = move |n: u64| {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (x >> 33) % n
+        };
+        let sizes = [0x870000u64, 0x3c0000, 0x3c0000, 0x200000, 0x100000, 0xc0000, 0x48000, 0x48000];
+        let mut fills: Vec<(u64, u64)> = Vec::new();
+        for i in 0..12_215u64 {
+            // (Every fourteenth written by the card, some of those exactly under a fill.)
+            let written = i % 14 == 0;
+            let size = sizes[(i / 14 % 8) as usize];
+            let base = 0xfb_0000_0000 + rnd(1 << 18) * 0x10000;
+            let key = add(&mut im, base, i + 1, false);
+            let span = if written { size } else { 1 + rnd(1 << 21) };
+            let img = im.map.get_mut(&key).unwrap();
+            img.gpu_written = written;
+            img.span = span;
+            im.spans.insert(base, span, key);
+            if written {
+                im.owned.insert(base, span, key);
+                fills.push((base, size));
+            }
+        }
+        // (77 fills a frame there; half of these where no such image lies.)
+        fills.truncate(38);
+        for i in 0..39 {
+            fills.push((0xfb_0000_0000 + rnd(1 << 18) * 0x10000, sizes[i % 8]));
+        }
+        let ask = |mode: u64| {
+            assert!(super::super::tune::set("fill_index", mode));
+            let t = std::time::Instant::now();
+            let r: Vec<bool> = fills.iter().map(|&(b, n)| im.fill_covered(b, n)).collect();
+            (t.elapsed().as_nanos() as f64 / fills.len() as f64, r)
+        };
+        let want = ask(0).1;
+        assert_eq!(ask(1).1, want);
+        for &(b, n) in &fills {
+            assert!(super::super::tune::set("fill_index", 0));
+            let mut w = im.gpu_written_spans(b, n);
+            assert!(super::super::tune::set("fill_index", 1));
+            let mut i = im.gpu_written_spans(b, n);
+            w.sort_unstable();
+            i.sort_unstable();
+            assert_eq!(w, i, "[{b:#x}, +{n:#x})");
+        }
+        let (mut a, mut b, mut won) = (Vec::new(), Vec::new(), 0);
+        for i in 0..36u32 {
+            let first = (i.wrapping_mul(2654435761) >> 31) as u64;
+            let (p, q) = (ask(first), ask(1 - first));
+            assert!(p.1 == want && q.1 == want);
+            let (walk, index) = if first == 1 { (q.0, p.0) } else { (p.0, q.0) };
+            won += (index < walk) as u32;
+            a.push(walk);
+            b.push(index);
+        }
+        a.sort_by(f64::total_cmp);
+        b.sort_by(f64::total_cmp);
+        eprintln!("RACE images over a fill: {:.0} -> {:.0} ns each, faster in {won} of 36 pairs; {} of {} covered", a[18], b[18], want.iter().filter(|c| **c).count(), want.len());
+    }
+
     /// Point 2: settled by key and image; an image replaced before the commit is given back to be
     /// marked overwritten, and its mark is left as it was.
     #[test]
