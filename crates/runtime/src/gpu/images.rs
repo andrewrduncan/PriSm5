@@ -4048,6 +4048,24 @@ mod held_singles_tests {
     }
 }
 
+/// Of the images `at` an address the one to show: of those of `size` if there are any, the largest,
+/// the last of several as large; and whether it is the only one so large.
+fn shown_of<'a, I: Iterator<Item = &'a Image>>(at: impl Fn() -> I, size: Option<(u32, u32)>) -> Option<(&'a Image, bool)> {
+    let best = |all: &mut dyn Iterator<Item = &'a Image>| {
+        let mut top: Option<(&'a Image, u64, bool)> = None;
+        for i in all {
+            let area = i.key.width as u64 * i.key.height as u64;
+            match top {
+                Some((_, a, _)) if a > area => {}
+                Some((_, a, _)) => top = Some((i, area, a != area)),
+                None => top = Some((i, area, true)),
+            }
+        }
+        top.map(|(i, _, only)| (i, only))
+    };
+    size.and_then(|s| best(&mut at().filter(|i| (i.key.width, i.key.height) == s))).or_else(|| best(&mut at()))
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod held_single_images_tests {
     use super::*;
@@ -4064,6 +4082,49 @@ mod held_single_images_tests {
             im.pending_overwrites += 1;
         }
         key
+    }
+
+    /// The image shown is the same one by the walk (`tune fill_index` 0) and by the list at the
+    /// address (1), also where two are alike in size, whichever came first, and where none has the
+    /// size asked for.
+    #[test]
+    fn the_shown_image_is_the_same_by_the_list_and_by_the_walk() {
+        let formats = [hal::Format::R8G8B8A8_UNORM, hal::Format::A2B10G10R10_UNORM_PACK32, hal::Format::R16G16B16A16_SFLOAT];
+        let sizes = [(1920u32, 1080u32), (1080, 1920), (1280, 720), (1920, 1080)];
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let mut raw = 0u64;
+        for b in 0..64u64 {
+            // (One to four images at the address, their order another at each.)
+            for n in 0..=b % 4 {
+                let (width, height) = sizes[((n + b / 4) % 4) as usize];
+                let format = formats[((n * 2 + b / 16) % 3) as usize];
+                let of = add(&mut im, 0x9000_0000, 1, false);
+                let mut img = im.map.remove(&of).unwrap();
+                raw += 1;
+                img.key = ImageKey { base: 0x5000_0000 + b * 0x100_0000, format, width, height, ..of };
+                img.image = <hal::Image as hal::AsRaw>::from_raw(raw);
+                im.map_insert(img.key, img);
+            }
+        }
+        // (Which of the two is asked, not the switch: other tests run beside this one.)
+        let mut ties = 0;
+        for b in 0..64u64 {
+            let base = 0x5000_0000 + b * 0x100_0000;
+            for size in [None, Some((1920, 1080)), Some((1280, 720)), Some((640, 360))] {
+                let walk = shown_of(|| im.map.values().filter(|i| i.key.base == base), size).unwrap();
+                let list = shown_of(|| im.by_base[&base].iter().filter_map(|k| im.map.get(k)), size).unwrap();
+                assert_eq!(list.1, walk.1);
+                if list.1 {
+                    assert_eq!((list.0.image, list.0.key), (walk.0.image, walk.0.key));
+                } else {
+                    ties += 1;
+                }
+                let want = (walk.0.image, walk.0.key.format);
+                let shown = im.rendered_at(base, size).unwrap();
+                assert_eq!((shown.image, shown.format), want, "base {base:#x}, size {size:?}");
+            }
+        }
+        assert!(ties > 20, "{ties}");
     }
 
     /// The images over a fill, by the walk over all of them (`tune fill_index` 0) and by the index
@@ -24379,7 +24440,6 @@ impl Images {
             return None;
         }
         let shown = |i: &&Image| i.key.base == base && i.gpu_written && !is_depth(i.key.format);
-        let area = |i: &&Image| i.key.width as u64 * i.key.height as u64;
         // (The images at the address from `by_base`, `tune fill_index`: a walk over all of them each
         // flip under the lock, 0.3 ms with NBA's 32,000; 2 compares the two lists.)
         let mode = super::tune::fill_index();
@@ -24392,11 +24452,12 @@ impl Images {
                 FILL_INDEX[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        let i = if mode == 1 {
-            size.and_then(|(w, h)| at_base().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area)).or_else(|| at_base().max_by_key(area))?
-        } else {
-            let at = || self.map.values().filter(shown);
-            size.and_then(|(w, h)| at().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area)).or_else(|| at().max_by_key(area))?
+        // (Two alike in size: the last of them counts, by the order they are looked at in, which the
+        // list at the address has another of. The walk decides those as it always did.)
+        let i = match (mode == 1).then(|| shown_of(at_base, size)) {
+            Some(None) => return None,
+            Some(Some((i, true))) => i,
+            _ => shown_of(|| self.map.values().filter(shown), size)?.0,
         };
         #[cfg(target_os = "linux")]
         if key_range_reserved(&i.key, i.span) {
