@@ -90,6 +90,13 @@ pub fn made_for(lo: u64, len: u64) {
     if UNLISTED.load(Ordering::SeqCst) {
         WINDOW.get().map(Window::end);
     }
+    // (Not under the map's lock: the table's own comes first elsewhere. What is mapped meanwhile
+    // is in the table's list, `pagetable::open_borrowed`.)
+    drop(st);
+    if let Some(w) = WINDOW.get().filter(|_| super::tune::borrow_all()) {
+        let open = super::pagetable::open_borrowed(w.lo, w.hi - w.lo);
+        crate::info!("gpu: the window is {}", if open { "open as a whole" } else { "not opened: it has ended" });
+    }
 }
 
 /// A window at the highest free piece whose every chunk is `cold`: `taken` says what is mapped now,

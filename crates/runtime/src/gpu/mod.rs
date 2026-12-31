@@ -1926,6 +1926,12 @@ pub mod tune {
         get(BORROW_PLACES) != 0
     }
 
+    /// 2: all of the window is open from the reservation on, before anything is mapped or used
+    /// there, so that no work under way changes from one way to the other. 1: made, none open.
+    pub fn borrow_all() -> bool {
+        get(BORROW_PLACES) == 2
+    }
+
     /// A stencil write of a draw, clear or copy expires what lookups remember of the colour view of
     /// its plane, and a write to that view what they remember of the stencil
     /// (`Images::watch_stencil_sides`). 0: a remembered view stays until some other image changes,
@@ -4456,7 +4462,7 @@ pub mod pstats;
 pub mod ranges;
 pub mod homes;
 pub mod resident;
-// (Made at a title's reservation, `tune borrow_places`; no chunk of one is opened yet.)
+// (Made at a title's reservation, `tune borrow_places`: 1 with no chunk open, 2 open as a whole.)
 #[allow(dead_code)]
 pub mod borrowed;
 #[cfg(gpu_vulkan)]

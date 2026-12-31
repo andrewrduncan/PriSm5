@@ -707,7 +707,6 @@ fn borrowed_not_mirrored(runs: &[Run]) {
 
 /// Opens the chunks of guest [base, base+size) of the session's window, their borrowed entries
 /// written for what is mapped there already. False: a part is outside the window or was closed.
-#[allow(dead_code)] // (No window is made yet.)
 pub(super) fn open_borrowed(base: u64, size: u64) -> bool {
     let Some(w) = super::borrowed::get() else { return false };
     // (Under the list's lock: a map before it is in the list, one after it finds the chunk open.)
