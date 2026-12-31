@@ -49,20 +49,16 @@ pub fn given(p: *mut u8, size: usize) -> usize {
     size
 }
 
-/// The bytes mimalloc has committed now, its free pages included (none: another heap).
+/// Whether `[lo, hi)` holds one of mimalloc's pages in use (`heapsites`: the allocation around it
+/// is then the heap's; its own count of what it has committed runs away from Windows' in GTA VI:
+/// 7.1 GiB said, with two of its 1 GiB areas there).
 #[cfg(windows)]
-pub fn held() -> Option<u64> {
+pub fn has_page(lo: u64, hi: u64) -> bool {
     unsafe extern "C" {
-        fn mi_stats_get(stats: *mut u64) -> bool;
+        fn mi_is_in_heap_region(p: *const u8) -> bool;
     }
-    /// `mi_stats_t`'s version these places belong to (`MI_STAT_VERSION`).
-    const VERSION: u64 = 5;
-    // (`mi_stats_t`: its size and version, then [total, peak, current] of pages, reserved,
-    // committed, and more. It is filled only when both are this mimalloc's own.)
-    let mut s = [0u64; 546];
-    s[0] = std::mem::size_of_val(&s) as u64;
-    s[1] = VERSION;
-    (MODE.load(Ordering::Acquire) == MIMALLOC && unsafe { mi_stats_get(s.as_mut_ptr()) }).then_some(s[10])
+    // (Its smallest page is 64 KiB, and starts on such a border.)
+    MODE.load(Ordering::Acquire) == MIMALLOC && (lo..hi).step_by(64 << 10).any(|a| unsafe { mi_is_in_heap_region(a as *const u8) })
 }
 
 const UNDECIDED: u8 = 0;

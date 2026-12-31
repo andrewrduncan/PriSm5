@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 pub static MIN: AtomicUsize = AtomicUsize::new(0);
 
 const FRAMES: usize = 14;
-const SITES: usize = 8192;
+const SITES: usize = 1 << 16;
 const PTRS: usize = 1 << 21;
 const EMPTY: usize = 0;
 const GONE: usize = 1;
@@ -52,7 +52,7 @@ struct Table {
     classes: [[u64; 3]; CLASSES],
 }
 
-/// The table, made by `start` before anything is tracked (null: off). 49 MiB: as a static it was
+/// The table, made by `start` before anything is tracked (null: off). 58 MiB: as a static it was
 /// promised by Windows in every session, the switch on or not. Read and written only under `LOCK`.
 static T: AtomicPtr<Table> = AtomicPtr::new(std::ptr::null_mut());
 static LOCK: AtomicBool = AtomicBool::new(false);
@@ -345,7 +345,7 @@ pub fn report() {
     #[cfg(windows)]
     {
         let given: u64 = classes.iter().map(|c| c[2]).sum();
-        out.push_str(&crate::heap::held().map_or("\n    the heap does not say what it holds".to_string(), |held| format!("\n    the heap holds {} MiB, {} MiB of it in live blocks, {} MiB kept free", held >> 20, given >> 20, held.saturating_sub(given) >> 20)));
+        out.push_str(&crate::mem::heap_commit().map_or("\n    the heap: not mimalloc, not counted".to_string(), |held| format!("\n    the heap holds {} MiB, {} MiB of it in live blocks, {} MiB kept free", held >> 20, given >> 20, held.saturating_sub(given) >> 20)));
         out.push_str(&mi_lines());
     }
     crate::info!("{out}");
