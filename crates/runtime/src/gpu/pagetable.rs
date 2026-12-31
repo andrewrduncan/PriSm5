@@ -1148,6 +1148,32 @@ pub struct AtFree {
     pub unfinished: u64,
 }
 
+/// The entries of guest page `a` as last recorded for the GPU: (device address, `Run::buf`, entry).
+/// A window's page has two: the borrowed one, which the write-back stores by, and the leaf's.
+fn recorded_entries(a: u64, entries: &[u64], of: &std::collections::HashMap<u64, u64>, copy: &std::collections::BTreeMap<u32, Vec<u64>>) -> impl Iterator<Item = (u64, u32, u64)> + use<> {
+    let table = page_of(a).map(|k| (entries.get(k as usize).copied().unwrap_or(0) & !PT_FLAGS, 0, k));
+    let leaf = of.get(&(a >> PT_DIR_SHIFT)).filter(|_| !(PT_BASE..PT_END).contains(&a)).map(|&leaf| {
+        let (buf, k) = ((leaf / POOL_LEAVES) as u32 + 1, leaf % POOL_LEAVES * LEAF + (a >> PT_PAGE_SHIFT) % LEAF);
+        (copy.get(&buf).and_then(|v| v.get(k as usize)).copied().unwrap_or(0), buf, k)
+    });
+    table.into_iter().chain(leaf)
+}
+
+/// `values` written to the CPU's copy of leaf buffer `buf` from entry `first` on: whether any of
+/// them is new there.
+fn copy_leaf(copy: &mut std::collections::BTreeMap<u32, Vec<u64>>, buf: u32, first: u64, values: impl Iterator<Item = u64>) -> bool {
+    let v = copy.entry(buf).or_default();
+    let mut new = false;
+    for (k, e) in values.enumerate() {
+        let at = first as usize + k;
+        if v.len() <= at {
+            v.resize((POOL_LEAVES * LEAF) as usize, 0);
+        }
+        new |= std::mem::replace(&mut v[at], e) != e;
+    }
+    new
+}
+
 /// The pages of guest [guest, end) whose entries, as last recorded for the GPU, lead into device
 /// range [va, va + len): with no update queued for them (`stale`) or one queued (`queued`); and the
 /// others that an update recorded but not yet run changes (`unfinished`: cleared, or pointed at a
@@ -1167,20 +1193,12 @@ pub fn leading_into(guest: u64, end: u64, va: u64, len: u64) -> AtFree {
     let (of, copy) = (LEAVES.lock().of.clone(), LEAF_COPY.lock());
     let mut a = guest & !(PAGE - 1);
     while a < end {
-        let (e, buf, at) = if (PT_BASE..PT_END).contains(&a) {
-            let k = (a - PT_BASE) >> PT_PAGE_SHIFT;
-            (entries.get(k as usize).copied().unwrap_or(0) & !PT_FLAGS, 0, k)
-        } else if let Some(&leaf) = of.get(&(a >> PT_DIR_SHIFT)) {
-            let (buf, k) = ((leaf / POOL_LEAVES) as u32 + 1, leaf % POOL_LEAVES * LEAF + (a >> PT_PAGE_SHIFT) % LEAF);
-            (copy.get(&buf).and_then(|v| v.get(k as usize)).copied().unwrap_or(0), buf, k)
-        } else {
-            a += PAGE;
-            continue;
-        };
-        if e >= va && e < va + len {
-            cand.push((a, e, buf, at));
-        } else {
-            places.push((buf, at));
+        for (e, buf, at) in recorded_entries(a, &entries, &of, &copy) {
+            if e >= va && e < va + len {
+                cand.push((a, e, buf, at));
+            } else {
+                places.push((buf, at));
+            }
         }
         a += PAGE;
     }
@@ -1743,6 +1761,40 @@ fn a_windows_leaf_entries_follow_the_borrowed_ones() {
     test_set(None);
 }
 
+/// What an import's free asks knows both entries of a window's page, and the leaf's as a flag left
+/// it: an old address there would name a freed import that nothing leads to, or miss one.
+#[cfg(test)]
+#[test]
+fn a_frees_look_sees_both_entries_of_a_windows_page() {
+    use super::borrowed::{Window, test_set};
+    if rdna::translate::block_packed() {
+        return;
+    }
+    let chunk = 1u64 << super::resident::SLOT_SHIFT;
+    let lo = PT_END + 300 * chunk;
+    let w: &'static Window = Box::leak(Box::new(Window::new(lo, lo + chunk, &[]).unwrap()));
+    test_set(Some(w));
+    let (dev, mirror, g) = (0x9_0000_0000u64, 0x50_0000_0000u64, lo + 7 * PAGE);
+    let of = std::collections::HashMap::from([(g >> PT_DIR_SHIFT, 3u64)]);
+    let mut copy = std::collections::BTreeMap::new();
+    let at = 3 * LEAF + (g >> PT_PAGE_SHIFT) % LEAF;
+    // Before its chunk is opened: the leaf's alone.
+    assert!(copy_leaf(&mut copy, 1, at, [dev].into_iter()));
+    assert_eq!(recorded_entries(g, &[], &of, &copy).collect::<Vec<_>>(), [(dev, 1, at)]);
+    assert!(w.open(lo, chunk));
+    let p = page_of(g).unwrap();
+    let mut e = vec![0u64; p as usize + 1];
+    apply(&mut e[p as usize..], p, dev);
+    assert!(!copy_leaf(&mut copy, 1, at, [outer_entry(e[p as usize], p, mirror)].into_iter()), "the same address: nothing to wait for");
+    // Led into the mirror: the borrowed entry alone still leads to the import; the leaf's changed.
+    apply(&mut e[p as usize..], p, FLAG_ON);
+    assert!(copy_leaf(&mut copy, 1, at, [outer_entry(e[p as usize], p, mirror)].into_iter()), "a flag moves it");
+    assert_eq!(recorded_entries(g, &e, &of, &copy).collect::<Vec<_>>(), [(dev, 0, p), (mirror + p * PAGE, 1, at)]);
+    // An address of the span has one entry, as ever.
+    assert_eq!(recorded_entries(PT_BASE + PAGE, &[0, dev | PT_IN_MIRROR], &of, &copy).collect::<Vec<_>>(), [(dev, 0, 1)]);
+    test_set(None);
+}
+
 #[cfg(test)]
 #[test]
 fn the_list_of_leads_gives_the_parts_within_a_range() {
@@ -1879,8 +1931,14 @@ fn record_runs(u: &mut Option<Updater>, runs: &[Run]) -> Result<Option<(hal::Cmd
         // (Last: they win over the same pages' maps above.)
         let mirror = MIRROR_AT.load(Ordering::Relaxed);
         for o in &outer {
+            let value = |k: u64| outer_entry(entries[(o.page + k) as usize], o.page + k, mirror);
             for k in 0..o.n {
-                words.add((at + k) as usize).write(outer_entry(entries[(o.page + k) as usize], o.page + k, mirror));
+                words.add((at + k) as usize).write(value(k));
+            }
+            // (Here a flag changes where the entry leads: until the update has run the card holds
+            // the old address.)
+            if free_check_on() && copy_leaf(&mut copy, o.buf, o.first, (0..o.n).map(value)) {
+                RECORDED_RUNS.lock().push((o.buf, o.first, o.n));
             }
             regions.push((o.buf, hal::BufferCopy { src_offset: at * 8, dst_offset: o.first * 8, size: o.n * 8 }));
             at += o.n;
@@ -2265,7 +2323,10 @@ pub fn audit_outside() -> String {
         Err(e) => return e,
     };
     queued.extend(PENDING.lock().iter().copied());
-    let mut coming = 0u64;
+    // (A window's pages: what their borrowed entries say, as last recorded.)
+    let mirror = MIRROR_AT.load(Ordering::Relaxed);
+    let led = |a: u64| page_of(a).and_then(|p| ENTRIES.lock().get(p as usize).map(|&e| outer_entry(e, p, mirror)));
+    let (mut coming, mut borrowed) = (0u64, 0u64);
     let (mut right, mut windows, mut missing, mut other, mut left, mut lost) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut first: Vec<String> = Vec::new();
     let mut blocks: Vec<(u64, u64)> = of.into_iter().collect();
@@ -2283,6 +2344,10 @@ pub fn audit_outside() -> String {
                 (0, 0) => continue,
                 _ if w == e => {
                     right += 1;
+                    continue;
+                }
+                (_, 1..) if led(at + i as u64 * PAGE) == Some(e) => {
+                    borrowed += 1;
                     continue;
                 }
                 // (Through an import window of its own: other memory, or a page reached both ways.)
@@ -2313,7 +2378,7 @@ pub fn audit_outside() -> String {
         }
     }
     let none = super::dmempool::outside_blocks().into_iter().filter(|b| blocks.binary_search_by_key(b, |x| x.0).is_err()).count();
-    format!("outside the span {} leaves: {right} entries right, {windows} through an import window, {coming} with their update still queued, {missing} missing, {other} elsewhere, {left} left over; {lost} leaves the directory does not name, {none} blocks with direct memory without a leaf; first: {}", blocks.len(), first.join(", "))
+    format!("outside the span {} leaves: {right} entries right, {borrowed} as their borrowed entries say, {windows} through an import window, {coming} with their update still queued, {missing} missing, {other} elsewhere, {left} left over; {lost} leaves the directory does not name, {none} blocks with direct memory without a leaf; first: {}", blocks.len(), first.join(", "))
 }
 
 /// Status line ("" before the table is made).
