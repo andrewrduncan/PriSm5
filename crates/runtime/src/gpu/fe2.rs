@@ -654,7 +654,7 @@ pub fn page_state(a: u64, want: u32) -> String {
 /// The flip, plus one, a CPU write to the page of `a` was last found (`Chunk::wrote`; 0: never
 /// found, or no chunk of the mirror's table holds it). For censuses.
 pub fn wrote_flip(a: u64) -> u32 {
-    chunk(a, false).map_or(0, |c| c.wrote[super::resident::page_no(a) as usize & (CHUNK_PAGES - 1)].load(Ordering::Relaxed))
+    chunk(a, false).map_or(0, |c| c.wrote[idx(a)].load(Ordering::Relaxed))
 }
 
 /// Front end 2's lean check (`Exec::fe2_place_quick`): whether every page of the read-only range
