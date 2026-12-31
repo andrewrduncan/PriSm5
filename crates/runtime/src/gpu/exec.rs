@@ -2959,6 +2959,46 @@ fn lds_slices() -> hal::Buffer {
     })
 }
 
+/// Written buffers bound while they had no memory address (`without_address`).
+pub(super) static NO_ADDRESS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a buffer at device address `va`, bound from `offset` on, lies where no buffer can: at the
+/// first 64 KiB of the address space. Its object has no memory (yet, or any more); a store there
+/// is a fault that takes the device (Ghost of Yotei, 2026-12-31: cs 0x800035d400 wrote to page 0).
+fn without_address(va: u64, offset: u64) -> bool {
+    va == 0 || va.saturating_add(offset) < 0x1_0000
+}
+
+#[test]
+fn a_buffer_at_the_start_of_the_address_space_has_no_address() {
+    assert!(without_address(0, 0) && without_address(0, 0x300), "none");
+    assert!(without_address(0, 0x5_0000_0000), "none, whatever the offset");
+    assert!(without_address(0x1000, 0x20));
+    assert!(!without_address(0xffff_c001_0020_0000, 0) && !without_address(0x1_0000, 0));
+}
+
+/// What the check stands on: the driver gives a buffer no memory was bound to address 0, and one
+/// with memory another.
+#[cfg(all(target_os = "linux", gpu_vulkan))]
+#[test]
+#[ignore = "requires a Vulkan GPU; run alone under the GPU lock"]
+fn a_buffer_without_memory_is_found_by_its_address() {
+    crate::hle::kernel::time::init();
+    super::vk::init().unwrap();
+    let c = super::vk::ctx();
+    let usage = ash::vk::BufferUsageFlags::STORAGE_BUFFER | ash::vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+    let bare = unsafe { c.device.create_buffer(&ash::vk::BufferCreateInfo::default().size(4096).usage(usage), None) }.unwrap();
+    let (full, mem, _) = c.device_buffer_addressed(4096, usage).unwrap();
+    let (none, some) = (c.buffer_address(bare), c.buffer_address(full));
+    eprintln!("address without memory {none:#x}, with memory {some:#x}");
+    assert!(without_address(none, 0) && !without_address(some, 0));
+    unsafe {
+        c.device.destroy_buffer(bare, None);
+        c.device.destroy_buffer(full, None);
+        c.device.free_memory(mem, None);
+    }
+}
+
 /// The zero page's device address.
 pub(super) fn zero_page_address() -> u64 {
     fixed().zero_va
@@ -33863,6 +33903,19 @@ impl Exec {
                                 crate::info!("place: {:?} shader {:#x} resource {i} {base:#x}+{size:#x} ({what}){}: {placement:?}", p.stage, p.addr, if found.tr.plan.resources[i].written { " written" } else { "" });
                             }
                         }
+                        // (A written buffer that has no memory address would be bound at address 0,
+                        // and the card is lost at the first store: bound as an empty one instead.)
+                        if found.tr.plan.resources[i].written && info.buffer != hal::Buffer::default() && info.buffer != fx.dummy && fx.zero_va != 0 {
+                            let va = hal::buffer_address(info.buffer);
+                            if without_address(va, info.offset) {
+                                let nth = NO_ADDRESS.fetch_add(1, Ordering::Relaxed);
+                                if nth < 64 {
+                                    crate::error!("gpu[{}]: {:?} shader {:#x}: written buffer {i} at {base:#x}+{size:#x} has no memory address ({:?}, address {va:#x}, offset {:#x}, range {:#x}, {placement:?}, flip {}, next batch {}): its stores are dropped", self.name, p.stage, p.addr, info.buffer, info.offset, info.range, super::FRAMES.load(Ordering::Relaxed), next_seq_hint());
+                                }
+                                info = hal::BufferRange { buffer: fx.dummy, offset: 0, range: DUMMY_BYTES };
+                                (bias, bound_size, placement) = (0, 0, Placement::None);
+                            }
+                        }
                         // `Spec::hw_bounds`: loads past the binding's range read 0 on
                         // the device. An empty or unmapped resource binds a null
                         // descriptor (the dummy buffer may hold data); a buffer whose
@@ -37471,6 +37524,7 @@ pub fn status() -> String {
             0 => String::new(),
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),
         }
+        + &format!("    written buffers without a memory address, bound empty: {}\n", NO_ADDRESS.load(Ordering::Relaxed))
         + &format!("    written buffers left at zeros after raced imports and a refused home: {}\n", RACED_ZEROS.load(Ordering::Relaxed))
         + &format!(
             "    buffer snapshots in VRAM: {} ({} MiB), {} reused, {} not for lack of space ({} further segments taken by batches that filled theirs), {} for memory that cannot be imported; draws with snapshotted indices {} ({} MiB); batch-start copies {} ({} MiB), {} reused, {} not for lack of space; on the copy queue {} ({} MiB)\n",
