@@ -28989,28 +28989,49 @@ impl Exec {
                 continue;
             }
             let Some(feed) = super::images::Images::key_of(t).filter(|k| !k.ty3d && matches!(k.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM | hal::Format::R8_UINT)) else { continue };
-            // (An R8 uint view of a stencil plane takes the stencil: `Images::stencil_copy_back`.)
-            let back = |im: &mut super::images::Images| if feed.format == hal::Format::R8_UINT { im.stencil_copy_back(&feed) } else { im.depth_copy_back(&feed) };
-            let Some((copy, clear)) = super::images::with(back) else { continue };
-            if self.deferred || self.held {
-                // (In program order, as the copies the other way.)
-                self.stop("depth copy");
+            self.sync_depth_feed(t, &feed);
+            if self.stopped {
                 return;
             }
-            if self.name != "gpu-gfx" {
-                // (`depth_copy_buffer` is the graphics queue's.)
-                self.report(format!("images: depth plane {:#x} written by compute on {} without its depth surface's contents", feed.base, self.name));
-                continue;
-            }
-            if clear {
-                self.resolve_fast_clears(&[copy.key]);
-                if self.stopped {
-                    return;
-                }
-            }
-            super::images::with(|im| im.depth_copied_back(&copy, &feed));
-            self.copy_depth_planes(&[copy], true);
         }
+    }
+
+    /// `sync_depth_feeds` for storage image `t`, the image `feed`.
+    pub(crate) fn sync_depth_feed(&mut self, t: &super::desc::Tsharp, feed: &super::images::ImageKey) {
+        // (An R8 uint view of a stencil plane takes the stencil: `Images::stencil_copy_back`.)
+        let back = |im: &mut super::images::Images| if feed.format == hal::Format::R8_UINT { im.stencil_copy_back(feed) } else { im.depth_copy_back(feed) };
+        let (first, found) = super::images::with(|im| if im.depth_first_feed(feed) { (true, None) } else { (false, back(im)) });
+        if !first && found.is_none() {
+            return;
+        }
+        if self.deferred || self.held {
+            // (In program order, as the copies the other way.)
+            self.stop("depth copy");
+            return;
+        }
+        if self.name != "gpu-gfx" {
+            // (`depth_copy_buffer` is the graphics queue's.)
+            self.report(format!("images: depth plane {:#x} written by compute on {} without its depth surface's contents", feed.base, self.name));
+            return;
+        }
+        // The view's first store: its image is made here, for the surface's contents to go to.
+        let found = if first {
+            match super::images::with(|im| im.make_first_feed(t, feed)) {
+                Ok(c) => c,
+                Err(e) => return self.report(format!("images: depth plane {:#x} written by compute without its depth surface's contents: {e}", feed.base)),
+            }
+        } else {
+            found
+        };
+        let Some((copy, clear)) = found else { return };
+        if clear {
+            self.resolve_fast_clears(&[copy.key]);
+            if self.stopped {
+                return;
+            }
+        }
+        super::images::with(|im| im.depth_copied_back(&copy, feed));
+        self.copy_depth_planes(&[copy], true);
     }
 
     /// `copies` copies of 32 MiB in a buffer of our own, one after another: work for the card that
@@ -37616,6 +37637,7 @@ pub fn status() -> String {
             0 => String::new(),
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),
         }
+        + &format!("    views of depth planes given the surface's contents before their first store: {}\n", super::images::FIRST_FEEDS.load(Ordering::Relaxed))
         + &format!("    written buffers without a memory address, bound empty: {}\n", NO_ADDRESS.load(Ordering::Relaxed))
         + &format!("    written buffers left at zeros after raced imports and a refused home: {}\n", RACED_ZEROS.load(Ordering::Relaxed))
         + &format!(
