@@ -1066,14 +1066,14 @@ pub const RUN_CHUNKS: u32 = 254;
 /// left to that claim; the others are claimed and pushed onto `out` as runs,
 /// for copies into this batch's prologue. One atomic step per page: the
 /// workers that followed one take wake together, and looked up before any of
-/// them had claimed, each would copy every page. Pages outside the span are
-/// pushed as they are.
+/// them had claimed, each would copy every page. Pages outside the span and
+/// an opened window are pushed as they are.
 pub fn run_claim(a: u64, b: u64, run: u64, chunk_part: u32, out: &mut Vec<(u64, u64)>) {
     let mut push = |x: u64, y: u64| match out.last_mut() {
         Some(l) if l.1 == x => l.1 = y,
         _ => out.push((x, y)),
     };
-    if a < MIRROR_BASE || b > MIRROR_END {
+    if !in_span(a, b - a) {
         push(a, b);
         return;
     }
@@ -7062,7 +7062,7 @@ pub fn c4_on() -> bool {
 
 /// C4 is wanted (front end 2's own state apart: its write-back is made
 /// before it turns on, and the first callers may come before that).
-fn c4_wanted() -> bool {
+pub(super) fn c4_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_C4").ok().as_deref() != Some("0") && !wb_buckets() && wb_same_mode() != 2 && std::env::var("DS_FE2_HOLD").ok().as_deref() != Some("1")) && (hosted_c4() || SPECS_AS_HOSTED.load(Ordering::Acquire))
 }
@@ -8391,10 +8391,12 @@ impl Drop for Fallback {
 pub fn record_fallback(cmd: hal::CmdBuffer, on_c: bool, ranges: &[(u64, u64, u64)]) -> Option<Fallback> {
     let mut pages: Vec<(u64, u64)> = Vec::new();
     for &(lo, hi, since) in ranges {
-        let (mut p, e) = super::resident::span_part(lo & !(PAGE - 1), hi);
-        while p < e {
-            pages.push((p, since));
-            p += PAGE;
+        // (A window's pages too: their words are in the mirror alone until this stores them.)
+        for (mut p, e) in super::resident::numbered_parts(lo & !(PAGE - 1), hi) {
+            while p < e {
+                pages.push((p, since));
+                p += PAGE;
+            }
         }
     }
     // (A page in two ranges takes the later placement's sequence: GPU writes after a remap are
@@ -8448,11 +8450,13 @@ pub fn record_fallback(cmd: hal::CmdBuffer, on_c: bool, ranges: &[(u64, u64, u64
         let mut k = 0;
         while k < pages.len() {
             let mut n = 1;
-            while k + n < pages.len() && pages[k + n].0 == pages[k].0 + n as u64 * PAGE {
+            let no = super::resident::page_no(pages[k].0);
+            // (One piece of the masks as well: a window's first page may follow the span's last.)
+            while k + n < pages.len() && pages[k + n].0 == pages[k].0 + n as u64 * PAGE && super::resident::page_no(pages[k + n].0) == no + n as u64 {
                 n += 1;
             }
             let p = pages[k].0;
-            hal::Cmd::raw(cmd).fill_buffer(marks, super::resident::page_no(p) * 128, n as u64 * 128, 0);
+            hal::Cmd::raw(cmd).fill_buffer(marks, no * 128, n as u64 * 128, 0);
             super::zk::clear(cmd, p, n as u64 * PAGE);
             k += n;
         }

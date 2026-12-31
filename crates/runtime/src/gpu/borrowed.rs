@@ -62,10 +62,16 @@ pub fn made_for(lo: u64, len: u64) {
     if len < LEAST || lo < MIRROR_END || !super::tune::borrow_places() || WINDOW.get().is_some() {
         return;
     }
+    // (Held pages, front end 4: their holding and releasing go by the span alone. With both, a page
+    // of a window could be held and never released to a CPU that reads it.)
+    if super::fe2::c4_wanted() {
+        crate::info!("gpu: no places of the mirror for the block at {lo:#x}+{len:#x}: pages are held in this session (DS_C4)");
+        return;
+    }
     // (Under the map's lock from the look to our reservation: nothing is mapped there in between.)
     let mut st = crate::mem::MEM.lock();
     // (Asked again under it: another reservation may have been first.)
-    if WINDOW.get().is_some() {
+    if WINDOW.get().is_some() || UNLISTED.load(Ordering::SeqCst) {
         return;
     }
     // (Nor the pages of the mirror's self-tests, which may run after this.)
@@ -80,6 +86,10 @@ pub fn made_for(lo: u64, len: u64) {
     st.vmas.insert(at, Vma { start: at, size: end - at, kind: VmaKind::Reserved, prot: 0, phys: 0, mtype: 0, name: ::platform::guestmem::BORROWED_NAME.to_string(), slots: 0, off: 0, born: 0 });
     crate::info!("gpu: the block at {:#x}..{:#x} borrows the mirror's places of {at:#x}..{end:#x}", w.lo, w.hi);
     let _ = WINDOW.set(w);
+    // (Such a program recorded meanwhile found no window to end: one of the two sees the other.)
+    if UNLISTED.load(Ordering::SeqCst) {
+        WINDOW.get().map(Window::end);
+    }
 }
 
 /// A window at the highest free piece whose every chunk is `cold`: `taken` says what is mapped now,
@@ -119,6 +129,23 @@ thread_local! {
 #[cfg(test)]
 pub fn test_set(w: Option<&'static Window>) {
     TEST.with(|t| t.set(w));
+}
+
+/// A program was recorded that may store where no binding lists (`shaders::Translated::writes_unbound`).
+static UNLISTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `program` may store where no binding lists: no window is made, and none opens a chunk, from now
+/// on. In the span such a store goes to guest memory and the mirror alike; in a window it follows
+/// the directory's leaf alone, and the other copy is stale. A chunk open already stays so: the
+/// session's picture is not to be trusted then, and the log says it (`tune borrow_places` is off
+/// by default until the translator stores to both there as well).
+pub fn unlisted_write(program: u64) {
+    if UNLISTED.load(Ordering::Relaxed) || UNLISTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if !WINDOW.get().is_none_or(Window::end) {
+        crate::error!("gpu: WINDOW VOID: program {program:#x} stores to addresses it computes while chunks of a window are open: what this session shows and measures does not count");
+    }
 }
 
 /// The whole chunks guest [base, base+size) touches.

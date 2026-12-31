@@ -109,7 +109,8 @@ fn a_program_loads_by_address_what_the_card_wrote_in_a_window() {
     #[cfg(unix)]
     crate::platform::signals::ensure_installed().unwrap();
     assert!(tune::set("par", 0));
-    let windowed = tune::borrow_places();
+    // (None is made where pages are held: Windows.)
+    let windowed = tune::borrow_places() && !fe2::c4_wanted();
     let chunk = 1u64 << resident::SLOT_SHIFT;
     let prot = mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
     // The title reserves a gigabyte past the span and maps a little of it.
@@ -151,6 +152,23 @@ fn a_program_loads_by_address_what_the_card_wrote_in_a_window() {
     // (The card is up once something ran.)
     run(&[(write, &[&rdna::conformance::raw_buffer(out, 64)[..], &[1]].concat())]);
     assert_eq!(word(out), 1);
+    // Memory the driver would not import: what the card wrote is stored by the CPU after the batch
+    // (`fe2::record_fallback`). Forced for every range not imported yet, so this alone runs then.
+    if std::env::var("DS_FB_FORCE").is_ok_and(|v| v == "1") {
+        let stored = || fe2::UNIMPORTED_WB[0].load(std::sync::atomic::Ordering::Relaxed);
+        for round in 0..4u32 {
+            let (old, v) = (0x7A00_0000 + (round << 12), 0x7B00_0000 + round);
+            map();
+            fill(old);
+            let before = stored();
+            run(&[(write, &by_binding(v))]);
+            assert_eq!(page(), [v, v, old + 2], "round {round}: stored without an import");
+            assert!(stored() > before, "round {round}: by the fallback");
+            assert!(exec::window_of(a).is_none(), "round {round}: not imported");
+        }
+        eprintln!("WINDOW_CARD_EQUAL windowed={windowed} without an import");
+        return;
+    }
     bring();
     fill(0xAAAA_0000);
     run(&[(read, &by_address)]);
@@ -179,6 +197,34 @@ fn a_program_loads_by_address_what_the_card_wrote_in_a_window() {
     run(&[(read, &by_address), (write, &by_binding(0x2222)), (read, &by_address)]);
     assert_eq!((seen(), page()), ([0x2222, 0x2222, 0xBBBB_0002], vec![0x2222, 0x2222, 0xBBBB_0002]));
     in_mirror(0x2222);
+    // The command processor's own writes, each between a program's and a load by address, in one
+    // batch: a word, a fill, a copy into the page and one out of it (the newest words, which the
+    // write-back has not brought to the game's memory yet).
+    eprintln!("WINDOW the command processor writes");
+    let halves = |a: u64| [a as u32, (a >> 32) as u32];
+    let word_to = |cb: &mut Vec<u32>, at: u64, v: u32| packet(cb, 0x37, &[&[5 << 8][..], &halves(at), &[v]].concat());
+    let fill_with = |cb: &mut Vec<u32>, at: u64, v: u32, n: u32| packet(cb, 0x50, &[&[2 << 29, v, 0][..], &halves(at), &[n]].concat());
+    let copy_to = |cb: &mut Vec<u32>, from: u64, to: u64, n: u32| packet(cb, 0x50, &[&[0][..], &halves(from), &halves(to), &[n]].concat());
+    let (source, target) = (copy(&(0..1024).map(|i| 0x5A00_0000 + i).collect::<Vec<_>>(), "window fixture source"), copy(&[0; 1024], "window fixture target"));
+    for round in 0..4u32 {
+        let v = 0x6000_0000 + (round << 8);
+        let go = |what: &str, middle: &dyn Fn(&mut Vec<u32>), want: [u32; 3]| {
+            put(out, &[0xdead_beef; 4]);
+            let mut cb = Vec::new();
+            dispatch(&mut cb, write, &by_binding(v));
+            middle(&mut cb);
+            dispatch(&mut cb, read, &by_address);
+            finish(&cb);
+            assert_eq!((seen(), page()), (want, want.to_vec()), "round {round}: {what}");
+            in_mirror(want[0]);
+        };
+        go("a word", &|cb| word_to(cb, a + 4 * LEFT as u64, v + 1), [v, v, v + 1]);
+        go("a word over the program's", &|cb| word_to(cb, a, v + 2), [v + 2, v, v + 1]);
+        go("a fill", &|cb| fill_with(cb, a, v + 3, 4096), [v + 3; 3]);
+        go("a copy into it", &|cb| copy_to(cb, source, a, 4096), [0x5A00_0000, 0x5A00_0005, 0x5A00_0002]);
+        go("a copy out of it", &|cb| copy_to(cb, a, target, 4096), [v, v, 0x5A00_0002]);
+        assert_eq!([0, 5, 2].map(|w| word(target + 4 * w)), [v, v, 0x5A00_0002], "round {round}: what was copied out");
+    }
     eprintln!("WINDOW other memory at the address");
     // Other memory at the same address.
     map();

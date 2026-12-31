@@ -2308,6 +2308,7 @@ pub fn slots_out() -> u64 {
 /// A program that stores where no binding lists was recorded: no slot is read again (what it
 /// wrote is not known).
 pub fn slots_end(program: u64) {
+    super::borrowed::unlisted_write(program);
     if SLOT_PLACE.load(Ordering::Relaxed) != u64::MAX && !SLOTS_ENDED.swap(true, Ordering::AcqRel) {
         crate::info!("resident: slots ended for the session: program {program:#x} stores to addresses it computes");
     }
