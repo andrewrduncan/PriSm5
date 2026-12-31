@@ -4970,11 +4970,57 @@ fn table_pieces_in_place(base: u64, size: u64) -> Vec<(u64, u64)> {
     pieces
 }
 
-/// Imports what the guest has mapped of a buffer read through the page table, from its base to the
-/// first hole (at most `TABLE_RUN_MAX`), and marks it used.
-fn table_run_in_place(base: u64, size: u64) {
-    if size == 0 {
+/// `table_run_in_place`, and where the title's mapping changes kept meeting that import, its
+/// windows one by one: a change then costs only the window it is in.
+#[cfg(gpu_metal)]
+fn table_run_or_pieces(base: u64, size: u64) {
+    if table_run_in_place(base, size) {
         return;
+    }
+    let end = base.saturating_add(size.min(TABLE_RUN_MAX));
+    let end = mapped_short(base, end).map_or(end, |e| e.unwrap_or(base));
+    let w = window_bytes();
+    let mut a = base;
+    while a < end {
+        let next = ((a & !(w - 1)) + w).min(end);
+        let _ = span(a, next - a);
+        a = next;
+    }
+}
+
+/// `table_run_in_place` on Metal (`DS_TABLE_RUNS=0`: left out). `DS_TABLE_TELL=<hex program,..>`
+/// (diagnosis) says when one of these was about to read memory there that no import held: such
+/// reads give 0.
+#[cfg(gpu_metal)]
+fn table_run_before(program: u64, resource: usize, base: u64, size: u64) {
+    static ON: std::sync::OnceLock<(bool, Vec<u64>)> = std::sync::OnceLock::new();
+    let (on, tell) = ON.get_or_init(|| {
+        let tell = std::env::var("DS_TABLE_TELL").map(|v| v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
+        (std::env::var("DS_TABLE_RUNS").ok().as_deref() != Some("0"), tell)
+    });
+    if !tell.contains(&program) {
+        if *on {
+            table_run_or_pieces(base, size);
+        }
+        return;
+    }
+    let end = base.saturating_add(size.min(TABLE_RUN_MAX));
+    let end = mapped_short(base, end).map_or(end, |e| e.unwrap_or(base));
+    let missing = || (base..end).step_by(64 << 10).find(|&a| window_of(a).is_none());
+    let first = missing();
+    if *on {
+        table_run_or_pieces(base, size);
+    }
+    if let Some(at) = first {
+        crate::info!("gpu: table read of program {program:#x} resource {resource} at {base:#x}+{:#x}: nothing imported from {at:#x} on; after: {:x?}; flip {}", end - base, missing(), super::FRAMES.load(Ordering::Relaxed));
+    }
+}
+
+/// Imports what the guest has mapped of a buffer read through the page table, from its base to the
+/// first hole (at most `TABLE_RUN_MAX`), and marks it used. False where the import failed.
+fn table_run_in_place(base: u64, size: u64) -> bool {
+    if size == 0 {
+        return true;
     }
     revalidate_spans();
     // (Read before the imports are looked at: a change meanwhile leaves an answer already past.)
@@ -4983,12 +5029,12 @@ fn table_run_in_place(base: u64, size: u64) {
         let k = k.borrow();
         k.0 == now && k.1.contains_key(&(base, size))
     }) {
-        return;
+        return true;
     }
     let end = base.saturating_add(size.min(TABLE_RUN_MAX));
     let end = mapped_short(base, end).map_or(end, |e| e.unwrap_or(base));
     if end <= base {
-        return;
+        return true;
     }
     let there = span(base, end - base).is_some();
     TABLE_WINDOWS[!there as usize].fetch_add(1, Ordering::Relaxed);
@@ -5013,6 +5059,7 @@ fn table_run_in_place(base: u64, size: u64) {
             TABLE_RUNS[2].fetch_max(k.2, Ordering::Relaxed);
         });
     }
+    there
 }
 
 /// The guest's memory by 2 MiB blocks: those where a program's read through the guest page table
@@ -31724,6 +31771,11 @@ impl Exec {
                                 return Err("GPU V# binding/resource mismatch".into());
                             };
                             let size = v.extent();
+                            // (Imported before this command, as below: a copy that runs once has no
+                            // later read to make good what it read as 0. Black Flag's uploads into
+                            // its scene table lost their tail so, and with it the player's ship.)
+                            #[cfg(gpu_metal)]
+                            table_run_before(p.addr, i, v.base, size);
                             // (The CP-write wait over what the guest has mapped of it, R2: a table's
                             // declared range is gigabytes, its memory megabytes.)
                             #[cfg(not(gpu_metal))]
