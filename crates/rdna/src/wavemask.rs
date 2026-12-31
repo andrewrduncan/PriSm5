@@ -492,7 +492,8 @@ fn follow_slots(code: &[Inst], fx: &mut [Fx]) {
             if r {
                 f.whole.extend(ks);
             }
-            if w {
+            // (One that M0 chooses is perhaps not this one: what it held may live on.)
+            if w && !crate::wavered::writes_by_index(i) {
                 f.defs.extend(ks);
             }
         }

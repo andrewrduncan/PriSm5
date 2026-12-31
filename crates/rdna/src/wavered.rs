@@ -1201,6 +1201,16 @@ pub(crate) fn writes_by_index(i: &Inst) -> bool {
     matches!(i.base_name(), Some("v_movreld_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32"))
 }
 
+/// [`vgpr_rw`] of the registers `i` names, whatever M0 chooses beside them: for a program whose M0
+/// is known otherwise (`reenc`).
+pub(crate) fn vgpr_named(i: &Inst, v: u16) -> bool {
+    if writes_by_index(i) || reads_by_index(i) {
+        return i.vdst() == v || i.src(0) == OP_VGPR0 + v;
+    }
+    let (r, w) = vgpr_rw(i, v);
+    r || w
+}
+
 /// Whether `i` reads a VGPR that M0 chooses.
 fn reads_by_index(i: &Inst) -> bool {
     matches!(i.base_name(), Some("v_movrels_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32"))
@@ -1660,6 +1670,7 @@ pub(crate) mod tests {
             assert_eq!((writes_vgpr(i, 51), crate::translate::may_write_vgpr(i, 51), reads_vgpr(i, 51)), (writes, writes, reads), "{name}");
             assert_eq!(slot_reads(&code).len(), !writes as usize, "{name}");
             assert!(!writes || !vgpr_written(i, 8), "{name}: v8 is perhaps not the one written");
+            assert_eq!([2, 8, 51].map(|v| vgpr_named(i, v)), [true, true, false], "{name}");
         }
     }
 
