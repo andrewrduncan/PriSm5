@@ -14740,7 +14740,10 @@ mod span_lookup_tests {
         // lacks again, and the copy stays and brings both. In 0 and 1 a word of the page changes in guest memory
         // once the earlier chunk is done, which only a copy still there takes into the mirror (the
         // earlier chunk's own words are back in guest memory by then: here the copy does no harm).
-        for (round, how) in [3, 0, 1, 4, 3, 0, 1, 4, 2, 3].into_iter().enumerate() {
+        // (`native`: the later chunk recorded through the driver, as the compute queues' workers do: it
+        // goes on with a copy that stays, and is dropped where one would have to go.)
+        let rounds = [3, 0, 1, 4, 3, 0, 1, 4, 2, 3].map(|h| (h, false)).into_iter().chain([4, 3, 4, 1, 4].map(|h| (h, true)));
+        for (round, (how, native)) in rounds.enumerate() {
             let v = 0x100 * (round as u32 + 1);
             for (k, x) in [(0, v), (1, v + 1)] {
                 write(input, k, x);
@@ -14754,6 +14757,9 @@ mod span_lookup_tests {
                 let e = &mut workers[k];
                 e.fe2_run = (0x8_0000 + round as u64, k as u32 + 1);
                 e.begin();
+                if native && k == 1 {
+                    e.record_natively();
+                }
                 e.dispatch(cp, [1, 1, 1], 1 | 1 << 15);
                 assert!(!e.stopped, "chunk {} stopped: {}", k + 1, e.stop_why);
                 e.close();
@@ -14776,6 +14782,12 @@ mod span_lookup_tests {
                 workers[0].wait_own();
                 write(mid, 1, late);
                 super::super::precache::end_scope(1);
+            }
+            if native && how != 4 {
+                assert!(!workers[1].keep_without(&over), "round {round}: a copy to take out, and no list");
+                workers[1].discard_closed();
+                workers[0].wait_own();
+                continue;
             }
             if how != 0 {
                 assert!(workers[1].keep_without(&over), "round {round}: the chunk goes on");
@@ -17751,8 +17763,9 @@ pub static DROPPED_UP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Chunks whose copies over earlier writes were looked at (`Exec::keep_without`): [went on, a
 /// lacking page guest memory may not have either, not possible in their commands; pages whose copy
 /// was taken out; of the first, dropped for another reason after all; pages copied all the same,
-/// lacking].
-pub static KEPT_PARTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// lacking; of the third, those with a prologue on the compute queue; those without a list (the
+/// rest: their copies could not be told apart)].
+pub static KEPT_PARTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// Hot pages of small bindings a stretch past a label wait uploaded as
 /// they are when it runs (`fe2::hot_pages`): [runs, pages].
 pub static PAST_HOT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -31557,6 +31570,14 @@ impl Exec {
     }
 
 
+    /// The batch just begun goes on through the driver, its lists played now (tests).
+    #[cfg(test)]
+    fn record_natively(&mut self) {
+        if std::mem::take(&mut self.batch_lists) {
+            super::defer::flush();
+        }
+    }
+
     /// Makes this a deferred executor (`gpu::par` workers).
     pub fn set_deferred(&mut self) {
         self.deferred = true;
@@ -32293,10 +32314,10 @@ impl Exec {
         let Some((mbuf, _)) = super::resident::mirror_buffer() else { return false };
         let out: HashSet<u64> = pages.iter().copied().collect();
         let mine = |b: &Closed, out: &HashSet<u64>| -> Vec<u64> { b.fe2_up.iter().flat_map(|&(a, e)| (a..e).step_by(PAGE as usize)).filter(|p| out.contains(p)).collect() };
-        // (A prologue on the compute queue is not ordered as the parts are; one recorded through
-        // the driver cannot be changed.)
-        if self.closed.iter().any(|b| (b.pre_on_c || b.lists.is_none()) && !mine(b, &out).is_empty()) {
+        // (A prologue on the compute queue is not ordered as the parts are.)
+        if self.closed.iter().any(|b| b.pre_on_c && !mine(b, &out).is_empty()) {
             KEPT_PARTS[2].fetch_add(1, Ordering::Relaxed);
+            KEPT_PARTS[6].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let want = self.fe2_want(super::precache::epoch() as u32);
@@ -32312,6 +32333,13 @@ impl Exec {
             return false;
         }
         let out: HashSet<u64> = out.into_iter().filter(|&p| !lacking.iter().any(|&(a, b)| a <= p && p < b)).collect();
+        // (Recorded through the driver, as the compute queues' workers do (`tune record_defer`), a
+        // copy cannot be taken out; one that stays needs no change.)
+        if self.closed.iter().any(|b| b.lists.is_none() && !mine(b, &out).is_empty()) {
+            KEPT_PARTS[2].fetch_add(1, Ordering::Relaxed);
+            KEPT_PARTS[7].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         for b in &mut self.closed {
             let cut = mine(b, &out);
             if cut.is_empty() {
