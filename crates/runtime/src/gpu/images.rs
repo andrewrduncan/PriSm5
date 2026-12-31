@@ -606,8 +606,28 @@ pub fn meta_layer_bytes(k: &ImageKey) -> Option<u64> {
     if !is_depth(k.format) || k.layers <= 1 || k.layers > 128 || k.levels != 1 || k.ty3d || !super::tune::layer_clears() {
         return None;
     }
-    let s = k.width.div_ceil(8) as u64 * k.height.div_ceil(8) as u64 * 4;
+    // (Over whole metadata blocks, `htile_bytes`: a 1536x1536 layer takes 2048x1536 pixels' worth,
+    // 192 KiB. Black Flag's sun shadows, four such layers, redraw the two far ones in turn and
+    // clear only the layers they redraw; the bare 144 KiB was no whole number of 64 KiB, so each
+    // clear took all four, the kept layer's shadows with it: sunlit ground flickered every frame.)
+    let s = htile_bytes(k.width, k.height);
     (s > 0 && s % (64 << 10) == 0).then_some(s)
+}
+
+#[test]
+fn a_layers_metadata_takes_whole_blocks() {
+    // Black Flag's sun shadows: 1536x1536, four layers, bound at 0x72568e0000; the title fills
+    // 192 KiB at that address, +0x30000, +0x60000 and +0x90000, one a layer.
+    let key = ImageKey { base: 0x72_556e_0000, format: hal::Format::D16_UNORM, width: 1536, height: 1536, layers: 4, levels: 1, ty3d: false, cube: false, samples: 1 };
+    let (meta, fill) = (0x72_568e_0000u64, 12288 * 16u64);
+    let per = meta_layer_bytes(&key).expect("laid out layer by layer");
+    assert_eq!(per, fill);
+    for layer in 0..4u64 {
+        let b = meta + layer * fill;
+        assert_eq!(layers_reached(meta, per, key.layers, b, b + fill, true), 1 << layer, "the fill of layer {layer}");
+    }
+    // A layer smaller than 64 KiB: whole-image clears still (its spacing was never measured).
+    assert_eq!(meta_layer_bytes(&ImageKey { width: 512, height: 512, ..key }), None);
 }
 
 /// An HTILE word that clears nothing: ZMASK all ones (the depth itself holds the tile's values,
