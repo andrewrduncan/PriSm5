@@ -10633,7 +10633,7 @@ fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, count: u32, e
                 Some(view)
             });
             let Some(view) = view else {
-                spare.push(infos);
+                keep_array(spare, infos);
                 return None;
             };
             *info = hal::image_binding(view);
@@ -10889,11 +10889,19 @@ type ImageKeys = (Vec<(u32, hal::DescKind, [u64; 3])>, Vec<(u32, hal::DescKind, 
 const SPARE_ARRAYS: usize = 32;
 const SPARE_LEN: usize = 256;
 
+/// Keeps `list` for a later image array, unless there are enough or it is too long.
+fn keep_array(spare: &mut Vec<Vec<hal::ImageBinding>>, list: Vec<hal::ImageBinding>) {
+    if spare.len() < SPARE_ARRAYS && list.capacity() <= SPARE_LEN {
+        spare.push(list);
+    }
+}
+
 impl Bound {
     /// Forgets its image arrays, whose lists serve the next ones.
     fn clear_arrays(&mut self) {
-        let room = SPARE_ARRAYS.saturating_sub(self.spare_arrays.len());
-        self.spare_arrays.extend(self.img_arrays.drain(..).map(|e| e.2).filter(|l| l.capacity() <= SPARE_LEN).take(room));
+        for e in self.img_arrays.drain(..) {
+            keep_array(&mut self.spare_arrays, e.2);
+        }
     }
 
     /// Forgets the images and samplers bound so far.
