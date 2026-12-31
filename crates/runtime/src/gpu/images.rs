@@ -13386,12 +13386,12 @@ pub static CLEARED_READS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync
 /// recorder left to the command processor for one.
 pub static APPLIED_FILLS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// The metadata blocks with a fill kept so, the address of the image it was applied to and the
-/// frame of that, by `filled_slot`'s hash: a target's bind looks for one without the cache's lock. A block another
+/// The metadata blocks with a fill kept so, the address of the image it was applied to, the frame
+/// of that and the image's format, by `filled_slot`'s hash: a target's bind looks for one without the cache's lock. A block another
 /// displaced is not found by a target (a read asks the cache itself).
-static APPLIED_AT: [[std::sync::atomic::AtomicU64; 3]; 256] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 256];
+static APPLIED_AT: [[std::sync::atomic::AtomicU64; 4]; 256] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 256];
 
-fn applied_slot(meta: u64) -> &'static [std::sync::atomic::AtomicU64; 3] {
+fn applied_slot(meta: u64) -> &'static [std::sync::atomic::AtomicU64; 4] {
     &APPLIED_AT[((meta >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize]
 }
 
@@ -13472,12 +13472,21 @@ pub fn written_after_clears(keys: &[ImageKey]) {
     })
 }
 
-/// Whether metadata `meta` may have a fill kept that was applied to an image at another address
-/// than `base` (`Images::applied_fills`), in this frame or the last.
-pub(super) fn applied_elsewhere(meta: u64, base: u64) -> bool {
+/// Whether a fill applied to an image of `by` (address, format) is also to clear one of `to` that
+/// takes the metadata block: at another address, or at the same one in another format. The second
+/// is a title's reuse of one surface and its metadata within a frame: a blurred light drawn as
+/// 11-11-10, then the block filled and strands blended into it as four halves. The parallel run's
+/// start gave the fill to the first, and the strands were drawn over the old light.
+fn other_image(by: (u64, i32), to: (u64, i32)) -> bool {
+    by.0 != to.0 || (by.1 != to.1 && super::tune::applied_fills_in_place())
+}
+
+/// Whether metadata `meta` may have a fill kept that was applied to another image than `key`
+/// (`other_image`, `Images::applied_fills`), in this frame or the last.
+pub(super) fn applied_elsewhere(meta: u64, key: &ImageKey) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let s = applied_slot(meta);
-    meta != 0 && s[0].load(Acquire) == meta && s[1].load(Relaxed) != base && super::FRAMES.load(Relaxed).saturating_sub(s[2].load(Relaxed)) <= 1
+    meta != 0 && s[0].load(Acquire) == meta && other_image((s[1].load(Relaxed), s[3].load(Relaxed) as i32), (key.base, key.format.as_raw())) && super::FRAMES.load(Relaxed).saturating_sub(s[2].load(Relaxed)) <= 1
 }
 
 /// Guest ranges mapped anew, each with `WRITE_ORDER` then, and that number of the newest one left
@@ -18421,6 +18430,7 @@ impl Images {
         let s = applied_slot(meta);
         s[1].store(by.base, Relaxed);
         s[2].store(now, Relaxed);
+        s[3].store(by.format.as_raw() as u64, Relaxed);
         s[0].store(meta, Release);
     }
 
@@ -19704,7 +19714,7 @@ impl Images {
         let others: Vec<ImageKey> = self.pending_clears.iter().filter(|(k, v)| **k != key && v.0 == meta && v.3 == 0).map(|(k, _)| *k).collect();
         let kept = if others.is_empty() && !is_depth(key.format) && !self.pending_clears.contains_key(&key) {
             let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-            self.applied_recent(meta, now).filter(|f| f.by.base != key.base).and_then(|_| self.applied_fill(meta, now)).copied()
+            self.applied_recent(meta, now).filter(|f| other_image((f.by.base, f.by.format.as_raw()), (key.base, key.format.as_raw()))).and_then(|_| self.applied_fill(meta, now)).copied()
         } else {
             None
         };
@@ -27937,8 +27947,8 @@ mod promote_tests {
             let clears = on == 1 && !drawn;
             assert!(is_filled(&t), "case {n}: a parallel recorder looks for the clear");
             if target {
-                assert_eq!(applied_elsewhere(meta, new), on == 1, "case {n}: a parallel recorder leaves the bind");
-                assert!(!applied_elsewhere(meta, old), "the image it was applied to looks for none");
+                assert_eq!(applied_elsewhere(meta, &key), on == 1, "case {n}: a parallel recorder leaves the bind");
+                assert!(!applied_elsewhere(meta, &before), "the image it was applied to looks for none");
                 let k = with(|im| im.surface_image(&moved).unwrap());
                 assert_eq!(with(|im| im.claim_meta(k, meta, [0, 0])), clears, "case {n}");
                 assert_eq!(with(|im| im.clears_pending(&[k])), clears, "case {n}");
@@ -27967,6 +27977,58 @@ mod promote_tests {
         assert!(super::super::tune::set("applied_fills", 1));
     }
 
+    /// One surface and its metadata block used twice in a frame, in two formats: the fill between
+    /// the uses is noted under the first format's image, and the start of a parallel run applies it
+    /// there. The second format's image starts from that clear too, unless the first was drawn into
+    /// since; `applied_fills` 2 hands it to other addresses alone, as before 2026-12-31.
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run alone under the GPU lock"]
+    fn a_fill_applied_to_one_format_still_clears_the_other_at_the_same_address() {
+        crate::mem::reserve_guest_range().unwrap();
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let first = crate::mem::GUEST_BASE + 0x0a00_0000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let mut exec = super::super::exec::Exec::new("same-place-clear").unwrap();
+        // [the switch, the first image drawn into after the fill]
+        for (n, (on, drawn)) in [(1, false), (1, true), (2, false), (0, false)].into_iter().enumerate() {
+            assert!(super::super::tune::set("applied_fills", on));
+            let base = first + n as u64 * 0x0100_0000;
+            let meta = base + 0x0080_0000;
+            crate::mem::MEM.lock().map(base, 0x0090_0000, crate::mem::VmaKind::Internal, prot, 0, 0, "same place test").unwrap();
+            let light = Surface { base, format: hal::Format::B10G11R11_UFLOAT_PACK32, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None; 2], meta, meta_extent: None, cmask: false, clear: [0, 0], samples: 1 };
+            let strands = Surface { format: hal::Format::R16G16B16A16_SFLOAT, ..light };
+            let before = with(|im| {
+                let k = im.surface_image(&light).unwrap();
+                im.claim_meta(k, meta, [0, 0]);
+                im.note_meta_fill(meta, 0x1000, 0);
+                k
+            });
+            assert!(with(|im| im.clears_pending(&[before])), "the fill finds the first format's image");
+            // A parallel run's start (`Cp::par_plan`).
+            let pending = with(|im| im.pending_clear_keys());
+            exec.resolve_fast_clears(&pending);
+            exec.submit_for("same place test");
+            exec.wait_own();
+            if drawn {
+                with(|im| im.map[&before].used.stamp_drawn(super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)));
+            }
+            let k = with(|im| im.surface_image(&strands).unwrap());
+            assert_ne!(k, before);
+            assert_eq!(applied_elsewhere(meta, &k), on == 1, "case {n}: a parallel recorder leaves the bind");
+            assert!(!applied_elsewhere(meta, &before), "the image it was applied to looks for none");
+            let clears = on == 1 && !drawn;
+            assert_eq!(with(|im| im.claim_meta(k, meta, [0, 0])), clears, "case {n}");
+            assert_eq!(with(|im| im.clears_pending(&[k])), clears, "case {n}");
+            assert!(!applied_elsewhere(meta, &k), "case {n}: the next draw is not stopped again");
+            exec.resolve_fast_clears(&[k]);
+            exec.submit_for("same place test clear");
+            exec.wait_own();
+        }
+        assert!(super::super::tune::set("applied_fills", 1));
+    }
+
     /// A fill kept past its clear stops no recorder once it is older than the last frame, and its
     /// place in the table looked at without the lock is given back however it goes.
     #[cfg(gpu_vulkan)]
@@ -27977,21 +28039,22 @@ mod promote_tests {
         crate::hle::kernel::time::init();
         super::super::vk::init().unwrap();
         let by = ImageKey { format: hal::Format::R16G16B16A16_SFLOAT, ..key(0x7a00_0000, 1, 1, false) };
+        let far = ImageKey { base: by.base + 0x10000, ..by };
         let metas: Vec<u64> = (0..300u64).map(|i| 0x7c00_0000 + i * 0x1000).collect();
-        let found = || metas.iter().filter(|&&m| applied_elsewhere(m, by.base + 0x10000)).count();
+        let found = || metas.iter().filter(|&&m| applied_elsewhere(m, &far)).count();
         let slots = || metas.iter().filter(|&&m| applied_slot(m)[0].load(SeqCst) == m).count();
         with(|im| {
             metas.iter().for_each(|&m| im.keep_applied(m, 0, by));
             assert!(found() > 0 && found() == slots());
-            assert!(!metas.iter().any(|&m| applied_elsewhere(m, by.base)), "its own image looks for none");
+            assert!(!metas.iter().any(|&m| applied_elsewhere(m, &by)), "its own image looks for none");
             super::super::FRAMES.fetch_add(2, SeqCst);
             assert_eq!(found(), 0, "too old to count, still kept");
             assert!(im.applied_fills.len() >= 256 && slots() > 0);
             im.keep_applied(0x7f00_0000, 0, by);
             assert_eq!((im.applied_fills.len(), slots()), (1, 0), "the old ones and their places are gone");
-            assert!(applied_elsewhere(0x7f00_0000, by.base + 0x10000));
+            assert!(applied_elsewhere(0x7f00_0000, &far));
             im.drop_applied(0x7f00_0000);
-            assert!(!applied_elsewhere(0x7f00_0000, by.base + 0x10000));
+            assert!(!applied_elsewhere(0x7f00_0000, &far));
         });
     }
 

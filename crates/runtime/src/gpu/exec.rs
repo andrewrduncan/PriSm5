@@ -27150,14 +27150,14 @@ impl Exec {
                 self.held_run_metas = Some(metas);
             }
             let run_hit = self.held_run_metas.as_ref().is_some_and(|v| v.iter().any(|&(m, k)| m == meta && k != key));
-            if run_hit || super::images::applied_elsewhere(meta, key.base) || (super::images::pending_meta_hit(meta) && super::images::with(|im| im.meta_pending_elsewhere(key, meta))) {
+            if run_hit || super::images::applied_elsewhere(meta, &key) || (super::images::pending_meta_hit(meta) && super::images::with(|im| im.meta_pending_elsewhere(key, meta))) {
                 self.stop("fast clear (another image's, on this target's metadata)");
             }
             return;
         }
         // (One applied to another image of the block already, `Images::applied_fills`: whether this
         // target's draw comes before what was drawn there since, a parallel recorder cannot tell.)
-        let applied = super::images::applied_elsewhere(meta, key.base);
+        let applied = super::images::applied_elsewhere(meta, &key);
         if applied && self.deferred {
             super::images::APPLIED_FILLS[3].fetch_add(1, Ordering::Relaxed);
             self.stop("fast clear (another image's, on this target's metadata)");
