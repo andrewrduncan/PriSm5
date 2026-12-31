@@ -7061,10 +7061,20 @@ fn hosted_c4() -> bool {
 
 /// Held pages with Linux' in-process arming (`DS_C4_LINUX=1`; off by default): what the GPU writes
 /// into direct memory goes back to guest memory only once the CPU touches it. Without C5: its
-/// translations would be others (`hosted_c4`).
+/// translations would be others (`hosted_c4`). Off, and said, without the direct memory imported once
+/// (`DS_IMPORT_ONCE=1`): a held page's place is looked up there, and none was ever held without it.
 fn c4_linux() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| cfg!(target_os = "linux") && std::env::var("DS_C4_LINUX").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        if !cfg!(target_os = "linux") || !std::env::var("DS_C4_LINUX").is_ok_and(|v| v == "1") {
+            return false;
+        }
+        let place = super::dmempool::wanted() && crate::sections::on();
+        if !place {
+            crate::warn!("fe2: DS_C4_LINUX=1 left off: held pages need DS_IMPORT_ONCE=1 and section-backed memory");
+        }
+        place
+    })
 }
 
 /// Linux: where the GPU reaches each held page (`dmempool::place`), looked up when it is held: a

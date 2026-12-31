@@ -14435,7 +14435,7 @@ mod span_lookup_tests {
     #[cfg(target_os = "linux")]
     #[cfg(gpu_vulkan)]
     #[test]
-    #[ignore = "requires a RADV GPU, DS_SECTIONS=1 DS_C4_LINUX=1 DS_C4_QUIET=2; run alone under the GPU lock"]
+    #[ignore = "requires a RADV GPU, DS_SECTIONS=1 DS_IMPORT_ONCE=1 DS_C4_LINUX=1 DS_C4_QUIET=2; run alone under the GPU lock"]
     fn a_held_page_is_the_cards_until_the_cpu_touches_it() {
         use crate::mem::{MEM, PAGE, VmaKind};
         use std::sync::atomic::AtomicU32;
@@ -14479,7 +14479,7 @@ mod span_lookup_tests {
             word(a, 5).store(7, Ordering::SeqCst);
         }
         let mut main = super::Exec::new("held-main").unwrap();
-        assert!(super::super::fe2::c4_on(), "held pages are off: run with DS_C4_LINUX=1");
+        assert!(super::super::fe2::c4_on(), "held pages are off: run with DS_IMPORT_ONCE=1 DS_C4_LINUX=1");
         let held = |k: usize| super::super::fe2::c4_any_held(outs[k], outs[k] + PAGE);
         // The words each page has by the card's work: every dispatch adds one. The pipeline may not be there
         // for the first ones: counted from the first that stored.
