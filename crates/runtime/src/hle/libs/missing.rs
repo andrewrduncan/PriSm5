@@ -359,9 +359,7 @@ fixed! {
     sceHttpSetResolveTimeOut => 0,
     sceHttpsSetSslVersion => 0,
     sceHttpsUnloadCert => 0,
-    // No add-on content is installed; the save icon is never there.
-    sceAppContentAddcontMount => 0x80D9_0005u32,
-    sceAppContentAddcontUnmount => 0,
+    // The save icon is never there.
     sceSaveDataLoadIcon => 0x809F_0008u32,
     scePlayGoPrefetchOptionalChunk => 0,
     sceSystemServiceLoadExec => 0,
@@ -495,7 +493,6 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceNet", [sceNetResolverAbort, sceNetResolverGetError, sceNetGetSockInfo, sceNetGetpeername]);
     reg!(r, "libSceNetCtl", [sceNetCtlGetResult]);
     reg!(r, "libSceHttp", [sceHttpGetLastErrno, sceHttpSetResolveRetry, sceHttpSetResolveTimeOut, sceHttpsSetSslVersion, sceHttpsUnloadCert]);
-    reg!(r, "libSceAppContent", [sceAppContentAddcontMount, sceAppContentAddcontUnmount]);
     reg!(r, "libSceSaveData", [sceSaveDataLoadIcon]);
     reg!(r, "libScePlayGo", [scePlayGoPrefetchOptionalChunk, scePlayGoGetLanguageMask]);
     reg!(r, "libSceSystemService", [sceSystemServiceLoadExec]);

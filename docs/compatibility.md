@@ -223,7 +223,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 
 ### Street Fighter 6
 
-- **How far it gets:** the opening, the title screen and mode select, offline. World Tour and Fighting Ground answer "Cannot play as the required add-on content was not found": the game loads add-ons from packages of their own, our copy came with none, and PriSm5 cannot open such packages yet.
+- **How far it gets:** the opening, the title screen and mode select, offline. World Tour and Fighting Ground answer "Cannot play as the required add-on content was not found": the game loads `re_dlc_000.pak` from each add-on installed, and our copy came without the add-ons. PriSm5 can open them (docs/linux.md, Add-ons); not tried with this game's yet.
 - **Frame rate:** about 54 fps on average from the start to mode select on the M4 Max (2026-12-29).
 - **Known problems:** the opening movie is choppy and has no sound.
 - **Linux and Windows:** not tried yet.

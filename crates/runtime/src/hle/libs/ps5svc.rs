@@ -108,9 +108,10 @@ const ADDON_READ_BYTES: u64 = 1 << 20;
 /// PriSm5, under AppData\Local) and beside the program. (A player put the packages under Local
 /// as well as Roaming on 2026-11-24, unsure which the notes meant; a checkout's or a portable
 /// install's one folder holds the first two.)
+/// `DS_ADDONS_DIR` names one more folder for a run (add-ons kept on another drive).
 fn addon_dirs() -> Vec<std::path::PathBuf> {
     let p = crate::paths();
-    let mut v: Vec<std::path::PathBuf> = Vec::new();
+    let mut v: Vec<std::path::PathBuf> = std::env::var_os("DS_ADDONS_DIR").map(Into::into).into_iter().collect();
     for d in [p.user.join("Add-ons"), p.cache.join("Add-ons"), p.exe_dir.join("Add-ons")] {
         if !v.contains(&d) {
             v.push(d);
@@ -124,6 +125,8 @@ fn addon_dirs() -> Vec<std::path::PathBuf> {
 struct AddonScan {
     /// Each label found, with where (a name, or inside a file).
     labels: Vec<(String, String)>,
+    /// Each label's content: its folder (`content_root`) or its package file.
+    places: Vec<(String, std::path::PathBuf)>,
     /// Files and folders seen.
     entries: usize,
     /// The first files that gave no label.
@@ -137,10 +140,18 @@ struct AddonScan {
 /// once, with one log line saying what was found where, or what each folder held. Without them
 /// the title hears of no add-ons, as on a console that has none installed.
 fn addon_labels() -> &'static Vec<String> {
-    static L: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    &installed_addons().0
+}
+
+/// The labels found, and each one's content for `sceAppContentAddcontMount`.
+type Installed = (Vec<String>, std::collections::BTreeMap<String, std::path::PathBuf>);
+
+fn installed_addons() -> &'static Installed {
+    static L: std::sync::OnceLock<Installed> = std::sync::OnceLock::new();
     L.get_or_init(|| {
         let mut budget = ADDON_READS;
         let mut found: Vec<String> = Vec::new();
+        let mut content = std::collections::BTreeMap::new();
         let mut places = Vec::new();
         for dir in addon_dirs() {
             if !dir.is_dir() {
@@ -157,6 +168,9 @@ fn addon_labels() -> &'static Vec<String> {
                 format!("{} ({})", dir.display(), s.labels.iter().map(|(l, w)| format!("{l} from {w}")).collect::<Vec<_>>().join(", "))
             });
             found.extend(s.labels.into_iter().map(|(l, _)| l));
+            for (l, at) in s.places {
+                content.entry(l).or_insert(at);
+            }
         }
         found.sort();
         found.dedup();
@@ -166,8 +180,69 @@ fn addon_labels() -> &'static Vec<String> {
             title_family(),
             places.join("; ")
         );
-        found
+        (found, content)
     })
+}
+
+/// Where an add-on's content starts, for the folder `dir` named after it: `dir`, or the folder
+/// inside it when an unpacking program put everything in one (at most two deep).
+fn content_root(dir: &std::path::Path) -> std::path::PathBuf {
+    let mut at = dir.to_path_buf();
+    for _ in 0..2 {
+        let Ok(rd) = std::fs::read_dir(&at) else { break };
+        let inside: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| !hidden(p)).collect();
+        match inside.as_slice() {
+            [one] if !one.ends_with("sce_sys") && crate::platform::files::import_file_type(one).is_some_and(|t| t.is_dir()) => at = one.clone(),
+            _ => break,
+        }
+    }
+    at
+}
+
+/// A host system's own file (`.DS_Store`, `._name`), no part of an add-on.
+fn hidden(p: &std::path::Path) -> bool {
+    p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))
+}
+
+/// `SceAppContentAddcontMount`'s limit on add-ons mounted at once, and the library's errors (per
+/// public sources).
+const ADDCONT_MOUNTS: usize = 64;
+const APP_CONTENT_ERROR_PARAMETER: i32 = 0x80D9_0002u32 as i32;
+const APP_CONTENT_ERROR_NOT_MOUNTED: i32 = 0x80D9_0004u32 as i32;
+const APP_CONTENT_ERROR_NOT_FOUND: i32 = 0x80D9_0005u32 as i32;
+const APP_CONTENT_ERROR_MOUNT_FULL: i32 = 0x80D9_0006u32 as i32;
+
+/// The label mounted at each /addcontN.
+static ADDCONT: parking_lot::Mutex<[Option<String>; ADDCONT_MOUNTS]> = parking_lot::Mutex::new([const { None }; ADDCONT_MOUNTS]);
+
+/// Mounts the add-on `label`, whose content is at `at`, read-only at the first free /addcontN; one
+/// already mounted keeps its place.
+fn mount_addon(label: &str, at: &std::path::Path) -> Result<String, i32> {
+    let mut m = ADDCONT.lock();
+    if let Some(i) = m.iter().position(|x| x.as_deref() == Some(label)) {
+        return Ok(format!("/addcont{i}"));
+    }
+    let Some(i) = m.iter().position(Option::is_none) else { return Err(APP_CONTENT_ERROR_MOUNT_FULL) };
+    let src = dsconfig::zar::Source::open(at).map_err(|e| {
+        crate::warn!("add-on {label}: {} cannot be opened: {e}", at.display());
+        APP_CONTENT_ERROR_NOT_FOUND
+    })?;
+    let mp = format!("/addcont{i}");
+    crate::hle::kernel::fs::mount_game(&mp, &src);
+    m[i] = Some(label.to_string());
+    Ok(mp)
+}
+
+fn unmount_addon(mp: &str) -> i32 {
+    let mut m = ADDCONT.lock();
+    let slot = mp.strip_prefix("/addcont").and_then(|n| n.parse::<usize>().ok()).and_then(|i| m.get_mut(i));
+    match slot.and_then(Option::take) {
+        Some(_) => {
+            crate::hle::kernel::fs::unmount(mp);
+            0
+        }
+        None => APP_CONTENT_ERROR_NOT_MOUNTED,
+    }
 }
 
 /// What the player says they own beyond the add-on packages found (`dsconfig::owned`);
@@ -204,10 +279,25 @@ fn scan_addons(top: &std::path::Path, dir: &std::path::Path, depth: u32, s: &mut
         let rel = path.strip_prefix(top).unwrap_or(&path).display().to_string();
         // (Not into junctions or links: `file_type` does not follow them.)
         let kind = crate::platform::files::import_file_type(&path);
-        if !kind.is_some_and(|t| t.is_file() || t.is_dir()) { continue; }
+        if !kind.is_some_and(|t| t.is_file() || t.is_dir()) || hidden(&path) { continue; }
+        let is_dir = kind.is_some_and(|t| t.is_dir());
         if let Some(l) = addon_label(&e.file_name().to_string_lossy()) {
+            s.places.push((l.clone(), if is_dir { content_root(&path) } else { path.clone() }));
             s.labels.push((l, format!("the name {rel}")));
-        } else if kind.is_some_and(|t| t.is_file()) {
+            // (What the folder holds is that add-on's own.)
+            continue;
+        }
+        // An unpacked add-on in a folder of any name: its param.json names it, whatever the number
+        // of add-ons (`budget` is for files that may be anything).
+        let param = path.join("sce_sys/param.json");
+        if is_dir && param.is_file() {
+            for l in labels_in(&param) {
+                s.places.push((l.clone(), path.clone()));
+                s.labels.push((l, format!("inside {rel}/sce_sys/param.json")));
+            }
+            continue;
+        }
+        if kind.is_some_and(|t| t.is_file()) {
             let inside = if *budget > 0 {
                 *budget -= 1;
                 labels_in(&path)
@@ -217,9 +307,10 @@ fn scan_addons(top: &std::path::Path, dir: &std::path::Path, depth: u32, s: &mut
             if inside.is_empty() && s.others.len() < 8 {
                 s.others.push(rel.clone());
             }
+            s.places.extend(inside.iter().map(|l| (l.clone(), path.clone())));
             s.labels.extend(inside.into_iter().map(|l| (l, format!("inside {rel}"))));
         }
-        if depth > 0 && kind.is_some_and(|t| t.is_dir()) {
+        if depth > 0 && is_dir {
             scan_addons(top, &path, depth - 1, s, budget);
         }
     }
@@ -470,6 +561,32 @@ sysv! {
         std::ptr::copy_nonoverlapping(want.as_ptr(), info, want.len().min(16));
         *(info.add(0x18) as *mut u32) = if installed { 4 } else { 0 };
         0
+    }
+
+    /// Mounts an add-on's content: (service label, entitlement label, char[16] for the mount
+    /// point). Street Fighter 6 mounts each add-on its list gives as installed and loads
+    /// `re_dlc_000.pak` from it (2026-12-31).
+    fn sceAppContentAddcontMount(label: u32, entitlement: *const u8, mount_point: *mut u8) -> i32 {
+        if entitlement.is_null() || mount_point.is_null() { return APP_CONTENT_ERROR_PARAMETER; }
+        let want = crate::hle::cstr(entitlement).to_string();
+        let Some(at) = installed_addons().1.get(&want) else {
+            crate::info!("sceAppContentAddcontMount {want}: no content for it under Add-ons");
+            return APP_CONTENT_ERROR_NOT_FOUND;
+        };
+        match mount_addon(&want, at) {
+            Ok(mp) => {
+                crate::hle::write_cstr(mount_point, 16, &mp);
+                0
+            }
+            Err(e) => {
+                crate::warn!("sceAppContentAddcontMount {want}: {e:#x}");
+                e
+            }
+        }
+    }
+    fn sceAppContentAddcontUnmount(mount_point: *const u8) -> i32 {
+        if mount_point.is_null() { return APP_CONTENT_ERROR_PARAMETER; }
+        unmount_addon(crate::hle::cstr(mount_point))
     }
 
     /// Which edition this is, the values of the older content library's (`app.rs`: 1 trial,
@@ -736,6 +853,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceNpManager", [sceNpRegisterStateCallbackA, sceNpUnregisterStateCallbackA]);
     reg!(r, "libSceNpSessionSignaling", [sceNpSessionSignalingInitialize, sceNpSessionSignalingRequestPrepare]);
     r.func_nid("libSceUserServicePlatformPrivacyWs1", "D-CzAxQL0XI", "D-CzAxQL0XI (unnamed)", ds_user_service_platform_privacy as *const () as u64);
+    reg!(r, "libSceAppContent", [sceAppContentAddcontMount, sceAppContentAddcontUnmount]);
     reg!(r, "libSceNpEntitlementAccess", [
         sceNpEntitlementAccessInitialize, sceNpEntitlementAccessGetAddcontEntitlementInfoList,
         sceNpEntitlementAccessGetAddcontEntitlementInfo, sceNpEntitlementAccessGetSkuFlag, sceNpEntitlementAccessGetGameTrialsFlag,
@@ -803,6 +921,47 @@ mod tests {
         got.labels.clear();
         super::scan_addons(&dir, &dir.join("linked-folder"), 3, &mut got, &mut budget);
         assert!(got.labels.is_empty());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Forty unpacked add-ons, named by their folder or by their param.json alone, each with its
+    /// content's place; then one mounted, read, and unmounted.
+    #[test]
+    fn unpacked_addons_are_found_and_mounted() {
+        let base = std::env::temp_dir().join(format!("dsport-addcont-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let fam = super::title_family();
+        for i in 0..40 {
+            let label = format!("GAMEADDON{i:07}");
+            let dir = match i % 3 {
+                0 => base.join(format!("EP0001-{fam}1_00-{label}")),
+                1 => base.join(format!("EP0001-{fam}1_00-{label}/unpacked")),
+                _ => base.join(format!("Costume {i}")),
+            };
+            std::fs::create_dir_all(dir.join("sce_sys")).unwrap();
+            std::fs::write(dir.join("sce_sys/param.json"), format!(r#"{{"contentId":"EP0001-{fam}1_00-{label}"}}"#)).unwrap();
+            std::fs::write(dir.join("data.pak"), label.as_bytes()).unwrap();
+            std::fs::write(dir.join("._data.pak"), b"").unwrap();
+        }
+        let mut got = super::AddonScan::default();
+        super::scan_addons(&base, &base, 3, &mut got, &mut 0);
+        got.places.sort();
+        assert_eq!(got.places.len(), 40);
+        for (i, (l, at)) in got.places.iter().enumerate() {
+            assert_eq!(*l, format!("GAMEADDON{i:07}"));
+            assert_eq!(std::fs::read(at.join("data.pak")).unwrap(), l.as_bytes());
+        }
+        let (l, at) = &got.places[1];
+        let mp = super::mount_addon(l, at).unwrap();
+        assert_eq!(super::mount_addon(l, at).unwrap(), mp, "mounted once");
+        let file = format!("{mp}/data.pak");
+        let r = crate::hle::kernel::fs::resolve(&file).unwrap();
+        assert!(!r.writable);
+        assert_eq!(std::fs::read(&r.candidates[0]).unwrap(), l.as_bytes());
+        assert_eq!(super::unmount_addon(&mp), 0);
+        assert!(crate::hle::kernel::fs::resolve(&file).is_none());
+        assert_eq!(super::unmount_addon(&mp), super::APP_CONTENT_ERROR_NOT_MOUNTED);
+        assert_eq!(super::unmount_addon("/savedata0"), super::APP_CONTENT_ERROR_NOT_MOUNTED);
         std::fs::remove_dir_all(base).unwrap();
     }
 
