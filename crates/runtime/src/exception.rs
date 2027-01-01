@@ -1335,6 +1335,9 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
             }
         }
         let me = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+        // (First of all: the process may be going down already, by a quit that left the
+        // preparation's entries to the next start.)
+        crate::gpu::before_play::failed_entries(me as i32, !in_guest(rip));
         if IN_HANDLER.swap(true, Ordering::SeqCst) {
             if REPORTER.load(Ordering::SeqCst) == me {
                 // A fault inside the report itself: note it and stop immediately.

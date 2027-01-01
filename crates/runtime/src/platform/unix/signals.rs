@@ -10,7 +10,7 @@ mod fault_report;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "watch_macos.rs"]
 pub mod watch_macos;
-pub use report::{CompileMarker, CompileNote, compiler_crash_file, end_compiles, inflight_slot, inflight_table};
+pub use report::{CompileMarker, CompileNote, compiler_crash_file, end_compiles, end_compiles_asked, inflight_slot, inflight_table};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -952,7 +952,7 @@ pub fn main_loop_runs() {
 extern "C" fn asked_to_end(signal: i32) {
     let errno = unsafe { crate::platform::sys::errno() };
     let saved = unsafe { *errno };
-    end_compiles(0);
+    end_compiles_asked();
     if LOOP_RUNS.load(Ordering::SeqCst) {
         crate::quit::REQUESTED.store(true, Ordering::SeqCst);
         // (A main thread that is stuck takes no quit up: a hung run ended by `timeout` would stay,

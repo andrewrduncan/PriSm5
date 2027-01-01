@@ -31,7 +31,7 @@ fn compact_key(line: &str) -> Option<String> {
     if words.first() == Some(&"E1") && words.len() == 4
         && words[1].len() == 64 && words[1].bytes().all(|b| b.is_ascii_hexdigit())
         && words[2].len() == 16 && u64::from_str_radix(words[2],16).is_ok()
-        && matches!(words[3], "B" | "D" | "F") {
+        && matches!(words[3], "B" | "S" | "D" | "F" | "U1" | "U2" | "U3") {
         return Some(format!("E:{}:{}", words[1], words[2]));
     }
     let id = *words.first()?;
@@ -57,15 +57,33 @@ fn compact(path: &Path) -> io::Result<()> {
     file.write_all(bytes.as_bytes())?;
     file.sync_all()?;
     std::fs::rename(&tmp, path)?;
+    super::unfinished::rewritten(path);
     #[cfg(unix)]
     if let Some(parent) = path.parent() { std::fs::File::open(parent)?.sync_all()?; }
     Ok(())
 }
 
+/// A journal grown large is written anew, under the writers' lock and while no entry is under way:
+/// an end (`unfinished`, in a signal handler, without a lock) writes into the file it finds open,
+/// and would say it to the replaced one. (Far larger it is done all the same: a journal at its
+/// limit is not read any more.)
+fn compact_if_idle(path: &Path) -> io::Result<()> {
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    if len > COMPACT && (len > LIMIT / 2 || !super::unfinished::any()) { compact(path)?; }
+    Ok(())
+}
+
+/// `f`, the registration of an entry, under the writers' lock: no journal is replaced meanwhile.
+pub(super) fn registering<R>(path: &Path, f: impl FnOnce() -> R) -> io::Result<R> {
+    let _writer = WRITER.lock();
+    compact_if_idle(path)?;
+    Ok(f())
+}
+
 pub(in crate::gpu) fn append(path: &Path, rows: &str, durable: bool) -> io::Result<()> {
     if !rows.ends_with(" .\n") || rows.len() as u64 > LIMIT { return Err(io::Error::other("invalid build journal row")); }
     let _writer = WRITER.lock();
-    if std::fs::metadata(path).is_ok_and(|m| m.len() > COMPACT) { compact(path)?; }
+    compact_if_idle(path)?;
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(rows.as_bytes())?;
     if durable {
@@ -134,7 +152,16 @@ pub(in crate::gpu) fn append_success(path:&Path,rows:&str)->io::Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EntryState { Begun, Done, Failed }
+pub(crate) enum EntryState {
+    /// The process ended by a crash or a kill in the entry's work, or it is under way.
+    Begun,
+    Done,
+    Failed,
+    /// Not finished, and not for its own doing: the process ended orderly (`unfinished`).
+    Unfinished,
+}
+/// The orderly ends met by each entry that has not finished since, as read by `entry_states`.
+static ENDS: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
 
 fn scope(head: &str) -> io::Result<String> {
     let mut hash = dsconfig::sha::Sha256::new()?;
@@ -155,13 +182,39 @@ pub(crate) fn note_entry(id: u64, state: EntryState, forced: bool) -> io::Result
     let path = super::record_path().ok_or_else(|| io::Error::other("build journal unavailable"))?;
     let head = super::record_head();
     if header(&path)? != head { return Err(io::Error::other("build journal identity unavailable")); }
-    let token = match state { EntryState::Begun => 'B', EntryState::Done => 'D', EntryState::Failed => 'F' };
-    let row = format!("E1 {} {id:016x} {token} .\n", scope(&head)?);
-    if state==EntryState::Done && SUCCESS.with(|s|s.borrow().is_some()) {append_success(&path,&row)}
-    else {append(&path, &row, forced)}
+    // (A beginning was 'B' before 2027-01-01, whatever ended it: `states`.)
+    let token = match state {
+        EntryState::Begun => 'S', EntryState::Done => 'D', EntryState::Failed => 'F',
+        EntryState::Unfinished => return Err(io::Error::other("only an ending process leaves entries unfinished")),
+    };
+    let scope = scope(&head)?;
+    let row = format!("E1 {scope} {id:016x} {token} .\n");
+    if state == EntryState::Begun {
+        let ends = ENDS.lock().as_ref().and_then(|e| e.get(&id).copied()).unwrap_or(0);
+        let begun = registering(&path, || super::unfinished::begins(&path, &scope, id, ends))?;
+        let noted = append(&path, &row, forced);
+        if noted.is_err() || begun.too_late() {
+            super::unfinished::over(id);
+            noted?;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        return Ok(());
+    }
+    let noted = if state==EntryState::Done && SUCCESS.with(|s|s.borrow().is_some()) {append_success(&path,&row)}
+        else {append(&path, &row, forced)};
+    super::unfinished::over(id);
+    if state == EntryState::Done && let Some(e) = ENDS.lock().as_mut() { e.remove(&id); }
+    noted
 }
 
+/// What stands last of each entry. A 'B', of a version that left one behind in a crash and in a quit
+/// alike, gives it one more try: that one begins with 'S'.
 fn states(text: &str, head: &str) -> io::Result<HashMap<u64, EntryState>> {
+    Ok(states_ends(text, head)?.into_iter().map(|(id, (s, _))| (id, s)).collect())
+}
+
+/// With the orderly ends each met in a row; at `unfinished::MOST` it counts as begun for good.
+fn states_ends(text: &str, head: &str) -> io::Result<HashMap<u64, (EntryState, u32)>> {
     let mut lines = text.lines();
     if lines.next() != Some(head) { return Ok(HashMap::new()); }
     let wanted = scope(head)?;
@@ -171,7 +224,17 @@ fn states(text: &str, head: &str) -> io::Result<HashMap<u64, EntryState>> {
         let mut w = body.split_whitespace();
         if w.next() != Some(wanted.as_str()) { continue; }
         let Some(id) = w.next().filter(|s| s.len() == 16).and_then(|s| u64::from_str_radix(s, 16).ok()) else { continue };
-        let state = match w.next() { Some("B") => EntryState::Begun, Some("D") => EntryState::Done, Some("F") => EntryState::Failed, _ => continue };
+        let state = match w.next() {
+            Some("B") => (EntryState::Unfinished, 0),
+            Some("S") => (EntryState::Begun, 0),
+            Some("D") => (EntryState::Done, 0),
+            Some("F") => (EntryState::Failed, 0),
+            Some(u @ ("U1" | "U2" | "U3")) => {
+                let n = u32::from(u.as_bytes()[1] - b'0');
+                (if n < super::unfinished::MOST { EntryState::Unfinished } else { EntryState::Begun }, n)
+            }
+            _ => continue,
+        };
         if w.next().is_none() { out.insert(id, state); }
     }
     Ok(out)
@@ -180,7 +243,9 @@ fn states(text: &str, head: &str) -> io::Result<HashMap<u64, EntryState>> {
 pub(crate) fn entry_states() -> io::Result<HashMap<u64, EntryState>> {
     super::ensure_record();
     let path = super::record_path().ok_or_else(|| io::Error::other("build journal unavailable"))?;
-    states(&read(&path)?, &super::record_head())
+    let all = states_ends(&read(&path)?, &super::record_head())?;
+    *ENDS.lock() = Some(all.iter().filter(|(_, v)| v.1 > 0).map(|(&id, v)| (id, v.1)).collect());
+    Ok(all.into_iter().map(|(id, (s, _))| (id, s)).collect())
 }
 
 fn attempt_tag(s:&str)->bool { matches!(s,"@begin"|"@done"|"@failed"|"@cancel") }
@@ -245,31 +310,32 @@ mod tests {
     #[test]
     fn begun_done_failed_and_cut_rows_are_scoped() {
         let head="# translator-a driver-a";
-        let text=format!("{head}\n{}{}{}{}E1 cut",row(head,1,'B'),row(head,2,'B'),row(head,2,'D'),row(head,3,'F'));
-        assert_eq!(states(&text,head).unwrap(),HashMap::from([(1,EntryState::Begun),(2,EntryState::Done),(3,EntryState::Failed)]));
+        let text=format!("{head}\n{}{}{}{}{}E1 cut",row(head,1,'S'),row(head,2,'S'),row(head,2,'D'),row(head,3,'F'),row(head,4,'B'));
+        assert_eq!(states(&text,head).unwrap(),HashMap::from([(1,EntryState::Begun),(2,EntryState::Done),(3,EntryState::Failed),(4,EntryState::Unfinished)]));
         assert!(states(&text,"# translator-b driver-a").unwrap().is_empty());
         assert!(states(&text,"# translator-a driver-b").unwrap().is_empty());
     }
     #[test]
     fn compaction_keeps_the_last_real_transition_and_unknown_rows_grant_nothing() {
         let t=temp();let p=t.0.join("built-ahead.txt");let head="# head";
-        let mut text=format!("{head}\n# native receipts only\n{}{}{}",row(head,1,'B'),row(head,2,'B'),row(head,2,'D'));
+        let mut text=format!("{head}\n# native receipts only\n{}{}{}",row(head,1,'S'),row(head,2,'S'),row(head,2,'D'));
+        text.push_str(&format!("E1 {} {:016x} U2 .\n",scope(head).unwrap(),3));
         text.push_str(&row(head,1,'X'));text.push_str("E1 cut\n");
         std::fs::write(&p,text).unwrap();compact(&p).unwrap();
         let text=read(&p).unwrap();
         assert!(text.contains("# native receipts only"));
-        assert_eq!(states(&text,head).unwrap(),HashMap::from([(1,EntryState::Begun),(2,EntryState::Done)]));
+        assert_eq!(states_ends(&text,head).unwrap(),HashMap::from([(1,(EntryState::Begun,0)),(2,(EntryState::Done,0)),(3,(EntryState::Unfinished,2))]));
     }
     #[test]
     fn an_unwritable_begin_is_an_error_before_the_caller_can_translate() {
         let t=temp();
-        assert!(append(&t.0,&row("# head",1,'B'),true).is_err());
+        assert!(append(&t.0,&row("# head",1,'S'),true).is_err());
     }
     #[test]
     #[ignore="child of durable_begin_survives_process_death; no game or GPU"]
     fn process_dies_after_durable_begin() {
         let p=PathBuf::from(std::env::var_os("PRISM_ENTRY_CRASH_JOURNAL").expect("child journal"));
-        let record=std::env::var("PRISM_ENTRY_CRASH_RECORD").unwrap_or_else(|_|row("# child scope",42,'B'));
+        let record=std::env::var("PRISM_ENTRY_CRASH_RECORD").unwrap_or_else(|_|row("# child scope",42,'S'));
         append(&p,&record,true).unwrap();
         std::process::exit(87);
     }
@@ -292,7 +358,7 @@ mod tests {
         let batch=SuccessBatch::new();BARRIERS.with(|n|n.set(0));
         for id in 0..3181 {
             let before=BARRIERS.with(|n|n.get());
-            append(&p,&row(head,id,'B'),true).unwrap();
+            append(&p,&row(head,id,'S'),true).unwrap();
             assert_eq!(BARRIERS.with(|n|n.get()),before+1,"first Begin must be durable before work");
             // The count's bound alone: a slow drive must not reach the time bound here
             // (`successful_rows_flush_at_the_bound_and_at_the_end` has that one).
@@ -329,9 +395,9 @@ mod tests {
         let p=std::path::PathBuf::from(std::env::var_os("PRISM_BATCH_KILL_PATH").unwrap());
         let head="# kill scope";
         let _batch=SuccessBatch::new();
-        append(&p,&row(head,1,'B'),true).unwrap();
+        append(&p,&row(head,1,'S'),true).unwrap();
         append_success(&p,&row(head,1,'D')).unwrap();
-        append(&p,&row(head,2,'B'),true).unwrap();
+        append(&p,&row(head,2,'S'),true).unwrap();
         // A receipt alone is not a Done for entry 2; entry 3 never started.
         append_success(&p,"# receipt before interrupted work .\n").unwrap();
         std::fs::write(p.with_extension("ready"),b"ready").unwrap();
