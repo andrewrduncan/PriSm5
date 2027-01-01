@@ -148,7 +148,7 @@ pub(super) fn finish(t:Option<Ticket>,stages:&[&super::Prepared],keys:&[ImageKey
     use std::hash::{Hash,Hasher};let mut h=fx::FxHasher::default();t.request.hash(&mut h);let hash=h.finish();
     let (attachments,textures)=(t.request.attachments.len(),t.request.textures.len());
     let n=MODEL.with_borrow_mut(|m|m.observe(hash,t.request,t.before,after,keys,pending));
-    let add=|i,n:usize|{COUNTS[sc][i].fetch_add(n as u64,Relaxed);};
+    let add=|i:usize,n:usize|{COUNTS[sc][i].fetch_add(n as u64,Relaxed);};
     for(i,v)in [(2,n.censored),(3,!n.repeated),(4,n.repeated),(5,n.strict),(6,n.strict&&n.equal),(7,n.strict&&!n.equal),(8,n.repeated&&n.equal),(9,n.moved_during),(11,n.collision),(12,n.strict&&n.equal&&n.rank<=4),(13,n.strict&&n.equal&&n.rank<=16),(14,n.strict&&n.equal&&n.rank<=64),(15,n.repeated&&(!n.strict))] {add(i,v as usize);}
     add(10,n.evicted);
     for(i,v)in [attachments,textures,keys.len(),pending as usize,if n.strict&&n.equal {keys.len()}else{0}].into_iter().enumerate() {SIZES[sc][i].fetch_add(v as u64,Relaxed);}
