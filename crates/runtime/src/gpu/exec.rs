@@ -13526,6 +13526,26 @@ fn texture_ranges_into(p: &Prepared, out: &mut Vec<((u64, u64), super::desc::Tsh
     }
 }
 
+/// Of a dispatch's images (base, whether only stored to): the bases no binding of it reads.
+fn store_only_bases(images: impl Iterator<Item = (u64, bool)> + Clone, out: &mut Vec<u64>) {
+    out.clear();
+    out.extend(images.clone().filter(|i| i.1).map(|i| i.0));
+    if !out.is_empty() {
+        for (base, _) in images.filter(|i| !i.1) {
+            out.retain(|&b| b != base);
+        }
+    }
+}
+
+#[test]
+fn an_image_also_read_is_not_store_only() {
+    let mut out = vec![9];
+    store_only_bases([(1, true), (2, false), (3, true), (3, false), (4, true)].into_iter(), &mut out);
+    assert_eq!(out, [1, 4]);
+    store_only_bases([(1, false)].into_iter(), &mut out);
+    assert!(out.is_empty());
+}
+
 fn texture_ranges_build(resources: &[Resolved], out: &mut Vec<((u64, u64), super::desc::Tsharp)>) {
     let coarse = |t: &super::desc::Tsharp| ((t.base, texture_bytes(t)), *t);
     for r in resources {
@@ -21848,6 +21868,9 @@ pub struct Exec {
     shared_kept: Vec<u64>,
     /// A draw's texture ranges (`texture_ranges_into`), reused per draw.
     tex_scratch: Vec<((u64, u64), super::desc::Tsharp)>,
+    /// Bases of the images the dispatch being prepared only stores to (`store_only_bases`), for
+    /// `sync_textures`: empty elsewhere.
+    store_only: Vec<u64>,
     /// The last draw's programs and hashes of its buffer resources, image
     /// resources and user data (profiling: `exec::draw::DRAW_DIFFS`).
     last_draw_sig: [u64; 5],
@@ -23762,6 +23785,7 @@ impl Exec {
                 shared_pending: Vec::new(),
                 shared_kept: Vec::new(),
                 tex_scratch: Vec::new(),
+                store_only: Vec::new(),
                 last_draw_sig: [0; 5],
                 draw_same: false,
                 draw_same_ctx: false,
@@ -30302,10 +30326,14 @@ impl Exec {
         if textures.iter().all(|(r, _)| self.tex_clean.contains(r)) {
             return false;
         }
-        if super::images::maybe_borrowed(textures.iter().map(|x| &x.1)) {
+        // (What a dispatch only stores to needs no older bytes: GTA VI's wave fields, a ring of linear
+        // images the CPU writes too, were given back, uploaded and every memo of a lookup ended right
+        // before the card stored to them again, 1.5 times a frame.)
+        let read = || textures.iter().map(|x| &x.1).filter(|t| !self.store_only.contains(&t.base));
+        if super::images::maybe_borrowed(read()) {
             if !self.held {
-                super::images::with(|im| im.check_borrowed(textures.iter().map(|x| &x.1)));
-            } else if super::images::with(|im| im.lent_written(textures.iter().map(|x| &x.1))) {
+                super::images::with(|im| im.check_borrowed(read()));
+            } else if super::images::with(|im| im.lent_written(read())) {
                 self.stop("linear image the CPU wrote again");
                 return false;
             }
@@ -36468,7 +36496,12 @@ impl Exec {
         texture_ranges_into(&p, &mut textures);
         self.adopt_stored_textures(&p);
         note_single_reads(&textures);
+        store_only_bases(p.resources.iter().zip(&p.tr.plan.resources).filter_map(|(r, plan)| match r {
+            Resolved::Image(t) => Some((t.base, plan.written && !plan.read && !super::images::may_be_atomic(t))),
+            _ => None,
+        }), &mut self.store_only);
         self.sync_textures(&textures, SYNC_CS_TEXTURES);
+        self.store_only.clear();
         self.tex_scratch = textures;
         if self.stopped {
             return Err(STOPPED.into());
