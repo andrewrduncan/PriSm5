@@ -17,7 +17,7 @@
 
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 /// The GPU's busy share of each frame (busy time over the frame's interval), averaged over
 /// ~16 frames, x 1e6 (`gpu_busy_share`; 1.0 until frames come in).
@@ -159,6 +159,65 @@ static STATE: Mutex<State> = Mutex::new(State {
 /// (VK_EXT_calibrated_timestamps) renewed every second.
 static GPU_CAL: Mutex<Option<(std::time::Instant, u64, u64, f64)>> = Mutex::new(None);
 
+/// ns per tick: the driver's `named`, or what the last two pairs measured, `(ticks, us)` apart, where
+/// they lie half a second apart or more and it is within 1 % of that. (The GFX11.5 APU's ticks are
+/// 0.185 % off the named ones: 1.9 ms after a second.)
+fn tick_ns(named: f64, between: Option<(u64, u64)>) -> f64 {
+    match between {
+        Some((ticks, us)) if us >= 500_000 && ticks > 0 => {
+            let p = us as f64 * 1000.0 / ticks as f64;
+            if (p / named - 1.0).abs() < 0.01 { p } else { named }
+        }
+        _ => named,
+    }
+}
+
+/// ns per tick of the card's clock as last measured (`tick_ns`).
+pub(super) fn measured_tick_ns() -> f64 {
+    gpu_clock().map_or_else(|| super::hal::timestamp_period() as f64, |c| c.2)
+}
+
+/// What is added (us) to a GPU time put on the host's clock by the calibrated pair: 0 where the
+/// pair's counter is the one the card stamps its work with. On an APU of GFX11.5 they are two, 6.455 s
+/// apart (`stamps_lie_between_submission_and_completion`): no batch ever lay in its frame there.
+static CARD_LAG: AtomicI64 = AtomicI64::new(0);
+/// The running second: its start, the shortest time from a batch's end to its being seen, batches.
+static LAG_SEEN: Mutex<Option<(std::time::Instant, i64, u32)>> = Mutex::new(None);
+/// An end seen later than this, by every batch of a second, lies on another counter.
+const LAG_LATE: i64 = 100_000;
+/// An end this much later than the moment it was seen at cannot be right.
+const LAG_EARLY: i64 = -1_000;
+
+/// The lag for a second whose batches were all seen `least` us after their end or later.
+fn lag_of(least: i64) -> i64 {
+    if (LAG_EARLY..=LAG_LATE).contains(&least) { 0 } else { least }
+}
+
+pub(super) fn card_lag_us() -> i64 {
+    CARD_LAG.load(Ordering::Relaxed)
+}
+
+/// A batch whose end the calibrated pair puts at `end` (us) is seen done now.
+fn note_seen(end: i64) {
+    let seen = now_us() as i64 - end;
+    let lag = card_lag_us();
+    if seen - lag < LAG_EARLY {
+        CARD_LAG.store(seen, Ordering::Relaxed);
+    }
+    let mut g = LAG_SEEN.lock();
+    let (at, least, n) = g.get_or_insert_with(|| (std::time::Instant::now(), i64::MAX, 0));
+    *least = (*least).min(seen);
+    *n += 1;
+    if *n >= 32 && at.elapsed() >= std::time::Duration::from_secs(1) {
+        let new = lag_of(*least);
+        // (Seen a little later or earlier from second to second: that is not the clock.)
+        if (new - card_lag_us()).abs() > 200 {
+            CARD_LAG.store(new, Ordering::Relaxed);
+        }
+        *g = None;
+    }
+}
+
 /// (GPU ticks, us, ns per tick) at a recent calibration (None without
 /// calibrated timestamps).
 fn gpu_clock() -> Option<(u64, u64, f64)> {
@@ -176,7 +235,7 @@ fn gpu_clock() -> Option<(u64, u64, f64)> {
     }
     let us_now = now_us();
     let us = us_now.saturating_sub(((q_now - q).max(0) as u128 * 1_000_000 / f.max(1) as u128) as u64);
-    let p = super::hal::timestamp_period() as f64;
+    let p = tick_ns(super::hal::timestamp_period() as f64, g.map(|(_, t0, us0, _)| (t.wrapping_sub(t0), us.saturating_sub(us0))));
     *g = Some((std::time::Instant::now(), t, us, p));
     Some((t, us, p))
 }
@@ -184,7 +243,7 @@ fn gpu_clock() -> Option<(u64, u64, f64)> {
 /// GPU timestamp `t` on `now_us`'s clock.
 pub(super) fn gpu_us(t: u64) -> Option<u64> {
     let (t0, us0, p) = gpu_clock()?;
-    Some((us0 as i64 + ((t as i64).wrapping_sub(t0 as i64) as f64 * p / 1000.0) as i64).max(0) as u64)
+    Some((us0 as i64 + card_lag_us() + ((t as i64).wrapping_sub(t0 as i64) as f64 * p / 1000.0) as i64).max(0) as u64)
 }
 
 /// A completed batch of `queue` ran on the GPU from timestamp `start` to
@@ -195,7 +254,10 @@ pub fn gpu_batch(queue: &str, seq: u64, start: u64, end: u64, cmds: u32, key: u6
         return;
     }
     let Some((t0, us0, p)) = gpu_clock() else { return };
-    let conv = |t: u64| (us0 as i64 + ((t as i64).wrapping_sub(t0 as i64) as f64 * p / 1000.0) as i64).max(0) as u64;
+    let raw = |t: u64| us0 as i64 + ((t as i64).wrapping_sub(t0 as i64) as f64 * p / 1000.0) as i64;
+    note_seen(raw(end));
+    let lag = card_lag_us();
+    let conv = |t: u64| (raw(t) + lag).max(0) as u64;
     let (a, b) = (conv(start), conv(end));
     let what = (b - a >= GPU_WHAT_US).then(what);
     let mut s = STATE.lock();
@@ -596,10 +658,96 @@ pub fn window_report_and_reset() -> String {
 
 #[cfg(test)]
 #[test]
+fn ticks_are_measured_where_two_pairs_allow_it() {
+    assert_eq!(tick_ns(10.0, None), 10.0);
+    assert_eq!(tick_ns(10.0, Some((100_185_000, 1_000_000))), 1e9 / 100_185_000.0);
+    // Too close together, or another counter between the two: the driver's.
+    assert_eq!(tick_ns(10.0, Some((1_001_850, 10_000))), 10.0);
+    assert_eq!(tick_ns(10.0, Some((745_000_000, 1_000_000))), 10.0);
+}
+
+#[cfg(test)]
+#[test]
+fn only_an_impossible_end_moves_the_cards_clock() {
+    // Seen 40 us, 3 ms, 90 ms after the end: a slow look, not another counter.
+    assert_eq!([40, 3_000, 90_000, -300].map(lag_of), [0; 4]);
+    // The APU's: every end 6.455 s in the future; and the same the other way round.
+    assert_eq!([-6_454_860, 6_454_860].map(lag_of), [-6_454_860, 6_454_860]);
+}
+
+#[cfg(test)]
+#[test]
 fn a_frame_ends_on_the_clock_of_the_gpus_times() {
     crate::hle::kernel::time::init();
     let before = now_us();
     flip(1);
     let at = STATE.lock().last_flip;
     assert!(before <= at && at <= now_us());
+}
+
+/// The card's own timestamps, put on the host's clock by the driver's calibrated pair, lie between
+/// handing the work in and seeing it done. Prints by how much they miss, over some seconds and
+/// after the card stood idle.
+#[cfg(all(test, gpu_vulkan))]
+#[test]
+#[ignore = "requires a GPU; run alone under the GPU lock"]
+fn stamps_lie_between_submission_and_completion() {
+    use crate::platform::os::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    use ash::vk;
+    crate::gpu::vk::init().unwrap();
+    let c = crate::gpu::vk::ctx();
+    let d = &c.device;
+    let host = || {
+        let mut q = 0i64;
+        unsafe { QueryPerformanceCounter(&mut q) };
+        q
+    };
+    let mut f = 0i64;
+    unsafe { QueryPerformanceFrequency(&mut f) };
+    let period = unsafe { c.instance.get_physical_device_properties(c.pdev) }.limits.timestamp_period as f64;
+    let (mut worst, mut off) = (0f64, Vec::new());
+    let mut first: Option<(u64, u64, i64)> = None;
+    unsafe {
+        let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).unwrap();
+        let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
+        let qp = d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None).unwrap();
+        for (round, rest) in [0u64, 10, 100, 1000, 1000, 3000, 10].into_iter().enumerate() {
+            std::thread::sleep(std::time::Duration::from_millis(rest));
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+            d.cmd_reset_query_pool(cmd, qp, 0, 2);
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, qp, 0);
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 1);
+            d.end_command_buffer(cmd).unwrap();
+            let (ticks, at) = c.calibrate().expect("calibrated timestamps");
+            let (before, from) = (host(), now_us());
+            c.submit(cmd, &[], &[], fence).unwrap();
+            d.wait_for_fences(&[fence], true, 10_000_000_000).unwrap();
+            let (after, to) = (host(), now_us());
+            d.reset_fences(&[fence]).unwrap();
+            let mut t = [0u64; 2];
+            d.get_query_pool_results(qp, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).unwrap();
+            gpu_batch("test", round as u64, t[0], t[1].max(t[0] + 1), 1, 0, String::new);
+            let at_us = gpu_us(t[1]).unwrap();
+            off.push(from.saturating_sub(at_us).max(at_us.saturating_sub(to)));
+            let us = |q: i64| (q - at) as f64 * 1e6 / f as f64;
+            let on_host = |t: u64| (t as i64).wrapping_sub(ticks as i64) as f64 * period / 1000.0;
+            let (a, b) = (on_host(t[0]), on_host(t[1]));
+            let miss = if a < us(before) { a - us(before) } else { (b - us(after)).max(0.0) };
+            worst = worst.max(miss.abs());
+            let (t0, s0, h0) = *first.get_or_insert((ticks, t[1], at));
+            let span = (at - h0) as f64 * 1e9 / f as f64;
+            let rate = |x: u64, x0: u64| if span > 0.0 { x.wrapping_sub(x0) as f64 * period / span } else { 1.0 };
+            println!(
+                "round {round}, after {rest} ms: handed in {:.0} us, done {:.0} us after the pair; the card says {a:.0} and {b:.0}; off by {miss:.0} us; pair {ticks}, card {}; rate of the pair {:.5}, of the card {:.5}",
+                us(before), us(after), t[1], rate(ticks, t0), rate(t[1], s0)
+            );
+        }
+        d.destroy_query_pool(qp, None);
+        d.destroy_fence(fence, None);
+        d.destroy_command_pool(pool, None);
+    }
+    println!("by the pair alone off by {worst:.0} us");
+    // The same through this module, which sees the batches done: from the second on right.
+    assert!(off.iter().skip(1).all(|o| *o < 1000), "off by {off:?} us");
 }
