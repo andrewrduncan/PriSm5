@@ -17252,6 +17252,8 @@ fn completion_thread() {
     }
 }
 
+mod hazard_census;
+
 /// A draw's image keys (`extra`: its attachments, then every texture of
 /// `stages`) and whether one of them may have a fast clear, reload or block
 /// copy pending, under one image-cache lock (a lock per texture and per
