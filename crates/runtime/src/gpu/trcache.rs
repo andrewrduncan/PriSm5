@@ -287,10 +287,13 @@ mod store_tests {
         assert_eq!(DIR.get(), Some(&dir));
         assert!(IN_USE.lock().is_none());
         assert!(unfinished.is_file(), "without a session lock no sweep may run");
-        let tr = super::super::shaders::translate_code_unkept(&[0xbf81_0000], 0x1234, rdna::translate::Spec::compute([1, 1, 1])).unwrap();
-        store_prebuilt(0x1234, 0x5678, &tr.out).unwrap();
-        let kept = load(0x1234, 0x5678).expect("a refused lock must not disable the store");
-        assert_eq!(encode(&kept, 0x1234, 0x5678), encode(&tr.out, 0x1234, 0x5678));
+        let code = [0xbf81_0000];
+        let hash = super::super::shaders::hash_words(&code);
+        let tr = super::super::shaders::translate_code_unkept(&code, hash, rdna::translate::Spec::compute([1, 1, 1])).unwrap();
+        let (plan, spec) = super::super::shaders::kept_key(&tr);
+        store_prebuilt(plan, spec, &tr.out).unwrap();
+        let kept = load(plan, spec).expect("a refused lock must not disable the store");
+        assert_eq!(encode(&kept, plan, spec), encode(&tr.out, plan, spec));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
