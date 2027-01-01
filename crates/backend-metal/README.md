@@ -212,7 +212,7 @@ The runtime calls none of this any more, and its `cfg(gpu_metal)` regions are de
 - `window.rs`'s CAMetalLayer;
 - the `FrameGeneration` row in pcsettings;
 - `--scatter-check`'s Metal arm;
-- the Metal tune defaults: `pre_max` 0 and `homes` 0 on Metal.
+- the Metal tune defaults: `homes` 0 on Metal (`pre_max` 0 is the default everywhere).
 
 Their last state is commit `ce545baa` on main.
 
