@@ -82,7 +82,9 @@ pub fn next_end(now: Instant) -> Option<Duration> {
 /// also where the title's threads want them all.)
 pub fn arm() -> bool {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-    // (The first sleep makes the thread's timer and reads its switch: not while a thread is held.)
+    // (The first sleep makes the thread's timer and reads its switch: not while a thread is held. The
+    // timer whatever the switch says now: it may be turned on later.)
+    ::platform::thread::short_sleep(Duration::from_micros(1), || true);
     crate::thread::short_sleep(Duration::from_micros(1));
     true
 }
