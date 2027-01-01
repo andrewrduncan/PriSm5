@@ -3006,6 +3006,46 @@ mod joined_tests {
         assert!(super::super::same_calls(p.code_hash ^ 1, &first, &[0; 16]), "a program without calls");
     }
 
+    /// What is kept of a program with far functions is the program: the preparation of a later
+    /// start comes to the translation its dispatch looks for. Another word, a function within reach
+    /// (its address is part of the name) or the other wave size: none.
+    #[test]
+    fn a_program_with_far_functions_can_be_made_ahead() {
+        use super::super::{decode_named, farkept, names_code};
+        let code = guest(crate::mem::MMAP_BASE);
+        let far = guest(code + (5 << 30));
+        put_program(code, &main_program(true));
+        put(far, &function(1, 11));
+        put(far + 0x400, &function(2, 13));
+        let p = shaders::prepare_compute(&command(code, [far, far + 0x400], code), false).unwrap();
+        let form = farkept::kept(p.code_hash).expect("kept under the name it runs by");
+        assert!(names_code(&form, p.code_hash) && !names_code(&form, p.code_hash ^ 1));
+        assert!(decode_named(&form, p.code_hash).unwrap().iter().all(|i| i.name() != Some("s_swappc_b64")));
+        let spec = p.tr.spec.clone();
+        let made = shaders::translate_code_for_spec(&form, p.code_hash, spec.clone()).unwrap();
+        assert_eq!(made.key, p.tr.key, "the translation the dispatch uses");
+        let mut other = spec;
+        other.wave64 = !other.wave64;
+        assert!(shaders::translate_code_for_spec(&form, p.code_hash, other).is_err(), "the other wave size");
+        for at in 2..form.len() {
+            let mut bad = form.clone();
+            bad[at] ^= 1 << 8;
+            assert!(!names_code(&bad, p.code_hash), "word {at} of {}", form.len());
+            assert!(!names_code(&form[..at], p.code_hash), "cut off at {at}");
+        }
+        // The same functions elsewhere: the same name.
+        let away = guest(far + (1 << 30));
+        put(away, &function(1, 11));
+        put(away + 0x400, &function(2, 13));
+        let q = shaders::prepare_compute(&command(code, [away, away + 0x400], code), false).unwrap();
+        assert_eq!(q.code_hash, p.code_hash);
+        // One of them within reach.
+        let near = guest(code + (1 << 28));
+        put(near, &function(2, 13));
+        let n = shaders::prepare_compute(&command(code, [far, near], code), false).unwrap();
+        assert!(n.code_hash != p.code_hash && farkept::kept(n.code_hash).is_none(), "named by an address");
+    }
+
     /// The same through `join_items`: a later command with other data is taken, one that calls
     /// another function is not (it got the first one's program until 2026-12-31).
     #[test]

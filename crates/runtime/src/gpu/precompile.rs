@@ -1160,10 +1160,14 @@ fn keep_code(addr: u64, h: u64) {
     if STORED_CODES.lock().as_ref().is_some_and(|m| m.contains(&h)) {
         return;
     }
-    let Ok((words, hash)) = super::shaders::program_code(addr) else { return };
-    if hash != h {
-        return;
-    }
+    // (A program linked with the functions it calls has another name than its own words.)
+    let words = match super::shaders::farkept::kept(h) {
+        Some(words) => words,
+        None => match super::shaders::program_code(addr) {
+            Ok((words, hash)) if hash == h => words,
+            _ => return,
+        },
+    };
     let mut rec = Vec::with_capacity(12 + 4 * words.len());
     rec.extend_from_slice(&h.to_le_bytes());
     rec.extend_from_slice(&(words.len() as u32).to_le_bytes());
