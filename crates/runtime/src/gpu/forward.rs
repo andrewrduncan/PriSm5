@@ -1746,7 +1746,8 @@ fn a_copys_own_write_leaves_its_words_forwarded() {
         true
     }));
     assert!(uncovered(&[(dst, 16)]).is_some_and(|l| l.is_empty()), "the copy's readers need not wait");
-    assert_eq!((0..4).map(|k| word_or(dst + 4 * k, 0)).collect::<Vec<_>>(), [7, 8, 9, 10]);
+    // (Memory as it is before this copy has run: the older copy's words, still known as such.)
+    assert_eq!((0..4).map(|k| word_or(dst + 4 * k, k as u32 + 1)).collect::<Vec<_>>(), [7, 8, 9, 10]);
     // (One that forwards nothing, its source still being written, leaves nothing older either.)
     assert!(rewrite(dst, 16, || true));
     assert!(uncovered(&[(dst, 16)]).is_none_or(|l| !l.is_empty()), "no older words under it");
