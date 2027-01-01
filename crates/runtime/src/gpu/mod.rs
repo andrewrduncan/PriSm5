@@ -432,7 +432,8 @@ pub mod tune {
         Tunable { name: "hole_pieces", env: "DS_HOLE_PIECES", default: 512, value: AtomicU64::new(UNSET) },
         Tunable { name: "linear_giveback", env: "DS_LINEAR_GIVEBACK", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_kin", env: "DS_FILL_KIN", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "filled_ways", env: "DS_FILLED_WAYS", default: 8, value: AtomicU64::new(UNSET) },
+        // (1, as until now: GTA VI by turns has not been measured with 8 yet, 2027-01-01.)
+        Tunable { name: "filled_ways", env: "DS_FILLED_WAYS", default: 1, value: AtomicU64::new(UNSET) },
         // (Off: nothing for it to do in most titles, and a little slower in GTA VI by turns,
         // +0.33 ms a frame (+-0.22), 2027-01-01. For the packs that need it.)
         Tunable { name: "alias_clears", env: "DS_ALIAS_CLEARS", default: 0, value: AtomicU64::new(UNSET) },
