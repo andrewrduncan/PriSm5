@@ -81,7 +81,7 @@ fn through_a_hole(before: bool, late: bool) -> ([u32; 3], u32) {
         at
     };
     let (first, second) = (program(false), program(true));
-    let run = |code: u64| {
+    let run = |code: u64, buf: u64| {
         let label = mem(0x1000, "hole completion");
         put(label, &[0]);
         let cb_mem = mem(0x10000, "hole command buffer");
@@ -104,17 +104,23 @@ fn through_a_hole(before: bool, late: bool) -> ([u32; 3], u32) {
         super::wait_label(label, cb_mem, dwords).unwrap();
         [read(out), read(out + 4), read(out + 8)]
     };
+    // (The first submission opens the card: one on a buffer of its own, which leaves this one's place
+    // in the mirror as it is. It lies above it: what is bound ahead goes upward.)
+    let other = mem(4 * PIECE, "whole buffer").next_multiple_of(PIECE);
+    put(other + middle, &[FAR; 8]);
+    put(other + behind, &[OLD; 8]);
+    assert_eq!(run(first, other), [FAR, OLD, FAR], "a whole buffer");
     if before {
-        assert_eq!(run(first), [OLD, FAR, OLD], "the whole buffer while it has its memory");
+        assert_eq!(run(first, buf), [OLD, FAR, OLD], "the whole buffer while it has its memory");
     }
     crate::mem::lock_image_mapping_write(&[(buf + PIECE, PIECE)]).unmap_range(buf + PIECE, buf + 2 * PIECE);
     assert!(gpu::fe2::on() && gpu::fe2::in_span(buf, 3 * PIECE), "the buffer lies in the mirror");
-    let mut got = run(second);
+    let mut got = run(second, buf);
     if late {
         assert_eq!(got, [0, FAR, 0], "before the helper's job");
         gpu::resident::back_ahead_late(buf + PIECE, PIECE);
         put(buf + behind + 16, &[0]);
-        got = run(second);
+        got = run(second, buf);
     }
     eprintln!("hole: had memory {before}; read {got:x?}; behind it {:#x}", read(buf + behind + 16));
     (got, read(buf + behind + 16))
