@@ -291,9 +291,13 @@ mod store_tests {
         let hash = super::super::shaders::hash_words(&code);
         let tr = super::super::shaders::translate_code_unkept(&code, hash, rdna::translate::Spec::compute([1, 1, 1])).unwrap();
         let (plan, spec) = super::super::shaders::kept_key(&tr);
-        store_prebuilt(plan, spec, &tr.out).unwrap();
+        // (A `Translated` keeps its module packed, its `out` has no words: the store takes the whole output.)
+        let mut out = tr.out.clone();
+        out.spirv = tr.code().unwrap().into_owned();
+        store_prebuilt(plan, spec, &out).unwrap();
         let kept = load(plan, spec).expect("a refused lock must not disable the store");
-        assert_eq!(encode(&kept, plan, spec), encode(&tr.out, plan, spec));
+        assert_eq!(kept.spirv, out.spirv);
+        assert_eq!(encode(&kept, plan, spec), encode(&out, plan, spec));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
