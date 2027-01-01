@@ -413,6 +413,13 @@ pub fn mirror_clamp() -> bool {
 /// with a least level of detail (VK_EXT_image_view_min_lod): a small card's textures without their
 /// top level (`images::top_out`, issue #27).
 static SPARSE_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SPARSE_ZEROS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a sparse buffer's pages without memory read as 0 (`residencyNonResidentStrict`; without
+/// it their contents are undefined, `Exec::fe2_place_behind`).
+pub fn sparse_zeros() -> bool {
+    SPARSE_ZEROS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub fn sparse_images() -> bool {
     SPARSE_IMAGES.load(std::sync::atomic::Ordering::Relaxed)
@@ -1216,6 +1223,10 @@ fn init_inner() -> Result<(), String> {
         if (super::resident::wanted() || super::fe2::wanted()) && !sparse_buffers {
             crate::warn!("front end 2 (the default), DS_RESIDENT or DS_RGM wanted but the device or the main queue family has no sparse buffers");
         }
+        SPARSE_ZEROS.store(
+            sparse_buffers && instance.get_physical_device_properties(pdev).sparse_properties.residency_non_resident_strict != 0,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // Sparse 2D images and views with a least level of detail (issue #27; `images::top_out`):
         // on the same queue as the sparse buffers' binds.
         let min_lod_ext = dev_has(ash::ext::image_view_min_lod::NAME);
