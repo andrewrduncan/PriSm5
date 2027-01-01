@@ -218,6 +218,74 @@ mod tests {
         let key=std::env::var("PRISM_UNLISTED_KEY").ok().map(|v|u64::from_str_radix(&v,16).unwrap()).unwrap_or(0x1234);
         eprintln!("unlisted child: translation {key:016x}, guarded entry {:016x}, first death86, retry skipped, neighbor admitted",super::super::reconcile::compute_id(key));
     }
+    /// One session of `an_orderly_end_leaves_its_entries_to_the_next_start`: `begins` an entry on a
+    /// worker and ends meanwhile (by the player's quit, a SIGTERM or a kill), or asks for it.
+    #[cfg(unix)]
+    #[test]
+    #[ignore="child of an_orderly_end_leaves_its_entries_to_the_next_start; no game or GPU"]
+    fn session_child() {
+        let path=PathBuf::from(std::env::var_os("PRISM_UNLISTED_STORE").expect("child store"));
+        let how=std::env::var("PRISM_SESSION_ENDS").unwrap();
+        crate::platform::signals::install(-1).unwrap();
+        crate::gpu::precompile::set_store(path.join("shader-specs.txt"));
+        if how=="asks" {
+            let ran=std::cell::Cell::new(false);
+            let r=build(0x77,||{ran.set(true);Ok(())});
+            assert_eq!(r.is_ok(),ran.get());
+            std::process::exit(if ran.get() {10} else {11});
+        }
+        let (tx,rx)=std::sync::mpsc::channel();
+        std::thread::spawn(move||{
+            // (Finished before the other begins: an end does not touch it.)
+            build(0x78,||Ok(())).unwrap();
+            build(0x77,||->Result<(),String>{tx.send(()).unwrap();std::thread::sleep(std::time::Duration::from_secs(60));Ok(())})
+        });
+        rx.recv().unwrap();
+        match how.as_str() {
+            "quit"=>{crate::platform::signals::end_compiles(0);unsafe{libc::_exit(0)}}
+            "term"=>unsafe{libc::raise(libc::SIGTERM);}
+            "kill"=>unsafe{libc::raise(libc::SIGKILL);}
+            _=>unreachable!(),
+        }
+        panic!("still here after {how}");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn an_orderly_end_leaves_its_entries_to_the_next_start() {
+        let session=|t:&Temp,how:&str|std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","gpu::precompile::shared::guard::tests::session_child","--test-threads=1"])
+            .env("PRISM_UNLISTED_STORE",&t.0).env("PRISM_SESSION_ENDS",how).output().unwrap().status.code();
+        let mut wrong=Vec::new();
+        for (sessions,made) in [
+            (&["quit"][..],true),
+            (&["term"],true),
+            (&["quit","term"],true),
+            (&["kill"],false),
+            (&["quit","kill"],false),
+            // One that never comes to its end is given up: nothing says it ever would.
+            (&["quit","quit","quit"],false),
+        ] {
+            let t=Temp::new();
+            for s in sessions {session(&t,s);}
+            let got=session(&t,"asks");
+            if got!=Some(if made{10}else{11}) {wrong.push(format!("after {sessions:?}: made {made} expected, the child ended with {got:?}"));}
+            if made&&session(&t,"asks")!=Some(10) {wrong.push(format!("after {sessions:?}: not made a second time"));}
+        }
+        // A store of a version before this one: nothing there tells a quit from a crash, so its
+        // unfinished entries are tried once more, and once only.
+        for (sessions,made) in [(&[][..],true),(&["kill"][..],false)] {
+            let t=Temp::new();
+            session(&t,"kill");
+            let p=t.0.join("built-ahead.txt");
+            let old=std::fs::read_to_string(&p).unwrap().lines().map(|l|if l.starts_with("E1 ")&&!l.ends_with(" D .") {format!("{} B .\n",l.rsplitn(3,' ').nth(2).unwrap())}else{format!("{l}\n")}).collect::<String>();
+            assert_eq!(old.matches(" B .\n").count(),2,"{old}");
+            std::fs::write(&p,old).unwrap();
+            for s in sessions {session(&t,s);}
+            let got=session(&t,"asks");
+            if got!=Some(if made{10}else{11}) {wrong.push(format!("old store, then {sessions:?}: made {made} expected, the child ended with {got:?}"));}
+        }
+        assert!(wrong.is_empty(),"{}",wrong.join("\n"));
+    }
     #[test]
     fn child_dies_inside_guarded_entry() {
         let Some(path)=std::env::var_os("PRISM_GUARD_CHILD") else{return};
