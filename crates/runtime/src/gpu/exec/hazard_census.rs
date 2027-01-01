@@ -77,6 +77,22 @@ mod tests {
         let n=m.observe(1,r,base.clone(),base,&different,true);assert!(n.base_changed&&!n.strict);
     }
     #[test]
+    fn hazard_census_live_hook_preserves_original_query_and_off_does_not_observe() {
+        use super::super::super::tune;
+        let sc=scope();let before=COUNTS[sc][0].load(Relaxed);
+        let mut keys=vec![key(0x6A_1000_0000)];let expected=keys.clone();
+        assert!(tune::set("hazard_census",0));
+        assert!(!super::super::image_hazards(&[],&mut keys));assert_eq!(keys,expected);
+        assert_eq!(COUNTS[sc][0].load(Relaxed),before,"off does not observe");
+        MODEL.with_borrow_mut(|m|*m=Model::default());
+        let same=COUNTS[sc][6].load(Relaxed);
+        assert!(tune::set("hazard_census",1));
+        for _ in 0..2 {assert!(!super::super::image_hazards(&[],&mut keys));assert_eq!(keys,expected);}
+        assert_eq!(COUNTS[sc][0].load(Relaxed),before+2);
+        assert_eq!(COUNTS[sc][6].load(Relaxed),same+1,"original equal output observed, never substituted");
+        assert!(tune::set("hazard_census",0));
+    }
+    #[test]
     fn hazard_census_checks_inputs_despite_hash_collision_and_bounds_retention() {
         let mut m=Model::default();let s=stamp();let r=req(1);
         m.observe(1,r.clone(),s.clone(),s.clone(),&[],false);
