@@ -2057,6 +2057,30 @@ const HOLE_PIECES_MAX: usize = 64;
 /// Mappings of the guest's table looked at for them.
 const HOLE_MAPPINGS_MAX: usize = 1024;
 
+/// `DS_HOLE_THROUGH` (diagnosis, not for players): 1: a binding that is stored to goes on past a hole
+/// that still has card memory, 2: every binding. 0: it ends there.
+fn hole_through() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_HOLE_THROUGH").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// Diagnosis: which bindings met a hole that still has card memory: each (program, base, size, stored
+/// to) once, at most 600 of them, and how often and until which flip at every 1000th.
+fn hole_ends(base: u64, size: u64, hole: u64, next: u64, written: bool, through: bool) {
+    type Met = HashMap<(u64, u64, u64, bool), (u32, u64)>;
+    static MET: std::sync::Mutex<Option<Met>> = std::sync::Mutex::new(None);
+    let shader = super::images::BINDING_SHADER.with(|s| s.get());
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = MET.lock().unwrap();
+    let met = g.get_or_insert_with(HashMap::new);
+    let n = met.len();
+    let e = met.entry((shader, base, size, written)).or_insert((0, flip));
+    *e = (e.0 + 1, flip);
+    if (e.0 == 1 && n < 600) || e.0 % 1000 == 0 {
+        crate::info!("hole met: {} {base:#x}+{size:#x} at {hole:#x}, next piece {next:#x}, program {shader:#x} (the last one noted), flip {flip}, {} times, {}", if written { "STORE" } else { "read" }, e.0, if through { "bound past" } else { "ended there" });
+    }
+}
+
 fn hole_pieces_line() -> String {
     let v = HOLE_PIECES.each_ref().map(|c| c.load(Ordering::Relaxed));
     if v == [0; 5] {
@@ -25816,7 +25840,11 @@ impl Exec {
         for &(a, n) in &pieces[..placed] {
             if !super::resident::without_memory(base + reached, a) {
                 HOLE_PIECES[4].fetch_add(1, Ordering::Relaxed);
-                break;
+                let through = hole_through() >= if written { 1 } else { 2 };
+                hole_ends(base, size, base + reached, a, written, through);
+                if !through {
+                    break;
+                }
             }
             reached = a + n - base;
         }
