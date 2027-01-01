@@ -537,7 +537,32 @@ pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
 /// A whole-buffer constant is known only if a direct, unstarted dispatch reaches every record.
 /// A shorter dispatch leaves some records unchanged, so its metadata must remain ordinary writes.
 pub fn whole_fill_value(p: &Prepared, plain: bool, threads_x: u64) -> Option<((u64, u64), u32)> {
-    fill_value(p).filter(|_| reaches_all(plain, threads_x, Vsharp::decode(&p.user[0..4]).num_records))
+    let f = fill_value(p)?;
+    // (`tune fill_kin` 0: as until 2027-01-01, whatever the store adds to its index.)
+    let records = if super::tune::fill_kin() { whole_fill_records(p, f.0.1)? } else { Vsharp::decode(&p.user[0..4]).num_records };
+    reaches_all(plain, threads_x, records).then_some(f)
+}
+
+/// The elements the threads of a known fill (`fill_value`, `len` bytes) must reach for its range to
+/// be that constant throughout; None when its code or its V# leaves bytes as they were however many
+/// threads it has: the index not the flattened thread id, an offset in the store (the first bytes
+/// keep what they held), swizzled addressing, elements smaller than the stride. `full_fill` asks the
+/// same of a dispatch it replaces; here the range is noted as the constant with the kernel run.
+fn whole_fill_records(p: &Prepared, len: u64) -> Option<u32> {
+    let local = p.tr.spec.cs_local_size[0].max(1);
+    // (These two are known with their operands, offsets and V#; the group size is in their index.
+    // The split fill stores two elements a thread: asking a thread for each is on the safe side.)
+    let own = split_fill_group(p).or_else(|| is_counted_fill(&p.insts).then_some(64));
+    if let Some(group) = own {
+        return (group == local).then_some(u32::try_from(len / 4).ok()?);
+    }
+    let d = Vsharp::decode(p.user.get(0..4)?);
+    if d.add_tid || d.raw[1] >> 30 != 0 || d.oob_select > 1 || flat_store(p, local).is_err() {
+        return None;
+    }
+    // (A format whose stored size isn't known is taken as before.)
+    let gaps = is_fill(p) && p.user.len() >= 8 && stored_element(d.format as u16, [p.user[4], p.user[5], p.user[6], p.user[7]]).is_some_and(|e| e.len() != d.stride as usize);
+    (!gaps).then_some(d.num_records)
 }
 
 fn reaches_all(plain: bool, threads_x: u64, records: u32) -> bool {
@@ -1320,6 +1345,44 @@ mod tests {
         refused(|_| {}, with(1, 1 << 31), "swizzled addressing");
         refused(|_| {}, with(3, 1 << 23), "the thread id added to the index");
         refused(|_| {}, with(3, 2 << 28), "indices not checked against the records");
+    }
+
+    /// The older fill kernels' ranges are noted as the constant only when nothing of them keeps its
+    /// bytes: the same proof as the inline fill's.
+    #[test]
+    fn a_whole_fill_needs_the_whole_proof_of_its_store() {
+        use rdna::translate::ResSpec;
+        let buffer = |format: u8, dst_sel: u16| ResSpec::Buffer { format, dst_sel };
+        // s4..s7 through s[0:3] (the group id in s8), 32_32_32_32_UINT; one register's word
+        // (`REG_FILL_CODE`, the group id in s5), 32_UINT.
+        let four = |change: fn(&mut [u32; 11]), u: [u32; 8]| {
+            let mut c = INLINE_FILL_CODE;
+            c[1] = c[1] & !0x1ff | 8;
+            for k in 0..4 {
+                c[2 + k] = c[2 + k] & !0x1ff | (4 + k as u32);
+            }
+            change(&mut c);
+            whole_fill_value(&prepared(&c[..9], &u, vec![buffer((u[3] >> 12 & 0x7F) as u8, 0xFAC)]), true, 4096)
+        };
+        let v4 = |word: u32, format: u32, stride: u32| [0x10000, stride << 16, 4096, 0xFAC | format << 12, word, word, word, word];
+        assert_eq!(four(|_| {}, v4(7, 75, 16)), Some(((0x10000, 4096 * 16), 7)));
+        assert_eq!(four(|_| {}, v4(0, 75, 16)), Some(((0x10000, 4096 * 16), 0)));
+        assert_eq!(four(|c| c[6] |= 4, v4(0, 75, 16)), None, "a byte offset in the store");
+        assert_eq!(four(|c| c[7] = c[7] & !(0xff << 24) | 5 << 24, v4(0, 75, 16)), None, "a scalar offset register");
+        assert_eq!(four(|c| c[1] = c[1] & !0x1ff | 5, v4(0, 75, 16)), None, "an index not from the workgroup id");
+        assert_eq!(four(|_| {}, v4(0, 75, 32)), None, "16 of 32 bytes an element keep what they held");
+        let mut swizzled = v4(0, 75, 16);
+        swizzled[1] |= 1 << 31;
+        assert_eq!(four(|_| {}, swizzled), None, "swizzled addressing");
+
+        let one = |change: fn(&mut [u32; 6])| {
+            let mut c = REG_FILL_CODE;
+            change(&mut c);
+            whole_fill_value(&prepared(&c, &[0x1000, 4 << 16, 1024, 4 | (20 << 12), 0x1234_5678], vec![buffer(20, 4)]), true, 1024)
+        };
+        assert_eq!(one(|_| {}), Some(((0x1000, 4096), 0x1234_5678)));
+        assert_eq!(one(|c| c[3] |= 4), None, "a byte offset in the store");
+        assert_eq!(one(|c| c[1] = c[1] & !0x1ff | 6), None, "an index not from the workgroup id");
     }
 
     #[test]
