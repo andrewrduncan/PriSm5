@@ -177,31 +177,39 @@ pub(super) fn measured_tick_ns() -> f64 {
     gpu_clock().map_or_else(|| super::hal::timestamp_period() as f64, |c| c.2)
 }
 
-/// What is added (us) to a GPU time put on the host's clock by the calibrated pair: 0 where the
-/// pair's counter is the one the card stamps its work with. On an APU of GFX11.5 they are two, 6.455 s
+/// What is added (ticks) to a GPU timestamp before the calibrated pair puts it on the host's clock: 0
+/// where the pair's counter is the one the card stamps its work with. In ticks, since that is what
+/// stays the same: 6.455 s in us move by 12 ms as the length of a tick is measured. On an APU of GFX11.5 they are two, 6.455 s
 /// apart (`stamps_lie_between_submission_and_completion`): no batch ever lay in its frame there.
 static CARD_LAG: AtomicI64 = AtomicI64::new(0);
-/// The running second: its start, the shortest time from a batch's end to its being seen, batches.
+/// The running second: its start, the fewest ticks from a batch's end to its being seen, batches.
 static LAG_SEEN: Mutex<Option<(std::time::Instant, i64, u32)>> = Mutex::new(None);
-/// An end seen later than this, by every batch of a second, lies on another counter.
+/// An end seen later (us) than this, by every batch of a second, lies on another counter.
 const LAG_LATE: i64 = 100_000;
-/// An end this much later than the moment it was seen at cannot be right.
+/// An end this much later (us) than the moment it was seen at cannot be right.
 const LAG_EARLY: i64 = -1_000;
 
-/// The lag for a second whose batches were all seen `least` us after their end or later.
-fn lag_of(least: i64) -> i64 {
-    if (LAG_EARLY..=LAG_LATE).contains(&least) { 0 } else { least }
+/// The lag (ticks of `p` ns) for a second whose batches were all seen `least` ticks after their end or later.
+fn lag_of(least: i64, p: f64) -> i64 {
+    if (LAG_EARLY..=LAG_LATE).contains(&((least as f64 * p / 1000.0) as i64)) { 0 } else { least }
 }
 
-pub(super) fn card_lag_us() -> i64 {
+pub(super) fn card_lag() -> i64 {
     CARD_LAG.load(Ordering::Relaxed)
 }
 
-/// A batch whose end the calibrated pair puts at `end` (us) is seen done now.
-fn note_seen(end: i64) {
-    let seen = now_us() as i64 - end;
-    let lag = card_lag_us();
-    if seen - lag < LAG_EARLY {
+/// GPU timestamp `t`, `lag` ticks behind the pair's counter, on `now_us`'s clock by the pair `(ticks, us, ns per tick)`.
+fn host_us((t0, us0, p): (u64, u64, f64), lag: i64, t: u64) -> u64 {
+    let ticks = (t as i64).wrapping_add(lag).wrapping_sub(t0 as i64);
+    (us0 as i64 + (ticks as f64 * p / 1000.0) as i64).max(0) as u64
+}
+
+/// A batch that ended at GPU timestamp `end` is seen done now.
+fn note_seen((t0, us0, p): (u64, u64, f64), end: u64) {
+    let now = t0 as i64 + ((now_us() as i64 - us0 as i64) as f64 * 1000.0 / p) as i64;
+    let seen = now.wrapping_sub(end as i64);
+    let us = |ticks: i64| (ticks as f64 * p / 1000.0) as i64;
+    if us(seen - card_lag()) < LAG_EARLY {
         CARD_LAG.store(seen, Ordering::Relaxed);
     }
     let mut g = LAG_SEEN.lock();
@@ -209,9 +217,9 @@ fn note_seen(end: i64) {
     *least = (*least).min(seen);
     *n += 1;
     if *n >= 32 && at.elapsed() >= std::time::Duration::from_secs(1) {
-        let new = lag_of(*least);
+        let new = lag_of(*least, p);
         // (Seen a little later or earlier from second to second: that is not the clock.)
-        if (new - card_lag_us()).abs() > 200 {
+        if us(new - card_lag()).abs() > 200 {
             CARD_LAG.store(new, Ordering::Relaxed);
         }
         *g = None;
@@ -242,8 +250,7 @@ fn gpu_clock() -> Option<(u64, u64, f64)> {
 
 /// GPU timestamp `t` on `now_us`'s clock.
 pub(super) fn gpu_us(t: u64) -> Option<u64> {
-    let (t0, us0, p) = gpu_clock()?;
-    Some((us0 as i64 + card_lag_us() + ((t as i64).wrapping_sub(t0 as i64) as f64 * p / 1000.0) as i64).max(0) as u64)
+    Some(host_us(gpu_clock()?, card_lag(), t))
 }
 
 /// A completed batch of `queue` ran on the GPU from timestamp `start` to
@@ -253,11 +260,10 @@ pub fn gpu_batch(queue: &str, seq: u64, start: u64, end: u64, cmds: u32, key: u6
     if end <= start {
         return;
     }
-    let Some((t0, us0, p)) = gpu_clock() else { return };
-    let raw = |t: u64| us0 as i64 + ((t as i64).wrapping_sub(t0 as i64) as f64 * p / 1000.0) as i64;
-    note_seen(raw(end));
-    let lag = card_lag_us();
-    let conv = |t: u64| (raw(t) + lag).max(0) as u64;
+    let Some(cal) = gpu_clock() else { return };
+    note_seen(cal, end);
+    let lag = card_lag();
+    let conv = |t: u64| host_us(cal, lag, t);
     let (a, b) = (conv(start), conv(end));
     let what = (b - a >= GPU_WHAT_US).then(what);
     let mut s = STATE.lock();
@@ -669,10 +675,21 @@ fn ticks_are_measured_where_two_pairs_allow_it() {
 #[cfg(test)]
 #[test]
 fn only_an_impossible_end_moves_the_cards_clock() {
-    // Seen 40 us, 3 ms, 90 ms after the end: a slow look, not another counter.
-    assert_eq!([40, 3_000, 90_000, -300].map(lag_of), [0; 4]);
+    // Seen 40 us, 3 ms, 90 ms after the end: a slow look, not another counter. (Ticks of 10 ns.)
+    assert_eq!([4_000, 300_000, 9_000_000, -30_000].map(|t| lag_of(t, 10.0)), [0; 4]);
     // The APU's: every end 6.455 s in the future; and the same the other way round.
-    assert_eq!([-6_454_860, 6_454_860].map(lag_of), [-6_454_860, 6_454_860]);
+    assert_eq!([-645_486_000, 645_486_000].map(|t| lag_of(t, 10.0)), [-645_486_000, 645_486_000]);
+}
+
+#[cfg(test)]
+#[test]
+fn the_lag_stays_right_as_the_tick_is_measured() {
+    // A stamp 6.455 s ahead, 1 ms before the pair: 1 ms before it by the named tick and by the measured one.
+    let (t0, lag) = (192_238_904_277_402u64, -645_486_000i64);
+    let stamp = (t0 as i64 - lag) as u64 - 100_000;
+    for p in [10.0, 9.9815] {
+        assert!(host_us((t0, 5_000_000, p), lag, stamp).abs_diff(4_999_000) <= 2, "{p}");
+    }
 }
 
 #[cfg(test)]
