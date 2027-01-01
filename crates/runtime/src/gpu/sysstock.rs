@@ -21,8 +21,18 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::resident::block_bytes;
 
-/// A piece's size; images over half of it keep an allocation of their own.
+/// A piece's size where the whole process waits for its making.
 const PIECE: u64 = 32 << 20;
+/// And where nobody does (`apart`). Marked memory costs 0.2 us of each submission for each piece,
+/// whatever its size: 54 of 32 MiB, the most seen in use, 11.6 us (RX 9070 XT, 2027-01-01).
+const PIECE_APART: u64 = 128 << 20;
+/// Larger images keep an allocation of their own.
+const LARGEST: u64 = 16 << 20;
+
+/// The size of this process's pieces (one for all its life, whatever the switch does meanwhile).
+fn piece() -> u64 {
+    if APART.load(Relaxed) { PIECE_APART } else { PIECE }
+}
 /// What is kept ready of the mirror's blocks: one of 64 MiB, eight of 8.
 const BLOCK_STOCK: u64 = 64 << 20;
 /// Batch rings made at once (64 MiB in one allocation), and with how many left the next are.
@@ -110,7 +120,8 @@ fn large_free() -> bool {
 const THREAD: &str = "image-sysmem";
 
 fn wanted() -> usize {
-    super::tune::system_stock() as usize
+    // (As many bytes ready as in small pieces, one piece at least; 0: no stock.)
+    (super::tune::system_stock() * PIECE).div_ceil(piece()) as usize
 }
 
 /// Whether the thread's requests keep nobody waiting (`tune stock_apart`, where the device has it).
@@ -120,8 +131,9 @@ fn wanted() -> usize {
 /// asked for by one thread kept another's 2 MiB waiting for all of its 33 to 73 ms, video memory
 /// too. Memory marked exportable has a lock of its own: 0.5 ms at most (2027-01-01). It costs an
 /// entry in each submission's list, so only pieces and blocks of the stock are marked. (Vulkan
-/// wants images bound to such memory made for export as well; RADV makes no difference, and other
-/// drivers get no mark.)
+/// wants images bound to such memory made for export as well. Ours are not: an image is made before
+/// it is known where its memory comes from, so all would have to be, those in video memory too.
+/// RADV takes them as they are; other drivers get no mark.)
 pub(super) fn apart() -> bool {
     APART.load(Relaxed) && super::tune::stock_apart()
 }
@@ -138,7 +150,7 @@ pub(super) static APART: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// up to 1 GiB. (A change of scene in GTA VI moved up to 2 GiB of images to system memory, half the
 /// starts had 945 MiB there at most: 152 starts.)
 fn first_pieces(available: u64, least: usize) -> usize {
-    ((available / 32 / PIECE) as usize).min((1 << 30) / PIECE as usize).max(least)
+    ((available / 32).min(1 << 30) / PIECE_APART).max(least as u64) as usize
 }
 
 /// How many pieces are to be ready with `used` in use: the rest of the first filling, never fewer
@@ -172,7 +184,7 @@ fn place(g: &mut State, ty: u32, size: u64, align: u64) -> Option<(usize, vk::De
         return found;
     }
     let memory = g.ready.swap_remove(g.ready.iter().position(|r| r.0 == ty)?).1;
-    let mut s = Slab::new(memory, ty, PIECE, true);
+    let mut s = Slab::new(memory, ty, piece(), true);
     let at = s.carve(size, align)?;
     let i = g.pieces.iter().position(Option::is_none).unwrap_or_else(|| {
         g.pieces.push(None);
@@ -201,7 +213,7 @@ fn release(g: &mut State, i: usize, at: u64, size: u64, keep: usize) {
 /// System memory for an image with requirements `req` out of a piece: (the piece's number, its
 /// memory, where). None: off, the image is too large, or none is ready.
 pub(super) fn take(req: &vk::MemoryRequirements) -> Option<(u32, vk::DeviceMemory, u64)> {
-    if wanted() == 0 || req.size > PIECE / 2 {
+    if wanted() == 0 || req.size > LARGEST {
         return None;
     }
     let ty = ctx().system_type(req.memory_type_bits)?;
@@ -221,7 +233,7 @@ fn note_bare(g: &mut State, none: bool) {
 /// Whether an image of requirements `req` that could leave video memory stays there for now: the
 /// stock would serve it, and has nothing ready. (Larger ones ask the driver as before.)
 pub(super) fn put_off(req: &vk::MemoryRequirements) -> bool {
-    if wanted() == 0 || req.size > PIECE / 2 {
+    if wanted() == 0 || req.size > LARGEST {
         return false;
     }
     let Some(ty) = ctx().system_type(req.memory_type_bits) else { return false };
@@ -288,7 +300,7 @@ pub(super) fn take_block(bits: u32) -> Option<vk::DeviceMemory> {
 
 /// Whether a move of `size` bytes out of video memory would find nothing ready (`put_off`).
 pub(super) fn nothing_for(size: u64) -> bool {
-    wanted() != 0 && size <= PIECE / 2 && {
+    wanted() != 0 && size <= LARGEST && {
         let mut g = STATE.lock();
         let none = g.ty.is_some() && g.ready.is_empty() && !g.pieces.iter().flatten().any(|s| s.has_room(size, 1 << 16));
         if none {
@@ -389,7 +401,7 @@ fn helper() {
         }
         for m in back {
             unsafe { ctx().device.free_tracked(m, None) };
-            gvk::SYSTEM_STATS[0].fetch_sub(PIECE, Relaxed);
+            gvk::SYSTEM_STATS[0].fetch_sub(piece(), Relaxed);
             gvk::SYSTEM_COUNT.fetch_sub(1, Relaxed);
             COUNTS[3].fetch_add(1, Relaxed);
         }
@@ -416,7 +428,7 @@ fn helper() {
         }
         let made = ty.map(|ty| {
             let t0 = std::time::Instant::now();
-            let m = ctx().system_alloc(1 << ty, PIECE, false);
+            let m = ctx().system_alloc(1 << ty, piece(), false);
             COUNTS[6].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
             m
         });
@@ -443,7 +455,7 @@ fn helper() {
         }
         match made {
             Some(Some((memory, ty))) => {
-                let now = gvk::SYSTEM_STATS[0].fetch_add(PIECE, Relaxed) + PIECE;
+                let now = gvk::SYSTEM_STATS[0].fetch_add(piece(), Relaxed) + piece();
                 gvk::SYSTEM_PEAK.fetch_max(now, Relaxed);
                 gvk::SYSTEM_COUNT.fetch_add(1, Relaxed);
                 COUNTS[2].fetch_add(1, Relaxed);
@@ -469,7 +481,7 @@ pub(super) fn status() -> String {
     let used: u64 = g.pieces.iter().flatten().map(|s| s.used).sum();
     format!(
         "\n      system memory in stock (`tune system_stock` {}): images took {} ranges, none ready for {}; {} pieces of {} MiB in use ({} MiB of them), {} ready, {} allocated, {} given back; rings made ahead {}, taken ready {}, none ready for {}; refused {}; the stock's thread waited {:.1} ms at most for one, held back at {} looks for want of large free blocks; moves out put off {}; the mirror's blocks taken ready {}, none ready for {}; system memory asked for by other threads {} times, {:.1} ms in all, the longest {:.1} ms, {} of 5 ms or more{}",
-        wanted(), c(0), c(1), g.pieces.iter().flatten().count(), PIECE >> 20, used >> 20, g.ready.len(), c(2), c(3), c(4), c(11), c(12), c(5), c(6) as f64 / 1e6, c(8), c(7), c(9), c(10), ASKED[0].load(Relaxed), ASKED[1].load(Relaxed) as f64 / 1e6, ASKED[2].load(Relaxed) as f64 / 1e6, ASKED[3].load(Relaxed), super::stagesupply::status()
+        wanted(), c(0), c(1), g.pieces.iter().flatten().count(), piece() >> 20, used >> 20, g.ready.len(), c(2), c(3), c(4), c(11), c(12), c(5), c(6) as f64 / 1e6, c(8), c(7), c(9), c(10), ASKED[0].load(Relaxed), ASKED[1].load(Relaxed) as f64 / 1e6, ASKED[2].load(Relaxed) as f64 / 1e6, ASKED[3].load(Relaxed), super::stagesupply::status()
     )
 }
 
@@ -504,8 +516,8 @@ mod tests {
     #[test]
     fn the_first_filling_goes_by_free_memory_and_what_is_used_counts() {
         let gib = 1u64 << 30;
-        assert_eq!([27, 64, 8, 2, 0].map(|a| first_pieces(a * gib, 4)), [27, 32, 8, 4, 4]);
-        assert_eq!([0, 20, 27, 60].map(|used| ready_wanted(27, used, 4)), [27, 7, 4, 4]);
+        assert_eq!([27, 64, 8, 2, 0].map(|a| first_pieces(a * gib, 1)), [6, 8, 2, 1, 1]);
+        assert_eq!([0, 4, 6, 14].map(|used| ready_wanted(6, used, 1)), [6, 2, 1, 1]);
     }
 
     /// Only the stock's own thread marks its memory: an image that asks the driver itself does not.
