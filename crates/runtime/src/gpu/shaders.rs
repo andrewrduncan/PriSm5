@@ -14024,23 +14024,39 @@ fn race_table_lists() {
         extent: None, layout: Default::default(), dim: 1, runtime: false, open: false, picked: false };
     let facts = ImageFacts { keyed: Some(ImageDim::D2), sampled: true, dim: ImageDim::D2, mixed: false };
     let lists: Vec<Vec<u32>> = (0..256u32).map(|k| (0..[12, 30, 64, 5][k as usize % 4]).map(|j| (k * 37 + j * 5) % ALL as u32 * 32).collect()).collect();
-    let race = |kept: u64| -> (f64, u64) {
+    // (`read`: whole tables are read and decoded; else their lists are filled from ready ones, which
+    // leaves only what the lists themselves cost.)
+    let ready: Vec<Vec<Option<Tsharp>>> = lists
+        .iter()
+        .map(|p| table_entries(&mut Reader::new(0), &res, 0, base, 32, p.len() as u64, false, true, Some(p), facts, 0, Stage::Fragment).unwrap().0)
+        .collect();
+    let race = |kept: u64, read: bool, threads: usize| -> (f64, u64) {
         super::tune::set("prep_pool", kept);
         let all = parking_lot::Mutex::new((0.0, 0u64));
         std::thread::scope(|s| {
-            for _ in 0..8 {
-                let (all, res, lists) = (&all, &res, &lists);
+            for _ in 0..threads {
+                let (all, res, lists, ready) = (&all, &res, &lists, &ready);
                 s.spawn(move || {
-                    const STAGES: usize = 20_000;
+                    const STAGES: usize = 3000;
                     let (mut held, mut sum) = (std::collections::VecDeque::new(), 0u64);
-                    let t = std::time::Instant::now();
-                    for r in 0..STAGES {
-                        let mut rd = Reader::new(0);
+                    let mut t = std::time::Instant::now();
+                    for r in 0..STAGES + 200 {
+                        // (The first stages fill the store.)
+                        if r == 200 {
+                            t = std::time::Instant::now();
+                        }
                         let (mut resources, mut picked) = (pool::resolved(4), pool::picked(8));
                         for k in 0..4 {
-                            let p = pool::picks_of(&lists[(r * 4 + k) % lists.len()]);
-                            let (e, ..) = table_entries(&mut rd, res, 0, base, 32, p.len() as u64, false, true, Some(&p), facts, 0, Stage::Fragment).unwrap();
-                            sum = e.iter().flatten().fold(sum, |s, t| s.wrapping_mul(31).wrapping_add(t.raw[0] as u64));
+                            let at = (r * 4 + k) % lists.len();
+                            let p = pool::picks_of(&lists[at]);
+                            let e = if read {
+                                table_entries(&mut Reader::new(0), res, 0, base, 32, p.len() as u64, false, true, Some(&p), facts, 0, Stage::Fragment).unwrap().0
+                            } else {
+                                let mut e = pool::entries(p.len());
+                                e.extend_from_slice(&ready[at]);
+                                e
+                            };
+                            sum = sum.wrapping_mul(31).wrapping_add(e[e.len() - 1].map_or(0, |t| t.raw[0] as u64) + p[p.len() - 1] as u64);
                             resources.push(Resolved::ImageTable(e));
                             picked.push((k, p));
                         }
@@ -14052,28 +14068,36 @@ fn race_table_lists() {
                     }
                     let ns = t.elapsed().as_nanos() as f64 / STAGES as f64;
                     let mut a = all.lock();
-                    *a = (a.0 + ns / 8.0, a.1.wrapping_add(sum));
+                    *a = (a.0 + ns / threads as f64, a.1.wrapping_add(sum));
                 });
             }
         });
         all.into_inner()
     };
-    let (mut won, mut times) = (0, [Vec::new(), Vec::new()]);
-    for p in 0..13 {
-        let mut r = [(0.0, 0); 2];
-        for kept in if p % 2 == 0 { [0, 1] } else { [1, 0] } {
-            r[kept] = race(1 + kept as u64);
+    const PAIRS: usize = 60;
+    let mut lot = 0x9E37_79B9_7F4A_7C15u64;
+    for (read, threads) in [(false, 1), (false, 8), (true, 1), (true, 8)] {
+        let (mut won, mut times) = (0, [Vec::new(), Vec::new()]);
+        for p in 0..PAIRS + 4 {
+            lot ^= lot << 13;
+            lot ^= lot >> 7;
+            lot ^= lot << 17;
+            let mut r = [(0.0, 0); 2];
+            for kept in if lot >> 40 & 1 == 0 { [0, 1] } else { [1, 0] } {
+                r[kept] = race(1 + kept as u64, read, threads);
+            }
+            assert_eq!(r[0].1, r[1].1, "the same textures");
+            // (The first pairs warm up.)
+            if p >= 4 {
+                won += (r[1].0 < r[0].0) as u32;
+                (0..2).for_each(|k| times[k].push(r[k].0));
+            }
         }
-        assert_eq!(r[0].1, r[1].1, "the same textures");
-        // (The first pair warms up.)
-        if p > 0 {
-            won += (r[1].0 < r[0].0) as u32;
-            (0..2).for_each(|k| times[k].push(r[k].0));
-        }
+        times.iter_mut().for_each(|t| t.sort_by(f64::total_cmp));
+        let of = |k: usize| format!("{:.0} (half of them {:.0} to {:.0})", times[k][PAIRS / 2], times[k][PAIRS / 4], times[k][PAIRS * 3 / 4]);
+        println!("RACE {}, {threads} threads, ns a stage of 4 tables: asked for anew {} | kept {} | {won} of {PAIRS}", if read { "whole tables" } else { "the lists alone" }, of(0), of(1));
     }
     super::tune::set("prep_pool", 2);
-    let show = |v: &[f64]| v.iter().map(|x| format!("{x:.0}")).collect::<Vec<_>>().join(" ");
-    println!("RACE table lists, ns a stage of 4 tables: asked for anew {} | kept {} | {won} of 12", show(&times[0]), show(&times[1]));
 }
 
 /// Race of `tune table_ahead` alone: 8 threads make tables of 12 T#s picked from textures of three
