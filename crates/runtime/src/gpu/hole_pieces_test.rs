@@ -13,7 +13,7 @@ const NEW: u32 = 0x1357_9bdf;
 #[test]
 #[ignore = "requires a Vulkan card whose sparse buffers read 0 without memory; run alone under the machine turn lock"]
 fn the_piece_behind_a_hole_is_read_and_stored_to() {
-    let (out, far) = through_a_hole(false);
+    let (out, far) = through_a_hole(false, false);
     assert_eq!(out, [0, FAR, 0], "the hole, the piece behind it, the hole after a store to it");
     assert_eq!(far, NEW, "the store behind the hole is the title's to read");
 }
@@ -23,14 +23,26 @@ fn the_piece_behind_a_hole_is_read_and_stored_to() {
 #[test]
 #[ignore = "requires a Vulkan card whose sparse buffers read 0 without memory; run alone under the machine turn lock"]
 fn a_hole_that_had_memory_shows_nothing_of_it() {
-    let (out, _) = through_a_hole(true);
+    let (out, _) = through_a_hole(true, false);
     assert_eq!((out[0], out[2]), (0, 0), "the hole, and after a store to it (the piece behind it: {:#x})", out[1]);
+}
+
+/// The helper that binds ahead comes to a job for the hole only after a buffer was bound past it
+/// (queued while the title still had memory there): the hole stays without memory, and the next
+/// program is bound past it as the first one was.
+#[test]
+#[ignore = "requires a Vulkan card whose sparse buffers read 0 without memory; run alone under the machine turn lock"]
+fn a_late_job_of_the_helper_leaves_the_hole_empty() {
+    let (out, far) = through_a_hole(false, true);
+    assert_eq!(out, [0, FAR, 0], "the hole, the piece behind it, the hole after a store to it");
+    assert_eq!(far, NEW, "the store behind the hole is the title's to read");
 }
 
 /// What one program reads of a hole, of the piece behind it and of the hole again after a store to
 /// both, and the word it stored behind the hole as the title reads it. `before`: another program
-/// read the middle while the title still had memory there.
-fn through_a_hole(before: bool) -> ([u32; 3], u32) {
+/// read the middle while the title still had memory there. `late`: the program runs, the helper does
+/// a job for the hole, and the program runs again (what that one read is given).
+fn through_a_hole(before: bool, late: bool) -> ([u32; 3], u32) {
     unsafe { for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1")] { std::env::set_var(k, v); } }
     crate::mem::reserve_guest_range().unwrap();
     assert!(gpu::tune::set("par", 0) && gpu::tune::set("hole_pieces", 64));
@@ -97,7 +109,13 @@ fn through_a_hole(before: bool) -> ([u32; 3], u32) {
     }
     crate::mem::lock_image_mapping_write(&[(buf + PIECE, PIECE)]).unmap_range(buf + PIECE, buf + 2 * PIECE);
     assert!(gpu::fe2::on() && gpu::fe2::in_span(buf, 3 * PIECE), "the buffer lies in the mirror");
-    let got = run(second);
+    let mut got = run(second);
+    if late {
+        assert_eq!(got, [0, FAR, 0], "before the helper's job");
+        gpu::resident::back_ahead_late(buf + PIECE, PIECE);
+        put(buf + behind + 16, &[0]);
+        got = run(second);
+    }
     eprintln!("hole: had memory {before}; read {got:x?}; behind it {:#x}", read(buf + behind + 16));
     (got, read(buf + behind + 16))
 }

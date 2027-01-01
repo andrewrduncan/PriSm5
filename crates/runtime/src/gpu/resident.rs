@@ -4184,6 +4184,14 @@ fn back_ahead_thread() {
     }
 }
 
+/// A job of the helper's (`back_ahead_thread`) done on this thread, as one queued earlier is done late.
+#[cfg(test)]
+pub fn back_ahead_late(base: u64, len: u64) {
+    let was = IN_AHEAD.with(|f| f.replace(true));
+    let _ = back_in(MIRROR.get().unwrap(), base, len, &STATS[S_BACKED]);
+    IN_AHEAD.with(|f| f.set(was));
+}
+
 /// Backing ahead's status line ("" before any).
 pub fn back_ahead_line() -> String {
     let v: Vec<u64> = AHEAD.iter().map(|c| c.load(Ordering::Relaxed)).collect();
