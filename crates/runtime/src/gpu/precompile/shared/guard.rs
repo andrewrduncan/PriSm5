@@ -261,10 +261,14 @@ mod tests {
             let _:Result<(),String>=build(0x77,||{crate::platform::signals::end_compiles(0);unsafe{libc::_exit(101)}});
         }
         let (tx,rx)=std::sync::mpsc::channel();
+        let worker_term=how=="worker term";
         std::thread::spawn(move||{
             // (Finished before the other begins: an end does not touch it.)
             build(0x78,||Ok(())).unwrap();
-            build(0x77,||->Result<(),String>{tx.send(()).unwrap();std::thread::sleep(std::time::Duration::from_secs(60));Ok(())})
+            build(0x77,||->Result<(),String>{
+                if worker_term {unsafe {libc::raise(libc::SIGTERM);}}
+                tx.send(()).unwrap();std::thread::sleep(std::time::Duration::from_secs(60));Ok(())
+            })
         });
         rx.recv().unwrap();
         match how.as_str() {
@@ -346,6 +350,19 @@ mod tests {
         let journal=std::fs::read_to_string(t.0.join("built-ahead.txt")).unwrap();
         eprintln!("review journal after compact then quit:\n{journal}");
         assert_eq!(session("asks"),Some(10),"orderly quit after compaction must not quarantine the live worker");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn review_orderly_end_signal_on_worker_is_retryable() {
+        let t=Temp::new();
+        let session=|how:&str|std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","gpu::precompile::shared::guard::tests::session_child","--test-threads=1"])
+            .env("PRISM_UNLISTED_STORE",&t.0).env("PRISM_SESSION_ENDS",how).output().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(session("worker term").status.signal(),Some(libc::SIGTERM));
+        let journal=std::fs::read_to_string(t.0.join("built-ahead.txt")).unwrap();
+        eprintln!("review journal after SIGTERM on worker:\n{journal}");
+        assert_eq!(session("asks").status.code(),Some(10),"external SIGTERM is not the worker's fault");
     }
     #[test]
     fn child_dies_inside_guarded_entry() {
