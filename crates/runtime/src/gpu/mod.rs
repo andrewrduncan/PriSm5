@@ -1523,10 +1523,17 @@ pub mod tune {
 
     /// A draw that runs its pixel program once a sample, into targets kept single-sampled, is drawn
     /// as its first sample: at that sample's place in the pixel (`exec::draw::first_sample_at`).
-    /// 0: at the pixel's centre, as before 2026-12-31. Live.
+    /// 0: at the pixel's centre, as before 2026-12-31. 2: also a draw whose depth test can fail, as
+    /// before 2027-01-01. Live.
     #[inline]
     pub fn first_sample() -> bool {
         get(FIRST_SAMPLE) != 0
+    }
+
+    /// `first_sample` moves depth-tested draws too.
+    #[inline]
+    pub fn first_sample_tested() -> bool {
+        get(FIRST_SAMPLE) == 2
     }
 
     const FIRST_SAMPLE: usize = 346;
