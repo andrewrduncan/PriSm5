@@ -55,8 +55,14 @@ pub struct File {
     pub from: u32,
     /// Units of each channel up to the file's end mark.
     pub units: u32,
-    /// The units played over and over, if any.
+    /// The units played over and over, if any: begin and end.
     pub loops: Option<(u32, u32)>,
+}
+
+/// None where 32 bits do not hold the samples of `units` units a channel, or the place they end at.
+fn fits(units: u32, channels: u32) -> Option<()> {
+    units.checked_mul(UNIT_SAMPLES as u32)?;
+    units.checked_mul(UNIT as u32 * channels)?.checked_add(HEADER as u32).map(|_| ())
 }
 
 /// None: not such a file, or its samples use a predictor that is not in the table.
@@ -78,9 +84,11 @@ pub fn parse(d: &[u8]) -> Option<File> {
     }
     let (mut units, mut start, mut loops) = (0u32, 0u32, None);
     for turn in body.chunks_exact(UNIT * channels) {
-        // (A unit marked 7 only closes the file: it holds no samples of it.)
         let flags = turn[1] & 15;
-        if flags == 7 {
+        // (A file's filler after its sound is marked 7 too, all its bytes alike, 0x77 or 0, in every
+        // channel. Any other unit marked 7 is a loop of itself and plays.)
+        let filler = |u: &[u8]| u[2..] == [0x77; UNIT - 2] || u[2..] == [0; UNIT - 2];
+        if flags == 7 && units > 0 && turn.chunks_exact(UNIT).all(filler) {
             break;
         }
         if turn.chunks_exact(UNIT).any(|u| predictor(u) >= PREDICTORS.len()) {
@@ -95,6 +103,8 @@ pub fn parse(d: &[u8]) -> Option<File> {
             break;
         }
     }
+    // (The answer counts its samples and places in 32 bits.)
+    fits(units, channels as u32)?;
     (units > 0).then_some(File { channels: channels as u32, rate, from: HEADER as u32, units, loops })
 }
 
@@ -185,6 +195,18 @@ pub mod tests {
         let at = |f: &[u8]| parse(&file(0x20, 0, 22_050, &body(f))).unwrap();
         assert_eq!(at(&[0, 0, 0]), File { channels: 1, rate: 22_050, from: 48, units: 3, loops: None });
         assert_eq!((at(&[0, 0, 1, 7]).units, at(&[0, 0, 7]).units), (3, 2));
+        // A unit marked 7 that holds samples is a loop of itself, first or later; filler is not.
+        let mut sound = unit(7);
+        sound[9] = 0x31;
+        let of = |units: &[[u8; UNIT]]| parse(&file(0x20, 0, 22_050, &units.concat())).unwrap();
+        assert_eq!((of(&[sound]).units, of(&[sound]).loops), (1, Some((0, 1))));
+        assert_eq!((of(&[unit(0), sound]).units, of(&[unit(0), sound]).loops), (2, Some((1, 2))));
+        let mut filler = [0x77; UNIT];
+        (filler[0], filler[1]) = (0, 7);
+        assert_eq!((of(&[unit(0), filler]).units, of(&[unit(0), filler]).loops), (1, None));
+        // (Of two channels one may be silent in it: then it plays.)
+        let both = |right: [u8; UNIT]| parse(&file(0x0002_0001, 2, 48_000, &[unit(0), unit(0), unit(7), right].concat())).unwrap();
+        assert_eq!((both(sound).units, both(sound).loops, both(unit(7)).units), (2, Some((1, 2)), 1));
         assert_eq!((at(&[0, 4, 2, 3, 0]).loops, at(&[0, 4, 2, 3, 0]).units), (Some((1, 4)), 4));
         // Two channels: the first one's marks count, and a turn is one unit of each.
         let two = parse(&file(0x0002_0001, 2, 48_000, &body(&[0, 0, 4, 4, 3, 3, 0, 0]))).unwrap();
@@ -194,6 +216,8 @@ pub mod tests {
 
     #[test]
     fn what_cannot_be_decoded_or_is_cut_short_is_refused() {
+        assert!(fits(153_391_689, 1).is_some() && fits(153_391_690, 1).is_none(), "samples past 32 bits");
+        assert!(fits(134_217_726, 2).is_some() && fits(134_217_727, 2).is_none(), "a place past 32 bits");
         let mut u = [0u8; UNIT];
         (u[0], u[1]) = (0xF0, 0xF0);
         assert!(parse(&file(0x0002_0001, 1, 48_000, &u)).is_none(), "no such predictor");
