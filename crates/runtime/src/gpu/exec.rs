@@ -2062,7 +2062,7 @@ fn hole_pieces_line() -> String {
     if v == [0; 5] {
         return String::new();
     }
-    format!("    buffers placed past a hole in the title's memory (tune hole_pieces): {}, with {} pieces behind one, {} pieces refused; {} ranges of too many pieces left at the hole; {} ended at a hole that still has card memory\n", v[0], v[1], v[2], v[3], v[4])
+    format!("    buffers placed past a hole in the title's memory (tune hole_pieces): {}, with {} pieces behind one, {} pieces refused; {} ranges of too many pieces left at the hole; {} ended at a hole that still has card memory\n{}", v[0], v[1], v[2], v[3], v[4], super::resident::hole_pages_line())
 }
 
 /// The pieces (address, bytes) the guest has mapped in [from, end), for a range whose first mapped
