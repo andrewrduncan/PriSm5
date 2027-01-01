@@ -4017,6 +4017,39 @@ pub fn back(base: u64, len: u64) -> Result<(), String> {
     back_in(m, base, len, &STATS[S_BACKED])
 }
 
+/// Changes of which pages of the mirror have memory, a claim before its bind included
+/// (`Backing::claimed`).
+static CLAIMS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether no page of the mirror under guest [a, b) has card memory, nor is about to get any: reads
+/// there give 0 and stores are dropped (`hal::Caps::sparse_zeros`). A range the title unmapped keeps
+/// its memory in the mirror with what was in it, until a sweep takes cold pages, and a placement
+/// beside it claims whole granules (`back_granule`); so this is asked of a hole, never taken from
+/// the guest's mappings. By the claims: a page being swept (`draining`) has lost its backed bit and
+/// still has its memory.
+pub fn without_memory(a: u64, b: u64) -> bool {
+    thread_local! {
+        /// Answers for the `CLAIMS` they were asked at.
+        static KEPT: std::cell::RefCell<(u64, std::collections::HashMap<(u64, u64), bool>)> = std::cell::RefCell::new((u64::MAX, std::collections::HashMap::new()));
+    }
+    let Some(m) = MIRROR.get() else { return false };
+    if b <= a || !placed_range(a, b - a) {
+        return b == a;
+    }
+    // (Read before the claims are looked at: a claim meanwhile leaves an answer already past.)
+    let claims = CLAIMS.load(Ordering::Acquire);
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.0 != claims || k.1.len() >= 1024 {
+            *k = (claims, std::collections::HashMap::new());
+        }
+        *k.1.entry((a, b)).or_insert_with(|| {
+            let g = m.blocks.lock();
+            (mirror_at(a) / m.page..=mirror_at(b - 1) / m.page).all(|p| g.claimed[(p / 64) as usize] & (1u64 << (p % 64)) == 0)
+        })
+    })
+}
+
 /// Whether the mirror's pages of [base, base + len) are all backed, their words' last placement
 /// stamped as `back` stamps it (front end 2's lean placement, `Exec::fe2_place_quick`). False:
 /// `back` binds what is missing.
@@ -4219,6 +4252,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
             g.pending.push(vk::SparseMemoryBind::default().resource_offset(p * m.page).size(m.page).memory(mem).memory_offset(at));
             g.page_mem.insert(p, (blk, at));
             g.claimed[w] |= bit;
+            CLAIMS.fetch_add(1, Ordering::Release);
         }
         Ok(())
     };
@@ -4352,7 +4386,16 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
         // (Cut at the end of the area the piece starts in: in the small block the places run on
         // into the next area, the guest addresses do not.)
         let n = (BACK_AHEAD * gran).min(area_end(next * m.page, rdna::translate::block_packed()) / m.page - next);
-        back_ahead_queue(guest_at(next * m.page), n * m.page);
+        // (`tune hole_pieces`: only what the title has mapped from there on. A hole given memory here
+        // is one a buffer can't be bound past, `without_memory`.)
+        let at = guest_at(next * m.page);
+        let len = match super::tune::hole_pieces() {
+            0 => n * m.page,
+            _ => super::holes::mapped_ahead(at, n * m.page).unwrap_or(0),
+        };
+        if len > 0 {
+            back_ahead_queue(at, len);
+        }
     }
     let all_ns = t0.elapsed().as_nanos() as u64;
     if binds_here > 0 && back_census_on() {
@@ -4831,6 +4874,7 @@ fn unback_cold(flips: u32, max_words: usize, max_unbind: usize) -> Result<bool, 
                     }
                     let p = w as u64 * 64 + i;
                     g.claimed[w] &= !(1 << i);
+                    CLAIMS.fetch_add(1, Ordering::Release);
                     if let Some((blk, off)) = g.page_mem.remove(&p) {
                         g.give_page(blk, off);
                     }
