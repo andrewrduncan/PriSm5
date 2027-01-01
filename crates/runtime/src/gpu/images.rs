@@ -300,6 +300,12 @@ impl ViewMemo {
     /// 3 the GPU-written images changed, 8 it was made for one call (stale), 7 an image at its
     /// address changed, 4 its region changed).
     fn miss(&self, t: &Tsharp, frame: u64, any_frame: bool) -> usize {
+        self.miss_at(t.base, frame, any_frame)
+    }
+
+    /// `miss` for the texture at `base`.
+    #[inline]
+    fn miss_at(&self, base: u64, frame: u64, any_frame: bool) -> usize {
         use std::sync::atomic::Ordering::Acquire;
         if !(any_frame && !self.this_frame || self.frame == frame) {
             2
@@ -307,7 +313,7 @@ impl ViewMemo {
             8
         } else if self.gpu_gen != GPU_IMAGES_GEN.load(Acquire) {
             3
-        } else if self.base_gen != base_gen(t.base).load(Acquire) {
+        } else if self.base_gen != base_gen(base).load(Acquire) {
             7
         } else if self.region.is_some_and(|g| g.load(Acquire) != self.region_gen) {
             4
@@ -1690,7 +1696,7 @@ const MEMO_CAP: usize = 1 << 16;
 /// from one it held only there (~190 a flip; in-run x1.013, FINDINGS.md
 /// 2026-11-09).
 #[inline]
-fn memo_raw(t: &Tsharp) -> [u32; 8] {
+pub(super) fn memo_raw(t: &Tsharp) -> [u32; 8] {
     let mut r = t.raw;
     r[5] &= !(1 << 25);
     r[6] &= !0xFF;
@@ -2038,8 +2044,75 @@ fn reserved_image_handles(images: &[hal::Image]) -> bool {
     true
 }
 
+/// A view `view_hit` gave, to be kept beyond the call with what it holds for (`tableviews`).
+#[derive(Clone, Copy)]
+pub struct HeldView {
+    memo: ViewMemo,
+    base: u64,
+}
+
+impl HeldView {
+    /// Whether it still is what `view_hit` would give (`any`: `scrubbing()`).
+    #[inline]
+    pub fn holds(&self, frame: u64, any: bool) -> bool {
+        self.memo.miss_at(self.base, frame, any) == 0
+    }
+    pub fn view(&self) -> hal::ImageView {
+        self.memo.view
+    }
+    pub fn image(&self) -> hal::Image {
+        self.memo.image
+    }
+    /// Notes a use of its image in `frame`.
+    pub fn note_use(&self, frame: u64) {
+        self.memo.used.stamp(frame);
+    }
+
+    /// One that holds from `frame` on while nothing at `base` changes.
+    #[cfg(all(test, gpu_vulkan))]
+    pub fn sample(base: u64, n: u64, frame: u64) -> HeldView {
+        use ash::vk::Handle;
+        use std::sync::atomic::Ordering::Acquire;
+        let memo = ViewMemo { frame, this_frame: false, gpu_gen: GPU_IMAGES_GEN.load(Acquire), base_gen: base_gen(base).load(Acquire), region: None, region_gen: 0, stale: false, view: hal::ImageView::from_raw(n), image: hal::Image::from_raw(n), used: UseStamp::new(frame) };
+        HeldView { memo, base }
+    }
+
+    /// The frame its image was last noted as used in.
+    #[cfg(all(test, gpu_vulkan))]
+    pub fn used(&self) -> u64 {
+        self.memo.used.get()
+    }
+
+    /// Puts it into this thread's memo as the view of `t`.
+    #[cfg(all(test, gpu_vulkan))]
+    pub fn remember(&self, t: &Tsharp, want: Option<hal::ViewDim>) {
+        tls(|m| m.views.insert(view_key(t, want), self.memo));
+    }
+}
+
+/// Moves the generation of the images at `base`, as an image made or dropped there does.
+#[cfg(all(test, gpu_vulkan))]
+pub fn change_at(base: u64) {
+    base_gen(base).fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether views may be kept by the table: not while an image is lent out, which `view_hit` asks
+/// for each texture.
+pub fn tables_kept() -> bool {
+    #[cfg(target_os = "linux")]
+    if lease::any() {
+        return false;
+    }
+    true
+}
+
 /// `Images::view_as` from this thread's memo (sampled views only).
 pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(hal::ImageView, hal::Image)> {
+    held_view(t, want, frame).map(|h| (h.view(), h.image()))
+}
+
+/// `view_hit`, with what the view holds for.
+pub fn held_view(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<HeldView> {
     super::exec::handed_out("view_hit");
     #[cfg(target_os = "linux")]
     debug_assert!(!super::vk::image_export::active(), "Vulkan image memo access during guarded native handoff");
@@ -2055,7 +2128,7 @@ pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(h
     if k == 0 {
         e.map(|e| {
             e.used.stamp(frame);
-            (e.view, e.image)
+            HeldView { memo: e, base: t.base }
         })
     } else {
         None

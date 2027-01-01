@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 351] = [
+    static ALL: [Tunable; 352] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -409,6 +409,7 @@ pub mod tune {
         Tunable { name: "first_feeds", env: "DS_FIRST_FEEDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "whole_arrays", env: "DS_WHOLE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "two_stencils", env: "DS_TWO_STENCILS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "table_memo", env: "DS_TABLE_MEMO", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1999,6 +2000,13 @@ pub mod tune {
     #[inline]
     pub fn first_feeds() -> bool {
         get(FIRST_FEEDS) != 0
+    const TABLE_MEMO: usize = 348;
+    /// The views of an image table of 64 entries and more are kept and found again as a whole
+    /// while its words and their images stand (`tableviews`); 2: and compared with the look-up
+    /// entry by entry; 0: entry by entry, as before. Live.
+    #[inline]
+    pub fn table_memo() -> u64 {
+        get(TABLE_MEMO)
     }
 
     /// A stencil write of a draw, clear or copy expires what lookups remember of the colour view of
@@ -2430,6 +2438,7 @@ pub mod tune {
         assert_eq!(ALL[RING_STOCK].name, "ring_stock");
         assert_eq!(ALL[LINEAR_MEMORY].name, "linear_memory");
         assert_eq!(ALL[SEEN_RAW].name, "seen_raw");
+        assert_eq!(ALL[TABLE_MEMO].name, "table_memo");
         assert_eq!(ALL[KEY_LIST_ROOM].name, "key_list_room");
         assert_eq!(ALL[MOVES_BESIDE_COPIES].name, "moves_beside_copies");
         assert_eq!(ALL[MIRROR_COLD_SECS].name, "mirror_cold_secs");
@@ -4543,6 +4552,7 @@ pub mod aside;
 pub mod pool;
 pub mod lodstats;
 pub mod tablelearn;
+pub mod tableviews;
 #[cfg_attr(gpu_metal, path = "off/pstats.rs")]
 pub mod pstats;
 pub mod ranges;

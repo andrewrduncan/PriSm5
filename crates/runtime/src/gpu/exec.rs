@@ -10757,13 +10757,13 @@ fn table_view_dim(dim: rdna::translate::ImageDim, t: &super::desc::Tsharp) -> Op
 /// some twenty fields, hashed again at each growth from nothing (GTA VI, still boat, 2026-12-30:
 /// 1.1 ms a frame of the graphics thread). `tune seen_raw` 0: as before.
 #[derive(Default)]
-struct SeenViews {
+pub(super) struct SeenViews {
     raw: Option<super::fx::Map<[u64; 4], hal::ImageView>>,
     whole: super::fx::Map<(super::desc::Tsharp, Option<hal::ViewDim>), hal::ImageView>,
 }
 
 impl SeenViews {
-    fn new() -> SeenViews {
+    pub(super) fn new() -> SeenViews {
         SeenViews::of(super::tune::seen_raw())
     }
 
@@ -10890,10 +10890,42 @@ mod seen_views_tests {
 fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, count: u32, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews, spare: &mut Vec<Vec<hal::ImageBinding>>) -> Option<Vec<hal::ImageBinding>> {
     let (dim, class) = spec_image(spec, i)?;
     let dim = if faces { rdna::translate::ImageDim::D2Array } else { dim };
-    let none = hal::image_binding(super::images::dummy_hit((dim, class))?);
+    let none = super::images::dummy_hit((dim, class))?;
+    table_infos((dim, class), none, count, entries, frame, images, seen, spare)
+}
+
+/// `table_hits` of a declaration of dimension and number class `kind`, `none` its dummy: a large
+/// table as a whole where it is known (`tableviews`), else entry by entry.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn table_infos(kind: (rdna::translate::ImageDim, rdna::translate::NumClass), none: hal::ImageView, count: u32, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews, spare: &mut Vec<Vec<hal::ImageBinding>>) -> Option<Vec<hal::ImageBinding>> {
+    let dim = kind.0;
+    let mode = super::tune::table_memo();
+    if mode != 0 && entries.len() >= super::tableviews::LEAST && super::images::tables_kept() {
+        let mut infos = spare.pop().unwrap_or_default();
+        let kind = (kind.0, kind.1, super::images::ms_real());
+        let want = |t: &super::desc::Tsharp| super::images::table_entry_bound(t, dim).then(|| table_view_dim(dim, t));
+        let bound = &entries[..entries.len().min(count as usize)];
+        let found = super::tableviews::bindings(kind, none, count as usize, bound, frame, want, |t, w| super::images::held_view(t, w, frame), images, &mut infos);
+        if !found {
+            keep_array(spare, infos);
+            return None;
+        }
+        if mode == 2 {
+            if let Some(own) = table_each(dim, none, count, entries, frame, &mut Vec::new(), &mut SeenViews::new(), &mut Vec::new()) {
+                super::tableviews::compared(own.iter().map(hal::binding_key).eq(infos.iter().map(hal::binding_key)));
+            }
+        }
+        return Some(infos);
+    }
+    table_each(dim, none, count, entries, frame, images, seen, spare)
+}
+
+/// `table_infos` entry by entry.
+#[allow(clippy::too_many_arguments)]
+fn table_each(dim: rdna::translate::ImageDim, none: hal::ImageView, count: u32, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews, spare: &mut Vec<Vec<hal::ImageBinding>>) -> Option<Vec<hal::ImageBinding>> {
     let mut infos = spare.pop().unwrap_or_default();
     infos.clear();
-    infos.resize(count as usize, none);
+    infos.resize(count as usize, hal::image_binding(none));
     for (info, t) in infos.iter_mut().zip(entries) {
         if let Some(t) = t.as_ref().filter(|t| super::images::table_entry_bound(t, dim)) {
             let want = table_view_dim(dim, t);
@@ -37549,6 +37581,7 @@ pub fn status() -> String {
         + &draw::prep_repeat_line()
         + &shaders::record_picks_line()
         + &super::tablelearn::line()
+        + &super::tableviews::line()
         + &draw::batch_line()
         + &super::xwait::status()
         + &super::xwait::critpath_status()
