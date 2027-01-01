@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 368] = [
+    static ALL: [Tunable; 369] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -430,6 +430,7 @@ pub mod tune {
         Tunable { name: "search_rest", env: "DS_SEARCH_REST", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "search_place", env: "DS_SEARCH_PLACE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "hole_pieces", env: "DS_HOLE_PIECES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "linear_giveback", env: "DS_LINEAR_GIVEBACK", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2154,6 +2155,15 @@ pub mod tune {
         get(MARK_BLOCKS)
     }
 
+    const LINEAR_GIVEBACK: usize = 368;
+    /// A linear image whose bytes went back to guest memory after the card's store is read from there
+    /// again once the CPU wrote that memory or the title mapped it anew (`images::lend_linear`). 0:
+    /// it stays the card's for good. Live (images lent before stay so).
+    #[inline]
+    pub fn linear_giveback() -> bool {
+        get(LINEAR_GIVEBACK) != 0
+    }
+
     const LINEAR_KIN: usize = 363;
     /// Linear images go back to guest memory after every store of a program once seen storing to
     /// memory the CPU writes too, whatever their address (`CpuSide::stored`), without what the CPU writes
@@ -2601,6 +2611,7 @@ pub mod tune {
         assert_eq!(ALL[STOCK_APART].name, "stock_apart");
         #[cfg(any(target_os = "linux", windows))]
         assert_eq!((ALL[SEARCH_REST].name, ALL[SEARCH_PLACE].name), ("search_rest", "search_place"));
+        assert_eq!(ALL[LINEAR_GIVEBACK].name, "linear_giveback");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

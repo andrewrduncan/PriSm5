@@ -25408,6 +25408,10 @@ impl Exec {
         use super::resident as res;
         let mut stores = std::mem::take(&mut self.linear_written);
         let mut merged = Vec::new();
+        // (The images of this batch's stores, and whether their bytes go to guest memory:
+        // `images::lend_linear`.)
+        let mut lend: Vec<(super::images::LinearStore, bool)> = Vec::new();
+        let giveback = super::tune::linear_giveback();
         // Only images whose memory the CPU wrote (a title preparing what it will read back, as
         // the -1.0 sentinel above; from then on every time): the rest are GPU work's own
         // (Astro Bot's 37 linear render-chain images, 51.0 against 54.5 fps written back after
@@ -25423,14 +25427,25 @@ impl Exec {
             }
             match goes {
                 Goes::Back => true,
-                Goes::Not => false,
+                Goes::Not => {
+                    if giveback && super::images::maybe_lent(ls.base) {
+                        lend.push((*ls, false));
+                    }
+                    false
+                }
                 Goes::Merged(watch) => {
+                    if giveback {
+                        lend.push((*ls, true));
+                    }
                     merged.push((*ls, watch));
                     false
                 }
             }
         });
         if stores.is_empty() && merged.is_empty() {
+            if !lend.is_empty() {
+                super::images::with(|im| lend.iter().for_each(|(ls, back)| im.lend_linear(ls, *back)));
+            }
             return;
         }
         let cmd = self.cmd();
@@ -25453,10 +25468,19 @@ impl Exec {
                 if SPLIT.fetch_add(1, Ordering::Relaxed) < 8 {
                     crate::info!("gpu[{}]: linear image {:#x} ({}x{}, {} bytes) spans {} guest windows: not written back", self.name, ls.base, ls.width, ls.height, ls.bytes, pieces.len());
                 }
+                if giveback && super::images::maybe_lent(ls.base) {
+                    lend.push((ls, false));
+                }
                 continue;
             };
             if len < ls.bytes {
+                if giveback && super::images::maybe_lent(ls.base) {
+                    lend.push((ls, false));
+                }
                 continue;
+            }
+            if giveback && !ls.always {
+                lend.push((ls, true));
             }
             // `DS_TRACE_LINEAR=<hex base>` (diagnosis): each write-back of that image.
             static TRACE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -25502,6 +25526,9 @@ impl Exec {
         global_barrier(cmd);
         self.barrier_wanted = false;
         self.dispatched = false;
+        if !lend.is_empty() {
+            super::images::with(|im| lend.iter().for_each(|(ls, back)| im.lend_linear(ls, *back)));
+        }
     }
 
     /// Ends the batch's copy prologue, if it was begun: the copies complete
@@ -30370,8 +30397,13 @@ impl Exec {
         if textures.iter().all(|(r, _)| self.tex_clean.contains(r)) {
             return false;
         }
-        if !self.held && super::images::maybe_borrowed(textures.iter().map(|x| &x.1)) {
-            super::images::with(|im| im.check_borrowed(textures.iter().map(|x| &x.1)));
+        if super::images::maybe_borrowed(textures.iter().map(|x| &x.1)) {
+            if !self.held {
+                super::images::with(|im| im.check_borrowed(textures.iter().map(|x| &x.1)));
+            } else if super::images::with(|im| im.lent_written(textures.iter().map(|x| &x.1))) {
+                self.stop("linear image the CPU wrote again");
+                return false;
+            }
         }
         let done = done_seq();
         self.inflight.prune(done);
