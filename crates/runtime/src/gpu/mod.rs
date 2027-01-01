@@ -64,8 +64,7 @@ pub mod tune {
         Tunable { name: "lod_stats", env: "DS_LOD_STATS", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "cmp_emulate", env: "DS_CMP_EMULATE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_waits", env: "DS_TEX_WAITS", default: 1, value: AtomicU64::new(UNSET) },
-        // (0 on Metal: batch-start copies into video memory are copies within the one memory there.)
-        Tunable { name: "pre_max", env: "DS_PRE_MAX", default: if cfg!(gpu_metal) { 0 } else { 8 << 20 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "pre_max", env: "DS_PRE_MAX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "scratch_writes", env: "DS_SCRATCH_WRITES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "trace_sync", env: "DS_TRACE_SYNC_N", default: 0, value: AtomicU64::new(UNSET) },
         // (Off on Metal: the CPU and GPU share one memory there, so a home's video-memory copy
@@ -2273,7 +2272,7 @@ pub mod tune {
         assert_eq!(ALL[LOD_STATS].name, "lod_stats");
         assert_eq!(ALL[CMP_EMULATE].name, "cmp_emulate");
         assert_eq!(ALL[TEX_WAITS].name, "tex_waits");
-        assert_eq!(ALL[PRE_MAX].name, "pre_max");
+        assert_eq!((ALL[PRE_MAX].name, ALL[PRE_MAX].default), ("pre_max", 0));
         assert_eq!(ALL[SCRATCH_WRITES].name, "scratch_writes");
         assert_eq!(ALL[TRACE_SYNC].name, "trace_sync");
         assert_eq!(ALL[HOMES].name, "homes");
@@ -2701,6 +2700,10 @@ pub mod tune {
     /// place (~9 ms of draw time per courtyard frame); GPU time per frame
     /// ~11% lower in each of three A/B cycles, rate median +3.9% (run
     /// 20261012-132127; 16 MiB was worse earlier).
+    /// 0 since 2027-01-01: switched live on a card on PCIe 4 x16, three titles that made such
+    /// copies were 0.7, 1.3 and 5.1 ms a frame faster without them in still views, a fourth was no
+    /// slower (its view kept changing), and two that made none were unchanged. (On Metal always 0:
+    /// copies within the one memory there.) Not measured on a narrower bus.
     #[inline]
     pub fn pre_max() -> u64 {
         get(PRE_MAX)
