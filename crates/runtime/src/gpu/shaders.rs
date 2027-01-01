@@ -12566,6 +12566,8 @@ pub(super) struct StageTables<'a> {
     learned: Vec<(usize, Vec<u32>, u32)>,
     /// How often its learned tables have grown (`Learn::growth`).
     growth: u8,
+    /// Learned tables its program has (`tablelearn::tables_of`), counted at the first that asks.
+    learned_tables: Option<u32>,
     bound_whole: Vec<usize>,
     /// `Spec::learn` as its tables ask for it; whole after `finish`.
     pub(super) learn: translate::Learn,
@@ -12575,7 +12577,7 @@ impl<'a> StageTables<'a> {
     pub(super) fn new(plan: &'a Plan, plan_key: u64, addr: u64, stage: Stage, user: &'a [u32], group: Option<&'a PickGroup>, learn: translate::Learn) -> Self {
         StageTables {
             plan, plan_key, addr, stage, user, group, learn,
-            group_key: None, group_had: None, group_new: Vec::new(), picks: Vec::new(), learned: Vec::new(), growth: 0, bound_whole: Vec::new(),
+            group_key: None, group_had: None, group_new: Vec::new(), picks: Vec::new(), learned: Vec::new(), growth: 0, learned_tables: None, bound_whole: Vec::new(),
         }
     }
 
@@ -12656,7 +12658,8 @@ impl<'a> StageTables<'a> {
                 let v = Vsharp::decode(w);
                 let entries = v.extent().checked_sub(l.start as u64 + if l.r128 { 16 } else { 32 }).map_or(0, |room| room / l.stride as u64 + 1);
                 let room = v.extent().saturating_sub(l.first() as u64);
-                let all = (super::tune::learn_tables() > 2).then(|| super::tablelearn::whole(entries, super::tablelearn::tables_of(plan), room, if l.r128 { 16 } else { 32 }, offset)).flatten();
+                let count = &mut self.learned_tables;
+                let all = (super::tune::learn_tables() > 2).then(|| super::tablelearn::whole(entries, || *count.get_or_insert_with(|| super::tablelearn::tables_of(plan)), room, if l.r128 { 16 } else { 32 }, offset)).flatten();
                 // (Whole: number 0, a lane that misses its entry reads past the table.)
                 let (k, p, g) = match all {
                     Some(p) => (0, p, 1),
