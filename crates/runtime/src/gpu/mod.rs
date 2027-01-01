@@ -424,7 +424,7 @@ pub mod tune {
         // A thread that only asks with waits of zero, over and over, waits this long (us; 0: never).
         Tunable { name: "spin_wait", env: "DS_SPIN_WAIT", default: 200, value: AtomicU64::new(UNSET) },
         Tunable { name: "linear_kin", env: "DS_LINEAR_KIN", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "stock_apart", env: "DS_STOCK_APART", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "stock_apart", env: "DS_STOCK_APART", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
