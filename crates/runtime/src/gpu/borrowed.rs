@@ -183,6 +183,18 @@ pub fn unlisted_write(program: u64) {
     }
 }
 
+/// Asks for ranges across the edge of an opened chunk ([`Window::reaches_out`]).
+static EDGES: AtomicU64 = AtomicU64::new(0);
+
+/// The first ones are named: a race that has them chose its chunks badly.
+#[cold]
+fn note_edge(base: u64, size: u64) {
+    let n = EDGES.fetch_add(1, Ordering::Relaxed);
+    if n < 16 || n.is_power_of_two() {
+        crate::warn!("gpu: WINDOW EDGE: {base:#x}+{size:#x} lies partly in an opened chunk (ask {})", n + 1);
+    }
+}
+
 /// The whole chunks guest [base, base+size) touches.
 pub fn chunks_of(base: u64, size: u64) -> (u64, u64) {
     (base & !(CHUNK - 1), base.saturating_add(size).next_multiple_of(CHUNK))
@@ -313,7 +325,19 @@ impl Window {
 
     /// Whether guest [base, base+size) may be placed now: every chunk of it opened, none closed.
     pub fn takes(&self, base: u64, size: u64) -> bool {
-        self.all(base, size, |w, b| self.given[w].load(Ordering::Acquire) & b != 0 && self.closed[w].load(Ordering::Acquire) & b == 0)
+        let takes = self.all(base, size, |w, b| self.given[w].load(Ordering::Acquire) & b != 0 && self.closed[w].load(Ordering::Acquire) & b == 0);
+        if !takes && self.reaches_out(base, size) {
+            note_edge(base, size);
+        }
+        takes
+    }
+
+    /// Whether guest [base, base+size) lies partly in opened chunks and partly not: it is not placed,
+    /// its users go by guest memory while the opened part's pages lie in the mirror.
+    fn reaches_out(&self, base: u64, size: u64) -> bool {
+        let end = base.saturating_add(size);
+        let held: u64 = self.parts(base, end).iter().map(|&(a, b, _)| b - a).sum();
+        held != 0 && held != end - base
     }
 }
 
@@ -422,6 +446,15 @@ mod tests {
         // The other way round: ended first, nothing answers.
         let w = window(&[]).unwrap();
         assert!(w.end() && !w.open(IN, 4096) && !w.takes(IN, 4096) && w.span_of(IN).is_none());
+    }
+
+    #[test]
+    fn a_range_across_an_opened_chunks_edge_is_seen() {
+        let w = window(&[]).unwrap();
+        assert!(!w.reaches_out(IN, 2 * CHUNK), "nothing opened");
+        assert!(w.open(IN, CHUNK));
+        assert!(!w.reaches_out(IN, CHUNK) && !w.reaches_out(IN + CHUNK, CHUNK) && !w.reaches_out(IN + 4, 0));
+        assert!(w.reaches_out(IN + CHUNK - 4, 8) && w.reaches_out(IN - 4, 8) && !w.takes(IN - 4, 8));
     }
 
     #[test]
