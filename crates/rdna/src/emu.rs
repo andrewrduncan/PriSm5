@@ -356,10 +356,32 @@ fn to_component(v: u32, w: u32, num: Num) -> u32 {
         Num::Float => match w {
             32 => v,
             16 => f32_to_half(f(v)) as u32,
+            11 | 10 => f32_to_small_float(v, w - 5),
             _ => v,
         },
     };
     r & mask
+}
+
+/// An f32's bits as an unsigned small float with `mantissa` mantissa bits: the translator's
+/// `pack_small_float`.
+fn f32_to_small_float(v: u32, mantissa: u32) -> u32 {
+    let x = f(v);
+    if x.is_nan() {
+        return 31 << mantissa | 1 << (mantissa - 1);
+    }
+    if v >> 31 != 0 {
+        return 0;
+    }
+    if x.is_infinite() {
+        return 31 << mantissa;
+    }
+    // The largest finite value, then the nearest multiple of the value's last place.
+    let one = (1u64 << mantissa) as f64;
+    let x = (x as f64).min(32768.0 * (2.0 - 1.0 / one));
+    let exponent = if x < 2f64.powi(-14) { -14 } else { x.log2().floor() as i32 };
+    let steps = (x / 2f64.powi(exponent) * one).round_ties_even() as u32;
+    ((exponent + 14) as u32) * (1 << mantissa) + steps
 }
 
 /// Splits a raw element (dwords) into register values per format: (values,
@@ -2231,6 +2253,14 @@ impl<'a, E: Env> Group<'a, E> {
                     let x = self.lds_rd(a.wrapping_add(off16), n) as u32;
                     self.waves[w].v[vd][l] = if name.contains("_i") { sext(x, 8 * n as u32) } else { x };
                 }
+                // (d16: 16 bits for one half of the register; the other half stays.)
+                "ds_read_u8_d16" | "ds_read_u8_d16_hi" | "ds_read_i8_d16" | "ds_read_i8_d16_hi" | "ds_read_u16_d16" | "ds_read_u16_d16_hi" => {
+                    let n = if name.contains("8_") { 1 } else { 2 };
+                    let x = self.lds_rd(a.wrapping_add(off16), n) as u32;
+                    let x = if name.contains("_i8") { sext(x, 8) & 0xFFFF } else { x };
+                    let old = self.waves[w].v[vd][l];
+                    self.waves[w].v[vd][l] = if name.ends_with("_hi") { old & 0xFFFF | x << 16 } else { old & 0xFFFF_0000 | x };
+                }
                 n if n.ends_with("_u32") || n.ends_with("_i32") || n.ends_with("_b32") || matches!(n, "ds_min_f32" | "ds_max_f32" | "ds_min_rtn_f32" | "ds_max_rtn_f32") => {
                     let rtn = n.contains("_rtn_");
                     let op = n.trim_start_matches("ds_").replace("_rtn", "");
@@ -3807,6 +3837,27 @@ mod volume_tests {
         assert_eq!(to_component(f32::NAN.to_bits(), 10, Num::Unorm), 0);
     }
 
+    /// 11- and 10-bit float components: every value goes back to its own bits, halfway values
+    /// round to even, and values outside the range follow the rule.
+    #[test]
+    fn small_float_components_round_and_saturate() {
+        for (w, mantissa) in [(11u32, 6u32), (10, 5)] {
+            for raw in 0..31u32 << mantissa {
+                assert_eq!(to_component(from_component(raw, w, Num::Float), w, Num::Float), raw, "{w} bits, {raw:#x}");
+            }
+            let largest = (31 << mantissa) - 1;
+            let last = 1.0 / (1u32 << mantissa) as f32;
+            for (x, want) in [
+                (0.0, 0), (-0.0, 0), (-1.0, 0), (f32::NEG_INFINITY, 0), (1e9, largest), (f32::MAX, largest),
+                (f32::INFINITY, 31 << mantissa), (1.0, 15 << mantissa),
+                (1.0 + last / 2.0, 15 << mantissa), (1.0 + last * 1.5, (15 << mantissa) + 2),
+            ] {
+                assert_eq!(to_component(x.to_bits(), w, Num::Float), want, "{w} bits, {x}");
+            }
+            assert!(f(from_component(to_component(f32::NAN.to_bits(), w, Num::Float), w, Num::Float)).is_nan());
+        }
+    }
+
     /// Formatted-store components: integers saturate to the width, scaled formats store as
     /// normalized ones (the hardware's, AnyPS5's FormattedStore execution test).
     #[test]
@@ -3953,5 +4004,30 @@ mod gds_tests {
         }
         g.ds(0, &gds_ins(0, 1, 0, 5), "ds_read_b32").unwrap();
         assert_eq!(g.waves[0].v[5][0], 0);
+    }
+
+    /// 16-bit reads into one half of a register leave the other half as it was.
+    #[test]
+    fn d16_reads_of_local_memory_keep_the_other_half() {
+        let mut e = NoMem;
+        let mut g = Group::new(&[], &mut e, Launch { lds_bytes: 64, ..launch() });
+        g.waves[0].set_exec(0b0011);
+        g.lds_wr(8, 4, 0x8001_9234);
+        g.waves[0].v[1][1] = 2;
+        for (name, want) in [
+            ("ds_read_u16_d16", [0xAAAA_9234u32, 0xAAAA_8001]),
+            ("ds_read_u16_d16_hi", [0x9234_BBBB, 0x8001_BBBB]),
+            ("ds_read_u8_d16", [0xAAAA_0034, 0xAAAA_0001]),
+            ("ds_read_i8_d16_hi", [0x0034_BBBB, 0x0001_BBBB]),
+        ] {
+            for l in 0..3 {
+                g.waves[0].v[3][l] = 0xAAAA_BBBB;
+            }
+            // (An LDS instruction: the same words without the GDS bit.)
+            let mut i = gds_ins(8, 1, 0, 3);
+            i.w0 &= !(1 << 17);
+            g.ds(0, &i, name).unwrap();
+            assert_eq!([g.waves[0].v[3][0], g.waves[0].v[3][1], g.waves[0].v[3][2]], [want[0], want[1], 0xAAAA_BBBB], "{name}");
+        }
     }
 }

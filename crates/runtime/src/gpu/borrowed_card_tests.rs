@@ -127,7 +127,7 @@ fn a_program_loads_by_address_what_the_card_wrote_in_a_window() {
     map();
     assert_eq!(borrowed::get().is_some(), windowed);
     if windowed {
-        assert_eq!(fe2::in_span(a, SIZE), tune::borrow_all(), "open before anything asked for it, or not");
+        assert_eq!(fe2::in_span(a, SIZE), tune::borrow_open() == 2, "open before anything asked for it, or not");
         assert!(pagetable::open_borrowed(a, SIZE) && fe2::in_span(a, SIZE));
         assert!(borrowed::get().unwrap().borrowed().1 <= resident::TESTS_FROM, "not the self-tests' pages");
     }

@@ -97,6 +97,11 @@ pub fn read_history(address: u64) -> Vec<String> {
     reads.iter().rev().filter(|r| r.base <= address && address < r.end).take(8).map(|r| r.text.clone()).collect()
 }
 
+/// The file reads kept that touch [a, a + n), the oldest first.
+pub fn reads_within(a: u64, n: u64) -> Vec<String> {
+    READS.lock().iter().filter(|r| r.base < a.saturating_add(n) && a < r.end).map(|r| r.text.clone()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

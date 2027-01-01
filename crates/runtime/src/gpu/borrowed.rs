@@ -93,10 +93,38 @@ pub fn made_for(lo: u64, len: u64) {
     // (Not under the map's lock: the table's own comes first elsewhere. What is mapped meanwhile
     // is in the table's list, `pagetable::open_borrowed`.)
     drop(st);
-    if let Some(w) = WINDOW.get().filter(|_| super::tune::borrow_all()) {
-        let open = super::pagetable::open_borrowed(w.lo, w.hi - w.lo);
-        crate::info!("gpu: the window is {}", if open { "open as a whole" } else { "not opened: it has ended" });
-    }
+    let Some(w) = WINDOW.get() else { return };
+    let open: Vec<(u64, u64)> = match super::tune::borrow_open() {
+        2 => vec![(w.lo, w.hi)],
+        3 => asked_chunks(&std::env::var("DS_BORROW_CHUNKS").unwrap_or_default(), w.lo, w.hi),
+        _ => Vec::new(),
+    };
+    let chunks: u64 = open.iter().map(|&(a, b)| (b - a) >> SHIFT).sum();
+    let all = open.iter().all(|&(a, b)| super::pagetable::open_borrowed(a, b - a));
+    crate::info!("gpu: {chunks} of the window's {} chunks asked for, {}", (w.hi - w.lo) >> SHIFT, if all { "open" } else { "NOT all opened: it has ended" });
+}
+
+/// The chunks within [lo, hi) that the ranges of `list` touch ("start-end,.." in hex, guest
+/// addresses), joined: a race's choice, by a count made before (`DS_BORROW_CHUNKS`).
+fn asked_chunks(list: &str, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    let mut v: Vec<(u64, u64)> = list
+        .split(',')
+        .filter_map(|r| r.split_once('-').and_then(|(a, b)| Some((hex(a)?, hex(b)?))))
+        .filter(|&(a, b)| a < b)
+        .map(|(a, b)| chunks_of(a, b - a))
+        .map(|(a, b)| (a.max(lo), b.min(hi)))
+        .filter(|&(a, b)| a < b)
+        .collect();
+    v.sort_unstable();
+    v.dedup_by(|b, a| {
+        let join = b.0 <= a.1;
+        if join {
+            a.1 = a.1.max(b.1);
+        }
+        join
+    });
+    v
 }
 
 /// A window at the highest free piece whose every chunk is `cold`: `taken` says what is mapped now,
@@ -394,6 +422,17 @@ mod tests {
         // The other way round: ended first, nothing answers.
         let w = window(&[]).unwrap();
         assert!(w.end() && !w.open(IN, 4096) && !w.takes(IN, 4096) && w.span_of(IN).is_none());
+    }
+
+    #[test]
+    fn a_races_list_names_whole_chunks_of_the_window() {
+        let (lo, hi) = (MIRROR_END + 100 * CHUNK, MIRROR_END + 110 * CHUNK);
+        let hex = |a: u64, b: u64| format!("{a:#x}-{b:x}");
+        let list = [hex(lo + 5 * CHUNK + 1, lo + 5 * CHUNK + 2), hex(lo + 2 * CHUNK, lo + 3 * CHUNK), hex(lo + 2 * CHUNK + 9, lo + 3 * CHUNK + 1), hex(lo - CHUNK, lo + 1), hex(hi - 1, hi + CHUNK)].join(",");
+        assert_eq!(asked_chunks(&list, lo, hi), [(lo, lo + CHUNK), (lo + 2 * CHUNK, lo + 4 * CHUNK), (lo + 5 * CHUNK, lo + 6 * CHUNK), (hi - CHUNK, hi)]);
+        for none in ["", "x-y", "5", &hex(hi, hi + 1), &hex(lo + 2, lo + 1)] {
+            assert!(asked_chunks(none, lo, hi).is_empty(), "{none}");
+        }
     }
 
     #[test]

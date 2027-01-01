@@ -295,7 +295,7 @@ mod tests {
         let code = [0xbf81_0000u32];
         let hash = hash_words(&code);
         let t = translate_code_for_spec(&code, hash, Spec::compute([4, 2, 1])).unwrap();
-        PROGRAMS.lock().get_or_insert_with(HashMap::new).insert(0x1000, Program { words: 1, hash, insts: Arc::new(rdna::decode_program(&code).unwrap()) });
+        PROGRAMS.lock().get_or_insert_with(HashMap::new).insert(0x1000, Program { words: 1, raw: hash, hash, insts: Arc::new(rdna::decode_program(&code).unwrap()), table: None });
         crate::gpu::trcache::wait_backlog(0);
         let key = kept_key(&t);
         let file = std::fs::read_dir(&root).unwrap().flatten().filter(|e| e.path().is_dir()).flat_map(|e| std::fs::read_dir(e.path()).unwrap().flatten())

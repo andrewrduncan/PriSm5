@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 345] = [
+    static ALL: [Tunable; 349] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -275,7 +275,7 @@ pub mod tune {
         Tunable { name: "par_chunk", env: "DS_PAR_CHUNK", default: 16, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_wake", env: "DS_PAR_WAKE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_hold_run", env: "DS_SUBMIT_HOLD_RUN", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "par_cut", env: "DS_PAR_CUT", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_cut", env: "DS_PAR_CUT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "gfx_handshakes", env: "DS_GFX_HANDSHAKES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "skip_free", env: "DS_SKIP_FREE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "eop_marker", env: "DS_EOP_MARKER", default: 0, value: AtomicU64::new(UNSET) },
@@ -353,7 +353,7 @@ pub mod tune {
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "hole_rebuild", env: "DS_HOLE_REBUILD", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_294", env: "DS_RESERVED_294", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "index_room", env: "DS_INDEX_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "seam_note", env: "DS_SEAM_NOTE", default: 1, value: AtomicU64::new(UNSET) },
@@ -402,6 +402,10 @@ pub mod tune {
         Tunable { name: "clear_words", env: "DS_CLEAR_WORDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "label_merges", env: "DS_LABEL_MERGES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_sides", env: "DS_STENCIL_SIDES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "table_base", env: "DS_TABLE_BASE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "pause_direct", env: "DS_PAUSE_DIRECT", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "first_sample", env: "DS_FIRST_SAMPLE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "picked_null", env: "DS_PICKED_NULL", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "borrow_places", env: "DS_BORROW_PLACES", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
@@ -465,6 +469,14 @@ pub mod tune {
     #[inline]
     pub fn draw_args_gpu() -> bool {
         get(DRAW_ARGS_GPU) != 0
+    }
+
+    /// A draw whose record the GPU reads binds its index buffer as far as the title has mapped it
+    /// (`exec::index_room`; 0: by its stated size, and the draw is lost when that goes past the
+    /// mapping: Black Flag states 512 MiB for a pool of 256, and Edward's face was missing in some
+    /// close-ups, 2026-12-31).
+    pub fn index_room() -> bool {
+        get(295) != 0
     }
 
     /// Indirect records outside the mirror are read from their producer's published buffer
@@ -646,7 +658,9 @@ pub mod tune {
     /// earlier part's write, `par::commit`: recorded by its worker for nothing, then again by
     /// the command processor while the chunks after it wait) ends before that chunk's first
     /// command when it is planned again (`Cp::par_plan`): the commands from there are the next
-    /// run's, planned once the writer is submitted. 0: runs end only where the stream ends them.
+    /// run's, planned once the writer is submitted. On since 2026-12-31: GTA VI's standing boat, 12
+    /// turns with it, mean frame faster in 11 of them (0.35 of 69 ms). 0: runs end only where the
+    /// stream ends them.
     #[inline]
     pub fn par_cut() -> bool {
         get(PAR_CUT) != 0
@@ -1431,10 +1445,17 @@ pub mod tune {
         get(APPLIED_FILLS) != 0
     }
 
-    /// The next image may also lie at the same address in another format (1, the default; 2: at
-    /// other addresses alone, as before 2026-12-31). Live.
+    /// The next image may also lie at the same address in another format (1, the default, and 3;
+    /// 2: at other addresses alone, as before 2026-12-31). Live.
     #[inline]
     pub fn applied_fills_in_place() -> bool {
+        matches!(get(APPLIED_FILLS), 1 | 3)
+    }
+
+    /// And at the same address in another size, and depth surfaces' fills are kept as well (1, the
+    /// default; 3: neither, as before). Live.
+    #[inline]
+    pub fn applied_fills_sizes() -> bool {
         get(APPLIED_FILLS) == 1
     }
 
@@ -1462,6 +1483,16 @@ pub mod tune {
     }
 
     const MSAA_REAL: usize = 310;
+
+    /// A draw that runs its pixel program once a sample, into targets kept single-sampled, is drawn
+    /// as its first sample: at that sample's place in the pixel (`exec::draw::first_sample_at`).
+    /// 0: at the pixel's centre, as before 2026-12-31. Live.
+    #[inline]
+    pub fn first_sample() -> bool {
+        get(FIRST_SAMPLE) != 0
+    }
+
+    const FIRST_SAMPLE: usize = 346;
 
     /// Metal: less waiting between passes (bits): 1 a pass's geometry stages wait for compute work
     /// and shader writes by a fence, not for the pixels of the passes before it; 2 labels are
@@ -1803,6 +1834,28 @@ pub mod tune {
 
     const LIST_MEMO: usize = 320;
 
+    /// Entries learned of a texture table are kept as what follows the part of their offset that
+    /// the draw's constants say (`Plan::table_bases`), for titles that write each frame's
+    /// descriptors into a ring. 0: as whole offsets. Live.
+    #[inline]
+    pub fn table_base() -> bool {
+        get(TABLE_BASE) != 0
+    }
+
+    const TABLE_BASE: usize = 344;
+
+    /// While the title is held for its builds (`buildfirst::held`), what the inventory finds goes
+    /// to the builders as the stores' records name it missing; each looks for a finished pipeline
+    /// itself before it compiles (`pcache::create_pipeline_now`, by the same fingerprint). GTA VI's
+    /// first start after an update held the builders for 140 of 289 s behind that look alone,
+    /// made for every program on two threads. 0: looked for ahead there too. Live.
+    #[inline]
+    pub fn pause_direct() -> bool {
+        get(PAUSE_DIRECT) != 0
+    }
+
+    const PAUSE_DIRECT: usize = 345;
+
     /// A display buffer is shown in the format it was last drawn in, or for an image of integers in
     /// the registered one (`present::shown_format`). 0: in that of the image, whatever made it. Live.
     #[inline]
@@ -1916,7 +1969,8 @@ pub mod tune {
     const RING_STOCK: usize = 329;
     const LABEL_MERGES: usize = 342;
     const STENCIL_SIDES: usize = 343;
-    const BORROW_PLACES: usize = 344;
+    const PICKED_NULL: usize = 347;
+    const BORROW_PLACES: usize = 348;
 
     /// A large block the title reserves past the mirror's span borrows places of the span
     /// (`borrowed::made_for`). 0: it has none, what the card writes there goes to guest memory.
@@ -1927,18 +1981,29 @@ pub mod tune {
     }
 
     /// 2: all of the window is open from the reservation on, before anything is mapped or used
-    /// there, so that no work under way changes from one way to the other. 1: made, none open.
-    pub fn borrow_all() -> bool {
-        get(BORROW_PLACES) == 2
+    /// there, so that no work under way changes from one way to the other. 3: so the chunks of
+    /// `DS_BORROW_CHUNKS` alone. 1: made, none open.
+    pub fn borrow_open() -> u64 {
+        get(BORROW_PLACES)
     }
 
     /// A stencil write of a draw, clear or copy expires what lookups remember of the colour view of
     /// its plane, and a write to that view what they remember of the stencil
     /// (`Images::watch_stencil_sides`). 0: a remembered view stays until some other image changes,
-    /// as before (the lake of Ghost of Yotei without its water, 2026-12-31). Live.
+    /// as before (the lake of Ghost of Yotei without its water, 2026-12-31). A reload after a buffer
+    /// write counts likewise, from where the write was noted, and zeros over a depth plane leave the
+    /// stencil. Live.
     #[inline]
     pub fn stencil_sides() -> bool {
         get(STENCIL_SIDES) != 0
+    }
+
+    /// A texture picked while the program runs that turns out to be none is bound as none by the
+    /// short preparation too (`shaders::lean`), in the shape the full path gives it. 0: every
+    /// preparation that meets one takes the full path. Live.
+    #[inline]
+    pub fn picked_null() -> bool {
+        get(PICKED_NULL) != 0
     }
 
     /// A label the GPU writes whose packet writes the L2 back comes after the merge of the working
@@ -2321,6 +2386,7 @@ pub mod tune {
         assert_eq!(ALL[PAR_WAKE].name, "par_wake");
         assert_eq!(ALL[SUBMIT_HOLD_RUN].name, "submit_hold_run");
         assert_eq!(ALL[PAR_CUT].name, "par_cut");
+        assert_eq!(ALL[PAUSE_DIRECT].name, "pause_direct");
         assert_eq!(ALL[GFX_HANDSHAKES].name, "gfx_handshakes");
         assert_eq!(ALL[SKIP_FREE].name, "skip_free");
         assert_eq!(ALL[EOP_MARKER].name, "eop_marker");
@@ -2341,6 +2407,7 @@ pub mod tune {
         assert_eq!(ALL[LEAN_LEARNED].name, "lean_learned");
         assert_eq!(ALL[TABLE_AHEAD].name, "table_ahead");
         assert_eq!(ALL[LIST_MEMO].name, "list_memo");
+        assert_eq!(ALL[TABLE_BASE].name, "table_base");
         assert_eq!(ALL[SHOW_REGISTERED].name, "show_registered");
         assert_eq!(ALL[HTILE_MARKS].name, "htile_marks");
         assert_eq!(ALL[ORDER_STAMPS].name, "order_stamps");
@@ -2359,6 +2426,7 @@ pub mod tune {
         assert_eq!(ALL[CLEAR_WORDS].name, "clear_words");
         assert_eq!(ALL[LABEL_MERGES].name, "label_merges");
         assert_eq!(ALL[STENCIL_SIDES].name, "stencil_sides");
+        assert_eq!(ALL[PICKED_NULL].name, "picked_null");
         assert_eq!(ALL[BORROW_PLACES].name, "borrow_places");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
@@ -2428,6 +2496,7 @@ pub mod tune {
         assert_eq!(ALL[SINGLE_TARGETS].name, "single_targets");
         assert_eq!(ALL[OWN_IN_PLACE].name, "own_in_place");
         assert_eq!(ALL[MSAA_REAL].name, "msaa_real");
+        assert_eq!(ALL[FIRST_SAMPLE].name, "first_sample");
     }
 
     #[cfg(test)]
@@ -4462,7 +4531,7 @@ pub mod pstats;
 pub mod ranges;
 pub mod homes;
 pub mod resident;
-// (Made at a title's reservation, `tune borrow_places`: 1 with no chunk open, 2 open as a whole.)
+// (Made at a title's reservation, `tune borrow_places`: 1 with no chunk open, 2 open as a whole, 3 the chunks `DS_BORROW_CHUNKS` names.)
 #[allow(dead_code)]
 pub mod borrowed;
 #[cfg(gpu_vulkan)]

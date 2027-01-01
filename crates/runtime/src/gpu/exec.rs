@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod draw;
 pub(crate) mod fastpipe;
-pub(crate) use draw::{color_surface, depth_surface, pass_key, request_ps_dump, request_vs_dump, set_equal_bias, start_vs_list, toggle_skip_vs};
+pub(crate) use draw::{color_surface, depth_surface, pass_key, request_ps_dump, request_vs_dump, set_equal_bias, EQUAL_SHIFT, start_vs_list, toggle_skip_vs};
 
 /// Dispatches of compute shaders on this list are skipped (`skipcs` control
 /// command; diagnosis).
@@ -36,38 +36,61 @@ static SKIP_CS: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = par
 /// its lock to find it empty).
 static SKIP_CS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `csdump <hex cs>` (control, diagnosis): the compute program whose next dispatch writes the
-/// guest memory of its buffer resources to the run directory (0: none asked).
+/// `csdump <hex cs> [<n>]` (control, diagnosis): the compute program whose next `n` dispatches
+/// write the guest memory of their buffer resources to the run directory (0: none asked).
 static CS_DUMP: AtomicU64 = AtomicU64::new(0);
+/// Dispatches still to be saved, and those saved since it was asked.
+static CS_DUMP_LEFT: AtomicU64 = AtomicU64::new(0);
+static CS_DUMP_SAVED: parking_lot::Mutex<(u32, Vec<(u64, u64)>)> = parking_lot::Mutex::new((0, Vec::new()));
 
-/// Asks for the buffers of `addr`'s next dispatch (`csdump`).
-pub fn request_cs_dump(addr: u64) {
+/// Asks for the buffers of `addr`'s next `n` dispatches (`csdump`).
+pub fn request_cs_dump(addr: u64, n: u64) {
+    *CS_DUMP_SAVED.lock() = (0, Vec::new());
+    CS_DUMP_LEFT.store(n.clamp(1, 64), Ordering::Release);
     CS_DUMP.store(addr, Ordering::Release);
 }
 
-/// The asked dump (`csdump`): each buffer resource's guest bytes (its stride times its records,
-/// up to 64 MiB) as `cs-<program>-res<N>-<base>.bin`, with a log line naming them. Guest memory
-/// as it stands when the dispatch is recorded: GPU-written ranges hold what was written back
-/// so far.
+/// The asked dump (`csdump`): each buffer resource's guest bytes (its stride times its records, as
+/// far as it is mapped, at most 64 MiB; 64 KiB of one without a stride, a constant buffer whose
+/// V# spans its heap), as the command processor sees them when the dispatch is recorded. A buffer
+/// of 1 MiB and more is saved once for all the dispatches asked for.
 fn cs_dump(p: &Prepared) {
-    if CS_DUMP.load(Ordering::Relaxed) != p.addr || CS_DUMP.compare_exchange(p.addr, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+    if CS_DUMP.load(Ordering::Relaxed) != p.addr {
         return;
     }
     let Some(dir) = crate::run_dir() else { return };
+    let mut saved = CS_DUMP_SAVED.lock();
+    if CS_DUMP_LEFT.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
+        return;
+    }
+    let k = saved.0;
+    saved.0 += 1;
     let mut names = Vec::new();
     for (i, r) in p.resources.iter().enumerate() {
         let Resolved::Buffer(v) = r else { continue };
-        let len = (v.stride.max(4) as u64 * v.num_records as u64).min(64 << 20);
+        let most = if v.stride <= 1 { 64 << 10 } else { 64 << 20 };
+        let asked = (v.stride.max(1) as u64 * v.num_records as u64).min(most);
+        let len = if asked == 0 { 0 } else { super::holes::mapped_extent(v.base, asked, maps_generation()) };
+        let what = format!("res{i} {:#x} stride {} records {} format {}", v.base, v.stride, v.num_records, v.format);
         if len == 0 || !super::cp::guest_readable(v.base, len) {
+            names.push(format!("{what}: not readable"));
+            continue;
+        }
+        let large = len >= 1 << 20;
+        if large && saved.1.contains(&(v.base, len)) {
+            names.push(format!("{what}: saved before"));
             continue;
         }
         let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(v.base as u64) as *const u8, len as usize) };
-        let name = format!("cs-{:x}-res{i}-{:x}.bin", p.addr, v.base);
+        let name = format!("cs-{:x}-{k}-res{i}-{:x}.bin", p.addr, v.base);
         if std::fs::write(dir.join(&name), bytes).is_ok() {
-            names.push(format!("{name} (stride {}, {} records, format {})", v.stride, v.num_records, v.format));
+            names.push(format!("{what}: {len} bytes"));
+            if large {
+                saved.1.push((v.base, len));
+            }
         }
     }
-    crate::info!("csdump: cs {:#x} for flip {}: {}", p.addr, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, names.join(", "));
+    crate::info!("csdump: cs {:#x} dispatch {k} for flip {}: {}", p.addr, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, names.join("; "));
 }
 
 /// Adds or removes a compute shader address; returns whether it is listed now.
@@ -2158,9 +2181,12 @@ fn what_a_program_reads_beside_its_stores_counts() {
 
 /// Whether [base, base+size) goes on past a hole in the guest's mappings now (`holes`): bound, it
 /// would be cut at the first one with more of the guest's memory behind.
-pub(super) fn goes_past_a_hole(base: u64, size: u64) -> bool {
+/// `written`: also with nothing mapped at its base (stores behind such a hole were all lost).
+pub(super) fn goes_past_a_hole(base: u64, size: u64, written: bool) -> bool {
     let Some(end) = base.checked_add(size).filter(|_| base != 0 && size != 0) else { return false };
-    matches!(mapped_short(base, end), Some(Some(run)) if run > base && super::holes::guest_mapped_behind(run, end, maps_generation()))
+    let Some(run) = mapped_short(base, end) else { return false };
+    let run = run.unwrap_or(base);
+    (run > base || written) && super::holes::guest_mapped_behind(run, end, maps_generation())
 }
 
 /// Whether a read-only binding of [base, base+size) is one the mirror serves (`fe2_place`), in its
@@ -2933,6 +2959,46 @@ fn lds_slices() -> hal::Buffer {
     })
 }
 
+/// Written buffers bound while they had no memory address (`without_address`).
+pub(super) static NO_ADDRESS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a buffer at device address `va`, bound from `offset` on, lies where no buffer can: at the
+/// first 64 KiB of the address space. Its object has no memory (yet, or any more); a store there
+/// is a fault that takes the device (Ghost of Yotei, 2026-12-31: cs 0x800035d400 wrote to page 0).
+fn without_address(va: u64, offset: u64) -> bool {
+    va == 0 || va.saturating_add(offset) < 0x1_0000
+}
+
+#[test]
+fn a_buffer_at_the_start_of_the_address_space_has_no_address() {
+    assert!(without_address(0, 0) && without_address(0, 0x300), "none");
+    assert!(without_address(0, 0x5_0000_0000), "none, whatever the offset");
+    assert!(without_address(0x1000, 0x20));
+    assert!(!without_address(0xffff_c001_0020_0000, 0) && !without_address(0x1_0000, 0));
+}
+
+/// What the check stands on: the driver gives a buffer no memory was bound to address 0, and one
+/// with memory another.
+#[cfg(all(target_os = "linux", gpu_vulkan))]
+#[test]
+#[ignore = "requires a Vulkan GPU; run alone under the GPU lock"]
+fn a_buffer_without_memory_is_found_by_its_address() {
+    crate::hle::kernel::time::init();
+    super::vk::init().unwrap();
+    let c = super::vk::ctx();
+    let usage = ash::vk::BufferUsageFlags::STORAGE_BUFFER | ash::vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+    let bare = unsafe { c.device.create_buffer(&ash::vk::BufferCreateInfo::default().size(4096).usage(usage), None) }.unwrap();
+    let (full, mem, _) = c.device_buffer_addressed(4096, usage).unwrap();
+    let (none, some) = (c.buffer_address(bare), c.buffer_address(full));
+    eprintln!("address without memory {none:#x}, with memory {some:#x}");
+    assert!(without_address(none, 0) && !without_address(some, 0));
+    unsafe {
+        c.device.destroy_buffer(bare, None);
+        c.device.destroy_buffer(full, None);
+        c.device.free_memory(mem, None);
+    }
+}
+
 /// The zero page's device address.
 pub(super) fn zero_page_address() -> u64 {
     fixed().zero_va
@@ -3565,6 +3631,7 @@ fn revalidate_spans() {
     // changes are outside imports, and a writer waiting made every lookup
     // wait behind it.
     if !spans_read().iter().any(|s| s.valid && changed.iter().any(|&(a, b)| a < s.end && s.start < b)) {
+        import_mapped_again(&changed);
         return;
     }
     let mut g = SPANS.write();
@@ -3654,6 +3721,62 @@ fn revalidate_spans() {
         return;
     }
     reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, true);
+    import_mapped_again(&changed);
+}
+
+/// `DS_IMPORT_MAPPED_AGAIN=0`: memory programs read through the guest page table is imported after
+/// a remap only once a read of it has missed, as before 2026-12-30.
+fn import_mapped_again_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_IMPORT_MAPPED_AGAIN").ok().as_deref() != Some("0"))
+}
+
+/// Imports what the title has mapped of `changed` where programs read through the guest page table.
+/// A title that frees a block and maps it again a moment later had its window dropped at the free,
+/// with nothing left to import; at the map no window was met, and every read gave 0 until one had
+/// missed and the next flip imported it. Black Flag does so with 4 MiB of per-frame data several
+/// times a second. (Direct memory imported once: the title's thread points its pages there.)
+fn import_mapped_again(changed: &[(u64, u64)]) {
+    if !import_mapped_again_on() || !super::pagetable::made() || super::dmempool::on() || DEVICE_LOST.load(Ordering::Relaxed) {
+        return;
+    }
+    for (a, b) in parts_read(changed, rdna::translate::PT_REGION_SHIFT, read_through_table) {
+        let (made, failed) = import_mappings(a, b, &mut Vec::new(), false);
+        MAPPED_AGAIN[0].fetch_add(made, Ordering::Relaxed);
+        MAPPED_AGAIN[1].fetch_add(failed, Ordering::Relaxed);
+    }
+}
+
+/// Windows made or found for memory mapped again (`import_mapped_again`), and failed (status).
+pub static MAPPED_AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The parts of `ranges` in regions of `1 << shift` bytes that `read` holds for, joined where they
+/// touch.
+fn parts_read(ranges: &[(u64, u64)], shift: u32, read: impl Fn(u64, u64) -> bool) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for &(start, end) in ranges {
+        let mut a = start;
+        while a < end {
+            let b = (((a >> shift) + 1) << shift).min(end);
+            if read(a, b) {
+                match out.last_mut() {
+                    Some(l) if l.1 == a => l.1 = b,
+                    _ => out.push((a, b)),
+                }
+            }
+            a = b;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_parts_programs_read_are_imported_when_mapped_again() {
+    let read = |a: u64, b: u64| a < 0x3000 && 0x1000 < b;
+    assert_eq!(parts_read(&[(0, 0x5000)], 12, read), [(0x1000, 0x3000)], "joined, and nothing around them");
+    assert_eq!(parts_read(&[(0x1800, 0x1900), (0x2800, 0x4000)], 12, read), [(0x1800, 0x1900), (0x2800, 0x3000)], "within what changed");
+    assert_eq!(parts_read(&[(0x3000, 0x5000), (0x1000, 0x1000)], 12, read), []);
 }
 
 /// A dropped window to import again (`reimport_dropped`): its range, its
@@ -5011,11 +5134,96 @@ thread_local! {
     static RUNS_KEPT: std::cell::RefCell<(RunsFor, HashMap<(u64, u64), ()>, u64)> = std::cell::RefCell::new((((0, 0), 0, 0, 0), HashMap::new(), 0));
 }
 
-/// Imports what the guest has mapped of a buffer read through the page table, from its base to the
-/// first hole (at most `TABLE_RUN_MAX`), and marks it used.
-fn table_run_in_place(base: u64, size: u64) {
-    if size == 0 {
+thread_local! {
+    /// `table_pieces_in_place`'s answers for the state they were asked in.
+    static PIECES_KEPT: std::cell::RefCell<(RunsFor, HashMap<(u64, u64), Vec<(u64, u64)>>)> = std::cell::RefCell::new((((0, 0), 0, 0, 0), HashMap::new()));
+}
+
+/// Imports every mapped piece of a buffer stored to through the page table, marks them used, and
+/// gives them (address, bytes).
+fn table_pieces_in_place(base: u64, size: u64) -> Vec<(u64, u64)> {
+    revalidate_spans();
+    let state = || -> RunsFor { (maps_generation(), CACHE_GEN.load(Ordering::Acquire), SPAN_GEN.load(Ordering::Acquire), super::FRAMES.load(Ordering::Relaxed)) };
+    let now = state();
+    if let Some(v) = PIECES_KEPT.with(|k| {
+        let k = k.borrow();
+        if k.0 == now { k.1.get(&(base, size)).cloned() } else { None }
+    }) {
+        return v;
+    }
+    let mut all = true;
+    let pieces: Vec<(u64, u64)> = super::holes::mapped_runs(base, size).into_iter().map(|(a, b)| (a, b - a)).collect();
+    for &(a, n) in &pieces {
+        let there = span(a, n).is_some();
+        TABLE_WINDOWS[!there as usize].fetch_add(1, Ordering::Relaxed);
+        all &= there;
+    }
+    // (Kept for the state after the imports made here; asked again where one failed or the
+    // title's mappings changed meanwhile.)
+    let after = state();
+    if all && after.0 == now.0 {
+        PIECES_KEPT.with(|k| {
+            let mut k = k.borrow_mut();
+            if k.0 != after || k.1.len() >= 1024 {
+                *k = (after, HashMap::new());
+            }
+            k.1.insert((base, size), pieces.clone());
+        });
+    }
+    pieces
+}
+
+/// `table_run_in_place`, and where the title's mapping changes kept meeting that import, its
+/// windows one by one: a change then costs only the window it is in.
+#[cfg(gpu_metal)]
+fn table_run_or_pieces(base: u64, size: u64) {
+    if table_run_in_place(base, size) {
         return;
+    }
+    let end = base.saturating_add(size.min(TABLE_RUN_MAX));
+    let end = mapped_short(base, end).map_or(end, |e| e.unwrap_or(base));
+    let w = window_bytes();
+    let mut a = base;
+    while a < end {
+        let next = ((a & !(w - 1)) + w).min(end);
+        let _ = span(a, next - a);
+        a = next;
+    }
+}
+
+/// `table_run_in_place` on Metal (`DS_TABLE_RUNS=0`: left out). `DS_TABLE_TELL=<hex program,..>`
+/// (diagnosis) says when one of these was about to read memory there that no import held: such
+/// reads give 0.
+#[cfg(gpu_metal)]
+fn table_run_before(program: u64, resource: usize, base: u64, size: u64) {
+    static ON: std::sync::OnceLock<(bool, Vec<u64>)> = std::sync::OnceLock::new();
+    let (on, tell) = ON.get_or_init(|| {
+        let tell = std::env::var("DS_TABLE_TELL").map(|v| v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
+        (std::env::var("DS_TABLE_RUNS").ok().as_deref() != Some("0"), tell)
+    });
+    if !tell.contains(&program) {
+        if *on {
+            table_run_or_pieces(base, size);
+        }
+        return;
+    }
+    let end = base.saturating_add(size.min(TABLE_RUN_MAX));
+    let end = mapped_short(base, end).map_or(end, |e| e.unwrap_or(base));
+    let missing = || (base..end).step_by(64 << 10).find(|&a| window_of(a).is_none());
+    let first = missing();
+    if *on {
+        table_run_or_pieces(base, size);
+    }
+    if let Some(at) = first {
+        crate::info!("gpu: table read of program {program:#x} resource {resource} at {base:#x}+{:#x}: nothing imported from {at:#x} on; after: {:x?}; flip {}", end - base, missing(), super::FRAMES.load(Ordering::Relaxed));
+    }
+}
+
+/// Imports what the guest has mapped of a buffer read through the page table, from its base to the
+/// first hole (at most `TABLE_RUN_MAX`), and marks it used. False where the import failed.
+fn table_run_in_place(base: u64, size: u64) -> bool {
+    if size == 0 {
+        return true;
     }
     revalidate_spans();
     // (Read before the imports are looked at: a change meanwhile leaves an answer already past.)
@@ -5024,12 +5232,12 @@ fn table_run_in_place(base: u64, size: u64) {
         let k = k.borrow();
         k.0 == now && k.1.contains_key(&(base, size))
     }) {
-        return;
+        return true;
     }
     let end = base.saturating_add(size.min(TABLE_RUN_MAX));
     let end = mapped_short(base, end).map_or(end, |e| e.unwrap_or(base));
     if end <= base {
-        return;
+        return true;
     }
     let there = span(base, end - base).is_some();
     TABLE_WINDOWS[!there as usize].fetch_add(1, Ordering::Relaxed);
@@ -5054,6 +5262,7 @@ fn table_run_in_place(base: u64, size: u64) {
             TABLE_RUNS[2].fetch_max(k.2, Ordering::Relaxed);
         });
     }
+    there
 }
 
 /// The guest's memory by 2 MiB blocks: those where a program's read through the guest page table
@@ -13008,6 +13217,42 @@ fn write_merges() -> bool {
 /// Those merges.
 static WRITE_MERGES: AtomicU64 = AtomicU64::new(0);
 
+/// The indices (of `size` bytes) a draw can be given from `base` when only the GPU knows which it
+/// takes: of the `count` stated, those before the mapped run's end (`run`, as `mapped_short` tells
+/// it); None when there are none. The console reads only the indices drawn, so a title may state
+/// more than it maps.
+fn indices_mapped(base: u64, size: u32, count: u32, run: Option<Option<u64>>) -> Option<u32> {
+    let n = match run {
+        None => count as u64,
+        Some(end) => end?.saturating_sub(base) / size.max(1) as u64,
+    };
+    Some(n.min(count as u64) as u32).filter(|&n| n != 0)
+}
+
+/// `indices_mapped` by the guest's mappings now; None also when no import holds them where the
+/// draw would bind one: the CPU reads the record then, and binds the draw's own indices.
+pub fn index_room(base: u64, size: u32, count: u32) -> Option<u32> {
+    if !super::tune::index_room() {
+        return Some(count);
+    }
+    let bytes = |n: u32| n as u64 * size as u64;
+    let n = indices_mapped(base, size, count, mapped_short(base, base.saturating_add(bytes(count))))?;
+    (!args_in_place() || span(base, bytes(n)).is_some()).then_some(n)
+}
+
+#[test]
+fn a_draw_binds_the_indices_that_are_mapped() {
+    let (base, mib) = (0x10_bdc0_0000u64, 1u64 << 20);
+    // Mapped whole; half of it; not at all; less than one index.
+    assert_eq!(indices_mapped(base, 2, 1 << 28, None), Some(1 << 28));
+    assert_eq!(indices_mapped(base, 2, 1 << 28, Some(Some(base + 256 * mib))), Some(1 << 27));
+    assert_eq!(indices_mapped(base, 4, 1 << 28, Some(Some(base + 256 * mib))), Some(1 << 26));
+    assert_eq!(indices_mapped(base, 2, 1 << 28, Some(None)), None);
+    assert_eq!(indices_mapped(base, 2, 8, Some(Some(base + 1))), None);
+    // A run that goes on past the buffer gives no more than it states.
+    assert_eq!(indices_mapped(base, 2, 100, Some(Some(base + mib))), Some(100));
+}
+
 /// Records (plain; `indexed`: those too) wholly outside the mirror, with no wrap or partial overlap.
 fn buffer_args_range(a: u64, n: u64, indexed: bool) -> bool {
     (n == 16 || indexed && n == 20) && a >= 1 << 16 && a % 4 == 0
@@ -13680,7 +13925,12 @@ const OP_FE2_SCATTERS: usize = 12;
 /// GPU-performed CP writes of labels a command processor of ours waits on
 /// (`cp::cp_waited`; `seg_stamps` names their segments apart).
 const OP_CP_WRITES_WAITED: usize = 13;
-const OPS: usize = 14;
+/// Copies between images of ours (depth planes and their colour views, stencil feeds, textures of
+/// one block; a conversion on the way counts too), each before the barrier that ends its segment.
+const OP_IMAGE_COPIES: usize = 14;
+/// Images cleared outside a render pass, other than fast clears; counted as the copies are.
+const OP_IMAGE_CLEARS: usize = 15;
+const OPS: usize = 16;
 
 fn ops_line(ops: &[u64; OPS]) -> String {
     let kib = |b: u64| b.div_ceil(1024);
@@ -13708,6 +13958,12 @@ fn ops_line(ops: &[u64; OPS]) -> String {
     }
     if ops[OP_FAST_CLEARS] > 0 {
         parts.push(format!("{} fast clears", ops[OP_FAST_CLEARS]));
+    }
+    if ops[OP_IMAGE_COPIES] > 0 {
+        parts.push(format!("{} steps of image copies", ops[OP_IMAGE_COPIES]));
+    }
+    if ops[OP_IMAGE_CLEARS] > 0 {
+        parts.push(format!("{} steps of image clears", ops[OP_IMAGE_CLEARS]));
     }
     if parts.is_empty() {
         "no other operations".to_string()
@@ -14495,7 +14751,7 @@ mod span_lookup_tests {
         assert_ne!(super::super::holes::at(code + 0x400), 0, "the hole was not noted");
         assert_eq!(super::super::holes::AHEAD.load(Ordering::Relaxed), before + 1, "found by the binding, after the pipeline was made");
         // Only one no binding takes from the mirror: such a one is cut at the hole and never noted.
-        assert!(super::goes_past_a_hole(table, 1 << 35), "the hole is gone");
+        assert!(super::goes_past_a_hole(table, 1 << 35, false), "the hole is gone");
         assert!(!super::bound_from_mirror(table, 1 << 35), "a table of 32 GiB is not placed in the mirror");
         for a in [table, behind, code, out] {
             MEM.lock().unmap_range(a, a + len);
@@ -18290,7 +18546,7 @@ static WB_SIZES: Mutex<([[u64; 4]; 7], [f64; 9])> = Mutex::new(([[0; 4]; 7], [0.
 
 /// What a segment without commands recorded (its operation counts' change).
 fn seg_kind(a: &[u64; OPS], b: &[u64; OPS]) -> &'static str {
-    const KINDS: [(usize, &str); 10] = [
+    const KINDS: [(usize, &str); 12] = [
         (OP_FE2_SCATTERS, "front end 2 write-backs"),
         (OP_MERGES, "shadow merges"),
         (OP_SHADOWS_IN, "shadow copies in"),
@@ -18299,10 +18555,33 @@ fn seg_kind(a: &[u64; OPS], b: &[u64; OPS]) -> &'static str {
         (OP_CP_WRITES_WAITED, "CP writes waited"),
         (OP_CP_WRITES, "CP writes"),
         (OP_FAST_CLEARS, "fast clears"),
+        (OP_IMAGE_COPIES, "image copies"),
+        (OP_IMAGE_CLEARS, "image clears"),
         (OP_WRITE_BACK_BYTES, "home write-backs"),
         (OP_PASS_ENDS, "rendering ends"),
     ];
     KINDS.iter().find(|&&(k, _)| b[k] > a[k]).map_or("barriers only", |&(_, n)| n)
+}
+
+#[cfg(test)]
+mod seg_kind_tests {
+    use super::*;
+
+    /// A segment that only copied or cleared images is named so, not "barriers only"; one that
+    /// also ended a render pass keeps the image work's name.
+    #[test]
+    fn image_copies_and_clears_have_their_names() {
+        let none = [0u64; OPS];
+        assert_eq!(seg_kind(&none, &none), "barriers only");
+        for (op, name) in [(OP_IMAGE_COPIES, "image copies"), (OP_IMAGE_CLEARS, "image clears"), (OP_FAST_CLEARS, "fast clears")] {
+            let mut after = none;
+            after[op] = 1;
+            assert_eq!(seg_kind(&none, &after), name);
+            assert_eq!(seg_kind(&after, &after), "barriers only", "counted in the segment before");
+            after[OP_PASS_ENDS] = 1;
+            assert_eq!(seg_kind(&none, &after), name);
+        }
+    }
 }
 
 /// Splits a completed batch's time among its barrier segments (`seg_stamps`).
@@ -23458,6 +23737,9 @@ impl Exec {
         *n += 1;
         if *n == 1 {
             crate::warn!("gpu[{}]: {msg}", self.name);
+        } else if *n >= 1024 && n.is_power_of_two() {
+            // (Said once, a draw lost every frame looked like one lost: Edward's face, 2026-12-31.)
+            crate::warn!("gpu[{}]: {n} times now: {msg}", self.name);
         }
     }
 
@@ -24798,6 +25080,7 @@ impl Exec {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
         }
         if seg_stamps() {
+            self.ops[OP_IMAGE_CLEARS] += 1;
             self.barrier();
         }
     }
@@ -27672,6 +27955,7 @@ impl Exec {
             }
             cmd.copy_buffer(from[i].0, buf, &[hal::BufferCopy { src_offset: from[i].1, dst_offset: at + 4 * CLEAR_WORDS_AT as u64, size: super::images::CLEAR_SAMPLE }]);
         }
+        self.ops[OP_IMAGE_CLEARS] += 1;
         self.barrier();
         cmd.bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
         cmd.push_bindings(hal::BindPoint::Compute, pipe.layout, &[(0, hal::DescKind::StorageBuffer, hal::buffer_range(buf, 0, hal::WHOLE_SIZE))], &[]);
@@ -27684,6 +27968,7 @@ impl Exec {
         // The next dispatch binds its own pipeline and pushes all its descriptors.
         self.dyncache.cs_pipeline = pipe.pipeline;
         self.dyncache.pushed[1] = PushedSet::default();
+        self.ops[OP_IMAGE_CLEARS] += 1;
         self.barrier();
         // (`tune clear_outside` 2: the gate's open words and the sample it read, of those decided
         // by their words, to a host buffer compared after a drain below.)
@@ -27695,6 +27980,7 @@ impl Exec {
                 let (at, to) = (region * i as u64, CHECK_BYTES * j as u64);
                 cmd.copy_buffer(buf, *hb, &[hal::BufferCopy { src_offset: at + 4 * CLEAR_OPEN_AT as u64, dst_offset: to, size: 4 * CLEAR_SLOTS as u64 }, hal::BufferCopy { src_offset: at + 4 * CLEAR_WORDS_AT as u64, dst_offset: to + 4 * CLEAR_SLOTS as u64, size: super::images::CLEAR_SAMPLE }]);
             }
+            self.ops[OP_IMAGE_CLEARS] += 1;
             self.barrier();
         }
         for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
@@ -27716,6 +28002,7 @@ impl Exec {
                 cmd.end_conditional();
             }
         }
+        self.ops[OP_IMAGE_CLEARS] += 1;
         self.barrier();
         // (As for `reload_on_gpu`: what another queue submits once they are not pending follows.)
         self.fixed_here(list.iter().map(|g| g.key), "fast clear decided on the GPU");
@@ -28094,9 +28381,10 @@ impl Exec {
                     }
                 }
             };
+            // (Before its barrier: the segment the barrier ends holds the clear.)
+            self.ops[OP_FAST_CLEARS] += 1;
             self.barrier();
             FAST_CLEARS.fetch_add(1, Ordering::Relaxed);
-            self.ops[OP_FAST_CLEARS] += 1;
             static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
             if SEEN.lock().get_or_insert_with(HashSet::new).insert(k.base) {
                 crate::info!("images: fast clear of {:#x} {}x{} {:?} ({what}; metadata {:#x})", k.base, k.width, k.height, k.format, c.meta);
@@ -28664,6 +28952,7 @@ impl Exec {
                 );
             }
         }
+        self.ops[OP_IMAGE_COPIES] += 1;
         self.barrier();
     }
 
@@ -28816,6 +29105,7 @@ impl Exec {
             let bh = band.min(h - y);
             if y != 0 {
                 // The buffer's previous band is read out before it is overwritten.
+                self.ops[OP_IMAGE_COPIES] += 1;
                 self.barrier();
             }
             let region = |aspect, buffer_offset| hal::BufferImageCopy {
@@ -28827,6 +29117,7 @@ impl Exec {
                 image_extent: hal::Extent3D { width: w, height: bh, depth: 1 },
             };
             hal::Cmd::raw(cmd).copy_image_to_buffer(src, hal::Layout::General, buf, &[region(hal::Aspects::COLOR, 0)]);
+            self.ops[OP_IMAGE_COPIES] += 1;
             self.barrier();
             if straight {
                 hal::Cmd::raw(cmd).copy_buffer_to_image(buf, depth.image, hal::Layout::General, &[region(hal::Aspects::STENCIL, 0)]);
@@ -28843,10 +29134,12 @@ impl Exec {
             // The next dispatch binds its own pipeline and pushes all its descriptors.
             self.dyncache.cs_pipeline = pipe.pipeline;
             self.dyncache.pushed[1] = PushedSet::default();
+            self.ops[OP_IMAGE_COPIES] += 1;
             self.barrier();
             hal::Cmd::raw(cmd).copy_buffer_to_image(buf, depth.image, hal::Layout::General, &[region(hal::Aspects::STENCIL, PACKED_AT)]);
             y += bh;
         }
+        self.ops[OP_IMAGE_COPIES] += 1;
         self.barrier();
         STENCIL_FEEDS[0].fetch_add(1, Ordering::Relaxed);
         static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
@@ -28892,6 +29185,7 @@ impl Exec {
         while y < h {
             let bh = band.min(h - y);
             if y != 0 {
+                self.ops[OP_IMAGE_COPIES] += 1;
                 self.barrier();
             }
             let region = hal::BufferImageCopy {
@@ -28903,6 +29197,7 @@ impl Exec {
                 image_extent: hal::Extent3D { width: w, height: bh, depth: 1 },
             };
             hal::Cmd::raw(cmd).copy_image_to_buffer(src, hal::Layout::General, buf, &[region]);
+            self.ops[OP_IMAGE_COPIES] += 1;
             self.barrier();
             let rect = hal::Rect { x: 0, y: y as i32, width: w, height: bh };
             let c = hal::Cmd::raw(cmd);
@@ -28938,6 +29233,7 @@ impl Exec {
         }
         // The title's next draw binds its own pipeline and sets its own state.
         self.dyncache = Default::default();
+        self.ops[OP_IMAGE_COPIES] += 1;
         self.barrier();
         STENCIL_FEEDS[0].fetch_add(1, Ordering::Relaxed);
         STENCIL_FEEDS[if export { 5 } else { 6 }].fetch_add(1, Ordering::Relaxed);
@@ -29007,6 +29303,7 @@ impl Exec {
                     {
                         hal::Cmd::raw(cmd).copy_image_to_buffer(d.src, hal::Layout::General, buf, &[region(from, src_at)]);
                         if let Some(p) = pipe {
+                            self.ops[OP_IMAGE_COPIES] += 1;
                             self.barrier();
                             let pairs = (d.width * h).div_ceil(2);
                             let floats = va + FLOATS_AT;
@@ -29018,6 +29315,7 @@ impl Exec {
                             // The next dispatch binds its own pipeline and pushes all its descriptors.
                             self.dyncache.cs_pipeline = p.pipeline;
                             self.dyncache.pushed[1] = PushedSet::default();
+                            self.ops[OP_IMAGE_COPIES] += 1;
                             self.barrier();
                         } else {
                             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[transfer], &[]);
@@ -29041,6 +29339,7 @@ impl Exec {
                 );
             }
         }
+        self.ops[OP_IMAGE_COPIES] += 1;
         self.barrier();
     }
 
@@ -33031,6 +33330,11 @@ impl Exec {
                                 return Err("GPU V# binding/resource mismatch".into());
                             };
                             let size = v.extent();
+                            // (Imported before this command, as below: a copy that runs once has no
+                            // later read to make good what it read as 0. Black Flag's uploads into
+                            // its scene table lost their tail so, and with it the player's ship.)
+                            #[cfg(gpu_metal)]
+                            table_run_before(p.addr, i, v.base, size);
                             // (The CP-write wait over what the guest has mapped of it, R2: a table's
                             // declared range is gigabytes, its memory megabytes.)
                             #[cfg(not(gpu_metal))]
@@ -33046,7 +33350,25 @@ impl Exec {
                             let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
                             p.sgpr_data[ai..ai + 4].copy_from_slice(&v.raw);
                             let range = (v.base, size);
-                            bound.reads.push(range);
+                            let res = &found.tr.plan.resources[i];
+                            if res.read || !res.written {
+                                bound.reads.push(range);
+                            }
+                            // (One stored to past a hole, `holes::fits`: every mapped piece of it
+                            // imported before the command, which drops stores the table has no page
+                            // for, and each piece written as far as later work is concerned.)
+                            if res.written {
+                                for (a, n) in table_pieces_in_place(v.base, size) {
+                                    bound.writes.push((a, n));
+                                    bound.sized_writes.push((a, n));
+                                    if write_journal_on() {
+                                        journal_write(a, n, &self.name, p.addr, i as u32, "table", false);
+                                    }
+                                    if super::xwait::on() {
+                                        super::xwait::note_write(&self.name, a, n);
+                                    }
+                                }
+                            }
                             if let Some(s) = CP_WRITES.latest_kept(range) {
                                 self.submit_behind(s);
                             }
@@ -33302,6 +33624,17 @@ impl Exec {
                         let snap = snap.or(pre);
                         let mut span = if size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() { span(base, size) } else { None };
                         if span.is_none() && size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() {
+                            // (A buffer the program stores to, the same way as one it reads, below:
+                            // also with its first pages gone.)
+                            let res = &found.tr.plan.resources[i];
+                            if res.written && i < 64 && matches!(res_i, Resolved::Buffer(_)) && found.tr.spec.gpu_res & (1 << i) == 0
+                                && super::holes::fits(res) && !res.runtime && super::pagetable::address() != 0
+                                && !super::holes::known(p.addr, p.code_hash, i) && goes_past_a_hole(base, size, true)
+                            {
+                                super::holes::note(p.addr, p.code_hash, i, found.tr.out.guest_reads);
+                                let ts = &found.tr.spec;
+                                super::holes::keep(found.tr.program_hash ^ (ts.user_sgprs as u64) << 48 ^ (ts.user_base as u64) << 56, p.code_hash, i);
+                            }
                             // A descriptor reaching past the end of its mappings
                             // (generic sizes on ring allocations): the mapped part
                             // is bound, the rest reads 0.
@@ -33661,6 +33994,19 @@ impl Exec {
                                     _ => String::new(),
                                 };
                                 crate::info!("place: {:?} shader {:#x} resource {i} {base:#x}+{size:#x} ({what}){}: {placement:?}", p.stage, p.addr, if found.tr.plan.resources[i].written { " written" } else { "" });
+                            }
+                        }
+                        // (A written buffer that has no memory address would be bound at address 0,
+                        // and the card is lost at the first store: bound as an empty one instead.)
+                        if found.tr.plan.resources[i].written && info.buffer != hal::Buffer::default() && info.buffer != fx.dummy && fx.zero_va != 0 {
+                            let va = hal::buffer_address(info.buffer);
+                            if without_address(va, info.offset) {
+                                let nth = NO_ADDRESS.fetch_add(1, Ordering::Relaxed);
+                                if nth < 64 {
+                                    crate::error!("gpu[{}]: {:?} shader {:#x}: written buffer {i} at {base:#x}+{size:#x} has no memory address ({:?}, address {va:#x}, offset {:#x}, range {:#x}, {placement:?}, flip {}, next batch {}): its stores are dropped", self.name, p.stage, p.addr, info.buffer, info.offset, info.range, super::FRAMES.load(Ordering::Relaxed), next_seq_hint());
+                                }
+                                info = hal::BufferRange { buffer: fx.dummy, offset: 0, range: DUMMY_BYTES };
+                                (bias, bound_size, placement) = (0, 0, Placement::None);
                             }
                         }
                         // `Spec::hw_bounds`: loads past the binding's range read 0 on
@@ -37271,6 +37617,7 @@ pub fn status() -> String {
             0 => String::new(),
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),
         }
+        + &format!("    written buffers without a memory address, bound empty: {}\n", NO_ADDRESS.load(Ordering::Relaxed))
         + &format!("    written buffers left at zeros after raced imports and a refused home: {}\n", RACED_ZEROS.load(Ordering::Relaxed))
         + &format!(
             "    buffer snapshots in VRAM: {} ({} MiB), {} reused, {} not for lack of space ({} further segments taken by batches that filled theirs), {} for memory that cannot be imported; draws with snapshotted indices {} ({} MiB); batch-start copies {} ({} MiB), {} reused, {} not for lack of space; on the copy queue {} ({} MiB)\n",

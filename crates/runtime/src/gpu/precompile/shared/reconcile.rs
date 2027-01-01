@@ -144,6 +144,13 @@ fn check_parallel<V:Sync>(pending:&[&Work<V>],workers:usize,standalone:bool,chec
     done.into_inner()
 }
 
+/// `plan_checked`, or with `direct` by the stores' records alone: a held title's builders look for
+/// each finished pipeline themselves, with the same contract, and must not wait for a check of the
+/// whole set (`tune pause_direct`). Such a plan counts pipelines as missing that are then only adopted.
+pub(crate) fn plan_for<V:Sync>(direct:bool,wanted:Vec<Work<V>>,check:impl Fn(&Work<V>)->bool+Sync)->Difference<V> {
+    if direct {plan(wanted)} else {plan_checked(wanted,check)}
+}
+
 /// Current code/settings are supplied by the caller; no old receipt or filename can
 /// replace checking their actual native creation contract.
 pub(crate) fn plan_checked<V:Sync>(wanted:Vec<Work<V>>,check:impl Fn(&Work<V>)->bool+Sync)->Difference<V> {
@@ -231,6 +238,19 @@ mod tests {
         assert_eq!(result.missing, [17]);
         assert_eq!(crate::gpu::before_play::SNAPSHOT_CALLS.with(|c| c.get()) - before, 1,
             "logical receipts and direct keys must share one comparison snapshot");
+    }
+
+    #[test]
+    fn a_held_titles_plan_checks_nothing_and_keeps_every_missing_build_once() {
+        let ids=[0x7c73_7d05_9b01u64,0x7c73_7d05_9b02,0x7c73_7d05_9b01];
+        let work=||ids.iter().enumerate().map(|(value,&id)|Work{id,pipeline:None,value}).collect::<Vec<_>>();
+        let checks=std::sync::atomic::AtomicUsize::new(0);
+        let check=|_:&Work<usize>|{checks.fetch_add(1,std::sync::atomic::Ordering::Relaxed);true};
+        let direct=plan_for(true,work(),check);
+        assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed),0);
+        assert_eq!((direct.missing,direct.duplicates),(vec![0,1],1));
+        // (No device here, so no binaries to look at: the checked plan names the same builds.)
+        assert_eq!(plan_for(false,work(),check).missing,vec![0,1]);
     }
 
     #[test]

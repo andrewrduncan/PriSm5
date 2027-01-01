@@ -8248,6 +8248,30 @@ impl Cp {
         (if base { 0 } else { rdna::kernels::ARGS_NO_BASE }) | (if first { 0 } else { rdna::kernels::ARGS_NO_INSTANCE })
     }
 
+    /// Why an indirect draw's arguments have to be read by the CPU (from 1: `exec::ARGS_REFUSED`),
+    /// or 0. `slot`: the register its start instance goes to (`instance_offset_loc`).
+    fn args_refused(&self, locations: ir::Locations, slot: u32) -> usize {
+        if (locations.base_vertex, locations.start_instance) != (0, 0) {
+            1
+        } else if super::shaders::culls_primitives(super::shaders::ngg_addr(self)) && super::shaders::draws_fused(self) {
+            // (A joined pair's triangles are assembled from arguments the CPU knows.)
+            6
+        } else if self.base_register() != 0 {
+            // (The word goes into a register: the CPU has to know it.)
+            1
+        } else if self.reg(Space::Uc, 0x242) & 0x3F == 9 {
+            // (A tessellated draw's passes are counted here: `draw_tess` leaves out one whose
+            // arguments the CPU does not know.)
+            2
+        } else if slot != 0 && !self.cpu_args_base_ok(0, slot) {
+            2
+        } else if super::capture::capturing() || super::verify::args_check_on() {
+            3
+        } else {
+            0
+        }
+    }
+
     /// The register an indirect draw's base vertex goes to where its packet names none
     /// (`base_in_register`); 0: none, the draw carries it.
     fn base_register(&self) -> u32 {
@@ -8455,7 +8479,7 @@ impl Cp {
                 break;
             }
             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), if indexed { rd32(a + 16) } else { 0 }] };
-            if capturing && subs.len() < 8 {
+            if capturing && (subs.len() < 8 || super::capture::all_args()) {
                 subs.push(format!("{:?}", &w[..rec as usize / 4]));
             }
             let w = if indexed {
@@ -9463,29 +9487,19 @@ impl Cp {
                         // (An instance offset slot takes the start instance from the draw itself,
                         // `DrawArgs::base_inst`, where the stage and the device allow it.)
                         let slot = self.instance_offset_loc();
-                        let mut refused = if (locations.base_vertex, locations.start_instance) != (0, 0) {
-                            1
-                        } else if super::shaders::culls_primitives(super::shaders::ngg_addr(self)) && super::shaders::draws_fused(self) {
-                            // (A joined pair's triangles are assembled from arguments the CPU knows.)
-                            6
-                        } else if self.base_register() != 0 {
-                            // (The word goes into a register: the CPU has to know it.)
-                            1
-                        } else if slot != 0 && !self.cpu_args_base_ok(0, slot) {
-                            2
-                        } else if super::capture::capturing() || super::verify::args_check_on() {
-                            3
-                        } else {
-                            0
-                        };
+                        let mut refused = self.args_refused(locations, slot);
                         if refused == 0 {
-                            let size = if indexed { self.index_size().filter(|_| self.index_count != 0) } else { Some(0) };
+                            // (Its index size, and how many indices it may take: `exec::index_room`.)
+                            let size = if indexed {
+                                self.index_size().filter(|_| self.index_count != 0).and_then(|sz| Some((sz, super::exec::index_room(self.index_base, sz, self.index_count)?)))
+                            } else {
+                                Some((0, 3))
+                            };
                             refused = 4;
-                            if let Some(sz) = size {
+                            if let Some((sz, count)) = size {
                                 refused = 5;
                                 if self.exec.as_mut().is_some_and(|e| e.args_pending(a, if indexed { 20 } else { 16 })) {
                                     let index = indexed.then_some((self.index_base, sz));
-                                    let count = if indexed { self.index_count } else { 3 };
                                     let base_inst = (slot != 0).then(|| (slot - 0x8C) as u16);
                                     let args = super::exec::DrawArgs { count, instances: 1, index, base_vertex: Some(0), first_instance: 0, base_inst, gpu: Some(a) };
                                     if base_inst.is_none() && !self.exec.as_ref().is_some_and(|e| e.buffer_args_for(a)) {

@@ -111,7 +111,48 @@ pub fn known(addr: u64, hash: u64, r: usize) -> bool {
 /// in the batch wrote into front end 2's mirror. GTA VI's unpacking of its streamed ray tracing
 /// trees read its nodes so, and an office lost its walls to the light.)
 pub fn fits(r: &rdna::analysis::Resource) -> bool {
-    r.kind == rdna::analysis::ResKind::Buffer && !r.written && !r.open
+    fits_with(r, written_too())
+}
+
+/// `fits` with buffers the program stores to (`written`): the hardware stores to each page by
+/// itself as well. Black Flag writes a frame's animated vertices into one of three pieces of a
+/// pool of 304 MiB with 92 MiB unmapped between them: bound up to the first hole, two frames of
+/// three lost them, and with them every person and sail. (Atomics stay bound: none was met.)
+fn fits_with(r: &rdna::analysis::Resource, written: bool) -> bool {
+    r.kind == rdna::analysis::ResKind::Buffer && !r.open && (!r.written || written && !r.atomic)
+}
+
+/// Whether stores go past a hole too (`DS_HOLES_WRITTEN=0`: not). On Metal, where guest memory
+/// has no second copy such a store would have to reach (front end 2's mirror, shadows).
+pub fn written_too() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(gpu_metal) && *ON.get_or_init(|| std::env::var("DS_HOLES_WRITTEN").ok().as_deref() != Some("0"))
+}
+
+/// The mapped runs in [`base`, `end`): mappings (as in `mapped_behind`) that touch are one.
+pub fn runs(base: u64, end: u64, mappings: impl IntoIterator<Item = (u64, u64, bool)>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (s, e, usable) in mappings {
+        let (s, e) = (s.max(base), e.min(end));
+        if !usable || s >= e {
+            continue;
+        }
+        match out.last_mut() {
+            Some(l) if l.1 == s => l.1 = e,
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+/// `runs` from the guest's mapping table.
+pub fn mapped_runs(base: u64, size: u64) -> Vec<(u64, u64)> {
+    use crate::mem::VmaKind;
+    let end = base.saturating_add(size);
+    let st = crate::mem::mapping_read();
+    let usable = |v: &crate::mem::Vma| (v.start, v.end(), v.kind != VmaKind::Reserved && v.prot != 0);
+    let first = st.find(base).map(usable).filter(|f| f.0 < base);
+    runs(base, end, first.into_iter().chain(st.starting_in(base, end).map(usable)))
 }
 
 /// Of the resources of a plan (true: a buffer it doesn't write), those the page-table read fits
@@ -462,6 +503,29 @@ pub fn line() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pools_mapped_pieces_are_found_past_its_holes() {
+        // Black Flag's pool: two mappings that touch, a hole, one more; the first page may be gone.
+        let maps = [(0x1000, 0x2000, true), (0x2000, 0x3000, true), (0x3000, 0x8000, false), (0x8000, 0xa000, true)];
+        assert_eq!(runs(0x1000, 0x9000, maps), [(0x1000, 0x3000), (0x8000, 0x9000)]);
+        assert_eq!(runs(0x3000, 0x9000, maps), [(0x8000, 0x9000)], "nothing at its base");
+        assert_eq!(runs(0x1800, 0x2000, maps), [(0x1800, 0x2000)]);
+        assert_eq!(runs(0x3000, 0x8000, maps), []);
+    }
+
+    #[test]
+    fn stores_go_past_a_hole_where_the_backend_takes_them_but_atomics_do_not() {
+        use rdna::analysis::{Plan, ResKind};
+        // buffer_store_dword v1, off, s[0:3], 0; s_endpgm
+        let code = rdna::decode_program(&[0xE070_0000, 0x8000_0100, 0xBF81_0000]).unwrap();
+        let plan: Plan = rdna::analysis::analyze(&code, 4, 0);
+        let mut r = plan.resources.iter().find(|r| r.written).expect("a stored buffer").clone();
+        assert!(r.kind == ResKind::Buffer && !r.atomic);
+        assert!(fits_with(&r, true) && !fits_with(&r, false));
+        r.atomic = true;
+        assert!(!fits_with(&r, true));
+    }
 
     /// A new version's store, without a file, takes the newest older version's bits; its own
     /// file, once there, is what it takes.

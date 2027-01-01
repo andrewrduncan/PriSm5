@@ -959,7 +959,7 @@ impl Exec {
             scissor.0,
             scissor.1,
             viewport,
-            if a.count as u64 * a.instances as u64 >= ABSURD_DRAW { ": dropped" } else { "" }
+            if known_vertices(a) >= ABSURD_DRAW { ": dropped" } else { "" }
         );
     }
 }
@@ -995,7 +995,23 @@ fn draw_log_ps() -> Option<u64> {
 /// 2^28: a title's first frame of play drew 4 x 236,903,763 tile quads (just under 2^30), its
 /// tile counter seeded once from a word an earlier pass had written, and the device was lost on a
 /// Mac (the read's own fix: `Cp::sync_reads`).
-const ABSURD_DRAW: u64 = 1 << 28;
+const ABSURD_DRAW: u64 = rdna::kernels::ARGS_MAX_VERTICES as u64 + 1;
+
+/// The vertex invocations `a` is known to make. None are known of a draw whose record the GPU
+/// reads: its count here is its index buffer's size, and the kernel that reads the record drops
+/// one of absurd size (`rdna::kernels::draw_args`). Black Flag keeps its models' indices in one
+/// buffer of 2^28, and every such draw of them was dropped for it.
+fn known_vertices(a: &DrawArgs) -> u64 {
+    if a.gpu.is_some() { 0 } else { a.count as u64 * a.instances as u64 }
+}
+
+#[test]
+fn a_draw_the_gpu_counts_is_not_absurd() {
+    let draw = |count, gpu| DrawArgs { count, instances: 1, index: Some((0x1000, 4)), base_vertex: Some(0), first_instance: 0, base_inst: None, gpu };
+    assert!(known_vertices(&draw(1 << 28, None)) >= ABSURD_DRAW);
+    assert!(known_vertices(&draw((1 << 28) - 1, None)) < ABSURD_DRAW);
+    assert_eq!(known_vertices(&draw(1 << 28, Some(0x2000))), 0);
+}
 pub static ABSURD_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// `draw` outcome when the vertex stage needs the start instance on the CPU
@@ -1189,6 +1205,10 @@ fn note_stencil_gaps(ps: u64, dctl: u32, sctl: u32, refm: u32, refm_bf: u32, dbs
 /// EQUAL depth test diagnosis (`DS_DEPTH_EQUAL_BIAS` or the `eqbias`
 /// control command): f32 bits, NaN = off, infinity = always pass.
 pub static EQUAL_BIAS: AtomicU32 = AtomicU32::new(0x7FC0_0000);
+
+/// Added to a bias that keeps the EQUAL test (`eqbias =<units>`): the draws' depths that far from
+/// the stored ones pass, no others.
+pub const EQUAL_SHIFT: f32 = 65536.0;
 
 pub fn set_equal_bias(v: Option<f32>) {
     EQUAL_BIAS.store(v.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
@@ -2113,6 +2133,24 @@ pub(crate) fn window_transform(ctx: &dyn Fn(u32) -> u32, area: (u32, u32)) -> (h
         }
     };
     (hal::Viewport { x, y, width, height, min_depth: z0.clamp(0.0, 1.0), max_depth: z1.clamp(0.0, 1.0) }, approx)
+}
+
+/// Where in the pixel (from its centre, in pixels, y down) the first sample of a draw lies that runs
+/// its pixel program once a sample and interpolates there (PA_SC_MODE_CNTL_0 MSAA_ENABLE,
+/// PA_SC_AA_CONFIG, `shaders::iterates_samples`, SPI_PS_INPUT_ENA PERSP_SAMPLE or LINEAR_SAMPLE):
+/// PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0, 4-bit signed x and y in 1/16 pixel. (0, 0) for other draws.
+///
+/// Rendered single-sampled, the one sample kept stands for sample 0, so the draw's window moves by
+/// this the other way and the pixel's centre sees what that sample sees. At the centre itself a
+/// half-size copy of the scene reads on the edge between two of the scene's pixels, and rounding
+/// takes one or the other: lines across the picture (Black Flag's see-through layer).
+fn first_sample_at(ctx: &dyn Fn(u32) -> u32) -> (f32, f32) {
+    if ctx(0x28BE0) & 7 == 0 || ctx(0x28A48) & 1 == 0 || ctx(0x286CC) & 0x11 == 0 || !shaders::iterates_samples(ctx(0x28A4C), ctx(0x28804)) {
+        return (0.0, 0.0);
+    }
+    let w = ctx(0x28BF8);
+    let s4 = |v: u32| (((v & 0xF) as i32 ^ 8) - 8) as f32 / 16.0;
+    (s4(w), s4(w >> 4))
 }
 
 /// Pipeline state that is baked into a graphics pipeline.
@@ -4336,9 +4374,10 @@ impl Exec {
         // A draw of absurd size is logged (the first 16 a boot): 2026-11-06,
         // a 6 s frame at Phalanx's door had the GPU busy throughout on
         // ~20-draw worker batches of 385-487 ms each, unexplained.
-        if a.count as u64 * a.instances as u64 >= huge_draw() || draw_log_ps().is_some_and(|ps| ps == ps_addr(cp)) {
+        let vertices = known_vertices(a);
+        if vertices >= huge_draw() || draw_log_ps().is_some_and(|ps| ps == ps_addr(cp)) {
             self.note_huge_draw(cp, a);
-            if a.count as u64 * a.instances as u64 >= ABSURD_DRAW {
+            if vertices >= ABSURD_DRAW {
                 ABSURD_DROPPED.fetch_add(1, Ordering::Relaxed);
                 #[cfg(unix)]
                 if fg_hudless { crate::gpu::framegen::note("HUDless skip: absurd draw dropped", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
@@ -4401,7 +4440,7 @@ impl Exec {
             6 => (hal::Topology::TriangleStrip, 2, false),
             // Agc rect list (7, see PROVENANCE) and the hardware RECTLIST.
             7 | 0x11 => (hal::Topology::TriangleList, 2, true),
-            p => return Err(format!("primitive type {p:#x} not supported (draw skipped)")),
+            p => return Err(format!("primitive type {p:#x} not supported (shader stages {:#x}, vs {:#x}; draw skipped)", reg(0x28B54), super::super::shaders::ngg_addr(cp))),
         };
         let aa = reg(0x28BE0);
         if aa & 7 != 0 {
@@ -5744,7 +5783,11 @@ impl Exec {
         // (The vertex stage applies the rest: `pos_xform`, keyed into its translation.)
         let vte = reg(0x28818);
         let (xs, xo, ys, yo, zs, zo) = (f32r(reg(0x2843C)), f32r(reg(0x28440)), f32r(reg(0x28444)), f32r(reg(0x28448)), f32r(reg(0x2844C)), f32r(reg(0x28450)));
-        let (vp, approx) = window_transform(&|r| reg(r), area);
+        let (mut vp, approx) = window_transform(&|r| reg(r), area);
+        if super::super::tune::first_sample() && samples_from(&|r| reg(r)).0 == 1 {
+            let (x, y) = first_sample_at(&|r| reg(r));
+            (vp.x, vp.y) = (vp.x - x, vp.y - y);
+        }
         if reg(0x28800) & 2 != 0 {
             super::super::present::note_viewport(vp.width, vp.height);
         }
@@ -5821,7 +5864,8 @@ impl Exec {
                 let z_always = z_test && ztest_always(ps_addr).is_some();
                 let zop = match eq_bias {
                     _ if z_always => hal::CompareOp::Always,
-                    Some(b) if b.is_infinite() => hal::CompareOp::Always,
+                    Some(b) if b == f32::INFINITY => hal::CompareOp::Always,
+                    Some(b) if b.abs() < f32::INFINITY && b.abs() >= EQUAL_SHIFT / 2.0 => hal::CompareOp::Equal,
                     Some(_) => {
                         if reversed {
                             hal::CompareOp::GreaterOrEqual
@@ -5831,7 +5875,9 @@ impl Exec {
                     }
                     None => compare_op(dctl >> 4),
                 };
-                let eq_bias = eq_bias.filter(|b| b.is_finite());
+                // (`eqbias write`: a nearer or equal depth passes and is written, to see what these draws' depths are.)
+                let eq_writes = eq_bias == Some(f32::NEG_INFINITY);
+                let eq_bias = eq_bias.filter(|b| b.is_finite()).map(|b| if b >= EQUAL_SHIFT / 2.0 { b - EQUAL_SHIFT } else { b });
                 let back = dctl & (1 << 7) != 0;
                 // (DB_DEPTH_CONTROL's STENCILFUNC / STENCILFUNC_BF, compared and given to the face.)
                 let ffunc = (dctl >> 8) & 7;
@@ -5934,7 +5980,7 @@ impl Exec {
                     topology,
                     restart,
                     depth_test: z_test,
-                    depth_write: z_write,
+                    depth_write: z_write || eq_writes,
                     depth_compare: zop,
                     stencil_test: s_test,
                     faces: [face(sctl, ffunc, refm), face(bs, bfunc, rb)],
@@ -7381,6 +7427,23 @@ mod window_tests {
         assert!(a.is_none());
         assert_eq!((vp.x, vp.y, vp.width, vp.height, vp.min_depth, vp.max_depth), (0.0, 1080.0, 1920.0, -1080.0, 0.0, 1.0));
         assert_eq!(pos_xform(0x43F, DX, 960f32.to_bits()), 0);
+    }
+
+    /// A draw run once a sample lies at its first sample; one run once a pixel, or interpolating at
+    /// the centre, or without multisampling, stays where it is.
+    #[test]
+    fn the_first_sample_of_a_draw_run_once_a_sample() {
+        // (Black Flag's copy of the scene: samples at -4/16 and 4/16.)
+        let r = [(0x28BE0, 0x21_0002), (0x28A48, 3), (0x286CC, 1), (0x28A4C, 1 << 16), (0x28804, 2 << 4), (0x28BF8, 0x44C4_4CCC)];
+        assert_eq!(first_sample_at(&regs(&r)), (-0.25, -0.25));
+        for (reg, v) in [(0x28BE0, 0), (0x28A48, 2), (0x286CC, 2), (0x28A4C, 0), (0x28804, 0)] {
+            let mut q = r;
+            q.iter_mut().find(|x| x.0 == reg).unwrap().1 = v;
+            assert_eq!(first_sample_at(&regs(&q)), (0.0, 0.0), "register {reg:#x} {v:#x}");
+        }
+        let mut q = r;
+        q[5].1 = 0x26;
+        assert_eq!(first_sample_at(&regs(&q)), (0.375, 0.125));
     }
 
     /// -1..1 clip-space z: the range spans offset - scale .. offset + scale (the stage moves z);

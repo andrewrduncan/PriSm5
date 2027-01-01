@@ -470,6 +470,8 @@ pub struct Spec {
     /// 1) as float), or (compute) the data of every image and buffer store.
     /// The register is a VGPR number, or an SGPR with PROBE_SGPR; with
     /// PROBE_UINT / PROBE_SINT its integer value is converted to float.
+    /// A probed pixel program discards nothing: every covered pixel shows
+    /// its value (0 where the instruction did not run).
     pub probe: Option<(u32, u32)>,
     /// Debugging (compute): (pc, workgroup id): after each execution of the
     /// instruction at pc, the invocations of that workgroup write their
@@ -1158,6 +1160,36 @@ pub fn vs_first_lane_own() -> bool {
     VS_FIRST_LANE_TEST.with(|c| c.get()).unwrap_or_else(|| *ON.get_or_init(|| std::env::var("DS_VS_FIRST_LANE").ok().as_deref() != Some("subgroup")))
 }
 
+thread_local! {
+    /// Tests: `vs_reductions_own` as given.
+    static VS_REDUCTIONS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A vertex stage's MinU is its own head only for a proved bounded, independent list walk
+/// ([`crate::wavered::minimum_walks_list`]), with dead partials and no live result SCC. Other
+/// operations and unproved uses retain their steps. On by default with [`vs_first_lane_own`];
+/// `DS_VS_REDUCTIONS=steps` disables it, `=proved` enables it as described on any platform, `=own`
+/// without asking for the proof ([`vs_reductions_need_proof`]).
+pub fn vs_reductions_own() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    vs_first_lane_own() && VS_REDUCTIONS_TEST.with(|c| c.get()).unwrap_or_else(|| *ON.get_or_init(|| match std::env::var("DS_VS_REDUCTIONS").ok().as_deref() {
+        Some("steps") => false,
+        _ => true,
+    }))
+}
+
+/// Whether [`vs_reductions_own`] takes proved list walks only. Not on macOS, where subgroups do not
+/// follow the waves and the steps of an unproved one end in the loop watchdog; `DS_VS_REDUCTIONS`
+/// (`own`, `proved`) says otherwise. Tests that set the switch ask for the proof.
+fn vs_reductions_need_proof() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    VS_REDUCTIONS_TEST.with(|c| c.get()).is_some() || *ON.get_or_init(|| match std::env::var("DS_VS_REDUCTIONS").ok().as_deref() {
+        Some("own") => false,
+        Some("proved") => true,
+        _ => !cfg!(target_os = "macos"),
+    })
+}
+
 /// Vertex-stage first-lane reads translated as the lane's own value this run (`vs_first_lane_own`;
 /// translations loaded from the store not counted).
 pub static VS_OWN_LANE_SITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1189,7 +1221,7 @@ pub mod tr_set {
     pub const GIVEN: u32 = 1;
     /// `DS_NATIVE_WAVES=1`.
     pub const NATIVE_WAVES: u32 = 2;
-    /// `DS_NATIVE_MASKS=1`.
+    /// `DS_NATIVE_MASKS`.
     pub const NATIVE_MASKS: u32 = 4;
     /// `DS_UNDEF_REGS=1`.
     pub const UNDEF_REGS: u32 = 8;
@@ -1424,7 +1456,7 @@ fn native_masks_part(bit: u32) -> bool {
     native_masks() && native_masks_parts() & bit != 0
 }
 
-/// Translation variable (`DS_NATIVE_MASKS=1`; off by default): where a wave is one subgroup and
+/// Translation variable (on; `DS_NATIVE_MASKS=0`: not): where a wave is one subgroup and
 /// keeps whole lane masks ([`T::sg_waves`]), every compare's mask is the subgroup's ballot, and a
 /// lane's bit of a mask is read by an inverse ballot: both are what the card does with masks by
 /// itself, where a shift, an AND and a compare a lane stood for each read. Part of every spec's
@@ -1438,7 +1470,9 @@ pub fn native_masks() -> bool {
         return v;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_MASKS").ok().as_deref() == Some("1"))
+    // (On since 2026-12-31: eleven recorded dispatches of GTA VI write the same bytes either way,
+    // none slower. Off before for square blocks in its picture, `docs/translation-overhead.md`.)
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_MASKS").ok().as_deref() != Some("0"))
 }
 
 #[cfg(test)]
@@ -1687,8 +1721,9 @@ impl Spec {
         if self.wave_sg64 {
             0x5347_3634u32.hash(state);
         }
-        // (Only wave64 compute programs can translate otherwise with it: others keep their keys.)
-        if self.pair_waves && self.wave64 && self.stage == Stage::Compute {
+        // (Only wave64 compute programs, and mesh stages made as such, can translate otherwise with
+        // it: others keep their keys.)
+        if self.pair_waves && self.wave64 && (self.stage == Stage::Compute || self.ngg_mesh) {
             0x5041_4952u32.hash(state);
         }
         if self.partial {
@@ -3657,9 +3692,19 @@ impl<'a> T<'a> {
         ok(self.b.store(self.scc, v, None, []))
     }
 
+    /// A vertex stage run as the API's vertex shader, whose lanes read their own values where the
+    /// program asks for one of the wave's ([`vs_first_lane_own`]).
+    pub(crate) fn vs_own_lane(&self) -> bool {
+        self.spec.stage == Stage::Vertex && !self.spec.ngg_mesh && vs_first_lane_own()
+    }
+
     /// `x` reduced by `op` over the subgroup's invocations present ([`WavePlan`]).
     pub(crate) fn subgroup_reduce(&mut self, op: crate::wavered::RedOp, x: Word) -> R<Word> {
         use crate::wavered::RedOp;
+        // (A vertex stage: each lane a wave of its own, as its first-lane reads, `wave_read_first`.)
+        if self.vs_own_lane() {
+            return Ok(x);
+        }
         self.b.capability(Capability::GroupNonUniform);
         self.b.capability(Capability::GroupNonUniformArithmetic);
         let sg = self.u(spirv::Scope::Subgroup as u32);
@@ -4455,7 +4500,7 @@ impl<'a> T<'a> {
         // body parts or vanished (with it 3 launches of 3 whole, without 0 of 2, 2026-12-23). (A
         // mesh stage's workgroup is the console's wave: exact as it is.) Counted
         // (`VS_OWN_LANE_SITES`) and named per site; `DS_VS_FIRST_LANE=subgroup`: as before.
-        if self.spec.stage == Stage::Vertex && !self.spec.ngg_mesh && vs_first_lane_own() {
+        if self.vs_own_lane() {
             VS_OWN_LANE_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // (Named per site, program and pc in its translation's warnings: a title that reads
             // a first lane to share a value it computed differently per lane would read its own.)
@@ -5966,8 +6011,8 @@ fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         // review C34. GTA VI's face programs read lanes 31 and 63 of a wave of vertices: one
         // eyelid, half a mouth moved.)
         // (A fused pair keeps it: its geometry half counts its output with ballots, right only in
-        // real waves, `masked_waves`.)
-        let sg64 = if s.fused_back != 0 { false } else { std::mem::take(&mut s.wave_sg64) };
+        // real waves, `masked_waves`. So does any program that counts its lanes.)
+        let sg64 = if s.fused_back != 0 || mesh::counts_lanes(code, s.wave64) { false } else { std::mem::take(&mut s.wave_sg64) };
         let mut out = translate(code, plan, &s)?;
         let wrapped = out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"));
         // (Subgroups of 64, each lane for itself: `FORCE_WAVE_SG` 2.)
@@ -6215,8 +6260,13 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if !spec.addresses && (spec.gpu_loads != 0 || spec.gpu_res != 0 && spec.pt_linear) {
         return Err("GPU-resolved chains need device addresses (`Spec::addresses`)".into());
     }
-    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].written || plan.resources[r].kind != ResKind::Buffer)) {
-        return Err(format!("GPU-resolved resource {r} is not a read-only buffer"));
+    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].atomic || plan.resources[r].kind != ResKind::Buffer)) {
+        return Err(format!("GPU-resolved resource {r} is not a buffer read or stored to without atomics"));
+    }
+    // (A stored one: each store looks its page up and is dropped where the table maps none, as
+    // those through a V# in registers are. Not with front end 2's mirror as the table.)
+    if spec.pt_linear && let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && plan.resources[r].written) {
+        return Err(format!("GPU-resolved resource {r} is written, which the mirror as page table does not take"));
     }
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -6298,10 +6348,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let exact_waves = ranked.is_some();
     let sg = ranked.unwrap_or(sg);
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
+    // A mesh stage's program that needs its waves whole: a joined pair, or one counting its lanes.
+    let mesh_waves = spec.ngg_mesh && (spec.fused_back != 0 || mesh::counts_lanes(code, spec.wave64));
     // A single wave in subgroups of 64 whose cross-lane operations they cover: no lockstep.
     let native_partial = spec.stage == Stage::Compute && native_waves() && partial_wave::needs_lanes(code, spec.wave64, spec.cs_local_size);
     let subgroup_exact = spec.wave_sg64 || native_partial && !spec.wave64 && spec.tr_set & tr_set::EXACT_WAVE32 != 0;
-    let wave_plan = if (lockstep || native_partial) && (one_wave || native_waves()) && subgroup_exact && !spec.partial && !(spec.ngg_mesh && spec.fused_back != 0) { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
+    let wave_plan = if (lockstep || native_partial) && (one_wave || native_waves()) && subgroup_exact && !spec.partial && !mesh_waves { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
     let lockstep = lockstep && wave_plan.is_none();
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
@@ -6330,7 +6382,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // (And a single wave of 64 started with lanes off that would run in lockstep, as real waves do
     // below: counts of its EXEC took in one lane alone.)
     let parted_pair = one_wave && lockstep && spec.partial && spec.wave64 && !spec.wave_sg64 && pair_waves_refusal(spec, code, structured, one_wave).is_none();
-    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || (spec.wave_sg64 || spec.pair_waves) && spec.fused_back != 0) && !exact_waves && (parted_pair || !one_wave && (needs_masks() || parted_reads()));
+    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || (spec.wave_sg64 || spec.pair_waves) && mesh_waves) && !exact_waves && (parted_pair || !one_wave && (needs_masks() || parted_reads()));
     let masked_waves_why = if masked_waves { real_waves_refusal(spec, code, structured, one_wave) } else { None };
     // Without subgroups of 64: each wave a pair of subgroups of 32, where it can be.
     let (pair, pair_why) = match masked_waves_why {
@@ -6583,16 +6635,27 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // read 0 there, where the hardware's lanes outside EXEC give the operation's identity: a
     // minimum walked to its end found 0 forever (the light lists of Ghost of Yotei and, in waves
     // of 32, Marvel's Wolverine: tiles of a face left black by the loop watchdog).
-    if spec.stage == Stage::Fragment && (tr.wave_sg || !spec.wave64) {
-        let secs: Vec<_> = crate::wavered::find(code, spec.wave64).into_iter().filter(|s| crate::wavered::partials_dead(code, s) && result_scc_ok(code, s)).collect();
-        let pt = tr.b.type_pointer(None, StorageClass::Private, tr.t.u32);
+    // Vertex stages: only a proved independent list's minimum is the lane's own head (on macOS any
+    // reduction with dead partials: `vs_reductions_need_proof`). Its
+    // steps read lanes 31 and 63, which a
+    // subgroup of the driver's packing does not have: Black Flag's depth of plants walks each
+    // vertex's list by the wave's least entry, which was never one of its own, so every vertex
+    // ran to the loop watchdog (2 s a frame).
+    let own = tr.vs_own_lane() && vs_reductions_own();
+    if own || spec.stage == Stage::Fragment && (tr.wave_sg || !spec.wave64) {
+        let secs: Vec<_> = crate::wavered::find(code, spec.wave64).into_iter().filter(|s| crate::wavered::partials_dead(code, s) && result_scc_ok(code, s) && (!own || !vs_reductions_need_proof() || crate::wavered::minimum_walks_list(code, s))).collect();
+        // (With nothing found nothing is declared either: a vertex program then stays as it was. A
+        // fragment program has always had the type.)
+        let pt = if own && secs.is_empty() { 0 } else { tr.b.type_pointer(None, StorageClass::Private, tr.t.u32) };
         for sec in &secs {
             let var = tr.global_var(pt, StorageClass::Private);
             tr.wave_red.insert(code[sec.input].pc, WaveRed::Input { op: sec.op, vgpr: sec.input_vgpr, var });
             let scc = crate::uniform::writes_scc(&code[sec.result]);
             tr.wave_red.insert(code[sec.result].pc, WaveRed::Result { dst: sec.dst, var, scc: scc && matches!(code[sec.result].base_name(), Some("s_or_b32" | "s_and_b32" | "s_xor_b32")) });
         }
-        if !secs.is_empty() {
+        if own && !secs.is_empty() {
+            tr.warn(format!("vertex stage: {} whole-wave reduction(s) as the lane's own value", secs.len()));
+        } else if !secs.is_empty() {
             tr.warn(format!("fragment program in subgroups of {}: {} whole-wave reduction(s) as subgroup reductions", if spec.wave64 { 64 } else { 32 }, secs.len()));
         }
     }
@@ -7793,8 +7856,8 @@ pub(crate) fn sg64_cover(spec: &Spec, code: &[Inst], ops: &[u32]) -> Sg64Cover {
 }
 
 /// Whether what a section's result instruction leaves in SCC is reproduced from the reduction:
-/// s_or / s_and / s_xor set it to `dst != 0`; otherwise SCC must be written again before it is
-/// read, in the result's block.
+/// s_or / s_and / s_xor set it to `dst != 0`; otherwise every way on from the result must write
+/// SCC again, or end the program, before it reads it.
 fn result_scc_ok(code: &[Inst], s: &crate::wavered::Section) -> bool {
     let r = &code[s.result];
     if !crate::uniform::writes_scc(r)
@@ -7802,38 +7865,77 @@ fn result_scc_ok(code: &[Inst], s: &crate::wavered::Section) -> bool {
     {
         return true;
     }
-    let starts = block_starts(code);
-    for i in &code[s.result + 1..] {
-        if starts.contains(&i.pc) {
-            return false;
+    let cfg = crate::uniform::Cfg::new(code);
+    // From instruction `k` to the end of its block: whether SCC is read (or cannot be followed),
+    // written again, or still what it was there.
+    let run = |k: usize, end: usize| -> Option<bool> {
+        for i in &code[k..end] {
+            let n = i.base_name().unwrap_or("");
+            // (Hints, waits and branches on EXEC or VCC preserve SCC. FP MODE writes do too: every
+            // RedOp here is integer, and the original instructions remain in their original order.)
+            let keeps = matches!(
+                n,
+                "s_waitcnt"
+                    | "s_nop"
+                    | "s_inst_prefetch"
+                    | "s_clause"
+                    | "s_waitcnt_depctr"
+                    | "s_round_mode"
+                    | "s_denorm_mode"
+                    | "s_branch"
+                    | "s_cbranch_execz"
+                    | "s_cbranch_execnz"
+                    | "s_cbranch_vccz"
+                    | "s_cbranch_vccnz"
+            );
+            if keeps {
+                continue;
+            }
+            if i.is_endpgm() {
+                return Some(true);
+            }
+            let reads = n.starts_with("s_cselect")
+                || n.starts_with("s_cmov")
+                || matches!(n, "s_addc_u32" | "s_subb_u32")
+                || match i.enc {
+                    Enc::Sop1 => i.ssrc0() == crate::OP_SCC,
+                    Enc::Sop2 | Enc::Sopc => i.ssrc0() == crate::OP_SCC || i.ssrc1() == crate::OP_SCC,
+                    Enc::Vop3 | Enc::Vop3p => (0..3).any(|a| i.src(a) == crate::OP_SCC),
+                    Enc::Vop1 | Enc::Vop2 | Enc::Vopc => i.src(0) == crate::OP_SCC,
+                    _ => false,
+                };
+            // (Jumps to computed addresses and calls are not followed.)
+            let jumps = ["s_setpc", "s_swappc", "s_rfe", "s_call", "s_subvector"].iter().any(|p| n.starts_with(p));
+            if n.is_empty() || reads || jumps || i.enc == Enc::Sopp {
+                return Some(false);
+            }
+            if crate::uniform::writes_scc(i) {
+                return Some(true);
+            }
         }
-        let n = i.base_name().unwrap_or("");
-        // Scheduling hints/waits preserve SCC. FP MODE writes do too: every RedOp here
-        // is integer, and the original instructions remain in their original order.
-        if matches!(
-            n,
-            "s_waitcnt"
-                | "s_nop"
-                | "s_inst_prefetch"
-                | "s_clause"
-                | "s_waitcnt_depctr"
-                | "s_round_mode"
-                | "s_denorm_mode"
-        ) {
-            continue;
-        }
-        let reads = n.starts_with("s_cbranch_scc")
-            || n.starts_with("s_cselect")
-            || n.starts_with("s_cmov")
-            || matches!(n, "s_addc_u32" | "s_subb_u32");
-        if reads || i.enc == Enc::Sopp {
-            return false;
-        }
-        if crate::uniform::writes_scc(i) {
-            return true;
+        None
+    };
+    let nb = cfg.starts.len();
+    let first = cfg.starts.partition_point(|&x| x <= s.result) - 1;
+    let (mut seen, mut todo) = (vec![false; nb], vec![(first, s.result + 1)]);
+    while let Some((b, k)) = todo.pop() {
+        match run(k, cfg.end(b)) {
+            Some(false) => return false,
+            Some(true) => {}
+            None => {
+                for &t in &cfg.succ[b] {
+                    // (Past the program without its end: not followed.)
+                    if t >= nb {
+                        return false;
+                    }
+                    if !std::mem::replace(&mut seen[t], true) {
+                        todo.push((t, cfg.starts[t]));
+                    }
+                }
+            }
         }
     }
-    false
+    true
 }
 
 /// A single wave that runs outside lockstep in subgroups of 64 ([`Spec::wave_sg64`]).
@@ -8629,7 +8731,8 @@ pub(crate) fn may_write_vgpr(i: &Inst, v: u16) -> bool {
         Enc::Vop1 if i.base_name() == Some("v_readfirstlane_b32") => false,
         Enc::Vop3 if crate::vop3_kind(i.op) == crate::Vop3Kind::FromVopc || matches!(i.base_name(), Some("v_readlane_b32" | "v_readfirstlane_b32")) => false,
         Enc::Ds | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch if !may_return(i) => false,
-        _ => i.vdst() <= v && v < i.vdst() + 8,
+        // (A swap writes its source as well; M0 may choose any register.)
+        _ => i.vdst() <= v && v < i.vdst() + 8 || crate::wavered::swaps(i) && i.src(0) == crate::OP_VGPR0 + v || crate::wavered::writes_by_index(i),
     }
 }
 
@@ -13196,6 +13299,32 @@ pub(crate) mod tests {
         assert!(translate(&code, &plan, &spec).is_err(), "front end 2's mirror needs addresses");
     }
 
+    /// A buffer stored to goes through the page table the same way, a dropped store where the table
+    /// maps nothing (a pool with holes in the guest's mappings); one used with atomics does not.
+    #[test]
+    fn a_gpu_resolved_buffer_is_stored_to() {
+        // buffer_store_dword v1, v0, s[4:7], 0 idxen; s_endpgm
+        let code = crate::decode_program(&[0xe0702000, 0x80010100, 0xbf810000]).unwrap();
+        let mut plan = crate::analysis::analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty() && plan.resources.len() == 1 && plan.resources[0].written && !plan.resources[0].atomic, "{:?}", plan.resources);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.gpu_res = 1;
+        let paged = translate(&code, &plan, &spec).unwrap();
+        assert!(paged.warnings.is_empty(), "{:?}", paged.warnings);
+        assert!(paged.bindings.iter().all(|b| !matches!(b.kind, BindingKind::Buffer(0))));
+        spirv_val(&paged.spirv).unwrap();
+        // The store is made through a device pointer, inside a branch on the page being there.
+        let m = rspirv::dr::load_words(&paged.spirv).unwrap();
+        assert!(m.all_inst_iter().any(|i| i.class.opcode == spirv::Op::Store && i.operands.len() > 2), "no store through the table");
+        spec.pt_linear = true;
+        spec.addresses = true;
+        assert!(translate(&code, &plan, &spec).is_err(), "the mirror as page table");
+        (spec.pt_linear, spec.addresses) = (false, false);
+        plan.resources[0].atomic = true;
+        assert!(translate(&code, &plan, &spec).is_err(), "atomics");
+    }
+
     /// An s_buffer_load through a V# built when the program runs (from a lane's value) gets no
     /// binding: it reads through the guest page table (`Output::guest_reads`), no warnings.
     #[test]
@@ -14241,9 +14370,22 @@ pub(crate) mod tests {
         spirv_val(&out.spirv).unwrap();
         assert!(out.pair_waves && !asks_wave_subgroups(&out.spirv));
         spec.pair_waves = false;
-        // A mesh stage that is no joined pair keeps its mode where subgroups of 64 are given.
-        spec.wave_sg64 = true;
+        // A mesh stage that is no joined pair and counts its lanes: the same.
         spec.fused_back = 0;
+        assert!(mesh::counts_lanes(&code, true));
+        spec.pair_waves = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(out.pair_waves && !asks_wave_subgroups(&out.spirv));
+        spec.pair_waves = false;
+        spec.wave_sg64 = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(asks_wave_subgroups(&out.spirv));
+        // One that counts none keeps its mode where subgroups of 64 are given.
+        let code = crate::decode_program(&words[2..]).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        assert!(!mesh::counts_lanes(&code, true));
         let out = translate(&code, &plan, &spec).unwrap();
         assert!(!asks_wave_subgroups(&out.spirv));
     }
@@ -16139,6 +16281,169 @@ pub(crate) mod tests {
         assert_eq!(mins, 1, "{:?}", out.warnings);
     }
 
+    /// The reduction can be observable, rather than only choosing list traversal order.
+    #[test]
+    fn a_vertex_minimum_over_other_vertices_reaches_the_position() {
+        use crate::asm::{Asm, Src::*};
+        let mut prefix = Asm::new();
+        prefix.sop1("s_mov_b32", 73, I(-1));
+        prefix.sop1("s_mov_b32", 80, I(-1));
+        // stage_inputs supplies VertexIndex in v5. All lanes contribute their own index.
+        prefix.vop1("v_mov_b32", 76, V(5));
+        let mut base = prefix.words();
+        base.extend_from_slice(&crate::wavered::tests::MIN32[..22]);
+
+        // Independently run the console reduction with vertex indices 0..31 as input.
+        // The compute interpreter initializes v0 with the lane index; seed vertex input v5.
+        let mut seed = Asm::new();
+        seed.vop1("v_mov_b32", 5, V(0));
+        let reference: Vec<_> = seed.words().into_iter().chain(base.iter().copied())
+            .chain([0xbf810000]).collect();
+        let reference = crate::decode_program(&reference).unwrap();
+        struct NoMem;
+        impl crate::emu::Env for NoMem {
+            fn read(&mut self, _: u64, _: &mut [u8]) -> bool { false }
+            fn write(&mut self, _: u64, _: &[u8]) { panic!("no memory operation expected") }
+            fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> { None }
+            fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+        }
+        let mut env = NoMem;
+        let launch = crate::emu::Launch { wave64: false, local_size: [32, 1, 1], rsrc2: 0,
+            user: vec![], group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base: 0,
+            float_mode: 0xC0, probe: None };
+        let last = std::cell::Cell::new((u32::MAX, u32::MAX));
+        let mut group = crate::emu::Group::new(&reference, &mut env, launch);
+        group.trace = Some(Box::new(|_, _, regs, values| last.set((regs[74], values[76][31]))));
+        group.run(1000).unwrap();
+        drop(group);
+        assert_eq!(last.get(), (0, 31), "whole-wave minimum 0 differs from lane31's own31");
+
+        // The minimum is the exported position's X, so another lane's minimum matters.
+        let mut result = Asm::new();
+        result.vop1("v_mov_b32", 0, S(74));
+        result.vop1("v_cvt_f32_u32", 0, V(0));
+        result.vop1("v_mov_b32", 1, I(0));
+        result.vop1("v_mov_b32", 2, I(0));
+        result.vop1("v_mov_b32", 3, L(0x3f800000));
+        base.extend(result.words());
+        base.extend([0xf80008cf, 0x03020100, 0xbf810000]);
+        let code = crate::decode_program(&base).unwrap();
+        let sections = crate::wavered::find(&code, false);
+        assert_eq!(sections.len(), 1);
+        assert!(crate::wavered::partials_dead(&code, &sections[0]));
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([32, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.user_sgprs = 8;
+        spec.user_base = 8;
+        spec.wave64 = false;
+        VS_FIRST_LANE_TEST.with(|c| c.set(Some(true)));
+        VS_REDUCTIONS_TEST.with(|c| c.set(Some(true)));
+        let out = translate(&code, &plan, &spec);
+        VS_FIRST_LANE_TEST.with(|c| c.set(None));
+        VS_REDUCTIONS_TEST.with(|c| c.set(None));
+        let out = out.unwrap();
+        spirv_val(&out.spirv).unwrap();
+        eprintln!("observable vertex minimum: console=0, lane31 input=31; warnings={:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w.contains("whole-wave reduction(s) as the lane's own value")),
+            "a minimum over other vertex indices escapes into position, no uniformity/use proof");
+    }
+
+    /// `DS_VS_REDUCTIONS`, whom it would touch: the vertex programs of the games' stores
+    /// (`DS_COUNT_CODES`: a folder with a `<game>.code` each, as `shader-specs.code`) in which a
+    /// whole-wave reduction is recognised, by wave size.
+    #[test]
+    #[ignore = "a count; needs the games' shader stores"]
+    fn count_vertex_reductions() {
+        let dir = std::env::var("DS_COUNT_CODES").unwrap_or("/target/vertex-codes".into());
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).collect();
+        files.sort();
+        assert!(!files.is_empty());
+        for f in files {
+            let raw = std::fs::read(&f).unwrap();
+            let game = f.file_stem().unwrap().to_string_lossy().into_owned();
+            let (mut at, mut n, mut bad, mut mesh, mut lanes, mut hits) = (0, 0, 0, 0, 0, 0);
+            while at + 12 <= raw.len() {
+                let hash = u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+                let len = 4 * u32::from_le_bytes(raw[at + 8..at + 12].try_into().unwrap()) as usize;
+                let words: Vec<u32> = raw[at + 12..at + 12 + len].chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+                at += 12 + len;
+                n += 1;
+                let Ok(code) = crate::decode_program(&words) else {
+                    bad += 1;
+                    continue;
+                };
+                let prims = mesh::makes_primitives(&code);
+                mesh += prims as u32;
+                lanes += code.iter().any(|i| matches!(i.base_name(), Some("v_readlane_b32" | "v_permlanex16_b32" | "v_permlane16_b32")) || matches!(i.ext, crate::Ext::Dpp16(_))) as u32;
+                for wave64 in [false, true] {
+                    let all = crate::wavered::find(&code, wave64);
+                    let taken: Vec<_> = all.iter().filter(|s| crate::wavered::partials_dead(&code, s) && result_scc_ok(&code, s)).collect();
+                    if !all.is_empty() {
+                        hits += 1;
+                        println!("COUNT HIT {game} {hash:016x} wave {} instructions {} own primitives {prims}: found {}, taken {:?}", if wave64 { 64 } else { 32 }, code.len(), all.len(), taken.iter().map(|s| (s.op, format!("{:#x}", code[s.result].pc))).collect::<Vec<_>>());
+                    }
+                }
+            }
+            println!("COUNT {game}: {n} vertex programs, {bad} not decoded, {mesh} making primitives, {lanes} with cross-lane steps, {hits} hits");
+        }
+    }
+
+    /// A vertex program with nothing to shorten is translated word for word as with the switch off
+    /// (a type declared for nothing made 189 of GTA VI's vertex programs new to the driver).
+    #[test]
+    fn a_vertex_program_without_a_proved_list_stays_word_for_word() {
+        use crate::asm::{Asm, Mods, Src::*};
+        let mut a = Asm::new();
+        a.vop1("v_mov_b32", 1, I(0));
+        a.vop3("v_add_f32", 2, &[V(1), V(1)], Mods::default());
+        a.sopp("s_endpgm", 0);
+        for words in [a.words(), crate::wavered::tests::MIN32.to_vec()] {
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
+            let mut spec = cs_spec([32, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.user_base = 8;
+            spec.wave64 = false;
+            spec.resources = vec![ResSpec::Buffer { format: 20, dst_sel: 0xFAC }; plan.resources.len()];
+            let [off, on] = [false, true].map(|enabled| {
+                VS_FIRST_LANE_TEST.with(|c| c.set(Some(true)));
+                VS_REDUCTIONS_TEST.with(|c| c.set(Some(enabled)));
+                let out = translate(&code, &plan, &spec);
+                VS_FIRST_LANE_TEST.with(|c| c.set(None));
+                VS_REDUCTIONS_TEST.with(|c| c.set(None));
+                out.unwrap().spirv
+            });
+            assert!(off == on, "{} and {} words", off.len(), on.len());
+        }
+    }
+
+    /// The own-lane shortcut needs a proved bounded list walk, not just dead reduction partials.
+    #[test]
+    fn a_vertex_stages_proved_list_minimum_is_the_lanes_own_value() {
+        for (words, expected) in [(crate::wavered::tests::list_walk_words(0), true), (crate::wavered::tests::MIN32.to_vec(), false)] {
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
+            let mut spec = cs_spec([32, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.user_base = 8;
+            spec.wave64 = false;
+            spec.resources = vec![ResSpec::Buffer { format: 20, dst_sel: 0xFAC }; plan.resources.len()];
+            for enabled in [false, true] {
+                VS_FIRST_LANE_TEST.with(|c| c.set(Some(true)));
+                VS_REDUCTIONS_TEST.with(|c| c.set(Some(enabled)));
+                let out = translate(&code, &plan, &spec);
+                VS_FIRST_LANE_TEST.with(|c| c.set(None));
+                VS_REDUCTIONS_TEST.with(|c| c.set(None));
+                let out = out.unwrap();
+                spirv_val(&out.spirv).unwrap();
+                assert_eq!(out.warnings.iter().any(|w| w.contains("whole-wave reduction(s) as the lane's own value")), enabled && expected, "{:?}", out.warnings);
+            }
+        }
+    }
+
     #[test]
     fn wave32_pixel_reduction_waits_preserve_dead_scc_proof() {
         use crate::asm::Asm;
@@ -16230,6 +16535,42 @@ pub(crate) mod tests {
     #[test]
     fn integer_reduction_scc_scan_crosses_denorm_mode() {
         assert!(reduction_scc_gap("s_denorm_mode", 0));
+    }
+
+    /// What a minimum leaves in SCC is followed through branches (Black Flag's terrain: a loop over
+    /// material ids that branches on EXEC right after its minimum): dead where each way writes it
+    /// first, or ends; read on one way, it still refuses.
+    #[test]
+    fn reduction_scc_scan_follows_branches() {
+        use crate::asm::{Asm, Src::*};
+        let source = crate::wavered::tests::MIN32;
+        let split = source.len() - 2;
+        let ok = |tail: &dyn Fn(&mut Asm)| {
+            let mut a = Asm::new();
+            tail(&mut a);
+            let mut words = source[..split].to_vec();
+            words.extend(a.words());
+            let code = crate::decode_program(&words).unwrap();
+            let section = crate::wavered::find(&code, false).into_iter().next().unwrap();
+            result_scc_ok(&code, &section)
+        };
+        let program = |branch: &'static str, taken: &'static str| {
+            move |a: &mut Asm| {
+                a.sopp(branch, 2); // to `taken`
+                a.sop2("s_lshl_b32", 90, S(91), I(7)); // writes SCC
+                a.sopp("s_endpgm", 0);
+                a.sop2(taken, 92, S(91), S(91));
+                a.sopp("s_endpgm", 0);
+            }
+        };
+        assert!(ok(&program("s_cbranch_execz", "s_add_u32")));
+        assert!(ok(&program("s_cbranch_execz", "s_mul_i32")), "the program ends without a read");
+        assert!(!ok(&program("s_cbranch_execz", "s_addc_u32")));
+        assert!(!ok(&program("s_cbranch_scc0", "s_add_u32")));
+        assert!(!ok(&|a: &mut Asm| {
+            a.sop2("s_mul_i32", 92, Code(crate::OP_SCC), S(91));
+            a.sopp("s_endpgm", 0);
+        }));
     }
 
     /// A wave64 pixel program reading lane 63 of a lane-dependent VGPR (v_readlane_b32 s4, v0, 63;

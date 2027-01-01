@@ -397,7 +397,8 @@ impl Inventory {
     /// (`Ahead::order`).
     pub(crate) fn take_missing(&self) -> Vec<Ahead> {
         let found = std::mem::take(&mut *self.found.lock());
-        let mut list = super::precompile::shared::reconcile::plan_checked(found,|w|revalidate(&w.value)).missing;
+        let direct = super::buildfirst::held() && super::tune::pause_direct();
+        let mut list = super::precompile::shared::reconcile::plan_for(direct, found, |w| revalidate(&w.value)).missing;
         list.sort_by_key(Ahead::order);
         list
     }

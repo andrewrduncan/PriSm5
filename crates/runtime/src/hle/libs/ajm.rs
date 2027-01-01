@@ -31,7 +31,7 @@ unsafe extern "C" {
     fn ds_mp3_new() -> *mut c_void;
     fn ds_mp3_free(d: *mut c_void);
     fn ds_mp3_decode(d: *mut c_void, data: *const u8, len: i32, pcm: *mut f32, info: *mut Mp3Info) -> i32;
-    fn ds_opus_new(hz: i32, channels: i32) -> *mut c_void;
+    fn ds_opus_new(hz: i32, channels: i32, family: i32) -> *mut c_void;
     fn ds_opus_free(d: *mut c_void);
     fn ds_opus_reset(d: *mut c_void);
     fn ds_opus_samples(packet: *const u8, len: i32, hz: i32) -> i32;
@@ -92,7 +92,8 @@ const CODEC_AT9: u32 = 1;
 const CODEC_AAC: u32 = 2;
 /// Opus (id per public sources). Input: packets one after another, each behind its length (u16,
 /// little-endian); parameters: {u32 channels, u32 sample rate, u32 mapping family} (interface
-/// facts per public sources).
+/// facts per public sources). Families as RFC 7845 has them: 0 one stream of 1 or 2 channels, 1 up
+/// to 8 channels in several streams a packet, 255 a mono stream per channel.
 const CODEC_OPUS: u32 = 24;
 /// Most samples per channel an Opus packet holds (120 ms at 48 kHz).
 const OPUS_MAX_SAMPLES: usize = 5760;
@@ -199,19 +200,17 @@ impl Drop for Decoder {
 fn initial_decoder(codec: u32, max_channels: u32) -> Decoder {
     match codec {
         CODEC_MP3 => Decoder::Mp3 { handle: unsafe { ds_mp3_new() } },
-        CODEC_OPUS => new_opus(max_channels.clamp(1, 2), 48000).unwrap_or(Decoder::None),
+        CODEC_OPUS => new_opus(max_channels.clamp(1, 2), 48000, 0).unwrap_or(Decoder::None),
         _ => Decoder::None,
     }
 }
 
-/// An Opus decoder of one stream (1 or 2 channels); None where libopus refuses the format.
-fn new_opus(channels: u32, hz: u32) -> Option<Decoder> {
-    if !matches!(channels, 1 | 2) {
-        return None;
-    }
+/// An Opus decoder of the channel mapping `family`; None where the format is refused
+/// (third_party/libopus/ds_opus.c).
+fn new_opus(channels: u32, hz: u32, family: u32) -> Option<Decoder> {
     let handle = {
         let _g = OPUS.lock();
-        unsafe { ds_opus_new(hz as i32, channels as i32) }
+        unsafe { ds_opus_new(hz as i32, channels as i32, family as i32) }
     };
     (!handle.is_null()).then_some(Decoder::Opus { handle, channels: channels as usize, hz })
 }
@@ -234,7 +233,7 @@ impl OpusStream {
         let handle = {
             let _g = OPUS.lock();
             // SAFETY: libopus's constructor; NULL where it refuses.
-            unsafe { ds_opus_new(48_000, channels as i32) }
+            unsafe { ds_opus_new(48_000, channels as i32, 0) }
         };
         (!handle.is_null()).then_some(OpusStream { handle, channels: channels as usize })
     }
@@ -765,7 +764,7 @@ unsafe fn decode(inst: &mut Instance, input: &[u8], out_cap: usize, multiple: bo
                 if matches!(inst.codec, CODEC_AAC | CODEC_OPUS | CODEC_VORBIS) {
                     let msg = match inst.codec {
                         CODEC_AAC => "ajm: AAC decode job failed (AAC decoding not implemented)",
-                        CODEC_OPUS => "ajm: Opus decode job failed (more than two channels not implemented)",
+                        CODEC_OPUS => "ajm: Opus decode job failed (its format was refused at the initialize job)",
                         _ => "ajm: Vorbis decode job failed (Vorbis decoding not implemented)",
                     };
                     crate::hle::stub_log(msg, RESULT_CODEC_ERROR as i64);
@@ -1033,7 +1032,7 @@ unsafe fn control_job(p: u64) {
                         if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
                             crate::info!("ajm: instance {instance}: Opus initialized: {channels} channel(s), {hz} Hz, mapping family {family} ({b} parameter bytes)");
                         }
-                        let decoder = if family == 0 { new_opus(channels, hz) } else { None };
+                        let decoder = new_opus(channels, hz, family);
                         let ok = decoder.is_some();
                         inst.decoder = decoder.unwrap_or(Decoder::None);
                         if ok { 0 } else { RESULT_INVALID_PARAMETER }
@@ -1365,6 +1364,47 @@ mod tests {
         assert_eq!((o.result, o.consumed, o.produced), (RESULT_PARTIAL_INPUT, 0, 0));
         let o = unsafe { decode(&mut inst, &input[124..], 100, true, &mut out) };
         assert_eq!((o.result, o.consumed, o.produced), (RESULT_NOT_ENOUGH_ROOM, 0, 0));
+    }
+
+    /// Four channels (mapping family 1): two stereo streams a packet, the first with its own length
+    /// after its first byte. The tone in one stream and nothing in the other comes out in that
+    /// stream's pair of channels only; a packet with one stream missing is an error.
+    #[test]
+    fn opus_decodes_several_streams_a_packet() {
+        let packets = |tone_first: bool| {
+            let mut v = Vec::new();
+            for p in OPUS_TONE {
+                let tone: Vec<u8> = (0..p.len() / 2).map(|i| u8::from_str_radix(&p[2 * i..2 * i + 2], 16).unwrap()).collect();
+                // (A frame of no bytes: silence.)
+                let (a, b) = if tone_first { (tone, vec![0x78]) } else { (vec![0x78], tone) };
+                v.extend_from_slice(&((a.len() + 1 + b.len()) as u16).to_le_bytes());
+                v.extend_from_slice(&[a[0], a.len() as u8 - 1]);
+                v.extend_from_slice(&a[1..]);
+                v.extend_from_slice(&b);
+            }
+            v
+        };
+        for tone_first in [true, false] {
+            let input = packets(tone_first);
+            let mut inst = instance(CODEC_OPUS, 4);
+            inst.decoder = new_opus(4, 48000, 1).unwrap();
+            let mut out = Vec::new();
+            let o = unsafe { decode(&mut inst, &input, 1 << 16, true, &mut out) };
+            assert_eq!((o.result, o.consumed, o.produced, o.frames), (0, input.len(), 5 * 960 * 4 * 2, 5));
+            assert_eq!(inst.format, (4, 48000));
+            let pcm: Vec<f64> = out.chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f64 / 32768.0).skip(1920 * 4).collect();
+            for c in 0..4 {
+                let rms = (pcm.iter().skip(c).step_by(4).map(|v| v * v).sum::<f64>() / (pcm.len() / 4) as f64).sqrt();
+                let want = if (c < 2) == tone_first { 0.125 / 2f64.sqrt() } else { 0.0 };
+                assert!((rms - want).abs() < 0.01, "tone first {tone_first}, channel {c}: rms {rms}");
+            }
+        }
+        let mut inst = instance(CODEC_OPUS, 4);
+        inst.decoder = new_opus(4, 48000, 1).unwrap();
+        let o = unsafe { decode(&mut inst, &[3, 0, 0x78, 1, 0], 1 << 16, true, &mut Vec::new()) };
+        assert_eq!(o.result, RESULT_CODEC_ERROR | RESULT_INVALID_DATA);
+        assert!(new_opus(3, 48000, 0).is_none() && new_opus(9, 48000, 1).is_none() && new_opus(4, 48000, 2).is_none());
+        assert!(new_opus(8, 48000, 1).is_some() && new_opus(6, 48000, 255).is_some());
     }
 
     /// Diagnosis: decodes an input an ATRAC9 decode error saved

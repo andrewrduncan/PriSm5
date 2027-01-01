@@ -148,15 +148,15 @@ fn highest_vgpr(code: &[Inst]) -> Option<u16> {
     (0..256u16).rev().find(|&v| code.iter().any(|i| touches_vgpr(i, v)))
 }
 
-/// Whether `i` may read or write VGPR `v`, including SDWA scalar-source operands.
+/// Whether `i` names VGPR `v` as read or written, including SDWA scalar-source operands. (What M0
+/// may choose beside it: `relative_moves`.)
 fn touches_vgpr(i: &Inst, v: u16) -> bool {
     if i.interp16().is_some() {
         // The VOP3 SRC0 field encodes attribute, channel and high-half
         // selection, not a VGPR. The other fields are ordinary operands.
         return i.vdst() == v || (1..3).any(|k| i.src(k) == OP_VGPR0 + v);
     }
-    let (read, written) = crate::wavered::vgpr_rw(i, v);
-    read || written
+    crate::wavered::vgpr_named(i, v)
 }
 
 /// Debugger assertion trap with no installed guest debugger. As in the

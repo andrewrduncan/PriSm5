@@ -337,6 +337,9 @@ fn lean_runtime() -> bool {
 /// descriptor pointer, a descriptor word, an image of no known dimension, an image table, a
 /// scalar load's pointer] (`FAIL_NAMES`).
 static FAIL_AT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Picked textures that are none (`tune picked_null`): [bound so by the short way, among the
+/// preparations made both ways (`compare`), of those the ones that differed].
+static PICKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 const FAIL_NAMES: [&str; 5] = ["descriptor pointer", "descriptor word", "image dimension", "image table", "scalar load pointer"];
 
 /// Preparations left to the full path by the plan's reason: [-, plan errors, image table, runtime
@@ -1420,8 +1423,9 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 }
                 let dim_key = super::image_binding_key(r.image_dim, t.dim());
                 // (A picked T# naming no usable texture is a null image with its instructions'
-                // dimension on the full path: left to it.)
-                if r.delegate && !r.written && matches!(lp.plan.resources[i].dwords[0], Prov::Expr(_)) && (!t.has_address() || super::super::images::vk_format(t.format).is_none() || t.dim().is_none()) {
+                // dimension on the full path: left to it, or bound so here.)
+                let picked_none = r.delegate && !r.written && matches!(lp.plan.resources[i].dwords[0], Prov::Expr(_)) && (!t.has_address() || super::super::images::vk_format(t.format).is_none() || t.dim().is_none());
+                if picked_none && !super::super::tune::picked_null() {
                     FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
                     fail(resources, res_addrs);
                     return None;
@@ -1429,9 +1433,9 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 // (None bound, as the full path has it: `ResKind::Image` in `prepare`. The
                 // dimension is known once that path met such a slot of this program.)
                 let dim = t.dim().filter(|_| t.has_address());
-                let none = dim.is_none() || !r.written && (t.is_fmask() || super::odd_null() && super::super::images::vk_format(t.format).is_none());
+                let none = picked_none || dim.is_none() || !r.written && (t.is_fmask() || super::odd_null() && super::super::images::vk_format(t.format).is_none());
                 if none {
-                    let known = if let Some(k) = dim_key { Some(k.dim) } else if !r.written || super::super::hal::caps().null_images { super::table_dim_known(lp.key, i) } else { None };
+                    let known = if picked_none { super::table_dim_known(lp.key, i) } else if let Some(k) = dim_key { Some(k.dim) } else if !r.written || super::super::hal::caps().null_images { super::table_dim_known(lp.key, i) } else { None };
                     let Some(dim) = known else {
                         FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
                         fail(resources, res_addrs);
@@ -1439,6 +1443,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                     };
                     let used = super::null_class_of(lp.uses.get(i));
                     let (dim, class) = if r.written { (dim, used) } else { super::image_null_shape(lp.key, i, dim, dim_key, used) };
+                    PICKED[0].fetch_add(picked_none as u64, Ordering::Relaxed);
                     specs.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                     resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
                     continue;
@@ -1823,6 +1828,10 @@ pub(in crate::gpu) fn join_content() -> u64 {
 /// another format): the full preparation runs.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::gpu) fn join_items(addr: u64, code_hash: u64, user: &[u32; 16], user_sgprs: u16, user_base: u16, first: &Found, jf: &mut JoinFirst, block: &mut [u32], items: &mut Vec<(usize, Resolved)>, reads: &mut Vec<(u64, u64)>) -> Option<u64> {
+    // (The first command's template was asked then, not for these.)
+    if !super::switch_holds(addr, code_hash) {
+        return None;
+    }
     let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
     // (A command that calls another function than the run's first is another program.)
     if !super::same_calls(code_hash, &jf.user, user) {
@@ -2035,6 +2044,10 @@ pub(super) fn compare(a: &Prepared, b: &Prepared, second: bool) -> bool {
         LEARNED_CHECKED[1].fetch_add((b.tr.spec.learn != translate::Learn::No) as u64, Ordering::Relaxed);
         LEARNED_CHECKED[2].fetch_add(!diffs.is_empty() as u64, Ordering::Relaxed);
     }
+    if !second && plan.resources.iter().zip(&b.found.resources).any(|(r, v)| r.kind == ResKind::Image && !r.written && matches!(r.dwords[0], Prov::Expr(_)) && matches!(v, Resolved::Image(t) if !t.has_address())) {
+        PICKED[1].fetch_add(1, Ordering::Relaxed);
+        PICKED[2].fetch_add(!diffs.is_empty() as u64, Ordering::Relaxed);
+    }
     if diffs.is_empty() {
         if second {
             STATS[7].fetch_add(1, Ordering::Relaxed);
@@ -2065,6 +2078,13 @@ pub(super) fn settled(b: &Prepared, agreed: bool) {
 }
 
 /// `DS_LEAN_CHECK=1`'s counts so far (logged every 2^20 checks).
+/// What `tune picked_null` did, for the log at `status`; the comparison's own line once it ran.
+pub(in crate::gpu) fn picked_line() -> String {
+    let [bound, both, off] = PICKED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let line = format!("picked textures that are none: {bound} bound by the short way, {} preparations left to the full path for an image; {both} of the preparations made both ways had one, {off} of them differing at first", FAIL_AT[2].load(Ordering::Relaxed));
+    if STATS[5].load(Ordering::Relaxed) == 0 { line } else { format!("{line}; {}", check_line()) }
+}
+
 fn check_line() -> String {
     let [made, first, _, second] = [5, 6, 7, 8].map(|k: usize| STATS[k].load(Ordering::Relaxed));
     let [gone, every] = SETTLED.each_ref().map(|c| c.load(Ordering::Relaxed));
@@ -2846,7 +2866,7 @@ mod tests {
         // (User word 2 is 40: below 41, not below 40.)
         let when = |n: u32, other: Option<Shared<Expr>>| Expr::When(CmpOp::Lt, leaf(Prov::User(2)), c(n), hi.clone(), other);
         let buf = |records: u32| BufLoad { base: Ptr::User(0), word1: Prov::Const(16 << 16), records: Prov::Const(records), at: 0x1000, reg: Expr::Leaf(Prov::User(2)) };
-        let record = RecordWord { base: Ptr::User(0), word1: Prov::Const(16 << 16), records: Prov::Const(0x200), at: 4, step: 0, from: Prov::Const(0), first: Prov::Const(0x101) };
+        let record = RecordWord { base: Ptr::User(0), word1: Prov::Const(16 << 16), records: Prov::Const(0x200), at: 4, step: 0, from: Prov::Const(0), first: Prov::Const(0x101), most: rdna::analysis::LIST };
         let word = |x: Expr| Prov::Expr(e(x));
         let mut all: Vec<Prov> = (0..60u32).map(|i| Prov::Mem(at(16 * i), 4)).collect();
         all.extend([
@@ -3013,5 +3033,162 @@ mod joined_tests {
         assert!(other_data.is_some_and(|m| m != 0), "other data: {other_data:?}");
         assert_eq!(join(&p, &command(code, [far + 0x800, far + 0x400], data)), None, "another function");
         assert_ne!(shaders::prepare_compute(&command(code, [far + 0x800, far + 0x400], data), false).unwrap().code_hash, p.code_hash);
+    }
+}
+
+/// Textures picked while the program runs.
+#[cfg(test)]
+mod picked_tests {
+    use super::*;
+    use crate::gpu::{cp::{Cp, Space}, shaders, tune};
+    use rdna::asm::{Asm, Src};
+
+    /// The switch is the process's.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn guest() -> u64 {
+        crate::mem::reserve_guest_range().unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ;
+        let mut m = crate::mem::MEM.lock();
+        let a = m.find_free(crate::mem::MMAP_BASE, crate::mem::PAGE, crate::mem::PAGE, crate::mem::TITLE_END).unwrap();
+        m.map(a, crate::mem::PAGE, crate::mem::VmaKind::Internal, prot, 0, 0, "picked textures test").unwrap();
+        a
+    }
+
+    fn put(a: u64, words: &[u32]) {
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), ::platform::guestspace::host(a) as *mut u32, words.len()) };
+    }
+
+    /// s14 = the material's texture number from the constants at s[8:11]; its T# from the table at
+    /// s[4:7]; a texel of it stored through s[0:3].
+    fn program() -> Vec<u32> {
+        let mut a = Asm::default();
+        a.raw(&[
+            0xf420_0384, 0xfa00_0084, // s_buffer_load_dword s14, s[8:11], 0x84
+            0x8f0d_850e, // s_lshl_b32 s13, s14, 5
+            0xf42c_0502, 0x1a00_0000, // s_buffer_load_dwordx8 s[20:27], s[4:7], s13
+            0xf000_0708, 0x0005_1e26, // image_load v[30:32], v[38:39], s[20:27] dim 2D
+        ]);
+        a.mubuf("buffer_store_dword", 30, 0, 0, Src::I(0), 0, false, false);
+        a.end();
+        a.words()
+    }
+
+    /// Two dispatches' memory: code, constants (page + 0x1000 k), and the table at + 0x3000: none,
+    /// a texture, one of a type but no format, one of a format but no image type, no address.
+    struct Scene {
+        at: u64,
+    }
+
+    impl Scene {
+        fn new() -> Scene {
+            let at = guest();
+            let words = program();
+            put(at, &words);
+            guest_gpu::shader_metadata::register_shader(at, 0, 4 * words.len(), Default::default);
+            let sharp = |base: u64, format: u32, ty: u32| [(base >> 8) as u32, (base >> 40) as u32 | format << 20 | 3 << 30, 15 | 63 << 14, ty << 28 | 0xFAC, 0, 0, 0, 0];
+            let real = sharp(at + 0x2000, 56, 9);
+            for (k, t) in [[0; 8], real, sharp(at + 0x2000, 0, 9), sharp(at + 0x2000, 56, 3), sharp(0, 56, 9)].iter().enumerate() {
+                put(at + 0x3000 + 32 * k as u64, t);
+            }
+            Scene { at }
+        }
+
+        /// The command of the material whose texture is number `k`.
+        fn command(&self, k: u32) -> Cp {
+            let constants = self.at + 0x1000 + 0x100 * k as u64;
+            put(constants + 0x84, &[k]);
+            let mut cp = Cp::new("picked textures", false);
+            for (r, v) in [(0x20C, (self.at >> 8) as u32), (0x20D, (self.at >> 40) as u32), (0x212, crate::gpu::rundispatch::RSRC1_TITLE), (0x213, 12 << 1), (0x207, 64), (0x208, 1), (0x209, 1)] {
+                cp.write_reg(Space::Sh, r, v);
+            }
+            let v = |a: u64, bytes: u32| [a as u32, (a >> 32) as u32, bytes, 3 << 28 | 20 << 12 | 0xFAC];
+            for (n, w) in v(self.at + 0x2800, 1024).into_iter().chain(v(self.at + 0x3000, 1024)).chain(v(constants, 0x100)).enumerate() {
+                cp.write_reg(Space::Sh, 0x240 + n as u32, w);
+            }
+            cp
+        }
+    }
+
+    fn refused() -> u64 {
+        FAIL_AT[2].load(Ordering::Relaxed)
+    }
+
+    /// Each kind of no texture, and a texture between them, as the full path prepares it.
+    #[test]
+    fn a_picked_texture_that_is_none_is_bound_as_the_full_path_binds_it() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = Scene::new();
+        let commands: Vec<Cp> = (0..5).map(|k| scene.command(k)).collect();
+        let prepare = |c: &Cp| shaders::prepare_compute(c, false).unwrap();
+        assert!(tune::set("picked_null", 0));
+        let full: Vec<Prepared> = commands.iter().map(prepare).collect();
+        let image = full[0].tr.plan.resources.iter().position(|r| r.kind == ResKind::Image).expect("a texture");
+        assert!(matches!(full[0].tr.plan.resources[image].dwords[0], Prov::Expr(_)), "picked: {:?}", full[0].tr.plan.resources[image].dwords[0]);
+        let none = |p: &Prepared| matches!(&p.found.resources[image], Resolved::Image(t) if !t.has_address());
+        assert_eq!(full.iter().map(none).collect::<Vec<_>>(), [true, false, true, true, true]);
+        // Without the switch every one that is none is refused, each time.
+        let before = refused();
+        for _ in 0..3 {
+            commands.iter().zip(&full).for_each(|(c, f)| assert!(compare(&prepare(c), f, false)));
+        }
+        let left = refused() - before;
+        assert!(left >= 12, "refused {left}");
+        assert!(tune::set("picked_null", 1));
+        commands.iter().for_each(|c| drop(prepare(c)));
+        let (before, served) = (refused(), STATS[0].load(Ordering::Relaxed));
+        let bound = PICKED[0].load(Ordering::Relaxed);
+        for _ in 0..3 {
+            for (c, f) in commands.iter().zip(&full) {
+                let p = prepare(c);
+                assert!(compare(&p, f, false));
+                assert!(p.tr.spec == f.tr.spec && p.tr.key == f.tr.key);
+                assert_eq!(none(&p), none(f));
+            }
+        }
+        assert_eq!(refused(), before);
+        assert!(PICKED[0].load(Ordering::Relaxed) >= bound + 12 && picked_line().starts_with("picked textures"));
+        assert!(STATS[0].load(Ordering::Relaxed) >= served + 15, "the short way did not serve them");
+        // The descriptor at its place changes: the next preparation has the texture.
+        let real: Vec<u32> = (0..8).map(|k| unsafe { *(::platform::guestspace::host(scene.at + 0x3000 + 32 + 4 * k) as *const u32) }).collect();
+        put(scene.at + 0x3000, &real);
+        assert!(!none(&prepare(&commands[0])));
+        assert!(tune::set("picked_null", 1));
+    }
+
+    /// A picked texture that is none by the full path (0) and the short way (1), 24 pairs by turns:
+    /// `<test binary> race_picked_null --ignored --nocapture --test-threads 1`.
+    #[test]
+    #[ignore = "a race: processor time only"]
+    fn race_picked_null() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = Scene::new();
+        const N: usize = 4000;
+        // (Number 0 is none; 1 is a texture, which the switch must not touch.)
+        for (what, k) in [("none", 0), ("a texture", 1)] {
+            let cp = scene.command(k);
+            let time = |on: u64| {
+                assert!(tune::set("picked_null", on));
+                (0..50).for_each(|_| drop(std::hint::black_box(shaders::prepare_compute(&cp, false))));
+                let t = std::time::Instant::now();
+                (0..N).for_each(|_| drop(std::hint::black_box(shaders::prepare_compute(&cp, false))));
+                t.elapsed().as_nanos() as f64 / N as f64
+            };
+            let mut pairs: Vec<[f64; 2]> = Vec::new();
+            for k in 0..24 {
+                let mut p = [0.0; 2];
+                for on in if k % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    p[on] = time(on as u64);
+                }
+                pairs.push(p);
+            }
+            let mid = |k: usize| {
+                let mut v: Vec<f64> = pairs.iter().map(|p| p[k]).collect();
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            println!("PICKED RACE, {what}: off {:.0} ns, on {:.0} ns, on faster in {} of 24", mid(0), mid(1), pairs.iter().filter(|p| p[1] < p[0]).count());
+        }
+        assert!(tune::set("picked_null", 1));
     }
 }

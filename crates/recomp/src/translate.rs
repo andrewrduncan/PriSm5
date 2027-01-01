@@ -1291,4 +1291,20 @@ mod tests {
         }
         assert_eq!(t.code[at(6)], 0x5400_0000 | 1 << 5 | Cond::Ne as u32);
     }
+
+    /// AVX-512 instructions trap, as on the console's processor, and what is around them is
+    /// translated (Assassin's Creed Black Flag's libaegir_f.prx has some).
+    #[test]
+    fn avx512_instructions_trap() {
+        // vpmovzxbw zmm1, ymm2 ; vaddps xmm17, xmm2, xmm3 ; ret
+        let bytes = vec![0x62, 0xf2, 0x7d, 0x48, 0x30, 0xca, 0x62, 0xe1, 0x6c, 0x08, 0x58, 0xcb, 0xc3];
+        let len = bytes.len() as u64;
+        let img = Image { bytes, code: (0, len), entry: 0, eh_frame_hdr: None, writable: Vec::new(), relocs: Vec::new(), symbols: Vec::new(), init: Vec::new(), function_list: Some(vec![(0, len)]) };
+        let t = translate(&img).unwrap();
+        for g in [0, 6] {
+            let w = t.pcmap.iter().find(|x| x.1 as u64 == g).unwrap().0 as usize;
+            assert_eq!(t.code[w], 0, "at {g:#x}");
+        }
+        assert_eq!(t.stats.untranslated.values().map(|x| x.0).sum::<usize>(), 2, "{:?}", t.stats.untranslated);
+    }
 }

@@ -705,6 +705,10 @@ impl Backend for Metal {
             rdna::translate::set_loop_limit(n);
             crate::info!("gpu: loop watchdog limit {n} blocks per invocation (DS_LOOP_LIMIT)");
         }
+        // (Metal has no buffer robustness: a store past a buffer's range lands in whatever memory of
+        // the title follows it, where the console drops it. Black Flag's vertex data went over its
+        // sound engine's objects and its command buffers. `DS_SOFT_BOUNDS=0`: unchecked.)
+        rdna::translate::SOFT_BOUNDS.store(std::env::var("DS_SOFT_BOUNDS").ok().as_deref() != Some("0"), std::sync::atomic::Ordering::Relaxed);
         rdna::translate::set_native_f16(true);
         crate::info!("metal: f16 conversions native: {}", rdna::translate::native_f16());
         // (Barriers cost an Apple GPU more than others: `rdna::lanespill`.)

@@ -18,6 +18,9 @@ const PV_REF: &[u8] = include_bytes!("pv_ref.spv");
 const PV_MESH: &[u8] = include_bytes!("pv_mesh.spv");
 /// `corners.frag` (spirv-opt --inline-entry-points-exhaustive --eliminate-dead-functions).
 const PV_CORNERS: &[u8] = include_bytes!("pv_corners.spv");
+const CUT_VS: &[u8] = include_bytes!("cut_vs.spv");
+const CUT_FS: &[u8] = include_bytes!("cut_fs.spv");
+const CUT_COLOUR_FS: &[u8] = include_bytes!("cut_colour_fs.spv");
 const CLIP_VS: &[u8] = include_bytes!("clip_vs.spv");
 
 fn words(b: &[u8]) -> Vec<u32> {
@@ -98,6 +101,11 @@ fn no_blend() -> BlendState {
 }
 
 fn gfx(stages: &[(StageKind, &[u32])], colors: &[Format], blend: &[BlendState], depth: Format, bindings: &[BindingDesc], push: u32) -> Built<Pipeline, PipelineLayout, BindLayout> {
+    gfx_that(None, stages, colors, blend, depth, bindings, push)
+}
+
+/// `gfx`, told whether the title's own programs write memory (`GfxBuild::writes`).
+fn gfx_that(writes: Option<[bool; 2]>, stages: &[(StageKind, &[u32])], colors: &[Format], blend: &[BlendState], depth: Format, bindings: &[BindingDesc], push: u32) -> Built<Pipeline, PipelineLayout, BindLayout> {
     let st: Vec<GfxStage> = stages.iter().map(|(k, w)| GfxStage { kind: *k, spirv: w, name: format!("{k:?}") }).collect();
     let pc = [PushRange { stages: ShaderStages::VERTEX | ShaderStages::FRAGMENT, offset: 0, size: push }];
     M::build_graphics(&GfxBuild {
@@ -112,7 +120,7 @@ fn gfx(stages: &[(StageKind, &[u32])], colors: &[Format], blend: &[BlendState], 
         blend,
         depth,
         cache_key: 0,
-        code_fingerprint: 0, writes: None,
+        code_fingerprint: 0, writes,
         describe: &|| "test pipeline".into(),
     })
     .unwrap_or_else(|e| panic!("{e}"))
@@ -610,6 +618,74 @@ fn per_vertex_values_read_back_from_the_geometry_stage() {
     }
     assert!(!is_rect_list(&rdna::translate::gs::bary_gs(1, 1, &BaryIo { per_vertex: vec![], bary: [2, 3] }, false)).unwrap());
     assert!(is_rect_list(&rdna::translate::gs::rect_list_gs(1, 1)).unwrap());
+}
+
+/// A pass that tests depth EQUAL finds every pixel of a depth pass whose pixel program cuts holes and
+/// has notes for the emulator, and the notes still come (`notes`): with them in the program itself
+/// some 2% of the pixels are lost on an M4 Max, their depth one last bit off.
+#[test]
+fn a_depth_pass_with_notes_leaves_the_depth_an_equal_test_finds() {
+    let (w, h) = (640, 360);
+    let (vs, cut, colour) = (words(CUT_VS), words(CUT_FS), words(CUT_COLOUR_FS));
+    let bindings = [BindingDesc { binding: 0, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::FRAGMENT }];
+    let (cf, df) = ([Format::R8G8B8A8_UNORM], Format::D32_SFLOAT);
+    let first = [BlendState { write_mask: 0, ..no_blend() }];
+    let run = |writes| {
+        let depth_only = gfx_that(writes, &[(StageKind::Vertex, &vs), (StageKind::Fragment, &cut)], &cf, &first, df, &bindings, 0);
+        let equal = gfx_that(Some([false; 2]), &[(StageKind::Vertex, &vs), (StageKind::Fragment, &colour)], &cf, &[no_blend()], df, &bindings, 0);
+        let (color, depth) = (target(cf[0], w, h), target(df, w, h));
+        let notes = host(16);
+        put(&notes, 0, &[0u32; 4]);
+        let (mut cb, mut db) = (None, None);
+        one_shot(|c| {
+            color_pass(c, &color, [0.0; 4], Some((&depth, 0.0, 0)));
+            M::set_viewport(c, Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 });
+            M::set_scissor(c, Rect { x: 0, y: 0, width: w, height: h });
+            M::set_topology(c, Topology::TriangleList);
+            M::set_depth_test(c, true);
+            for (p, write, op) in [(&depth_only, true, CompareOp::GreaterOrEqual), (&equal, false, CompareOp::Equal)] {
+                M::bind_pipeline(c, BindPoint::Graphics, p.pipeline);
+                M::push_bindings(c, BindPoint::Graphics, p.layout, &[(0, DescKind::StorageBuffer, M::buffer_range(notes.buffer, 0, notes.size))], &[]);
+                M::set_depth_write(c, write);
+                M::set_depth_compare(c, op);
+                M::draw(c, 64 * 64 * 6, 1, 0, 0);
+            }
+            M::end_rendering(c);
+            cb = Some(color.read_back(c, Aspects::COLOR, 4));
+            db = Some(depth.read_back(c, Aspects::DEPTH, 4));
+        });
+        let (c, d) = (read::<u8>(&cb.unwrap()), read::<f32>(&db.unwrap()));
+        let covered = d.iter().filter(|d| **d != 0.0).count();
+        let lost = d.iter().zip(c.chunks(4)).filter(|(d, c)| **d != 0.0 && c[0] == 0).count();
+        (covered, lost, read::<u32>(&notes)[0])
+    };
+    // (Whose writes they are is not known: they stay.)
+    let (covered, lost, _) = run(None);
+    println!("notes in the depth pass's program: {lost} of {covered} pixels lost");
+    let (apart, lost, notes) = run(Some([false; 2]));
+    println!("notes apart: {lost} of {apart} pixels lost, {notes} notes");
+    assert_eq!(apart, covered, "the same holes");
+    assert!(covered > 100_000, "{covered} pixels drawn");
+    assert_eq!(lost, 0, "of {covered} pixels");
+    assert!(notes > 50_000, "{notes} notes");
+}
+
+/// A mesh stage made from a vertex stage keeps the mark that has Metal compute its positions as the
+/// vertex stage's: a pass that tests depth EQUAL draws with one over a depth pass drawn with the
+/// other.
+#[test]
+fn a_mesh_stage_marks_its_positions_invariant() {
+    let (vs, meshfs) = (words(PV_VS), words(PV_MESH));
+    let io = BaryIo { per_vertex: vec![(1, [20, 21])], bary: [24, 25] };
+    let ps_in_mask = super::locations(&meshfs, StorageClass::Input).unwrap();
+    let gs = rdna::translate::gs::bary_gs(0b111, ps_in_mask, &io, false);
+    let (io, batch) = super::bary_io(&gs).unwrap();
+    let (_, vl, _) = super::shader::reflect(&vs).unwrap();
+    let spec = rdna::translate::mesh::MeshSpec { io: &io, ps_in_mask, batch, draw_binding: vl.slots.last().map_or(0, |s| s.binding + 1) };
+    let mesh = rdna::translate::mesh::vertex_to_mesh(&vs, &spec).unwrap();
+    let source = super::msl(&mesh).unwrap().source;
+    let marks: Vec<&str> = source.lines().filter(|l| l.contains("[[position")).collect();
+    assert!(source.contains(super::super::POSITION_INVARIANT), "positions: {marks:?}");
 }
 
 /// The per-vertex route (mesh pipeline from the vertex stage and the generated geometry stage)

@@ -623,6 +623,15 @@ pub fn culls_primitives(code: &[crate::Inst]) -> bool {
     makes_primitives(code) && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("ds_write"))) && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("ds_read")))
 }
 
+/// Whether an NGG program reads a lane mask as a value: it counts or ranks its wave's lanes (its
+/// visible triangles) by a compare's bits to size its output. Each lane by itself sees only its
+/// own bit there and counts one at most, so such a program needs its waves whole
+/// (`Spec::wave_sg64`, `Spec::pair_waves`). Assassin's Creed Black Flag's cluster programs declared
+/// a handful of triangles for up to 256: hulls, decks and masts were missing.
+pub fn counts_lanes(code: &[crate::Inst], wave64: bool) -> bool {
+    makes_primitives(code) && crate::wavemask::reads_mask_values_except(code, wave64, &crate::HashSet::default())
+}
+
 /// The compute RSRC2 LDS field (`Spec::cs_rsrc2`) of an NGG program's SPI_SHADER_PGM_RSRC2_GS
 /// (LDS_SIZE in [26:19], 128-dword units as compute's [23:15]).
 pub fn ngg_rsrc2(gs_rsrc2: u32) -> u32 {

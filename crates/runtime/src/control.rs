@@ -89,13 +89,40 @@ pub fn run_line(line: &str) -> Result<Vec<String>, (String, Vec<String>)> {
 pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "aliases", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
-    "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
+    "cam", "wshot", "window", "fscan", "find32", "scan32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "treecheck", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "findsize", "setsize", "frametimes", "gputimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "tsrswap", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
-    "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
+    "imgprobe", "skiprw", "memsave", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "memscan", "panel", "fds", "peek", "quit",
 ];
+
+/// `memsave`: guest memory [a, a+n) to the run directory, 64 KiB at a time (holes in the file where
+/// nothing is mapped).
+fn save_memory(a: u64, n: u64) -> Result<(), String> {
+    use std::io::{Seek, Write};
+    const STEP: u64 = 64 << 10;
+    let dir = crate::run_dir().ok_or("no run directory")?;
+    let path = dir.join(format!("mem-{a:x}.bin"));
+    let mut out = std::io::BufWriter::with_capacity(4 << 20, std::fs::File::create(&path).map_err(|e| e.to_string())?);
+    let (mut at, mut holes) = (a, 0);
+    let end = a.checked_add(n).ok_or("the range wraps")?;
+    while at < end {
+        let k = STEP.min(end - at);
+        if gpu::cp::guest_readable(at, k) {
+            let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(at) as *const u8, k as usize) };
+            out.write_all(bytes).map_err(|e| e.to_string())?;
+        } else {
+            holes += k;
+            out.seek(std::io::SeekFrom::Current(k as i64)).map_err(|e| e.to_string())?;
+        }
+        at += k;
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    out.get_ref().set_len(n).map_err(|e| e.to_string())?;
+    info!("memsave: {a:#x}+{n:#x} saved, {holes:#x} of it not mapped");
+    Ok(())
+}
 
 fn dispatch(line: &str, flip: u64) -> Result<(), String> {
     let mut parts = line.split_whitespace();
@@ -296,11 +323,15 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 Ok(())
             }
             "eqbias" => {
-                // Diagnosis of EQUAL depth tests: `eqbias <units>|always|off`.
+                // Diagnosis of EQUAL depth tests: `eqbias <units>|=<units>|always|write|off`.
                 let v = match parts.next().unwrap_or("off") {
                     "off" => None,
                     "always" => Some(f32::INFINITY),
-                    x => x.parse().ok(),
+                    "write" => Some(f32::NEG_INFINITY),
+                    x => match x.strip_prefix('=') {
+                        Some(n) => n.parse::<f32>().ok().map(|n| n + gpu::exec::EQUAL_SHIFT),
+                        None => x.parse().ok(),
+                    },
                 };
                 gpu::exec::set_equal_bias(v);
                 Ok(())
@@ -476,6 +507,53 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     _ => Err("usage: poke <hex 8-byte aligned address> <hex u64> [<hex mask>]".into()),
                 }
             }
+            #[cfg(unix)]
+            "scan32" => {
+                // Debug: `scan32 <word> [<word>...]`: guest memory holding that run of 32-bit words
+                // (hex, `?` any, `f<value>` a float) at a 4-byte aligned address (first 64 hits).
+                // Reads resident pages only, unlike `find32`: none is brought in (what was paged out is counted).
+                // (Protection 2 is the console's "read and write": a title's heap may have only that.)
+                let want: Option<Vec<Option<u32>>> = parts
+                    .by_ref()
+                    .map(|t| match t.strip_prefix('f').filter(|_| t.contains('.')) {
+                        Some(v) => v.parse::<f32>().ok().map(|v| Some(v.to_bits())),
+                        None if t == "?" => Some(None),
+                        None => u32::from_str_radix(t.trim_start_matches("0x"), 16).ok().map(Some),
+                    })
+                    .collect();
+                match want.filter(|w| w.first().is_some_and(|f| f.is_some())) {
+                    None => Err("usage: scan32 <hex | f<value with a point> | ?>... (the first not ?)".into()),
+                    Some(want) => {
+                        let spans: Vec<(u64, u64, String)> = mem::MEM.lock().vmas.values().filter(|m| m.kind != mem::VmaKind::Reserved && m.prot & 3 != 0).map(|m| (m.start, m.end(), m.name.clone())).collect();
+                        let (t0, page, first) = (Instant::now(), 16384u64, want[0].unwrap());
+                        let (mut hits, mut read, mut out) = (Vec::new(), 0u64, 0u64);
+                        let mut held = [0u8; 4];
+                        for (lo, hi, name) in &spans {
+                            let mut a = *lo & !(page - 1);
+                            while a < *hi && hits.len() < 64 {
+                                let p = ::platform::guestspace::host(a) as *const u8;
+                                let known = unsafe { libc::mincore(p as *mut libc::c_void, page as usize, held.as_mut_ptr() as *mut _) } == 0;
+                                if known && held[0] & 1 != 0 {
+                                    read += page;
+                                    let (from, to) = (a.max(*lo), (a + page).min(*hi));
+                                    // (A run that crosses into the next page is not looked for.)
+                                    let w = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(from) as *const u32, ((to - from) / 4) as usize) };
+                                    for (k, run) in w.windows(want.len()).enumerate() {
+                                        if run[0] == first && run.iter().zip(&want).all(|(x, y)| y.is_none_or(|y| y == *x)) {
+                                            hits.push(format!("{:#x} ({name})", from + 4 * k as u64));
+                                        }
+                                    }
+                                }
+                                // (macOS: MINCORE_PAGED_OUT.)
+                                out += if cfg!(target_os = "macos") && known && held[0] & 0x21 == 0x20 { page } else { 0 };
+                                a += page;
+                            }
+                        }
+                        info!("scan32: {} hit(s), {} MiB read, {} MiB paged out ({} ms): {}", hits.len(), read >> 20, out >> 20, t0.elapsed().as_millis(), hits.join(", "));
+                        Ok(())
+                    }
+                }
+            }
             "findstr" => {
                 // Debug: `findstr <text>`: readable guest memory holding the text, one or two
                 // bytes a letter (first 64 hits; the rest of the line is the text), each with
@@ -557,7 +635,27 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     crate::platform::signals::arm_watch_all(&addrs, on).map(|n| info!("control: watch: {n} watchpoint(s) armed on every thread"))
                 }
             }
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            "watch" => {
+                // Debug: `watch <hex address>[,<hex address>...] [=<hex value>]` (up to 4): the guest code that
+                // stores to them (that 32-bit value only), sampled; `watch off` ends it and logs each writer.
+                use crate::platform::signals::watch_macos;
+                let hex = |a: &str| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok();
+                match parts.next().unwrap_or("") {
+                    "off" => {
+                        let l = watch_macos::off();
+                        info!("control: watch: {} writer(s)", l.len());
+                        l.iter().for_each(|w| info!("control: watch: {w}"));
+                        Ok(())
+                    }
+                    list => {
+                        let addrs: Vec<u64> = list.split(',').filter_map(hex).collect();
+                        let only = parts.next().and_then(|v| hex(v.trim_start_matches('='))).map(|v| v as u32);
+                        watch_macos::arm(&addrs, only).map(|n| info!("control: watch: armed on {n} thread(s)"))
+                    }
+                }
+            }
+            #[cfg(not(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
             "watch" => Err("hardware watchpoints need Windows or Linux".into()),
             #[cfg(windows)]
             "watch" => {
@@ -615,19 +713,28 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 let rest = line.trim_start().strip_prefix("probe").unwrap_or("").trim();
                 gpu::shaders::set_probe(rest)
             }
+            "memsave" => {
+                // Diagnosis: `memsave <hex address> <hex length>`: that guest range as
+                // `mem-<address>.bin` in the run directory, zeros where nothing is mapped (counted).
+                let mut hex = || parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
+                match (hex(), hex()) {
+                    (Some(a), Some(n)) if n > 0 && n <= 4 << 30 => save_memory(a, n),
+                    _ => Err("usage: memsave <hex address> <hex length, at most 100000000>".into()),
+                }
+            }
             "treecheck" => {
                 // Diagnosis: the ray tracing trees a program's next dispatch traces (`gpu::treecheck`).
                 gpu::treecheck::ask(parts.next().unwrap_or(""))
             }
             "csdump" => {
-                // Diagnosis: `csdump <hex compute shader address>`: its next dispatch writes
-                // its buffer resources' guest memory to the run directory.
+                // Diagnosis: `csdump <hex compute shader address> [<n>]`: its next n dispatches write
+                // their buffer resources' guest memory to the run directory.
                 match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
                     Some(a) => {
-                        gpu::exec::request_cs_dump(a);
+                        gpu::exec::request_cs_dump(a, parts.next().and_then(|n| n.parse().ok()).unwrap_or(1));
                         Ok(())
                     }
-                    None => Err("usage: csdump <hex address>".into()),
+                    None => Err("usage: csdump <hex address> [<dispatches>]".into()),
                 }
             }
             "skipcs" => {
@@ -802,6 +909,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // The status report without stacks (GPU, image cache with its
                 // upload breakdown, audio, file traffic).
                 info!("status at flip {flip}:\n{}{}", thread_summary(), hle::libs::agc_cmd::emit_status());
+                info!("{}", gpu::shaders::picked_line());
                 Ok(())
             }
             "waits" => {
@@ -1010,7 +1118,11 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             "gputimes" => {
                 // `gputimes on`, `gputimes off`: the GPU's time by shader between the two, a table in
                 // the run's directory (`gpu::exec::gpu_times`).
-                if let Some(t) = gpu::exec::gpu_times(parts.next() != Some("off")) {
+                // (The first line with the size the scene was drawn at meanwhile.)
+                let on = parts.next() != Some("off");
+                let sizes = gpu::present::scene_sizes(on);
+                if let Some(t) = gpu::exec::gpu_times(on) {
+                    let t = t.replacen('\n', &format!("; {sizes}\n"), 1);
                     info!("gpu times at flip {flip}: {}", t.lines().next().unwrap_or(""));
                     if let Some(d) = crate::run_dir() {
                         let _ = std::fs::write(d.join("gputimes.txt"), t);

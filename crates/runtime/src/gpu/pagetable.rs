@@ -2520,6 +2520,8 @@ pub fn status() -> String {
         super::fe2::SHARED_CHECKS[1].load(Ordering::Relaxed),
         super::fe2::SHARED_CHECKS[2].load(Ordering::Relaxed) / 1000
     );
+    let again = &super::exec::MAPPED_AGAIN;
+    let stale = format!("{stale}; memory programs read mapped again: {} windows imported at once, {} failed", again[0].load(Ordering::Relaxed), again[1].load(Ordering::Relaxed));
     let own = match OWN_STATS[0].load(Ordering::Relaxed) {
         0 => String::new(),
         n => format!(
