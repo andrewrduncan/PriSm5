@@ -261,17 +261,21 @@ mod tests {
             let _:Result<(),String>=build(0x77,||{crate::platform::signals::end_compiles(0);unsafe{libc::_exit(101)}});
         }
         let (tx,rx)=std::sync::mpsc::channel();
-        let worker_term=how=="worker term";
-        std::thread::spawn(move||{
+        let worker=std::thread::spawn(move||{
             // (Finished before the other begins: an end does not touch it.)
             build(0x78,||Ok(())).unwrap();
             build(0x77,||->Result<(),String>{
-                if worker_term {unsafe {libc::raise(libc::SIGTERM);}}
                 tx.send(()).unwrap();std::thread::sleep(std::time::Duration::from_secs(60));Ok(())
             })
         });
         rx.recv().unwrap();
         match how.as_str() {
+            "worker term"=>{
+                use std::os::unix::thread::JoinHandleExt;
+                // External sender, signal delivered on the innocent compiling thread.
+                assert_eq!(unsafe{libc::pthread_kill(worker.as_pthread_t(),libc::SIGTERM)},0);
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
             "quit after compact"=>{
                 let p=path.join("built-ahead.txt");
                 let mut f=std::fs::OpenOptions::new().append(true).open(&p).unwrap();
