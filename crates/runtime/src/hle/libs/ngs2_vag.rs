@@ -85,9 +85,9 @@ pub fn parse(d: &[u8]) -> Option<File> {
     let (mut units, mut start, mut loops) = (0u32, 0u32, None);
     for turn in body.chunks_exact(UNIT * channels) {
         let flags = turn[1] & 15;
-        // (A file's filler after its sound is marked 7 too, all its bytes alike, 0x77 or 0, in every
-        // channel. Any other unit marked 7 is a loop of itself and plays.)
-        let filler = |u: &[u8]| u[2..] == [0x77; UNIT - 2] || u[2..] == [0; UNIT - 2];
+        // (A file's filler after its sound is marked 7 too: predictor and shift 0, all its data
+        // alike, 0x77 or 0, in every channel. Any other unit marked 7 is a loop of itself and plays.)
+        let filler = |u: &[u8]| (u[0], u[1] & 0xF0) == (0, 0) && (u[2..] == [0x77; UNIT - 2] || u[2..] == [0; UNIT - 2]);
         if flags == 7 && units > 0 && turn.chunks_exact(UNIT).all(filler) {
             break;
         }
@@ -204,6 +204,15 @@ pub mod tests {
         let mut filler = [0x77; UNIT];
         (filler[0], filler[1]) = (0, 7);
         assert_eq!((of(&[unit(0), filler]).units, of(&[unit(0), filler]).loops), (1, None));
+        // The same data under another shift, or no errors under a predictor that carries the sound
+        // on: samples.
+        let mut quiet = filler;
+        quiet[0] = 4;
+        let mut ringing = [0; UNIT];
+        (ringing[0], ringing[1]) = (1 << 4, 7);
+        for u in [quiet, ringing] {
+            assert_eq!((of(&[unit(0), u]).units, of(&[unit(0), u]).loops), (2, Some((1, 2))));
+        }
         // (Of two channels one may be silent in it: then it plays.)
         let both = |right: [u8; UNIT]| parse(&file(0x0002_0001, 2, 48_000, &[unit(0), unit(0), unit(7), right].concat())).unwrap();
         assert_eq!((both(sound).units, both(sound).loops, both(unit(7)).units), (2, Some((1, 2)), 1));
