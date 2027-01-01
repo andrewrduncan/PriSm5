@@ -3396,7 +3396,7 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
                 let mem = match alloc_block_now(m) {
                     Err(e) if !marks => {
                         if g.free.free_pages()[1] == 0 {
-                            let mem = alloc_system_block(m).ok_or(e)?;
+                            let mem = alloc_system_block(m).ok_or_else(|| format!("{e}; {}", super::vk::system_no()))?;
                             g.add_system(mem, m.page);
                         }
                         *alloc_ns += ta.elapsed().as_nanos() as u64;

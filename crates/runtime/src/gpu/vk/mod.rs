@@ -3162,6 +3162,25 @@ pub fn system_refusing(size: u64) -> bool {
     system_refusing_of(size, false)
 }
 
+/// Why the PC's memory was last refused to a page of the mirror, which a shader then reads as
+/// zeros (`resident::back_in`): named in that report.
+static SYSTEM_NO: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
+
+fn note_system_no(mirror: bool, which: &str, used: u64, of: u64, size: u64) {
+    if mirror {
+        *SYSTEM_NO.lock() = system_no_text(which, used, of, size, gate_clock_ms());
+    }
+}
+
+fn system_no_text(which: &str, used: u64, of: u64, size: u64, at: u64) -> String {
+    format!("the PC's memory said no for {which}: {} of {} MiB, {} asked, at {at} ms", used >> 20, of >> 20, size >> 20)
+}
+
+/// The last such refusal, and how long ago it was asked (within `GATE_MS` nobody asks again).
+pub fn system_no() -> String {
+    format!("{}; now {} ms", SYSTEM_NO.lock(), gate_clock_ms())
+}
+
 /// The same, of the mirror's blocks where `mirror`.
 fn system_refusing_of(size: u64, mirror: bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -3577,6 +3596,7 @@ impl Ctx {
         }
         if SYSTEM_COUNT.load(Relaxed) >= system_count_limit() {
             SYSTEM_STATS[2].fetch_add(1, Relaxed);
+            note_system_no(mirror, "the number of allocations", 0, 0, size);
             return None;
         }
         let held = SYSTEM_STATS[0].load(Relaxed);
@@ -3584,6 +3604,7 @@ impl Ctx {
         if limit::now() != 0 && !limit::system_takes(class, held, size, free_at_start(), SYSTEM_CAP, super::exec::commit_left().map(|c| c.0)) {
             room = false;
             SYSTEM_FULL_MS.store(gate_clock_ms(), Relaxed);
+            note_system_no(mirror, "the fallback's own cap", held, SYSTEM_CAP, size);
         }
         // (`heap_budgets`: on Linux with what other processes hold of the GTT, which the driver's
         // budget leaves out. The spare is asked of the heap itself; of `combined`'s rest only that
@@ -3592,9 +3613,15 @@ impl Ctx {
         if let Some((dev, host, sizes, granted)) = if room { self.heap_budgets() } else { None } {
             if let Some((used, budget)) = host {
                 room = used + size + SYSTEM_SPARE.max(budget / 8) <= budget;
+                if !room {
+                    note_system_no(mirror, "the host heap's spare", used, budget, size);
+                }
             }
             if let Some((used, rest)) = self.combined(dev, host, sizes, granted).1 {
-                room = room && used + size <= rest;
+                if room && used + size > rest {
+                    room = false;
+                    note_system_no(mirror, "both heaps' margin", used, rest, size);
+                }
             }
         }
         if !room {
@@ -3618,6 +3645,7 @@ impl Ctx {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| crate::warn!("gpu: system memory for want of video memory failed ({size} bytes, memory type {ty}): {e}"));
                 system_refused(size, mirror);
+                note_system_no(mirror, "the driver", 0, 0, size);
                 None
             }
         }
