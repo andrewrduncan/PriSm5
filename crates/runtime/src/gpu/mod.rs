@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 349] = [
+    static ALL: [Tunable; 350] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -407,6 +407,7 @@ pub mod tune {
         Tunable { name: "first_sample", env: "DS_FIRST_SAMPLE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "picked_null", env: "DS_PICKED_NULL", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_feeds", env: "DS_FIRST_FEEDS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "whole_arrays", env: "DS_WHOLE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1971,6 +1972,15 @@ pub mod tune {
     const STENCIL_SIDES: usize = 343;
     const PICKED_NULL: usize = 347;
     const FIRST_FEEDS: usize = 348;
+    const WHOLE_ARRAYS: usize = 349;
+
+    /// The first use of an array as a whole finds the layers the GPU wrote through a smaller view
+    /// (`Images::first_whole`). 0: they join at the second use, and the first reads guest memory's
+    /// bytes in their place. Live.
+    #[inline]
+    pub fn whole_arrays() -> bool {
+        get(WHOLE_ARRAYS) != 0
+    }
 
     /// The first store of GPU work through a view of a depth or stencil plane finds the surface's
     /// contents in it too (`Images::depth_first_feed`). 0: that view starts out as guest memory has
@@ -2421,6 +2431,7 @@ pub mod tune {
         assert_eq!(ALL[STENCIL_SIDES].name, "stencil_sides");
         assert_eq!(ALL[PICKED_NULL].name, "picked_null");
         assert_eq!(ALL[FIRST_FEEDS].name, "first_feeds");
+        assert_eq!(ALL[WHOLE_ARRAYS].name, "whole_arrays");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

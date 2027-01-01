@@ -1753,6 +1753,8 @@ struct Tls {
     targets: HashMap<SurfaceKey, Target>,
     grows: HashMap<(u64, u32, u32, i32, u32), Option<ImageKey>>,
     merges: HashMap<ImageKey, Option<ImageKey>>,
+    /// `color_before_whole`'s answers.
+    firsts: HashMap<ImageKey, Option<ImageKey>>,
     /// Of the published GPU-written bases (`GPU_BASES_GEN`, kept in `gpu_base_gen`).
     gpu_base: HashMap<u64, bool>,
     gpu_base_gen: u64,
@@ -1783,6 +1785,7 @@ fn tls<R>(f: impl FnOnce(&mut Tls) -> R) -> R {
             t.targets.clear();
             t.grows.clear();
             t.merges.clear();
+            t.firsts.clear();
             t.depth_feed.clear();
         }
         f(&mut t)
@@ -2965,6 +2968,21 @@ pub fn color_to_merge(key: &ImageKey) -> Option<ImageKey> {
     r
 }
 
+/// `Images::color_before_whole`, from this thread's memo when it holds.
+pub fn color_before_whole(key: &ImageKey) -> Option<ImageKey> {
+    if let Some(r) = tls(|m| m.firsts.get(key).copied()) {
+        return r;
+    }
+    let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let r = with(|im| im.color_before_whole(key));
+    tls(|m| {
+        if m.lookup_gen == g {
+            m.firsts.insert(*key, r);
+        }
+    });
+    r
+}
+
 /// `Images::depth_view`, from this thread's memo when it holds.
 pub fn depth_view(t: &Tsharp) -> bool {
     match key_hit(t, false) {
@@ -3324,6 +3342,10 @@ pub fn depth_copies_possible(keys: &[ImageKey]) -> bool {
     });
     flags.iter().any(|&f| f)
 }
+
+/// Arrays whose image was made with the layers drawn before, at their first use as a whole
+/// (`Images::first_whole`).
+pub static ARRAYS_FIRST_WHOLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Views of depth and stencil planes given the surface's contents before the first store through
 /// them (`Images::make_first_feed`).
@@ -18480,6 +18502,52 @@ impl Images {
                 _ => k.format == key.format,
             }
         })).copied().max_by_key(|k| k.layers)
+    }
+
+    /// The image `color_to_merge` would name for `key` if the whole array had one: layers drawn or
+    /// stored through a smaller view, at the first use of all of them. The image made for that use
+    /// came from guest memory alone, and the drawn layers joined it at the second: the first
+    /// reader saw none of them (Ghost of Yotei's ten light masks after each change of the render
+    /// size: for one frame no fire lit the ground of the tiles its first lighting pass draws).
+    /// None for layers memory has newer bytes for.
+    pub fn color_before_whole(&self, key: &ImageKey) -> Option<ImageKey> {
+        if key.ty3d || key.layers <= 1 || !Self::depth_family(key.format).is_empty() {
+            return None;
+        }
+        let same = |k: &ImageKey| k.width == key.width && k.height == key.height && !k.ty3d && view_compatible(k.format, key.format) && k.levels == key.levels && k.cube == key.cube && k.samples == key.samples;
+        let at = self.by_base.get(&key.base)?;
+        if at.iter().any(|k| same(k) && k.layers >= key.layers) {
+            return None;
+        }
+        at.iter().filter(|k| same(k) && self.map.get(k).is_some_and(|i| i.gpu_written && !i.overwritten)).copied().max_by_key(|k| k.layers)
+    }
+
+    /// Whether `first_whole` can make the image of all layers `t` names and put `old`'s into it:
+    /// known tiling alike (`color_to_merge`'s rule), and guest memory there to load.
+    pub fn first_whole_possible(&self, t: &Tsharp, old: &ImageKey) -> bool {
+        let Some(key) = Self::key_of(t) else { return false };
+        let alike = match self.map.get(old).map(|i| i.layout) {
+            Some(Some(l)) => l.sw_mode == t.sw_mode,
+            Some(None) => old.format == key.format,
+            None => false,
+        };
+        alike && !self.overwrites_pending(&[*old]) && guest_mapped(&key, t)
+    }
+
+    /// Makes the image of all layers `t` names, from guest memory, with the layers `old` holds in
+    /// it (`color_before_whole`). The caller has completed the work that used `old`.
+    pub fn first_whole(&mut self, t: &Tsharp, old: ImageKey, frame: u64) -> Result<(), String> {
+        // (Uploaded here, not left to a thread: `old`'s layers go over it.)
+        let defer = REFRESH_DEFER.with(|d| d.replace(false));
+        let into = self.image_for(t, frame, false, LookupMode::Real);
+        REFRESH_DEFER.with(|d| d.set(defer));
+        let into = into?;
+        if self.refreshing.contains_key(&into) || self.color_to_merge(&into) != Some(old) {
+            return Err(format!("no image of {} layers to join", t.depth));
+        }
+        self.merge_layers(old, into)?;
+        ARRAYS_FIRST_WHOLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// The array `old` with the layers a store through `t` names (`store_to_grow`): a new image
