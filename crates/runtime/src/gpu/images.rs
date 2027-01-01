@@ -30479,8 +30479,22 @@ mod promote_tests {
             let was = super::super::tune::room_moves();
             assert!(super::super::tune::set("room_moves", 0) && !wants_room_moves(), "off");
             assert!(super::super::tune::set("room_moves", 16));
-            ROOM_NEXT_MS.store(0, SeqCst);
-            assert!(wants_room_moves(), "in use, and a slab has room");
+            // (It looks only while nobody holds the images, and a helper thread may just do so: then it
+            // has not put the next look off, and is asked again. An answer of no stays a fault.)
+            let mut busy = 0;
+            let wants = loop {
+                ROOM_NEXT_MS.store(0, SeqCst);
+                if wants_room_moves() {
+                    break true;
+                }
+                if ROOM_NEXT_MS.load(SeqCst) != 0 || busy == 1000 {
+                    break false;
+                }
+                busy += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            println!("room moves: the images were held {busy} times");
+            assert!(wants, "in use, and a slab has room (held {busy} times)");
             let moved = ROOM_MOVED[0].load(SeqCst);
             move_into_room();
             assert_eq!(ROOM_MOVED[0].load(SeqCst), moved + 1);
