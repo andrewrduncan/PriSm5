@@ -1271,6 +1271,48 @@ pub fn cond_broadcast(c: *mut u64) -> i32 {
 }
 
 #[cfg(test)]
+mod spin_wait_review_tests {
+    use super::*;
+
+    #[test]
+    fn spin_wait_review_a_satisfied_zero_request_keeps_result_and_clear() {
+        assert!(crate::gpu::tune::set("spin_wait", 200));
+        let (mut h, mut result) = (0, 0);
+        unsafe {
+            assert_eq!(sceKernelCreateEventFlag(&mut h, c"review clear".as_ptr().cast(), 0, 3, 0), 0);
+            let mut us = 0;
+            assert_eq!(sceKernelWaitEventFlag(h, 1, EVF_WAITMODE_OR | EVF_WAITMODE_CLEAR_PAT, &mut result, &mut us), 0);
+            assert_eq!(result, 3);
+            assert_eq!(sceKernelPollEventFlag(h, 2, EVF_WAITMODE_OR, &mut result), 0);
+            assert_eq!(result, 2, "only the requested bit was cleared");
+        }
+    }
+
+    #[test]
+    fn spin_wait_review_actual_work_gap_after_successful_requests_resets_the_row() {
+        assert!(crate::gpu::tune::set("spin_wait", 200));
+        let mut h = 0;
+        unsafe {
+            assert_eq!(sceKernelCreateEventFlag(&mut h, c"review successful polls".as_ptr().cast(), 0, 1, 0), 0);
+            let mut us = 0;
+            // Every request succeeds immediately; none actually sleeps for the extension.
+            for _ in 0..12_000 {
+                assert_eq!(sceKernelWaitEventFlag(h, 1, EVF_WAITMODE_OR, std::ptr::null_mut(), &mut us), 0);
+            }
+            let returned = Instant::now();
+            while returned.elapsed() < Duration::from_micros(100) {
+                std::hint::spin_loop();
+            }
+            let gap = returned.elapsed();
+            let extension = spun_wait(spun((h, 1, EVF_WAITMODE_OR)));
+            eprintln!("successful zero requests; actual work gap {} us (limit 50 us); next extension {} us", gap.as_micros(), extension);
+            assert!(gap >= SPIN_GAP);
+            assert_eq!(extension, 0, "a gap over 50 us after the actual return must end the row");
+        }
+    }
+}
+
+#[cfg(test)]
 mod title_words_tests {
     use super::*;
 
