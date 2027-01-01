@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 370] = [
+    static ALL: [Tunable; 371] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -434,6 +434,7 @@ pub mod tune {
         // GTA VI's frame took 72.6 ms instead of 60.0, 2027-01-01. The packs that need it set it.)
         Tunable { name: "linear_giveback", env: "DS_LINEAR_GIVEBACK", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_kin", env: "DS_FILL_KIN", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "filled_ways", env: "DS_FILLED_WAYS", default: 8, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -536,6 +537,14 @@ pub mod tune {
     pub fn cleared_reads() -> u64 {
         get(CLEARED_READS)
     }
+
+    /// Cleared metadata blocks remembered under one hash for `cleared_reads` (`images::Filled`), up
+    /// to 8. 1: as before, two of one hash forget each other; 0: one block in all, for tests.
+    #[inline]
+    pub fn filled_ways() -> u64 {
+        get(FILLED_WAYS)
+    }
+    const FILLED_WAYS: usize = 370;
 
     /// Each lane of a store marks its own words in the written-bit map, after a look whether they
     /// are marked (`rdna::translate::Spec::marks_lean`); 0: the subgroup's lanes combine theirs.
@@ -2529,6 +2538,7 @@ pub mod tune {
         assert_eq!(ALL[ADOPT_WRITTEN].name, "adopt_written");
         assert_eq!(ALL[FORWARD_CP].name, "forward_cp");
         assert_eq!(ALL[CLEARED_READS].name, "cleared_reads");
+        assert_eq!(ALL[FILLED_WAYS].name, "filled_ways");
         assert_eq!(ALL[MARKS_LEAN].name, "marks_lean");
         assert_eq!(ALL[KEEP_PART_HASHES].name, "keep_part_hashes");
         assert_eq!(ALL[SHARE_CHECKS].name, "share_checks");

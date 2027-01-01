@@ -14201,7 +14201,7 @@ pub static CLEARED_READS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync
 pub static APPLIED_FILLS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The metadata blocks with a fill kept so, the address of the image it was applied to, the frame
-/// of that and the image's `applied_shape`, by `filled_slot`'s hash: a target's bind looks for one without the cache's lock. A block another
+/// of that and the image's `applied_shape`, by `Filled`'s hash: a target's bind looks for one without the cache's lock. A block another
 /// displaced is not found by a target (a read asks the cache itself).
 static APPLIED_AT: [[std::sync::atomic::AtomicU64; 4]; 256] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 256];
 
@@ -14371,28 +14371,116 @@ fn clearable(k: &ImageKey, t: &Tsharp) -> bool {
 
 /// The metadata blocks last filled with a plain colour's code, by a hash of their address: a read
 /// of an image with one of them looks for its clear (`claim_cleared`) without the cache's lock for
-/// every other. A block another displaced is a clear not looked for: the image is read as before.
-static FILLED: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+/// every other. A block that others displaced is a clear not looked for: the image is read from
+/// its memory, with whatever lay there before. With one place a hash two blocks were enough for
+/// that, and titles place their targets anew at every start: Resident Evil Requiem's office showed
+/// a dark block in one start and none in the next (2027-01-01). So a hash has several places, in
+/// one cache line, and the mark made first leaves first (`tune filled_ways`).
+/// Marks are made and taken under the cache's lock alone; looks need none.
+#[repr(align(64))]
+struct FilledSet([std::sync::atomic::AtomicU64; FILLED_WAYS]);
 
-fn filled_slot(meta: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &FILLED[((meta >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize]
+const FILLED_WAYS: usize = 8;
+
+struct Filled {
+    sets: [FilledSet; 256],
+    /// Marks that displaced another block's, by hash: the next place to give up.
+    displaced: [std::sync::atomic::AtomicU64; 256],
+}
+
+static FILLED: Filled = Filled::new();
+
+impl Filled {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicU64;
+        Filled { sets: [const { FilledSet([const { AtomicU64::new(0) }; FILLED_WAYS]) }; 256], displaced: [const { AtomicU64::new(0) }; 256] }
+    }
+
+    /// The hash of `meta` and its places, `ways` of them (0: one place for all blocks, to show
+    /// what a displaced mark does).
+    fn places(&self, meta: u64, ways: u64) -> (usize, &[std::sync::atomic::AtomicU64]) {
+        let set = if ways == 0 { 0 } else { ((meta >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize };
+        (set, &self.sets[set].0[..(ways as usize).clamp(1, FILLED_WAYS)])
+    }
+
+    fn mark(&self, meta: u64, ways: u64) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let (set, places) = self.places(meta, ways);
+        if self.has(meta, ways) {
+            return;
+        }
+        let place = places.iter().find(|p| p.load(Relaxed) == 0).unwrap_or_else(|| &places[self.displaced[set].fetch_add(1, Relaxed) as usize % places.len()]);
+        place.store(meta, Release);
+    }
+
+    fn has(&self, meta: u64, ways: u64) -> bool {
+        meta != 0 && self.places(meta, ways).1.iter().any(|p| p.load(std::sync::atomic::Ordering::Acquire) == meta)
+    }
+
+    /// Takes the mark of `meta` away. Whether there was one.
+    fn take(&self, meta: u64, ways: u64) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        meta != 0 && self.places(meta, ways).1.iter().any(|p| p.load(Acquire) == meta && p.compare_exchange(meta, 0, AcqRel, Relaxed).is_ok())
+    }
+}
+
+/// The marks' status line ("" while none was displaced).
+fn filled_line() -> String {
+    let n: u64 = FILLED.displaced.iter().map(|d| d.load(std::sync::atomic::Ordering::Relaxed)).sum();
+    if n == 0 {
+        return String::new();
+    }
+    format!("    marks of cleared metadata blocks displaced by others' (tune filled_ways {}): {n}\n", super::tune::filled_ways())
 }
 
 fn mark_filled(meta: u64) {
-    filled_slot(meta).store(meta, std::sync::atomic::Ordering::Release);
+    FILLED.mark(meta, super::tune::filled_ways());
+}
+
+/// Whether metadata block `meta` is marked as filled.
+fn filled(meta: u64) -> bool {
+    FILLED.has(meta, super::tune::filled_ways())
 }
 
 /// Whether T# `t`'s metadata was filled and no reader has taken that yet (`take_filled`).
 pub(super) fn is_filled(t: &Tsharp) -> bool {
-    t.metadata().is_some_and(|m| filled_slot(m).load(std::sync::atomic::Ordering::Acquire) == m)
+    t.metadata().is_some_and(filled)
 }
 
 /// Whether T# `t`'s metadata was filled since the last call for it that said so.
 pub(super) fn take_filled(t: &Tsharp) -> bool {
-    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
-    let Some(m) = t.metadata() else { return false };
-    let s = filled_slot(m);
-    s.load(Acquire) == m && s.compare_exchange(m, 0, AcqRel, Relaxed).is_ok()
+    t.metadata().is_some_and(|m| FILLED.take(m, super::tune::filled_ways()))
+}
+
+#[test]
+fn a_fill_is_still_known_after_others_of_its_hash() {
+    let table = Filled::new();
+    let set = |m: u64| table.places(m, 1).0;
+    let meta = 0x22_7387_f000u64;
+    let others: Vec<u64> = (1..).map(|i| meta + i * 0x1000).filter(|&m| set(m) == set(meta)).take(FILLED_WAYS).collect();
+    // One place: the next block of the hash displaces it.
+    table.mark(meta, 1);
+    table.mark(others[0], 1);
+    assert!(!table.has(meta, 1) && table.has(others[0], 1));
+    assert!(table.take(others[0], 1) && !table.take(others[0], 1));
+    // Several: all are known, each is taken once, and a mark made twice fills one place.
+    let ways = FILLED_WAYS as u64;
+    table.mark(meta, ways);
+    table.mark(meta, ways);
+    others[1..].iter().for_each(|&m| table.mark(m, ways));
+    assert!(table.has(meta, ways) && others[1..].iter().all(|&m| table.has(m, ways)));
+    assert!(table.take(others[3], ways) && !table.has(others[3], ways));
+    table.mark(others[3], ways);
+    // One more than there are places: one goes, and no more than one.
+    table.mark(others[0], ways);
+    let left = std::iter::once(&meta).chain(&others).filter(|&&m| table.has(m, ways)).count();
+    assert_eq!(left, FILLED_WAYS);
+    assert!(table.has(others[0], ways), "the newest stays");
+    // No hash: one place for all.
+    table.mark(meta, 0);
+    table.mark(meta + 0x1000, 0);
+    assert!(!table.has(meta, 0) && table.has(meta + 0x1000, 0));
+    assert!(!table.has(0, ways) && !table.take(0, ways), "no metadata is no block");
 }
 
 #[test]
@@ -21102,7 +21190,6 @@ impl Images {
 
     #[cfg(target_os = "linux")]
     fn mark_native_dcc_unknown(&mut self, key: ImageKey, meta: u64) {
-        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
         // The Vulkan image contains the native result; do not resurrect a previous
         // fast clear from the guest's unchanged compression keys or cached clear hints.
         self.native_dcc_unknown.insert(meta);
@@ -21110,7 +21197,7 @@ impl Images {
         self.loose_fills.remove(&meta);
         self.drop_applied(meta);
         self.meta_watch.remove(&key);
-        let _ = filled_slot(meta).compare_exchange(meta, 0, AcqRel, Relaxed);
+        FILLED.take(meta, super::tune::filled_ways());
         self.last_note = None;
         self.note_gen += 1;
         NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -27245,7 +27332,7 @@ impl Images {
             let c = [0, 1, 2, 3, 4].map(|i| ARRAY_COPIES[i].load(Relaxed));
             let t = [0, 1, 2].map(|i| ARRAY_GROW_NS[i].load(Relaxed) as f64 / 1e6);
             format!("    block copies out of arrays: {} ({} layers); {} of them missed {} layers newer in other views; arrays grown for a store {} ({:.1} ms, {:.1} of them waiting for the work before; the longest {:.2})\n", c[0], c[1], c[3], c[2], c[4], t[0], t[2], t[1])
-        } + &lent_line() + &windows_made_line() + &order_stamps_line() + &super::exec::whole_runs_line() + &large_later_line() + &self.maps_line() + &self.memory_line() + &self.textures_back_line() + &room_part() + &place_test_part(self) + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes); fills kept past their clear (`applied_fills`) {:?} (taken by a read, by a target, refused: written since, left to the command processor)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)), APPLIED_FILLS.each_ref().map(|c| c.load(Relaxed)))
+        } + &lent_line() + &windows_made_line() + &order_stamps_line() + &filled_line() + &super::exec::whole_runs_line() + &large_later_line() + &self.maps_line() + &self.memory_line() + &self.textures_back_line() + &room_part() + &place_test_part(self) + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes); fills kept past their clear (`applied_fills`) {:?} (taken by a read, by a target, refused: written since, left to the command processor)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)), APPLIED_FILLS.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
@@ -34049,7 +34136,7 @@ mod export_lease_tests {
         assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
         with(|im| {
             assert!(im.metas_unknown(&[surface.meta]));
-            assert_ne!(filled_slot(surface.meta).load(std::sync::atomic::Ordering::Acquire), surface.meta);
+            assert!(!filled(surface.meta));
             assert!(im.clear_known(surface.meta, 0).is_none());
             im.note_meta_fill(surface.meta, 4, 0);
             assert!(!im.metas_unknown(&[surface.meta]));
@@ -34073,7 +34160,7 @@ mod export_lease_tests {
         assert!(native_wrote(lease, ready, point).is_err());
         assert!(super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
         assert!(!super::super::vk::image_export::active());
-        assert_ne!(filled_slot(surface.meta).load(std::sync::atomic::Ordering::Acquire), surface.meta);
+        assert!(!filled(surface.meta));
         assert!(IMAGES.lock().as_ref().unwrap().metas_unknown(&[surface.meta]));
     }
 
