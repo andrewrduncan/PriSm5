@@ -17252,13 +17252,18 @@ fn completion_thread() {
     }
 }
 
+mod hazard_census;
+pub(super) fn hazard_census_line() -> String { hazard_census::line() }
+
 /// A draw's image keys (`extra`: its attachments, then every texture of
 /// `stages`) and whether one of them may have a fast clear, reload or block
 /// copy pending, under one image-cache lock (a lock per texture and per
 /// query took ~0.9 us per draw, run 20261011-135122).
 pub(crate) fn image_hazards(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey>) -> bool {
     let extra = v.len();
+    let note = if super::tune::hazard_census() { hazard_census::begin(stages, v) } else { None };
     let r = image_hazards_inner(stages, v);
+    hazard_census::finish(note, stages, v, r);
     if super::tune::reload_log() {
         reload_log_uses(stages, v, extra);
     }

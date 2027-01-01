@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 361] = [
+    static ALL: [Tunable; 362] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -419,6 +419,7 @@ pub mod tune {
         Tunable { name: "page_sums", env: "DS_PAGE_SUMS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reset_twins", env: "DS_RESET_TWINS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "mark_blocks", env: "DS_MARK_BLOCKS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "hazard_census", env: "DS_HAZARD_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2019,6 +2020,12 @@ pub mod tune {
         get(RESET_TWINS) != 0
     }
 
+    const HAZARD_CENSUS: usize = 361;
+    /// Observe repeated standalone image-hazard queries, their epochs and ORIGINAL keys/answer.
+    /// No result reuse; 0 (default): off. Live. Counts, never frame timings, from this window.
+    #[inline]
+    pub fn hazard_census() -> bool { get(HAZARD_CENSUS) != 0 }
+
     const STOCK_HOLDS: usize = 356;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
@@ -2547,6 +2554,8 @@ pub mod tune {
         assert_eq!(ALL[SYNC_CENSUS].name, "sync_census");
         assert_eq!(ALL[SYNC_CENSUS].default, 0);
         assert_eq!(ALL[STOCK_HOLDS].name, "stock_holds");
+        assert_eq!(ALL[HAZARD_CENSUS].name, "hazard_census");
+        assert_eq!(ALL[HAZARD_CENSUS].default, 0);
         assert_eq!(ALL[PAGE_SUMS].name, "page_sums");
         assert_eq!(ALL[RESET_TWINS].name, "reset_twins");
         assert_eq!(ALL[351].name, "table_memo");
@@ -5864,6 +5873,7 @@ pub fn profile_report() -> String {
     s.push_str(&exec::bind_split_line());
     s.push('\n');
     s.push_str(&images::key_lists_line());
+    s.push_str(&exec::hazard_census_line());
     s.push_str(&exec::pre_window_line());
     if !exec::profiling_on() {
         // (With DS_PROFILE_GPU=1 the shader profile has them.)

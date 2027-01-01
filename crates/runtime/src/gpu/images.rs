@@ -111,6 +111,22 @@ pub fn lookup_gens() -> [u64; 2] {
     [LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire), GPU_IMAGES_GEN.load(std::sync::atomic::Ordering::Acquire)]
 }
 
+/// Diagnosis-only epoch snapshot; no state, lookup, lease or resource lifetime is changed.
+pub(super) fn hazard_census_epoch() -> [u64; 10] {
+    use std::sync::atomic::Ordering::Acquire;
+    #[cfg(target_os = "linux")]
+    let native = lease::any() as u64;
+    #[cfg(not(target_os = "linux"))]
+    let native = 0;
+    [LOOKUP_GEN.load(Acquire), GPU_IMAGES_GEN.load(Acquire), PENDING_GEN.load(Acquire),
+        PENDING.load(Acquire), GPU_BASES_GEN.load(Acquire), super::tune::depth_views() as u64,
+        super::tune::pending_set() as u64, super::tune::key_lists(), native, ms_real() as u64]
+}
+/// The same bucket that protects the original single/list key memo. Observation only.
+pub(super) fn hazard_census_base(t: &Tsharp) -> u32 {
+    base_gen(t.base).load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Generations of the images by address (65,536 buckets): a bucket moves when an image at an
 /// address in it is added or removed (`map_insert`, `map_remove`) or a depth plane's newer image
 /// changes (`depth_side_changed`). With GPU_IMAGES_GEN they hold
