@@ -23,8 +23,30 @@ fn u32_at(d: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_le_bytes(d.get(o..o + 4)?.try_into().ok()?))
 }
 
-/// The answer for the file `d`; None: not a RIFF WAVE of integer or float samples or ATRAC9.
+/// The answer for a `VAGp` file (ngs2_vag.rs): whole units, a loop a block of its own.
+fn parse_vag(d: &[u8]) -> Option<[u32; WORDS]> {
+    use super::ngs2_vag::{self as vag, UNIT, UNIT_SAMPLES};
+    let f = vag::parse(d)?;
+    let (turn, samples) = (UNIT as u32 * f.channels, |units: u32| units * UNIT_SAMPLES as u32);
+    let mut w = [0u32; WORDS];
+    (w[0], w[1], w[2], w[6], w[7]) = (vag::TYPE, f.channels, f.rate, f.from, f.units * turn);
+    w[10..17].copy_from_slice(&[samples(f.units), turn, UNIT_SAMPLES as u32, 1, turn, UNIT_SAMPLES as u32, 0]);
+    let (begin, end) = f.loops.unwrap_or((0, 0));
+    (w[8], w[9]) = (samples(begin), samples(end));
+    for (a, b, repeats) in [(0, begin, 0), (begin, end, u32::MAX), (end, f.units, 0)].into_iter().filter(|(a, b, _)| a < b) {
+        let k = w[17] as usize;
+        block(&mut w, k, f.from + a * turn, (b - a) * turn, repeats, 0, samples(b - a));
+        w[17] += 1;
+    }
+    Some(w)
+}
+
+/// The answer for the file `d`; None: neither a RIFF WAVE of integer or float samples or ATRAC9
+/// nor a VAG file whose samples are decoded here.
 pub fn parse(d: &[u8]) -> Option<[u32; WORDS]> {
+    if d.get(..4)? == b"VAGp" {
+        return parse_vag(d);
+    }
     if d.get(..4)? != b"RIFF" || d.get(8..12)? != b"WAVE" {
         return None;
     }
@@ -175,6 +197,17 @@ mod tests {
         assert_eq!(w[..4], [0x40, 2, 48_000, 0x100B_74FE]);
         assert_eq!(w[10..18], [5000, 48, 256, 4, 192, 1024, 256, 1]);
         assert_eq!((w[20], w[23], w[24]), (192 * 6, 256, 5000));
+    }
+
+    #[test]
+    fn a_vag_file_is_blocks_of_whole_units() {
+        use super::super::ngs2_vag::tests::file;
+        // Three turns of two channels, the second and third a loop.
+        let mut body = [0u8; 96];
+        (body[33], body[49], body[65], body[81]) = (4, 4, 3, 3);
+        let w = parse(&file(0x0002_0001, 2, 44_100, &body)).unwrap();
+        assert_eq!((&w[..4], w[6], w[7], w[8], w[9], w[10], w[17]), (&[0x1C, 2, 44_100, 0][..], 48, 96, 28, 84, 84, 2));
+        assert_eq!((&w[18..26], &w[28..36]), (&[48, 0, 32, 0, 0, 0, 28, 0][..], &[80, 0, 64, 0, u32::MAX, 0, 56, 0][..]));
     }
 
     #[test]

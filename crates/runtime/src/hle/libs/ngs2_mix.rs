@@ -162,6 +162,10 @@ pub struct Voice {
     /// Opus: the bytes of a packet begun in an earlier block (a stream's blocks are slices of
     /// one byte stream: a packet runs on into the next block).
     carry: Vec<u8>,
+    /// VAG: each channel's last samples, and the address after the last unit read (a block that
+    /// starts elsewhere starts from silence).
+    vag: Vec<super::ngs2_vag::History>,
+    vag_next: usize,
     /// The voice's handle (logs).
     pub handle: u64,
     /// Pitch ratio (1.0 = the waveform's rate).
@@ -239,6 +243,8 @@ impl Voice {
             opus: None,
             scratch: Vec::new(),
             carry: Vec::new(),
+            vag: Vec::new(),
+            vag_next: 0,
             handle: 0,
             ratio: 1.0,
             phase: 0.0,
@@ -323,6 +329,8 @@ impl Voice {
         self.block_skipped = 0;
         self.opus = None;
         self.carry.clear();
+        self.vag.clear();
+        self.vag_next = 0;
     }
 
     /// Adds blocks (flags: 4 clear the list first, 8 keep only the front block).
@@ -374,6 +382,11 @@ impl Voice {
                 unsafe { self.fill_opus(frames, readable) };
                 return;
             }
+        }
+        if self.format.ty == super::ngs2_vag::TYPE {
+            // SAFETY: the caller's.
+            unsafe { self.fill_vag(frames, readable) };
+            return;
         }
         let ch = self.format.channels.max(1) as usize;
         let fb = self.frame_bytes();
@@ -498,6 +511,65 @@ impl Voice {
             got += take;
         }
         self.scratch = pcm;
+    }
+
+    /// `fill` for VAG units (ngs2_vag.rs), a turn of one unit a channel at a time. A block's skip
+    /// drops its first frames, its samples (when not 0) end it. A repeat goes on from the samples
+    /// at the block's end, as the older console's sound chip does. Data not mapped ends the block.
+    ///
+    /// # Safety
+    /// As `fill`.
+    unsafe fn fill_vag(&mut self, frames: usize, readable: Readable) {
+        use super::ngs2_vag::{decode, UNIT, UNIT_SAMPLES};
+        let ch = self.format.channels.max(1) as usize;
+        let turn = UNIT * ch;
+        self.vag.resize(ch, [0; 4]);
+        let mut got = 0;
+        while got < frames {
+            let Some(b) = self.blocks.front().copied() else { break };
+            if (b.samples != 0 && self.block_frame >= b.samples) || self.block_byte + turn > b.size {
+                // (Again only after a pass that gave frames, as for Opus.)
+                if self.block_frame > 0 && (b.repeats == u32::MAX || self.block_plays_done < b.repeats) {
+                    self.block_plays_done += 1;
+                    (self.block_frame, self.block_byte, self.block_skipped) = (0, 0, 0);
+                    self.vag_next = b.at;
+                    continue;
+                }
+                self.pop_block();
+                continue;
+            }
+            let p = b.at + self.block_byte;
+            if !readable(p, turn) {
+                unmapped(self.handle, b.at, b.size, self.block_byte);
+                self.pop_block();
+                continue;
+            }
+            if p != self.vag_next {
+                self.vag.fill([0; 4]);
+            }
+            let mut pcm = [[0i16; UNIT_SAMPLES]; 8];
+            for (c, h) in self.vag.iter_mut().enumerate() {
+                // SAFETY: mapped (checked above), within the block.
+                let u: [u8; UNIT] = unsafe { (::platform::guestspace::host((p + c * UNIT) as u64) as *const [u8; UNIT]).read_unaligned() };
+                pcm[c] = decode(&u, h);
+            }
+            self.block_byte += turn;
+            self.vag_next = p + turn;
+            self.decoded_bytes += turn as u64;
+            let drop = (b.skip - self.block_skipped.min(b.skip)).min(UNIT_SAMPLES as u32) as usize;
+            self.block_skipped += drop as u32;
+            let mut take = UNIT_SAMPLES - drop;
+            if b.samples != 0 {
+                take = take.min((b.samples - self.block_frame) as usize);
+            }
+            for k in drop..drop + take {
+                self.fifo.extend(pcm[..ch].iter().map(|s| s[k] as f32 / 32768.0));
+            }
+            self.block_frame += take as u32;
+            self.decoded_samples += take as u64;
+            self.current_user = b.user;
+            got += take;
+        }
     }
 
     /// A sampler's grain: `grain` frames at the output rate from its waveform at its rate and
@@ -1003,6 +1075,38 @@ mod tests {
     /// A submixer's UserFx is called once a grain after its inputs mix, with its channels, user
     /// data, grain and rate, flags 1 only on its first call; what it writes into the bus goes on
     /// (here it halves the sound), and it is called on silent grains too.
+    /// Two channels of VAG in two joined blocks: the frames of one stream, the first ones dropped,
+    /// the second block twice; then a block elsewhere starts from silence.
+    #[test]
+    fn vag_units_play_on_across_blocks_and_repeats() {
+        use super::super::ngs2_vag::{decode, tests::{encode, tone}, TYPE, UNIT};
+        let ends = [tone(28 * 6, 0.11), tone(28 * 6, 0.05)];
+        let units: Vec<Vec<u8>> = ends.iter().zip([2, 4]).map(|(s, p)| encode(s, p, &mut [0; 4])).collect();
+        let data: Vec<u8> = (0..6).flat_map(|k| units.iter().flat_map(move |u| u[k * UNIT..][..UNIT].to_vec())).collect();
+        let mut h = [[0; 4]; 2];
+        let mut want = Vec::new();
+        for turn in [0, 1, 2, 3, 4, 5, 4, 5] {
+            let s: Vec<[i16; 28]> = (0..2).map(|c| decode(data[(2 * turn + c) * UNIT..][..UNIT].try_into().unwrap(), &mut h[c])).collect();
+            want.extend((0..28).flat_map(|k| [s[0][k], s[1][k]]).map(|x| x as f32 / 32768.0));
+        }
+        let mut v = Voice::new(Kind::Sampler);
+        v.setup(Format { ty: TYPE, channels: 2, rate: 48_000, config: 0 });
+        let b = |turn: usize, turns: usize, repeats: u32, skip: u32| Block { at: turn * 2 * UNIT, size: turns * 2 * UNIT, repeats, skip, samples: turns as u32 * 28 - skip, user: 0 };
+        v.add_blocks(data.as_ptr() as usize, 4, &[b(0, 4, 0, 30), b(4, 2, 1, 0)]);
+        unsafe { v.fill(10_000, |_, _| true) };
+        assert_eq!(v.fifo, want[60..]);
+        assert!(v.blocks.is_empty());
+        v.fifo.clear();
+        v.add_blocks(data.as_ptr() as usize, 4, &[b(0, 1, 0, 0)]);
+        unsafe { v.fill(10, |_, _| true) };
+        assert_eq!(v.fifo, want[..56]);
+        // Not mapped, or too short for a turn: the block leaves, and nothing is read.
+        v.add_blocks(data.as_ptr() as usize, 4, &[b(0, 1, u32::MAX, 0), Block { size: 2 * UNIT - 1, ..b(0, 1, u32::MAX, 0) }]);
+        v.fifo.clear();
+        unsafe { v.fill(10, |_, _| false) };
+        assert!(v.fifo.is_empty() && v.blocks.is_empty());
+    }
+
     #[test]
     fn a_submixers_user_fx_processes_the_bus_every_grain() {
         use std::sync::Mutex;
