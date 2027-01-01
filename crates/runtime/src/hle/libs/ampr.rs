@@ -661,6 +661,8 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
     if let crate::hle::kernel::fs::Found::Zar(a, node) = &f.at {
         if crate::hle::iostat::note("apr", &f.path, crate::hle::iostat::What::Read, size) {
             crate::info!("apr: read {} [{offset:#x}+{size:#x}] -> {dest:#x} (archive)", f.path);
+        } else {
+            crate::debug!("apr: read {} [{offset:#x}+{size:#x}] (archive)", f.path);
         }
         let buf = unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(dest as u64) as *mut u8, size as usize) };
         match crate::hle::kernel::fs::read_archive_into_apr(&f.path, a, *node, buf, offset, true) {
