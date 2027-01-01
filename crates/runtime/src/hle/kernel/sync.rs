@@ -72,30 +72,34 @@ fn note_abs(target: Duration, title: Duration) {
     }
 }
 
-/// Waits of zero in a row, each within `SPIN_GAP` of the last one's end, before one is given time.
+/// Waits of zero in a row that found nothing, each begun within `SPIN_GAP` of the last one's end,
+/// before one is given time.
 const SPINS: u32 = 1000;
 const SPIN_GAP: Duration = Duration::from_micros(50);
 
-/// A thread asks object `h` with a wait of zero: how long it waits all the same, in microseconds.
-/// None for a look now and then. A thread that does nothing but that, over and over, keeps a
-/// processor busy for nothing; from the `SPINS`th look on it waits up to `tune spin_wait` us (0:
-/// never), and still wakes at once when what it asks for comes. (Wwise's audio thread works its
-/// time out as a quarter second times 512 samples / 48000 in whole numbers: always 0.)
-fn spun_on(h: u64) -> u64 {
-    thread_local!(static LAST: std::cell::Cell<Option<(u64, u32, Instant)>> = const { std::cell::Cell::new(None) });
-    let wait = crate::gpu::tune::spin_wait().min(5_000);
-    if wait == 0 {
-        return 0;
-    }
-    let now = Instant::now();
-    let n = match LAST.get() {
-        Some((o, n, t)) if o == h && now.saturating_duration_since(t) < SPIN_GAP => n.saturating_add(1),
-        _ => 0,
-    };
-    let give = if n >= SPINS { wait } else { 0 };
-    // (Counted from this wait's end.)
-    LAST.set(Some((h, n, now + Duration::from_micros(give) + if give > 0 { Duration::from_micros(150) } else { Duration::ZERO })));
-    give
+/// A thread's row of waits of zero that found nothing: what it asked (object, pattern, mode), how
+/// often, and when the last one ended.
+#[derive(Clone, Copy)]
+struct Spun {
+    what: (u64, u64, u32),
+    n: u32,
+    end: Instant,
+}
+thread_local!(static SPUN: std::cell::Cell<Option<Spun>> = const { std::cell::Cell::new(None) });
+
+/// A thread asks for `what` with a wait of zero: how many such waits in a row found nothing just
+/// before. Whoever did something in between, or got what it asked for, starts afresh.
+fn spun(what: (u64, u64, u32)) -> u32 {
+    SPUN.get().filter(|l| l.what == what && l.end.elapsed() < SPIN_GAP).map_or(0, |l| l.n)
+}
+
+/// How long a wait of zero lasts all the same after `n` in a row, in microseconds. None for a look
+/// now and then. A thread that does nothing but that, over and over, keeps a processor busy for
+/// nothing; after `SPINS` of them it waits up to `tune spin_wait` us (0: never), and still wakes at
+/// once when what it asks for comes. (Wwise's audio thread works its time out as a quarter second
+/// times 512 samples / 48000 in whole numbers: always 0.)
+fn spun_wait(n: u32) -> u64 {
+    if n < SPINS { 0 } else { crate::gpu::tune::spin_wait().min(5_000) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,7 +1081,10 @@ sysv! {
         if mode & (EVF_WAITMODE_AND | EVF_WAITMODE_OR) == 0 { return sce(EINVAL); }
         let _c = crate::hle::waitcensus::scope(|| "event flag".into(), if timeout.is_null() { 0 } else { *timeout as u64 });
         let asked = if timeout.is_null() { None } else { Some(*timeout as u64) };
-        let deadline = asked.map(|us| deadline_us(if us == 0 { spun_on(h) } else { us }));
+        // (Only waits of zero that find nothing go on with the row.)
+        let row = if asked == Some(0) { spun((h, pat, mode)) } else { 0 };
+        SPUN.set(None);
+        let deadline = asked.map(|us| deadline_us(if us == 0 { spun_wait(row) } else { us }));
         let mut b = e.bits.lock();
         let _w = if !ef_satisfied(*b, pat, mode) { Some(crate::thread::waiting("event flag", h, Some(ef_detail))) } else { None };
         while !ef_satisfied(*b, pat, mode) {
@@ -1087,6 +1094,7 @@ sysv! {
                         super::note_timeout("event flag", h, &e.name, *timeout as u64);
                         if !result.is_null() { *result = *b; }
                         *timeout = 0;
+                        if asked == Some(0) { SPUN.set(Some(Spun { what: (h, pat, mode), n: row.saturating_add(1), end: Instant::now() })); }
                         return sce(ETIMEDOUT);
                     }
                 }
@@ -1345,23 +1353,35 @@ mod title_words_tests {
     /// A wait of zero comes back at once, a thousand times too; only who does nothing else waits.
     #[test]
     fn a_wait_of_zero_gets_time_only_in_a_long_row() {
-        let (mut h, mut other) = (0u64, 0u64);
+        let mut h = 0u64;
         unsafe {
             assert_eq!(sceKernelCreateEventFlag(&mut h, c"spun".as_ptr() as *const u8, 0, 0, 0), 0);
-            assert_eq!(sceKernelCreateEventFlag(&mut other, c"other".as_ptr() as *const u8, 0, 0, 0), 0);
-            let ask = |h: u64| {
-                let (mut us, t) = (0u32, Instant::now());
-                assert_eq!(sceKernelWaitEventFlag(h, 1, EVF_WAITMODE_OR, std::ptr::null_mut(), &mut us), sce(ETIMEDOUT));
-                t.elapsed()
-            };
-            let asks = |n: u32| { let t = Instant::now(); for _ in 0..n { ask(h); } t.elapsed() };
-            // (Another thread's turn in between may end a row: so only the sum is held to anything.)
-            assert!(asks(900) < Duration::from_millis(100), "a look costs nothing");
-            assert!(asks(4_000) > Duration::from_millis(200), "the row is given time");
-            assert!((0..20).map(|_| ask(other)).min() < Some(Duration::from_micros(150)), "another flag starts afresh");
+            let ask = |pat: u64, mut us: u32| sceKernelWaitEventFlag(h, pat, EVF_WAITMODE_OR, std::ptr::null_mut(), &mut us);
+            // `n` empty looks, straight into the row as if they had just been.
+            let row = |n: u32| SPUN.set(Some(Spun { what: (h, 1, EVF_WAITMODE_OR), n, end: Instant::now() }));
+            let now = || SPUN.get().map(|l| l.n);
+            assert_eq!(ask(1, 0), sce(ETIMEDOUT));
+            assert_eq!(now(), Some(1), "the first empty look");
+            row(SPINS - 1);
+            assert_eq!((spun((h, 1, EVF_WAITMODE_OR)), spun_wait(SPINS - 1)), (SPINS - 1, 0), "one short of the row");
+            assert_eq!(spun_wait(SPINS), 200);
+            // (Another thread's turn may come between the two lines: once in many is enough.)
+            assert!((0..50).any(|_| { row(SPINS); let t = Instant::now(); assert_eq!(ask(1, 0), sce(ETIMEDOUT)); t.elapsed() >= Duration::from_micros(200) }), "the row is given time");
+            row(SPINS);
+            std::thread::sleep(Duration::from_millis(1));
+            assert_eq!(spun((h, 1, EVF_WAITMODE_OR)), 0, "it did something else in between");
+            row(SPINS);
+            assert_eq!(ask(2, 0), sce(ETIMEDOUT));
+            assert_eq!(now(), Some(1), "another question starts afresh");
+            row(SPINS);
+            assert_eq!(ask(1, 300), sce(ETIMEDOUT));
+            assert_eq!(now(), None, "a wait with a time ends the row");
             sceKernelSetEventFlag(h, 1);
-            let mut us = 0u32;
-            assert_eq!(sceKernelWaitEventFlag(h, 1, EVF_WAITMODE_OR, std::ptr::null_mut(), &mut us), 0, "what is set is taken at once");
+            row(SPINS);
+            let t = Instant::now();
+            assert_eq!(ask(1, 0), 0);
+            assert_eq!(now(), None, "who got what it asked for starts afresh");
+            assert!(t.elapsed() < Duration::from_millis(50), "what is set is taken at once");
         }
     }
 }
