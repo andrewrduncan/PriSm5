@@ -5,7 +5,6 @@
 //! lives here now, made for a controller; the logic stays `setup_core`'s.
 
 use crate::app::{App, Screen};
-use crate::config::saves_in_games;
 use crate::jobs;
 use crate::menu::{Kind, Page, Row};
 use dsconfig::advanced::{self, Setting};
@@ -153,6 +152,7 @@ impl App {
             }
             Screen::Settings => self.settings_page(),
             Screen::Controller => self.controller_page(),
+            Screen::GamesFolders | Screen::AddonsFolders | Screen::FolderRemove => self.folders_page(),
             Screen::Display => self.display_page(ctx),
             Screen::PerGameConfirm => {
                 let dir = self.cfg.saves.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
@@ -226,8 +226,30 @@ impl App {
         }
         rows.push(Row::toggle("owned", "I own this game", owned).enabled(has_id));
         rows.push(Row::toggle("addons", "I own its add-on content (DLC, Deluxe Edition)", addons).enabled(has_id && owned));
+        rows.extend(self.addon_rows());
         rows.push(Row::action("back", "Back"));
         Page { title, note, rows }
+    }
+
+    /// The chosen game's add-ons found in the add-ons folders (`dsconfig::addons`): name, label
+    /// and size, or why one cannot be read.
+    fn addon_rows(&self) -> Vec<Row> {
+        let Some(g) = self.games.get(self.sel).filter(|g| !g.e.id.is_empty()) else { return Vec::new() };
+        let Some(found) = &self.addons_found else { return vec![Row::info("Add-ons", "Looking…")] };
+        let mine: Vec<&dsconfig::addons::Addon> = found.of(&g.e.id).filter(|a| a.title_id.is_some() || a.problem.is_some()).collect();
+        if mine.is_empty() {
+            return vec![Row::info("Add-ons", "None found (Settings, Add-ons folders)")];
+        }
+        let mut rows = vec![Row::heading(format!("Add-ons found: {}", mine.len()))];
+        for a in mine {
+            let size = a.size.map(|b| format!("  ·  {}", crate::library::size_text(b))).unwrap_or_default();
+            let value = match &a.problem {
+                Some(p) => format!("{}  ·  {p}", a.label),
+                None => format!("{}{size}", a.label),
+            };
+            rows.push(Row::info(a.name.clone().unwrap_or_else(|| a.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), value));
+        }
+        rows
     }
 
     // ---- Install as an app ----
@@ -545,7 +567,7 @@ impl App {
     fn settings_page(&mut self) -> Page {
         let steam = self.steam_own_row();
         let dir = |d: Option<&PathBuf>, none: &str| d.map(|d| setup_core::short(d, 56)).unwrap_or_else(|| none.to_string());
-        let mut rows = vec![Row::action("games-folder", "Games folder").value(dir(self.cfg.games_dir(), "Not chosen"))];
+        let mut rows = self.folders_rows();
         if self.cfg.saves.is_some() {
             // (os.txt's per-game folders, before 0.3: each game's saves, settings and shaders in
             // its own folder. Kept working; the shared saves folder replaces them.)
@@ -821,22 +843,10 @@ impl App {
                 self.screen = Screen::Home;
                 self.delete_original(ctx);
             }
-            "games-folder" => {
-                if let Some(d) = self.pick_folder("Choose the folder with your games", self.cfg.games_dir()) {
-                    if self.cfg.saves.clone().or_else(|| self.paths.chosen_saves()).is_some_and(|s| saves_in_games(&s, &d)) {
-                        self.toast("The saves folder is inside that folder, which games cannot write to. Choose another saves folder first.");
-                        return;
-                    }
-                    self.cfg.games = Some(d);
-                    self.cfg.games_once = None;
-                    self.save_cfg();
-                    self.rescan(ctx);
-                }
-            }
             "saves-folder" => {
                 if let Some(d) = self.pick_folder("Where to keep your games' saves", self.paths.chosen_saves().as_ref()) {
-                    if self.cfg.games_dir().is_some_and(|g| saves_in_games(&d, g) || saves_in_games(&d.join("saves"), g)) {
-                        self.toast("Games cannot write inside the games folder. Choose a saves folder outside it.");
+                    if let Some(g) = self.cfg.readonly_holding(&d).or_else(|| self.cfg.readonly_holding(&d.join("saves"))) {
+                        self.toast(format!("Games cannot write inside {}, a games or add-ons folder. Choose a saves folder outside it.", g.display()));
                         return;
                     }
                     self.choose_saves(Some(&d));
@@ -851,8 +861,8 @@ impl App {
                 self.go(Screen::Settings);
             }
             "per-game-on" => {
-                if self.cfg.saves_before.as_ref().is_some_and(|s| self.cfg.games_dir().is_some_and(|g| saves_in_games(s, g))) {
-                    self.toast("That folder is inside the games folder, which games cannot write to.");
+                if self.cfg.saves_before.as_ref().is_some_and(|s| self.cfg.readonly_holding(s).is_some()) {
+                    self.toast("That folder is inside a games or add-ons folder, which games cannot write to.");
                     return;
                 }
                 self.cfg.saves = self.cfg.saves_before.take();
@@ -909,7 +919,7 @@ impl App {
             }
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             id => {
-                if !self.controller_activate(id) && !self.update_activate(id, ctx) && !self.windows_activate(id, ctx) {
+                if !self.folders_activate(row, ctx) && !self.controller_activate(id) && !self.update_activate(id, ctx) && !self.windows_activate(id, ctx) {
                     self.steam_activate(id, ctx);
                 }
             }
@@ -1030,6 +1040,7 @@ impl App {
             Some(Some(to)) => to,
             Some(None) => return,
             None if self.controller_back().is_some() => self.controller_back().unwrap_or(Screen::Settings),
+            None if self.folders_back().is_some() => self.folders_back().unwrap_or(Screen::Settings),
             None => match self.screen {
                 Screen::Display | Screen::Computer | Screen::PerGameConfirm | Screen::Updates => Screen::Settings,
                 Screen::UpdateNotes => self.upd.notes_from,
@@ -1038,7 +1049,7 @@ impl App {
                 Screen::Saves | Screen::Install | Screen::Shaders | Screen::ConvertAsk | Screen::SteamConfirm => Screen::Options,
                 Screen::RestoreConfirm => Screen::Saves,
                 Screen::UninstallConfirm => Screen::Install,
-                Screen::Settings if self.cfg.games_dir().is_none() => return,
+                Screen::Settings if self.cfg.no_games_folder() => return,
                 Screen::Converted | Screen::DeleteConfirm => {
                     self.conversion = None;
                     Screen::Home

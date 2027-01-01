@@ -1,5 +1,5 @@
 //! A game's start from PriSm5 OS: PriSm5 with `--app <archive or folder>` (on every system), the
-//! games folder read-only, fullscreen when chosen, its own saves folder when os.txt still names
+//! games folder and the add-ons folders read-only (the add-ons folders handed over), fullscreen when chosen, its own saves folder when os.txt still names
 //! per-game folders (PriSm5's portable layout, `DSPORT_HOME`), and its output kept in
 //! `<cache>/os-logs/<game>.log`.
 
@@ -28,6 +28,15 @@ pub fn read_progress(file: &std::path::Path) -> Option<(Option<f32>, String)> {
     Some(((0.0..=1.0).contains(&f).then_some(f), text.to_string()))
 }
 
+/// The folders the game at `entry` only reads (its own folder, the add-ons folders there) and the
+/// add-ons folders there, as `DS_READONLY_ROOTS` and `DS_ADDONS_DIR` give them.
+pub fn read_only_and_addons(cfg: &Config, entry: &std::path::Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let addons: Vec<PathBuf> = cfg.addons_dirs().into_iter().filter(|d| d.is_dir()).collect();
+    let mut readonly: Vec<PathBuf> = entry.parent().map(std::path::Path::to_path_buf).into_iter().collect();
+    readonly.extend(addons.iter().filter(|d| !readonly.contains(d)).cloned().collect::<Vec<_>>());
+    (readonly, addons)
+}
+
 /// Starts the game `e`. `home_screen`: started from PriSm5 OS's home screen, which it goes back
 /// to (the game's panel offers Quit to PriSm5 OS); else from a shortcut (`prism5-os --play`, a
 /// Steam entry), where quitting ends it. `safe_mode`: one start in the game's safe mode (a window,
@@ -44,7 +53,20 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool, safe_mod
     }
     cfg.validate_saves_location(paths, &e.path)?;
     if let Some(dir) = e.path.parent() {
-        cmd.env("DS_READONLY_ROOTS", dir).current_dir(program.parent().unwrap_or(dir));
+        cmd.current_dir(program.parent().unwrap_or(dir));
+    }
+    // The game's folder and the add-ons folders are read-only to it; the add-ons folders there
+    // are where it looks first (`dsconfig::addons`). One not there (a drive not plugged in) is
+    // left out: the game starts without what it holds. A folder the player gave in the
+    // environment stays theirs.
+    let (readonly, addons) = read_only_and_addons(cfg, &e.path);
+    if let Ok(v) = std::env::join_paths(&readonly) {
+        cmd.env("DS_READONLY_ROOTS", v);
+    }
+    if std::env::var_os(dsconfig::addons::ENV).is_none() && !addons.is_empty() {
+        if let Ok(v) = std::env::join_paths(&addons) {
+            cmd.env(dsconfig::addons::ENV, v);
+        }
     }
     // Start games fullscreen chooses only the mode the game opens in; the game's Window Mode
     // setting (and F11, Cmd+F) still changes it. (DS_FULLSCREEN, given until 2026-12-18, held
@@ -97,4 +119,32 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool, safe_mod
     cmd.stdin(Stdio::null());
     setup_core::launch::raise_open_files();
     cmd.spawn().map_err(|err| format!("Could not start {}: {err}", program.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both read-only folders reach the game as path lists, spaces kept; a missing add-ons
+    /// folder is left out.
+    #[test]
+    fn read_only_folders_and_addons() {
+        let root = std::env::temp_dir().join(format!("prism5-os-launch {}", std::process::id()));
+        let (games, dlc) = (root.join("my games"), root.join("other drive/Add-ons"));
+        std::fs::create_dir_all(&games).unwrap();
+        std::fs::create_dir_all(&dlc).unwrap();
+        let entry = games.join("Game.zar");
+        let cfg = Config { games: vec![games.clone()], addons: vec![dlc.clone(), root.join("unplugged")], ..Config::default() };
+        let (ro, addons) = read_only_and_addons(&cfg, &entry);
+        assert_eq!(ro, [games.clone(), dlc.clone()]);
+        assert_eq!(addons, [dlc.clone()]);
+        let joined = std::env::join_paths(&ro).unwrap();
+        assert_eq!(std::env::split_paths(&joined).collect::<Vec<_>>(), ro);
+        // (The default: the games folder's own Add-ons folder, when there is one.)
+        let by_default = Config { games: vec![games.clone()], ..Config::default() };
+        assert_eq!(read_only_and_addons(&by_default, &entry), (vec![games.clone()], vec![]));
+        std::fs::create_dir_all(games.join("Add-ons")).unwrap();
+        assert_eq!(read_only_and_addons(&by_default, &entry), (vec![games.clone(), games.join("Add-ons")], vec![games.join("Add-ons")]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

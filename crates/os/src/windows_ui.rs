@@ -116,11 +116,11 @@ impl App {
         self.cfg.saves.iter().chain(self.cfg.saves_before.iter()).cloned().collect()
     }
 
-    /// The games folder, the games installed as apps and the saves the player chose a place for:
+    /// The games and add-ons folders, the games installed as apps and the saves the player chose a place for:
     /// never moved into or removed, wherever they are.
     fn game_folders(&self) -> Vec<PathBuf> {
         let installed = setup_core::install::installed(&self.places).into_iter().map(|i| i.target);
-        self.cfg.games_dir().into_iter().chain(self.cfg.games.as_ref()).cloned().chain(uninstall::chosen_save_folders(&self.paths, &self.per_game_saves())).chain(installed).collect()
+        self.cfg.games_dirs().into_iter().chain(self.cfg.games.iter().cloned()).chain(self.cfg.addons_dirs()).chain(uninstall::chosen_save_folders(&self.paths, &self.per_game_saves())).chain(installed).collect()
     }
 
     /// At the start (Windows' installed layout): a recorded cache folder that is not there is
@@ -135,7 +135,7 @@ impl App {
     fn leave_startup(&mut self) {
         self.win.cache_problem = None;
         self.last_prepare = setup_core::shaders::LastRun::load(&self.paths);
-        self.go(if self.cfg.games_dir().is_none() { Screen::Settings } else { Screen::Home });
+        self.go(if self.cfg.no_games_folder() { Screen::Settings } else { Screen::Home });
     }
 
     // ---- Rows on the shared pages ----

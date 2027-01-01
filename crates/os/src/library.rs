@@ -42,6 +42,9 @@ pub struct Entry {
     pub background: Option<Rgba>,
     /// The game cannot be read: why (it is listed, greyed).
     pub problem: Option<String>,
+    /// It is an add-on (DLC: no `eboot.bin`, no `applicationCategoryType`,
+    /// `dsconfig::addons::is_addon`), not a game: not listed.
+    pub addon: bool,
 }
 
 impl Entry {
@@ -101,7 +104,7 @@ pub fn read_metadata(path: &Path) -> Entry {
 fn read_entry(path: &Path, cache: Option<&Path>, with_icon: bool, with_background: bool) -> Entry {
     let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let size = path.is_file().then(|| path.metadata().map(|m| m.len()).ok()).flatten();
-    let mut e = Entry { path: path.to_path_buf(), file: file.clone(), title: stem_of(&file).replace(['-', '_'], " "), id: String::new(), version: String::new(), size, profile: None, icon: None, background: None, problem: None };
+    let mut e = Entry { path: path.to_path_buf(), file: file.clone(), title: stem_of(&file).replace(['-', '_'], " "), id: String::new(), version: String::new(), size, profile: None, icon: None, background: None, problem: None, addon: false };
     let mut reader = LibraryReader::new(path, cache);
     match reader.read("sce_sys/param.json", MAX_PARAM_BYTES).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
         Some(v) => {
@@ -111,9 +114,11 @@ fn read_entry(path: &Path, cache: Option<&Path>, with_icon: bool, with_backgroun
             if e.id.is_empty() {
                 e.problem = Some("Its sce_sys/param.json has no title ID.".into());
             }
-            if let Some(t) = title(&v) {
+            if let Some(t) = dsconfig::addons::title_name(&v) {
                 e.title = t;
             }
+            // (Only what has no category is looked into further: games have one.)
+            e.addon = v.get("applicationCategoryType").is_none() && dsconfig::addons::is_addon(&v, reader.has("eboot.bin"));
         }
         None => e.problem = Some(reader.opened.as_ref().and_then(|s| s.as_ref().err()).cloned().unwrap_or_else(|| "Its sce_sys/param.json could not be read.".into())),
     }
@@ -125,14 +130,6 @@ fn read_entry(path: &Path, cache: Option<&Path>, with_icon: bool, with_backgroun
         e.background = picture(&mut reader, &BACKGROUNDS, MAX_SIDE);
     }
     e
-}
-
-/// The title in the game's default language, else in English, else the first one there.
-fn title(v: &serde_json::Value) -> Option<String> {
-    let lp = v.get("localizedParameters")?;
-    let name = |lang: &str| lp.get(lang).and_then(|l| l.get("titleName")).and_then(|t| t.as_str()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-    let default = lp.get("defaultLanguage").and_then(|d| d.as_str()).unwrap_or("en-US");
-    name(default).or_else(|| name("en-US")).or_else(|| lp.as_object()?.values().find_map(|l| l.get("titleName")?.as_str().map(|t| t.trim().to_string())))
 }
 
 /// The cache contains only the small metadata and original PNG files read from archives. A
@@ -261,6 +258,20 @@ impl<'a> LibraryReader<'a> {
         }
         Some(bytes)
     }
+
+    /// Whether the game holds the file `name` (kept in the cache as `<name>.present`).
+    fn has(&mut self, name: &str) -> bool {
+        let key = format!("{name}.present");
+        if let Some(b) = self.cache.as_ref().and_then(|c| c.get(&key, 1)) {
+            return b == b"1";
+        }
+        let Some(src) = self.opened.get_or_insert_with(|| source(self.path).map_err(|e| e.to_string())).as_ref().ok() else { return false };
+        let has = src.is_file(name);
+        if let Some(cache) = &self.cache {
+            cache.put(&key, if has { b"1" } else { b"0" });
+        }
+        has
+    }
 }
 
 fn picture(reader: &mut LibraryReader<'_>, names: &[&str], max_side: u32) -> Option<Rgba> {
@@ -276,19 +287,35 @@ pub fn background(path: &Path, cache: &Path) -> Option<Rgba> {
     picture(&mut LibraryReader::new(path, Some(cache)), &BACKGROUNDS, MAX_SIDE)
 }
 
-/// Reads every game in `dir` on a thread of its own: each one sent when read, then None.
-pub fn scan(dir: PathBuf, cache: PathBuf, wake: impl Fn() + Send + 'static) -> mpsc::Receiver<Option<Entry>> {
+/// Reads every game in the folders `dirs` on a thread of its own: each one sent when read, then
+/// None. A folder that is not there (a drive not plugged in) gives none; add-ons are left out.
+pub fn scan(dirs: Vec<PathBuf>, cache: PathBuf, wake: impl Fn() + Send + 'static) -> mpsc::Receiver<Option<Entry>> {
     let (tx, rx) = mpsc::sync_channel(4);
     std::thread::spawn(move || {
-        let games = candidates(&dir);
+        let games: Vec<PathBuf> = dirs.iter().flat_map(|d| candidates(d)).collect();
         for p in &games {
-            if tx.send(Some(read_entry(p, Some(&cache), true, false))).is_err() {
+            let e = read_entry(p, Some(&cache), true, false);
+            if e.addon {
+                continue;
+            }
+            if tx.send(Some(e)).is_err() {
                 return;
             }
             wake();
         }
         prune(&cache, &games);
         let _ = tx.send(None);
+        wake();
+    });
+    rx
+}
+
+/// The add-ons in `dirs`, of every game (`dsconfig::addons::walk`), read once on a thread of its
+/// own; `seen`: what each package was found to be, kept between scans.
+pub fn scan_addons(dirs: Vec<PathBuf>, seen: PathBuf, wake: impl Fn() + Send + 'static) -> mpsc::Receiver<dsconfig::addons::Found> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(dsconfig::addons::walk(&dirs, None, Some(&seen)));
         wake();
     });
     rx
@@ -384,5 +411,28 @@ mod tests {
         let z = read(&both[1]);
         assert!(z.problem.is_none() && !z.convertible() && z.stem() == e.stem() && z.id == e.id);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// DLC in a games folder is not listed as a game; games in two folders, one of them not
+    /// there, are.
+    #[test]
+    fn addons_are_not_games() {
+        let (a, b) = (tmp("two-a"), tmp("two-b"));
+        ps5pkg::testpkg::write(&a.join("Game.pkg")).unwrap();
+        ps5pkg::testpkg::write_addon(&a.join("EP0000-TEST00001_00-SOMEADDON0000001.pkg"), "EP0000-TEST00001_00-SOMEADDON0000001", "Costume", true).unwrap();
+        ps5pkg::testpkg::write(&b.join("Other.pkg")).unwrap();
+        let cache = a.join("cache");
+        let rx = scan(vec![a.clone(), a.join("unplugged"), b.clone()], cache.clone(), || {});
+        let mut files = Vec::new();
+        while let Ok(Some(e)) = rx.recv() {
+            files.push(e.file);
+        }
+        assert_eq!(files, ["Game.pkg", "Other.pkg"]);
+        // (Again, from the cache.)
+        let rx = scan(vec![a.clone()], cache, || {});
+        assert_eq!(rx.recv().unwrap().unwrap().file, "Game.pkg");
+        assert!(rx.recv().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 }

@@ -100,6 +100,10 @@ pub enum Screen {
     UpdateNotice,
     /// The offered build's notes.
     UpdateNotes,
+    /// Settings' games and add-ons folders (`folders_ui`), and "Remove this folder?".
+    GamesFolders,
+    AddonsFolders,
+    FolderRemove,
     /// Settings' Controller page (`controller_ui`), its combo recording and its touch mode test.
     Controller,
     ComboRecord,
@@ -128,6 +132,8 @@ impl Screen {
             "update" => Screen::UpdateNotice,
             "update-notes" => Screen::UpdateNotes,
             "controller" => Screen::Controller,
+            "games-folders" => Screen::GamesFolders,
+            "addons-folders" => Screen::AddonsFolders,
             "record" => Screen::ComboRecord,
             "touch-test" => Screen::TouchTest,
             _ => return None,
@@ -159,6 +165,8 @@ impl Screen {
             Screen::Updates => "updates",
             Screen::UpdateNotes => "update-notes",
             Screen::Controller => "controller",
+            Screen::GamesFolders => "games-folders",
+            Screen::AddonsFolders => "addons-folders",
             Screen::TouchTest => "touch-test",
             _ => "",
         }
@@ -211,6 +219,11 @@ pub struct App {
     pub(crate) cfg: Config,
     pub(crate) games: Vec<Game>,
     scan: Option<mpsc::Receiver<Option<Entry>>>,
+    /// The add-ons folders' packages, being read (`library::scan_addons`), then as read.
+    addon_scan: Option<mpsc::Receiver<dsconfig::addons::Found>>,
+    pub(crate) addons_found: Option<dsconfig::addons::Found>,
+    /// Settings' folder lists: the folder Remove was asked for.
+    pub(crate) folder_remove: Option<(crate::folders_ui::Which, PathBuf)>,
     /// A small cache of decoded backgrounds, including games with no usable artwork.
     backgrounds: VecDeque<(PathBuf, Option<TextureHandle>)>,
     background_load: Option<(PathBuf, mpsc::Receiver<Option<setup_core::icon::Rgba>>)>,
@@ -302,6 +315,9 @@ impl App {
             cfg,
             games: Vec::new(),
             scan: None,
+            addon_scan: None,
+            addons_found: None,
+            folder_remove: None,
             backgrounds: VecDeque::new(),
             background_load: None,
             sel: 0,
@@ -349,7 +365,7 @@ impl App {
             crate::single::listen(l, app.front.clone(), move || c3.request_repaint());
         }
         app.rescan(&ctx);
-        if app.cfg.games_dir().is_none() {
+        if app.cfg.no_games_folder() {
             app.go(Screen::Settings);
         }
         app.windows_startup();
@@ -365,10 +381,13 @@ impl App {
         self.scanned = None;
         self.sel = 0;
         self.fade_from = None;
-        self.scan = self.cfg.games_dir().cloned().map(|d| {
+        // (No games folder chosen: nothing to read.)
+        self.scan = (!self.cfg.no_games_folder()).then(|| {
             let c = ctx.clone();
-            library::scan(d, self.paths.user.join("os-library"), move || c.request_repaint())
+            library::scan(self.cfg.games_dirs(), self.paths.user.join("os-library"), move || c.request_repaint())
         });
+        let c = ctx.clone();
+        self.addon_scan = Some(library::scan_addons(self.cfg.addons_dirs(), self.paths.cache.join(dsconfig::addons::SEEN_FILE), move || c.request_repaint()));
     }
 
     /// Takes in the games read so far (their pictures made textures), in recent-play order.
@@ -801,7 +820,7 @@ impl App {
 
     fn take_shot(&mut self, ctx: &egui::Context) {
         // (After the games are read, the row's moves end before the picture: half a second.)
-        let settled = self.cfg.games_dir().is_none() || self.scanned.is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
+        let settled = self.cfg.no_games_folder() || self.scanned.is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
         let ready = self.scan.is_none() && self.background_load.is_none() && settled && self.shot.as_ref().is_some_and(|s| self.started.elapsed() >= s.after);
         if !ready {
             ctx.request_repaint();
@@ -857,6 +876,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_scan(&ctx);
+        if let Some(found) = self.addon_scan.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.addons_found = Some(found);
+            self.addon_scan = None;
+        }
         self.poll_running(&ctx);
         self.poll_conversion(&ctx);
         self.poll_install(&ctx);
@@ -950,10 +973,16 @@ impl App {
         if self.games.is_empty() {
             let msg = if self.scan.is_some() {
                 "Looking for games…".to_string()
-            } else if self.cfg.games_dir().is_none() {
+            } else if self.cfg.no_games_folder() {
                 "Choose the folder with your games in Settings.".to_string()
             } else {
-                format!("No games were found in {}. PriSm5 lists .zar archives, .pkg packages and game folders there.", self.cfg.games_dir().unwrap().display())
+                let dirs = self.cfg.games_dirs();
+                let there: Vec<String> = dirs.iter().filter(|d| d.is_dir()).map(|d| d.display().to_string()).collect();
+                if there.is_empty() {
+                    "The games folders are not there. Plug in their drive, or choose another folder in Settings.".to_string()
+                } else {
+                    format!("No games were found in {}. PriSm5 lists .zar archives, .pkg packages and game folders there.", there.join(", "))
+                }
             };
             p.text(r.center(), Align2::CENTER_CENTER, msg, FontId::proportional(30.0 * s), DIM);
         } else {

@@ -15,7 +15,7 @@ Nothing is compiled on your computer. The games are your own copies, read where 
 
 ## Your games
 
-PriSm5 lists every `.zar` archive, `.pkg` package and game folder in the games folder (one level down). Their titles, icons and backgrounds are read from each game's own `sce_sys` folder, from your copy. Nothing is downloaded. A game that cannot be read is shown greyed out, with the reason. The games you played most recently come first.
+PriSm5 lists every `.zar` archive, `.pkg` package and game folder in the games folders (one level down). You can have several games folders, for example one on each drive. A folder that is not there, such as a drive that is not plugged in, is skipped without an error, and its games come back when it is there again. Add-on packages (DLC) in a games folder are not listed as games. Their titles, icons and backgrounds are read from each game's own `sce_sys` folder, from your copy. Nothing is downloaded. A game that cannot be read is shown greyed out, with the reason. The games you played most recently come first.
 
 A `.pkg` must be a debug ("fake") package of a full game, with its executable and libraries decrypted. Retail packages (encrypted with a key that is not available) and patch or update images are shown greyed out with the reason. Listing a package opens it only while its `sce_sys` files are read (a few hundredths of a second), so a folder of large packages lists quickly and costs no memory once listed.
 
@@ -34,12 +34,24 @@ Triangle (or Tab) on a game opens its options. The note at the top shows the res
 - **Saves**: the game's saves and their backups. Restore a backup (after a confirmation), import saves from another folder, and open the saves, backups or PS5 saves folders.
 - **Convert to .zar** (folders and packages): see below.
 - **I own this game** and **I own its add-on content**.
+- **Add-ons found**: the game's add-on packages in the add-ons folders (see [Add-ons](#add-ons-dlc)), each with its name, label and size. A package that cannot be read is listed with the reason.
 
 ### Convert to .zar
 
 **Convert to .zar** makes `<name>.zar` beside the game, one file that PriSm5 reads in place, faster than a package. The new archive is checked byte for byte against the original before it gets its name. While it runs you see its progress; Circle or **Stop** stops it, and nothing of it is kept. When it is done, PriSm5 asks whether to keep the original or delete it (asked once more before anything is deleted). The new `.zar` appears in the list in the game's place and keeps its saves (a game's saves folder is its file name without `.zar` or `.pkg`).
 
 Converting needs free space beside the game. A package's archive can be larger than the package: a package stores repeated and empty blocks once, while the archive holds every file whole, compressed again. Quitting PriSm5 during a conversion stops it and removes the unfinished archive.
+
+## Add-ons (DLC)
+
+Put your add-on packages in an `Add-ons` folder inside your games folder and they work: PriSm5 hands them to the game, which finds the ones that are its own. Choose other folders in **Settings > Add-ons folders**, for example on another drive.
+
+- Packages can be `.pkg` packages, `.zar` archives or unpacked folders, at most three folders down, with any names. PriSm5 reads what each one is from inside it (`sce_sys/param.json`: its game, its label and its name), and only uses the file or folder name when the package cannot be read. An add-on is matched to its game by the title ID, ignoring the last digit (the region).
+- A game is never taken for an add-on: you can choose the games folder itself as the add-ons folder. (An add-on and its game have the same title ID, but only a game has `eboot.bin` and an `applicationCategoryType`.)
+- The game only reads the add-ons folders, so the saves folder cannot be inside one.
+- What each package is is remembered by its path, size and date, so a package is opened again only when it changes.
+- A folder that is not there is skipped: the game starts without its add-ons. Add-ons in PriSm5's own `Add-ons` folders (see [docs/linux.md](linux.md#add-ons-and-ps5-save-import)) keep working.
+- **I own its add-on content** is separate: it tells the game you own content that has no package here. It adds no files.
 
 ## Install
 
@@ -69,7 +81,8 @@ You can change any of these pictures in Steam: right-click the entry in the libr
 
 Options (or F1) opens Settings:
 
-- **Games folder**: where your games are.
+- **Games folders**: where your games are. Add as many folders as you like; choose one to remove it from the list (nothing in it is touched). A folder that is not there now shows **Not connected**.
+- **Add-ons folders**: where your add-on packages are. By default, an `Add-ons` folder in each games folder; **Use the default** goes back to that. See [Add-ons](#add-ons-dlc).
 - **Saves folder**: where every game's saves go, shared by the PriSm5 app, installed games and Steam entries. **Use PriSm5's own saves folder** goes back to the default. (Older versions could keep each game in its own folder, `<saves folder>/<game>`; that keeps working until you choose **Stop using per-game folders**.)
 - **Start games fullscreen**: on by default.
 - **Display settings**: window mode, output resolution and refresh rate (Windows exclusive fullscreen), upscaler, render resolution and frame-rate cap. Settings suggested for this computer are shown with the reasons, with **Use suggested**, **Reset settings** and the settings folder. On Windows, the page also downloads NVIDIA's DLSS file, after you accept NVIDIA's license.

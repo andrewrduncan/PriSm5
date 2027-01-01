@@ -99,46 +99,10 @@ fn unified_list_end() -> [i32; 4] {
     [0, 0, -1, -1]
 }
 
-/// The add-on scan reads at most this many files' first `ADDON_READ_BYTES` (`labels_in`).
-const ADDON_READS: usize = 32;
-const ADDON_READ_BYTES: u64 = 1 << 20;
-
-/// Where the player's add-on packages are looked for: a folder named "Add-ons" in the settings
-/// folder (%APPDATA%\PriSm5, under AppData\Roaming), in the data folder (%LOCALAPPDATA%\
-/// PriSm5, under AppData\Local) and beside the program. (A player put the packages under Local
-/// as well as Roaming on 2026-11-24, unsure which the notes meant; a checkout's or a portable
-/// install's one folder holds the first two.)
-/// `DS_ADDONS_DIR` names one more folder for a run (add-ons kept on another drive).
-fn addon_dirs() -> Vec<std::path::PathBuf> {
-    let p = crate::paths();
-    let mut v: Vec<std::path::PathBuf> = std::env::var_os("DS_ADDONS_DIR").map(Into::into).into_iter().collect();
-    for d in [p.user.join("Add-ons"), p.cache.join("Add-ons"), p.exe_dir.join("Add-ons")] {
-        if !v.contains(&d) {
-            v.push(d);
-        }
-    }
-    v
-}
-
-/// One folder's add-on scan (`scan_addons`).
-#[derive(Default)]
-struct AddonScan {
-    /// Each label found, with where (a name, or inside a file).
-    labels: Vec<(String, String)>,
-    /// Each label's content: its folder (`content_root`) or its package file.
-    places: Vec<(String, std::path::PathBuf)>,
-    /// Files and folders seen.
-    entries: usize,
-    /// The first files that gave no label.
-    others: Vec<String>,
-}
-
-/// The player's own add-on packages: the entitlement labels of the .pkg files, or of the folders
-/// unpacked from them, under the folders `addon_dirs` names, at most three levels down: from the
-/// content ID in a file's or folder's name (`addon_label`), else inside a file's first bytes
-/// (`labels_in`: a package's header, an unpacked folder's param.json), whatever the names. Scanned
-/// once, with one log line saying what was found where, or what each folder held. Without them
-/// the title hears of no add-ons, as on a console that has none installed.
+/// The player's own add-on packages (`dsconfig::addons`: the folders PriSm5 OS hands over, os.txt's
+/// and PriSm5's own `Add-ons` folders; packages, archives and unpacked folders, base games left
+/// out), scanned once, with one log line saying what was found where, or what each folder held.
+/// Without them the title hears of no add-ons, as on a console that has none installed.
 fn addon_labels() -> &'static Vec<String> {
     &installed_addons().0
 }
@@ -149,59 +113,31 @@ type Installed = (Vec<String>, std::collections::BTreeMap<String, std::path::Pat
 fn installed_addons() -> &'static Installed {
     static L: std::sync::OnceLock<Installed> = std::sync::OnceLock::new();
     L.get_or_init(|| {
-        let mut budget = ADDON_READS;
-        let mut found: Vec<String> = Vec::new();
-        let mut content = std::collections::BTreeMap::new();
-        let mut places = Vec::new();
-        for dir in addon_dirs() {
-            if !dir.is_dir() {
-                places.push(format!("{} (no such folder)", dir.display()));
-                continue;
-            }
-            let mut s = AddonScan::default();
-            scan_addons(&dir, &dir, 3, &mut s, &mut budget);
-            places.push(if s.labels.is_empty() {
-                let more = if s.others.len() < s.entries { ", ..." } else { "" };
-                let some = if s.others.is_empty() { String::new() } else { format!(": {}{more}", s.others.join(", ")) };
-                format!("{} ({} files and folders, no add-on among them{some})", dir.display(), s.entries)
-            } else {
-                format!("{} ({})", dir.display(), s.labels.iter().map(|(l, w)| format!("{l} from {w}")).collect::<Vec<_>>().join(", "))
-            });
-            found.extend(s.labels.into_iter().map(|(l, _)| l));
-            for (l, at) in s.places {
-                content.entry(l).or_insert(at);
-            }
+        let title = super::savedata::title_id();
+        let paths = crate::paths();
+        let found = dsconfig::addons::walk(&dsconfig::addons::dirs(&paths), Some(&title), Some(&paths.cache.join(dsconfig::addons::SEEN_FILE)));
+        for n in &found.notes {
+            crate::info!("add-ons: {n}");
         }
-        found.sort();
-        found.dedup();
+        let mut labels: Vec<String> = Vec::new();
+        let mut content = std::collections::BTreeMap::new();
+        for a in &found.addons {
+            if let Some(p) = &a.problem {
+                crate::warn!("add-on {} ({}): {p}", a.label, a.path.display());
+            }
+            labels.push(a.label.clone());
+            content.entry(a.label.clone()).or_insert_with(|| a.path.clone());
+        }
+        labels.sort();
+        labels.dedup();
         crate::info!(
             "add-ons: {} (packages of {}x); looked in {}",
-            if found.is_empty() { "none found".to_string() } else { format!("owned: {}", found.join(", ")) },
-            title_family(),
-            places.join("; ")
+            if labels.is_empty() { "none found".to_string() } else { format!("owned: {}", labels.join(", ")) },
+            dsconfig::addons::family(&title),
+            found.places.join("; ")
         );
-        (found, content)
+        (labels, content)
     })
-}
-
-/// Where an add-on's content starts, for the folder `dir` named after it: `dir`, or the folder
-/// inside it when an unpacking program put everything in one (at most two deep).
-fn content_root(dir: &std::path::Path) -> std::path::PathBuf {
-    let mut at = dir.to_path_buf();
-    for _ in 0..2 {
-        let Ok(rd) = std::fs::read_dir(&at) else { break };
-        let inside: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| !hidden(p)).collect();
-        match inside.as_slice() {
-            [one] if !one.ends_with("sce_sys") && crate::platform::files::import_file_type(one).is_some_and(|t| t.is_dir()) => at = one.clone(),
-            _ => break,
-        }
-    }
-    at
-}
-
-/// A host system's own file (`.DS_Store`, `._name`), no part of an add-on.
-fn hidden(p: &std::path::Path) -> bool {
-    p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))
 }
 
 /// `SceAppContentAddcontMount`'s limit on add-ons mounted at once, and the library's errors (per
@@ -266,110 +202,6 @@ fn owned_list(installed: &[String], declared: &dsconfig::owned::Owned) -> Vec<St
         }
     }
     l
-}
-
-fn scan_addons(top: &std::path::Path, dir: &std::path::Path, depth: u32, s: &mut AddonScan, budget: &mut usize) {
-    if !crate::platform::files::import_file_type(dir).is_some_and(|t| t.is_dir()) { return; }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut entries: Vec<std::fs::DirEntry> = rd.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for e in entries {
-        s.entries += 1;
-        let path = e.path();
-        let rel = path.strip_prefix(top).unwrap_or(&path).display().to_string();
-        // (Not into junctions or links: `file_type` does not follow them.)
-        let kind = crate::platform::files::import_file_type(&path);
-        if !kind.is_some_and(|t| t.is_file() || t.is_dir()) || hidden(&path) { continue; }
-        let is_dir = kind.is_some_and(|t| t.is_dir());
-        if let Some(l) = addon_label(&e.file_name().to_string_lossy()) {
-            s.places.push((l.clone(), if is_dir { content_root(&path) } else { path.clone() }));
-            s.labels.push((l, format!("the name {rel}")));
-            // (What the folder holds is that add-on's own.)
-            continue;
-        }
-        // An unpacked add-on in a folder of any name: its param.json names it, whatever the number
-        // of add-ons (`budget` is for files that may be anything).
-        let param = path.join("sce_sys/param.json");
-        if is_dir && param.is_file() {
-            for l in labels_in(&param) {
-                s.places.push((l.clone(), path.clone()));
-                s.labels.push((l, format!("inside {rel}/sce_sys/param.json")));
-            }
-            continue;
-        }
-        if kind.is_some_and(|t| t.is_file()) {
-            let inside = if *budget > 0 {
-                *budget -= 1;
-                labels_in(&path)
-            } else {
-                Vec::new()
-            };
-            if inside.is_empty() && s.others.len() < 8 {
-                s.others.push(rel.clone());
-            }
-            s.places.extend(inside.iter().map(|l| (l.clone(), path.clone())));
-            s.labels.extend(inside.into_iter().map(|l| (l, format!("inside {rel}"))));
-        }
-        if depth > 0 && is_dir {
-            scan_addons(top, &path, depth - 1, s, budget);
-        }
-    }
-}
-
-/// The add-on labels in a file's first `ADDON_READ_BYTES`.
-fn labels_in(path: &std::path::Path) -> Vec<String> {
-    use std::io::Read;
-    let mut b = Vec::new();
-    let Ok(f) = std::fs::File::open(path) else { return Vec::new() };
-    if f.take(ADDON_READ_BYTES).read_to_end(&mut b).is_err() {
-        return Vec::new();
-    }
-    labels_in_bytes(&b)
-}
-
-/// Each content ID of the game's in `b` (`addon_label`), as a package's header or an unpacked
-/// folder's param.json holds it.
-fn labels_in_bytes(b: &[u8]) -> Vec<String> {
-    let family = title_family();
-    let pat = family.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(k) = b[i..].windows(pat.len()).position(|w| w == pat) {
-        let at = i + k;
-        // (The family + digit + "_00-" + the 16-character label.)
-        let end = (at + pat.len() + 1 + 4 + 16).min(b.len());
-        if let Some(l) = std::str::from_utf8(&b[at..end]).ok().and_then(addon_label)
-            && !out.contains(&l)
-        {
-            out.push(l);
-        }
-        i = at + 1;
-    }
-    out
-}
-
-/// The running title's ID but for its last digit, which tells one region's edition from another's
-/// (PPSA02632 and PPSA02633): an add-on of any of them is the game's.
-fn title_family() -> String {
-    super::savedata::title_id().chars().take(8).collect()
-}
-
-/// The entitlement label in a package's content ID as a file or folder name has it: the 16
-/// capital letters and digits after `<title_family><digit>_00-` (for PPSA01341: `EP9000-PPSA01341_00-DEMONSSOULSGIFT1.pkg`
-/// gives `DEMONSSOULSGIFT1`); or a name that is the label alone (`DEMONSSOULSGIFT1.pkg`, a
-/// package renamed).
-fn addon_label(name: &str) -> Option<String> {
-    let label_at = |s: &str| -> Option<String> {
-        let label: String = s.chars().take(16).collect();
-        (label.len() == 16 && label.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())).then_some(label)
-    };
-    let family = title_family();
-    if let Some(i) = name.find(&family) {
-        let rest = &name[i + family.len()..];
-        return label_at(rest.strip_prefix(|c: char| c.is_ascii_digit())?.strip_prefix("_00-")?);
-    }
-    let stem = name.split('.').next()?;
-    (stem.len() == 16).then(|| label_at(stem)).flatten()
 }
 
 fn next_id() -> i32 {
@@ -914,13 +746,8 @@ mod tests {
         std::fs::write(dir.join("DEMONSSOULSGIFT1.pkg"), b"fixture").unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("linked-folder")).unwrap();
         std::os::unix::fs::symlink(outside.join("DEMONSSOULSGIFT2.pkg"), dir.join("DEMONSSOULSGIFT2.pkg")).unwrap();
-        let mut got = super::AddonScan::default();
-        let mut budget = super::ADDON_READS;
-        super::scan_addons(&dir, &dir, 3, &mut got, &mut budget);
-        assert_eq!(got.labels.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), ["DEMONSSOULSGIFT1"]);
-        got.labels.clear();
-        super::scan_addons(&dir, &dir.join("linked-folder"), 3, &mut got, &mut budget);
-        assert!(got.labels.is_empty());
+        let got = dsconfig::addons::walk(std::slice::from_ref(&dir), None, None);
+        assert_eq!(got.addons.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["DEMONSSOULSGIFT1"]);
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -930,7 +757,7 @@ mod tests {
     fn unpacked_addons_are_found_and_mounted() {
         let base = std::env::temp_dir().join(format!("dsport-addcont-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let fam = super::title_family();
+        let fam = "PPSA0134";
         for i in 0..40 {
             let label = format!("GAMEADDON{i:07}");
             let dir = match i % 3 {
@@ -943,15 +770,14 @@ mod tests {
             std::fs::write(dir.join("data.pak"), label.as_bytes()).unwrap();
             std::fs::write(dir.join("._data.pak"), b"").unwrap();
         }
-        let mut got = super::AddonScan::default();
-        super::scan_addons(&base, &base, 3, &mut got, &mut 0);
-        got.places.sort();
-        assert_eq!(got.places.len(), 40);
-        for (i, (l, at)) in got.places.iter().enumerate() {
+        let mut got: Vec<(String, std::path::PathBuf)> = dsconfig::addons::walk(std::slice::from_ref(&base), Some("PPSA01341"), None).addons.into_iter().map(|a| (a.label, a.path)).collect();
+        got.sort();
+        assert_eq!(got.len(), 40);
+        for (i, (l, at)) in got.iter().enumerate() {
             assert_eq!(*l, format!("GAMEADDON{i:07}"));
             assert_eq!(std::fs::read(at.join("data.pak")).unwrap(), l.as_bytes());
         }
-        let (l, at) = &got.places[1];
+        let (l, at) = &got[1];
         let mp = super::mount_addon(l, at).unwrap();
         assert_eq!(super::mount_addon(l, at).unwrap(), mp, "mounted once");
         let file = format!("{mp}/data.pak");
@@ -965,6 +791,39 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    /// An add-on as a `.pkg` package and as a `.zar` archive, whatever their names: found by
+    /// their contents, mounted read-only, read, unmounted.
+    #[test]
+    fn packaged_addons_are_found_and_mounted() {
+        let base = std::env::temp_dir().join(format!("dsport-addcont-pkg {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Add-ons dir")).unwrap();
+        ps5pkg::testpkg::write_addon(&base.join("renamed.pkg"), "EP0102-PPSA02633_00-SF6DLC0000000001", "Fighting Ground", true).unwrap();
+        std::fs::create_dir_all(base.join("src/sce_sys")).unwrap();
+        std::fs::write(base.join("src/sce_sys/param.json"), r#"{"contentId":"EP0102-PPSA02633_00-SF6DLC0000000002","titleId":"PPSA02633"}"#).unwrap();
+        std::fs::write(base.join("src/re_dlc_000.pak"), b"world tour").unwrap();
+        let src = dsconfig::zar::Source::open(&base.join("src")).unwrap();
+        dsconfig::convert::convert(&src, &base.join("Add-ons dir/EP0102-PPSA02633_00-SF6DLC0000000002.zar"), 1, &|_, _, _| true).unwrap();
+        std::fs::rename(base.join("renamed.pkg"), base.join("Add-ons dir/renamed.pkg")).unwrap();
+        let dir = base.join("Add-ons dir");
+        let found = dsconfig::addons::walk(std::slice::from_ref(&dir), Some("PPSA02633"), None);
+        let got: Vec<(&str, &std::path::Path)> = found.addons.iter().map(|a| (a.label.as_str(), a.path.as_path())).collect();
+        assert_eq!(got, [("SF6DLC0000000002", dir.join("EP0102-PPSA02633_00-SF6DLC0000000002.zar").as_path()), ("SF6DLC0000000001", dir.join("renamed.pkg").as_path())]);
+        for (label, at, file, len) in [("SF6DLC0000000002", got[0].1, "re_dlc_000.pak", 10), ("SF6DLC0000000001", got[1].1, "data/a.txt", 5000)] {
+            let mp = super::mount_addon(label, at).unwrap();
+            let r = crate::hle::kernel::fs::resolve(&format!("{mp}/{file}")).unwrap_or_else(|| panic!("{label}: {file} not mounted"));
+            assert!(!r.writable);
+            let (archive, inside) = r.zar.expect("read from the archive");
+            let data = archive.read_all(archive.lookup(&inside).unwrap()).unwrap();
+            assert_eq!(data.len(), len, "{label}");
+            if len == 10 {
+                assert_eq!(data, b"world tour");
+            }
+            assert_eq!(super::unmount_addon(&mp), 0);
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     /// The list holds the packages found and the labels the player names, each once.
     #[test]
     fn the_addon_list_holds_what_the_player_names() {
@@ -972,39 +831,6 @@ mod tests {
         assert_eq!(of("game"), ["GAMEADDON0000001"]);
         assert_eq!(of("game, GAMEADDON0000002, GAMEADDON0000001, SHORT"), ["GAMEADDON0000001", "GAMEADDON0000002"]);
         assert_eq!(of("game, all"), ["GAMEADDON0000001"], "all names no label");
-    }
-
-    /// Add-on labels from package names as players have them (2026-11-24: the pre-order GIFT1
-    /// and GIFT2 packages, as a .pkg file or the folders unpacked from it).
-    #[test]
-    fn addon_labels_from_package_names() {
-        assert_eq!(addon_label("EP9000-PPSA01341_00-DEMONSSOULSGIFT1.pkg").as_deref(), Some("DEMONSSOULSGIFT1"));
-        assert_eq!(addon_label("EP9000-PPSA01341_00-DEMONSSOULSGIFT2").as_deref(), Some("DEMONSSOULSGIFT2"));
-        assert_eq!(addon_label("UP9000-PPSA01342_00-DEMONSSOULSGIFT1").as_deref(), Some("DEMONSSOULSGIFT1"));
-        assert_eq!(addon_label("common"), None);
-        assert_eq!(addon_label("playgo-chunk.dat"), None);
-        assert_eq!(addon_label("EP9000-PPSA01341_00-SHORT"), None);
-        assert_eq!(addon_label("EP9000-PPSA01341_00-demonssoulsgift1"), None);
-        assert_eq!(addon_label("EP9000-PPSA01341-DEMONSSOULSGIFT1"), None);
-        // A package renamed to its label alone.
-        assert_eq!(addon_label("DEMONSSOULSGIFT2.pkg").as_deref(), Some("DEMONSSOULSGIFT2"));
-        assert_eq!(addon_label("DEMONSSOULSGIFT1").as_deref(), Some("DEMONSSOULSGIFT1"));
-        assert_eq!(addon_label("PS5 SAVES BACKUP.pkg"), None);
-        assert_eq!(addon_label("DEMONSSOULSGIFT12.pkg"), None);
-    }
-
-    /// Add-on labels inside files of any name (2026-11-24: a package renamed, an unpacked
-    /// folder's param.json).
-    #[test]
-    fn addon_labels_inside_files() {
-        let json = br#"{"contentId":"EP9000-PPSA01341_00-DEMONSSOULSGIFT2","titleId":"PPSA01341"}"#;
-        assert_eq!(labels_in_bytes(json), vec!["DEMONSSOULSGIFT2".to_string()]);
-        let mut header = vec![0u8; 64];
-        header.extend_from_slice(b"UP9000-PPSA01342_00-DEMONSSOULSGIFT1\0\0\0EP9000-PPSA01342_00-DEMONSSOULSGIFT1");
-        assert_eq!(labels_in_bytes(&header), vec!["DEMONSSOULSGIFT1".to_string()]);
-        assert!(labels_in_bytes(b"PPSA01341 PPSA0134").is_empty());
-        assert!(labels_in_bytes(b"EP9000-PPSA01341_00-DEMONSSOULSGIF").is_empty());
-        assert!(labels_in_bytes(b"").is_empty());
     }
 
     #[test]
