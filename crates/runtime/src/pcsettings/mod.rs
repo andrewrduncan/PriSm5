@@ -60,7 +60,6 @@ impl Item {
             ItemKind::AntiAliasing => aa_list().iter().map(|(_, o)| o.to_string()).collect(),
             ItemKind::Display(k) => match k {
                 0 => crate::display::monitor_options(),
-                1 => crate::display::resolution_options(),
                 _ => crate::display::refresh_options(),
             },
         }
@@ -101,12 +100,6 @@ pub fn items() -> Vec<Item> {
             kind: ItemKind::Choice(vec![s("Windowed"), s("Borderless Fullscreen"), s("Fullscreen")], 0),
         },
         Item {
-            id: s("Resolution"),
-            label: s("Resolution"),
-            tooltip: s("The screen's resolution in Fullscreen mode."),
-            kind: ItemKind::Display(1),
-        },
-        Item {
             id: s("RenderScale"),
             label: s("Render Scale"),
             tooltip: s("Lower runs faster, higher looks sharper. With an upscaler (DLSS, FSR, XeSS or MetalFX), Upscaling sets it instead."),
@@ -127,7 +120,7 @@ pub fn items() -> Vec<Item> {
         Item {
             id: s("FrameRateLimit"),
             label: s("Frame Rate Limit"),
-            tooltip: s("60 FPS is the original. Uncapped shows frames as soon as they are ready. Automatic keeps 60 where this computer holds it and 30 where it does not, for even pacing."),
+            tooltip: s("60 FPS is the original. 30 FPS: a steadier picture and less heat if a game can't hold 60; it doesn't make a slow game faster. Uncapped: some games may run too fast. Automatic keeps 60 where this computer holds it and 30 where it does not."),
             kind: ItemKind::Choice(vec![s("30 FPS"), s("60 FPS"), s("Uncapped"), s("Automatic")], 1),
         },
     ]
@@ -171,13 +164,13 @@ pub fn graphics_items() -> Vec<Item> {
             label: s("Texture Memory"),
             // (`gpu::images::MIP_DROP`: large textures made without their first one or two
             // levels, which then never draw sharper than the next. Textures loaded after a change.)
-            tooltip: s("Less memory for large textures, for computers with 16 GB of memory. Reduced (about 1.6 GB less) and Low (about 2 GB less) draw them a little softer up close and cost up to about 1 fps. Applies to textures loaded from now on."),
+            tooltip: s("Smaller textures, less video memory. Reduced and Low draw large textures a little softer up close. Applies to textures loaded from now on."),
             kind: ItemKind::Choice(vec![s("Full"), s("Reduced"), s("Low")], 0),
         },
         Item {
             id: s("Sharpness"),
             label: s("Sharpening"),
-            tooltip: s("Sharpens the image. Off is the original."),
+            tooltip: s("Changes the finished picture only. Off is the original."),
             kind: ItemKind::Choice(vec![s("Off"), s("25%"), s("50%"), s("75%"), s("100%")], 0),
         },
         #[cfg(windows)]
@@ -227,8 +220,8 @@ pub fn graphics_items() -> Vec<Item> {
         },
         Item {
             id: s("RefreshRate"),
-            label: s("Refresh Rate"),
-            tooltip: s("The screen's refresh rate in Fullscreen mode (Automatic keeps motion even)."),
+            label: s("Screen Refresh Rate"),
+            tooltip: s("The screen's own refresh rate in Fullscreen mode, not what the game is told (Automatic keeps motion even)."),
             kind: ItemKind::Display(2),
         },
         Item {
@@ -248,11 +241,13 @@ pub fn graphics_items() -> Vec<Item> {
 }
 
 /// The window's Advanced Settings panel (`crate::panel`): the catalog's settings it offers, in
-/// its order (the owner's list of 2026-12-10: the frame rate limit, the render size, the output,
-/// the upscaler and its mode, sharpening). The game's own settings and the key and button
-/// bindings are not in it. `panel_items` takes these from the catalog and keeps those this
+/// its order: what PriSm5 does with the finished picture on this screen (the frame rate limit,
+/// the window, the monitor and its refresh rate, sharpening, texture memory). The render size,
+/// the upscaler and its mode and the output resolution are gone from it (2027-01-01): a PS5 game
+/// chooses its own render size, and they worked in one game only. The game's own settings and the
+/// key and button bindings are not in it. `panel_items` takes these from the catalog and keeps those this
 /// platform has (`panel_offers`).
-pub const PANEL_IDS: [&str; 10] = ["FrameRateLimit", "RenderScale", "WindowMode", "Monitor", "Resolution", "RefreshRate", "AntiAliasing", "UpscaleMode", "Sharpness", "TextureMemory"];
+pub const PANEL_IDS: [&str; 6] = ["FrameRateLimit", "WindowMode", "Monitor", "RefreshRate", "Sharpness", "TextureMemory"];
 
 /// The platforms the panel tells apart.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -274,28 +269,25 @@ impl Platform {
     }
 }
 
-/// What this session has that the panel's choices depend on: an upscaler ready beyond the
-/// game's TAA (DLSS, FSR, XeSS or MetalFX) and the monitor's lists (Windows' exclusive mode).
+/// What this session has that the panel's choices depend on: the system (Windows' exclusive
+/// mode and monitor choice).
 #[derive(Clone, Copy, Debug)]
 pub struct PanelHost {
     pub platform: Platform,
-    pub upscaler: bool,
 }
 
 impl PanelHost {
     pub fn now() -> Self {
-        PanelHost { platform: Platform::this(), upscaler: aa_list().iter().any(|(c, _)| *c >= AA_DLSS) }
+        PanelHost { platform: Platform::this() }
     }
 }
 
-/// Whether the panel offers the setting `id` of options `options` on `host`: the monitor,
-/// fullscreen resolution and refresh rate only on Windows (the only window with an exclusive
-/// mode and a monitor choice) and only with more than one choice; the Upscaling mode only with
-/// an upscaler ready (Linux has none yet).
+/// Whether the panel offers the setting `id` of options `options` on `host`: the monitor and the
+/// screen's refresh rate only on Windows (the only window with an exclusive mode and a monitor
+/// choice) and only with more than one choice.
 pub fn panel_offers(id: &str, options: usize, host: PanelHost) -> bool {
     match id {
-        "Monitor" | "Resolution" | "RefreshRate" => host.platform == Platform::Windows && options > 1,
-        "UpscaleMode" => host.upscaler,
+        "Monitor" | "RefreshRate" => host.platform == Platform::Windows && options > 1,
         _ => true,
     }
 }

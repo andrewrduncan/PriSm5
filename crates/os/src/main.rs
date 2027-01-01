@@ -23,6 +23,7 @@
 mod app;
 mod cli;
 mod config;
+mod console;
 mod controller_ui;
 mod folders_ui;
 mod jobs;
@@ -47,7 +48,7 @@ fn usage() -> std::process::ExitCode {
     eprintln!(
         "usage: prism5-os [--windowed] [--games <folder>] [--list [folder]] [--shot <file.png> [--shot-after <s>] [--select <n>] [--screen <name>] [--size <w>x<h>]] [--version]\n       \
          prism5-os --check <game> | --convert <game> [--out <file.zar>] [--threads N] [--gdeflate] | --prepare <game> [--threads N] [--tour] | --play <game>\n       \
-         (<game>: a game folder, .zar archive or .pkg package; screens: home, options, confirm, settings, display, computer, saves, install, shaders, playing, convert, updates, update, update-notes)"
+         (<game>: a game folder, .zar archive or .pkg package; screens: home, options, confirm, settings, console, display, computer, saves, install, shaders, playing, convert, updates, update, update-notes)"
     );
     std::process::ExitCode::from(2)
 }

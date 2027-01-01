@@ -50,8 +50,10 @@ pub enum Screen {
     /// "Do you own this game?" before its first start.
     Confirm,
     Settings,
-    /// Settings' Display settings: the defaults games start with.
+    /// Settings' Display: what PriSm5 does with the finished picture, every game's defaults.
     Display,
+    /// Settings' Console settings: what games are told about the console and TV (`console`).
+    Console,
     /// "Stop using per-game folders?"
     PerGameConfirm,
     /// "Reset settings?"
@@ -77,8 +79,6 @@ pub enum Screen {
     ConvertAsk,
     /// A conversion under way: its progress; Back stops it.
     Converting,
-    /// Windows (`windows_ui`): NVIDIA's license before the DLSS file's download.
-    DlssConfirm,
     /// Windows: the shader cache folder, its move asked about, the move under way (its progress;
     /// Back stops it), and at the start a recorded folder that is not there.
     CacheFolder,
@@ -114,13 +114,13 @@ impl Screen {
             "confirm" => Screen::Confirm,
             "settings" => Screen::Settings,
             "display" => Screen::Display,
+            "console" => Screen::Console,
             "computer" => Screen::Computer,
             "saves" => Screen::Saves,
             "install" => Screen::Install,
             "shaders" => Screen::Shaders,
             "playing" => Screen::Playing,
             "convert" => Screen::ConvertAsk,
-            "dlss" => Screen::DlssConfirm,
             "cache" => Screen::CacheFolder,
             "cache-missing" => Screen::CacheMissing,
             "uninstall-prism5" => Screen::PrismUninstall,
@@ -148,13 +148,13 @@ impl Screen {
             Screen::Shaders => "shaders",
             Screen::Saves => "saves",
             Screen::Display => "display",
+            Screen::Console => "console",
             Screen::Computer => "computer",
             Screen::ConvertAsk => "convert",
             Screen::SteamConfirm => "steam-add",
             Screen::PerGameConfirm => "per-game-off",
             Screen::ResetConfirm => "reset",
             Screen::UninstallConfirm => "uninstall",
-            Screen::DlssConfirm => "dlss-get",
             Screen::CacheFolder => "cache",
             Screen::CacheConfirm => "cache-move",
             Screen::PrismUninstall => "uninstall-prism5",
@@ -256,6 +256,8 @@ pub struct App {
     /// Display settings while that page is shown, and the display's modes (Windows).
     pub(crate) display: Option<setup_core::settings::Settings>,
     pub(crate) modes: crate::pages::Modes,
+    /// Console settings while that page is shown.
+    pub(crate) console: crate::console::Console,
     /// The chosen game's saves page, and the backup asked to be restored.
     pub(crate) saves_view: Option<crate::pages::SavesView>,
     pub(crate) restore: usize,
@@ -332,6 +334,7 @@ impl App {
             pc: setup_core::pc::read(),
             display: None,
             modes: Default::default(),
+            console: Default::default(),
             saves_view: None,
             restore: 0,
             steam: Default::default(),
@@ -570,6 +573,7 @@ impl App {
     fn open_screen(&mut self, s: Screen, ctx: &egui::Context) {
         let id = match s {
             Screen::Display => "display",
+            Screen::Console => "console",
             Screen::Saves => "saves",
             Screen::Install => "install",
             Screen::CacheFolder => "cache",

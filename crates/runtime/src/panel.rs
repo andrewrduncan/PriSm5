@@ -1604,13 +1604,19 @@ mod tests {
     #[test]
     fn platforms_offer_their_own_settings() {
         use crate::pcsettings::{PanelHost, Platform, panel_offers, panel_option_count};
-        let mac = PanelHost { platform: Platform::MacOS, upscaler: true };
-        let linux = PanelHost { platform: Platform::Linux, upscaler: false };
-        let win = PanelHost { platform: Platform::Windows, upscaler: true };
+        let mac = PanelHost { platform: Platform::MacOS };
+        let linux = PanelHost { platform: Platform::Linux };
+        let win = PanelHost { platform: Platform::Windows };
         let offered = |h: PanelHost| crate::pcsettings::PANEL_IDS.iter().filter(|id| panel_offers(id, 3, h)).copied().collect::<Vec<_>>();
-        assert_eq!(offered(mac), ["FrameRateLimit", "RenderScale", "WindowMode", "AntiAliasing", "UpscaleMode", "Sharpness", "TextureMemory"]);
-        assert_eq!(offered(linux), ["FrameRateLimit", "RenderScale", "WindowMode", "AntiAliasing", "Sharpness", "TextureMemory"]);
-        assert_eq!(offered(win), crate::pcsettings::PANEL_IDS);
+        assert_eq!(offered(mac), ["FrameRateLimit", "WindowMode", "Sharpness", "TextureMemory"]);
+        assert_eq!(offered(linux), ["FrameRateLimit", "WindowMode", "Sharpness", "TextureMemory"]);
+        assert_eq!(offered(win), ["FrameRateLimit", "WindowMode", "Monitor", "RefreshRate", "Sharpness", "TextureMemory"]);
+        // (The render size, the upscaler and its mode and the output resolution are gone from
+        // the panel on every system, and the output resolution from the catalog.)
+        for gone in ["RenderScale", "AntiAliasing", "UpscaleMode", "Resolution"] {
+            assert!(!crate::pcsettings::PANEL_IDS.contains(&gone));
+            assert!(crate::pcsettings::panel_items().iter().all(|i| i.id != gone));
+        }
         // (A monitor list of one: no row.)
         assert!(!panel_offers("Monitor", 1, win));
         assert_eq!(panel_option_count("WindowMode", 3, Platform::MacOS), 3);

@@ -1,7 +1,5 @@
 //! What PriSm5 OS does on Windows only (the former launcher's features):
 //!
-//! - NVIDIA's DLSS file (`setup_core::dlss`): Display settings offers to download it from NVIDIA's
-//!   DLSS SDK once the player accepts NVIDIA's license, and shows the download's progress.
 //! - The shader cache folder (`setup_core::cachemove`, installed copies only): Settings shows the
 //!   folder and moves it to another drive, or back to the default one; at the start, a recorded
 //!   folder that is not there is said, with Try again or the default folder from then on.
@@ -15,20 +13,13 @@ use crate::app::{App, Screen};
 use crate::menu::{Page, Row};
 use dsconfig::paths::Paths;
 use eframe::egui;
-use setup_core::{cachemove, dlss, uninstall};
+use setup_core::{cachemove, uninstall};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 type Slot<T> = Arc<Mutex<Option<T>>>;
-
-/// A download of NVIDIA's files under way.
-struct DlssJob {
-    done: Arc<AtomicU64>,
-    total: u64,
-    result: Slot<Result<(), String>>,
-}
 
 /// A move of the cache folder under way.
 struct CacheJob {
@@ -42,7 +33,6 @@ struct CacheJob {
 
 #[derive(Default)]
 pub struct WinState {
-    dlss: Option<DlssJob>,
     /// The cache folder's size and its drive's free bytes (measured on a thread).
     cache_size: Option<Slot<(u64, Option<u64>)>>,
     /// A picked folder's plan, asked about before it is carried out.
@@ -94,9 +84,6 @@ impl App {
         }
         if self.steam_working() {
             return Some("Steam's library is being changed. Wait until it is done.");
-        }
-        if self.win.dlss.is_some() {
-            return Some("NVIDIA's DLSS file is being downloaded. Wait until it is done.");
         }
         None
     }
@@ -152,33 +139,10 @@ impl App {
         rows
     }
 
-    /// Display settings' rows: NVIDIA's DLSS file.
-    pub(crate) fn dlss_rows(&self) -> Vec<Row> {
-        if !dlss::offered() {
-            return Vec::new();
-        }
-        let mut rows = vec![Row::heading("NVIDIA DLSS")];
-        match &self.win.dlss {
-            Some(j) => {
-                let d = j.done.load(Relaxed).min(j.total);
-                let frac = d as f32 / j.total.max(1) as f32;
-                rows.push(Row::action("dlss-get", "Download NVIDIA's DLSS file").value(format!("{:.0}%", frac * 100.0)).enabled(false));
-                rows.push(Row::progress("Downloading from NVIDIA's DLSS SDK", frac, format!("{} of {} MB", dlss::mb(d), dlss::mb(j.total))));
-            }
-            None => {
-                let missing = !dlss::missing(&self.paths.upscalers()).is_empty();
-                rows.push(Row::action("dlss-get", "Download NVIDIA's DLSS file").value(if missing { "Missing" } else { "In place" }).enabled(missing));
-            }
-        }
-        rows.push(Row::action("dlss-license", "NVIDIA's license"));
-        rows
-    }
-
     // ---- Pages ----
 
     pub(crate) fn windows_page(&self) -> Page {
         match self.screen {
-            Screen::DlssConfirm => self.dlss_confirm_page(),
             Screen::CacheFolder => self.cache_page(),
             Screen::CacheConfirm => self.cache_confirm_page(),
             Screen::CacheMissing => {
@@ -198,25 +162,6 @@ impl App {
             },
             Screen::PrismUninstalled => self.uninstalled_page(),
             _ => Page::default(),
-        }
-    }
-
-    fn dlss_confirm_page(&self) -> Page {
-        let dir = self.paths.upscalers();
-        let miss = dlss::missing(&dir);
-        let names = miss.iter().map(|f| f.name).collect::<Vec<_>>().join(" and ");
-        let one = miss.len() <= 1;
-        let (noun, it) = if one { ("file", "it") } else { ("files", "them") };
-        let note = format!(
-            "{names} ({} MB) comes from NVIDIA's DLSS SDK on GitHub. It is NVIDIA's software, not part of PriSm5. By downloading {it} you accept NVIDIA's license: {}\n\nPriSm5 checks the {noun} (size and SHA-256) and puts {it} in the upscalers folder, {}. You can copy your own {names} there instead.",
-            dlss::mb(dlss::total(&miss)),
-            dlss::LICENSE,
-            setup_core::short(&dir, 70)
-        );
-        Page {
-            title: format!("Download NVIDIA's DLSS {noun}?"),
-            note: Some(note),
-            rows: vec![Row::action("back", "Cancel"), Row::action("dlss-accept", "Accept and download"), Row::action("dlss-license", "Read NVIDIA's license")],
         }
     }
 
@@ -295,20 +240,6 @@ impl App {
     /// Cross on one of this module's rows: false when the row is not one of them.
     pub(crate) fn windows_activate(&mut self, id: &str, ctx: &egui::Context) -> bool {
         match id {
-            "dlss-get" => {
-                if self.win.dlss.is_none() && !dlss::missing(&self.paths.upscalers()).is_empty() {
-                    self.go(Screen::DlssConfirm);
-                }
-            }
-            "dlss-license" => {
-                if let Err(e) = setup_core::open::open(dlss::LICENSE) {
-                    self.toast(format!("Could not open {} ({e}).", dlss::LICENSE));
-                }
-            }
-            "dlss-accept" => {
-                self.start_dlss(ctx);
-                self.back();
-            }
             "cache" => {
                 self.measure_cache(ctx);
                 self.go(Screen::CacheFolder);
@@ -421,7 +352,6 @@ impl App {
     /// Back from this module's pages: the page shown then (None: Back does nothing here).
     pub(crate) fn windows_back(&self) -> Option<Option<Screen>> {
         Some(match self.screen {
-            Screen::DlssConfirm => Some(Screen::Display),
             Screen::CacheFolder | Screen::PrismUninstall => Some(Screen::Settings),
             Screen::CacheConfirm => Some(Screen::CacheFolder),
             Screen::PrismUninstallSaves => Some(Screen::PrismUninstall),
@@ -434,24 +364,6 @@ impl App {
     fn measure_cache(&mut self, ctx: &egui::Context) {
         let dir = self.paths.cache.clone();
         self.win.cache_size = Some(measure(ctx, move || (cachemove::tree_size(&dir), setup_core::install::free_space(&dir))));
-    }
-
-    fn start_dlss(&mut self, ctx: &egui::Context) {
-        let dir = self.paths.upscalers();
-        let miss = dlss::missing(&dir);
-        if self.win.dlss.is_some() || miss.is_empty() {
-            return;
-        }
-        let total = dlss::total(&miss);
-        let done = Arc::new(AtomicU64::new(0));
-        let result = Arc::new(Mutex::new(None));
-        let (d, r, c) = (done.clone(), result.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let out = dlss::fetch(&dir, &d);
-            *r.lock().unwrap() = Some(out);
-            c.request_repaint();
-        });
-        self.win.dlss = Some(DlssJob { done, total, result });
     }
 
     fn start_cache_move(&mut self, ctx: &egui::Context) {
@@ -513,23 +425,8 @@ impl App {
         }
     }
 
-    /// The download's and the move's ends (every frame).
+    /// The move's end (every frame).
     pub(crate) fn poll_windows(&mut self, ctx: &egui::Context) {
-        if let Some(j) = &self.win.dlss {
-            let r = j.result.lock().unwrap().take();
-            match r {
-                None => ctx.request_repaint_after(Duration::from_millis(250)),
-                Some(r) => {
-                    self.win.dlss = None;
-                    let t = match r {
-                        Ok(()) if self.running.is_some() => "NVIDIA's DLSS file is ready from the game's next start. Choose DLSS as the Upscaler in Display settings.".to_string(),
-                        Ok(()) => "NVIDIA's DLSS file is ready. Choose DLSS as the Upscaler in Display settings.".to_string(),
-                        Err(e) => format!("NVIDIA's DLSS file could not be downloaded: {e}. You can copy your own {} into the upscalers folder instead.", dlss::FILE),
-                    };
-                    self.toast(t);
-                }
-            }
-        }
         let Some(j) = self.win.cache.as_mut() else { return };
         let Some(r) = j.result.lock().unwrap().take() else { return };
         if let Some(t) = j.thread.take() {

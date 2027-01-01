@@ -343,7 +343,7 @@ fn perform(paths: &Paths, others: &[PathBuf], delete_saves: bool, own: Option<&P
     }
     let up = paths.exe_dir.join("upscalers");
     // (A download of NVIDIA's files that never finished.)
-    for f in [crate::dlss::FILE, crate::dlss::FG_FILE] {
+    for f in [DLSS_FILE, DLSS_FG_FILE] {
         let part = up.join(format!("{f}.part"));
         if part.is_file() {
             remove(&part, &mut failed);
@@ -360,11 +360,16 @@ fn perform(paths: &Paths, others: &[PathBuf], delete_saves: bool, own: Option<&P
     if installs {
         kept.push("Games installed as apps stay, with their menu entries.".to_string());
     }
-    if up.join(crate::dlss::FILE).is_file() || up.join(crate::dlss::FG_FILE).is_file() {
+    if up.join(DLSS_FILE).is_file() || up.join(DLSS_FG_FILE).is_file() {
         kept.push(format!("Your own DLSS files are kept in {}.", up.display()));
     }
     Outcome { failed, kept, left, folder: paths.exe_dir.clone() }
 }
+
+/// NVIDIA's DLSS files a player may have put in the upscalers folder (PriSm5 no longer fetches
+/// them): theirs, never deleted.
+const DLSS_FILE: &str = "nvngx_dlss.dll";
+const DLSS_FG_FILE: &str = "nvngx_dlssg.dll";
 
 fn same_folder(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
@@ -495,6 +500,6 @@ mod tests {
     #[test]
     fn the_package_lists_both_programs() {
         assert!(PACKAGE_FILES.contains(&"prism5-os.exe") && PACKAGE_FILES.contains(&"prism5.exe"));
-        assert!(!PACKAGE_FILES.iter().any(|f| f.ends_with(crate::dlss::FILE) || f.ends_with(crate::dlss::FG_FILE)));
+        assert!(!PACKAGE_FILES.iter().any(|f| f.ends_with(DLSS_FILE) || f.ends_with(DLSS_FG_FILE)));
     }
 }

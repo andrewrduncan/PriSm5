@@ -37,6 +37,13 @@ pub fn read_only_and_addons(cfg: &Config, entry: &std::path::Path) -> (Vec<PathB
     (readonly, addons)
 }
 
+/// What Console settings tell the game `e` at its start (`console::Console::env`): the TV
+/// resolution only to a game that asks (`Entry::asks_tv_size`). A variable the player set in the
+/// environment stays theirs.
+pub fn console_env(paths: &Paths, e: &Entry) -> Vec<(&'static str, String)> {
+    crate::console::Console::load(paths).env(e.asks_tv_size).into_iter().filter(|(k, _)| std::env::var_os(k).is_none()).collect()
+}
+
 /// Starts the game `e`. `home_screen`: started from PriSm5 OS's home screen, which it goes back
 /// to (the game's panel offers Quit to PriSm5 OS); else from a shortcut (`prism5-os --play`, a
 /// Steam entry), where quitting ends it. `safe_mode`: one start in the game's safe mode (a window,
@@ -67,6 +74,10 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool, safe_mod
         if let Ok(v) = std::env::join_paths(&addons) {
             cmd.env(dsconfig::addons::ENV, v);
         }
+    }
+    // What the game is told about the console and TV (Settings > Console settings).
+    for (k, v) in console_env(paths, e) {
+        cmd.env(k, v);
     }
     // Start games fullscreen chooses only the mode the game opens in; the game's Window Mode
     // setting (and F11, Cmd+F) still changes it. (DS_FULLSCREEN, given until 2026-12-18, held
@@ -145,6 +156,36 @@ mod tests {
         assert_eq!(read_only_and_addons(&by_default, &entry), (vec![games.clone()], vec![]));
         std::fs::create_dir_all(games.join("Add-ons")).unwrap();
         assert_eq!(read_only_and_addons(&by_default, &entry), (vec![games.clone(), games.join("Add-ons")], vec![games.join("Add-ons")]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The TV resolution reaches a game whose param.json asks for it (`attribute3` bit 4), as
+    /// chosen; a game without the bit, or without `attribute3`, gets no variable (it hears 4K).
+    #[test]
+    fn tv_resolution_only_to_games_that_ask() {
+        let root = std::env::temp_dir().join(format!("prism5-os-tv {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = |name: &str, attribute3: Option<u64>| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(dir.join("sce_sys")).unwrap();
+            std::fs::write(dir.join("eboot.bin"), b"").unwrap();
+            let mut v = serde_json::json!({"titleId": "PPSA00001", "contentVersion": "01.000.000", "applicationCategoryType": 0});
+            if let Some(a) = attribute3 {
+                v["attribute3"] = a.into();
+            }
+            std::fs::write(dir.join("sce_sys/param.json"), v.to_string()).unwrap();
+            crate::library::read(&dir)
+        };
+        let (asks, other, none) = (game("asks", Some(0x404)), game("other", Some(3)), game("none", None));
+        assert!(asks.asks_tv_size && !other.asks_tv_size && !none.asks_tv_size);
+        let paths = Paths { layout: dsconfig::paths::Layout::Portable, exe_dir: root.clone(), user: root.join("settings"), cache: root.clone(), root: None };
+        if std::env::var_os("DS_OUTPUT_LINES").is_none() && std::env::var_os("DS_GAME_PRIORITY").is_none() {
+            assert_eq!(console_env(&paths, &asks), [("DS_OUTPUT_LINES", "2160".to_string())]);
+            crate::console::Console { tv_lines: 1080, ..Default::default() }.save(&paths).unwrap();
+            assert_eq!(console_env(&paths, &asks), [("DS_OUTPUT_LINES", "1080".to_string())]);
+            assert!(console_env(&paths, &other).is_empty());
+            assert!(console_env(&paths, &none).is_empty());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

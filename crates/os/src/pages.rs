@@ -1,6 +1,6 @@
 //! The list screens' contents and what their rows do: a game's options (Play, Install as an app,
 //! Add to Steam, Prepare shaders, Saves, Convert to .zar, what the player owns), the Install,
-//! Shaders and Saves pages; Settings with Display settings and This computer; and the questions
+//! Shaders and Saves pages; Settings with Console settings, Display and This computer; and the questions
 //! asked before something is undone or deleted. What was the setup app's pages
 //! lives here now, made for a controller; the logic stays `setup_core`'s.
 
@@ -32,26 +32,22 @@ fn file_manager() -> &'static str {
     }
 }
 
-fn size(s: (u32, u32)) -> String {
-    format!("{} x {}", s.0, s.1)
-}
-
 /// The display's size in pixels as the window system reports it for the window's screen.
-fn screen_size(ctx: &egui::Context) -> Option<(u32, u32)> {
-    ctx.input(|i| {
-        let v = i.viewport();
-        let size = v.monitor_size?;
-        let ppp = v.native_pixels_per_point.unwrap_or(1.0);
-        let (w, h) = ((size.x * ppp).round() as u32, (size.y * ppp).round() as u32);
-        (w > 0 && h > 0).then_some((w, h))
-    })
+/// The Frame rate limit's sentence for the limit chosen.
+fn frame_limit_text(c: FrameCap) -> &'static str {
+    match c {
+        FrameCap::Fps30 => "Steadier picture and less heat if a game can't hold 60. It doesn't make a slow game faster.",
+        FrameCap::Fps60 => "The game's own limit.",
+        FrameCap::Uncapped => "Some games may run too fast.",
+        FrameCap::Automatic => "60 where this computer holds it, else 30, for an even picture.",
+    }
 }
 
 /// Settings' Advanced section (`dsconfig::advanced`): the switch that shows it, and while it is
 /// on, a row of choices for each of `settings` (this system's, `advanced::here`; Automatic first,
 /// the one in use chosen) with its sentence under it, when a change takes effect, and Reset all.
 /// Nothing here names a setting: a new one in the catalogue is a new row.
-fn advanced_rows(on: bool, settings: &[&Setting], paths: &Paths) -> Vec<Row> {
+fn advanced_rows(on: bool, settings: &[(usize, &Setting)], paths: &Paths) -> Vec<Row> {
     let mut rows = vec![Row::toggle("advanced", "Show advanced settings", on)];
     if !on {
         return rows;
@@ -62,21 +58,36 @@ fn advanced_rows(on: bool, settings: &[&Setting], paths: &Paths) -> Vec<Row> {
         return rows;
     }
     rows.push(Row::info(advanced::TAKES_EFFECT, ""));
-    for (i, s) in settings.iter().enumerate() {
-        let options = s.options();
-        let chosen = s.chosen(paths);
-        let at = options.iter().position(|(k, _)| *k == chosen).unwrap_or(0);
-        rows.push(Row::choice("advanced-setting", s.name, options.into_iter().map(|(_, l)| l).collect(), at).arg(i));
-        rows.push(Row::info(s.about, ""));
-    }
-    let any = settings.iter().any(|s| s.chosen(paths).is_some());
+    rows.extend(setting_rows(settings, paths));
+    let any = settings.iter().any(|(_, s)| s.chosen(paths).is_some());
     rows.push(Row::action("advanced-reset", "Reset all to Automatic").enabled(any));
     rows
 }
 
+/// A row of choices for each of `settings` (Automatic first, the one in use chosen; its `arg`, the
+/// setting's place in `advanced::here`) with its sentence under it.
+fn setting_rows(settings: &[(usize, &Setting)], paths: &Paths) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (i, s) in settings {
+        let options = s.options();
+        let chosen = s.chosen(paths);
+        let at = options.iter().position(|(k, _)| *k == chosen).unwrap_or(0);
+        rows.push(Row::choice("advanced-setting", s.name, options.into_iter().map(|(_, l)| l).collect(), at).arg(*i));
+        rows.push(Row::info(s.about, ""));
+    }
+    rows
+}
+
+/// This system's advanced settings (`advanced::here`) with their places in it: the HDR ones
+/// (`hdr`: shown on Console settings) or the others (Settings' Advanced section).
+fn advanced_here(hdr: bool) -> Vec<(usize, &'static Setting)> {
+    let hdr_ids = [dsconfig::hdr::HDR.id, dsconfig::hdr::RANGE.id, dsconfig::hdr::PEAK.id, dsconfig::hdr::FULL_SCREEN.id, dsconfig::hdr::BLACK.id];
+    advanced::here().enumerate().filter(|(_, s)| hdr_ids.contains(&s.id) == hdr).collect()
+}
+
 /// Every advanced setting of `settings` back to Automatic; the ones that could not be, with why.
-fn reset_advanced(settings: &[&Setting], paths: &Paths) -> Vec<String> {
-    settings.iter().filter(|s| s.chosen(paths).is_some()).filter_map(|s| s.choose(paths, None).err().map(|e| format!("{}: {e}", s.name))).collect()
+fn reset_advanced(settings: &[(usize, &Setting)], paths: &Paths) -> Vec<String> {
+    settings.iter().map(|(_, s)| s).filter(|s| s.chosen(paths).is_some()).filter_map(|s| s.choose(paths, None).err().map(|e| format!("{}: {e}", s.name))).collect()
 }
 
 /// The values of a row of choices and the one in use; a value not among them (written elsewhere)
@@ -95,14 +106,13 @@ fn options_of(list: &[(u32, String)], value: u32, unknown: impl Fn(u32) -> Strin
     (values, labels, at)
 }
 
-/// The display settings' monitors and modes (Windows: exclusive fullscreen's resolutions and
-/// rates for the game's monitor; the other systems list none).
+/// The Display page's monitors and the screen's refresh rates (Windows: exclusive fullscreen's
+/// rates at the desktop's resolution on the game's monitor; the other systems list none).
 #[derive(Default)]
 pub struct Modes {
     pub monitors: Vec<dsconfig::display::Monitor>,
     /// Which of them the game opens on.
     pub monitor: usize,
-    pub resolutions: Vec<(u32, u32)>,
     pub rates: Vec<u32>,
 }
 
@@ -113,16 +123,14 @@ impl Modes {
         let at = monitors.iter().position(|m| !want.is_empty() && m.device.eq_ignore_ascii_case(want)).or_else(|| monitors.iter().position(|m| m.primary)).unwrap_or(0);
         let mut md = Modes { monitor: at, ..Modes::default() };
         if let Some(m) = monitors.get(at) {
-            for x in dsconfig::display::modes(&m.device) {
-                if !md.resolutions.contains(&(x.w, x.h)) {
-                    md.resolutions.push((x.w, x.h));
-                }
+            // (Exclusive fullscreen keeps the desktop's resolution: its rates only.)
+            let desk = dsconfig::display::current_mode(&m.device);
+            for x in dsconfig::display::modes(&m.device).into_iter().filter(|x| desk.is_none_or(|d| (x.w, x.h) == (d.w, d.h))) {
                 if !md.rates.contains(&x.hz) {
                     md.rates.push(x.hz);
                 }
             }
         }
-        md.resolutions.sort_by(|a, b| b.cmp(a));
         md.rates.sort_by(|a, b| b.cmp(a));
         md.monitors = monitors;
         md
@@ -153,7 +161,8 @@ impl App {
             Screen::Settings => self.settings_page(),
             Screen::Controller => self.controller_page(),
             Screen::GamesFolders | Screen::AddonsFolders | Screen::FolderRemove => self.folders_page(),
-            Screen::Display => self.display_page(ctx),
+            Screen::Display => self.display_page(),
+            Screen::Console => self.console_page(),
             Screen::PerGameConfirm => {
                 let dir = self.cfg.saves.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
                 Page {
@@ -184,7 +193,7 @@ impl App {
             Screen::SteamConfirm => self.steam_confirm_page(),
             Screen::ConvertAsk => self.convert_page(),
             Screen::Updates | Screen::UpdateNotice | Screen::UpdateNotes => self.update_page(),
-            Screen::DlssConfirm | Screen::CacheFolder | Screen::CacheConfirm | Screen::CacheMissing | Screen::PrismUninstall | Screen::PrismUninstalled => self.windows_page(),
+            Screen::CacheFolder | Screen::CacheConfirm | Screen::CacheMissing | Screen::PrismUninstall | Screen::PrismUninstalled => self.windows_page(),
             _ => Page::default(),
         }
     }
@@ -592,7 +601,8 @@ impl App {
         }
         rows.push(Row::toggle("fullscreen", "Start games fullscreen", self.cfg.fullscreen));
         rows.push(Row::action("controller", "Controller").value("Touch mode, menu buttons"));
-        rows.push(Row::action("display", "Display settings"));
+        rows.push(Row::action("console", "Console settings").value("What games are told"));
+        rows.push(Row::action("display", "Display").value("The picture on this screen"));
         rows.push(Row::action("computer", this_computer()));
         rows.push(Row::action("program", "PriSm5 program").value(setup_core::short(&self.cfg.program_for(&self.paths), 56)));
         rows.push(self.updates_row());
@@ -600,14 +610,47 @@ impl App {
         rows.push(Row::action("open-logs", "Open logs"));
         rows.push(Row::action("rescan", "Look for games again"));
         rows.extend(self.windows_settings_rows());
-        rows.extend(advanced_rows(self.cfg.advanced, &advanced::here().collect::<Vec<_>>(), &self.paths));
+        rows.extend(advanced_rows(self.cfg.advanced, &advanced_here(false), &self.paths));
         rows.push(Row::action("quit", "Quit PriSm5"));
         Page { title: "Settings".into(), note: Some(format!("PriSm5 {}. Not affiliated with Sony Interactive Entertainment.", crate::VERSION)), rows }
     }
 
-    fn display_page(&mut self, ctx: &egui::Context) -> Page {
+    /// Console settings: what PriSm5 tells games about the console and TV (`console`), and the
+    /// HDR settings (advanced.txt, as Settings' Advanced section keeps the others).
+    fn console_page(&mut self) -> Page {
+        let c = self.console;
+        let mut rows = Vec::new();
+        let at = crate::console::TV_RESOLUTIONS.iter().position(|(l, _)| *l == c.tv_lines).unwrap_or(0);
+        rows.push(Row::choice("tv-resolution", "TV resolution", crate::console::TV_RESOLUTIONS.iter().map(|(_, l)| l.to_string()).collect(), at));
+        rows.push(Row::info("Only some games ask for this. At 1080p some of them may draw less and run faster; others look the same or softer.", ""));
+        if crate::console::SHOW_PRESET {
+            let at = crate::console::Preset::ALL.iter().position(|p| *p == c.preset).unwrap_or(0);
+            rows.push(Row::choice("game-preset", "Game preset", crate::console::Preset::ALL.iter().map(|p| p.label().to_string()).collect(), at));
+            rows.push(Row::info("Used by some games to choose their starting mode. You can change it, and find more modes, in the game's own menu.", ""));
+        }
+        if crate::console::SHOW_TV_HZ {
+            let at = crate::console::TV_RATES.iter().position(|(h, _)| *h == c.tv_hz).unwrap_or(0);
+            rows.push(Row::choice("tv-refresh", "TV refresh rate", crate::console::TV_RATES.iter().map(|(_, l)| l.to_string()).collect(), at));
+        }
+        let hdr = advanced_here(true);
+        if !hdr.is_empty() {
+            rows.push(Row::heading("HDR"));
+            rows.extend(setting_rows(&hdr, &self.paths));
+        }
+        rows.push(Row::action("back", "Back"));
+        let note = "This is what PriSm5 tells games about your console and TV. Each game decides what to do with it. Changes take effect the next time a game starts.";
+        Page { title: "Console settings".into(), note: Some(note.into()), rows }
+    }
+
+    fn save_console(&mut self) {
+        if let Err(e) = self.console.save(&self.paths) {
+            self.toast(format!("Could not save the settings: {e}"));
+        }
+    }
+
+    /// Display: what PriSm5 does with the finished picture on this screen, one set for every game.
+    fn display_page(&mut self) -> Page {
         let Some(s) = self.display.clone() else { return Page::default() };
-        let screen = screen_size(ctx);
         let mut rows = Vec::new();
         let modes: Vec<(u32, String)> = st::window_modes().iter().map(|(v, l)| (*v, l.to_string())).collect();
         let (_, labels, at) = options_of(&modes, s.window_mode, |v| format!("Mode {v}"));
@@ -616,53 +659,29 @@ impl App {
             let labels = self.modes.monitors.iter().enumerate().map(|(i, m)| format!("{}: {}{}", i + 1, m.name, if m.primary { " (primary)" } else { "" })).collect();
             rows.push(Row::choice("monitor", "Monitor", labels, self.modes.monitor));
         }
-        let desktop = screen.map_or("The display's own".to_string(), |d| format!("The display's own ({})", size(d)));
-        if cfg!(windows) && !self.modes.resolutions.is_empty() && s.window_mode == st::EXCLUSIVE {
-            let mut labels = vec![desktop.clone()];
-            labels.extend(self.modes.resolutions.iter().map(|r| size(*r)));
-            let at = s.display.res.and_then(|r| self.modes.resolutions.iter().position(|x| *x == r)).map_or(0, |i| i + 1);
-            rows.push(Row::choice("resolution", "Output resolution", labels, at));
+        if cfg!(windows) && !self.modes.rates.is_empty() && s.window_mode == st::EXCLUSIVE {
             let mut labels = vec!["Automatic".to_string()];
             labels.extend(self.modes.rates.iter().map(|r| format!("{r} Hz")));
             let at = self.modes.rates.iter().position(|r| *r == s.display.hz).map_or(0, |i| i + 1);
-            rows.push(Row::choice("refresh", "Refresh rate", labels, at));
-        } else {
-            rows.push(Row::info("Output resolution", desktop));
+            rows.push(Row::choice("refresh", "Screen refresh rate", labels, at));
+            rows.push(Row::info("Your screen's own rate in fullscreen. Games are not told about it.", ""));
         }
-        let (_, labels, at) = options_of(&st::anti_aliasing(), s.aa, |v| format!("Not on this system ({v})"));
-        rows.push(Row::choice("upscaler", "Upscaler", labels, at));
-        let out = screen.map(|d| st::output_size(&s, d));
-        let at_size = |t: &Settings| out.map(|o| format!(" ({})", size(st::render_size(t, o)))).unwrap_or_default();
-        if st::is_upscaler(s.aa) {
-            let labels: Vec<String> = st::UPSCALE_MODES.iter().enumerate().map(|(i, (name, _))| format!("{name}{}", at_size(&Settings { upscale_mode: i as u32, ..s.clone() }))).collect();
-            rows.push(Row::choice("upscale-mode", "Render resolution", labels, s.upscale_mode as usize));
-        } else {
-            let mut labels = vec![format!("The game's own ({})", size(st::GAME_RENDER))];
-            labels.extend(st::RENDER_SCALES.iter().enumerate().map(|(i, p)| format!("{p}% of the output{}", at_size(&Settings { render_scale: i as u32 + 1, ..s.clone() }))));
-            rows.push(Row::choice("render-scale", "Render resolution", labels, s.render_scale as usize));
-        }
-        let caps: Vec<String> = FrameCap::ALL.iter().map(|c| c.label().to_string()).collect();
+        let limits: Vec<String> = FrameCap::ALL.iter().map(|c| c.label().to_string()).collect();
         let at = FrameCap::ALL.iter().position(|c| *c == s.frame_cap).unwrap_or(0);
-        rows.push(Row::choice("frame-cap", "Frame rate cap", caps, at));
-        rows.extend(self.dlss_rows());
-        let sug = st::suggest(&self.pc, screen, &s);
-        rows.push(Row::heading(if cfg!(target_os = "macos") { "Suggested for this Mac" } else { "Suggested for this computer" }));
-        for w in &sug.why {
-            rows.push(Row::info(w.clone(), ""));
-        }
-        let same = sug.settings == s;
-        rows.push(Row::action("use-suggested", "Use suggested").value(if same { "In use" } else { "" }).enabled(!same));
+        rows.push(Row::choice("frame-cap", "Frame rate limit", limits, at));
+        rows.push(Row::info(frame_limit_text(s.frame_cap), ""));
+        rows.push(Row::choice("sharpness", "Sharpening", st::SHARPNESS.iter().map(|l| l.to_string()).collect(), s.sharpness as usize));
+        rows.push(Row::info("Changes the finished picture only.", ""));
+        rows.push(Row::choice("texture-memory", "Texture memory", st::TEXTURE_MEMORY.iter().map(|l| l.to_string()).collect(), s.texture_memory as usize));
+        rows.push(Row::info("Smaller textures, less video memory.", ""));
         rows.push(Row::action("reset", "Reset settings…"));
         rows.push(Row::action("open-settings", "Open the settings folder"));
         rows.push(Row::action("back", "Back"));
-        let mut note = "How games start: these are their defaults, one set for every game. In a game, the PS button's Advanced Settings changes the same values.".to_string();
+        let mut note = "What PriSm5 does with the finished picture on this screen, for every game. In a game, the PS button's panel changes the same values.".to_string();
         if self.cfg.saves.is_some() {
             note.push_str(" Each game keeps its own settings in its own folder (Settings): these are the shared ones.");
         }
-        if s.aa == st::AA_DLSS && !self.paths.upscalers().join("nvngx_dlss.dll").is_file() {
-            note.push_str("\n\nDLSS needs NVIDIA's nvngx_dlss.dll in the upscalers folder (an NVIDIA RTX card). Until then the game uses its own anti-aliasing.");
-        }
-        Page { title: "Display settings".into(), note: Some(note), rows }
+        Page { title: "Display".into(), note: Some(note), rows }
     }
 
     fn save_display(&mut self) {
@@ -886,12 +905,9 @@ impl App {
                 self.display = Some(s);
                 self.go(Screen::Display);
             }
-            "use-suggested" => {
-                if let Some(s) = &self.display {
-                    let sug = st::suggest(&self.pc, screen_size(ctx), s);
-                    self.display = Some(sug.settings);
-                    self.save_display();
-                }
+            "console" => {
+                self.console = crate::console::Console::load(&self.paths);
+                self.go(Screen::Console);
             }
             "reset" => self.go(Screen::ResetConfirm),
             "reset-yes" => {
@@ -909,7 +925,7 @@ impl App {
             "controller" => self.go(Screen::Controller),
             "open-logs" => self.open_logs(),
             "advanced-reset" => {
-                let failed = reset_advanced(&advanced::here().collect::<Vec<_>>(), &self.paths);
+                let failed = reset_advanced(&advanced_here(false), &self.paths);
                 self.toast(if failed.is_empty() { format!("Advanced settings are Automatic again. {}", advanced::TAKES_EFFECT) } else { format!("Could not reset: {}", failed.join("; ")) });
             }
             "rescan" => {
@@ -963,6 +979,18 @@ impl App {
                     self.toast(format!("Could not keep the choice ({e})."));
                 }
             }
+            "tv-resolution" => {
+                self.console.tv_lines = crate::console::TV_RESOLUTIONS[at.min(crate::console::TV_RESOLUTIONS.len() - 1)].0;
+                self.save_console();
+            }
+            "game-preset" => {
+                self.console.preset = crate::console::Preset::ALL[at.min(crate::console::Preset::ALL.len() - 1)];
+                self.save_console();
+            }
+            "tv-refresh" => {
+                self.console.tv_hz = crate::console::TV_RATES[at.min(crate::console::TV_RATES.len() - 1)].0;
+                self.save_console();
+            }
             id => {
                 let Some(s) = self.display.as_mut() else { return };
                 match id {
@@ -976,18 +1004,13 @@ impl App {
                     "monitor" => {
                         let Some(m) = self.modes.monitors.get(at) else { return };
                         s.display.monitor = if m.primary { String::new() } else { m.device.clone() };
-                        (s.display.res, s.display.hz) = (None, 0);
+                        s.display.hz = 0;
                         self.modes = Modes::read(s);
                     }
-                    "resolution" => s.display.res = at.checked_sub(1).and_then(|i| self.modes.resolutions.get(i).copied()),
                     "refresh" => s.display.hz = at.checked_sub(1).and_then(|i| self.modes.rates.get(i).copied()).unwrap_or(0),
-                    "upscaler" => {
-                        let (values, _, _) = options_of(&st::anti_aliasing(), s.aa, |_| String::new());
-                        s.aa = values[at.min(values.len() - 1)];
-                    }
-                    "upscale-mode" => s.upscale_mode = at as u32,
-                    "render-scale" => s.render_scale = at as u32,
                     "frame-cap" => s.frame_cap = FrameCap::ALL[at.min(FrameCap::ALL.len() - 1)],
+                    "sharpness" => s.sharpness = at.min(st::SHARPNESS.len() - 1) as u32,
+                    "texture-memory" => s.texture_memory = at.min(st::TEXTURE_MEMORY.len() - 1) as u32,
                     _ => return,
                 }
                 self.save_display();
@@ -1044,7 +1067,7 @@ impl App {
             None if self.controller_back().is_some() => self.controller_back().unwrap_or(Screen::Settings),
             None if self.folders_back().is_some() => self.folders_back().unwrap_or(Screen::Settings),
             None => match self.screen {
-                Screen::Display | Screen::Computer | Screen::PerGameConfirm | Screen::Updates => Screen::Settings,
+                Screen::Display | Screen::Console | Screen::Computer | Screen::PerGameConfirm | Screen::Updates => Screen::Settings,
                 Screen::UpdateNotes => self.upd.notes_from,
                 Screen::ResetConfirm => Screen::Display,
                 Screen::SteamConfirm if self.steam.from_settings => Screen::Settings,
@@ -1103,7 +1126,7 @@ mod tests {
     #[test]
     fn the_advanced_section_follows_the_settings_list() {
         let (p, dir) = folders("rows");
-        let list = [&FIRST, &SECOND];
+        let list = [(0, &FIRST), (1, &SECOND)];
         assert_eq!(advanced_rows(false, &list, &p), [Row::toggle("advanced", "Show advanced settings", false)]);
         let rows = advanced_rows(true, &list, &p);
         assert_eq!(rows.iter().filter(|r| r.label == advanced::TAKES_EFFECT).count(), 1);
@@ -1121,6 +1144,19 @@ mod tests {
         assert!(reset_advanced(&list, &p).is_empty());
         assert_eq!(FIRST.chosen(&p), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The HDR settings are on Console settings, not in the Advanced section; each keeps its
+    /// place in `advanced::here` (the row's `arg`).
+    #[test]
+    fn hdr_settings_moved_to_console_settings() {
+        let hdr: Vec<&str> = advanced_here(true).iter().map(|(_, s)| s.id).collect();
+        let rest: Vec<&str> = advanced_here(false).iter().map(|(_, s)| s.id).collect();
+        assert_eq!(hdr, ["hdr", "hdr_range", "hdr_peak", "hdr_full_screen", "hdr_black"]);
+        assert!(rest.iter().all(|id| !id.starts_with("hdr")));
+        for (i, s) in advanced_here(true).into_iter().chain(advanced_here(false)) {
+            assert_eq!(advanced::here().nth(i).map(|x| x.id), Some(s.id));
+        }
     }
 
     /// A system no setting is read on says so instead of an empty section.

@@ -45,6 +45,9 @@ pub struct Entry {
     /// It is an add-on (DLC: no `eboot.bin`, no `applicationCategoryType`,
     /// `dsconfig::addons::is_addon`), not a game: not listed.
     pub addon: bool,
+    /// Its `sce_sys/param.json` has bit 4 of `attribute3`: it asks for the TV's resolution
+    /// (`console::asks_tv_size`), which Console settings' TV resolution answers.
+    pub asks_tv_size: bool,
 }
 
 impl Entry {
@@ -104,7 +107,7 @@ pub fn read_metadata(path: &Path) -> Entry {
 fn read_entry(path: &Path, cache: Option<&Path>, with_icon: bool, with_background: bool) -> Entry {
     let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let size = path.is_file().then(|| path.metadata().map(|m| m.len()).ok()).flatten();
-    let mut e = Entry { path: path.to_path_buf(), file: file.clone(), title: stem_of(&file).replace(['-', '_'], " "), id: String::new(), version: String::new(), size, profile: None, icon: None, background: None, problem: None, addon: false };
+    let mut e = Entry { path: path.to_path_buf(), file: file.clone(), title: stem_of(&file).replace(['-', '_'], " "), id: String::new(), version: String::new(), size, profile: None, icon: None, background: None, problem: None, addon: false, asks_tv_size: false };
     let mut reader = LibraryReader::new(path, cache);
     match reader.read("sce_sys/param.json", MAX_PARAM_BYTES).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
         Some(v) => {
@@ -119,6 +122,7 @@ fn read_entry(path: &Path, cache: Option<&Path>, with_icon: bool, with_backgroun
             }
             // (Only what has no category is looked into further: games have one.)
             e.addon = v.get("applicationCategoryType").is_none() && dsconfig::addons::is_addon(&v, reader.has("eboot.bin"));
+            e.asks_tv_size = crate::console::asks_tv_size(&v);
         }
         None => e.problem = Some(reader.opened.as_ref().and_then(|s| s.as_ref().err()).cloned().unwrap_or_else(|| "Its sce_sys/param.json could not be read.".into())),
     }

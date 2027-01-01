@@ -4,7 +4,7 @@
 
 <img src="images/app/home.jpg" alt="The PriSm5 app's home screen with Astro Bot chosen" width="820">
 
-PriSm5 is one app on Windows, Linux and macOS (the program `prism5-os`; **PriSm5.app** on a Mac). Earlier builds called it PriSm5 OS. Point it at a folder of games and it shows them as a row of tiles, each with the game's own icon and background picture. From there you play them with a controller, install them as apps of your computer, add them to Steam, prepare their shaders, look after their saves and choose the display settings. When a game ends, PriSm5 comes back.
+PriSm5 is one app on Windows, Linux and macOS (the program `prism5-os`; **PriSm5.app** on a Mac). Earlier builds called it PriSm5 OS. Point it at a folder of games and it shows them as a row of tiles, each with the game's own icon and background picture. From there you play them with a controller, install them as apps of your computer, add them to Steam, prepare their shaders, look after their saves and choose what games are told about your console and how the picture is shown. When a game ends, PriSm5 comes back.
 
 There are two ways to play, and both use the same game check, the same settings and the same saves:
 
@@ -91,7 +91,9 @@ Options (or F1) opens Settings:
 - **Add-ons folders**: where your add-on packages are. By default, an `Add-ons` folder in each games folder; **Use the default** goes back to that. See [Add-ons](#add-ons-dlc).
 - **Saves folder**: where every game's saves go, shared by the PriSm5 app, installed games and Steam entries. **Use PriSm5's own saves folder** goes back to the default. (Older versions could keep each game in its own folder, `<saves folder>/<game>`; that keeps working until you choose **Stop using per-game folders**.)
 - **Start games fullscreen**: on by default.
-- **Display settings**: window mode, output resolution and refresh rate (Windows exclusive fullscreen), upscaler, render resolution and frame-rate cap. Settings suggested for this computer are shown with the reasons, with **Use suggested**, **Reset settings** and the settings folder. On Windows, the page also downloads NVIDIA's DLSS file, after you accept NVIDIA's license.
+- **Console settings**: what PriSm5 tells games about your console and TV; each game decides what to do with it, from its next start. **TV resolution** (4K or 1080p) is told only to games that ask for it; at 1080p some of them may draw less and run faster, others look the same or softer. The HDR settings are here too (no longer under Advanced). See [Settings](settings.md#console-settings).
+- **Display**: what PriSm5 does with the finished picture on this screen: window mode, monitor, the screen's refresh rate (Windows exclusive fullscreen), frame rate limit, sharpening and texture memory, with **Reset settings** and the settings folder. See [Settings](settings.md#display).
+- Every setting is global: one value for all games. There is no render resolution, upscaler or output resolution setting: a PS5 game chooses its own render size, and values an older version kept for them are not used.
 - **This computer**: processor, memory (and on a Mac, Rosetta 2) and advice about them.
 - **Shader cache folder** (Windows): moves the prepared shaders and logs to another drive, or back.
 - **PriSm5 program**: the `prism5` program that starts games. By default, the one beside the app.
@@ -158,7 +160,7 @@ Tests of the updater: `--update-check` checks at once, `--update-install` instal
 ## Code
 
 - `crates/os`: the app (egui through eframe, with wgpu: Metal on macOS, DX12 or Vulkan on Windows, Vulkan or OpenGL on Linux; controllers through SDL3; the system's file pickers through rfd). Only user-interface code, and the updater (`update`: manifests, download, unpack and swap; `update_ui`: its pages and notice).
-- `crates/setup-core`: the logic without a user interface, for all three systems: the game check (`game`), this computer and the advice about it (`pc`), the game's start (`launch`), install (`install`), shader preparation (`shaders`), saves (`saves`), settings (`settings`), Steam's non-Steam games (`steam`), logs, and on Windows the DLSS download, the cache folder move and the uninstall.
+- `crates/setup-core`: the logic without a user interface, for all three systems: the game check (`game`), this computer and the advice about it (`pc`), the game's start (`launch`), install (`install`), shader preparation (`shaders`), saves (`saves`), settings (`settings`), Steam's non-Steam games (`steam`), logs, and on Windows the cache folder move and the uninstall.
 - `crates/dsconfig`: what the game shares with the app (paths, game archives and packages, the conversion into a `.zar`).
 
 ## Look
