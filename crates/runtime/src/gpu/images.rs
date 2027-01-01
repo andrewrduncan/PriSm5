@@ -24998,17 +24998,12 @@ impl Images {
                     let _ = super::precache::take_written_for(base + first as u64 * slice, n as u64 * slice, &mut Vec::new(), None, 3);
                 }
                 if super::track::is_dirty(region) {
-                    let (why, parts) = super::track::take_dirty(region).unwrap_or((super::track::Why::None, None));
+                    let (parts, remaps) = super::track::take_dirty_with_remaps(region).unwrap_or_default();
                     super::track::rearm(region);
                     // A mapping change over layers drawn by us: the memory there is new (a level's
-                    // atlas put in its place), the last writer's; they are memory's again. (Only
-                    // the region's last cause is told: a mapping change followed by a write before
-                    // the look counts as a write.)
-                    let remapped = match why {
-                        super::track::Why::Remap(b, n, _) => layers_written(base, slice, key.layers, Some(&[(b, n)])),
-                        super::track::Why::Unmapped => layer_mask(0, key.layers, key.layers),
-                        _ => 0,
-                    };
+                    // atlas put in its place), the last writer's; they are memory's again. Late
+                    // CPU page marks may change the last cause, but never these exact ranges.
+                    let remapped = layers_written(base, slice, key.layers, Some(&remaps));
                     if remapped & ours != 0 {
                         DEPTH_FROM_MEMORY[11].fetch_add((remapped & ours).count_ones() as u64, Relaxed);
                         if let Some(e) = self.depth_mem.get_mut(&base) {
@@ -28236,6 +28231,7 @@ mod promote_tests {
 
     // The second path deliberately omits intermediate looks: a later publication of CPU page
     // marks must not hide the mapping change. The first keeps the parallel-look coverage.
+    #[cfg(gpu_vulkan)]
     fn depth_array_memory_checks(parallel_looks: bool) {
         const W: u32 = 64;
         const LAYERS: u32 = 24;

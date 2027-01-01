@@ -41,6 +41,9 @@ struct Region {
     /// or more than `MAX_PARTS`).
     parts: Vec<(u64, u64)>,
     whole: bool,
+    /// Mapping changes, separately from the diagnostic last cause and ordinary writes. Keep
+    /// their exact union: a write on another page must not hide them or widen their ownership.
+    remaps: Vec<(u64, u64)>,
     /// Since when a use left its writes for the end of a file read over it (`take_dirty_read`).
     waits: Option<std::time::Instant>,
     notifications: Vec<(std::sync::Weak<Mutex<std::collections::BTreeSet<u64>>>, u64)>,
@@ -73,6 +76,25 @@ impl Region {
         self.generation.fetch_add(1, Ordering::Release);
         self.dirty = true;
         self.why = why;
+        let mapping = match why {
+            Why::Remap(base, len, _) => Some((base, len)),
+            Why::Unmapped => Some((self.base, self.size)),
+            _ => None,
+        };
+        if let Some((base, len)) = mapping {
+            let mut lo = base.max(self.base);
+            let mut hi = base.saturating_add(len).min(self.base.saturating_add(self.size));
+            if lo < hi {
+                let first = self.remaps.partition_point(|&(b, n)| b + n < lo);
+                let end = self.remaps.partition_point(|&(b, _)| b <= hi);
+                if first < end {
+                    lo = lo.min(self.remaps[first].0);
+                    let (b, n) = self.remaps[end - 1];
+                    hi = hi.max(b + n);
+                }
+                self.remaps.splice(first..end, [(lo, hi - lo)]);
+            }
+        }
         match part {
             Some(p) if !self.whole && self.parts.len() < MAX_PARTS => self.parts.push(p),
             _ => {
@@ -99,6 +121,12 @@ pub enum Why {
     Sampled,
     /// CPU writes reported by write-watch marks (`cpu_pages`).
     Written(u64),
+}
+
+struct DirtyMarks {
+    why: Why,
+    parts: Option<Vec<(u64, u64)>>,
+    remaps: Vec<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -254,7 +282,7 @@ impl Tracker {
         let id = self.regions.len() as u32;
         // (Its generation's counter is leaked: 4 bytes per region ever made, read without the lock.)
         let generation = Box::leak(Box::new(std::sync::atomic::AtomicU32::new(0)));
-        self.regions.push(Some(Region { base, size, generation, dirty: false, gpu: false, why: Why::None, parts: Vec::new(), whole: false, waits: None, notifications: Vec::new() }));
+        self.regions.push(Some(Region { base, size, generation, dirty: false, gpu: false, why: Why::None, parts: Vec::new(), whole: false, remaps: Vec::new(), waits: None, notifications: Vec::new() }));
         self.by_base.entry(base).or_default().push(id);
         self.max_size = self.max_size.max(size);
         for b in bucket_span(base, size) {
@@ -533,6 +561,17 @@ pub(super) fn take_pending_remap(id: u32) -> Option<(Why, Option<Vec<(u64, u64)>
 }
 
 fn take_dirty_if(id: u32, eligible: impl FnOnce(&Region) -> bool) -> Option<(Why, Option<Vec<(u64, u64)>>)> {
+    take_dirty_marks(id, eligible).map(|m| (m.why, m.parts))
+}
+
+/// Take ordinary written parts and exact mapping-change parts together. Depth ownership must
+/// follow the latter even if late CPU marks replaced the diagnostic last cause. Ordinary
+/// consumers still take all marks through `take_dirty`; neither path leaves stale remaps.
+pub(super) fn take_dirty_with_remaps(id: u32) -> Option<(Option<Vec<(u64, u64)>>, Vec<(u64, u64)>)> {
+    take_dirty_marks(id, |_| true).map(|m| (m.parts, m.remaps))
+}
+
+fn take_dirty_marks(id: u32, eligible: impl FnOnce(&Region) -> bool) -> Option<DirtyMarks> {
     let mut g = TRACK.lock();
     let t = g.as_mut()?;
     match t.regions.get_mut(id as usize).and_then(|r| r.as_mut()) {
@@ -543,6 +582,7 @@ fn take_dirty_if(id: u32, eligible: impl FnOnce(&Region) -> bool) -> Option<(Why
             RESET_GEN.fetch_add(1, Ordering::Release);
             let whole = std::mem::replace(&mut r.whole, false);
             let parts = std::mem::take(&mut r.parts);
+            let remaps = std::mem::take(&mut r.remaps);
             if events_on() {
                 let mut h = TAKES.lock();
                 if h.len() >= 1 << 14 {
@@ -550,7 +590,7 @@ fn take_dirty_if(id: u32, eligible: impl FnOnce(&Region) -> bool) -> Option<(Why
                 }
                 h.push_back((std::time::Instant::now(), id, whole, parts.clone()));
             }
-            Some((r.why, (!whole).then_some(parts)))
+            Some(DirtyMarks { why: r.why, parts: (!whole).then_some(parts), remaps })
         }
         _ => None,
     }
@@ -588,6 +628,58 @@ fn only_new_remap_marks_are_taken_by_a_worker() {
     assert!(take_gpu_written(id));
     assert_eq!(take_dirty(id).unwrap().1.unwrap(), [a]);
     assert!(settled_gen(id).is_some_and(|g| Some(g) != settled), "the writes taken, not forgotten");
+    unwatch(id);
+}
+
+#[test]
+fn mapping_parts_survive_late_writes_and_are_consumed_with_them() {
+    let base = 0x7a90_0000;
+    let id = {
+        let mut g = TRACK.lock();
+        g.get_or_insert_with(Tracker::default).add(base, 256 * PAGE)
+    };
+    let mark = |part, why| {
+        TRACK.lock().as_mut().unwrap().regions[id as usize].as_mut().unwrap().mark(part, why);
+    };
+    // More disjoint remaps than the ordinary write-part limit: keep the gaps, rather than
+    // treating every GPU-owned layer as replaced when ordinary parts become unknown.
+    let expected: Vec<_> = (0..=MAX_PARTS).map(|i| (base + 2 * i as u64 * PAGE, PAGE)).collect();
+    for &(b, n) in &expected { mark(Some((b, n)), Why::Remap(b, n, REMAP_COMMIT)); }
+    mark(Some((base + PAGE, PAGE)), Why::Written(base + PAGE));
+    assert!(matches!(TRACK.lock().as_ref().unwrap().regions[id as usize].as_ref().unwrap().why, Why::Written(_)), "last cause remains diagnostic");
+    let (parts, remaps) = take_dirty_with_remaps(id).unwrap();
+    assert!(parts.is_none(), "the ordinary part limit was reached");
+    assert_eq!(remaps, expected, "late marks must not lose remaps or fill their gaps");
+    assert!(take_dirty_with_remaps(id).is_none());
+    mark(Some((base + PAGE, PAGE)), Why::Written(base + PAGE));
+    assert!(take_dirty_with_remaps(id).unwrap().1.is_empty(), "an ordinary write does not replace GPU ownership");
+
+    mark(Some((base, PAGE)), Why::Remap(base, PAGE, REMAP_COMMIT));
+    let _ = take_dirty(id).unwrap();
+    mark(Some((base + PAGE, PAGE)), Why::HostWrite(base + PAGE));
+    assert!(take_dirty_with_remaps(id).unwrap().1.is_empty(), "the legacy take also consumes remaps");
+
+    mark(None, Why::Unmapped);
+    mark(Some((base + PAGE, PAGE)), Why::Written(base + PAGE));
+    assert_eq!(take_dirty_with_remaps(id).unwrap().1, [(base, 256 * PAGE)], "an unmap survives late CPU marks too");
+    unwatch(id);
+}
+
+#[test]
+fn mapping_parts_clip_and_merge_without_replacing_the_gap() {
+    let base = 0x7aa0_0000;
+    let id = {
+        let mut g = TRACK.lock();
+        g.get_or_insert_with(Tracker::default).add(base, 8 * PAGE)
+    };
+    {
+        let mut g = TRACK.lock();
+        let r = g.as_mut().unwrap().regions[id as usize].as_mut().unwrap();
+        for (b, n) in [(base - PAGE, 2 * PAGE), (base + 2 * PAGE, PAGE), (base + PAGE, PAGE), (base + 7 * PAGE, 2 * PAGE)] {
+            r.mark(Some((b, n)), Why::Remap(b, n, REMAP_PROTECT));
+        }
+        assert_eq!(r.remaps, [(base, 3 * PAGE), (base + 7 * PAGE, PAGE)]);
+    }
     unwatch(id);
 }
 
