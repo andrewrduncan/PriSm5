@@ -105,7 +105,7 @@ fn a_write_over_a_programs_words_stays_over_them() {
 
 /// A memory copy of an odd length (`tune odd_copies`) behind a program that writes its source: by
 /// the card as by the CPU, the target holds the copied bytes and keeps the two behind the end, for
-/// guest memory and for a program that reads it. In the mirror's span and outside it.
+/// guest memory and for a program that reads it. In the mirror's span, out of it and outside it.
 #[test]
 #[ignore = "requires Vulkan, DS_SECTIONS=1 and DS_TRACK=1; run alone under the GPU turn"]
 fn an_odd_copys_bytes_land_and_no_more() {
@@ -145,7 +145,13 @@ fn an_odd_copys_bytes_land_and_no_more() {
     let halves = |a: u64| [a as u32, (a >> 32) as u32];
     let sharp = |a: u64| rdna::conformance::raw_buffer(a, 1 << 16);
     let title = |name| rundispatch::title_memory(1 << 16, name).unwrap();
-    for (place, src, dst) in [("in the span", title("odd copy source"), title("odd copy target")), ("outside it", outside(), outside())] {
+    // (A source above the mirror stays with the CPU, as for even lengths.)
+    let places = [
+        ("in the span", title("odd copy source"), title("odd copy target"), true),
+        ("out of the span", title("odd copy source"), outside(), true),
+        ("outside it", outside(), outside(), false),
+    ];
+    for (place, src, dst, card) in places {
         let out = rundispatch::guest(65536, "odd copy seen").unwrap();
         for round in 0..4u32 {
             for odd in [0, 1] {
@@ -165,7 +171,7 @@ fn an_odd_copys_bytes_land_and_no_more() {
                 assert_eq!([0, LAST, LAST + 1].map(|w| word(dst + 4 * w as u64)), want, "guest memory, {what}");
                 assert_eq!([0, 1, 2].map(|w| word(out + 4 * w)), want, "the program's view, {what}");
                 assert_eq!((word(dst + 4), word(dst + 4 * (LAST as u64 - 1))), (0xAAAA_0001, 0xAAAA_0000 + LAST - 1), "the words between, {what}");
-                assert_eq!(cp::DMA_ORDERED[2].load(Ordering::Relaxed) - by_card, odd as u64, "who copied, {what}");
+                assert_eq!(cp::DMA_ORDERED[2].load(Ordering::Relaxed) - by_card, (card && odd == 1) as u64, "who copied, {what}");
             }
         }
     }
