@@ -28336,6 +28336,22 @@ impl Exec {
     }
 
 
+    /// Records the clears of `Images::alias_clear`, in the command stream before the read.
+    fn clear_aliases(&mut self, clears: Vec<super::images::FastClear>) {
+        let keys: Vec<super::images::ImageKey> = clears.iter().map(|c| c.key).collect();
+        self.own_work(|e| {
+            e.await_fixes(&keys);
+            e.end_rendering();
+            CLEAR_VIA.with(|v| v.set("another image's place"));
+            e.record_fast_clears(clears, false);
+        })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn record_test_clear(&mut self, c: super::images::FastClear) {
+        self.clear_aliases(vec![c]);
+    }
+
     /// Records `clears` (`resolve_fast_clears`): each image cleared to the
     /// value its metadata gives (known, else read now); `check`: known
     /// values compared with the metadata (`DS_GPU_VERIFY`).
@@ -30243,6 +30259,7 @@ impl Exec {
         // (A parallel recorder leaves the command to the command processor: `clear_waits`.)
         if super::tune::cleared_reads() >= 3 {
             let parallel = self.held || self.deferred;
+            let mut aliased = Vec::new();
             for (_, t) in textures {
                 if parallel {
                     if t.metadata().is_some_and(|m| self.held_filled(m)) || super::images::is_filled(t) && super::images::with(|im| im.clear_waits(t)) {
@@ -30253,6 +30270,11 @@ impl Exec {
                     // (The mark goes once the claim is made, under the same lock: a worker that
                     // looks sees one or the other.)
                     super::images::with(|im| {
+                        if let Some(c) = im.alias_clear(t) {
+                            aliased.push(c);
+                            super::images::take_filled(t);
+                            return;
+                        }
                         if im.fill_for_others(t) {
                             return;
                         }
@@ -30260,6 +30282,9 @@ impl Exec {
                         super::images::take_filled(t);
                     });
                 }
+            }
+            if !aliased.is_empty() {
+                self.clear_aliases(aliased);
             }
         }
         // Ranges found unwritten stay so until this executor's writes or any

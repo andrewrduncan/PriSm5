@@ -425,6 +425,7 @@ pub mod tune {
         Tunable { name: "spin_wait", env: "DS_SPIN_WAIT", default: 200, value: AtomicU64::new(UNSET) },
         Tunable { name: "linear_kin", env: "DS_LINEAR_KIN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "stock_apart", env: "DS_STOCK_APART", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "alias_clears", env: "DS_ALIAS_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2134,6 +2135,15 @@ pub mod tune {
         get(MARK_BLOCKS)
     }
 
+    const ALIAS_CLEARS: usize = 365;
+    /// A layer cleared by its metadata alone and read where the cache has another image of the
+    /// card's in its place: that image is cleared first (`Images::alias_clear`). 0: its old
+    /// contents are read as the layer. Live.
+    #[inline]
+    pub fn alias_clears() -> bool {
+        get(ALIAS_CLEARS) != 0
+    }
+
     const LINEAR_KIN: usize = 363;
     /// Linear images go back to guest memory after every store of a program once seen storing to
     /// memory the CPU writes too, whatever their address (`CpuSide::stored`), without what the CPU writes
@@ -2578,6 +2588,7 @@ pub mod tune {
         assert_eq!(ALL[SPIN_WAIT].name, "spin_wait");
         assert_eq!(ALL[LINEAR_KIN].name, "linear_kin");
         assert_eq!(ALL[STOCK_APART].name, "stock_apart");
+        assert_eq!(ALL[ALIAS_CLEARS].name, "alias_clears");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
