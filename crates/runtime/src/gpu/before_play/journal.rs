@@ -65,18 +65,22 @@ fn compact(path: &Path) -> io::Result<()> {
 
 /// A journal grown large is written anew, under the writers' lock and while no entry is under way:
 /// an end (`unfinished`, in a signal handler, without a lock) writes into the file it finds open,
-/// and would say it to the replaced one. (Far larger it is done all the same: a journal at its
-/// limit is not read any more.)
+/// and would say it to the replaced one.
 fn compact_if_idle(path: &Path) -> io::Result<()> {
     let len = std::fs::metadata(path).map_or(0, |m| m.len());
-    if len > COMPACT && (len > LIMIT / 2 || !super::unfinished::any()) { compact(path)?; }
+    if len > COMPACT && !super::unfinished::any() { compact(path)?; }
     Ok(())
 }
 
 /// `f`, the registration of an entry, under the writers' lock: no journal is replaced meanwhile.
+/// Past half its limit (a journal at its limit is not read any more) none is admitted until those
+/// under way have ended and it is written anew.
 pub(super) fn registering<R>(path: &Path, f: impl FnOnce() -> R) -> io::Result<R> {
     let _writer = WRITER.lock();
     compact_if_idle(path)?;
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > LIMIT / 2) && super::unfinished::any() {
+        return Err(io::Error::other("build journal waits to be written anew"));
+    }
     Ok(f())
 }
 

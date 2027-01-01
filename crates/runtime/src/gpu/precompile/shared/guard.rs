@@ -298,10 +298,12 @@ mod tests {
             "quit after compact"=>{
                 let p=path.join("built-ahead.txt");
                 let mut f=std::fs::OpenOptions::new().append(true).open(&p).unwrap();
-                f.write_all(&vec![b'#';(16<<20)+1]).unwrap();f.write_all(b"\n").unwrap();drop(f);
+                f.write_all(&vec![b'#';(33<<20)+1]).unwrap();f.write_all(b"\n").unwrap();drop(f);
                 // (A large journal stays the same file while the worker's entry is live.)
                 crate::gpu::before_play::note_entry(0xDEAD,crate::gpu::before_play::EntryState::Done,true).unwrap();
-                assert!(std::fs::metadata(p).unwrap().len()>16<<20);
+                assert!(std::fs::metadata(p).unwrap().len()>32<<20);
+                // (And no other entry is admitted to it meanwhile.)
+                assert!(build(0x79,||->Result<(),String>{unreachable!()}).is_err());
                 crate::platform::signals::end_compiles(0);unsafe{libc::_exit(0)}
             }
             "quit"=>{crate::platform::signals::end_compiles(0);unsafe{libc::_exit(0)}}
