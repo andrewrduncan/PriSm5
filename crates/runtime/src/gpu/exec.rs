@@ -13949,6 +13949,8 @@ pub(super) const OP_PASS_ENDS: usize = 11;
 /// unused (CP writes whose guest-memory copy waited for the close, `tune
 /// fe2_cpw_defer`, removed on 2026-11-01)].
 pub static SCATTER_SITES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Labels whose guest-memory copy went behind a write-back (`Exec::write_labels_behind`).
+pub static LABELS_BEHIND: AtomicU64 = AtomicU64::new(0);
 /// Front end 2's write-backs (`Exec::fe2_scatter`).
 const OP_FE2_SCATTERS: usize = 12;
 /// GPU-performed CP writes of labels a command processor of ours waits on
@@ -21431,6 +21433,9 @@ pub struct Exec {
     /// Label values the recording batch writes GPU-side (address, value,
     /// bytes): promised when it is submitted.
     pending_promises: Vec<(u64, u64, u8)>,
+    /// Labels in the mirror already whose guest-memory copy waits for the next write-back (`tune
+    /// fe2_cpw_waited` 4): address, bytes, guest memory's import and the offset in it.
+    labels_behind: Vec<(u64, u64, hal::Buffer, u64)>,
     /// Plain labels not written yet (`late_label`): address, value, bytes.
     late_labels: Vec<(u64, u64, u8)>,
     /// Values those labels had before they were written again (`replace_late`).
@@ -23535,6 +23540,7 @@ impl Exec {
                 begun_cycles: 0,
                 begun_usage: [0; 4],
                 pending_promises: Vec::new(),
+                labels_behind: Vec::new(),
                 late_labels: Vec::new(),
                 passed_labels: Vec::new(),
                 submit_request: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -24739,6 +24745,7 @@ impl Exec {
         for w in self.cpu_labels.drain(..) {
             cpu_write_follows(&mut CPU_WRITES.lock(), 0, Some(w));
         }
+        self.labels_behind.clear();
         self.late_labels.clear();
         self.passed_labels.clear();
         self.gpu_writes_open = false;
@@ -26547,6 +26554,7 @@ impl Exec {
             self.barrier_noted();
         }
         self.ops[OP_FE2_SCATTERS] += 1;
+        self.write_labels_behind(recorded);
         if seg {
             if rec != 0 {
                 self.wb_count_copy(rec);
@@ -26557,6 +26565,28 @@ impl Exec {
         self.fe2_marked = false;
         self.wb_unheld = 0;
         recorded
+    }
+
+    /// The guest-memory copies of the labels that waited for a write-back (`labels_behind`),
+    /// behind the one just recorded (`ordered`: with its barriers). Out of the mirror, so that
+    /// the newest value of each lands.
+    fn write_labels_behind(&mut self, ordered: bool) {
+        if self.labels_behind.is_empty() {
+            return;
+        }
+        let labels = std::mem::take(&mut self.labels_behind);
+        let Some((mirror, _)) = super::resident::mirror_buffer() else { return };
+        let cmd = self.cmd();
+        if !ordered {
+            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+        }
+        for &(a, bytes, to, at) in &labels {
+            hal::Cmd::raw(cmd).copy_buffer(mirror, to, &[hal::BufferCopy { src_offset: super::resident::mirror_at(a), dst_offset: at, size: bytes }]);
+        }
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
+        LABELS_BEHIND.fetch_add(labels.len() as u64, Ordering::Relaxed);
     }
 
     /// `seg_stamps`: copies the write-back's page and dword counters into
@@ -31174,6 +31204,8 @@ impl Exec {
         // that there), and the write goes into the mirror too (later work
         // reads it there).
         let mut after_scatter = false;
+        // (`behind`: this label's guest-memory copy waits for the next write-back.)
+        let mut behind = false;
         if self.fe2_marked {
             // (A label our command processors wait on: GPU-to-GPU
             // synchronization, `tune fe2_cpw_waited`. Not one whose packet writes the L2 back:
@@ -31182,7 +31214,13 @@ impl Exec {
             if waited {
                 SCATTER_SITES[3].fetch_add(1, Ordering::Relaxed);
             }
-            if super::tune::fe2_cpw_close() || (waited && super::tune::fe2_cpw_waited() > self.label_for_cpu as u64) {
+            // (4: our queues go by the promise and the mirror at once, the title's threads see it
+            // in guest memory together with the results, at the next write-back. Once one label
+            // waits there, those after it wait too: none may be seen before it.)
+            let level = super::tune::fe2_cpw_waited();
+            let owed = level == 4 && (self.label_for_cpu != 0 || !self.labels_behind.is_empty());
+            behind = owed && waited && fe2_mirror.is_some() && from.is_none() && (1..=2).contains(&data.len()) && !super::tune::fe2_cpw_close();
+            if super::tune::fe2_cpw_close() || behind || (waited && !owed && level > self.label_for_cpu as u64) {
                 SCATTER_SITES[4].fetch_add(1, Ordering::Relaxed);
                 if cpw_census_on() {
                     cpw_census_note(a, end_of_pipe, false, &self.name);
@@ -31219,6 +31257,14 @@ impl Exec {
                 _ => hal::Cmd::raw(cmd).update_buffer(to, at, raw),
             },
         };
+        let to_guest = |cmd: hal::CmdBuffer| {
+            if !behind {
+                store(cmd, buffer, a - start);
+            }
+        };
+        if behind && !self.labels_behind.iter().any(|l| (l.0, l.1) == (a, bytes)) {
+            self.labels_behind.push((a, bytes, buffer, a - start));
+        }
         self.effect_writes.insert(a, bytes);
         let to_mirror = |cmd: hal::CmdBuffer| {
             if let Some((m, off)) = fe2_mirror {
@@ -31240,7 +31286,7 @@ impl Exec {
             // barrier would hold back all later work until then. After draws the barrier also
             // writes their caches back.)
             if eop_marker() && !after_scatter && !self.since_draws && (1..=2).contains(&data.len()) && from.is_none() && !super::zk::clears(a, bytes) {
-                for (b, at) in [Some((buffer, a - start)), fe2_mirror].into_iter().flatten() {
+                for (b, at) in [Some((buffer, a - start)).filter(|_| !behind), fe2_mirror].into_iter().flatten() {
                     for (k, &v) in data.iter().enumerate().rev() {
                         #[cfg(gpu_vulkan)]
                         super::vk::defer::write_marker(cmd, b, at + 4 * k as u64, v);
@@ -31257,13 +31303,13 @@ impl Exec {
                 } else if after_scatter {
                     EOP_LIGHT[3].fetch_add(1, Ordering::Relaxed);
                 }
-                store(cmd, buffer, a - start);
+                to_guest(cmd);
                 to_mirror(cmd);
                 // Diagnosis (`tune skip_copies` 1024, timing only): written
                 // twice, with a barrier between (what one more costs).
                 if super::tune::skip_copies() & 1024 != 0 {
                     hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-                    store(cmd, buffer, a - start);
+                    to_guest(cmd);
                 }
             }
             self.eop_unordered = true;
@@ -31271,7 +31317,7 @@ impl Exec {
         } else if super::tune::skip_barriers() & 4 != 0 {
             self.ops[OP_CP_WRITES] += 1;
             self.ops[OP_CP_WRITES_WAITED] += waited as u64;
-            store(cmd, buffer, a - start);
+            to_guest(cmd);
             to_mirror(cmd);
         } else {
             // (`tune cpw_lazy`: the barrier before it only for the title's
@@ -31297,7 +31343,7 @@ impl Exec {
             // by it).
             self.ops[OP_CP_WRITES] += 1;
             self.ops[OP_CP_WRITES_WAITED] += waited as u64;
-            store(cmd, buffer, a - start);
+            to_guest(cmd);
             to_mirror(cmd);
             if lazy {
                 self.cpw_open.push((a, bytes));

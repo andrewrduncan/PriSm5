@@ -4161,7 +4161,9 @@ pub mod tune {
     /// reads the results, whoever else waits; so does a label behind an
     /// ACQUIRE_MEM that writes the L2 back. 2: those behind an ACQUIRE_MEM go
     /// without, 3: all do, as before 2027-01-01 (a title thread waiting on such
-    /// a label can read older data). 0: no label goes without. Live.
+    /// a label can read older data). 0: no label goes without. 4: no write-back before any, but
+    /// those of level 1 reach guest memory only behind the next one, with their results
+    /// (`Exec::labels_behind`); our queues pass them at once as ever. Live.
     pub fn fe2_cpw_waited() -> u64 {
         get(FE2_CPW_WAITED)
     }

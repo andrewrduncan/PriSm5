@@ -130,7 +130,8 @@ fn results_are_there_with_their_label() {
     assert!(refusals >= 20, "each round's merge was refused");
     assert_eq!(refused, (0, 0), "refused merges lose nothing");
     // The other kind of label, and both where our command processors wait on them as well (`tune
-    // fe2_cpw_waited`): 3 as before, 1 with the results, as the packets ask for.
+    // fe2_cpw_waited`): 3 as before, 1 with the results, as the packets ask for, 4 behind the
+    // results, with no write-back of its own.
     let left = || exec::SCATTER_SITES[4].load(Relaxed);
     let flushed = run(program, sum, count, 100, false, true);
     eprintln!("LABEL RACE, WRITE_DATA behind a flush: {flushed:?}");
@@ -140,16 +141,20 @@ fn results_are_there_with_their_label() {
     assert!(fe2::on() && fe2::in_span(pages.0, 65536), "the mirror holds it");
     let mut now = Vec::new();
     let mut faults = [0; 2];
+    let mut behind = Vec::new();
+    let sent = || exec::LABELS_BEHIND.load(Relaxed);
     for flush in [false, true] {
         for buffer in [sum, pages] {
-            for level in [3, 1] {
+            for level in [3, 1, 4] {
                 assert!(tune::set("fe2_cpw_waited", level));
-                let start = left();
+                let (start, sent_before) = (left(), sent());
                 let r = run(program, buffer, count, 100, true, flush);
                 let skipped = left() - start;
                 eprintln!("LABEL RACE, command processors wait on it too, {}, {} bytes, fe2_cpw_waited {level}: {r:?}, {skipped} labels without their results", if flush { "WRITE_DATA" } else { "RELEASE_MEM" }, buffer.1);
                 if level == 1 {
                     now.push((r, skipped));
+                } else if level == 4 {
+                    behind.push((r, skipped >= 100, sent() - sent_before >= 100));
                 } else if skipped >= 100 {
                     faults[flush as usize] += r.0;
                 }
@@ -158,5 +163,8 @@ fn results_are_there_with_their_label() {
     }
     assert_eq!(flushed, (0, 0), "every result is there with its WRITE_DATA label");
     assert_eq!(now, [((0, 0), 0); 4], "every result is there with its label, whoever else waits");
+    // (Small results in the runtime's own memory mark no page: nothing to wait for.)
+    assert!(behind.iter().all(|b| b.0 == (0, 0)), "every result is there with a label that waits: {behind:?}");
+    assert!([1, 3].iter().all(|&k| behind[k].1 && behind[k].2), "the labels took the new way: {behind:?}");
     assert!(faults.iter().all(|&n| n > 0), "the old way shows its fault with both kinds of label: {faults:?}");
 }
