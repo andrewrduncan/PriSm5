@@ -1296,6 +1296,7 @@ mod title_words_tests {
     #[test]
     fn an_absolute_end_counts_from_the_titles_own_time_of_day() {
         use crate::hle::kernel::time::{clock_value, run_clock, stop_clock, Stop};
+        crate::hle::kernel::time::init(); // (alone, no other test has started the clock)
         stop_clock(Stop::User);
         std::thread::sleep(Duration::from_millis(250));
         run_clock(Stop::User);
