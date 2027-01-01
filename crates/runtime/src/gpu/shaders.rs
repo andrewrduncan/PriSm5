@@ -6925,7 +6925,8 @@ fn tess_appended(spec: &Spec) -> ([u32; 8], usize) {
 }
 /// A spec made for the pass of a tessellated draw being prepared (`with_tess_pass`): its
 /// parameter SGPRs follow the program's user SGPRs, at s8 on (the merged stages' user data);
-/// never batched, never a mesh stage.
+/// never batched, and a mesh stage only where it is one in other draws too: a domain program with
+/// its geometry stage ([`tess_geometry`]).
 fn tess_spec(spec: &mut Spec) {
     let v = tess_pass();
     let Some(t) = rdna::translate::tess::Tess::unpack(v) else { return };
@@ -6934,7 +6935,24 @@ fn tess_spec(spec: &mut Spec) {
     // (Appended parameters: `param_sgpr` is the first SGPR after the stage's own user SGPRs.)
     spec.user_sgprs = if t.appended { (t.param_sgpr - 8) as u16 } else { (t.param_sgpr - 8 + t.params()) as u16 };
     spec.batched = false;
-    spec.ngg_mesh = false;
+    spec.ngg_mesh &= t.mode == rdna::translate::tess::MODE_DS && spec.fused_back != 0 && tess_geometry();
+}
+
+/// `DS_TESS_GS=1` (off until judged): a tessellated draw with a geometry stage runs its domain pass
+/// as a mesh stage, both halves with their LDS. Without it the geometry half runs for single
+/// vertices of a vertex stage and finds neither its triangles nor what the domain half left it.
+pub fn tess_geometry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TESS_GS").is_ok_and(|v| v == "1"))
+}
+
+/// The triangles of a mesh stage's subgroup of `most` for a draw that is the domain pass of a
+/// tessellated one: none lies in two patches (`Tess::subgroup`).
+pub fn tess_mesh_group(most: u32) -> u32 {
+    match rdna::translate::tess::Tess::unpack(tess_pass()) {
+        Some(t) if t.mode == rdna::translate::tess::MODE_DS && tess_geometry() => t.subgroup(most),
+        _ => most,
+    }
 }
 
 /// Resolves and translates the NGG (vertex) shader bound on `cp`.

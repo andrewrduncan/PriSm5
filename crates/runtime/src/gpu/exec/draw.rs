@@ -4574,6 +4574,14 @@ impl Exec {
         if of_tris.map_or(tri_mesh || fused && mesh_draw, |t| !mesh_draw || t != tri_mesh || merged_lines && vs.tr.spec.fused_back == 0) {
             vs = prep_vs(cp)?;
         }
+        // (A domain pass that is no mesh stage: its geometry half finds nothing of its triangles.)
+        if fused && mesh_draw && !vs.tr.spec.ngg_mesh && shaders::tess_pass() != 0 {
+            static LOST: AtomicU64 = AtomicU64::new(0);
+            let n = LOST.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                crate::warn!("gpu[{}]: geometry stage of a tessellated draw without its triangles: vs {:#x} ({n} draws so far; `DS_TESS_GS`)", self.name, vs.addr);
+            }
+        }
         if buffer_source.is_some() && vs.tr.spec.ngg_mesh {
             return Err(NEEDS_CPU_ARGS.into());
         }
@@ -5483,7 +5491,7 @@ impl Exec {
             }
         }
         // Arguments the GPU takes: checked in this batch's prologue.
-        let mesh_group = mesh_group(cp.reg(Space::Uc, 0x25B), mesh_vpp(prim, fused).unwrap_or(1));
+        let mesh_group = shaders::tess_mesh_group(mesh_group(cp.reg(Space::Uc, 0x25B), mesh_vpp(prim, fused).unwrap_or(1)));
         let gpu_args = match a.gpu {
             // (With the draw's record: `draw_triangle_subgroups`.)
             Some(_) if tri_mesh => None,

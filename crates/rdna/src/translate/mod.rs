@@ -14390,6 +14390,38 @@ pub(crate) mod tests {
         assert!(!asks_wave_subgroups(&out.spirv));
     }
 
+    /// A domain program with its geometry stage as a mesh stage (`tess`, `Spec::ngg_mesh`): it has
+    /// LDS, its patch's numbers reach it, and without the mesh stage the LDS is missing.
+    #[test]
+    fn a_domain_pass_with_a_geometry_stage_is_a_mesh_stage() {
+        use tess::{Tess, DOMAIN_QUAD, DOMAIN_TRI, MODE_DS};
+        // v_mov_b32 v0, 0; ds_write_b32 v0, v5; ds_read_b32 v1, v0; s_mov_b32 m0, 0x1003;
+        // s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3 done; s_endpgm
+        let words = [0x7E00_0280, 0xD834_0000, 0x0000_0500, 0xD8D8_0000, 0x0100_0000, 0xBEFC_03FF, 0x0000_1003, 0xBF90_0009, 0xF800_0941, 0, 0xF800_08CF, 0x0302_0100, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        for (domain, level, cull) in [(DOMAIN_QUAD, 9, true), (DOMAIN_QUAD, 1, true), (DOMAIN_QUAD, 1, false), (DOMAIN_TRI, 1, true)] {
+            for instanced in [false, true] {
+                let t = Tess { mode: MODE_DS, ppt: 63, in_cp: 4, out_cp: 4, domain, index_size: 0, param_sgpr: 16, slot_log2: 15, tf_bytes: if domain == DOMAIN_TRI { 16 } else { 24 }, ccw: false, cull, instanced, level, appended: false };
+                let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+                spec.stage = Stage::Vertex;
+                spec.user_base = 8;
+                spec.user_sgprs = 8 + t.params() as u16;
+                spec.wave64 = true;
+                spec.fused_back = 0x100;
+                spec.tess = t.pack();
+                spec.cs_rsrc2 = 16 << 15;
+                spec.ngg_mesh = true;
+                let out = translate(&code, &plan, &spec).unwrap();
+                spirv_val(&out.spirv).unwrap();
+                assert!(!out.warnings.iter().any(|w| w.contains("without LDS")), "{:?}", out.warnings);
+                spec.ngg_mesh = false;
+                let out = translate(&code, &plan, &spec).unwrap();
+                assert!(out.warnings.iter().any(|w| w.contains("without LDS")), "a vertex stage has none");
+            }
+        }
+    }
+
     /// GLOBAL with a 64-bit VGPR address (SADDR off) and an s_load from an address only known when
     /// the program runs: read and written through the guest page table (`Output::guest_reads`,
     /// device addresses declared), no warnings. `RDNA_GS_DUMP=<dir>` writes the module for
