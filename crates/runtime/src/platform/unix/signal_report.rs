@@ -171,6 +171,8 @@ pub fn end_compiles(except: i32) {
             unsafe { clear_inflight(i) };
         }
     }
+    // (And the preparation's entries, whose work is more than the driver's compile.)
+    crate::gpu::before_play::end_entries(except);
 }
 
 /// A fatal fault on thread `tid` at `rip`: which compiles it speaks against. On a compiling thread

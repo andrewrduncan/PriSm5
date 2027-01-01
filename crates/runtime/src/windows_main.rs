@@ -712,6 +712,9 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     // (This session's crash suspects: a fatal compile crash was recorded by its report already,
     // and no other end here is one; left behind, the next session would have listed them.)
     gpu::pcache::clear_crash_suspects();
+    if reason != "fatal exception" {
+        gpu::before_play::end_entries(0);
+    }
     // After a fault, every thread's frames (what the others were doing:
     // the title's teardown when a job read freed memory).
     let summary = if reason == "fatal exception" { thread_summary_ex(true) } else { thread_summary() };
@@ -777,6 +780,8 @@ pub fn shutdown(code: i32) -> ! {
     pspad::motors_off();
     display::restore_on_exit();
     session_ended();
+    // (The preparation's entries under way did not end it: the next start makes them.)
+    gpu::before_play::end_entries(0);
     hle::libs::videoout::wait_shots();
     gpu::shutdown();
     // (A clean end: faults the driver took itself were not crashes, `pcache::note_crash_suspect`.)

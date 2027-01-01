@@ -2,7 +2,8 @@
 use std::{collections::{HashMap,HashSet},io,sync::Mutex};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Attempt { Begun, Done, Failed }
+/// `Unfinished`: begun, and the process ended for another reason (`before_play::end_entries`).
+pub(crate) enum Attempt { Begun, Done, Failed, Unfinished }
 pub(crate) trait Journal: Send+Sync {
     fn states(&self)->io::Result<HashMap<u64,Attempt>>;
     /// `forced`: on the drive before this returns. Not forced, the row outlives this process, not a
@@ -16,7 +17,7 @@ struct State { blocked:HashSet<u64>, active:HashSet<u64>, done:HashSet<u64> }
 pub(crate) struct Guard<J> { journal:J,state:Mutex<State>, finished:std::sync::Condvar }
 impl<J:Journal> Guard<J> {
     pub(crate) fn new(journal:J)->io::Result<Self> {
-        let (done,blocked):(Vec<_>,Vec<_>)=journal.states()?.into_iter().partition(|(_,s)|*s==Attempt::Done);
+        let (done,blocked):(Vec<_>,Vec<_>)=journal.states()?.into_iter().filter(|(_,s)|*s!=Attempt::Unfinished).partition(|(_,s)|*s==Attempt::Done);
         let ids=|v:Vec<(u64,Attempt)>|v.into_iter().map(|(id,_)|id).collect();
         Ok(Self {journal,state:Mutex::new(State{blocked:ids(blocked),active:HashSet::new(),done:ids(done)}),finished:std::sync::Condvar::new()})
     }
@@ -41,7 +42,9 @@ impl<J:Journal> Guard<J> {
         };
         // A failed write must not hand anything to the translator or driver.
         if let Err(e)=self.journal.note(id,Attempt::Begun,forced) {
-            self.state.lock().unwrap().active.remove(&id);self.finished.notify_all();return Err(Error::Journal(e));
+            self.state.lock().unwrap().active.remove(&id);self.finished.notify_all();
+            // (The process is ending: the next start makes it.)
+            return Err(if e.kind()==io::ErrorKind::Interrupted {Error::Busy} else {Error::Journal(e)});
         }
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
         let okay=result.as_ref().is_ok_and(success);
@@ -74,13 +77,13 @@ impl Journal for RuntimeJournal {
     fn states(&self)->io::Result<HashMap<u64,Attempt>> {
         use crate::gpu::before_play::EntryState;
         Ok(crate::gpu::before_play::entry_states()?.into_iter().map(|(id,s)|(id,match s {
-            EntryState::Begun=>Attempt::Begun,EntryState::Done=>Attempt::Done,EntryState::Failed=>Attempt::Failed
+            EntryState::Begun=>Attempt::Begun,EntryState::Done=>Attempt::Done,EntryState::Failed=>Attempt::Failed,EntryState::Unfinished=>Attempt::Unfinished
         })).collect())
     }
     fn note(&self,id:u64,s:Attempt,forced:bool)->io::Result<()> {
         use crate::gpu::before_play::EntryState;
         crate::gpu::before_play::note_entry(id,match s {
-            Attempt::Begun=>EntryState::Begun,Attempt::Done=>EntryState::Done,Attempt::Failed=>EntryState::Failed
+            Attempt::Begun=>EntryState::Begun,Attempt::Done=>EntryState::Done,Attempt::Failed=>EntryState::Failed,Attempt::Unfinished=>EntryState::Unfinished
         },forced)
     }
 }
@@ -161,7 +164,7 @@ mod tests {
                 let mut f=std::fs::File::create(&self.path)?;writeln!(f,"{}",self.scope)?;f.sync_all()?;
             }
             let mut f=std::fs::OpenOptions::new().append(true).open(&self.path)?;
-            let s=match state{Attempt::Begun=>"b",Attempt::Done=>"d",Attempt::Failed=>"f"};
+            let s=match state{Attempt::Begun=>"b",Attempt::Done=>"d",Attempt::Failed=>"f",Attempt::Unfinished=>"u"};
             writeln!(f,"{id:016x} {s} .")?;f.sync_data()
         }
     }
@@ -234,6 +237,10 @@ mod tests {
             assert_eq!(r.is_ok(),ran.get());
             std::process::exit(if ran.get() {10} else {11});
         }
+        if how=="by itself" {
+            // (A panic in a translation ends the process through the same call.)
+            let _:Result<(),String>=build(0x77,||{crate::platform::signals::end_compiles(0);unsafe{libc::_exit(101)}});
+        }
         let (tx,rx)=std::sync::mpsc::channel();
         std::thread::spawn(move||{
             // (Finished before the other begins: an end does not touch it.)
@@ -261,7 +268,9 @@ mod tests {
             (&["term"],true),
             (&["quit","term"],true),
             (&["kill"],false),
+            (&["by itself"],false),
             (&["quit","kill"],false),
+            (&["quit","by itself"],false),
             // One that never comes to its end is given up: nothing says it ever would.
             (&["quit","quit","quit"],false),
         ] {
