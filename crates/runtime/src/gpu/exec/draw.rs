@@ -4574,12 +4574,18 @@ impl Exec {
         if of_tris.map_or(tri_mesh || fused && mesh_draw, |t| !mesh_draw || t != tri_mesh || merged_lines && vs.tr.spec.fused_back == 0) {
             vs = prep_vs(cp)?;
         }
-        // (A domain pass that is no mesh stage: its geometry half finds nothing of its triangles.)
-        if fused && mesh_draw && !vs.tr.spec.ngg_mesh && shaders::tess_pass() != 0 {
-            static LOST: AtomicU64 = AtomicU64::new(0);
-            let n = LOST.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 4 || n.is_power_of_two() {
-                crate::warn!("gpu[{}]: geometry stage of a tessellated draw without its triangles: vs {:#x} ({n} draws so far; `DS_TESS_GS`)", self.name, vs.addr);
+        // (Which titles have such draws, and that none of them runs without its triangles: a domain
+        // pass that is no mesh stage gives its geometry half none.)
+        if fused && mesh_draw && shaders::tess_pass() != 0 {
+            static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+            let whole = vs.tr.spec.ngg_mesh;
+            let n = SEEN[whole as usize].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 2 || n.is_power_of_two() {
+                if whole {
+                    crate::info!("gpu[{}]: tessellated draw with a geometry stage, as a mesh stage: vs {:#x} ({n} so far)", self.name, vs.addr);
+                } else {
+                    crate::warn!("gpu[{}]: geometry stage of a tessellated draw without its triangles: vs {:#x} ({n} so far; `DS_TESS_GS`)", self.name, vs.addr);
+                }
             }
         }
         if buffer_source.is_some() && vs.tr.spec.ngg_mesh {

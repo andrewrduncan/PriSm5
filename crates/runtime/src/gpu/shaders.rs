@@ -6938,12 +6938,14 @@ fn tess_spec(spec: &mut Spec) {
     spec.ngg_mesh &= t.mode == rdna::translate::tess::MODE_DS && spec.fused_back != 0 && tess_geometry();
 }
 
-/// `DS_TESS_GS=1` (off until judged): a tessellated draw with a geometry stage runs its domain pass
-/// as a mesh stage, both halves with their LDS. Without it the geometry half runs for single
-/// vertices of a vertex stage and finds neither its triangles nor what the domain half left it.
+/// A tessellated draw with a geometry stage runs its domain pass as a mesh stage, both halves with
+/// their LDS (`DS_TESS_GS=0`: not). Without it the geometry half runs for single vertices of a
+/// vertex stage and finds neither its triangles nor what the domain half left it: Black Flag's
+/// terrain gave its ray trees 124,416 triangles of leftovers a tile instead of 3,096 to 9,678 of
+/// its own, and the frames took 340 to 410 ms (2027-01-01).
 pub fn tess_geometry() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_TESS_GS").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("DS_TESS_GS").map_or(true, |v| v != "0"))
 }
 
 /// The triangles of a mesh stage's subgroup of `most` for a draw that is the domain pass of a
