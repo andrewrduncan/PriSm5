@@ -2,8 +2,8 @@
 
 Ordinary Linux and Windows starts use `player` purpose. Camera observers, self-play hooks,
 benchmarks and diagnostic hooks (including DS_TEXT_HOOK) are not installed in those starts, even if a diagnosis variable
-is inherited or present in diagnostics.txt. Runtime repairs and the three engine allocation
-tracking hooks retain their existing policy.
+is inherited or present in diagnostics.txt. The engine map's hooks are among them: only
+censuses read what they note. Runtime repairs retain their existing policy.
 
 For an explicit tool run, pass `--session-purpose diagnosis` or `--session-purpose benchmark`
 to prism5. Existing diagnosis variables then select the tools as before. A control file,

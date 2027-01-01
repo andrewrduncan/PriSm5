@@ -448,7 +448,7 @@ const FIXES: &[Fix] = &[
         kind: "engine map (read only)",
         why: "the port learns the frame allocators and the GPU arena (front end 4)",
         only_with: None,
-        tool_only: false,
+        tool_only: true,
     },
     // The frame allocator's placement of an allocation (eboot+0x8121b2,
     // `lea rcx,[rax+r12+7]`: rax the start, r12 the size, r15 the allocator).
@@ -460,7 +460,7 @@ const FIXES: &[Fix] = &[
         kind: "engine map (read only)",
         why: "the port records the GPU arena's allocations per MiB (front end 4's allocation table)",
         only_with: None,
-        tool_only: false,
+        tool_only: true,
     },
     // The arena's tag free with its lock held (eboot+0x7fe5d4,
     // `mov rax,[r8+728h]`: r8 the arena, r12 the tag).
@@ -472,7 +472,7 @@ const FIXES: &[Fix] = &[
         kind: "engine map (read only)",
         why: "the port marks the GPU arena's freed units (front end 4's allocation table)",
         only_with: None,
-        tool_only: false,
+        tool_only: true,
     },
     // After the frame allocator placed an allocation (eboot+0x8121b7, `xor
     // edx,edx; and rcx,-8`: rax the start, r12 the size, r15 the allocator,
@@ -774,7 +774,7 @@ mod tests {
         let none: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| false)).collect();
         let inherited: Vec<_> = FIXES.iter().map(|f| f.enabled(Purpose::Player, |_| true)).collect();
         assert_eq!(none, inherited);
-        assert_eq!(none.iter().filter(|&&on| on).count(), 30);
+        assert_eq!(none.iter().filter(|&&on| on).count(), 27);
         for (fix, &on) in FIXES.iter().zip(&none) {
             assert_eq!(on, !fix.tool_only, "{}", fix.name);
         }
@@ -782,8 +782,10 @@ mod tests {
             assert!(!FIXES.iter().find(|f| f.name == name).unwrap().enabled(Purpose::Player, |_| true));
         }
         assert!(FIXES.iter().find(|f| f.name.starts_with("culling results read after")).unwrap().enabled(Purpose::Player, |_| true));
-        for fix in FIXES.iter().filter(|f| f.name.starts_with("engine map") && f.only_with.is_none()) {
-            assert!(fix.enabled(Purpose::Player, |_| true), "{}", fix.name);
+        // (Only censuses read what the engine map's hooks note; the bound of open bindings comes
+        // from the engine's own records, `engine::record_extent`.)
+        for fix in FIXES.iter().filter(|f| f.name.starts_with("engine map")) {
+            assert!(!fix.enabled(Purpose::Player, |_| true), "{}", fix.name);
         }
     }
 
