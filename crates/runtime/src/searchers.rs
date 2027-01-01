@@ -6,12 +6,17 @@
 //! 2027-01-01). This finds such threads in any title by what they do, and lets them rest for a
 //! moment each time they are caught searching:
 //!
-//! 1. Every 2 s: which of the title's threads had over 80 % of a processor and not one wait of
-//!    their own? Fewer than `LEAST`: nothing else happens (no signal is ever sent).
+//! 1. Every 2 s: which of the title's threads ran, or stood ready to, over 80 % of the time? Fewer
+//!    than `LEAST`: nothing else happens (no signal is ever sent). (Not 'and never waited': Demon's Souls'
+//!    searchers do wait now and then, at most 3 of 13 passed that.)
 //! 2. Those are looked at for 0.7 s (a signal notes where each one stands). At least `LEAST` must
 //!    stand within the same `PLACE` bytes of the title's code in over half of their own looks.
 //!    Else they are left alone for 30 s.
-//! 3. A thread that passed and is caught in that place rests for `search_rest` us inside the
+//! 3. That alone does not tell searchers from a pool at work in one hot loop: the title's frames
+//!    do. A trial of six parts of `PART`, without and with rests (`WITH`), and the rests are kept
+//!    only if they bring clearly more frames (`verdict`). Else nobody is touched for `REFUSED`,
+//!    then twice that, and so on.
+//! 4. A thread that passed and is caught in that place rests for `search_rest` us inside the
 //!    signal's handler; `AGAIN` after it went on it is looked at again. Caught anywhere else it
 //!    goes straight on, and the next look comes after twice the pause, up to `SELDOM`: a thread
 //!    that has found work is hardly disturbed. Work that arrives meanwhile waits for the rest's end.
@@ -35,6 +40,39 @@ const LEARN_EVERY: Duration = Duration::from_millis(2);
 const AGAIN: Duration = Duration::from_micros(10);
 const SELDOM: Duration = Duration::from_millis(1);
 const LEAVE_ALONE: Duration = Duration::from_secs(30);
+/// The trial's parts: how long each is, and which are with rests.
+const PART: Duration = Duration::from_millis(500);
+const WITH: [bool; 6] = [false, true, true, false, false, true];
+/// How long nobody is touched after a trial that brought nothing: at first, and at most.
+const REFUSED: Duration = Duration::from_secs(300);
+const REFUSED_MOST: Duration = Duration::from_secs(3600);
+
+/// What a trial says (each part's frames and seconds): keep the rests if the parts with them have
+/// at least 8 % more frames a second together and more in each neighbouring pair. None: too few
+/// frames in a part to say anything (loading, a picture that stands).
+fn verdict(parts: &[(u64, f64); 6]) -> Option<bool> {
+    if parts.iter().any(|p| p.0 < 5 || p.1 <= 0.0) {
+        return None;
+    }
+    let rate = |k: usize| parts[k].0 as f64 / parts[k].1;
+    let mut sum = [0.0; 2];
+    for (k, &with) in WITH.iter().enumerate() {
+        sum[with as usize] += rate(k);
+    }
+    let each = (0..3).all(|i| {
+        let (a, b) = (rate(2 * i), rate(2 * i + 1));
+        if WITH[2 * i] { a > b } else { b > a }
+    });
+    Some(each && sum[1] >= 1.08 * sum[0])
+}
+
+struct Trial {
+    part: usize,
+    began: Instant,
+    /// The frame count as the part began.
+    from: u64,
+    parts: [(u64, f64); 6],
+}
 
 struct Slot {
     /// The thread's id (0: free).
@@ -58,6 +96,8 @@ static SLOT: [Slot; SLOTS] = [const {
 /// The place's first byte (0: none).
 static AT: AtomicU64 = AtomicU64::new(0);
 static REST_NS: AtomicU64 = AtomicU64::new(0);
+/// The rests are on (not in a trial's part without them).
+static RESTING: AtomicBool = AtomicBool::new(false);
 
 fn signal() -> i32 {
     crate::platform::sys::rt_signal(9)
@@ -76,7 +116,7 @@ extern "C" fn on_look(_signal: i32, info: *mut libc::siginfo_t, context: *mut li
         let rip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
         s.at.store(rip, Ordering::Relaxed);
         let place = AT.load(Ordering::Acquire);
-        if place != 0 && rip.wrapping_sub(place) < PLACE && s.rests.load(Ordering::Acquire) {
+        if place != 0 && RESTING.load(Ordering::Acquire) && rip.wrapping_sub(place) < PLACE && s.rests.load(Ordering::Acquire) {
             s.rested.fetch_add(1, Ordering::Relaxed);
             let mut t = libc::timespec { tv_sec: 0, tv_nsec: REST_NS.load(Ordering::Relaxed).min(5_000_000) as i64 };
             while t.tv_nsec > 0 && unsafe { libc::nanosleep(&t, &mut t) } != 0 && unsafe { *errno } == libc::EINTR {}
@@ -136,15 +176,16 @@ fn pause_after(last: Duration, caught: bool) -> Duration {
     if caught { AGAIN } else { (last * 2).clamp(AGAIN, SELDOM) }
 }
 
-/// (Nanoseconds a thread ran, its own waits) so far.
-fn usage(tid: i32, waits: bool) -> Option<(u64, u64)> {
-    let ran = std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")).ok()?.split(' ').next()?.parse().ok()?;
-    if !waits {
-        return Some((ran, 0));
-    }
-    let status = std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).ok()?;
-    let n = status.lines().find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))?.trim().parse().ok()?;
-    Some((ran, n))
+/// Nanoseconds a thread ran or stood ready to run so far. (The second too: where the searchers are
+/// more than the processors none of them gets 80 % of one.)
+fn wanted_to_run(tid: i32) -> Option<u64> {
+    wanted_of(&std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")).ok()?)
+}
+
+/// Of a `schedstat` line: time run, time waited for a processor, turns.
+fn wanted_of(line: &str) -> Option<u64> {
+    let mut f = line.split_whitespace().map(|v| v.parse::<u64>().ok());
+    Some(f.next()?? + f.next()??)
 }
 
 /// The place of `looks` (slot, address): the `PLACE` bytes of the title's code (`code`: is it?)
@@ -170,8 +211,8 @@ fn place_of(looks: &[(usize, u64)], known: u64, code: impl Fn(u64) -> bool) -> O
 
 /// The thread that watches and looks (`tune search_rest`).
 struct Watch {
-    /// (Ran, waited) at the last tick.
-    last: HashMap<i32, (u64, u64)>,
+    /// What each had run, or stood ready to, at the last tick.
+    last: HashMap<i32, u64>,
     /// Threads judged and left alone, until when.
     alone: HashMap<i32, Instant>,
     /// When each slot is looked at next (None: a look is under way).
@@ -182,11 +223,19 @@ struct Watch {
     looks: Vec<(usize, u64)>,
     rested: u64,
     quiet: u32,
+    trial: Option<Trial>,
+    /// Nobody is touched until then, and for how long after the next trial that brings nothing.
+    not_before: Option<Instant>,
+    refused: Duration,
+    /// The title's threads, its frames so far, and whether an address is its code.
+    tids: fn() -> Vec<i32>,
+    frames: fn() -> u64,
+    code: fn(u64) -> bool,
 }
 
 impl Watch {
     fn new() -> Watch {
-        Watch { last: HashMap::new(), alone: HashMap::new(), due: [None; SLOTS], pause: [(AGAIN, 0); SLOTS], learning: None, looks: Vec::new(), rested: 0, quiet: 0 }
+        Watch { last: HashMap::new(), alone: HashMap::new(), due: [None; SLOTS], pause: [(AGAIN, 0); SLOTS], learning: None, looks: Vec::new(), rested: 0, quiet: 0, trial: None, not_before: None, refused: REFUSED, tids: title_threads, frames: title_frames, code: title_code }
     }
 
     fn free(&mut self, k: usize) {
@@ -197,6 +246,8 @@ impl Watch {
 
     fn stop(&mut self) {
         AT.store(0, Ordering::Release);
+        RESTING.store(false, Ordering::Release);
+        self.trial = None;
         for k in 0..SLOTS {
             self.free(k);
         }
@@ -204,25 +255,19 @@ impl Watch {
         self.looks.clear();
     }
 
-    /// The title's threads over 80 % of a processor without a wait of their own since the last
-    /// tick `over` ago, that are not in a slot.
+    /// The title's threads that wanted a processor over 80 % of the time since the last tick, `over`
+    /// ago, and are not in a slot.
     fn suspects(&mut self, tids: &[i32], over: Duration, now: Instant) -> Vec<i32> {
         let mut next = HashMap::new();
         let mut found = Vec::new();
         for &tid in tids {
-            let Some((ran, _)) = usage(tid, false) else { continue };
-            let old = self.last.get(&tid).copied();
-            let busy = old.is_some_and(|o| (ran.saturating_sub(o.0)) as u128 * 10 > over.as_nanos() * 8);
-            // (The waits are read only of a busy thread; the first time there is nothing to
-            // compare them with.)
-            let waits = if busy { usage(tid, true).map_or(u64::MAX, |u| u.1) } else { u64::MAX };
-            if busy && old.is_some_and(|o| o.1 == waits) && waits != u64::MAX {
-                let slotted = SLOT.iter().any(|s| s.tid.load(Ordering::Relaxed) == tid);
-                if !slotted && self.alone.get(&tid).is_none_or(|&t| now >= t) {
-                    found.push(tid);
-                }
+            let Some(ran) = wanted_to_run(tid) else { continue };
+            let busy = self.last.get(&tid).is_some_and(|&o| ran.saturating_sub(o) as u128 * 10 > over.as_nanos() * 8);
+            let slotted = SLOT.iter().any(|s| s.tid.load(Ordering::Relaxed) == tid);
+            if busy && !slotted && self.alone.get(&tid).is_none_or(|&t| now >= t) {
+                found.push(tid);
             }
-            next.insert(tid, (ran, waits));
+            next.insert(tid, ran);
         }
         self.last = next;
         found
@@ -230,7 +275,14 @@ impl Watch {
 
     fn tick(&mut self, over: Duration) {
         let now = Instant::now();
-        let tids: Vec<i32> = crate::thread::THREADS.lock().iter().map(|t| t.host_tid.load(Ordering::Relaxed) as i32).filter(|&t| t != 0).collect();
+        if self.trial.is_some() {
+            return;
+        }
+        if self.not_before.is_some_and(|t| now < t) {
+            self.last.clear();
+            return;
+        }
+        let tids = (self.tids)();
         forget_ended();
         self.alone.retain(|_, t| now < *t);
         let found = self.suspects(&tids, over, now);
@@ -268,7 +320,7 @@ impl Watch {
     fn judge(&mut self) {
         self.learning = None;
         let known = AT.load(Ordering::Relaxed);
-        let found = place_of(&self.looks, known, |a| crate::loader::module_at(a).is_some());
+        let found = place_of(&self.looks, known, self.code);
         let who = found.as_ref().map_or(&[][..], |f| &f.1);
         for k in 0..SLOTS {
             let s = &SLOT[k];
@@ -284,13 +336,72 @@ impl Watch {
             }
         }
         if let Some((place, who)) = found {
-            crate::info!("searching threads: {} more rest at {} (`tune search_rest` {} us)", who.len(), crate::loader::describe_addr(place), REST_NS.load(Ordering::Relaxed) / 1000);
             self.quiet = 0;
             AT.store(place, Ordering::Release);
+            crate::info!("searching threads: {} more {} {} (`tune search_rest` {} us)", who.len(), if known == 0 { "tried at" } else { "rest at" }, crate::loader::describe_addr(place), REST_NS.load(Ordering::Relaxed) / 1000);
+            if known == 0 {
+                RESTING.store(WITH[0], Ordering::Release);
+                self.trial = Some(Trial { part: 0, began: Instant::now(), from: (self.frames)(), parts: [(0, 0.0); 6] });
+            }
         } else {
             crate::info!("searching threads: {} looks, no common place: left alone", self.looks.len());
         }
         self.looks.clear();
+    }
+
+    /// The trial goes on to its next part, or ends with the verdict.
+    fn try_on(&mut self) {
+        let Some(t) = &mut self.trial else { return };
+        let took = t.began.elapsed();
+        if took < PART {
+            return;
+        }
+        let frames = (self.frames)();
+        t.parts[t.part] = (frames.saturating_sub(t.from), took.as_secs_f64());
+        t.part += 1;
+        if let Some(&with) = WITH.get(t.part) {
+            RESTING.store(with, Ordering::Release);
+            (t.from, t.began) = (frames, Instant::now());
+            return;
+        }
+        let parts = t.parts;
+        let said = verdict(&parts);
+        let list = parts.iter().zip(WITH).map(|(p, w)| format!("{}{:.1}", if w { "+" } else { "-" }, p.0 as f64 / p.1)).collect::<Vec<_>>().join(" ");
+        self.trial = None;
+        self.rested = SLOT.iter().map(|s| s.rested.load(Ordering::Relaxed)).sum();
+        if said == Some(true) {
+            crate::info!("searching threads: the rests bring frames and are kept (fps without - and with +: {list})");
+            self.refused = REFUSED;
+            RESTING.store(true, Ordering::Release);
+            return;
+        }
+        let wait = if said.is_some() { self.refused } else { LEAVE_ALONE };
+        crate::info!("searching threads: {}, left alone for {} s (fps without - and with +: {list})", if said.is_some() { "the rests bring no frames" } else { "too few frames to judge" }, wait.as_secs());
+        if said.is_some() {
+            self.refused = (self.refused * 2).min(REFUSED_MOST);
+        }
+        self.stop();
+        self.not_before = Some(Instant::now() + wait);
+    }
+
+    /// One pass of the watching thread's loop; how long it may sleep after it.
+    fn step(&mut self, ticked: &mut Instant) -> Duration {
+        let over = ticked.elapsed();
+        if over >= TICK {
+            *ticked = Instant::now();
+            self.tick(over);
+        }
+        if self.learning.is_some_and(|t| Instant::now() >= t) {
+            self.judge();
+        }
+        self.try_on();
+        if !self.round() {
+            TICK.saturating_sub(ticked.elapsed())
+        } else if AT.load(Ordering::Relaxed) == 0 || !RESTING.load(Ordering::Relaxed) {
+            Duration::from_micros(200)
+        } else {
+            Duration::from_micros(3)
+        }
     }
 
     /// One round over the slots; whether any thread is being looked at.
@@ -307,6 +418,10 @@ impl Watch {
             }
             let now = Instant::now();
             let rests = s.rests.load(Ordering::Relaxed);
+            // (A part without rests is one without looks.)
+            if rests && self.due[k].is_some() && !RESTING.load(Ordering::Relaxed) {
+                continue;
+            }
             match self.due[k] {
                 None => {
                     if !rests {
@@ -330,6 +445,18 @@ impl Watch {
     }
 }
 
+fn title_threads() -> Vec<i32> {
+    crate::thread::THREADS.lock().iter().map(|t| t.host_tid.load(Ordering::Relaxed) as i32).filter(|&t| t != 0).collect()
+}
+
+fn title_frames() -> u64 {
+    crate::gpu::FRAMES.load(Ordering::Relaxed)
+}
+
+fn title_code(a: u64) -> bool {
+    crate::loader::module_at(a).is_some()
+}
+
 /// Starts the watching thread (`linux_main`). Off, it wakes every 2 s and looks at the switch.
 pub fn start() {
     let run = || {
@@ -343,29 +470,14 @@ pub fn start() {
                 if armed {
                     w.stop();
                 }
-                w.last.clear();
+                w = Watch::new();
                 std::thread::sleep(TICK);
                 ticked = Instant::now();
                 continue;
             }
             armed = true;
             REST_NS.store(rest * 1000, Ordering::Relaxed);
-            let over = ticked.elapsed();
-            if over >= TICK {
-                ticked = Instant::now();
-                w.tick(over);
-            }
-            if w.learning.is_some_and(|t| Instant::now() >= t) {
-                w.judge();
-            }
-            let any = w.round();
-            std::thread::sleep(if !any {
-                TICK.saturating_sub(ticked.elapsed())
-            } else if AT.load(Ordering::Relaxed) == 0 {
-                Duration::from_micros(200)
-            } else {
-                Duration::from_micros(3)
-            });
+            std::thread::sleep(w.step(&mut ticked));
         }
     };
     if let Err(e) = std::thread::Builder::new().name("search-watch".into()).spawn(run) {
@@ -413,6 +525,131 @@ mod tests {
     }
 
     #[test]
+    fn waiting_for_a_processor_counts_as_wanting_one() {
+        assert_eq!(wanted_of("1000 300 7\n"), Some(1300));
+        assert_eq!(wanted_of("1000\n"), None);
+        assert!(wanted_to_run(unsafe { libc::gettid() }).is_some());
+        assert!(wanted_to_run(i32::MAX).is_none());
+    }
+
+    #[test]
+    fn rests_are_kept_only_for_more_frames() {
+        // (Frames in each half second, in the order of `WITH`: - + + - - +.)
+        let said = |f: [u64; 6]| verdict(&f.map(|n| (n, 0.5)));
+        assert_eq!(said([17, 30, 30, 18, 17, 30]), Some(true), "Demon's Souls, 35 and 60 fps");
+        assert_eq!(said([30, 30, 30, 30, 30, 30]), Some(false), "at its limit");
+        assert_eq!(said([30, 20, 20, 30, 30, 20]), Some(false), "a pool at work");
+        assert_eq!(said([20, 21, 21, 20, 20, 21]), Some(false), "too little to tell");
+        assert_eq!(said([17, 30, 30, 18, 40, 30]), Some(false), "one pair against it");
+        assert_eq!(said([17, 30, 30, 4, 17, 30]), None, "a picture that stood");
+    }
+
+    static TOY_RUN: AtomicBool = AtomicBool::new(false);
+    static TOY_FRAMES: AtomicU64 = AtomicU64::new(0);
+    static TOY_LEFT: AtomicU64 = AtomicU64::new(0);
+    static TOY_TABLE: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    static TOY_TIDS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+    /// Looks for a job in an empty table, and sleeps for a moment now and then.
+    #[inline(never)]
+    fn toy_search() {
+        let mut n = 0u64;
+        while TOY_RUN.load(Ordering::Relaxed) {
+            for e in &TOY_TABLE {
+                n += 1 + e.load(Ordering::Relaxed);
+            }
+            if n % (256 * 2_000_000) == 0 {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
+    }
+    /// Takes pieces of the frame's work until none is left: all workers in this one loop.
+    #[inline(never)]
+    fn toy_pool() {
+        while TOY_RUN.load(Ordering::Relaxed) {
+            if TOY_LEFT.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
+                toy_work(20_000);
+                if TOY_DONE.fetch_add(1, Ordering::AcqRel) + 1 == TOY_PIECES {
+                    TOY_DONE.store(0, Ordering::Release);
+                    TOY_FRAMES.fetch_add(1, Ordering::Relaxed);
+                    TOY_LEFT.store(TOY_PIECES, Ordering::Release);
+                }
+            }
+        }
+    }
+    static TOY_DONE: AtomicU64 = AtomicU64::new(0);
+    const TOY_PIECES: u64 = 4000;
+    #[inline(always)]
+    fn toy_work(n: u64) {
+        let mut x = 1u64;
+        for _ in 0..n {
+            x = std::hint::black_box(x.wrapping_mul(31));
+        }
+    }
+
+    /// The whole rule on three titles of its own: `cargo test -- --ignored toy_titles --nocapture`.
+    /// Searchers that take the processors from the frames (kept), a pool that makes the frames in
+    /// one hot loop (refused), searchers beside a title at its limit (refused).
+    #[test]
+    #[ignore]
+    fn toy_titles() {
+        assert!(arm());
+        unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1usize, 0, 0, 0) };
+        REST_NS.store(500_000, Ordering::SeqCst);
+        let cpus = std::thread::available_parallelism().unwrap().get();
+        let mut ok = true;
+        for (name, searchers, pool, makers, limit, want) in [
+            ("searchers in the way", (cpus + cpus / 2).min(SLOTS - 4), 0, cpus / 2, false, true),
+            ("a pool at work in one loop", 0, cpus.min(SLOTS - 4), 0, false, false),
+            ("searchers, title at its limit", cpus / 2, 0, 1, true, false),
+        ] {
+            TOY_RUN.store(true, Ordering::SeqCst);
+            TOY_LEFT.store(TOY_PIECES, Ordering::SeqCst);
+            TOY_DONE.store(0, Ordering::SeqCst);
+            TOY_TIDS.lock().unwrap().clear();
+            let mut all = Vec::new();
+            for (n, f) in [(searchers, toy_search as fn()), (pool, toy_pool as fn())] {
+                for _ in 0..n {
+                    all.push(std::thread::spawn(move || {
+                        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+                        TOY_TIDS.lock().unwrap().push(unsafe { libc::gettid() });
+                        f();
+                    }));
+                }
+            }
+            // (The frames' makers: known to nobody, as our own threads are.)
+            for _ in 0..makers {
+                all.push(std::thread::spawn(move || {
+                    while TOY_RUN.load(Ordering::Relaxed) {
+                        toy_work(if limit { 1_000_000 } else { 20_000_000 });
+                        TOY_FRAMES.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(if limit { 16 } else { 1 }));
+                    }
+                }));
+            }
+            let mut w = Watch::new();
+            w.tids = || TOY_TIDS.lock().unwrap().clone();
+            w.frames = || TOY_FRAMES.load(Ordering::Relaxed);
+            w.code = |_| true;
+            let (t0, mut ticked, mut tried) = (Instant::now(), Instant::now(), false);
+            while t0.elapsed() < Duration::from_secs(12) && !(tried && w.trial.is_none()) {
+                std::thread::sleep(w.step(&mut ticked).min(Duration::from_millis(5)));
+                tried |= w.trial.is_some();
+            }
+            let kept = tried && AT.load(Ordering::Relaxed) != 0 && RESTING.load(Ordering::Relaxed);
+            eprintln!("toy {name}: tried {tried}, kept {kept}, wanted {want}, after {:.1} s", t0.elapsed().as_secs_f64());
+            ok &= tried && kept == want;
+            w.stop();
+            TOY_RUN.store(false, Ordering::SeqCst);
+            for t in all {
+                t.join().unwrap();
+            }
+            forget_ended();
+        }
+        assert!(ok);
+    }
+
+    #[test]
     fn a_thread_at_work_is_looked_at_seldom() {
         let mut p = AGAIN;
         let all: Duration = (0..1000).map(|_| { p = pause_after(p, false); p }).sum();
@@ -445,7 +682,7 @@ mod tests {
         unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1usize, 0, 0, 0) };
         let (k, s) = (SLOTS - 2, &SLOT[SLOTS - 2]);
         s.tid.store(TID.load(Ordering::SeqCst), Ordering::SeqCst);
-        let mut turn = |grows: Option<bool>| {
+        let turn = |grows: Option<bool>| {
             let (t0, d0, mut looks, mut pause) = (Instant::now(), DONE.load(Ordering::Relaxed), 0, AGAIN);
             while t0.elapsed() < Duration::from_millis(500) {
                 let Some(grows) = grows else {
@@ -509,6 +746,7 @@ mod tests {
         let at = s.at.load(Ordering::SeqCst);
         assert!(at != 0 && s.rested.load(Ordering::SeqCst) == 0);
         AT.store(at - PLACE / 2, Ordering::SeqCst);
+        RESTING.store(true, Ordering::SeqCst);
         once();
         assert_eq!(s.rested.load(Ordering::SeqCst), 0, "in the place, but it did not pass");
         s.rests.store(true, Ordering::SeqCst);
@@ -532,7 +770,15 @@ mod tests {
         s.tid.store(TID.load(Ordering::SeqCst), Ordering::SeqCst);
         RUN.store(false, Ordering::SeqCst);
         t.join().unwrap();
-        assert!(!look(k), "a thread that ended is told apart");
+        // (Joined is a moment before the kernel has let go of it: a look may still go out to it then.
+        // Nobody answers that one, and its slot is free again all the same.)
+        let t0 = Instant::now();
+        while look(k) {
+            while s.busy.load(Ordering::Acquire) {
+                forget_ended();
+                assert!(t0.elapsed() < Duration::from_secs(5), "the slot of a thread that ended under a look is lost");
+            }
+        }
         // (It ended with a look under way: nobody else ends that one.)
         s.busy.store(true, Ordering::SeqCst);
         forget_ended();
