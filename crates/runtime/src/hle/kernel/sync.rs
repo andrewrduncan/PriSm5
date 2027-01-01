@@ -35,15 +35,41 @@ fn deadline_us(us: u64) -> Instant {
     Instant::now() + Duration::from_micros(us)
 }
 
-/// Absolute CLOCK_REALTIME timespec -> deadline.
+/// Absolute CLOCK_REALTIME timespec -> deadline. The title made it from its own time of day, so what
+/// is left of it counts from that one (`tune abs_wait_clock`, 0: from the host's). The two part for
+/// good once the title's time has stood still (`time::stop_clock`: programs built before playing, a
+/// frame waiting for shaders, the panel): against the host's clock every end less than that far away
+/// lay in the past, and the thread came back at once, over and over.
 unsafe fn deadline_abs(ts: *const i64) -> Option<Instant> {
     if ts.is_null() {
         return None;
     }
     let (sec, nsec) = unsafe { (*ts, *ts.add(1)) };
     let target = Duration::new(sec.max(0) as u64, nsec.clamp(0, 999_999_999) as u32);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    Some(Instant::now() + target.saturating_sub(now))
+    let title = super::time::guest_realtime();
+    if crate::hle::waitcensus::on() {
+        note_abs(target, title);
+    }
+    let left = if crate::gpu::tune::abs_wait_clock() {
+        super::time::real_span(target.saturating_sub(title))
+    } else {
+        target.saturating_sub(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default())
+    };
+    Some(Instant::now() + left)
+}
+
+/// The census of absolute ends: how far away each lay by the title's own clock, and how far that
+/// clock is behind the host's (`DS_WAIT_CENSUS=1`).
+fn note_abs(target: Duration, title: Duration) {
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let host = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let left = target.saturating_sub(title);
+    let kind = if target <= title { "absolute end, past by the title's clock" } else if target <= host { "absolute end, past by the host's clock only" } else { "absolute end, ahead by both" };
+    crate::hle::waitcensus::note(kind, left.as_micros() as u64, 0);
+    if SEEN.fetch_add(1, Ordering::Relaxed) < 40 {
+        let mono = super::time::clock_value(4).unwrap_or_default();
+        crate::info!("absolute wait: end {:.6}, title's time of day {:.6}, host's {:.6}, title's monotonic {:.6}", target.as_secs_f64(), title.as_secs_f64(), host.as_secs_f64(), mono.as_secs_f64());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1262,6 +1288,29 @@ mod title_words_tests {
             let m = mutex_from(&mut slot).expect("still a mutex");
             assert_eq!(m.lock(None, false), 0);
             assert_eq!(m.unlock(), 0);
+        }
+    }
+
+    /// The title's time stood still for a while, so its time of day is behind the host's: a wait
+    /// until 60 ms from now by ITS clock lasts 60 ms, and doesn't come back at once.
+    #[test]
+    fn an_absolute_end_counts_from_the_titles_own_time_of_day() {
+        use crate::hle::kernel::time::{clock_value, run_clock, stop_clock, Stop};
+        stop_clock(Stop::User);
+        std::thread::sleep(Duration::from_millis(250));
+        run_clock(Stop::User);
+        let (mut c, mut m) = (0u64, 0u64);
+        unsafe {
+            assert_eq!(pthread_mutex_lock(&mut m), 0);
+            let end = clock_value(0).expect("time of day") + Duration::from_millis(60);
+            let (ts, t) = ([end.as_secs() as i64, end.subsec_nanos() as i64], Instant::now());
+            assert_eq!(pthread_cond_timedwait(&mut c, &mut m, ts.as_ptr()), ETIMEDOUT);
+            assert!(t.elapsed() >= Duration::from_millis(55), "came back after {:?}", t.elapsed());
+            // (An end that is past by the title's own clock still ends the wait at once.)
+            let (past, t) = ([end.as_secs() as i64 - 5, 0i64], Instant::now());
+            assert_eq!(pthread_cond_timedwait(&mut c, &mut m, past.as_ptr()), ETIMEDOUT);
+            assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
+            assert_eq!(pthread_mutex_unlock(&mut m), 0);
         }
     }
 }

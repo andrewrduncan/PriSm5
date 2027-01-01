@@ -311,7 +311,7 @@ fn realtime() -> Duration {
 
 /// The wall clock as the title sees it: real while its clock runs at real time, else from the
 /// start's wall time at the title's rate.
-fn guest_realtime() -> Duration {
+pub(super) fn guest_realtime() -> Duration {
     boot_div();
     if !SCALED.load(Ordering::Acquire) {
         return realtime();
