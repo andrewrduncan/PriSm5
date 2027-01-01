@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.2.16
+
+### All games
+
+- **The first start of each game builds its shaders again, once.** The way they are translated has changed. After that, starts are as quick as before.
+
+### Metal Gear Solid: Master Collection Vol. 1
+
+- New: it runs at 60 frames a second through the menu, the opening film and the first area of Metal Gear Solid (RX 9070 XT, Linux). Four sounds are still missing, one of them right at the main menu.
+
+### Assassin's Creed Black Flag Resynced
+
+- On Linux a new game now reaches the first ship scene, at about 12 frames a second (RX 9070 XT). Loading that scene could crash the graphics driver before; our latest starts went through.
+- Still wrong there: people's bodies come and go from picture to picture. We have a repair in testing.
+- We have not tried it on Windows yet.
+
+### Ghost of Yōtei
+
+- The valley no longer turns dark when you switch between the graphics modes.
+- Still wrong: in the Quality and Ray Tracing modes the far mountains can be missing. Performance mode shows them.
+
+### SILENT HILL: The Short Message
+
+- Faster in the first room: about 27 frames a second on the RX 9070 XT. The game also no longer keeps several processor cores busy for nothing after a pause for shaders.
+
+### Grand Theft Auto VI
+
+- Two long stops in the opening film are gone, and driving the boat no longer hitches when memory is given back.
+- A little faster: about 15 frames a second in the opening film and 12 on the boat (RX 9070 XT, Linux). Still slow, and in some starts the film still stops for a few seconds.
+
 ## 0.2.15
 
 ### Ghost of Yōtei
@@ -8,7 +38,8 @@
 
 ### Assassin's Creed Black Flag Resynced
 
-- The first ship scene runs on a Mac (M4 Max), at about 14 frames a second in Performance mode. On Linux it starts, but we have only reached its setup pages so far.
+- The first ship scene runs on a Mac (M4 Max), at about 14 frames a second in Performance mode.
+- Linux and Windows: loading the first scene of a new game can crash the graphics driver.
 
 ### Grand Theft Auto VI
 
