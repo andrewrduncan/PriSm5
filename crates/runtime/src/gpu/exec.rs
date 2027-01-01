@@ -34353,7 +34353,7 @@ impl Exec {
                 }
             }
         }
-        if let Some(c) = recipe_census { c.finish(&p.found, only); }
+        if let Some(c) = recipe_census { c.finish(&p.found, only.is_some()); }
         if only.is_some() {
             self.bind_items = items;
             return Ok(bound);
