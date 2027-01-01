@@ -49,7 +49,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 369] = [
+    static ALL: [Tunable; 370] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -433,6 +433,9 @@ pub mod tune {
         // (Off: a title that makes its linear images anew all the time has each of them put under watch:
         // GTA VI's frame took 72.6 ms instead of 60.0, 2027-01-01. The packs that need it set it.)
         Tunable { name: "linear_giveback", env: "DS_LINEAR_GIVEBACK", default: 0, value: AtomicU64::new(UNSET) },
+        // (Off: nothing for it to do in most titles, and a little slower in GTA VI by turns,
+        // +0.33 ms a frame (+-0.22), 2027-01-01. For the packs that need it.)
+        Tunable { name: "alias_clears", env: "DS_ALIAS_CLEARS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2166,6 +2169,15 @@ pub mod tune {
         get(LINEAR_GIVEBACK) != 0
     }
 
+    const ALIAS_CLEARS: usize = 369;
+    /// A layer cleared by its metadata alone and read where the cache has another image of the
+    /// card's in its place: that image is cleared first (`Images::alias_clear`). 0: its old
+    /// contents are read as the layer. Live.
+    #[inline]
+    pub fn alias_clears() -> bool {
+        get(ALIAS_CLEARS) != 0
+    }
+
     const LINEAR_KIN: usize = 363;
     /// Linear images go back to guest memory after every store of a program once seen storing to
     /// memory the CPU writes too, whatever their address (`CpuSide::stored`), without what the CPU writes
@@ -2614,6 +2626,7 @@ pub mod tune {
         #[cfg(any(target_os = "linux", windows))]
         assert_eq!((ALL[SEARCH_REST].name, ALL[SEARCH_PLACE].name), ("search_rest", "search_place"));
         assert_eq!(ALL[LINEAR_GIVEBACK].name, "linear_giveback");
+        assert_eq!(ALL[ALIAS_CLEARS].name, "alias_clears");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

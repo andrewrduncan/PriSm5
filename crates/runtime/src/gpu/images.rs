@@ -10592,6 +10592,8 @@ pub struct Images {
     /// Fills of blocks that no target known had as metadata, by address
     /// (`Images::unclaimed_fill`).
     loose_fills: super::fx::Map<u64, LooseFill>,
+    /// The last fills with code 0, by metadata address (`alias_clear`).
+    zero_fills: super::fx::Map<u64, ZeroFill>,
     /// Fills whose clear was applied to the block's last image, by metadata address
     /// (`tune applied_fills`). A title moves a target within its transient heap and keeps its
     /// metadata block: the fill finds the image at the old address, and the start of a parallel
@@ -14198,6 +14200,26 @@ fn adoptable(k: &ImageKey, t: &Tsharp) -> bool {
 /// and, of those taken, the ones whose metadata a later write's range covers.
 pub static CLEARED_READS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Reads of a layer cleared by its metadata alone whose place another image of the card's holds
+/// (`Images::alias_clear`): cleared there; left: no such fill known, a write may have reached the
+/// metadata since, the image written after the fill, a clear or writes of its own pending.
+pub static ALIAS_CLEARS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// A fill of a metadata block with code 0, as `Images::alias_clear` asks for it: kept whoever is
+/// known to have the block, with its place in the order of the images' writes.
+struct ZeroFill {
+    len: u64,
+    /// `FRAMES` at the fill.
+    frame: u64,
+    /// `WRITE_ORDER` at the fill.
+    order: u64,
+    /// A later write's range covers the block.
+    doubted: bool,
+    /// Bases of the images a held executor used in the stretch it made the fill in: they may have
+    /// been written after it.
+    used: Vec<u64>,
+}
+
 /// Fills kept after their clear was applied (`Images::applied_fills`): taken by an image read;
 /// taken by a target; not given, an image of the block being written since; commands a parallel
 /// recorder left to the command processor for one.
@@ -16671,7 +16693,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, applied_fills: Default::default(), stencil_held: Default::default(), clear_stamps: HashMap::default(), layer_stores: Default::default(), first_clears: Default::default(), plain_made: Default::default(), drawn_as: HashMap::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default(), depth_mem: HashMap::default() }
+        Images { qp, applied_fills: Default::default(), stencil_held: Default::default(), clear_stamps: HashMap::default(), layer_stores: Default::default(), first_clears: Default::default(), plain_made: Default::default(), drawn_as: HashMap::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), zero_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default(), depth_mem: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -19531,6 +19553,9 @@ impl Images {
     /// first, in the runs before and after, it took the clears.
     pub(super) fn clear_waits(&self, t: &Tsharp) -> bool {
         let Some(meta) = t.metadata() else { return false };
+        if self.alias_clear_waits(t, meta) {
+            return true;
+        }
         if !self.reads_guest(t) && !self.misses_clears(t, meta) {
             // (The GPU's already: its fills are noted as its clears. Not asked for again.)
             if !self.fill_for_others(t) {
@@ -19549,6 +19574,81 @@ impl Images {
         }
         let known = self.clear_known(meta, now);
         known.is_some_and(|(w, _)| plain_clear_code(w)) && Self::key_of(t).is_some_and(|k| clearable(&k, t))
+    }
+
+    /// The image read for T# `t` instead of one of its own: the card's, of the same place and
+    /// size in another format, without `t`'s metadata.
+    fn alias_read(&self, t: &Tsharp, meta: u64) -> Option<ImageKey> {
+        let key = Self::key_of(t).filter(|k| clearable(k, t))?;
+        let (k, how) = self.lookup(&key, false)?;
+        let fits = how == "alias" && k != key && k.layers == 1 && k.levels == 1 && k.samples == 1 && self.meta_now.get(&k).is_none_or(|m| m.0 != meta);
+        (fits && self.map.get(&k).is_some_and(|i| i.gpu_written)).then_some(k)
+    }
+
+    /// Whether `alias_clear` may have a clear for T# `t` (a parallel recorder leaves it to the
+    /// command processor: `clear_waits`).
+    fn alias_clear_waits(&self, t: &Tsharp, meta: u64) -> bool {
+        let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        super::tune::alias_clears() && self.zero_fills.get(&meta).is_some_and(|f| now.saturating_sub(f.frame) <= 1) && self.alias_read(t, meta).is_some()
+    }
+
+    /// A layer about to be read that the title cleared by its metadata alone and drew nothing
+    /// into, where the cache answers with another image: a transient heap gave its place to one
+    /// of the same size and texel size before, and that one's old contents would be read in the
+    /// layer's format. Assassin's Creed Black Flag's loading page stayed after its end, green and
+    /// blue: the finished 10-bit picture of an earlier frame, laid over the scene as the 8-bit
+    /// interface. The clear to record on that image, once: it holds what the title left there.
+    /// Code 0 only, all bits zero in every format. The image does not get the metadata: later
+    /// fills of the block are for the layer, which may have moved.
+    pub(super) fn alias_clear(&mut self, t: &Tsharp) -> Option<FastClear> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let meta = t.metadata().filter(|_| super::tune::alias_clears())?;
+        let key = self.alias_read(t, meta)?;
+        let left = |why: usize| {
+            ALIAS_CLEARS[why].fetch_add(1, Relaxed);
+            None
+        };
+        let now = super::FRAMES.load(Relaxed);
+        let texels = key.width as u64 * key.height as u64 * texel_bytes(key.format) as u64;
+        let Some(f) = self.zero_fills.get(&meta).filter(|f| now.saturating_sub(f.frame) <= 1 && f.len * 256 >= texels) else { return left(1) };
+        if f.doubted || self.native_dcc_unknown.contains(&meta) || remapped_since(meta, f.order) {
+            return left(2);
+        }
+        let img = self.map.get(&key)?;
+        if img.used.order() > f.order || f.used.contains(&key.base) {
+            return left(3);
+        }
+        if img.overwritten || self.pending_clears.contains_key(&key) {
+            return left(4);
+        }
+        let image = img.image;
+        self.zero_fills.remove(&meta);
+        self.note_filled(&key);
+        ALIAS_CLEARS[0].fetch_add(1, Relaxed);
+        Some(FastClear { key, image, meta, clear: [0; 2], known: Some(0), kept: None, layers: 0 })
+    }
+
+    /// Notes a fill of [base, base+len) for `alias_clear`; `used`: see `ZeroFill::used`.
+    fn note_zero_fill(&mut self, base: u64, len: u64, v: u32, used: Option<&std::collections::HashSet<ImageKey>>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let end = base.saturating_add(len);
+        self.zero_fills.retain(|&m, _| m < base || m >= end);
+        if v != 0 || base & 0xFFF != 0 || !(0x1000..=128 << 20).contains(&len) {
+            return;
+        }
+        let now = super::FRAMES.load(Relaxed);
+        if self.zero_fills.len() >= 256 {
+            self.zero_fills.retain(|_, f| now.saturating_sub(f.frame) <= 1);
+        }
+        let used = used.map(|u| u.iter().map(|k| k.base).collect()).unwrap_or_default();
+        self.zero_fills.insert(base, ZeroFill { len, frame: now, order: WRITE_ORDER.load(Relaxed), doubted: false, used });
+    }
+
+    /// Writes that may reach metadata filled with code 0.
+    fn doubt_zero_fills(&mut self, writes: &[(u64, u64)]) {
+        for (&m, f) in self.zero_fills.iter_mut() {
+            f.doubted |= writes.iter().any(|&(b, n)| b < m.saturating_add(f.len) && m < b.saturating_add(n));
+        }
     }
 
     /// An image about to be read whose metadata was last filled with the code of a plain colour,
@@ -20807,6 +20907,7 @@ impl Images {
         for &(b, n) in writes {
             self.cmask_written_over(b, n);
         }
+        self.doubt_zero_fills(writes);
         for (&m, f) in self.applied_fills.iter_mut() {
             f.fill.doubted |= writes.iter().any(|&(b, n)| m >= b && m < b.saturating_add(n));
         }
@@ -20854,6 +20955,8 @@ impl Images {
     /// to read its metadata back: the shadow atlas three times a flip at 1-2's Gatehouse Hall,
     /// ~1.6 ms each (2026-11-21).
     pub fn note_meta_writes_but_fill(&mut self, writes: &[(u64, u64)], base: u64, len: u64) {
+        // (The fill itself is noted after them.)
+        self.doubt_zero_fills(writes);
         if self.meta_of.is_empty() {
             return;
         }
@@ -21094,6 +21197,7 @@ impl Images {
         }
         self.drop_applied_in(base, base.saturating_add(len));
         self.note_loose_fill(base, len, v);
+        self.note_zero_fill(base, len, v, skip);
         if self.meta_of.is_empty() {
             return;
         }
@@ -27286,7 +27390,7 @@ impl Images {
             let c = [0, 1, 2, 3, 4].map(|i| ARRAY_COPIES[i].load(Relaxed));
             let t = [0, 1, 2].map(|i| ARRAY_GROW_NS[i].load(Relaxed) as f64 / 1e6);
             format!("    block copies out of arrays: {} ({} layers); {} of them missed {} layers newer in other views; arrays grown for a store {} ({:.1} ms, {:.1} of them waiting for the work before; the longest {:.2})\n", c[0], c[1], c[3], c[2], c[4], t[0], t[2], t[1])
-        } + &lent_line() + &windows_made_line() + &order_stamps_line() + &super::exec::whole_runs_line() + &large_later_line() + &self.maps_line() + &self.memory_line() + &self.textures_back_line() + &room_part() + &place_test_part(self) + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes); fills kept past their clear (`applied_fills`) {:?} (taken by a read, by a target, refused: written since, left to the command processor)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)), APPLIED_FILLS.each_ref().map(|c| c.load(Relaxed)))
+        } + &lent_line() + &windows_made_line() + &order_stamps_line() + &super::exec::whole_runs_line() + &large_later_line() + &self.maps_line() + &self.memory_line() + &self.textures_back_line() + &room_part() + &place_test_part(self) + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    layers cleared by their metadata alone, another image in their place (`tune alias_clears`): {:?} (cleared there; left: no fill known, its metadata in doubt, written since, a clear or writes pending)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes); fills kept past their clear (`applied_fills`) {:?} (taken by a read, by a target, refused: written since, left to the command processor)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), ALIAS_CLEARS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)), APPLIED_FILLS.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
@@ -30582,6 +30686,83 @@ mod promote_tests {
             exec.wait_own();
         }
         assert!(super::super::tune::set("applied_fills", 1));
+    }
+
+    /// A layer cleared by its metadata alone, where the finished 10-bit picture of an earlier frame
+    /// lies in the cache: a read of it finds zeros, once, and never over what came after the fill.
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run alone under the GPU lock"]
+    fn a_cleared_layer_is_empty_where_another_image_lay() {
+        crate::mem::reserve_guest_range().unwrap();
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let first = crate::mem::GUEST_BASE + 0x1600_0000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let mut exec = super::super::exec::Exec::new("alias-clear").unwrap();
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Since {
+            Nothing,
+            Drawn,
+            MetaWritten,
+            NoFill,
+            OtherCode,
+            SmallFill,
+        }
+        use Since::*;
+        for (n, (on, since)) in [(1, Nothing), (0, Nothing), (1, Drawn), (1, MetaWritten), (1, NoFill), (1, OtherCode), (1, SmallFill)].into_iter().enumerate() {
+            assert!(super::super::tune::set("alias_clears", on));
+            let base = first + n as u64 * 0x0100_0000;
+            let meta = base + 0x0080_0000;
+            // (Black Flag's own T# of the layer, its place and size changed.)
+            let mut t = Tsharp::decode(&[0x41323000, 0xc3800000, 0x021bc3bf, 0x91b00fac, 0, 0x00700000, 0x007b0000, 0x0041342e]);
+            (t.base, t.width, t.height) = (base, 256, 144);
+            t.raw[6] = (t.raw[6] & 0x00ff_ffff) | (((meta >> 8) as u32 & 255) << 24);
+            t.raw[7] = (meta >> 16) as u32;
+            assert_eq!(t.metadata(), Some(meta));
+            crate::mem::MEM.lock().map(base, 0x0090_0000, crate::mem::VmaKind::Internal, prot, 0, 0, "alias clear test").unwrap();
+            let picture = Surface { base, format: hal::Format::A2B10G10R10_UNORM_PACK32, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None; 2], meta: 0, meta_extent: None, cmask: false, clear: [0, 0], samples: 1 };
+            let old = with(|im| im.surface_image(&picture).unwrap());
+            let white = |exec: &mut super::super::exec::Exec| {
+                let image = with(|im| {
+                    im.note_filled(&old);
+                    im.map[&old].image
+                });
+                exec.record_test_clear(FastClear { key: old, image, meta, clear: [0; 2], known: Some(0xC0C0_C0C0), kept: None, layers: 0 });
+            };
+            white(&mut exec);
+            let len = if since == SmallFill { 0x1000 / 16 } else { 0x1000 };
+            match since {
+                NoFill => {}
+                OtherCode => with(|im| im.note_meta_fill(meta, len, 0x4040_4040)),
+                _ => with(|im| im.note_meta_fill(meta, len, 0)),
+            }
+            match since {
+                Drawn => white(&mut exec),
+                MetaWritten => with(|im| im.note_meta_writes(&[(meta, 64)])),
+                _ => {}
+            }
+            let clears = on == 1 && since == Nothing;
+            if clears {
+                assert!(is_filled(&t) && with(|im| im.clear_waits(&t)), "case {n}: a parallel recorder leaves it");
+            }
+            let mut read = |exec: &mut super::super::exec::Exec| {
+                exec.sync_textures(&[((base, guest_size(&t).unwrap()), t)], 0);
+                exec.submit_for("alias clear test read");
+                exec.wait_own();
+                let (k, texels) = with(|im| im.diagnostic_read(Images::key_of(&t).unwrap(), 0, 0, false, false)).unwrap();
+                assert_eq!(k, old, "case {n}: the read takes the old picture's image");
+                assert_eq!(texels.len(), 256 * 144 * 4);
+                assert!(texels.iter().all(|&b| b == texels[0]), "case {n}: all alike");
+                texels[0]
+            };
+            assert_eq!(read(&mut exec), if clears { 0 } else { 0xff }, "case {n} {since:?}, switch {on}");
+            // Drawn again with no new fill: it stays what was drawn.
+            white(&mut exec);
+            assert_eq!(read(&mut exec), 0xff, "case {n} {since:?}: one clear a fill");
+            assert!(!with(|im| im.meta_of.get(&meta).is_some_and(|b| b.0 == old)), "case {n}: the picture is not given the metadata");
+        }
+        assert!(super::super::tune::set("alias_clears", 1));
     }
 
     /// A title changes its render size: the depth surface's HTILE is filled, the start of a parallel
