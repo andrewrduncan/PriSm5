@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 350] = [
+    static ALL: [Tunable; 351] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -408,6 +408,7 @@ pub mod tune {
         Tunable { name: "picked_null", env: "DS_PICKED_NULL", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_feeds", env: "DS_FIRST_FEEDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "whole_arrays", env: "DS_WHOLE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "two_stencils", env: "DS_TWO_STENCILS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1974,6 +1975,7 @@ pub mod tune {
     const PICKED_NULL: usize = 347;
     const FIRST_FEEDS: usize = 348;
     const WHOLE_ARRAYS: usize = 349;
+    const TWO_STENCILS: usize = 350;
 
     /// The first use of an array as a whole finds the layers the GPU wrote through a smaller view
     /// (`Images::first_whole`). 0: they join at the second use, and the first reads guest memory's
@@ -1981,6 +1983,14 @@ pub mod tune {
     #[inline]
     pub fn whole_arrays() -> bool {
         get(WHOLE_ARRAYS) != 0
+    }
+
+    /// A depth surface drawn with another stencil buffer than before keeps each one's contents
+    /// (`Exec::swap_stencil`). 0: one stencil for all of them, what is drawn into one is in the
+    /// other too. Live, from the next change of buffers on.
+    #[inline]
+    pub fn two_stencils() -> bool {
+        get(TWO_STENCILS) != 0
     }
 
     /// The first store of GPU work through a view of a depth or stencil plane finds the surface's
@@ -2433,6 +2443,7 @@ pub mod tune {
         assert_eq!(ALL[PICKED_NULL].name, "picked_null");
         assert_eq!(ALL[FIRST_FEEDS].name, "first_feeds");
         assert_eq!(ALL[WHOLE_ARRAYS].name, "whole_arrays");
+        assert_eq!(ALL[TWO_STENCILS].name, "two_stencils");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

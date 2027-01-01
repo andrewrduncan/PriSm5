@@ -3489,6 +3489,45 @@ pub struct DepthCopy {
     pub stencil: Option<u64>,
 }
 
+/// A depth image's change from one stencil plane to another (`Images::stencil_swap`): the image,
+/// the R8 uint views of the plane it holds and of the one it is to hold, and their swizzle mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StencilSwap {
+    pub depth: ImageKey,
+    pub from: ImageKey,
+    pub to: ImageKey,
+    sw: u32,
+}
+
+/// Counts the changes of `Images::stencil_held`: what threads remember of it ends (`stencil_swap`).
+static STENCIL_HELD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn stencil_held_changed() {
+    STENCIL_HELD_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// `Images::stencil_swap`, from this thread's memo of the surface it asked for last: a title with
+/// one stencil buffer to a depth surface takes no lock here (every stencil draw asks).
+pub fn stencil_swap(s: &Surface) -> Option<StencilSwap> {
+    if s.stencil_base == 0 || s.ty3d || !super::tune::two_stencils() {
+        return None;
+    }
+    thread_local!(static NONE_DUE: std::cell::Cell<(u64, [u64; 2], [u32; 2])> = const { std::cell::Cell::new((0, [0; 2], [0; 2])) });
+    // (Read before the look: a change during it ends the memo.)
+    let asked = (STENCIL_HELD_GEN.load(std::sync::atomic::Ordering::Acquire), [s.base, s.stencil_base], [s.width, s.height]);
+    if NONE_DUE.get() == asked {
+        return None;
+    }
+    let found = with(|im| im.stencil_swap(s));
+    if found.is_none() {
+        NONE_DUE.set(asked);
+    }
+    found
+}
+
+/// Changes of stencil planes recorded, those without the copy out of the image, and those refused.
+pub static STENCIL_SWAPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// An image whose bytes a buffer copy moves (`Images::copied_images`): the image over the source
 /// and the one its content belongs to at the destination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10274,6 +10313,10 @@ pub struct Images {
     gpu_bases: GpuBases,
     /// Depth/stencil image of each rendered stencil plane address.
     stencil_of: HashMap<u64, ImageKey>,
+    /// Which of its stencil planes each depth/stencil image holds now (`tune two_stencils`): a
+    /// title may draw one depth surface with several stencil buffers in turn, and the image has
+    /// one. The others' contents are in their R8 uint views (`stencil_swap`).
+    stencil_held: HashMap<ImageKey, u64>,
     /// The depth and stencil planes of rendered surfaces (`plane_fills`).
     planes: Planes,
     /// Surface of each metadata address (DCC, HTILE) and its clear values.
@@ -16488,7 +16531,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, applied_fills: Default::default(), clear_stamps: HashMap::default(), layer_stores: Default::default(), first_clears: Default::default(), plain_made: Default::default(), drawn_as: HashMap::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default(), depth_mem: HashMap::default() }
+        Images { qp, applied_fills: Default::default(), stencil_held: Default::default(), clear_stamps: HashMap::default(), layer_stores: Default::default(), first_clears: Default::default(), plain_made: Default::default(), drawn_as: HashMap::default(), map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), fresh_targets: HashMap::default(), target_drawn: HashMap::default(), recent_writes: Default::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default(), depth_mem: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -18818,6 +18861,10 @@ impl Images {
                 *v = new_key;
             }
         }
+        if let Some(base) = self.stencil_held.remove(&old) {
+            self.stencil_held.insert(new_key, base);
+            stencil_held_changed();
+        }
         for v in self.meta_of.values_mut() {
             if v.0 == old {
                 v.0 = new_key;
@@ -18914,7 +18961,7 @@ impl Images {
     fn depth_alias(&self, key: &ImageKey) -> Option<ImageKey> {
         use hal::Format as F;
         if key.format == F::R8_UINT {
-            return self.stencil_of.get(&key.base).filter(|k| k.width == key.width && k.height == key.height && k.layers >= key.layers && k.samples == key.samples && self.map.contains_key(k)).copied();
+            return self.stencil_of.get(&key.base).filter(|k| k.width == key.width && k.height == key.height && k.layers >= key.layers && k.samples == key.samples && self.map.contains_key(k) && self.holds_stencil(k, key.base)).copied();
         }
         let depths: &[hal::Format] = match key.format {
             F::R32_SFLOAT => &[F::D32_SFLOAT, F::D32_SFLOAT_S8_UINT],
@@ -19811,7 +19858,7 @@ impl Images {
         if self.stencil_of.is_empty() || is_depth(written.format) || written.ty3d {
             return;
         }
-        let Some(depth) = self.stencil_of.get(&written.base).copied() else { return };
+        let Some(depth) = self.stencil_of.get(&written.base).copied().filter(|d| self.holds_stencil(d, written.base)) else { return };
         let tb = texel_bytes(written.format);
         if !matches!(tb, 1 | 2 | 4 | 8) || depth.width != written.width || depth.height != written.height || !self.map.contains_key(&depth) {
             super::exec::STENCIL_FEEDS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -20093,6 +20140,96 @@ impl Images {
         #[cfg(target_os = "linux")]
         if reserved_image_handles(&[copy.src, copy.dst]) { return None; }
         Some((copy, pending.is_some()))
+    }
+
+    /// Whether depth image `k` holds the stencil plane at `base` (`stencil_held`).
+    fn holds_stencil(&self, k: &ImageKey, base: u64) -> bool {
+        !super::tune::two_stencils() || self.stencil_held.get(k).is_none_or(|&b| b == base)
+    }
+
+    /// What a draw that uses the stencil of surface `s` must do first: nothing (None) where the
+    /// depth image holds that stencil plane, else change planes. One sample and one layer only.
+    pub fn stencil_swap(&self, s: &Surface) -> Option<StencilSwap> {
+        if s.stencil_base == 0 || s.ty3d || !super::tune::two_stencils() {
+            return None;
+        }
+        let depth = self.existing_surface_key(s).1.filter(|k| has_stencil(k.format) && k.layers == 1 && k.levels == 1 && k.samples == 1)?;
+        let held = self.stencil_held.get(&depth).copied().filter(|&b| b != s.stencil_base)?;
+        let sw = s.planes[1]?.sw;
+        let view = |base| ImageKey { base, format: hal::Format::R8_UINT, ..depth };
+        Some(StencilSwap { depth, from: view(held), to: view(s.stencil_base), sw })
+    }
+
+    /// The R8 uint view of a stencil plane, made if there is none: then it takes what its memory
+    /// holds, read in the command stream by the caller's `resolve_overwrites` (the title may have
+    /// cleared the plane through a buffer just before).
+    fn stencil_plane_view(&mut self, view: &ImageKey, sw: u32) -> Result<(), String> {
+        if self.map.get(view).is_some_and(|i| i.gpu_written) {
+            return Ok(());
+        }
+        let t = target_tsharp(view, sw).ok_or_else(|| format!("no texture form of stencil plane {:#x} (swizzle mode {sw})", view.base))?;
+        self.view_as(&t, true, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), None)?;
+        self.note_layout(*view, &t);
+        let Some(img) = self.map.get_mut(view) else { return Err("the stencil plane's view is another image".into()) };
+        if !img.overwritten && img.span > 0 && super::cp::guest_readable(view.base, img.span) {
+            img.overwritten = true;
+            img.written_otherwise();
+            self.overwritten_keys.insert(*view);
+            self.pending_change += 1;
+            self.pending_overwrites += 1;
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Makes both views of `w`; whether the held plane is to be put away: not when its view was
+    /// written after the last stencil draw, by a store or a buffer write over it.
+    pub fn stencil_swap_views(&mut self, w: &StencilSwap) -> Result<bool, String> {
+        let had = self.map.get(&w.from).is_some_and(|i| i.gpu_written);
+        self.stencil_plane_view(&w.from, w.sw)?;
+        self.stencil_plane_view(&w.to, w.sw)?;
+        let (Some(d), Some(v)) = (self.map.get(&w.depth), self.map.get(&w.from)) else { return Err("no image".into()) };
+        let order = d.used.stencil_order();
+        let covered = had && v.overwritten && v.used.marked_after(order) && !self.marked_only.contains_key(&w.from);
+        Ok(!had || (!covered && self.stencil_written_last(&w.depth, &w.from)))
+    }
+
+    /// The copies of the change `w`: the image's stencil to the view of the plane it held, the
+    /// other plane's view to the image. From here on the image holds the other plane.
+    pub fn take_stencil_swap(&mut self, w: &StencilSwap, tiling: Option<PlaneTiling>) -> Result<[DepthCopy; 2], String> {
+        let (Some(d), Some(from), Some(to)) = (self.map.get(&w.depth), self.map.get(&w.from), self.map.get(&w.to)) else { return Err("an image went while it was prepared".into()) };
+        let away = Self::plane_copy(d, from, LayerSet::ALL);
+        let back = Self::plane_copy(d, to, LayerSet::ALL);
+        let back = DepthCopy { src: back.dst, dst: back.src, ..back };
+        #[cfg(target_os = "linux")]
+        if reserved_image_handles(&[away.src, away.dst, back.src]) {
+            return Err("native image work holds one of them".into());
+        }
+        self.stencil_held.insert(w.depth, w.to.base);
+        stencil_held_changed();
+        if let Some(t) = tiling {
+            self.planes.bind(w.to.base, w.depth, true, t);
+        }
+        // (Memos of fills noted before are stale.)
+        self.note_gen += 1;
+        NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok([away, back])
+    }
+
+    /// The change `w` is recorded (`put`: with the copy out of the image): the orders of the writes.
+    pub fn stencil_swapped(&mut self, w: &StencilSwap, put: bool) {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if put && let Some(v) = self.map.get_mut(&w.from) {
+            v.written_otherwise();
+            v.used.stamp_filled(frame);
+        }
+        // (The image's side is the newer one of the plane it holds now.)
+        if let Some(d) = self.map.get(&w.depth) {
+            d.used.stamp_stencil();
+        }
+        depth_side_changed(w.from.base);
+        depth_side_changed(w.to.base);
     }
 
     /// `depth_copy_back` of `feed` is being made: the depth image holds nothing older than it.
@@ -23225,6 +23362,9 @@ impl Images {
         self.pending_clears.remove(k);
         self.pending_change += 1;
         self.stencil_of.retain(|_, v| *v != *k);
+        if self.stencil_held.remove(k).is_some() {
+            stencil_held_changed();
+        }
         self.planes.drop_image(k);
         self.meta_of.retain(|_, v| v.0 != *k);
         self.native_dcc_unknown.retain(|m| self.meta_of.contains_key(m));
@@ -24252,6 +24392,10 @@ impl Images {
         if s.stencil_base != 0 && has_stencil(k.format) {
             let old = self.stencil_of.insert(s.stencil_base, k);
             note_stencil_base(s.stencil_base);
+            if let std::collections::hash_map::Entry::Vacant(e) = self.stencil_held.entry(k) {
+                e.insert(s.stencil_base);
+                stencil_held_changed();
+            }
             if old != Some(k) {
                 LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                 gpu_images_changed(7);
@@ -24264,7 +24408,8 @@ impl Images {
             }
         }
         for (i, base) in [s.base, s.stencil_base].into_iter().enumerate() {
-            if let Some(t) = s.planes[i].filter(|_| is_depth(k.format))
+            // (A stencil plane the image does not hold is not its to clear: `stencil_swap`.)
+            if let Some(t) = s.planes[i].filter(|_| is_depth(k.format) && (i == 0 || self.holds_stencil(&k, base)))
                 && self.planes.bind(base, k, i == 1, t)
             {
                 // (Memos of fills noted before are stale.)
@@ -27708,6 +27853,129 @@ mod promote_tests {
             assert_eq!(with(|im| im.depth_first_feed(&feed)), None, "only the first");
         }
         assert!(super::super::tune::set("first_feeds", 1));
+    }
+
+    /// A stencil plane's address names the depth image only while the image holds that plane.
+    #[test]
+    fn a_stencil_plane_the_image_does_not_hold_is_read_from_its_own_view() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let depth = ImageKey { base: 0x1000_0000, format: hal::Format::D32_SFLOAT_S8_UINT, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, samples: 1, cube: false };
+        assert!(im.holds_stencil(&depth, 0x2000_0000), "not known: as before");
+        im.stencil_held.insert(depth, 0x2000_0000);
+        assert!(im.holds_stencil(&depth, 0x2000_0000));
+        assert!(!im.holds_stencil(&depth, 0x3000_0000));
+        let grown = ImageKey { layers: 2, ..depth };
+        im.replaced(depth, grown);
+        assert!(!im.holds_stencil(&grown, 0x3000_0000), "the image that replaces it holds the same plane");
+    }
+
+    /// One depth surface drawn with two stencil buffers in turn: each keeps its own contents, the
+    /// second starts with what its memory holds, and the depth stays. (`tune two_stencils` 0: what
+    /// is drawn into the second is in the first.)
+    #[test]
+    #[cfg(gpu_vulkan)]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn one_depth_with_two_stencils_keeps_both() {
+        const W: u32 = 256;
+        const N: usize = (W * W) as usize;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let (buf, _mem, ptr) = hal::host_buffer((N * 4) as u64, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
+        let region = |aspect_mask| hal::BufferImageCopy {
+            buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: W, height: W, depth: 1 },
+        };
+        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        let put = |image, aspect, data: &[u8]| {
+            let bytes = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, N * 4) };
+            bytes[..data.len()].copy_from_slice(data);
+            with(|im| im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                cmd.copy_buffer_to_image(buf, image, hal::Layout::General, &[region(aspect)]);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+            }));
+        };
+        let get = |image, aspect, len: usize| {
+            with(|im| im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                cmd.copy_image_to_buffer(image, hal::Layout::General, buf, &[region(aspect)]);
+                cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ)], &[]);
+            }));
+            unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }.to_vec()
+        };
+        let depths: Vec<u8> = (0..N).flat_map(|i| (i as f32 / 1e6).to_le_bytes()).collect();
+        let marks: Vec<u8> = (0..N).map(|i| (i * 31 % 251) as u8 + 1).collect();
+        let counts: Vec<u8> = (0..N).map(|i| (i * 17 % 13) as u8).collect();
+        let (z, st) = (hal::Aspects::DEPTH, hal::Aspects::STENCIL);
+        let mut exec = super::super::exec::Exec::new("gpu-gfx").unwrap();
+        for (on, base) in [(0, crate::mem::GUEST_BASE + 0x2400_0000), (1, crate::mem::GUEST_BASE + 0x2800_0000)] {
+            assert!(super::super::tune::set("two_stencils", on));
+            let (first, second) = (base + 0x100_0000, base + 0x200_0000);
+            for plane in [first, second] {
+                crate::mem::MEM.lock().map(plane, 0x10_0000, crate::mem::VmaKind::Internal, prot, 0, 0, "two stencils test").unwrap();
+            }
+            // The title cleared the second buffer to 3 in its memory.
+            unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(second) as *mut u8, 0x10_0000) }.fill(3);
+            let tiling = PlaneTiling { sw: 24, elem_log2: 0 };
+            let with_plane = |plane| Surface {
+                base, format: hal::Format::D32_SFLOAT_S8_UINT, width: W, height: W, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0,
+                stencil_base: plane, planes: [Some(PlaneTiling { sw: 24, elem_log2: 2 }), Some(tiling)], meta: 0, meta_extent: None, cmask: false, clear: [0, 1 << 31], samples: 1,
+            };
+            let (a, b) = (with_plane(first), with_plane(second));
+            assert!(exec.swap_stencil(&a), "no image yet");
+            let image = target(&a).unwrap();
+            put(image.image, z, &depths);
+            put(image.image, st, &marks);
+            image.used.stamp_stencil();
+            assert!(exec.swap_stencil(&a), "the plane it holds");
+            // The draws with the second buffer.
+            assert!(exec.swap_stencil(&b));
+            assert_eq!(target(&b).unwrap().image, image.image, "one depth image");
+            exec.flush_for("two stencils test");
+            if on == 1 {
+                assert!(get(image.image, st, N).iter().all(|&v| v == 3), "the second starts as its memory has it");
+            }
+            put(image.image, st, &counts);
+            image.used.stamp_stencil();
+            // Back to the first, and once more to the second.
+            assert!(exec.swap_stencil(&a));
+            target(&a).unwrap();
+            exec.flush_for("two stencils test");
+            assert_eq!(get(image.image, st, N) == marks, on == 1, "the first's contents, two_stencils {on}");
+            assert!(get(image.image, z, N * 4) == depths, "the depth stays, two_stencils {on}");
+            if on == 0 {
+                continue;
+            }
+            let view = |plane| ImageKey { base: plane, format: hal::Format::R8_UINT, ..image.key };
+            assert_eq!(with(|im| (im.depth_alias(&view(first)), im.depth_alias(&view(second)))), (Some(image.key), None));
+            let other = with(|im| im.map[&view(second)].image);
+            assert!(get(other, hal::Aspects::COLOR, N) == counts, "reads of the second buffer find its counts");
+            assert!(exec.swap_stencil(&b));
+            exec.flush_for("two stencils test");
+            assert!(get(image.image, st, N) == counts, "the second's contents");
+            // A clear of the second buffer in its memory while the image holds the first.
+            assert!(exec.swap_stencil(&a));
+            exec.flush_for("two stencils test");
+            {
+                // (The view's memory is watched by now: a write of the processor opens it.)
+                let _open = super::super::track::host_write(second, 0x10_0000);
+                unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(second) as *mut u8, 0x10_0000) }.fill(5);
+            }
+            // (As long as the plane: a much longer write counts as a whole heap's binding.)
+            with(|im| im.note_overwrites(&[(second, N as u64)]));
+            assert!(exec.swap_stencil(&b));
+            exec.flush_for("two stencils test");
+            assert!(get(image.image, st, N).iter().all(|&v| v == 5), "the clear between");
+            assert!(exec.swap_stencil(&a));
+            exec.flush_for("two stencils test");
+            assert!(get(image.image, st, N) == marks, "the first again");
+        }
+        assert!(super::super::tune::set("two_stencils", 1));
     }
 
     /// A first store of one texel, into the second layer of a depth array and into a stencil plane:

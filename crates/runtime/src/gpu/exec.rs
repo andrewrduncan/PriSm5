@@ -29292,6 +29292,57 @@ impl Exec {
         }
     }
 
+    /// Before a draw that uses the stencil of depth surface `s`: where its image holds another
+    /// stencil plane, that one is put away into its colour view and the surface's brought in
+    /// (`tune two_stencils`). Ghost of Yotei counts shadow volumes into a second stencil buffer
+    /// beside the same depth; in the one image the counts changed the material bits of the first,
+    /// and a later pass took most of the picture for twice covered (walls in pieces, 2027-01-01).
+    /// False: stopped (the copies come in program order: the immediate executor records them).
+    pub(crate) fn swap_stencil(&mut self, s: &super::images::Surface) -> bool {
+        let Some(w) = super::images::stencil_swap(s) else { return true };
+        if self.deferred || self.held {
+            self.stop("stencil plane");
+            return false;
+        }
+        let refused = |e: &mut Self, why: &str| {
+            super::images::STENCIL_SWAPS[2].fetch_add(1, Ordering::Relaxed);
+            e.report(format!("images: depth {:#x} keeps stencil plane {:#x} for {:#x} on {}: {why}", w.depth.base, w.from.base, w.to.base, e.name));
+            true
+        };
+        if self.name != "gpu-gfx" || depth_copy_buffer().is_none() {
+            return refused(self, "not the graphics queue, or no buffer");
+        }
+        self.end_rendering();
+        // (A clear noted for the image is of the plane it holds.)
+        self.resolve_fast_clears(&[w.depth]);
+        if self.stopped {
+            return false;
+        }
+        let put = match super::images::with(|im| im.stencil_swap_views(&w)) {
+            Ok(p) => p,
+            Err(why) => return refused(self, &why),
+        };
+        self.resolve_overwrites(&[w.from, w.to]);
+        if self.stopped {
+            return false;
+        }
+        let [away, back] = match super::images::with(|im| im.take_stencil_swap(&w, s.planes[1])) {
+            Ok(c) => c,
+            Err(why) => return refused(self, &why),
+        };
+        if put {
+            self.copy_depth_planes(&[away], true);
+        }
+        self.copy_depth_planes(&[back], false);
+        super::images::with(|im| im.stencil_swapped(&w, put));
+        super::images::STENCIL_SWAPS[!put as usize].fetch_add(1, Ordering::Relaxed);
+        let n = super::images::STENCIL_SWAPS[0].load(Ordering::Relaxed);
+        if n <= 64 || n.is_power_of_two() {
+            crate::info!("images: depth {:#x} {}x{}: stencil plane {:#x} put away ({put}), {:#x} brought in ({n} so far)", w.depth.base, w.depth.width, w.depth.height, w.from.base, w.to.base);
+        }
+        !self.stopped
+    }
+
     /// Records depth plane copies (`sync_depth_views`): color view to depth image, or `back`.
     fn copy_depth_planes(&mut self, copies: &[super::images::DepthCopy], back: bool) {
         self.xq_image_work();

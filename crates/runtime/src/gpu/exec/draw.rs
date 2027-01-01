@@ -5140,6 +5140,10 @@ impl Exec {
                         }
                         images::with(|im| im.join_depth(old, s))?;
                     }
+                    // The same surface with another stencil buffer: its image has room for one.
+                    if (s_test || clear_s) && !self.swap_stencil(s) {
+                        return Err(super::STOPPED.into());
+                    }
                 }
                 let depth = if z_test || s_test || clear_z || clear_s {
                     let s = dsurf.as_ref().unwrap();
