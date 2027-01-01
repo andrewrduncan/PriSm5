@@ -40,7 +40,7 @@ In [the PriSm5 app](prism5-os.md), Settings has six tabs. L1 and R1 (LB and RB; 
 
 Every setting is global: one value for all games. A game with a folder of its own (per-game folders from older versions) keeps only its saves and shaders there; PriSm5 gives it the shared settings at each start, and what its in-game panel changed becomes the shared setting when it ends.
 
-PriSm5 has no render resolution, upscaler or output resolution setting: a PS5 game chooses its own render size. Values an older version kept for them are not used.
+PriSm5 has no render resolution, upscaler or output resolution setting: a PS5 game chooses its own render size. Values an older version kept for them, or for frame generation, aspect ratio and menu size, are not used.
 
 ## Frame rate and refresh rate
 
