@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 363] = [
+    static ALL: [Tunable; 364] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -422,6 +422,7 @@ pub mod tune {
         Tunable { name: "abs_wait_clock", env: "DS_ABS_WAIT_CLOCK", default: 1, value: AtomicU64::new(UNSET) },
         // A thread that only asks with waits of zero, over and over, waits this long (us; 0: never).
         Tunable { name: "spin_wait", env: "DS_SPIN_WAIT", default: 200, value: AtomicU64::new(UNSET) },
+        Tunable { name: "linear_kin", env: "DS_LINEAR_KIN", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2130,6 +2131,15 @@ pub mod tune {
         get(MARK_BLOCKS)
     }
 
+    const LINEAR_KIN: usize = 363;
+    /// Linear images go back to guest memory after every store of a program once seen storing to
+    /// memory the CPU writes too, whatever their address (`CpuSide::stored`). 0: each image's own
+    /// memory has to show it. Live.
+    #[inline]
+    pub fn linear_kin() -> bool {
+        get(LINEAR_KIN) != 0
+    }
+
     const UNBIND_WORDS: usize = 357;
 
     /// How many cold words of the mirror (4 MiB each with pages of 64 KiB) one unbind takes, with a
@@ -2562,6 +2572,7 @@ pub mod tune {
         assert_eq!(ALL[MARK_BLOCKS].name, "mark_blocks");
         assert_eq!(ALL[ABS_WAIT_CLOCK].name, "abs_wait_clock");
         assert_eq!(ALL[SPIN_WAIT].name, "spin_wait");
+        assert_eq!(ALL[LINEAR_KIN].name, "linear_kin");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");

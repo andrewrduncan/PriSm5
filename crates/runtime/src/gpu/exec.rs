@@ -6316,9 +6316,9 @@ static CPU_SIDE: Mutex<Option<CpuSide>> = Mutex::new(None);
 
 /// By address and size: the memory's tracked region until a CPU write to it was seen, then None.
 /// Beside it the memory where one was seen, as ranges [from, to) in order that neither overlap nor
-/// touch: every store asks for it.
+/// touch: every store asks for it. Last the programs that stored to such memory.
 #[derive(Default)]
-struct CpuSide(HashMap<(u64, u64), Option<u32>>, Vec<(u64, u64)>);
+struct CpuSide(HashMap<(u64, u64), Option<u32>>, Vec<(u64, u64)>, HashSet<u64>);
 
 impl CpuSide {
     /// Whether a CPU write was seen to an image's memory that shares bytes with [a, a+n).
@@ -6345,7 +6345,21 @@ impl CpuSide {
     /// there. A title that changes its render size lays a depth pyramid of another size over the
     /// same memory, which it writes no more: each level went back once, and the CPU read that one
     /// for the rest of the session.
-    fn stored(&mut self, a: u64, n: u64, by_memory: bool) -> (bool, bool) {
+    ///
+    /// `kin` (`tune linear_kin`): what was seen holds for the program `by` that stores there too, at
+    /// every address. A title with several depth pyramids in turn, or another one after a change of
+    /// its render size, prepares one of them alone: the others went back once, and the CPU culled by
+    /// that one old frame from then on (the far mountains of an open world gone or full of holes).
+    fn stored(&mut self, a: u64, n: u64, by_memory: bool, by: u64, kin: bool) -> (bool, bool) {
+        let (keep, found) = self.stored_there(a, n, by_memory);
+        if kin && (found || keep && (self.0.get(&(a, n)) == Some(&None) || by_memory && self.seen(a, n))) {
+            self.2.insert(by);
+        }
+        (keep || kin && self.2.contains(&by), found)
+    }
+
+    /// `stored` by the image's own memory alone.
+    fn stored_there(&mut self, a: u64, n: u64, by_memory: bool) -> (bool, bool) {
         use super::track;
         match self.0.get(&(a, n)) {
             Some(None) => return (true, false),
@@ -6376,11 +6390,11 @@ fn linear_images_the_cpu_writes_are_written_back() {
     // (No guest memory there: the marks come from another taker, `track::cpu_pages`.)
     let (a, b, n) = (0x7a10_0000, 0x7a20_0000, 8192);
     let mut c = CpuSide::default();
-    assert_eq!(c.stored(a, n, true), (true, false));
-    assert_eq!(c.stored(b, n, true), (true, false));
+    assert_eq!(c.stored_there(a, n, true), (true, false));
+    assert_eq!(c.stored_there(b, n, true), (true, false));
     super::track::cpu_pages(&[a + 4096], None);
-    assert_eq!(c.stored(a, n, true), (true, true));
-    assert_eq!(c.stored(a, n, true), (true, false));
+    assert_eq!(c.stored_there(a, n, true), (true, true));
+    assert_eq!(c.stored_there(a, n, true), (true, false));
     assert_eq!(c.0[&(a, n)], None);
 }
 
@@ -6391,30 +6405,58 @@ fn a_linear_image_of_another_size_keeps_what_its_memory_is_for() {
     // (No guest memory there, so no second store without a write: a take reports it all written.)
     let (a, n) = (0x7a30_0000, 0x8000);
     let mut c = CpuSide::default();
-    assert_eq!(c.stored(a, n, true), (true, false));
+    assert_eq!(c.stored_there(a, n, true), (true, false));
     super::track::cpu_pages(&[a + 4096], None);
-    assert_eq!(c.stored(a, n, true), (true, true));
+    assert_eq!(c.stored_there(a, n, true), (true, true));
     // (Smaller, inside it; larger, reaching past its end.)
     for (b, m) in [(a + 0x1000, 0x2000), (a + 0x7000, 0x9000)] {
         for _ in 0..3 {
-            assert_eq!(c.stored(b, m, true), (true, false));
+            assert_eq!(c.stored_there(b, m, true), (true, false));
             assert!(!c.0.contains_key(&(b, m)));
         }
-        assert_eq!(c.stored(b, m, false), (true, false));
+        assert_eq!(c.stored_there(b, m, false), (true, false));
         assert!(c.0[&(b, m)].is_some());
         // (Turned on again, the memory's answer goes before its own watch.)
-        assert_eq!(c.stored(b, m, true), (true, false));
+        assert_eq!(c.stored_there(b, m, true), (true, false));
         assert!(c.0[&(b, m)].is_some());
     }
     // (Its neighbours, touching it at either end.)
     for (b, m) in [(a - 0x3000, 0x3000), (a + 0x10000, 0x3000)] {
-        assert_eq!(c.stored(b, m, true), (true, false));
+        assert_eq!(c.stored_there(b, m, true), (true, false));
         assert!(c.0[&(b, m)].is_some());
     }
     let mut c = CpuSide::default();
     c.see(a, n);
-    assert_eq!(c.stored(a + n, 0x3000, true), (true, false));
+    assert_eq!(c.stored_there(a + n, 0x3000, true), (true, false));
     assert!(c.0[&(a + n, 0x3000)].is_some());
+}
+
+/// A program seen storing to memory the CPU prepares has its other linear images written back every
+/// time as well, wherever they lie; another program's, or with the switch off, only the first time.
+#[test]
+fn a_linear_image_goes_back_when_its_program_stores_for_the_cpu() {
+    // (No guest memory there, so the second store of an unwritten image is made by hand: a region
+    // that heard of no write answers `false`, here an image of a program never seen.)
+    let (a, b, n) = (0x7a50_0000, 0x7a60_0000, 8192);
+    let (pyramid, other) = (0x80_0004_1d60, 0x80_0003_9b70);
+    let mut c = CpuSide::default();
+    assert_eq!(c.stored(a, n, true, pyramid, true), (true, false), "the first store goes back");
+    assert!(c.2.is_empty(), "a first store alone says nothing of the program");
+    super::track::cpu_pages(&[a + 4096], None);
+    assert_eq!(c.stored(a, n, true, pyramid, true), (true, true), "the CPU wrote there");
+    assert!(c.2.contains(&pyramid) && !c.2.contains(&other));
+    for i in 0..3 {
+        assert_eq!(c.stored(b, n, true, pyramid, true).0, true, "store {i} of the same program elsewhere");
+    }
+    // Another program storing into the same memory is the CPU's too, by the memory.
+    assert!(c.stored(a + 4096, 4096, true, other, true).0);
+    assert!(c.2.contains(&other));
+    // Off: nothing is learned.
+    let mut c = CpuSide::default();
+    c.stored(a, n, true, pyramid, false);
+    super::track::cpu_pages(&[a + 4096], None);
+    assert_eq!(c.stored(a, n, true, pyramid, false), (true, true));
+    assert!(c.2.is_empty());
 }
 
 /// The ranges answer as a walk over every image seen does, and stay in order and apart.
@@ -21954,7 +21996,8 @@ pub struct Exec {
     owned: Vec<(u64, u64)>,
     /// Linear images the batch's dispatches store to: copied back to guest memory at its end
     /// (`linear_write_back`).
-    linear_written: Vec<super::images::LinearStore>,
+    /// (With the program that stored.)
+    linear_written: Vec<(u64, super::images::LinearStore)>,
     /// Lazy mirror mode: the batch's ownership of its written ranges (made
     /// no-access before it is handed over: `resident::own_begin`).
     mm_own: Option<std::sync::Arc<super::resident::Owned>>,
@@ -25304,12 +25347,12 @@ impl Exec {
         // the -1.0 sentinel above; from then on every time): the rest are GPU work's own
         // (Astro Bot's 37 linear render-chain images, 51.0 against 54.5 fps written back after
         // every batch). Small layers of arrays and cubes go back each time.
-        stores.retain(|ls| {
+        stores.retain(|(by, ls)| {
             if ls.always {
                 return true;
             }
             LINEAR_ASKED.fetch_add(1, Ordering::Relaxed);
-            let (keep, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes, super::tune::linear_memory());
+            let (keep, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes, super::tune::linear_memory(), *by, super::tune::linear_kin());
             if found {
                 crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}): the CPU writes its memory; written back to guest memory after the batches storing to it from now on", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch);
             }
@@ -25322,7 +25365,7 @@ impl Exec {
         global_barrier(cmd);
         let mirror = if res::mirror_mode() { res::mirror() } else { None };
         static SPLIT: AtomicU64 = AtomicU64::new(0);
-        for ls in stores {
+        for (_, ls) in stores {
             let a = ls.base + ls.offset;
             let region = |off: u64| hal::BufferImageCopy {
                 buffer_offset: off,
@@ -36804,8 +36847,8 @@ impl Exec {
             self.since_unknown |= unknown;
         }
         for ls in &bound.linear_stores {
-            if !self.linear_written.iter().any(|x| x.image == ls.image && x.level == ls.level && x.layer == ls.layer) {
-                self.linear_written.push(*ls);
+            if !self.linear_written.iter().any(|(_, x)| x.image == ls.image && x.level == ls.level && x.layer == ls.layer) {
+                self.linear_written.push((p.addr, *ls));
             }
         }
         // Arguments draws read on the GPU since the last barrier, which this
@@ -37600,9 +37643,9 @@ fn linear_line() -> String {
     if asked == 0 {
         return String::new();
     }
-    let (images, ranges) = CPU_SIDE.lock().as_ref().map_or((0, 0), |c| (c.0.len(), c.1.len()));
+    let (images, ranges, programs) = CPU_SIDE.lock().as_ref().map_or((0, 0, 0), |c| (c.0.len(), c.1.len(), c.2.len()));
     let [copies, bytes] = [0, 1].map(|i| LINEAR_WRITE_BACKS[i].load(Ordering::Relaxed));
-    format!("    linear images stored to: {asked} asked for the CPU's writes ({images} levels known, {ranges} ranges of memory the CPU writes); {copies} written back ({} MiB)\n", bytes >> 20)
+    format!("    linear images stored to: {asked} asked for the CPU's writes ({images} levels known, {ranges} ranges of memory the CPU writes, {programs} programs storing for it); {copies} written back ({} MiB)\n", bytes >> 20)
 }
 
 /// Status part: `WRITE_MERGES` ("" with none).
