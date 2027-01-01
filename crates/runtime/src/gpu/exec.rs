@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub mod draw;
 mod map_runs;
 mod texture_facts;
+mod sync_census;
 pub(crate) mod fastpipe;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, request_ps_dump, request_vs_dump, set_equal_bias, EQUAL_SHIFT, start_vs_list, toggle_skip_vs};
 
@@ -2054,9 +2055,9 @@ static WHOLE_RUNS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(super) fn whole_runs_line() -> String {
     let v = WHOLE_RUNS.each_ref().map(|c| c.load(Ordering::Relaxed));
     if v == [0; 5] {
-        return map_runs::line() + &texture_facts::line();
+        return map_runs::line() + &texture_facts::line() + &sync_census::line();
     }
-    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4]) + &map_runs::line() + &texture_facts::line()
+    format!("    buffers' ranges mapped whole (tune whole_runs): {} known by the thread, {} walks of the table found one whole, {} not; compared {}, different {}\n", v[0], v[1], v[2], v[3], v[4]) + &map_runs::line() + &texture_facts::line() + &sync_census::line()
 }
 
 /// What the guest's mappings are told apart by: any change of them advances it.
@@ -21552,6 +21553,8 @@ pub struct Exec {
     keys_scratch: Vec<super::images::ImageKey>,
     /// Bumped whenever this executor's pending or in-flight writes grow.
     own_gen: u64,
+    /// Counter-only read-set history, local to this executor (no address/identity reuse).
+    sync_census: sync_census::Memo,
     /// The recording batch's other GPU operations (`ops_line`).
     ops: [u64; OPS],
     /// 64 KiB pages that no pending or in-flight write and no stale home part
@@ -23607,6 +23610,7 @@ impl Exec {
                 bound_pool: Vec::new(),
                 keys_scratch: Vec::new(),
                 own_gen: 0,
+                sync_census: sync_census::Memo::new(),
                 ops: [0; OPS],
                 clean_pages: vec![u64::MAX; CLEAN_SLOTS],
                 clean_ctrs: vec![0; CLEAN_SLOTS],
@@ -30345,7 +30349,34 @@ impl Exec {
         self.sync_for_stage(reads, why)
     }
 
+    /// Counter-only snapshot. C4 readiness is checked LIVE, never inferred from the stamp.
+    /// Even a stable negative here is not permission to omit bookkeeping or hooks.
+    #[cold]
+    fn sync_census_snapshot(&self, reads: &[(u64, u64)]) -> sync_census::Snapshot {
+        let guards = (self.held || self.deferred) as u8
+            | ((self.stopped || self.blind()) as u8) << 1
+            | ((!self.run_writes.is_empty() || self.held_run_writes.is_some()) as u8) << 2
+            | ((sync_hooks_on() || super::tune::get_trace_sync() || page_memo_check_on()) as u8) << 3
+            | ((!super::tune::lane() || !super::tune::clean_pages()) as u8) << 4
+            | ((!super::fe2::c4_reads_known(reads)) as u8) << 5;
+        let stamp = [self.own_gen, INFLIGHT.notes.load(Ordering::Acquire), CP_WRITES.notes.load(Ordering::Acquire),
+            super::homes::STALE_ADDED.load(Ordering::Acquire), crate::mem::MAP_GEN.load(Ordering::Acquire),
+            crate::mem::VIEW_GEN.load(Ordering::Acquire), self.last_seq, BLIND_SEQ.load(Ordering::Acquire)];
+        let settled = INFLIGHT.notes_settled(stamp[1]) && CP_WRITES.notes_settled(stamp[2]);
+        sync_census::Snapshot { stamp, guards, settled }
+    }
+
+    #[inline]
+    fn sync_census_finish(&mut self, before: Option<sync_census::Snapshot>, reads: &[(u64, u64)], why: usize, path: sync_census::Path, waited: bool) -> bool {
+        if let Some(before) = before {
+            let after = self.sync_census_snapshot(reads);
+            self.sync_census.observe(reads, why, before, after, path, waited);
+        }
+        waited // The real old answer, including stops and diagnostic full checks, always wins.
+    }
+
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
+        let census = if super::tune::sync_census() { Some(self.sync_census_snapshot(reads)) } else { None };
         if self.deferred && !self.held {
             self.chunk_reads.extend_from_slice(reads);
             if super::parstale::on() {
@@ -30360,7 +30391,7 @@ impl Exec {
                 sync_quick_count();
             }
             if !page_memo_check_on() {
-                return false;
+                return self.sync_census_finish(census, reads, why, sync_census::Path::Quick, false);
             }
             // (Diagnosis: the full sync as well; a wait it finds is a wrong answer.)
             let w = self.sync_for_full(reads, why);
@@ -30368,9 +30399,10 @@ impl Exec {
             if w && PAGE_MEMO_CHECKS[10].fetch_add(1, Ordering::Relaxed) < 20 {
                 crate::info!("gpu[{}]: lean sync check: reads {:x?} answered clean, the full sync waited", self.name, &reads[..reads.len().min(4)]);
             }
-            return w;
+            return self.sync_census_finish(census, reads, why, sync_census::Path::CheckedQuick, w);
         }
-        self.sync_for_full(reads, why)
+        let w = self.sync_for_full(reads, why);
+        self.sync_census_finish(census, reads, why, sync_census::Path::Full, w)
     }
 
     fn sync_for_full(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
