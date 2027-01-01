@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 358] = [
+    static ALL: [Tunable; 359] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -416,6 +416,7 @@ pub mod tune {
         Tunable { name: "sync_census", env: "DS_SYNC_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stock_holds", env: "DS_STOCK_HOLDS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "unbind_words", env: "DS_UNBIND_WORDS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "page_sums", env: "DS_PAGE_SUMS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1999,6 +2000,15 @@ pub mod tune {
     pub fn texture_facts() -> bool {
         get(TEXTURE_FACTS) != 0
     }
+    const PAGE_SUMS: usize = 358;
+    /// A texture marked written by the CPU compares the marked pages' own bytes with what its
+    /// image is known to hold before it asks for an upload (`pagesums`). 0: every mark goes the
+    /// long way. Live.
+    #[inline]
+    pub fn page_sums() -> bool {
+        get(PAGE_SUMS) != 0
+    }
+
     const STOCK_HOLDS: usize = 356;
     /// The stock of system memory (`sysstock`) is filled up again only while the kernel has large
     /// blocks free in ordinary memory. 0: as before, at once, whatever room the kernel has to make
@@ -2519,6 +2529,7 @@ pub mod tune {
         assert_eq!(ALL[SYNC_CENSUS].name, "sync_census");
         assert_eq!(ALL[SYNC_CENSUS].default, 0);
         assert_eq!(ALL[STOCK_HOLDS].name, "stock_holds");
+        assert_eq!(ALL[PAGE_SUMS].name, "page_sums");
         assert_eq!(ALL[351].name, "table_memo");
         assert_eq!(ALL[352].name, "depth_looks");
         assert_eq!(ALL[UNBIND_WORDS].name, "unbind_words");
@@ -4637,6 +4648,7 @@ pub mod resident;
 pub mod slab;
 #[cfg(gpu_vulkan)]
 mod sysstock;
+mod pagesums;
 mod segreserve;
 mod stagesupply;
 mod copysupply;

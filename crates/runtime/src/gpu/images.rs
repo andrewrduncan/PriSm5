@@ -9859,6 +9859,7 @@ fn other_contents(key: &ImageKey) {
     if let Some(m) = SUB_SUMS.lock().as_mut() {
         m.remove(key);
     }
+    super::pagesums::forget(key);
 }
 /// Partial re-uploads' candidates left out as unchanged (their hash).
 static SUB_SAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -17840,6 +17841,8 @@ impl Images {
     fn upload_parts(&mut self, image: hal::Image, key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool) -> Result<(u64, u64), String> {
         let t0 = std::time::Instant::now();
         steps_begin(t0);
+        // (Whatever `tune page_sums` says now: it may be turned on again.)
+        super::pagesums::forget(&key);
         let r = self.upload_inner(image, key, t, only, all);
         step_ends(std::time::Instant::now(), "what follows the choice");
         if zero_census() {
@@ -23992,6 +23995,18 @@ impl Images {
             }
             // Re-armed first: writes during the upload mark it dirty again.
             super::track::rearm(region);
+            // A page marked beside the texture's bytes, or written as it was: nothing to do.
+            if super::tune::page_sums() {
+                let marks = parts.as_deref().filter(|_| matches!(why, super::track::Why::Written(_)) && self.map[&key].gpu_parts.is_empty());
+                match marks {
+                    Some(m) => {
+                        if super::pagesums::unchanged(&key, self.map[&key].image, (b, n), m) {
+                            return Ok(());
+                        }
+                    }
+                    None => super::pagesums::forget(&key),
+                }
+            }
             self.unplace_into(&key);
             self.reuploads += 1;
             trace_reupload(t, &format!("dirty {why:?}"), frame, parts.as_ref().map_or(0, |p| p.len()), !self.map[&key].gpu_parts.is_empty());
@@ -24115,6 +24130,7 @@ impl Images {
             }
         }
         let unchanged = p.copy.is_none() && hashes.is_none();
+        super::pagesums::upload_ended(&job.key, job.image, job.range, job.first || p.copy.is_some() || !live);
         if let Some((st, regions, _)) = p.copy {
             if !live {
                 out[1].fetch_add(1, Relaxed);
@@ -24277,6 +24293,8 @@ impl Images {
         if let Some(p) = self.parked.remove(&key) {
             self.unpark_drop(p, 4);
         }
+        // (Its handle may be one a dropped image of the same key had.)
+        super::pagesums::forget(&key);
         if img.gpu_written || self.gpu_bases.contains(&key.base) {
             gpu_images_changed(4);
         }
@@ -27038,7 +27056,7 @@ impl Images {
         let o: Vec<u64> = REFRESH_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let f: Vec<u64> = FIRST_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if o[0] + o[3] + f[0] > 0 {
-            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms; textures hashed after their uploads {} ({} ms in readability checks, {} ms reading); uploads whose parts the readability map alone answered {}; block views' guest bytes noted {} times ({} ms), block copies refused {}", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[0].load(std::sync::atomic::Ordering::Relaxed), HASH_NS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[2].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, MAP_ONLY_PARTS.load(std::sync::atomic::Ordering::Relaxed), PACK_MARKS[0].load(std::sync::atomic::Ordering::Relaxed), PACK_MARKS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, PACK_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)) + &refresh_causes()
+            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms; textures hashed after their uploads {} ({} ms in readability checks, {} ms reading); uploads whose parts the readability map alone answered {}; block views' guest bytes noted {} times ({} ms), block copies refused {}", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[0].load(std::sync::atomic::Ordering::Relaxed), HASH_NS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[2].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, MAP_ONLY_PARTS.load(std::sync::atomic::Ordering::Relaxed), PACK_MARKS[0].load(std::sync::atomic::Ordering::Relaxed), PACK_MARKS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, PACK_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)) + &refresh_causes() + &super::pagesums::line()
         } else {
             gpu
         };
@@ -29456,6 +29474,181 @@ mod promote_tests {
         assert!(super::super::tune::set("read_mark_end", 1));
     }
 
+    /// A page of a texture marked in every frame: the image holds what memory does whatever the game
+    /// does there (the same again, new bytes, the old ones back), with the marked page compared first
+    /// (`tune page_sums`) and without, and a mark that changed nothing takes a fraction of the time.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_page_marked_in_every_frame_is_compared_first() {
+        const W: u32 = 512;
+        const N: usize = (W * W) as usize;
+        // (Writes found by the marks under test, not by page protection.)
+        unsafe { std::env::set_var("DS_TRACK", "0") };
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let base = crate::mem::GUEST_BASE + 0x0800_0000;
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel) = (base, 56, 9, W, W, 1, 9, 0xfac);
+        let len = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "marked page test").unwrap();
+        let put = |from: u64, n: u64, v: u8| unsafe { std::ptr::write_bytes(::platform::guestspace::host(base + from) as *mut u8, v, n as usize) };
+        let (dst, _m, at) = hal::host_buffer(N as u64 * 4, hal::BufUsage::TRANSFER_DST).unwrap();
+        // Used in a new frame: the time it takes the recorder and the helpers, us.
+        let used = || {
+            super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            defer_refreshes(false);
+            let t0 = std::time::Instant::now();
+            with(|im| im.view_as(&t, false, 1, None).unwrap());
+            finish_refreshes().unwrap();
+            handed_wait();
+            let us = t0.elapsed().as_nanos() as f64 / 1e3;
+            flush_uploads();
+            us
+        };
+        let holds = |v: u8| {
+            with(|im| {
+                let image = im.view_as(&t, false, 1, None).unwrap().1;
+                im.one_shot(|cmd| {
+                    let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                    let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                    let all = hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub, image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: W, height: W, depth: 1 } };
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, dst, &[all]);
+                    let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+                });
+            });
+            let got = unsafe { std::slice::from_raw_parts(at as *const u32, N) };
+            got.iter().filter(|&&x| x == u32::from_ne_bytes([v; 4])).count()
+        };
+        let page = 0x23000;
+        let mark = || super::super::track::cpu_range(base + page, 4096, None);
+        put(0, len, 0x11);
+        used();
+        for on in [0, 1] {
+            assert!(super::super::tune::set("page_sums", on));
+            for (v, same) in [(0x11, N), (0x11, N), (0x11, N), (0x22, N - 1024), (0x22, N - 1024), (0x22, N - 1024), (0x11, N), (0x22, N - 1024), (0x11, N), (0x11, N)] {
+                put(page, 4096, v);
+                mark();
+                used();
+                assert_eq!(holds(0x11), same, "the page holds {v:#x}, page_sums {on}");
+                assert_eq!(holds(0x22), N - same);
+            }
+        }
+        // By turns, a mark that changed nothing.
+        let mut us = [Vec::new(), Vec::new()];
+        for i in 0..240 {
+            let on = (i / 8 + i / 16) % 2;
+            super::super::tune::set("page_sums", on as u64);
+            mark();
+            let x = used();
+            // (The first two of a turn make the page sure again.)
+            if i % 8 >= 2 {
+                us[on].push(x);
+            }
+        }
+        let m = us.map(|mut v| { v.sort_by(f64::total_cmp); v[v.len() / 2] });
+        println!("PAGE SUMS, a marked page of a texture of 1 MiB, median us a use: as before {:.1}, compared first {:.1}", m[0], m[1]);
+        assert!(m[1] < m[0]);
+        super::super::tune::set("page_sums", 0);
+    }
+
+    /// A texture of 16 KiB whose image held 0x11, takes other contents by `way`, and whose memory
+    /// then gets its first bytes back by the CPU: the image shows them. What was remembered of its
+    /// first life (`SUB_SUMS`, `pagesums`) must not say that nothing changed.
+    #[cfg(gpu_vulkan)]
+    fn contents_taken_another_way(way: &str, page_sums: u64, base: u64) {
+        const W: u32 = 64;
+        const N: usize = (W * W) as usize;
+        const LEN: u64 = N as u64 * 4;
+        // (Writes found by the marks under test, not by page protection.)
+        unsafe { std::env::set_var("DS_TRACK", "0") };
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let base = crate::mem::GUEST_BASE + base;
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel) = (base, 56, 9, W, W, 1, 9, 0xfac);
+        let key = Images::key_of(&t).unwrap();
+        let len = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "other contents test").unwrap();
+        let put = |v: u8| unsafe { std::ptr::write_bytes(::platform::guestspace::host(base) as *mut u8, v, LEN as usize) };
+        let mark = || super::super::track::cpu_range(base, LEN, None);
+        let (dst, _m, at) = hal::host_buffer(LEN, hal::BufUsage::TRANSFER_DST).unwrap();
+        // Used in a new frame: how many of its texels hold `v`.
+        let used = |v: u8| {
+            super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            defer_refreshes(false);
+            let image = with(|im| {
+                im.check_borrowed(std::iter::once(&t));
+                im.view_as(&t, false, 1, None).unwrap().1
+            });
+            finish_refreshes().unwrap();
+            handed_wait();
+            flush_uploads();
+            with(|im| {
+                im.one_shot(|cmd| {
+                    let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                    let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                    let all = hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub, image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: W, height: W, depth: 1 } };
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, dst, &[all]);
+                    let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+                });
+            });
+            let got = unsafe { std::slice::from_raw_parts(at as *const u32, N) };
+            got.iter().filter(|&&x| x == u32::from_ne_bytes([v; 4])).count()
+        };
+        assert!(super::super::tune::set("page_sums", page_sums));
+        put(0x11);
+        assert_eq!(used(0x11), N);
+        // (Marked with the same bytes: the sums are known after it.)
+        for _ in 0..3 {
+            mark();
+            assert_eq!(used(0x11), N);
+        }
+        assert_eq!(super::super::pagesums::knows(&key), page_sums != 0, "{way}: the pages are sure before");
+        let between = match way {
+            "a GPU write" => {
+                put(0x22);
+                super::super::track::gpu_written(base, LEN);
+                0x22
+            }
+            "a buffer clear" => {
+                put(0);
+                with(|im| {
+                    assert!(im.borrow_written(&t), "taken over");
+                    im.reload_overwritten(&[key]);
+                });
+                0
+            }
+            "a new image" => {
+                with(|im| if let Some((old, _, _)) = im.drop_image(&key) { super::super::exec::bury_images(vec![old]); });
+                put(0x22);
+                0x22
+            }
+            "the switch off" => {
+                super::super::tune::set("page_sums", 0);
+                put(0x22);
+                mark();
+                0x22
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(used(between), N, "{way}: the other contents");
+        assert!(!super::super::pagesums::knows(&key), "{way}: pages of its earlier contents still count");
+        super::super::tune::set("page_sums", page_sums);
+        put(0x11);
+        mark();
+        assert_eq!(used(0x11), N, "{way}, page_sums {page_sums}: its first bytes again");
+        super::super::tune::set("page_sums", 0);
+    }
+
     /// A texture whose memory the GPU clears through a buffer, and whose first bytes the CPU then
     /// writes again: the image shows them. The sums of its first upload (`SUB_SUMS`) said that
     /// nothing had changed, and it stayed black (until 2027-01-01).
@@ -29525,6 +29718,34 @@ mod promote_tests {
         put(0x11);
         mark();
         assert_eq!(used(0x11), N, "its first bytes again");
+    }
+
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn marked_pages_after_a_buffer_clear() {
+        contents_taken_another_way("a buffer clear", 1, 0x9100000);
+    }
+
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn marked_pages_after_a_gpu_write() {
+        contents_taken_another_way("a GPU write", 1, 0x9200000);
+    }
+
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn marked_pages_of_a_new_image() {
+        contents_taken_another_way("a new image", 1, 0x9300000);
+    }
+
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn marked_pages_after_the_switch_was_off() {
+        contents_taken_another_way("the switch off", 1, 0x9400000);
     }
 
     /// An array and a volume with mips, the GPU's in system memory: neither moves while a batch is
