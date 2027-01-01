@@ -133,6 +133,9 @@ fn a_hole_mapped_again_before_its_pages_are_gone_keeps_them() {
     t.map();
     gpu::resident::take_back_holes_now();
     assert!(gpu::resident::backed_now(a, PIECE), "the title's pages lost their memory");
+    t.unmap();
+    t.run(t.second);
+    assert!(!gpu::resident::backed_now(a, PIECE), "given up once more: on their way out again");
 }
 
 /// The hole begins and ends inside pages of the mirror's: those stay the title's, with their memory
