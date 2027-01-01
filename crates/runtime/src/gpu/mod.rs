@@ -2001,7 +2001,9 @@ pub mod tune {
     #[inline]
     pub fn first_feeds() -> bool {
         get(FIRST_FEEDS) != 0
-    const DEPTH_LOOKS: usize = 349;
+    }
+
+    const DEPTH_LOOKS: usize = 352;
     /// A recorder in parallel looks itself whether depth images have layers to take from memory
     /// (`Images::depth_looked`), and goes on where none has; 0: it gives its run up to the recorder
     /// in order for the look, as before. Live.
@@ -2009,7 +2011,7 @@ pub mod tune {
     pub fn depth_looks() -> bool {
         get(DEPTH_LOOKS) != 0
     }
-    const TABLE_MEMO: usize = 348;
+    const TABLE_MEMO: usize = 351;
     /// The views of an image table of 64 entries and more are kept and found again as a whole
     /// while its words and their images stand (`tableviews`); 2: and compared with the look-up
     /// entry by entry; 0: entry by entry, as before. Live.
