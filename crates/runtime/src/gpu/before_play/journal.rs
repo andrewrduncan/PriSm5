@@ -294,6 +294,9 @@ mod tests {
             let before=BARRIERS.with(|n|n.get());
             append(&p,&row(head,id,'B'),true).unwrap();
             assert_eq!(BARRIERS.with(|n|n.get()),before+1,"first Begin must be durable before work");
+            // The count's bound alone: a slow drive must not reach the time bound here
+            // (`successful_rows_flush_at_the_bound_and_at_the_end` has that one).
+            SUCCESS.with(|s|if let Some(e)=s.borrow_mut().as_mut().unwrap().get_mut(&p) {e.1=std::time::Instant::now()});
             append_success(&p,"# verified native receipt .\n").unwrap();
             append_success(&p,&row(head,id,'D')).unwrap();
         }
