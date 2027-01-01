@@ -48,7 +48,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 352] = [
+    static ALL: [Tunable; 353] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -410,6 +410,7 @@ pub mod tune {
         Tunable { name: "whole_arrays", env: "DS_WHOLE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "two_stencils", env: "DS_TWO_STENCILS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_memo", env: "DS_TABLE_MEMO", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "depth_looks", env: "DS_DEPTH_LOOKS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -2000,6 +2001,14 @@ pub mod tune {
     #[inline]
     pub fn first_feeds() -> bool {
         get(FIRST_FEEDS) != 0
+    const DEPTH_LOOKS: usize = 349;
+    /// A recorder in parallel looks itself whether depth images have layers to take from memory
+    /// (`Images::depth_looked`), and goes on where none has; 0: it gives its run up to the recorder
+    /// in order for the look, as before. Live.
+    #[inline]
+    pub fn depth_looks() -> bool {
+        get(DEPTH_LOOKS) != 0
+    }
     const TABLE_MEMO: usize = 348;
     /// The views of an image table of 64 entries and more are kept and found again as a whole
     /// while its words and their images stand (`tableviews`); 2: and compared with the look-up
@@ -2439,6 +2448,7 @@ pub mod tune {
         assert_eq!(ALL[LINEAR_MEMORY].name, "linear_memory");
         assert_eq!(ALL[SEEN_RAW].name, "seen_raw");
         assert_eq!(ALL[TABLE_MEMO].name, "table_memo");
+        assert_eq!(ALL[DEPTH_LOOKS].name, "depth_looks");
         assert_eq!(ALL[KEY_LIST_ROOM].name, "key_list_room");
         assert_eq!(ALL[MOVES_BESIDE_COPIES].name, "moves_beside_copies");
         assert_eq!(ALL[MIRROR_COLD_SECS].name, "mirror_cold_secs");

@@ -30069,11 +30069,16 @@ impl Exec {
         // a write there since, are taken: `Images::check_depth_waiting`. A recorder in parallel
         // gives the command up to the one in order, which looks: once, the look then done.)
         if super::images::maybe_depth_waiting(textures.iter().map(|x| &x.1)) {
-            if self.held || self.deferred {
+            // (Held back behind a wait, the CPU may still write what a look now would miss.)
+            let parallel = self.held || self.deferred;
+            let looked = self.deferred && !self.held && super::tune::depth_looks() && super::images::with(|im| im.depth_looked());
+            if parallel && !looked {
                 self.stop("depth layers to take from memory");
                 return false;
             }
-            super::images::with(|im| im.check_depth_waiting());
+            if !parallel {
+                super::images::with(|im| im.check_depth_waiting());
+            }
         }
         if textures.is_empty() || super::tune::skip_steps() & 1 != 0 {
             return false;
@@ -37582,6 +37587,7 @@ pub fn status() -> String {
         + &shaders::record_picks_line()
         + &super::tablelearn::line()
         + &super::tableviews::line()
+        + &super::images::depth_looks_line()
         + &draw::batch_line()
         + &super::xwait::status()
         + &super::xwait::critpath_status()

@@ -2848,6 +2848,18 @@ struct DepthMem {
 /// pending on them (the clear is their first contents); layers of ours a mapping change made
 /// memory's again; zero layers left as they were (0 already in the image).
 static DEPTH_FROM_MEMORY: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+/// Looks by recorders in parallel (`Images::depth_looked`) that found nothing to take, and those
+/// left to the recorder in order.
+static DEPTH_LOOKS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub fn depth_looks_line() -> String {
+    let v = DEPTH_LOOKS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    if v == [0; 2] {
+        return String::new();
+    }
+    format!("    depth looks by recorders in parallel (tune depth_looks): {} found nothing to take, {} left to the one in order\n", v[0], v[1])
+}
+
 /// A depth image was made or grown since the last look: its layers are taken at the next one,
 /// in this frame too.
 static DEPTH_FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -24913,6 +24925,46 @@ impl Images {
         }
     }
 
+    /// The look of `check_depth_waiting` by a recorder in parallel, which can take nothing (`tune
+    /// depth_looks`): true when no base has layers to take, and the frame's look is done; false
+    /// leaves it to the recorder in order, as does everything not plain (an image gone, a region to
+    /// be made). GTA VI's large texture tables name such an image in every frame, and each recorder
+    /// in parallel gave its run up for a look that found nothing (2027-01-01: 6 runs a frame).
+    pub(super) fn depth_looked(&mut self) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let frame = super::FRAMES.load(Relaxed);
+        let looked = || {
+            DEPTH_LOOKS[0].fetch_add(1, Relaxed);
+            true
+        };
+        // (Another recorder's look, while this one waited for the lock.)
+        if !DEPTH_FRESH.load(Acquire) && DEPTH_WAIT_FRAME.load(Relaxed) == frame {
+            return looked();
+        }
+        for (&base, d) in self.depth_mem.iter().filter(|(_, d)| d.waiting || d.pending != 0) {
+            let key = self.by_base.get(&base).into_iter().flatten().filter(|k| is_depth(k.format) && !k.ty3d && self.map.contains_key(k)).max_by_key(|k| k.layers);
+            let plain = key.and_then(|k| Some((k.layers, Self::depth_layer_bytes(k, d.tiling)?.1, d.region?.0)));
+            let Some((layers, slice, region)) = plain.filter(|_| d.pending & !d.ours == 0) else {
+                DEPTH_LOOKS[1].fetch_add(1, Relaxed);
+                return false;
+            };
+            if d.checked == frame {
+                continue;
+            }
+            // (The marks taken here are told to the region, where the look in order finds them.)
+            for (first, n) in layer_runs(!d.ours & layer_mask(0, layers, layers), layers) {
+                let _ = super::precache::take_written_for(base + first as u64 * slice, n as u64 * slice, &mut Vec::new(), None, 3);
+            }
+            if super::track::is_dirty(region) {
+                DEPTH_LOOKS[1].fetch_add(1, Relaxed);
+                return false;
+            }
+        }
+        DEPTH_FRESH.store(false, Release);
+        DEPTH_WAIT_FRAME.store(frame, Relaxed);
+        looked()
+    }
+
     /// Before textures are read that may be depth images with layers still memory's
     /// (`maybe_depth_waiting`): every waiting base at once takes its layers not taken yet since
     /// its image was made or grown, and, once a frame, those of them a CPU write, a host write
@@ -28243,6 +28295,7 @@ mod promote_tests {
                 let other = target(&Surface { base: base2, layers: 2, ..one }).unwrap();
                 read2 = Some(other.image);
             }
+            assert!(on == 0 || !with(|im| im.depth_looked()), "a recorder in parallel leaves what is to be taken");
             with(|im| im.check_depth_waiting());
             assert!(read(0).iter().all(|&x| x == 0.5), "layer 0 is ours: as drawn");
             if on == 0 {
@@ -28272,12 +28325,28 @@ mod promote_tests {
             write(base, 22);
             drop(super::super::track::host_write(base, LAYERS as u64 * slice));
             super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(on == 0 || !with(|im| im.depth_looked()), "a recorder in parallel leaves what is to be taken");
             with(|im| im.check_depth_waiting());
             assert_eq!(read(22), pattern(22), "layer 22 taken once mapped and written");
             assert!(read(3).iter().all(|&x| x == 0.25), "layer 3 is ours: not taken again after a write");
+            // Nothing written since: a recorder in parallel finds so itself, once a frame.
+            let next = || super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            next();
+            with(|im| im.check_depth_waiting());
+            next();
+            assert!(with(|im| im.depth_looked()), "nothing to take");
+            assert_eq!(DEPTH_WAIT_FRAME.load(std::sync::atomic::Ordering::Relaxed), super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), "the frame's look is done");
+            assert_eq!(read(17), pattern(17));
+            // A write of the CPU's alone, known by its marks: left to the one in order, who still finds it.
+            write(base, 5);
+            next();
+            assert!(!with(|im| im.depth_looked()), "layer 5 was written");
+            with(|im| im.check_depth_waiting());
+            assert_eq!(read(5), pattern(5), "layer 5 taken after the recorder in parallel had looked");
             // A mapping change over layer 3: its memory is the last writer's, taken again.
             super::super::track::remapped(base + 3 * slice, slice, super::super::track::REMAP_COMMIT);
             super::super::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(on == 0 || !with(|im| im.depth_looked()), "a recorder in parallel leaves what is to be taken");
             with(|im| im.check_depth_waiting());
             assert_eq!(read(3), pattern(3), "layer 3 memory's again after a mapping change over it");
             assert!(read(0).iter().all(|&x| x == 0.5), "layer 0 is ours");
