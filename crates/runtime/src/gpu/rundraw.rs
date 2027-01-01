@@ -307,8 +307,15 @@ fn run_with(case: &Case, multi: Option<[u64; 2]>) -> Result<Vec<u32>, String> {
     let back_at = pair.len() as u64 * 4;
     pair.extend(back());
     let one = case.prim == 2;
-    let es = copy(&if one { merged() } else { pair }, "run-draw program")?;
+    let source = if one { merged() } else { pair };
+    #[cfg(test)]
+    let test_source = NGG_TEST_SOURCE.with(|p| p.borrow().clone());
+    #[cfg(test)]
+    let source = test_source.clone().unwrap_or(source);
+    let es = copy(&source, "run-draw program")?;
     let gs = if one { es } else { es + back_at };
+    #[cfg(test)]
+    let gs = if test_source.is_some() { es } else { gs };
     let ps = copy(&match case.pix { Pix::Store => pixel(), Pix::Word { mask } => pixel_word(mask) }, "run-draw pixel program")?;
     let word = matches!(case.pix, Pix::Word { .. });
     let size = LAYERS * SIDE * SIDE * 4;
@@ -372,6 +379,12 @@ fn run_with(case: &Case, multi: Option<[u64; 2]>) -> Result<Vec<u32>, String> {
     ];
     for &(at, v) in context {
         packet(&mut cb, 0x69, &[(at - 0x28000) / 4, v]);
+    }
+    #[cfg(test)]
+    if test_source.is_some() {
+        // NGG enabled, no fused geometry stage or passthrough: byte offsets of four.
+        packet(&mut cb, 0x69, &[(0x28B54 - 0x28000) / 4, 0x2000]);
+        packet(&mut cb, 0x69, &[(0x28AAC - 0x28000) / 4, 4]);
     }
     if multi.is_some() {
         // SPI_SHADER_COL_FORMAT 32_ABGR.
@@ -546,6 +559,15 @@ fn check_own_reads(words: &[Option<String>]) -> Vec<String> {
         _ => vec![format!("{} reads of the target, want 2", words.len())],
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    static NGG_TEST_SOURCE: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, gpu_vulkan))]
+#[path = "ngg_triangle_test.rs"]
+mod ngg_triangle_test;
 
 #[cfg(test)]
 mod tests {

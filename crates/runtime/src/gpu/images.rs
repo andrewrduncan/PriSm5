@@ -35047,3 +35047,7 @@ fn race_order_stamps() {
     assert_eq!(ORDER_STAMPS[3].load(Relaxed), 0);
     super::tune::set("order_stamps", 1);
 }
+
+#[cfg(all(test, gpu_vulkan))]
+#[path = "depth_equal_test.rs"]
+mod depth_equal_test;

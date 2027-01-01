@@ -1141,6 +1141,10 @@ fn parse_codes(b: &[u8]) -> (HashMap<u64, std::sync::Arc<Vec<u32>>>, usize, usiz
     (codes, passed, bad)
 }
 
+#[cfg(test)]
+#[path = "ngg_store_census_test.rs"]
+mod ngg_store_census_test;
+
 /// The code file beside the store.
 fn code_path() -> Option<std::path::PathBuf> {
     STORE.get().map(|p| p.with_extension("code"))
